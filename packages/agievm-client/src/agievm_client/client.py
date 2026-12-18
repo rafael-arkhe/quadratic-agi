@@ -24,7 +24,7 @@ from agievm_client.crypto import (
     compute_typed_message_hash,
     sign_message_hash,
 )
-from agievm_client.errors import AgievmRpcError, classify_rpc_error
+from agievm_client.errors import classify_rpc_exception
 
 
 def _to_hex(data: bytes) -> str:
@@ -288,7 +288,7 @@ class SafetyPlaneClient:
 
         Por padrão retorna `SafetyEvaluation(False, ReasonCodes.REJECTED_INDETERMINATE, ...)` com
         `error_code` e `error_detail` preenchidos quando ocorre falha RPC. Quando
-        `raise_on_rpc_error=True`, levanta `AgievmRpcError`.
+        `raise_on_rpc_error=True`, levanta `AgievmRpcError` / `AgievmContractError`.
         """
         try:
             allowed, reason_code = self.contract.functions.evaluateAction(
@@ -297,21 +297,15 @@ class SafetyPlaneClient:
                 signer_key,
             ).call()
         except Exception as exc:
-            error_code, error_detail = classify_rpc_error(exc)
+            classified = classify_rpc_exception(exc, method="SafetyPlane.evaluateAction")
             if raise_on_rpc_error:
-                raise AgievmRpcError(
-                    f"Falha RPC ao consultar SafetyPlane.evaluateAction: {error_detail}",
-                    error_code=error_code,
-                    method="SafetyPlane.evaluateAction",
-                    detail=error_detail,
-                    cause=exc,
-                ) from exc
+                raise classified from exc
             return SafetyEvaluation(
                 allowed=False,
                 reason_code=ReasonCodes.REJECTED_INDETERMINATE,
                 reason_name=decode_reason_code(ReasonCodes.REJECTED_INDETERMINATE),
-                error_code=error_code,
-                error_detail=error_detail,
+                error_code=classified.error_code,
+                error_detail=classified.detail,
             )
         reason_bytes = bytes(reason_code)
         return SafetyEvaluation(
@@ -380,21 +374,15 @@ class SeamS6Client:
                 ).call()
             )
         except Exception as exc:
-            error_code, error_detail = classify_rpc_error(exc)
+            classified = classify_rpc_exception(exc, method="ISeamS6.evaluateSeamS6")
             if raise_on_rpc_error:
-                raise AgievmRpcError(
-                    f"Falha RPC ao consultar ISeamS6.evaluateSeamS6: {error_detail}",
-                    error_code=error_code,
-                    method="ISeamS6.evaluateSeamS6",
-                    detail=error_detail,
-                    cause=exc,
-                ) from exc
+                raise classified from exc
             return SeamS6Evaluation(
                 allowed=False,
                 reason_code=ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE,
                 reason_name=decode_reason_code(ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE),
-                error_code=error_code,
-                error_detail=error_detail,
+                error_code=classified.error_code,
+                error_detail=classified.detail,
             )
         reason_bytes = bytes(reason_code)
         return SeamS6Evaluation(
@@ -478,21 +466,15 @@ class ActionGateClient:
         try:
             plane = self.resolve_safety_plane()
         except Exception as exc:
-            error_code, error_detail = classify_rpc_error(exc)
+            classified = classify_rpc_exception(exc, method="ActionGate.safetyPlane")
             if raise_on_rpc_error:
-                raise AgievmRpcError(
-                    f"Falha RPC ao resolver ActionGate.safetyPlane: {error_detail}",
-                    error_code=error_code,
-                    method="ActionGate.safetyPlane",
-                    detail=error_detail,
-                    cause=exc,
-                ) from exc
+                raise classified from exc
             return SafetyEvaluation(
                 allowed=False,
                 reason_code=ReasonCodes.REJECTED_INDETERMINATE,
                 reason_name=decode_reason_code(ReasonCodes.REJECTED_INDETERMINATE),
-                error_code=error_code,
-                error_detail=error_detail,
+                error_code=classified.error_code,
+                error_detail=classified.detail,
             )
         return plane.evaluate_action(
             proposal_hash=proposal_hash,
@@ -520,21 +502,15 @@ class ActionGateClient:
         try:
             s6 = self.resolve_seam_s6()
         except Exception as exc:
-            error_code, error_detail = classify_rpc_error(exc)
+            classified = classify_rpc_exception(exc, method="ActionGate.seamS6")
             if raise_on_rpc_error:
-                raise AgievmRpcError(
-                    f"Falha RPC ao resolver ActionGate.seamS6: {error_detail}",
-                    error_code=error_code,
-                    method="ActionGate.seamS6",
-                    detail=error_detail,
-                    cause=exc,
-                ) from exc
+                raise classified from exc
             return SeamS6Evaluation(
                 allowed=False,
                 reason_code=ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE,
                 reason_name=decode_reason_code(ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE),
-                error_code=error_code,
-                error_detail=error_detail,
+                error_code=classified.error_code,
+                error_detail=classified.detail,
             )
         return s6.evaluate_seam_s6(
             proposal_hash=proposal_hash,

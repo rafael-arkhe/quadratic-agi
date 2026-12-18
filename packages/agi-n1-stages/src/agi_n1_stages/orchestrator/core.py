@@ -252,11 +252,14 @@ class N1AdaptiveOrchestrator:
                     veto_hash=None,
                     matched_episodes=matched_hashes,
                 )
-            except RuntimeClientError:
+            except RuntimeClientError as exc:
+                decision_code = (
+                    "REJECTED_QUARANTINED" if exc.quarantined else "REJECTED_INDETERMINATE"
+                )
                 return self._build_rejected_proposal(
                     request=request,
                     model_version=resolved.model_version,
-                    decision_code="REJECTED_INDETERMINATE",
+                    decision_code=decision_code,
                     veto_hash=None,
                     matched_episodes=matched_hashes,
                 )

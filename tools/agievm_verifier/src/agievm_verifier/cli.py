@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import urllib.error
 from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
@@ -32,12 +33,14 @@ from agievm_verifier.client import (
 )
 from agievm_verifier.rpc import JsonRpcClient, JsonRpcError
 
-EXIT_OK: int = 0
-EXIT_CLI_USAGE: int = 2
-EXIT_VERIFICATION_FAILED: int = 3
-EXIT_RPC_ERROR: int = 4
 
-_VALID_MODES: tuple[str, ...] = ("stage0", "stage1", "stage3", "offline-mmr")
+class ExitCodes:
+    """Códigos de saída determinísticos compartilhados com `agievm-client`."""
+
+    OK: int = 0
+    USAGE_ERROR: int = 2
+    VERIFICATION_ERROR: int = 3
+    RPC_ERROR: int = 4
 
 
 class VerifierErrorCode(StrEnum):
@@ -51,6 +54,35 @@ class VerifierErrorCode(StrEnum):
     MMR_PROOF_INVALID = "MMR_PROOF_INVALID"
     RPC_TRANSPORT_ERROR = "RPC_TRANSPORT_ERROR"
     RPC_PROTOCOL_ERROR = "RPC_PROTOCOL_ERROR"
+
+
+class ErrorCodes:
+    """Códigos de erro estruturados sincronizados com `agievm_client.errors`."""
+
+    CLI_USAGE_ERROR: str = VerifierErrorCode.CLI_USAGE_ERROR.value
+    INVALID_RECEIPT_JSON: str = VerifierErrorCode.INVALID_RECEIPT_JSON.value
+    VERIFICATION_MISMATCH: str = VerifierErrorCode.VERIFICATION_MISMATCH.value
+    RECEIPT_NOT_FOUND: str = VerifierErrorCode.RECEIPT_NOT_FOUND.value
+    TX_REVERTED: str = VerifierErrorCode.TX_REVERTED.value
+    MMR_PROOF_INVALID: str = VerifierErrorCode.MMR_PROOF_INVALID.value
+    RPC_TRANSPORT_ERROR: str = VerifierErrorCode.RPC_TRANSPORT_ERROR.value
+    RPC_PROTOCOL_ERROR: str = VerifierErrorCode.RPC_PROTOCOL_ERROR.value
+
+
+EXIT_OK: int = ExitCodes.OK
+EXIT_CLI_USAGE: int = ExitCodes.USAGE_ERROR
+EXIT_USAGE_ERROR: int = ExitCodes.USAGE_ERROR
+EXIT_VERIFICATION_FAILED: int = ExitCodes.VERIFICATION_ERROR
+EXIT_VERIFICATION_ERROR: int = ExitCodes.VERIFICATION_ERROR
+EXIT_RPC_ERROR: int = ExitCodes.RPC_ERROR
+
+ERROR_CLI_USAGE: str = ErrorCodes.CLI_USAGE_ERROR
+ERROR_INVALID_RECEIPT_JSON: str = ErrorCodes.INVALID_RECEIPT_JSON
+ERROR_VERIFICATION_MISMATCH: str = ErrorCodes.VERIFICATION_MISMATCH
+ERROR_RPC_TRANSPORT: str = ErrorCodes.RPC_TRANSPORT_ERROR
+ERROR_RPC_PROTOCOL: str = ErrorCodes.RPC_PROTOCOL_ERROR
+
+_VALID_MODES: tuple[str, ...] = ("stage0", "stage1", "stage3", "offline-mmr")
 
 
 class VerificationError(RuntimeError):
@@ -92,9 +124,12 @@ def _extract_mode_from_argv(argv: Sequence[str] | None) -> str:
 
 
 def _classify_rpc_error(exc: JsonRpcError) -> VerificationError:
+    is_transport = exc.is_transport or isinstance(
+        exc.__cause__, (urllib.error.URLError, TimeoutError, OSError)
+    )
     error_code = (
         VerifierErrorCode.RPC_TRANSPORT_ERROR
-        if exc.is_transport
+        if is_transport
         else VerifierErrorCode.RPC_PROTOCOL_ERROR
     )
     return VerificationError(str(exc), error_code=error_code, exit_code=EXIT_RPC_ERROR)
@@ -149,7 +184,15 @@ def verify_receipt(
     timeout: float = 15.0,
 ) -> dict[str, Any]:
     """Compatibilidade Stage 0: rederiva `chat_seed`/`model_id` e valida `replay()`."""
-    rpc_client = JsonRpcClient(rpc_url, timeout=timeout)
+    try:
+        rpc_client = JsonRpcClient(rpc_url, timeout=timeout)
+    except ValueError as exc:
+        raise VerificationError(
+            str(exc),
+            error_code=VerifierErrorCode.CLI_USAGE_ERROR,
+            exit_code=EXIT_CLI_USAGE,
+        ) from exc
+
     try:
         res = verify_stage0_receipt(
             rpc_client,
@@ -176,6 +219,8 @@ def verify_receipt(
         ) from exc
 
     return {
+        "ok": True,
+        "command": "verify",
         "verified": True,
         "mode": "stage0",
         "tx_hash": res.tx_hash,
@@ -310,6 +355,8 @@ def _run_stage1(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
         ) from exc
 
     return {
+        "ok": True,
+        "command": "verify",
         "verified": True,
         "mode": "stage1",
         "anchor_address": res.anchor_address,
@@ -381,6 +428,8 @@ def _run_stage3(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
         ) from exc
 
     payload: dict[str, Any] = {
+        "ok": True,
+        "command": "verify",
         "verified": True,
         "mode": "stage3",
         "variant": res.variant,
@@ -407,9 +456,6 @@ def _run_stage3(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
         payload["skill_hash"] = bytes_to_hex(res.event.skill_hash)
         payload["proof_scheme_id"] = bytes_to_hex(res.event.proof_scheme_id)
         payload["proof_digest"] = bytes_to_hex(res.event.proof_digest)
-        payload["plan_id"] = bytes_to_hex(res.event.plan_id)
-        payload["step_index"] = res.event.step_index
-        payload["parent_receipt_hash"] = bytes_to_hex(res.event.parent_receipt_hash)
         payload["constitutional_root"] = bytes_to_hex(res.event.constitutional_root)
         payload["quorum_digest"] = bytes_to_hex(res.event.quorum_digest)
     elif isinstance(res.event, ActionReceiptAnchoredEvent):
@@ -433,7 +479,15 @@ def _run_offline_mmr(args: argparse.Namespace) -> dict[str, Any]:
         res = verify_offline_mmr_bundle(bundle)
     except ReceiptVerificationError as exc:
         raise _classify_receipt_error(exc) from exc
+    except ValueError as exc:
+        raise VerificationError(
+            str(exc),
+            error_code=VerifierErrorCode.INVALID_RECEIPT_JSON,
+            exit_code=EXIT_CLI_USAGE,
+        ) from exc
     return {
+        "ok": True,
+        "command": "verify",
         "verified": res.verified,
         "mode": "offline-mmr",
         "onchain_root": res.onchain_root,
@@ -442,9 +496,10 @@ def _run_offline_mmr(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def _build_parser() -> _JsonArgumentParser:
+def build_parser(*, prog: str | None = "agievm-verify") -> _JsonArgumentParser:
+    """Constrói o parser CLI para o verificador S3 `agievm-verify` / `agievm verify`."""
     parser = _JsonArgumentParser(
-        prog="agievm-verify",
+        prog=prog,
         description=(
             "Verificador S3 independente de recibos AGIEVM (modos stage0, stage1, stage3 e "
             "offline-mmr; zero-arkhe, zero-web3)."
@@ -506,10 +561,15 @@ def _build_parser() -> _JsonArgumentParser:
     return parser
 
 
+_build_parser = build_parser
+
+
 def _emit_error(mode: str, exc: VerificationError) -> int:
     print(
         json.dumps(
             {
+                "ok": False,
+                "command": "verify",
                 "verified": False,
                 "mode": mode,
                 "error_code": exc.error_code,
@@ -523,8 +583,8 @@ def _emit_error(mode: str, exc: VerificationError) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Ponto de entrada do comando de console `agievm-verify`."""
-    parser = _build_parser()
+    """Ponto de entrada do comando de console `agievm-verify` / `agievm verify`."""
+    parser = build_parser()
     mode = _extract_mode_from_argv(argv)
     try:
         args = parser.parse_args(argv)

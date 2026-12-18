@@ -3,7 +3,8 @@
 Uso permitido exclusivamente em:
 - Testes unitários rápidos Nível 1 (`tests/unit/`), sem dependência de Foundry.
 - Teste parametrizado de contrato (`tests/test_action_gate_contract_parity.py`) para provar
-  paridade bit-a-bit contra o bytecode real de `rafael-arkhe/arkhe-chain` em Anvil.
+  paridade bit-a-bit contra o bytecode real `AgiN1GateFacade.sol` de `rafael-arkhe/arkhe-chain`
+  em Anvil.
 
 PROIBIDO em cenários M3, M5 ou relatórios oficiais de conformidade/latência.
 """
@@ -15,6 +16,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 from agi_core.copilot.mock_backend import DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION
@@ -46,6 +48,15 @@ from agi_core.copilot.schemas import (
 GATE_ADDRESS = "0x5fbdb2315678afecb367f032d93f642f64180aa3"
 ANVIL_ACCOUNT0_ADDRESS = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
 CHAIN_ID = 31337
+CANONICAL_FACADE_ABI_PATH = (
+    Path(__file__).resolve().parents[3]
+    / "packages"
+    / "agi-core"
+    / "src"
+    / "agi_core"
+    / "abi"
+    / "AgiN1GateFacade.json"
+)
 
 VETO_REASON_PII_WITHOUT_CONSENT = keccak256_hex(b"PII_WITHOUT_CONSENT")
 VETO_REASON_UNSANITIZED_PII = keccak256_hex(b"UNSANITIZED_PII")
@@ -230,7 +241,7 @@ class LocalAnvilActionGateNode:
         self.last_nonce: dict[str, int] = {}
         self.permanent_safety_vetos: dict[str, str] = {}
 
-        abi_bundle = load_action_gate_abi()
+        abi_bundle = load_action_gate_abi(CANONICAL_FACADE_ABI_PATH)
         self.compute_digest_selector: bytes = abi_bundle["selectors"]["computeSigningDigest"]
         self.evaluate_proposal_selector: bytes | None = abi_bundle["selectors"].get(
             "evaluateProposal"
@@ -239,6 +250,8 @@ class LocalAnvilActionGateNode:
             "evaluateProposalWithCompliance"
         ]
         self.last_nonce_selector: bytes = abi_bundle["selectors"]["lastNonce"]
+        self.policy_id_selector: bytes = abi_bundle["selectors"]["policyId"]
+        self.policy_version_selector: bytes = abi_bundle["selectors"]["policyVersion"]
         self.receipt_sealed_topic0: str = abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
 
         self._lock = threading.Lock()
@@ -427,7 +440,7 @@ class LocalAnvilActionGateNode:
             )
         )
         if signer_key not in self.authorized_signers:
-            return self._build_decision(
+            return self._finalize(
                 proposal,
                 compliance,
                 False,
@@ -439,7 +452,7 @@ class LocalAnvilActionGateNode:
             )
 
         if proposal["nonce"] <= self.last_nonce.get(signer_key, 0):
-            return self._build_decision(
+            return self._finalize(
                 proposal,
                 compliance,
                 False,
@@ -451,7 +464,7 @@ class LocalAnvilActionGateNode:
             )
 
         if proposal["signature_scheme"] != SCHEME_ECDSA_SECP256K1:
-            return self._build_decision(
+            return self._finalize(
                 proposal,
                 compliance,
                 False,
@@ -469,7 +482,7 @@ class LocalAnvilActionGateNode:
             or recovered is None
             or recovered.lower() != proposal["pubkey"].lower()
         ):
-            return self._build_decision(
+            return self._finalize(
                 proposal,
                 compliance,
                 False,
@@ -488,20 +501,20 @@ class LocalAnvilActionGateNode:
             or not proposal["model_version"]
             or proposal["model_version"].lower() in FORBIDDEN_MODEL_ALIASES
         ):
-            return self._build_decision(
+            return self._finalize(
                 proposal,
                 compliance,
                 False,
                 ZERO_BYTES32,
                 ZERO_BYTES32,
-                REASON_REJECTED_INVALID_SIGNATURE,
+                REASON_REJECTED_MODEL_NOT_PINNED,
                 "",
                 ZERO_BYTES32,
             )
 
         pinned_ver = self.pinned_models.get(proposal["model_name"])
         if pinned_ver is None or pinned_ver != proposal["model_version"]:
-            return self._build_decision(
+            return self._finalize(
                 proposal,
                 compliance,
                 False,
@@ -514,7 +527,7 @@ class LocalAnvilActionGateNode:
         exact_version = pinned_ver
         pinned_model_id = compute_model_id_keccak256(proposal["model_name"], exact_version)
         if proposal["model_id"] != ZERO_BYTES32 and proposal["model_id"] != pinned_model_id:
-            return self._build_decision(
+            return self._finalize(
                 proposal,
                 compliance,
                 False,
@@ -527,7 +540,7 @@ class LocalAnvilActionGateNode:
 
         # G2: SafetyPlane (fail-closed sem bytecode, SAFETY_VETO assinado e conformidade M6).
         if self.safety_plane_unavailable:
-            return self._build_decision(
+            return self._finalize(
                 proposal,
                 compliance,
                 False,
@@ -540,7 +553,7 @@ class LocalAnvilActionGateNode:
 
         prop_hash = proposal["proposal_hash"].lower()
         if prop_hash in self.permanent_safety_vetos:
-            return self._build_decision(
+            return self._finalize(
                 proposal,
                 compliance,
                 False,
@@ -569,7 +582,7 @@ class LocalAnvilActionGateNode:
                 veto_hash = self._compute_compliance_veto_hash(
                     prop_hash, REASON_REJECTED_COMPLIANCE_VIOLATION, veto_reason
                 )
-                return self._build_decision(
+                return self._finalize(
                     proposal,
                     compliance,
                     False,
@@ -585,7 +598,7 @@ class LocalAnvilActionGateNode:
             proposal["is_write_action"]
             and proposal["action_type"] not in self.gate_allowed_write_actions
         ):
-            return self._build_decision(
+            return self._finalize(
                 proposal,
                 compliance,
                 True,
@@ -602,7 +615,7 @@ class LocalAnvilActionGateNode:
             or len(proposal["evidence_refs"]) < self.min_evidence_refs
             or proposal["evidence_coverage"] < self.min_evidence_coverage
         ):
-            return self._build_decision(
+            return self._finalize(
                 proposal,
                 compliance,
                 True,
@@ -613,7 +626,7 @@ class LocalAnvilActionGateNode:
                 pinned_model_id,
             )
 
-        return self._build_decision(
+        return self._finalize(
             proposal,
             compliance,
             True,
@@ -624,7 +637,7 @@ class LocalAnvilActionGateNode:
             pinned_model_id,
         )
 
-    def _build_decision(
+    def _finalize(
         self,
         proposal: dict[str, Any],
         compliance: dict[str, Any],
@@ -758,12 +771,18 @@ class LocalAnvilActionGateNode:
             raw_data = str(tx.get("data", "0x"))
             calldata = bytes.fromhex(raw_data[2:] if raw_data.startswith("0x") else raw_data)
             selector = calldata[:4]
+            if selector == self.last_nonce_selector:
+                signer_key = _read_bytes32(calldata[4:], 0)
+                with self._lock:
+                    val = self.last_nonce.get(signer_key, 0)
+                return "0x" + _enc_uint(val).hex()
+            if selector == self.policy_id_selector:
+                return self.policy_id
+            if selector == self.policy_version_selector:
+                return "0x" + (_enc_uint(32) + _enc_string(self.policy_version)).hex()
             if selector == self.compute_digest_selector:
                 proposal, compliance = self._decode_compute_signing_digest_calldata(calldata)
                 return self.compute_signing_digest(proposal, compliance)
-            if selector == self.last_nonce_selector:
-                signer_key = _read_bytes32(calldata[4:], 0)
-                return "0x" + _enc_uint(self.last_nonce.get(signer_key, 0)).hex()
             if selector == self.evaluate_proposal_selector:
                 proposal, sig = self._decode_evaluate_proposal_calldata(calldata)
                 decision = self._evaluate_proposal(

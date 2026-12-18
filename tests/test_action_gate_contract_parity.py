@@ -39,7 +39,10 @@ from tests.helpers.real_anvil import (
     record_signed_safety_veto,
     start_real_anvil_environment,
 )
-from tests.unit.fakes.anvil_double import LocalAnvilActionGateNode, serve_local_anvil_double
+from tests.unit.fakes.anvil_double import (
+    LocalAnvilActionGateNode,
+    serve_local_anvil_double,
+)
 
 
 def _json_rpc(rpc_url: str, method: str, params: list[Any]) -> Any:

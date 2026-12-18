@@ -28,11 +28,17 @@ RUNTIME_DEFAULT_SCOPE = "work:submit evidence:read"
 DEFAULT_DELEGATED_TOKEN_TTL_SECS = 60
 MAX_DELEGATED_TOKEN_TTL_SECS = 300
 MAX_DELEGATED_TOKEN_IAT_SKEW_SECS = 30
+MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS = MAX_DELEGATED_TOKEN_IAT_SKEW_SECS
 RUNTIME_HANDOFF_ADMITTED_STATUS = "admitted"
+ADMITTED_HANDOFF_STATUS = RUNTIME_HANDOFF_ADMITTED_STATUS
 
 
 class RuntimeClientError(RuntimeError):
     """Erro fail-closed em chamadas delegadas ao `arkhe-runtime`."""
+
+    def __init__(self, message: str, *, quarantined: bool = False) -> None:
+        super().__init__(message)
+        self.quarantined = quarantined
 
 
 class RuntimeHandoffRejectedError(RuntimeClientError):
@@ -45,7 +51,7 @@ class RuntimeHandoffRejectedError(RuntimeClientError):
         status: str | None = None,
         record_hash: str | None = None,
     ) -> None:
-        super().__init__(message)
+        super().__init__(message, quarantined=True)
         self.status = status
         self.record_hash = record_hash
 
@@ -194,7 +200,7 @@ class CognitionHandoffRequest:
 
 @dataclass(frozen=True)
 class CognitionHandoffResponse:
-    """Resposta normalizada de `POST /v1/cognition/handoff`."""
+    """Resposta normalizada de `POST /v1/cognition/handoff` (contrato fail-closed: somente `status == "admitted"` aprova)."""
 
     status: str
     record_hash: str
@@ -203,6 +209,11 @@ class CognitionHandoffResponse:
     intent_digest: str | None = None
     causal_envelopes: tuple[str, ...] = ()
     raw: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_admitted(self) -> bool:
+        """Indica se a proposta foi explicitamente admitida pelo `arkhe-runtime`."""
+        return self.status == RUNTIME_HANDOFF_ADMITTED_STATUS
 
 
 @dataclass(frozen=True)
@@ -228,7 +239,11 @@ class RuntimeHandoffPort(Protocol):
         *,
         actor: str | None = None,
     ) -> CognitionHandoffResponse:
-        """Submete proposta cognitiva a `POST /v1/cognition/handoff` com HMAC-SHA256 delegado."""
+        """Submete proposta cognitiva a `POST /v1/cognition/handoff` com HMAC-SHA256 delegado.
+
+        Deve falhar fechado (levantar `RuntimeClientError`) sempre que o servidor rejeitar
+        a proposta (HTTP 403 `CONTAINMENT_QUARANTINED`) ou omitir/divergir de `status == "admitted"`.
+        """
         ...
 
     def get_evidence(
@@ -331,8 +346,28 @@ class HttpRuntimeClient:
                 raw_body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
+            if exc.code == 403:
+                try:
+                    err_payload = json.loads(detail)
+                except json.JSONDecodeError:
+                    err_payload = None
+                if (
+                    isinstance(err_payload, dict)
+                    and err_payload.get("code") == "CONTAINMENT_QUARANTINED"
+                ):
+                    raw_record_hash = err_payload.get("record_hash")
+                    record_hash = (
+                        raw_record_hash.strip()
+                        if isinstance(raw_record_hash, str) and raw_record_hash.strip()
+                        else None
+                    )
+                    raise RuntimeHandoffRejectedError(
+                        f"FAIL_CLOSED: arkhe-runtime retornou HTTP 403 em {method} {path}: {detail}",
+                        status="quarantined",
+                        record_hash=record_hash,
+                    ) from exc
             raise RuntimeClientError(
-                f"FAIL_CLOSED: arkhe-runtime retornou HTTP {exc.code} em {method} {path}: {detail}"
+                f"FAIL_CLOSED: arkhe-runtime retornou HTTP {exc.code} em {method} {path}: {detail}",
             ) from exc
         except urllib.error.URLError as exc:
             raise RuntimeClientError(
@@ -387,18 +422,18 @@ class HttpRuntimeClient:
             actor=actor,
             payload=normalized_req.to_wire_dict(),
         )
-        record_hash = str(body.get("record_hash", "")).strip()
-        if not record_hash:
-            raise RuntimeClientError(
-                "FAIL_CLOSED: resposta de /v1/cognition/handoff sem record_hash."
-            )
         raw_status = body.get("status")
         status = raw_status.strip() if isinstance(raw_status, str) else ""
+        record_hash = str(body.get("record_hash", "")).strip()
         if status != RUNTIME_HANDOFF_ADMITTED_STATUS:
             raise RuntimeHandoffRejectedError(
                 f"FAIL_CLOSED: resposta de /v1/cognition/handoff com status não admitido ({status or 'ausente'}).",
                 status=status or None,
-                record_hash=record_hash,
+                record_hash=record_hash or None,
+            )
+        if not record_hash:
+            raise RuntimeClientError(
+                "FAIL_CLOSED: resposta de /v1/cognition/handoff sem record_hash."
             )
         causal_raw = body.get("causal_envelopes", [])
         causal = tuple(str(item) for item in causal_raw) if isinstance(causal_raw, list) else ()

@@ -8,19 +8,32 @@ from __future__ import annotations
 
 import hashlib
 import json
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 DEFAULT_ABI_DIR = Path(__file__).resolve().parent / "abi"
 EXPECTED_SCHEMA_VERSION = "agi-n1-abi-v1"
+_ADAPTER_DEPRECATION_STAGE = "agi-n1-facade-compat-v1"
+_ADAPTER_SUNSET_RELEASE = "0.2.0"
+_ADAPTER_REMOVAL_DEADLINE = "2027-03-31"
 
-REQUIRED_CONTRACTS: tuple[str, ...] = (
+CANONICAL_CONTRACTS: tuple[str, ...] = (
     "AgiN1GateFacade",
     "ModelRegistry",
     "N1EpisodeAnchor",
     "SafetyPlane",
 )
+
+REQUIRED_CONTRACTS: tuple[str, ...] = CANONICAL_CONTRACTS
+
+LEGACY_CONTRACT_ALIASES: dict[str, str] = {
+    "AgiN1ActionGate": "AgiN1GateFacade",
+    "AgiN1SafetyPlane": "SafetyPlane",
+    "AgiN1Stage3SafetyPlane": "SafetyPlane",
+    "ModelVersionRegistry": "ModelRegistry",
+}
 
 
 @dataclass(frozen=True)
@@ -51,6 +64,11 @@ class PublishedContractABI:
         missing = [name for name in names if name not in self.function_names]
         if missing:
             raise ValueError(f"ABI '{self.name}' não expõe funções obrigatórias: {missing}")
+
+    def require_events(self, *names: str) -> None:
+        missing = [name for name in names if name not in self.event_names]
+        if missing:
+            raise ValueError(f"ABI '{self.name}' não expõe eventos obrigatórios: {missing}")
 
 
 class AgiN1ABIRegistry:
@@ -122,7 +140,6 @@ class AgiN1ABIRegistry:
                     f"Divergência abi_sha256 interno em {file_name}: "
                     f"declarado={parsed.get('abi_sha256')}, obtido={actual_abi_sha256}"
                 )
-
             self._contracts[name] = PublishedContractABI(
                 name=name,
                 source=str(meta["source"]),
@@ -138,19 +155,34 @@ class AgiN1ABIRegistry:
         return dict(self._manifest)
 
     def get(self, contract_name: str) -> PublishedContractABI:
-        if contract_name not in self._contracts:
+        resolved_name = contract_name
+        if contract_name not in self._contracts and contract_name in LEGACY_CONTRACT_ALIASES:
+            resolved_name = LEGACY_CONTRACT_ALIASES[contract_name]
+            warnings.warn(
+                (
+                    f"Adaptador temporário ({_ADAPTER_DEPRECATION_STAGE}): '{contract_name}' está "
+                    f"depreciado em favor de '{resolved_name}' e será removido na release "
+                    f"{_ADAPTER_SUNSET_RELEASE} (prazo máximo: {_ADAPTER_REMOVAL_DEADLINE})."
+                ),
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        if resolved_name not in self._contracts:
             raise KeyError(f"ABI não publicado para contrato: {contract_name}")
-        return self._contracts[contract_name]
+        return self._contracts[resolved_name]
 
     def verify_stage_contracts(self) -> dict[str, str]:
-        """Valida que todos os ABIs canônicos exigidos pelos Estágios 0 a 3 expõem as funções esperadas."""
-        self.get("AgiN1GateFacade").require_functions(
+        """Valida que todos os ABIs canônicos exigidos pelos Estágios 0 a 3 expõem as funções e eventos esperados."""
+        facade = self.get("AgiN1GateFacade")
+        facade.require_functions(
             "computeSigningDigest",
             "evaluateProposalWithCompliance",
             "evaluateAndAnchorWithCompliance",
             "isReceiptSealed",
             "getSealedReceipt",
         )
+        facade.require_events("AgiN1ReceiptSealed")
+
         self.get("SafetyPlane").require_functions(
             "isActionAllowed",
             "evaluateAction",
@@ -162,6 +194,7 @@ class AgiN1ABIRegistry:
         )
         self.get("ModelRegistry").require_functions(
             "computeModelId",
+            "registerModel",
             "registerModelVersion",
             "pinModelVersion",
             "promote",
@@ -173,6 +206,7 @@ class AgiN1ABIRegistry:
         )
         self.get("N1EpisodeAnchor").require_functions(
             "anchorN1Episode",
+            "computeHumanDecisionDigest",
             "isEpisodeFinalized",
             "verifyFinalizedEpisode",
             "getFinalizedEpisode",
