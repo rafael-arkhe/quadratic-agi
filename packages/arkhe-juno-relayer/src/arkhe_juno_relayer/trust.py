@@ -127,12 +127,53 @@ def _validate_legacy_schema(declaration: Mapping[str, Any]) -> TrustDeclarationV
     return TrustDeclarationValidationResult(valid=True, details="ok")
 
 
+def _validate_onchain_get_trust_declaration(
+    declaration: Mapping[str, Any],
+) -> TrustDeclarationValidationResult:
+    """Valida a resposta on-chain de `QueryMsg::GetTrustDeclaration {}` (`TrustDeclarationResponse`)."""
+    inner = declaration.get("trust_declaration")
+    if not isinstance(inner, Mapping):
+        return _reject("bloco trust_declaration ausente ou nulo na resposta GetTrustDeclaration")
+
+    validator_set_size = inner.get("validator_set_size")
+    if (
+        isinstance(validator_set_size, bool)
+        or validator_set_size != DEFAULT_AXELAR_VALIDATOR_SET_SIZE
+    ):
+        return _reject(
+            f"validator_set_size deve ser {DEFAULT_AXELAR_VALIDATOR_SET_SIZE}; "
+            f"obtido {validator_set_size!r}"
+        )
+
+    if inner.get("voting_model") != "quadratic_voting":
+        return _reject(
+            f"voting_model deve ser 'quadratic_voting'; obtido {inner.get('voting_model')!r}"
+        )
+
+    quorum_num = inner.get("quorum_numerator")
+    quorum_den = inner.get("quorum_denominator")
+    if (
+        isinstance(quorum_num, bool)
+        or isinstance(quorum_den, bool)
+        or quorum_num != 2
+        or quorum_den != 3
+    ):
+        return _reject(f"quorum deve ser 2/3; obtido {quorum_num!r}/{quorum_den!r}")
+
+    axelar_chain_id = inner.get("axelar_chain_id")
+    if not isinstance(axelar_chain_id, str) or not axelar_chain_id.strip():
+        return _reject("axelar_chain_id deve ser uma string não vazia")
+
+    return TrustDeclarationValidationResult(valid=True, details="ok")
+
+
 def validate_trust_declaration(declaration: Mapping[str, Any]) -> TrustDeclarationValidationResult:
     """Valida em modo fail-closed a declaração de confiança Axelar GMP.
 
-    Prioriza o esquema canônico `contracts/cosmwasm/receipt-anchor/axelar-trust-declaration.v1.json`
-    (`axelar_gmp_profile` + `target_network` com `feepay_wallet_limit == 100`) e mantém suporte
-    retrocompatível fail-closed ao formato legado (`axelar_consensus_trust` + `destination_networks`).
+    Aceita o esquema canônico `contracts/cosmwasm/receipt-anchor/axelar-trust-declaration.v1.json`
+    (`axelar_gmp_profile` + `target_network` com `feepay_wallet_limit == 100`), a resposta on-chain
+    de `QueryMsg::GetTrustDeclaration {}` (`trust_declaration`), e mantém suporte retrocompatível
+    fail-closed ao formato legado (`axelar_consensus_trust` + `destination_networks`).
     """
     if not isinstance(declaration, Mapping):
         return _reject("declaração de confiança deve ser um mapeamento JSON")
@@ -145,10 +186,15 @@ def validate_trust_declaration(declaration: Mapping[str, Any]) -> TrustDeclarati
     if "axelar_gmp_profile" in declaration:
         return _validate_canonical_v1(declaration)
 
+    if "trust_declaration" in declaration:
+        return _validate_onchain_get_trust_declaration(declaration)
+
     if "axelar_consensus_trust" in declaration:
         return _validate_legacy_schema(declaration)
 
-    return _reject("manifesto Axelar ausente de axelar_gmp_profile e target_network")
+    return _reject(
+        "manifesto Axelar ausente de axelar_gmp_profile, trust_declaration e target_network"
+    )
 
 
 def validate_axelar_trust_declaration(manifest: Mapping[str, Any]) -> None:

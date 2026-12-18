@@ -178,9 +178,10 @@ def test_unit_client_fail_closed_routing_and_14_field_receipt(unit_double_rpc: s
             rationale_code="UNIT_APPROVED",
         )
 
-    approved = client.propose_and_deliver(
-        backend.generate_proposal("approved"), attendant_callback=attendant
-    )
+    with pytest.warns(DeprecationWarning, match="agi-n1-facade-compat-v1"):
+        approved = client.propose_and_deliver(
+            backend.generate_proposal("approved"), attendant_callback=attendant
+        )
     assert approved.receipt.approved is True
     assert approved.receipt.decision_code == REASON_APPROVED
     assert approved.receipt.model_version == DEFAULT_MODEL_VERSION
@@ -189,9 +190,10 @@ def test_unit_client_fail_closed_routing_and_14_field_receipt(unit_double_rpc: s
     assert approved.receipt.pinned_model_id != ZERO_BYTES32
     assert approved.forwarded_to_attendant is True
 
-    veto = client.propose_and_deliver(
-        backend.generate_proposal("rejected_safety_veto"), attendant_callback=attendant
-    )
+    with pytest.warns(DeprecationWarning, match="agi-n1-facade-compat-v1"):
+        veto = client.propose_and_deliver(
+            backend.generate_proposal("rejected_safety_veto"), attendant_callback=attendant
+        )
     assert veto.receipt.approved is False
     assert veto.receipt.decision_code == REASON_REJECTED_COMPLIANCE_VIOLATION
     assert veto.forwarded_to_attendant is False

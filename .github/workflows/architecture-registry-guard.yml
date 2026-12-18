@@ -15,7 +15,31 @@ concurrency:
 jobs:
   canonical-registry-guard:
     name: Validar registro arquitetural canônico, Foundry e AST Solidity
-    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@7be877d698b87f8d9a0cd2497513dda2608f8c37 # centralize-solidity-registry-workflows
+    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@b1d7d51de9bcbfb78c8c147ba1cbb10534ece65b # enforce-causal-topological-blockchain-ownership
     with:
       repo: rafael-arkhe/quadratic-agi
-      registry_ref: 7be877d698b87f8d9a0cd2497513dda2608f8c37
+      registry_ref: b1d7d51de9bcbfb78c8c147ba1cbb10534ece65b
+
+  arkhe-observability-parity:
+    name: Verificar paridade byte a byte de arkhe-observability
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verificar checksum SHA-256 de arkhe-observability/src/lib.rs
+        env:
+          EXPECTED_SHA256: 20e3535a8e4c97e1572fda9187d15de6b170a460cc1c9adadf1b31ac61854fc4
+          CANONICAL_REV: 9bec1318f54ec7c3583da385bb09c257c3e6e184
+          MIRROR_PATH: arkhe/crates/arkhe-observability/src/lib.rs
+        run: |
+          set -euo pipefail
+          actual_sha256="$(sha256sum "$MIRROR_PATH" | awk '{print $1}')"
+          if [ "$actual_sha256" != "$EXPECTED_SHA256" ]; then
+            echo "::error file=${MIRROR_PATH}::Divergência detectada no espelho de arkhe-observability (esperado SHA-256 ${EXPECTED_SHA256} da revisão canônica arkhe-chain@${CANONICAL_REV}, obtido ${actual_sha256}). Atualize primeiro rafael-arkhe/arkhe-chain:probes/arkhe-observability e sincronize o espelho." >&2
+            exit 1
+          fi
+          echo "Paridade SHA-256 confirmada para ${MIRROR_PATH} (arkhe-chain@${CANONICAL_REV}: ${actual_sha256})."

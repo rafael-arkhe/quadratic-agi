@@ -1,1 +1,0 @@
-# Detached HEAD State

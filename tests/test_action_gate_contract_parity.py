@@ -39,7 +39,10 @@ from tests.helpers.real_anvil import (
     record_signed_safety_veto,
     start_real_anvil_environment,
 )
-from tests.unit.fakes.anvil_double import LocalAnvilActionGateNode, serve_local_anvil_double
+from tests.unit.fakes.anvil_double import (
+    LocalAnvilActionGateNode,
+    serve_local_anvil_double,
+)
 
 
 def _json_rpc(rpc_url: str, method: str, params: list[Any]) -> Any:
@@ -154,7 +157,9 @@ def test_compute_signing_digest_and_evaluate_parity(
             rpc_url = cfg["rpc_url"]
             gate_addr = cfg["gate_address"]
 
-        digest_calldata = encode_compute_signing_digest_calldata(proposal, digest_sel, nonce=nonce)
+        digest_calldata = encode_compute_signing_digest_calldata(
+            proposal, digest_sel, nonce=nonce, compliance=compliance
+        )
         digest_hex = str(
             _json_rpc(rpc_url, "eth_call", [{"to": gate_addr, "data": digest_calldata}, "latest"])
         ).lower()

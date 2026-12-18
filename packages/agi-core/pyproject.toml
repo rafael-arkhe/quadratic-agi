@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agi-core"
-version = "0.1.0"
+version = "0.2.0"
 description = "Núcleo canônico AGI-N1 (Estágios 0 a 3 e conformidade Marco M6) em layout src único"
 readme = "README.md"
 requires-python = ">=3.10"
