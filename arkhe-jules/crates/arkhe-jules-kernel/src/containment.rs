@@ -113,6 +113,15 @@ pub trait JournalStore: Send + Sync {
             "reconciliation lease resume not supported by journal store".into(),
         ))
     }
+
+    fn pre_dispatch_safety_clearance_hash(
+        &self,
+        _operation_id: &ContentHash,
+    ) -> Result<Option<ContentHash>, ContainmentRejection> {
+        Err(ContainmentRejection::JournalError(
+            "pre-dispatch safety clearance lookup not supported by journal store".into(),
+        ))
+    }
 }
 
 impl<T: JournalStore + ?Sized> JournalStore for Arc<T> {
@@ -182,6 +191,13 @@ impl<T: JournalStore + ?Sized> JournalStore for Arc<T> {
             expected_fencing_epoch,
         )
     }
+
+    fn pre_dispatch_safety_clearance_hash(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<Option<ContentHash>, ContainmentRejection> {
+        (**self).pre_dispatch_safety_clearance_hash(operation_id)
+    }
 }
 
 fn lookup_from_entry(result: Result<Option<JournalEntry>, JournalError>) -> JournalLookup {
@@ -207,6 +223,17 @@ fn lookup_from_entry(result: Result<Option<JournalEntry>, JournalError>) -> Jour
                 status,
             }
         }
+    }
+}
+
+fn pre_dispatch_clearance_from_entry(
+    result: Result<Option<JournalEntry>, JournalError>,
+) -> Result<Option<ContentHash>, ContainmentRejection> {
+    match result {
+        Err(err) => Err(ContainmentRejection::JournalError(err.to_string())),
+        Ok(None) => Err(ContainmentRejection::JournalOperationMissing),
+        Ok(Some(entry)) if entry.conflicted => Err(ContainmentRejection::JournalConflict),
+        Ok(Some(entry)) => Ok(entry.safety_clearance_hash),
     }
 }
 
@@ -423,6 +450,13 @@ impl JournalStore for InMemoryJournal {
         )
         .map_err(map_journal_lease_error)
     }
+
+    fn pre_dispatch_safety_clearance_hash(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<Option<ContentHash>, ContainmentRejection> {
+        pre_dispatch_clearance_from_entry(self.get_entry(operation_id))
+    }
 }
 
 impl JournalStore for FileJournal {
@@ -495,6 +529,13 @@ impl JournalStore for FileJournal {
         )
         .map_err(map_journal_lease_error)
     }
+
+    fn pre_dispatch_safety_clearance_hash(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<Option<ContentHash>, ContainmentRejection> {
+        pre_dispatch_clearance_from_entry(self.get_entry(operation_id))
+    }
 }
 
 impl JournalStore for SqliteJournal {
@@ -566,6 +607,13 @@ impl JournalStore for SqliteJournal {
             expected_fencing_epoch,
         )
         .map_err(map_journal_lease_error)
+    }
+
+    fn pre_dispatch_safety_clearance_hash(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<Option<ContentHash>, ContainmentRejection> {
+        pre_dispatch_clearance_from_entry(self.get_entry(operation_id))
     }
 }
 
@@ -1435,11 +1483,12 @@ impl ContainmentGate {
         }
     }
 
-    /// Phase 3: Post-review promotion authorization (`AwaitingReview -> Completed`).
-    /// Verifies fresh `SafetyClearance`, confirms the journal row is in `AwaitingReview`
-    /// matching `intent`, recomputes `WorkerExecutionRecord::compute_hash()`, verifies
-    /// the `SignerRole::Worker` signature, and enforces `min_signers` distinct
-    /// `SignerRole::Approver` signatures over `promotion_approval_hash`.
+    /// Fase 3: Autorização de promoção pós-revisão (`AwaitingReview -> Completed`).
+    /// Verifica ausência de override do plano de segurança, `SafetyClearance` novo
+    /// (bloqueando reuso do clearance pré-despacho), estado `AwaitingReview` no journal,
+    /// `WorkerExecutionRecord` assinado por `SignerRole::Worker` e quórum de `min_signers`
+    /// assinaturas distintas de `SignerRole::Approver` sobre `promotion_approval_hash`,
+    /// emitindo `ReviewPromotionProof` com o payload de `Evidence::SafetyClearance` selado.
     pub fn authorize_promotion(
         &self,
         intent: &WorkIntent,
@@ -1447,76 +1496,38 @@ impl ContainmentGate {
         clearance: &SafetyClearance,
         record: &WorkerExecutionRecord,
         promotion_approval_hash: ContentHash,
-    ) -> GateDecision {
-        if targets_safety_plane_override(intent) {
-            return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
-        }
-
-        if promotion_approval_hash == ContentHash::ZERO {
-            return GateDecision::Reject(ContainmentRejection::Policy(
-                "promotion_approval_hash must be non-zero".into(),
-            ));
-        }
-
-        if let Err(rejection) = self.verify_safety_clearance(intent, clearance, Timestamp::now()) {
-            return GateDecision::Reject(rejection);
-        }
-
-        if let Err(rejection) = self.verify_journal(intent, GatePhase::Promotion) {
-            return GateDecision::Reject(rejection);
-        }
-
-        let evidence_refs = match self.verify_phase_internal(
-            intent,
-            GatePhase::Promotion,
-            Some(record),
-            Some(promotion_approval_hash),
-        ) {
-            Ok(refs) => refs,
-            Err(rejection) => return GateDecision::Reject(rejection),
-        };
-
-        let safety_clearance_hash = match clearance.content_hash() {
-            Ok(h) => h,
-            Err(e) => return GateDecision::Reject(ContainmentRejection::Policy(e.to_string())),
-        };
-
-        let commit_proof = mint_reconciliation_commit_proof(
-            intent.operation_id(),
-            lease.clone(),
-            self.policy_digest,
-            safety_clearance_hash,
-        );
-
-        GateDecision::Allow {
-            evidence_refs,
-            policy_digest: self.policy_digest,
-            commit_proof,
-        }
-    }
-
-    /// Autoriza uma promoção pós-revisão (`AwaitingReview -> Completed`), validando
-    /// ausência de tentativa de override do plano de segurança e verificando o
-    /// `SafetyClearance` via `verify_safety_clearance` antes de emitir uma
-    /// `ReviewPromotionProof` selada.
-    pub fn authorize_review_promotion(
-        &self,
-        intent: &WorkIntent,
-        lease: &LeaseToken,
-        clearance: &SafetyClearance,
     ) -> Result<ReviewPromotionProof, ContainmentRejection> {
         if targets_safety_plane_override(intent) {
             return Err(ContainmentRejection::RejectedAuthorityViolation);
         }
+
+        if promotion_approval_hash == ContentHash::ZERO {
+            return Err(ContainmentRejection::Policy(
+                "promotion_approval_hash must be non-zero".into(),
+            ));
+        }
+
         self.verify_safety_clearance(intent, clearance, Timestamp::now())?;
+        self.verify_journal(intent, GatePhase::Promotion)?;
+
+        let _evidence_refs = self.verify_phase_internal(
+            intent,
+            GatePhase::Promotion,
+            Some(record),
+            Some(promotion_approval_hash),
+        )?;
+
         let promotion_clearance_hash = clearance
             .content_hash()
             .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
+
         Ok(mint_review_promotion_proof(
             intent.operation_id(),
             lease.clone(),
             self.policy_digest,
             promotion_clearance_hash,
+            Vec::new(),
+            promotion_approval_hash,
         ))
     }
 

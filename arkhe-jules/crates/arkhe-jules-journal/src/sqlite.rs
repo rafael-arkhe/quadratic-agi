@@ -2298,17 +2298,17 @@ impl SqliteJournal {
 
     /// Promove uma operação `AwaitingReview` para `Completed` após aprovação de revisão
     /// pós-execução, exigindo uma `ReviewPromotionProof` selada emitida por `ContainmentGate`
-    /// e o payload serializado de `Evidence::SafetyClearance` de promoção.
+    /// que já encapsula o payload serializado de `Evidence::SafetyClearance` de promoção.
     pub fn promote_to_completed(
         &self,
         operation_id: ContentHash,
         proof: &ReviewPromotionProof,
-        promotion_clearance_payload: &[u8],
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         if proof.operation_id() != operation_id {
             return Err(JournalError::LeaseMismatch { operation_id });
         }
+        let promotion_clearance_payload = proof.promotion_clearance_payload();
         if promotion_clearance_payload.is_empty() {
             return Err(JournalError::Serialization(
                 "promotion clearance payload must be non-empty".into(),

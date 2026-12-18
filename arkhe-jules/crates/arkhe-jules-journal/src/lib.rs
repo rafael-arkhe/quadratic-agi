@@ -156,17 +156,19 @@ impl ReconciliationCommitProof {
     }
 }
 
-/// Prova selada de capacidade emitida exclusivamente por `ContainmentGate::authorize_review_promotion`
+/// Prova selada de capacidade emitida exclusivamente por `ContainmentGate::authorize_promotion`
 /// autorizando uma promoção pós-revisão `AwaitingReview -> Completed` no journal.
 ///
-/// Campos privados impedem chamadores externos de forjar uma prova sem passar por
-/// `ContainmentGate`.
+/// Campos privados impedem chamadores externos de forjar uma prova ou adulterar o payload
+/// serializado de `Evidence::SafetyClearance` sem passar por `ContainmentGate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewPromotionProof {
     operation_id: ContentHash,
     lease_token: LeaseToken,
     policy_digest: ContentHash,
     promotion_clearance_hash: ContentHash,
+    promotion_clearance_payload: Vec<u8>,
+    promotion_approval_hash: ContentHash,
 }
 
 impl ReviewPromotionProof {
@@ -186,18 +188,30 @@ impl ReviewPromotionProof {
         self.promotion_clearance_hash
     }
 
+    pub fn promotion_clearance_payload(&self) -> &[u8] {
+        &self.promotion_clearance_payload
+    }
+
+    pub fn promotion_approval_hash(&self) -> ContentHash {
+        self.promotion_approval_hash
+    }
+
     #[cfg(any(test, feature = "test-utils"))]
     pub fn for_test(
         operation_id: ContentHash,
         lease_token: LeaseToken,
         policy_digest: ContentHash,
         promotion_clearance_hash: ContentHash,
+        promotion_clearance_payload: Vec<u8>,
+        promotion_approval_hash: ContentHash,
     ) -> Self {
         Self {
             operation_id,
             lease_token,
             policy_digest,
             promotion_clearance_hash,
+            promotion_clearance_payload,
+            promotion_approval_hash,
         }
     }
 }
@@ -244,12 +258,16 @@ pub mod __containment_internal {
         lease_token: LeaseToken,
         policy_digest: ContentHash,
         promotion_clearance_hash: ContentHash,
+        promotion_clearance_payload: Vec<u8>,
+        promotion_approval_hash: ContentHash,
     ) -> ReviewPromotionProof {
         ReviewPromotionProof {
             operation_id,
             lease_token,
             policy_digest,
             promotion_clearance_hash,
+            promotion_clearance_payload,
+            promotion_approval_hash,
         }
     }
 }
@@ -788,8 +806,10 @@ fn reconcile_transition_in_map(
 fn promote_to_completed_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
+    proof: &ReviewPromotionProof,
     response: Vec<u8>,
 ) -> Result<(), JournalError> {
+    let _ = proof;
     let entry = map
         .get_mut(&operation_id)
         .ok_or(JournalError::OperationNotFound { operation_id })?;
@@ -1181,10 +1201,11 @@ impl InMemoryJournal {
     pub fn promote_to_completed(
         &self,
         operation_id: ContentHash,
+        proof: &ReviewPromotionProof,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        promote_to_completed_in_map(&mut g, operation_id, response)
+        promote_to_completed_in_map(&mut g, operation_id, proof, response)
     }
 }
 
@@ -1714,10 +1735,11 @@ impl FileJournal {
     pub fn promote_to_completed(
         &self,
         operation_id: ContentHash,
+        proof: &ReviewPromotionProof,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         self.with_locked_write(|map| {
-            promote_to_completed_in_map(map, operation_id, response)?;
+            promote_to_completed_in_map(map, operation_id, proof, response)?;
             Ok(((), true))
         })
     }
