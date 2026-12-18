@@ -589,6 +589,12 @@ impl KvmVirtaxShadowBackend {
                 "modo KVM sombra exige isolamento air-gapped (-nic none)".into(),
             ));
         }
+        #[cfg(not(test))]
+        if self.config.extra_args.iter().any(|arg| arg == "--dry-run") {
+            return Err(ShadowEvalError::BackendFailed(
+                "--dry-run é restrito a testes e proibido em produção".into(),
+            ));
+        }
         let timeout_secs = self.config.timeout.as_secs().max(1);
         let mut args = vec![
             self.config.vm_boot_script.to_string_lossy().into_owned(),
@@ -650,6 +656,10 @@ impl ShadowBackend for KvmVirtaxShadowBackend {
         let args = self.build_command_args(&payload_path, &result_path)?;
         let mut cmd = tokio::process::Command::new(&self.config.python_bin);
         cmd.args(&args);
+        #[cfg(test)]
+        if args.iter().any(|arg| arg == "--dry-run") {
+            cmd.env("ARKHE_SHADOW_ALLOW_DRY_RUN", "1");
+        }
         cmd.kill_on_drop(true);
 
         let output = tokio::time::timeout(self.config.timeout, cmd.output())
@@ -1066,7 +1076,8 @@ print("ARKHE_SHADOW_RESULT:" + json.dumps(snap, sort_keys=True))
         let mut cfg =
             KvmVirtaxConfig::new(&vm_boot_script, &base_disk).with_timeout(Duration::from_secs(10));
         cfg.python_bin = py_wrapper.to_string_lossy().into_owned();
-        let evaluator = DeterministicShadowEvaluator::new(Arc::new(KvmVirtaxShadowBackend::new(cfg)));
+        let evaluator =
+            DeterministicShadowEvaluator::new(Arc::new(KvmVirtaxShadowBackend::new(cfg)));
         let verdict = evaluator
             .evaluate(&req)
             .await

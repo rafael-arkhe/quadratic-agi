@@ -148,9 +148,7 @@ fn resolve_shadow_backend_config_from(
 
 fn build_shadow_evaluator(config: ShadowBackendConfig) -> Arc<dyn ShadowEvaluator> {
     match config {
-        ShadowBackendConfig::Deterministic => {
-            Arc::new(DeterministicShadowEvaluator::in_process())
-        }
+        ShadowBackendConfig::Deterministic => Arc::new(DeterministicShadowEvaluator::in_process()),
         ShadowBackendConfig::KvmVirtax(cfg) => Arc::new(DeterministicShadowEvaluator::new(
             Arc::new(KvmVirtaxShadowBackend::new(cfg)),
         )),
@@ -542,13 +540,9 @@ mod tests {
         assert!(err.to_string().contains("FAIL_CLOSED"));
 
         // 4. Backend desconhecido falha fechado
-        let err_backend = resolve_shadow_backend_config_from(
-            Some("desconhecido".into()),
-            None,
-            None,
-            |_| None,
-        )
-        .expect_err("backend desconhecido deve falhar fechado");
+        let err_backend =
+            resolve_shadow_backend_config_from(Some("desconhecido".into()), None, None, |_| None)
+                .expect_err("backend desconhecido deve falhar fechado");
         assert!(err_backend.to_string().contains("FAIL_CLOSED"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

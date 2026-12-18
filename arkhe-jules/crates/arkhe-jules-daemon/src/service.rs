@@ -3822,8 +3822,7 @@ mod tests {
                 };
                 let op_id = intent.operation_id();
                 let params_digest = intent.parameters_digest();
-                let approval_hash =
-                    approval_evidence_hash(&op_id, &params_digest, &policy_digest);
+                let approval_hash = approval_evidence_hash(&op_id, &params_digest, &policy_digest);
                 let payload = approval_signing_payload(&approval_hash, &op_id);
                 let sig = approver_key.sign(payload.as_bytes());
                 ApprovalSubmission {

@@ -29,8 +29,9 @@ SHADOW_PAYLOAD_DRIVE_SERIAL = "ARKHE_SHADOW_PAYLOAD"
 def create_readonly_payload_disk(action_payload: dict[str, Any], payload_disk: Path) -> Path:
     """Grava o payload JSON canônico em disco raw somente-leitura alinhado a 512 bytes."""
     encoded = (
-        json.dumps(action_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        .encode("utf-8")
+        json.dumps(
+            action_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
         + b"\n"
     )
     sector_size = 512
@@ -153,6 +154,11 @@ def run_shadow_snapshot(
         ovmf = next((p for p in ovmf_candidates if os.path.exists(p)), None)
 
         if dry_run:
+            if os.environ.get("ARKHE_SHADOW_ALLOW_DRY_RUN") != "1":
+                raise RuntimeError(
+                    "FAIL_CLOSED: --dry-run é restrito a testes "
+                    "(defina ARKHE_SHADOW_ALLOW_DRY_RUN=1)"
+                )
             qemu_cmd = build_airgapped_qemu_cmd(overlay_path, ovmf=ovmf, memory_mb=memory_mb)
             if "-nic" not in qemu_cmd or "none" not in qemu_cmd:
                 raise RuntimeError("FAIL_CLOSED: modo KVM sombra exige '-nic none'")
