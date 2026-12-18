@@ -600,13 +600,21 @@ fn content_addressed_evidence_store_persists_across_sqlite_restart_and_fails_clo
     let safety_key = SigningKey::from_bytes(&[72u8; 32]);
     let worker_key = SigningKey::from_bytes(&[73u8; 32]);
     let mut keys = TrustedKeyRegistry::try_new(weights_hash).unwrap();
-    keys.register(APPROVER_ID, SignerRole::Approver, approver_key.verifying_key());
+    keys.register(
+        APPROVER_ID,
+        SignerRole::Approver,
+        approver_key.verifying_key(),
+    );
     keys.register(
         SAFETY_PLANE_ID,
         SignerRole::SafetyPlane,
         safety_key.verifying_key(),
     );
-    keys.register(WORKER_MODULE, SignerRole::Worker, worker_key.verifying_key());
+    keys.register(
+        WORKER_MODULE,
+        SignerRole::Worker,
+        worker_key.verifying_key(),
+    );
 
     let approval_sig =
         approver_key.sign(approval_signing_payload(&approval_hash, &op_id).as_bytes());
@@ -630,10 +638,21 @@ fn content_addressed_evidence_store_persists_across_sqlite_restart_and_fails_clo
         journal
             .admit_operation(op_id, intent.parameters_digest())
             .unwrap();
-        let evidence = Arc::new(ContentAddressedEvidenceStore::open(evidence_guard.path()).unwrap());
+        let evidence =
+            Arc::new(ContentAddressedEvidenceStore::open(evidence_guard.path()).unwrap());
         put_evidence(&evidence, approval_hash, &approval_ev).unwrap();
-        put_evidence(&evidence, clearance_key, &Evidence::SafetyClearance(clearance)).unwrap();
-        put_evidence(&evidence, worker_key_hash, &Evidence::WorkerExecution(worker_record)).unwrap();
+        put_evidence(
+            &evidence,
+            clearance_key,
+            &Evidence::SafetyClearance(clearance),
+        )
+        .unwrap();
+        put_evidence(
+            &evidence,
+            worker_key_hash,
+            &Evidence::WorkerExecution(worker_record),
+        )
+        .unwrap();
 
         let head = evidence.verify_integrity().unwrap();
         let gate = ContainmentGate::try_new(

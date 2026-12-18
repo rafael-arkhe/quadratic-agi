@@ -676,8 +676,7 @@ mod tests {
                 ..
             })
         ));
-        let fail_mutation =
-            validate_transition(inflight, &abort_proof, Status::Failed).unwrap();
+        let fail_mutation = validate_transition(inflight, &abort_proof, Status::Failed).unwrap();
         assert_eq!(fail_mutation.to_status, Status::Failed);
     }
 }

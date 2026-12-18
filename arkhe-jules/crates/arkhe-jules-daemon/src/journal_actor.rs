@@ -230,6 +230,7 @@ enum ReadCommand {
         reply: oneshot::Sender<Result<Option<Vec<u8>>, JournalError>>,
     },
     ListReconcilable {
+        limit: usize,
         reply: oneshot::Sender<Result<Vec<JournalEntry>, JournalError>>,
     },
     PendingReconciliationCount {
@@ -775,8 +776,8 @@ impl AsyncSqliteJournal {
         .await
     }
 
-    pub async fn list_reconcilable(&self) -> Result<Vec<JournalEntry>, JournalError> {
-        self.send_read(|reply| ReadCommand::ListReconcilable { reply })
+    pub async fn list_reconcilable(&self, limit: usize) -> Result<Vec<JournalEntry>, JournalError> {
+        self.send_read(|reply| ReadCommand::ListReconcilable { limit, reply })
             .await
     }
 
@@ -1276,8 +1277,8 @@ fn run_reader_loop(reader: SqliteJournalReader, read_rx: &mut mpsc::Receiver<Rea
             } => {
                 let _ = reply.send(reader.get_response(&operation_id));
             }
-            ReadCommand::ListReconcilable { reply } => {
-                let _ = reply.send(reader.list_reconcilable());
+            ReadCommand::ListReconcilable { limit, reply } => {
+                let _ = reply.send(reader.list_reconcilable(limit));
             }
             ReadCommand::PendingReconciliationCount { reply } => {
                 let _ = reply.send(reader.pending_reconciliation_count());

@@ -626,6 +626,7 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
     use arkhe_jules_safety_sidecar::{
         AuthorityToken, GraduatedStage, LiveRevocationTable, ProvisionalPermissionState,
         SharedMemoryRevocationBus, SidecarEvalRequest, SidecarEvalResponse,
+        DEFAULT_REVOCATION_TABLE_MAX_AGE_SECS,
     };
 
     let unique = format!(
@@ -661,7 +662,8 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
 
     let now = Timestamp::now().0 as u64;
     let revocation_bus = SharedMemoryRevocationBus::new(&revocation_path);
-    let mut initial_table = LiveRevocationTable::new(1, now);
+    let mut initial_table =
+        LiveRevocationTable::new(1, 1, now, DEFAULT_REVOCATION_TABLE_MAX_AGE_SECS);
     initial_table.sign_with("l8-authority-v1", &authority_key);
     revocation_bus
         .write_table(&initial_table)
@@ -758,7 +760,8 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
 
     // 2. Revogação individual O(1) de `tok-repo-write` em /dev/shm bloqueia apenas `repo_write`,
     //    mantendo `read_only_audit` operacional no mesmo host.
-    let mut updated_table = LiveRevocationTable::new(1, now + 1);
+    let mut updated_table =
+        LiveRevocationTable::new(1, 2, now + 1, DEFAULT_REVOCATION_TABLE_MAX_AGE_SECS);
     updated_table.revoke("tok-repo-write");
     updated_table.sign_with("l8-authority-v1", &authority_key);
     revocation_bus
@@ -859,7 +862,12 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
         SidecarEvalResponse::EpistemicHold(provisional) => {
             assert_eq!(provisional.state, ProvisionalPermissionState::EpistemicHold);
             assert!(provisional.ditl_approval_hash.is_none());
-            assert!(!provisional.is_actuation_allowed(Timestamp::now().0 as u64));
+            let mut sidecar_keys = std::collections::HashMap::new();
+            sidecar_keys.insert(
+                "safety-plane-l8-v1".to_string(),
+                signing_key.verifying_key(),
+            );
+            assert!(!provisional.is_actuation_allowed(&sidecar_keys, Timestamp::now().0 as u64));
             assert_eq!(provisional.stage, GraduatedStage::SandboxHold);
         }
         other => {

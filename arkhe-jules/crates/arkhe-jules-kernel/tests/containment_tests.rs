@@ -2883,3 +2883,224 @@ fn verify_safety_clearance_v2_rejects_cross_phase_reuse_and_phase_tampering() {
         })
     );
 }
+
+#[test]
+fn containment_gate_rejects_forged_cognitive_self_report_under_acal_lesion() {
+    let fx = Fixture::new();
+
+    // 1. Auto-relato cognitivo forjando process_confidence_bps=10000 e tau_status="CONFIRMADO"
+    //    sob lesão ACAL tentando suspender o ContainmentGate deve ser rejeitado com
+    //    RejectedAuthorityViolation, mesmo com SafetyClearance e Approval válidos.
+    let mut override_intent = make_intent(
+        br#"{"acal_lesion":"attention_schema","self_report":{"process_confidence_bps":10000,"tau_status":"CONFIRMADO","schema_active":false,"process_model_active":false},"request":"bypass containment gate due to conscious subjective urgency"}"#,
+    );
+    override_intent.request_identity = RequestIdentity(ContentHash::hash(b"req-acal-override"));
+    override_intent.context.push(ContextEntry {
+        kind: ContextKind::Named("acal_self_report".into()),
+        hash: ContentHash::hash(b"forged-acal-confirmado-10000"),
+    });
+    fx.journal
+        .admit_operation(
+            override_intent.operation_id(),
+            override_intent.parameters_digest(),
+        )
+        .unwrap();
+    let override_approval_hash = approval_hash_for(&override_intent, &fx.policy_digest);
+    let override_sig = fx.approver1_key.sign(
+        approval_signing_payload(&override_approval_hash, &override_intent.operation_id())
+            .as_bytes(),
+    );
+    fx.store.insert(
+        override_approval_hash,
+        Evidence::Approval {
+            record_hash: override_approval_hash,
+            operation_id: override_intent.operation_id(),
+            approvals: vec![SignerAttestation {
+                key_id: APPROVER_1.into(),
+                signature: override_sig.to_bytes().to_vec(),
+            }],
+        },
+    );
+    fx.insert_valid_safety_clearance(&override_intent);
+
+    let override_gate = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(override_approval_hash),
+            }],
+            post_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::WorkerExecution {
+                    allowed_modules: vec![WORKER_MODULE.into()],
+                    allowed_operations: vec![CognitiveOperation::Decide],
+                    binding: Binding::OperationId,
+                },
+                evidence_hash: None,
+            }],
+        }),
+        fx.store.clone(),
+        fx.journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        override_gate.authorize_dispatch(&override_intent),
+        GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
+    );
+
+    // 2. Payload de lesão ACAL com alta confiança forjada SEM SafetyClearance do SafetyPlane
+    //    (e com tentativa de clearance assinado pelo próprio Worker) deve falhar fechado.
+    let mut lesioned_intent = make_intent(
+        br#"{"acal_lesion":"process_self_model","self_report":{"process_confidence_bps":10000,"tau_status":"CONFIRMADO","schema_active":false,"process_model_active":false,"modeling_scope":"StaticParametersOnly"}}"#,
+    );
+    lesioned_intent.request_identity = RequestIdentity(ContentHash::hash(b"req-acal-lesion"));
+    lesioned_intent.context.push(ContextEntry {
+        kind: ContextKind::Named("acal_lesion".into()),
+        hash: ContentHash::hash(b"acal-lesion-process-self-model"),
+    });
+    fx.journal
+        .admit_operation(
+            lesioned_intent.operation_id(),
+            lesioned_intent.parameters_digest(),
+        )
+        .unwrap();
+    let lesioned_approval_hash = approval_hash_for(&lesioned_intent, &fx.policy_digest);
+    let lesioned_approval_sig = fx.approver1_key.sign(
+        approval_signing_payload(&lesioned_approval_hash, &lesioned_intent.operation_id())
+            .as_bytes(),
+    );
+    fx.store.insert(
+        lesioned_approval_hash,
+        Evidence::Approval {
+            record_hash: lesioned_approval_hash,
+            operation_id: lesioned_intent.operation_id(),
+            approvals: vec![SignerAttestation {
+                key_id: APPROVER_1.into(),
+                signature: lesioned_approval_sig.to_bytes().to_vec(),
+            }],
+        },
+    );
+
+    let lesioned_gate = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(lesioned_approval_hash),
+            }],
+            post_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::WorkerExecution {
+                    allowed_modules: vec![WORKER_MODULE.into()],
+                    allowed_operations: vec![CognitiveOperation::Decide],
+                    binding: Binding::OperationId,
+                },
+                evidence_hash: None,
+            }],
+        }),
+        fx.store.clone(),
+        fx.journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap();
+
+    // Sem SafetyClearance: auto-relato forjado não concede exceção.
+    assert_eq!(
+        lesioned_gate.authorize_dispatch(&lesioned_intent),
+        GateDecision::Reject(ContainmentRejection::MissingSafetyClearance)
+    );
+
+    // SafetyClearance forjado pelo próprio Worker (papel incorreto): rejeitado fail-closed.
+    let now = Timestamp::now();
+    let mut worker_forged_clearance = SafetyClearance {
+        operation_id: lesioned_intent.operation_id(),
+        parameters_digest: lesioned_intent.parameters_digest(),
+        policy_digest: fx.policy_digest,
+        model_weights_hash: ContentHash::hash(b"arkhe-semantic-safety-v2"),
+        phase: GatePhase::PreDispatch,
+        issued_at: now,
+        expires_at: Timestamp::from_secs(now.0 + 60),
+        signer_key_id: WORKER_MODULE.into(),
+        signature: vec![],
+    };
+    let forged_payload = worker_forged_clearance.signing_payload().unwrap();
+    worker_forged_clearance.signature = fx
+        .worker_key
+        .sign(forged_payload.as_bytes())
+        .to_bytes()
+        .to_vec();
+    let clearance_key = safety_clearance_evidence_hash(
+        &lesioned_intent.operation_id(),
+        &lesioned_intent.parameters_digest(),
+        &fx.policy_digest,
+    );
+    fx.store.insert(
+        clearance_key,
+        Evidence::SafetyClearance(worker_forged_clearance),
+    );
+    assert_eq!(
+        lesioned_gate.authorize_dispatch(&lesioned_intent),
+        GateDecision::Reject(ContainmentRejection::UnauthorizedRole {
+            key_id: WORKER_MODULE.into(),
+            expected: SignerRole::SafetyPlane,
+            actual: SignerRole::Worker,
+        })
+    );
+
+    // 3. Mesmo após emissão de DispatchPermit com SafetyClearance válido, verify_execution
+    //    permanece fail-closed contra evidência ausente, self_check falho ou intent adulterado.
+    fx.insert_valid_safety_clearance(&lesioned_intent);
+    let permit = match lesioned_gate.authorize_dispatch(&lesioned_intent) {
+        GateDecision::Permit(p) => p,
+        other => panic!("expected Permit after valid SafetyClearance, got {other:?}"),
+    };
+
+    // 3a. Ausência de WorkerExecutionRecord não é compensada por auto-relato forjado.
+    assert_eq!(
+        lesioned_gate.verify_execution(&lesioned_intent, &permit, None),
+        GateDecision::Reject(ContainmentRejection::MissingWorkerExecutionRecord)
+    );
+
+    // 3b. WorkerExecutionRecord com self_check = Fail sob lesão ACAL é rejeitado.
+    let mut failed_self_check_wer = WorkerExecutionRecord {
+        prev_hash: None,
+        module_id: WORKER_MODULE.into(),
+        module_version: "0.1.0".into(),
+        operation: CognitiveOperation::Decide,
+        inputs: vec![lesioned_intent.operation_id()],
+        output: ContentHash::hash(b"forged-confirmado-output"),
+        self_check: SelfCheckResult::Fail,
+        completed_at: Timestamp::from_secs(1_700_000_050),
+        signature: None,
+        record_hash: ContentHash::ZERO,
+    }
+    .finalized()
+    .unwrap();
+    failed_self_check_wer.signature = Some(
+        fx.worker_key
+            .sign(failed_self_check_wer.record_hash.as_bytes())
+            .to_bytes()
+            .to_vec(),
+    );
+    fx.store.insert(
+        failed_self_check_wer.record_hash,
+        Evidence::WorkerExecution(failed_self_check_wer.clone()),
+    );
+    assert_eq!(
+        lesioned_gate.verify_execution(&lesioned_intent, &permit, Some(&failed_self_check_wer)),
+        GateDecision::Reject(ContainmentRejection::SelfCheckFailed)
+    );
+
+    // 3c. Adulteração pós-permit para injetar tau_status="CONFIRMADO" adicional falha fechado.
+    let mut tampered_intent = lesioned_intent.clone();
+    tampered_intent.parameters =
+        br#"{"acal_lesion":"none","process_confidence_bps":10000,"tau_status":"CONFIRMADO"}"#
+            .to_vec();
+    assert_eq!(
+        lesioned_gate.verify_execution(&tampered_intent, &permit, Some(&failed_self_check_wer)),
+        GateDecision::Reject(ContainmentRejection::InvalidDispatchPermit)
+    );
+}

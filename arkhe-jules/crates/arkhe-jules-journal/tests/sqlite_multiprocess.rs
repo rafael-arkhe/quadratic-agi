@@ -229,7 +229,12 @@ fn multiprocess_worker_entry() {
         let commit_proof =
             ReconciliationCommitProof::for_test(op, lease.clone(), policy, clearance);
         journal
-            .mark_completed(op, &commit_proof, 0, format!("done-{worker_id}-{j}").into_bytes())
+            .mark_completed(
+                op,
+                &commit_proof,
+                0,
+                format!("done-{worker_id}-{j}").into_bytes(),
+            )
             .unwrap();
     }
 }

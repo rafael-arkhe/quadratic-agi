@@ -345,7 +345,11 @@ fn load_row(conn: &Connection, op_hex: &str) -> Result<Option<StoredRow>, Journa
     }))
 }
 
-fn list_reconcilable_from_conn(conn: &Connection) -> Result<Vec<JournalEntry>, JournalError> {
+fn list_reconcilable_from_conn(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<JournalEntry>, JournalError> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare(
         "SELECT operation_id, parameters_digest, status, conflicted, lease_id, \
                 lease_expires_at, policy_digest, safety_clearance_hash, \
@@ -355,9 +359,9 @@ fn list_reconcilable_from_conn(conn: &Connection) -> Result<Vec<JournalEntry>, J
                 fencing_epoch \
          FROM operations \
          WHERE conflicted = 0 AND status IN ('InFlight', 'ManualReconciliationRequired') \
-         ORDER BY created_at ASC",
+         ORDER BY updated_at ASC LIMIT ?1",
     )?;
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query(params![limit_i64])?;
     let mut entries = Vec::new();
     while let Some(row) = rows.next()? {
         let op_hex: String = row.get(0)?;
@@ -462,8 +466,8 @@ impl SqliteJournalReader {
         Ok(row.and_then(|r| r.response_payload))
     }
 
-    pub fn list_reconcilable(&self) -> Result<Vec<JournalEntry>, JournalError> {
-        list_reconcilable_from_conn(&self.conn)
+    pub fn list_reconcilable(&self, limit: usize) -> Result<Vec<JournalEntry>, JournalError> {
+        list_reconcilable_from_conn(&self.conn, limit)
     }
 
     pub fn pending_reconciliation_count(&self) -> Result<usize, JournalError> {
@@ -959,9 +963,9 @@ impl SqliteJournal {
         Ok(row.and_then(|r| r.response_payload))
     }
 
-    pub fn list_reconcilable(&self) -> Result<Vec<JournalEntry>, JournalError> {
+    pub fn list_reconcilable(&self, limit: usize) -> Result<Vec<JournalEntry>, JournalError> {
         let conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
-        list_reconcilable_from_conn(&conn)
+        list_reconcilable_from_conn(&conn, limit)
     }
 
     pub fn pending_reconciliation_count(&self) -> Result<usize, JournalError> {
@@ -2619,7 +2623,8 @@ mod tests {
                     Some("https://jules/1"),
                 )
                 .unwrap();
-            let c1 = ReconciliationCommitProof::for_test(op_completed, l1.clone(), policy, clearance);
+            let c1 =
+                ReconciliationCommitProof::for_test(op_completed, l1.clone(), policy, clearance);
             legacy
                 .mark_completed(op_completed, &c1, 0, b"{\"ok\":true}".to_vec())
                 .unwrap();
@@ -2698,7 +2703,7 @@ mod tests {
 
         assert_eq!(reader.journal_mode().unwrap(), "wal");
         assert_eq!(reader.pending_reconciliation_count().unwrap(), 0);
-        assert!(reader.list_reconcilable().unwrap().is_empty());
+        assert!(reader.list_reconcilable(usize::MAX).unwrap().is_empty());
 
         let op_manual = ContentHash::hash(b"op-manual");
         let op_done = ContentHash::hash(b"op-done");
@@ -2724,12 +2729,7 @@ mod tests {
         let manual_commit =
             ReconciliationCommitProof::for_test(op_manual, lease_manual.clone(), policy, clearance);
         writer
-            .mark_manual_reconciliation_with_reason(
-                op_manual,
-                &manual_commit,
-                0,
-                "needs operator",
-            )
+            .mark_manual_reconciliation_with_reason(op_manual, &manual_commit, 0, "needs operator")
             .unwrap();
         writer.admit_operation(op_done, params).unwrap();
         writer
@@ -2755,7 +2755,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(reader.pending_reconciliation_count().unwrap(), 1);
-        let reconcilable = reader.list_reconcilable().unwrap();
+        let reconcilable = reader.list_reconcilable(usize::MAX).unwrap();
         assert_eq!(reconcilable.len(), 1);
         assert_eq!(reconcilable[0].pre_dispatch_evidence_digest, Some(evidence));
         assert_eq!(
@@ -2832,7 +2832,7 @@ mod tests {
         assert_eq!(sess_entry.session_name.as_deref(), Some("sessions/42"));
 
         // list_reconcilable only includes InFlight/ManualReconciliationRequired, never Leased.
-        let reconcilable = journal.list_reconcilable().unwrap();
+        let reconcilable = journal.list_reconcilable(usize::MAX).unwrap();
         assert_eq!(reconcilable.len(), 1);
         assert_eq!(reconcilable[0].operation_id, op_with_session);
 
@@ -4310,12 +4310,8 @@ mod tests {
         journal
             .record_session(op, &session_proof, "sessions/promote-ev-1", None)
             .unwrap();
-        let awaiting_commit = ReconciliationCommitProof::for_test(
-            op,
-            lease.clone(),
-            policy,
-            pre_dispatch_clearance,
-        );
+        let awaiting_commit =
+            ReconciliationCommitProof::for_test(op, lease.clone(), policy, pre_dispatch_clearance);
         journal
             .mark_awaiting_review(op, &awaiting_commit, 0, b"{\"awaiting\":true}".to_vec())
             .unwrap();
@@ -4431,6 +4427,50 @@ mod tests {
             promo_event.safety_clearance_hash,
             Some(pre_dispatch_clearance)
         );
+
+        drop(journal);
+        let _ = fs::remove_file(&sqlite_path);
+        let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", sqlite_path.display()));
+    }
+
+    #[test]
+    fn sqlite_list_reconcilable_orders_by_updated_at_asc_and_respects_limit() {
+        let sqlite_path = temp_path("list-reconcilable-limit.db");
+        let _ = fs::remove_file(&sqlite_path);
+        let journal = SqliteJournal::open(&sqlite_path).unwrap();
+
+        let params = ContentHash::hash(b"params");
+        let op_oldest_updated = ContentHash::hash(b"op-oldest-updated");
+        let op_middle_updated = ContentHash::hash(b"op-middle-updated");
+        let op_newest_updated = ContentHash::hash(b"op-newest-updated");
+
+        {
+            let conn = journal.conn.lock().unwrap();
+            for (op, created_at, updated_at) in [
+                (op_newest_updated, 100i64, 300i64),
+                (op_oldest_updated, 300i64, 100i64),
+                (op_middle_updated, 200i64, 200i64),
+            ] {
+                conn.execute(
+                    "INSERT INTO operations (operation_id, parameters_digest, status, conflicted, session_name, created_at, updated_at) \
+                     VALUES (?1, ?2, 'ManualReconciliationRequired', 0, 'sessions/s', ?3, ?4)",
+                    params![op.to_hex(), params.to_hex(), created_at, updated_at],
+                )
+                .unwrap();
+            }
+        }
+
+        assert!(journal.list_reconcilable(0).unwrap().is_empty());
+
+        let page = journal.list_reconcilable(2).unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].operation_id, op_oldest_updated);
+        assert_eq!(page[1].operation_id, op_middle_updated);
+
+        let all = journal.list_reconcilable(usize::MAX).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[2].operation_id, op_newest_updated);
 
         drop(journal);
         let _ = fs::remove_file(&sqlite_path);
