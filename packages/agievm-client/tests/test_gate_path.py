@@ -942,3 +942,113 @@ def test_agievm_client_decodes_seam_s6_hold_and_quorum() -> None:
     assert len(anchored_hash) == 32
     assert anchored_hash != base_hash
 
+
+def test_safety_plane_client_l7_hold_and_recovery_write_abi() -> None:
+    """Valida ABI canônico do SafetyPlane, seletores L7 e envio de transações de hold/recuperação."""
+    from eth_abi import encode as abi_encode
+    from web3.providers.base import BaseProvider
+
+    # 1. Manifest e ABI canônico do SafetyPlane (sem funções legadas pré-PR #836)
+    verified = verify_pinned_abis()
+    assert "SafetyPlane" in verified
+    safety_abi = load_abi("SafetyPlane")
+    fn_names = {entry["name"] for entry in safety_abi if entry.get("type") == "function"}
+    expected_canonical = {
+        "canPerformContainment",
+        "placeProposalHold",
+        "approveRecoveryAction",
+        "releaseProposalHold",
+        "disarmCircuitBreaker",
+        "configureWardenTriumvirate",
+        "setGuardianAi",
+        "RECOVERY_SET_GUARDIAN_AI",
+        "RECOVERY_SET_AUTHORIZED_GATE",
+        "RECOVERY_SET_SIGNATURE_VERIFIER",
+        "RECOVERY_SET_ACTIVE_POLICY",
+        "RECOVERY_SET_HEARTBEAT_CONFIG",
+    }
+    assert expected_canonical.issubset(fn_names)
+    legacy_absent = {"setVetoAll", "setProposalVeto", "setModelVeto", "setSignerVeto"}
+    assert fn_names.isdisjoint(legacy_absent)
+
+    # 2. Codificação ABI determinística de escrita L7 no SafetyPlaneClient
+    safety_addr = Web3.to_checksum_address("0x0000000000000000000000000000000000000077")
+    warden_addr = Web3.to_checksum_address("0x0000000000000000000000000000000000000088")
+    action_hash = bytes(Web3.keccak(text="recovery-action-l7-001"))
+
+    sent_txs: list[dict[str, Any]] = []
+
+    class _StubSendTxProvider(BaseProvider):
+        def make_request(self, method: Any, params: Any) -> dict[str, Any]:
+            if method == "eth_sendTransaction":
+                tx = dict(params[0])
+                sent_txs.append(tx)
+                tx_hash = Web3.keccak(text=f"tx-{len(sent_txs)}")
+                return {"jsonrpc": "2.0", "id": 1, "result": "0x" + tx_hash.hex()}
+            raise AssertionError(f"Método RPC inesperado: {method}")
+
+    plane = SafetyPlaneClient(Web3(_StubSendTxProvider(), middleware=[]), safety_addr)
+
+    hold_calldata = plane.encode_place_proposal_hold(
+        proposal_hash=PROPOSAL_HASH,
+        reason_code=ReasonCodes.SAFETY_HOLD,
+    )
+    expected_hold = (
+        "0x"
+        + Web3.keccak(text="placeProposalHold(bytes32,bytes32)")[:4].hex()
+        + abi_encode(["bytes32", "bytes32"], [PROPOSAL_HASH, ReasonCodes.SAFETY_HOLD]).hex()
+    )
+    assert hold_calldata == expected_hold
+
+    approve_calldata = plane.encode_approve_recovery_action(action_hash=action_hash)
+    expected_approve = (
+        "0x"
+        + Web3.keccak(text="approveRecoveryAction(bytes32)")[:4].hex()
+        + abi_encode(["bytes32"], [action_hash]).hex()
+    )
+    assert approve_calldata == expected_approve
+
+    release_calldata = plane.encode_release_proposal_hold(proposal_hash=PROPOSAL_HASH)
+    expected_release = (
+        "0x"
+        + Web3.keccak(text="releaseProposalHold(bytes32)")[:4].hex()
+        + abi_encode(["bytes32"], [PROPOSAL_HASH]).hex()
+    )
+    assert release_calldata == expected_release
+
+    disarm_calldata = plane.encode_disarm_circuit_breaker()
+    expected_disarm = "0x" + Web3.keccak(text="disarmCircuitBreaker()")[:4].hex()
+    assert disarm_calldata == expected_disarm
+
+    # 3. Despacho de transações L7 com calldata exato
+    tx_opts: dict[str, object] = {
+        "from": warden_addr,
+        "gas": 200_000,
+        "maxFeePerGas": 2,
+        "maxPriorityFeePerGas": 1,
+    }
+    tx_hold = plane.place_proposal_hold(
+        proposal_hash=PROPOSAL_HASH,
+        reason_code=ReasonCodes.SAFETY_HOLD,
+        tx_params=tx_opts,
+    )
+    tx_approve = plane.approve_recovery_action(
+        action_hash=action_hash,
+        tx_params=tx_opts,
+    )
+    tx_release = plane.release_proposal_hold(
+        proposal_hash=PROPOSAL_HASH,
+        tx_params=tx_opts,
+    )
+    tx_disarm = plane.disarm_circuit_breaker(tx_params=tx_opts)
+
+    assert all(len(tx_hash) == 32 for tx_hash in (tx_hold, tx_approve, tx_release, tx_disarm))
+    assert len(sent_txs) == 4
+    assert [tx["data"] for tx in sent_txs] == [
+        expected_hold,
+        expected_approve,
+        expected_release,
+        expected_disarm,
+    ]
+    assert all(tx["to"] == safety_addr for tx in sent_txs)
+    assert all(tx["from"] == warden_addr for tx in sent_txs)
