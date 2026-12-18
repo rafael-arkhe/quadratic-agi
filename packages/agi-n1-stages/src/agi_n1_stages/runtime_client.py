@@ -26,10 +26,28 @@ RUNTIME_TOKEN_AUDIENCE = "arkhe-runtime"
 RUNTIME_DEFAULT_ISSUER = "quadratic-agi-n1"
 RUNTIME_DEFAULT_SCOPE = "work:submit evidence:read"
 DEFAULT_DELEGATED_TOKEN_TTL_SECS = 60
+MAX_DELEGATED_TOKEN_TTL_SECS = 300
+MAX_DELEGATED_TOKEN_IAT_SKEW_SECS = 30
+RUNTIME_HANDOFF_ADMITTED_STATUS = "admitted"
 
 
 class RuntimeClientError(RuntimeError):
     """Erro fail-closed em chamadas delegadas ao `arkhe-runtime`."""
+
+
+class RuntimeHandoffRejectedError(RuntimeClientError):
+    """Erro fail-closed quando `/v1/cognition/handoff` retorna status diferente de `admitted`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: str | None = None,
+        record_hash: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.record_hash = record_hash
 
 
 def _b64url_encode(raw: bytes) -> str:
