@@ -150,6 +150,16 @@
       "generator": "arkhe/crates/arkhe-crypto/src/bin/generate_fips204_vectors.rs",
       "vector_count": 13,
       "sha256": "7d1250000ead0ca2a661df617692b289ac928dd2e2f24053d43bf968371af3dd"
+    },
+    {
+      "domain": "acal_conformance",
+      "manifest_id": "acal_conformance_v1",
+      "version": "1.0.0",
+      "schema_version": 1,
+      "path": "tests/vectors/acal_conformance_v1.json",
+      "generator": "cognition/conformance/acal_vectors.v1.json",
+      "vector_count": 34,
+      "sha256": "e2c21171aa644404195861e92b9c21b1dac4399b30305d83960c2d76e84e0c34"
     }
   ]
 }
