@@ -219,7 +219,6 @@ enum WriteCommand {
     PromoteToCompleted {
         operation_id: ContentHash,
         proof: ReviewPromotionProof,
-        promotion_clearance_payload: Vec<u8>,
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
@@ -660,14 +659,12 @@ impl AsyncSqliteJournal {
                         WriteCommand::PromoteToCompleted {
                             operation_id,
                             proof,
-                            promotion_clearance_payload,
                             response,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.promote_to_completed(
                                 operation_id,
                                 &proof,
-                                &promotion_clearance_payload,
                                 response,
                             ));
                         }
@@ -1332,14 +1329,12 @@ impl AsyncSqliteJournal {
         &self,
         operation_id: ContentHash,
         proof: &ReviewPromotionProof,
-        promotion_clearance_payload: Vec<u8>,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         let proof = proof.clone();
         self.send_write(|reply| WriteCommand::PromoteToCompleted {
             operation_id,
             proof,
-            promotion_clearance_payload,
             response,
             reply,
         })

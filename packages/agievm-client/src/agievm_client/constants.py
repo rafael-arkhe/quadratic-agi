@@ -79,9 +79,9 @@ _REASON_CODE_NAMES: dict[bytes, str] = {
 
 
 def decode_reason_code(reason_code: bytes | str) -> str:
-    """Decodifica um `bytes32` (ou string hexadecimal) de `ReasonCodes` para seu nome simbólico.
+    """Decodifica um hash `bytes32` (ou string hexadecimal) de `ReasonCodes` para seu nome simbólico.
 
-    Retorna `"UNKNOWN"` para valores `bytes32` válidos que não constem em `ReasonCodes`.
+    Retorna `"UNKNOWN(0x...)"` para valores `bytes32` válidos que não constem em `ReasonCodes`.
     Levanta `ValueError` quando a entrada não for um `bytes32` hexadecimal válido.
     """
     if isinstance(reason_code, (bytes, bytearray)):
@@ -102,7 +102,10 @@ def decode_reason_code(reason_code: bytes | str) -> str:
     if len(raw) != 32:
         raise ValueError(f"reason_code deve ter exatamente 32 bytes (recebido {len(raw)} bytes)")
 
-    return _REASON_CODE_NAMES.get(raw, "UNKNOWN")
+    known = _REASON_CODE_NAMES.get(raw)
+    if known is not None:
+        return known
+    return f"UNKNOWN(0x{raw.hex()})"
 
 
 DEFAULT_GATE_VERSION: bytes = _keccak_str("agievm-stage3-v1.0.0")

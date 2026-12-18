@@ -1,4 +1,4 @@
-"""CLI unificada `agievm` em `agievm-client` (`verify`, `evaluate`, `decode-reason`)."""
+"""CLI unificada `agievm` / `agievm-client` (`verify`, `evaluate`, `evaluate-safety`, `decode-reason`)."""
 
 from __future__ import annotations
 
@@ -20,11 +20,15 @@ from agievm_client.errors import (
     format_error_envelope,
 )
 
+EXIT_OK: int = ExitCodes.OK
+EXIT_CLI_USAGE: int = ExitCodes.USAGE_ERROR
+EXIT_RPC_ERROR: int = ExitCodes.RPC_ERROR
+
 
 class _CliUsageError(AgievmClientError):
     """Erro interno de validação de argumentos CLI."""
 
-    def __init__(self, message: str, *, command: str) -> None:
+    def __init__(self, message: str, *, command: str = "agievm") -> None:
         super().__init__(
             message,
             error_code=ErrorCodes.CLI_USAGE_ERROR,
@@ -100,10 +104,15 @@ def _run_verify(verify_argv: list[str]) -> int:
     return int(verifier_main(verify_argv))
 
 
-def _run_evaluate(eval_argv: list[str]) -> int:
+def _build_eval_parser(
+    *,
+    prog: str,
+    command_name: str,
+    include_raise_flag: bool = False,
+) -> _JsonArgumentParser:
     parser = _JsonArgumentParser(
-        prog="agievm evaluate",
-        command_name="evaluate",
+        prog=prog,
+        command_name=command_name,
         description="Avalia uma ação contra `SafetyPlane.evaluateAction` (diretamente ou via `ActionGate`).",
     )
     parser.add_argument(
@@ -142,7 +151,17 @@ def _run_evaluate(eval_argv: list[str]) -> int:
         default=15.0,
         help="Timeout HTTP em segundos (padrão: 15.0)",
     )
+    if include_raise_flag:
+        parser.add_argument(
+            "--raise-on-rpc-error",
+            action="store_true",
+            help="Levanta AgievmRpcError internamente e falha com JSON de erro em stderr",
+        )
+    return parser
 
+
+def _run_evaluate(eval_argv: list[str]) -> int:
+    parser = _build_eval_parser(prog="agievm evaluate", command_name="evaluate")
     args = parser.parse_args(eval_argv)
     if not args.safety_plane and not args.gate_address:
         raise _CliUsageError(
@@ -187,7 +206,7 @@ def _run_evaluate(eval_argv: list[str]) -> int:
         )
 
     reason_hex = "0x" + evaluation.reason_code.hex()
-    reason_name = evaluation.reason_name
+    reason_name = evaluation.reason_name or decode_reason_code(evaluation.reason_code)
     if not evaluation.allowed:
         return _emit_json_error(
             command="evaluate",
@@ -215,6 +234,72 @@ def _run_evaluate(eval_argv: list[str]) -> int:
     return ExitCodes.OK
 
 
+def _run_evaluate_safety(eval_argv: list[str]) -> int:
+    parser = _build_eval_parser(
+        prog="agievm-client evaluate-safety",
+        command_name="evaluate-safety",
+        include_raise_flag=True,
+    )
+    args = parser.parse_args(eval_argv)
+    if not args.safety_plane and not args.gate_address:
+        raise _CliUsageError(
+            "Informe --safety-plane ou --gate-address",
+            command="evaluate-safety",
+        )
+
+    proposal_hash = _parse_bytes32(
+        args.proposal_hash, field_name="--proposal-hash", command="evaluate-safety"
+    )
+    model_id = _parse_bytes32(args.model_id, field_name="--model-id", command="evaluate-safety")
+    signer_key = _parse_bytes32(
+        args.signer_key, field_name="--signer-key", command="evaluate-safety"
+    )
+
+    w3 = Web3(Web3.HTTPProvider(args.rpc_url, request_kwargs={"timeout": args.timeout}))
+    try:
+        if args.safety_plane:
+            plane = SafetyPlaneClient(w3, args.safety_plane)
+            evaluation = plane.evaluate_action(
+                proposal_hash=proposal_hash,
+                model_id=model_id,
+                signer_key=signer_key,
+                raise_on_rpc_error=bool(args.raise_on_rpc_error),
+            )
+        else:
+            gate = ActionGateClient(w3, args.gate_address)
+            evaluation = gate.evaluate_safety_action(
+                proposal_hash=proposal_hash,
+                model_id=model_id,
+                signer_key=signer_key,
+                raise_on_rpc_error=bool(args.raise_on_rpc_error),
+            )
+    except ValueError as exc:
+        raise _CliUsageError(
+            f"Endereço de contrato inválido: {exc}", command="evaluate-safety"
+        ) from exc
+    except (AgievmRpcError, AgievmContractError, AgievmClientError) as exc:
+        return _emit_json_error(
+            command="evaluate-safety",
+            error_code=exc.error_code,
+            error=str(exc),
+            exit_code=ExitCodes.RPC_ERROR,
+        )
+
+    payload: dict[str, Any] = {
+        "allowed": evaluation.allowed,
+        "reason_code": "0x" + evaluation.reason_code.hex(),
+        "reason_name": evaluation.reason_name,
+        "error_code": evaluation.error_code,
+        "error_detail": evaluation.error_detail,
+    }
+    if evaluation.error_code is not None:
+        payload["error"] = evaluation.error_detail or evaluation.error_code
+        print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
+        return ExitCodes.RPC_ERROR
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return ExitCodes.OK
+
+
 def _run_decode_reason(decode_argv: list[str]) -> int:
     parser = _JsonArgumentParser(
         prog="agievm decode-reason",
@@ -239,7 +324,7 @@ def _run_decode_reason(decode_argv: list[str]) -> int:
                 "command": "decode-reason",
                 "reason_code": "0x" + raw.hex(),
                 "reason_name": reason_name,
-                "known": reason_name != "UNKNOWN",
+                "known": not reason_name.startswith("UNKNOWN"),
             },
             indent=2,
             ensure_ascii=False,
@@ -249,16 +334,19 @@ def _run_decode_reason(decode_argv: list[str]) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Constrói o parser principal da CLI unificada `agievm`."""
+    """Constrói o parser principal da CLI unificada `agievm` / `agievm-client`."""
     parser = _JsonArgumentParser(
         prog="agievm",
         command_name="agievm",
         description=(
             "CLI unificada AGIEVM para verificação S3 de recibos (`verify`), "
-            "avaliação de segurança (`evaluate`) e decodificação de códigos (`decode-reason`)."
+            "avaliação de segurança (`evaluate` / `evaluate-safety`) e "
+            "decodificação de códigos (`decode-reason`)."
         ),
     )
-    subparsers = parser.add_subparsers(dest="command", metavar="{verify,evaluate,decode-reason}")
+    subparsers = parser.add_subparsers(
+        dest="command", metavar="{verify,evaluate,evaluate-safety,decode-reason}"
+    )
     subparsers.add_parser(
         "verify",
         add_help=False,
@@ -270,6 +358,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Avalia uma ação via SafetyPlane.evaluateAction",
     )
     subparsers.add_parser(
+        "evaluate-safety",
+        add_help=False,
+        help="Consulta SafetyPlane.evaluateAction via RPC em modo fail-closed",
+    )
+    subparsers.add_parser(
         "decode-reason",
         add_help=False,
         help="Decodifica um bytes32 de ReasonCodes para nome simbólico",
@@ -278,16 +371,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Ponto de entrada principal do comando `agievm`."""
+    """Ponto de entrada principal dos comandos `agievm` e `agievm-client`."""
     args_list = list(sys.argv[1:] if argv is None else argv)
 
-    if args_list and args_list[0] in {"verify", "evaluate", "decode-reason"}:
+    if args_list and args_list[0] in {"verify", "evaluate", "evaluate-safety", "decode-reason"}:
         subcommand, rest = args_list[0], args_list[1:]
         try:
             if subcommand == "verify":
                 return _run_verify(rest)
             if subcommand == "evaluate":
                 return _run_evaluate(rest)
+            if subcommand == "evaluate-safety":
+                return _run_evaluate_safety(rest)
             return _run_decode_reason(rest)
         except _CliUsageError as exc:
             return _emit_json_error(
@@ -303,7 +398,7 @@ def main(argv: list[str] | None = None) -> int:
         parsed = parser.parse_args(args_list)
         if not parsed.command:
             raise _CliUsageError(
-                "Subcomando obrigatório: informe um de {verify, evaluate, decode-reason}",
+                "Subcomando obrigatório: informe um de {verify, evaluate, evaluate-safety, decode-reason}",
                 command="agievm",
             )
     except _CliUsageError as exc:

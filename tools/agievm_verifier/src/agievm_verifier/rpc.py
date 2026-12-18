@@ -67,10 +67,14 @@ class JsonRpcClient:
                 code=exc.code,
                 is_transport=True,
             ) from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            reason = getattr(exc, "reason", str(exc))
+        except urllib.error.URLError as exc:
             raise JsonRpcError(
-                f"Falha de rede ao chamar {method}: {reason}",
+                f"Falha de rede ao chamar {method}: {exc.reason}",
+                is_transport=True,
+            ) from exc
+        except (TimeoutError, OSError) as exc:
+            raise JsonRpcError(
+                f"Falha de transporte ao chamar {method}: {exc}",
                 is_transport=True,
             ) from exc
 

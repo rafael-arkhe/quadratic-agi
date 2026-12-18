@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import Any
 
 
@@ -14,16 +15,28 @@ class ExitCodes:
     RPC_ERROR: int = 4
 
 
+class ClientErrorCode(StrEnum):
+    """Códigos de erro estáveis emitidos pelo SDK e CLI `agievm-client`."""
+
+    CLI_USAGE_ERROR = "CLI_USAGE_ERROR"
+    INVALID_RECEIPT_JSON = "INVALID_RECEIPT_JSON"
+    VERIFICATION_MISMATCH = "VERIFICATION_MISMATCH"
+    RPC_TRANSPORT_ERROR = "RPC_TRANSPORT_ERROR"
+    RPC_PROTOCOL_ERROR = "RPC_PROTOCOL_ERROR"
+    VERIFIER_EXTRA_NOT_INSTALLED = "VERIFIER_EXTRA_NOT_INSTALLED"
+    CONTRACT_ERROR = "CONTRACT_ERROR"
+
+
 class ErrorCodes:
     """Códigos de erro legíveis por máquina compartilhados entre `agievm-client` e `agievm-verifier`."""
 
-    CLI_USAGE_ERROR: str = "CLI_USAGE_ERROR"
-    INVALID_RECEIPT_JSON: str = "INVALID_RECEIPT_JSON"
-    VERIFICATION_MISMATCH: str = "VERIFICATION_MISMATCH"
-    RPC_TRANSPORT_ERROR: str = "RPC_TRANSPORT_ERROR"
-    RPC_PROTOCOL_ERROR: str = "RPC_PROTOCOL_ERROR"
-    VERIFIER_EXTRA_NOT_INSTALLED: str = "VERIFIER_EXTRA_NOT_INSTALLED"
-    CONTRACT_ERROR: str = "CONTRACT_ERROR"
+    CLI_USAGE_ERROR: str = ClientErrorCode.CLI_USAGE_ERROR.value
+    INVALID_RECEIPT_JSON: str = ClientErrorCode.INVALID_RECEIPT_JSON.value
+    VERIFICATION_MISMATCH: str = ClientErrorCode.VERIFICATION_MISMATCH.value
+    RPC_TRANSPORT_ERROR: str = ClientErrorCode.RPC_TRANSPORT_ERROR.value
+    RPC_PROTOCOL_ERROR: str = ClientErrorCode.RPC_PROTOCOL_ERROR.value
+    VERIFIER_EXTRA_NOT_INSTALLED: str = ClientErrorCode.VERIFIER_EXTRA_NOT_INSTALLED.value
+    CONTRACT_ERROR: str = ClientErrorCode.CONTRACT_ERROR.value
 
 
 EXIT_OK: int = ExitCodes.OK
@@ -42,7 +55,7 @@ ERROR_CONTRACT_CALL: str = ErrorCodes.CONTRACT_ERROR
 
 def format_error_envelope(
     *,
-    command: str,
+    command: str | None,
     error_code: str,
     error: str,
     verified: bool | None = None,
@@ -68,18 +81,22 @@ class AgievmClientError(RuntimeError):
         self,
         message: str,
         *,
-        error_code: str = ErrorCodes.CLI_USAGE_ERROR,
+        error_code: ClientErrorCode | str = ClientErrorCode.CONTRACT_ERROR,
         exit_code: int = ExitCodes.USAGE_ERROR,
         detail: str | None = None,
+        cause: BaseException | None = None,
     ) -> None:
         super().__init__(message)
-        self.error_code = error_code
-        self.exit_code = exit_code
-        self.detail = detail if detail is not None else message
+        self.error_code: str = (
+            error_code.value if isinstance(error_code, ClientErrorCode) else str(error_code)
+        )
+        self.exit_code: int = int(exit_code)
+        self.detail: str | None = detail if detail is not None else message
+        self.cause: BaseException | None = cause
 
     def to_error_envelope(
         self,
-        command: str,
+        command: str | None,
         *,
         verified: bool | None = None,
         **extra: Any,
@@ -101,40 +118,76 @@ class AgievmRpcError(AgievmClientError):
         self,
         message: str,
         *,
-        error_code: str = ErrorCodes.RPC_TRANSPORT_ERROR,
+        error_code: ClientErrorCode | str = ClientErrorCode.RPC_TRANSPORT_ERROR,
         exit_code: int = ExitCodes.RPC_ERROR,
         rpc_code: int | None = None,
+        method: str | None = None,
         detail: str | None = None,
+        cause: BaseException | None = None,
     ) -> None:
         super().__init__(
             message,
             error_code=error_code,
             exit_code=exit_code,
             detail=detail,
+            cause=cause,
         )
-        self.rpc_code = rpc_code
+        self.rpc_code: int | None = rpc_code
+        self.method: str | None = method
 
 
 class AgievmContractError(AgievmClientError):
-    """Erro de execução ou decodificação de contrato on-chain AGIEVM."""
+    """Erro de contrato, reversão ABI ou código de decisão on-chain AGIEVM."""
 
     def __init__(
         self,
         message: str,
         *,
-        error_code: str = ErrorCodes.CONTRACT_ERROR,
+        error_code: ClientErrorCode | str = ClientErrorCode.CONTRACT_ERROR,
         exit_code: int = ExitCodes.VERIFICATION_ERROR,
+        reason_code: bytes | None = None,
+        reason_name: str | None = None,
         detail: str | None = None,
+        cause: BaseException | None = None,
     ) -> None:
         super().__init__(
             message,
             error_code=error_code,
             exit_code=exit_code,
             detail=detail,
+            cause=cause,
         )
+        self.reason_code: bytes | None = reason_code
+        self.reason_name: str | None = reason_name
 
 
-def classify_rpc_exception(exc: Exception) -> AgievmRpcError | AgievmContractError:
+def classify_rpc_error(exc: BaseException) -> tuple[str, str]:
+    """Classifica uma exceção de chamada Web3/RPC em `(error_code, error_detail)`."""
+    exc_type = type(exc).__name__
+    detail = str(exc) or exc_type
+    lowered = f"{exc_type} {detail}".lower()
+    if any(
+        token in lowered
+        for token in (
+            "contractlogicerror",
+            "badfunctioncalloutput",
+            "abi",
+            "revert",
+            "execution reverted",
+            "json-rpc",
+            "rpcerror",
+            "web3rpcerror",
+        )
+    ):
+        return ClientErrorCode.RPC_PROTOCOL_ERROR.value, detail
+    return ClientErrorCode.RPC_TRANSPORT_ERROR.value, detail
+
+
+def classify_rpc_exception(
+    exc: Exception,
+    *,
+    method: str | None = None,
+) -> AgievmRpcError | AgievmContractError:
     """Classifica exceções `web3.py` ou de rede em `AgievmRpcError` ou `AgievmContractError`."""
     if isinstance(exc, (AgievmRpcError, AgievmContractError)):
         return exc
@@ -147,6 +200,7 @@ def classify_rpc_exception(exc: Exception) -> AgievmRpcError | AgievmContractErr
             f"Reversão ou erro lógico de contrato: {detail}",
             error_code=ErrorCodes.CONTRACT_ERROR,
             detail=detail,
+            cause=exc,
         )
 
     if cls_name in {"Web3RPCError", "BadFunctionCallOutput"}:
@@ -160,11 +214,15 @@ def classify_rpc_exception(exc: Exception) -> AgievmRpcError | AgievmContractErr
             f"Erro de protocolo JSON-RPC: {detail}",
             error_code=ErrorCodes.RPC_PROTOCOL_ERROR,
             rpc_code=rpc_code,
+            method=method,
             detail=detail,
+            cause=exc,
         )
 
     return AgievmRpcError(
         f"Falha de transporte RPC: {detail}",
         error_code=ErrorCodes.RPC_TRANSPORT_ERROR,
+        method=method,
         detail=detail,
+        cause=exc,
     )

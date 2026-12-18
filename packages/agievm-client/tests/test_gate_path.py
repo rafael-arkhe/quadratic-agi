@@ -250,6 +250,7 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
         "ActionGate",
         "AegisPolicyRegistry",
         "AgiN1GateFacade",
+        "AutomataDcapQuoteAdapter",
         "Bls12381VerifierAdapter",
         "Bn254Groth16Adapter",
         "IChatModel",
@@ -261,6 +262,7 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
         "PqStarkVerifierAdapter",
         "ProofSchemeRouter",
         "SafetyPlane",
+        "SeamS6AxiomaticCore",
         "Uni7BridgeReceiver",
         "WavsSgxTeeVerifier",
     }
@@ -942,6 +944,167 @@ def test_agievm_client_decodes_seam_s6_hold_and_quorum() -> None:
     assert anchored_hash != base_hash
 
 
+def test_agievm_client_cli_and_typed_safety_plane_errors(tmp_path: Path) -> None:
+    """Teste de integração do consumidor: `decode_reason_code`, exceções tipadas, `SafetyEvaluation` e CLI `agievm-client`."""
+    import json
+    import shutil
+    import socket
+    import subprocess
+    import sys
+    import tomllib
+
+    from agievm_client import (
+        AgievmClientError,
+        AgievmContractError,
+        AgievmRpcError,
+        SafetyEvaluation,
+        decode_reason_code,
+    )
+
+    # 1. Valida registro [project.scripts] em pyproject.toml
+    pyproject_data = tomllib.loads((PACKAGE_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    scripts = pyproject_data.get("project", {}).get("scripts", {})
+    assert scripts.get("agievm-client") == "agievm_client.cli:main"
+
+    # 2. decode_reason_code decodifica todos os ReasonCodes (bytes e hex) e trata desconhecidos/inválidos
+    for attr_name, value in vars(ReasonCodes).items():
+        if not attr_name.startswith("_") and isinstance(value, bytes):
+            assert decode_reason_code(value) == attr_name
+            assert decode_reason_code("0x" + value.hex()) == attr_name
+
+    unknown_hash = bytes(Web3.keccak(text="CUSTOM_FUTURE_REASON_CODE"))
+    assert decode_reason_code(unknown_hash) == f"UNKNOWN(0x{unknown_hash.hex()})"
+    with pytest.raises(ValueError):
+        decode_reason_code("0x1234")
+
+    # 3. Hierarquia de exceções tipadas
+    assert issubclass(AgievmRpcError, AgievmClientError)
+    assert issubclass(AgievmContractError, AgievmClientError)
+
+    # 4. SafetyPlaneClient e ActionGateClient: fail-closed por padrão com error_code/error_detail,
+    #    e AgievmRpcError explícito quando raise_on_rpc_error=True
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+
+    unreachable_w3 = Web3(
+        Web3.HTTPProvider(f"http://127.0.0.1:{closed_port}", request_kwargs={"timeout": 1.0})
+    )
+    safety_addr = Web3.to_checksum_address("0x5FbDB2315678afecb367f032d93F642f64180aa3")
+    signer_key = compute_signer_key(ReasonCodes.SCHEME_ECDSA_SECP256K1, b"\x11" * 20)
+
+    plane = SafetyPlaneClient(unreachable_w3, safety_addr)
+    fail_closed = plane.evaluate_action(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        signer_key=signer_key,
+    )
+    assert isinstance(fail_closed, SafetyEvaluation)
+    assert fail_closed.allowed is False
+    assert fail_closed.reason_code == ReasonCodes.REJECTED_INDETERMINATE
+    assert fail_closed.reason_name == "REJECTED_INDETERMINATE"
+    assert fail_closed.error_code is not None
+    assert fail_closed.error_detail is not None
+
+    with pytest.raises(AgievmRpcError) as exc_info:
+        plane.evaluate_action(
+            proposal_hash=PROPOSAL_HASH,
+            model_id=MODEL_ID,
+            signer_key=signer_key,
+            raise_on_rpc_error=True,
+        )
+    assert exc_info.value.error_code == fail_closed.error_code
+    assert exc_info.value.detail
+
+    gate_client = ActionGateClient(
+        unreachable_w3,
+        GATE_ADDRESS,
+        chain_id=ARBITRUM_SEPOLIA_CHAIN_ID,
+        safety_plane_address=safety_addr,
+    )
+    gate_fail_closed = gate_client.evaluate_safety_action(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        signer_key=signer_key,
+    )
+    assert gate_fail_closed.allowed is False
+    assert gate_fail_closed.reason_code == ReasonCodes.REJECTED_INDETERMINATE
+    assert gate_fail_closed.reason_name == "REJECTED_INDETERMINATE"
+    assert gate_fail_closed.error_code is not None
+
+    with pytest.raises(AgievmRpcError):
+        gate_client.evaluate_safety_action(
+            proposal_hash=PROPOSAL_HASH,
+            model_id=MODEL_ID,
+            signer_key=signer_key,
+            raise_on_rpc_error=True,
+        )
+
+    # 5. CLI agievm-client: decode-reason e evaluate-safety com erros JSON estruturados
+    installed_bin = Path(sys.executable).parent / "agievm-client"
+    if not installed_bin.exists():
+        found = shutil.which("agievm-client")
+        if found:
+            installed_bin = Path(found)
+    cli_cmd = (
+        [str(installed_bin)]
+        if installed_bin.exists()
+        else [sys.executable, "-m", "agievm_client.cli"]
+    )
+
+    decode_ok = subprocess.run(
+        [*cli_cmd, "decode-reason", "0x" + ReasonCodes.SAFETY_VETO.hex()],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert decode_ok.returncode == 0, decode_ok.stderr
+    decode_out = json.loads(decode_ok.stdout)
+    assert decode_out["reason_name"] == "SAFETY_VETO"
+    assert decode_out["known"] is True
+
+    decode_bad = subprocess.run(
+        [*cli_cmd, "decode-reason", "not-hex"],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert decode_bad.returncode == 2
+    decode_bad_err = json.loads(decode_bad.stderr)
+    assert decode_bad_err["ok"] is False
+    assert decode_bad_err["error_code"] == "CLI_USAGE_ERROR"
+
+    eval_rpc_err = subprocess.run(
+        [
+            *cli_cmd,
+            "evaluate-safety",
+            "--rpc-url",
+            f"http://127.0.0.1:{closed_port}",
+            "--safety-plane",
+            safety_addr,
+            "--proposal-hash",
+            "0x" + PROPOSAL_HASH.hex(),
+            "--model-id",
+            "0x" + MODEL_ID.hex(),
+            "--signer-key",
+            "0x" + signer_key.hex(),
+            "--timeout",
+            "1.0",
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert eval_rpc_err.returncode == 4
+    eval_err_payload = json.loads(eval_rpc_err.stderr)
+    assert eval_err_payload["allowed"] is False
+    assert eval_err_payload["reason_name"] == "REJECTED_INDETERMINATE"
+    assert eval_err_payload["error_code"] == "RPC_TRANSPORT_ERROR"
+
+
 def test_unified_agievm_cli_verify_and_error_taxonomy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -976,7 +1139,7 @@ def test_unified_agievm_cli_verify_and_error_taxonomy(
         "REJECTED_INDETERMINATE"
     )
     assert decode_reason_code(ReasonCodes.WARDEN_HOLD.hex()) == "WARDEN_HOLD"
-    assert decode_reason_code(b"\xff" * 32) == "UNKNOWN"
+    assert decode_reason_code(b"\xff" * 32) == "UNKNOWN(0x" + ("ff" * 32) + ")"
     with pytest.raises(ValueError, match="32 bytes"):
         decode_reason_code(b"\x01\x02")
     with pytest.raises(ValueError, match="hexadecimal"):

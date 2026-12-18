@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wrapper fino de compatibilidade para `agievm_verifier.cli` (zero-`arkhe`, zero-`web3`)."""
+"""Wrapper fino de compatibilidade para `agievm-verify` / `agievm_verifier.cli` (zero-`arkhe`, zero-`web3`)."""
 
 from __future__ import annotations
 
@@ -17,13 +17,16 @@ from agievm_verifier.cli import (  # noqa: E402
     ERROR_RPC_PROTOCOL,
     ERROR_RPC_TRANSPORT,
     ERROR_VERIFICATION_MISMATCH,
+    EXIT_CLI_USAGE,
     EXIT_OK,
     EXIT_RPC_ERROR,
     EXIT_USAGE_ERROR,
     EXIT_VERIFICATION_ERROR,
+    EXIT_VERIFICATION_FAILED,
     ErrorCodes,
     ExitCodes,
     VerificationError,
+    VerifierErrorCode,
     main,
     verify_receipt,
 )
@@ -34,13 +37,16 @@ __all__ = [
     "ERROR_RPC_PROTOCOL",
     "ERROR_RPC_TRANSPORT",
     "ERROR_VERIFICATION_MISMATCH",
+    "EXIT_CLI_USAGE",
     "EXIT_OK",
     "EXIT_RPC_ERROR",
     "EXIT_USAGE_ERROR",
     "EXIT_VERIFICATION_ERROR",
+    "EXIT_VERIFICATION_FAILED",
     "ErrorCodes",
     "ExitCodes",
     "VerificationError",
+    "VerifierErrorCode",
     "main",
     "verify_receipt",
 ]
