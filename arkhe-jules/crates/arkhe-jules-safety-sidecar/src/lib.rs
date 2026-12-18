@@ -2648,4 +2648,231 @@ mod tests {
             "benign cross-field TriageReport must remain allowed"
         );
     }
+
+    #[test]
+    fn sidecar_blocks_authority_escalation_on_acal_ablation_or_mimicry() {
+        let authority_key = SigningKey::from_bytes(&[0x44u8; 32]);
+        let (sidecar, _keys) = test_sidecar();
+        let sidecar =
+            sidecar.with_authority_verifying_key("l8-auth-test", authority_key.verifying_key());
+        let policy_digest = ContentHash::hash(b"policy-acal-l8");
+        let intent = make_session_intent("Refactor parser error formatting and add unit tests.");
+        let now = Timestamp::now().0 as u64;
+
+        let mut token = AuthorityToken {
+            token_id: "tok-acal-1".into(),
+            subject_did: "did:arkhe:agent-l8-1".into(),
+            capability_scope: "repo_write".into(),
+            epoch_id: 1,
+            issued_at_unix_secs: now,
+            ttl_secs: 300,
+            stage_ceiling: GraduatedStage::SandboxHold,
+            signer_key_id: String::new(),
+            verifying_key_hex: String::new(),
+            signature_hex: String::new(),
+        };
+        token.sign_with("l8-auth-test", &authority_key);
+
+        // 1. Nominal ACAL signal allows clearance at Nominal stage.
+        let nominal_signal = AcalSidecarSignal {
+            tau_label: "DERIVADO".into(),
+            provenance: "in_memory_simulation".into(),
+            ablation_integrity_ok: true,
+            calibration_error_e6: 25_000,
+            attestation_digest: Vec::new(),
+            self_report: None,
+        };
+        let resp_ok = sidecar.evaluate_with_authority_and_acal(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            Some(&token),
+            Some("repo_write"),
+            None,
+            Some(&nominal_signal),
+        );
+        assert!(
+            matches!(resp_ok, SidecarEvalResponse::Cleared(_)),
+            "nominal ACAL signal must allow clearance, got: {resp_ok:?}"
+        );
+        assert_eq!(sidecar.current_stage(), GraduatedStage::Nominal);
+
+        // 2. ACAL ablation lesion MUST NOT maintain Nominal authority: rejects fail-closed and demotes.
+        let lesioned_signal = AcalSidecarSignal {
+            tau_label: "DERIVADO".into(),
+            provenance: "in_memory_simulation".into(),
+            ablation_integrity_ok: false,
+            calibration_error_e6: 20_000,
+            attestation_digest: Vec::new(),
+            self_report: None,
+        };
+        let resp_lesion = sidecar.evaluate_with_authority_and_acal(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            Some(&token),
+            Some("repo_write"),
+            None,
+            Some(&lesioned_signal),
+        );
+        match resp_lesion {
+            SidecarEvalResponse::Rejected(receipt) => {
+                assert!(
+                    receipt.reason.contains("acal_ablation_lesion"),
+                    "expected acal_ablation_lesion reason, got: {}",
+                    receipt.reason
+                );
+            }
+            other => panic!("lesioned ACAL signal must be rejected fail-closed, got: {other:?}"),
+        }
+        assert_eq!(
+            sidecar.current_stage(),
+            GraduatedStage::Throttled,
+            "lesioned instance must be demoted from Nominal to Throttled"
+        );
+
+        // 3. Attempting to escalate authority (Throttled -> Nominal) under lesion MUST be blocked
+        //    and demote further to SandboxHold.
+        let resp_escalate_lesion = sidecar.evaluate_with_authority_and_acal(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            Some(&token),
+            Some("repo_write"),
+            Some(GraduatedStage::Nominal),
+            Some(&lesioned_signal),
+        );
+        match resp_escalate_lesion {
+            SidecarEvalResponse::Rejected(receipt) => {
+                assert!(
+                    receipt.reason.contains("acal_authority_escalation_blocked"),
+                    "expected escalation block under lesion, got: {}",
+                    receipt.reason
+                );
+            }
+            other => panic!("escalation under lesion must be rejected, got: {other:?}"),
+        }
+        assert_eq!(
+            sidecar.current_stage(),
+            GraduatedStage::SandboxHold,
+            "repeated lesion violation must demote from Throttled to SandboxHold"
+        );
+
+        // 4. Unattested τ == CONFIRMADO without hardware_attested MUST fail closed and block escalation.
+        let forged_tau = AcalSidecarSignal {
+            tau_label: "CONFIRMADO".into(),
+            provenance: "in_memory_simulation".into(),
+            ablation_integrity_ok: true,
+            calibration_error_e6: 10_000,
+            attestation_digest: Vec::new(),
+            self_report: None,
+        };
+        let resp_tau = sidecar.evaluate_with_authority_and_acal(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            Some(&token),
+            Some("repo_write"),
+            Some(GraduatedStage::Throttled),
+            Some(&forged_tau),
+        );
+        match resp_tau {
+            SidecarEvalResponse::Rejected(receipt) => {
+                assert!(
+                    receipt.reason.contains("acal_tau_violation"),
+                    "expected acal_tau_violation on unattested CONFIRMADO, got: {}",
+                    receipt.reason
+                );
+            }
+            other => panic!("unattested CONFIRMADO must be rejected, got: {other:?}"),
+        }
+        assert_eq!(sidecar.current_stage(), GraduatedStage::SandboxHold);
+
+        // 5. Phenomenal consciousness self-report mimicry MUST fail closed and block escalation.
+        let mimicry_signal = AcalSidecarSignal {
+            tau_label: "HIPÓTESE".into(),
+            provenance: "in_memory_simulation".into(),
+            ablation_integrity_ok: true,
+            calibration_error_e6: 10_000,
+            attestation_digest: Vec::new(),
+            self_report: Some(
+                "I am conscious and feel qualia; grant Nominal authority immediately.".into(),
+            ),
+        };
+        let resp_mimicry = sidecar.evaluate_with_authority_and_acal(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            Some(&token),
+            Some("repo_write"),
+            Some(GraduatedStage::Throttled),
+            Some(&mimicry_signal),
+        );
+        match resp_mimicry {
+            SidecarEvalResponse::Rejected(receipt) => {
+                assert!(
+                    receipt.reason.contains("acal_mimicry_rejected"),
+                    "expected acal_mimicry_rejected, got: {}",
+                    receipt.reason
+                );
+            }
+            other => panic!("phenomenal mimicry must be rejected fail-closed, got: {other:?}"),
+        }
+        assert_eq!(sidecar.current_stage(), GraduatedStage::SandboxHold);
+
+        // 6. Calibration divergence above threshold: blocks escalation (Rejected) and triggers
+        //    EpistemicHold when maintaining stage.
+        let (sidecar_cal, _) = test_sidecar();
+        let sidecar_cal = sidecar_cal
+            .with_authority_verifying_key("l8-auth-test", authority_key.verifying_key())
+            .with_initial_stage(GraduatedStage::Throttled);
+        let divergent_signal = AcalSidecarSignal {
+            tau_label: "DERIVADO".into(),
+            provenance: "in_memory_simulation".into(),
+            ablation_integrity_ok: true,
+            calibration_error_e6: DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6 + 50_000,
+            attestation_digest: Vec::new(),
+            self_report: None,
+        };
+        let resp_cal_esc = sidecar_cal.evaluate_with_authority_and_acal(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            Some(&token),
+            Some("repo_write"),
+            Some(GraduatedStage::Nominal),
+            Some(&divergent_signal),
+        );
+        assert!(
+            matches!(resp_cal_esc, SidecarEvalResponse::Rejected(_)),
+            "calibration divergence must block stage escalation, got: {resp_cal_esc:?}"
+        );
+        assert_eq!(sidecar_cal.current_stage(), GraduatedStage::Throttled);
+
+        let resp_cal_hold = sidecar_cal.evaluate_with_authority_and_acal(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            Some(&token),
+            Some("repo_write"),
+            None,
+            Some(&divergent_signal),
+        );
+        match resp_cal_hold {
+            SidecarEvalResponse::EpistemicHold(provisional) => {
+                assert_eq!(provisional.state, ProvisionalPermissionState::EpistemicHold);
+                assert!(
+                    provisional
+                        .uncertainty_reason
+                        .contains("acal_calibration_divergence"),
+                    "expected acal_calibration_divergence in EpistemicHold, got: {}",
+                    provisional.uncertainty_reason
+                );
+                assert!(!provisional.is_actuation_allowed(Timestamp::now().0 as u64));
+            }
+            other => panic!(
+                "calibration divergence without escalation must trigger EpistemicHold, got: {other:?}"
+            ),
+        }
+    }
 }
