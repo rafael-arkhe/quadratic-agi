@@ -685,6 +685,8 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             HttpRuntimeClient,
             RuntimeClientError,
             RuntimeEvidenceEnvelope,
+            RuntimeHandoffRejectedError,
+            _b64url_encode,
             sign_delegated_runtime_token,
             verify_delegated_runtime_token,
         )
@@ -693,7 +695,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         now_ts = 1_760_000_000
         expected_record_hash = "ab" * 32
         captured_requests: list[dict[str, object]] = []
-        handoff_response_mode = {"mode": "admitted"}
+        handoff_mode = {"kind": "admitted"}
 
         class _MockRuntimeHandler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
@@ -728,6 +730,24 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                 captured_requests.append(
                     {"path": self.path, "actor": claims["tenant_id"], "body": body}
                 )
+                mode = handoff_mode["kind"]
+                if mode == "quarantined_403":
+                    err_body = {
+                        "code": "CONTAINMENT_QUARANTINED",
+                        "error": "Autorização recusada pelo kernel de contenção.",
+                        "message": "Autorização recusada pelo kernel de contenção.",
+                        "record_hash": expected_record_hash,
+                        "denial_envelope_hash": "cd" * 32,
+                        "reason": "missing telemetry attestation",
+                    }
+                    encoded = json.dumps(err_body).encode("utf-8")
+                    self.send_response(403)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(encoded)))
+                    self.end_headers()
+                    self.wfile.write(encoded)
+                    return
+
                 resp: dict[str, object] = {
                     "record_hash": expected_record_hash,
                     "worker_digest": expected_record_hash,
@@ -735,13 +755,13 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                     "intent_digest": body["input_digest"],
                     "causal_envelopes": [expected_record_hash],
                 }
-                if handoff_response_mode["mode"] == "admitted":
+                if mode == "admitted":
                     resp["status"] = "admitted"
                     resp["containment_decision"] = "ALLOW"
-                elif handoff_response_mode["mode"] == "quarantined":
+                elif mode == "quarantined_200":
                     resp["status"] = "quarantined"
                     resp["containment_decision"] = "REJECT"
-                # modo "missing_status" omite deliberadamente o campo "status"
+                # mode == "missing_status" omite propositalmente o campo "status"
                 encoded = json.dumps(resp).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -877,33 +897,37 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             self.assertFalse(rejected.can_execute_final_action)
             self.assertTrue(rejected.requires_human_decision)
 
-            # HTTP 200 consultivo com status="quarantined" deve falhar fechado no cliente e no orquestrador
-            handoff_response_mode["mode"] = "quarantined"
-            direct_req = CognitionHandoffRequest(
+            # Respostas quarentenadas (HTTP 403, HTTP 200 status="quarantined" e HTTP 200 sem status)
+            # nunca podem ser promovidas para APPROVED.
+            sample_req = CognitionHandoffRequest(
                 module_id="arkhe-agi-n1",
                 module_version="1.0.0",
                 input_digest=ticket.context_hash,
-                output_digest=_h("quarantined-output"),
+                output_digest=_h("out-quarantine-check"),
                 evidence_refs=(episodes[0].record_hash, episodes[1].record_hash),
                 execution_id=ticket.ticket_id,
+                confidence_bps=9400,
             )
-            with self.assertRaises(RuntimeClientError):
-                runtime_client.submit_cognition_handoff(direct_req)
+            for mode in ("quarantined_403", "quarantined_200", "missing_status"):
+                handoff_mode["kind"] = mode
+                with self.assertRaises(RuntimeHandoffRejectedError) as exc_ctx:
+                    runtime_client.submit_cognition_handoff(sample_req)
+                self.assertTrue(exc_ctx.exception.quarantined)
+                quarantined_proposal = orchestrator.propose(ticket)
+                self.assertFalse(
+                    quarantined_proposal.approved_for_human_review,
+                    msg=f"modo {mode} não pode aprovar proposta",
+                )
+                self.assertEqual(
+                    quarantined_proposal.decision_code,
+                    "REJECTED_QUARANTINED",
+                    msg=f"modo {mode} deve resultar em REJECTED_QUARANTINED",
+                )
+                self.assertFalse(quarantined_proposal.can_execute_final_action)
+                self.assertTrue(quarantined_proposal.requires_human_decision)
 
-            quarantined_proposal = orchestrator.propose(ticket)
-            self.assertFalse(quarantined_proposal.approved_for_human_review)
-            self.assertEqual(quarantined_proposal.decision_code, "REJECTED_QUARANTINED")
-            self.assertFalse(quarantined_proposal.can_execute_final_action)
-            self.assertTrue(quarantined_proposal.requires_human_decision)
-
-            # HTTP 200 sem campo status deve falhar fechado sem valor padrão implícito
-            handoff_response_mode["mode"] = "missing_status"
-            with self.assertRaises(RuntimeClientError):
-                runtime_client.submit_cognition_handoff(direct_req)
-
-            # Mesmo se uma porta customizada retornar CognitionHandoffResponse(status="quarantined"),
-            # N1AdaptiveOrchestrator.propose() deve rejeitar com REJECTED_QUARANTINED
-            class _QuarantiningPort:
+            # Defesa em profundidade: porta customizada devolvendo CognitionHandoffResponse(status="quarantined")
+            class _QuarantinedStubPort:
                 def submit_cognition_handoff(
                     self,
                     request: CognitionHandoffRequest,
@@ -925,20 +949,32 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                 ) -> RuntimeEvidenceEnvelope:
                     return RuntimeEvidenceEnvelope(record_hash=digest, kind="containment-denial")
 
-            port_orchestrator = N1AdaptiveOrchestrator(
+            stub_orchestrator = N1AdaptiveOrchestrator(
                 episodic_reader=reader,
                 safety_plane=guard,
                 model_registry=registry,
-                runtime_client=_QuarantiningPort(),
+                runtime_client=_QuarantinedStubPort(),
             )
-            port_rejected = port_orchestrator.propose(ticket)
-            self.assertFalse(port_rejected.approved_for_human_review)
-            self.assertEqual(port_rejected.decision_code, "REJECTED_QUARANTINED")
-            self.assertFalse(port_rejected.can_execute_final_action)
+            stub_proposal = stub_orchestrator.propose(ticket)
+            self.assertFalse(stub_proposal.approved_for_human_review)
+            self.assertEqual(stub_proposal.decision_code, "REJECTED_QUARANTINED")
+            self.assertFalse(stub_proposal.can_execute_final_action)
 
-            # Endurecimento de verify_delegated_runtime_token(): iss, jti, scope, desvio de iat e TTL <= 300s
-            fixed_now = 1_760_000_100
-            valid_tok = sign_delegated_runtime_token(
+            # Validação estrita de claims em verify_delegated_runtime_token()
+            import hmac as _hmac
+
+            def _sign_raw_claims(raw_claims: dict[str, object]) -> str:
+                payload_b64 = _b64url_encode(
+                    json.dumps(raw_claims, separators=(",", ":"), sort_keys=True).encode("utf-8")
+                )
+                signing_input = f"v1.{payload_b64}"
+                sig = _hmac.new(
+                    delegation_key, signing_input.encode("ascii"), hashlib.sha256
+                ).digest()
+                return f"{signing_input}.{_b64url_encode(sig)}"
+
+            fixed_now = now_ts + 100
+            signed_valid_tok = sign_delegated_runtime_token(
                 tenant_id="n1-copilot-tenant",
                 signing_key=delegation_key,
                 issuer="quadratic-agi-n1",
@@ -946,57 +982,51 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                 ttl_secs=60,
                 now_unix=fixed_now,
             )
-            verified_claims = verify_delegated_runtime_token(
-                valid_tok, delegation_key, now_unix=fixed_now + 10
+            verified_signed = verify_delegated_runtime_token(
+                signed_valid_tok, delegation_key, now_unix=fixed_now + 10
             )
-            self.assertEqual(verified_claims["tenant_id"], "n1-copilot-tenant")
+            self.assertEqual(verified_signed["tenant_id"], "n1-copilot-tenant")
 
-            for bad_kwargs in (
-                {"issuer": "   "},
-                {"scope": "   "},
-                {"ttl_secs": MAX_DELEGATED_TOKEN_TTL_SECS + 1},
-                {"now_unix": fixed_now + MAX_DELEGATED_TOKEN_IAT_SKEW_SECS + 1},
-            ):
-                bad_tok = sign_delegated_runtime_token(
-                    tenant_id="n1-copilot-tenant",
-                    signing_key=delegation_key,
-                    issuer=str(bad_kwargs.get("issuer", "quadratic-agi-n1")),
-                    scope=str(bad_kwargs.get("scope", "work:submit")),
-                    ttl_secs=int(bad_kwargs.get("ttl_secs", 60)),
-                    now_unix=int(bad_kwargs.get("now_unix", fixed_now)),
-                )
-                with self.assertRaises(RuntimeClientError):
-                    verify_delegated_runtime_token(bad_tok, delegation_key, now_unix=fixed_now)
-
-            # Token assinado sem jti deve ser rejeitado
-            import base64
-            import hashlib
-            import hmac
-
-            no_jti_claims = {
+            base_claims: dict[str, object] = {
                 "tenant_id": "n1-copilot-tenant",
                 "iss": "quadratic-agi-n1",
                 "aud": "arkhe-runtime",
-                "scope": "work:submit",
-                "iat": fixed_now,
-                "exp": fixed_now + 60,
-                "jti": "   ",
+                "scope": "work:submit evidence:read",
+                "iat": now_ts - 5,
+                "exp": now_ts + 60,
+                "jti": "jti-valid-001",
             }
-            payload_b64 = (
-                base64.urlsafe_b64encode(
-                    json.dumps(no_jti_claims, separators=(",", ":"), sort_keys=True).encode("utf-8")
-                )
-                .decode("ascii")
-                .rstrip("=")
-            )
-            sig = hmac.new(
-                delegation_key, f"v1.{payload_b64}".encode("ascii"), hashlib.sha256
-            ).digest()
-            sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
-            with self.assertRaises(RuntimeClientError):
-                verify_delegated_runtime_token(
-                    f"v1.{payload_b64}.{sig_b64}", delegation_key, now_unix=fixed_now
-                )
+            valid_tok = _sign_raw_claims(base_claims)
+            verified = verify_delegated_runtime_token(valid_tok, delegation_key, now_unix=now_ts)
+            self.assertEqual(verified["jti"], "jti-valid-001")
+
+            invalid_cases: list[tuple[str, dict[str, object]]] = [
+                ("iss vazio", {**base_claims, "iss": "   "}),
+                ("jti vazio", {**base_claims, "jti": "   "}),
+                ("scope vazio", {**base_claims, "scope": " \t "}),
+                (
+                    "TTL excedido (>300s)",
+                    {
+                        **base_claims,
+                        "iat": now_ts,
+                        "exp": now_ts + MAX_DELEGATED_TOKEN_TTL_SECS + 1,
+                    },
+                ),
+                (
+                    "iat no futuro acima do clock skew",
+                    {
+                        **base_claims,
+                        "iat": now_ts + MAX_DELEGATED_TOKEN_IAT_SKEW_SECS + 1,
+                        "exp": now_ts + MAX_DELEGATED_TOKEN_IAT_SKEW_SECS + 61,
+                    },
+                ),
+            ]
+            for label, bad_claims in invalid_cases:
+                bad_tok = _sign_raw_claims(bad_claims)
+                with self.assertRaises(
+                    RuntimeClientError, msg=f"token com {label} deve ser rejeitado fail-closed"
+                ):
+                    verify_delegated_runtime_token(bad_tok, delegation_key, now_unix=now_ts)
         finally:
             server.shutdown()
             server.server_close()
