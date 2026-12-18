@@ -20,11 +20,12 @@ from agi_n1_stages.abi_client import AgiN1ABIRegistry
 from agi_n1_stages.episodic import N1EpisodicReader
 from agi_n1_stages.model_registry import ModelVersionRegistryClient
 from agi_n1_stages.runtime_client import (
-    ADMITTED_HANDOFF_STATUS,
+    RUNTIME_HANDOFF_ADMITTED_STATUS,
     CognitionHandoffRequest,
     RuntimeClientError,
     RuntimeEvidenceEnvelope,
     RuntimeHandoffPort,
+    RuntimeHandoffRejectedError,
 )
 from agi_n1_stages.safety import N1SafetyPlaneGuard
 
@@ -243,6 +244,14 @@ class N1AdaptiveOrchestrator:
             )
             try:
                 handoff_resp = self.runtime_client.submit_cognition_handoff(handoff_req)
+            except RuntimeHandoffRejectedError:
+                return self._build_rejected_proposal(
+                    request=request,
+                    model_version=resolved.model_version,
+                    decision_code="REJECTED_QUARANTINED",
+                    veto_hash=None,
+                    matched_episodes=matched_hashes,
+                )
             except RuntimeClientError as exc:
                 decision_code = (
                     "REJECTED_QUARANTINED" if exc.quarantined else "REJECTED_INDETERMINATE"
@@ -254,7 +263,7 @@ class N1AdaptiveOrchestrator:
                     veto_hash=None,
                     matched_episodes=matched_hashes,
                 )
-            if handoff_resp.status != ADMITTED_HANDOFF_STATUS:
+            if handoff_resp.status != RUNTIME_HANDOFF_ADMITTED_STATUS:
                 return self._build_rejected_proposal(
                     request=request,
                     model_version=resolved.model_version,

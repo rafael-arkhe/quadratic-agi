@@ -530,14 +530,16 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
 
         from agi_n1_stages.orchestrator import N1AdaptiveOrchestrator, N1TicketRequest
         from agi_n1_stages.runtime_client import (
-            MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS,
+            MAX_DELEGATED_TOKEN_IAT_SKEW_SECS,
             MAX_DELEGATED_TOKEN_TTL_SECS,
             CognitionHandoffRequest,
             CognitionHandoffResponse,
             HttpRuntimeClient,
             RuntimeClientError,
             RuntimeEvidenceEnvelope,
+            RuntimeHandoffRejectedError,
             _b64url_encode,
+            sign_delegated_runtime_token,
             verify_delegated_runtime_token,
         )
 
@@ -607,8 +609,10 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                 }
                 if mode == "admitted":
                     resp["status"] = "admitted"
+                    resp["containment_decision"] = "ALLOW"
                 elif mode == "quarantined_200":
                     resp["status"] = "quarantined"
+                    resp["containment_decision"] = "REJECT"
                 # mode == "missing_status" omite propositalmente o campo "status"
                 encoded = json.dumps(resp).encode("utf-8")
                 self.send_response(200)
@@ -758,8 +762,9 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             )
             for mode in ("quarantined_403", "quarantined_200", "missing_status"):
                 handoff_mode["kind"] = mode
-                with self.assertRaises(RuntimeClientError):
+                with self.assertRaises(RuntimeHandoffRejectedError) as exc_ctx:
                     runtime_client.submit_cognition_handoff(sample_req)
+                self.assertTrue(exc_ctx.exception.quarantined)
                 quarantined_proposal = orchestrator.propose(ticket)
                 self.assertFalse(
                     quarantined_proposal.approved_for_human_review,
@@ -808,7 +813,6 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             self.assertFalse(stub_proposal.can_execute_final_action)
 
             # Validação estrita de claims em verify_delegated_runtime_token()
-            import hashlib
             import hmac as _hmac
 
             def _sign_raw_claims(raw_claims: dict[str, object]) -> str:
@@ -820,6 +824,20 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                     delegation_key, signing_input.encode("ascii"), hashlib.sha256
                 ).digest()
                 return f"{signing_input}.{_b64url_encode(sig)}"
+
+            fixed_now = now_ts + 100
+            signed_valid_tok = sign_delegated_runtime_token(
+                tenant_id="n1-copilot-tenant",
+                signing_key=delegation_key,
+                issuer="quadratic-agi-n1",
+                scope="work:submit evidence:read",
+                ttl_secs=60,
+                now_unix=fixed_now,
+            )
+            verified_signed = verify_delegated_runtime_token(
+                signed_valid_tok, delegation_key, now_unix=fixed_now + 10
+            )
+            self.assertEqual(verified_signed["tenant_id"], "n1-copilot-tenant")
 
             base_claims: dict[str, object] = {
                 "tenant_id": "n1-copilot-tenant",
@@ -836,7 +854,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
 
             invalid_cases: list[tuple[str, dict[str, object]]] = [
                 ("iss vazio", {**base_claims, "iss": "   "}),
-                ("jti vazio", {**base_claims, "jti": ""}),
+                ("jti vazio", {**base_claims, "jti": "   "}),
                 ("scope vazio", {**base_claims, "scope": " \t "}),
                 (
                     "TTL excedido (>300s)",
@@ -850,8 +868,8 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                     "iat no futuro acima do clock skew",
                     {
                         **base_claims,
-                        "iat": now_ts + MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS + 1,
-                        "exp": now_ts + MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS + 61,
+                        "iat": now_ts + MAX_DELEGATED_TOKEN_IAT_SKEW_SECS + 1,
+                        "exp": now_ts + MAX_DELEGATED_TOKEN_IAT_SKEW_SECS + 61,
                     },
                 ),
             ]

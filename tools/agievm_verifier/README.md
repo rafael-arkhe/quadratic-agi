@@ -16,27 +16,44 @@ pip install -e tools/agievm_verifier[dev]
 pytest tools/agievm_verifier/tests/test_gate_path.py -v
 ```
 
-## Verificador Unificado S3 (`verify_receipt.py`)
+## Verificador Unificado S3 (`agievm-verify`)
 
-`tools/agievm_verifier/verify_receipt.py` é o único verificador CLI S3 do repositório e suporta 4 modos via `--mode`:
+Após instalar o pacote (`pip install tools/agievm_verifier`), o comando `agievm-verify` fica disponível no `PATH` sem necessidade de clonar o repositório. Para compatibilidade legada em checkouts locais, `python3 tools/agievm_verifier/verify_receipt.py` delega diretamente para `agievm_verifier.cli:main`.
+
+O verificador suporta 4 modos via `--mode`:
 
 1. **`stage0` (padrão)**: `ActionGate` Stage 0 (`ReceiptAnchored` 8 campos + `ModelRegistry.resolve` + `IChatModel.replay`).
 2. **`stage1`**: `WormGraphReceiptAnchor` (`ReceiptAnchored` 6 campos via `eth_getLogs` + cadeia `parentHash` + MMR Keccak-256 + `IChatModel.replay`).
-3. **`stage3`**: `ActionGate` Stage 3 (`executeAction` skill-bound 10 campos ou `executeTypedAction` 11 campos via `ActionReceiptAnchored` + `IChatModel.replay`).
+3. **`stage3`**: `ActionGate` Stage 3 (`executeAction` skill-bound 10 campos, `executeTypedAction` 11 campos ou `ActionReceiptV2Anchored` 15 campos + `IChatModel.replay`).
 4. **`offline-mmr`**: verificação offline de bundle de recibo `ActionGate` + prova de inclusão AKG-MMR-v2 (BLAKE3-256 em Python puro).
 
 Exemplos de uso:
 
 ```bash
 # Stage 0 (padrão)
-python3 tools/agievm_verifier/verify_receipt.py --mode stage0 --rpc-url http://127.0.0.1:8545 --receipt recibo.json
+agievm-verify --mode stage0 --rpc-url http://127.0.0.1:8545 --receipt recibo.json
 
 # Stage 1 (WormGraphReceiptAnchor)
-python3 tools/agievm_verifier/verify_receipt.py --mode stage1 --rpc-url http://127.0.0.1:8545 --anchor-address 0x...
+agievm-verify --mode stage1 --rpc-url http://127.0.0.1:8545 --anchor-address 0x...
 
-# Stage 3 (skill-bound 10 campos ou typed 11 campos)
-python3 tools/agievm_verifier/verify_receipt.py --mode stage3 --rpc-url http://127.0.0.1:8545 --receipt recibo_stage3.json
+# Stage 3 (skill-bound 10 campos, typed 11 campos ou V2 15 campos)
+agievm-verify --mode stage3 --rpc-url http://127.0.0.1:8545 --receipt recibo_stage3.json
 
 # Offline AKG-MMR-v2 (sem RPC)
-python3 tools/agievm_verifier/verify_receipt.py --mode offline-mmr --bundle bundle_mmr.json
+agievm-verify --mode offline-mmr --bundle bundle_mmr.json
 ```
+
+### Códigos de Saída e Erros Estruturados (`stderr`)
+
+Em qualquer falha, `agievm-verify` emite um objeto JSON estruturado em `stderr` com as chaves `verified`, `mode`, `error_code` e `error`:
+
+```json
+{"verified": false, "mode": "stage3", "error_code": "RPC_TRANSPORT_ERROR", "error": "..."}
+```
+
+| Código de saída | Classe de falha | Valores de `error_code` |
+| --- | --- | --- |
+| `0` | Verificação aprovada | — |
+| `2` | Erro de uso da CLI ou JSON de entrada inválido | `CLI_USAGE_ERROR`, `INVALID_RECEIPT_JSON` |
+| `3` | Falha criptográfica ou de verificação on-chain/MMR | `VERIFICATION_MISMATCH`, `RECEIPT_NOT_FOUND`, `TX_REVERTED`, `MMR_PROOF_INVALID` |
+| `4` | Falha de transporte ou protocolo JSON-RPC | `RPC_TRANSPORT_ERROR`, `RPC_PROTOCOL_ERROR` |

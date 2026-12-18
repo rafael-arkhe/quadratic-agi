@@ -141,12 +141,14 @@ Toda edição ou criação de workflows do GitHub Actions neste repositório dev
 Comandos gerenciados automaticamente por `sync_guardrail_parity.py` para manter paridade local com `.github/workflows/*.yml`:
 
 ```bash
+python3 scripts/check_agievm_abi_drift.py
 python3 scripts/check_architecture_registry.py --repo rafael-arkhe/quadratic-agi
 python3 scripts/check_arkhe_workspace_members.py
 python3 scripts/check_cargo_manifests.py
 python3 scripts/check_cargo_workspace_ci_coverage.py --repo-root .
 python3 scripts/check_docs_i18n_parity.py --mode strict
 python3 scripts/check_pt_br_locale.py
+python3 scripts/check_single_workspace.py --repo-root .
 python3 scripts/check_telemetry_deps.py
 ```
 <!-- END: guardrail-ci-parity -->
