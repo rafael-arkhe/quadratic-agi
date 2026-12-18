@@ -23,6 +23,23 @@ from pathlib import Path
 from typing import Any
 
 SHADOW_RESULT_MARKER = "ARKHE_SHADOW_RESULT:"
+SHADOW_PAYLOAD_DRIVE_SERIAL = "ARKHE_SHADOW_PAYLOAD"
+
+
+def create_readonly_payload_disk(action_payload: dict[str, Any], payload_disk: Path) -> Path:
+    """Grava o payload JSON canônico em disco raw somente-leitura alinhado a 512 bytes."""
+    encoded = (
+        json.dumps(action_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        .encode("utf-8")
+        + b"\n"
+    )
+    sector_size = 512
+    remainder = len(encoded) % sector_size
+    if remainder != 0:
+        encoded += b"\x00" * (sector_size - remainder)
+    payload_disk.write_bytes(encoded)
+    os.chmod(payload_disk, 0o444)
+    return payload_disk
 
 
 def run(cmd, **kwargs):
@@ -56,6 +73,7 @@ def create_ephemeral_overlay(base_disk: Path, overlay_path: Path) -> Path:
 def build_airgapped_qemu_cmd(
     overlay_disk: Path,
     *,
+    payload_disk: Path | None = None,
     ovmf: str | None = None,
     memory_mb: int = 1024,
 ) -> list[str]:
@@ -76,6 +94,13 @@ def build_airgapped_qemu_cmd(
         "mon:stdio",
         "-no-reboot",
     ]
+    if payload_disk is not None:
+        cmd.extend(
+            [
+                "-drive",
+                f"if=virtio,file={payload_disk},format=raw,readonly=on,serial={SHADOW_PAYLOAD_DRIVE_SERIAL}",
+            ]
+        )
     if ovmf:
         cmd.extend(["-bios", ovmf])
     return cmd

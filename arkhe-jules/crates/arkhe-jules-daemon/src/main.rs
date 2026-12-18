@@ -4,8 +4,9 @@ use anyhow::{Context, Result};
 use arkhe_jules_core::{ContentHash, DaemonResponse, DEFAULT_DAEMON_SOCKET_PATH};
 use arkhe_jules_daemon::{
     bind_restricted_unix_listener, check_daemon_health, run_unix_server_with_shutdown,
-    shutdown_signal, AsyncSqliteJournal, DaemonService, HttpKmsSigner, JulesSessionExecutor,
-    KmsTlsConfig, PeerAuthPolicy, UnixSafetyPlaneClient, DEFAULT_SAFETY_PLANE_TIMEOUT,
+    shutdown_signal, AsyncSqliteJournal, DaemonService, DeterministicShadowEvaluator,
+    HttpKmsSigner, JulesSessionExecutor, KmsTlsConfig, KvmVirtaxConfig, KvmVirtaxShadowBackend,
+    PeerAuthPolicy, ShadowEvaluator, UnixSafetyPlaneClient, DEFAULT_SAFETY_PLANE_TIMEOUT,
     DEFAULT_SHUTDOWN_TIMEOUT_SECS,
 };
 use arkhe_jules_kernel::TrustRootManifest;
@@ -76,6 +77,84 @@ struct DaemonCli {
     /// Permite autoaceitação quando a política e todos os testes aprovarem.
     #[arg(long, default_value_t = false)]
     auto_accept: bool,
+    /// Backend de avaliação sombra pré-execução (`deterministic` ou `kvm`, env: `ARKHE_SHADOW_BACKEND`).
+    #[arg(long)]
+    shadow_backend: Option<String>,
+    /// Caminho do script `vm-boot.py` para avaliação sombra KVM (env: `ARKHE_SHADOW_VM_BOOT_SCRIPT`).
+    #[arg(long)]
+    shadow_vm_boot_script: Option<PathBuf>,
+    /// Caminho do disco base qcow2 somente-leitura para avaliação sombra KVM (env: `ARKHE_SHADOW_BASE_DISK`).
+    #[arg(long)]
+    shadow_base_disk: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+enum ShadowBackendConfig {
+    Deterministic,
+    KvmVirtax(KvmVirtaxConfig),
+}
+
+fn resolve_shadow_backend_config_from(
+    cli_backend: Option<String>,
+    cli_vm_boot_script: Option<PathBuf>,
+    cli_base_disk: Option<PathBuf>,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<ShadowBackendConfig> {
+    let raw_backend = cli_backend
+        .or_else(|| env_lookup("ARKHE_SHADOW_BACKEND"))
+        .unwrap_or_else(|| "deterministic".to_string());
+    let normalized = raw_backend.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "" | "deterministic" | "in-process" | "in_process" => {
+            Ok(ShadowBackendConfig::Deterministic)
+        }
+        "kvm" | "kvm-virtax" | "kvm_virtax" => {
+            let vm_boot_script = cli_vm_boot_script
+                .or_else(|| env_lookup("ARKHE_SHADOW_VM_BOOT_SCRIPT").map(PathBuf::from))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "FAIL_CLOSED: --shadow-vm-boot-script ou ARKHE_SHADOW_VM_BOOT_SCRIPT é obrigatório no modo KVM"
+                    )
+                })?;
+            let base_disk = cli_base_disk
+                .or_else(|| env_lookup("ARKHE_SHADOW_BASE_DISK").map(PathBuf::from))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "FAIL_CLOSED: --shadow-base-disk ou ARKHE_SHADOW_BASE_DISK é obrigatório no modo KVM"
+                    )
+                })?;
+            if !vm_boot_script.is_file() {
+                anyhow::bail!(
+                    "FAIL_CLOSED: script vm-boot.py configurado não existe: {}",
+                    vm_boot_script.display()
+                );
+            }
+            if !base_disk.is_file() {
+                anyhow::bail!(
+                    "FAIL_CLOSED: disco base qcow2 configurado não existe: {}",
+                    base_disk.display()
+                );
+            }
+            Ok(ShadowBackendConfig::KvmVirtax(KvmVirtaxConfig::new(
+                vm_boot_script,
+                base_disk,
+            )))
+        }
+        other => anyhow::bail!(
+            "FAIL_CLOSED: backend sombra inválido '{other}' (esperado 'deterministic' ou 'kvm')"
+        ),
+    }
+}
+
+fn build_shadow_evaluator(config: ShadowBackendConfig) -> Arc<dyn ShadowEvaluator> {
+    match config {
+        ShadowBackendConfig::Deterministic => {
+            Arc::new(DeterministicShadowEvaluator::in_process())
+        }
+        ShadowBackendConfig::KvmVirtax(cfg) => Arc::new(DeterministicShadowEvaluator::new(
+            Arc::new(KvmVirtaxShadowBackend::new(cfg)),
+        )),
+    }
 }
 
 fn require_arg_or_env(arg: Option<String>, env_var: &str) -> Result<String> {
