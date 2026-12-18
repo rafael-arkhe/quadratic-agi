@@ -26,10 +26,34 @@ RUNTIME_TOKEN_AUDIENCE = "arkhe-runtime"
 RUNTIME_DEFAULT_ISSUER = "quadratic-agi-n1"
 RUNTIME_DEFAULT_SCOPE = "work:submit evidence:read"
 DEFAULT_DELEGATED_TOKEN_TTL_SECS = 60
+MAX_DELEGATED_TOKEN_TTL_SECS = 300
+MAX_DELEGATED_TOKEN_IAT_SKEW_SECS = 30
+MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS = MAX_DELEGATED_TOKEN_IAT_SKEW_SECS
+RUNTIME_HANDOFF_ADMITTED_STATUS = "admitted"
+ADMITTED_HANDOFF_STATUS = RUNTIME_HANDOFF_ADMITTED_STATUS
 
 
 class RuntimeClientError(RuntimeError):
     """Erro fail-closed em chamadas delegadas ao `arkhe-runtime`."""
+
+    def __init__(self, message: str, *, quarantined: bool = False) -> None:
+        super().__init__(message)
+        self.quarantined = quarantined
+
+
+class RuntimeHandoffRejectedError(RuntimeClientError):
+    """Erro fail-closed quando `/v1/cognition/handoff` retorna status diferente de `admitted`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: str | None = None,
+        record_hash: str | None = None,
+    ) -> None:
+        super().__init__(message, quarantined=True)
+        self.status = status
+        self.record_hash = record_hash
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -114,17 +138,31 @@ def verify_delegated_runtime_token(
     if not isinstance(claims, dict):
         raise RuntimeClientError("FAIL_CLOSED: claims inválidos.")
     now = int(time.time()) if now_unix is None else int(now_unix)
-    tenant = str(claims.get("tenant_id", "")).strip()
+    tenant_raw = claims.get("tenant_id")
+    iss_raw = claims.get("iss")
+    jti_raw = claims.get("jti")
+    scope_raw = claims.get("scope")
     aud = claims.get("aud")
     iat = claims.get("iat")
     exp = claims.get("exp")
+    tenant = tenant_raw.strip() if isinstance(tenant_raw, str) else ""
+    iss = iss_raw.strip() if isinstance(iss_raw, str) else ""
+    jti = jti_raw.strip() if isinstance(jti_raw, str) else ""
+    has_scope = isinstance(scope_raw, str) and bool(scope_raw.split())
+    valid_iat = isinstance(iat, int) and not isinstance(iat, bool)
+    valid_exp = isinstance(exp, int) and not isinstance(exp, bool)
     if (
         not tenant
+        or not iss
+        or not jti
+        or not has_scope
         or aud != RUNTIME_TOKEN_AUDIENCE
-        or not isinstance(iat, int)
-        or not isinstance(exp, int)
+        or not valid_iat
+        or not valid_exp
         or exp <= now
+        or iat > now + MAX_DELEGATED_TOKEN_IAT_SKEW_SECS
         or exp <= iat
+        or (exp - iat) > MAX_DELEGATED_TOKEN_TTL_SECS
     ):
         raise RuntimeClientError("FAIL_CLOSED: token delegado expirado ou com claims inválidos.")
     return claims
@@ -162,7 +200,7 @@ class CognitionHandoffRequest:
 
 @dataclass(frozen=True)
 class CognitionHandoffResponse:
-    """Resposta normalizada de `POST /v1/cognition/handoff`."""
+    """Resposta normalizada de `POST /v1/cognition/handoff` (contrato fail-closed: somente `status == "admitted"` aprova)."""
 
     status: str
     record_hash: str
@@ -171,6 +209,11 @@ class CognitionHandoffResponse:
     intent_digest: str | None = None
     causal_envelopes: tuple[str, ...] = ()
     raw: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_admitted(self) -> bool:
+        """Indica se a proposta foi explicitamente admitida pelo `arkhe-runtime`."""
+        return self.status == RUNTIME_HANDOFF_ADMITTED_STATUS
 
 
 @dataclass(frozen=True)
@@ -196,7 +239,11 @@ class RuntimeHandoffPort(Protocol):
         *,
         actor: str | None = None,
     ) -> CognitionHandoffResponse:
-        """Submete proposta cognitiva a `POST /v1/cognition/handoff` com HMAC-SHA256 delegado."""
+        """Submete proposta cognitiva a `POST /v1/cognition/handoff` com HMAC-SHA256 delegado.
+
+        Deve falhar fechado (levantar `RuntimeClientError`) sempre que o servidor rejeitar
+        a proposta (HTTP 403 `CONTAINMENT_QUARANTINED`) ou omitir/divergir de `status == "admitted"`.
+        """
         ...
 
     def get_evidence(
@@ -299,8 +346,28 @@ class HttpRuntimeClient:
                 raw_body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
+            if exc.code == 403:
+                try:
+                    err_payload = json.loads(detail)
+                except json.JSONDecodeError:
+                    err_payload = None
+                if (
+                    isinstance(err_payload, dict)
+                    and err_payload.get("code") == "CONTAINMENT_QUARANTINED"
+                ):
+                    raw_record_hash = err_payload.get("record_hash")
+                    record_hash = (
+                        raw_record_hash.strip()
+                        if isinstance(raw_record_hash, str) and raw_record_hash.strip()
+                        else None
+                    )
+                    raise RuntimeHandoffRejectedError(
+                        f"FAIL_CLOSED: arkhe-runtime retornou HTTP 403 em {method} {path}: {detail}",
+                        status="quarantined",
+                        record_hash=record_hash,
+                    ) from exc
             raise RuntimeClientError(
-                f"FAIL_CLOSED: arkhe-runtime retornou HTTP {exc.code} em {method} {path}: {detail}"
+                f"FAIL_CLOSED: arkhe-runtime retornou HTTP {exc.code} em {method} {path}: {detail}",
             ) from exc
         except urllib.error.URLError as exc:
             raise RuntimeClientError(
@@ -355,7 +422,15 @@ class HttpRuntimeClient:
             actor=actor,
             payload=normalized_req.to_wire_dict(),
         )
+        raw_status = body.get("status")
+        status = raw_status.strip() if isinstance(raw_status, str) else ""
         record_hash = str(body.get("record_hash", "")).strip()
+        if status != RUNTIME_HANDOFF_ADMITTED_STATUS:
+            raise RuntimeHandoffRejectedError(
+                f"FAIL_CLOSED: resposta de /v1/cognition/handoff com status não admitido ({status or 'ausente'}).",
+                status=status or None,
+                record_hash=record_hash or None,
+            )
         if not record_hash:
             raise RuntimeClientError(
                 "FAIL_CLOSED: resposta de /v1/cognition/handoff sem record_hash."
@@ -363,7 +438,7 @@ class HttpRuntimeClient:
         causal_raw = body.get("causal_envelopes", [])
         causal = tuple(str(item) for item in causal_raw) if isinstance(causal_raw, list) else ()
         return CognitionHandoffResponse(
-            status=str(body.get("status", "admitted")),
+            status=status,
             record_hash=record_hash,
             worker_digest=str(body.get("worker_digest", record_hash)),
             execution_id=str(body.get("execution_id", normalized_req.execution_id)),

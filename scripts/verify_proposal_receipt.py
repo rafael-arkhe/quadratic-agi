@@ -41,6 +41,9 @@ from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
     derive_stage0_decision_fail_closed,
     normalize_stage0_decision_label,
 )
+from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
+    keccak256_hex as keccak256_hex,
+)
 
 # Padrões de detecção de dados pessoais em texto claro (LGPD / Decreto 13.135/2026).
 _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -65,6 +68,9 @@ def _assert_isolation() -> None:
     ]
     if leaked:
         raise AssertionError(f"Violação de isolamento: módulos proibidos carregados: {leaked}")
+
+
+assert_no_copilot_modules_loaded = _assert_isolation
 
 
 def _load_receipt_kernel() -> ModuleType:
@@ -108,7 +114,6 @@ compute_mmr_root = _kernel.compute_mmr_root
 decode_agi_n1_receipt_sealed_log = _kernel.decode_agi_n1_receipt_sealed_log
 normalize_address = _kernel.normalize_address
 normalize_bytes32 = _kernel.normalize_bytes32
-rederive_receipt_hash = _kernel.rederive_receipt_hash
 verify_human_decision_signature = _kernel.verify_human_decision_signature
 
 
@@ -128,6 +133,18 @@ def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float 
     if "error" in body and body["error"] is not None:
         raise RuntimeError(f"Erro JSON-RPC em {method}: {body['error']}")
     return body.get("result")
+
+
+def rederive_receipt_hash(
+    receipt: Any = None,
+    **kwargs: Any,
+) -> str:
+    """Re-deriva de forma autônoma o `receiptHash` de 19 campos via `agi_core.receipt_kernel`."""
+    if receipt is not None and not kwargs:
+        return _kernel.rederive_receipt_hash(receipt)
+    if receipt is not None:
+        raise TypeError("Passe apenas o recibo posicional ou os 19 campos nomeados")
+    return _kernel.rederive_receipt_hash(kwargs)
 
 
 def _check_cleartext_pii(raw_text: str) -> str | None:
@@ -428,6 +445,8 @@ def verify_receipt(
         "tx_hash": tx_hash,
         "receipt_hash": declared_hash,
         "rederived_receipt_hash": rederived_hash,
+        "proposal_hash": sealed.proposal_hash,
+        "model_id": sealed.model_id,
         "decision_code": sealed.decision_code,
         "approved": is_approved,
         "model_name": sealed.model_name,

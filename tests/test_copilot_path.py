@@ -30,6 +30,7 @@ import threading
 import time
 import urllib.request
 from collections.abc import Iterator
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,11 @@ for _src in (_AGI_CORE_SRC, _AGI_N1_STAGES_SRC):
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from agi_core.copilot.facade_adapter import (  # noqa: E402
+    ADAPTER_REMOVAL_DEADLINE,
+    LEGACY_CONSUMERS,
+    check_adapter_sunset_gate,
+)
 from agi_core.copilot.mock_backend import (  # noqa: E402
     DEFAULT_MODEL_NAME,
     DEFAULT_MODEL_VERSION,
@@ -267,6 +273,7 @@ def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
             "AgiN1SafetyPlane.sol",
             "ModelRegistry.sol",
             "ModelVersionRegistry.sol",
+            "N1EpisodeAnchor.sol",
         }
         and "archive" not in p.parts
     ]
@@ -436,6 +443,28 @@ def test_isolated_verifier_cli_golden_vectors_and_rpc_isolation(tmp_path: Path) 
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_facade_adapter_sunset_gate_ci_guard(tmp_path: Path) -> None:
+    """Gate de sunset em CI: passa na janela atual e falha após prazo ou migração completa."""
+    ok_now, msg_now = check_adapter_sunset_gate(repo_root=REPO_ROOT)
+    assert ok_now is True, msg_now
+
+    # Após a data limite de remoção, o gate de CI deve falhar.
+    deadline = date.fromisoformat(ADAPTER_REMOVAL_DEADLINE)
+    after_deadline = date.fromordinal(deadline.toordinal() + 1)
+    ok_expired, msg_expired = check_adapter_sunset_gate(repo_root=REPO_ROOT, today=after_deadline)
+    assert ok_expired is False
+    assert ADAPTER_REMOVAL_DEADLINE in msg_expired
+
+    # Quando todos os consumidores legados migrarem, o gate de CI exige remoção do adaptador.
+    for rel_path in LEGACY_CONSUMERS:
+        target = tmp_path / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# consumidor migrado para AgiN1GateFacade canônico\n", encoding="utf-8")
+    ok_migrated, msg_migrated = check_adapter_sunset_gate(repo_root=tmp_path)
+    assert ok_migrated is False
+    assert "facade_adapter.py" in msg_migrated
 
 
 def test_transport_error_fails_closed_indeterminate(rpc_transport_error_url: str) -> None:

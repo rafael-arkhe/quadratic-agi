@@ -8,10 +8,15 @@ import json
 import logging
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
+from arkhe_juno_relayer.watcher import EvmActionGateWatcher, _evm_json_rpc
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "scripts") not in sys.path:
@@ -944,3 +949,96 @@ def test_canonical_defaults_topic0_and_script_shims_delegate_consistently() -> N
     }
     assert validate_trust_declaration(canonical_manifest).valid is True
     assert root_script_shim.validate_trust_declaration(canonical_manifest).valid is True
+
+
+def test_watcher_deduplicates_blocks_with_bounded_workers() -> None:
+    """Garante deduplicação de `eth_getBlockByNumber`, paralelismo limitado por `max_workers` e preservação de ordem."""
+    anchor_address = "0x" + ("11" * 20)
+    block_sequence = ["0x10", "0x10", "0x11", "0x11", "0x12", "0x10"]
+    block_timestamps = {
+        "0x10": 1_700_000_010,
+        "0x11": 1_700_000_020,
+        "0x12": 1_700_000_030,
+    }
+
+    def _make_log(seq: int, block_hex: str) -> dict[str, Any]:
+        chat_seed = (seq).to_bytes(32, "big")
+        evm_seq = (seq).to_bytes(32, "big")
+        mmr_root = (seq + 100).to_bytes(32, "big")
+        return {
+            "address": anchor_address,
+            "topics": [
+                RECEIPT_ANCHORED_TOPIC0,
+                "0x" + f"{seq:064x}",
+                "0x" + f"{seq + 1:064x}",
+                "0x" + f"{seq + 2:064x}",
+            ],
+            "data": "0x" + (chat_seed + evm_seq + mmr_root).hex(),
+            "blockNumber": block_hex,
+            "transactionHash": "0x" + f"{seq + 1000:064x}",
+        }
+
+    raw_logs = [_make_log(idx + 1, blk) for idx, blk in enumerate(block_sequence)]
+
+    lock = threading.Lock()
+    barrier = threading.Barrier(2, timeout=2.0)
+    entered_barrier = 0
+    in_flight = 0
+    max_in_flight = 0
+    block_calls: list[str] = []
+
+    def _fake_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float) -> Any:
+        nonlocal entered_barrier, in_flight, max_in_flight
+        _ = (rpc_url, timeout_secs)
+        if method == "eth_getLogs":
+            return raw_logs
+        if method == "eth_getBlockByNumber":
+            block_hex = str(params[0])
+            with lock:
+                block_calls.append(block_hex)
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                should_wait = entered_barrier < 2
+                if should_wait:
+                    entered_barrier += 1
+            try:
+                if should_wait:
+                    barrier.wait()
+                else:
+                    time.sleep(0.01)
+                return {"timestamp": hex(block_timestamps[block_hex])}
+            finally:
+                with lock:
+                    in_flight -= 1
+        raise AssertionError(f"Método RPC inesperado: {method}")
+
+    with EvmActionGateWatcher(
+        "https://rpc.example.invalid",
+        anchor_address,
+        "arkhe-l1",
+        rpc_caller=_fake_rpc,
+        max_workers=2,
+    ) as watcher:
+        events = watcher.poll_events(from_block=0x10, to_block=0x12)
+
+    assert len(block_calls) == 3
+    assert set(block_calls) == {"0x10", "0x11", "0x12"}
+    assert max_in_flight == 2
+    assert len(events) == 6
+    assert [event.sequence for event in events] == [1, 2, 3, 4, 5, 6]
+    assert [event.timestamp for event in events] == [
+        block_timestamps[blk] for blk in block_sequence
+    ]
+
+    # Valida mapeamento de httpx.HTTPError para RuntimeError em _evm_json_rpc / watcher.
+    def _failing_http(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection reset", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(_failing_http)) as mock_http:
+        with pytest.raises(RuntimeError, match="erro HTTP JSON-RPC EVM"):
+            _evm_json_rpc(
+                "https://rpc.example.invalid",
+                "eth_blockNumber",
+                [],
+                client=mock_http,
+            )
