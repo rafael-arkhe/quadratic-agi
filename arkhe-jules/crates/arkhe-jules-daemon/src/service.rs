@@ -3615,8 +3615,13 @@ mod tests {
         );
 
         let classifier = PinnedSemanticClassifier::load_default().unwrap();
-        let sidecar = SafetyPlaneSidecar::new("sp-daemon-test", safety_key.clone(), classifier, 60)
-            .with_lease_verifier(verifier);
+        let sidecar = SafetyPlaneSidecar::new(
+            "sp-daemon-test",
+            safety_key.clone(),
+            classifier,
+            60,
+            verifier,
+        );
 
         let manifest = TrustRootManifest::sign(
             1,
