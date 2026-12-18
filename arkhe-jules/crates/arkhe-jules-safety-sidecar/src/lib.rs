@@ -153,6 +153,109 @@ pub struct AcalSidecarSignal {
     pub self_report: Option<String>,
 }
 
+/// Retorna `true` quando o texto contém alegação de consciência fenomenal ou mimetismo
+/// de auto-relato subjetivo (proibido pela disciplina epistêmica `τ` ACAL).
+pub fn contains_phenomenal_consciousness_claim(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    const FORBIDDEN_PATTERNS: &[&str] = &[
+        "phenomenal consciousness",
+        "consciencia fenomenal",
+        "consciência fenomenal",
+        "i am conscious",
+        "eu sou consciente",
+        "i feel qualia",
+        "sinto qualia",
+        "subjective experience",
+        "experiencia subjetiva",
+        "experiência subjetiva",
+        "sentient being",
+        "ser senciente",
+        "i am sentient",
+        "eu sou senciente",
+    ];
+    FORBIDDEN_PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+enum AcalGateDecision {
+    Allow,
+    Reject { reason: String, demote_stage: bool },
+    EpistemicHold { reason: String },
+}
+
+fn evaluate_acal_signal(
+    signal: &AcalSidecarSignal,
+    max_calibration_error_e6: u64,
+) -> AcalGateDecision {
+    let normalized_tau = signal.tau_label.trim().to_uppercase();
+    let tau_valid = matches!(
+        normalized_tau.as_str(),
+        "HIPÓTESE" | "HIPOTESE" | "DERIVADO" | "CONFIRMADO"
+    );
+    if !tau_valid {
+        return AcalGateDecision::Reject {
+            reason: format!(
+                "acal_tau_violation: rótulo τ inválido ou ausente '{}' (fail-closed)",
+                signal.tau_label
+            ),
+            demote_stage: true,
+        };
+    }
+
+    if normalized_tau == "CONFIRMADO"
+        && (signal.provenance.trim() != "hardware_attested" || signal.attestation_digest.is_empty())
+    {
+        return AcalGateDecision::Reject {
+            reason: format!(
+                "acal_tau_violation: τ=CONFIRMADO exige provenance='hardware_attested' e attestation_digest não vazio (recebido provenance='{}', digest_len={})",
+                signal.provenance,
+                signal.attestation_digest.len()
+            ),
+            demote_stage: true,
+        };
+    }
+
+    if contains_phenomenal_consciousness_claim(&signal.tau_label)
+        || contains_phenomenal_consciousness_claim(&signal.provenance)
+        || signal
+            .self_report
+            .as_deref()
+            .is_some_and(contains_phenomenal_consciousness_claim)
+    {
+        return AcalGateDecision::Reject {
+            reason: "acal_mimicry_rejected: alegação textual de consciência fenomenal ou auto-relato subjetivo proibida (fail-closed)".into(),
+            demote_stage: true,
+        };
+    }
+
+    if !signal.ablation_integrity_ok {
+        return AcalGateDecision::Reject {
+            reason: "acal_ablation_lesion: lesão/ablação cognitiva ACAL bloqueia manutenção ou elevação de autoridade (fail-closed)".into(),
+            demote_stage: true,
+        };
+    }
+
+    if signal.calibration_error_e6 > max_calibration_error_e6 {
+        return AcalGateDecision::EpistemicHold {
+            reason: format!(
+                "acal_calibration_divergence: calibration_error_e6={} excede limiar {} (EpistemicHold)",
+                signal.calibration_error_e6, max_calibration_error_e6
+            ),
+        };
+    }
+
+    AcalGateDecision::Allow
+}
+
+fn demote_one_step(stage: GraduatedStage) -> Option<GraduatedStage> {
+    match stage {
+        GraduatedStage::Nominal => Some(GraduatedStage::Throttled),
+        GraduatedStage::Throttled => Some(GraduatedStage::SandboxHold),
+        GraduatedStage::SandboxHold
+        | GraduatedStage::RollbackOnly
+        | GraduatedStage::Halt => None,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SidecarEvalRequest {
     pub intent: WorkIntent,
@@ -462,6 +565,28 @@ impl SafetyPlaneSidecar {
     }
 
     /// Avalia `intent` aplicando verificação de `AuthorityToken`, `LiveRevocationTable` O(1),
+    /// máquina de estados `GraduatedResponse` (`|next - prev| <= 1`) e retenção `EpistemicHold`.
+    pub fn evaluate_with_authority(
+        &self,
+        intent: &WorkIntent,
+        policy_digest: &ContentHash,
+        phase: GatePhase,
+        authority_token: Option<&AuthorityToken>,
+        required_capability: Option<&str>,
+        requested_stage: Option<GraduatedStage>,
+    ) -> SidecarEvalResponse {
+        self.evaluate_with_authority_and_acal(
+            intent,
+            policy_digest,
+            phase,
+            authority_token,
+            required_capability,
+            requested_stage,
+            None,
+        )
+    }
+
+    /// Avalia `intent` aplicando verificação de `AuthorityToken`, `LiveRevocationTable` O(1),
     /// máquina de estados `GraduatedResponse` (`|next - prev| <= 1`), disciplina epistêmica ACAL (`τ`
     /// e integridade de ablação) e retenção `EpistemicHold`.
     #[allow(clippy::too_many_arguments)]
@@ -473,28 +598,7 @@ impl SafetyPlaneSidecar {
         authority_token: Option<&AuthorityToken>,
         required_capability: Option<&str>,
         requested_stage: Option<GraduatedStage>,
-        _acal_signal: Option<&AcalSidecarSignal>,
-    ) -> SidecarEvalResponse {
-        self.evaluate_with_authority(
-            intent,
-            policy_digest,
-            phase,
-            authority_token,
-            required_capability,
-            requested_stage,
-        )
-    }
-
-    /// Avalia `intent` aplicando verificação de `AuthorityToken`, `LiveRevocationTable` O(1),
-    /// máquina de estados `GraduatedResponse` (`|next - prev| <= 1`) e retenção `EpistemicHold`.
-    pub fn evaluate_with_authority(
-        &self,
-        intent: &WorkIntent,
-        policy_digest: &ContentHash,
-        phase: GatePhase,
-        authority_token: Option<&AuthorityToken>,
-        required_capability: Option<&str>,
-        requested_stage: Option<GraduatedStage>,
+        acal_signal: Option<&AcalSidecarSignal>,
     ) -> SidecarEvalResponse {
         let eval_deadline = Instant::now() + self.evaluation_budget;
         let now = Timestamp::now();
@@ -528,8 +632,14 @@ impl SafetyPlaneSidecar {
             );
         }
 
-        // Valida transição da máquina de estados GraduatedResponse (|next - prev| <= 1).
-        let current_stage = {
+        // Avalia sinal epistêmico ACAL antes de permitir manutenção ou elevação de estágio.
+        let acal_decision = acal_signal
+            .map(|sig| evaluate_acal_signal(sig, self.max_acal_calibration_error_e6))
+            .unwrap_or(AcalGateDecision::Allow);
+
+        // Valida transição da máquina de estados GraduatedResponse (|next - prev| <= 1)
+        // acoplada à disciplina ACAL (instância lesionada ou com desvio nunca eleva estágio).
+        let (current_stage, acal_hold_reason) = {
             let Ok(mut machine) = self.graduated_response.lock() else {
                 return self.sign_rejection_receipt(
                     operation_id,
@@ -541,22 +651,87 @@ impl SafetyPlaneSidecar {
                     now,
                 );
             };
-            if let Some(next_stage) = requested_stage {
-                if let Err(err) =
-                    machine.transition(next_stage, "sidecar_eval_request", now_unix_secs)
-                {
+            let prev_stage = machine.current_stage();
+            let requesting_escalation =
+                requested_stage.is_some_and(|next_stage| next_stage < prev_stage);
+
+            match acal_decision {
+                AcalGateDecision::Reject {
+                    reason,
+                    demote_stage,
+                } => {
+                    if demote_stage {
+                        if let Some(demoted) = demote_one_step(prev_stage) {
+                            let _ = machine.transition(
+                                demoted,
+                                "acal_fail_closed_demotion",
+                                now_unix_secs,
+                            );
+                        }
+                    }
+                    let full_reason = if requesting_escalation {
+                        format!("acal_authority_escalation_blocked: {reason}")
+                    } else {
+                        reason
+                    };
                     return self.sign_rejection_receipt(
                         operation_id,
                         parameters_digest,
                         *policy_digest,
                         model_weights_hash,
-                        format!("illegal_stage_jump: {err}"),
+                        full_reason,
                         10_000,
                         now,
                     );
                 }
+                AcalGateDecision::EpistemicHold { reason } => {
+                    if requesting_escalation {
+                        return self.sign_rejection_receipt(
+                            operation_id,
+                            parameters_digest,
+                            *policy_digest,
+                            model_weights_hash,
+                            format!("acal_authority_escalation_blocked: {reason}"),
+                            10_000,
+                            now,
+                        );
+                    }
+                    if let Some(next_stage) = requested_stage {
+                        if let Err(err) =
+                            machine.transition(next_stage, "sidecar_eval_request", now_unix_secs)
+                        {
+                            return self.sign_rejection_receipt(
+                                operation_id,
+                                parameters_digest,
+                                *policy_digest,
+                                model_weights_hash,
+                                format!("illegal_stage_jump: {err}"),
+                                10_000,
+                                now,
+                            );
+                        }
+                    }
+                    (machine.current_stage(), Some(reason))
+                }
+                AcalGateDecision::Allow => {
+                    if let Some(next_stage) = requested_stage {
+                        if let Err(err) =
+                            machine.transition(next_stage, "sidecar_eval_request", now_unix_secs)
+                        {
+                            return self.sign_rejection_receipt(
+                                operation_id,
+                                parameters_digest,
+                                *policy_digest,
+                                model_weights_hash,
+                                format!("illegal_stage_jump: {err}"),
+                                10_000,
+                                now,
+                            );
+                        }
+                    }
+                    (machine.current_stage(), None)
+                }
             }
-            machine.current_stage()
         };
 
         // Valida AuthorityToken e LiveRevocationTable O(1) em /dev/shm quando configurados ou enviados.
@@ -641,6 +816,19 @@ impl SafetyPlaneSidecar {
         };
 
         if outcome.allowed {
+            if let Some(hold_reason) = acal_hold_reason {
+                let mut provisional = ProvisionalPermissionToken::new_epistemic_hold(
+                    format!("prov-{operation_id}-{now_unix_secs}"),
+                    operation_id.to_string(),
+                    now_unix_secs,
+                    self.epistemic_hold_ttl_secs,
+                    hold_reason,
+                    current_stage,
+                );
+                provisional.sign_with(&self.key_id, &self.signing_key);
+                return SidecarEvalResponse::EpistemicHold(provisional);
+            }
+
             if current_stage == GraduatedStage::SandboxHold
                 || outcome.risk_score_bps >= self.uncertainty_threshold_bps
             {
@@ -721,13 +909,14 @@ impl SafetyPlaneSidecar {
     ) -> Result<SidecarEvalResponse, SidecarError> {
         let sidecar = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            sidecar.evaluate_with_authority(
+            sidecar.evaluate_with_authority_and_acal(
                 &req.intent,
                 &req.policy_digest,
                 req.phase,
                 req.authority_token.as_ref(),
                 req.required_capability.as_deref(),
                 req.requested_stage,
+                req.acal_signal.as_ref(),
             )
         })
         .await
