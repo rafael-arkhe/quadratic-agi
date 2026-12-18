@@ -361,6 +361,7 @@ mod tests {
                     evidence_hash: Some(self.approval_hash),
                 }]),
                 GatePhase::PostExecution => Ok(vec![]),
+                GatePhase::Promotion => Err(PolicyError::UnmappedIntent),
             }
         }
     }

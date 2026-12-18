@@ -8,12 +8,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 DEFAULT_ABI_DIR = Path(__file__).resolve().parent / "abi"
 EXPECTED_SCHEMA_VERSION = "agi-n1-abi-v1"
+_ADAPTER_DEPRECATION_STAGE = "agi-n1-facade-compat-v1"
+_ADAPTER_SUNSET_RELEASE = "0.2.0"
+_ADAPTER_REMOVAL_DEADLINE = "2027-03-31"
 
 CANONICAL_CONTRACTS: tuple[str, ...] = (
     "AgiN1GateFacade",
@@ -23,6 +27,13 @@ CANONICAL_CONTRACTS: tuple[str, ...] = (
 )
 
 REQUIRED_CONTRACTS: tuple[str, ...] = CANONICAL_CONTRACTS
+
+LEGACY_CONTRACT_ALIASES: dict[str, str] = {
+    "AgiN1ActionGate": "AgiN1GateFacade",
+    "AgiN1SafetyPlane": "SafetyPlane",
+    "AgiN1Stage3SafetyPlane": "SafetyPlane",
+    "ModelVersionRegistry": "ModelRegistry",
+}
 
 
 @dataclass(frozen=True)
@@ -144,9 +155,21 @@ class AgiN1ABIRegistry:
         return dict(self._manifest)
 
     def get(self, contract_name: str) -> PublishedContractABI:
-        if contract_name not in self._contracts:
+        resolved_name = contract_name
+        if contract_name not in self._contracts and contract_name in LEGACY_CONTRACT_ALIASES:
+            resolved_name = LEGACY_CONTRACT_ALIASES[contract_name]
+            warnings.warn(
+                (
+                    f"Adaptador temporário ({_ADAPTER_DEPRECATION_STAGE}): '{contract_name}' está "
+                    f"depreciado em favor de '{resolved_name}' e será removido na release "
+                    f"{_ADAPTER_SUNSET_RELEASE} (prazo máximo: {_ADAPTER_REMOVAL_DEADLINE})."
+                ),
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        if resolved_name not in self._contracts:
             raise KeyError(f"ABI não publicado para contrato: {contract_name}")
-        return self._contracts[contract_name]
+        return self._contracts[resolved_name]
 
     def verify_stage_contracts(self) -> dict[str, str]:
         """Valida que todos os ABIs canônicos exigidos pelos Estágios 0 a 3 expõem as funções e eventos esperados."""
