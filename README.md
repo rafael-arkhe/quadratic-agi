@@ -18,7 +18,7 @@ Para a documentação técnica arquitetural detalhada, consulte [`docs/ARCHITECT
 - **`packages/quadratic-agi`**: Núcleo de auditoria algébrica CP-SAT (`quadratic_audit_v7.py`), CLI `quadratic-agi` e verificadores puros sem acoplamento a `agi-core` ou sidecars Unix.
 - **`packages/q-agi`**: Modelagem de cenários e avaliação verificável de risco quântico (Q-Day).
 - **`tools/cross_verification`**: Validação cruzada entre `q-agi` e `quadratic-agi`.
-- **`causal-topological-blockchain` (fonte canônica externa)**: Protótipo de pesquisa de camada física quântica (QKD-ICO e Wegman-Carter MACs), mantido exclusivamente em [`rafael-arkhe/arkhe-chain:python/packages/causal-topological-blockchain`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/python/packages/causal-topological-blockchain).
+- **`causal-topological-blockchain` (fonte canônica externa)**: Protótipo de pesquisa de camada física quântica (QKD-ICO, Wegman-Carter MACs e consenso DAG), consolidado exclusivamente em [`rafael-arkhe/arkhe-chain:python/packages/causal-topological-blockchain/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/python/packages/causal-topological-blockchain).
 
 ### 2. Crates de Especificação e Protocolo (`crates/`)
 - **`crates/arkhe-mmr`**: Implementação canônica e independente de Merkle Mountain Range (MMR) determinística com provas de inclusão e consistência (AKG-MMR-v2).

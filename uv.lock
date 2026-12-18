@@ -224,9 +224,14 @@ wheels = [
 ]
 
 [[package]]
+name = "arkhe-ann-py"
+version = "0.1.0"
+source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=p2p%2Fcrates%2Fl4-governance%2Farkhe-ann-py&rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b#9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" }
+
+[[package]]
 name = "arkhe-attestation"
 version = "0.1.0"
-source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Farkhe-attestation&rev=7be877d698b87f8d9a0cd2497513dda2608f8c37#7be877d698b87f8d9a0cd2497513dda2608f8c37" }
+source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Farkhe-attestation&rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b#9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" }
 dependencies = [
     { name = "arkhe-native" },
 ]
@@ -239,8 +244,9 @@ solidity = [
 [[package]]
 name = "arkhe-ecosystem"
 version = "0.1.0"
-source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?rev=7be877d698b87f8d9a0cd2497513dda2608f8c37#7be877d698b87f8d9a0cd2497513dda2608f8c37" }
+source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b#9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" }
 dependencies = [
+    { name = "arkhe-ann-py" },
     { name = "arkhe-attestation", extra = ["solidity"] },
     { name = "arkhe-native" },
     { name = "arkhe-python-runtime" },
@@ -265,12 +271,12 @@ cpsat = [
 [[package]]
 name = "arkhe-native"
 version = "0.1.0"
-source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Farkhe-native&rev=7be877d698b87f8d9a0cd2497513dda2608f8c37#7be877d698b87f8d9a0cd2497513dda2608f8c37" }
+source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Farkhe-native&rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b#9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" }
 
 [[package]]
 name = "arkhe-python-runtime"
 version = "0.1.0"
-source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=integrations%2Farkhe-python-runtime&rev=7be877d698b87f8d9a0cd2497513dda2608f8c37#7be877d698b87f8d9a0cd2497513dda2608f8c37" }
+source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=integrations%2Farkhe-python-runtime&rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b#9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" }
 dependencies = [
     { name = "arkhe-attestation" },
     { name = "arkhe-native" },
@@ -279,7 +285,7 @@ dependencies = [
 [[package]]
 name = "arkhe-rf"
 version = "0.3.0"
-source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Farkhe-rf&rev=7be877d698b87f8d9a0cd2497513dda2608f8c37#7be877d698b87f8d9a0cd2497513dda2608f8c37" }
+source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Farkhe-rf&rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b#9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" }
 dependencies = [
     { name = "matplotlib" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -291,7 +297,7 @@ dependencies = [
 [[package]]
 name = "arkhe-rsi-jax"
 version = "3.3.0"
-source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Farkhe-rsi-jax&rev=7be877d698b87f8d9a0cd2497513dda2608f8c37#7be877d698b87f8d9a0cd2497513dda2608f8c37" }
+source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Farkhe-rsi-jax&rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b#9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" }
 dependencies = [
     { name = "arkhe-validators" },
     { name = "blake3" },
@@ -303,7 +309,7 @@ dependencies = [
 [[package]]
 name = "arkhe-runtime"
 version = "0.1.0"
-source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=cognition%2Farkhe-runtime&rev=7be877d698b87f8d9a0cd2497513dda2608f8c37#7be877d698b87f8d9a0cd2497513dda2608f8c37" }
+source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=cognition%2Farkhe-runtime&rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b#9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" }
 dependencies = [
     { name = "arkhe-attestation", extra = ["solidity"] },
     { name = "arkhe-native" },
@@ -315,7 +321,7 @@ dependencies = [
 [[package]]
 name = "arkhe-validators"
 version = "0.1.0"
-source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Farkhe-validators&rev=7be877d698b87f8d9a0cd2497513dda2608f8c37#7be877d698b87f8d9a0cd2497513dda2608f8c37" }
+source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Farkhe-validators&rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b#9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" }
 dependencies = [
     { name = "arkhe-native" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -460,12 +466,12 @@ wheels = [
 [[package]]
 name = "catedral-os"
 version = "0.1.0"
-source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Fcatedral-os&rev=7be877d698b87f8d9a0cd2497513dda2608f8c37#7be877d698b87f8d9a0cd2497513dda2608f8c37" }
+source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Fcatedral-os&rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b#9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" }
 
 [[package]]
 name = "cathedral-arkhe"
 version = "5.1.0"
-source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Fcathedral-arkhe&rev=7be877d698b87f8d9a0cd2497513dda2608f8c37#7be877d698b87f8d9a0cd2497513dda2608f8c37" }
+source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Fcathedral-arkhe&rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b#9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" }
 dependencies = [
     { name = "arkhe-native" },
     { name = "arkhe-validators" },
@@ -477,7 +483,7 @@ dependencies = [
 [[package]]
 name = "causal-topological-blockchain"
 version = "0.1.0"
-source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Fcausal-topological-blockchain&rev=7be877d698b87f8d9a0cd2497513dda2608f8c37#7be877d698b87f8d9a0cd2497513dda2608f8c37" }
+source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Fcausal-topological-blockchain&rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b#9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -779,7 +785,7 @@ wheels = [
 [[package]]
 name = "cross-verification"
 version = "0.1.0"
-source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Fcross-verification&rev=7be877d698b87f8d9a0cd2497513dda2608f8c37#7be877d698b87f8d9a0cd2497513dda2608f8c37" }
+source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Fcross-verification&rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b#9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" }
 dependencies = [
     { name = "arkhe-attestation" },
     { name = "q-agi" },
@@ -2045,7 +2051,7 @@ wheels = [
 [[package]]
 name = "q-agi"
 version = "0.2.0"
-source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Fq-agi&rev=7be877d698b87f8d9a0cd2497513dda2608f8c37#7be877d698b87f8d9a0cd2497513dda2608f8c37" }
+source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Fq-agi&rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b#9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" }
 dependencies = [
     { name = "arkhe-attestation" },
     { name = "cryptography" },
@@ -2054,7 +2060,7 @@ dependencies = [
 [[package]]
 name = "quadratic-agi"
 version = "0.7.3"
-source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Fquadratic-agi&rev=7be877d698b87f8d9a0cd2497513dda2608f8c37#7be877d698b87f8d9a0cd2497513dda2608f8c37" }
+source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Fquadratic-agi&rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b#9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" }
 dependencies = [
     { name = "arkhe-attestation" },
     { name = "blake3" },
@@ -2084,8 +2090,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "arkhe-ecosystem", git = "https://github.com/rafael-arkhe/arkhe-chain.git?rev=7be877d698b87f8d9a0cd2497513dda2608f8c37" },
-    { name = "arkhe-ecosystem", extras = ["cpsat"], marker = "extra == 'cpsat'", git = "https://github.com/rafael-arkhe/arkhe-chain.git?rev=7be877d698b87f8d9a0cd2497513dda2608f8c37" },
+    { name = "arkhe-ecosystem", git = "https://github.com/rafael-arkhe/arkhe-chain.git?rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" },
+    { name = "arkhe-ecosystem", extras = ["cpsat"], marker = "extra == 'cpsat'", git = "https://github.com/rafael-arkhe/arkhe-chain.git?rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4" },
 ]
@@ -2295,7 +2301,7 @@ wheels = [
 [[package]]
 name = "sophia-v5"
 version = "5.0.0"
-source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Fsophia-v5&rev=7be877d698b87f8d9a0cd2497513dda2608f8c37#7be877d698b87f8d9a0cd2497513dda2608f8c37" }
+source = { git = "https://github.com/rafael-arkhe/arkhe-chain.git?subdirectory=python%2Fpackages%2Fsophia-v5&rev=9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b#9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b" }
 dependencies = [
     { name = "flask" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },

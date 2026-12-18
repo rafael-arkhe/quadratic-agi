@@ -38,6 +38,7 @@ from agievm_client.constants import (
     ActionType,
     ReasonCodes,
     SeamS6Verdict,
+    decode_reason_code,
 )
 from agievm_client.crypto import (
     compute_message_hash,
@@ -57,6 +58,12 @@ from agievm_client.crypto import (
     unpack_signature,
     verify_ecdsa_signature,
 )
+from agievm_client.errors import (
+    AgievmClientError,
+    AgievmContractError,
+    AgievmRpcError,
+    ClientErrorCode,
+)
 
 __all__ = [
     "ANVIL_DEFAULT_CHAIN_ID",
@@ -74,8 +81,12 @@ __all__ = [
     "SECP256K1_N",
     "ActionGateClient",
     "ActionType",
+    "AgievmClientError",
+    "AgievmContractError",
+    "AgievmRpcError",
     "ChatAnswer",
     "ChatModelClient",
+    "ClientErrorCode",
     "GateExecutionResult",
     "ReasonCodes",
     "SafetyEvaluation",
@@ -97,6 +108,7 @@ __all__ = [
     "compute_skill_bound_receipt_hash",
     "compute_typed_message_hash",
     "compute_typed_receipt_hash",
+    "decode_reason_code",
     "is_low_s_signature",
     "load_abi",
     "load_abi_artifact",

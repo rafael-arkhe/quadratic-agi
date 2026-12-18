@@ -162,9 +162,9 @@ O ecossistema Arkhe opera sob os 18 invariantes constitucionais tipados e centra
 
 ### 5.1. Testes dos Módulos Python
 ```bash
-# Executa todos os testes Python ativos em quadratic-agi (q-agi, quadratic-agi, cross_verification)
+# Executa os testes Python locais (q-agi, quadratic-agi, cross-verification)
+# Os testes de causal-topological-blockchain residem em rafael-arkhe/arkhe-chain (python/packages/causal-topological-blockchain/tests/)
 uv run pytest packages/ tests/ tools/
-# Os testes de causal-topological-blockchain residem em rafael-arkhe/arkhe-chain:python/packages/causal-topological-blockchain/tests/
 ```
 
 ### 5.2. Testes dos Workspaces Rust

@@ -11,6 +11,7 @@ name = "arkhe-jules-daemon"
 path = "src/main.rs"
 
 [dependencies]
+arkhe-federation-proto = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "9bec1318f54ec7c3583da385bb09c257c3e6e184", default-features = false, features = ["ring"] }
 arkhe-health = { workspace = true }
 arkhe-jules-core = { workspace = true }
 arkhe-jules-client = { workspace = true }
@@ -24,6 +25,7 @@ arkhe-jules-verifier = { workspace = true }
 arkhe-jules-wormgraph = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+blake3 = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
 ed25519-dalek = { workspace = true }
