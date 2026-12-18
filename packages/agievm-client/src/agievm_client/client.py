@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from eth_abi import decode as abi_decode
 from web3 import Web3
@@ -281,6 +282,150 @@ class SafetyPlaneClient:
         except Exception:
             return SafetyEvaluation(allowed=False, reason_code=ReasonCodes.REJECTED_INDETERMINATE)
         return SafetyEvaluation(allowed=bool(allowed), reason_code=bytes(reason_code))
+
+    def encode_place_proposal_hold(
+        self,
+        *,
+        proposal_hash: bytes,
+        reason_code: bytes,
+    ) -> str:
+        """Codifica calldata para `SafetyPlane.placeProposalHold(bytes32,bytes32)`."""
+        return str(
+            self.contract.encode_abi(
+                "placeProposalHold",
+                args=[proposal_hash, reason_code],
+            )
+        )
+
+    def encode_approve_recovery_action(
+        self,
+        *,
+        action_hash: bytes,
+    ) -> str:
+        """Codifica calldata para `SafetyPlane.approveRecoveryAction(bytes32)`."""
+        return str(
+            self.contract.encode_abi(
+                "approveRecoveryAction",
+                args=[action_hash],
+            )
+        )
+
+    def encode_release_proposal_hold(
+        self,
+        *,
+        proposal_hash: bytes,
+    ) -> str:
+        """Codifica calldata para `SafetyPlane.releaseProposalHold(bytes32)`."""
+        return str(
+            self.contract.encode_abi(
+                "releaseProposalHold",
+                args=[proposal_hash],
+            )
+        )
+
+    def encode_disarm_circuit_breaker(self) -> str:
+        """Codifica calldata para `SafetyPlane.disarmCircuitBreaker()`."""
+        return str(
+            self.contract.encode_abi(
+                "disarmCircuitBreaker",
+                args=[],
+            )
+        )
+
+    def _send_contract_tx(
+        self,
+        fn: Any,
+        *,
+        private_key: str | bytes | None = None,
+        sender: str | None = None,
+        tx_params: dict[str, Any] | None = None,
+    ) -> bytes:
+        params: dict[str, Any] = dict(tx_params or {})
+        if private_key is not None:
+            account = self.w3.eth.account.from_key(private_key)
+            params.setdefault("from", account.address)
+            if "nonce" not in params:
+                params["nonce"] = int(self.w3.eth.get_transaction_count(account.address))
+            if "chainId" not in params:
+                params["chainId"] = int(self.w3.eth.chain_id)
+            tx = fn.build_transaction(params)
+            signed = self.w3.eth.account.sign_transaction(tx, private_key=private_key)
+            raw_tx = getattr(signed, "raw_transaction", None)
+            if raw_tx is None:
+                raw_tx = signed.rawTransaction
+            return bytes(self.w3.eth.send_raw_transaction(raw_tx))
+        if sender is not None:
+            params["from"] = Web3.to_checksum_address(sender)
+            return bytes(fn.transact(params))
+        raise ValueError("Informe private_key ou sender para enviar transação ao SafetyPlane")
+
+    def place_proposal_hold(
+        self,
+        *,
+        proposal_hash: bytes,
+        reason_code: bytes,
+        private_key: str | bytes | None = None,
+        sender: str | None = None,
+        tx_params: dict[str, Any] | None = None,
+    ) -> bytes:
+        """Envia transação `SafetyPlane.placeProposalHold(bytes32,bytes32)` e retorna o tx hash."""
+        fn = self.contract.functions.placeProposalHold(proposal_hash, reason_code)
+        return self._send_contract_tx(
+            fn,
+            private_key=private_key,
+            sender=sender,
+            tx_params=tx_params,
+        )
+
+    def approve_recovery_action(
+        self,
+        *,
+        action_hash: bytes,
+        private_key: str | bytes | None = None,
+        sender: str | None = None,
+        tx_params: dict[str, Any] | None = None,
+    ) -> bytes:
+        """Envia transação `SafetyPlane.approveRecoveryAction(bytes32)` e retorna o tx hash."""
+        fn = self.contract.functions.approveRecoveryAction(action_hash)
+        return self._send_contract_tx(
+            fn,
+            private_key=private_key,
+            sender=sender,
+            tx_params=tx_params,
+        )
+
+    def release_proposal_hold(
+        self,
+        *,
+        proposal_hash: bytes,
+        private_key: str | bytes | None = None,
+        sender: str | None = None,
+        tx_params: dict[str, Any] | None = None,
+    ) -> bytes:
+        """Envia transação `SafetyPlane.releaseProposalHold(bytes32)` e retorna o tx hash."""
+        fn = self.contract.functions.releaseProposalHold(proposal_hash)
+        return self._send_contract_tx(
+            fn,
+            private_key=private_key,
+            sender=sender,
+            tx_params=tx_params,
+        )
+
+    def disarm_circuit_breaker(
+        self,
+        *,
+        private_key: str | bytes | None = None,
+        sender: str | None = None,
+        tx_params: dict[str, Any] | None = None,
+    ) -> bytes:
+        """Envia transação `SafetyPlane.disarmCircuitBreaker()` e retorna o tx hash."""
+        fn = self.contract.functions.disarmCircuitBreaker()
+        return self._send_contract_tx(
+            fn,
+            private_key=private_key,
+            sender=sender,
+            tx_params=tx_params,
+        )
 
 
 class SeamS6Client:

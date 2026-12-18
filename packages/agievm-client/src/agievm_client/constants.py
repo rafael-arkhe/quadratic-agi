@@ -44,6 +44,7 @@ class ReasonCodes:
 
     APPROVED: bytes = _keccak_str("APPROVED")
     SAFETY_VETO: bytes = _keccak_str("SAFETY_VETO")
+    SAFETY_HOLD: bytes = _keccak_str("SAFETY_HOLD")
     REJECTED_SAFETY_PLANE: bytes = _keccak_str("REJECTED_SAFETY_PLANE")
     REJECTED_GUARDIAN_PAUSED: bytes = _keccak_str("REJECTED_GUARDIAN_PAUSED")
     REJECTED_RATE_LIMIT: bytes = _keccak_str("REJECTED_RATE_LIMIT")
