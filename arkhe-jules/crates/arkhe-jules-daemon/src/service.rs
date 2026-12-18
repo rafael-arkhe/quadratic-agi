@@ -9,7 +9,7 @@ use crate::shadow_eval::{
 use arkhe_jules_client::{session::Session, JulesClient};
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ContentHash, DaemonResponse, Did,
-    HealthStatus, PromoteRequest, ReconcileOutcome, RequestIdentity, RunSessionRequest,
+    GatePhase, HealthStatus, PromoteRequest, ReconcileOutcome, RequestIdentity, RunSessionRequest,
     RunSessionResult, SessionAttestationQuote, Timestamp, WorkIntent, WorkIntentType,
 };
 use arkhe_jules_journal::{
@@ -1775,7 +1775,7 @@ impl DaemonService {
         // Phase 1b: Async out-of-process safety-plane evaluation.
         let clearance = match self
             .safety_plane
-            .evaluate_intent(&intent, &self.policy_digest)
+            .evaluate_intent(&intent, &self.policy_digest, GatePhase::PreDispatch)
             .await
         {
             Ok(clearance) => clearance,
@@ -2696,7 +2696,7 @@ impl DaemonService {
         // Obtain fresh SafetyClearance from the independent safety plane before promotion.
         let clearance = match self
             .safety_plane
-            .evaluate_intent(&intent, &policy_digest)
+            .evaluate_intent(&intent, &policy_digest, GatePhase::Promotion)
             .await
         {
             Ok(clearance) => clearance,
@@ -2707,6 +2707,7 @@ impl DaemonService {
                 };
             }
         };
+
         let promo_hash = promotion_approval_hash(&op_id, &result.wer.record_hash, &policy_digest);
         let approval_ev = Evidence::Approval {
             record_hash: promo_hash,
@@ -2765,17 +2766,17 @@ impl DaemonService {
                     Ok(gate) => gate,
                     Err(err) => return Ok(Err(err)),
                 };
-                let decision = gate.authorize_promotion(
+                let auth_result = gate.authorize_promotion(
                     &intent_for_gate,
                     &lease_token,
                     &clearance_for_promo,
                     &wer_for_gate,
                     promo_hash,
                 );
-                if decision.is_ok() {
+                if auth_result.is_ok() {
                     base_store.insert_evidence(promo_hash, &approval_ev)?;
                 }
-                Ok::<_, JournalError>(Ok::<_, ContainmentGateInitError>(decision))
+                Ok::<_, JournalError>(Ok::<_, ContainmentGateInitError>(auth_result))
             })
             .await
         {
@@ -2895,7 +2896,7 @@ impl ReconcileRowContext {
         }
         let clearance = self
             .safety_plane
-            .evaluate_intent(intent, &self.policy_digest)
+            .evaluate_intent(intent, &self.policy_digest, GatePhase::PreDispatch)
             .await
             .map_err(|r| format!("reconciliation safety plane rejected: {r}"))?;
         let clearance_evidence = (
@@ -3583,8 +3584,9 @@ mod tests {
             &self,
             intent: &WorkIntent,
             policy_digest: &ContentHash,
+            phase: GatePhase,
         ) -> Result<SafetyClearance, ContainmentRejection> {
-            match self.sidecar.evaluate(intent, policy_digest) {
+            match self.sidecar.evaluate(intent, policy_digest, phase) {
                 SidecarEvalResponse::Cleared(clearance) => Ok(clearance),
                 SidecarEvalResponse::Rejected(receipt) => {
                     Err(ContainmentRejection::SafetyPlaneUnavailable(receipt.reason))

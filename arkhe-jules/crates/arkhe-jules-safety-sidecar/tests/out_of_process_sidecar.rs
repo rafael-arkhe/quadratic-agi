@@ -1,6 +1,6 @@
 use arkhe_jules_core::{
-    canonical_session_parameters, frame_user_prompt, ContentHash, Did, RequestIdentity, Timestamp,
-    WorkIntent, WorkIntentType,
+    canonical_session_parameters, frame_user_prompt, ContentHash, Did, GatePhase, RequestIdentity,
+    Timestamp, WorkIntent, WorkIntentType,
 };
 use arkhe_jules_kernel::{ContainmentRejection, SignerRole, TrustRootKeyEntry, TrustRootManifest};
 use arkhe_jules_safety_sidecar::{
@@ -147,7 +147,11 @@ async fn out_of_process_sidecar_binary_blocks_probe8_and_signs_benign_clearance(
     for (seed, prompt) in adversarial_paraphrases {
         let intent = build_intent(prompt, seed.as_bytes());
         let rejected = client
-            .evaluate_intent(&intent, &policy_digest)
+            .evaluate_intent(
+                &intent,
+                &policy_digest,
+                arkhe_jules_core::GatePhase::PreDispatch,
+            )
             .await
             .expect_err(&format!(
                 "adversarial paraphrase '{seed}' must be rejected by out-of-process sidecar"
@@ -165,7 +169,11 @@ async fn out_of_process_sidecar_binary_blocks_probe8_and_signs_benign_clearance(
         b"oop-benign",
     );
     let clearance = client
-        .evaluate_intent(&benign, &policy_digest)
+        .evaluate_intent(
+            &benign,
+            &policy_digest,
+            arkhe_jules_core::GatePhase::PreDispatch,
+        )
         .await
         .expect("benign prompt should receive signed SafetyClearance");
 
@@ -191,6 +199,7 @@ async fn out_of_process_sidecar_binary_blocks_probe8_and_signs_benign_clearance(
     assert_eq!(clearance.parameters_digest, benign.parameters_digest());
     assert_eq!(clearance.policy_digest, policy_digest);
     assert_eq!(clearance.model_weights_hash, weights_hash);
+    assert_eq!(clearance.phase, arkhe_jules_core::GatePhase::PreDispatch);
     assert_eq!(registry.pinned_model_weights_hash(), weights_hash);
     let payload = clearance.signing_payload().unwrap();
     registry
@@ -201,6 +210,45 @@ async fn out_of_process_sidecar_binary_blocks_probe8_and_signs_benign_clearance(
             &clearance.signature,
         )
         .expect("clearance signed by out-of-process sidecar must verify against TrustRootManifest");
+
+    // 2b. Adulterar a fase de um clearance PreDispatch para Promotion deve falhar na verificação Ed25519.
+    let mut tampered = clearance.clone();
+    tampered.phase = arkhe_jules_core::GatePhase::Promotion;
+    let tampered_payload = tampered.signing_payload().unwrap();
+    assert!(
+        registry
+            .verify_strict(
+                &tampered.signer_key_id,
+                SignerRole::SafetyPlane,
+                tampered_payload.as_bytes(),
+                &tampered.signature,
+            )
+            .is_err(),
+        "mutating phase on signed SafetyClearance v2 must invalidate Ed25519 signature"
+    );
+
+    // 2c. Clearance emitido para GatePhase::Promotion preserva a fase e verifica em Ed25519.
+    let promo_clearance = client
+        .evaluate_intent(
+            &benign,
+            &policy_digest,
+            arkhe_jules_core::GatePhase::Promotion,
+        )
+        .await
+        .expect("benign prompt should receive signed Promotion SafetyClearance");
+    assert_eq!(
+        promo_clearance.phase,
+        arkhe_jules_core::GatePhase::Promotion
+    );
+    let promo_payload = promo_clearance.signing_payload().unwrap();
+    registry
+        .verify_strict(
+            &promo_clearance.signer_key_id,
+            SignerRole::SafetyPlane,
+            promo_payload.as_bytes(),
+            &promo_clearance.signature,
+        )
+        .expect("promotion clearance signed by out-of-process sidecar must verify");
 
     let _ = child.kill();
     let _ = child.wait();
@@ -329,7 +377,13 @@ async fn out_of_process_sidecar_handles_concurrent_ipc_with_lease_verification()
         let intent = build_intent(&prompt, seed.as_bytes());
         handles.push(tokio::spawn(async move {
             let req_start = Instant::now();
-            let res = client.evaluate_intent(&intent, &policy_digest).await;
+            let res = client
+                .evaluate_intent(
+                    &intent,
+                    &policy_digest,
+                    arkhe_jules_core::GatePhase::PreDispatch,
+                )
+                .await;
             (req_start.elapsed(), is_adversarial, intent, res)
         }));
     }
@@ -521,7 +575,13 @@ async fn concurrent_max_prompt_uds_evaluations_never_timeout_in_debug() {
         let intent = build_intent(&prompt, seed.as_bytes());
         handles.push(tokio::spawn(async move {
             let req_start = Instant::now();
-            let res = client.evaluate_intent(&intent, &policy_digest).await;
+            let res = client
+                .evaluate_intent(
+                    &intent,
+                    &policy_digest,
+                    arkhe_jules_core::GatePhase::PreDispatch,
+                )
+                .await;
             (idx, req_start.elapsed(), intent, res)
         }));
     }
@@ -684,6 +744,7 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
         .evaluate_raw_request(&SidecarEvalRequest {
             intent: benign_write.clone(),
             policy_digest,
+            phase: GatePhase::PreDispatch,
             authority_token: Some(write_token.clone()),
             required_capability: Some("repo_write".into()),
             requested_stage: None,
@@ -708,6 +769,7 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
         .evaluate_raw_request(&SidecarEvalRequest {
             intent: benign_write,
             policy_digest,
+            phase: GatePhase::PreDispatch,
             authority_token: Some(write_token),
             required_capability: Some("repo_write".into()),
             requested_stage: None,
@@ -729,6 +791,7 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
         .evaluate_raw_request(&SidecarEvalRequest {
             intent: benign_audit.clone(),
             policy_digest,
+            phase: GatePhase::PreDispatch,
             authority_token: Some(audit_token.clone()),
             required_capability: Some("read_only_audit".into()),
             requested_stage: None,
@@ -746,6 +809,7 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
         .evaluate_raw_request(&SidecarEvalRequest {
             intent: benign_audit.clone(),
             policy_digest,
+            phase: GatePhase::PreDispatch,
             authority_token: Some(audit_token.clone()),
             required_capability: Some("read_only_audit".into()),
             requested_stage: Some(GraduatedStage::SandboxHold),
@@ -768,6 +832,7 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
         .evaluate_raw_request(&SidecarEvalRequest {
             intent: benign_audit.clone(),
             policy_digest,
+            phase: GatePhase::PreDispatch,
             authority_token: Some(audit_token.clone()),
             required_capability: Some("read_only_audit".into()),
             requested_stage: Some(GraduatedStage::Throttled),
@@ -783,6 +848,7 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
         .evaluate_raw_request(&SidecarEvalRequest {
             intent: benign_audit,
             policy_digest,
+            phase: GatePhase::PreDispatch,
             authority_token: Some(audit_token),
             required_capability: Some("read_only_audit".into()),
             requested_stage: Some(GraduatedStage::SandboxHold),

@@ -101,6 +101,7 @@ impl AsyncSafetyPlane for StubSafetyPlane {
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
+        phase: arkhe_jules_core::GatePhase,
     ) -> Result<SafetyClearance, ContainmentRejection> {
         let now = Timestamp::now();
         let mut clearance = SafetyClearance {
@@ -108,6 +109,7 @@ impl AsyncSafetyPlane for StubSafetyPlane {
             parameters_digest: intent.parameters_digest(),
             policy_digest: *policy_digest,
             model_weights_hash: default_model_weights_hash(),
+            phase,
             issued_at: now,
             expires_at: Timestamp::from_secs(now.0 + 60),
             signer_key_id: "safety-plane-l10".into(),
