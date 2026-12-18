@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use arkhe_jules_core::{
-    ApprovalSubmission, ContentHash, DaemonRequest, DaemonResponse, PromoteRequest,
+    ApprovalSubmission, ContentHash, DaemonRequest, DaemonResponse, HealthStatus, PromoteRequest,
     ReconcileOutcome, RunSessionRequest, RunSessionResult, DEFAULT_DAEMON_SOCKET_PATH,
     MAX_IPC_FRAME_BYTES,
 };
@@ -68,6 +68,16 @@ enum Cmd {
     Mmr {
         #[arg(long, value_delimiter = ',')]
         hashes: Vec<String>,
+    },
+    /// Consulta a prontidão e o estado operacional do arkhe-jules-daemon via socket Unix.
+    #[command(visible_alias = "status")]
+    Health {
+        /// Caminho do socket Unix do arkhe-jules-daemon (ou ARKHE_JULES_SOCKET).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Emite o relatório de saúde estruturado em JSON.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -212,6 +222,42 @@ async fn execute_reconcile_via_daemon(socket_path: &Path) -> Result<Vec<Reconcil
     }
 }
 
+async fn execute_health_via_daemon(socket_path: &Path) -> Result<HealthStatus> {
+    match send_daemon_request(socket_path, &DaemonRequest::Health).await? {
+        DaemonResponse::Health(status) => Ok(status),
+        DaemonResponse::Error { code, message } => {
+            anyhow::bail!("arkhe-jules-daemon rejeitou a consulta de saúde [{code}]: {message}");
+        }
+        other => {
+            anyhow::bail!("resposta inesperada do arkhe-jules-daemon: {other:?}");
+        }
+    }
+}
+
+fn format_health_human(status: &HealthStatus) -> String {
+    let estado = if status.ready {
+        "pronto"
+    } else {
+        "indisponível"
+    };
+    let encerrando = if status.shutting_down { "sim" } else { "não" };
+    format!(
+        "arkhe-jules-daemon: {estado}\n\
+         ready: {}\n\
+         shutting_down: {} ({encerrando})\n\
+         journal_mode: {}\n\
+         trust_root_digest: {}\n\
+         active_requests: {}\n\
+         pending_reconciliation_count: {}",
+        status.ready,
+        status.shutting_down,
+        status.journal_mode,
+        status.trust_root_digest,
+        status.active_requests,
+        status.pending_reconciliation_count,
+    )
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -264,6 +310,21 @@ async fn main() -> Result<()> {
                 m.append(ContentHash(arr));
             }
             println!("{}", m.root());
+        }
+        Cmd::Health { socket, json } => {
+            let socket_path = resolve_socket_path(socket);
+            let status = execute_health_via_daemon(&socket_path).await?;
+            let rendered = if json {
+                serde_json::to_string_pretty(&status)?
+            } else {
+                format_health_human(&status)
+            };
+            if status.ready {
+                println!("{rendered}");
+            } else {
+                eprintln!("{rendered}");
+                std::process::exit(1);
+            }
         }
     }
     Ok(())
@@ -397,5 +458,65 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("fora do limite permitido"));
+    }
+
+    #[test]
+    fn cli_parses_health_and_status_alias_with_flags() {
+        let health_cli = Cli::try_parse_from([
+            "arkhe-jules",
+            "health",
+            "--socket",
+            "/tmp/daemon.sock",
+            "--json",
+        ])
+        .unwrap();
+        match health_cli.cmd {
+            Cmd::Health { socket, json } => {
+                assert_eq!(socket, Some(PathBuf::from("/tmp/daemon.sock")));
+                assert!(json);
+            }
+            _ => panic!("esperava Cmd::Health"),
+        }
+
+        let status_cli = Cli::try_parse_from(["arkhe-jules", "status"]).unwrap();
+        match status_cli.cmd {
+            Cmd::Health { socket, json } => {
+                assert_eq!(socket, None);
+                assert!(!json);
+            }
+            _ => panic!("esperava Cmd::Health via alias status"),
+        }
+    }
+
+    #[test]
+    fn format_health_human_renders_pt_br_summary() {
+        let digest = ContentHash::hash(b"trust-root-v1");
+        let status: HealthStatus = serde_json::from_value(serde_json::json!({
+            "ready": true,
+            "shutting_down": false,
+            "journal_mode": "sqlite_wal",
+            "trust_root_digest": digest,
+            "active_requests": 3,
+            "pending_reconciliation_count": 1,
+            "health": {
+                "service": "arkhe-jules-daemon",
+                "alive": true,
+                "ready": true,
+                "status": "ready",
+                "components": {
+                    "journal": "ready"
+                }
+            }
+        }))
+        .unwrap();
+
+        let rendered = format_health_human(&status);
+        assert!(rendered.contains("arkhe-jules-daemon: pronto"));
+        assert!(rendered.contains("ready: true"));
+        assert!(rendered.contains("shutting_down: false (não)"));
+        assert!(rendered.contains("journal_mode: sqlite_wal"));
+        assert!(rendered.contains(&format!("trust_root_digest: {digest}")));
+        assert!(rendered.contains("active_requests: 3"));
+        assert!(rendered.contains("pending_reconciliation_count: 1"));
     }
 }
