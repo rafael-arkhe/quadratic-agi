@@ -51,10 +51,16 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
 
         registry = AgiN1ABIRegistry()
         hashes = registry.verify_stage_contracts()
-        self.assertIn("AgiN1GateFacade", hashes)
-        self.assertIn("SafetyPlane", hashes)
-        self.assertIn("ModelRegistry", hashes)
-        self.assertIn("N1EpisodeAnchor", hashes)
+        self.assertEqual(
+            set(hashes.keys()),
+            {"AgiN1GateFacade", "ModelRegistry", "N1EpisodeAnchor", "SafetyPlane"},
+        )
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(registry.get("AgiN1ActionGate").name, "AgiN1GateFacade")
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(registry.get("ModelVersionRegistry").name, "ModelRegistry")
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(registry.get("AgiN1Stage3SafetyPlane").name, "SafetyPlane")
 
     def test_m6_compliance_matrix_and_audit_export(self) -> None:
         report = validate_m6_compliance()
@@ -322,34 +328,41 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         self.assertTrue(payload["m6_ok"])
 
     def test_independent_verifier_rejects_missing_signature_and_forged_receipt_hash(self) -> None:
-        """Verifica em modo fail-closed rejeição de signature_valid ausente/False e receipt_hash forjado."""
-        script_path = REPO_ROOT / "scripts" / "verify_agi_n1_receipts.py"
-        probe_script = (
+        """Comprova que `verifier.py` falha fechado sem `signature_valid=True` ou com `receipt_hash` forjado/ausente."""
+        probe = (
             "import copy, json, sys; "
             f"sys.path.insert(0, {str(REPO_ROOT / 'packages' / 'agi-n1-stages' / 'src')!r}); "
             f"sys.path.insert(0, {str(REPO_ROOT / 'tools' / 'agievm_verifier' / 'src')!r}); "
-            f"sys.path.insert(0, {str(script_path.parent)!r}); "
-            "import verify_agi_n1_receipts as runner; "
+            f"sys.path.insert(0, {str(REPO_ROOT / 'scripts')!r}); "
             "from agi_n1_stages.verifier import verify_all_stages; "
-            "base = runner.build_reference_bundle(); "
-            "results = {}; "
-            "b_missing = copy.deepcopy(base); "
-            "b_missing['stage0_receipts'][0].pop('signature_valid', None); "
-            "r_missing = verify_all_stages(b_missing); "
-            "results['missing_sig'] = {'passed': r_missing.passed, 'stage0_ok': r_missing.stage0_ok}; "
-            "b_false = copy.deepcopy(base); "
-            "b_false['stage0_receipts'][0]['signature_valid'] = False; "
-            "r_false = verify_all_stages(b_false); "
-            "results['false_sig'] = {'passed': r_false.passed, 'stage0_ok': r_false.stage0_ok}; "
-            "b_forged = copy.deepcopy(base); "
-            "b_forged['stage0_receipts'][0]['receipt_hash'] = '0xdeadbeef'; "
-            "r_forged = verify_all_stages(b_forged); "
-            "results['forged_hash'] = {'passed': r_forged.passed, 'stage0_ok': r_forged.stage0_ok}; "
-            "results['copilot_loaded'] = 'agi_core.copilot' in sys.modules; "
-            "print(json.dumps(results))"
+            "import verify_agi_n1_receipts as ref; "
+            "base = ref.build_reference_bundle(); "
+            "missing_sig = copy.deepcopy(base); "
+            "missing_sig['stage0_receipts'][0].pop('signature_valid', None); "
+            "rep_missing = verify_all_stages(missing_sig); "
+            "false_sig = copy.deepcopy(base); "
+            "false_sig['stage0_receipts'][0]['signature_valid'] = False; "
+            "rep_false = verify_all_stages(false_sig); "
+            "forged_hash = copy.deepcopy(base); "
+            "forged_hash['stage0_receipts'][0]['receipt_hash'] = '0x' + 'ab' * 32; "
+            "rep_forged = verify_all_stages(forged_hash); "
+            "malformed_hash = copy.deepcopy(base); "
+            "malformed_hash['stage0_receipts'][0]['receipt_hash'] = '0xdeadbeef'; "
+            "rep_malformed = verify_all_stages(malformed_hash); "
+            "missing_hash = copy.deepcopy(base); "
+            "missing_hash['stage0_receipts'][0].pop('receipt_hash', None); "
+            "rep_no_hash = verify_all_stages(missing_hash); "
+            "print(json.dumps({"
+            "'missing_sig': {'passed': rep_missing.passed, 'stage0_ok': rep_missing.stage0_ok, 'errors': list(rep_missing.errors)}, "
+            "'false_sig': {'passed': rep_false.passed, 'stage0_ok': rep_false.stage0_ok, 'errors': list(rep_false.errors)}, "
+            "'forged_hash': {'passed': rep_forged.passed, 'stage0_ok': rep_forged.stage0_ok, 'errors': list(rep_forged.errors)}, "
+            "'malformed_hash': {'passed': rep_malformed.passed, 'stage0_ok': rep_malformed.stage0_ok, 'errors': list(rep_malformed.errors)}, "
+            "'missing_hash': {'passed': rep_no_hash.passed, 'stage0_ok': rep_no_hash.stage0_ok, 'errors': list(rep_no_hash.errors)}, "
+            "'copilot_loaded': 'agi_core.copilot' in sys.modules"
+            "}))"
         )
         proc = subprocess.run(
-            [sys.executable, "-c", probe_script],
+            [sys.executable, "-c", probe],
             capture_output=True,
             text=True,
             check=False,
@@ -359,10 +372,145 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         self.assertFalse(res["copilot_loaded"])
         self.assertFalse(res["missing_sig"]["passed"])
         self.assertFalse(res["missing_sig"]["stage0_ok"])
+        self.assertTrue(
+            any("REJECTED_INVALID_SIGNATURE" in e for e in res["missing_sig"]["errors"])
+        )
         self.assertFalse(res["false_sig"]["passed"])
         self.assertFalse(res["false_sig"]["stage0_ok"])
+        self.assertTrue(any("REJECTED_INVALID_SIGNATURE" in e for e in res["false_sig"]["errors"]))
         self.assertFalse(res["forged_hash"]["passed"])
         self.assertFalse(res["forged_hash"]["stage0_ok"])
+        self.assertTrue(any("receipt_hash" in e for e in res["forged_hash"]["errors"]))
+        self.assertFalse(res["malformed_hash"]["passed"])
+        self.assertFalse(res["malformed_hash"]["stage0_ok"])
+        self.assertTrue(any("receipt_hash" in e for e in res["malformed_hash"]["errors"]))
+        self.assertFalse(res["missing_hash"]["passed"])
+        self.assertFalse(res["missing_hash"]["stage0_ok"])
+        self.assertTrue(any("receipt_hash" in e for e in res["missing_hash"]["errors"]))
+
+    def test_stage0_and_standalone_verifier_19_field_hash_parity(self) -> None:
+        """Garante paridade de hash de 19 campos entre `agi_n1_stages.verifier` e `scripts/verify_proposal_receipt.py`."""
+        script_dir = str(REPO_ROOT / "scripts")
+        vectors = [
+            {
+                "chain_id": 31337,
+                "gate_address": "0x1111111111111111111111111111111111111111",
+                "proposal_hash": _h("parity-proposal-1"),
+                "model_id": _h("parity-model-1"),
+                "model_name": "arkhe-agi-n1",
+                "model_version": "1.0.0",
+                "policy_id": _h("parity-policy-1"),
+                "policy_version": "2026.01-stage0",
+                "context_hash": _h("parity-context-1"),
+                "evidence_coverage": 9200,
+                "risk_score": 1800,
+                "safety_approved": True,
+                "safety_reason_code": _h("parity-safety-ok"),
+                "safety_veto_hash": "0x" + "00" * 32,
+                "decision_code_label": "APPROVED",
+                "consent_scope": _h("parity-consent-1"),
+                "pii_commitment": _h("parity-pii-1"),
+                "regulatory_trail_hash": _h("parity-trail-1"),
+                "pinned_model_id": _h("parity-pinned-1"),
+            },
+            {
+                "chain_id": 11155111,
+                "gate_address": "0x2222222222222222222222222222222222222222",
+                "proposal_hash": _h("parity-proposal-2"),
+                "model_id": _h("parity-model-2"),
+                "model_name": "arkhe-agi-n1-stage3",
+                "model_version": "2.1.0",
+                "policy_id": _h("parity-policy-2"),
+                "policy_version": "2026.04-stage3",
+                "context_hash": _h("parity-context-2"),
+                "evidence_coverage": 8100,
+                "risk_score": 9400,
+                "safety_approved": False,
+                "safety_reason_code": _h("parity-safety-veto"),
+                "safety_veto_hash": _h("parity-veto-hash-2"),
+                "decision_code_label": "REJECTED_SAFETY_VETO",
+                "consent_scope": _h("parity-consent-2"),
+                "pii_commitment": _h("parity-pii-2"),
+                "regulatory_trail_hash": _h("parity-trail-2"),
+                "pinned_model_id": _h("parity-pinned-2"),
+            },
+        ]
+
+        # Executa `verify_proposal_receipt.py` em subprocesso isolado (sem `agi_core` em sys.modules).
+        standalone_code = (
+            f"import json, sys; sys.path.insert(0, {script_dir!r}); "
+            "import verify_proposal_receipt as v; "
+            "v.assert_no_copilot_modules_loaded(); "
+            "vecs = json.loads(sys.stdin.read()); "
+            "out = [v.rederive_receipt_hash("
+            "chain_id=x['chain_id'], gate_address=x['gate_address'], "
+            "proposal_hash=x['proposal_hash'], model_id=x['model_id'], "
+            "model_name=x['model_name'], model_version=x['model_version'], "
+            "policy_id=x['policy_id'], policy_version=x['policy_version'], "
+            "context_hash=x['context_hash'], evidence_coverage=x['evidence_coverage'], "
+            "risk_score=x['risk_score'], safety_approved=x['safety_approved'], "
+            "safety_reason_code=x['safety_reason_code'], safety_veto_hash=x['safety_veto_hash'], "
+            "decision_code=v.keccak256_hex(x['decision_code_label'].encode('utf-8')), "
+            "consent_scope=x['consent_scope'], pii_commitment=x['pii_commitment'], "
+            "regulatory_trail_hash=x['regulatory_trail_hash'], pinned_model_id=x['pinned_model_id']"
+            ") for x in vecs]; "
+            "print(json.dumps(out))"
+        )
+        proc_standalone = subprocess.run(
+            [sys.executable, "-c", standalone_code],
+            input=json.dumps(vectors),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc_standalone.returncode,
+            0,
+            msg=f"stdout={proc_standalone.stdout}\nstderr={proc_standalone.stderr}",
+        )
+        standalone_hashes = json.loads(proc_standalone.stdout)
+
+        # Executa `agi_n1_stages.verifier.derive_stage0_receipt_hash` em subprocesso sem `agi_core.copilot`.
+        verifier_code = (
+            "import json, sys; "
+            f"sys.path.insert(0, {str(REPO_ROOT / 'packages' / 'agi-n1-stages' / 'src')!r}); "
+            f"sys.path.insert(0, {str(REPO_ROOT / 'tools' / 'agievm_verifier' / 'src')!r}); "
+            "from agi_n1_stages.verifier import assert_copilot_not_loaded, derive_stage0_receipt_hash; "
+            "assert_copilot_not_loaded(); "
+            "vecs = json.loads(sys.stdin.read()); "
+            "out = [derive_stage0_receipt_hash({"
+            "'chain_id': x['chain_id'], 'gate_address': x['gate_address'], "
+            "'proposal_hash': x['proposal_hash'], 'model_id': x['model_id'], "
+            "'model_name': x['model_name'], 'model_version': x['model_version'], "
+            "'policy_id': x['policy_id'], 'policy_version': x['policy_version'], "
+            "'context_hash': x['context_hash'], 'evidence_coverage': x['evidence_coverage'], "
+            "'risk_score': x['risk_score'], "
+            "'safety_plane_decision': {"
+            "'approved': x['safety_approved'], "
+            "'reason_code': x['safety_reason_code'], "
+            "'veto_hash': x['safety_veto_hash']}, "
+            "'decision_code': x['decision_code_label'], "
+            "'consent_scope': x['consent_scope'], 'pii_commitment': x['pii_commitment'], "
+            "'regulatory_trail_hash': x['regulatory_trail_hash'], "
+            "'pinned_model_id': x['pinned_model_id']}"
+            ") for x in vecs]; "
+            "assert_copilot_not_loaded(); "
+            "print(json.dumps(out))"
+        )
+        proc_verifier = subprocess.run(
+            [sys.executable, "-c", verifier_code],
+            input=json.dumps(vectors),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc_verifier.returncode,
+            0,
+            msg=f"stdout={proc_verifier.stdout}\nstderr={proc_verifier.stderr}",
+        )
+        verifier_hashes = json.loads(proc_verifier.stdout)
+        self.assertEqual(verifier_hashes, standalone_hashes)
 
     def test_verifiers_match_arkhe_chain_golden_vectors(self) -> None:
         """Valida 100% dos golden vectors de 19 campos de arkhe-chain em verifier.py e verify_proposal_receipt.py."""
@@ -530,7 +678,16 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
 
         from agi_n1_stages.orchestrator import N1AdaptiveOrchestrator, N1TicketRequest
         from agi_n1_stages.runtime_client import (
+            MAX_DELEGATED_TOKEN_IAT_SKEW_SECS,
+            MAX_DELEGATED_TOKEN_TTL_SECS,
+            CognitionHandoffRequest,
+            CognitionHandoffResponse,
             HttpRuntimeClient,
+            RuntimeClientError,
+            RuntimeEvidenceEnvelope,
+            RuntimeHandoffRejectedError,
+            _b64url_encode,
+            sign_delegated_runtime_token,
             verify_delegated_runtime_token,
         )
 
@@ -538,6 +695,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         now_ts = 1_760_000_000
         expected_record_hash = "ab" * 32
         captured_requests: list[dict[str, object]] = []
+        handoff_mode = {"kind": "admitted"}
 
         class _MockRuntimeHandler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
@@ -572,14 +730,38 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                 captured_requests.append(
                     {"path": self.path, "actor": claims["tenant_id"], "body": body}
                 )
-                resp = {
-                    "status": "admitted",
+                mode = handoff_mode["kind"]
+                if mode == "quarantined_403":
+                    err_body = {
+                        "code": "CONTAINMENT_QUARANTINED",
+                        "error": "Autorização recusada pelo kernel de contenção.",
+                        "message": "Autorização recusada pelo kernel de contenção.",
+                        "record_hash": expected_record_hash,
+                        "denial_envelope_hash": "cd" * 32,
+                        "reason": "missing telemetry attestation",
+                    }
+                    encoded = json.dumps(err_body).encode("utf-8")
+                    self.send_response(403)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(encoded)))
+                    self.end_headers()
+                    self.wfile.write(encoded)
+                    return
+
+                resp: dict[str, object] = {
                     "record_hash": expected_record_hash,
                     "worker_digest": expected_record_hash,
                     "execution_id": body["execution_id"],
                     "intent_digest": body["input_digest"],
                     "causal_envelopes": [expected_record_hash],
                 }
+                if mode == "admitted":
+                    resp["status"] = "admitted"
+                    resp["containment_decision"] = "ALLOW"
+                elif mode == "quarantined_200":
+                    resp["status"] = "quarantined"
+                    resp["containment_decision"] = "REJECT"
+                # mode == "missing_status" omite propositalmente o campo "status"
                 encoded = json.dumps(resp).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -714,6 +896,137 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             self.assertEqual(rejected.decision_code, "REJECTED_INDETERMINATE")
             self.assertFalse(rejected.can_execute_final_action)
             self.assertTrue(rejected.requires_human_decision)
+
+            # Respostas quarentenadas (HTTP 403, HTTP 200 status="quarantined" e HTTP 200 sem status)
+            # nunca podem ser promovidas para APPROVED.
+            sample_req = CognitionHandoffRequest(
+                module_id="arkhe-agi-n1",
+                module_version="1.0.0",
+                input_digest=ticket.context_hash,
+                output_digest=_h("out-quarantine-check"),
+                evidence_refs=(episodes[0].record_hash, episodes[1].record_hash),
+                execution_id=ticket.ticket_id,
+                confidence_bps=9400,
+            )
+            for mode in ("quarantined_403", "quarantined_200", "missing_status"):
+                handoff_mode["kind"] = mode
+                with self.assertRaises(RuntimeHandoffRejectedError) as exc_ctx:
+                    runtime_client.submit_cognition_handoff(sample_req)
+                self.assertTrue(exc_ctx.exception.quarantined)
+                quarantined_proposal = orchestrator.propose(ticket)
+                self.assertFalse(
+                    quarantined_proposal.approved_for_human_review,
+                    msg=f"modo {mode} não pode aprovar proposta",
+                )
+                self.assertEqual(
+                    quarantined_proposal.decision_code,
+                    "REJECTED_QUARANTINED",
+                    msg=f"modo {mode} deve resultar em REJECTED_QUARANTINED",
+                )
+                self.assertFalse(quarantined_proposal.can_execute_final_action)
+                self.assertTrue(quarantined_proposal.requires_human_decision)
+
+            # Defesa em profundidade: porta customizada devolvendo CognitionHandoffResponse(status="quarantined")
+            class _QuarantinedStubPort:
+                def submit_cognition_handoff(
+                    self,
+                    request: CognitionHandoffRequest,
+                    *,
+                    actor: str | None = None,
+                ) -> CognitionHandoffResponse:
+                    return CognitionHandoffResponse(
+                        status="quarantined",
+                        record_hash=expected_record_hash,
+                        worker_digest=expected_record_hash,
+                        execution_id=request.execution_id,
+                    )
+
+                def get_evidence(
+                    self,
+                    digest: str,
+                    *,
+                    actor: str | None = None,
+                ) -> RuntimeEvidenceEnvelope:
+                    return RuntimeEvidenceEnvelope(record_hash=digest, kind="containment-denial")
+
+            stub_orchestrator = N1AdaptiveOrchestrator(
+                episodic_reader=reader,
+                safety_plane=guard,
+                model_registry=registry,
+                runtime_client=_QuarantinedStubPort(),
+            )
+            stub_proposal = stub_orchestrator.propose(ticket)
+            self.assertFalse(stub_proposal.approved_for_human_review)
+            self.assertEqual(stub_proposal.decision_code, "REJECTED_QUARANTINED")
+            self.assertFalse(stub_proposal.can_execute_final_action)
+
+            # Validação estrita de claims em verify_delegated_runtime_token()
+            import hmac as _hmac
+
+            def _sign_raw_claims(raw_claims: dict[str, object]) -> str:
+                payload_b64 = _b64url_encode(
+                    json.dumps(raw_claims, separators=(",", ":"), sort_keys=True).encode("utf-8")
+                )
+                signing_input = f"v1.{payload_b64}"
+                sig = _hmac.new(
+                    delegation_key, signing_input.encode("ascii"), hashlib.sha256
+                ).digest()
+                return f"{signing_input}.{_b64url_encode(sig)}"
+
+            fixed_now = now_ts + 100
+            signed_valid_tok = sign_delegated_runtime_token(
+                tenant_id="n1-copilot-tenant",
+                signing_key=delegation_key,
+                issuer="quadratic-agi-n1",
+                scope="work:submit evidence:read",
+                ttl_secs=60,
+                now_unix=fixed_now,
+            )
+            verified_signed = verify_delegated_runtime_token(
+                signed_valid_tok, delegation_key, now_unix=fixed_now + 10
+            )
+            self.assertEqual(verified_signed["tenant_id"], "n1-copilot-tenant")
+
+            base_claims: dict[str, object] = {
+                "tenant_id": "n1-copilot-tenant",
+                "iss": "quadratic-agi-n1",
+                "aud": "arkhe-runtime",
+                "scope": "work:submit evidence:read",
+                "iat": now_ts - 5,
+                "exp": now_ts + 60,
+                "jti": "jti-valid-001",
+            }
+            valid_tok = _sign_raw_claims(base_claims)
+            verified = verify_delegated_runtime_token(valid_tok, delegation_key, now_unix=now_ts)
+            self.assertEqual(verified["jti"], "jti-valid-001")
+
+            invalid_cases: list[tuple[str, dict[str, object]]] = [
+                ("iss vazio", {**base_claims, "iss": "   "}),
+                ("jti vazio", {**base_claims, "jti": "   "}),
+                ("scope vazio", {**base_claims, "scope": " \t "}),
+                (
+                    "TTL excedido (>300s)",
+                    {
+                        **base_claims,
+                        "iat": now_ts,
+                        "exp": now_ts + MAX_DELEGATED_TOKEN_TTL_SECS + 1,
+                    },
+                ),
+                (
+                    "iat no futuro acima do clock skew",
+                    {
+                        **base_claims,
+                        "iat": now_ts + MAX_DELEGATED_TOKEN_IAT_SKEW_SECS + 1,
+                        "exp": now_ts + MAX_DELEGATED_TOKEN_IAT_SKEW_SECS + 61,
+                    },
+                ),
+            ]
+            for label, bad_claims in invalid_cases:
+                bad_tok = _sign_raw_claims(bad_claims)
+                with self.assertRaises(
+                    RuntimeClientError, msg=f"token com {label} deve ser rejeitado fail-closed"
+                ):
+                    verify_delegated_runtime_token(bad_tok, delegation_key, now_unix=now_ts)
         finally:
             server.shutdown()
             server.server_close()

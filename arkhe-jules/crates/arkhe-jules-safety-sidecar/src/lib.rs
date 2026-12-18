@@ -414,7 +414,6 @@ impl SafetyPlaneSidecar {
             .to_vec();
         SidecarEvalResponse::Rejected(receipt)
     }
-
     /// Evaluates `intent` using schema validation + pinned semantic classifier and
     /// returns either an Ed25519-signed `SafetyClearance`, signed `SafetyRejectionReceipt`,
     /// or `EpistemicHold(ProvisionalPermissionToken)`.

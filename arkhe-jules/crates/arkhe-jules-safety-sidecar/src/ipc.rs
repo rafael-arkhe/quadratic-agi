@@ -459,9 +459,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
-
-        // Com lease_verifier: ausente -> não pronto; válido -> pronto; expirado -> não pronto.
+        // Com lease_verifier obrigatório: ausente -> não pronto; válido -> pronto; expirado -> não pronto.
         let sock = dir.join("lease.sock");
         let lease_path = dir.join("lease.json");
         let lease_key = SigningKey::from_bytes(&[0x42u8; 32]);
@@ -477,6 +475,7 @@ mod tests {
             verifier,
         ));
         let listener = bind_sidecar_unix_listener(&sock).unwrap();
+        let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
         let (trigger, shutdown) = ShutdownToken::pair();
         let server = tokio::spawn(run_sidecar_unix_server_with_shutdown(
             listener,

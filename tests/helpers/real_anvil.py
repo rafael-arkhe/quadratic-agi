@@ -1,7 +1,7 @@
-"""Fixture e harness determinístico para subir Anvil real e implantar `arkhe-chain/contracts/agi-n1`.
+"""Fixture e harness determinístico para subir Anvil real e implantar contratos canônicos de `arkhe-chain`.
 
 Consome exclusivamente artefatos compilados de `rafael-arkhe/arkhe-chain` (sem duplicar
-contratos Solidity em `quadratic-agi`) e implanta via JSON-RPC os contratos canônicos:
+contratos Solidity em `quadratic-agi`) e implanta via JSON-RPC a pilha canônica AGIEVM/AGI-N1:
 - `ECDSAVerifier`
 - `AegisPolicyRegistry`
 - `ModelRegistry`
@@ -134,7 +134,7 @@ def _find_binary(name: str) -> str:
 
 
 def resolve_arkhe_chain_dir() -> Path:
-    """Resolve o diretório local de `rafael-arkhe/arkhe-chain` com contratos AGI-N1."""
+    """Resolve o diretório local de `rafael-arkhe/arkhe-chain` com contratos canônicos AGIEVM/AGI-N1."""
     env_dir = os.environ.get("ARKHE_CHAIN_DIR")
     candidates: list[Path] = []
     if env_dir:
@@ -147,7 +147,7 @@ def resolve_arkhe_chain_dir() -> Path:
         ]
     )
     for candidate in candidates:
-        if (candidate / "contracts" / "agi-n1" / "foundry.toml").is_file():
+        if (candidate / "contracts" / "agievm" / "foundry.toml").is_file():
             return candidate
     raise FileNotFoundError(
         "Repositório `arkhe-chain` não encontrado. Defina ARKHE_CHAIN_DIR apontando para o checkout pinado."
@@ -166,9 +166,9 @@ def _load_bytecode(out_dir: Path, sol_file: str, contract_name: str) -> str:
 
 
 def ensure_agi_n1_artifacts(arkhe_chain_dir: Path, *, include_anchor: bool = False) -> Path:
-    """Garante que os artefatos compilados canônicos de `contracts/agi-n1/out` existam."""
-    agi_n1_dir = arkhe_chain_dir / "contracts" / "agi-n1"
-    out_dir = agi_n1_dir / "out"
+    """Garante que os artefatos compilados canônicos de `contracts/agievm/out` existam."""
+    agievm_dir = arkhe_chain_dir / "contracts" / "agievm"
+    out_dir = agievm_dir / "out"
     required = [
         ("ECDSAVerifier.sol", "ECDSAVerifier"),
         ("AegisPolicyRegistry.sol", "AegisPolicyRegistry"),
@@ -189,7 +189,7 @@ def ensure_agi_n1_artifacts(arkhe_chain_dir: Path, *, include_anchor: bool = Fal
     forge_bin = _find_binary("forge")
     subprocess.run(
         [forge_bin, "build"],
-        cwd=agi_n1_dir,
+        cwd=agievm_dir,
         check=True,
         capture_output=True,
         text=True,
@@ -304,7 +304,7 @@ def record_signed_safety_veto(
 
 @dataclass(frozen=True)
 class RealAnvilEnvironment:
-    """Instância real de Anvil com contratos AGI-N1 canônicos de `arkhe-chain` implantados."""
+    """Instância real de Anvil com contratos AGIEVM/AGI-N1 canônicos de `arkhe-chain` implantados."""
 
     rpc_url: str
     chain_id: int
@@ -327,7 +327,7 @@ def start_real_anvil_environment(
     arkhe_chain_dir: Path | None = None,
     deploy_worm_graph_anchor: bool = False,
 ) -> Iterator[RealAnvilEnvironment]:
-    """Sobe um processo `anvil` real em porta efêmera e implanta os contratos AGI-N1 canônicos."""
+    """Sobe um processo `anvil` real em porta efêmera e implanta os contratos AGIEVM/AGI-N1 canônicos."""
     anvil_bin = _find_binary("anvil")
     chain_dir = arkhe_chain_dir or resolve_arkhe_chain_dir()
     out_dir = ensure_agi_n1_artifacts(chain_dir, include_anchor=deploy_worm_graph_anchor)
@@ -406,7 +406,6 @@ def start_real_anvil_environment(
                 )
             ).hex(),
         )
-
         model_id = compute_model_id_keccak256(DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION)
 
         # Registra política AEGIS ativa (expiração em +365 dias).
@@ -476,10 +475,10 @@ def start_real_anvil_environment(
         )
 
         # Implanta AgiN1GateFacade principal.
-        gate_bytecode = _load_bytecode(out_dir, "AgiN1GateFacade.sol", "AgiN1GateFacade")
+        facade_bytecode = _load_bytecode(out_dir, "AgiN1GateFacade.sol", "AgiN1GateFacade")
         gate_addr = _deploy(
             rpc_url,
-            gate_bytecode,
+            facade_bytecode,
             encode_tuple(
                 [
                     (False, _enc_address(verifier_addr)),
@@ -502,38 +501,36 @@ def start_real_anvil_environment(
                 + encode_tuple([(False, _enc_address(gate_addr))])
             ).hex(),
         )
-
         signer_pubkey_bytes = bytes.fromhex(ANVIL_ACCOUNT0_ADDRESS[2:])
-        for target_gate in (gate_addr,):
-            _send_tx(
-                rpc_url,
-                to=target_gate,
-                data="0x"
-                + (
-                    _selector("setWriteActionAllowed(bytes32,bool)")
-                    + encode_tuple(
-                        [
-                            (False, _enc_bytes32(keccak256_hex(b"reset_session_token"))),
-                            (False, _enc_bool(True)),
-                        ]
-                    )
-                ).hex(),
-            )
-            _send_tx(
-                rpc_url,
-                to=target_gate,
-                data="0x"
-                + (
-                    _selector("setAuthorizedSigner(bytes32,bytes,bool)")
-                    + encode_tuple(
-                        [
-                            (False, _enc_bytes32(SCHEME_ECDSA_SECP256K1)),
-                            (True, _enc_bytes(signer_pubkey_bytes)),
-                            (False, _enc_bool(True)),
-                        ]
-                    )
-                ).hex(),
-            )
+        _send_tx(
+            rpc_url,
+            to=gate_addr,
+            data="0x"
+            + (
+                _selector("setWriteActionAllowed(bytes32,bool)")
+                + encode_tuple(
+                    [
+                        (False, _enc_bytes32(keccak256_hex(b"reset_session_token"))),
+                        (False, _enc_bool(True)),
+                    ]
+                )
+            ).hex(),
+        )
+        _send_tx(
+            rpc_url,
+            to=gate_addr,
+            data="0x"
+            + (
+                _selector("setAuthorizedSigner(bytes32,bytes,bool)")
+                + encode_tuple(
+                    [
+                        (False, _enc_bytes32(SCHEME_ECDSA_SECP256K1)),
+                        (True, _enc_bytes(signer_pubkey_bytes)),
+                        (False, _enc_bool(True)),
+                    ]
+                )
+            ).hex(),
+        )
 
         worm_graph_anchor_addr: str | None = None
         if deploy_worm_graph_anchor:
@@ -571,12 +568,11 @@ def start_real_anvil_environment(
                     + encode_tuple([(False, _enc_address(worm_graph_anchor_addr))])
                 ).hex(),
             )
-
         # Implanta um segundo AgiN1GateFacade apontando para endereço sem bytecode no SafetyPlane
         # para exercitar a rota fail-closed real `REJECTED_INDETERMINATE`.
         indeterminate_gate_addr = _deploy(
             rpc_url,
-            gate_bytecode,
+            facade_bytecode,
             encode_tuple(
                 [
                     (False, _enc_address(verifier_addr)),

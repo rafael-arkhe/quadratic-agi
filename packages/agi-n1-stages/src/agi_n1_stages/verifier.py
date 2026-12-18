@@ -82,6 +82,12 @@ def assert_copilot_not_loaded() -> None:
     )
 
 
+def derive_stage0_receipt_hash(receipt: dict[str, Any]) -> str:
+    """Re-deriva o `receiptHash` canônico de 19 campos conforme `AgiN1GateFacade._finalize`."""
+    assert_copilot_not_loaded()
+    return rederive_agi_n1_receipt_hash(ReceiptV19Fields.from_receipt_dict(receipt))
+
+
 def _derive_stage0_decision(receipt: dict[str, Any]) -> str:
     """Re-deriva a decisão G1 -> G2 -> G3 -> G4 do Estágio 0 em modo estritamente fail-closed."""
     return derive_stage0_decision_fail_closed(receipt)
@@ -235,7 +241,6 @@ def verify_all_stages(
                 stage0_errors.append(
                     f"Estágio 0: recibo #{idx} divergente (declarado={declared_raw}, re-derivado={derived})"
                 )
-
             raw_hash = rec.get("receipt_hash")
             if not isinstance(raw_hash, str) or not raw_hash:
                 stage0_errors.append(f"Estágio 0: recibo #{idx} sem receipt_hash")

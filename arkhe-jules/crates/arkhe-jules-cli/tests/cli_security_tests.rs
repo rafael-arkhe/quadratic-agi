@@ -1,4 +1,6 @@
-use arkhe_jules_core::{DaemonRequest, DaemonResponse, MAX_IPC_FRAME_BYTES};
+use arkhe_jules_core::{
+    ContentHash, DaemonRequest, DaemonResponse, HealthStatus, MAX_IPC_FRAME_BYTES,
+};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -111,6 +113,8 @@ fn cli_binary_fails_closed_when_daemon_socket_is_unreachable() {
             "--approval-signature",
             &"bb".repeat(64),
         ],
+        vec!["health", "--socket", sock_str],
+        vec!["status", "--socket", sock_str],
     ] {
         let out = Command::new(bin_path())
             .env_remove("JULES_API_KEY")
@@ -120,6 +124,11 @@ fn cli_binary_fails_closed_when_daemon_socket_is_unreachable() {
         assert!(
             !out.status.success(),
             "expected unreachable daemon to fail closed for {args:?}"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "expected no partial stdout on unreachable daemon for {args:?}, got: {}",
+            String::from_utf8_lossy(&out.stdout)
         );
     }
 }
@@ -301,4 +310,148 @@ fn cli_binary_mmr_subcommand_computes_root() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!stdout.trim().is_empty());
+}
+
+fn mock_health_response(
+    ready: bool,
+    shutting_down: bool,
+    trust_root_digest: ContentHash,
+) -> DaemonResponse {
+    let component_status = if ready { "ready" } else { "unavailable" };
+    serde_json::from_value(serde_json::json!({
+        "status": "health",
+        "ready": ready,
+        "shutting_down": shutting_down,
+        "journal_mode": "sqlite_wal",
+        "trust_root_digest": trust_root_digest,
+        "active_requests": 2,
+        "pending_reconciliation_count": 1,
+        "health": {
+            "service": "arkhe-jules-daemon",
+            "alive": true,
+            "ready": ready,
+            "status": component_status,
+            "components": {
+                "journal": component_status,
+                "safety_plane": component_status
+            }
+        }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn cli_binary_health_and_status_probe_daemon_readiness() {
+    let sock_path = unique_temp_path("health.sock");
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let trust_root_digest = ContentHash::hash(b"trust-root-health-test");
+    let trust_root_hex = trust_root_digest.to_hex();
+
+    let server = std::thread::spawn(move || {
+        let responses = vec![
+            mock_health_response(true, false, trust_root_digest),
+            mock_health_response(true, false, trust_root_digest),
+            mock_health_response(false, true, trust_root_digest),
+            mock_health_response(false, true, trust_root_digest),
+            DaemonResponse::Error {
+                code: "journal_error".into(),
+                message: "sqlite locked".into(),
+            },
+        ];
+        let mut received = Vec::with_capacity(responses.len());
+        for resp in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let raw = read_frame(&mut stream);
+            let req: DaemonRequest = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(req, DaemonRequest::Health);
+            received.push(req);
+            write_frame(&mut stream, &serde_json::to_vec(&resp).unwrap());
+        }
+        received
+    });
+
+    let sock_str = sock_path.to_str().unwrap();
+
+    // 1. health --json when ready: true -> exit 0, parsed JSON on stdout
+    let ready_json = Command::new(bin_path())
+        .args(["health", "--socket", sock_str, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ready_json.status.code(),
+        Some(0),
+        "expected exit 0 for ready daemon, stderr: {}",
+        String::from_utf8_lossy(&ready_json.stderr)
+    );
+    assert!(ready_json.stderr.is_empty());
+    let parsed_ready: HealthStatus = serde_json::from_slice(&ready_json.stdout).unwrap();
+    assert!(parsed_ready.ready);
+    assert!(!parsed_ready.shutting_down);
+    assert_eq!(parsed_ready.journal_mode, "sqlite_wal");
+    assert_eq!(parsed_ready.trust_root_digest.to_hex(), trust_root_hex);
+    assert_eq!(parsed_ready.active_requests, 2);
+    assert_eq!(parsed_ready.pending_reconciliation_count, 1);
+
+    // 2. status (human summary) when ready: true -> exit 0, pt-BR summary on stdout
+    let ready_status = Command::new(bin_path())
+        .args(["status", "--socket", sock_str])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ready_status.status.code(),
+        Some(0),
+        "expected exit 0 for status when ready, stderr: {}",
+        String::from_utf8_lossy(&ready_status.stderr)
+    );
+    assert!(ready_status.stderr.is_empty());
+    let ready_stdout = String::from_utf8_lossy(&ready_status.stdout);
+    assert!(ready_stdout.contains("arkhe-jules-daemon: pronto"));
+    assert!(ready_stdout.contains("ready: true"));
+    assert!(ready_stdout.contains("shutting_down: false"));
+    assert!(ready_stdout.contains("journal_mode: sqlite_wal"));
+    assert!(ready_stdout.contains(&trust_root_hex));
+    assert!(ready_stdout.contains("active_requests: 2"));
+    assert!(ready_stdout.contains("pending_reconciliation_count: 1"));
+
+    // 3. health --json when ready: false -> exit 1, full JSON on stderr, empty stdout
+    let unready_json = Command::new(bin_path())
+        .args(["health", "--socket", sock_str, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(unready_json.status.code(), Some(1));
+    assert!(unready_json.stdout.is_empty());
+    let parsed_unready: HealthStatus = serde_json::from_slice(&unready_json.stderr).unwrap();
+    assert!(!parsed_unready.ready);
+    assert!(parsed_unready.shutting_down);
+    assert_eq!(parsed_unready.journal_mode, "sqlite_wal");
+
+    // 4. status when ready: false -> exit 1, pt-BR diagnostic summary on stderr, empty stdout
+    let unready_status = Command::new(bin_path())
+        .args(["status", "--socket", sock_str])
+        .output()
+        .unwrap();
+    assert_eq!(unready_status.status.code(), Some(1));
+    assert!(unready_status.stdout.is_empty());
+    let unready_stderr = String::from_utf8_lossy(&unready_status.stderr);
+    assert!(unready_stderr.contains("arkhe-jules-daemon: indisponível"));
+    assert!(unready_stderr.contains("ready: false"));
+    assert!(unready_stderr.contains("shutting_down: true"));
+
+    // 5. DaemonResponse::Error -> exit 1, pt-BR error on stderr, empty stdout
+    let daemon_err = Command::new(bin_path())
+        .args(["health", "--socket", sock_str, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(daemon_err.status.code(), Some(1));
+    assert!(daemon_err.stdout.is_empty());
+    let err_stderr = String::from_utf8_lossy(&daemon_err.stderr);
+    assert!(
+        err_stderr.contains("journal_error") && err_stderr.contains("sqlite locked"),
+        "expected daemon error diagnostics on stderr, got: {err_stderr}"
+    );
+
+    let received = server.join().unwrap();
+    assert_eq!(received.len(), 5);
+    let _ = std::fs::remove_file(&sock_path);
 }
