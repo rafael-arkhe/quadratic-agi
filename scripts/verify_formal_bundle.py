@@ -7,7 +7,9 @@ tempo de execução, garantindo:
   - integridade SHA-256 do tarball e de todos os arquivos internos declarados;
   - alinhamento de ``max_weight_norm`` (25.0 -> 25_000_000 em ponto fixo 1e6);
   - presença das 10 suítes de vetores canônicos incluindo ``validate_neural_cert``
-    com cobertura dos códigos 0, 1 e 18..22.
+    com cobertura dos códigos 0, 1 e 18..22;
+  - presença e integridade estrutural de ``AcalTau.lean`` (disciplina ``τ``
+    fail-closed, requisito ``n >= 20`` e ausência de ``sorry``/``axiom``/``admit``).
 
 Uso:
     python3 scripts/verify_formal_bundle.py --check
@@ -19,6 +21,7 @@ import argparse
 import hashlib
 import io
 import json
+import re
 import sys
 import tarfile
 from decimal import Decimal
@@ -31,6 +34,16 @@ LOCKFILE_SCHEMA_VERSION = "arkhe-formal-bundle-lock-v1"
 FIXED_POINT_SCALE = 1_000_000
 EXPECTED_MAX_WEIGHT_NORM_FP = 25_000_000
 EXPECTED_NEURAL_CERT_CODES = {0, 1, 18, 19, 20, 21, 22}
+ACAL_TAU_MEMBER = "AcalTau.lean"
+REQUIRED_ACAL_TAU_MARKERS: tuple[str, ...] = (
+    "inductive TauEpistemicStatus",
+    "inductive AcalProvenance",
+    "def validateTau",
+    "def minBaselineSeeds : Nat := 20",
+    "theorem inMemory_confirmado_rejected",
+    "theorem confirmado_requires_hardware_attested",
+    "theorem insufficient_seeds_rejected",
+)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -100,6 +113,81 @@ def load_and_verify_bundle(lock_path: Path) -> dict[str, bytes]:
     return extracted
 
 
+def _strip_lean_comments_and_strings(src: str) -> str:
+    """Remove comentários e literais de string Lean preservando quebras de linha."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    block_depth = 0
+    in_string = False
+    while i < n:
+        if in_string:
+            if src[i] == "\\" and i + 1 < n:
+                if src[i + 1] == "\n":
+                    out.append("\n")
+                i += 2
+                continue
+            if src[i] == '"':
+                in_string = False
+                out.append(" ")
+            elif src[i] == "\n":
+                out.append("\n")
+            i += 1
+            continue
+        if block_depth > 0:
+            if src[i : i + 2] == "/-":
+                block_depth += 1
+                i += 2
+                continue
+            if src[i : i + 2] == "-/":
+                block_depth -= 1
+                i += 2
+                continue
+            if src[i] == "\n":
+                out.append("\n")
+            i += 1
+            continue
+        if src[i : i + 2] == "--":
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if src[i : i + 2] == "/-":
+            block_depth = 1
+            i += 2
+            continue
+        if src[i] == '"':
+            in_string = True
+            out.append(" ")
+            i += 1
+            continue
+        out.append(src[i])
+        i += 1
+    return "".join(out)
+
+
+def verify_acal_tau_module(extracted: dict[str, bytes]) -> str:
+    """Valida a âncora formal `AcalTau.lean` no bundle em modo fail-closed."""
+    if ACAL_TAU_MEMBER not in extracted:
+        raise ValueError(f"FAIL_CLOSED: módulo formal {ACAL_TAU_MEMBER!r} ausente no bundle")
+    raw_bytes = extracted[ACAL_TAU_MEMBER]
+    source = raw_bytes.decode("utf-8")
+    cleaned = _strip_lean_comments_and_strings(source)
+
+    forbidden = re.search(r"\b(sorry|axiom|admit)\b", cleaned)
+    if forbidden:
+        raise ValueError(
+            f"FAIL_CLOSED: palavra-chave proibida em {ACAL_TAU_MEMBER}: {forbidden.group(1)!r}"
+        )
+
+    for marker in REQUIRED_ACAL_TAU_MARKERS:
+        if marker not in cleaned:
+            raise ValueError(
+                f"FAIL_CLOSED: declaração obrigatória ausente em {ACAL_TAU_MEMBER}: {marker!r}"
+            )
+
+    return _sha256_bytes(raw_bytes)
+
+
 def verify_bundle_contents(extracted: dict[str, bytes]) -> dict[str, Any]:
     """Valida parâmetros e vetores canônicos extraídos do bundle verificado."""
     params = json.loads(extracted["agi_params.json"].decode("utf-8"), parse_float=Decimal)
@@ -123,10 +211,13 @@ def verify_bundle_contents(extracted: dict[str, bytes]) -> dict[str, Any]:
             f"FAIL_CLOSED: códigos ausentes em validate_neural_cert: {sorted(missing_codes)}"
         )
 
+    acal_tau_sha256 = verify_acal_tau_module(extracted)
+
     return {
         "max_weight_norm_fp": max_weight_norm_fp,
         "vector_suites": len(vectors),
         "neural_cert_codes": sorted(covered_codes),
+        "acal_tau_sha256": acal_tau_sha256,
     }
 
 
@@ -153,7 +244,8 @@ def main(argv: list[str] | None = None) -> int:
         f"ok: bundle formal verificado ({args.lockfile.name}) — "
         f"max_weight_norm_fp={summary['max_weight_norm_fp']}, "
         f"suítes={summary['vector_suites']}, "
-        f"neural_cert_codes={summary['neural_cert_codes']}"
+        f"neural_cert_codes={summary['neural_cert_codes']}, "
+        f"acal_tau_sha256={summary['acal_tau_sha256'][:12]}"
     )
     return 0
 
