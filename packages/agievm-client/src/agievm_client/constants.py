@@ -71,6 +71,37 @@ class ReasonCodes:
     SCHEME_ED25519: bytes = _keccak_str("ED25519")
 
 
+_REASON_CODE_NAMES: dict[bytes, str] = {
+    value: name
+    for name, value in vars(ReasonCodes).items()
+    if not name.startswith("_") and isinstance(value, bytes)
+}
+
+
+def decode_reason_code(reason_code: bytes | str) -> str:
+    """Decodifica um hash `bytes32` de `ReasonCodes` para o nome simbólico legível."""
+    if isinstance(reason_code, (bytes, bytearray)):
+        raw = bytes(reason_code)
+    elif isinstance(reason_code, str):
+        cleaned = reason_code.strip()
+        if cleaned.startswith(("0x", "0X")):
+            cleaned = cleaned[2:]
+        try:
+            raw = bytes.fromhex(cleaned)
+        except ValueError as exc:
+            raise ValueError(f"reason_code hexadecimal inválido: {reason_code!r}") from exc
+    else:
+        raise ValueError(f"Tipo inválido para reason_code: {type(reason_code).__name__}")
+
+    if len(raw) != 32:
+        raise ValueError(f"reason_code deve ter exatamente 32 bytes (obtido {len(raw)})")
+
+    known = _REASON_CODE_NAMES.get(raw)
+    if known is not None:
+        return known
+    return f"UNKNOWN(0x{raw.hex()})"
+
+
 DEFAULT_GATE_VERSION: bytes = _keccak_str("agievm-stage3-v1.0.0")
 DEFAULT_POLICY_ID: bytes = _keccak_str("policy-stage3-default")
 DEFAULT_MODEL_ID: bytes = _keccak_str("chatevm-mock-v0")

@@ -159,14 +159,16 @@ impl ReconciliationCommitProof {
 /// Prova selada de capacidade emitida exclusivamente por `ContainmentGate::authorize_promotion`
 /// autorizando uma promoção pós-revisão `AwaitingReview -> Completed` no journal.
 ///
-/// Campos privados impedem chamadores externos de forjar uma prova sem passar por
-/// `ContainmentGate`.
+/// Campos privados impedem chamadores externos de forjar uma prova ou adulterar o payload
+/// serializado de `Evidence::SafetyClearance` sem passar por `ContainmentGate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewPromotionProof {
     operation_id: ContentHash,
     lease_token: LeaseToken,
     policy_digest: ContentHash,
     promotion_clearance_hash: ContentHash,
+    promotion_clearance_payload: Vec<u8>,
+    promotion_approval_hash: ContentHash,
 }
 
 impl ReviewPromotionProof {
@@ -186,18 +188,30 @@ impl ReviewPromotionProof {
         self.promotion_clearance_hash
     }
 
+    pub fn promotion_clearance_payload(&self) -> &[u8] {
+        &self.promotion_clearance_payload
+    }
+
+    pub fn promotion_approval_hash(&self) -> ContentHash {
+        self.promotion_approval_hash
+    }
+
     #[cfg(any(test, feature = "test-utils"))]
     pub fn for_test(
         operation_id: ContentHash,
         lease_token: LeaseToken,
         policy_digest: ContentHash,
         promotion_clearance_hash: ContentHash,
+        promotion_clearance_payload: Vec<u8>,
+        promotion_approval_hash: ContentHash,
     ) -> Self {
         Self {
             operation_id,
             lease_token,
             policy_digest,
             promotion_clearance_hash,
+            promotion_clearance_payload,
+            promotion_approval_hash,
         }
     }
 }
@@ -244,12 +258,16 @@ pub mod __containment_internal {
         lease_token: LeaseToken,
         policy_digest: ContentHash,
         promotion_clearance_hash: ContentHash,
+        promotion_clearance_payload: Vec<u8>,
+        promotion_approval_hash: ContentHash,
     ) -> ReviewPromotionProof {
         ReviewPromotionProof {
             operation_id,
             lease_token,
             policy_digest,
             promotion_clearance_hash,
+            promotion_clearance_payload,
+            promotion_approval_hash,
         }
     }
 }
@@ -794,6 +812,11 @@ fn promote_to_completed_in_map(
     if proof.operation_id() != operation_id {
         return Err(JournalError::LeaseMismatch { operation_id });
     }
+    if proof.promotion_clearance_payload().is_empty() {
+        return Err(JournalError::Serialization(
+            "promotion clearance payload must be non-empty".into(),
+        ));
+    }
     let promotion_clearance_hash = proof.promotion_clearance_hash();
     if promotion_clearance_hash == ContentHash::ZERO {
         return Err(JournalError::SafetyClearanceMismatch {
@@ -801,6 +824,11 @@ fn promote_to_completed_in_map(
             expected: ContentHash::ZERO,
             found: ContentHash::ZERO,
         });
+    }
+    if proof.promotion_approval_hash() == ContentHash::ZERO {
+        return Err(JournalError::Serialization(
+            "promotion approval hash must be non-zero".into(),
+        ));
     }
     let entry = map
         .get_mut(&operation_id)
@@ -822,6 +850,13 @@ fn promote_to_completed_in_map(
             operation_id,
             expected: expected_policy_digest,
             found: entry.policy_digest.unwrap_or(ContentHash::ZERO),
+        });
+    }
+    if entry.safety_clearance_hash == Some(promotion_clearance_hash) {
+        return Err(JournalError::SafetyClearanceMismatch {
+            operation_id,
+            expected: promotion_clearance_hash,
+            found: promotion_clearance_hash,
         });
     }
     entry.status = Status::Completed;
@@ -2507,12 +2542,21 @@ mod tests {
             .record_session(op, &proof, "sessions/promote-1", None)
             .unwrap();
 
-        let promo_proof =
-            ReviewPromotionProof::for_test(op, lease.clone(), test_policy(), test_clearance());
+        let promo_clearance = ContentHash::hash(b"promo-clearance-file-1");
+        let promo_payload = br#"{"SafetyClearance":{"phase":"promotion"}}"#.to_vec();
+        let promo_approval = ContentHash::hash(b"promo-approval-file-1");
+        let valid_promo_proof = ReviewPromotionProof::for_test(
+            op,
+            lease.clone(),
+            test_policy(),
+            promo_clearance,
+            promo_payload.clone(),
+            promo_approval,
+        );
 
         // Cannot promote while InFlight.
         let err = journal
-            .promote_to_completed(op, &promo_proof, b"bad".to_vec())
+            .promote_to_completed(op, &valid_promo_proof, b"bad".to_vec())
             .unwrap_err();
         assert!(matches!(err, JournalError::InvalidTransition { .. }));
 
@@ -2526,59 +2570,95 @@ mod tests {
             Some(Status::AwaitingReview)
         );
 
-        // Rejeita operation_id, lease_id, policy_digest ou clearance hash inválidos.
+        // Rejects wrong operation_id (LeaseMismatch).
         let wrong_op_proof = ReviewPromotionProof::for_test(
             ContentHash::hash(b"other-op"),
             lease.clone(),
             test_policy(),
-            test_clearance(),
+            promo_clearance,
+            promo_payload.clone(),
+            promo_approval,
         );
         assert!(matches!(
-            journal.promote_to_completed(op, &wrong_op_proof, b"bad".to_vec()),
+            journal.promote_to_completed(op, &wrong_op_proof, b"bad-op".to_vec()),
             Err(JournalError::LeaseMismatch { .. })
         ));
+
+        // Rejects wrong lease token (LeaseMismatch).
         let wrong_lease_proof = ReviewPromotionProof::for_test(
             op,
-            test_lease("wrong-lease"),
+            test_lease("lease-other"),
             test_policy(),
-            test_clearance(),
+            promo_clearance,
+            promo_payload.clone(),
+            promo_approval,
         );
         assert!(matches!(
-            journal.promote_to_completed(op, &wrong_lease_proof, b"bad".to_vec()),
+            journal.promote_to_completed(op, &wrong_lease_proof, b"bad-lease".to_vec()),
             Err(JournalError::LeaseMismatch { .. })
         ));
+
+        // Rejects wrong policy digest (PolicyDigestMismatch).
         let wrong_policy_proof = ReviewPromotionProof::for_test(
             op,
             lease.clone(),
-            ContentHash::hash(b"other-policy"),
-            test_clearance(),
+            ContentHash::hash(b"policy-v2"),
+            promo_clearance,
+            promo_payload.clone(),
+            promo_approval,
         );
         assert!(matches!(
-            journal.promote_to_completed(op, &wrong_policy_proof, b"bad".to_vec()),
+            journal.promote_to_completed(op, &wrong_policy_proof, b"bad-policy".to_vec()),
             Err(JournalError::PolicyDigestMismatch { .. })
         ));
-        let zero_clearance_proof =
-            ReviewPromotionProof::for_test(op, lease.clone(), test_policy(), ContentHash::ZERO);
+
+        // Rejects zero clearance hash (SafetyClearanceMismatch).
+        let zero_clearance_proof = ReviewPromotionProof::for_test(
+            op,
+            lease.clone(),
+            test_policy(),
+            ContentHash::ZERO,
+            promo_payload.clone(),
+            promo_approval,
+        );
         assert!(matches!(
-            journal.promote_to_completed(op, &zero_clearance_proof, b"bad".to_vec()),
+            journal.promote_to_completed(op, &zero_clearance_proof, b"bad-zero".to_vec()),
             Err(JournalError::SafetyClearanceMismatch { .. })
         ));
+
+        // Rejects pre-dispatch clearance replay (SafetyClearanceMismatch).
+        let replay_proof = ReviewPromotionProof::for_test(
+            op,
+            lease.clone(),
+            test_policy(),
+            test_clearance(),
+            promo_payload,
+            promo_approval,
+        );
+        assert!(matches!(
+            journal.promote_to_completed(op, &replay_proof, b"replay".to_vec()),
+            Err(JournalError::SafetyClearanceMismatch { .. })
+        ));
+        assert_eq!(
+            journal.get_status(&op).unwrap(),
+            Some(Status::AwaitingReview)
+        );
 
         // Promote to Completed with updated response payload.
         let promoted_payload = br#"{"status":"completed"}"#.to_vec();
         journal
-            .promote_to_completed(op, &promo_proof, promoted_payload.clone())
+            .promote_to_completed(op, &valid_promo_proof, promoted_payload.clone())
             .unwrap();
         assert_eq!(journal.get_status(&op).unwrap(), Some(Status::Completed));
         assert_eq!(journal.get_response(&op).unwrap(), Some(promoted_payload));
 
         // Cannot promote a second time from Completed.
         let err2 = journal
-            .promote_to_completed(op, &promo_proof, b"again".to_vec())
+            .promote_to_completed(op, &valid_promo_proof, b"again".to_vec())
             .unwrap_err();
         assert!(matches!(err2, JournalError::InvalidTransition { .. }));
 
-        // InMemoryJournal também exige ReviewPromotionProof válida.
+        // Paridade em InMemoryJournal: exige ReviewPromotionProof e valida lease, policy e anti-replay.
         let mem = InMemoryJournal::new();
         mem.admit_operation(op, params).unwrap();
         mem.acquire_lease(
@@ -2591,18 +2671,22 @@ mod tests {
             future_expiry(),
         )
         .unwrap();
-        mem.record_session(op, &proof, "sessions/mem-promote-1", None)
+        mem.record_session(op, &proof, "sessions/promote-mem-1", None)
             .unwrap();
         mem.mark_awaiting_review(op, &lease, payload).unwrap();
         assert!(matches!(
-            mem.promote_to_completed(op, &wrong_lease_proof, b"bad".to_vec()),
+            mem.promote_to_completed(op, &wrong_lease_proof, b"bad-lease".to_vec()),
             Err(JournalError::LeaseMismatch { .. })
         ));
         assert!(matches!(
-            mem.promote_to_completed(op, &wrong_policy_proof, b"bad".to_vec()),
+            mem.promote_to_completed(op, &wrong_policy_proof, b"bad-policy".to_vec()),
             Err(JournalError::PolicyDigestMismatch { .. })
         ));
-        mem.promote_to_completed(op, &promo_proof, b"ok".to_vec())
+        assert!(matches!(
+            mem.promote_to_completed(op, &replay_proof, b"replay".to_vec()),
+            Err(JournalError::SafetyClearanceMismatch { .. })
+        ));
+        mem.promote_to_completed(op, &valid_promo_proof, b"ok".to_vec())
             .unwrap();
         assert_eq!(mem.get_status(&op).unwrap(), Some(Status::Completed));
 

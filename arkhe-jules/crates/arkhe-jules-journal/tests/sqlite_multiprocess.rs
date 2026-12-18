@@ -114,35 +114,41 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
     let promo_clearance = promo_clearance_obj.content_hash().unwrap();
     let promo_payload =
         serde_json::to_vec(&serde_json::json!({ "SafetyClearance": promo_clearance_obj })).unwrap();
-    let wrong_promo_proof =
-        ReviewPromotionProof::for_test(op, wrong_lease.clone(), policy, promo_clearance);
-    let ok_promo_proof =
-        ReviewPromotionProof::for_test(op, lease_1.clone(), policy, promo_clearance);
+    let promo_approval = ContentHash::hash(b"promo-approval-mp-1");
+    let wrong_promo_proof = ReviewPromotionProof::for_test(
+        op,
+        wrong_lease.clone(),
+        policy,
+        promo_clearance,
+        promo_payload.clone(),
+        promo_approval,
+    );
+    let tampered_promo_proof = ReviewPromotionProof::for_test(
+        op,
+        lease_1.clone(),
+        policy,
+        promo_clearance,
+        br#"{"SafetyClearance":{"mp":1}}"#.to_vec(),
+        promo_approval,
+    );
+    let ok_promo_proof = ReviewPromotionProof::for_test(
+        op,
+        lease_1.clone(),
+        policy,
+        promo_clearance,
+        promo_payload,
+        promo_approval,
+    );
     assert!(matches!(
-        reopened.promote_to_completed(
-            op,
-            &wrong_promo_proof,
-            &promo_payload,
-            b"{\"promoted\":true}".to_vec()
-        ),
+        reopened.promote_to_completed(op, &wrong_promo_proof, b"{\"promoted\":true}".to_vec()),
         Err(JournalError::LeaseMismatch { .. })
     ));
     assert!(matches!(
-        reopened.promote_to_completed(
-            op,
-            &ok_promo_proof,
-            br#"{"SafetyClearance":{"mp":1}}"#,
-            b"{\"promoted\":true}".to_vec()
-        ),
+        reopened.promote_to_completed(op, &tampered_promo_proof, b"{\"promoted\":true}".to_vec()),
         Err(JournalError::SafetyClearanceMismatch { .. })
     ));
     reopened
-        .promote_to_completed(
-            op,
-            &ok_promo_proof,
-            &promo_payload,
-            b"{\"promoted\":true}".to_vec(),
-        )
+        .promote_to_completed(op, &ok_promo_proof, b"{\"promoted\":true}".to_vec())
         .unwrap();
     assert_eq!(reopened.get_status(&op).unwrap(), Some(Status::Completed));
     assert_eq!(

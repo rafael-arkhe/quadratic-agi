@@ -360,7 +360,8 @@ mod tests {
                     evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
                     evidence_hash: Some(self.approval_hash),
                 }]),
-                GatePhase::PostExecution | GatePhase::Promotion => Ok(vec![]),
+                GatePhase::PostExecution => Ok(vec![]),
+                GatePhase::Promotion => Err(PolicyError::UnmappedIntent),
             }
         }
     }

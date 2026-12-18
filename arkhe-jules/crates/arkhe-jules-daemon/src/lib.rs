@@ -3,6 +3,7 @@
 pub mod ipc;
 pub mod journal_actor;
 pub mod kms;
+pub mod l10_quarantine;
 pub mod policy;
 pub mod safety_plane;
 pub mod service;
@@ -19,6 +20,7 @@ pub use journal_actor::{
     DEFAULT_WRITE_QUEUE_CAPACITY,
 };
 pub use kms::{HttpKmsSigner, KmsTlsConfig};
+pub use l10_quarantine::{read_correlated_audit_log, L10BlockError, L10QuarantineGuard};
 pub use policy::{approval_evidence_hash, promotion_approval_hash, JulesPolicy};
 pub use safety_plane::{
     serve_safety_plane_connection, AsyncSafetyPlane, UnixSafetyPlaneClient,
