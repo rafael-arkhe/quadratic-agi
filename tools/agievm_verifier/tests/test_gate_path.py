@@ -984,11 +984,12 @@ def test_safety_plane_contract_selectors_fake_and_real(
 ) -> None:
     """Teste de contrato parametrizado (passo 3a) validando seletores fake e real no manifesto."""
     verified = verify_pinned_abis()
-    assert len(verified) == 16
+    assert len(verified) == 18
     assert {
         "ActionGate",
         "AegisPolicyRegistry",
         "AgiN1GateFacade",
+        "AutomataDcapQuoteAdapter",
         "Bls12381VerifierAdapter",
         "Bn254Groth16Adapter",
         "IChatModel",
@@ -1000,6 +1001,7 @@ def test_safety_plane_contract_selectors_fake_and_real(
         "PqStarkVerifierAdapter",
         "ProofSchemeRouter",
         "SafetyPlane",
+        "SeamS6AxiomaticCore",
         "Uni7BridgeReceiver",
         "WavsSgxTeeVerifier",
     } == set(verified.keys())
@@ -1058,7 +1060,7 @@ def test_seam_agievm_verifier_stage3_manifest_selectors() -> None:
         == SELECTOR_COMPUTE_REQUEST_V2_MESSAGE_HASH
     )
     assert ACTION_RECEIPT_V2_ANCHORED_TOPIC == keccak256(
-        b"ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32)"
+        b"ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
     )
     for contract_name in (
         "Uni7BridgeReceiver",
@@ -1559,28 +1561,33 @@ def test_s3_mode_offline_mmr_blake3_vectors_and_cli(tmp_path: Path) -> None:
 
 
 def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
-    """Valida verificação S3 contra vetores golden reais de `ActionGate.sol` (`8b2d5d906`, 16 parâmetros / 15 campos)."""
-    # Vetor golden 1 (480 bytes): emitido por ActionGate.sol (8b2d5d906) com dappName="juno.swap.v1"
-    # e dapp_offset=0x1a0 (416), validado externamente via eth_abi + web3.py contra ActionGate.json.
-    golden_topic0 = "0xfac0003f6c61aa8fb7b28dd98d41ff808cfda87955042137fe8361857e34bf02"
-    golden_receipt_hash = "0xf96c384dc2238d0c2370811659a3be52e7cdd7a25d2a0cce3ab6b9ce0cd6ce20"
-    golden_proposal_hash = "0x5c1a814967f80369808b779c5f5e580de09c2f3b177bb312bc8b94a2ecb2bd08"
+    """Valida verificação S3 contra vetores golden reais de `ActionGate.sol` (`9c5f2dd6e`, 18 parâmetros / 15 palavras)."""
+    from agievm_verifier.abi import CANONICAL_CONSTITUTIONAL_ROOT
+
+    # Vetor golden 1 (544 bytes): emitido por ActionGate.sol (9c5f2dd6e) com dappName="juno.swap.v1",
+    # Seam S6 ativo (hash de 17 campos) e dapp_offset=0x1e0 (480), validado externamente via
+    # eth_abi + web3.py contra ActionGate.json canônico.
+    golden_topic0 = "0xe9c2d1fa8be70056873489a2633eb2de32c95a7dedae0aa7ff7c69996e72b3d9"
+    golden_receipt_hash = "0x35790ae7c6cccf1806fffe9fde10b05462b1e6e0d82b9a19fa10ab336bcab841"
+    golden_proposal_hash = "0x06f0addc1dc132b0f0ca300f76ff7a6c098454288d6d30baff3b92762af79e4f"
     golden_model_id = "0xf7b70dcaed300726ed226ff429469b6a086f3382b4f875e793df9730cf1d9e45"
     golden_data = (
         "0x"
         "000000000000000000000000000000000000000000000000000000000000002a"
-        "5bf9900b1aed207f845dd966998662d429d4654e0650e05b477c97c446ebd228"
+        "bc242f83d2a033fc57189ae9ca3f19fef506ed40735e59017b75a74afbb5784c"
         "40c014384969cc61b960c9fab88f62d0b54cd27d68b34e34437f7aa4d1de32d3"
-        "906d6ecfc4d59082df02448803d0d218d89814e41b6a684043850ea0393fe196"
-        "0c4f702148c52cc6ac19442297512643e55fde874c0d2d0c52a97b3adb997d8e"
+        "63d190a2e21bddec9b62de5999ddddf9a7765bf980785cf03297fc484650acd6"
+        "587b6954188a0f953d4494b8cb3c3ed1fb3cc90ae027979da411962d9a0d501e"
         "96eac0935664d19b611cbe212cd7f5eddedcaa2eba334832172d3b2e06dcf8c5"
         "000000000000000000000000000000000000000000000000000000000000000b"
         "0000000000000000000000000000000000000000000000000000000000000001"
-        "00000000000000000000000000000000000000000000000000000000000001a0"
-        "041a8b58c29f83a9969cac072714c7c7ff7bbe7fb4d579d713bfba2d5a611233"
-        "25947c5e2c25ea14c0957dbfd7546f195117eaba848d9c4ac761ed7404e99fb1"
-        "39674fb9c6430dd5f3e7e1a6a17fa52936af962b77a55eb0de005956c64d1e92"
-        "332a59a8796b960e2b08d76d7cb91ddbf0f95dfae156388950a394269600e50d"
+        "00000000000000000000000000000000000000000000000000000000000001e0"
+        "7ca3ac44f20ee824b45fec93f99719f01c0221ae338b627213de198a6751ebec"
+        "897f72e3f475c8190c70885b178c9217c1dfb1f22462b703eef7c061ac084846"
+        "15871e53162fb5e77cda3132b8566f1eab17eb02cbb028bfb25027e1c5b11c4c"
+        "1b1d7a4c58eecded29e9635f6729fd7859de374e5ba24eab5f0cbe4de046a494"
+        "c5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e"
+        "80020bf5fcb49d02c4c5d6d6084ecb16a618b4d903176062e5d798dd9cab7830"
         "000000000000000000000000000000000000000000000000000000000000000c"
         "6a756e6f2e737761702e76310000000000000000000000000000000000000000"
     )
@@ -1594,20 +1601,24 @@ def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
         ],
         "data": golden_data,
     }
+    assert len(hex_to_bytes(golden_data)) == 544
 
-    # Vetor golden 2 (448 bytes): caso de borda dappName="" (13 palavras = 416 + length 0 = 32)
-    empty_dapp_receipt_hash = "0x5ba2d19f493c42c47ea42b4c2b2affcf76677d125dd61ff027c87599a59b528d"
+    # Vetor golden 2 (512 bytes): caso de borda dappName="" e Seam S6 zerado (hash de 15 campos;
+    # 15 palavras = 480 + length 0 = 32)
+    empty_dapp_receipt_hash = "0x6ca7dd631f13dbe70ba838a6d77ecf85525ed234602a9a1798cceeba29aefa03"
     empty_dapp_data = (
         "0x"
         "000000000000000000000000000000000000000000000000000000000000002b"
-        "def30ae0bafae75e1b80ac2ee897caf10de6aba6419c61d52270fd58d6ff4c5f"
+        "f0efc103839e6d8d9d63b525e3a2f92db8c92298418a15804f0b410f8f759fbb"
         "40c014384969cc61b960c9fab88f62d0b54cd27d68b34e34437f7aa4d1de32d3"
-        "906d6ecfc4d59082df02448803d0d218d89814e41b6a684043850ea0393fe196"
-        "0c4f702148c52cc6ac19442297512643e55fde874c0d2d0c52a97b3adb997d8e"
+        "63d190a2e21bddec9b62de5999ddddf9a7765bf980785cf03297fc484650acd6"
+        "587b6954188a0f953d4494b8cb3c3ed1fb3cc90ae027979da411962d9a0d501e"
         "96eac0935664d19b611cbe212cd7f5eddedcaa2eba334832172d3b2e06dcf8c5"
         "0000000000000000000000000000000000000000000000000000000000000000"
         "0000000000000000000000000000000000000000000000000000000000000000"
-        "00000000000000000000000000000000000000000000000000000000000001a0"
+        "00000000000000000000000000000000000000000000000000000000000001e0"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
         "0000000000000000000000000000000000000000000000000000000000000000"
         "0000000000000000000000000000000000000000000000000000000000000000"
         "0000000000000000000000000000000000000000000000000000000000000000"
@@ -1624,18 +1635,19 @@ def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
         ],
         "data": empty_dapp_data,
     }
-    assert len(hex_to_bytes(empty_dapp_data)) == 448
+    assert len(hex_to_bytes(empty_dapp_data)) == 512
 
-    # Rejeição fail-closed de dapp_offset != 416 (ex.: layout legado de 576 bytes)
-    bad_offset_bytes = bytearray(hex_to_bytes(golden_data))
-    bad_offset_bytes[256:288] = encode_uint256(576)
-    bad_offset_log = {
-        "address": GATE_ADDR,
-        "topics": golden_log["topics"],
-        "data": bytes_to_hex(bytes(bad_offset_bytes)),
-    }
-    with pytest.raises(AbiDecodingError, match="Offset ABI inválido"):
-        decode_action_receipt_v2_anchored_log(bad_offset_log)
+    # Rejeição fail-closed de dapp_offset != 480 (ex.: layout legado HTN de 576 bytes ou 416 bytes)
+    for invalid_offset in (416, 576):
+        bad_offset_bytes = bytearray(hex_to_bytes(golden_data))
+        bad_offset_bytes[256:288] = encode_uint256(invalid_offset)
+        bad_offset_log = {
+            "address": GATE_ADDR,
+            "topics": golden_log["topics"],
+            "data": bytes_to_hex(bytes(bad_offset_bytes)),
+        }
+        with pytest.raises(AbiDecodingError, match="Offset ABI inválido"):
+            decode_action_receipt_v2_anchored_log(bad_offset_log)
 
     tx_full = bytes_to_hex(keccak256(b"tx-golden-v2-full"))
     tx_empty = bytes_to_hex(keccak256(b"tx-golden-v2-empty-dapp"))
@@ -1669,11 +1681,14 @@ def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
             prompt=PROMPT,
             nonce=42,
             expected_receipt_hash=golden_receipt_hash,
+            expected_constitutional_root=CANONICAL_CONSTITUTIONAL_ROOT,
+            require_seam_s6=True,
         )
         assert res_full.variant == "v2-15"
         assert isinstance(res_full.event, ActionReceiptV2AnchoredEvent)
         assert res_full.event.dapp_name == "juno.swap.v1"
         assert res_full.event.capability_flags == ((1 << 0) | (1 << 1) | (1 << 3))
+        assert res_full.event.constitutional_root == CANONICAL_CONSTITUTIONAL_ROOT
         assert res_full.computed_receipt_hash == hex_to_bytes(golden_receipt_hash, expected_len=32)
 
         res_empty = verify_stage3_receipt(
@@ -1686,19 +1701,24 @@ def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
         assert res_empty.variant == "v2-15"
         assert isinstance(res_empty.event, ActionReceiptV2AnchoredEvent)
         assert res_empty.event.dapp_name == ""
+        assert res_empty.event.constitutional_root == ZERO_BYTES32
+        assert res_empty.event.quorum_digest == ZERO_BYTES32
         assert res_empty.computed_receipt_hash == hex_to_bytes(
             empty_dapp_receipt_hash, expected_len=32
         )
 
 
 def test_verify_receipt_s6_rejects_hold_or_root_mismatch(tmp_path: Path) -> None:
-    """Valida rejeição fail-closed em WARDEN_HOLD e quando Seam S6 é exigido sobre recibo V2 canônico (16 parâmetros)."""
+    """Valida decodificação de `constitutionalRoot`/`quorumDigest` e rejeição fail-closed em HOLD ou divergência de raiz."""
     from agievm_verifier.abi import CANONICAL_CONSTITUTIONAL_ROOT
 
+    quorum_digest = keccak256(b"quorum-l7-camada0-v1")
+    wrong_root = keccak256(b"wrong-constitutional-root")
     chat_seed = keccak256(b"s6-seed-1")
     reply_hash = keccak256(DEFAULT_REPLY)
 
-    canonical_hash = compute_receipt_hash_v2(
+    # 1. Recibo V2 válido com constitutionalRoot canônico e quorumDigest não-nulo
+    valid_hash = compute_receipt_hash_v2(
         proposal_hash=PROPOSAL_HASH,
         model_id=MODEL_ID,
         nonce=99,
@@ -1707,9 +1727,11 @@ def test_verify_receipt_s6_rejects_hold_or_root_mismatch(tmp_path: Path) -> None
         gate_version=GATE_VERSION,
         policy_id=POLICY_ID,
         signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        constitutional_root=CANONICAL_CONSTITUTIONAL_ROOT,
+        quorum_digest=quorum_digest,
     )
-    canonical_event = ActionReceiptV2AnchoredEvent(
-        receipt_hash=canonical_hash,
+    valid_event = ActionReceiptV2AnchoredEvent(
+        receipt_hash=valid_hash,
         proposal_hash=PROPOSAL_HASH,
         model_id=MODEL_ID,
         nonce=99,
@@ -1725,21 +1747,66 @@ def test_verify_receipt_s6_rejects_hold_or_root_mismatch(tmp_path: Path) -> None
         skill_hash=ZERO_BYTES32,
         proof_scheme_id=ZERO_BYTES32,
         proof_digest=ZERO_BYTES32,
+        constitutional_root=CANONICAL_CONSTITUTIONAL_ROOT,
+        quorum_digest=quorum_digest,
         emitter=GATE_ADDR,
     )
-    canonical_log = encode_action_receipt_v2_anchored_log(canonical_event, GATE_ADDR)
-    tx_v2 = bytes_to_hex(keccak256(b"tx-s6-canonical-v2"))
+    valid_log = encode_action_receipt_v2_anchored_log(valid_event, GATE_ADDR)
+    decoded = decode_action_receipt_v2_anchored_log(valid_log)
+    assert decoded.constitutional_root == CANONICAL_CONSTITUTIONAL_ROOT
+    assert decoded.quorum_digest == quorum_digest
+
+    # 2. Recibo V2 sem âncoras Seam S6 (zeros)
+    zero_s6_hash = compute_receipt_hash_v2(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=100,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    )
+    zero_s6_event = ActionReceiptV2AnchoredEvent(
+        receipt_hash=zero_s6_hash,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=100,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=0,
+        action_type=0,
+        dapp_name="",
+        skill_id=ZERO_BYTES32,
+        skill_hash=ZERO_BYTES32,
+        proof_scheme_id=ZERO_BYTES32,
+        proof_digest=ZERO_BYTES32,
+        emitter=GATE_ADDR,
+    )
+    zero_s6_log = encode_action_receipt_v2_anchored_log(zero_s6_event, GATE_ADDR)
+
+    tx_valid = bytes_to_hex(keccak256(b"tx-s6-valid"))
+    tx_zero = bytes_to_hex(keccak256(b"tx-s6-zero"))
 
     def replay_ok(prompt: bytes, seed: bytes) -> Answer:
         return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
 
     with MockJsonRpcServer(
         tx_receipts={
-            tx_v2: {
-                "transactionHash": tx_v2,
+            tx_valid: {
+                "transactionHash": tx_valid,
                 "blockNumber": "0x40",
                 "status": "0x1",
-                "logs": [canonical_log],
+                "logs": [valid_log],
+            },
+            tx_zero: {
+                "transactionHash": tx_zero,
+                "blockNumber": "0x41",
+                "status": "0x1",
+                "logs": [zero_s6_log],
             },
         },
         models={MODEL_ID: MOCK_MODEL_ADDR},
@@ -1747,46 +1814,57 @@ def test_verify_receipt_s6_rejects_hold_or_root_mismatch(tmp_path: Path) -> None
     ) as rpc_server:
         client = JsonRpcClient(rpc_server.url)
 
-        # Aprova recibo V2 canônico quando Seam S6 não é exigido
-        res_ok = verify_stage3_receipt(client, tx_hash=tx_v2, prompt=PROMPT, nonce=99)
+        # Aprova recibo V2 com Seam S6 canônico válido
+        res_ok = verify_stage3_receipt(
+            client,
+            tx_hash=tx_valid,
+            prompt=PROMPT,
+            nonce=99,
+            expected_constitutional_root=CANONICAL_CONSTITUTIONAL_ROOT,
+            require_seam_s6=True,
+        )
         assert isinstance(res_ok.event, ActionReceiptV2AnchoredEvent)
-        assert res_ok.computed_receipt_hash == canonical_hash
+        assert res_ok.event.constitutional_root == CANONICAL_CONSTITUTIONAL_ROOT
+        assert res_ok.event.quorum_digest == quorum_digest
+        assert res_ok.computed_receipt_hash == valid_hash
 
         # Rejeita fail-closed em WARDEN_HOLD
         with pytest.raises(ReceiptVerificationError, match="WARDEN_HOLD"):
             verify_stage3_receipt(
                 client,
-                tx_hash=tx_v2,
+                tx_hash=tx_valid,
                 prompt=PROMPT,
                 reason_code=ReasonCodes.WARDEN_HOLD,
             )
 
-        # Rejeita fail-closed quando require_seam_s6=True sobre recibo V2 canônico (16 parâmetros)
-        with pytest.raises(ReceiptVerificationError, match="require_seam_s6=True"):
+        # Rejeita fail-closed em divergência de constitutionalRoot
+        with pytest.raises(ReceiptVerificationError, match="Divergência em constitutionalRoot"):
             verify_stage3_receipt(
                 client,
-                tx_hash=tx_v2,
+                tx_hash=tx_valid,
+                prompt=PROMPT,
+                expected_constitutional_root=wrong_root,
+                require_seam_s6=True,
+            )
+
+        # Rejeita fail-closed quando require_seam_s6=True sobre recibo com âncoras zeradas
+        with pytest.raises(ReceiptVerificationError, match="constitutionalRoot nulo"):
+            verify_stage3_receipt(
+                client,
+                tx_hash=tx_zero,
                 prompt=PROMPT,
                 require_seam_s6=True,
             )
 
-        # Rejeita fail-closed quando expected_constitutional_root é informado sobre recibo V2 canônico
-        with pytest.raises(ReceiptVerificationError, match="constitutionalRoot"):
-            verify_stage3_receipt(
-                client,
-                tx_hash=tx_v2,
-                prompt=PROMPT,
-                expected_constitutional_root=CANONICAL_CONSTITUTIONAL_ROOT,
-            )
-
-        # CLI verify_receipt.py falha fechado com --require-seam-s6 contra recibo V2 canônico
-        receipt_file = tmp_path / "s6_canonical_v2.json"
+        # CLI verify_receipt.py aprova recibo V2 válido com --require-seam-s6
+        receipt_file = tmp_path / "s6_valid_v2.json"
         receipt_file.write_text(
             json.dumps(
                 {
-                    "tx_hash": tx_v2,
+                    "tx_hash": tx_valid,
                     "prompt": PROMPT.decode("utf-8"),
                     "nonce": 99,
+                    "expected_constitutional_root": bytes_to_hex(CANONICAL_CONSTITUTIONAL_ROOT),
                 }
             ),
             encoding="utf-8",
@@ -1807,5 +1885,283 @@ def test_verify_receipt_s6_rejects_hold_or_root_mismatch(tmp_path: Path) -> None
             text=True,
             check=False,
         )
-        assert proc.returncode != 0
-        assert "require_seam_s6=True" in proc.stderr
+        assert proc.returncode == 0, proc.stderr
+        cli_out = json.loads(proc.stdout)
+        assert cli_out["verified"] is True
+        assert cli_out["constitutional_root"] == bytes_to_hex(CANONICAL_CONSTITUTIONAL_ROOT)
+        assert cli_out["quorum_digest"] == bytes_to_hex(quorum_digest)
+
+
+def test_agievm_verify_cli_entrypoint_and_structured_exit_codes(tmp_path: Path) -> None:
+    """Teste de integração do consumidor: entrypoint `agievm-verify`, `error_code` e códigos 0/2/3/4."""
+    import shutil
+    import socket
+    import threading
+    import tomllib
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    # 1. Valida registro de [project.scripts] em pyproject.toml
+    pyproject_data = tomllib.loads((VERIFIER_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    scripts = pyproject_data.get("project", {}).get("scripts", {})
+    assert scripts.get("agievm-verify") == "agievm_verifier.cli:main"
+
+    # Resolve executável instalado no ambiente ou fallback para módulo
+    installed_bin = Path(sys.executable).parent / "agievm-verify"
+    if not installed_bin.exists():
+        found = shutil.which("agievm-verify")
+        if found:
+            installed_bin = Path(found)
+    cli_cmd = (
+        [str(installed_bin)]
+        if installed_bin.exists()
+        else [sys.executable, "-m", "agievm_verifier.cli"]
+    )
+
+    # 2. Exit 0: execução fora do diretório do repositório com bundle offline-mmr válido
+    chat_seed = keccak256(b"cli-offline-seed-1")
+    reply_hash = keccak256(DEFAULT_REPLY)
+    receipt_hash = compute_receipt_hash(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=9,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    )
+    leaf0 = hash_mmr_leaf(receipt_hash)
+    leaf1 = hash_mmr_leaf(keccak256(b"cli-other-leaf"))
+    peak0 = hash_mmr_node(leaf0, leaf1)
+    onchain_root = bag_mmr_peaks([peak0])
+    valid_bundle = {
+        "onchain_root": bytes_to_hex(onchain_root),
+        "receipt": {
+            "receipt_hash": bytes_to_hex(receipt_hash),
+            "proposal_hash": bytes_to_hex(PROPOSAL_HASH),
+            "model_id": bytes_to_hex(MODEL_ID),
+            "nonce": 9,
+            "chat_seed": bytes_to_hex(chat_seed),
+            "reply_hash": bytes_to_hex(reply_hash),
+            "gate_version": bytes_to_hex(GATE_VERSION),
+            "policy_id": bytes_to_hex(POLICY_ID),
+            "signature_scheme": bytes_to_hex(ReasonCodes.SCHEME_ECDSA_SECP256K1),
+        },
+        "mmr_proof": {
+            "leaf_digest": bytes_to_hex(receipt_hash),
+            "siblings": [{"hash": bytes_to_hex(leaf1), "side": "right"}],
+            "peaks": [bytes_to_hex(peak0)],
+            "peak_index": 0,
+        },
+    }
+    valid_bundle_file = tmp_path / "valid_bundle.json"
+    valid_bundle_file.write_text(json.dumps(valid_bundle), encoding="utf-8")
+
+    ok_proc = subprocess.run(
+        [*cli_cmd, "--mode", "offline-mmr", "--bundle", str(valid_bundle_file)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stderr
+    assert json.loads(ok_proc.stdout)["verified"] is True
+
+    # 3. Exit 2: CLI_USAGE_ERROR (argumentos faltando ou flag desconhecida)
+    usage_proc = subprocess.run(
+        [*cli_cmd, "--mode", "stage3"],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert usage_proc.returncode == 2
+    usage_err = json.loads(usage_proc.stderr)
+    assert usage_err["verified"] is False
+    assert usage_err["mode"] == "stage3"
+    assert usage_err["error_code"] == "CLI_USAGE_ERROR"
+    assert usage_err["error"]
+
+    # 4. Exit 2: INVALID_RECEIPT_JSON (JSON malformado em --bundle e não-objeto em --receipt)
+    bad_json_file = tmp_path / "broken.json"
+    bad_json_file.write_text("{not-valid-json", encoding="utf-8")
+    bad_json_proc = subprocess.run(
+        [*cli_cmd, "--mode", "offline-mmr", "--bundle", str(bad_json_file)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_json_proc.returncode == 2
+    bad_json_err = json.loads(bad_json_proc.stderr)
+    assert bad_json_err["verified"] is False
+    assert bad_json_err["mode"] == "offline-mmr"
+    assert bad_json_err["error_code"] == "INVALID_RECEIPT_JSON"
+
+    list_json_file = tmp_path / "list_receipt.json"
+    list_json_file.write_text("[1, 2, 3]", encoding="utf-8")
+    list_json_proc = subprocess.run(
+        [
+            *cli_cmd,
+            "--mode",
+            "stage0",
+            "--rpc-url",
+            "http://127.0.0.1:1",
+            "--receipt",
+            str(list_json_file),
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert list_json_proc.returncode == 2
+    list_json_err = json.loads(list_json_proc.stderr)
+    assert list_json_err["verified"] is False
+    assert list_json_err["error_code"] == "INVALID_RECEIPT_JSON"
+
+    # 5. Exit 3: MMR_PROOF_INVALID, RECEIPT_NOT_FOUND, TX_REVERTED, VERIFICATION_MISMATCH
+    bad_mmr_bundle = dict(valid_bundle)
+    bad_mmr_bundle["onchain_root"] = bytes_to_hex(keccak256(b"tampered-root"))
+    bad_mmr_file = tmp_path / "bad_mmr.json"
+    bad_mmr_file.write_text(json.dumps(bad_mmr_bundle), encoding="utf-8")
+    mmr_proc = subprocess.run(
+        [*cli_cmd, "--mode", "offline-mmr", "--bundle", str(bad_mmr_file)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert mmr_proc.returncode == 3
+    mmr_err = json.loads(mmr_proc.stderr)
+    assert mmr_err["verified"] is False
+    assert mmr_err["mode"] == "offline-mmr"
+    assert mmr_err["error_code"] == "MMR_PROOF_INVALID"
+
+    tx_reverted = bytes_to_hex(keccak256(b"cli-tx-reverted"))
+    tx_missing = bytes_to_hex(keccak256(b"cli-tx-missing"))
+    with MockJsonRpcServer(
+        tx_receipts={
+            tx_reverted: {
+                "transactionHash": tx_reverted,
+                "blockNumber": "0x10",
+                "status": "0x0",
+                "logs": [],
+            }
+        },
+        models={MODEL_ID: MOCK_MODEL_ADDR},
+        replay_handler=lambda prompt, seed: Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed),
+    ) as rpc_server:
+        reverted_proc = subprocess.run(
+            [
+                *cli_cmd,
+                "--mode",
+                "stage0",
+                "--rpc-url",
+                rpc_server.url,
+                "--tx-hash",
+                tx_reverted,
+                "--prompt",
+                "hello",
+            ],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert reverted_proc.returncode == 3
+        assert json.loads(reverted_proc.stderr)["error_code"] == "TX_REVERTED"
+
+        missing_proc = subprocess.run(
+            [
+                *cli_cmd,
+                "--mode",
+                "stage0",
+                "--rpc-url",
+                rpc_server.url,
+                "--tx-hash",
+                tx_missing,
+                "--prompt",
+                "hello",
+            ],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert missing_proc.returncode == 3
+        assert json.loads(missing_proc.stderr)["error_code"] == "RECEIPT_NOT_FOUND"
+
+    # 6. Exit 4: RPC_TRANSPORT_ERROR (porta fechada) e RPC_PROTOCOL_ERROR (envelope inválido)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+
+    transport_proc = subprocess.run(
+        [
+            *cli_cmd,
+            "--mode",
+            "stage3",
+            "--rpc-url",
+            f"http://127.0.0.1:{closed_port}",
+            "--tx-hash",
+            tx_missing,
+            "--prompt",
+            "hello",
+            "--timeout",
+            "1.0",
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert transport_proc.returncode == 4
+    transport_err = json.loads(transport_proc.stderr)
+    assert transport_err["verified"] is False
+    assert transport_err["mode"] == "stage3"
+    assert transport_err["error_code"] == "RPC_TRANSPORT_ERROR"
+
+    class _InvalidJsonRpcHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.dumps(
+                {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "upstream err"}}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+    proto_server = HTTPServer(("127.0.0.1", 0), _InvalidJsonRpcHandler)
+    proto_thread = threading.Thread(target=proto_server.serve_forever, daemon=True)
+    proto_thread.start()
+    try:
+        proto_port = proto_server.server_address[1]
+        proto_proc = subprocess.run(
+            [
+                *cli_cmd,
+                "--mode",
+                "stage0",
+                "--rpc-url",
+                f"http://127.0.0.1:{proto_port}",
+                "--tx-hash",
+                tx_missing,
+                "--prompt",
+                "hello",
+            ],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        proto_server.shutdown()
+        proto_server.server_close()
+    assert proto_proc.returncode == 4
+    proto_err = json.loads(proto_proc.stderr)
+    assert proto_err["verified"] is False
+    assert proto_err["error_code"] == "RPC_PROTOCOL_ERROR"

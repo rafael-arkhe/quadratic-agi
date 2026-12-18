@@ -38,6 +38,10 @@ from .rpc import JsonRpcClient
 class ReceiptVerificationError(ValueError):
     """Erro levantado quando a verificação S3 de um recibo AGIEVM falha."""
 
+    def __init__(self, message: str, *, error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
 
 @dataclass(frozen=True)
 class ReceiptVerificationResult:
@@ -59,7 +63,10 @@ def extract_receipt_anchored_event(
     """Localiza e decodifica o evento `ReceiptAnchored` em um recibo de transação JSON-RPC."""
     status = tx_receipt.get("status")
     if status is not None and int(status, 16) != 1:
-        raise ReceiptVerificationError(f"Transação falhou on-chain (status={status!r})")
+        raise ReceiptVerificationError(
+            f"Transação falhou on-chain (status={status!r})",
+            error_code="TX_REVERTED",
+        )
 
     target_gate = gate_address.lower() if gate_address else None
     logs = tx_receipt.get("logs", [])
@@ -97,7 +104,10 @@ def verify_stage0_receipt(
     """Executa a verificação S3 completa: rederiva `chat_seed` e `model_id` e valida `replay()`."""
     tx_receipt = rpc_client.eth_get_transaction_receipt(tx_hash)
     if tx_receipt is None:
-        raise ReceiptVerificationError(f"Recibo de transação não encontrado para {tx_hash}")
+        raise ReceiptVerificationError(
+            f"Recibo de transação não encontrado para {tx_hash}",
+            error_code="RECEIPT_NOT_FOUND",
+        )
 
     event = extract_receipt_anchored_event(tx_receipt, gate_address=gate_address)
     resolved_gate = (gate_address or event.emitter or "").lower()
@@ -239,7 +249,10 @@ def extract_stage3_event(
     """Extrai `ActionReceiptV2Anchored` (V2, 15 campos), `ActionReceiptAnchored` (tipado, 11 campos) ou `ReceiptAnchored` (skill-bound, 10 campos)."""
     status = tx_receipt.get("status")
     if status is not None and int(status, 16) != 1:
-        raise ReceiptVerificationError(f"Transação falhou on-chain (status={status!r})")
+        raise ReceiptVerificationError(
+            f"Transação falhou on-chain (status={status!r})",
+            error_code="TX_REVERTED",
+        )
 
     target_gate = gate_address.lower() if gate_address else None
     logs = tx_receipt.get("logs", [])
@@ -302,14 +315,16 @@ def verify_stage1_receipts(
     )
     if not logs:
         raise ReceiptVerificationError(
-            f"Nenhum log ReceiptAnchored Stage 1 encontrado para {anchor_address}"
+            f"Nenhum log ReceiptAnchored Stage 1 encontrado para {anchor_address}",
+            error_code="RECEIPT_NOT_FOUND",
         )
 
     events = tuple(decode_wormgraph_receipt_log(log) for log in logs)
     ok_chain, chain_errors = verify_wormgraph_receipt_chain(events)
     if not ok_chain:
         raise ReceiptVerificationError(
-            "Falha na cadeia Stage 1 WormGraphReceiptAnchor: " + "; ".join(chain_errors)
+            "Falha na cadeia Stage 1 WormGraphReceiptAnchor: " + "; ".join(chain_errors),
+            error_code="MMR_PROOF_INVALID",
         )
 
     latest = events[-1]
@@ -387,7 +402,10 @@ def verify_stage3_receipt(
 
     tx_receipt = rpc_client.eth_get_transaction_receipt(tx_hash)
     if tx_receipt is None:
-        raise ReceiptVerificationError(f"Recibo de transação não encontrado para {tx_hash}")
+        raise ReceiptVerificationError(
+            f"Recibo de transação não encontrado para {tx_hash}",
+            error_code="RECEIPT_NOT_FOUND",
+        )
 
     variant, event = extract_stage3_event(tx_receipt, gate_address=gate_address)
     resolved_gate = (gate_address or event.emitter or "").lower()
@@ -438,15 +456,30 @@ def verify_stage3_receipt(
                     f"Divergência em skill_hash: esperado {bytes_to_hex(exp_skill_hash)}, "
                     f"ancorado {bytes_to_hex(event.skill_hash)}"
                 )
-        if require_seam_s6:
-            raise ReceiptVerificationError(
-                "Recibo V2 canônico (16 parâmetros) não carrega âncoras Seam S6 "
-                "(constitutionalRoot/quorumDigest); rejeitado fail-closed com require_seam_s6=True"
-            )
+        zero32 = b"\x00" * 32
         if expected_constitutional_root is not None:
+            exp_root = hex_to_bytes(expected_constitutional_root, expected_len=32)
+            if exp_root == zero32:
+                raise ReceiptVerificationError(
+                    "expected_constitutional_root não pode ser zero no Seam S6"
+                )
+            if event.constitutional_root != exp_root:
+                raise ReceiptVerificationError(
+                    f"Divergência em constitutionalRoot (Seam S6): esperado {bytes_to_hex(exp_root)}, "
+                    f"ancorado {bytes_to_hex(event.constitutional_root)}"
+                )
+        if require_seam_s6:
+            if event.constitutional_root == zero32:
+                raise ReceiptVerificationError(
+                    "Recibo rejeitado fail-closed: constitutionalRoot nulo com Seam S6 obrigatório"
+                )
+            if event.quorum_digest == zero32:
+                raise ReceiptVerificationError(
+                    "Recibo rejeitado fail-closed: quorumDigest nulo com Seam S6 obrigatório"
+                )
+        elif event.constitutional_root != zero32 and event.quorum_digest == zero32:
             raise ReceiptVerificationError(
-                "Recibo V2 canônico (16 parâmetros) não carrega constitutionalRoot (Seam S6); "
-                "rejeitado fail-closed"
+                "Recibo rejeitado fail-closed: constitutionalRoot ancorado sem quorumDigest"
             )
         computed_receipt = compute_receipt_hash_v2(
             proposal_hash=event.proposal_hash,
@@ -464,6 +497,8 @@ def verify_stage3_receipt(
             skill_hash=event.skill_hash,
             proof_scheme_id=event.proof_scheme_id,
             proof_digest=event.proof_digest,
+            constitutional_root=event.constitutional_root,
+            quorum_digest=event.quorum_digest,
         )
         if computed_receipt != event.receipt_hash:
             raise ReceiptVerificationError(
@@ -578,7 +613,8 @@ def verify_offline_mmr_bundle(bundle: dict[str, Any]) -> OfflineMmrVerificationR
     ok, errors = verify_anchored_receipt_bundle(bundle)
     if not ok:
         raise ReceiptVerificationError(
-            "Falha na verificação offline AKG-MMR-v2: " + "; ".join(errors)
+            "Falha na verificação offline AKG-MMR-v2: " + "; ".join(errors),
+            error_code="MMR_PROOF_INVALID",
         )
     return OfflineMmrVerificationResult(
         verified=True,

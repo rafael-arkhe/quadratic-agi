@@ -65,8 +65,8 @@ CANONICAL_AXELAR_TRUST_DECLARATION_V1: dict[str, Any] = {
             "denominator": 3,
         },
         "activation_procedure": [
-            "ExecuteMsg::AddAllowedRelayer com o endereço do contrato receptor Axelar GMP",
-            "ExecuteMsg::ConfigureGmpReceiver com enabled=true sem migração de estado",
+            "ExecuteMsg::UpdateAllowedRelayers com o endereço do contrato receptor Axelar GMP",
+            "ExecuteMsg::UpdateAxelarConfig com a configuração da ponte Axelar GMP e declaração de confiança sem migração de estado",
         ],
     },
     "reason_codes": [
@@ -74,6 +74,7 @@ CANONICAL_AXELAR_TRUST_DECLARATION_V1: dict[str, Any] = {
         "REJECTED_RATE_LIMIT_EXCEEDED",
         "REJECTED_UNAUTHORIZED_RELAYER",
         "REJECTED_SPONSOR_EXHAUSTED",
+        "REJECTED_AXELAR_NOT_CONFIGURED",
     ],
 }
 
@@ -152,6 +153,59 @@ def test_canonical_axelar_trust_declaration_rejects_invalid_mutations(mutator: A
     result = validate_trust_declaration(manifest)
     assert result.valid is False
     assert result.reason_code == REJECTED_INVALID_TRUST_DECLARATION
+
+
+def test_onchain_get_trust_declaration_response_passes_validation() -> None:
+    onchain_response: dict[str, Any] = {
+        "trust_declaration": {
+            "validator_set_size": 50,
+            "voting_model": "quadratic_voting",
+            "quorum_numerator": 2,
+            "quorum_denominator": 3,
+            "axelar_chain_id": "axelar-dojo-1",
+        }
+    }
+    result = validate_trust_declaration(onchain_response)
+    assert result.valid is True
+    assert result.reason_code is None
+
+    invalid_payloads: list[dict[str, Any]] = [
+        {"trust_declaration": None},
+        {
+            "trust_declaration": {
+                **onchain_response["trust_declaration"],
+                "validator_set_size": 49,
+            }
+        },
+        {
+            "trust_declaration": {
+                **onchain_response["trust_declaration"],
+                "voting_model": "linear_voting",
+            }
+        },
+        {
+            "trust_declaration": {
+                **onchain_response["trust_declaration"],
+                "quorum_numerator": 1,
+            }
+        },
+        {
+            "trust_declaration": {
+                **onchain_response["trust_declaration"],
+                "quorum_denominator": 2,
+            }
+        },
+        {
+            "trust_declaration": {
+                **onchain_response["trust_declaration"],
+                "axelar_chain_id": "   ",
+            }
+        },
+    ]
+    for bad_payload in invalid_payloads:
+        bad_res = validate_trust_declaration(bad_payload)
+        assert bad_res.valid is False
+        assert bad_res.reason_code == REJECTED_INVALID_TRUST_DECLARATION
 
 
 def test_execute_msg_builders_match_cosmwasm_msg_rs_contract() -> None:

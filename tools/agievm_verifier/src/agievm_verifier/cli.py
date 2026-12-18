@@ -1,0 +1,549 @@
+"""Verificador externo S3 canônico e unificado para recibos AGIEVM (zero-`arkhe`, zero-`web3`).
+
+Suporta 4 modos via `--mode`:
+- `stage0` (padrão): `ActionGate` Stage 0 (`ReceiptAnchored` 8 campos + `IChatModel.replay()`).
+- `stage1`: `WormGraphReceiptAnchor` (`ReceiptAnchored` 6 campos + cadeia `parentHash` + MMR Keccak-256 + `replay()`).
+- `stage3`: `ActionGate` Stage 3 (`executeAction` skill-bound 10 campos, `executeTypedAction` 11 campos ou V2 15 campos + `replay()`).
+- `offline-mmr`: verificação offline de bundle de recibo `ActionGate` + prova de inclusão AKG-MMR-v2 (BLAKE3-256).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, NoReturn
+
+from agievm_verifier.abi import (
+    ActionReceiptAnchoredEvent,
+    ActionReceiptV2AnchoredEvent,
+    bytes_to_hex,
+    hex_to_bytes,
+)
+from agievm_verifier.client import (
+    ReceiptVerificationError,
+    verify_offline_mmr_bundle,
+    verify_stage0_receipt,
+    verify_stage1_receipts,
+    verify_stage3_receipt,
+)
+from agievm_verifier.rpc import JsonRpcClient, JsonRpcError
+
+EXIT_OK: int = 0
+EXIT_CLI_USAGE: int = 2
+EXIT_VERIFICATION_FAILED: int = 3
+EXIT_RPC_ERROR: int = 4
+
+_VALID_MODES: tuple[str, ...] = ("stage0", "stage1", "stage3", "offline-mmr")
+
+
+class VerifierErrorCode(StrEnum):
+    """Códigos de erro determinísticos para automação de CI em `agievm-verify`."""
+
+    CLI_USAGE_ERROR = "CLI_USAGE_ERROR"
+    INVALID_RECEIPT_JSON = "INVALID_RECEIPT_JSON"
+    VERIFICATION_MISMATCH = "VERIFICATION_MISMATCH"
+    RECEIPT_NOT_FOUND = "RECEIPT_NOT_FOUND"
+    TX_REVERTED = "TX_REVERTED"
+    MMR_PROOF_INVALID = "MMR_PROOF_INVALID"
+    RPC_TRANSPORT_ERROR = "RPC_TRANSPORT_ERROR"
+    RPC_PROTOCOL_ERROR = "RPC_PROTOCOL_ERROR"
+
+
+class VerificationError(RuntimeError):
+    """Erro classificado levantado quando a verificação S3 de um recibo AGIEVM falha."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: VerifierErrorCode | str = VerifierErrorCode.VERIFICATION_MISMATCH,
+        exit_code: int = EXIT_VERIFICATION_FAILED,
+    ) -> None:
+        super().__init__(message)
+        self.error_code: str = (
+            error_code.value if isinstance(error_code, VerifierErrorCode) else str(error_code)
+        )
+        self.exit_code: int = int(exit_code)
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """Parser de argumentos que propaga erros de uso como `VerificationError` estruturado."""
+
+    def error(self, message: str) -> NoReturn:
+        raise VerificationError(
+            message,
+            error_code=VerifierErrorCode.CLI_USAGE_ERROR,
+            exit_code=EXIT_CLI_USAGE,
+        )
+
+
+def _extract_mode_from_argv(argv: Sequence[str] | None) -> str:
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    for idx, token in enumerate(tokens):
+        if token == "--mode" and idx + 1 < len(tokens):
+            return tokens[idx + 1]
+        if token.startswith("--mode="):
+            return token.split("=", 1)[1]
+    return "stage0"
+
+
+def _classify_rpc_error(exc: JsonRpcError) -> VerificationError:
+    error_code = (
+        VerifierErrorCode.RPC_TRANSPORT_ERROR
+        if exc.is_transport
+        else VerifierErrorCode.RPC_PROTOCOL_ERROR
+    )
+    return VerificationError(str(exc), error_code=error_code, exit_code=EXIT_RPC_ERROR)
+
+
+def _classify_receipt_error(exc: ReceiptVerificationError) -> VerificationError:
+    code = exc.error_code or VerifierErrorCode.VERIFICATION_MISMATCH
+    return VerificationError(str(exc), error_code=code, exit_code=EXIT_VERIFICATION_FAILED)
+
+
+def _load_json_object(path: Path, *, flag_name: str) -> dict[str, Any]:
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise VerificationError(
+            f"Não foi possível ler {flag_name} ({path}): {exc}",
+            error_code=VerifierErrorCode.CLI_USAGE_ERROR,
+            exit_code=EXIT_CLI_USAGE,
+        ) from exc
+
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise VerificationError(
+            f"JSON inválido em {flag_name} ({path}): {exc}",
+            error_code=VerifierErrorCode.INVALID_RECEIPT_JSON,
+            exit_code=EXIT_CLI_USAGE,
+        ) from exc
+
+    if not isinstance(parsed, dict):
+        raise VerificationError(
+            f"Arquivo {flag_name} deve conter um objeto JSON",
+            error_code=VerifierErrorCode.INVALID_RECEIPT_JSON,
+            exit_code=EXIT_CLI_USAGE,
+        )
+    return parsed
+
+
+def verify_receipt(
+    *,
+    rpc_url: str,
+    tx_hash: str,
+    prompt: bytes,
+    gate_address: str | None = None,
+    model_registry: str | None = None,
+    model_address: str | None = None,
+    nonce: int | None = None,
+    expected_chat_seed: str | bytes | None = None,
+    expected_model_id: str | bytes | None = None,
+    expected_receipt_hash: str | bytes | None = None,
+    block: str | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Compatibilidade Stage 0: rederiva `chat_seed`/`model_id` e valida `replay()`."""
+    rpc_client = JsonRpcClient(rpc_url, timeout=timeout)
+    try:
+        res = verify_stage0_receipt(
+            rpc_client,
+            tx_hash=tx_hash,
+            prompt=prompt,
+            gate_address=gate_address,
+            model_registry_address=model_registry,
+            model_address=model_address,
+            nonce=nonce,
+            expected_chat_seed=expected_chat_seed,
+            expected_model_id=expected_model_id,
+            expected_receipt_hash=expected_receipt_hash,
+            block=block,
+        )
+    except ReceiptVerificationError as exc:
+        raise _classify_receipt_error(exc) from exc
+    except JsonRpcError as exc:
+        raise _classify_rpc_error(exc) from exc
+    except ValueError as exc:
+        raise VerificationError(
+            str(exc),
+            error_code=VerifierErrorCode.VERIFICATION_MISMATCH,
+            exit_code=EXIT_VERIFICATION_FAILED,
+        ) from exc
+
+    return {
+        "verified": True,
+        "mode": "stage0",
+        "tx_hash": res.tx_hash,
+        "block": block or "latest",
+        "gate_address": res.gate_address,
+        "model_address": res.model_address,
+        "model_id": bytes_to_hex(res.event.model_id),
+        "chat_seed": bytes_to_hex(res.event.chat_seed),
+        "receipt_hash": bytes_to_hex(res.event.receipt_hash),
+        "proposal_hash": bytes_to_hex(res.event.proposal_hash),
+        "reply_hash": bytes_to_hex(res.event.reply_hash),
+        "gate_version": bytes_to_hex(res.event.gate_version),
+        "policy_id": bytes_to_hex(res.event.policy_id),
+        "signature_scheme": bytes_to_hex(res.event.signature_scheme),
+        "replay_reply_hex": bytes_to_hex(res.replay_answer.reply),
+        "receipt_hash_rederived": res.computed_receipt_hash is not None,
+    }
+
+
+def _load_prompt(args: argparse.Namespace, receipt_data: dict[str, Any]) -> bytes:
+    try:
+        if args.prompt_hex is not None:
+            return hex_to_bytes(args.prompt_hex)
+        if args.prompt is not None:
+            return args.prompt.encode("utf-8")
+        if "prompt_hex" in receipt_data and receipt_data["prompt_hex"] is not None:
+            return hex_to_bytes(str(receipt_data["prompt_hex"]))
+        if "prompt" in receipt_data and receipt_data["prompt"] is not None:
+            return str(receipt_data["prompt"]).encode("utf-8")
+    except ValueError as exc:
+        raise VerificationError(
+            f"Prompt hexadecimal inválido: {exc}",
+            error_code=VerifierErrorCode.CLI_USAGE_ERROR,
+            exit_code=EXIT_CLI_USAGE,
+        ) from exc
+    raise VerificationError(
+        "Prompt obrigatório via --prompt, --prompt-hex ou arquivo --receipt",
+        error_code=VerifierErrorCode.CLI_USAGE_ERROR,
+        exit_code=EXIT_CLI_USAGE,
+    )
+
+
+def _load_optional_prompt(args: argparse.Namespace, receipt_data: dict[str, Any]) -> bytes | None:
+    try:
+        if args.prompt_hex is not None:
+            return hex_to_bytes(args.prompt_hex)
+        if args.prompt is not None:
+            return args.prompt.encode("utf-8")
+        if "prompt_hex" in receipt_data and receipt_data["prompt_hex"] is not None:
+            return hex_to_bytes(str(receipt_data["prompt_hex"]))
+        if "prompt" in receipt_data and receipt_data["prompt"] is not None:
+            return str(receipt_data["prompt"]).encode("utf-8")
+    except ValueError as exc:
+        raise VerificationError(
+            f"Prompt hexadecimal inválido: {exc}",
+            error_code=VerifierErrorCode.CLI_USAGE_ERROR,
+            exit_code=EXIT_CLI_USAGE,
+        ) from exc
+    return None
+
+
+def _run_stage0(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[str, Any]:
+    if not args.rpc_url:
+        raise VerificationError(
+            "--rpc-url é obrigatório no modo stage0",
+            error_code=VerifierErrorCode.CLI_USAGE_ERROR,
+            exit_code=EXIT_CLI_USAGE,
+        )
+    tx_hash = args.tx_hash or receipt_data.get("tx_hash")
+    if not tx_hash:
+        raise VerificationError(
+            "Informe --tx-hash ou forneça 'tx_hash' em --receipt",
+            error_code=VerifierErrorCode.CLI_USAGE_ERROR,
+            exit_code=EXIT_CLI_USAGE,
+        )
+    prompt_bytes = _load_prompt(args, receipt_data)
+    nonce = args.nonce if args.nonce is not None else receipt_data.get("nonce")
+    return verify_receipt(
+        rpc_url=args.rpc_url,
+        tx_hash=str(tx_hash),
+        prompt=prompt_bytes,
+        gate_address=args.gate_address or receipt_data.get("gate_address"),
+        model_registry=args.model_registry or receipt_data.get("model_registry"),
+        model_address=args.model_address or receipt_data.get("model_address"),
+        nonce=int(nonce) if nonce is not None else None,
+        expected_chat_seed=receipt_data.get("chat_seed") or receipt_data.get("expected_chat_seed"),
+        expected_model_id=receipt_data.get("model_id") or receipt_data.get("expected_model_id"),
+        expected_receipt_hash=(
+            receipt_data.get("receipt_hash") or receipt_data.get("expected_receipt_hash")
+        ),
+        block=args.block or receipt_data.get("block"),
+        timeout=args.timeout,
+    )
+
+
+def _run_stage1(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[str, Any]:
+    if not args.rpc_url:
+        raise VerificationError(
+            "--rpc-url é obrigatório no modo stage1",
+            error_code=VerifierErrorCode.CLI_USAGE_ERROR,
+            exit_code=EXIT_CLI_USAGE,
+        )
+    anchor_address = args.anchor_address or receipt_data.get("anchor_address")
+    if not anchor_address:
+        raise VerificationError(
+            "Informe --anchor-address ou 'anchor_address' em --receipt",
+            error_code=VerifierErrorCode.CLI_USAGE_ERROR,
+            exit_code=EXIT_CLI_USAGE,
+        )
+    rpc_client = JsonRpcClient(args.rpc_url, timeout=args.timeout)
+    prompt_bytes = _load_optional_prompt(args, receipt_data)
+    try:
+        res = verify_stage1_receipts(
+            rpc_client,
+            anchor_address=str(anchor_address),
+            from_block=args.from_block or receipt_data.get("from_block", "0x0"),
+            to_block=args.to_block or receipt_data.get("to_block", "latest"),
+            model_address=args.model_address or receipt_data.get("model_address"),
+            prompt=prompt_bytes,
+            expected_reply_hash=receipt_data.get("reply_hash"),
+            block=args.block or receipt_data.get("block"),
+        )
+    except ReceiptVerificationError as exc:
+        raise _classify_receipt_error(exc) from exc
+    except JsonRpcError as exc:
+        raise _classify_rpc_error(exc) from exc
+    except ValueError as exc:
+        raise VerificationError(
+            str(exc),
+            error_code=VerifierErrorCode.VERIFICATION_MISMATCH,
+            exit_code=EXIT_VERIFICATION_FAILED,
+        ) from exc
+
+    return {
+        "verified": True,
+        "mode": "stage1",
+        "anchor_address": res.anchor_address,
+        "receipt_count": len(res.receipts),
+        "latest_sequence": res.receipts[-1].sequence,
+        "latest_receipt_hash": bytes_to_hex(res.receipts[-1].receipt_hash),
+        "latest_mmr_root": bytes_to_hex(res.latest_mmr_root),
+        "replay_verified": res.replay_answer is not None,
+        "replay_reply_hash": (
+            bytes_to_hex(res.computed_reply_hash) if res.computed_reply_hash is not None else None
+        ),
+    }
+
+
+def _run_stage3(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[str, Any]:
+    if not args.rpc_url:
+        raise VerificationError(
+            "--rpc-url é obrigatório no modo stage3",
+            error_code=VerifierErrorCode.CLI_USAGE_ERROR,
+            exit_code=EXIT_CLI_USAGE,
+        )
+    tx_hash = args.tx_hash or receipt_data.get("tx_hash")
+    if not tx_hash:
+        raise VerificationError(
+            "Informe --tx-hash ou forneça 'tx_hash' em --receipt",
+            error_code=VerifierErrorCode.CLI_USAGE_ERROR,
+            exit_code=EXIT_CLI_USAGE,
+        )
+    prompt_bytes = _load_prompt(args, receipt_data)
+    nonce = args.nonce if args.nonce is not None else receipt_data.get("nonce")
+    rpc_client = JsonRpcClient(args.rpc_url, timeout=args.timeout)
+    try:
+        res = verify_stage3_receipt(
+            rpc_client,
+            tx_hash=str(tx_hash),
+            prompt=prompt_bytes,
+            gate_address=args.gate_address or receipt_data.get("gate_address"),
+            model_registry_address=args.model_registry or receipt_data.get("model_registry"),
+            model_address=args.model_address or receipt_data.get("model_address"),
+            nonce=int(nonce) if nonce is not None else None,
+            skill_id=args.skill_id or receipt_data.get("skill_id"),
+            skill_hash=args.skill_hash or receipt_data.get("skill_hash"),
+            expected_chat_seed=receipt_data.get("chat_seed")
+            or receipt_data.get("expected_chat_seed"),
+            expected_model_id=receipt_data.get("model_id") or receipt_data.get("expected_model_id"),
+            expected_receipt_hash=(
+                receipt_data.get("receipt_hash") or receipt_data.get("expected_receipt_hash")
+            ),
+            expected_constitutional_root=(
+                args.expected_constitutional_root
+                or receipt_data.get("expected_constitutional_root")
+                or receipt_data.get("constitutional_root")
+            ),
+            require_seam_s6=bool(
+                args.require_seam_s6 or receipt_data.get("require_seam_s6", False)
+            ),
+            reason_code=receipt_data.get("reason_code"),
+            block=args.block or receipt_data.get("block"),
+        )
+    except ReceiptVerificationError as exc:
+        raise _classify_receipt_error(exc) from exc
+    except JsonRpcError as exc:
+        raise _classify_rpc_error(exc) from exc
+    except ValueError as exc:
+        raise VerificationError(
+            str(exc),
+            error_code=VerifierErrorCode.VERIFICATION_MISMATCH,
+            exit_code=EXIT_VERIFICATION_FAILED,
+        ) from exc
+
+    payload: dict[str, Any] = {
+        "verified": True,
+        "mode": "stage3",
+        "variant": res.variant,
+        "tx_hash": res.tx_hash,
+        "gate_address": res.gate_address,
+        "model_address": res.model_address,
+        "model_id": bytes_to_hex(res.event.model_id),
+        "chat_seed": bytes_to_hex(res.event.chat_seed),
+        "receipt_hash": bytes_to_hex(res.event.receipt_hash),
+        "proposal_hash": bytes_to_hex(res.event.proposal_hash),
+        "reply_hash": bytes_to_hex(res.event.reply_hash),
+        "gate_version": bytes_to_hex(res.event.gate_version),
+        "policy_id": bytes_to_hex(res.event.policy_id),
+        "signature_scheme": bytes_to_hex(res.event.signature_scheme),
+        "replay_reply_hex": bytes_to_hex(res.replay_answer.reply),
+        "receipt_hash_rederived": res.computed_receipt_hash is not None,
+    }
+    if isinstance(res.event, ActionReceiptV2AnchoredEvent):
+        payload["nonce"] = res.event.nonce
+        payload["capability_flags"] = res.event.capability_flags
+        payload["action_type"] = res.event.action_type
+        payload["dapp_name"] = res.event.dapp_name
+        payload["skill_id"] = bytes_to_hex(res.event.skill_id)
+        payload["skill_hash"] = bytes_to_hex(res.event.skill_hash)
+        payload["proof_scheme_id"] = bytes_to_hex(res.event.proof_scheme_id)
+        payload["proof_digest"] = bytes_to_hex(res.event.proof_digest)
+        payload["constitutional_root"] = bytes_to_hex(res.event.constitutional_root)
+        payload["quorum_digest"] = bytes_to_hex(res.event.quorum_digest)
+    elif isinstance(res.event, ActionReceiptAnchoredEvent):
+        payload["action_type"] = res.event.action_type
+        payload["dapp_name"] = res.event.dapp_name
+        payload["skill_hash"] = bytes_to_hex(res.event.skill_hash)
+    return payload
+
+
+def _run_offline_mmr(args: argparse.Namespace) -> dict[str, Any]:
+    bundle_path = args.bundle or args.receipt
+    flag_name = "--bundle" if args.bundle is not None else "--receipt"
+    if bundle_path is None:
+        raise VerificationError(
+            "Informe --bundle (ou --receipt) no modo offline-mmr",
+            error_code=VerifierErrorCode.CLI_USAGE_ERROR,
+            exit_code=EXIT_CLI_USAGE,
+        )
+    bundle = _load_json_object(bundle_path, flag_name=flag_name)
+    try:
+        res = verify_offline_mmr_bundle(bundle)
+    except ReceiptVerificationError as exc:
+        raise _classify_receipt_error(exc) from exc
+    return {
+        "verified": res.verified,
+        "mode": "offline-mmr",
+        "onchain_root": res.onchain_root,
+        "leaf_digest": res.leaf_digest,
+        "receipt_hash": res.receipt_hash,
+    }
+
+
+def _build_parser() -> _JsonArgumentParser:
+    parser = _JsonArgumentParser(
+        prog="agievm-verify",
+        description=(
+            "Verificador S3 independente de recibos AGIEVM (modos stage0, stage1, stage3 e "
+            "offline-mmr; zero-arkhe, zero-web3)."
+        ),
+    )
+    parser.add_argument(
+        "--mode",
+        choices=_VALID_MODES,
+        default="stage0",
+        help="Modo de verificação (padrão: stage0)",
+    )
+    parser.add_argument(
+        "--rpc-url",
+        default=None,
+        help="URL HTTP/HTTPS do endpoint JSON-RPC (obrigatório em stage0/stage1/stage3)",
+    )
+    parser.add_argument(
+        "--receipt",
+        type=Path,
+        default=None,
+        help="Caminho para arquivo JSON com metadados do recibo",
+    )
+    parser.add_argument(
+        "--bundle",
+        type=Path,
+        default=None,
+        help="Caminho para arquivo JSON do bundle offline-mmr",
+    )
+    parser.add_argument("--tx-hash", default=None, help="Hash da transação de executeAction")
+    parser.add_argument("--prompt", default=None, help="Prompt UTF-8 original")
+    parser.add_argument("--prompt-hex", default=None, help="Prompt original em hexadecimal")
+    parser.add_argument("--gate-address", default=None, help="Endereço opcional do ActionGate")
+    parser.add_argument(
+        "--anchor-address",
+        default=None,
+        help="Endereço do contrato WormGraphReceiptAnchor (modo stage1)",
+    )
+    parser.add_argument("--from-block", default=None, help="Bloco inicial para eth_getLogs")
+    parser.add_argument("--to-block", default=None, help="Bloco final para eth_getLogs")
+    parser.add_argument("--model-registry", default=None, help="Endereço opcional do ModelRegistry")
+    parser.add_argument("--model-address", default=None, help="Endereço opcional do IChatModel")
+    parser.add_argument("--nonce", type=int, default=None, help="Nonce para rederivar receiptHash")
+    parser.add_argument("--skill-id", default=None, help="skillId bytes32 (stage3 skill-bound)")
+    parser.add_argument("--skill-hash", default=None, help="skillHash bytes32 (stage3)")
+    parser.add_argument(
+        "--expected-constitutional-root",
+        default=None,
+        help="Raiz constitucional bytes32 esperada no Seam S6 (stage3 V2)",
+    )
+    parser.add_argument(
+        "--require-seam-s6",
+        action="store_true",
+        help="Exige âncoras constitutionalRoot e quorumDigest não-nulas (fail-closed)",
+    )
+    parser.add_argument(
+        "--block", default=None, help="Bloco alvo para eth_call (padrão: bloco do recibo)"
+    )
+    parser.add_argument("--timeout", type=float, default=15.0, help="Timeout HTTP em segundos")
+    return parser
+
+
+def _emit_error(mode: str, exc: VerificationError) -> int:
+    print(
+        json.dumps(
+            {
+                "verified": False,
+                "mode": mode,
+                "error_code": exc.error_code,
+                "error": str(exc),
+            },
+            ensure_ascii=False,
+        ),
+        file=sys.stderr,
+    )
+    return exc.exit_code
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Ponto de entrada do comando de console `agievm-verify`."""
+    parser = _build_parser()
+    mode = _extract_mode_from_argv(argv)
+    try:
+        args = parser.parse_args(argv)
+        mode = args.mode
+        receipt_data: dict[str, Any] = {}
+        if args.receipt is not None and args.mode != "offline-mmr":
+            receipt_data = _load_json_object(args.receipt, flag_name="--receipt")
+
+        if args.mode == "stage0":
+            result = _run_stage0(args, receipt_data)
+        elif args.mode == "stage1":
+            result = _run_stage1(args, receipt_data)
+        elif args.mode == "stage3":
+            result = _run_stage3(args, receipt_data)
+        else:
+            result = _run_offline_mmr(args)
+    except VerificationError as exc:
+        return _emit_error(mode, exc)
+
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

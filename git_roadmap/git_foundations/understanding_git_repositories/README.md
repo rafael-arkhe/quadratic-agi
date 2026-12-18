@@ -1,1 +1,0 @@
-# Understanding Git Repositories

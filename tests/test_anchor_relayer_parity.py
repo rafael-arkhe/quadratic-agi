@@ -81,8 +81,8 @@ CANONICAL_AXELAR_TRUST_DECLARATION_V1: dict[str, Any] = {
             "denominator": 3,
         },
         "activation_procedure": [
-            "ExecuteMsg::AddAllowedRelayer com o endereço do contrato receptor Axelar GMP",
-            "ExecuteMsg::ConfigureGmpReceiver com enabled=true sem migração de estado",
+            "ExecuteMsg::UpdateAllowedRelayers com o endereço do contrato receptor Axelar GMP",
+            "ExecuteMsg::UpdateAxelarConfig com a configuração da ponte Axelar GMP e declaração de confiança sem migração de estado",
         ],
     },
     "reason_codes": [
@@ -90,7 +90,7 @@ CANONICAL_AXELAR_TRUST_DECLARATION_V1: dict[str, Any] = {
         "REJECTED_RATE_LIMIT_EXCEEDED",
         "REJECTED_UNAUTHORIZED_RELAYER",
         "REJECTED_SPONSOR_EXHAUSTED",
-        "REJECTED_GMP_INACTIVE",
+        "REJECTED_AXELAR_NOT_CONFIGURED",
     ],
 }
 
