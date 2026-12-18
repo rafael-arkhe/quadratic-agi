@@ -70,6 +70,12 @@ struct DaemonCli {
     /// Timeout em milissegundos para chamadas IPC ao plano de segurança independente.
     #[arg(long)]
     safety_plane_timeout_ms: Option<u64>,
+    /// Caminho do arquivo JSON de configuração do verificador em sandbox (`SandboxVerifierConfig`).
+    #[arg(long)]
+    verifier_config: Option<PathBuf>,
+    /// Caminho do arquivo com a chave privada Ed25519 (32 bytes) do verificador em sandbox.
+    #[arg(long)]
+    verifier_signing_key_path: Option<PathBuf>,
     /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
     #[arg(long = "allowed-peer-uid")]
     allowed_peer_uids: Vec<u32>,
