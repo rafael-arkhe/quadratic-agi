@@ -322,34 +322,41 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         self.assertTrue(payload["m6_ok"])
 
     def test_independent_verifier_rejects_missing_signature_and_forged_receipt_hash(self) -> None:
-        """Verifica em modo fail-closed rejeição de signature_valid ausente/False e receipt_hash forjado."""
-        script_path = REPO_ROOT / "scripts" / "verify_agi_n1_receipts.py"
-        probe_script = (
+        """Comprova que `verifier.py` falha fechado sem `signature_valid=True` ou com `receipt_hash` forjado/ausente."""
+        probe = (
             "import copy, json, sys; "
             f"sys.path.insert(0, {str(REPO_ROOT / 'packages' / 'agi-n1-stages' / 'src')!r}); "
             f"sys.path.insert(0, {str(REPO_ROOT / 'tools' / 'agievm_verifier' / 'src')!r}); "
-            f"sys.path.insert(0, {str(script_path.parent)!r}); "
-            "import verify_agi_n1_receipts as runner; "
+            f"sys.path.insert(0, {str(REPO_ROOT / 'scripts')!r}); "
             "from agi_n1_stages.verifier import verify_all_stages; "
-            "base = runner.build_reference_bundle(); "
-            "results = {}; "
-            "b_missing = copy.deepcopy(base); "
-            "b_missing['stage0_receipts'][0].pop('signature_valid', None); "
-            "r_missing = verify_all_stages(b_missing); "
-            "results['missing_sig'] = {'passed': r_missing.passed, 'stage0_ok': r_missing.stage0_ok}; "
-            "b_false = copy.deepcopy(base); "
-            "b_false['stage0_receipts'][0]['signature_valid'] = False; "
-            "r_false = verify_all_stages(b_false); "
-            "results['false_sig'] = {'passed': r_false.passed, 'stage0_ok': r_false.stage0_ok}; "
-            "b_forged = copy.deepcopy(base); "
-            "b_forged['stage0_receipts'][0]['receipt_hash'] = '0xdeadbeef'; "
-            "r_forged = verify_all_stages(b_forged); "
-            "results['forged_hash'] = {'passed': r_forged.passed, 'stage0_ok': r_forged.stage0_ok}; "
-            "results['copilot_loaded'] = 'agi_core.copilot' in sys.modules; "
-            "print(json.dumps(results))"
+            "import verify_agi_n1_receipts as ref; "
+            "base = ref.build_reference_bundle(); "
+            "missing_sig = copy.deepcopy(base); "
+            "missing_sig['stage0_receipts'][0].pop('signature_valid', None); "
+            "rep_missing = verify_all_stages(missing_sig); "
+            "false_sig = copy.deepcopy(base); "
+            "false_sig['stage0_receipts'][0]['signature_valid'] = False; "
+            "rep_false = verify_all_stages(false_sig); "
+            "forged_hash = copy.deepcopy(base); "
+            "forged_hash['stage0_receipts'][0]['receipt_hash'] = '0x' + 'ab' * 32; "
+            "rep_forged = verify_all_stages(forged_hash); "
+            "malformed_hash = copy.deepcopy(base); "
+            "malformed_hash['stage0_receipts'][0]['receipt_hash'] = '0xdeadbeef'; "
+            "rep_malformed = verify_all_stages(malformed_hash); "
+            "missing_hash = copy.deepcopy(base); "
+            "missing_hash['stage0_receipts'][0].pop('receipt_hash', None); "
+            "rep_no_hash = verify_all_stages(missing_hash); "
+            "print(json.dumps({"
+            "'missing_sig': {'passed': rep_missing.passed, 'stage0_ok': rep_missing.stage0_ok, 'errors': list(rep_missing.errors)}, "
+            "'false_sig': {'passed': rep_false.passed, 'stage0_ok': rep_false.stage0_ok, 'errors': list(rep_false.errors)}, "
+            "'forged_hash': {'passed': rep_forged.passed, 'stage0_ok': rep_forged.stage0_ok, 'errors': list(rep_forged.errors)}, "
+            "'malformed_hash': {'passed': rep_malformed.passed, 'stage0_ok': rep_malformed.stage0_ok, 'errors': list(rep_malformed.errors)}, "
+            "'missing_hash': {'passed': rep_no_hash.passed, 'stage0_ok': rep_no_hash.stage0_ok, 'errors': list(rep_no_hash.errors)}, "
+            "'copilot_loaded': 'agi_core.copilot' in sys.modules"
+            "}))"
         )
         proc = subprocess.run(
-            [sys.executable, "-c", probe_script],
+            [sys.executable, "-c", probe],
             capture_output=True,
             text=True,
             check=False,
@@ -359,10 +366,145 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         self.assertFalse(res["copilot_loaded"])
         self.assertFalse(res["missing_sig"]["passed"])
         self.assertFalse(res["missing_sig"]["stage0_ok"])
+        self.assertTrue(
+            any("REJECTED_INVALID_SIGNATURE" in e for e in res["missing_sig"]["errors"])
+        )
         self.assertFalse(res["false_sig"]["passed"])
         self.assertFalse(res["false_sig"]["stage0_ok"])
+        self.assertTrue(any("REJECTED_INVALID_SIGNATURE" in e for e in res["false_sig"]["errors"]))
         self.assertFalse(res["forged_hash"]["passed"])
         self.assertFalse(res["forged_hash"]["stage0_ok"])
+        self.assertTrue(any("receipt_hash" in e for e in res["forged_hash"]["errors"]))
+        self.assertFalse(res["malformed_hash"]["passed"])
+        self.assertFalse(res["malformed_hash"]["stage0_ok"])
+        self.assertTrue(any("receipt_hash" in e for e in res["malformed_hash"]["errors"]))
+        self.assertFalse(res["missing_hash"]["passed"])
+        self.assertFalse(res["missing_hash"]["stage0_ok"])
+        self.assertTrue(any("receipt_hash" in e for e in res["missing_hash"]["errors"]))
+
+    def test_stage0_and_standalone_verifier_19_field_hash_parity(self) -> None:
+        """Garante paridade de hash de 19 campos entre `agi_n1_stages.verifier` e `scripts/verify_proposal_receipt.py`."""
+        script_dir = str(REPO_ROOT / "scripts")
+        vectors = [
+            {
+                "chain_id": 31337,
+                "gate_address": "0x1111111111111111111111111111111111111111",
+                "proposal_hash": _h("parity-proposal-1"),
+                "model_id": _h("parity-model-1"),
+                "model_name": "arkhe-agi-n1",
+                "model_version": "1.0.0",
+                "policy_id": _h("parity-policy-1"),
+                "policy_version": "2026.01-stage0",
+                "context_hash": _h("parity-context-1"),
+                "evidence_coverage": 9200,
+                "risk_score": 1800,
+                "safety_approved": True,
+                "safety_reason_code": _h("parity-safety-ok"),
+                "safety_veto_hash": "0x" + "00" * 32,
+                "decision_code_label": "APPROVED",
+                "consent_scope": _h("parity-consent-1"),
+                "pii_commitment": _h("parity-pii-1"),
+                "regulatory_trail_hash": _h("parity-trail-1"),
+                "pinned_model_id": _h("parity-pinned-1"),
+            },
+            {
+                "chain_id": 11155111,
+                "gate_address": "0x2222222222222222222222222222222222222222",
+                "proposal_hash": _h("parity-proposal-2"),
+                "model_id": _h("parity-model-2"),
+                "model_name": "arkhe-agi-n1-stage3",
+                "model_version": "2.1.0",
+                "policy_id": _h("parity-policy-2"),
+                "policy_version": "2026.04-stage3",
+                "context_hash": _h("parity-context-2"),
+                "evidence_coverage": 8100,
+                "risk_score": 9400,
+                "safety_approved": False,
+                "safety_reason_code": _h("parity-safety-veto"),
+                "safety_veto_hash": _h("parity-veto-hash-2"),
+                "decision_code_label": "REJECTED_SAFETY_VETO",
+                "consent_scope": _h("parity-consent-2"),
+                "pii_commitment": _h("parity-pii-2"),
+                "regulatory_trail_hash": _h("parity-trail-2"),
+                "pinned_model_id": _h("parity-pinned-2"),
+            },
+        ]
+
+        # Executa `verify_proposal_receipt.py` em subprocesso isolado (sem `agi_core` em sys.modules).
+        standalone_code = (
+            f"import json, sys; sys.path.insert(0, {script_dir!r}); "
+            "import verify_proposal_receipt as v; "
+            "v.assert_no_copilot_modules_loaded(); "
+            "vecs = json.loads(sys.stdin.read()); "
+            "out = [v.rederive_receipt_hash("
+            "chain_id=x['chain_id'], gate_address=x['gate_address'], "
+            "proposal_hash=x['proposal_hash'], model_id=x['model_id'], "
+            "model_name=x['model_name'], model_version=x['model_version'], "
+            "policy_id=x['policy_id'], policy_version=x['policy_version'], "
+            "context_hash=x['context_hash'], evidence_coverage=x['evidence_coverage'], "
+            "risk_score=x['risk_score'], safety_approved=x['safety_approved'], "
+            "safety_reason_code=x['safety_reason_code'], safety_veto_hash=x['safety_veto_hash'], "
+            "decision_code=v.keccak256_hex(x['decision_code_label'].encode('utf-8')), "
+            "consent_scope=x['consent_scope'], pii_commitment=x['pii_commitment'], "
+            "regulatory_trail_hash=x['regulatory_trail_hash'], pinned_model_id=x['pinned_model_id']"
+            ") for x in vecs]; "
+            "print(json.dumps(out))"
+        )
+        proc_standalone = subprocess.run(
+            [sys.executable, "-c", standalone_code],
+            input=json.dumps(vectors),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc_standalone.returncode,
+            0,
+            msg=f"stdout={proc_standalone.stdout}\nstderr={proc_standalone.stderr}",
+        )
+        standalone_hashes = json.loads(proc_standalone.stdout)
+
+        # Executa `agi_n1_stages.verifier.derive_stage0_receipt_hash` em subprocesso sem `agi_core.copilot`.
+        verifier_code = (
+            "import json, sys; "
+            f"sys.path.insert(0, {str(REPO_ROOT / 'packages' / 'agi-n1-stages' / 'src')!r}); "
+            f"sys.path.insert(0, {str(REPO_ROOT / 'tools' / 'agievm_verifier' / 'src')!r}); "
+            "from agi_n1_stages.verifier import assert_copilot_not_loaded, derive_stage0_receipt_hash; "
+            "assert_copilot_not_loaded(); "
+            "vecs = json.loads(sys.stdin.read()); "
+            "out = [derive_stage0_receipt_hash({"
+            "'chain_id': x['chain_id'], 'gate_address': x['gate_address'], "
+            "'proposal_hash': x['proposal_hash'], 'model_id': x['model_id'], "
+            "'model_name': x['model_name'], 'model_version': x['model_version'], "
+            "'policy_id': x['policy_id'], 'policy_version': x['policy_version'], "
+            "'context_hash': x['context_hash'], 'evidence_coverage': x['evidence_coverage'], "
+            "'risk_score': x['risk_score'], "
+            "'safety_plane_decision': {"
+            "'approved': x['safety_approved'], "
+            "'reason_code': x['safety_reason_code'], "
+            "'veto_hash': x['safety_veto_hash']}, "
+            "'decision_code': x['decision_code_label'], "
+            "'consent_scope': x['consent_scope'], 'pii_commitment': x['pii_commitment'], "
+            "'regulatory_trail_hash': x['regulatory_trail_hash'], "
+            "'pinned_model_id': x['pinned_model_id']}"
+            ") for x in vecs]; "
+            "assert_copilot_not_loaded(); "
+            "print(json.dumps(out))"
+        )
+        proc_verifier = subprocess.run(
+            [sys.executable, "-c", verifier_code],
+            input=json.dumps(vectors),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc_verifier.returncode,
+            0,
+            msg=f"stdout={proc_verifier.stdout}\nstderr={proc_verifier.stderr}",
+        )
+        verifier_hashes = json.loads(proc_verifier.stdout)
+        self.assertEqual(verifier_hashes, standalone_hashes)
 
     def test_verifiers_match_arkhe_chain_golden_vectors(self) -> None:
         """Valida 100% dos golden vectors de 19 campos de arkhe-chain em verifier.py e verify_proposal_receipt.py."""
