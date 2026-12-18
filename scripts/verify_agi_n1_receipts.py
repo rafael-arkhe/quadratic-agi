@@ -13,10 +13,23 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from agi_n1_stages.verifier import (
-    assert_copilot_not_loaded,
-    derive_stage0_receipt_hash,
-    verify_all_stages,
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+for _src in (
+    _REPO_ROOT / "packages" / "agi-n1-stages" / "src",
+    _REPO_ROOT / "tools" / "agievm_verifier" / "src",
+):
+    if _src.is_dir() and str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+
+from agi_n1_stages.verifier import assert_copilot_not_loaded, verify_all_stages  # noqa: E402
+from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
+    REASON_APPROVED,
+    REASON_REJECTED_INDETERMINATE,
+    REASON_SAFETY_VETO,
+    ZERO_BYTES32,
+    ReceiptV19Fields,
+    keccak256_hex,
+    rederive_agi_n1_receipt_hash,
 )
 
 
@@ -26,49 +39,95 @@ def _h(seed: str) -> str:
 
 def _build_stage0_receipt(
     *,
-    seed: str,
-    decision_code: str,
+    chain_id: int,
+    gate_address: str,
+    proposal_hash: str,
+    model_id: str,
+    model_name: str,
+    model_version: str,
+    policy_id: str,
+    policy_version: str,
+    context_hash: str,
+    evidence_coverage: int,
+    risk_score: int,
     safety_approved: bool,
     safety_reason_code: str,
     safety_veto_hash: str,
-    risk_score: int,
-    evidence_coverage: int,
+    decision_code: str,
+    consent_scope: str = ZERO_BYTES32,
+    pii_commitment: str = ZERO_BYTES32,
+    regulatory_trail_hash: str = ZERO_BYTES32,
+    pinned_model_id: str = ZERO_BYTES32,
+    signature_valid: bool = True,
     dependency_unavailable: bool = False,
+    evidence_refs_count: int = 1,
+    policy_max_risk_bps: int = 5000,
+    policy_min_evidence_coverage_bps: int = 8000,
 ) -> dict[str, Any]:
-    receipt: dict[str, Any] = {
-        "chain_id": 31337,
-        "gate_address": "0x" + "11" * 20,
-        "proposal_hash": _h(f"proposal-{seed}"),
-        "model_id": _h("model-arkhe-agi-n1-1.0.0"),
-        "model_name": "arkhe-agi-n1",
-        "model_version": "1.0.0",
-        "policy_id": _h("policy-agi-n1-stage0-v1"),
-        "policy_version": "2026.01-stage0",
-        "context_hash": _h(f"context-{seed}"),
-        "evidence_coverage": evidence_coverage,
-        "evidence_refs_count": 1,
-        "risk_score": risk_score,
-        "signature_valid": True,
+    fields = ReceiptV19Fields(
+        chain_id=chain_id,
+        gate_address=gate_address,
+        proposal_hash=proposal_hash,
+        model_id=model_id,
+        model_name=model_name,
+        model_version=model_version,
+        policy_id=policy_id,
+        policy_version=policy_version,
+        context_hash=context_hash,
+        evidence_coverage=evidence_coverage,
+        risk_score=risk_score,
+        safety_approved=safety_approved,
+        safety_reason_code=safety_reason_code,
+        safety_veto_hash=safety_veto_hash,
+        decision_code=decision_code,
+        consent_scope=consent_scope,
+        pii_commitment=pii_commitment,
+        regulatory_trail_hash=regulatory_trail_hash,
+        pinned_model_id=pinned_model_id,
+    )
+    receipt_hash = rederive_agi_n1_receipt_hash(fields)
+    return {
+        "chain_id": fields.chain_id,
+        "gate_address": fields.gate_address,
+        "proposal_hash": fields.proposal_hash,
+        "model_id": fields.model_id,
+        "model_name": fields.model_name,
+        "model_version": fields.model_version,
+        "policy_id": fields.policy_id,
+        "policy_version": fields.policy_version,
+        "context_hash": fields.context_hash,
+        "evidence_coverage": fields.evidence_coverage,
+        "risk_score": fields.risk_score,
         "safety_plane_decision": {
-            "approved": safety_approved,
-            "reason_code": safety_reason_code,
-            "veto_hash": safety_veto_hash,
+            "approved": fields.safety_approved,
+            "reason_code": fields.safety_reason_code,
+            "veto_hash": fields.safety_veto_hash,
         },
-        "decision_code": decision_code,
-        "consent_scope": _h("consent-n1-atendimento-v1"),
-        "pii_commitment": _h(f"pii-{seed}"),
-        "regulatory_trail_hash": _h(f"trail-{seed}"),
-        "pinned_model_id": _h("pinned-arkhe-agi-n1-1.0.0"),
+        "decision_code": fields.decision_code,
+        "consent_scope": fields.consent_scope,
+        "pii_commitment": fields.pii_commitment,
+        "regulatory_trail_hash": fields.regulatory_trail_hash,
+        "pinned_model_id": fields.pinned_model_id,
+        "receipt_hash": receipt_hash,
+        "signature_valid": signature_valid,
+        "dependency_unavailable": dependency_unavailable,
+        "evidence_refs_count": evidence_refs_count,
+        "policy_max_risk_bps": policy_max_risk_bps,
+        "policy_min_evidence_coverage_bps": policy_min_evidence_coverage_bps,
     }
-    if dependency_unavailable:
-        receipt["dependency_unavailable"] = True
-    receipt["receipt_hash"] = derive_stage0_receipt_hash(receipt)
-    return receipt
 
 
 def build_reference_bundle() -> dict[str, Any]:
     """Constrói um pacote canônico de recibos cobrindo Estágios 0 a 3 sem importar `agi_core.copilot`."""
     assert "agi_core.copilot" not in sys.modules
+
+    chain_id = 31_337
+    gate_address = "0x000000000000000000000000000000000000faca"
+    model_name = "arkhe-agi-n1"
+    model_version = "1.0.0"
+    model_id = keccak256_hex(b"arkhe-agi-n1@1.0.0")
+    policy_id = keccak256_hex(b"agi-n1-facade-policy-v1")
+    policy_version = "2026.12.13-stage0"
 
     r1 = _h("stage1-receipt-001")
     r2 = _h("stage1-receipt-002")
@@ -98,31 +157,58 @@ def build_reference_bundle() -> dict[str, Any]:
     return {
         "stage0_receipts": [
             _build_stage0_receipt(
-                seed="stage0-approved",
-                decision_code="APPROVED",
+                chain_id=chain_id,
+                gate_address=gate_address,
+                proposal_hash=keccak256_hex(b"stage0-proposal-approved"),
+                model_id=model_id,
+                model_name=model_name,
+                model_version=model_version,
+                policy_id=policy_id,
+                policy_version=policy_version,
+                context_hash=keccak256_hex(b"stage0-context-approved"),
+                evidence_coverage=9000,
+                risk_score=2500,
                 safety_approved=True,
-                safety_reason_code=_h("safety-approved"),
-                safety_veto_hash="0x" + "00" * 32,
-                risk_score=2500,
-                evidence_coverage=9000,
+                safety_reason_code=REASON_APPROVED,
+                safety_veto_hash=ZERO_BYTES32,
+                decision_code=REASON_APPROVED,
+                signature_valid=True,
             ),
             _build_stage0_receipt(
-                seed="stage0-veto",
-                decision_code="REJECTED_SAFETY_VETO",
-                safety_approved=False,
-                safety_reason_code=_h("safety-veto"),
-                safety_veto_hash=_h("veto-001"),
+                chain_id=chain_id,
+                gate_address=gate_address,
+                proposal_hash=keccak256_hex(b"stage0-proposal-veto"),
+                model_id=model_id,
+                model_name=model_name,
+                model_version=model_version,
+                policy_id=policy_id,
+                policy_version=policy_version,
+                context_hash=keccak256_hex(b"stage0-context-veto"),
+                evidence_coverage=9000,
                 risk_score=9200,
-                evidence_coverage=9000,
+                safety_approved=False,
+                safety_reason_code=REASON_SAFETY_VETO,
+                safety_veto_hash=keccak256_hex(b"veto-001"),
+                decision_code=REASON_SAFETY_VETO,
+                signature_valid=True,
             ),
             _build_stage0_receipt(
-                seed="stage0-indeterminate",
-                decision_code="REJECTED_INDETERMINATE",
-                safety_approved=False,
-                safety_reason_code=_h("safety-indeterminate"),
-                safety_veto_hash="0x" + "00" * 32,
-                risk_score=2500,
+                chain_id=chain_id,
+                gate_address=gate_address,
+                proposal_hash=keccak256_hex(b"stage0-proposal-indeterminate"),
+                model_id=model_id,
+                model_name=model_name,
+                model_version=model_version,
+                policy_id=policy_id,
+                policy_version=policy_version,
+                context_hash=keccak256_hex(b"stage0-context-indeterminate"),
                 evidence_coverage=9000,
+                risk_score=2500,
+                safety_approved=False,
+                safety_reason_code=ZERO_BYTES32,
+                safety_veto_hash=ZERO_BYTES32,
+                decision_code=REASON_REJECTED_INDETERMINATE,
+                signature_valid=True,
                 dependency_unavailable=True,
             ),
         ],
@@ -130,7 +216,7 @@ def build_reference_bundle() -> dict[str, Any]:
             {
                 "sequence": 1,
                 "receipt_hash": r1,
-                "parent_hash": "0x" + "00" * 32,
+                "parent_hash": ZERO_BYTES32,
                 "proposal_hash": p1,
                 "mmr_root": r1,
                 "evm_tx_hash": _h("tx-001"),

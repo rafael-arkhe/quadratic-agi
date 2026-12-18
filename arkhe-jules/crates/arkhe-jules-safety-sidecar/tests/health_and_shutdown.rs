@@ -75,15 +75,13 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
             .with_bus(SharedMemoryLeaseBus::new(&lease_path)),
     );
 
-    let sidecar = Arc::new(
-        SafetyPlaneSidecar::new(
-            "safety-plane-health-v1",
-            SigningKey::from_bytes(&[0x61u8; 32]),
-            PinnedSemanticClassifier::load_default().unwrap(),
-            60,
-        )
-        .with_lease_verifier(lease_verifier),
-    );
+    let sidecar = Arc::new(SafetyPlaneSidecar::new(
+        "safety-plane-health-v1",
+        SigningKey::from_bytes(&[0x61u8; 32]),
+        PinnedSemanticClassifier::load_default().unwrap(),
+        60,
+        lease_verifier,
+    ));
     let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
     let mode = std::fs::metadata(&socket_path)
         .unwrap()

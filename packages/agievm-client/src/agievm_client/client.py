@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from eth_abi import decode as abi_decode
 from web3 import Web3
 from web3.contract import Contract
 
@@ -13,6 +14,7 @@ from agievm_client.constants import (
     DEFAULT_POLICY_ID,
     ActionType,
     ReasonCodes,
+    SeamS6Verdict,
 )
 from agievm_client.crypto import (
     compute_message_hash,
@@ -48,6 +50,32 @@ class SafetyEvaluation:
 
     allowed: bool
     reason_code: bytes
+
+
+@dataclass(frozen=True)
+class SeamS6Evaluation:
+    """Resultado de avaliação do `ISeamS6` (`(bool allowed, bytes32 reasonCode, bytes32 constitutionalRoot, bytes32 quorumDigest)`)."""
+
+    allowed: bool
+    reason_code: bytes
+    constitutional_root: bytes = b"\x00" * 32
+    quorum_digest: bytes = b"\x00" * 32
+
+    @property
+    def verdict(self) -> SeamS6Verdict:
+        if self.allowed:
+            return SeamS6Verdict.ALLOW
+        if self.reason_code == ReasonCodes.WARDEN_HOLD:
+            return SeamS6Verdict.HOLD
+        return SeamS6Verdict.REJECT
+
+    @property
+    def is_allowed(self) -> bool:
+        return self.allowed
+
+    @property
+    def is_hold(self) -> bool:
+        return not self.allowed and self.reason_code == ReasonCodes.WARDEN_HOLD
 
 
 @dataclass(frozen=True)
@@ -255,6 +283,80 @@ class SafetyPlaneClient:
         return SafetyEvaluation(allowed=bool(allowed), reason_code=bytes(reason_code))
 
 
+class SeamS6Client:
+    """Adaptador `web3.py` S1 para `ISeamS6` (Camada L7 constitucional e estado `HOLD`)."""
+
+    def __init__(self, w3: Web3, address: str) -> None:
+        self.w3 = w3
+        self.address = Web3.to_checksum_address(address)
+        self.contract: Contract = w3.eth.contract(
+            address=self.address,
+            abi=load_abi("ISeamS6"),
+        )
+
+    def encode_evaluate_seam_s6(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        signer_key: bytes,
+    ) -> str:
+        """Codifica calldata para `ISeamS6.evaluateSeamS6(bytes32,bytes32,bytes32)`."""
+        return str(
+            self.contract.encode_abi(
+                "evaluateSeamS6",
+                args=[proposal_hash, model_id, signer_key],
+            )
+        )
+
+    @staticmethod
+    def decode_seam_s6_evaluation(raw: bytes | str) -> SeamS6Evaluation:
+        """Decodifica retorno ABI `SeamS6Evaluation(bool allowed, bytes32 reasonCode, bytes32 constitutionalRoot, bytes32 quorumDigest)`."""
+        data = _from_hex(raw)
+        allowed, reason_code, constitutional_root, quorum_digest = abi_decode(
+            ["bool", "bytes32", "bytes32", "bytes32"],
+            data,
+        )
+        return SeamS6Evaluation(
+            allowed=bool(allowed),
+            reason_code=bytes(reason_code),
+            constitutional_root=bytes(constitutional_root),
+            quorum_digest=bytes(quorum_digest),
+        )
+
+    def evaluate_seam_s6(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        signer_key: bytes,
+    ) -> SeamS6Evaluation:
+        """Invoca `ISeamS6.evaluateSeamS6` em modo fail-closed (`REJECTED_SEAM_S6_UNAVAILABLE` em falha RPC)."""
+        try:
+            allowed, reason_code, constitutional_root, quorum_digest = (
+                self.contract.functions.evaluateSeamS6(
+                    proposal_hash,
+                    model_id,
+                    signer_key,
+                ).call()
+            )
+        except Exception:
+            return SeamS6Evaluation(
+                allowed=False,
+                reason_code=ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE,
+            )
+        return SeamS6Evaluation(
+            allowed=bool(allowed),
+            reason_code=bytes(reason_code),
+            constitutional_root=bytes(constitutional_root),
+            quorum_digest=bytes(quorum_digest),
+        )
+
+    def constitutional_root(self) -> bytes:
+        """Retorna a raiz constitucional imutável ancorada em `ISeamS6.constitutionalRoot()`."""
+        return bytes(self.contract.functions.constitutionalRoot().call())
+
+
 class ActionGateClient:
     """Cliente S1 (`web3.py`) para `ActionGate.sol` e `SafetyPlane.sol` (Stage 3)."""
 
@@ -278,6 +380,7 @@ class ActionGateClient:
         gate_version: bytes = DEFAULT_GATE_VERSION,
         policy_id: bytes = DEFAULT_POLICY_ID,
         safety_plane_address: str | None = None,
+        seam_s6_address: str | None = None,
     ) -> None:
         self.w3 = w3
         self.gate_address = Web3.to_checksum_address(gate_address)
@@ -291,6 +394,11 @@ class ActionGateClient:
         self.safety_plane: SafetyPlaneClient | None = (
             SafetyPlaneClient(w3, safety_plane_address)
             if safety_plane_address is not None
+            else None
+        )
+        self.seam_s6: SeamS6Client | None = (
+            SeamS6Client(w3, seam_s6_address)
+            if seam_s6_address is not None
             else None
         )
 
@@ -320,6 +428,34 @@ class ActionGateClient:
         except Exception:
             return SafetyEvaluation(allowed=False, reason_code=ReasonCodes.REJECTED_INDETERMINATE)
         return plane.evaluate_action(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            signer_key=signer_key,
+        )
+
+    def resolve_seam_s6(self) -> SeamS6Client:
+        """Retorna o `SeamS6Client` configurado ou resolve `ActionGate.seamS6()`."""
+        if self.seam_s6 is None:
+            addr = str(self.contract.functions.seamS6().call())
+            self.seam_s6 = SeamS6Client(self.w3, addr)
+        return self.seam_s6
+
+    def evaluate_seam_s6(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        signer_key: bytes,
+    ) -> SeamS6Evaluation:
+        """Invoca `ISeamS6.evaluateSeamS6` com fail-closed (`REJECTED_SEAM_S6_UNAVAILABLE`)."""
+        try:
+            s6 = self.resolve_seam_s6()
+        except Exception:
+            return SeamS6Evaluation(
+                allowed=False,
+                reason_code=ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE,
+            )
+        return s6.evaluate_seam_s6(
             proposal_hash=proposal_hash,
             model_id=model_id,
             signer_key=signer_key,

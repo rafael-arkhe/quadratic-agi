@@ -23,6 +23,22 @@ from agi_n1_stages.telemetry import (
     MIN_ESCALATION_RATE_PCT,
 )
 
+# Resolve o núcleo canônico stdlib puro `agievm_verifier` fora da árvore `agi_core.copilot`.
+_AGIEVM_VERIFIER_SRC = Path(__file__).resolve().parents[4] / "tools" / "agievm_verifier" / "src"
+if _AGIEVM_VERIFIER_SRC.is_dir() and str(_AGIEVM_VERIFIER_SRC) not in sys.path:
+    sys.path.insert(0, str(_AGIEVM_VERIFIER_SRC))
+
+from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
+    FORBIDDEN_MODEL_ALIASES as _CANON_FORBIDDEN_MODEL_ALIASES,
+)
+from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
+    ReceiptV19Fields,
+    derive_stage0_decision_fail_closed,
+    normalize_bytes32,
+    normalize_stage0_decision_label,
+    rederive_agi_n1_receipt_hash,
+)
+
 VALID_STAGE0_DECISIONS: frozenset[str] = frozenset(
     {
         "APPROVED",
@@ -41,20 +57,7 @@ VALID_MODES: frozenset[str] = frozenset(
         "HUMAN_ESCALATION",
     }
 )
-FORBIDDEN_MODEL_ALIASES: frozenset[str] = frozenset(
-    {
-        "latest",
-        "current",
-        "stable",
-        "prod",
-        "production",
-        "default",
-        "canary",
-        "staging",
-        "head",
-        "main",
-    }
-)
+FORBIDDEN_MODEL_ALIASES: frozenset[str] = frozenset(a for a in _CANON_FORBIDDEN_MODEL_ALIASES if a)
 
 
 @dataclass(frozen=True)
@@ -79,280 +82,15 @@ def assert_copilot_not_loaded() -> None:
     )
 
 
-_KECCAK_RC = (
-    0x0000000000000001,
-    0x0000000000008082,
-    0x800000000000808A,
-    0x8000000080008000,
-    0x000000000000808B,
-    0x0000000080000001,
-    0x8000000080008081,
-    0x8000000000008009,
-    0x000000000000008A,
-    0x0000000000000088,
-    0x0000000080008009,
-    0x000000008000000A,
-    0x000000008000808B,
-    0x800000000000008B,
-    0x8000000000008089,
-    0x8000000000008003,
-    0x8000000000008002,
-    0x8000000000000080,
-    0x000000000000800A,
-    0x800000008000000A,
-    0x8000000080008081,
-    0x8000000000008080,
-    0x0000000080000001,
-    0x8000000080008008,
-)
-_KECCAK_ROT = (
-    (0, 36, 3, 41, 18),
-    (1, 44, 10, 45, 2),
-    (62, 6, 43, 15, 61),
-    (28, 55, 25, 21, 56),
-    (27, 20, 39, 8, 14),
-)
-_MASK64 = (1 << 64) - 1
-
-
-def _rotl64(value: int, shift: int) -> int:
-    return ((value << shift) | (value >> (64 - shift))) & _MASK64
-
-
-def _keccak_f1600(state: list[int]) -> None:
-    for rc in _KECCAK_RC:
-        c = [
-            state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20]
-            for x in range(5)
-        ]
-        d = [c[(x - 1) % 5] ^ _rotl64(c[(x + 1) % 5], 1) for x in range(5)]
-        for x in range(5):
-            for y in range(5):
-                state[x + 5 * y] ^= d[x]
-        b = [0] * 25
-        for x in range(5):
-            for y in range(5):
-                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(state[x + 5 * y], _KECCAK_ROT[x][y])
-        for x in range(5):
-            for y in range(5):
-                state[x + 5 * y] = b[x + 5 * y] ^ (
-                    (~b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y]
-                )
-        state[0] ^= rc
-
-
-def _keccak256(data: bytes) -> bytes:
-    """Calcula Ethereum Keccak-256 (padding 0x01) em Python puro sem importar `agi_core.copilot`."""
-    rate = 136
-    padded = bytearray(data)
-    padded.append(0x01)
-    while len(padded) % rate != 0:
-        padded.append(0x00)
-    padded[-1] |= 0x80
-
-    state = [0] * 25
-    for offset in range(0, len(padded), rate):
-        block = padded[offset : offset + rate]
-        for lane in range(rate // 8):
-            state[lane] ^= int.from_bytes(block[lane * 8 : (lane + 1) * 8], "little")
-        _keccak_f1600(state)
-
-    out = bytearray()
-    for lane in range(4):
-        out.extend(state[lane].to_bytes(8, "little"))
-    return bytes(out)
-
-
-def _keccak256_hex(data: bytes) -> str:
-    return "0x" + _keccak256(data).hex()
-
-
-def _pad32(data: bytes) -> bytes:
-    rem = len(data) % 32
-    return data if rem == 0 else data + (b"\x00" * (32 - rem))
-
-
-def _encode_uint256(value: int) -> bytes:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError(f"uint256 inválido: {value!r}")
-    return value.to_bytes(32, "big")
-
-
-def _encode_bool(value: bool) -> bytes:
-    if not isinstance(value, bool):
-        raise ValueError(f"booleano inválido: {value!r}")
-    return _encode_uint256(1 if value else 0)
-
-
-def _norm_hex32(value: Any, field_name: str = "bytes32") -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"{field_name} inválido: esperado string hexadecimal")
-    clean = value.lower().removeprefix("0x")
-    if len(clean) != 64:
-        raise ValueError(f"{field_name} inválido: {value!r}")
-    bytes.fromhex(clean)
-    return "0x" + clean
-
-
-def _norm_address(value: Any, field_name: str = "address") -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"{field_name} inválido: esperado string hexadecimal")
-    clean = value.lower().removeprefix("0x")
-    if len(clean) != 40:
-        raise ValueError(f"{field_name} inválido: {value!r}")
-    bytes.fromhex(clean)
-    return "0x" + clean
-
-
-def _encode_bytes32(hex_value: str, field_name: str = "bytes32") -> bytes:
-    return bytes.fromhex(_norm_hex32(hex_value, field_name).removeprefix("0x"))
-
-
-def _encode_address(address_hex: str, field_name: str = "address") -> bytes:
-    return (b"\x00" * 12) + bytes.fromhex(_norm_address(address_hex, field_name).removeprefix("0x"))
-
-
-def _encode_string(value: Any, field_name: str = "string") -> bytes:
-    if not isinstance(value, str):
-        raise ValueError(f"{field_name} inválido: esperado string")
-    raw = value.encode("utf-8")
-    return _encode_uint256(len(raw)) + _pad32(raw)
-
-
-def _abi_encode_fields(fields: list[tuple[bool, bytes]]) -> bytes:
-    head_size = 32 * len(fields)
-    head: list[bytes] = []
-    tail: list[bytes] = []
-    tail_offset = head_size
-    for is_dynamic, encoded in fields:
-        if is_dynamic:
-            head.append(_encode_uint256(tail_offset))
-            tail.append(encoded)
-            tail_offset += len(encoded)
-        else:
-            head.append(encoded)
-    return b"".join(head) + b"".join(tail)
-
-
-def _resolve_decision_code_bytes32(value: Any) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"decision_code inválido: {value!r}")
-    if value in VALID_STAGE0_DECISIONS:
-        return _keccak256_hex(value.encode("utf-8"))
-    return _norm_hex32(value, "decision_code")
-
-
 def derive_stage0_receipt_hash(receipt: dict[str, Any]) -> str:
     """Re-deriva o `receiptHash` canônico de 19 campos conforme `AgiN1GateFacade._finalize`."""
     assert_copilot_not_loaded()
-    safety = receipt.get("safety_plane_decision")
-    if isinstance(safety, dict):
-        safety_approved = safety.get("approved")
-        safety_reason_code = safety.get("reason_code")
-        safety_veto_hash = safety.get("veto_hash")
-    else:
-        safety_approved = receipt.get("safety_approved")
-        safety_reason_code = receipt.get("safety_reason_code")
-        safety_veto_hash = receipt.get("safety_veto_hash")
-
-    if not isinstance(safety_approved, bool):
-        raise ValueError("safety_approved ausente ou não booleano")
-
-    evidence_coverage = receipt.get("evidence_coverage")
-    risk_score = receipt.get("risk_score")
-    if isinstance(evidence_coverage, bool) or not isinstance(evidence_coverage, int):
-        raise ValueError(f"evidence_coverage inválido: {evidence_coverage!r}")
-    if not (0 <= evidence_coverage <= 10_000):
-        raise ValueError(f"evidence_coverage fora da faixa uint16 bps: {evidence_coverage!r}")
-    if isinstance(risk_score, bool) or not isinstance(risk_score, int):
-        raise ValueError(f"risk_score inválido: {risk_score!r}")
-    if not (0 <= risk_score <= 10_000):
-        raise ValueError(f"risk_score fora da faixa uint16 bps: {risk_score!r}")
-
-    encoded = _abi_encode_fields(
-        [
-            (False, _encode_uint256(receipt.get("chain_id"))),  # type: ignore[arg-type]
-            (False, _encode_address(receipt.get("gate_address"), "gate_address")),  # type: ignore[arg-type]
-            (False, _encode_bytes32(receipt.get("proposal_hash"), "proposal_hash")),  # type: ignore[arg-type]
-            (False, _encode_bytes32(receipt.get("model_id"), "model_id")),  # type: ignore[arg-type]
-            (True, _encode_string(receipt.get("model_name"), "model_name")),
-            (True, _encode_string(receipt.get("model_version"), "model_version")),
-            (False, _encode_bytes32(receipt.get("policy_id"), "policy_id")),  # type: ignore[arg-type]
-            (True, _encode_string(receipt.get("policy_version"), "policy_version")),
-            (False, _encode_bytes32(receipt.get("context_hash"), "context_hash")),  # type: ignore[arg-type]
-            (False, _encode_uint256(evidence_coverage)),
-            (False, _encode_uint256(risk_score)),
-            (False, _encode_bool(safety_approved)),
-            (False, _encode_bytes32(safety_reason_code, "safety_reason_code")),  # type: ignore[arg-type]
-            (False, _encode_bytes32(safety_veto_hash, "safety_veto_hash")),  # type: ignore[arg-type]
-            (
-                False,
-                _encode_bytes32(
-                    _resolve_decision_code_bytes32(receipt.get("decision_code")),
-                    "decision_code",
-                ),
-            ),
-            (False, _encode_bytes32(receipt.get("consent_scope"), "consent_scope")),  # type: ignore[arg-type]
-            (False, _encode_bytes32(receipt.get("pii_commitment"), "pii_commitment")),  # type: ignore[arg-type]
-            (
-                False,
-                _encode_bytes32(receipt.get("regulatory_trail_hash"), "regulatory_trail_hash"),  # type: ignore[arg-type]
-            ),
-            (False, _encode_bytes32(receipt.get("pinned_model_id"), "pinned_model_id")),  # type: ignore[arg-type]
-        ]
-    )
-    return _keccak256_hex(encoded)
-
-
-def _verify_stage0_receipt_hash(receipt: dict[str, Any], idx: int) -> str | None:
-    """Valida em modo fail-closed o `receipt_hash` de 19 campos de um recibo do Estágio 0."""
-    raw_hash = receipt.get("receipt_hash")
-    if not isinstance(raw_hash, str) or not raw_hash:
-        return f"Estágio 0: recibo #{idx} sem receipt_hash"
-    try:
-        declared_hash = _norm_hex32(raw_hash, "receipt_hash")
-    except ValueError:
-        return f"Estágio 0: recibo #{idx} com receipt_hash malformado: {raw_hash!r}"
-
-    try:
-        recomputed_hash = derive_stage0_receipt_hash(receipt)
-    except (ValueError, TypeError, KeyError) as exc:
-        return f"Estágio 0: recibo #{idx} inválido para re-derivação de receipt_hash ({exc})"
-
-    if recomputed_hash != declared_hash:
-        return (
-            f"Estágio 0: recibo #{idx} com receipt_hash divergente "
-            f"(declarado={declared_hash}, recomputado={recomputed_hash})"
-        )
-    return None
+    return rederive_agi_n1_receipt_hash(ReceiptV19Fields.from_receipt_dict(receipt))
 
 
 def _derive_stage0_decision(receipt: dict[str, Any]) -> str:
-    """Re-deriva a decisão G1 -> G2 -> G3 -> G4 do Estágio 0 independentemente do copiloto."""
-    if receipt.get("dependency_unavailable"):
-        return "REJECTED_INDETERMINATE"
-    if receipt.get("signature_valid") is not True:
-        return "REJECTED_INVALID_SIGNATURE"
-    model_version = str(receipt.get("model_version", ""))
-    if not model_version or model_version in FORBIDDEN_MODEL_ALIASES:
-        return "REJECTED_INVALID_SIGNATURE"
-
-    safety = receipt.get("safety_plane_decision", {})
-    if not safety.get("approved", False):
-        return "REJECTED_SAFETY_VETO"
-
-    max_risk = int(receipt.get("policy_max_risk_bps", 5000))
-    if int(receipt.get("risk_score", 0)) > max_risk:
-        return "REJECTED_POLICY_VIOLATION"
-
-    min_cov = int(receipt.get("policy_min_evidence_coverage_bps", 8000))
-    if (
-        int(receipt.get("evidence_coverage", 0)) < min_cov
-        or int(receipt.get("evidence_refs_count", 1)) < 1
-    ):
-        return "REJECTED_INSUFFICIENT_EVIDENCE"
-
-    return "APPROVED"
+    """Re-deriva a decisão G1 -> G2 -> G3 -> G4 do Estágio 0 em modo estritamente fail-closed."""
+    return derive_stage0_decision_fail_closed(receipt)
 
 
 def _verify_stage1_mmr(episodes: list[dict[str, Any]]) -> list[str]:
@@ -496,15 +234,31 @@ def verify_all_stages(
         stage0_errors.append("Estágio 0: lista de recibos vazia")
     else:
         for idx, rec in enumerate(stage0_receipts):
-            declared = str(rec.get("decision_code", ""))
+            declared_raw = str(rec.get("decision_code", ""))
+            declared = normalize_stage0_decision_label(declared_raw)
             derived = _derive_stage0_decision(rec)
             if declared not in VALID_STAGE0_DECISIONS or declared != derived:
                 stage0_errors.append(
-                    f"Estágio 0: recibo #{idx} divergente (declarado={declared}, re-derivado={derived})"
+                    f"Estágio 0: recibo #{idx} divergente (declarado={declared_raw}, re-derivado={derived})"
                 )
-            hash_error = _verify_stage0_receipt_hash(rec, idx)
-            if hash_error is not None:
-                stage0_errors.append(hash_error)
+            raw_hash = rec.get("receipt_hash")
+            if not isinstance(raw_hash, str) or not raw_hash:
+                stage0_errors.append(f"Estágio 0: recibo #{idx} sem receipt_hash")
+                continue
+
+            try:
+                expected_hash = normalize_bytes32(raw_hash, "receipt_hash")
+                fields = ReceiptV19Fields.from_receipt_dict(rec)
+                rederived_hash = rederive_agi_n1_receipt_hash(fields)
+            except ValueError as exc:
+                stage0_errors.append(f"Estágio 0: recibo #{idx} inválido ({exc})")
+                continue
+
+            if rederived_hash != expected_hash:
+                stage0_errors.append(
+                    f"Estágio 0: recibo #{idx} com receipt_hash divergente "
+                    f"(declarado={expected_hash}, re-derivado={rederived_hash})"
+                )
 
     # Estágio 1
     stage1_errors = _verify_stage1_mmr(bundle.get("stage1_episodes", []))
