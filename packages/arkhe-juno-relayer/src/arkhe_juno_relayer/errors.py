@@ -24,6 +24,8 @@ REJECTED_UNEXPECTED_FUNDS = "REJECTED_UNEXPECTED_FUNDS"
 
 # Código operacional de rejeição para esgotamento de patrocínio `x/feepay`.
 REJECTED_SPONSOR_EXHAUSTED = "REJECTED_SPONSOR_EXHAUSTED"
+# Código operacional de rejeição para indisponibilidade ou erro de transporte RPC da Juno.
+REJECTED_RPC_UNAVAILABLE = "REJECTED_RPC_UNAVAILABLE"
 
 CONTRACT_REJECTION_CODES: tuple[str, ...] = (
     REJECTED_UNAUTHORIZED_RELAYER,

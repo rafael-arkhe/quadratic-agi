@@ -130,9 +130,13 @@ def _validate_legacy_schema(declaration: Mapping[str, Any]) -> TrustDeclarationV
 def validate_trust_declaration(declaration: Mapping[str, Any]) -> TrustDeclarationValidationResult:
     """Valida em modo fail-closed a declaração de confiança Axelar GMP.
 
-    Prioriza o esquema canônico `contracts/cosmwasm/receipt-anchor/axelar-trust-declaration.v1.json`
-    (`axelar_gmp_profile` + `target_network` com `feepay_wallet_limit == 100`) e mantém suporte
-    retrocompatível fail-closed ao formato legado (`axelar_consensus_trust` + `destination_networks`).
+    Aceita três formatos canônicos em modo fail-closed:
+    - manifesto `contracts/cosmwasm/receipt-anchor/axelar-trust-declaration.v1.json`
+      (`axelar_gmp_profile` + `target_network` com `feepay_wallet_limit == 100`);
+    - resposta on-chain `QueryMsg::GetTrustDeclaration` (`TrustDeclarationResponse` com
+      `trust_declaration` ou `AxelarTrustDeclaration` direto com `validator_set_size == 50`,
+      `voting_model == "quadratic_voting"`, quórum `2/3` e `axelar_chain_id` não vazio);
+    - formato legado (`axelar_consensus_trust` + `destination_networks`).
     """
     if not isinstance(declaration, Mapping):
         return _reject("declaração de confiança deve ser um mapeamento JSON")

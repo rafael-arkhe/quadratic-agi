@@ -33,6 +33,7 @@ from .crypto import (
 from .errors import (
     REJECTED_HIGH_S_SIGNATURE,
     REJECTED_INVALID_SIGNATURE,
+    REJECTED_RPC_UNAVAILABLE,
     REJECTED_SPONSOR_EXHAUSTED,
     RelayerRejectionError,
     classify_fail_closed_rejection,
@@ -761,8 +762,27 @@ class DirectAnchorRelayer:
 
     watcher: EvmActionGateWatcher
     juno_client: JunoReceiptAnchorClient
+    feepay_wallet_limit: int = DEFAULT_FEEPAY_WALLET_LIMIT
+    feepay_tx_count: int = 0
     pending_receipts: list[EvmAnchoredReceiptEvent] = field(default_factory=list)
     rejection_log: list[dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.feepay_wallet_limit, bool)
+            or not isinstance(self.feepay_wallet_limit, int)
+            or self.feepay_wallet_limit < 1
+            or self.feepay_wallet_limit > 1_000_000
+        ):
+            raise ValueError(
+                f"feepay_wallet_limit fora do intervalo [1, 1000000]: {self.feepay_wallet_limit}"
+            )
+        if (
+            isinstance(self.feepay_tx_count, bool)
+            or not isinstance(self.feepay_tx_count, int)
+            or self.feepay_tx_count < 0
+        ):
+            raise ValueError(f"feepay_tx_count deve ser um inteiro >= 0: {self.feepay_tx_count}")
 
     def _record_rejection(self, receipt_hash: str, reason_code: str, detail: str) -> None:
         entry = {
