@@ -19,15 +19,16 @@ import base64
 import hashlib
 import json
 import math
+import threading
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
-from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
-from urllib.request import Request, urlopen
 
+from ._http_pool import HttpPoolError, StdlibHttpConnectionPool
 from .crypto import keccak256, keccak256_hex
 from .juno_skill_mcp import EvmRpcTransport, HttpEvmRpcTransport
 
@@ -96,19 +97,23 @@ HttpGetJson = Callable[[str, float], Mapping[str, Any]]
 class UrllibUni7HttpTransport:
     """Transporte padrão read-only baseado exclusivamente na biblioteca padrão Python."""
 
+    def __init__(self, *, http_pool: StdlibHttpConnectionPool | None = None) -> None:
+        self._http_pool = http_pool if http_pool is not None else StdlibHttpConnectionPool()
+
     def get_json(self, url: str, timeout_secs: float) -> Mapping[str, Any]:
-        req = Request(
-            url,
-            headers={
-                "Accept": "application/json",
-                "User-Agent": "arkhe-juno-relayer-uni7-readonly/1.0",
-            },
-            method="GET",
-        )
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "arkhe-juno-relayer-uni7-readonly/1.0",
+        }
         try:
-            with urlopen(req, timeout=timeout_secs) as resp:  # noqa: S310
-                raw = resp.read().decode("utf-8")
-        except (HTTPError, URLError, OSError, TimeoutError, ValueError) as exc:
+            raw = self._http_pool.request(
+                "GET",
+                url,
+                headers=headers,
+                timeout_secs=timeout_secs,
+                retry_on_stale=True,
+            ).decode("utf-8")
+        except (HttpPoolError, OSError, TimeoutError, ValueError) as exc:
             raise Uni7QueryError(f"Falha ao consultar endpoint REST uni-7 '{url}': {exc}") from exc
         try:
             parsed = json.loads(raw)
@@ -460,13 +465,25 @@ class Uni7ReadOnlyClient:
             raise Uni7QueryError(
                 f"Transporte uni-7 inválido: esperado Uni7HttpTransport ou callable, recebido {type(transport).__name__}."
             )
-        self._verified_code_ids: dict[str, int] = {}
+        self._cache_lock = threading.Lock()
+        self._verified_chain_id_cache: tuple[str, float] | None = None
+        self._verified_code_ids: dict[str, tuple[int, float]] = {}
 
     def _base_url(self) -> str:
         return self.config.rest_endpoint.rstrip("/")
 
     def verify_chain_id(self) -> str:
         """Consulta `node_info` e exige que o nó remoto responda estritamente `network == 'uni-7'`."""
+        ttl = self.config.verification_cache_ttl_secs
+        if ttl > 0:
+            now = time.monotonic()
+            with self._cache_lock:
+                cached = self._verified_chain_id_cache
+            if cached is not None:
+                cached_network, expires_at = cached
+                if now < expires_at and cached_network == PINNED_JUNO_CHAIN_ID:
+                    return cached_network
+
         url = f"{self._base_url()}/cosmos/base/tendermint/v1beta1/node_info"
         payload = self._transport.get_json(url, self.config.timeout_secs)
         node_info = payload.get("default_node_info")
@@ -479,12 +496,25 @@ class Uni7ReadOnlyClient:
                 f"Chain ID divergente no endpoint: esperado '{PINNED_JUNO_CHAIN_ID}', "
                 f"obtido {network!r}."
             )
+        if ttl > 0:
+            with self._cache_lock:
+                self._verified_chain_id_cache = (network, time.monotonic() + ttl)
         return network
 
     def verify_contract_code_id(self, contract_address: str, expected_code_id: int) -> int:
         """Confirma via `node_info` + `contract_info` que o contrato usa estritamente `expected_code_id` em `uni-7`."""
         expected = _validate_positive_code_id(expected_code_id, "expected_code_id")
         self.verify_chain_id()
+        ttl = self.config.verification_cache_ttl_secs
+        if ttl > 0:
+            now = time.monotonic()
+            with self._cache_lock:
+                cached_entry = self._verified_code_ids.get(contract_address)
+            if cached_entry is not None:
+                cached_code_id, expires_at = cached_entry
+                if now < expires_at and cached_code_id == expected:
+                    return cached_code_id
+
         encoded_addr = quote(contract_address, safe="")
         url = f"{self._base_url()}/cosmwasm/wasm/v1/contract/{encoded_addr}"
         response = self._transport.get_json(url, self.config.timeout_secs)
@@ -499,7 +529,9 @@ class Uni7ReadOnlyClient:
                 f"Contrato '{contract_address}' possui codeId {actual_code_id}, "
                 f"divergente do codeId pinado {expected}."
             )
-        self._verified_code_ids[contract_address] = actual_code_id
+        if ttl > 0:
+            with self._cache_lock:
+                self._verified_code_ids[contract_address] = (actual_code_id, time.monotonic() + ttl)
         return actual_code_id
 
     def verify_agent_registry_code_id(self) -> int:
@@ -690,9 +722,29 @@ class Uni7ReadOnlyClient:
         now_secs: int | None = None,
     ) -> Uni7AgentTelemetry:
         """Retorna telemetria consolidada de confiança (com decay) e escrow na Juno `uni-7`."""
+        if not isinstance(agent_id, str) or not agent_id.strip():
+            raise Uni7QueryError("agent_id não pode ser vazio.")
+        if not isinstance(proposal_id, str) or not proposal_id.strip():
+            raise Uni7QueryError("agent_id e proposal_id não podem ser vazios.")
+        if self.config.task_ledger_escrow_code_id is None:
+            raise Uni7ScopeError(
+                "task_ledger_escrow_code_id deve estar pinado para consultar task-ledger/escrow em modo fail-closed."
+            )
+
         observed_at = int(time.time()) if now_secs is None else int(now_secs)
-        agent = self.read_agent_trust(agent_id)
-        escrow = self.read_task_escrow(agent_id, proposal_id)
+        if self.config.verification_cache_ttl_secs > 0:
+            self.verify_agent_registry_code_id()
+            self.verify_contract_code_id(
+                self.config.task_ledger_escrow_address,
+                self.config.task_ledger_escrow_code_id,
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            trust_future = executor.submit(self.read_agent_trust, agent_id)
+            escrow_future = executor.submit(self.read_task_escrow, agent_id, proposal_id)
+            agent = trust_future.result()
+            escrow = escrow_future.result()
+
         effective = agent.effective_trust(lambda_per_day=lambda_per_day, now_secs=observed_at)
         return Uni7AgentTelemetry(
             agent=agent,

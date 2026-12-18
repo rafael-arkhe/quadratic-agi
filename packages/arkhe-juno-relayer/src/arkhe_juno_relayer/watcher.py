@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import time
-import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from ._http_pool import get_shared_http_pool
 from .crypto import RECEIPT_ANCHORED_TOPIC0
 
 
@@ -52,14 +52,15 @@ def _evm_json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: fl
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         separators=(",", ":"),
     ).encode("utf-8")
-    req = urllib.request.Request(
+    raw = get_shared_http_pool().request(
+        "POST",
         rpc_url,
-        data=payload,
+        body=payload,
         headers={"Content-Type": "application/json"},
-        method="POST",
+        timeout_secs=timeout_secs,
+        retry_on_stale=True,
     )
-    with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+    body = json.loads(raw.decode("utf-8"))
     if body.get("error") is not None:
         raise RuntimeError(f"erro JSON-RPC EVM em {method}: {body['error']}")
     return body.get("result")

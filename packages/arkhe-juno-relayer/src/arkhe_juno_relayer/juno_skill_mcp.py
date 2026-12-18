@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
@@ -20,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from ._http_pool import HttpPoolError, StdlibHttpConnectionPool
 from .crypto import keccak256, keccak256_hex
 
 JUNO_MAINNET_CHAIN_ID = "juno-1"
@@ -412,7 +414,13 @@ class HttpMcpTransport:
 class HttpEvmRpcTransport:
     """Transporte JSON-RPC 2.0 HTTP para leituras `eth_call` em nós EVM."""
 
-    def __init__(self, rpc_url: str, *, timeout_secs: float = 10.0) -> None:
+    def __init__(
+        self,
+        rpc_url: str,
+        *,
+        timeout_secs: float = 10.0,
+        http_pool: StdlibHttpConnectionPool | None = None,
+    ) -> None:
         if not rpc_url or not rpc_url.startswith(("http://", "https://")):
             raise JunoSkillMcpError(f"URL RPC EVM inválida: {rpc_url!r}")
         if isinstance(timeout_secs, bool) or timeout_secs <= 0:
@@ -420,26 +428,32 @@ class HttpEvmRpcTransport:
         self.rpc_url = rpc_url
         self.timeout_secs = timeout_secs
         self._req_id = 0
+        self._req_lock = threading.Lock()
+        self._http_pool = http_pool if http_pool is not None else StdlibHttpConnectionPool()
+
+    def _next_req_id(self) -> int:
+        with self._req_lock:
+            self._req_id += 1
+            return self._req_id
 
     def eth_call(self, to: str, data: str) -> str:
-        self._req_id += 1
         envelope = {
             "jsonrpc": "2.0",
-            "id": self._req_id,
+            "id": self._next_req_id(),
             "method": "eth_call",
             "params": [{"to": to, "data": data}, "latest"],
         }
         body = json.dumps(envelope, sort_keys=True).encode("utf-8")
-        req = urllib.request.Request(
-            self.rpc_url,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_secs) as resp:
-                raw = resp.read().decode("utf-8")
-        except (urllib.error.URLError, OSError) as exc:
+            raw = self._http_pool.request(
+                "POST",
+                self.rpc_url,
+                body=body,
+                headers={"Content-Type": "application/json"},
+                timeout_secs=self.timeout_secs,
+                retry_on_stale=True,
+            ).decode("utf-8")
+        except (HttpPoolError, OSError, TimeoutError, ValueError) as exc:
             raise JunoSkillMcpError(f"Falha em `eth_call` para {self.rpc_url}: {exc}") from exc
 
         try:
