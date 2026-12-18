@@ -2364,3 +2364,256 @@ def test_verifier_cli_structured_exit_codes(
     wrapper_err = json.loads(proc.stderr)
     assert wrapper_err["error_code"] == "MMR_PROOF_INVALID"
     assert wrapper_err["verified"] is False
+
+
+def test_cli_verifies_v2_action_receipt_and_replay(tmp_path: Path) -> None:
+    """Valida `verify_tx_receipt_auto` (modo auto/stage3) e CLI sobre `ActionReceiptV2Anchored` + `replay()`."""
+    from agievm_verifier.client import verify_tx_receipt_auto
+
+    chat_seed = keccak256(b"cli-v2-auto-seed")
+    reply_hash = keccak256(DEFAULT_REPLY)
+    skill_id = keccak256(b"skill.auto.v2")
+    skill_hash = keccak256(b"skill.auto.v2.hash")
+    proof_scheme_id = keccak256(b"PROOF_BN254_GROTH16")
+    proof_digest = keccak256(b"proof.auto.v2")
+    constitutional_root = keccak256(b"constitutional.root.v2")
+    quorum_digest = keccak256(b"quorum.digest.v2")
+    nonce = 77
+    dapp_name = "arkhe-auto-v2"
+
+    v2_receipt_hash = compute_receipt_hash_v2(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=nonce,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=3,
+        action_type=1,
+        dapp_name=dapp_name,
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        proof_scheme_id=proof_scheme_id,
+        proof_digest=proof_digest,
+        constitutional_root=constitutional_root,
+        quorum_digest=quorum_digest,
+    )
+    v2_event = ActionReceiptV2AnchoredEvent(
+        receipt_hash=v2_receipt_hash,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=nonce,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=3,
+        action_type=1,
+        dapp_name=dapp_name,
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        proof_scheme_id=proof_scheme_id,
+        proof_digest=proof_digest,
+        constitutional_root=constitutional_root,
+        quorum_digest=quorum_digest,
+        emitter=GATE_ADDR,
+    )
+    v2_log = encode_action_receipt_v2_anchored_log(v2_event, GATE_ADDR)
+    tx_v2 = bytes_to_hex(keccak256(b"tx-cli-v2-auto"))
+
+    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
+        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
+
+    with MockJsonRpcServer(
+        tx_receipts={
+            tx_v2: {
+                "transactionHash": tx_v2,
+                "blockNumber": "0x55",
+                "status": "0x1",
+                "logs": [v2_log],
+            }
+        },
+        models={MODEL_ID: MOCK_MODEL_ADDR},
+        replay_handler=replay_ok,
+    ) as rpc_server:
+        client = JsonRpcClient(rpc_server.url)
+        auto_res = verify_tx_receipt_auto(
+            client,
+            mode="auto",
+            tx_hash=tx_v2,
+            prompt=PROMPT,
+            expected_constitutional_root=constitutional_root,
+            require_seam_s6=True,
+        )
+        assert auto_res.verified is True
+        assert auto_res.mode == "stage3"
+        assert auto_res.variant == "v2-15"
+        assert auto_res.stage3 is not None
+        assert auto_res.stage3.computed_receipt_hash == v2_receipt_hash
+
+        receipt_json = tmp_path / "v2_auto_receipt.json"
+        receipt_json.write_text(
+            json.dumps(
+                {
+                    "tx_hash": tx_v2,
+                    "prompt": PROMPT.decode("utf-8"),
+                    "expected_constitutional_root": bytes_to_hex(constitutional_root),
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--mode",
+                "stage3",
+                "--rpc-url",
+                rpc_server.url,
+                "--receipt",
+                str(receipt_json),
+                "--require-seam-s6",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        parsed = json.loads(proc.stdout)
+        assert parsed["verified"] is True
+        assert parsed["variant"] == "v2-15"
+        assert parsed["dapp_name"] == dapp_name
+        assert parsed["receipt_hash"] == bytes_to_hex(v2_receipt_hash)
+
+
+def test_verifier_cli_resolves_rpc_url_from_env_with_flag_precedence(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Teste consumidor: fallback `AGIEVM_RPC_URL`/`ETH_RPC_URL` e precedência em `agievm-verify`."""
+    from agievm_verifier import cli as verifier_cli
+    from agievm_verifier.rpc import resolve_rpc_url
+
+    # 1. Contrato de resolução: flag > AGIEVM_RPC_URL > ETH_RPC_URL
+    assert (
+        resolve_rpc_url(
+            "http://flag.local",
+            environ={"AGIEVM_RPC_URL": "http://agievm.local", "ETH_RPC_URL": "http://eth.local"},
+        )
+        == "http://flag.local"
+    )
+    assert (
+        resolve_rpc_url(
+            None,
+            environ={"AGIEVM_RPC_URL": "http://agievm.local", "ETH_RPC_URL": "http://eth.local"},
+        )
+        == "http://agievm.local"
+    )
+    assert (
+        resolve_rpc_url(
+            None,
+            environ={"AGIEVM_RPC_URL": "", "ETH_RPC_URL": "http://eth.local"},
+        )
+        == "http://eth.local"
+    )
+    assert resolve_rpc_url(None, environ={}) is None
+
+    # 2. `--help` documenta os fallbacks AGIEVM_RPC_URL e ETH_RPC_URL
+    help_text = verifier_cli.build_parser().format_help()
+    assert "AGIEVM_RPC_URL" in help_text
+    assert "ETH_RPC_URL" in help_text
+
+    # Limpa variáveis de ambiente para validar erro CLI_USAGE_ERROR em stage0/stage1/stage3
+    monkeypatch.delenv("AGIEVM_RPC_URL", raising=False)
+    monkeypatch.delenv("ETH_RPC_URL", raising=False)
+
+    tx_hash = bytes_to_hex(keccak256(b"env-fallback-tx"))
+    anchor_addr = "0x000000000000000000000000000000000000a11c"
+    mode_invocations: list[tuple[str, list[str]]] = [
+        ("stage0", ["--mode", "stage0", "--tx-hash", tx_hash, "--prompt", "teste"]),
+        ("stage1", ["--mode", "stage1", "--anchor-address", anchor_addr]),
+        ("stage3", ["--mode", "stage3", "--tx-hash", tx_hash, "--prompt", "teste"]),
+    ]
+
+    for mode, argv in mode_invocations:
+        rc_missing = verifier_cli.main(argv)
+        captured = capsys.readouterr()
+        assert rc_missing == 2
+        err_missing = json.loads(captured.err)
+        assert err_missing["ok"] is False
+        assert err_missing["mode"] == mode
+        assert err_missing["error_code"] == "CLI_USAGE_ERROR"
+
+    hits: list[str] = []
+
+    def _start_probe_rpc(label: str) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
+        class _ProbeHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                hits.append(label)
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "error": {"code": -32000, "message": f"probe:{label}"},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                _ = (format, args)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _ProbeHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread, f"http://127.0.0.1:{server.server_address[1]}"
+
+    eth_srv, eth_thr, eth_url = _start_probe_rpc("eth_env")
+    agievm_srv, agievm_thr, agievm_url = _start_probe_rpc("agievm_env")
+    flag_srv, flag_thr, flag_url = _start_probe_rpc("flag_explicit")
+    try:
+        # 3. Apenas ETH_RPC_URL definido -> stage0/stage1/stage3 usam ETH_RPC_URL
+        monkeypatch.setenv("ETH_RPC_URL", eth_url)
+        for _mode, argv in mode_invocations:
+            rc = verifier_cli.main(argv)
+            captured = capsys.readouterr()
+            assert rc == 4
+            err_payload = json.loads(captured.err)
+            assert err_payload["error_code"] == "RPC_PROTOCOL_ERROR"
+            assert "probe:eth_env" in err_payload["error"]
+        assert hits == ["eth_env", "eth_env", "eth_env"]
+
+        # 4. AGIEVM_RPC_URL + ETH_RPC_URL -> AGIEVM_RPC_URL tem precedência
+        hits.clear()
+        monkeypatch.setenv("AGIEVM_RPC_URL", agievm_url)
+        for _mode, argv in mode_invocations:
+            rc = verifier_cli.main(argv)
+            captured = capsys.readouterr()
+            assert rc == 4
+            err_payload = json.loads(captured.err)
+            assert err_payload["error_code"] == "RPC_PROTOCOL_ERROR"
+            assert "probe:agievm_env" in err_payload["error"]
+        assert hits == ["agievm_env", "agievm_env", "agievm_env"]
+
+        # 5. Flag explícita `--rpc-url` tem precedência sobre AGIEVM_RPC_URL e ETH_RPC_URL
+        hits.clear()
+        for _mode, argv in mode_invocations:
+            rc = verifier_cli.main([*argv, "--rpc-url", flag_url])
+            captured = capsys.readouterr()
+            assert rc == 4
+            err_payload = json.loads(captured.err)
+            assert err_payload["error_code"] == "RPC_PROTOCOL_ERROR"
+            assert "probe:flag_explicit" in err_payload["error"]
+        assert hits == ["flag_explicit", "flag_explicit", "flag_explicit"]
+    finally:
+        for srv, thr in ((eth_srv, eth_thr), (agievm_srv, agievm_thr), (flag_srv, flag_thr)):
+            srv.shutdown()
+            srv.server_close()
+            thr.join(timeout=2.0)

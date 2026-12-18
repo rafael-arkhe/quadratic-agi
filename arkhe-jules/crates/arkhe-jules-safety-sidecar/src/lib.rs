@@ -30,10 +30,11 @@ pub use arkhe_safety_lease_core::{
     ProvisionalPermissionState, ProvisionalPermissionToken, SafetyEpochLease,
     SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus, SharedMemoryRevocationBus,
     StageTransitionReceipt, AUTHORITY_TOKEN_DOMAIN, DEFAULT_MAX_CLOCK_SKEW_SECS,
-    DEFAULT_REVOCATION_TABLE_PATH, DEFAULT_SAFETY_LEASE_BUS_PATH, EVM_HEARTBEAT_PROOF_DOMAIN,
-    GOLDEN_VECTORS_V2_JSON, LIVE_REVOCATION_TABLE_DOMAIN, LIVE_REVOCATION_TABLE_VERSION,
-    PROVISIONAL_PERMISSION_DOMAIN, REVOCATION_TABLE_PATH_ENV, SAFETY_EPOCH_LEASE_DOMAIN,
-    SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
+    DEFAULT_REVOCATION_TABLE_MAX_AGE_SECS, DEFAULT_REVOCATION_TABLE_PATH,
+    DEFAULT_SAFETY_LEASE_BUS_PATH, EVM_HEARTBEAT_PROOF_DOMAIN, GOLDEN_VECTORS_V2_JSON,
+    LIVE_REVOCATION_TABLE_DOMAIN, LIVE_REVOCATION_TABLE_VERSION, PROVISIONAL_PERMISSION_DOMAIN,
+    REVOCATION_TABLE_PATH_ENV, SAFETY_EPOCH_LEASE_DOMAIN, SAFETY_EPOCH_LEASE_VERSION,
+    SAFETY_LEASE_BUS_PATH_ENV,
 };
 pub use classifier::{
     default_model_weights_hash, ClassificationOutcome, ObfuscationAnomalyPolicy,
@@ -459,19 +460,107 @@ impl SafetyPlaneSidecar {
         }
 
         // Fail-closed O(1) local shared-memory SafetyEpochLease verification before any clearance.
-        if let Err(reason) = self.verify_safety_epoch_lease() {
-            return self.sign_rejection_receipt(
-                operation_id,
-                parameters_digest,
-                *policy_digest,
-                model_weights_hash,
-                reason,
-                10_000,
-                now,
-            );
+        let current_epoch_id = match self.lease_verifier.verify_from_bus() {
+            Ok(lease) => lease.epoch_id,
+            Err(err) => {
+                return self.sign_rejection_receipt(
+                    operation_id,
+                    parameters_digest,
+                    *policy_digest,
+                    model_weights_hash,
+                    format!("safety_epoch_lease_rejected: {err}"),
+                    10_000,
+                    now,
+                );
+            }
+        };
+
+        // Lê estágio atual sem mutar GraduatedResponse antes de autenticar a requisição.
+        let existing_stage = {
+            let Ok(machine) = self.graduated_response.lock() else {
+                return self.sign_rejection_receipt(
+                    operation_id,
+                    parameters_digest,
+                    *policy_digest,
+                    model_weights_hash,
+                    "graduated_response_lock_poisoned (fail-closed)".into(),
+                    10_000,
+                    now,
+                );
+            };
+            machine.current_stage()
+        };
+        let effective_stage =
+            requested_stage.map_or(existing_stage, |next| existing_stage.max(next));
+
+        // Valida AuthorityToken e LiveRevocationTable O(1) em /dev/shm ANTES de qualquer transição.
+        let enforce_authority = authority_token.is_some()
+            || requested_stage.is_some()
+            || !self.authority_trusted_keys.is_empty();
+        if enforce_authority {
+            let Some(token) = authority_token else {
+                return self.sign_rejection_receipt(
+                    operation_id,
+                    parameters_digest,
+                    *policy_digest,
+                    model_weights_hash,
+                    "authority_token_rejected: AuthorityToken ausente (fail-closed)".into(),
+                    10_000,
+                    now,
+                );
+            };
+            let Some(bus) = &self.revocation_bus else {
+                return self.sign_rejection_receipt(
+                    operation_id,
+                    parameters_digest,
+                    *policy_digest,
+                    model_weights_hash,
+                    "authority_token_rejected: live_revocation_table ausente (fail-closed)".into(),
+                    10_000,
+                    now,
+                );
+            };
+            let revocation_table = match bus.read_verified_table(
+                &self.authority_trusted_keys,
+                Some(current_epoch_id),
+                now_unix_secs,
+                DEFAULT_MAX_CLOCK_SKEW_SECS,
+            ) {
+                Ok(table) => table,
+                Err(err) => {
+                    return self.sign_rejection_receipt(
+                        operation_id,
+                        parameters_digest,
+                        *policy_digest,
+                        model_weights_hash,
+                        format!("authority_token_rejected: live_revocation_table: {err}"),
+                        10_000,
+                        now,
+                    );
+                }
+            };
+            if let Err(err) = token.verify_at(
+                &self.authority_trusted_keys,
+                Some(current_epoch_id),
+                required_capability,
+                Some(effective_stage),
+                &revocation_table,
+                now_unix_secs,
+                DEFAULT_MAX_CLOCK_SKEW_SECS,
+            ) {
+                return self.sign_rejection_receipt(
+                    operation_id,
+                    parameters_digest,
+                    *policy_digest,
+                    model_weights_hash,
+                    format!("authority_token_rejected: {err}"),
+                    10_000,
+                    now,
+                );
+            }
         }
 
-        // Valida transição da máquina de estados GraduatedResponse (|next - prev| <= 1).
+        // Só transiciona a máquina de estados GraduatedResponse após autenticação bem-sucedida.
         let current_stage = {
             let Ok(mut machine) = self.graduated_response.lock() else {
                 return self.sign_rejection_receipt(
@@ -501,59 +590,6 @@ impl SafetyPlaneSidecar {
             }
             machine.current_stage()
         };
-
-        // Valida AuthorityToken e LiveRevocationTable O(1) em /dev/shm quando configurados ou enviados.
-        let enforce_authority =
-            authority_token.is_some() || !self.authority_trusted_keys.is_empty();
-        if enforce_authority {
-            let Some(token) = authority_token else {
-                return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
-                    "authority_token_rejected: AuthorityToken ausente (fail-closed)".into(),
-                    10_000,
-                    now,
-                );
-            };
-            let revocation_table = match &self.revocation_bus {
-                Some(bus) => match bus.read_verified_table(&self.authority_trusted_keys, None) {
-                    Ok(table) => Some(table),
-                    Err(err) => {
-                        return self.sign_rejection_receipt(
-                            operation_id,
-                            parameters_digest,
-                            *policy_digest,
-                            model_weights_hash,
-                            format!("authority_token_rejected: live_revocation_table: {err}"),
-                            10_000,
-                            now,
-                        );
-                    }
-                },
-                None => None,
-            };
-            if let Err(err) = token.verify_at(
-                &self.authority_trusted_keys,
-                None,
-                required_capability,
-                Some(current_stage),
-                revocation_table.as_ref(),
-                now_unix_secs,
-                DEFAULT_MAX_CLOCK_SKEW_SECS,
-            ) {
-                return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
-                    format!("authority_token_rejected: {err}"),
-                    10_000,
-                    now,
-                );
-            }
-        }
 
         if current_stage >= GraduatedStage::RollbackOnly {
             return self.sign_rejection_receipt(
@@ -2401,5 +2437,129 @@ mod tests {
             classifier.evaluate_intent(&benign_triage).allowed,
             "benign cross-field TriageReport must remain allowed"
         );
+    }
+
+    #[test]
+    fn unauthenticated_request_cannot_deescalate_from_halt() {
+        let authority_key = SigningKey::from_bytes(&[0x44u8; 32]);
+        let forged_key = SigningKey::from_bytes(&[0x45u8; 32]);
+        let now = Timestamp::now().0 as u64;
+        let rev_path = std::env::temp_dir().join(format!(
+            "arkhe-sidecar-halt-deescalate-{}-{now}.json",
+            std::process::id()
+        ));
+        let rev_bus = SharedMemoryRevocationBus::new(&rev_path);
+        let mut table = LiveRevocationTable::new(1, 1, now, DEFAULT_REVOCATION_TABLE_MAX_AGE_SECS);
+        table.sign_with("authority-v1", &authority_key);
+        rev_bus.write_table(&table).expect("write revocation table");
+
+        let (base_sidecar, _) = test_sidecar();
+        let sidecar = base_sidecar
+            .with_initial_stage(GraduatedStage::Halt)
+            .with_authority_verifying_key("authority-v1", authority_key.verifying_key())
+            .with_revocation_bus(rev_bus);
+
+        let intent = make_session_intent("Inspect logs in router.rs");
+        let policy_digest = ContentHash::hash(b"policy-halt-test");
+
+        // 1. Requisição sem AuthorityToken NÃO pode desescalar Halt -> RollbackOnly.
+        let resp_missing = sidecar.evaluate_with_authority(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            None,
+            None,
+            Some(GraduatedStage::RollbackOnly),
+        );
+        assert!(matches!(resp_missing, SidecarEvalResponse::Rejected(_)));
+        assert_eq!(
+            sidecar.current_stage(),
+            GraduatedStage::Halt,
+            "requisição sem AuthorityToken não pode alterar estágio Halt"
+        );
+
+        // 2. Requisição com AuthorityToken forjado NÃO pode desescalar Halt -> RollbackOnly.
+        let mut forged_tok = AuthorityToken {
+            token_id: "tok-forged".into(),
+            subject_did: "did:arkhe:attacker".into(),
+            capability_scope: "stage_admin".into(),
+            epoch_id: 1,
+            issued_at_unix_secs: now,
+            ttl_secs: 120,
+            stage_ceiling: GraduatedStage::Halt,
+            signer_key_id: String::new(),
+            verifying_key_hex: String::new(),
+            signature_hex: String::new(),
+        };
+        forged_tok.sign_with("authority-v1", &forged_key);
+        let resp_forged = sidecar.evaluate_with_authority(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            Some(&forged_tok),
+            Some("stage_admin"),
+            Some(GraduatedStage::RollbackOnly),
+        );
+        assert!(matches!(resp_forged, SidecarEvalResponse::Rejected(_)));
+        assert_eq!(
+            sidecar.current_stage(),
+            GraduatedStage::Halt,
+            "AuthorityToken forjado não pode alterar estágio Halt"
+        );
+
+        // 3. AuthorityToken de outra epoch NÃO pode desescalar Halt -> RollbackOnly.
+        let mut wrong_epoch_tok = AuthorityToken {
+            token_id: "tok-wrong-epoch".into(),
+            subject_did: "did:arkhe:operator".into(),
+            capability_scope: "stage_admin".into(),
+            epoch_id: 999,
+            issued_at_unix_secs: now,
+            ttl_secs: 120,
+            stage_ceiling: GraduatedStage::Halt,
+            signer_key_id: String::new(),
+            verifying_key_hex: String::new(),
+            signature_hex: String::new(),
+        };
+        wrong_epoch_tok.sign_with("authority-v1", &authority_key);
+        let resp_wrong_epoch = sidecar.evaluate_with_authority(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            Some(&wrong_epoch_tok),
+            Some("stage_admin"),
+            Some(GraduatedStage::RollbackOnly),
+        );
+        assert!(matches!(resp_wrong_epoch, SidecarEvalResponse::Rejected(_)));
+        assert_eq!(
+            sidecar.current_stage(),
+            GraduatedStage::Halt,
+            "AuthorityToken com epoch divergente do lease não pode alterar estágio Halt"
+        );
+
+        // 4. Somente AuthorityToken válido na epoch do lease com teto Halt pode desescalar.
+        let mut valid_tok = AuthorityToken {
+            token_id: "tok-valid-admin".into(),
+            subject_did: "did:arkhe:operator".into(),
+            capability_scope: "stage_admin".into(),
+            epoch_id: 1,
+            issued_at_unix_secs: now,
+            ttl_secs: 120,
+            stage_ceiling: GraduatedStage::Halt,
+            signer_key_id: String::new(),
+            verifying_key_hex: String::new(),
+            signature_hex: String::new(),
+        };
+        valid_tok.sign_with("authority-v1", &authority_key);
+        let _ = sidecar.evaluate_with_authority(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            Some(&valid_tok),
+            Some("stage_admin"),
+            Some(GraduatedStage::RollbackOnly),
+        );
+        assert_eq!(sidecar.current_stage(), GraduatedStage::RollbackOnly);
+
+        let _ = std::fs::remove_file(&rev_path);
     }
 }

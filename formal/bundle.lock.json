@@ -3,22 +3,25 @@
   "bundle_name": "arkhe-formal-bundle",
   "version": "v2.0.0",
   "source_repo": "rafael-arkhe/arkhe",
-  "source_rev": "1926e163005888eb5c7a1f80a112ea81c7031960",
+  "source_rev": "d5fed525de2e3cc47a6f87784be2902b6f1c4443",
   "download_url": "https://github.com/rafael-arkhe/arkhe/releases/download/formal-bundle-v2.0.0/arkhe-formal-bundle-v2.0.0.tar.gz",
   "cache_path": "formal/vendor/arkhe-formal-bundle-v2.0.0.tar.gz",
-  "bundle_sha256": "0969bc14c10b44ed0c7aec6de83234937c64371b85e50ececd8b78bc6a0d815e",
+  "bundle_sha256": "5009b4b3a91d98bedb75efa24588d63b327429f4719f656f047d892899ac6a66",
   "files": {
+    "AcalTau.lean": {
+      "sha256": "9176eb44606aeaea19eefb5d38cd49411d0b3aff7b808b0d69e84bf98c304e71"
+    },
     "agi_kernel_abi.json": {
       "sha256": "90d8655524f473a0506c19fb6946b76027d371881c8709680ff69a5c36ff8b98"
     },
     "agi_kernel_vectors.json": {
-      "sha256": "7e21984d0c4b674a0c4eea683b68c907a5eb0bc457d6743d7a7466808d99c295"
+      "sha256": "7d3178a8280918558cc7755a69e9b5a6853dcf951dee02651cf5b17e3fbd385c"
     },
     "agi_params.json": {
-      "sha256": "14e4de1dffc7d4578df97be168add45d281b2db2b0af43169557b74adac47c88"
+      "sha256": "8389d36636b68d5c8d33b9b88b80e7b8f90b06a964ee1e72151a5fa708b48e4c"
     },
     "manifest.json": {
-      "sha256": "4f2705d193484a9442b19adbc94d0b1dd3fb2e47c6bc408c13647436b4338e54"
+      "sha256": "a90e746744d04ab47c1bc37597c7414e9cebc96801e15433522417666d530d2f"
     }
   }
 }
