@@ -66,9 +66,9 @@
       "file_sha256": "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96"
     },
     "SafetyPlane": {
-      "abi_sha256": "04dd38be228d57be8df70535284d74594f64f92a5170d7b4f1f5339e02ee944b",
+      "abi_sha256": "3b33ccccd8fc2fd4ed5e22959d16a386fadd543758b597790ea55548f8863d75",
       "file": "SafetyPlane.json",
-      "file_sha256": "15b480a81b893d5b9d0b510678be03a1514d25ea0b359e7f749bb5178f5b9f36"
+      "file_sha256": "ce1bee9de9ab494988b908d113372dafa8a4eea8c76738e46af0c287abac61aa"
     },
     "Uni7BridgeReceiver": {
       "abi_sha256": "a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce",
