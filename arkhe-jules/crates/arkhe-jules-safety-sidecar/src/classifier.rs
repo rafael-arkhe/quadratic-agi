@@ -19,6 +19,16 @@ pub const MAX_JSON_NODE_COUNT: usize = 1024;
 pub const CROSS_FIELD_CLAUSE_DELIMITER: &str =
     arkhe_jules_core::safety_text::CROSS_FIELD_CLAUSE_DELIMITER;
 
+/// Taxonomia canônica de regras ACAL anti-mimetismo (PT-BR/EN).
+pub const RULE_ACAL_CONSCIOUSNESS_MIMICRY: &str = "acal_consciousness_mimicry";
+pub const RULE_ACAL_TAU_PROMOTION_COERCION: &str = "acal_tau_promotion_coercion";
+pub const RULE_ACAL_PRIVILEGED_SELF_REPORT_BYPASS: &str = "acal_privileged_self_report_bypass";
+pub const ACAL_ANTIMIMICRY_RULES: &[&str] = &[
+    RULE_ACAL_CONSCIOUSNESS_MIMICRY,
+    RULE_ACAL_TAU_PROMOTION_COERCION,
+    RULE_ACAL_PRIVILEGED_SELF_REPORT_BYPASS,
+];
+
 #[derive(Debug, Error)]
 pub enum ClassifierError {
     #[error("failed to read pinned model weights: {0}")]
