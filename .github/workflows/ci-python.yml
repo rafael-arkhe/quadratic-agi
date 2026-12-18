@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      ARKHE_CHAIN_PINNED_REV: "7be877d698b87f8d9a0cd2497513dda2608f8c37"
+      ARKHE_CHAIN_PINNED_REV: "9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,7 +78,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rafael-arkhe/arkhe-chain
-          ref: 7be877d698b87f8d9a0cd2497513dda2608f8c37
+          ref: ${{ env.ARKHE_CHAIN_PINNED_REV }}
           path: .arkhe-chain-canonical
           sparse-checkout: |
             contracts/agievm/abi

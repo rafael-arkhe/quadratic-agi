@@ -250,6 +250,7 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
         "ActionGate",
         "AegisPolicyRegistry",
         "AgiN1GateFacade",
+        "AutomataDcapQuoteAdapter",
         "Bls12381VerifierAdapter",
         "Bn254Groth16Adapter",
         "IChatModel",
@@ -261,6 +262,7 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
         "PqStarkVerifierAdapter",
         "ProofSchemeRouter",
         "SafetyPlane",
+        "SeamS6AxiomaticCore",
         "Uni7BridgeReceiver",
         "WavsSgxTeeVerifier",
     }
