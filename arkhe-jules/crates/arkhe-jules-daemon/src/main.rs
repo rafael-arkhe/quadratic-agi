@@ -10,8 +10,9 @@ use arkhe_jules_daemon::{
 };
 use arkhe_jules_kernel::TrustRootManifest;
 use arkhe_jules_router::ReviewPolicy;
+use arkhe_jules_verifier::{SandboxVerificationRunner, SandboxVerifierConfig};
 use clap::Parser;
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -124,6 +125,77 @@ fn parse_pinned_root_key(hex_str: &str) -> Result<VerifyingKey> {
         anyhow::anyhow!("root_pubkey_hex deve ter 32 bytes (recebido {})", v.len())
     })?;
     VerifyingKey::from_bytes(&arr).context("chave pública Ed25519 raiz inválida")
+}
+
+fn load_verifier_config(path: &Path) -> Result<SandboxVerifierConfig> {
+    let raw = std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "falha ao ler configuração do verificador em sandbox em {}",
+            path.display()
+        )
+    })?;
+    let config: SandboxVerifierConfig = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "falha ao interpretar JSON de SandboxVerifierConfig em {}",
+            path.display()
+        )
+    })?;
+    if config.repo_sources.is_empty() {
+        anyhow::bail!(
+            "FAIL_CLOSED: configuração do verificador em {} deve definir ao menos um repositório em repo_sources",
+            path.display()
+        );
+    }
+    if config.allowed_commands.is_empty() {
+        anyhow::bail!(
+            "FAIL_CLOSED: configuração do verificador em {} deve definir ao menos um comando em allowed_commands",
+            path.display()
+        );
+    }
+    if config
+        .allowed_commands
+        .iter()
+        .any(|cmd| cmd.is_empty() || cmd[0].trim().is_empty())
+    {
+        anyhow::bail!(
+            "FAIL_CLOSED: configuração do verificador em {} contém comando vazio em allowed_commands",
+            path.display()
+        );
+    }
+    Ok(config)
+}
+
+fn load_verifier_signing_key(path: &Path) -> Result<SigningKey> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::metadata(path).with_context(|| {
+            format!(
+                "falha ao consultar metadados da chave do verificador em {}",
+                path.display()
+            )
+        })?;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            anyhow::bail!(
+                "FAIL_CLOSED: chave privada do verificador em {} possui permissões inseguras ({mode:04o}); remova permissões de grupo e outros (ex.: chmod 600)",
+                path.display()
+            );
+        }
+    }
+    let bytes = std::fs::read(path).with_context(|| {
+        format!(
+            "falha ao ler chave privada do verificador em {}",
+            path.display()
+        )
+    })?;
+    let arr: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
+        anyhow::anyhow!(
+            "FAIL_CLOSED: chave de assinatura Ed25519 do verificador deve ter exatamente 32 bytes (recebido {})",
+            v.len()
+        )
+    })?;
+    Ok(SigningKey::from_bytes(&arr))
 }
 
 fn resolve_legacy_journal_path(
@@ -243,6 +315,15 @@ async fn main() -> Result<()> {
         .safety_plane_timeout_ms
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_SAFETY_PLANE_TIMEOUT);
+    let verifier_config_path =
+        require_path_or_env(cli.verifier_config, "ARKHE_VERIFIER_CONFIG")?;
+    let verifier_signing_key_path = require_path_or_env(
+        cli.verifier_signing_key_path,
+        "ARKHE_VERIFIER_SIGNING_KEY_PATH",
+    )?;
+
+    let verifier_config = load_verifier_config(&verifier_config_path)?;
+    let verifier_signing_key = load_verifier_signing_key(&verifier_signing_key_path)?;
 
     let pinned_root_key = parse_pinned_root_key(&root_pubkey_hex)?;
 
@@ -316,6 +397,15 @@ async fn main() -> Result<()> {
     )
     .await
     .context("inicialização fail-closed do arkhe-jules-daemon falhou")?;
+
+    service
+        .validate_verifier_key(
+            &verifier_config.signer_key_id,
+            &verifier_signing_key.verifying_key(),
+        )
+        .context("validação fail-closed da chave do verificador no trust root falhou")?;
+    let verifier_runner = SandboxVerificationRunner::new(verifier_config, verifier_signing_key);
+    service = service.with_diff_verifier(Arc::new(verifier_runner));
 
     if cli.auto_accept {
         service = service.with_review_policy(ReviewPolicy {
