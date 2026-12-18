@@ -49,8 +49,10 @@ impl EvalVerdict {
     /// - `failed_criteria` deve estar vazio
     /// - `total_agents` deve ser maior que zero e todos devem estar frescos (`fresh_agents == total_agents`)
     /// - `with_valid_poc` deve ser maior que zero e igual a `total_agents`, com `with_invalid_poc == 0`
+    /// - `valid_poc_digests` deve conter exatamente `with_valid_poc` resumos não-nulos e únicos (sem duplicatas)
     /// - Pelo menos 12 pares distintos e canônicos `(min(a, b), max(a, b))` sem autopares (`a == b`),
-    ///   todos aprovados e correspondendo exatamente a `agent_coverage.compositions_tested`
+    ///   todos aprovados, com `artifact_digest` não-nulo e único entre todas as composições,
+    ///   correspondendo exatamente a `agent_coverage.compositions_tested`
     pub fn promote_to_l5(&self) -> bool {
         if !self.passed
             || !self.failed_criteria.is_empty()
