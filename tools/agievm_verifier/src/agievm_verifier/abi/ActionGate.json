@@ -1005,6 +1005,19 @@
     },
     {
       "inputs": [],
+      "name": "expectedConstitutionalRoot",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "gateVersion",
       "outputs": [
         {
@@ -1224,6 +1237,32 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "seamS6",
+      "outputs": [
+        {
+          "internalType": "contract ISeamS6",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "seamS6Required",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -1260,6 +1299,19 @@
         }
       ],
       "name": "setDualFactorVerifiers",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "root_",
+          "type": "bytes32"
+        }
+      ],
+      "name": "setExpectedConstitutionalRoot",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1364,6 +1416,32 @@
         }
       ],
       "name": "setRip7212Enabled",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "contract ISeamS6",
+          "name": "seamS6_",
+          "type": "address"
+        }
+      ],
+      "name": "setSeamS6",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bool",
+          "name": "required_",
+          "type": "bool"
+        }
+      ],
+      "name": "setSeamS6Required",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1643,6 +1721,18 @@
           "internalType": "bytes32",
           "name": "proofDigest",
           "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "constitutionalRoot",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "quorumDigest",
+          "type": "bytes32"
         }
       ],
       "name": "ActionReceiptV2Anchored",
@@ -1690,6 +1780,25 @@
         }
       ],
       "name": "DualFactorVerifiersUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "previousRoot",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "newRoot",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ExpectedConstitutionalRootUpdated",
       "type": "event"
     },
     {
@@ -1947,6 +2056,38 @@
       "anonymous": false,
       "inputs": [
         {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
+      "name": "SeamS6RequiredUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousSeamS6",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newSeamS6",
+          "type": "address"
+        }
+      ],
+      "name": "SeamS6Updated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
           "indexed": true,
           "internalType": "address",
           "name": "previousVerifier",
@@ -2056,7 +2197,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "cb760352c8d56369401ba9643655a6f7d954d2f7a9e8c6f6554bd4fba911c6d5",
+  "abi_sha256": "e9fdc303eab290675fa1eebb150b3675648acd41d8ca9893ae0413e9cfa9e9a1",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

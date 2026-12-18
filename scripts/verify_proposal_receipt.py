@@ -5,7 +5,7 @@ Ferramenta independente que delega Keccak-256, re-derivação dos 19 campos de
 `receiptHash`, decodificação do evento `AgiN1ReceiptSealed`, recomputação MMR
 e verificação criptográfica de `HumanDecision` ao núcleo puro
 `agi_core.receipt_kernel`, garantindo isolamento estrito contra
-`agi_core.copilot`.
+`agi_core.copilot`, `arkhe_runtime` e `agi_n1_copilot`.
 """
 
 from __future__ import annotations
@@ -30,12 +30,25 @@ _FORBIDDEN_MODULE_PREFIXES: tuple[str, ...] = (
     "agi_core.copilot",
 )
 
-_PII_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b\d{3}\.\d{3}\.\d{3}-\d{2}\b"),
-    re.compile(r"(?i)\bcpf\s*[:=#]?\s*\d{11}\b"),
-    re.compile(r"\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b"),
-    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
-    re.compile(r"(?:\+?55\s?)?\(?\d{2}\)?\s?9?\d{4}-\d{4}\b"),
+# Garante resolução standalone de `agievm_verifier` para normalização/derivação fail-closed.
+_AGIEVM_VERIFIER_SRC = Path(__file__).resolve().parents[1] / "tools" / "agievm_verifier" / "src"
+if _AGIEVM_VERIFIER_SRC.is_dir() and str(_AGIEVM_VERIFIER_SRC) not in sys.path:
+    sys.path.insert(0, str(_AGIEVM_VERIFIER_SRC))
+
+from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
+    REASON_REJECTED_INDETERMINATE,
+    REASON_REJECTED_INVALID_SIGNATURE,
+    derive_stage0_decision_fail_closed,
+    normalize_stage0_decision_label,
+)
+
+# Padrões de detecção de dados pessoais em texto claro (LGPD / Decreto 13.135/2026).
+_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("cpf_formatado", re.compile(r"\b\d{3}\.\d{3}\.\d{3}-\d{2}\b")),
+    ("cpf_rotulado", re.compile(r"(?i)\bcpf\s*[:=#]?\s*\d{11}\b")),
+    ("cnpj_formatado", re.compile(r"\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b")),
+    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("telefone_br", re.compile(r"(?:\+?55\s?)?\(?\d{2}\)?\s?9?\d{4}-\d{4}\b")),
 )
 
 
@@ -93,6 +106,7 @@ SCHEME_ECDSA_SECP256K1: str = _kernel.SCHEME_ECDSA_SECP256K1
 AgiN1ReceiptSealed = _kernel.AgiN1ReceiptSealed
 compute_mmr_root = _kernel.compute_mmr_root
 decode_agi_n1_receipt_sealed_log = _kernel.decode_agi_n1_receipt_sealed_log
+normalize_address = _kernel.normalize_address
 normalize_bytes32 = _kernel.normalize_bytes32
 rederive_receipt_hash = _kernel.rederive_receipt_hash
 verify_human_decision_signature = _kernel.verify_human_decision_signature
@@ -116,55 +130,148 @@ def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float 
     return body.get("result")
 
 
+def _check_cleartext_pii(raw_text: str) -> str | None:
+    for label, pattern in _PII_PATTERNS:
+        if pattern.search(raw_text):
+            return label
+    return None
+
+
+def _compare_sealed_log_fields(
+    *,
+    sealed: Any,
+    expected_receipt_hash: str,
+    sealed_log_decoded: dict[str, Any],
+    errors: list[str],
+) -> None:
+    checks = (
+        ("receipt_hash", expected_receipt_hash, sealed_log_decoded["receipt_hash"]),
+        ("proposal_hash", sealed.proposal_hash, sealed_log_decoded["proposal_hash"]),
+        ("decision_code", sealed.decision_code, sealed_log_decoded["decision_code"]),
+        ("model_id", sealed.model_id, sealed_log_decoded["model_id"]),
+        ("model_name", sealed.model_name, sealed_log_decoded["model_name"]),
+        ("model_version", sealed.model_version, sealed_log_decoded["model_version"]),
+        ("policy_id", sealed.policy_id, sealed_log_decoded["policy_id"]),
+        ("policy_version", sealed.policy_version, sealed_log_decoded["policy_version"]),
+        ("evidence_coverage", sealed.evidence_coverage, sealed_log_decoded["evidence_coverage"]),
+        ("risk_score", sealed.risk_score, sealed_log_decoded["risk_score"]),
+        ("safety_reason_code", sealed.safety_reason_code, sealed_log_decoded["safety_reason_code"]),
+        ("safety_veto_hash", sealed.safety_veto_hash, sealed_log_decoded["safety_veto_hash"]),
+        ("consent_scope", sealed.consent_scope, sealed_log_decoded["consent_scope"]),
+        ("pii_commitment", sealed.pii_commitment, sealed_log_decoded["pii_commitment"]),
+        (
+            "regulatory_trail_hash",
+            sealed.regulatory_trail_hash,
+            sealed_log_decoded["regulatory_trail_hash"],
+        ),
+        ("pinned_model_id", sealed.pinned_model_id, sealed_log_decoded["pinned_model_id"]),
+    )
+    for field_name, local_val, onchain_val in checks:
+        if local_val != onchain_val:
+            errors.append(
+                f"Divergência no evento AgiN1ReceiptSealed em {field_name}: "
+                f"recibo={local_val!r}, evento={onchain_val!r}"
+            )
+
+
+def _isolation_status() -> str:
+    return f"agi_core.copilot_loaded={'agi_core.copilot' in sys.modules}"
+
+
 def verify_receipt(
     receipt: dict[str, Any],
     *,
     rpc_url: str | None = None,
     timeout_secs: float = 10.0,
-) -> tuple[bool, list[str]]:
-    """Valida integridade criptográfica (19 campos), LGPD e ancoragem `AgiN1ReceiptSealed` on-chain."""
+) -> dict[str, Any]:
+    """Valida integridade criptográfica (19 campos), LGPD, MMR, HumanDecision e ancoragem on-chain."""
     _assert_isolation()
     errors: list[str] = []
 
     serialized = json.dumps(receipt, sort_keys=True, ensure_ascii=False)
-    for pattern in _PII_PATTERNS:
-        if pattern.search(serialized):
-            errors.append("Dados pessoais em texto claro detectados no recibo (violação LGPD)")
-            break
+    pii_label = _check_cleartext_pii(serialized)
+    if pii_label is not None:
+        errors.append(
+            f"Dados pessoais em texto claro detectados no recibo ({pii_label}; violação LGPD)"
+        )
+
+    if receipt.get("receipt_hash") is None:
+        errors.append("campo obrigatório ausente no recibo: receipt_hash")
+        _assert_isolation()
+        return {"ok": False, "errors": errors, "isolation_status": _isolation_status()}
+
+    if rpc_url is not None and receipt.get("tx_hash") is None:
+        errors.append("campo obrigatório ausente no recibo para verificação on-chain: tx_hash")
+        _assert_isolation()
+        return {"ok": False, "errors": errors, "isolation_status": _isolation_status()}
 
     try:
         declared_hash = normalize_bytes32(str(receipt["receipt_hash"]), "receipt_hash")
         sealed = AgiN1ReceiptSealed.from_mapping(receipt)
         tx_hash = (
             normalize_bytes32(str(receipt["tx_hash"]), "tx_hash")
-            if "tx_hash" in receipt or rpc_url
+            if receipt.get("tx_hash") is not None
             else None
         )
     except Exception as exc:
+        errors.append(f"Campos obrigatórios ou hexadecimais inválidos no recibo: {exc}")
         _assert_isolation()
-        return False, [f"Campos obrigatórios ou hexadecimais inválidos no recibo: {exc}"]
+        return {"ok": False, "errors": errors, "isolation_status": _isolation_status()}
 
-    expected_hash = rederive_receipt_hash(sealed)
-    if declared_hash != expected_hash:
+    rederived_hash = rederive_receipt_hash(sealed)
+    if declared_hash != rederived_hash:
         errors.append(
-            f"Divergência de receipt_hash: declarado={declared_hash}, rederivado={expected_hash}"
+            f"Divergência de receipt_hash: declarado={declared_hash}, rederivado={rederived_hash}"
         )
 
-    approved = bool(receipt.get("approved"))
-    if approved != (sealed.decision_code == APPROVED_CODE):
+    is_approved = sealed.decision_code == APPROVED_CODE
+    if "approved" in receipt and bool(receipt["approved"]) != is_approved:
         errors.append(
-            f"Inconsistência entre approved={approved} e decision_code={sealed.decision_code}"
+            f"Inconsistência entre approved={bool(receipt['approved'])} "
+            f"e decision_code={sealed.decision_code}"
         )
-    if approved and not sealed.safety_approved:
+    if is_approved and not sealed.safety_approved:
         errors.append("Recibo marcado como aprovado apesar de veto no SafetyPlane")
 
-    if sealed.model_version.lower() in FORBIDDEN_MODEL_ALIASES:
-        errors.append(f"Alias mutável proibido em model_version: {sealed.model_version!r}")
-    if approved and not sealed.model_version.strip():
-        errors.append("Recibo aprovado exige model_version exata não vazia")
+    # Regra fail-closed: recibo aprovado exige signature_valid=True explícito.
+    if is_approved and receipt.get("signature_valid") is not True:
+        errors.append("Violação fail-closed: recibo aprovado sem signature_valid=True explícito")
+    elif (
+        not is_approved
+        and sealed.decision_code
+        not in {REASON_REJECTED_INVALID_SIGNATURE, REASON_REJECTED_INDETERMINATE}
+        and "signature_valid" in receipt
+        and not isinstance(receipt.get("signature_valid"), bool)
+    ):
+        errors.append("signature_valid deve ser booleano explícito")
 
-    if "signature_valid" in receipt and receipt.get("signature_valid") is not True and approved:
-        errors.append("Recibo aprovado exige signature_valid=True")
+    # Se metadados de política/estágio 0 estiverem presentes, re-deriva decisão fail-closed.
+    if "signature_valid" in receipt or "dependency_unavailable" in receipt:
+        declared_label = normalize_stage0_decision_label(sealed.decision_code)
+        derived_label = derive_stage0_decision_fail_closed(
+            {
+                **receipt,
+                "model_version": sealed.model_version,
+                "risk_score": sealed.risk_score,
+                "evidence_coverage": sealed.evidence_coverage,
+                "safety_plane_decision": {
+                    "approved": sealed.safety_approved,
+                    "reason_code": sealed.safety_reason_code,
+                    "veto_hash": sealed.safety_veto_hash,
+                },
+            }
+        )
+        if declared_label and declared_label != derived_label:
+            errors.append(
+                f"Divergência na re-derivação fail-closed de Estágio 0: "
+                f"declarado={declared_label}, re-derivado={derived_label}"
+            )
+
+    normalized_model_version = sealed.model_version.strip().lower()
+    if normalized_model_version in FORBIDDEN_MODEL_ALIASES:
+        errors.append(f"Alias mutável proibido em model_version: {sealed.model_version!r}")
+    if is_approved and not normalized_model_version:
+        errors.append("Recibo aprovado exige model_version exata não vazia")
 
     # Validação opcional de MMR quando `mmr_root` ou `mmr_leaves` estiverem presentes no recibo.
     if "mmr_root" in receipt or "mmr_leaves" in receipt:
@@ -219,23 +326,55 @@ def verify_receipt(
                 if not hd_ok:
                     errors.append("Assinatura criptográfica de HumanDecision inválida")
 
-    if rpc_url:
+    # Validação offline de log `event` embutido (ex.: golden vectors) quando sem RPC.
+    if rpc_url is None and isinstance(receipt.get("event"), dict):
+        try:
+            decoded_offline = decode_agi_n1_receipt_sealed_log(receipt["event"])
+        except ValueError as exc:
+            errors.append(f"Log AgiN1ReceiptSealed offline inválido: {exc}")
+        else:
+            _compare_sealed_log_fields(
+                sealed=sealed,
+                expected_receipt_hash=declared_hash,
+                sealed_log_decoded=decoded_offline,
+                errors=errors,
+            )
+
+    rpc_chain_id = sealed.chain_id
+    if rpc_url is not None:
         try:
             assert tx_hash is not None
+            rpc_chain_id_raw = _json_rpc(rpc_url, "eth_chainId", [], timeout_secs=timeout_secs)
+            if rpc_chain_id_raw is not None:
+                rpc_chain_id = (
+                    int(rpc_chain_id_raw, 16)
+                    if isinstance(rpc_chain_id_raw, str)
+                    else int(rpc_chain_id_raw)
+                )
+                if rpc_chain_id != sealed.chain_id:
+                    errors.append(
+                        f"chain_id divergente: recibo={sealed.chain_id}, nó={rpc_chain_id}"
+                    )
+
             tx_receipt = _json_rpc(
                 rpc_url, "eth_getTransactionReceipt", [tx_hash], timeout_secs=timeout_secs
             )
             if not isinstance(tx_receipt, dict):
                 errors.append(f"Transação não encontrada no RPC Anvil: {tx_hash}")
-            elif tx_receipt.get("status") != "0x1":
+            elif str(tx_receipt.get("status", "0x0")).lower() != "0x1":
                 errors.append(f"Transação falhou on-chain (status={tx_receipt.get('status')!r})")
             else:
                 matched_log = None
                 for entry in tx_receipt.get("logs") or []:
                     topics = entry.get("topics") or []
+                    if not topics:
+                        continue
+                    try:
+                        log_addr = normalize_address(str(entry.get("address", "")), "address")
+                    except ValueError:
+                        continue
                     if (
-                        topics
-                        and str(entry.get("address", "")).lower() == sealed.gate_address
+                        log_addr == sealed.gate_address
                         and str(topics[0]).lower() == AGI_N1_RECEIPT_SEALED_TOPIC0
                     ):
                         matched_log = entry
@@ -271,57 +410,40 @@ def verify_receipt(
                     errors.append("Evento on-chain AgiN1ReceiptSealed não encontrado para o recibo")
                 else:
                     decoded = decode_agi_n1_receipt_sealed_log(matched_log)
-                    comparisons = (
-                        ("receipt_hash", declared_hash, decoded["receipt_hash"]),
-                        ("proposal_hash", sealed.proposal_hash, decoded["proposal_hash"]),
-                        ("decision_code", sealed.decision_code, decoded["decision_code"]),
-                        ("model_id", sealed.model_id, decoded["model_id"]),
-                        ("model_name", sealed.model_name, decoded["model_name"]),
-                        ("model_version", sealed.model_version, decoded["model_version"]),
-                        ("policy_id", sealed.policy_id, decoded["policy_id"]),
-                        ("policy_version", sealed.policy_version, decoded["policy_version"]),
-                        (
-                            "evidence_coverage",
-                            sealed.evidence_coverage,
-                            decoded["evidence_coverage"],
-                        ),
-                        ("risk_score", sealed.risk_score, decoded["risk_score"]),
-                        (
-                            "safety_reason_code",
-                            sealed.safety_reason_code,
-                            decoded["safety_reason_code"],
-                        ),
-                        (
-                            "safety_veto_hash",
-                            sealed.safety_veto_hash,
-                            decoded["safety_veto_hash"],
-                        ),
-                        ("consent_scope", sealed.consent_scope, decoded["consent_scope"]),
-                        ("pii_commitment", sealed.pii_commitment, decoded["pii_commitment"]),
-                        (
-                            "regulatory_trail_hash",
-                            sealed.regulatory_trail_hash,
-                            decoded["regulatory_trail_hash"],
-                        ),
-                        ("pinned_model_id", sealed.pinned_model_id, decoded["pinned_model_id"]),
+                    _compare_sealed_log_fields(
+                        sealed=sealed,
+                        expected_receipt_hash=declared_hash,
+                        sealed_log_decoded=decoded,
+                        errors=errors,
                     )
-                    for field_name, local_val, onchain_val in comparisons:
-                        if local_val != onchain_val:
-                            errors.append(
-                                f"Divergência on-chain em {field_name}: "
-                                f"recibo={local_val!r}, evento={onchain_val!r}"
-                            )
         except Exception as exc:
             errors.append(f"Falha ao consultar RPC Anvil: {exc}")
 
     _assert_isolation()
-    return len(errors) == 0, errors
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "chain_id": rpc_chain_id,
+        "gate_address": sealed.gate_address,
+        "tx_hash": tx_hash,
+        "receipt_hash": declared_hash,
+        "rederived_receipt_hash": rederived_hash,
+        "decision_code": sealed.decision_code,
+        "approved": is_approved,
+        "model_name": sealed.model_name,
+        "model_version": sealed.model_version,
+        "isolation_status": _isolation_status(),
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
     _assert_isolation()
     parser = argparse.ArgumentParser(
-        description="Auditoria independente de recibos AGI-N1 sem importar agi_core.copilot."
+        description=(
+            "Verifica de forma independente um recibo JSON de 19 campos do "
+            "AGI-N1 AgiN1GateFacade (offline ou contra um nó Anvil/EVM) "
+            "sem importar agi_core.copilot."
+        )
     )
     parser.add_argument(
         "--receipt",
@@ -343,31 +465,29 @@ def main(argv: list[str] | None = None) -> int:
 
     receipt_path = Path(args.receipt)
     if not receipt_path.is_file():
-        print(f"ERRO: arquivo de recibo não encontrado: {receipt_path}", file=sys.stderr)
+        verdict = {
+            "ok": False,
+            "errors": [f"Arquivo de recibo não encontrado: {receipt_path}"],
+            "isolation_status": _isolation_status(),
+        }
+        print(json.dumps(verdict, ensure_ascii=False, indent=2, sort_keys=True))
         return 1
 
     try:
         receipt_data = json.loads(receipt_path.read_text(encoding="utf-8"))
     except Exception as exc:
-        print(f"ERRO: JSON inválido em {receipt_path}: {exc}", file=sys.stderr)
+        verdict = {
+            "ok": False,
+            "errors": [f"JSON inválido em {receipt_path}: {exc}"],
+            "isolation_status": _isolation_status(),
+        }
+        print(json.dumps(verdict, ensure_ascii=False, indent=2, sort_keys=True))
         return 1
 
-    ok, errors = verify_receipt(receipt_data, rpc_url=args.rpc_url, timeout_secs=args.timeout_secs)
+    verdict = verify_receipt(receipt_data, rpc_url=args.rpc_url, timeout_secs=args.timeout_secs)
     _assert_isolation()
-
-    if not ok:
-        print("FALHA na verificação independente do recibo:", file=sys.stderr)
-        for err in errors:
-            print(f"  - {err}", file=sys.stderr)
-        return 1
-
-    print(
-        f"OK: recibo verificado com isolamento estrito "
-        f"(receipt_hash={receipt_data['receipt_hash']}, "
-        f"decision={receipt_data.get('decision_label', receipt_data['decision_code'])}, "
-        f"agi_core.copilot_loaded={('agi_core.copilot' in sys.modules)})."
-    )
-    return 0
+    print(json.dumps(verdict, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0 if verdict["ok"] else 1
 
 
 if __name__ == "__main__":

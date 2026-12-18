@@ -160,6 +160,8 @@ struct MockSessionExecutor {
     session_name: String,
     create_mode: Mutex<CreateMode>,
     wait_mode: Mutex<WaitMode>,
+    create_started: Option<Arc<Notify>>,
+    create_release: Option<Arc<Notify>>,
     wait_started: Option<Arc<Notify>>,
     wait_release: Option<Arc<Notify>>,
     poll_statuses: Mutex<HashMap<String, RemoteSessionStatus>>,
@@ -174,6 +176,8 @@ impl MockSessionExecutor {
             session_name: "sessions/mock-42".into(),
             create_mode: Mutex::new(CreateMode::Ok),
             wait_mode: Mutex::new(WaitMode::Ok),
+            create_started: None,
+            create_release: None,
             wait_started: None,
             wait_release: None,
             poll_statuses: Mutex::new(HashMap::new()),
@@ -219,6 +223,12 @@ impl SessionExecutor for MockSessionExecutor {
         _repo: &str,
         _branch: &str,
     ) -> Result<CreatedSession, SessionExecutionError> {
+        if let Some(ref started) = self.create_started {
+            started.notify_waiters();
+        }
+        if let Some(ref release) = self.create_release {
+            release.notified().await;
+        }
         let count = self.dispatch_count.fetch_add(1, Ordering::SeqCst) + 1;
         match self.create_mode.lock().unwrap().clone() {
             CreateMode::Ok => {
@@ -4433,6 +4443,288 @@ async fn reconcile_sweep_preserves_active_admitted_and_custom_admitted_ttl() {
 }
 
 #[tokio::test]
+async fn active_inflight_session_beyond_owner_lease_ttl_completes_without_fencing() {
+    let env = TestEnv::new("active-inflight-beyond-owner-ttl");
+    let wait_started = Arc::new(Notify::new());
+    let wait_release = Arc::new(Notify::new());
+    let mut mock_exec = MockSessionExecutor::new();
+    mock_exec.wait_started = Some(Arc::clone(&wait_started));
+    mock_exec.wait_release = Some(Arc::clone(&wait_release));
+    let executor = Arc::new(mock_exec);
+
+    let service = Arc::new(
+        Arc::try_unwrap(env.build_service_with_executor(executor).await.unwrap())
+            .ok()
+            .expect("freshly built DaemonService must have a single Arc owner")
+            .with_owner_lease_ttl(Duration::from_secs(2))
+            .with_reconcile_sweep_interval(Duration::from_millis(40)),
+    );
+
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    let prompt = "long inflight session beyond owner lease ttl";
+    let intent = TestEnv::build_intent("owner/repo", "main", prompt, None);
+    let op_id = intent.operation_id();
+    let approval = env.sign_approval("owner/repo", "main", prompt, APPROVER_ID, &env.approver_key);
+
+    let svc_run = Arc::clone(&service);
+    let run_handle = tokio::spawn(async move {
+        svc_run
+            .handle_run_session(RunSessionRequest {
+                repo: "owner/repo".into(),
+                branch: "main".into(),
+                prompt: prompt.into(),
+                idempotency_key: None,
+                approvals: vec![approval],
+            })
+            .await
+    });
+
+    // Aguarda a operação atingir InFlight e entrar em wait_for_completion.
+    tokio::time::timeout(Duration::from_secs(5), wait_started.notified())
+        .await
+        .expect("wait_for_completion should start");
+
+    let initial_entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(initial_entry.status, Status::InFlight);
+    assert_eq!(initial_entry.fencing_epoch, 0);
+    let initial_owner_expiry = initial_entry
+        .reconcile_lease_expires_at
+        .expect("active InFlight operation must have reconcile_lease_expires_at");
+
+    // Mantém wait_for_completion bloqueado além do owner_lease_ttl (2s) com sweeps a cada 40ms.
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+
+    let mid_entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(mid_entry.status, Status::InFlight);
+    assert_eq!(
+        mid_entry.fencing_epoch, 0,
+        "active InFlight operation must not be fenced while heartbeat and sweep exclusion are active"
+    );
+    assert!(
+        mid_entry.reconcile_owner_id.is_some(),
+        "active InFlight operation must retain reconcile_owner_id"
+    );
+    assert!(
+        mid_entry.reconcile_lease_expires_at.unwrap_or(0) > initial_owner_expiry,
+        "heartbeat must extend reconcile_lease_expires_at past initial expiry"
+    );
+
+    wait_release.notify_waiters();
+    let resp = tokio::time::timeout(Duration::from_secs(5), run_handle)
+        .await
+        .expect("handle_run_session should finish")
+        .unwrap();
+    assert!(
+        matches!(resp, DaemonResponse::Ok(_)),
+        "expected DaemonResponse::Ok without fencing mismatch, got {resp:?}"
+    );
+
+    let final_entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(final_entry.status, Status::Completed);
+    assert_eq!(final_entry.fencing_epoch, 0);
+}
+
+#[tokio::test]
+async fn slow_create_session_beyond_dispatch_lease_ttl_persists_session_name() {
+    let env = TestEnv::new("slow-create-session-beyond-dispatch-ttl");
+    let create_started = Arc::new(Notify::new());
+    let create_release = Arc::new(Notify::new());
+    let mut mock_exec = MockSessionExecutor::new();
+    mock_exec.create_started = Some(Arc::clone(&create_started));
+    mock_exec.create_release = Some(Arc::clone(&create_release));
+    let executor = Arc::new(mock_exec);
+
+    let service = Arc::new(
+        Arc::try_unwrap(env.build_service_with_executor(executor).await.unwrap())
+            .ok()
+            .expect("freshly built DaemonService must have a single Arc owner")
+            .with_owner_lease_ttl(Duration::from_secs(2))
+            .with_reconcile_sweep_interval(Duration::from_millis(40)),
+    );
+
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    let prompt = "slow create_session beyond dispatch lease ttl";
+    let intent = TestEnv::build_intent("owner/repo", "main", prompt, None);
+    let op_id = intent.operation_id();
+    let approval = env.sign_approval("owner/repo", "main", prompt, APPROVER_ID, &env.approver_key);
+
+    let svc_run = Arc::clone(&service);
+    let run_handle = tokio::spawn(async move {
+        svc_run
+            .handle_run_session(RunSessionRequest {
+                repo: "owner/repo".into(),
+                branch: "main".into(),
+                prompt: prompt.into(),
+                idempotency_key: None,
+                approvals: vec![approval],
+            })
+            .await
+    });
+
+    // Aguarda a operação adquirir dispatch lease (Leased) e bloquear em create_session.
+    tokio::time::timeout(Duration::from_secs(5), create_started.notified())
+        .await
+        .expect("create_session should start");
+
+    let leased_entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(leased_entry.status, Status::Leased);
+
+    // Simula proximidade do vencimento do dispatch lease (+1s) enquanto create_session segue bloqueado.
+    let backdated_dispatch_expiry = Timestamp::now().0 + 1;
+    sqlite
+        .execute_test_sql(&format!(
+            "UPDATE operations SET lease_expires_at = {} WHERE operation_id = '{}';",
+            backdated_dispatch_expiry,
+            op_id.to_hex()
+        ))
+        .unwrap();
+
+    // Aguarda além do vencimento retrodatado e do owner_lease_ttl com sweeps ativos.
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+
+    let mid_entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(
+        mid_entry.status,
+        Status::Leased,
+        "active Leased operation must not be expired by sweeps during slow create_session"
+    );
+    assert!(
+        mid_entry.lease_expires_at.unwrap_or(0) > backdated_dispatch_expiry,
+        "heartbeat must extend lease_expires_at while status is Leased"
+    );
+    assert_eq!(mid_entry.fencing_epoch, 0);
+
+    create_release.notify_waiters();
+    let resp = tokio::time::timeout(Duration::from_secs(5), run_handle)
+        .await
+        .expect("handle_run_session should finish")
+        .unwrap();
+    assert!(
+        matches!(resp, DaemonResponse::Ok(_)),
+        "expected DaemonResponse::Ok after slow create_session, got {resp:?}"
+    );
+
+    let final_entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(final_entry.status, Status::Completed);
+    assert_eq!(
+        final_entry.session_name.as_deref(),
+        Some("sessions/mock-42"),
+        "session_name must be persisted after slow create_session"
+    );
+    assert_eq!(final_entry.fencing_epoch, 0);
+}
+
+#[tokio::test]
+async fn dropped_owner_guard_stops_heartbeat_and_allows_reclaim() {
+    let env = TestEnv::new("dropped-owner-guard-stops-heartbeat");
+    let wait_started = Arc::new(Notify::new());
+    let wait_release = Arc::new(Notify::new());
+    let mut mock_exec = MockSessionExecutor::new();
+    mock_exec.wait_started = Some(Arc::clone(&wait_started));
+    mock_exec.wait_release = Some(Arc::clone(&wait_release));
+    let executor = Arc::new(mock_exec);
+
+    let service = Arc::new(
+        Arc::try_unwrap(env.build_service_with_executor(executor).await.unwrap())
+            .ok()
+            .expect("freshly built DaemonService must have a single Arc owner")
+            .with_owner_lease_ttl(Duration::from_secs(2))
+            .with_reconcile_sweep_interval(Duration::from_millis(40)),
+    );
+
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    let prompt = "aborted operation stops heartbeat and allows sweep reclaim";
+    let intent = TestEnv::build_intent("owner/repo", "main", prompt, None);
+    let op_id = intent.operation_id();
+    let approval = env.sign_approval("owner/repo", "main", prompt, APPROVER_ID, &env.approver_key);
+
+    let svc_run = Arc::clone(&service);
+    let run_handle = tokio::spawn(async move {
+        svc_run
+            .handle_run_session(RunSessionRequest {
+                repo: "owner/repo".into(),
+                branch: "main".into(),
+                prompt: prompt.into(),
+                idempotency_key: None,
+                approvals: vec![approval],
+            })
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), wait_started.notified())
+        .await
+        .expect("wait_for_completion should start");
+
+    let active_entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(active_entry.status, Status::InFlight);
+    let owner_id = active_entry
+        .reconcile_owner_id
+        .expect("active InFlight operation must have reconcile_owner_id");
+    assert_eq!(active_entry.fencing_epoch, 0);
+
+    // Aborta a task para derrubar SqliteOwnerGuard e ActiveOperationGuard.
+    run_handle.abort();
+    let _ = run_handle.await;
+
+    // Aguarda a liberação fire-and-forget do owner em Drop.
+    let release_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < release_deadline {
+        if sqlite
+            .get_entry(&op_id)
+            .unwrap()
+            .unwrap()
+            .reconcile_owner_id
+            .is_none()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        sqlite
+            .get_entry(&op_id)
+            .unwrap()
+            .unwrap()
+            .reconcile_owner_id,
+        None,
+        "dropping SqliteOwnerGuard must release owner_id"
+    );
+
+    // Reinserimos um owner lease vencido com o mesmo owner_id para confirmar que o heartbeat
+    // abortado não renova mais o lease e que o sweep subsequente reclama e incrementa fencing_epoch.
+    let expired_ts = Timestamp::now().0 - 5;
+    sqlite
+        .execute_test_sql(&format!(
+            "UPDATE operations SET reconcile_owner_id = '{}', reconcile_lease_expires_at = {} WHERE operation_id = '{}';",
+            owner_id,
+            expired_ts,
+            op_id.to_hex()
+        ))
+        .unwrap();
+
+    let reclaim_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < reclaim_deadline {
+        let entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+        if entry.reconcile_owner_id.is_none() && entry.fencing_epoch > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let reclaimed = sqlite.get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(reclaimed.status, Status::InFlight);
+    assert_eq!(
+        reclaimed.reconcile_owner_id, None,
+        "subsequent sweep must reclaim expired owner lease after guard drop"
+    );
+    assert_eq!(reclaimed.reconcile_lease_expires_at, None);
+    assert!(
+        reclaimed.fencing_epoch >= 1,
+        "reclaiming expired owner lease must increment fencing_epoch"
+    );
+}
+
+#[tokio::test]
 async fn promote_rejects_excessive_ttl_future_issued_at_and_persists_promotion_clearance() {
     struct ConfigurableSafetyPlane {
         key_id: String,
@@ -4687,4 +4979,152 @@ async fn promote_rejects_excessive_ttl_future_issued_at_and_persists_promotion_c
         .expect("promoted_after_review event must exist");
     assert_eq!(promo_event.to_status, Status::Completed);
     assert_eq!(promo_event.safety_clearance_hash, Some(expected_promo_hash));
+}
+
+#[tokio::test]
+async fn dispatch_halts_fail_closed_on_shadow_divergence_before_create_session() {
+    use arkhe_jules_daemon::{
+        DeterministicShadowEvaluator, ShadowActionRequest, ShadowBackend, ShadowEffectSnapshot,
+        ShadowEvalError, SHADOW_EVAL_BACKEND_ERROR_CODE, SHADOW_EVAL_DIVERGENCE_CODE,
+    };
+
+    struct DivergentShadowBackend;
+
+    #[async_trait]
+    impl ShadowBackend for DivergentShadowBackend {
+        fn name(&self) -> &str {
+            "mock-divergent-shadow"
+        }
+
+        async fn simulate(
+            &self,
+            request: &ShadowActionRequest,
+        ) -> Result<ShadowEffectSnapshot, ShadowEvalError> {
+            let mut simulated = request.expected_effect.clone();
+            simulated.digest = "e".repeat(64);
+            simulated
+                .modified_targets
+                .push("fs:/unauthorized/egress".into());
+            Ok(simulated)
+        }
+    }
+
+    struct FailingShadowBackend;
+
+    #[async_trait]
+    impl ShadowBackend for FailingShadowBackend {
+        fn name(&self) -> &str {
+            "mock-failing-shadow"
+        }
+
+        async fn simulate(
+            &self,
+            _request: &ShadowActionRequest,
+        ) -> Result<ShadowEffectSnapshot, ShadowEvalError> {
+            Err(ShadowEvalError::Timeout {
+                timeout_ms: 500,
+                detail: "KVM air-gapped excedeu tempo limite".into(),
+            })
+        }
+    }
+
+    // 1. Divergência de efeito sombra bloqueia create_session e grava falha fail-closed no journal.
+    let env_div = TestEnv::new("shadow-divergence");
+    let base_service = env_div
+        .build_service_with_options(
+            env_div.executor.clone(),
+            Some(env_div.default_safety_plane()),
+            ReviewPolicy::default(),
+        )
+        .await
+        .expect("build service");
+    let service = Arc::try_unwrap(base_service)
+        .ok()
+        .expect("exclusive service")
+        .with_shadow_evaluator(Arc::new(DeterministicShadowEvaluator::new(Arc::new(
+            DivergentShadowBackend,
+        ))));
+
+    let repo = "rafael-arkhe/quadratic-agi";
+    let branch = "main";
+    let prompt = "aplicar correção segura com revisão";
+    let approval = env_div.sign_approval(repo, branch, prompt, APPROVER_ID, &env_div.approver_key);
+    let intent = TestEnv::build_intent(repo, branch, prompt, None);
+    let op_id = intent.operation_id();
+
+    let resp = service
+        .handle_run_session(RunSessionRequest {
+            repo: repo.into(),
+            branch: branch.into(),
+            prompt: prompt.into(),
+            idempotency_key: None,
+            approvals: vec![approval],
+        })
+        .await;
+
+    match &resp {
+        DaemonResponse::Error { code, message } => {
+            assert_eq!(code, SHADOW_EVAL_DIVERGENCE_CODE);
+            assert!(
+                message.contains("FAIL_CLOSED"),
+                "mensagem deve indicar FAIL_CLOSED, recebido: {message}"
+            );
+        }
+        other => panic!("esperava DaemonResponse::Error por divergência sombra, obtido: {other:?}"),
+    }
+    assert_eq!(
+        env_div.executor.dispatches(),
+        0,
+        "executor.create_session não pode ser chamado quando a avaliação sombra diverge"
+    );
+
+    let sqlite_div = SqliteJournal::open(&env_div.journal_path).unwrap();
+    assert_eq!(sqlite_div.get_status(&op_id).unwrap(), Some(Status::Failed));
+
+    // 2. Timeout/erro de backend sombra falha fechado e bloqueia create_session.
+    let env_err = TestEnv::new("shadow-backend-error");
+    let base_service_err = env_err
+        .build_service_with_options(
+            env_err.executor.clone(),
+            Some(env_err.default_safety_plane()),
+            ReviewPolicy::default(),
+        )
+        .await
+        .expect("build service");
+    let service_err = Arc::try_unwrap(base_service_err)
+        .ok()
+        .expect("exclusive service")
+        .with_shadow_evaluator(Arc::new(DeterministicShadowEvaluator::new(Arc::new(
+            FailingShadowBackend,
+        ))));
+
+    let approval_err =
+        env_err.sign_approval(repo, branch, prompt, APPROVER_ID, &env_err.approver_key);
+    let resp_err = service_err
+        .handle_run_session(RunSessionRequest {
+            repo: repo.into(),
+            branch: branch.into(),
+            prompt: prompt.into(),
+            idempotency_key: None,
+            approvals: vec![approval_err],
+        })
+        .await;
+
+    match &resp_err {
+        DaemonResponse::Error { code, message } => {
+            assert_eq!(code, SHADOW_EVAL_BACKEND_ERROR_CODE);
+            assert!(message.contains("FAIL_CLOSED"));
+        }
+        other => {
+            panic!("esperava DaemonResponse::Error por falha de backend sombra, obtido: {other:?}")
+        }
+    }
+    assert_eq!(
+        env_err.executor.dispatches(),
+        0,
+        "executor.create_session não pode ser chamado quando o backend sombra falha"
+    );
+
+    let sqlite_err = SqliteJournal::open(&env_err.journal_path).unwrap();
+    assert_eq!(sqlite_err.get_status(&op_id).unwrap(), Some(Status::Failed));
 }

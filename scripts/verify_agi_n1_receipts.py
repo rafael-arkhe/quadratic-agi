@@ -12,7 +12,16 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from agi_core.receipt_kernel import (
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+for _src in (
+    _REPO_ROOT / "packages" / "agi-core" / "src",
+    _REPO_ROOT / "packages" / "agi-n1-stages" / "src",
+    _REPO_ROOT / "tools" / "agievm_verifier" / "src",
+):
+    if _src.is_dir() and str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+
+from agi_core.receipt_kernel import (  # noqa: E402
     APPROVED_CODE,
     SCHEME_ECDSA_SECP256K1,
     ZERO_BYTES32,
@@ -23,7 +32,7 @@ from agi_core.receipt_kernel import (
     rederive_receipt_hash,
     sign_digest_secp256k1,
 )
-from agi_n1_stages.verifier import assert_copilot_not_loaded, verify_all_stages
+from agi_n1_stages.verifier import assert_copilot_not_loaded, verify_all_stages  # noqa: E402
 
 # Chave determinística de referência (Anvil Account #0 — uso exclusivo em testes/referência).
 _REFERENCE_OPERATOR_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"

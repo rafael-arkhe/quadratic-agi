@@ -1,5 +1,10 @@
 use crate::journal_actor::AsyncSqliteJournal;
 use crate::policy::{approval_evidence_hash, promotion_approval_hash, JulesPolicy};
+use crate::shadow_eval::{
+    canonical_effect_digest, DeterministicShadowEvaluator, ShadowActionRequest,
+    ShadowEffectSnapshot, ShadowEvaluator, ShadowVerdict, SHADOW_EVAL_BACKEND_ERROR_CODE,
+    SHADOW_EVAL_DIVERGENCE_CODE,
+};
 use arkhe_jules_client::{session::Session, JulesClient};
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ContentHash, DaemonResponse, Did,
@@ -8,7 +13,7 @@ use arkhe_jules_core::{
 };
 use arkhe_jules_journal::{
     AdmissionResult, JournalEntry, JournalError, LeaseToken, Status, DEFAULT_ADMITTED_TTL_SECS,
-    DEFAULT_RECONCILE_LEASE_TTL_SECS,
+    DEFAULT_LEASE_TTL_SECS, DEFAULT_RECONCILE_LEASE_TTL_SECS,
 };
 use arkhe_jules_kernel::{
     safety_clearance_evidence_hash, targets_safety_plane_override,
@@ -28,7 +33,7 @@ use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -73,6 +78,10 @@ pub const DEFAULT_RECONCILE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Default TTL before a stranded pre-lease `Status::Admitted` row is expired to `Status::Failed`.
 pub const DEFAULT_ADMITTED_TTL: Duration = Duration::from_secs(DEFAULT_ADMITTED_TTL_SECS as u64);
+
+/// TTL padrão do lease de ownership em SQLite (`reconcile_lease_expires_at`).
+pub const DEFAULT_OWNER_LEASE_TTL: Duration =
+    Duration::from_secs(DEFAULT_RECONCILE_LEASE_TTL_SECS as u64);
 
 pub const CRASH_RECOVERY_QUARANTINE_REASON: &str =
     "daemon crash recovery: operation was InFlight on startup and quarantined for manual reconciliation";
@@ -316,23 +325,103 @@ struct SqliteOwnerGuard {
     journal: Arc<AsyncSqliteJournal>,
     op_id: ContentHash,
     owner_id: String,
-    fencing_epoch: u64,
+    fencing_epoch: Arc<AtomicU64>,
     released: bool,
+    heartbeat_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl SqliteOwnerGuard {
+    fn new(
+        journal: Arc<AsyncSqliteJournal>,
+        op_id: ContentHash,
+        owner_id: String,
+        fencing_epoch: u64,
+        owner_lease_ttl: Duration,
+        dispatch_lease_ttl: Duration,
+    ) -> Self {
+        let epoch = Arc::new(AtomicU64::new(fencing_epoch));
+        let owner_ttl_secs = owner_lease_ttl.as_secs().max(1).min(i64::MAX as u64) as i64;
+        let dispatch_ttl_secs = dispatch_lease_ttl.as_secs().max(1).min(i64::MAX as u64) as i64;
+        let renew_interval = (owner_lease_ttl / 3).max(Duration::from_millis(50));
+
+        let hb_journal = Arc::clone(&journal);
+        let hb_owner_id = owner_id.clone();
+        let hb_epoch = Arc::clone(&epoch);
+        let heartbeat_task = tokio::task::spawn(async move {
+            let mut ticker = tokio::time::interval(renew_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let now_secs = Timestamp::now().0;
+                let new_owner_expires_at = now_secs.saturating_add(owner_ttl_secs);
+                let new_dispatch_expires_at = now_secs.saturating_add(dispatch_ttl_secs);
+                let expected_epoch = hb_epoch.load(Ordering::SeqCst);
+                match hb_journal
+                    .renew_operation_leases(
+                        op_id,
+                        &hb_owner_id,
+                        expected_epoch,
+                        now_secs,
+                        new_owner_expires_at,
+                        new_dispatch_expires_at,
+                    )
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::debug!(
+                            operation_id = %op_id,
+                            owner_id = %hb_owner_id,
+                            expected_epoch,
+                            "owner lease heartbeat stopped after ownership loss or terminal transition"
+                        );
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            operation_id = %op_id,
+                            owner_id = %hb_owner_id,
+                            error = %err,
+                            "owner lease heartbeat failed to renew lease"
+                        );
+                    }
+                }
+            }
+        });
+
+        Self {
+            journal,
+            op_id,
+            owner_id,
+            fencing_epoch: epoch,
+            released: false,
+            heartbeat_task: Some(heartbeat_task),
+        }
+    }
+
+    fn set_fencing_epoch(&self, epoch: u64) {
+        self.fencing_epoch.store(epoch, Ordering::SeqCst);
+    }
+
     fn disarm(&mut self) {
         self.released = true;
+        if let Some(handle) = self.heartbeat_task.take() {
+            handle.abort();
+        }
     }
 }
 
 impl Drop for SqliteOwnerGuard {
     fn drop(&mut self) {
+        if let Some(handle) = self.heartbeat_task.take() {
+            handle.abort();
+        }
         if !self.released {
             self.journal.release_operation_owner_fire_and_forget(
                 self.op_id,
                 self.owner_id.clone(),
-                self.fencing_epoch,
+                self.fencing_epoch.load(Ordering::SeqCst),
             );
         }
     }
@@ -375,6 +464,7 @@ struct ReconcileActorConfig {
     reconcile_concurrency: usize,
     sweep_interval: Duration,
     admitted_ttl: Duration,
+    owner_lease_ttl: Duration,
     heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
 }
 
@@ -557,7 +647,14 @@ impl ReconcileActor {
     }
 
     async fn run_expired_sweep(&self) {
-        if let Ok(expired_leases) = self.journal.expire_stale_leases_now().await {
+        let now_secs = Timestamp::now().0;
+        let mut exclude: HashSet<ContentHash> = self.active_operations.keys().copied().collect();
+        exclude.extend(self.reconciling.iter().copied());
+        if let Ok(expired_leases) = self
+            .journal
+            .expire_stale_leases_excluding(now_secs, exclude.clone())
+            .await
+        {
             if !expired_leases.is_empty() {
                 tracing::warn!(
                     expired_lease_count = expired_leases.len(),
@@ -565,11 +662,10 @@ impl ReconcileActor {
                 );
             }
         }
-        let exclude: HashSet<ContentHash> = self.active_operations.keys().copied().collect();
         let max_age_secs = self.config.admitted_ttl.as_secs().min(i64::MAX as u64) as i64;
         if let Ok(expired_admitted) = self
             .journal
-            .expire_stale_admitted_excluding(Timestamp::now().0, max_age_secs, exclude)
+            .expire_stale_admitted_excluding(now_secs, max_age_secs, exclude)
             .await
         {
             if !expired_admitted.is_empty() {
@@ -594,6 +690,7 @@ impl ReconcileActor {
             safety_plane: Arc::clone(&self.safety_plane),
             review_policy: self.config.review_policy.clone(),
             reconcile_poll_timeout: self.config.reconcile_poll_timeout,
+            owner_lease_ttl: self.config.owner_lease_ttl,
         }
     }
 
@@ -940,6 +1037,7 @@ pub struct DaemonService {
     diff_verifier: Option<Arc<dyn DiffVerifier>>,
     executor: Arc<dyn SessionExecutor>,
     safety_plane: Arc<dyn AsyncSafetyPlane>,
+    shadow_evaluator: Arc<dyn ShadowEvaluator>,
     review_policy: ReviewPolicy,
     promotion_min_signers: usize,
     reconcile_poll_timeout: Duration,
@@ -947,6 +1045,7 @@ pub struct DaemonService {
     daemon_instance_id: String,
     reconcile_sweep_interval: Duration,
     admitted_ttl: Duration,
+    owner_lease_ttl: Duration,
     reconcile_actor: ReconcileActorHandle,
     heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
 }
@@ -1089,6 +1188,7 @@ impl DaemonService {
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
             sweep_interval: DEFAULT_RECONCILE_SWEEP_INTERVAL,
             admitted_ttl: DEFAULT_ADMITTED_TTL,
+            owner_lease_ttl: DEFAULT_OWNER_LEASE_TTL,
             heartbeat: Arc::clone(&heartbeat),
         };
         let daemon_instance_id = format!("daemon-{}", LeaseToken::generate().as_str());
@@ -1119,6 +1219,7 @@ impl DaemonService {
             diff_verifier: None,
             executor,
             safety_plane,
+            shadow_evaluator: Arc::new(DeterministicShadowEvaluator::in_process()),
             review_policy,
             promotion_min_signers: 1,
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
@@ -1126,6 +1227,7 @@ impl DaemonService {
             daemon_instance_id,
             reconcile_sweep_interval: DEFAULT_RECONCILE_SWEEP_INTERVAL,
             admitted_ttl: DEFAULT_ADMITTED_TTL,
+            owner_lease_ttl: DEFAULT_OWNER_LEASE_TTL,
             reconcile_actor,
             heartbeat,
         })
@@ -1139,6 +1241,7 @@ impl DaemonService {
             reconcile_concurrency: self.reconcile_concurrency,
             sweep_interval: self.reconcile_sweep_interval,
             admitted_ttl: self.admitted_ttl,
+            owner_lease_ttl: self.owner_lease_ttl,
             heartbeat: Arc::clone(&self.heartbeat),
         }
     }
@@ -1157,6 +1260,12 @@ impl DaemonService {
     pub fn with_review_policy(mut self, review_policy: ReviewPolicy) -> Self {
         self.review_policy = review_policy;
         self.sync_actor_config();
+        self
+    }
+
+    /// Configura o avaliador sombra pré-execução (padrão: `DeterministicShadowEvaluator::in_process()`).
+    pub fn with_shadow_evaluator(mut self, shadow_evaluator: Arc<dyn ShadowEvaluator>) -> Self {
+        self.shadow_evaluator = shadow_evaluator;
         self
     }
 
@@ -1190,6 +1299,13 @@ impl DaemonService {
 
     pub fn with_admitted_ttl(mut self, ttl: Duration) -> Self {
         self.admitted_ttl = ttl;
+        self.sync_actor_config();
+        self
+    }
+
+    /// Configura o TTL do lease de ownership em SQLite (mínimo de 1 segundo).
+    pub fn with_owner_lease_ttl(mut self, ttl: Duration) -> Self {
+        self.owner_lease_ttl = ttl.max(Duration::from_secs(1));
         self.sync_actor_config();
         self
     }
@@ -1469,7 +1585,12 @@ impl DaemonService {
             self.daemon_instance_id,
             LeaseToken::generate().as_str()
         );
-        let owner_lease_expires_at = now_secs.saturating_add(DEFAULT_RECONCILE_LEASE_TTL_SECS);
+        let owner_ttl_secs = self.owner_lease_ttl.as_secs().max(1).min(i64::MAX as u64) as i64;
+        let owner_lease_expires_at = now_secs.saturating_add(owner_ttl_secs);
+
+        // Registra a operação antes da admissão para eliminar a janela entre admissão e sweep.
+        let _active_op_guard =
+            ActiveOperationGuard::new(self.reconcile_actor.active_op_tx.clone(), op_id);
 
         match self
             .journal
@@ -1531,15 +1652,14 @@ impl DaemonService {
             }
         }
 
-        let _owner_guard = SqliteOwnerGuard {
-            journal: Arc::clone(&self.journal),
+        let _owner_guard = SqliteOwnerGuard::new(
+            Arc::clone(&self.journal),
             op_id,
             owner_id,
-            fencing_epoch: 0,
-            released: false,
-        };
-        let _active_op_guard =
-            ActiveOperationGuard::new(self.reconcile_actor.active_op_tx.clone(), op_id);
+            0,
+            self.owner_lease_ttl,
+            Duration::from_secs(DEFAULT_LEASE_TTL_SECS as u64),
+        );
 
         let approval_evidence = if !attestations.is_empty() {
             let approval_hash = approval_evidence_hash(&op_id, &params_digest, &self.policy_digest);
@@ -1664,7 +1784,86 @@ impl DaemonService {
             }
         };
 
-        // Dispatch permitted session and immediately checkpoint session_name before waiting.
+        // Phase 1d: Mandatory pre-execution shadow evaluation gate before executor.create_session.
+        let expected_effect = {
+            let mut metadata = std::collections::BTreeMap::new();
+            metadata.insert("operation_id".into(), op_id.to_hex());
+            metadata.insert("parameters_digest".into(), params_digest.to_hex());
+            let mut snapshot = ShadowEffectSnapshot {
+                action: "run_jules_session".into(),
+                digest: String::new(),
+                modified_targets: vec![format!("repo:{}@{}", req.repo, req.branch)],
+                safety_invariants_ok: true,
+                violated_invariants: vec![],
+                metadata,
+            };
+            match canonical_effect_digest(&snapshot) {
+                Ok(digest) => {
+                    snapshot.digest = digest;
+                    snapshot
+                }
+                Err(err) => {
+                    let msg = format!("FAIL_CLOSED: falha ao computar digest sombra: {err}");
+                    let _ = self
+                        .journal
+                        .mark_failed_with_reason(op_id, permit.lease_token(), &msg)
+                        .await;
+                    return DaemonResponse::Error {
+                        code: SHADOW_EVAL_BACKEND_ERROR_CODE.into(),
+                        message: msg,
+                    };
+                }
+            }
+        };
+        let shadow_request = ShadowActionRequest {
+            operation_id: op_id,
+            repo: req.repo.clone(),
+            branch: req.branch.clone(),
+            parameters_digest: params_digest,
+            framed_prompt: envelope.framed_prompt.clone(),
+            expected_effect,
+        };
+        let shadow_verdict = match self.shadow_evaluator.evaluate(&shadow_request).await {
+            Ok(verdict) => verdict,
+            Err(err) => {
+                let msg =
+                    format!("FAIL_CLOSED: avaliação sombra falhou antes de create_session: {err}");
+                let _ = self
+                    .journal
+                    .mark_failed_with_reason(op_id, permit.lease_token(), &msg)
+                    .await;
+                return DaemonResponse::Error {
+                    code: SHADOW_EVAL_BACKEND_ERROR_CODE.into(),
+                    message: msg,
+                };
+            }
+        };
+        if let ShadowVerdict::Diverged {
+            shadow_eval_digest,
+            backend_name,
+            reason,
+        } = &shadow_verdict
+        {
+            let msg = format!(
+                "FAIL_CLOSED: divergência sombra pré-execução (backend={}, digest={}): {}",
+                backend_name, shadow_eval_digest, reason.detail
+            );
+            let _ = self
+                .journal
+                .mark_failed_with_reason(op_id, permit.lease_token(), &msg)
+                .await;
+            return DaemonResponse::Error {
+                code: SHADOW_EVAL_DIVERGENCE_CODE.into(),
+                message: msg,
+            };
+        }
+        tracing::info!(
+            operation_id = %op_id.to_hex(),
+            shadow_eval_digest = %shadow_verdict.shadow_eval_digest(),
+            "avaliação sombra pré-execução convergiu"
+        );
+
+        // Dispatch permitted session after shadow convergence and immediately checkpoint session_name.
         let created = match self
             .executor
             .create_session(&permit, &envelope.framed_prompt, &req.repo, &req.branch)
@@ -1725,11 +1924,28 @@ impl DaemonService {
             )
             .await
         {
-            let reason = format!("failed to persist session_name in journal: {err}");
-            let _ = self
+            let reason = format!(
+                "failed to persist session_name '{}' in journal: {err}",
+                created.session_name
+            );
+            tracing::error!(
+                operation_id = %op_id,
+                session_name = %created.session_name,
+                error = %err,
+                "failed to persist remote session_name in journal after create_session"
+            );
+            if let Err(quarantine_err) = self
                 .journal
                 .mark_manual_reconciliation_with_reason(op_id, permit.lease_token(), &reason)
-                .await;
+                .await
+            {
+                tracing::error!(
+                    operation_id = %op_id,
+                    session_name = %created.session_name,
+                    error = %quarantine_err,
+                    "failed to quarantine operation to ManualReconciliationRequired after record_session error"
+                );
+            }
             return DaemonResponse::Error {
                 code: "journal_error".into(),
                 message: reason,
@@ -2610,6 +2826,7 @@ struct ReconcileRowContext {
     safety_plane: Arc<dyn AsyncSafetyPlane>,
     review_policy: ReviewPolicy,
     reconcile_poll_timeout: Duration,
+    owner_lease_ttl: Duration,
 }
 
 impl ReconcileRowContext {
@@ -2722,7 +2939,8 @@ impl ReconcileRowContext {
             LeaseToken::generate().as_str()
         );
         let now_secs = Timestamp::now().0;
-        let lease_expires_at = now_secs.saturating_add(DEFAULT_RECONCILE_LEASE_TTL_SECS);
+        let owner_ttl_secs = self.owner_lease_ttl.as_secs().max(1).min(i64::MAX as u64) as i64;
+        let lease_expires_at = now_secs.saturating_add(owner_ttl_secs);
         let claimed_epoch = match self
             .journal
             .claim_reconciliation_owner(op_id, &owner_id, now_secs, lease_expires_at)
@@ -2743,13 +2961,14 @@ impl ReconcileRowContext {
                 };
             }
         };
-        let mut owner_guard = SqliteOwnerGuard {
-            journal: Arc::clone(&self.journal),
+        let mut owner_guard = SqliteOwnerGuard::new(
+            Arc::clone(&self.journal),
             op_id,
             owner_id,
-            fencing_epoch: claimed_epoch,
-            released: false,
-        };
+            claimed_epoch,
+            self.owner_lease_ttl,
+            Duration::from_secs(DEFAULT_LEASE_TTL_SECS as u64),
+        );
         let Some(session_name) = row.session_name.clone() else {
             let now_secs = Timestamp::now().0;
             if matches!(
@@ -2895,7 +3114,7 @@ impl ReconcileRowContext {
                         };
                     }
                 };
-                owner_guard.fencing_epoch = permit.fencing_epoch();
+                owner_guard.set_fencing_epoch(permit.fencing_epoch());
                 match self
                     .finalize_reconciled_failed(
                         op_id,
@@ -2986,7 +3205,7 @@ impl ReconcileRowContext {
                         };
                     }
                 };
-                owner_guard.fencing_epoch = permit.fencing_epoch();
+                owner_guard.set_fencing_epoch(permit.fencing_epoch());
                 match self
                     .finalize_reconciled_completed(
                         op_id,

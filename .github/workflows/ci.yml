@@ -8,6 +8,10 @@ on:
   pull_request:
   merge_group:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -120,6 +124,7 @@ jobs:
   verify_golden_vectors:
     name: Verify Golden Vectors Reproducibility
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout code
@@ -180,6 +185,7 @@ jobs:
   build_and_test:
     name: Build and Test Unified Root Rust Workspace
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: [cargo-manifests]
     steps:
       - name: Checkout code
@@ -238,6 +244,7 @@ jobs:
   verify-maturity:
     name: Verify Maturity Claims
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: [build_and_test]
 
     steps:

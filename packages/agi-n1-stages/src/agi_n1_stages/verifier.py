@@ -14,7 +14,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agi_core.receipt_kernel import (
+# Resolve o núcleo puro `agi_core.receipt_kernel` e `agievm_verifier` sem importar `agi_core.copilot`.
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+for _src in (
+    _REPO_ROOT / "packages" / "agi-core" / "src",
+    _REPO_ROOT / "tools" / "agievm_verifier" / "src",
+):
+    if _src.is_dir() and str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+
+from agi_core.receipt_kernel import (  # noqa: E402
     FORBIDDEN_MODEL_ALIASES,
     SCHEME_ECDSA_SECP256K1,
     ZERO_BYTES32,
@@ -23,11 +32,15 @@ from agi_core.receipt_kernel import (
     rederive_receipt_hash,
     verify_human_decision_signature,
 )
+from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
+    derive_stage0_decision_fail_closed,
+    normalize_stage0_decision_label,
+)
 
-from agi_n1_stages.abi_client import AgiN1ABIRegistry
-from agi_n1_stages.compliance import validate_m6_compliance
-from agi_n1_stages.safety import detect_raw_pii
-from agi_n1_stages.telemetry import (
+from agi_n1_stages.abi_client import AgiN1ABIRegistry  # noqa: E402
+from agi_n1_stages.compliance import validate_m6_compliance  # noqa: E402
+from agi_n1_stages.safety import detect_raw_pii  # noqa: E402
+from agi_n1_stages.telemetry import (  # noqa: E402
     MAX_ESCALATION_RATE_PCT,
     MIN_AHT_REDUCTION_PCT,
     MIN_ESCALATION_RATE_PCT,
@@ -76,31 +89,8 @@ def assert_copilot_not_loaded() -> None:
 
 
 def _derive_stage0_decision(receipt: dict[str, Any]) -> str:
-    """Re-deriva a decisão G1 -> G2 -> G3 -> G4 do Estágio 0 independentemente do copiloto."""
-    if receipt.get("dependency_unavailable"):
-        return "REJECTED_INDETERMINATE"
-    if receipt.get("signature_valid") is not True:
-        return "REJECTED_INVALID_SIGNATURE"
-    model_version = str(receipt.get("model_version", ""))
-    if not model_version or model_version in FORBIDDEN_MODEL_ALIASES:
-        return "REJECTED_INVALID_SIGNATURE"
-
-    safety = receipt.get("safety_plane_decision", {})
-    if not safety.get("approved", False):
-        return "REJECTED_SAFETY_VETO"
-
-    max_risk = int(receipt.get("policy_max_risk_bps", 5000))
-    if int(receipt.get("risk_score", 0)) > max_risk:
-        return "REJECTED_POLICY_VIOLATION"
-
-    min_cov = int(receipt.get("policy_min_evidence_coverage_bps", 8000))
-    if (
-        int(receipt.get("evidence_coverage", 0)) < min_cov
-        or int(receipt.get("evidence_refs_count", 1)) < 1
-    ):
-        return "REJECTED_INSUFFICIENT_EVIDENCE"
-
-    return "APPROVED"
+    """Re-deriva a decisão G1 -> G2 -> G3 -> G4 do Estágio 0 em modo estritamente fail-closed."""
+    return derive_stage0_decision_fail_closed(receipt)
 
 
 def _verify_stage1_mmr(episodes: list[dict[str, Any]]) -> list[str]:
@@ -307,17 +297,20 @@ def verify_all_stages(
         stage0_errors.append("Estágio 0: lista de recibos vazia")
     else:
         for idx, rec in enumerate(stage0_receipts):
-            declared = str(rec.get("decision_code", ""))
+            declared_raw = str(rec.get("decision_code", ""))
+            declared = normalize_stage0_decision_label(declared_raw)
             derived = _derive_stage0_decision(rec)
             if declared not in VALID_STAGE0_DECISIONS or declared != derived:
                 stage0_errors.append(
-                    f"Estágio 0: recibo #{idx} divergente (declarado={declared}, re-derivado={derived})"
+                    f"Estágio 0: recibo #{idx} divergente (declarado={declared_raw}, re-derivado={derived})"
                 )
-            if not rec.get("receipt_hash"):
+
+            raw_hash = rec.get("receipt_hash")
+            if not isinstance(raw_hash, str) or not raw_hash:
                 stage0_errors.append(f"Estágio 0: recibo #{idx} sem receipt_hash")
             else:
                 try:
-                    declared_hash = normalize_bytes32(str(rec["receipt_hash"]), "receipt_hash")
+                    declared_hash = normalize_bytes32(raw_hash, "receipt_hash")
                     expected_hash = rederive_receipt_hash(rec)
                 except (KeyError, TypeError, ValueError) as exc:
                     stage0_errors.append(
