@@ -1,4 +1,4 @@
-"""Testes de contrato para o verificador de maturidade (`scripts/verify_maturity.py`)."""
+"""Testes de contrato e regressão para o verificador de maturidade (`scripts/verify_maturity.py`)."""
 
 from __future__ import annotations
 
@@ -41,16 +41,54 @@ class TestVerifyMaturity(unittest.TestCase):
             )
             self.assertIn(crate_name, workspace_crates)
 
-    def test_rejects_backtick_wrapped_state(self) -> None:
+    def test_parse_maturity_table_supports_plain_and_backticked_states(self) -> None:
+        sample = "\n".join(
+            [
+                "| Componente | Estado | Observação |",
+                "|:---|:---:|:---|",
+                "| `core` | `LEMMA` | Estado com crases |",
+                "| `kernel` | THEOREM | Estado sem crases |",
+                "| `tee` | `N/A` | Estado com barra e crases |",
+                "| `legacy` | N/A | Estado com barra sem crases |",
+                "| `broken_open` | `LEMMA | Crase desbalanceada na abertura |",
+                "| `broken_close` | LEMMA` | Crase desbalanceada no fechamento |",
+                "| Journal Durável (PostgreSQL) | `PENDING` | Texto livre sem crases na 1a coluna |",
+                "| `JournalConfirmation` com status fixo `New` | `PENDING` | Texto extra na 1a coluna |",
+            ]
+        )
+
         with tempfile.TemporaryDirectory() as tmp:
             maturity_file = pathlib.Path(tmp) / "MATURITY.md"
-            maturity_file.write_text(
-                "| Componente | Estado | Observação |\n"
-                "|:---|:---:|:---|\n"
-                "| `kernel` | `THEOREM` | Estado inválido com crases |\n",
-                encoding="utf-8",
-            )
-            self.assertEqual(verify_maturity.parse_maturity_table(maturity_file), [])
+            maturity_file.write_text(sample, encoding="utf-8")
+
+            claims = verify_maturity.parse_maturity_table(maturity_file)
+
+        self.assertEqual(
+            claims,
+            [
+                ("core", "LEMMA"),
+                ("kernel", "THEOREM"),
+                ("tee", "N/A"),
+                ("legacy", "N/A"),
+            ],
+        )
+
+    def test_parse_maturity_table_returns_empty_when_no_component_rows(self) -> None:
+        sample = "\n".join(
+            [
+                "| Item | Estado |",
+                "|:---|:---:|",
+                "| Pendência sem crate | `PENDING` |",
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            maturity_file = pathlib.Path(tmp) / "MATURITY.md"
+            maturity_file.write_text(sample, encoding="utf-8")
+
+            claims = verify_maturity.parse_maturity_table(maturity_file)
+
+        self.assertEqual(claims, [])
 
 
 if __name__ == "__main__":

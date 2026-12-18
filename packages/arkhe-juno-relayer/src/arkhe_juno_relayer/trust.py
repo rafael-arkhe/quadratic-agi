@@ -127,17 +127,29 @@ def _validate_legacy_schema(declaration: Mapping[str, Any]) -> TrustDeclarationV
     return TrustDeclarationValidationResult(valid=True, details="ok")
 
 
-def _validate_onchain_get_trust_declaration(
-    declaration: Mapping[str, Any],
-) -> TrustDeclarationValidationResult:
-    """Valida a resposta on-chain de `QueryMsg::GetTrustDeclaration {}` (`TrustDeclarationResponse`)."""
-    inner = declaration.get("trust_declaration")
-    if not isinstance(inner, Mapping):
-        return _reject("bloco trust_declaration ausente ou nulo na resposta GetTrustDeclaration")
+_ONCHAIN_TRUST_FIELDS: frozenset[str] = frozenset(
+    {
+        "validator_set_size",
+        "voting_model",
+        "quorum_numerator",
+        "quorum_denominator",
+        "axelar_chain_id",
+    }
+)
 
-    validator_set_size = inner.get("validator_set_size")
+
+def _validate_onchain_trust_declaration(
+    payload: Mapping[str, Any],
+) -> TrustDeclarationValidationResult:
+    """Valida a estrutura on-chain `AxelarTrustDeclaration` retornada por `GetTrustDeclaration`."""
+    unknown_keys = set(payload.keys()) - _ONCHAIN_TRUST_FIELDS
+    if unknown_keys:
+        return _reject(f"campos desconhecidos em AxelarTrustDeclaration: {sorted(unknown_keys)}")
+
+    validator_set_size = payload.get("validator_set_size")
     if (
         isinstance(validator_set_size, bool)
+        or not isinstance(validator_set_size, int)
         or validator_set_size != DEFAULT_AXELAR_VALIDATOR_SET_SIZE
     ):
         return _reject(
@@ -145,22 +157,21 @@ def _validate_onchain_get_trust_declaration(
             f"obtido {validator_set_size!r}"
         )
 
-    if inner.get("voting_model") != "quadratic_voting":
-        return _reject(
-            f"voting_model deve ser 'quadratic_voting'; obtido {inner.get('voting_model')!r}"
-        )
+    voting_model = payload.get("voting_model")
+    if voting_model != "quadratic_voting":
+        return _reject(f"voting_model deve ser 'quadratic_voting'; obtido {voting_model!r}")
 
-    quorum_num = inner.get("quorum_numerator")
-    quorum_den = inner.get("quorum_denominator")
+    quorum_numerator = payload.get("quorum_numerator")
+    quorum_denominator = payload.get("quorum_denominator")
     if (
-        isinstance(quorum_num, bool)
-        or isinstance(quorum_den, bool)
-        or quorum_num != 2
-        or quorum_den != 3
+        isinstance(quorum_numerator, bool)
+        or isinstance(quorum_denominator, bool)
+        or quorum_numerator != 2
+        or quorum_denominator != 3
     ):
-        return _reject(f"quorum deve ser 2/3; obtido {quorum_num!r}/{quorum_den!r}")
+        return _reject(f"quórum deve ser 2/3; obtido {quorum_numerator!r}/{quorum_denominator!r}")
 
-    axelar_chain_id = inner.get("axelar_chain_id")
+    axelar_chain_id = payload.get("axelar_chain_id")
     if not isinstance(axelar_chain_id, str) or not axelar_chain_id.strip():
         return _reject("axelar_chain_id deve ser uma string não vazia")
 
@@ -170,10 +181,13 @@ def _validate_onchain_get_trust_declaration(
 def validate_trust_declaration(declaration: Mapping[str, Any]) -> TrustDeclarationValidationResult:
     """Valida em modo fail-closed a declaração de confiança Axelar GMP.
 
-    Aceita o esquema canônico `contracts/cosmwasm/receipt-anchor/axelar-trust-declaration.v1.json`
-    (`axelar_gmp_profile` + `target_network` com `feepay_wallet_limit == 100`), a resposta on-chain
-    de `QueryMsg::GetTrustDeclaration {}` (`trust_declaration`), e mantém suporte retrocompatível
-    fail-closed ao formato legado (`axelar_consensus_trust` + `destination_networks`).
+    Aceita três formatos canônicos em modo fail-closed:
+    - manifesto `contracts/cosmwasm/receipt-anchor/axelar-trust-declaration.v1.json`
+      (`axelar_gmp_profile` + `target_network` com `feepay_wallet_limit == 100`);
+    - resposta on-chain `QueryMsg::GetTrustDeclaration` (`TrustDeclarationResponse` com
+      `trust_declaration` ou `AxelarTrustDeclaration` direto com `validator_set_size == 50`,
+      `voting_model == "quadratic_voting"`, quórum `2/3` e `axelar_chain_id` não vazio);
+    - formato legado (`axelar_consensus_trust` + `destination_networks`).
     """
     if not isinstance(declaration, Mapping):
         return _reject("declaração de confiança deve ser um mapeamento JSON")
@@ -187,7 +201,16 @@ def validate_trust_declaration(declaration: Mapping[str, Any]) -> TrustDeclarati
         return _validate_canonical_v1(declaration)
 
     if "trust_declaration" in declaration:
-        return _validate_onchain_get_trust_declaration(declaration)
+        inner = declaration.get("trust_declaration")
+        if not isinstance(inner, Mapping):
+            return _reject("trust_declaration ausente ou nulo na resposta GetTrustDeclaration")
+        return _validate_onchain_trust_declaration(inner)
+
+    if any(
+        key in declaration
+        for key in ("voting_model", "quorum_numerator", "quorum_denominator", "axelar_chain_id")
+    ):
+        return _validate_onchain_trust_declaration(declaration)
 
     if "axelar_consensus_trust" in declaration:
         return _validate_legacy_schema(declaration)

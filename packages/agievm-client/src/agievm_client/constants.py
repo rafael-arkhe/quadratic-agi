@@ -79,7 +79,11 @@ _REASON_CODE_NAMES: dict[bytes, str] = {
 
 
 def decode_reason_code(reason_code: bytes | str) -> str:
-    """Decodifica um hash `bytes32` de `ReasonCodes` para o nome simbólico legível."""
+    """Decodifica um hash `bytes32` (ou string hexadecimal) de `ReasonCodes` para seu nome simbólico.
+
+    Retorna `"UNKNOWN(0x...)"` para valores `bytes32` válidos que não constem em `ReasonCodes`.
+    Levanta `ValueError` quando a entrada não for um `bytes32` hexadecimal válido.
+    """
     if isinstance(reason_code, (bytes, bytearray)):
         raw = bytes(reason_code)
     elif isinstance(reason_code, str):
@@ -91,10 +95,12 @@ def decode_reason_code(reason_code: bytes | str) -> str:
         except ValueError as exc:
             raise ValueError(f"reason_code hexadecimal inválido: {reason_code!r}") from exc
     else:
-        raise ValueError(f"Tipo inválido para reason_code: {type(reason_code).__name__}")
+        raise ValueError(
+            f"reason_code deve ser bytes ou str hexadecimal, obtido {type(reason_code).__name__}"
+        )
 
     if len(raw) != 32:
-        raise ValueError(f"reason_code deve ter exatamente 32 bytes (obtido {len(raw)})")
+        raise ValueError(f"reason_code deve ter exatamente 32 bytes (recebido {len(raw)} bytes)")
 
     known = _REASON_CODE_NAMES.get(raw)
     if known is not None:
