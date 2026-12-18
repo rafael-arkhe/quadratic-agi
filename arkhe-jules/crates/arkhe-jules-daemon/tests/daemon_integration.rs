@@ -2916,7 +2916,7 @@ async fn bounded_parallel_reconcile_runs_concurrently_without_stalling_behind_sl
 
     let expected_order: Vec<String> = SqliteJournal::open(&env.journal_path)
         .unwrap()
-        .list_reconcilable()
+        .list_reconcilable(usize::MAX)
         .unwrap()
         .into_iter()
         .map(|row| row.operation_id.to_hex())

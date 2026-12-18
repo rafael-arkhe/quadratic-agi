@@ -718,7 +718,7 @@ impl ReconcileActor {
 
         self.run_expired_sweep().await;
 
-        let rows = match self.journal.list_reconcilable().await {
+        let rows = match self.journal.list_reconcilable(usize::MAX).await {
             Ok(rows) => rows,
             Err(err) => {
                 let _ = respond_to.send(DaemonResponse::Error {
@@ -1155,7 +1155,7 @@ impl DaemonService {
                 "expired stale pre-lease Admitted journal entries during daemon startup"
             );
         }
-        let reconcilable = journal.list_reconcilable().await?;
+        let reconcilable = journal.list_reconcilable(usize::MAX).await?;
         let mut startup_quarantined_count = 0usize;
         let mut pending_reconciliation_count = 0usize;
 

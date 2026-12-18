@@ -345,7 +345,10 @@ fn load_row(conn: &Connection, op_hex: &str) -> Result<Option<StoredRow>, Journa
     }))
 }
 
-fn list_reconcilable_from_conn(conn: &Connection) -> Result<Vec<JournalEntry>, JournalError> {
+fn list_reconcilable_from_conn(
+    conn: &Connection,
+    _limit: usize,
+) -> Result<Vec<JournalEntry>, JournalError> {
     let mut stmt = conn.prepare(
         "SELECT operation_id, parameters_digest, status, conflicted, lease_id, \
                 lease_expires_at, policy_digest, safety_clearance_hash, \
@@ -462,8 +465,8 @@ impl SqliteJournalReader {
         Ok(row.and_then(|r| r.response_payload))
     }
 
-    pub fn list_reconcilable(&self) -> Result<Vec<JournalEntry>, JournalError> {
-        list_reconcilable_from_conn(&self.conn)
+    pub fn list_reconcilable(&self, limit: usize) -> Result<Vec<JournalEntry>, JournalError> {
+        list_reconcilable_from_conn(&self.conn, limit)
     }
 
     pub fn pending_reconciliation_count(&self) -> Result<usize, JournalError> {
@@ -1016,9 +1019,9 @@ impl SqliteJournal {
         Ok(row.and_then(|r| r.response_payload))
     }
 
-    pub fn list_reconcilable(&self) -> Result<Vec<JournalEntry>, JournalError> {
+    pub fn list_reconcilable(&self, limit: usize) -> Result<Vec<JournalEntry>, JournalError> {
         let conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
-        list_reconcilable_from_conn(&conn)
+        list_reconcilable_from_conn(&conn, limit)
     }
 
     pub fn pending_reconciliation_count(&self) -> Result<usize, JournalError> {
@@ -2780,7 +2783,7 @@ mod tests {
 
         assert_eq!(reader.journal_mode().unwrap(), "wal");
         assert_eq!(reader.pending_reconciliation_count().unwrap(), 0);
-        assert!(reader.list_reconcilable().unwrap().is_empty());
+        assert!(reader.list_reconcilable(usize::MAX).unwrap().is_empty());
 
         let op_manual = ContentHash::hash(b"op-manual");
         let op_done = ContentHash::hash(b"op-done");
@@ -2828,7 +2831,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(reader.pending_reconciliation_count().unwrap(), 1);
-        let reconcilable = reader.list_reconcilable().unwrap();
+        let reconcilable = reader.list_reconcilable(usize::MAX).unwrap();
         assert_eq!(reconcilable.len(), 1);
         assert_eq!(reconcilable[0].pre_dispatch_evidence_digest, Some(evidence));
         assert_eq!(
@@ -2905,7 +2908,7 @@ mod tests {
         assert_eq!(sess_entry.session_name.as_deref(), Some("sessions/42"));
 
         // list_reconcilable only includes InFlight/ManualReconciliationRequired, never Leased.
-        let reconcilable = journal.list_reconcilable().unwrap();
+        let reconcilable = journal.list_reconcilable(usize::MAX).unwrap();
         assert_eq!(reconcilable.len(), 1);
         assert_eq!(reconcilable[0].operation_id, op_with_session);
 
