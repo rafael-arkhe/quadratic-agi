@@ -105,6 +105,9 @@ jobs:
           - name: agi-n1-stages
             package: packages/agi-n1-stages
             tests: tests/test_agi_n1_stages_and_m6.py tests/test_agi_n1_governance_compliance.py
+          - name: agievm-client
+            package: packages/agievm-client
+            tests: packages/agievm-client/tests/
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
