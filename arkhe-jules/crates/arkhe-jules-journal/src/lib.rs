@@ -1,6 +1,12 @@
+pub mod evidence_store;
 pub mod sqlite;
 pub mod state_machine;
 
+pub use evidence_store::{
+    compute_evidence_chain_hash, compute_evidence_content_hash, ContentAddressedEvidenceStore,
+    EvidenceChainHead, EvidenceReceipt, EvidenceStoreError, EVIDENCE_CHAIN_DOMAIN,
+    EVIDENCE_CONTENT_DOMAIN,
+};
 pub use sqlite::{
     JournalEvent, LegacyImportReport, SqliteEvidenceStore, SqliteJournal, SqliteJournalReader,
 };

@@ -42,14 +42,6 @@ class ContainmentSecondaryAuditTests(unittest.TestCase):
             self.assertTrue(
                 all(inv["verification_mode"] == "REAL_PIPELINE" for inv in report["invariants"])
             )
-            self.assertEqual(
-                report["specification"]["document_path"],
-                "rafael-arkhe/arkhe-chain/docs/humanoid/architecture-spec-v1.md",
-            )
-            self.assertEqual(
-                report["specification"]["document_status"],
-                "CANONICAL_EXTERNAL_REF",
-            )
             self.assertTrue(
                 all(
                     inv["evidence"]["command"]
@@ -58,6 +50,46 @@ class ContainmentSecondaryAuditTests(unittest.TestCase):
                 )
             )
             self.assertIn("runner_environment", report)
+            self.assertEqual(
+                report["specification"]["canonical_repository"], "rafael-arkhe/arkhe-chain"
+            )
+            self.assertEqual(
+                report["specification"]["document_path"], "docs/humanoid/architecture-spec-v1.md"
+            )
+            self.assertEqual(report["specification"]["document_status"], "LOCK_VERIFIED")
+            self.assertEqual(
+                report["specification"]["document_sha256"], cg_sec.EXPECTED_DOCUMENT_SHA256
+            )
+            self.assertEqual(
+                report["specification"]["aae_section_sha256"], cg_sec.EXPECTED_AAE_SECTION_SHA256
+            )
+
+    def test_fails_closed_when_spec_lock_is_missing_or_divergent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            missing_lock = Path(tmp) / "missing-spec.lock.json"
+            with mock.patch.object(cg_sec, "_run_cmd", return_value=(True, "test result: ok.")):
+                rc = cg_sec.main(["--output-dir", str(out_dir), "--spec-lock", str(missing_lock)])
+            self.assertEqual(rc, 1)
+            self.assertFalse((out_dir / "containment_secondary_conformance_report.json").exists())
+
+            bad_lock = Path(tmp) / "bad-spec.lock.json"
+            bad_lock.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "humanoid-spec-lock/v1",
+                        "canonical_repository": "rafael-arkhe/arkhe-chain",
+                        "canonical_document_path": "docs/humanoid/architecture-spec-v1.md",
+                        "document_sha256": "0" * 64,
+                        "aae_section_sha256": cg_sec.EXPECTED_AAE_SECTION_SHA256,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(cg_sec, "_run_cmd", return_value=(True, "test result: ok.")):
+                rc = cg_sec.main(["--output-dir", str(out_dir), "--spec-lock", str(bad_lock)])
+            self.assertEqual(rc, 1)
+            self.assertFalse((out_dir / "containment_secondary_conformance_report.json").exists())
 
     def test_fails_closed_when_containment_tests_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
