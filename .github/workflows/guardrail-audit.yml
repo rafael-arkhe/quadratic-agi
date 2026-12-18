@@ -18,9 +18,9 @@ permissions:
 jobs:
   guardrail-audit:
     name: Guardrail Hub Audit (quadratic-agi)
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-guardrail-audit.yml@36d25b879a1d1fdc63769de3bae89c811b1affc2
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-guardrail-audit.yml@3d72f04749cfab7ff5bb5373db9360378fd99f7e
     with:
-      hub_ref: 36d25b879a1d1fdc63769de3bae89c811b1affc2
+      hub_ref: 3d72f04749cfab7ff5bb5373db9360378fd99f7e
       validate_precommit: true
       enforce_sha_pins: true
       validate_agents_jobs: true
