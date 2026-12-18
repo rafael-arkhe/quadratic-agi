@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -439,30 +438,15 @@ def verify_stage3_receipt(
                     f"Divergência em skill_hash: esperado {bytes_to_hex(exp_skill_hash)}, "
                     f"ancorado {bytes_to_hex(event.skill_hash)}"
                 )
-        zero32 = b"\x00" * 32
-        if expected_constitutional_root is not None:
-            exp_root = hex_to_bytes(expected_constitutional_root, expected_len=32)
-            if exp_root == zero32:
-                raise ReceiptVerificationError(
-                    "expected_constitutional_root não pode ser zero no Seam S6"
-                )
-            if event.constitutional_root != exp_root:
-                raise ReceiptVerificationError(
-                    f"Divergência em constitutionalRoot (Seam S6): esperado {bytes_to_hex(exp_root)}, "
-                    f"ancorado {bytes_to_hex(event.constitutional_root)}"
-                )
         if require_seam_s6:
-            if event.constitutional_root == zero32:
-                raise ReceiptVerificationError(
-                    "Recibo rejeitado fail-closed: constitutionalRoot nulo com Seam S6 obrigatório"
-                )
-            if event.quorum_digest == zero32:
-                raise ReceiptVerificationError(
-                    "Recibo rejeitado fail-closed: quorumDigest nulo com Seam S6 obrigatório"
-                )
-        elif event.constitutional_root != zero32 and event.quorum_digest == zero32:
             raise ReceiptVerificationError(
-                "Recibo rejeitado fail-closed: constitutionalRoot ancorado sem quorumDigest"
+                "Recibo V2 canônico (16 parâmetros) não carrega âncoras Seam S6 "
+                "(constitutionalRoot/quorumDigest); rejeitado fail-closed com require_seam_s6=True"
+            )
+        if expected_constitutional_root is not None:
+            raise ReceiptVerificationError(
+                "Recibo V2 canônico (16 parâmetros) não carrega constitutionalRoot (Seam S6); "
+                "rejeitado fail-closed"
             )
         computed_receipt = compute_receipt_hash_v2(
             proposal_hash=event.proposal_hash,
@@ -480,11 +464,6 @@ def verify_stage3_receipt(
             skill_hash=event.skill_hash,
             proof_scheme_id=event.proof_scheme_id,
             proof_digest=event.proof_digest,
-            plan_id=event.plan_id,
-            step_index=event.step_index,
-            parent_receipt_hash=event.parent_receipt_hash,
-            constitutional_root=event.constitutional_root,
-            quorum_digest=event.quorum_digest,
         )
         if computed_receipt != event.receipt_hash:
             raise ReceiptVerificationError(
@@ -592,50 +571,6 @@ def verify_stage3_receipt(
         computed_reply_hash=computed_reply_hash,
         computed_receipt_hash=computed_receipt,
     )
-
-
-def verify_htn_causal_chain(
-    events: Sequence[ActionReceiptV2AnchoredEvent],
-    *,
-    expected_plan_id: bytes | str | None = None,
-) -> tuple[bool, list[str]]:
-    """Reconstrói e valida a cadeia causal HTN (`parentReceiptHash`, `planId`, `stepIndex`) sem importar `arkhe-runtime`."""
-    errors: list[str] = []
-    if not events:
-        return False, ["cadeia HTN vazia"]
-
-    zero_bytes32 = b"\x00" * 32
-    target_plan = (
-        hex_to_bytes(expected_plan_id, expected_len=32)
-        if expected_plan_id is not None
-        else events[0].plan_id
-    )
-    if target_plan == zero_bytes32:
-        errors.append("plan_id nulo no passo inicial da cadeia HTN")
-
-    prev_receipt_hash = zero_bytes32
-    prev_step_index: int | None = None
-    for idx, event in enumerate(events):
-        if event.plan_id != target_plan:
-            errors.append(
-                f"passo {idx}: divergência em plan_id "
-                f"(esperado {bytes_to_hex(target_plan)}, obtido {bytes_to_hex(event.plan_id)})"
-            )
-        if prev_step_index is not None and event.step_index <= prev_step_index:
-            errors.append(
-                f"passo {idx}: step_index não estritamente crescente "
-                f"({event.step_index} <= {prev_step_index})"
-            )
-        if event.parent_receipt_hash != prev_receipt_hash:
-            errors.append(
-                f"passo {idx}: parent_receipt_hash diverge "
-                f"(esperado {bytes_to_hex(prev_receipt_hash)}, "
-                f"obtido {bytes_to_hex(event.parent_receipt_hash)})"
-            )
-        prev_receipt_hash = event.receipt_hash
-        prev_step_index = event.step_index
-
-    return len(errors) == 0, errors
 
 
 def verify_offline_mmr_bundle(bundle: dict[str, Any]) -> OfflineMmrVerificationResult:
