@@ -15,6 +15,7 @@ from agievm_client.constants import (
     ActionType,
     ReasonCodes,
     SeamS6Verdict,
+    decode_reason_code,
 )
 from agievm_client.crypto import (
     compute_message_hash,
@@ -50,6 +51,13 @@ class SafetyEvaluation:
 
     allowed: bool
     reason_code: bytes
+    reason_name: str | None = None
+    error_code: str | None = None
+    error_detail: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.reason_name is None and len(self.reason_code) == 32:
+            object.__setattr__(self, "reason_name", decode_reason_code(self.reason_code))
 
 
 @dataclass(frozen=True)
@@ -60,6 +68,13 @@ class SeamS6Evaluation:
     reason_code: bytes
     constitutional_root: bytes = b"\x00" * 32
     quorum_digest: bytes = b"\x00" * 32
+    reason_name: str | None = None
+    error_code: str | None = None
+    error_detail: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.reason_name is None and len(self.reason_code) == 32:
+            object.__setattr__(self, "reason_name", decode_reason_code(self.reason_code))
 
     @property
     def verdict(self) -> SeamS6Verdict:
