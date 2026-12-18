@@ -15,6 +15,7 @@ import json
 import os
 import threading
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -717,7 +718,14 @@ class JunoSkillMcpClient:
     ) -> list[tuple[JunoSkillRecord, SkillPinVerification]]:
         """Executa descoberta completa na Juno `juno-1` (`codeId 5145`) e verificação on-chain dos pins."""
         records = self.discover_skills(contract_address=contract_address, limit=limit)
-        return [(record, self.verify_discovered_skill(record)) for record in records]
+        if not records:
+            return []
+        if len(records) == 1:
+            return [(records[0], self.verify_discovered_skill(records[0]))]
+        worker_count = min(self.max_workers, len(records))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            verifications = list(executor.map(self.verify_discovered_skill, records))
+        return list(zip(records, verifications, strict=True))
 
     def list_mcp_tools(self) -> list[dict[str, Any]]:
         """Retorna os descritores de ferramentas MCP expostas pelo cliente de descoberta."""

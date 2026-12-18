@@ -22,6 +22,7 @@ import math
 import threading
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -780,8 +781,11 @@ class Uni7ReadOnlyClient:
     ) -> Uni7AgentTelemetry:
         """Retorna telemetria consolidada de confiança (com decay) e escrow na Juno `uni-7`."""
         observed_at = int(time.time()) if now_secs is None else int(now_secs)
-        agent = self.read_agent_trust(agent_id)
-        escrow = self.read_task_escrow(agent_id, proposal_id)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            agent_future = executor.submit(self.read_agent_trust, agent_id)
+            escrow_future = executor.submit(self.read_task_escrow, agent_id, proposal_id)
+            agent = agent_future.result()
+            escrow = escrow_future.result()
         effective = agent.effective_trust(lambda_per_day=lambda_per_day, now_secs=observed_at)
         return Uni7AgentTelemetry(
             agent=agent,

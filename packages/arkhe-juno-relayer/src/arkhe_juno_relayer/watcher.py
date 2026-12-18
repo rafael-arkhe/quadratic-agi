@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -328,15 +329,38 @@ class EvmActionGateWatcher:
             ],
             self.timeout_secs,
         )
-        events: list[EvmAnchoredReceiptEvent] = []
-        for log in logs or []:
-            block_hex = str(log.get("blockNumber", hex(from_block)))
-            block = self._rpc_caller(
+        raw_logs = list(logs or [])
+        if not raw_logs:
+            return []
+
+        block_hexes = [str(log.get("blockNumber", hex(from_block))) for log in raw_logs]
+        unique_block_hexes = list(dict.fromkeys(block_hexes))
+
+        def _fetch_block(block_hex: str) -> Any:
+            return self._rpc_caller(
                 self.rpc_url,
                 "eth_getBlockByNumber",
                 [block_hex, False],
                 self.timeout_secs,
             )
+
+        blocks_by_hex: dict[str, Any] = {}
+        if len(unique_block_hexes) == 1:
+            only_hex = unique_block_hexes[0]
+            blocks_by_hex[only_hex] = _fetch_block(only_hex)
+        else:
+            worker_count = min(self.max_workers, len(unique_block_hexes))
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                for block_hex, block in zip(
+                    unique_block_hexes,
+                    executor.map(_fetch_block, unique_block_hexes),
+                    strict=True,
+                ):
+                    blocks_by_hex[block_hex] = block
+
+        events: list[EvmAnchoredReceiptEvent] = []
+        for log, block_hex in zip(raw_logs, block_hexes, strict=True):
+            block = blocks_by_hex.get(block_hex)
             ts_raw = (block or {}).get("timestamp", "0x0")
             ts = int(str(ts_raw), 16) if str(ts_raw).startswith("0x") else int(ts_raw)
             events.append(
