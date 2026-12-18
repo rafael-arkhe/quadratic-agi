@@ -279,6 +279,9 @@ def test_mcp_skill_discovery_and_uni7_pilot_fail_closed(tmp_path: Path) -> None:
                         "last_updated_at": 1_700_000_000,
                         "active": True,
                         "revoked": False,
+                        "evidence_digest": "0x" + ("ab" * 32),
+                        "provenance": "hardware_attested",
+                        "tau_label": "CONFIRMADO",
                     }
                 }
             },
@@ -645,6 +648,9 @@ def test_uni7_telemetry_uses_code_id_cache_and_bounds_get_count(
                     "last_updated_at": 1_700_000_000,
                     "active": True,
                     "revoked": False,
+                    "evidence_digest": "0x" + ("ab" * 32),
+                    "provenance": "hardware_attested",
+                    "tau_label": "CONFIRMADO",
                 }
             }
         },
@@ -927,6 +933,9 @@ def test_uni7_telemetry_uses_code_id_cache_and_runs_concurrently() -> None:
                     "last_updated_at": 1_700_000_000,
                     "active": True,
                     "revoked": False,
+                    "evidence_digest": "0x" + ("ab" * 32),
+                    "provenance": "hardware_attested",
+                    "tau_label": "CONFIRMADO",
                 }
             }
         },

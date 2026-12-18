@@ -35,7 +35,13 @@ from arkhe_juno_relayer import (
     REJECTED_UNAUTHORIZED_RELAYER,
     REJECTED_UNEXPECTED_FUNDS,
     REJECTED_UNKNOWN_EMITTER,
+    REJECTED_UNVERIFIED_EVIDENCE,
     JunoRelayerConfig,
+    Uni7AgentTrustRecord,
+    Uni7ClientConfig,
+    Uni7EvmAdapter,
+    Uni7QueryError,
+    Uni7ReadOnlyClient,
     build_anchor_receipt_msg,
     build_axelar_gmp_execute_msg,
     build_junod_execute_cmd,
@@ -200,6 +206,7 @@ EXPECTED_ERROR_RS_CODES: tuple[str, ...] = (
     REJECTED_INVALID_INPUT,
     REJECTED_DUPLICATE_RECEIPT,
     REJECTED_UNEXPECTED_FUNDS,
+    REJECTED_UNVERIFIED_EVIDENCE,
 )
 
 
@@ -355,3 +362,131 @@ def test_execute_msg_and_trust_response_match_exported_cosmwasm_schema() -> None
         res_bad = validate_trust_declaration(mutated)
         assert res_bad.valid is False
         assert res_bad.reason_code == REJECTED_INVALID_TRUST_DECLARATION
+
+
+def test_uni7_client_rejects_elevated_trust_without_anchored_evidence() -> None:
+    """Consumidor off-chain: rejeita confiança elevada sem evidence_digest ancorado ou com disciplina τ violada."""
+    agent_registry = "juno1agentregistry6900000000000000000000000"
+    task_escrow = "juno1taskescrow7000000000000000000000000000"
+    cfg = Uni7ClientConfig(
+        agent_registry_address=agent_registry,
+        task_ledger_escrow_address=task_escrow,
+        task_ledger_escrow_code_id=70,
+    )
+    valid_digest = "0x" + ("ab" * 32)
+
+    def _make_client(agent_payload: dict[str, Any]) -> Uni7ReadOnlyClient:
+        routes: dict[str, Mapping[str, Any]] = {
+            "/cosmos/base/tendermint/v1beta1/node_info": {
+                "default_node_info": {"network": "uni-7"}
+            },
+            f"/cosmwasm/wasm/v1/contract/{agent_registry}/smart/": {
+                "data": {"agent": agent_payload}
+            },
+            f"/cosmwasm/wasm/v1/contract/{agent_registry}": {
+                "contract_info": {"code_id": "69"}
+            },
+        }
+
+        def _get_json(url: str, _timeout: float) -> Mapping[str, Any]:
+            for suffix, payload in routes.items():
+                if url.endswith(suffix) or suffix in url:
+                    return payload
+            raise Uni7QueryError(f"Rota inesperada: {url}")
+
+        return Uni7ReadOnlyClient(cfg, transport=_get_json)
+
+    # 1. Confiança elevada sem evidence_digest deve falhar fechado.
+    with pytest.raises(Uni7QueryError, match="evidence_digest"):
+        _make_client(
+            {
+                "agent_id": "agent-acal-1",
+                "trust_score": 950_000,
+                "last_updated_at": 1_765_100_000,
+                "active": True,
+                "revoked": False,
+                "provenance": "hardware_attested",
+                "tau_label": "CONFIRMADO",
+            }
+        ).read_agent_trust("agent-acal-1")
+
+    # 2. evidence_digest nulo (32 bytes zero) deve falhar fechado.
+    with pytest.raises(Uni7QueryError, match="não pode ser nulo"):
+        _make_client(
+            {
+                "agent_id": "agent-acal-1",
+                "trust_score": 950_000,
+                "last_updated_at": 1_765_100_000,
+                "active": True,
+                "revoked": False,
+                "evidence_digest": "0x" + ("00" * 32),
+                "provenance": "hardware_attested",
+                "tau_label": "CONFIRMADO",
+            }
+        ).read_agent_trust("agent-acal-1")
+
+    # 3. CONFIRMADO sem hardware_attested (in_memory_simulation) viola disciplina τ.
+    with pytest.raises(Uni7QueryError, match="Disciplina τ violada"):
+        _make_client(
+            {
+                "agent_id": "agent-acal-1",
+                "trust_score": 950_000,
+                "last_updated_at": 1_765_100_000,
+                "active": True,
+                "revoked": False,
+                "evidence_digest": valid_digest,
+                "provenance": "in_memory_simulation",
+                "tau_label": "CONFIRMADO",
+            }
+        ).read_agent_trust("agent-acal-1")
+
+    # 4. Rótulo HIPÓTESE não pode encaminhar confiança atestada ao ActionGate.
+    with pytest.raises(Uni7QueryError, match="Disciplina τ violada"):
+        _make_client(
+            {
+                "agent_id": "agent-acal-1",
+                "trust_score": 950_000,
+                "last_updated_at": 1_765_100_000,
+                "active": True,
+                "revoked": False,
+                "evidence_digest": valid_digest,
+                "provenance": "in_memory_simulation",
+                "tau_label": "HIPÓTESE",
+            }
+        ).read_agent_trust("agent-acal-1")
+
+    # 5. Registro válido com hardware_attested + CONFIRMADO + digest 32 bytes não nulo é aceito
+    #    e codificado corretamente para ActionGate.setAgentTrustAttestation.
+    valid_record = _make_client(
+        {
+            "agent_id": "agent-acal-1",
+            "trust_score": 950_000,
+            "last_updated_at": 1_765_100_000,
+            "active": True,
+            "revoked": False,
+            "evidence_digest": valid_digest,
+            "provenance": "hardware_attested",
+            "tau_label": "CONFIRMADO",
+        }
+    ).read_agent_trust("agent-acal-1")
+    assert valid_record.evidence_digest == valid_digest
+    assert valid_record.tau_label == "CONFIRMADO"
+    assert valid_record.provenance == "hardware_attested"
+
+    action_gate_abi = REPO_ROOT / "packages" / "agievm-client" / "src" / "agievm_client" / "abi" / "ActionGate.json"
+    adapter = Uni7EvmAdapter.from_abi_paths(action_gate_abi_path=action_gate_abi)
+    calldata = adapter.encode_trust_attestation("0x" + ("11" * 32), valid_record)
+    assert adapter.action_gate_abi is not None
+    assert calldata.startswith(adapter.action_gate_abi.set_agent_trust_attestation_selector)
+
+    # 6. Uni7EvmAdapter.encode_trust_attestation também rejeita record construído sem evidence_digest.
+    unverified_record = Uni7AgentTrustRecord(
+        agent_id="agent-acal-1",
+        active=True,
+        revoked=False,
+        trust_score=950_000,
+        last_updated_at=1_765_100_000,
+    )
+    with pytest.raises(Uni7QueryError, match="evidence_digest"):
+        adapter.encode_trust_attestation("0x" + ("11" * 32), unverified_record)
+
