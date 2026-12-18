@@ -1,19 +1,127 @@
-"""Telemetria verificável de escalonamento humano (15%–30%) e redução de AHT (>= 30%) no Estágio 2."""
+"""Telemetria verificável de escalonamento humano (15%–30%), redução de AHT (>= 30%) e calibração ACAL no Estágio 2."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 MIN_ESCALATION_RATE_PCT = 15.0
 MAX_ESCALATION_RATE_PCT = 30.0
 MIN_AHT_REDUCTION_PCT = 30.0
+MAX_BRIER_SCORE = 0.15
+MAX_ECE = 0.10
+
+
+@dataclass(frozen=True)
+class CalibrationMetrics:
+    """Métricas empíricas falsificáveis de calibração ACAL (Brier, ECE e correlação erro-incerteza)."""
+
+    brier_score: float
+    ece: float
+    uncertainty_error_correlation: float
+    error_rate: float
+    passes_calibration_gate: bool
+
+
+def compute_calibration_metrics(
+    predicted_confidences: Sequence[float],
+    actual_outcomes: Sequence[bool | int | float],
+    n_bins: int = 5,
+    *,
+    predicted_uncertainties: Sequence[float] | None = None,
+) -> CalibrationMetrics:
+    """Calcula Brier score, ECE e correlação de Pearson entre incerteza prevista e erro real."""
+    if not predicted_confidences:
+        raise ValueError("predicted_confidences não pode ser vazio")
+    if len(predicted_confidences) != len(actual_outcomes):
+        raise ValueError("predicted_confidences e actual_outcomes devem ter o mesmo comprimento")
+    if isinstance(n_bins, bool) or not isinstance(n_bins, int) or n_bins < 1:
+        raise ValueError("n_bins deve ser um inteiro >= 1")
+
+    confidences: list[float] = []
+    for idx, raw_conf in enumerate(predicted_confidences):
+        conf = float(raw_conf)
+        if not math.isfinite(conf) or not (0.0 <= conf <= 1.0):
+            raise ValueError(f"predicted_confidences[{idx}] fora do intervalo [0.0, 1.0]: {conf!r}")
+        confidences.append(conf)
+
+    outcomes: list[float] = []
+    for idx, raw_out in enumerate(actual_outcomes):
+        if isinstance(raw_out, bool):
+            outcomes.append(1.0 if raw_out else 0.0)
+        else:
+            out_val = float(raw_out)
+            if not math.isfinite(out_val) or out_val not in (0.0, 1.0):
+                raise ValueError(f"actual_outcomes[{idx}] deve ser binário (0 ou 1): {raw_out!r}")
+            outcomes.append(out_val)
+
+    if predicted_uncertainties is None:
+        uncertainties = [1.0 - c for c in confidences]
+    else:
+        if len(predicted_uncertainties) != len(confidences):
+            raise ValueError(
+                "predicted_uncertainties e predicted_confidences devem ter o mesmo comprimento"
+            )
+        uncertainties = []
+        for idx, raw_unc in enumerate(predicted_uncertainties):
+            unc = float(raw_unc)
+            if not math.isfinite(unc) or not (0.0 <= unc <= 1.0):
+                raise ValueError(
+                    f"predicted_uncertainties[{idx}] fora do intervalo [0.0, 1.0]: {unc!r}"
+                )
+            uncertainties.append(unc)
+
+    n = len(confidences)
+    brier_score = sum((p - y) ** 2 for p, y in zip(confidences, outcomes, strict=True)) / n
+
+    bin_conf_sums = [0.0] * n_bins
+    bin_acc_sums = [0.0] * n_bins
+    bin_counts = [0] * n_bins
+    for p, y in zip(confidences, outcomes, strict=True):
+        bin_idx = min(int(p * n_bins), n_bins - 1)
+        bin_conf_sums[bin_idx] += p
+        bin_acc_sums[bin_idx] += y
+        bin_counts[bin_idx] += 1
+
+    ece = 0.0
+    for bin_idx in range(n_bins):
+        count = bin_counts[bin_idx]
+        if count > 0:
+            avg_conf = bin_conf_sums[bin_idx] / count
+            avg_acc = bin_acc_sums[bin_idx] / count
+            ece += (count / n) * abs(avg_acc - avg_conf)
+
+    errors = [1.0 - y for y in outcomes]
+    mean_u = sum(uncertainties) / n
+    mean_e = sum(errors) / n
+    cov = sum((u - mean_u) * (e - mean_e) for u, e in zip(uncertainties, errors, strict=True))
+    var_u = sum((u - mean_u) ** 2 for u in uncertainties)
+    var_e = sum((e - mean_e) ** 2 for e in errors)
+    if var_u <= 1e-15 or var_e <= 1e-15:
+        correlation = 0.0
+    else:
+        correlation = max(-1.0, min(1.0, cov / math.sqrt(var_u * var_e)))
+
+    brier_rounded = round(brier_score, 6)
+    ece_rounded = round(ece, 6)
+    corr_rounded = round(correlation, 6)
+    error_rate_rounded = round(mean_e, 6)
+
+    return CalibrationMetrics(
+        brier_score=brier_rounded,
+        ece=ece_rounded,
+        uncertainty_error_correlation=corr_rounded,
+        error_rate=error_rate_rounded,
+        passes_calibration_gate=(brier_rounded <= MAX_BRIER_SCORE and ece_rounded <= MAX_ECE),
+    )
 
 
 @dataclass(frozen=True)
 class TicketTelemetryRecord:
-    """Telemetria individual de um atendimento N1 assistido."""
+    """Telemetria individual de um atendimento N1 assistido com calibração epistêmica."""
 
     ticket_id: str
     mode: str
@@ -21,6 +129,9 @@ class TicketTelemetryRecord:
     baseline_aht_seconds: float
     assisted_aht_seconds: float
     receipt_hash: str
+    predicted_confidence: float = 0.5
+    predicted_uncertainty: float = 0.5
+    outcome_correct: bool = True
 
 
 @dataclass(frozen=True)
@@ -36,13 +147,24 @@ class Stage2TelemetrySummary:
     mode_counts: dict[str, int]
     escalation_in_target_band: bool
     aht_target_met: bool
+    brier_score: float
+    ece: float
+    uncertainty_error_correlation: float
+    reactive_baseline_error_rate: float
+    adaptive_vs_reactive_error_delta: float
+    reactive_baseline_aht_delta: float
+    calibration_gate_passed: bool
     summary_sha256: str
 
 
 def compute_stage2_telemetry(
     records: list[TicketTelemetryRecord],
+    *,
+    reactive_baseline_error_rate: float = 0.0,
+    reactive_baseline_avg_aht_seconds: float | None = None,
+    n_bins: int = 5,
 ) -> Stage2TelemetrySummary:
-    """Calcula e assina determinísticamente as métricas de escalonamento e AHT do Estágio 2."""
+    """Calcula e assina determinísticamente escalonamento, AHT e calibração ACAL do Estágio 2."""
     if not records:
         raise ValueError("Lista de registros de telemetria não pode ser vazia")
 
@@ -63,6 +185,20 @@ def compute_stage2_telemetry(
     for rec in records:
         mode_counts[rec.mode] = mode_counts.get(rec.mode, 0) + 1
 
+    calibration = compute_calibration_metrics(
+        [r.predicted_confidence for r in records],
+        [r.outcome_correct for r in records],
+        n_bins=n_bins,
+        predicted_uncertainties=[r.predicted_uncertainty for r in records],
+    )
+    reactive_err_rounded = round(float(reactive_baseline_error_rate), 6)
+    adaptive_vs_reactive_error_delta = round(reactive_err_rounded - calibration.error_rate, 6)
+    reactive_baseline_aht_delta = (
+        round(float(reactive_baseline_avg_aht_seconds) - avg_assisted, 2)
+        if reactive_baseline_avg_aht_seconds is not None
+        else 0.0
+    )
+
     escalation_ok = MIN_ESCALATION_RATE_PCT <= escalation_rate_pct <= MAX_ESCALATION_RATE_PCT
     aht_ok = aht_reduction_pct >= MIN_AHT_REDUCTION_PCT
 
@@ -74,6 +210,13 @@ def compute_stage2_telemetry(
         "avg_assisted_aht_seconds": avg_assisted,
         "aht_reduction_pct": aht_reduction_pct,
         "mode_counts": dict(sorted(mode_counts.items())),
+        "brier_score": calibration.brier_score,
+        "ece": calibration.ece,
+        "uncertainty_error_correlation": calibration.uncertainty_error_correlation,
+        "reactive_baseline_error_rate": reactive_err_rounded,
+        "adaptive_vs_reactive_error_delta": adaptive_vs_reactive_error_delta,
+        "reactive_baseline_aht_delta": reactive_baseline_aht_delta,
+        "calibration_gate_passed": calibration.passes_calibration_gate,
         "ticket_hashes": [r.receipt_hash for r in records],
     }
     summary_sha256 = hashlib.sha256(
@@ -90,5 +233,12 @@ def compute_stage2_telemetry(
         mode_counts=dict(sorted(mode_counts.items())),
         escalation_in_target_band=escalation_ok,
         aht_target_met=aht_ok,
+        brier_score=calibration.brier_score,
+        ece=calibration.ece,
+        uncertainty_error_correlation=calibration.uncertainty_error_correlation,
+        reactive_baseline_error_rate=reactive_err_rounded,
+        adaptive_vs_reactive_error_delta=adaptive_vs_reactive_error_delta,
+        reactive_baseline_aht_delta=reactive_baseline_aht_delta,
+        calibration_gate_passed=calibration.passes_calibration_gate,
         summary_sha256=summary_sha256,
     )
