@@ -194,8 +194,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
     verified = verify_pinned_abis()
     expected_hashes: dict[str, tuple[str, str]] = {
         "ActionGate": (
-            "05e793fe5b1fcb8d365ba1039919360ff922524c990fb7d0fcd761e485497df0",
-            "597a4341b8fcce9bc55ad16cd9da9a836893bd2db49eb2919d20f9a3adc30f69",
+            "92e25e7cd1f0506663477f9cc5750203613a2c860239d1620a76b572f1ff5759",
+            "4e40b0bd6d815dfa77c728f98d2e5151b63feda695a502db71cfe18233060dcf",
         ),
         "AegisPolicyRegistry": (
             "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
@@ -222,8 +222,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b",
         ),
         "IOpenACVerifier": (
-            "3f08c0879a741a79610516907cc126cab874716253a0ceedf75037d36b631f1c",
-            "e027dac48e92d1d19cd68bd636909fa9e14db7c066e322d643f9c7fa4696e0b8",
+            "c513df7ed4e0c85e0bcbfabffda5055bc91c4bedae4fc63bfe868314ae0f30e7",
+            "278030e2c8888c955e77c434829f361d39cb3e5af0fd945dece04347182dfbec",
         ),
         "ISeamS6": (
             "bfd399f1c2b85f67690f1e00969796e3f15a7b53841f529674a0fd02fd2b0bf0",
@@ -234,8 +234,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "7e9e2e1ed1b328aa819bc9228a18e87b2b5369ea68c0c9d147919c2681a4fb74",
         ),
         "LeanIMTPlus": (
-            "51740c7616c2267d80e83903d564f1b5b0f08676ef26da82bccd4fe48580066a",
-            "bf5ced2d78d4219391d7e56b65e92fc0a29eb69348115d06dcc8a79ffb6ee9ca",
+            "624f82fd3368bd46d685b9710bc9f4ef75fd1c7d6d6be6c7dea973b0139544ad",
+            "8512d792731e9a938cc2d7900a1133bc5c9f26ae807837d77871d530370f90fd",
         ),
         "MetacognitiveGate": (
             "8f9cae693698430c52520149be89a956987907cba2402d94c4259526c3801d89",
@@ -246,16 +246,16 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "def885030bd837e30843d1653eee0ecc414fd197deaaf057c39f4f6ed189ca2e",
         ),
         "PqStarkVerifierAdapter": (
-            "4f2972637545352d3bf6da1ca282369eb81377a2d086ed2c614dc9012aa511d9",
-            "a7f5ff9d4388ebdec885c6822db6a4a118d314035077f73ec30f24341ef7ee0f",
+            "1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7",
+            "a077f81e998b5cfba3c1c4f1b311b77ef65047f21daf6ae338d8264eff005610",
         ),
         "ProofSchemeRouter": (
             "d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5",
             "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96",
         ),
         "SafetyPlane": (
-            "ef5c8a6910628c79787fc29cbe61ea1a5ab187f4ee1bcc897f2ed184f650dd0a",
-            "764bfe1aeed9920eb3302eee9e99560ba88091c6354933180c29430ce6bff274",
+            "d91768a5e94960cf77695cb914388992c2e80390c20da776a14b6fe805bf50a9",
+            "346b648d2f94540b51237cc7c206c522549ca2a224af050a4c744081c46f0d09",
         ),
         "SeamS6AxiomaticCore": (
             "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
@@ -285,6 +285,21 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
         "ActionGate",
     ):
         assert len(load_abi(juno_or_dcap)) > 0
+
+    pq_stark_ctor = next(
+        entry for entry in load_abi("PqStarkVerifierAdapter") if entry.get("type") == "constructor"
+    )
+    pq_stark_ctor_inputs = [(inp["name"], inp["type"]) for inp in pq_stark_ctor["inputs"]]
+    assert pq_stark_ctor_inputs == [
+        ("governance_", "address"),
+        ("pinnedImageId_", "bytes32"),
+        ("minSecurityBits_", "uint32"),
+        ("externalVerifier_", "address"),
+    ]
+    action_gate_errors = {
+        entry["name"] for entry in load_abi("ActionGate") if entry.get("type") == "error"
+    }
+    assert "NonProductionOpenACVerifier" in action_gate_errors
 
 
 def test_ichatmodel_abi_matches_whitepaper_signature() -> None:
@@ -1709,3 +1724,179 @@ def test_action_gate_client_reads_seam_s7_digest_and_g_fail() -> None:
     )
     assert offline_res.is_approved is False
     assert offline_res.reason_code == ReasonCodes.REJECTED_SEAM_S7_FAILED
+
+
+def test_cli_resolves_rpc_url_from_env_with_flag_precedence(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Teste consumidor: fallback `AGIEVM_RPC_URL`/`ETH_RPC_URL` e precedência de flags em `agievm`."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from agievm_client import cli as client_cli
+    from agievm_client.constants import resolve_rpc_url
+    from agievm_client.errors import ErrorCodes
+    from eth_abi import encode as abi_encode
+    from web3 import Web3
+
+    # 1. Contrato de resolução: flag > AGIEVM_RPC_URL > ETH_RPC_URL (ignorando strings vazias)
+    assert (
+        resolve_rpc_url(
+            "http://flag.local",
+            environ={"AGIEVM_RPC_URL": "http://agievm.local", "ETH_RPC_URL": "http://eth.local"},
+        )
+        == "http://flag.local"
+    )
+    assert (
+        resolve_rpc_url(
+            None,
+            environ={"AGIEVM_RPC_URL": "http://agievm.local", "ETH_RPC_URL": "http://eth.local"},
+        )
+        == "http://agievm.local"
+    )
+    assert (
+        resolve_rpc_url(
+            None,
+            environ={"AGIEVM_RPC_URL": "   ", "ETH_RPC_URL": "http://eth.local"},
+        )
+        == "http://eth.local"
+    )
+    assert resolve_rpc_url(None, environ={}) is None
+
+    # 2. `--help` documenta os fallbacks de ambiente
+    help_text = client_cli._build_eval_parser(
+        prog="agievm evaluate", command_name="evaluate"
+    ).format_help()
+    assert "AGIEVM_RPC_URL" in help_text
+    assert "ETH_RPC_URL" in help_text
+    assert "AGIEVM_SAFETY_PLANE" in help_text
+    assert "AGIEVM_GATE_ADDRESS" in help_text
+
+    # Limpa variáveis de ambiente antes de testar erro estruturado
+    for env_var in (
+        "AGIEVM_RPC_URL",
+        "ETH_RPC_URL",
+        "AGIEVM_SAFETY_PLANE",
+        "AGIEVM_GATE_ADDRESS",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+
+    safety_addr = Web3.to_checksum_address("0x5fbdb2315678afecb367f032d93f642f64180aa3")
+    gate_addr = Web3.to_checksum_address("0xe7f1725e7734ce288f8367e1bb143e90bb3f0512")
+    signer_key = compute_signer_key(ReasonCodes.SCHEME_ECDSA_SECP256K1, b"\x44" * 20)
+    common_args = [
+        "--proposal-hash",
+        "0x" + PROPOSAL_HASH.hex(),
+        "--model-id",
+        "0x" + MODEL_ID.hex(),
+        "--signer-key",
+        "0x" + signer_key.hex(),
+    ]
+
+    # 3. Sem flag e sem env -> exit 2 + CLI_USAGE_ERROR
+    for subcmd in ("evaluate", "evaluate-safety"):
+        rc_missing = client_cli.main([subcmd, "--safety-plane", safety_addr, *common_args])
+        captured = capsys.readouterr()
+        assert rc_missing == 2
+        err_payload = json.loads(captured.err)
+        assert err_payload["ok"] is False
+        assert err_payload["command"] == subcmd
+        assert err_payload["error_code"] == ErrorCodes.CLI_USAGE_ERROR
+
+    hits: list[tuple[str, str]] = []
+
+    def _start_mock_rpc(label: str) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                params = req.get("params", [])
+                call_to = (
+                    str(params[0].get("to", "")).lower()
+                    if params and isinstance(params[0], dict)
+                    else ""
+                )
+                if req.get("method") == "eth_call":
+                    hits.append((label, call_to))
+                if call_to == gate_addr.lower():
+                    encoded = "0x" + abi_encode(["address"], [safety_addr]).hex()
+                else:
+                    encoded = (
+                        "0x" + abi_encode(["bool", "bytes32"], [True, ReasonCodes.APPROVED]).hex()
+                    )
+                body = json.dumps(
+                    {"jsonrpc": "2.0", "id": req.get("id", 1), "result": encoded}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                _ = (format, args)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread, f"http://127.0.0.1:{server.server_address[1]}"
+
+    eth_srv, eth_thr, eth_url = _start_mock_rpc("eth_env")
+    agievm_srv, agievm_thr, agievm_url = _start_mock_rpc("agievm_env")
+    flag_srv, flag_thr, flag_url = _start_mock_rpc("flag_explicit")
+    try:
+        # 4. Fallback ETH_RPC_URL + AGIEVM_SAFETY_PLANE
+        monkeypatch.setenv("ETH_RPC_URL", eth_url)
+        monkeypatch.setenv("AGIEVM_SAFETY_PLANE", safety_addr)
+        rc_eth = client_cli.main(["evaluate", *common_args])
+        captured = capsys.readouterr()
+        assert rc_eth == 0
+        assert json.loads(captured.out)["allowed"] is True
+        assert hits == [("eth_env", safety_addr.lower())]
+
+        # 5. Fallback AGIEVM_GATE_ADDRESS quando AGIEVM_SAFETY_PLANE não está definido
+        hits.clear()
+        monkeypatch.delenv("AGIEVM_SAFETY_PLANE", raising=False)
+        monkeypatch.setenv("AGIEVM_GATE_ADDRESS", gate_addr)
+        rc_gate_env = client_cli.main(["evaluate", *common_args])
+        captured = capsys.readouterr()
+        assert rc_gate_env == 0
+        assert json.loads(captured.out)["allowed"] is True
+        assert hits == [
+            ("eth_env", gate_addr.lower()),
+            ("eth_env", safety_addr.lower()),
+        ]
+
+        # 6. Precedência AGIEVM_RPC_URL > ETH_RPC_URL (também em evaluate-safety)
+        hits.clear()
+        monkeypatch.setenv("AGIEVM_RPC_URL", agievm_url)
+        monkeypatch.setenv("AGIEVM_SAFETY_PLANE", safety_addr)
+        rc_agievm = client_cli.main(["evaluate-safety", *common_args])
+        captured = capsys.readouterr()
+        assert rc_agievm == 0
+        assert json.loads(captured.out)["allowed"] is True
+        assert hits == [("agievm_env", safety_addr.lower())]
+
+        # 7. Precedência de flags explícitas (--rpc-url e --gate-address vencem env vars)
+        hits.clear()
+        rc_flag = client_cli.main(
+            [
+                "evaluate",
+                "--rpc-url",
+                flag_url,
+                "--gate-address",
+                gate_addr,
+                *common_args,
+            ]
+        )
+        captured = capsys.readouterr()
+        assert rc_flag == 0
+        assert json.loads(captured.out)["allowed"] is True
+        assert hits == [
+            ("flag_explicit", gate_addr.lower()),
+            ("flag_explicit", safety_addr.lower()),
+        ]
+    finally:
+        for srv, thr in ((eth_srv, eth_thr), (agievm_srv, agievm_thr), (flag_srv, flag_thr)):
+            srv.shutdown()
+            srv.server_close()
+            thr.join(timeout=2.0)

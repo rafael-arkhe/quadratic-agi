@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Mapping, Sequence
 from enum import IntEnum
 
 from web3 import Web3
@@ -130,3 +132,38 @@ CAP_SKILL_PIN: int = 1 << 0
 CAP_TYPED_ACTION: int = 1 << 1
 CAP_PROOF_ENVELOPE: int = 1 << 2
 CAP_DUAL_FACTOR_BN254_TEE: int = 1 << 3
+
+# Variáveis de ambiente suportadas como fallback pelas CLIs AGIEVM (paridade com Foundry `cast`).
+RPC_URL_ENV_VARS: tuple[str, ...] = ("AGIEVM_RPC_URL", "ETH_RPC_URL")
+SAFETY_PLANE_ENV_VAR: str = "AGIEVM_SAFETY_PLANE"
+GATE_ADDRESS_ENV_VAR: str = "AGIEVM_GATE_ADDRESS"
+
+
+def resolve_env_option(
+    explicit_value: str | None,
+    env_vars: Sequence[str],
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve uma opção CLI dando precedência à flag explícita sobre variáveis de ambiente."""
+    if explicit_value is not None:
+        cleaned = explicit_value.strip()
+        if cleaned:
+            return cleaned
+    env = os.environ if environ is None else environ
+    for var_name in env_vars:
+        raw = env.get(var_name)
+        if raw is not None:
+            cleaned = raw.strip()
+            if cleaned:
+                return cleaned
+    return None
+
+
+def resolve_rpc_url(
+    explicit_rpc_url: str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve a URL JSON-RPC na ordem `--rpc-url` > `AGIEVM_RPC_URL` > `ETH_RPC_URL`."""
+    return resolve_env_option(explicit_rpc_url, RPC_URL_ENV_VARS, environ=environ)

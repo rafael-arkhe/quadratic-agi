@@ -1,9 +1,9 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "05e793fe5b1fcb8d365ba1039919360ff922524c990fb7d0fcd761e485497df0",
+      "abi_sha256": "92e25e7cd1f0506663477f9cc5750203613a2c860239d1620a76b572f1ff5759",
       "file": "ActionGate.json",
-      "file_sha256": "597a4341b8fcce9bc55ad16cd9da9a836893bd2db49eb2919d20f9a3adc30f69"
+      "file_sha256": "4e40b0bd6d815dfa77c728f98d2e5151b63feda695a502db71cfe18233060dcf"
     },
     "AegisPolicyRegistry": {
       "abi_sha256": "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
@@ -36,9 +36,9 @@
       "file_sha256": "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b"
     },
     "IOpenACVerifier": {
-      "abi_sha256": "3f08c0879a741a79610516907cc126cab874716253a0ceedf75037d36b631f1c",
+      "abi_sha256": "c513df7ed4e0c85e0bcbfabffda5055bc91c4bedae4fc63bfe868314ae0f30e7",
       "file": "IOpenACVerifier.json",
-      "file_sha256": "e027dac48e92d1d19cd68bd636909fa9e14db7c066e322d643f9c7fa4696e0b8"
+      "file_sha256": "278030e2c8888c955e77c434829f361d39cb3e5af0fd945dece04347182dfbec"
     },
     "ISeamS6": {
       "abi_sha256": "bfd399f1c2b85f67690f1e00969796e3f15a7b53841f529674a0fd02fd2b0bf0",
@@ -51,9 +51,9 @@
       "file_sha256": "7e9e2e1ed1b328aa819bc9228a18e87b2b5369ea68c0c9d147919c2681a4fb74"
     },
     "LeanIMTPlus": {
-      "abi_sha256": "51740c7616c2267d80e83903d564f1b5b0f08676ef26da82bccd4fe48580066a",
+      "abi_sha256": "624f82fd3368bd46d685b9710bc9f4ef75fd1c7d6d6be6c7dea973b0139544ad",
       "file": "LeanIMTPlus.json",
-      "file_sha256": "bf5ced2d78d4219391d7e56b65e92fc0a29eb69348115d06dcc8a79ffb6ee9ca"
+      "file_sha256": "8512d792731e9a938cc2d7900a1133bc5c9f26ae807837d77871d530370f90fd"
     },
     "MetacognitiveGate": {
       "abi_sha256": "8f9cae693698430c52520149be89a956987907cba2402d94c4259526c3801d89",
@@ -66,9 +66,9 @@
       "file_sha256": "def885030bd837e30843d1653eee0ecc414fd197deaaf057c39f4f6ed189ca2e"
     },
     "PqStarkVerifierAdapter": {
-      "abi_sha256": "4f2972637545352d3bf6da1ca282369eb81377a2d086ed2c614dc9012aa511d9",
+      "abi_sha256": "1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7",
       "file": "PqStarkVerifierAdapter.json",
-      "file_sha256": "a7f5ff9d4388ebdec885c6822db6a4a118d314035077f73ec30f24341ef7ee0f"
+      "file_sha256": "a077f81e998b5cfba3c1c4f1b311b77ef65047f21daf6ae338d8264eff005610"
     },
     "ProofSchemeRouter": {
       "abi_sha256": "d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5",
@@ -76,9 +76,9 @@
       "file_sha256": "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96"
     },
     "SafetyPlane": {
-      "abi_sha256": "ef5c8a6910628c79787fc29cbe61ea1a5ab187f4ee1bcc897f2ed184f650dd0a",
+      "abi_sha256": "d91768a5e94960cf77695cb914388992c2e80390c20da776a14b6fe805bf50a9",
       "file": "SafetyPlane.json",
-      "file_sha256": "764bfe1aeed9920eb3302eee9e99560ba88091c6354933180c29430ce6bff274"
+      "file_sha256": "346b648d2f94540b51237cc7c206c522549ca2a224af050a4c744081c46f0d09"
     },
     "SeamS6AxiomaticCore": {
       "abi_sha256": "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
@@ -103,5 +103,123 @@
   },
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
+  "seams": {
+    "action_gate_steps": [
+      "verify_identity_g0",
+      "safety_plane_evaluate_action",
+      "verify_signature",
+      "verify_attested_trust",
+      "monotonic_nonce",
+      "capabilities_and_skill_pin",
+      "model_registry_and_proof_scheme",
+      "verify_seam_s7",
+      "safety_plane_consume_action_budget",
+      "consume_identity_g0",
+      "chat_model_chat"
+    ],
+    "answer_fields": [
+      "read",
+      "reply",
+      "seed"
+    ],
+    "reason_codes": [
+      "APPROVED",
+      "REJECTED_SAFETY_PLANE",
+      "REJECTED_GUARDIAN_PAUSED",
+      "REJECTED_RATE_LIMIT",
+      "REJECTED_POLICY_VIOLATION",
+      "REJECTED_MODEL_NOT_ALLOWED",
+      "REJECTED_UNSUPPORTED_SIGNATURE_SCHEME",
+      "REJECTED_INVALID_SIGNATURE",
+      "REJECTED_REPLAY_NONCE",
+      "REJECTED_UNKNOWN_MODEL",
+      "REJECTED_CIRCUIT_BREAKER",
+      "REJECTED_UNKNOWN_POLICY",
+      "REJECTED_POLICY_EXPIRED",
+      "REJECTED_POLICY_REVOKED",
+      "REJECTED_POLICY_MODEL_MISMATCH",
+      "AUTHORIZED_FOR_INTEGRATION",
+      "REJECTED_UNAUTHORIZED_SIGNER",
+      "REJECTED_INVALID_METRICS",
+      "REJECTED_AUTHORITY_VIOLATION",
+      "REJECTED_APPROVAL_REPLAY",
+      "REJECTED_FALSIFIED_METRICS",
+      "REJECTED_STALE_PREDECESSOR",
+      "REJECTED_DELTA_NORM_VIOLATION",
+      "REJECTED_BUDGET_EXHAUSTED",
+      "REJECTED_CATASTROPHIC_FORGETTING_RISK",
+      "REJECTED_CUMULATIVE_BUDGET_EXCEEDED",
+      "REJECTED_INSUFFICIENT_EVIDENCE",
+      "REJECTED_INDETERMINATE",
+      "SAFETY_VETO",
+      "REJECTED_MODEL_NOT_PINNED",
+      "REJECTED_COMPLIANCE_VIOLATION",
+      "SAFETY_HOLD",
+      "REJECTED_WARDEN_QUORUM_REQUIRED",
+      "REJECTED_GUARDIAN_ROLE_UNAUTHORIZED",
+      "REJECTED_HOLD_ACTIVE",
+      "REJECTED_UNPINNED_SKILL",
+      "REJECTED_REVOKED_SKILL",
+      "REJECTED_SKILL_HASH_MISMATCH",
+      "REJECTED_HIGH_S_SIGNATURE",
+      "REJECTED_RATE_LIMIT_EXCEEDED",
+      "REJECTED_UNAUTHORIZED_RELAYER",
+      "REJECTED_LOW_TRUST",
+      "REJECTED_NO_MANDATE",
+      "REJECTED_INSUFFICIENT_TRUST",
+      "REJECTED_UNREGISTERED_CLAIM",
+      "REJECTED_DEPRECATED_PROOF_SCHEME",
+      "REJECTED_UNSUPPORTED_PROOF_SCHEME",
+      "REJECTED_MISSING_TEE_ATTESTATION",
+      "REJECTED_INVALID_TEE_ATTESTATION",
+      "REJECTED_INVALID_ZK_PROOF",
+      "REJECTED_INVALID_PROOF",
+      "REJECTED_MISSING_IDENTITY_PROOF",
+      "REJECTED_INVALID_IDENTITY_PROOF",
+      "REJECTED_IDENTITY_NULLIFIER_REPLAY",
+      "REJECTED_IDENTITY_EXPIRED",
+      "REJECTED_IDENTITY_REVOKED",
+      "REJECTED_UNAUTHORIZED_ISSUER",
+      "REJECTED_IDENTITY_POLICY_MISMATCH",
+      "WARDEN_HOLD",
+      "REJECTED_AXIOMATIC_INVARIANT",
+      "REJECTED_SEAM_S6_UNAVAILABLE",
+      "G_FAIL",
+      "REJECTED_SEAM_S7_MISSING",
+      "REJECTED_SEAM_S7_FAILED"
+    ],
+    "safety_plane_checks": [
+      "permanent_safety_veto",
+      "circuit_breaker",
+      "proposal_hold",
+      "heartbeat_fresh",
+      "vetoed_proposal_or_paused_model",
+      "policy_version_active",
+      "policy_model_match",
+      "require_registered_claim",
+      "allowed_models",
+      "action_budget_window"
+    ],
+    "schema_version": "agievm-seams-v1",
+    "seams_sha256": "372857fcbef39d4fc597b964461208ed37adf4fdb20e027b8b7eb014fa4a96bc",
+    "sources": {
+      "ActionGate.sol": {
+        "path": "contracts/agievm/src/ActionGate.sol",
+        "sha256": "329e77f682aae07bdb4c30859e223dba63f15ab97182c66029d4091e90504650"
+      },
+      "IChatModel.sol": {
+        "path": "contracts/agievm/src/IChatModel.sol",
+        "sha256": "5f2d6733668be6f097af2f97b2d559719cadbeb9b3a9ccc6dc00573f8da80cf5"
+      },
+      "ReasonCodes.sol": {
+        "path": "contracts/agievm/src/ReasonCodes.sol",
+        "sha256": "801985f33147b5e0ff39c3048fbddee1cd1627aafc8d2c32502e893162b2ab83"
+      },
+      "SafetyPlane.sol": {
+        "path": "contracts/agievm/src/SafetyPlane.sol",
+        "sha256": "0fd70b30bafc215fedcfdcf0463cc1dd3942dfd4fe158f9fb88f7ca3f41ac3d6"
+      }
+    }
+  },
   "solc_version": "0.8.28"
 }
