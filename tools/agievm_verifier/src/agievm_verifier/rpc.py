@@ -14,10 +14,18 @@ from .abi import bytes_to_hex, hex_to_bytes
 class JsonRpcError(RuntimeError):
     """Erro retornado por um endpoint JSON-RPC Ethereum ou falha de transporte."""
 
-    def __init__(self, message: str, code: int | None = None, data: Any = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        code: int | None = None,
+        data: Any = None,
+        *,
+        is_transport: bool = False,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.data = data
+        self.is_transport = is_transport
 
 
 class JsonRpcClient:
@@ -57,9 +65,14 @@ class JsonRpcClient:
             raise JsonRpcError(
                 f"HTTP {exc.code} ao chamar {method}: {detail}",
                 code=exc.code,
+                is_transport=True,
             ) from exc
-        except urllib.error.URLError as exc:
-            raise JsonRpcError(f"Falha de rede ao chamar {method}: {exc.reason}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", str(exc))
+            raise JsonRpcError(
+                f"Falha de rede ao chamar {method}: {reason}",
+                is_transport=True,
+            ) from exc
 
         try:
             parsed = json.loads(raw_response.decode("utf-8"))
