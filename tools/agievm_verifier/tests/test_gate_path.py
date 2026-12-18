@@ -30,6 +30,7 @@ from agievm_verifier.abi import (
     SELECTOR_RESOLVE,
     SELECTOR_SET_MODEL,
     SELECTOR_VERIFY,
+    AbiDecodingError,
     ActionReceiptAnchoredEvent,
     ActionReceiptV2AnchoredEvent,
     Answer,
@@ -81,7 +82,6 @@ from agievm_verifier.abi import (
 )
 from agievm_verifier.client import (
     ReceiptVerificationError,
-    verify_htn_causal_chain,
     verify_offline_mmr_bundle,
     verify_stage0_receipt,
     verify_stage1_receipts,
@@ -1058,7 +1058,7 @@ def test_seam_agievm_verifier_stage3_manifest_selectors() -> None:
         == SELECTOR_COMPUTE_REQUEST_V2_MESSAGE_HASH
     )
     assert ACTION_RECEIPT_V2_ANCHORED_TOPIC == keccak256(
-        b"ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
+        b"ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32)"
     )
     for contract_name in (
         "Uni7BridgeReceiver",
@@ -1558,293 +1558,104 @@ def test_s3_mode_offline_mmr_blake3_vectors_and_cli(tmp_path: Path) -> None:
         verify_offline_mmr_bundle(bad_bundle)
 
 
-def test_s3_mode_stage3_v2_htn_receipt_metadata_and_chain_reconstruction(tmp_path: Path) -> None:
-    """Valida decodificação de `planId`, `stepIndex`, `parentReceiptHash` e reconstrução causal HTN."""
-    plan_id = keccak256(b"plan-htn-external-verifier-001")
-    reply_hash = keccak256(DEFAULT_REPLY)
-
-    seed0 = keccak256(b"htn-seed-step-0")
-    prop0 = keccak256(b"htn-proposal-step-0")
-    r0_hash = compute_receipt_hash_v2(
-        proposal_hash=prop0,
-        model_id=MODEL_ID,
-        nonce=1,
-        chat_seed=seed0,
-        reply_hash=reply_hash,
-        gate_version=GATE_VERSION,
-        policy_id=POLICY_ID,
-        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
-        plan_id=plan_id,
-        step_index=0,
-        parent_receipt_hash=ZERO_BYTES32,
+def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
+    """Valida verificação S3 contra vetores golden reais de `ActionGate.sol` (`8b2d5d906`, 16 parâmetros / 15 campos)."""
+    # Vetor golden 1 (480 bytes): emitido por ActionGate.sol (8b2d5d906) com dappName="juno.swap.v1"
+    # e dapp_offset=0x1a0 (416), validado externamente via eth_abi + web3.py contra ActionGate.json.
+    golden_topic0 = "0xfac0003f6c61aa8fb7b28dd98d41ff808cfda87955042137fe8361857e34bf02"
+    golden_receipt_hash = "0xf96c384dc2238d0c2370811659a3be52e7cdd7a25d2a0cce3ab6b9ce0cd6ce20"
+    golden_proposal_hash = "0x5c1a814967f80369808b779c5f5e580de09c2f3b177bb312bc8b94a2ecb2bd08"
+    golden_model_id = "0xf7b70dcaed300726ed226ff429469b6a086f3382b4f875e793df9730cf1d9e45"
+    golden_data = (
+        "0x"
+        "000000000000000000000000000000000000000000000000000000000000002a"
+        "5bf9900b1aed207f845dd966998662d429d4654e0650e05b477c97c446ebd228"
+        "40c014384969cc61b960c9fab88f62d0b54cd27d68b34e34437f7aa4d1de32d3"
+        "906d6ecfc4d59082df02448803d0d218d89814e41b6a684043850ea0393fe196"
+        "0c4f702148c52cc6ac19442297512643e55fde874c0d2d0c52a97b3adb997d8e"
+        "96eac0935664d19b611cbe212cd7f5eddedcaa2eba334832172d3b2e06dcf8c5"
+        "000000000000000000000000000000000000000000000000000000000000000b"
+        "0000000000000000000000000000000000000000000000000000000000000001"
+        "00000000000000000000000000000000000000000000000000000000000001a0"
+        "041a8b58c29f83a9969cac072714c7c7ff7bbe7fb4d579d713bfba2d5a611233"
+        "25947c5e2c25ea14c0957dbfd7546f195117eaba848d9c4ac761ed7404e99fb1"
+        "39674fb9c6430dd5f3e7e1a6a17fa52936af962b77a55eb0de005956c64d1e92"
+        "332a59a8796b960e2b08d76d7cb91ddbf0f95dfae156388950a394269600e50d"
+        "000000000000000000000000000000000000000000000000000000000000000c"
+        "6a756e6f2e737761702e76310000000000000000000000000000000000000000"
     )
-    ev0 = ActionReceiptV2AnchoredEvent(
-        receipt_hash=r0_hash,
-        proposal_hash=prop0,
-        model_id=MODEL_ID,
-        nonce=1,
-        chat_seed=seed0,
-        reply_hash=reply_hash,
-        gate_version=GATE_VERSION,
-        policy_id=POLICY_ID,
-        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
-        capability_flags=0,
-        action_type=0,
-        dapp_name="",
-        skill_id=ZERO_BYTES32,
-        skill_hash=ZERO_BYTES32,
-        proof_scheme_id=ZERO_BYTES32,
-        proof_digest=ZERO_BYTES32,
-        plan_id=plan_id,
-        step_index=0,
-        parent_receipt_hash=ZERO_BYTES32,
-        emitter=GATE_ADDR,
-    )
+    golden_log = {
+        "address": GATE_ADDR,
+        "topics": [
+            golden_topic0,
+            golden_receipt_hash,
+            golden_proposal_hash,
+            golden_model_id,
+        ],
+        "data": golden_data,
+    }
 
-    seed1 = keccak256(b"htn-seed-step-1")
-    prop1 = keccak256(b"htn-proposal-step-1")
-    r1_hash = compute_receipt_hash_v2(
-        proposal_hash=prop1,
-        model_id=MODEL_ID,
-        nonce=2,
-        chat_seed=seed1,
-        reply_hash=reply_hash,
-        gate_version=GATE_VERSION,
-        policy_id=POLICY_ID,
-        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
-        plan_id=plan_id,
-        step_index=1,
-        parent_receipt_hash=r0_hash,
+    # Vetor golden 2 (448 bytes): caso de borda dappName="" (13 palavras = 416 + length 0 = 32)
+    empty_dapp_receipt_hash = "0x5ba2d19f493c42c47ea42b4c2b2affcf76677d125dd61ff027c87599a59b528d"
+    empty_dapp_data = (
+        "0x"
+        "000000000000000000000000000000000000000000000000000000000000002b"
+        "def30ae0bafae75e1b80ac2ee897caf10de6aba6419c61d52270fd58d6ff4c5f"
+        "40c014384969cc61b960c9fab88f62d0b54cd27d68b34e34437f7aa4d1de32d3"
+        "906d6ecfc4d59082df02448803d0d218d89814e41b6a684043850ea0393fe196"
+        "0c4f702148c52cc6ac19442297512643e55fde874c0d2d0c52a97b3adb997d8e"
+        "96eac0935664d19b611cbe212cd7f5eddedcaa2eba334832172d3b2e06dcf8c5"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "00000000000000000000000000000000000000000000000000000000000001a0"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
     )
-    ev1 = ActionReceiptV2AnchoredEvent(
-        receipt_hash=r1_hash,
-        proposal_hash=prop1,
-        model_id=MODEL_ID,
-        nonce=2,
-        chat_seed=seed1,
-        reply_hash=reply_hash,
-        gate_version=GATE_VERSION,
-        policy_id=POLICY_ID,
-        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
-        capability_flags=0,
-        action_type=0,
-        dapp_name="",
-        skill_id=ZERO_BYTES32,
-        skill_hash=ZERO_BYTES32,
-        proof_scheme_id=ZERO_BYTES32,
-        proof_digest=ZERO_BYTES32,
-        plan_id=plan_id,
-        step_index=1,
-        parent_receipt_hash=r0_hash,
-        emitter=GATE_ADDR,
-    )
+    empty_dapp_log = {
+        "address": GATE_ADDR,
+        "topics": [
+            golden_topic0,
+            empty_dapp_receipt_hash,
+            golden_proposal_hash,
+            golden_model_id,
+        ],
+        "data": empty_dapp_data,
+    }
+    assert len(hex_to_bytes(empty_dapp_data)) == 448
 
-    log0 = encode_action_receipt_v2_anchored_log(ev0, GATE_ADDR)
-    log1 = encode_action_receipt_v2_anchored_log(ev1, GATE_ADDR)
-    decoded0 = decode_action_receipt_v2_anchored_log(log0)
-    decoded1 = decode_action_receipt_v2_anchored_log(log1)
+    # Rejeição fail-closed de dapp_offset != 416 (ex.: layout legado de 576 bytes)
+    bad_offset_bytes = bytearray(hex_to_bytes(golden_data))
+    bad_offset_bytes[256:288] = encode_uint256(576)
+    bad_offset_log = {
+        "address": GATE_ADDR,
+        "topics": golden_log["topics"],
+        "data": bytes_to_hex(bytes(bad_offset_bytes)),
+    }
+    with pytest.raises(AbiDecodingError, match="Offset ABI inválido"):
+        decode_action_receipt_v2_anchored_log(bad_offset_log)
 
-    ok_chain, errors = verify_htn_causal_chain([decoded0, decoded1], expected_plan_id=plan_id)
-    assert ok_chain is True, errors
-    assert errors == []
-
-    # Cadeia com parentReceiptHash quebrado deve falhar
-    broken_ev1 = ActionReceiptV2AnchoredEvent(
-        **{**decoded1.__dict__, "parent_receipt_hash": keccak256(b"wrong-parent")}
-    )
-    ok_broken, broken_errors = verify_htn_causal_chain(
-        [decoded0, broken_ev1], expected_plan_id=plan_id
-    )
-    assert ok_broken is False
-    assert any("parent_receipt_hash" in err for err in broken_errors)
-
-    tx1 = bytes_to_hex(keccak256(b"tx-htn-step-1"))
+    tx_full = bytes_to_hex(keccak256(b"tx-golden-v2-full"))
+    tx_empty = bytes_to_hex(keccak256(b"tx-golden-v2-empty-dapp"))
 
     def replay_ok(prompt: bytes, seed: bytes) -> Answer:
         return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
 
     with MockJsonRpcServer(
         tx_receipts={
-            tx1: {
-                "transactionHash": tx1,
-                "blockNumber": "0x30",
+            tx_full: {
+                "transactionHash": tx_full,
+                "blockNumber": "0x44",
                 "status": "0x1",
-                "logs": [log1],
+                "logs": [golden_log],
             },
-        },
-        models={MODEL_ID: MOCK_MODEL_ADDR},
-        replay_handler=replay_ok,
-    ) as rpc_server:
-        receipt_file = tmp_path / "htn_step1.json"
-        receipt_file.write_text(
-            json.dumps({"tx_hash": tx1, "prompt": PROMPT.decode("utf-8"), "nonce": 2}),
-            encoding="utf-8",
-        )
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(VERIFY_RECEIPT_SCRIPT),
-                "--mode",
-                "stage3",
-                "--rpc-url",
-                rpc_server.url,
-                "--receipt",
-                str(receipt_file),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, proc.stderr
-        cli_out = json.loads(proc.stdout)
-        assert cli_out["verified"] is True
-        assert cli_out["plan_id"] == bytes_to_hex(plan_id)
-        assert cli_out["step_index"] == 1
-        assert cli_out["parent_receipt_hash"] == bytes_to_hex(r0_hash)
-
-
-def test_verify_receipt_s6_rejects_hold_or_root_mismatch(tmp_path: Path) -> None:
-    """Valida decodificação de `constitutionalRoot`/`quorumDigest` e rejeição fail-closed em HOLD ou divergência de raiz."""
-    from agievm_verifier.abi import CANONICAL_CONSTITUTIONAL_ROOT
-
-    quorum_digest = keccak256(b"quorum-l7-camada0-v1")
-    wrong_root = keccak256(b"wrong-constitutional-root")
-    chat_seed = keccak256(b"s6-seed-1")
-    reply_hash = keccak256(DEFAULT_REPLY)
-
-    # 1. Recibo V2 válido com constitutionalRoot canônico e quorumDigest não-nulo
-    valid_hash = compute_receipt_hash_v2(
-        proposal_hash=PROPOSAL_HASH,
-        model_id=MODEL_ID,
-        nonce=99,
-        chat_seed=chat_seed,
-        reply_hash=reply_hash,
-        gate_version=GATE_VERSION,
-        policy_id=POLICY_ID,
-        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
-        constitutional_root=CANONICAL_CONSTITUTIONAL_ROOT,
-        quorum_digest=quorum_digest,
-    )
-    valid_event = ActionReceiptV2AnchoredEvent(
-        receipt_hash=valid_hash,
-        proposal_hash=PROPOSAL_HASH,
-        model_id=MODEL_ID,
-        nonce=99,
-        chat_seed=chat_seed,
-        reply_hash=reply_hash,
-        gate_version=GATE_VERSION,
-        policy_id=POLICY_ID,
-        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
-        capability_flags=0,
-        action_type=0,
-        dapp_name="",
-        skill_id=ZERO_BYTES32,
-        skill_hash=ZERO_BYTES32,
-        proof_scheme_id=ZERO_BYTES32,
-        proof_digest=ZERO_BYTES32,
-        constitutional_root=CANONICAL_CONSTITUTIONAL_ROOT,
-        quorum_digest=quorum_digest,
-        emitter=GATE_ADDR,
-    )
-    valid_log = encode_action_receipt_v2_anchored_log(valid_event, GATE_ADDR)
-    decoded = decode_action_receipt_v2_anchored_log(valid_log)
-    assert decoded.constitutional_root == CANONICAL_CONSTITUTIONAL_ROOT
-    assert decoded.quorum_digest == quorum_digest
-
-    # 2. Recibo V2 com raiz constitucional divergente
-    wrong_root_hash = compute_receipt_hash_v2(
-        proposal_hash=PROPOSAL_HASH,
-        model_id=MODEL_ID,
-        nonce=100,
-        chat_seed=chat_seed,
-        reply_hash=reply_hash,
-        gate_version=GATE_VERSION,
-        policy_id=POLICY_ID,
-        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
-        constitutional_root=wrong_root,
-        quorum_digest=quorum_digest,
-    )
-    wrong_root_event = ActionReceiptV2AnchoredEvent(
-        receipt_hash=wrong_root_hash,
-        proposal_hash=PROPOSAL_HASH,
-        model_id=MODEL_ID,
-        nonce=100,
-        chat_seed=chat_seed,
-        reply_hash=reply_hash,
-        gate_version=GATE_VERSION,
-        policy_id=POLICY_ID,
-        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
-        capability_flags=0,
-        action_type=0,
-        dapp_name="",
-        skill_id=ZERO_BYTES32,
-        skill_hash=ZERO_BYTES32,
-        proof_scheme_id=ZERO_BYTES32,
-        proof_digest=ZERO_BYTES32,
-        constitutional_root=wrong_root,
-        quorum_digest=quorum_digest,
-        emitter=GATE_ADDR,
-    )
-    wrong_root_log = encode_action_receipt_v2_anchored_log(wrong_root_event, GATE_ADDR)
-
-    # 3. Recibo V2 sem ancoragem S6 (raiz zero) quando S6 é obrigatório
-    zero_s6_hash = compute_receipt_hash_v2(
-        proposal_hash=PROPOSAL_HASH,
-        model_id=MODEL_ID,
-        nonce=101,
-        chat_seed=chat_seed,
-        reply_hash=reply_hash,
-        gate_version=GATE_VERSION,
-        policy_id=POLICY_ID,
-        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
-    )
-    zero_s6_event = ActionReceiptV2AnchoredEvent(
-        receipt_hash=zero_s6_hash,
-        proposal_hash=PROPOSAL_HASH,
-        model_id=MODEL_ID,
-        nonce=101,
-        chat_seed=chat_seed,
-        reply_hash=reply_hash,
-        gate_version=GATE_VERSION,
-        policy_id=POLICY_ID,
-        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
-        capability_flags=0,
-        action_type=0,
-        dapp_name="",
-        skill_id=ZERO_BYTES32,
-        skill_hash=ZERO_BYTES32,
-        proof_scheme_id=ZERO_BYTES32,
-        proof_digest=ZERO_BYTES32,
-        emitter=GATE_ADDR,
-    )
-    zero_s6_log = encode_action_receipt_v2_anchored_log(zero_s6_event, GATE_ADDR)
-
-    tx_ok = bytes_to_hex(keccak256(b"tx-s6-ok"))
-    tx_wrong_root = bytes_to_hex(keccak256(b"tx-s6-wrong-root"))
-    tx_zero_s6 = bytes_to_hex(keccak256(b"tx-s6-zero"))
-
-    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
-        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
-
-    with MockJsonRpcServer(
-        tx_receipts={
-            tx_ok: {
-                "transactionHash": tx_ok,
-                "blockNumber": "0x40",
+            tx_empty: {
+                "transactionHash": tx_empty,
+                "blockNumber": "0x45",
                 "status": "0x1",
-                "logs": [valid_log],
-            },
-            tx_wrong_root: {
-                "transactionHash": tx_wrong_root,
-                "blockNumber": "0x41",
-                "status": "0x1",
-                "logs": [wrong_root_log],
-            },
-            tx_zero_s6: {
-                "transactionHash": tx_zero_s6,
-                "blockNumber": "0x42",
-                "status": "0x1",
-                "logs": [zero_s6_log],
+                "logs": [empty_dapp_log],
             },
         },
         models={MODEL_ID: MOCK_MODEL_ADDR},
@@ -1852,57 +1663,130 @@ def test_verify_receipt_s6_rejects_hold_or_root_mismatch(tmp_path: Path) -> None
     ) as rpc_server:
         client = JsonRpcClient(rpc_server.url)
 
-        # Aprova quando raiz canônica + quórum batem
-        res_ok = verify_stage3_receipt(
+        res_full = verify_stage3_receipt(
             client,
-            tx_hash=tx_ok,
+            tx_hash=tx_full,
             prompt=PROMPT,
-            expected_constitutional_root=CANONICAL_CONSTITUTIONAL_ROOT,
-            require_seam_s6=True,
+            nonce=42,
+            expected_receipt_hash=golden_receipt_hash,
         )
+        assert res_full.variant == "v2-15"
+        assert isinstance(res_full.event, ActionReceiptV2AnchoredEvent)
+        assert res_full.event.dapp_name == "juno.swap.v1"
+        assert res_full.event.capability_flags == ((1 << 0) | (1 << 1) | (1 << 3))
+        assert res_full.computed_receipt_hash == hex_to_bytes(golden_receipt_hash, expected_len=32)
+
+        res_empty = verify_stage3_receipt(
+            client,
+            tx_hash=tx_empty,
+            prompt=PROMPT,
+            nonce=43,
+            expected_receipt_hash=empty_dapp_receipt_hash,
+        )
+        assert res_empty.variant == "v2-15"
+        assert isinstance(res_empty.event, ActionReceiptV2AnchoredEvent)
+        assert res_empty.event.dapp_name == ""
+        assert res_empty.computed_receipt_hash == hex_to_bytes(
+            empty_dapp_receipt_hash, expected_len=32
+        )
+
+
+def test_verify_receipt_s6_rejects_hold_or_root_mismatch(tmp_path: Path) -> None:
+    """Valida rejeição fail-closed em WARDEN_HOLD e quando Seam S6 é exigido sobre recibo V2 canônico (16 parâmetros)."""
+    from agievm_verifier.abi import CANONICAL_CONSTITUTIONAL_ROOT
+
+    chat_seed = keccak256(b"s6-seed-1")
+    reply_hash = keccak256(DEFAULT_REPLY)
+
+    canonical_hash = compute_receipt_hash_v2(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=99,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    )
+    canonical_event = ActionReceiptV2AnchoredEvent(
+        receipt_hash=canonical_hash,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=99,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=0,
+        action_type=0,
+        dapp_name="",
+        skill_id=ZERO_BYTES32,
+        skill_hash=ZERO_BYTES32,
+        proof_scheme_id=ZERO_BYTES32,
+        proof_digest=ZERO_BYTES32,
+        emitter=GATE_ADDR,
+    )
+    canonical_log = encode_action_receipt_v2_anchored_log(canonical_event, GATE_ADDR)
+    tx_v2 = bytes_to_hex(keccak256(b"tx-s6-canonical-v2"))
+
+    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
+        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
+
+    with MockJsonRpcServer(
+        tx_receipts={
+            tx_v2: {
+                "transactionHash": tx_v2,
+                "blockNumber": "0x40",
+                "status": "0x1",
+                "logs": [canonical_log],
+            },
+        },
+        models={MODEL_ID: MOCK_MODEL_ADDR},
+        replay_handler=replay_ok,
+    ) as rpc_server:
+        client = JsonRpcClient(rpc_server.url)
+
+        # Aprova recibo V2 canônico quando Seam S6 não é exigido
+        res_ok = verify_stage3_receipt(client, tx_hash=tx_v2, prompt=PROMPT, nonce=99)
         assert isinstance(res_ok.event, ActionReceiptV2AnchoredEvent)
-        assert res_ok.event.constitutional_root == CANONICAL_CONSTITUTIONAL_ROOT
-        assert res_ok.event.quorum_digest == quorum_digest
+        assert res_ok.computed_receipt_hash == canonical_hash
 
         # Rejeita fail-closed em WARDEN_HOLD
         with pytest.raises(ReceiptVerificationError, match="WARDEN_HOLD"):
             verify_stage3_receipt(
                 client,
-                tx_hash=tx_ok,
+                tx_hash=tx_v2,
                 prompt=PROMPT,
-                expected_constitutional_root=CANONICAL_CONSTITUTIONAL_ROOT,
-                require_seam_s6=True,
                 reason_code=ReasonCodes.WARDEN_HOLD,
             )
 
-        # Rejeita fail-closed em divergência de raiz constitucional
+        # Rejeita fail-closed quando require_seam_s6=True sobre recibo V2 canônico (16 parâmetros)
+        with pytest.raises(ReceiptVerificationError, match="require_seam_s6=True"):
+            verify_stage3_receipt(
+                client,
+                tx_hash=tx_v2,
+                prompt=PROMPT,
+                require_seam_s6=True,
+            )
+
+        # Rejeita fail-closed quando expected_constitutional_root é informado sobre recibo V2 canônico
         with pytest.raises(ReceiptVerificationError, match="constitutionalRoot"):
             verify_stage3_receipt(
                 client,
-                tx_hash=tx_wrong_root,
+                tx_hash=tx_v2,
                 prompt=PROMPT,
                 expected_constitutional_root=CANONICAL_CONSTITUTIONAL_ROOT,
-                require_seam_s6=True,
             )
 
-        # Rejeita fail-closed quando S6 é exigido mas raiz constitucional é nula
-        with pytest.raises(ReceiptVerificationError, match="constitutionalRoot"):
-            verify_stage3_receipt(
-                client,
-                tx_hash=tx_zero_s6,
-                prompt=PROMPT,
-                require_seam_s6=True,
-            )
-
-        # CLI verify_receipt.py reporta constitutional_root e quorum_digest e rejeita divergência
-        receipt_file = tmp_path / "s6_valid.json"
+        # CLI verify_receipt.py falha fechado com --require-seam-s6 contra recibo V2 canônico
+        receipt_file = tmp_path / "s6_canonical_v2.json"
         receipt_file.write_text(
             json.dumps(
                 {
-                    "tx_hash": tx_ok,
+                    "tx_hash": tx_v2,
                     "prompt": PROMPT.decode("utf-8"),
                     "nonce": 99,
-                    "expected_constitutional_root": bytes_to_hex(CANONICAL_CONSTITUTIONAL_ROOT),
                 }
             ),
             encoding="utf-8",
@@ -1923,9 +1807,5 @@ def test_verify_receipt_s6_rejects_hold_or_root_mismatch(tmp_path: Path) -> None
             text=True,
             check=False,
         )
-        assert proc.returncode == 0, proc.stderr
-        cli_out = json.loads(proc.stdout)
-        assert cli_out["verified"] is True
-        assert cli_out["constitutional_root"] == bytes_to_hex(CANONICAL_CONSTITUTIONAL_ROOT)
-        assert cli_out["quorum_digest"] == bytes_to_hex(quorum_digest)
-
+        assert proc.returncode != 0
+        assert "require_seam_s6=True" in proc.stderr

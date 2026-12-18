@@ -604,8 +604,6 @@ def test_action_gate_abi_exposes_only_stage0_and_v2_entrypoints() -> None:
         "skillHash",
         "proofSchemeId",
         "proofDigest",
-        "constitutionalRoot",
-        "quorumDigest",
     ]
 
 
