@@ -16,7 +16,10 @@ pub enum EvidenceStoreError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid hex digest in column `{column}`: {message}")]
-    InvalidDigest { column: &'static str, message: String },
+    InvalidDigest {
+        column: &'static str,
+        message: String,
+    },
     #[error(
         "evidence content conflict for key {lookup_key}: existing {existing_content_hash}, new {new_content_hash}"
     )]
@@ -408,8 +411,14 @@ mod tests {
         assert_eq!(head.count, 2);
         assert_eq!(head.chain_hash, r2.chain_hash);
         assert_eq!(head.mmr_root, r2.mmr_root);
-        assert_eq!(reopened.get_raw(&key1).unwrap().as_deref(), Some(&payload1[..]));
-        assert_eq!(reopened.get_raw(&key2).unwrap().as_deref(), Some(&payload2[..]));
+        assert_eq!(
+            reopened.get_raw(&key1).unwrap().as_deref(),
+            Some(&payload1[..])
+        );
+        assert_eq!(
+            reopened.get_raw(&key2).unwrap().as_deref(),
+            Some(&payload2[..])
+        );
 
         let (leaf, proof, root) = reopened.generate_inclusion_proof(&key1).unwrap().unwrap();
         assert_eq!(leaf, r1.chain_hash);
