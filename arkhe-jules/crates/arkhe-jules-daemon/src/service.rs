@@ -72,6 +72,9 @@ fn verified_attestation_payload(
 /// Default maximum number of journal rows reconciled concurrently during crash recovery.
 pub const DEFAULT_RECONCILE_CONCURRENCY: usize = 8;
 
+/// Limite padrão de linhas reconciliáveis processadas por ciclo de reconciliação.
+pub const DEFAULT_RECONCILE_BATCH_LIMIT: usize = 100;
+
 /// Default bounded command queue capacity for the reconciliation actor.
 pub const DEFAULT_RECONCILE_QUEUE_CAPACITY: usize = 64;
 
@@ -465,6 +468,7 @@ struct ReconcileActorConfig {
     reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
     reconcile_batch_size: usize,
+    reconcile_batch_limit: usize,
     sweep_interval: Duration,
     admitted_ttl: Duration,
     owner_lease_ttl: Duration,
@@ -478,6 +482,7 @@ struct PendingReconcileRequest {
     next_cursor: Option<(i64, String)>,
     exhausted: bool,
     page_limit: usize,
+    max_rows: usize,
     seen: HashSet<ContentHash>,
     respond_to: Option<oneshot::Sender<DaemonResponse>>,
 }
@@ -801,15 +806,18 @@ impl ReconcileActor {
 
     async fn advance_reconcile_request(&mut self, req_id: u64) {
         loop {
-            let (needs_page, page_limit, cursor, should_finish) =
+            let (needs_page, query_limit, cursor, should_finish) =
                 match self.pending_requests.get(&req_id) {
                     Some(pending) => {
+                        let remaining_budget =
+                            pending.max_rows.saturating_sub(pending.outcomes.len());
                         if pending.in_flight > 0 || !pending.queued.is_empty() {
                             (false, 0, None, false)
-                        } else if pending.exhausted || self.draining {
+                        } else if pending.exhausted || self.draining || remaining_budget == 0 {
                             (false, 0, None, true)
                         } else {
-                            (true, pending.page_limit, pending.next_cursor.clone(), false)
+                            let query_limit = pending.page_limit.min(remaining_budget);
+                            (true, query_limit, pending.next_cursor.clone(), false)
                         }
                     }
                     None => return,
@@ -829,7 +837,7 @@ impl ReconcileActor {
                 return;
             }
 
-            let page = match self.journal.list_reconcilable(page_limit, cursor).await {
+            let page = match self.journal.list_reconcilable(query_limit, cursor).await {
                 Ok(page) => page,
                 Err(err) => {
                     if let Some(mut pending) = self.pending_requests.remove(&req_id) {
@@ -851,11 +859,15 @@ impl ReconcileActor {
                 if let Some(c) = last_cursor {
                     pending.next_cursor = Some(c);
                 }
-                if page_len < pending.page_limit {
+                if page_len < query_limit {
                     pending.exhausted = true;
                 }
 
                 for row in page {
+                    if pending.outcomes.len() >= pending.max_rows {
+                        pending.exhausted = true;
+                        break;
+                    }
                     let op_id = row.operation_id;
                     if !pending.seen.insert(op_id) {
                         continue;
@@ -915,6 +927,7 @@ impl ReconcileActor {
         self.next_req_id = self.next_req_id.wrapping_add(1);
 
         let page_limit = self.config.reconcile_batch_size.max(1);
+        let max_rows = self.config.reconcile_batch_limit.max(1);
         self.pending_requests.insert(
             req_id,
             PendingReconcileRequest {
@@ -924,6 +937,7 @@ impl ReconcileActor {
                 next_cursor: None,
                 exhausted: false,
                 page_limit,
+                max_rows,
                 seen: HashSet::new(),
                 respond_to: Some(respond_to),
             },
@@ -1169,6 +1183,7 @@ pub struct DaemonService {
     reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
     reconcile_batch_size: usize,
+    reconcile_batch_limit: usize,
     daemon_instance_id: String,
     reconcile_sweep_interval: Duration,
     admitted_ttl: Duration,
@@ -1340,6 +1355,7 @@ impl DaemonService {
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
             reconcile_batch_size: DEFAULT_RECONCILE_BATCH_SIZE,
+            reconcile_batch_limit: DEFAULT_RECONCILE_BATCH_LIMIT,
             sweep_interval: DEFAULT_RECONCILE_SWEEP_INTERVAL,
             admitted_ttl: DEFAULT_ADMITTED_TTL,
             owner_lease_ttl: DEFAULT_OWNER_LEASE_TTL,
@@ -1381,6 +1397,7 @@ impl DaemonService {
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
             reconcile_batch_size: DEFAULT_RECONCILE_BATCH_SIZE,
+            reconcile_batch_limit: DEFAULT_RECONCILE_BATCH_LIMIT,
             daemon_instance_id,
             reconcile_sweep_interval: DEFAULT_RECONCILE_SWEEP_INTERVAL,
             admitted_ttl: DEFAULT_ADMITTED_TTL,
@@ -1398,6 +1415,7 @@ impl DaemonService {
             reconcile_poll_timeout: self.reconcile_poll_timeout,
             reconcile_concurrency: self.reconcile_concurrency,
             reconcile_batch_size: self.reconcile_batch_size,
+            reconcile_batch_limit: self.reconcile_batch_limit,
             sweep_interval: self.reconcile_sweep_interval,
             admitted_ttl: self.admitted_ttl,
             owner_lease_ttl: self.owner_lease_ttl,
@@ -1491,6 +1509,13 @@ impl DaemonService {
     /// Configura o tamanho máximo de página consultado por lote durante a reconciliação (mínimo 1).
     pub fn with_reconcile_batch_size(mut self, batch_size: usize) -> Self {
         self.reconcile_batch_size = batch_size.max(1);
+        self.sync_actor_config();
+        self
+    }
+
+    /// Configura o limite máximo de linhas reconciliadas por ciclo (mínimo de 1).
+    pub fn with_reconcile_batch_limit(mut self, limit: usize) -> Self {
+        self.reconcile_batch_limit = limit.max(1);
         self.sync_actor_config();
         self
     }

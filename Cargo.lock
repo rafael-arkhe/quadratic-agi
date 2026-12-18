@@ -334,13 +334,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arkhe-boot"
-version = "0.1.0"
-dependencies = [
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "arkhe-core"
 version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe-chain.git?rev=ed9f2a4918998b196b3b2b1ad0be9043c8968412#ed9f2a4918998b196b3b2b1ad0be9043c8968412"

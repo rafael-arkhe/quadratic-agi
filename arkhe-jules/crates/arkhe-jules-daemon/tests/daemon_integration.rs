@@ -6274,6 +6274,7 @@ async fn jules_daemon_reconcile_respects_page_limit_and_omits_payload() {
     .await
     .unwrap()
     .with_reconcile_batch_size(PAGE_LIMIT)
+    .with_reconcile_batch_limit(TOTAL_ROWS)
     .with_reconcile_concurrency(4);
 
     let resp = service.handle_reconcile().await;
@@ -6305,5 +6306,58 @@ async fn jules_daemon_reconcile_respects_page_limit_and_omits_payload() {
     assert!(
         executor.max_in_flight() <= 4,
         "bounded concurrency must never exceed 4"
+    );
+}
+
+#[tokio::test]
+async fn jules_daemon_reconcile_caps_batch_size() {
+    let env = TestEnv::new("reconcile-caps-batch-size");
+    let executor = Arc::new(DelayedPollExecutor::new());
+    let policy = ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: true,
+        ..Default::default()
+    };
+    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
+    let service = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        journal.clone(),
+        env.worker_kms.clone(),
+        executor.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(env.diff_verifier.clone())
+    .with_review_policy(policy)
+    .with_reconcile_concurrency(8);
+
+    let seeded = seed_manual_reconciliation_rows(&env, &service, 250).await;
+    assert_eq!(seeded.len(), 250);
+    assert_eq!(journal.pending_reconciliation_count().await.unwrap(), 250);
+
+    let limit = arkhe_jules_daemon::DEFAULT_RECONCILE_BATCH_LIMIT;
+    assert_eq!(limit, 100);
+
+    let first_resp = service.handle_reconcile().await;
+    let first_outcomes = match first_resp {
+        DaemonResponse::Reconciled { outcomes } => outcomes,
+        other => panic!("expected DaemonResponse::Reconciled, got {other:?}"),
+    };
+    assert!(
+        first_outcomes.len() <= limit,
+        "single reconcile call must process at most {limit} rows, processed {}",
+        first_outcomes.len()
+    );
+    assert_eq!(first_outcomes.len(), limit);
+    assert_eq!(
+        journal.pending_reconciliation_count().await.unwrap(),
+        250 - limit
+    );
+    assert!(
+        executor.max_in_flight() <= 8,
+        "reconcile concurrency must stay bounded at <= 8, observed {}",
+        executor.max_in_flight()
     );
 }

@@ -4556,4 +4556,48 @@ mod tests {
         let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
         let _ = fs::remove_file(format!("{}-shm", sqlite_path.display()));
     }
+
+    #[test]
+    fn sqlite_list_reconcilable_orders_by_updated_at_asc_and_respects_limit() {
+        let sqlite_path = temp_path("list-reconcilable-limit.db");
+        let _ = fs::remove_file(&sqlite_path);
+        let journal = SqliteJournal::open(&sqlite_path).unwrap();
+
+        let params = ContentHash::hash(b"params");
+        let op_oldest_updated = ContentHash::hash(b"op-oldest-updated");
+        let op_middle_updated = ContentHash::hash(b"op-middle-updated");
+        let op_newest_updated = ContentHash::hash(b"op-newest-updated");
+
+        {
+            let conn = journal.conn.lock().unwrap();
+            for (op, created_at, updated_at) in [
+                (op_newest_updated, 100i64, 300i64),
+                (op_oldest_updated, 300i64, 100i64),
+                (op_middle_updated, 200i64, 200i64),
+            ] {
+                conn.execute(
+                    "INSERT INTO operations (operation_id, parameters_digest, status, conflicted, session_name, created_at, updated_at) \
+                     VALUES (?1, ?2, 'ManualReconciliationRequired', 0, 'sessions/s', ?3, ?4)",
+                    params![op.to_hex(), params.to_hex(), created_at, updated_at],
+                )
+                .unwrap();
+            }
+        }
+
+        assert!(journal.list_reconcilable(0, None).unwrap().is_empty());
+
+        let page = journal.list_reconcilable(2, None).unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].operation_id, op_oldest_updated);
+        assert_eq!(page[1].operation_id, op_middle_updated);
+
+        let all = journal.list_reconcilable(usize::MAX, None).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[2].operation_id, op_newest_updated);
+
+        drop(journal);
+        let _ = fs::remove_file(&sqlite_path);
+        let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", sqlite_path.display()));
+    }
 }

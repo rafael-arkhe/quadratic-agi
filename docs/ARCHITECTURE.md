@@ -110,10 +110,9 @@ Arquitetura de controle de versão formal que substitui os commits tradicionais 
 - **AKG-CBOR-v1**: Perfil estrito de codificação determinística CBOR (sem floats, sem indefinite lengths, ordenação lexicográfica canônica de chaves).
 - **Domain Separation**: Prefixo de domínio BLAKE3 para prevenir ataques de confusão de contexto e colisão de tipos.
 
-### 3.3. ArkheOS e TCB Loader (`arkhe-linux/`, `arkhe/crates/arkhe-boot`)
+### 3.3. ArkheOS e TCB Loader (`arkhe-linux/`)
 Sistema operacional imutável e seguro:
 - **ComposeFS com fs-verity**: Sistema de arquivos raiz montado em modo de leitura estrita com verificação de árvore Merkle em nível de bloco do kernel.
-- **OSTree Fallback**: Fallback adaptativo em `arkhe-boot` para kernels Linux 7.0+.
 - **arkhe-verify-host**: Binário de verificação fail-closed do Trusted Computing Base (TCB) integrando verificação Sigstore Cosign e integridade Rekor.
 
 ### 3.4. Arkhe T0 (`arkhe-t0/`)
