@@ -255,42 +255,37 @@ class AnchorRelayer:
     ) -> RelaySubmissionResult:
         """Valida/normaliza low-`s`, aplica `wallet_limit` do `x/feepay` e submete à Juno."""
         # 1. Verificação/normalização low-s antes de submeter.
-        raw_sig = signature[:64] if len(signature) == 65 else signature
+        raw_sig: Any = (
+            signature[:64]
+            if isinstance(signature, (bytes, bytearray)) and len(signature) == 65
+            else signature
+        )
         if not is_low_s(raw_sig):
-            if self.config.auto_normalize_low_s:
-                try:
-                    raw_sig, was_normalized = normalize_low_s(raw_sig, normalize=True)
-                    if was_normalized:
-                        self.telemetry.record_low_s_normalized()
-                except (TypeError, ValueError) as exc:
-                    self.telemetry.record_rejection(
-                        reason_code=REJECTED_INVALID_SIGNATURE,
-                        receipt_hash=event.receipt_hash,
-                        source_chain=event.source_chain,
-                        relayer_address=self.config.relayer_address,
-                        details=str(exc),
-                    )
-                    res = RelaySubmissionResult(
-                        status="REJECTED",
-                        receipt_hash=event.receipt_hash,
-                        reason_code=REJECTED_INVALID_SIGNATURE,
-                        details=str(exc),
-                    )
-                    self.tracked_receipts[event.receipt_hash] = res
-                    return res
-            else:
+            try:
+                raw_sig, was_normalized = normalize_low_s(
+                    raw_sig, normalize=self.config.auto_normalize_low_s
+                )
+                if was_normalized:
+                    self.telemetry.record_low_s_normalized()
+            except (TypeError, ValueError) as exc:
+                err_detail = str(exc)
+                reason_code = (
+                    REJECTED_HIGH_S_SIGNATURE
+                    if REJECTED_HIGH_S_SIGNATURE in err_detail
+                    else REJECTED_INVALID_SIGNATURE
+                )
                 self.telemetry.record_rejection(
-                    reason_code=REJECTED_HIGH_S_SIGNATURE,
+                    reason_code=reason_code,
                     receipt_hash=event.receipt_hash,
                     source_chain=event.source_chain,
                     relayer_address=self.config.relayer_address,
-                    details="assinatura high-s rejeitada localmente antes do envio",
+                    details=err_detail,
                 )
                 res = RelaySubmissionResult(
                     status="REJECTED",
                     receipt_hash=event.receipt_hash,
-                    reason_code=REJECTED_HIGH_S_SIGNATURE,
-                    details="assinatura high-s rejeitada localmente antes do envio",
+                    reason_code=reason_code,
+                    details=err_detail,
                 )
                 self.tracked_receipts[event.receipt_hash] = res
                 return res
@@ -349,7 +344,7 @@ class AnchorRelayer:
                 )
         except Exception as exc:
             err_msg = str(exc)
-            reason_code = extract_rejection_reason_code(err_msg, default=REJECTED_INVALID_SIGNATURE)
+            reason_code = extract_rejection_reason_code(err_msg, default=REJECTED_RPC_UNAVAILABLE)
             self.telemetry.record_rejection(
                 reason_code=reason_code,
                 receipt_hash=event.receipt_hash,
@@ -818,6 +813,22 @@ class DirectAnchorRelayer:
                 reason_code=exc.reason_code,
             )
 
+        if self.feepay_tx_count >= self.feepay_wallet_limit:
+            detail = (
+                f"limite x/feepay atingido ({self.feepay_tx_count}/{self.feepay_wallet_limit}); "
+                "recibo preservado na fila pendente em modo fail-closed"
+            )
+            self.pending_receipts.append(event)
+            self._record_rejection(event.receipt_hash, REJECTED_SPONSOR_EXHAUSTED, detail)
+            return RelayVerificationResult(
+                receipt_hash=event.receipt_hash,
+                sequence=event.sequence,
+                mmr_root=event.mmr_root,
+                tx_hash="",
+                verified=False,
+                reason_code=REJECTED_SPONSOR_EXHAUSTED,
+            )
+
         try:
             tx_hash = self.juno_client.submit_anchor_receipt(
                 source_chain=event.source_chain,
@@ -838,6 +849,8 @@ class DirectAnchorRelayer:
                 verified=False,
                 reason_code=exc.reason_code,
             )
+
+        self.feepay_tx_count += 1
 
         anchored = self.juno_client.query_receipt(event.receipt_hash)
         anchor_state = self.juno_client.query_anchor_state()

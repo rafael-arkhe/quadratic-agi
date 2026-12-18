@@ -15,10 +15,15 @@ from arkhe_juno_relayer import (
     DEFAULT_FEEPAY_ZERO_FEE,
     REJECTED_AXELAR_NOT_CONFIGURED,
     REJECTED_DUPLICATE_RECEIPT,
+    REJECTED_HIGH_S_SIGNATURE,
+    REJECTED_INVALID_SIGNATURE,
+    REJECTED_RPC_UNAVAILABLE,
     REJECTED_SPONSOR_EXHAUSTED,
     ZERO_BYTES32_HEX,
     AnchorRelayer,
     AnchorRelayerConfig,
+    DirectAnchorRelayer,
+    EvmAnchoredReceiptEvent,
     EvmReceiptEvent,
     JunoAnchorRelayer,
     JunoRelayerConfig,
@@ -225,3 +230,124 @@ def test_junod_relayer_does_not_retry_terminal_rejections(terminal_code: str) ->
     assert ok is False
     assert runner.call_count == 1
     sleep_mock.assert_not_called()
+
+
+def test_malformed_sig_and_rpc_error_and_direct_wallet_limit() -> None:
+    # 1. Com auto_normalize_low_s=False, assinaturas malformadas retornam REJECTED_INVALID_SIGNATURE,
+    #    enquanto high-s legítima retorna REJECTED_HIGH_S_SIGNATURE.
+    transport = InMemoryJunoTransport(axelar_configured=True)
+    telemetry = RelayerTelemetry()
+    relayer = AnchorRelayer(
+        config=AnchorRelayerConfig(
+            juno_contract_address="juno1contract",
+            relayer_address="juno1relayer",
+            trust_declaration=CANONICAL_MANIFEST_V1,
+            auto_normalize_low_s=False,
+            transport_mode="direct",
+        ),
+        transport=transport,
+        telemetry=telemetry,
+    )
+    event = _sample_event(seq=20)
+    pub_hex, low_sig = sign_receipt_low_s(
+        7, event.source_chain, event.receipt_hash, event.timestamp
+    )
+
+    malformed_cases = (
+        b"",
+        b"\x01" * 10,
+        b"\x00" * 64,
+        (1).to_bytes(32, "big") + (0).to_bytes(32, "big"),
+    )
+    for idx, bad_sig in enumerate(malformed_cases):
+        res_bad = relayer.relay_event(
+            event=_sample_event(seq=21 + idx),
+            emitter_pubkey_hex=pub_hex,
+            signature=bad_sig,
+        )
+        assert res_bad.status == "REJECTED"
+        assert res_bad.reason_code == REJECTED_INVALID_SIGNATURE
+
+    res_high_s = relayer.relay_event(
+        event=event,
+        emitter_pubkey_hex=pub_hex,
+        signature=to_high_s(low_sig),
+    )
+    assert res_high_s.status == "REJECTED"
+    assert res_high_s.reason_code == REJECTED_HIGH_S_SIGNATURE
+
+    # 2. Exceções transitórias de transporte/RPC devem mapear para REJECTED_RPC_UNAVAILABLE.
+    failing_transport = MagicMock()
+    failing_transport.submit_anchor_receipt.side_effect = ConnectionError(
+        "503 Service Unavailable: upstream RPC timeout"
+    )
+    rpc_relayer = AnchorRelayer(
+        config=AnchorRelayerConfig(
+            juno_contract_address="juno1contract",
+            relayer_address="juno1relayer",
+            trust_declaration=CANONICAL_MANIFEST_V1,
+            transport_mode="direct",
+        ),
+        transport=failing_transport,
+    )
+    res_rpc = rpc_relayer.relay_event(event=event, emitter_pubkey_hex=pub_hex, signature=low_sig)
+    assert res_rpc.status == "REJECTED"
+    assert res_rpc.reason_code == REJECTED_RPC_UNAVAILABLE
+
+    # 3. DirectAnchorRelayer deve impor feepay_wallet_limit em modo fail-closed.
+    juno_client = MagicMock()
+    ev1_hash = f"0x{30:064x}"
+    ev2_hash = f"0x{31:064x}"
+    pub_ev1, sig_ev1 = sign_receipt_low_s(9, "arbitrum", ev1_hash, 1_765_000_030)
+    pub_ev2, sig_ev2 = sign_receipt_low_s(9, "arbitrum", ev2_hash, 1_765_000_031)
+    ev1 = EvmAnchoredReceiptEvent(
+        source_chain="arbitrum",
+        receipt_hash=ev1_hash,
+        parent_hash=ZERO_BYTES32_HEX,
+        model_id=ZERO_BYTES32_HEX,
+        chat_seed=ZERO_BYTES32_HEX,
+        sequence=1,
+        mmr_root=ev1_hash,
+        block_number=30,
+        tx_hash=ev1_hash,
+        emitter_address=pub_ev1,
+        timestamp=1_765_000_030,
+        signature=sig_ev1,
+    )
+    ev2 = EvmAnchoredReceiptEvent(
+        source_chain="arbitrum",
+        receipt_hash=ev2_hash,
+        parent_hash=ev1_hash,
+        model_id=ZERO_BYTES32_HEX,
+        chat_seed=ZERO_BYTES32_HEX,
+        sequence=2,
+        mmr_root=ev2_hash,
+        block_number=31,
+        tx_hash=ev2_hash,
+        emitter_address=pub_ev2,
+        timestamp=1_765_000_031,
+        signature=sig_ev2,
+    )
+    juno_client.submit_anchor_receipt.return_value = "TX_DIRECT_1"
+    juno_client.query_receipt.return_value = {
+        "receipt_hash": ev1_hash,
+        "sequence": 1,
+        "mmr_root": ev1_hash,
+    }
+    juno_client.query_anchor_state.return_value = {"sequence": 1, "mmr_root": ev1_hash}
+
+    direct_relayer = DirectAnchorRelayer(
+        watcher=MagicMock(),
+        juno_client=juno_client,
+        feepay_wallet_limit=1,
+    )
+    first_res = direct_relayer.relay_event(ev1)
+    assert first_res.verified is True
+    assert direct_relayer.feepay_tx_count == 1
+
+    second_res = direct_relayer.relay_event(ev2)
+    assert second_res.verified is False
+    assert second_res.reason_code == REJECTED_SPONSOR_EXHAUSTED
+    assert juno_client.submit_anchor_receipt.call_count == 1
+    assert direct_relayer.pending_receipts == [ev2]
+    assert direct_relayer.rejection_log[-1]["reason_code"] == REJECTED_SPONSOR_EXHAUSTED
