@@ -1,1 +1,0 @@
-# Complete Team Git Workflow
