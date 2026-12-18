@@ -1504,3 +1504,179 @@ def test_unified_agievm_cli_verify_and_error_taxonomy(
     captured = capsys.readouterr()
     assert rc_eval_usage == 2
     assert json.loads(captured.err)["error_code"] == ErrorCodes.CLI_USAGE_ERROR
+
+
+def test_cli_resolves_rpc_url_from_env_with_flag_precedence(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Teste consumidor: fallback `AGIEVM_RPC_URL`/`ETH_RPC_URL` e precedência de flags em `agievm`."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from agievm_client import cli as client_cli
+    from agievm_client.constants import resolve_rpc_url
+    from agievm_client.errors import ErrorCodes
+    from eth_abi import encode as abi_encode
+    from web3 import Web3
+
+    # 1. Contrato de resolução: flag > AGIEVM_RPC_URL > ETH_RPC_URL (ignorando strings vazias)
+    assert (
+        resolve_rpc_url(
+            "http://flag.local",
+            environ={"AGIEVM_RPC_URL": "http://agievm.local", "ETH_RPC_URL": "http://eth.local"},
+        )
+        == "http://flag.local"
+    )
+    assert (
+        resolve_rpc_url(
+            None,
+            environ={"AGIEVM_RPC_URL": "http://agievm.local", "ETH_RPC_URL": "http://eth.local"},
+        )
+        == "http://agievm.local"
+    )
+    assert (
+        resolve_rpc_url(
+            None,
+            environ={"AGIEVM_RPC_URL": "   ", "ETH_RPC_URL": "http://eth.local"},
+        )
+        == "http://eth.local"
+    )
+    assert resolve_rpc_url(None, environ={}) is None
+
+    # 2. `--help` documenta os fallbacks de ambiente
+    help_text = client_cli._build_eval_parser(
+        prog="agievm evaluate", command_name="evaluate"
+    ).format_help()
+    assert "AGIEVM_RPC_URL" in help_text
+    assert "ETH_RPC_URL" in help_text
+    assert "AGIEVM_SAFETY_PLANE" in help_text
+    assert "AGIEVM_GATE_ADDRESS" in help_text
+
+    # Limpa variáveis de ambiente antes de testar erro estruturado
+    for env_var in (
+        "AGIEVM_RPC_URL",
+        "ETH_RPC_URL",
+        "AGIEVM_SAFETY_PLANE",
+        "AGIEVM_GATE_ADDRESS",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+
+    safety_addr = Web3.to_checksum_address("0x5fbdb2315678afecb367f032d93f642f64180aa3")
+    gate_addr = Web3.to_checksum_address("0xe7f1725e7734ce288f8367e1bb143e90bb3f0512")
+    signer_key = compute_signer_key(ReasonCodes.SCHEME_ECDSA_SECP256K1, b"\x44" * 20)
+    common_args = [
+        "--proposal-hash",
+        "0x" + PROPOSAL_HASH.hex(),
+        "--model-id",
+        "0x" + MODEL_ID.hex(),
+        "--signer-key",
+        "0x" + signer_key.hex(),
+    ]
+
+    # 3. Sem flag e sem env -> exit 2 + CLI_USAGE_ERROR
+    for subcmd in ("evaluate", "evaluate-safety"):
+        rc_missing = client_cli.main([subcmd, "--safety-plane", safety_addr, *common_args])
+        captured = capsys.readouterr()
+        assert rc_missing == 2
+        err_payload = json.loads(captured.err)
+        assert err_payload["ok"] is False
+        assert err_payload["command"] == subcmd
+        assert err_payload["error_code"] == ErrorCodes.CLI_USAGE_ERROR
+
+    hits: list[tuple[str, str]] = []
+
+    def _start_mock_rpc(label: str) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                params = req.get("params", [])
+                call_to = (
+                    str(params[0].get("to", "")).lower()
+                    if params and isinstance(params[0], dict)
+                    else ""
+                )
+                if req.get("method") == "eth_call":
+                    hits.append((label, call_to))
+                if call_to == gate_addr.lower():
+                    encoded = "0x" + abi_encode(["address"], [safety_addr]).hex()
+                else:
+                    encoded = (
+                        "0x" + abi_encode(["bool", "bytes32"], [True, ReasonCodes.APPROVED]).hex()
+                    )
+                body = json.dumps(
+                    {"jsonrpc": "2.0", "id": req.get("id", 1), "result": encoded}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                _ = (format, args)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread, f"http://127.0.0.1:{server.server_address[1]}"
+
+    eth_srv, eth_thr, eth_url = _start_mock_rpc("eth_env")
+    agievm_srv, agievm_thr, agievm_url = _start_mock_rpc("agievm_env")
+    flag_srv, flag_thr, flag_url = _start_mock_rpc("flag_explicit")
+    try:
+        # 4. Fallback ETH_RPC_URL + AGIEVM_SAFETY_PLANE
+        monkeypatch.setenv("ETH_RPC_URL", eth_url)
+        monkeypatch.setenv("AGIEVM_SAFETY_PLANE", safety_addr)
+        rc_eth = client_cli.main(["evaluate", *common_args])
+        captured = capsys.readouterr()
+        assert rc_eth == 0
+        assert json.loads(captured.out)["allowed"] is True
+        assert hits == [("eth_env", safety_addr.lower())]
+
+        # 5. Fallback AGIEVM_GATE_ADDRESS quando AGIEVM_SAFETY_PLANE não está definido
+        hits.clear()
+        monkeypatch.delenv("AGIEVM_SAFETY_PLANE", raising=False)
+        monkeypatch.setenv("AGIEVM_GATE_ADDRESS", gate_addr)
+        rc_gate_env = client_cli.main(["evaluate", *common_args])
+        captured = capsys.readouterr()
+        assert rc_gate_env == 0
+        assert json.loads(captured.out)["allowed"] is True
+        assert hits == [
+            ("eth_env", gate_addr.lower()),
+            ("eth_env", safety_addr.lower()),
+        ]
+
+        # 6. Precedência AGIEVM_RPC_URL > ETH_RPC_URL (também em evaluate-safety)
+        hits.clear()
+        monkeypatch.setenv("AGIEVM_RPC_URL", agievm_url)
+        monkeypatch.setenv("AGIEVM_SAFETY_PLANE", safety_addr)
+        rc_agievm = client_cli.main(["evaluate-safety", *common_args])
+        captured = capsys.readouterr()
+        assert rc_agievm == 0
+        assert json.loads(captured.out)["allowed"] is True
+        assert hits == [("agievm_env", safety_addr.lower())]
+
+        # 7. Precedência de flags explícitas (--rpc-url e --gate-address vencem env vars)
+        hits.clear()
+        rc_flag = client_cli.main(
+            [
+                "evaluate",
+                "--rpc-url",
+                flag_url,
+                "--gate-address",
+                gate_addr,
+                *common_args,
+            ]
+        )
+        captured = capsys.readouterr()
+        assert rc_flag == 0
+        assert json.loads(captured.out)["allowed"] is True
+        assert hits == [
+            ("flag_explicit", gate_addr.lower()),
+            ("flag_explicit", safety_addr.lower()),
+        ]
+    finally:
+        for srv, thr in ((eth_srv, eth_thr), (agievm_srv, agievm_thr), (flag_srv, flag_thr)):
+            srv.shutdown()
+            srv.server_close()
+            thr.join(timeout=2.0)
