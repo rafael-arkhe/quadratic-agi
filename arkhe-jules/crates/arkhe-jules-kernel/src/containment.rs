@@ -1510,6 +1510,21 @@ impl ContainmentGate {
         self.verify_safety_clearance(intent, clearance, Timestamp::now())?;
         self.verify_journal(intent, GatePhase::Promotion)?;
 
+        let promotion_clearance_hash = clearance
+            .content_hash()
+            .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
+
+        if let Some(pre_dispatch_hash) = self
+            .journal
+            .pre_dispatch_safety_clearance_hash(&intent.operation_id())?
+        {
+            if pre_dispatch_hash == promotion_clearance_hash {
+                return Err(ContainmentRejection::SafetyClearanceMismatch {
+                    field: "promotion_clearance_replay".into(),
+                });
+            }
+        }
+
         let _evidence_refs = self.verify_phase_internal(
             intent,
             GatePhase::Promotion,
@@ -1517,16 +1532,16 @@ impl ContainmentGate {
             Some(promotion_approval_hash),
         )?;
 
-        let promotion_clearance_hash = clearance
-            .content_hash()
-            .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
+        let promotion_clearance_payload =
+            serde_json::to_vec(&Evidence::SafetyClearance(clearance.clone()))
+                .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
 
         Ok(mint_review_promotion_proof(
             intent.operation_id(),
             lease.clone(),
             self.policy_digest,
             promotion_clearance_hash,
-            Vec::new(),
+            promotion_clearance_payload,
             promotion_approval_hash,
         ))
     }

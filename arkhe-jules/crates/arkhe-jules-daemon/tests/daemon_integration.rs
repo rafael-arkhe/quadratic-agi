@@ -1040,6 +1040,9 @@ async fn review_required_stays_awaiting_review_until_signed_promote_ipc() {
     );
 
     // Valid SignerRole::Approver promotion signature promotes to Completed.
+    // Aguarda avanço de 1s no relógio Unix para que o sidecar emita um SafetyClearance
+    // de promoção distinto do clearance pré-despacho (anti-replay).
+    tokio::time::sleep(Duration::from_millis(1050)).await;
     let valid_promo = env.sign_promotion(
         &awaiting_op_id,
         &awaiting.wer.record_hash,
@@ -3843,6 +3846,8 @@ async fn promote_enforces_safety_plane_wer_and_quorum() {
     );
 
     // 4. Live safety plane + intact WER + 2 distinct SignerRole::Approver keys -> Completed
+    // Aguarda avanço de 1s no relógio Unix para garantir SafetyClearance distinto do pré-despacho.
+    tokio::time::sleep(Duration::from_millis(1050)).await;
     let ok_promo = service
         .handle_promote(PromoteRequest {
             operation_id: op_id.to_hex(),
@@ -4979,6 +4984,174 @@ async fn promote_rejects_excessive_ttl_future_issued_at_and_persists_promotion_c
         .expect("promoted_after_review event must exist");
     assert_eq!(promo_event.to_status, Status::Completed);
     assert_eq!(promo_event.safety_clearance_hash, Some(expected_promo_hash));
+}
+
+#[tokio::test]
+async fn promote_rejects_pre_dispatch_clearance_replay() {
+    struct CapturingSafetyPlane {
+        inner: Arc<dyn AsyncSafetyPlane>,
+        captured: Arc<Mutex<Option<SafetyClearance>>>,
+    }
+
+    #[async_trait]
+    impl AsyncSafetyPlane for CapturingSafetyPlane {
+        async fn evaluate_intent(
+            &self,
+            intent: &WorkIntent,
+            policy_digest: &ContentHash,
+        ) -> Result<SafetyClearance, ContainmentRejection> {
+            let clearance = self.inner.evaluate_intent(intent, policy_digest).await?;
+            *self.captured.lock().unwrap() = Some(clearance.clone());
+            Ok(clearance)
+        }
+    }
+
+    struct StaticClearanceSafetyPlane {
+        clearance: Arc<Mutex<SafetyClearance>>,
+    }
+
+    #[async_trait]
+    impl AsyncSafetyPlane for StaticClearanceSafetyPlane {
+        async fn evaluate_intent(
+            &self,
+            _intent: &WorkIntent,
+            _policy_digest: &ContentHash,
+        ) -> Result<SafetyClearance, ContainmentRejection> {
+            Ok(self.clearance.lock().unwrap().clone())
+        }
+    }
+
+    let env = TestEnv::new("promote-replay-clearance");
+    let captured_pre_dispatch = Arc::new(Mutex::new(None));
+    let capturing_plane = Arc::new(CapturingSafetyPlane {
+        inner: env.default_safety_plane(),
+        captured: captured_pre_dispatch.clone(),
+    });
+    let run_service = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap()),
+        env.worker_kms.clone(),
+        env.executor.clone(),
+        Some(capturing_plane),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(env.diff_verifier.clone())
+    .with_review_policy(ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: false,
+        ..Default::default()
+    });
+
+    let approval = env.sign_approval(
+        "owner/repo",
+        "main",
+        "reject pre-dispatch clearance replay on promote",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let run_resp = run_service
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: "reject pre-dispatch clearance replay on promote".into(),
+            idempotency_key: None,
+            approvals: vec![approval],
+        })
+        .await;
+    let stored = match run_resp {
+        DaemonResponse::Ok(r) => r,
+        other => panic!("expected Ok(AwaitingReview), got {other:?}"),
+    };
+    let op_id = stored.operation_id.expect("stored operation_id");
+
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    let pre_dispatch_hash = sqlite
+        .get_entry(&op_id)
+        .unwrap()
+        .unwrap()
+        .safety_clearance_hash
+        .expect("pre-dispatch safety_clearance_hash must exist");
+    let pre_dispatch_clearance = captured_pre_dispatch
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("pre-dispatch SafetyClearance must have been captured");
+    assert_eq!(
+        pre_dispatch_clearance.content_hash().unwrap(),
+        pre_dispatch_hash
+    );
+    let evidence_store = SqliteEvidenceStore::open(&env.journal_path).unwrap();
+
+    let promo_sig = env.sign_promotion(
+        &op_id,
+        &stored.wer.record_hash,
+        APPROVER_ID,
+        &env.approver_key,
+    );
+
+    // Reapresenta exatamente o SafetyClearance pré-despacho (ainda dentro do TTL).
+    let replay_plane = Arc::new(StaticClearanceSafetyPlane {
+        clearance: Arc::new(Mutex::new(pre_dispatch_clearance.clone())),
+    });
+    let replay_service = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap()),
+        env.worker_kms.clone(),
+        env.executor.clone(),
+        Some(replay_plane.clone()),
+    )
+    .await
+    .unwrap();
+
+    let replay_resp = replay_service
+        .handle_promote(PromoteRequest {
+            operation_id: op_id.to_hex(),
+            approvals: vec![promo_sig.clone()],
+        })
+        .await;
+    assert!(
+        matches!(replay_resp, DaemonResponse::Error { ref code, .. } if code == "promotion_rejected"),
+        "expected promotion_rejected on pre-dispatch clearance replay, got {replay_resp:?}"
+    );
+    assert_eq!(
+        sqlite.get_status(&op_id).unwrap(),
+        Some(Status::AwaitingReview)
+    );
+
+    // Substitui por um SafetyClearance de promoção novo (hash distinto) e confirma promoção.
+    let now = Timestamp::now().0;
+    let mut fresh_clearance = pre_dispatch_clearance;
+    fresh_clearance.issued_at = Timestamp::from_secs(now);
+    fresh_clearance.expires_at = Timestamp::from_secs(now + 123);
+    let payload = fresh_clearance.signing_payload().unwrap();
+    fresh_clearance.signature = env
+        .safety_plane_key
+        .sign(payload.as_bytes())
+        .to_bytes()
+        .to_vec();
+    let fresh_hash = fresh_clearance.content_hash().unwrap();
+    assert_ne!(fresh_hash, pre_dispatch_hash);
+    *replay_plane.clearance.lock().unwrap() = fresh_clearance.clone();
+
+    let ok_resp = replay_service
+        .handle_promote(PromoteRequest {
+            operation_id: op_id.to_hex(),
+            approvals: vec![promo_sig],
+        })
+        .await;
+    assert!(
+        matches!(ok_resp, DaemonResponse::Ok(ref res) if res.promoted && res.operation_id == Some(op_id)),
+        "expected Ok(RunSessionResult) for fresh promotion clearance, got {ok_resp:?}"
+    );
+    assert_eq!(sqlite.get_status(&op_id).unwrap(), Some(Status::Completed));
+    match evidence_store.get(&fresh_hash) {
+        Some(Evidence::SafetyClearance(persisted)) => assert_eq!(persisted, fresh_clearance),
+        other => panic!("expected persisted fresh SafetyClearance, got {other:?}"),
+    }
 }
 
 #[tokio::test]

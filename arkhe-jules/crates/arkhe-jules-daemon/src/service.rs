@@ -2610,53 +2610,6 @@ impl DaemonService {
                 };
             }
         };
-        let policy_digest_for_gate = self.policy_digest;
-        let keys_for_gate = self.keys.clone();
-        let intent_for_gate = intent.clone();
-        let lease_for_gate = lease_token.clone();
-        let clearance_for_gate = clearance.clone();
-        let review_proof = match self
-            .journal
-            .run_with_writer(move |journal| {
-                let store = Arc::new(SqliteEvidenceStore::from_journal(journal.clone()));
-                let gate = ContainmentGate::try_new(
-                    policy_digest_for_gate,
-                    Box::new(JulesPolicy::new(policy_digest_for_gate)),
-                    store,
-                    journal.clone(),
-                    keys_for_gate,
-                )?;
-                Ok::<_, ContainmentGateInitError>(gate.authorize_review_promotion(
-                    &intent_for_gate,
-                    &lease_for_gate,
-                    &clearance_for_gate,
-                ))
-            })
-            .await
-        {
-            Ok(Ok(Ok(proof))) => proof,
-            Ok(Ok(Err(rejection))) => {
-                return DaemonResponse::Error {
-                    code: "promotion_rejected".into(),
-                    message: format!(
-                        "promotion safety clearance rejected by containment gate: {rejection}"
-                    ),
-                };
-            }
-            Ok(Err(err)) => {
-                return DaemonResponse::Error {
-                    code: "promotion_rejected".into(),
-                    message: format!("containment gate initialization failed: {err}"),
-                };
-            }
-            Err(err) => {
-                return DaemonResponse::Error {
-                    code: "journal_error".into(),
-                    message: err.to_string(),
-                };
-            }
-        };
-
         let promo_hash = promotion_approval_hash(&op_id, &result.wer.record_hash, &policy_digest);
         let approval_ev = Evidence::Approval {
             record_hash: promo_hash,
@@ -2686,10 +2639,10 @@ impl DaemonService {
 
         let keys_for_gate = self.keys.clone();
         let intent_for_gate = intent.clone();
-        let clearance_for_promo = clearance.clone();
+        let clearance_for_promo = clearance;
         let wer_for_gate = result.wer.clone();
         let promotion_min_signers = self.promotion_min_signers;
-        let gate_decision = match self
+        let review_proof = match self
             .journal
             .run_with_writer(move |journal| {
                 let base_store = SqliteEvidenceStore::from_journal(journal.clone());
@@ -2722,14 +2675,20 @@ impl DaemonService {
                     &wer_for_gate,
                     promo_hash,
                 );
-                if matches!(decision, GateDecision::Allow { .. }) {
+                if decision.is_ok() {
                     base_store.insert_evidence(promo_hash, &approval_ev)?;
                 }
                 Ok::<_, JournalError>(Ok::<_, ContainmentGateInitError>(decision))
             })
             .await
         {
-            Ok(Ok(Ok(decision))) => decision,
+            Ok(Ok(Ok(Ok(proof)))) => proof,
+            Ok(Ok(Ok(Err(rejection)))) => {
+                return DaemonResponse::Error {
+                    code: "promotion_rejected".into(),
+                    message: format!("promotion containment gate rejected: {rejection}"),
+                };
+            }
             Ok(Ok(Err(err))) => {
                 return DaemonResponse::Error {
                     code: "promotion_rejected".into(),
@@ -2750,22 +2709,6 @@ impl DaemonService {
             }
         };
 
-        match gate_decision {
-            GateDecision::Allow { .. } => {}
-            GateDecision::Reject(rejection) => {
-                return DaemonResponse::Error {
-                    code: "promotion_rejected".into(),
-                    message: format!("promotion containment gate rejected: {rejection}"),
-                };
-            }
-            GateDecision::Permit(_) => {
-                return DaemonResponse::Error {
-                    code: "promotion_rejected".into(),
-                    message: "unexpected Permit decision during promotion phase".into(),
-                };
-            }
-        }
-
         result.operation_id = Some(op_id);
         result.policy_digest = Some(policy_digest);
         result.lifecycle_status = Some("completed".into());
@@ -2783,24 +2726,9 @@ impl DaemonService {
             }
         };
 
-        let promotion_clearance_payload =
-            match serde_json::to_vec(&Evidence::SafetyClearance(clearance)) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    return DaemonResponse::Error {
-                        code: "serialization_error".into(),
-                        message: err.to_string(),
-                    };
-                }
-            };
         if let Err(err) = self
             .journal
-            .promote_to_completed(
-                op_id,
-                &review_proof,
-                promotion_clearance_payload,
-                promoted_bytes,
-            )
+            .promote_to_completed(op_id, &review_proof, promoted_bytes)
             .await
         {
             return DaemonResponse::Error {
@@ -3615,8 +3543,13 @@ mod tests {
         );
 
         let classifier = PinnedSemanticClassifier::load_default().unwrap();
-        let sidecar = SafetyPlaneSidecar::new("sp-daemon-test", safety_key.clone(), classifier, 60)
-            .with_lease_verifier(verifier);
+        let sidecar = SafetyPlaneSidecar::new(
+            "sp-daemon-test",
+            safety_key.clone(),
+            classifier,
+            60,
+            verifier,
+        );
 
         let manifest = TrustRootManifest::sign(
             1,
