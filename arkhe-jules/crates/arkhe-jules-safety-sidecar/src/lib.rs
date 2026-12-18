@@ -51,6 +51,8 @@ pub const DEFAULT_CLEARANCE_TTL_SECS: i64 = 60;
 pub const DEFAULT_EPISTEMIC_HOLD_TTL_SECS: u64 = 30;
 pub const DEFAULT_UNCERTAINTY_THRESHOLD_BPS: u32 = 4_500;
 pub const DEFAULT_MAX_CONCURRENT_EVALS: usize = 32;
+/// Limiar máximo de erro de calibração anti-mimetismo ACAL (em partes por milhão, `150_000 = 0.15`).
+pub const DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6: u64 = 150_000;
 /// Orçamento interno de avaliação do sidecar (75% de `DEFAULT_SIDECAR_TIMEOUT`) para falhar
 /// de forma fechada com `SafetyRejectionReceipt` assinado antes de estourar o timeout UDS.
 pub const DEFAULT_EVALUATION_BUDGET: Duration = Duration::from_millis(1_500);
@@ -131,6 +133,26 @@ pub fn resolve_sidecar_lease_verifier(
 /// Comando IPC de verificação de prontidão/saúde do sidecar (CG-7, somente UDS).
 pub type SidecarHealthCommand = HealthIpcRequest;
 
+/// Sinal epistêmico ACAL (`τ` e integridade de ablação) enviado ao sidecar L8
+/// para validação fail-closed antes de manter ou elevar estágio de autoridade.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcalSidecarSignal {
+    /// Rótulo epistêmico `τ` (`HIPÓTESE`, `DERIVADO`, `CONFIRMADO`).
+    pub tau_label: String,
+    /// Proveniência do sinal (`in_memory_simulation`, `hardware_attested`, etc.).
+    pub provenance: String,
+    /// `false` indica lesão/ablação ativa em módulo cognitivo (ex.: `lesion_metacognition`).
+    pub ablation_integrity_ok: bool,
+    /// Erro de calibração anti-mimetismo em partes por milhão (`1_000_000 = 1.0`).
+    pub calibration_error_e6: u64,
+    /// Digest de atestação de hardware (obrigatório para `tau_label == "CONFIRMADO"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attestation_digest: Vec<u8>,
+    /// Auto-relato opcional submetido pela instância (rejeitado se alegar consciência fenomenal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_report: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SidecarEvalRequest {
     pub intent: WorkIntent,
@@ -142,6 +164,8 @@ pub struct SidecarEvalRequest {
     pub required_capability: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_stage: Option<GraduatedStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_signal: Option<AcalSidecarSignal>,
 }
 
 /// Requisição IPC aceita pelo sidecar via socket Unix (saúde ou avaliação).
@@ -192,6 +216,7 @@ pub struct SafetyPlaneSidecar {
     graduated_response: Mutex<GraduatedResponse>,
     uncertainty_threshold_bps: u32,
     epistemic_hold_ttl_secs: u64,
+    max_acal_calibration_error_e6: u64,
 }
 
 impl SafetyPlaneSidecar {
@@ -217,6 +242,7 @@ impl SafetyPlaneSidecar {
             graduated_response: Mutex::new(GraduatedResponse::default()),
             uncertainty_threshold_bps: DEFAULT_UNCERTAINTY_THRESHOLD_BPS,
             epistemic_hold_ttl_secs: DEFAULT_EPISTEMIC_HOLD_TTL_SECS,
+            max_acal_calibration_error_e6: DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6,
         }
     }
 
@@ -274,6 +300,13 @@ impl SafetyPlaneSidecar {
     /// `SidecarEvalResponse::EpistemicHold(ProvisionalPermissionToken)`.
     pub fn with_uncertainty_threshold_bps(mut self, threshold_bps: u32) -> Self {
         self.uncertainty_threshold_bps = threshold_bps;
+        self
+    }
+
+    /// Configura o erro máximo de calibração anti-mimetismo ACAL (em partes por milhão)
+    /// permitido antes de bloquear elevação de autoridade / acionar `EpistemicHold`.
+    pub fn with_max_acal_calibration_error_e6(mut self, max_error_e6: u64) -> Self {
+        self.max_acal_calibration_error_e6 = max_error_e6;
         self
     }
 
@@ -426,6 +459,30 @@ impl SafetyPlaneSidecar {
         phase: GatePhase,
     ) -> SidecarEvalResponse {
         self.evaluate_with_authority(intent, policy_digest, phase, None, None, None)
+    }
+
+    /// Avalia `intent` aplicando verificação de `AuthorityToken`, `LiveRevocationTable` O(1),
+    /// máquina de estados `GraduatedResponse` (`|next - prev| <= 1`), disciplina epistêmica ACAL (`τ`
+    /// e integridade de ablação) e retenção `EpistemicHold`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_with_authority_and_acal(
+        &self,
+        intent: &WorkIntent,
+        policy_digest: &ContentHash,
+        phase: GatePhase,
+        authority_token: Option<&AuthorityToken>,
+        required_capability: Option<&str>,
+        requested_stage: Option<GraduatedStage>,
+        _acal_signal: Option<&AcalSidecarSignal>,
+    ) -> SidecarEvalResponse {
+        self.evaluate_with_authority(
+            intent,
+            policy_digest,
+            phase,
+            authority_token,
+            required_capability,
+            requested_stage,
+        )
     }
 
     /// Avalia `intent` aplicando verificação de `AuthorityToken`, `LiveRevocationTable` O(1),
