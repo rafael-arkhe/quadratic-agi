@@ -50,9 +50,26 @@ pub trait DiffVerifier: Send + Sync {
     ) -> Result<VerificationBundle, VerifierError>;
 }
 
+fn default_signer_key_id() -> String {
+    "verifier-sandbox-v1".into()
+}
+
+fn default_disallowed_path_prefixes() -> Vec<String> {
+    vec![
+        ".git/".into(),
+        ".github/workflows/".into(),
+        "trust_root".into(),
+    ]
+}
+
+fn default_command_timeout() -> Duration {
+    DEFAULT_COMMAND_TIMEOUT
+}
+
 /// Configuration for the independent sandboxed verification runner.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SandboxVerifierConfig {
+    #[serde(default = "default_signer_key_id")]
     pub signer_key_id: String,
     /// Mapping from logical `repo` identifier (e.g. `owner/repo`) to a local git repository
     /// path or allowed git checkout URL.
@@ -60,23 +77,21 @@ pub struct SandboxVerifierConfig {
     /// Allowlisted test commands (argv vectors). Only these commands are ever executed.
     pub allowed_commands: Vec<Vec<String>>,
     /// Path prefixes that are never allowed to be modified by autonomous patches.
+    #[serde(default = "default_disallowed_path_prefixes")]
     pub disallowed_path_prefixes: Vec<String>,
     /// Per-command execution timeout.
+    #[serde(default = "default_command_timeout")]
     pub command_timeout: Duration,
 }
 
 impl Default for SandboxVerifierConfig {
     fn default() -> Self {
         Self {
-            signer_key_id: "verifier-sandbox-v1".into(),
+            signer_key_id: default_signer_key_id(),
             repo_sources: HashMap::new(),
             allowed_commands: Vec::new(),
-            disallowed_path_prefixes: vec![
-                ".git/".into(),
-                ".github/workflows/".into(),
-                "trust_root".into(),
-            ],
-            command_timeout: DEFAULT_COMMAND_TIMEOUT,
+            disallowed_path_prefixes: default_disallowed_path_prefixes(),
+            command_timeout: default_command_timeout(),
         }
     }
 }

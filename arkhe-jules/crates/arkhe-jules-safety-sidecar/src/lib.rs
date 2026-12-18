@@ -153,6 +153,8 @@ pub trait AsyncSafetyPlane: Send + Sync {
         intent: &WorkIntent,
         policy_digest: &ContentHash,
     ) -> Result<SafetyClearance, ContainmentRejection>;
+
+    async fn check_health(&self) -> Result<HealthIpcResponse, SidecarError>;
 }
 
 /// Isolated semantic safety-plane evaluator owning its Ed25519 signing key,
@@ -302,6 +304,19 @@ impl SafetyPlaneSidecar {
         self.classifier.weights_hash() != ContentHash([0u8; 32])
     }
 
+    /// Executa a verificação fail-closed do `SafetyEpochLease` local em memória compartilhada.
+    pub fn verify_safety_epoch_lease(&self) -> Result<(), String> {
+        self.lease_verifier
+            .verify_from_bus()
+            .map(|_| ())
+            .map_err(|err| format!("safety_epoch_lease_rejected: {err}"))
+    }
+
+    /// Retorna `true` quando o `SafetyEpochLease` local está válido, nominal e não revogado.
+    pub fn is_lease_ready(&self) -> bool {
+        self.verify_safety_epoch_lease().is_ok()
+    }
+
     /// Evaluates `intent` using schema validation + pinned semantic classifier and
     /// returns either an Ed25519-signed `SafetyClearance` or signed `SafetyRejectionReceipt`.
     pub fn evaluate(
@@ -339,13 +354,13 @@ impl SafetyPlaneSidecar {
         }
 
         // Fail-closed O(1) local shared-memory SafetyEpochLease verification before any clearance.
-        if let Err(err) = self.lease_verifier.verify_from_bus() {
+        if let Err(reason) = self.verify_safety_epoch_lease() {
             let mut receipt = SafetyRejectionReceipt {
                 operation_id,
                 parameters_digest,
                 policy_digest: *policy_digest,
                 model_weights_hash,
-                reason: format!("safety_epoch_lease_rejected: {err}"),
+                reason,
                 risk_score_bps: 10_000,
                 issued_at: now,
                 signer_key_id: self.key_id.clone(),
@@ -457,6 +472,21 @@ impl AsyncSafetyPlane for SafetyPlaneSidecar {
         policy_digest: &ContentHash,
     ) -> Result<SafetyClearance, ContainmentRejection> {
         self.verify_safety_plane(intent, policy_digest)
+    }
+
+    async fn check_health(&self) -> Result<HealthIpcResponse, SidecarError> {
+        let classifier_ok = self.is_classifier_ready() && !self.key_id().is_empty();
+        let lease_ok = self.is_lease_ready();
+        let registry = arkhe_health::HealthRegistry::new("arkhe-jules-safety-sidecar")
+            .with_check(arkhe_health::SyncHealthCheck::new(
+                "classifier",
+                move || classifier_ok,
+            ))
+            .with_check(arkhe_health::SyncHealthCheck::new(
+                "safety_epoch_lease",
+                move || lease_ok,
+            ));
+        Ok(HealthIpcResponse::from_report(registry.readiness().await))
     }
 }
 

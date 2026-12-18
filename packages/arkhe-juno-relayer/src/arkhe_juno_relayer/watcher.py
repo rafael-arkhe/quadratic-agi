@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
-from ._http_pool import HttpPoolStatusError, get_shared_http_pool
+import httpx
+
 from .crypto import RECEIPT_ANCHORED_TOPIC0
 
 
@@ -51,20 +53,42 @@ class _JsonRpcBatchRejectedError(RuntimeError):
     """Sinaliza que o nó EVM rejeitou o lote JSON-RPC 2.0 e exige fallback individual."""
 
 
-def _evm_json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 15.0) -> Any:
+def _evm_json_rpc(
+    rpc_url: str,
+    method: str,
+    params: list[Any],
+    timeout_secs: float = 15.0,
+    *,
+    client: httpx.Client | None = None,
+) -> Any:
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         separators=(",", ":"),
     ).encode("utf-8")
-    raw = get_shared_http_pool().request(
-        "POST",
-        rpc_url,
-        body=payload,
-        headers={"Content-Type": "application/json"},
-        timeout_secs=timeout_secs,
-        retry_on_stale=True,
-    )
-    body = json.loads(raw.decode("utf-8"))
+    try:
+        if client is not None:
+            resp = client.post(
+                rpc_url,
+                content=payload,
+                headers={"Content-Type": "application/json"},
+                timeout=timeout_secs,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+        else:
+            with httpx.Client(timeout=timeout_secs) as transient_client:
+                resp = transient_client.post(
+                    rpc_url,
+                    content=payload,
+                    headers={"Content-Type": "application/json"},
+                    timeout=timeout_secs,
+                )
+                resp.raise_for_status()
+                body = resp.json()
+    except (httpx.HTTPError, OSError, ValueError) as exc:
+        raise RuntimeError(f"erro HTTP JSON-RPC EVM em {method}: {exc}") from exc
+    if not isinstance(body, Mapping):
+        raise RuntimeError(f"resposta JSON-RPC EVM inválida em {method}: objeto JSON esperado")
     if body.get("error") is not None:
         raise RuntimeError(f"erro JSON-RPC EVM em {method}: {body['error']}")
     return body.get("result")
@@ -74,6 +98,8 @@ def _evm_json_rpc_batch(
     rpc_url: str,
     calls: Sequence[tuple[str, list[Any]]],
     timeout_secs: float = 15.0,
+    *,
+    client: httpx.Client | None = None,
 ) -> list[Any]:
     """Executa múltiplas chamadas JSON-RPC 2.0 em um único POST em lote."""
     if not calls:
@@ -84,19 +110,34 @@ def _evm_json_rpc_batch(
     ]
     payload = json.dumps(batch_payload, separators=(",", ":")).encode("utf-8")
     try:
-        raw = get_shared_http_pool().request(
-            "POST",
-            rpc_url,
-            body=payload,
-            headers={"Content-Type": "application/json"},
-            timeout_secs=timeout_secs,
-            retry_on_stale=True,
-        )
-    except HttpPoolStatusError as exc:
-        raise _JsonRpcBatchRejectedError(f"lote JSON-RPC rejeitado com HTTP {exc.status}") from exc
+        if client is not None:
+            resp = client.post(
+                rpc_url,
+                content=payload,
+                headers={"Content-Type": "application/json"},
+                timeout=timeout_secs,
+            )
+            resp.raise_for_status()
+            raw_text = resp.text
+        else:
+            with httpx.Client(timeout=timeout_secs) as transient_client:
+                resp = transient_client.post(
+                    rpc_url,
+                    content=payload,
+                    headers={"Content-Type": "application/json"},
+                    timeout=timeout_secs,
+                )
+                resp.raise_for_status()
+                raw_text = resp.text
+    except httpx.HTTPStatusError as exc:
+        raise _JsonRpcBatchRejectedError(
+            f"lote JSON-RPC rejeitado com HTTP {exc.response.status_code}"
+        ) from exc
+    except (httpx.HTTPError, OSError) as exc:
+        raise RuntimeError(f"erro HTTP JSON-RPC EVM em lote: {exc}") from exc
 
     try:
-        body = json.loads(raw.decode("utf-8"))
+        body = json.loads(raw_text)
     except json.JSONDecodeError as exc:
         raise _JsonRpcBatchRejectedError(f"resposta de lote JSON-RPC inválida: {exc}") from exc
 
@@ -213,12 +254,38 @@ class ActionGateEventWatcher:
         self.rpc_url = rpc_url
         self.source_chain = source_chain.strip().lower()
         self.anchor_contract_address = anchor_contract_address.strip().lower()
+        self._http_client: httpx.Client | None = (
+            httpx.Client(
+                headers={"Content-Type": "application/json"},
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+                timeout=15.0,
+            )
+            if rpc_call is None
+            else None
+        )
         self._rpc_call = rpc_call or self._default_json_rpc
         self.last_processed_block = start_block
         self._seen_receipt_hashes: set[str] = set()
 
+    def close(self) -> None:
+        """Fecha o `httpx.Client` interno quando gerenciado pelo observador."""
+        if self._http_client is not None:
+            self._http_client.close()
+
+    def __enter__(self) -> ActionGateEventWatcher:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
     def _default_json_rpc(self, method: str, params: list[Any]) -> Any:
-        return _evm_json_rpc(self.rpc_url, method, params, timeout_secs=15.0)
+        return _evm_json_rpc(
+            self.rpc_url,
+            method,
+            params,
+            timeout_secs=15.0,
+            client=self._http_client,
+        )
 
     def poll_new_events(
         self, *, to_block: int | str = "latest", default_timestamp: int | None = None
@@ -264,13 +331,58 @@ class EvmActionGateWatcher:
         source_chain: str,
         *,
         timeout_secs: float = 15.0,
-        rpc_caller: Callable[[str, str, list[Any], float], Any] = _evm_json_rpc,
+        rpc_caller: Callable[[str, str, list[Any], float], Any] | None = None,
+        max_workers: int = 8,
+        http_client: httpx.Client | None = None,
     ) -> None:
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers <= 0:
+            raise ValueError(f"max_workers deve ser um inteiro positivo: {max_workers!r}")
         self.rpc_url = rpc_url
         self.anchor_address = anchor_address
         self.source_chain = source_chain
         self.timeout_secs = timeout_secs
-        self._rpc_caller = rpc_caller
+        self.max_workers = max_workers
+        if rpc_caller is not None:
+            self._http_client: httpx.Client | None = None
+            self._owns_http_client = False
+            self._rpc_caller = rpc_caller
+        else:
+            if http_client is not None:
+                self._http_client = http_client
+                self._owns_http_client = False
+            else:
+                self._http_client = httpx.Client(
+                    headers={"Content-Type": "application/json"},
+                    limits=httpx.Limits(
+                        max_connections=max(16, max_workers * 2),
+                        max_keepalive_connections=max(8, max_workers),
+                    ),
+                    timeout=timeout_secs,
+                )
+                self._owns_http_client = True
+            self._rpc_caller = self._pooled_json_rpc
+
+    def close(self) -> None:
+        """Fecha o `httpx.Client` interno quando gerenciado pelo observador."""
+        if self._owns_http_client and self._http_client is not None:
+            self._http_client.close()
+
+    def __enter__(self) -> EvmActionGateWatcher:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _pooled_json_rpc(
+        self, rpc_url: str, method: str, params: list[Any], timeout_secs: float
+    ) -> Any:
+        return _evm_json_rpc(
+            rpc_url,
+            method,
+            params,
+            timeout_secs=timeout_secs,
+            client=self._http_client,
+        )
 
     def get_latest_block(self) -> int:
         raw = self._rpc_caller(self.rpc_url, "eth_blockNumber", [], self.timeout_secs)
@@ -297,49 +409,61 @@ class EvmActionGateWatcher:
             ],
             self.timeout_secs,
         )
-        log_list = list(logs or [])
-        if not log_list:
+        raw_logs = list(logs or [])
+        if not raw_logs:
             return []
 
-        unique_block_hexes: list[str] = list(
-            dict.fromkeys(str(log.get("blockNumber", hex(from_block))).lower() for log in log_list)
-        )
-        blocks: list[Any]
-        if self._rpc_caller is _evm_json_rpc and len(unique_block_hexes) > 1:
+        block_hexes = [str(log.get("blockNumber", hex(from_block))).lower() for log in raw_logs]
+        unique_block_hexes = list(dict.fromkeys(block_hexes))
+
+        def _fetch_block(block_hex: str) -> Any:
+            return self._rpc_caller(
+                self.rpc_url,
+                "eth_getBlockByNumber",
+                [block_hex, False],
+                self.timeout_secs,
+            )
+
+        blocks_by_hex: dict[str, Any] = {}
+        batch_resolved = False
+        if self._http_client is not None and len(unique_block_hexes) > 1:
             batch_calls = [
                 ("eth_getBlockByNumber", [block_hex, False]) for block_hex in unique_block_hexes
             ]
             try:
-                blocks = _evm_json_rpc_batch(self.rpc_url, batch_calls, self.timeout_secs)
-            except _JsonRpcBatchRejectedError:
-                blocks = [
-                    self._rpc_caller(
-                        self.rpc_url,
-                        "eth_getBlockByNumber",
-                        [block_hex, False],
-                        self.timeout_secs,
-                    )
-                    for block_hex in unique_block_hexes
-                ]
-        else:
-            blocks = [
-                self._rpc_caller(
+                batch_blocks = _evm_json_rpc_batch(
                     self.rpc_url,
-                    "eth_getBlockByNumber",
-                    [block_hex, False],
+                    batch_calls,
                     self.timeout_secs,
+                    client=self._http_client,
                 )
-                for block_hex in unique_block_hexes
-            ]
+                for block_hex, block in zip(unique_block_hexes, batch_blocks, strict=True):
+                    blocks_by_hex[block_hex] = block
+                batch_resolved = True
+            except _JsonRpcBatchRejectedError:
+                batch_resolved = False
+
+        if not batch_resolved:
+            if len(unique_block_hexes) == 1:
+                only_hex = unique_block_hexes[0]
+                blocks_by_hex[only_hex] = _fetch_block(only_hex)
+            else:
+                worker_count = min(self.max_workers, len(unique_block_hexes))
+                with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                    for block_hex, block in zip(
+                        unique_block_hexes,
+                        executor.map(_fetch_block, unique_block_hexes),
+                        strict=True,
+                    ):
+                        blocks_by_hex[block_hex] = block
 
         block_timestamps: dict[str, int] = {
-            block_hex: _parse_block_timestamp(block)
-            for block_hex, block in zip(unique_block_hexes, blocks, strict=True)
+            block_hex: _parse_block_timestamp(blocks_by_hex.get(block_hex))
+            for block_hex in unique_block_hexes
         }
 
         events: list[EvmAnchoredReceiptEvent] = []
-        for log in log_list:
-            block_hex = str(log.get("blockNumber", hex(from_block))).lower()
+        for log, block_hex in zip(raw_logs, block_hexes, strict=True):
             events.append(
                 decode_evm_anchored_receipt_log(
                     log,

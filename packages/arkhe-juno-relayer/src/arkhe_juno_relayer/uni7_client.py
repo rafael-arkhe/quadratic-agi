@@ -28,7 +28,8 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import quote, urlparse
 
-from ._http_pool import HttpPoolError, StdlibHttpConnectionPool
+import httpx
+
 from .crypto import keccak256, keccak256_hex
 from .juno_skill_mcp import EvmRpcTransport, HttpEvmRpcTransport
 
@@ -95,25 +96,50 @@ HttpGetJson = Callable[[str, float], Mapping[str, Any]]
 
 
 class UrllibUni7HttpTransport:
-    """Transporte padrão read-only baseado exclusivamente na biblioteca padrão Python."""
+    """Transporte padrão read-only com pool de conexões HTTP persistente (`httpx.Client`)."""
 
-    def __init__(self, *, http_pool: StdlibHttpConnectionPool | None = None) -> None:
-        self._http_pool = http_pool if http_pool is not None else StdlibHttpConnectionPool()
+    def __init__(
+        self,
+        *,
+        timeout_secs: float = 5.0,
+        max_connections: int = 16,
+        max_keepalive_connections: int = 8,
+        client: httpx.Client | None = None,
+    ) -> None:
+        if client is not None:
+            self._client = client
+            self._owns_client = False
+        else:
+            self._client = httpx.Client(
+                headers={
+                    "Accept": "application/json",
+                    "User-Agent": "arkhe-juno-relayer-uni7-readonly/1.0",
+                },
+                limits=httpx.Limits(
+                    max_connections=max_connections,
+                    max_keepalive_connections=max_keepalive_connections,
+                ),
+                timeout=timeout_secs,
+            )
+            self._owns_client = True
+
+    def close(self) -> None:
+        """Fecha o `httpx.Client` interno quando gerenciado pelo transporte."""
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> UrllibUni7HttpTransport:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def get_json(self, url: str, timeout_secs: float) -> Mapping[str, Any]:
-        headers = {
-            "Accept": "application/json",
-            "User-Agent": "arkhe-juno-relayer-uni7-readonly/1.0",
-        }
         try:
-            raw = self._http_pool.request(
-                "GET",
-                url,
-                headers=headers,
-                timeout_secs=timeout_secs,
-                retry_on_stale=True,
-            ).decode("utf-8")
-        except (HttpPoolError, OSError, TimeoutError, ValueError) as exc:
+            resp = self._client.get(url, timeout=timeout_secs)
+            resp.raise_for_status()
+            raw = resp.text
+        except (httpx.HTTPError, OSError, TimeoutError, ValueError) as exc:
             raise Uni7QueryError(f"Falha ao consultar endpoint REST uni-7 '{url}': {exc}") from exc
         try:
             parsed = json.loads(raw)
@@ -455,8 +481,11 @@ class Uni7ReadOnlyClient:
         transport: Uni7HttpTransport | HttpGetJson | None = None,
     ) -> None:
         self.config = config
+        self._owns_transport = transport is None
         if transport is None:
-            self._transport: Uni7HttpTransport = UrllibUni7HttpTransport()
+            self._transport: Uni7HttpTransport = UrllibUni7HttpTransport(
+                timeout_secs=config.timeout_secs
+            )
         elif isinstance(transport, Uni7HttpTransport):
             self._transport = transport
         elif callable(transport):
@@ -466,8 +495,21 @@ class Uni7ReadOnlyClient:
                 f"Transporte uni-7 inválido: esperado Uni7HttpTransport ou callable, recebido {type(transport).__name__}."
             )
         self._cache_lock = threading.Lock()
-        self._verified_chain_id_cache: tuple[str, float] | None = None
-        self._verified_code_ids: dict[str, tuple[int, float]] = {}
+        self._chain_verify_lock = threading.Lock()
+        self._verified_chain_at: float | None = None
+        self._verified_code_ids: dict[str, int] = {}
+        self._verified_code_id_at: dict[str, float] = {}
+
+    def close(self) -> None:
+        """Fecha o transporte HTTP interno quando criado pelo próprio cliente."""
+        if self._owns_transport and hasattr(self._transport, "close"):
+            self._transport.close()
+
+    def __enter__(self) -> Uni7ReadOnlyClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def _base_url(self) -> str:
         return self.config.rest_endpoint.rstrip("/")
@@ -476,43 +518,56 @@ class Uni7ReadOnlyClient:
         """Consulta `node_info` e exige que o nó remoto responda estritamente `network == 'uni-7'`."""
         ttl = self.config.verification_cache_ttl_secs
         if ttl > 0:
-            now = time.monotonic()
             with self._cache_lock:
-                cached = self._verified_chain_id_cache
-            if cached is not None:
-                cached_network, expires_at = cached
-                if now < expires_at and cached_network == PINNED_JUNO_CHAIN_ID:
-                    return cached_network
+                if (
+                    self._verified_chain_at is not None
+                    and (time.monotonic() - self._verified_chain_at) < ttl
+                ):
+                    return PINNED_JUNO_CHAIN_ID
 
-        url = f"{self._base_url()}/cosmos/base/tendermint/v1beta1/node_info"
-        payload = self._transport.get_json(url, self.config.timeout_secs)
-        node_info = payload.get("default_node_info")
-        if not isinstance(node_info, Mapping):
-            raise Uni7ScopeError("Resposta node_info sem objeto 'default_node_info'.")
+        with self._chain_verify_lock:
+            if ttl > 0:
+                with self._cache_lock:
+                    if (
+                        self._verified_chain_at is not None
+                        and (time.monotonic() - self._verified_chain_at) < ttl
+                    ):
+                        return PINNED_JUNO_CHAIN_ID
 
-        network = node_info.get("network")
-        if not isinstance(network, str) or network != PINNED_JUNO_CHAIN_ID:
-            raise Uni7ScopeError(
-                f"Chain ID divergente no endpoint: esperado '{PINNED_JUNO_CHAIN_ID}', "
-                f"obtido {network!r}."
-            )
-        if ttl > 0:
-            with self._cache_lock:
-                self._verified_chain_id_cache = (network, time.monotonic() + ttl)
-        return network
+            url = f"{self._base_url()}/cosmos/base/tendermint/v1beta1/node_info"
+            payload = self._transport.get_json(url, self.config.timeout_secs)
+            node_info = payload.get("default_node_info")
+            if not isinstance(node_info, Mapping):
+                raise Uni7ScopeError("Resposta node_info sem objeto 'default_node_info'.")
+
+            network = node_info.get("network")
+            if not isinstance(network, str) or network != PINNED_JUNO_CHAIN_ID:
+                raise Uni7ScopeError(
+                    f"Chain ID divergente no endpoint: esperado '{PINNED_JUNO_CHAIN_ID}', "
+                    f"obtido {network!r}."
+                )
+            if ttl > 0:
+                with self._cache_lock:
+                    self._verified_chain_at = time.monotonic()
+            return network
 
     def verify_contract_code_id(self, contract_address: str, expected_code_id: int) -> int:
         """Confirma via `node_info` + `contract_info` que o contrato usa estritamente `expected_code_id` em `uni-7`."""
         expected = _validate_positive_code_id(expected_code_id, "expected_code_id")
         self.verify_chain_id()
+
         ttl = self.config.verification_cache_ttl_secs
         if ttl > 0:
             now = time.monotonic()
             with self._cache_lock:
-                cached_entry = self._verified_code_ids.get(contract_address)
-            if cached_entry is not None:
-                cached_code_id, expires_at = cached_entry
-                if now < expires_at and cached_code_id == expected:
+                cached_code_id = self._verified_code_ids.get(contract_address)
+                cached_at = self._verified_code_id_at.get(contract_address)
+                if cached_code_id is not None and cached_at is not None and (now - cached_at) < ttl:
+                    if cached_code_id != expected:
+                        raise Uni7ScopeError(
+                            f"Contrato '{contract_address}' possui codeId {cached_code_id}, "
+                            f"divergente do codeId pinado {expected}."
+                        )
                     return cached_code_id
 
         encoded_addr = quote(contract_address, safe="")
@@ -531,7 +586,8 @@ class Uni7ReadOnlyClient:
             )
         if ttl > 0:
             with self._cache_lock:
-                self._verified_code_ids[contract_address] = (actual_code_id, time.monotonic() + ttl)
+                self._verified_code_ids[contract_address] = actual_code_id
+                self._verified_code_id_at[contract_address] = time.monotonic()
         return actual_code_id
 
     def verify_agent_registry_code_id(self) -> int:
@@ -732,19 +788,11 @@ class Uni7ReadOnlyClient:
             )
 
         observed_at = int(time.time()) if now_secs is None else int(now_secs)
-        if self.config.verification_cache_ttl_secs > 0:
-            self.verify_agent_registry_code_id()
-            self.verify_contract_code_id(
-                self.config.task_ledger_escrow_address,
-                self.config.task_ledger_escrow_code_id,
-            )
-
         with ThreadPoolExecutor(max_workers=2) as executor:
-            trust_future = executor.submit(self.read_agent_trust, agent_id)
+            agent_future = executor.submit(self.read_agent_trust, agent_id)
             escrow_future = executor.submit(self.read_task_escrow, agent_id, proposal_id)
-            agent = trust_future.result()
+            agent = agent_future.result()
             escrow = escrow_future.result()
-
         effective = agent.effective_trust(lambda_per_day=lambda_per_day, now_secs=observed_at)
         return Uni7AgentTelemetry(
             agent=agent,
@@ -1175,12 +1223,28 @@ class Uni7EvmAdapter:
         self.bridge_receiver_abi = bridge_receiver_abi
         self.evm_rpc_url = evm_rpc_url
         self.timeout_secs = timeout_secs
+        self._owns_evm_transport = evm_transport is None and bool(evm_rpc_url)
         if evm_transport is not None:
             self._evm_transport: EvmRpcTransport | None = evm_transport
         elif evm_rpc_url:
             self._evm_transport = HttpEvmRpcTransport(evm_rpc_url, timeout_secs=timeout_secs)
         else:
             self._evm_transport = None
+
+    def close(self) -> None:
+        """Fecha o transporte RPC EVM interno quando criado pelo adaptador."""
+        if (
+            self._owns_evm_transport
+            and self._evm_transport is not None
+            and hasattr(self._evm_transport, "close")
+        ):
+            self._evm_transport.close()
+
+    def __enter__(self) -> Uni7EvmAdapter:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     @classmethod
     def from_abi_paths(

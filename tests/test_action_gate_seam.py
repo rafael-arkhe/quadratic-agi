@@ -1,8 +1,8 @@
 """Testes de costura de `ActionGateCopilotClient` e `scripts/verify_proposal_receipt.py` contra Anvil real.
 
-Valida o consumidor real (`ActionGateCopilotClient`) e o verificador isolado
-(`scripts/verify_proposal_receipt.py`) diretamente contra o RPC do Anvil executando
-o bytecode canônico de `rafael-arkhe/arkhe-chain`.
+Valida o consumidor real (`ActionGateCopilotClient` via `facade_adapter.py`) e o verificador
+isolado (`scripts/verify_proposal_receipt.py`) diretamente contra o RPC do Anvil executando
+o bytecode canônico `AgiN1GateFacade` de `rafael-arkhe/arkhe-chain`.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
@@ -35,7 +36,7 @@ from agi_core.copilot.schemas import (
     ZERO_BYTES32,
     keccak256,
 )
-from agi_core.model_registry import ModelVersionRegistryClient
+from agi_n1_stages.model_registry import ModelVersionRegistryClient
 
 from tests.helpers.real_anvil import (
     ANVIL_ACCOUNT0_PRIVATE_KEY,
@@ -94,7 +95,12 @@ def test_client_seam_against_real_anvil_all_gates(real_anvil_env: RealAnvilEnvir
     )
     assert local_model_id == onchain_model_id
 
-    approved = client.submit_proposal(backend.generate_proposal("approved"))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        approved = client.submit_proposal(backend.generate_proposal("approved"))
+    assert any(issubclass(w.category, DeprecationWarning) for w in caught), (
+        "Adaptador temporário deve emitir DeprecationWarning explícito"
+    )
     assert approved.approved is True
     assert approved.decision_code == REASON_APPROVED
     assert approved.model_version == DEFAULT_MODEL_VERSION
@@ -103,6 +109,14 @@ def test_client_seam_against_real_anvil_all_gates(real_anvil_env: RealAnvilEnvir
     assert approved.pii_commitment != ZERO_BYTES32
     assert approved.regulatory_trail_hash != ZERO_BYTES32
     assert approved.pinned_model_id != ZERO_BYTES32
+
+    # Valida também o modo direto `evaluateProposal` (sem conformidade M6 estendida).
+    approved_base = client.submit_proposal(
+        backend.generate_proposal("approved"), enforce_compliance=False
+    )
+    assert approved_base.approved is True
+    assert approved_base.decision_code == REASON_APPROVED
+    assert approved_base.receipt_hash != ZERO_BYTES32
 
     compliance_veto = client.submit_proposal(backend.generate_proposal("rejected_safety_veto"))
     assert compliance_veto.approved is False

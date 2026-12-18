@@ -14,7 +14,14 @@ dependencies = [
     "eth-account>=0.10",
 ]
 
+[project.scripts]
+agievm = "agievm_client.cli:main"
+agievm-client = "agievm_client.cli:main"
+
 [project.optional-dependencies]
+verify = [
+    "agievm-verifier>=0.2.0",
+]
 dev = [
     "pytest>=8.0",
 ]

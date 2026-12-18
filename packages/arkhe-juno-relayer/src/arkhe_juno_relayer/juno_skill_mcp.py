@@ -14,14 +14,14 @@ import hashlib
 import json
 import os
 import threading
-import urllib.error
-import urllib.request
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from ._http_pool import HttpPoolError, StdlibHttpConnectionPool
+import httpx
+
 from .crypto import keccak256, keccak256_hex
 
 JUNO_MAINNET_CHAIN_ID = "juno-1"
@@ -363,9 +363,17 @@ def load_pinned_skill_registry_abi(
 
 
 class HttpMcpTransport:
-    """Transporte MCP HTTP JSON-RPC 2.0 (`tools/call`) usando apenas biblioteca padrão Python."""
+    """Transporte MCP HTTP JSON-RPC 2.0 (`tools/call`) com pool de conexões `httpx.Client`."""
 
-    def __init__(self, endpoint_url: str, *, timeout_secs: float = 10.0) -> None:
+    def __init__(
+        self,
+        endpoint_url: str,
+        *,
+        timeout_secs: float = 10.0,
+        max_connections: int = 16,
+        max_keepalive_connections: int = 8,
+        client: httpx.Client | None = None,
+    ) -> None:
         if not endpoint_url or not endpoint_url.startswith(("http://", "https://")):
             raise JunoSkillMcpError(f"Endpoint MCP inválido: {endpoint_url!r}")
         if isinstance(timeout_secs, bool) or timeout_secs <= 0:
@@ -373,26 +381,53 @@ class HttpMcpTransport:
         self.endpoint_url = endpoint_url
         self.timeout_secs = timeout_secs
         self._req_id = 0
+        self._req_id_lock = threading.Lock()
+        if client is not None:
+            self._client = client
+            self._owns_client = False
+        else:
+            self._client = httpx.Client(
+                headers={"Content-Type": "application/json"},
+                limits=httpx.Limits(
+                    max_connections=max_connections,
+                    max_keepalive_connections=max_keepalive_connections,
+                ),
+                timeout=timeout_secs,
+            )
+            self._owns_client = True
+
+    def close(self) -> None:
+        """Fecha o `httpx.Client` interno quando gerenciado pelo transporte."""
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> HttpMcpTransport:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def call_tool(self, tool_name: str, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
-        self._req_id += 1
+        with self._req_id_lock:
+            self._req_id += 1
+            req_id = self._req_id
         envelope = {
             "jsonrpc": "2.0",
-            "id": self._req_id,
+            "id": req_id,
             "method": "tools/call",
             "params": {"name": tool_name, "arguments": dict(arguments)},
         }
         body = json.dumps(envelope, sort_keys=True).encode("utf-8")
-        req = urllib.request.Request(
-            self.endpoint_url,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_secs) as resp:
-                raw = resp.read().decode("utf-8")
-        except (urllib.error.URLError, OSError) as exc:
+            resp = self._client.post(
+                self.endpoint_url,
+                content=body,
+                headers={"Content-Type": "application/json"},
+                timeout=self.timeout_secs,
+            )
+            resp.raise_for_status()
+            raw = resp.text
+        except (httpx.HTTPError, OSError) as exc:
             raise JunoSkillMcpError(
                 f"Falha ao consultar servidor MCP em {self.endpoint_url}: {exc}"
             ) from exc
@@ -413,14 +448,16 @@ class HttpMcpTransport:
 
 
 class HttpEvmRpcTransport:
-    """Transporte JSON-RPC 2.0 HTTP para leituras `eth_call` em nós EVM."""
+    """Transporte JSON-RPC 2.0 HTTP com pool de conexões `httpx.Client` para leituras `eth_call`."""
 
     def __init__(
         self,
         rpc_url: str,
         *,
         timeout_secs: float = 10.0,
-        http_pool: StdlibHttpConnectionPool | None = None,
+        max_connections: int = 16,
+        max_keepalive_connections: int = 8,
+        client: httpx.Client | None = None,
     ) -> None:
         if not rpc_url or not rpc_url.startswith(("http://", "https://")):
             raise JunoSkillMcpError(f"URL RPC EVM inválida: {rpc_url!r}")
@@ -429,13 +466,36 @@ class HttpEvmRpcTransport:
         self.rpc_url = rpc_url
         self.timeout_secs = timeout_secs
         self._req_id = 0
-        self._req_lock = threading.Lock()
-        self._http_pool = http_pool if http_pool is not None else StdlibHttpConnectionPool()
+        self._req_id_lock = threading.Lock()
+        if client is not None:
+            self._client = client
+            self._owns_client = False
+        else:
+            self._client = httpx.Client(
+                headers={"Content-Type": "application/json"},
+                limits=httpx.Limits(
+                    max_connections=max_connections,
+                    max_keepalive_connections=max_keepalive_connections,
+                ),
+                timeout=timeout_secs,
+            )
+            self._owns_client = True
 
     def _next_req_id(self) -> int:
-        with self._req_lock:
+        with self._req_id_lock:
             self._req_id += 1
             return self._req_id
+
+    def close(self) -> None:
+        """Fecha o `httpx.Client` interno quando gerenciado pelo transporte."""
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> HttpEvmRpcTransport:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def eth_call(self, to: str, data: str) -> str:
         envelope = {
@@ -446,15 +506,15 @@ class HttpEvmRpcTransport:
         }
         body = json.dumps(envelope, sort_keys=True).encode("utf-8")
         try:
-            raw = self._http_pool.request(
-                "POST",
+            resp = self._client.post(
                 self.rpc_url,
-                body=body,
+                content=body,
                 headers={"Content-Type": "application/json"},
-                timeout_secs=self.timeout_secs,
-                retry_on_stale=True,
-            ).decode("utf-8")
-        except (HttpPoolError, OSError, TimeoutError, ValueError) as exc:
+                timeout=self.timeout_secs,
+            )
+            resp.raise_for_status()
+            raw = resp.text
+        except (httpx.HTTPError, OSError) as exc:
             raise JunoSkillMcpError(f"Falha em `eth_call` para {self.rpc_url}: {exc}") from exc
 
         try:
@@ -494,15 +554,15 @@ class HttpEvmRpcTransport:
                 )
             body = json.dumps(envelopes, sort_keys=True).encode("utf-8")
             try:
-                raw = self._http_pool.request(
-                    "POST",
+                resp = self._client.post(
                     self.rpc_url,
-                    body=body,
+                    content=body,
                     headers={"Content-Type": "application/json"},
-                    timeout_secs=self.timeout_secs,
-                    retry_on_stale=True,
-                ).decode("utf-8")
-            except (HttpPoolError, OSError, TimeoutError, ValueError) as exc:
+                    timeout=self.timeout_secs,
+                )
+                resp.raise_for_status()
+                raw = resp.text
+            except (httpx.HTTPError, OSError) as exc:
                 raise JunoSkillMcpError(
                     f"Falha em lote `eth_call` para {self.rpc_url}: {exc}"
                 ) from exc
@@ -570,6 +630,7 @@ class JunoSkillMcpClient:
         chain_id: str = JUNO_MAINNET_CHAIN_ID,
         code_id: int = JUNO_SKILL_REGISTRY_CODE_ID,
         discovery_tool: str = DEFAULT_MCP_DISCOVERY_TOOL,
+        max_workers: int = 8,
     ) -> None:
         if chain_id != JUNO_MAINNET_CHAIN_ID:
             raise JunoSkillMcpError(
@@ -583,6 +644,8 @@ class JunoSkillMcpClient:
             raise JunoSkillMcpError(
                 f"codeId do skill-registry incompatível: esperado {JUNO_SKILL_REGISTRY_CODE_ID}, recebido {code_id!r}."
             )
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers <= 0:
+            raise JunoSkillMcpError(f"max_workers deve ser um inteiro positivo: {max_workers!r}")
 
         self.mcp_transport = mcp_transport
         self.evm_transport = evm_transport
@@ -593,6 +656,20 @@ class JunoSkillMcpClient:
         self.chain_id = chain_id
         self.code_id = code_id
         self.discovery_tool = discovery_tool
+        self.max_workers = max_workers
+
+    def close(self) -> None:
+        """Fecha transportes configurados que exponham o método `close()`."""
+        for transport in (self.mcp_transport, self.evm_transport):
+            close_fn = getattr(transport, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    def __enter__(self) -> JunoSkillMcpClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def discover_skills(
         self,
@@ -730,7 +807,6 @@ class JunoSkillMcpClient:
         records = self.discover_skills(contract_address=contract_address, limit=limit)
         if not records:
             return []
-
         verifications: dict[int, SkillPinVerification] = {}
         pending: list[tuple[int, JunoSkillRecord]] = []
         for idx, record in enumerate(records):
@@ -746,6 +822,7 @@ class JunoSkillMcpClient:
             else:
                 pending.append((idx, record))
 
+        batch_resolved = False
         if pending and isinstance(self.evm_transport, BatchEvmRpcTransport):
             batch_calls = [
                 (
@@ -766,12 +843,24 @@ class JunoSkillMcpClient:
                         skill_id=record.skill_id,
                         skill_hash=record.skill_hash,
                     )
-            else:
-                for idx, record in pending:
-                    verifications[idx] = self.verify_skill_pin(record.skill_id, record.skill_hash)
-        else:
-            for idx, record in pending:
+                batch_resolved = True
+
+        if pending and not batch_resolved:
+            if len(pending) == 1:
+                idx, record = pending[0]
                 verifications[idx] = self.verify_skill_pin(record.skill_id, record.skill_hash)
+            else:
+                worker_count = min(self.max_workers, len(pending))
+                with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                    pending_records = [record for _, record in pending]
+                    pending_results = list(
+                        executor.map(
+                            lambda rec: self.verify_skill_pin(rec.skill_id, rec.skill_hash),
+                            pending_records,
+                        )
+                    )
+                for (idx, _), verification in zip(pending, pending_results, strict=True):
+                    verifications[idx] = verification
 
         return [(record, verifications[idx]) for idx, record in enumerate(records)]
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -39,6 +38,10 @@ from .rpc import JsonRpcClient
 class ReceiptVerificationError(ValueError):
     """Erro levantado quando a verificação S3 de um recibo AGIEVM falha."""
 
+    def __init__(self, message: str, *, error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
 
 @dataclass(frozen=True)
 class ReceiptVerificationResult:
@@ -60,7 +63,10 @@ def extract_receipt_anchored_event(
     """Localiza e decodifica o evento `ReceiptAnchored` em um recibo de transação JSON-RPC."""
     status = tx_receipt.get("status")
     if status is not None and int(status, 16) != 1:
-        raise ReceiptVerificationError(f"Transação falhou on-chain (status={status!r})")
+        raise ReceiptVerificationError(
+            f"Transação falhou on-chain (status={status!r})",
+            error_code="TX_REVERTED",
+        )
 
     target_gate = gate_address.lower() if gate_address else None
     logs = tx_receipt.get("logs", [])
@@ -98,7 +104,10 @@ def verify_stage0_receipt(
     """Executa a verificação S3 completa: rederiva `chat_seed` e `model_id` e valida `replay()`."""
     tx_receipt = rpc_client.eth_get_transaction_receipt(tx_hash)
     if tx_receipt is None:
-        raise ReceiptVerificationError(f"Recibo de transação não encontrado para {tx_hash}")
+        raise ReceiptVerificationError(
+            f"Recibo de transação não encontrado para {tx_hash}",
+            error_code="RECEIPT_NOT_FOUND",
+        )
 
     event = extract_receipt_anchored_event(tx_receipt, gate_address=gate_address)
     resolved_gate = (gate_address or event.emitter or "").lower()
@@ -240,7 +249,10 @@ def extract_stage3_event(
     """Extrai `ActionReceiptV2Anchored` (V2, 15 campos), `ActionReceiptAnchored` (tipado, 11 campos) ou `ReceiptAnchored` (skill-bound, 10 campos)."""
     status = tx_receipt.get("status")
     if status is not None and int(status, 16) != 1:
-        raise ReceiptVerificationError(f"Transação falhou on-chain (status={status!r})")
+        raise ReceiptVerificationError(
+            f"Transação falhou on-chain (status={status!r})",
+            error_code="TX_REVERTED",
+        )
 
     target_gate = gate_address.lower() if gate_address else None
     logs = tx_receipt.get("logs", [])
@@ -303,14 +315,16 @@ def verify_stage1_receipts(
     )
     if not logs:
         raise ReceiptVerificationError(
-            f"Nenhum log ReceiptAnchored Stage 1 encontrado para {anchor_address}"
+            f"Nenhum log ReceiptAnchored Stage 1 encontrado para {anchor_address}",
+            error_code="RECEIPT_NOT_FOUND",
         )
 
     events = tuple(decode_wormgraph_receipt_log(log) for log in logs)
     ok_chain, chain_errors = verify_wormgraph_receipt_chain(events)
     if not ok_chain:
         raise ReceiptVerificationError(
-            "Falha na cadeia Stage 1 WormGraphReceiptAnchor: " + "; ".join(chain_errors)
+            "Falha na cadeia Stage 1 WormGraphReceiptAnchor: " + "; ".join(chain_errors),
+            error_code="MMR_PROOF_INVALID",
         )
 
     latest = events[-1]
@@ -388,7 +402,10 @@ def verify_stage3_receipt(
 
     tx_receipt = rpc_client.eth_get_transaction_receipt(tx_hash)
     if tx_receipt is None:
-        raise ReceiptVerificationError(f"Recibo de transação não encontrado para {tx_hash}")
+        raise ReceiptVerificationError(
+            f"Recibo de transação não encontrado para {tx_hash}",
+            error_code="RECEIPT_NOT_FOUND",
+        )
 
     variant, event = extract_stage3_event(tx_receipt, gate_address=gate_address)
     resolved_gate = (gate_address or event.emitter or "").lower()
@@ -480,9 +497,6 @@ def verify_stage3_receipt(
             skill_hash=event.skill_hash,
             proof_scheme_id=event.proof_scheme_id,
             proof_digest=event.proof_digest,
-            plan_id=event.plan_id,
-            step_index=event.step_index,
-            parent_receipt_hash=event.parent_receipt_hash,
             constitutional_root=event.constitutional_root,
             quorum_digest=event.quorum_digest,
         )
@@ -594,56 +608,13 @@ def verify_stage3_receipt(
     )
 
 
-def verify_htn_causal_chain(
-    events: Sequence[ActionReceiptV2AnchoredEvent],
-    *,
-    expected_plan_id: bytes | str | None = None,
-) -> tuple[bool, list[str]]:
-    """Reconstrói e valida a cadeia causal HTN (`parentReceiptHash`, `planId`, `stepIndex`) sem importar `arkhe-runtime`."""
-    errors: list[str] = []
-    if not events:
-        return False, ["cadeia HTN vazia"]
-
-    zero_bytes32 = b"\x00" * 32
-    target_plan = (
-        hex_to_bytes(expected_plan_id, expected_len=32)
-        if expected_plan_id is not None
-        else events[0].plan_id
-    )
-    if target_plan == zero_bytes32:
-        errors.append("plan_id nulo no passo inicial da cadeia HTN")
-
-    prev_receipt_hash = zero_bytes32
-    prev_step_index: int | None = None
-    for idx, event in enumerate(events):
-        if event.plan_id != target_plan:
-            errors.append(
-                f"passo {idx}: divergência em plan_id "
-                f"(esperado {bytes_to_hex(target_plan)}, obtido {bytes_to_hex(event.plan_id)})"
-            )
-        if prev_step_index is not None and event.step_index <= prev_step_index:
-            errors.append(
-                f"passo {idx}: step_index não estritamente crescente "
-                f"({event.step_index} <= {prev_step_index})"
-            )
-        if event.parent_receipt_hash != prev_receipt_hash:
-            errors.append(
-                f"passo {idx}: parent_receipt_hash diverge "
-                f"(esperado {bytes_to_hex(prev_receipt_hash)}, "
-                f"obtido {bytes_to_hex(event.parent_receipt_hash)})"
-            )
-        prev_receipt_hash = event.receipt_hash
-        prev_step_index = event.step_index
-
-    return len(errors) == 0, errors
-
-
 def verify_offline_mmr_bundle(bundle: dict[str, Any]) -> OfflineMmrVerificationResult:
     """Verifica offline um bundle de recibo `ActionGate` + prova de inclusão AKG-MMR-v2."""
     ok, errors = verify_anchored_receipt_bundle(bundle)
     if not ok:
         raise ReceiptVerificationError(
-            "Falha na verificação offline AKG-MMR-v2: " + "; ".join(errors)
+            "Falha na verificação offline AKG-MMR-v2: " + "; ".join(errors),
+            error_code="MMR_PROOF_INVALID",
         )
     return OfflineMmrVerificationResult(
         verified=True,

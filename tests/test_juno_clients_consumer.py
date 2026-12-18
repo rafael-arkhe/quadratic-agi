@@ -12,12 +12,14 @@ import hashlib
 import inspect
 import json
 import threading
+import time
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import arkhe_juno_relayer as pkg
+import httpx
 import pytest
 from arkhe_juno_relayer import (
     EXPECTED_ABI_SCHEMA_VERSION,
@@ -42,6 +44,7 @@ from arkhe_juno_relayer import (
     Uni7QueryError,
     Uni7ReadOnlyClient,
     Uni7ScopeError,
+    UrllibUni7HttpTransport,
     compute_effective_trust_fp,
     compute_skill_hash,
     compute_skill_id,
@@ -715,42 +718,41 @@ def test_uni7_telemetry_uses_code_id_cache_and_bounds_get_count(
             timeout_secs=5.0,
             verification_cache_ttl_secs=300.0,
         )
-        client = Uni7ReadOnlyClient(cfg)
-
-        # 1ª chamada (cache frio): 1 node_info + 2 contract_info + 2 smart = 5 GETs.
-        tel_1 = client.read_agent_telemetry(
-            "agent-alpha",
-            "prop-42",
-            now_secs=1_700_000_000,
-        )
-        assert tel_1.agent.trust_score == 900_000
-        assert tel_1.escrow.escrow_amount == 500_000
-        assert len(requested_paths) == 5
-
-        # 2ª chamada (cache quente): apenas 2 smart queries concorrentes (0 node_info, 0 contract_info).
-        clock[0] += 10.0
-        tel_2 = client.read_agent_telemetry(
-            "agent-alpha",
-            "prop-42",
-            now_secs=1_700_000_000,
-        )
-        assert tel_2.agent.trust_score == 900_000
-        assert len(requested_paths) == 7
-        assert sum("/node_info" in p for p in requested_paths) == 1
-        assert (
-            sum(
-                p.endswith(AGENT_REGISTRY_ADDR) or p.endswith(TASK_ESCROW_ADDR)
-                for p in requested_paths
+        with Uni7ReadOnlyClient(cfg) as client:
+            # 1ª chamada (cache frio): 1 node_info + 2 contract_info + 2 smart = 5 GETs.
+            tel_1 = client.read_agent_telemetry(
+                "agent-alpha",
+                "prop-42",
+                now_secs=1_700_000_000,
             )
-            == 2
-        )
-        assert accepted_connections < len(requested_paths)
+            assert tel_1.agent.trust_score == 900_000
+            assert tel_1.escrow.escrow_amount == 500_000
+            assert len(requested_paths) == 5
 
-        # Expiração de TTL deve revalidar node_info e contract_info (+5 GETs -> 12 total).
-        clock[0] += 301.0
-        client.read_agent_telemetry("agent-alpha", "prop-42", now_secs=1_700_000_000)
-        assert len(requested_paths) == 12
-        assert sum("/node_info" in p for p in requested_paths) == 2
+            # 2ª chamada (cache quente): apenas 2 smart queries concorrentes (0 node_info, 0 contract_info).
+            clock[0] += 10.0
+            tel_2 = client.read_agent_telemetry(
+                "agent-alpha",
+                "prop-42",
+                now_secs=1_700_000_000,
+            )
+            assert tel_2.agent.trust_score == 900_000
+            assert len(requested_paths) == 7
+            assert sum("/node_info" in p for p in requested_paths) == 1
+            assert (
+                sum(
+                    p.endswith(AGENT_REGISTRY_ADDR) or p.endswith(TASK_ESCROW_ADDR)
+                    for p in requested_paths
+                )
+                == 2
+            )
+            assert accepted_connections < len(requested_paths)
+
+            # Expiração de TTL deve revalidar node_info e contract_info (+5 GETs -> 12 total).
+            clock[0] += 301.0
+            client.read_agent_telemetry("agent-alpha", "prop-42", now_secs=1_700_000_000)
+            assert len(requested_paths) == 12
+            assert sum("/node_info" in p for p in requested_paths) == 2
 
         # TTL == 0 desabilita o cache e exige revalidação a cada consulta (3 GETs por chamada).
         no_cache_cfg = Uni7ClientConfig(
@@ -760,16 +762,12 @@ def test_uni7_telemetry_uses_code_id_cache_and_bounds_get_count(
             rest_endpoint=f"http://127.0.0.1:{port}",
             verification_cache_ttl_secs=0.0,
         )
-        no_cache_client = Uni7ReadOnlyClient(no_cache_cfg)
-        before_no_cache = len(requested_paths)
-        no_cache_client.read_agent_trust("agent-alpha")
-        no_cache_client.read_agent_trust("agent-alpha")
-        assert len(requested_paths) - before_no_cache == 6
+        with Uni7ReadOnlyClient(no_cache_cfg) as no_cache_client:
+            before_no_cache = len(requested_paths)
+            no_cache_client.read_agent_trust("agent-alpha")
+            no_cache_client.read_agent_trust("agent-alpha")
+            assert len(requested_paths) - before_no_cache == 6
     finally:
-        if hasattr(client._transport, "_http_pool"):
-            client._transport._http_pool.close()
-        if "no_cache_client" in locals() and hasattr(no_cache_client._transport, "_http_pool"):
-            no_cache_client._transport._http_pool.close()
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
@@ -832,7 +830,6 @@ def test_juno_skill_mcp_batches_eth_calls() -> None:
 
     post_batch_sizes: list[int] = []
     accepted_connections = 0
-    close_after_next = [False]
 
     class _KeepAliveRpcServer(HTTPServer):
         def get_request(self) -> tuple[Any, Any]:
@@ -869,9 +866,6 @@ def test_juno_skill_mcp_batches_eth_calls() -> None:
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
-            if close_after_next[0]:
-                # Fecha o socket sem header Connection: close para simular queda silenciosa keep-alive.
-                self.close_connection = True
             self.end_headers()
             self.wfile.write(body)
 
@@ -890,48 +884,249 @@ def test_juno_skill_mcp_batches_eth_calls() -> None:
                 "skills": skills,
             }
         )
-        evm_transport = HttpEvmRpcTransport(f"http://127.0.0.1:{port}", timeout_secs=5.0)
-        client = JunoSkillMcpClient(
-            mcp_transport=mcp_transport,
-            evm_transport=evm_transport,
-            registry_address=REGISTRY_ADDR,
-            abi=AEGIS_ABI_PATH,
-        )
+        with HttpEvmRpcTransport(f"http://127.0.0.1:{port}", timeout_secs=5.0) as evm_transport:
+            client = JunoSkillMcpClient(
+                mcp_transport=mcp_transport,
+                evm_transport=evm_transport,
+                registry_address=REGISTRY_ADDR,
+                abi=AEGIS_ABI_PATH,
+            )
 
-        results = client.discover_and_verify_skills(limit=50)
-        assert len(results) == 30
-        # 28 chamadas on-chain fatiadas em lotes de 25 -> exatamente 2 POSTs [25, 3].
-        assert post_batch_sizes == [25, 3]
-        assert accepted_connections == 1
+            results = client.discover_and_verify_skills(limit=50)
+            assert len(results) == 30
+            # 28 chamadas on-chain fatiadas em lotes de 25 -> exatamente 2 POSTs [25, 3].
+            assert post_batch_sizes == [25, 3]
+            assert accepted_connections == 1
 
-        for idx in range(27):
-            assert results[idx][1].allowed is True
-            assert results[idx][1].reason_code == "APPROVED"
-        assert results[27][1].allowed is False
-        assert results[27][1].reason_code == "REJECTED_REVOKED_SKILL"
-        assert results[28][1].allowed is False
-        assert results[28][1].reason_code == "REJECTED_SKILL_HASH_MISMATCH"
-        assert results[29][1].allowed is False
-        assert results[29][1].reason_code == "REJECTED_SKILL_HASH_MISMATCH"
-
-        # Simula socket keep-alive encerrado pelo servidor e valida reconexão única transparente.
-        close_after_next[0] = True
-        first_calldata = aegis_abi.encode_verify_skill(
-            results[0][0].skill_id, results[0][0].skill_hash
-        )
-        assert (
-            evm_transport.eth_call(REGISTRY_ADDR, first_calldata)
-            == calldata_responses[first_calldata]
-        )
-        close_after_next[0] = False
-        assert (
-            evm_transport.eth_call(REGISTRY_ADDR, first_calldata)
-            == calldata_responses[first_calldata]
-        )
-        assert accepted_connections == 2
+            for idx in range(27):
+                assert results[idx][1].allowed is True
+                assert results[idx][1].reason_code == "APPROVED"
+            assert results[27][1].allowed is False
+            assert results[27][1].reason_code == "REJECTED_REVOKED_SKILL"
+            assert results[28][1].allowed is False
+            assert results[28][1].reason_code == "REJECTED_SKILL_HASH_MISMATCH"
+            assert results[29][1].allowed is False
+            assert results[29][1].reason_code == "REJECTED_SKILL_HASH_MISMATCH"
     finally:
-        if "evm_transport" in locals():
-            evm_transport._http_pool.close()
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_uni7_telemetry_uses_code_id_cache_and_runs_concurrently() -> None:
+    """Valida cache TTL de `node_info`/`contract_info`, execução concorrente de smart queries e mapeamento `httpx`."""
+    routes: dict[str, Mapping[str, Any]] = {
+        "/cosmos/base/tendermint/v1beta1/node_info": {
+            "default_node_info": {"network": PINNED_JUNO_CHAIN_ID}
+        },
+        f"/cosmwasm/wasm/v1/contract/{AGENT_REGISTRY_ADDR}/smart/": {
+            "data": {
+                "agent": {
+                    "agent_id": "agent-alpha",
+                    "trust_score": 900_000,
+                    "last_updated_at": 1_700_000_000,
+                    "active": True,
+                    "revoked": False,
+                }
+            }
+        },
+        f"/cosmwasm/wasm/v1/contract/{AGENT_REGISTRY_ADDR}": {
+            "contract_info": {"code_id": str(PINNED_AGENT_REGISTRY_CODE_ID)}
+        },
+        f"/cosmwasm/wasm/v1/contract/{TASK_ESCROW_ADDR}/smart/": {
+            "data": {
+                "agent_id": "agent-alpha",
+                "proposal_id": "prop-42",
+                "escrow_amount": 500_000,
+                "disputed": False,
+                "slashed": False,
+                "active": True,
+            }
+        },
+        f"/cosmwasm/wasm/v1/contract/{TASK_ESCROW_ADDR}": {"contract_info": {"code_id": "70"}},
+    }
+
+    lock = threading.Lock()
+    smart_barrier = threading.Barrier(2, timeout=2.0)
+    counts = {"node_info": 0, "agent_contract": 0, "escrow_contract": 0, "smart": 0}
+
+    class _ConcurrentUni7Transport:
+        def get_json(self, url: str, timeout_secs: float) -> Mapping[str, Any]:
+            _ = timeout_secs
+            if "/smart/" in url:
+                # Barreira exige execução concorrente das duas smart queries em read_agent_telemetry.
+                smart_barrier.wait()
+                with lock:
+                    counts["smart"] += 1
+            elif url.endswith("/cosmos/base/tendermint/v1beta1/node_info"):
+                with lock:
+                    counts["node_info"] += 1
+            elif url.endswith(f"/cosmwasm/wasm/v1/contract/{AGENT_REGISTRY_ADDR}"):
+                with lock:
+                    counts["agent_contract"] += 1
+            elif url.endswith(f"/cosmwasm/wasm/v1/contract/{TASK_ESCROW_ADDR}"):
+                with lock:
+                    counts["escrow_contract"] += 1
+
+            for suffix, payload in routes.items():
+                if url.endswith(suffix) or suffix in url:
+                    return payload
+            raise Uni7QueryError(f"Rota não configurada: {url}")
+
+    cfg = Uni7ClientConfig(
+        agent_registry_address=AGENT_REGISTRY_ADDR,
+        task_ledger_escrow_address=TASK_ESCROW_ADDR,
+        task_ledger_escrow_code_id=70,
+        verification_cache_ttl_secs=300.0,
+    )
+    client = Uni7ReadOnlyClient(cfg, transport=_ConcurrentUni7Transport())
+
+    t1 = client.read_agent_telemetry(
+        "agent-alpha",
+        "prop-42",
+        lambda_per_day=50_000,
+        now_secs=1_700_000_000 + (2 * 86_400),
+    )
+    t2 = client.read_agent_telemetry(
+        "agent-alpha",
+        "prop-42",
+        lambda_per_day=50_000,
+        now_secs=1_700_000_000 + (2 * 86_400),
+    )
+
+    assert t1.effective_trust_score == t2.effective_trust_score
+    assert t1.escrow.escrow_amount == 500_000
+    assert counts["node_info"] == 1
+    assert counts["agent_contract"] == 1
+    assert counts["escrow_contract"] == 1
+    assert counts["smart"] == 4
+
+    # TTL zero desabilita cache e força nova verificação em chamadas subsequentes.
+    no_cache_cfg = Uni7ClientConfig(
+        agent_registry_address=AGENT_REGISTRY_ADDR,
+        task_ledger_escrow_address=TASK_ESCROW_ADDR,
+        task_ledger_escrow_code_id=70,
+        verification_cache_ttl_secs=0.0,
+    )
+    no_cache_stub = _StubUni7Transport(routes)
+    no_cache_client = Uni7ReadOnlyClient(no_cache_cfg, transport=no_cache_stub)
+    no_cache_client.verify_agent_registry_code_id()
+    no_cache_client.verify_agent_registry_code_id()
+    assert sum(1 for u in no_cache_stub.urls if u.endswith("/node_info")) == 2
+    assert sum(1 for u in no_cache_stub.urls if u.endswith(f"/{AGENT_REGISTRY_ADDR}")) == 2
+
+    # Valida transporte real baseado em httpx.Client e mapeamento fail-closed de httpx.HTTPError.
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/fail"):
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(200, json={"default_node_info": {"network": PINNED_JUNO_CHAIN_ID}})
+
+    with httpx.Client(transport=httpx.MockTransport(_mock_handler)) as mock_http:
+        with UrllibUni7HttpTransport(client=mock_http) as pooled_transport:
+            ok_payload = pooled_transport.get_json(
+                "https://lcd.uni.junonetwork.io/cosmos/base/tendermint/v1beta1/node_info",
+                timeout_secs=2.0,
+            )
+            assert ok_payload["default_node_info"]["network"] == PINNED_JUNO_CHAIN_ID
+            with pytest.raises(Uni7QueryError, match="Falha ao consultar endpoint REST uni-7"):
+                pooled_transport.get_json(
+                    "https://lcd.uni.junonetwork.io/fail",
+                    timeout_secs=2.0,
+                )
+
+
+def test_juno_skill_mcp_verifies_skills_concurrently() -> None:
+    """Garante verificação concorrente limitada de pins de skills preservando a ordem de entrada."""
+    skill_specs = [
+        ("arkhe.s1", {"name": "arkhe.s1", "v": 1}, True, "APPROVED"),
+        ("arkhe.s2", {"name": "arkhe.s2", "v": 2}, False, "REJECTED_REVOKED_SKILL"),
+        ("arkhe.s3", {"name": "arkhe.s3", "v": 3}, True, "APPROVED"),
+        ("arkhe.s4", {"name": "arkhe.s4", "v": 4}, False, "REJECTED_UNPINNED_SKILL"),
+    ]
+    aegis_abi = load_pinned_skill_registry_abi(AEGIS_ABI_PATH)
+    calldata_to_response: dict[str, str] = {}
+    skills_payload: list[dict[str, Any]] = []
+    for name, payload, allowed, reason in skill_specs:
+        skill_id = compute_skill_id(name)
+        skill_hash = compute_skill_hash(payload)
+        calldata = aegis_abi.encode_verify_skill(skill_id, skill_hash)
+        calldata_to_response[calldata] = _encode_verify_skill_return(allowed, reason)
+        skills_payload.append(
+            {
+                "name": name,
+                "version": "1.0.0",
+                "payload": payload,
+                "skill_hash": skill_hash,
+            }
+        )
+
+    mcp_transport = _StubMcpTransport(
+        {
+            "chain_id": JUNO_MAINNET_CHAIN_ID,
+            "code_id": JUNO_SKILL_REGISTRY_CODE_ID,
+            "skills": skills_payload,
+        }
+    )
+
+    lock = threading.Lock()
+    barrier = threading.Barrier(3, timeout=2.0)
+    entered_barrier = 0
+    in_flight = 0
+    max_in_flight = 0
+
+    class _ConcurrentEvmTransport:
+        def eth_call(self, to: str, data: str) -> str:
+            nonlocal entered_barrier, in_flight, max_in_flight
+            assert to == REGISTRY_ADDR
+            with lock:
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                should_wait = entered_barrier < 3
+                if should_wait:
+                    entered_barrier += 1
+            try:
+                if should_wait:
+                    # Falha com BrokenBarrierError se discover_and_verify_skills rodar sequencialmente.
+                    barrier.wait()
+                else:
+                    time.sleep(0.01)
+                return calldata_to_response[data]
+            finally:
+                with lock:
+                    in_flight -= 1
+
+    with JunoSkillMcpClient(
+        mcp_transport=mcp_transport,
+        evm_transport=_ConcurrentEvmTransport(),
+        registry_address=REGISTRY_ADDR,
+        abi=AEGIS_ABI_PATH,
+        max_workers=3,
+    ) as client:
+        results = client.discover_and_verify_skills()
+
+    assert max_in_flight == 3
+    assert [record.skill_name for record, _ in results] == [s[0] for s in skill_specs]
+    assert [(ver.allowed, ver.reason_code) for _, ver in results] == [
+        (s[2], s[3]) for s in skill_specs
+    ]
+
+    # Valida HttpEvmRpcTransport com httpx.Client e mapeamento fail-closed de httpx.HTTPError.
+    def _rpc_mock(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/err"):
+            raise httpx.ReadTimeout("rpc timeout", request=request)
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": _encode_verify_skill_return(True, "APPROVED"),
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(_rpc_mock)) as mock_http:
+        with HttpEvmRpcTransport("https://rpc.example.invalid/ok", client=mock_http) as rpc_ok:
+            raw = rpc_ok.eth_call(REGISTRY_ADDR, "0x1234")
+            assert raw == _encode_verify_skill_return(True, "APPROVED")
+        with HttpEvmRpcTransport("https://rpc.example.invalid/err", client=mock_http) as rpc_err:
+            with pytest.raises(JunoSkillMcpError, match="Falha em `eth_call`"):
+                rpc_err.eth_call(REGISTRY_ADDR, "0x1234")

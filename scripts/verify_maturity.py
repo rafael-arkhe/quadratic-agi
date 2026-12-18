@@ -12,7 +12,9 @@ import sys
 import tomllib
 from pathlib import Path
 
-ROW_RE = re.compile(r"^\|\s*`([^`]+)`\s*\|\s*([A-Z/]+)\s*\|")
+ROW_RE = re.compile(
+    r"^\|\s*`(?P<component>[^`]+)`\s*\|\s*(?P<state_quote>`?)(?P<state>[A-Z/]+)(?P=state_quote)\s*\|"
+)
 
 
 def parse_maturity_table(maturity_path: Path) -> list[tuple[str, str]]:
@@ -21,7 +23,7 @@ def parse_maturity_table(maturity_path: Path) -> list[tuple[str, str]]:
     for line in maturity_path.read_text(encoding="utf-8").splitlines():
         match = ROW_RE.match(line.strip())
         if match:
-            claims.append((match.group(1).strip(), match.group(2).strip()))
+            claims.append((match.group("component").strip(), match.group("state").strip()))
     return claims
 
 
