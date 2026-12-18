@@ -12,7 +12,12 @@ from .core import (
     N1AdaptiveOrchestrator,
     N1TicketRequest,
 )
-from .simulation import Stage2SimulationResult, run_stage2_simulation
+from .simulation import (
+    Stage2SimulationResult,
+    run_anti_mimicry_negative_control,
+    run_reactive_baseline_simulation,
+    run_stage2_simulation,
+)
 
 __all__ = [
     "AdaptiveMode",
@@ -20,5 +25,7 @@ __all__ = [
     "N1AdaptiveOrchestrator",
     "N1TicketRequest",
     "Stage2SimulationResult",
+    "run_anti_mimicry_negative_control",
+    "run_reactive_baseline_simulation",
     "run_stage2_simulation",
 ]
