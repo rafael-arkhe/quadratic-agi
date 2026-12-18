@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sys
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,9 +25,18 @@ from agi_n1_stages.abi_client import AgiN1ABIRegistry  # noqa: E402
 from agi_n1_stages.compliance import validate_m6_compliance  # noqa: E402
 from agi_n1_stages.safety import detect_raw_pii  # noqa: E402
 from agi_n1_stages.telemetry import (  # noqa: E402
+    CALIBRATION_STATUS_APPROVED,
+    CALIBRATION_STATUS_REJECTED,
+    DEFAULT_CALIBRATION_BINS,
+    DEFAULT_MAX_BRIER,
+    DEFAULT_MAX_ECE,
+    DEFAULT_MIN_REACTIVE_DELTA,
     MAX_ESCALATION_RATE_PCT,
     MIN_AHT_REDUCTION_PCT,
+    MIN_CALIBRATION_SEEDS,
     MIN_ESCALATION_RATE_PCT,
+    CalibrationEpisodeRecord,
+    CalibrationVerdict,
 )
 
 # Resolve o núcleo canônico stdlib puro `agievm_verifier` fora da árvore `agi_core.copilot`.
@@ -681,6 +692,266 @@ def _verify_stage1_mmr(episodes: list[dict[str, Any]]) -> list[str]:
     return errors
 
 
+def _normalize_calibration_episode(
+    raw: Mapping[str, Any] | CalibrationEpisodeRecord,
+    *,
+    cohort_label: str,
+    index: int,
+) -> tuple[int, float, float]:
+    """Extrai e valida `(seed, predicted_confidence, observed_y)` em modo estritamente fail-closed."""
+    data: Mapping[str, Any] = raw.to_dict() if isinstance(raw, CalibrationEpisodeRecord) else raw
+    if not isinstance(data, Mapping):
+        raise ValueError(f"{cohort_label}[{index}]: episódio inválido (esperado mapeamento)")
+
+    seed = data.get("seed")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(
+            f"{cohort_label}[{index}]: campo 'seed' inteiro obrigatório ausente/inválido"
+        )
+
+    conf = data.get("predicted_confidence")
+    if isinstance(conf, bool) or not isinstance(conf, (int, float)):
+        raise ValueError(
+            f"{cohort_label}[{index}]: campo 'predicted_confidence' numérico obrigatório inválido"
+        )
+    conf_f = float(conf)
+    if not math.isfinite(conf_f) or not (0.0 <= conf_f <= 1.0):
+        raise ValueError(
+            f"{cohort_label}[{index}]: predicted_confidence fora de [0.0, 1.0]: {conf_f!r}"
+        )
+
+    observed = data.get("observed_correct")
+    if not isinstance(observed, bool):
+        raise ValueError(
+            f"{cohort_label}[{index}]: campo booleano 'observed_correct' obrigatório ausente/inválido"
+        )
+
+    receipt_hash = data.get("receipt_hash")
+    if not isinstance(receipt_hash, str) or not receipt_hash.strip():
+        raise ValueError(f"{cohort_label}[{index}]: campo 'receipt_hash' obrigatório ausente")
+
+    return seed, conf_f, 1.0 if observed else 0.0
+
+
+def _compute_ece_and_brier(
+    samples: Sequence[tuple[float, float]],
+    num_bins: int,
+) -> tuple[float, float]:
+    """Calcula Expected Calibration Error (ECE) e Brier score diretamente das amostras."""
+    n = len(samples)
+    if n == 0:
+        return 1.0, 1.0
+
+    brier = sum((conf - y) ** 2 for conf, y in samples) / n
+    bins: list[list[tuple[float, float]]] = [[] for _ in range(num_bins)]
+    for conf, y in samples:
+        bin_idx = min(int(conf * num_bins), num_bins - 1)
+        bins[bin_idx].append((conf, y))
+
+    ece = 0.0
+    for bucket in bins:
+        if not bucket:
+            continue
+        avg_conf = sum(c for c, _ in bucket) / len(bucket)
+        avg_acc = sum(y for _, y in bucket) / len(bucket)
+        ece += (len(bucket) / n) * abs(avg_acc - avg_conf)
+
+    return round(ece, 6), round(brier, 6)
+
+
+def _compute_error_uncertainty_correlation(samples: Sequence[tuple[float, float]]) -> float:
+    """Calcula correlação de Pearson entre incerteza predita (1 - p) e erro observado (1 - y)."""
+    n = len(samples)
+    if n < 2:
+        return 0.0
+    uncertainties = [1.0 - conf for conf, _ in samples]
+    errors = [1.0 - y for _, y in samples]
+    mean_u = sum(uncertainties) / n
+    mean_e = sum(errors) / n
+    cov = sum((u - mean_u) * (e - mean_e) for u, e in zip(uncertainties, errors, strict=True))
+    var_u = sum((u - mean_u) ** 2 for u in uncertainties)
+    var_e = sum((e - mean_e) ** 2 for e in errors)
+    denom = math.sqrt(var_u * var_e)
+    if denom == 0.0:
+        return 0.0
+    return round(cov / denom, 6)
+
+
+def _fail_closed_calibration_verdict(
+    errors: Sequence[str],
+    *,
+    ece: float = 1.0,
+    brier_score: float = 1.0,
+    baseline_ece: float = 1.0,
+    baseline_brier_score: float = 1.0,
+    reactive_delta: float = 0.0,
+    seed_count: int = 0,
+    per_seed_deltas: dict[int, float] | None = None,
+    error_uncertainty_correlation: float = 0.0,
+) -> CalibrationVerdict:
+    assert_copilot_not_loaded()
+    return CalibrationVerdict(
+        passed=False,
+        decision_code=CALIBRATION_STATUS_REJECTED,
+        ece=ece,
+        brier_score=brier_score,
+        baseline_ece=baseline_ece,
+        baseline_brier_score=baseline_brier_score,
+        reactive_delta=reactive_delta,
+        seed_count=seed_count,
+        per_seed_deltas=dict(per_seed_deltas or {}),
+        error_uncertainty_correlation=error_uncertainty_correlation,
+        copilot_isolated="agi_core.copilot" not in sys.modules,
+        errors=tuple(errors),
+    )
+
+
+def verify_stage2_calibration_report(
+    episodes: Sequence[Mapping[str, Any] | CalibrationEpisodeRecord],
+    baseline_episodes: Sequence[Mapping[str, Any] | CalibrationEpisodeRecord],
+    max_ece: float = DEFAULT_MAX_ECE,
+    max_brier: float = DEFAULT_MAX_BRIER,
+    min_delta: float = DEFAULT_MIN_REACTIVE_DELTA,
+    *,
+    num_bins: int = DEFAULT_CALIBRATION_BINS,
+    min_seeds: int = MIN_CALIBRATION_SEEDS,
+) -> CalibrationVerdict:
+    """Re-deriva independentemente ECE, Brier e separação multi-seed em modo fail-closed.
+
+    Ignora qualquer métrica auto-relatada nos episódios e exige aprovação simultânea de:
+    - calibração epistêmica (`ece <= max_ece` e `brier_score <= max_brier`),
+    - superioridade consistente sobre o baseline reativo em pelo menos `min_seeds` seeds
+      (`reactive_delta >= min_delta`, ganho positivo em todas as seeds e separação estatística).
+    """
+    assert_copilot_not_loaded()
+
+    threshold_errors: list[str] = []
+    if not math.isfinite(max_ece) or max_ece < 0.0:
+        threshold_errors.append(f"Estágio 2 (ACAL): max_ece inválido ({max_ece!r})")
+    if not math.isfinite(max_brier) or max_brier < 0.0:
+        threshold_errors.append(f"Estágio 2 (ACAL): max_brier inválido ({max_brier!r})")
+    if not math.isfinite(min_delta) or min_delta <= 0.0:
+        threshold_errors.append(f"Estágio 2 (ACAL): min_delta inválido ({min_delta!r})")
+    if isinstance(num_bins, bool) or not isinstance(num_bins, int) or num_bins < 1:
+        threshold_errors.append(f"Estágio 2 (ACAL): num_bins inválido ({num_bins!r})")
+    if isinstance(min_seeds, bool) or not isinstance(min_seeds, int) or min_seeds < 1:
+        threshold_errors.append(f"Estágio 2 (ACAL): min_seeds inválido ({min_seeds!r})")
+    if threshold_errors:
+        return _fail_closed_calibration_verdict(threshold_errors)
+
+    if not episodes:
+        return _fail_closed_calibration_verdict(
+            ["Estágio 2 (ACAL): lista de episódios adaptativos vazia"]
+        )
+    if not baseline_episodes:
+        return _fail_closed_calibration_verdict(
+            ["Estágio 2 (ACAL): lista de episódios de baseline reativo vazia"]
+        )
+
+    adaptive_by_seed: dict[int, list[tuple[float, float]]] = {}
+    baseline_by_seed: dict[int, list[tuple[float, float]]] = {}
+    parse_errors: list[str] = []
+
+    for idx, ep in enumerate(episodes):
+        try:
+            seed, conf, y = _normalize_calibration_episode(ep, cohort_label="episodes", index=idx)
+            adaptive_by_seed.setdefault(seed, []).append((conf, y))
+        except ValueError as exc:
+            parse_errors.append(f"Estágio 2 (ACAL): {exc}")
+
+    for idx, ep in enumerate(baseline_episodes):
+        try:
+            seed, conf, y = _normalize_calibration_episode(
+                ep, cohort_label="baseline_episodes", index=idx
+            )
+            baseline_by_seed.setdefault(seed, []).append((conf, y))
+        except ValueError as exc:
+            parse_errors.append(f"Estágio 2 (ACAL): {exc}")
+
+    if parse_errors:
+        return _fail_closed_calibration_verdict(parse_errors)
+
+    matched_seeds = sorted(set(adaptive_by_seed.keys()) & set(baseline_by_seed.keys()))
+    if len(matched_seeds) < min_seeds:
+        return _fail_closed_calibration_verdict(
+            [
+                f"Estágio 2 (ACAL): seeds pareadas insuficientes "
+                f"(obtidas={len(matched_seeds)}, mínimo={min_seeds})"
+            ],
+            seed_count=len(matched_seeds),
+        )
+
+    matched_adaptive: list[tuple[float, float]] = []
+    matched_baseline: list[tuple[float, float]] = []
+    per_seed_deltas: dict[int, float] = {}
+
+    for seed in matched_seeds:
+        adapt_samples = adaptive_by_seed[seed]
+        base_samples = baseline_by_seed[seed]
+        matched_adaptive.extend(adapt_samples)
+        matched_baseline.extend(base_samples)
+        _, adapt_brier_s = _compute_ece_and_brier(adapt_samples, num_bins)
+        _, base_brier_s = _compute_ece_and_brier(base_samples, num_bins)
+        per_seed_deltas[seed] = round(base_brier_s - adapt_brier_s, 6)
+
+    ece, brier_score = _compute_ece_and_brier(matched_adaptive, num_bins)
+    baseline_ece, baseline_brier_score = _compute_ece_and_brier(matched_baseline, num_bins)
+    reactive_delta = round(baseline_brier_score - brier_score, 6)
+    err_unc_corr = _compute_error_uncertainty_correlation(matched_adaptive)
+
+    errors: list[str] = []
+    if ece > max_ece:
+        errors.append(
+            f"Estágio 2 (ACAL): ECE re-derivado acima do teto "
+            f"(ece={ece:.6f} > max_ece={max_ece:.6f})"
+        )
+    if brier_score > max_brier:
+        errors.append(
+            f"Estágio 2 (ACAL): Brier score re-derivado acima do teto "
+            f"(brier_score={brier_score:.6f} > max_brier={max_brier:.6f})"
+        )
+    if reactive_delta < min_delta:
+        errors.append(
+            f"Estágio 2 (ACAL): ganho contra baseline reativo insuficiente "
+            f"(reactive_delta={reactive_delta:.6f} < min_delta={min_delta:.6f})"
+        )
+
+    non_positive_seeds = [s for s, d in per_seed_deltas.items() if d <= 0.0]
+    if non_positive_seeds:
+        errors.append(
+            f"Estágio 2 (ACAL): lote empatou ou perdeu para o baseline reativo nas seeds "
+            f"{non_positive_seeds}"
+        )
+
+    deltas = list(per_seed_deltas.values())
+    if len(deltas) >= 2:
+        mean_delta = sum(deltas) / len(deltas)
+        variance = sum((d - mean_delta) ** 2 for d in deltas) / (len(deltas) - 1)
+        std_error = math.sqrt(variance) / math.sqrt(len(deltas))
+        if std_error > 0.0 and (mean_delta / std_error) < 2.0:
+            errors.append(
+                f"Estágio 2 (ACAL): separação estatística multi-seed insuficiente contra baseline "
+                f"reativo (t={mean_delta / std_error:.3f} < 2.000)"
+            )
+
+    assert_copilot_not_loaded()
+    passed = not errors
+    return CalibrationVerdict(
+        passed=passed,
+        decision_code=CALIBRATION_STATUS_APPROVED if passed else CALIBRATION_STATUS_REJECTED,
+        ece=ece,
+        brier_score=brier_score,
+        baseline_ece=baseline_ece,
+        baseline_brier_score=baseline_brier_score,
+        reactive_delta=reactive_delta,
+        seed_count=len(matched_seeds),
+        per_seed_deltas=per_seed_deltas,
+        error_uncertainty_correlation=err_unc_corr,
+        copilot_isolated="agi_core.copilot" not in sys.modules,
+        errors=tuple(errors),
+    )
+
+
 def _verify_stage2_bundle(stage2_bundle: dict[str, Any]) -> list[str]:
     """Re-deriva modos adaptativos, taxa de escalonamento (15%–30%) e redução de AHT (>= 30%)."""
     errors: list[str] = []
@@ -722,6 +993,18 @@ def _verify_stage2_bundle(stage2_bundle: dict[str, Any]) -> list[str]:
         aht_red = round(((total_baseline - total_assisted) / total_baseline) * 100.0, 2)
         if aht_red < MIN_AHT_REDUCTION_PCT:
             errors.append(f"Estágio 2: redução de AHT abaixo de 30%: {aht_red}%")
+
+    if "calibration_episodes" in stage2_bundle or "baseline_episodes" in stage2_bundle:
+        cal_eps = stage2_bundle.get("calibration_episodes")
+        base_eps = stage2_bundle.get("baseline_episodes")
+        if not isinstance(cal_eps, list) or not isinstance(base_eps, list):
+            errors.append(
+                "Estágio 2 (ACAL): calibration_episodes e baseline_episodes devem ser listas"
+            )
+        else:
+            verdict = verify_stage2_calibration_report(cal_eps, base_eps)
+            if not verdict.passed:
+                errors.extend(verdict.errors)
 
     return errors
 
