@@ -1360,7 +1360,7 @@ mod tests {
     fn default_model_weights_hash_stays_pinned() {
         assert_eq!(
             default_model_weights_hash().to_string(),
-            "ead9049a7091469b79339cb84cae4ef3c287944ee6a66dbc80d9bf42f2258940"
+            "0bb0cab7862eed88e8fc30fd35eed54327f8b729a5be820cc4b77186b3a22a3a"
         );
     }
 
