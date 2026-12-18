@@ -79,7 +79,7 @@ Workflows de CI: job `actionlint` em `.github/workflows/ci.yml` e `.github/workf
 
 ## Verificação Local de Contenção Secundária (`ContainmentGateSecondary`)
 
-Workflow de CI: `.github/workflows/humanoid-containment-secondary.yml` (jobs `containment-secondary-check` e `containment-secondary-attest`).
+Workflow de CI: `.github/workflows/humanoid-containment-secondary.yml` (job `containment-secondary-oidc`).
 
 Para validar localmente os testes unitários do gerador de relatório e a suíte de contenção de `arkhe-jules-kernel` usando o manifesto raiz `Cargo.toml`, execute na raiz do repositório:
 
