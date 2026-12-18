@@ -59,6 +59,11 @@ pub fn prometheus_handle() -> &'static PrometheusHandle {
                 STANDARD_HTTP_BUCKETS,
             )
             .expect("valid hyperspace_message_duration_seconds buckets")
+            .set_buckets_for_metric(
+                Matcher::Full("rpc_server_duration_seconds".into()),
+                STANDARD_HTTP_BUCKETS,
+            )
+            .expect("valid rpc_server_duration_seconds buckets")
             .install_recorder()
             .expect("metrics recorder installation failed");
 
@@ -69,6 +74,14 @@ pub fn prometheus_handle() -> &'static PrometheusHandle {
         metrics::describe_histogram!(
             "http_request_duration_seconds",
             "HTTP request latency in seconds, labeled by service, method, matched path, and status code."
+        );
+        metrics::describe_counter!(
+            "rpc_requests_total",
+            "Total RPC/IPC/P2P requests served, labeled by service, rpc_method, and rpc_status."
+        );
+        metrics::describe_histogram!(
+            "rpc_server_duration_seconds",
+            "RPC/IPC/P2P server request latency in seconds, labeled by service, rpc_method, and rpc_status."
         );
         handle
     })
@@ -140,6 +153,37 @@ pub fn record_http_request(
         "method" => method_label,
         "path" => path_label,
         "status" => status_label,
+    )
+    .record(duration.as_secs_f64());
+}
+
+/// Records a canonical RPC/IPC/P2P request counter and duration histogram sample
+/// with bounded low-cardinality labels (`service`, `rpc_method`, `rpc_status`).
+pub fn record_rpc_request(
+    service: &'static str,
+    rpc_method: &'static str,
+    rpc_status: &'static str,
+    duration: Duration,
+) {
+    let _ = prometheus_handle();
+    let normalized_status = match rpc_status {
+        "ok" => "ok",
+        _ => "error",
+    };
+
+    metrics::counter!(
+        "rpc_requests_total",
+        "service" => service,
+        "rpc_method" => rpc_method,
+        "rpc_status" => normalized_status,
+    )
+    .increment(1);
+
+    metrics::histogram!(
+        "rpc_server_duration_seconds",
+        "service" => service,
+        "rpc_method" => rpc_method,
+        "rpc_status" => normalized_status,
     )
     .record(duration.as_secs_f64());
 }
@@ -265,6 +309,45 @@ pub fn spawn_sync_metrics_server(
     })
 }
 
+/// Atomically updates a heartbeat timestamp file for `arkhe-health-agent` probes.
+pub fn touch_heartbeat_file(path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let payload = format!("{now}\n");
+    let tmp = path.with_extension("heartbeat.tmp");
+    if std::fs::write(&tmp, &payload).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    std::fs::write(path, payload)
+}
+
+/// Spawns a synchronous HTTP `/metrics` listener strictly bound to a loopback address.
+pub fn spawn_loopback_sync_metrics_server(
+    bind_addr: &str,
+    service: &'static str,
+) -> std::io::Result<SyncMetricsServerHandle> {
+    let addr: SocketAddr = bind_addr.parse().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid loopback metrics address `{bind_addr}`: {e}"),
+        )
+    })?;
+    if !addr.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("metrics address must be loopback, got `{addr}`"),
+        ));
+    }
+    spawn_sync_metrics_server(&addr.to_string(), service)
+}
+
 #[cfg(feature = "axum")]
 pub mod axum_metrics {
     use super::*;
@@ -341,28 +424,37 @@ pub mod axum_metrics {
     }
 
     /// Registers `GET /metrics` and attaches low-cardinality HTTP metrics middleware.
-    pub fn instrument_router(router: Router, service: &'static str) -> Router {
+    pub fn instrument_router<S>(router: Router<S>, service: &'static str) -> Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
         instrument_router_at(router, "/metrics", service, None)
     }
 
     /// Registers `GET /metrics` with optional Bearer token authentication and attaches
     /// low-cardinality HTTP metrics middleware.
-    pub fn instrument_router_with_bearer(
-        router: Router,
+    pub fn instrument_router_with_bearer<S>(
+        router: Router<S>,
         service: &'static str,
         bearer_token: Option<String>,
-    ) -> Router {
+    ) -> Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
         instrument_router_at(router, "/metrics", service, bearer_token)
     }
 
     /// Registers a metrics endpoint at a custom path (e.g. `/v1/governed/metrics`)
     /// with optional Bearer token authentication and attaches HTTP metrics middleware.
-    pub fn instrument_router_at(
-        router: Router,
+    pub fn instrument_router_at<S>(
+        router: Router<S>,
         metrics_path: &str,
         service: &'static str,
         bearer_token: Option<String>,
-    ) -> Router {
+    ) -> Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
         let _ = prometheus_handle();
         let token = bearer_token.map(Arc::new);
         let instrumented = router.route(
@@ -558,5 +650,29 @@ mod tests {
         assert!(resp.contains("http_requests_total"));
         assert!(resp.contains("http_request_duration_seconds_bucket"));
         handle.shutdown();
+    }
+
+    #[test]
+    fn records_rpc_counters_and_250ms_bucket_histograms() {
+        record_rpc_request(
+            "test-rpc-svc",
+            "route_inference",
+            "ok",
+            Duration::from_millis(42),
+        );
+        record_rpc_request(
+            "test-rpc-svc",
+            "route_inference",
+            "error",
+            Duration::from_millis(310),
+        );
+        let body = render_metrics();
+        assert!(body.contains("rpc_requests_total"));
+        assert!(body.contains("rpc_server_duration_seconds_bucket"));
+        assert!(body.contains("service=\"test-rpc-svc\""));
+        assert!(body.contains("rpc_method=\"route_inference\""));
+        assert!(body.contains("rpc_status=\"ok\""));
+        assert!(body.contains("rpc_status=\"error\""));
+        assert!(body.contains("le=\"0.25\""));
     }
 }
