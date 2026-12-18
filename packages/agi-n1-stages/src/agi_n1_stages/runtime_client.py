@@ -121,17 +121,31 @@ def verify_delegated_runtime_token(
     if not isinstance(claims, dict):
         raise RuntimeClientError("FAIL_CLOSED: claims inválidos.")
     now = int(time.time()) if now_unix is None else int(now_unix)
-    tenant = str(claims.get("tenant_id", "")).strip()
+    tenant = claims.get("tenant_id")
+    iss = claims.get("iss")
+    jti = claims.get("jti")
+    scope = claims.get("scope")
     aud = claims.get("aud")
     iat = claims.get("iat")
     exp = claims.get("exp")
     if (
-        not tenant
+        not isinstance(tenant, str)
+        or not tenant.strip()
+        or not isinstance(iss, str)
+        or not iss.strip()
+        or not isinstance(jti, str)
+        or not jti.strip()
+        or not isinstance(scope, str)
+        or not scope.split()
         or aud != RUNTIME_TOKEN_AUDIENCE
         or not isinstance(iat, int)
+        or isinstance(iat, bool)
         or not isinstance(exp, int)
+        or isinstance(exp, bool)
+        or iat > now + MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS
         or exp <= now
         or exp <= iat
+        or (exp - iat) > MAX_DELEGATED_TOKEN_TTL_SECS
     ):
         raise RuntimeClientError("FAIL_CLOSED: token delegado expirado ou com claims inválidos.")
     return claims
@@ -315,8 +329,19 @@ class HttpRuntimeClient:
                 raw_body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
+            is_quarantined = False
+            if exc.code == 403:
+                try:
+                    err_payload = json.loads(detail)
+                    is_quarantined = (
+                        isinstance(err_payload, dict)
+                        and err_payload.get("code") == "CONTAINMENT_QUARANTINED"
+                    )
+                except json.JSONDecodeError:
+                    is_quarantined = False
             raise RuntimeClientError(
-                f"FAIL_CLOSED: arkhe-runtime retornou HTTP {exc.code} em {method} {path}: {detail}"
+                f"FAIL_CLOSED: arkhe-runtime retornou HTTP {exc.code} em {method} {path}: {detail}",
+                quarantined=is_quarantined,
             ) from exc
         except urllib.error.URLError as exc:
             raise RuntimeClientError(
@@ -371,6 +396,12 @@ class HttpRuntimeClient:
             actor=actor,
             payload=normalized_req.to_wire_dict(),
         )
+        status = body.get("status")
+        if status != ADMITTED_HANDOFF_STATUS:
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: handoff cognitivo não admitido pelo arkhe-runtime (status={status!r}).",
+                quarantined=True,
+            )
         record_hash = str(body.get("record_hash", "")).strip()
         if not record_hash:
             raise RuntimeClientError(
@@ -379,7 +410,7 @@ class HttpRuntimeClient:
         causal_raw = body.get("causal_envelopes", [])
         causal = tuple(str(item) for item in causal_raw) if isinstance(causal_raw, list) else ()
         return CognitionHandoffResponse(
-            status=str(body.get("status", "admitted")),
+            status=status,
             record_hash=record_hash,
             worker_digest=str(body.get("worker_digest", record_hash)),
             execution_id=str(body.get("execution_id", normalized_req.execution_id)),
