@@ -1929,3 +1929,277 @@ def test_verify_receipt_s6_rejects_hold_or_root_mismatch(tmp_path: Path) -> None
         assert cli_out["constitutional_root"] == bytes_to_hex(CANONICAL_CONSTITUTIONAL_ROOT)
         assert cli_out["quorum_digest"] == bytes_to_hex(quorum_digest)
 
+
+def test_agievm_verify_cli_entrypoint_and_structured_exit_codes(tmp_path: Path) -> None:
+    """Teste de integração do consumidor: entrypoint `agievm-verify`, `error_code` e códigos 0/2/3/4."""
+    import shutil
+    import socket
+    import threading
+    import tomllib
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    # 1. Valida registro de [project.scripts] em pyproject.toml
+    pyproject_data = tomllib.loads((VERIFIER_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    scripts = pyproject_data.get("project", {}).get("scripts", {})
+    assert scripts.get("agievm-verify") == "agievm_verifier.cli:main"
+
+    # Resolve executável instalado no ambiente ou fallback para módulo
+    installed_bin = Path(sys.executable).parent / "agievm-verify"
+    if not installed_bin.exists():
+        found = shutil.which("agievm-verify")
+        if found:
+            installed_bin = Path(found)
+    cli_cmd = (
+        [str(installed_bin)]
+        if installed_bin.exists()
+        else [sys.executable, "-m", "agievm_verifier.cli"]
+    )
+
+    # 2. Exit 0: execução fora do diretório do repositório com bundle offline-mmr válido
+    chat_seed = keccak256(b"cli-offline-seed-1")
+    reply_hash = keccak256(DEFAULT_REPLY)
+    receipt_hash = compute_receipt_hash(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=9,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    )
+    leaf0 = hash_mmr_leaf(receipt_hash)
+    leaf1 = hash_mmr_leaf(keccak256(b"cli-other-leaf"))
+    peak0 = hash_mmr_node(leaf0, leaf1)
+    onchain_root = bag_mmr_peaks([peak0])
+    valid_bundle = {
+        "onchain_root": bytes_to_hex(onchain_root),
+        "receipt": {
+            "receipt_hash": bytes_to_hex(receipt_hash),
+            "proposal_hash": bytes_to_hex(PROPOSAL_HASH),
+            "model_id": bytes_to_hex(MODEL_ID),
+            "nonce": 9,
+            "chat_seed": bytes_to_hex(chat_seed),
+            "reply_hash": bytes_to_hex(reply_hash),
+            "gate_version": bytes_to_hex(GATE_VERSION),
+            "policy_id": bytes_to_hex(POLICY_ID),
+            "signature_scheme": bytes_to_hex(ReasonCodes.SCHEME_ECDSA_SECP256K1),
+        },
+        "mmr_proof": {
+            "leaf_digest": bytes_to_hex(receipt_hash),
+            "siblings": [{"hash": bytes_to_hex(leaf1), "side": "right"}],
+            "peaks": [bytes_to_hex(peak0)],
+            "peak_index": 0,
+        },
+    }
+    valid_bundle_file = tmp_path / "valid_bundle.json"
+    valid_bundle_file.write_text(json.dumps(valid_bundle), encoding="utf-8")
+
+    ok_proc = subprocess.run(
+        [*cli_cmd, "--mode", "offline-mmr", "--bundle", str(valid_bundle_file)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stderr
+    assert json.loads(ok_proc.stdout)["verified"] is True
+
+    # 3. Exit 2: CLI_USAGE_ERROR (argumentos faltando ou flag desconhecida)
+    usage_proc = subprocess.run(
+        [*cli_cmd, "--mode", "stage3"],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert usage_proc.returncode == 2
+    usage_err = json.loads(usage_proc.stderr)
+    assert usage_err["verified"] is False
+    assert usage_err["mode"] == "stage3"
+    assert usage_err["error_code"] == "CLI_USAGE_ERROR"
+    assert usage_err["error"]
+
+    # 4. Exit 2: INVALID_RECEIPT_JSON (JSON malformado em --bundle e não-objeto em --receipt)
+    bad_json_file = tmp_path / "broken.json"
+    bad_json_file.write_text("{not-valid-json", encoding="utf-8")
+    bad_json_proc = subprocess.run(
+        [*cli_cmd, "--mode", "offline-mmr", "--bundle", str(bad_json_file)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_json_proc.returncode == 2
+    bad_json_err = json.loads(bad_json_proc.stderr)
+    assert bad_json_err["verified"] is False
+    assert bad_json_err["mode"] == "offline-mmr"
+    assert bad_json_err["error_code"] == "INVALID_RECEIPT_JSON"
+
+    list_json_file = tmp_path / "list_receipt.json"
+    list_json_file.write_text("[1, 2, 3]", encoding="utf-8")
+    list_json_proc = subprocess.run(
+        [
+            *cli_cmd,
+            "--mode",
+            "stage0",
+            "--rpc-url",
+            "http://127.0.0.1:1",
+            "--receipt",
+            str(list_json_file),
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert list_json_proc.returncode == 2
+    list_json_err = json.loads(list_json_proc.stderr)
+    assert list_json_err["verified"] is False
+    assert list_json_err["error_code"] == "INVALID_RECEIPT_JSON"
+
+    # 5. Exit 3: MMR_PROOF_INVALID, RECEIPT_NOT_FOUND, TX_REVERTED, VERIFICATION_MISMATCH
+    bad_mmr_bundle = dict(valid_bundle)
+    bad_mmr_bundle["onchain_root"] = bytes_to_hex(keccak256(b"tampered-root"))
+    bad_mmr_file = tmp_path / "bad_mmr.json"
+    bad_mmr_file.write_text(json.dumps(bad_mmr_bundle), encoding="utf-8")
+    mmr_proc = subprocess.run(
+        [*cli_cmd, "--mode", "offline-mmr", "--bundle", str(bad_mmr_file)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert mmr_proc.returncode == 3
+    mmr_err = json.loads(mmr_proc.stderr)
+    assert mmr_err["verified"] is False
+    assert mmr_err["mode"] == "offline-mmr"
+    assert mmr_err["error_code"] == "MMR_PROOF_INVALID"
+
+    tx_reverted = bytes_to_hex(keccak256(b"cli-tx-reverted"))
+    tx_missing = bytes_to_hex(keccak256(b"cli-tx-missing"))
+    with MockJsonRpcServer(
+        tx_receipts={
+            tx_reverted: {
+                "transactionHash": tx_reverted,
+                "blockNumber": "0x10",
+                "status": "0x0",
+                "logs": [],
+            }
+        },
+        models={MODEL_ID: MOCK_MODEL_ADDR},
+        replay_handler=lambda prompt, seed: Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed),
+    ) as rpc_server:
+        reverted_proc = subprocess.run(
+            [
+                *cli_cmd,
+                "--mode",
+                "stage0",
+                "--rpc-url",
+                rpc_server.url,
+                "--tx-hash",
+                tx_reverted,
+                "--prompt",
+                "hello",
+            ],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert reverted_proc.returncode == 3
+        assert json.loads(reverted_proc.stderr)["error_code"] == "TX_REVERTED"
+
+        missing_proc = subprocess.run(
+            [
+                *cli_cmd,
+                "--mode",
+                "stage0",
+                "--rpc-url",
+                rpc_server.url,
+                "--tx-hash",
+                tx_missing,
+                "--prompt",
+                "hello",
+            ],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert missing_proc.returncode == 3
+        assert json.loads(missing_proc.stderr)["error_code"] == "RECEIPT_NOT_FOUND"
+
+    # 6. Exit 4: RPC_TRANSPORT_ERROR (porta fechada) e RPC_PROTOCOL_ERROR (envelope inválido)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+
+    transport_proc = subprocess.run(
+        [
+            *cli_cmd,
+            "--mode",
+            "stage3",
+            "--rpc-url",
+            f"http://127.0.0.1:{closed_port}",
+            "--tx-hash",
+            tx_missing,
+            "--prompt",
+            "hello",
+            "--timeout",
+            "1.0",
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert transport_proc.returncode == 4
+    transport_err = json.loads(transport_proc.stderr)
+    assert transport_err["verified"] is False
+    assert transport_err["mode"] == "stage3"
+    assert transport_err["error_code"] == "RPC_TRANSPORT_ERROR"
+
+    class _InvalidJsonRpcHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.dumps(
+                {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "upstream err"}}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+    proto_server = HTTPServer(("127.0.0.1", 0), _InvalidJsonRpcHandler)
+    proto_thread = threading.Thread(target=proto_server.serve_forever, daemon=True)
+    proto_thread.start()
+    try:
+        proto_port = proto_server.server_address[1]
+        proto_proc = subprocess.run(
+            [
+                *cli_cmd,
+                "--mode",
+                "stage0",
+                "--rpc-url",
+                f"http://127.0.0.1:{proto_port}",
+                "--tx-hash",
+                tx_missing,
+                "--prompt",
+                "hello",
+            ],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        proto_server.shutdown()
+        proto_server.server_close()
+    assert proto_proc.returncode == 4
+    proto_err = json.loads(proto_proc.stderr)
+    assert proto_err["verified"] is False
+    assert proto_err["error_code"] == "RPC_PROTOCOL_ERROR"
