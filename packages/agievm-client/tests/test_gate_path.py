@@ -229,6 +229,10 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "bfd399f1c2b85f67690f1e00969796e3f15a7b53841f529674a0fd02fd2b0bf0",
             "e8362f6622f912f5733fad228b6a2fdc49ada0bf830a86ef6fcab02973f7ce2f",
         ),
+        "ISeamS7": (
+            "442f32f0593fb4a05a412801c9af60af6a9a53b6764edda849555f2ed5d39559",
+            "7e9e2e1ed1b328aa819bc9228a18e87b2b5369ea68c0c9d147919c2681a4fb74",
+        ),
         "LeanIMTPlus": (
             "51740c7616c2267d80e83903d564f1b5b0f08676ef26da82bccd4fe48580066a",
             "bf5ced2d78d4219391d7e56b65e92fc0a29eb69348115d06dcc8a79ffb6ee9ca",
@@ -256,6 +260,10 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
         "SeamS6AxiomaticCore": (
             "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
             "7dadcd4eb0186d342836704bd125160fe50977c78dfda10e458e73dcde492120",
+        ),
+        "SeamS7AuthorityVerifier": (
+            "5133bbf4cbbb32c4da720434718e208cae149a6e79d4cf7efe6813df2970e1f6",
+            "e3d362d15da89bd7e590f26027e7355e9021c8aecdbac896da19a9eef1f9e062",
         ),
         "Uni7BridgeReceiver": (
             "a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce",
@@ -1489,3 +1497,215 @@ def test_unified_agievm_cli_verify_and_error_taxonomy(
     captured = capsys.readouterr()
     assert rc_eval_usage == 2
     assert json.loads(captured.err)["error_code"] == ErrorCodes.CLI_USAGE_ERROR
+
+
+def test_action_gate_client_reads_seam_s7_digest_and_g_fail() -> None:
+    """Valida SeamS7Client e leitura de receiptSeamS7Digest e estado terminal G_FAIL no ActionGateClient."""
+    from agievm_client import SeamS7Client, SeamS7Verification
+
+    seam_s7_addr = Web3.to_checksum_address("0x0000000000000000000000000000000000000057")
+    message_hash = bytes(Web3.keccak(text="seam-s7-message-hash"))
+    signer_key = compute_signer_key(ReasonCodes.SCHEME_ECDSA_SECP256K1, b"\x11" * 20)
+    commit_cert = bytes(Web3.keccak(text="commit-cert-l9-test"))
+    receipt_hash = bytes(Web3.keccak(text="receipt-hash-s7-test"))
+    expected_digest = bytes(Web3.keccak(text="authority-token-digest-l9"))
+
+    # 1. Codificação de calldata e decodificação ABI de ISeamS7 / SeamS7AuthorityVerifier
+    s7_client = SeamS7Client(Web3(), seam_s7_addr)
+    verify_calldata = s7_client.encode_verify_seam_s7(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        message_hash=message_hash,
+        signer_key=signer_key,
+    )
+    assert verify_calldata.startswith(
+        "0x" + Web3.keccak(text="verifySeamS7(bytes32,bytes32,bytes32,bytes32)")[:4].hex()
+    )
+    reg_calldata = s7_client.encode_register_authority_token(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        message_hash=message_hash,
+        signer_key=signer_key,
+        commit_certificate_digest=commit_cert,
+        expires_at=1_800_000_000,
+    )
+    assert reg_calldata.startswith(
+        "0x"
+        + Web3.keccak(
+            text="registerAuthorityToken(bytes32,bytes32,bytes32,bytes32,bytes32,uint64)"
+        )[:4].hex()
+    )
+    rev_calldata = s7_client.encode_revoke_authority_token(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        message_hash=message_hash,
+        signer_key=signer_key,
+    )
+    assert rev_calldata.startswith(
+        "0x" + Web3.keccak(text="revokeAuthorityToken(bytes32,bytes32,bytes32,bytes32)")[:4].hex()
+    )
+
+    decoded_ok = s7_client.decode_seam_s7_verification(
+        abi_encode(
+            ["bool", "bytes32", "bytes32"],
+            [True, ReasonCodes.APPROVED, expected_digest],
+        )
+    )
+    assert isinstance(decoded_ok, SeamS7Verification)
+    assert decoded_ok.is_approved is True
+    assert decoded_ok.is_revoked is False
+    assert decoded_ok.reason_code == ReasonCodes.APPROVED
+    assert decoded_ok.reason_name == "APPROVED"
+    assert decoded_ok.seam_digest == expected_digest
+
+    decoded_revoked = s7_client.decode_seam_s7_verification(
+        abi_encode(
+            ["bool", "bytes32", "bytes32"],
+            [False, ReasonCodes.REJECTED_SEAM_S7_REVOKED, b"\x00" * 32],
+        )
+    )
+    assert decoded_revoked.is_approved is False
+    assert decoded_revoked.is_revoked is True
+    assert decoded_revoked.reason_name == "REJECTED_SEAM_S7_REVOKED"
+
+    # 2. Servidor JSON-RPC simulando ActionGate (seamS7, receiptSeamS7Digest, lastTerminalState=G_FAIL) + SeamS7AuthorityVerifier
+    sel_seam_s7 = bytes(Web3.keccak(text="seamS7()"))[:4]
+    sel_verify_s7 = bytes(Web3.keccak(text="verifySeamS7(bytes32,bytes32,bytes32,bytes32)"))[:4]
+    sel_receipt_s7 = bytes(Web3.keccak(text="receiptSeamS7Digest(bytes32)"))[:4]
+    sel_last_state = bytes(Web3.keccak(text="lastTerminalState()"))[:4]
+    sel_last_cause = bytes(Web3.keccak(text="lastFailureCause()"))[:4]
+    sel_prop_state = bytes(Web3.keccak(text="proposalTerminalState(bytes32)"))[:4]
+    sel_prop_cause = bytes(Web3.keccak(text="proposalFailureCause(bytes32)"))[:4]
+
+    s7_state: dict[str, Any] = {
+        "approved": True,
+        "reason": ReasonCodes.APPROVED,
+        "digest": expected_digest,
+        "terminal_state": ReasonCodes.G_FAIL,
+        "failure_cause": ReasonCodes.REJECTED_SEAM_S7_FAILED,
+    }
+
+    class _SeamS7RpcHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = req.get("method")
+            req_id = req.get("id", 1)
+            if method == "eth_chainId":
+                result = hex(ARBITRUM_SEPOLIA_CHAIN_ID)
+            elif method == "eth_call":
+                call_obj = req["params"][0]
+                to_addr = Web3.to_checksum_address(call_obj["to"])
+                data_hex = call_obj.get("data") or call_obj.get("input") or "0x"
+                calldata = bytes.fromhex(data_hex.removeprefix("0x"))
+                selector = calldata[:4]
+                payload = calldata[4:]
+
+                if to_addr == GATE_ADDRESS and selector == sel_seam_s7:
+                    result = "0x" + abi_encode(["address"], [seam_s7_addr]).hex()
+                elif to_addr == GATE_ADDRESS and selector == sel_receipt_s7:
+                    (requested_receipt,) = abi_decode(["bytes32"], payload)
+                    digest_out = (
+                        expected_digest if requested_receipt == receipt_hash else b"\x00" * 32
+                    )
+                    result = "0x" + abi_encode(["bytes32"], [digest_out]).hex()
+                elif to_addr == GATE_ADDRESS and selector == sel_last_state:
+                    result = "0x" + abi_encode(["bytes32"], [s7_state["terminal_state"]]).hex()
+                elif to_addr == GATE_ADDRESS and selector == sel_last_cause:
+                    result = "0x" + abi_encode(["bytes32"], [s7_state["failure_cause"]]).hex()
+                elif to_addr == GATE_ADDRESS and selector == sel_prop_state:
+                    result = "0x" + abi_encode(["bytes32"], [s7_state["terminal_state"]]).hex()
+                elif to_addr == GATE_ADDRESS and selector == sel_prop_cause:
+                    result = "0x" + abi_encode(["bytes32"], [s7_state["failure_cause"]]).hex()
+                elif to_addr == seam_s7_addr and selector == sel_verify_s7:
+                    result = (
+                        "0x"
+                        + abi_encode(
+                            ["bool", "bytes32", "bytes32"],
+                            [s7_state["approved"], s7_state["reason"], s7_state["digest"]],
+                        ).hex()
+                    )
+                else:
+                    raise ValueError(f"Chamada eth_call inesperada: {to_addr} 0x{selector.hex()}")
+            else:
+                raise ValueError(f"Método RPC inesperado: {method}")
+
+            body = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            _ = (format, args)
+
+    rpc_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SeamS7RpcHandler)
+    rpc_thread = threading.Thread(target=rpc_server.serve_forever, daemon=True)
+    rpc_thread.start()
+    try:
+        rpc_url = f"http://127.0.0.1:{rpc_server.server_address[1]}"
+        gate_client = ActionGateClient(
+            Web3(Web3.HTTPProvider(rpc_url)),
+            GATE_ADDRESS,
+            chain_id=ARBITRUM_SEPOLIA_CHAIN_ID,
+            gate_version=DEFAULT_GATE_VERSION,
+            policy_id=DEFAULT_POLICY_ID,
+        )
+
+        # Resolve SeamS7 via ActionGate.seamS7() e valida retorno aprovado
+        resolved_s7 = gate_client.resolve_seam_s7()
+        assert resolved_s7.address == seam_s7_addr
+        verified = gate_client.verify_seam_s7(
+            proposal_hash=PROPOSAL_HASH,
+            model_id=MODEL_ID,
+            message_hash=message_hash,
+            signer_key=signer_key,
+        )
+        assert verified.is_approved is True
+        assert verified.seam_digest == expected_digest
+
+        # Lê receiptSeamS7Digest e estado terminal G_FAIL no ActionGate
+        assert gate_client.receipt_seam_s7_digest(receipt_hash) == expected_digest
+        assert gate_client.last_terminal_state() == ReasonCodes.G_FAIL
+        assert gate_client.last_failure_cause() == ReasonCodes.REJECTED_SEAM_S7_FAILED
+        assert gate_client.proposal_terminal_state(PROPOSAL_HASH) == ReasonCodes.G_FAIL
+        assert (
+            gate_client.proposal_failure_cause(PROPOSAL_HASH) == ReasonCodes.REJECTED_SEAM_S7_FAILED
+        )
+        assert gate_client.is_g_fail() is True
+        assert gate_client.is_g_fail(PROPOSAL_HASH) is True
+
+        # Revogação L9 propagada via verify_seam_s7
+        s7_state["approved"] = False
+        s7_state["reason"] = ReasonCodes.REJECTED_SEAM_S7_REVOKED
+        s7_state["digest"] = b"\x00" * 32
+        revoked = gate_client.verify_seam_s7(
+            proposal_hash=PROPOSAL_HASH,
+            model_id=MODEL_ID,
+            message_hash=message_hash,
+            signer_key=signer_key,
+        )
+        assert revoked.is_approved is False
+        assert revoked.is_revoked is True
+        assert revoked.reason_code == ReasonCodes.REJECTED_SEAM_S7_REVOKED
+    finally:
+        rpc_server.shutdown()
+        rpc_server.server_close()
+        rpc_thread.join(timeout=2.0)
+
+    # 3. Fail-closed quando RPC está indisponível
+    offline_gate = ActionGateClient(
+        Web3(),
+        GATE_ADDRESS,
+        chain_id=ARBITRUM_SEPOLIA_CHAIN_ID,
+        seam_s7_address=seam_s7_addr,
+    )
+    offline_res = offline_gate.verify_seam_s7(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        message_hash=message_hash,
+        signer_key=signer_key,
+    )
+    assert offline_res.is_approved is False
+    assert offline_res.reason_code == ReasonCodes.REJECTED_SEAM_S7_FAILED
