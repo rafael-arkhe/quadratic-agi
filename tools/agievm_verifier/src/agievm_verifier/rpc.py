@@ -4,11 +4,36 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from typing import Any
 
 from .abi import bytes_to_hex, hex_to_bytes
+
+# Variáveis de ambiente suportadas como fallback de RPC (paridade com Foundry `cast`).
+RPC_URL_ENV_VARS: tuple[str, ...] = ("AGIEVM_RPC_URL", "ETH_RPC_URL")
+
+
+def resolve_rpc_url(
+    explicit_rpc_url: str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve a URL JSON-RPC na ordem `--rpc-url` > `AGIEVM_RPC_URL` > `ETH_RPC_URL`."""
+    if explicit_rpc_url is not None:
+        cleaned = explicit_rpc_url.strip()
+        if cleaned:
+            return cleaned
+    env = os.environ if environ is None else environ
+    for var_name in RPC_URL_ENV_VARS:
+        raw = env.get(var_name)
+        if raw is not None:
+            cleaned = raw.strip()
+            if cleaned:
+                return cleaned
+    return None
 
 
 class JsonRpcError(RuntimeError):

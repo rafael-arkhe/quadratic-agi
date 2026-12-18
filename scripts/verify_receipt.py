@@ -23,8 +23,6 @@ if _VERIFIER_SRC.is_dir() and str(_VERIFIER_SRC) not in sys.path:
     sys.path.insert(0, str(_VERIFIER_SRC))
 
 from agievm_verifier.abi import (  # noqa: E402
-    ACTION_RECEIPT_ANCHORED_SIGNATURE,
-    ACTION_RECEIPT_ANCHORED_TOPIC,
     ACTION_RECEIPT_V2_ANCHORED_SIGNATURE,
     ACTION_RECEIPT_V2_ANCHORED_TOPIC,
     RECEIPT_ANCHORED_SIGNATURE,
@@ -34,13 +32,14 @@ from agievm_verifier.abi import (  # noqa: E402
     SELECTOR_RESOLVE,
     WORMGRAPH_RECEIPT_ANCHORED_SIGNATURE,
     WORMGRAPH_RECEIPT_ANCHORED_TOPIC,
-    ActionReceiptAnchoredEvent,
+    AbiError,
     ActionReceiptV2AnchoredEvent,
     bytes_to_hex,
     compute_receipt_hash,
     compute_receipt_hash_v2,
     compute_skill_bound_receipt_hash,
     compute_typed_receipt_hash,
+    decode_action_receipt_v2_anchored_log,
     decode_answer,
     decode_resolve,
     decode_wormgraph_receipt_log,
@@ -48,6 +47,9 @@ from agievm_verifier.abi import (  # noqa: E402
     encode_resolve,
     hex_to_bytes,
     keccak256,
+)
+from agievm_verifier.abi import (  # noqa: E402
+    ActionReceiptAnchoredEvent as _LegacyActionReceiptAnchoredEvent,
 )
 from agievm_verifier.client import (  # noqa: E402
     AutoReceiptVerificationResult,
@@ -75,14 +77,13 @@ STAGE0_RECEIPT_ANCHORED_SIGNATURE = RECEIPT_ANCHORED_SIGNATURE
 RECEIPT_ANCHORED_EVENT_SIGNATURE = WORMGRAPH_RECEIPT_ANCHORED_SIGNATURE
 STAGE0_RECEIPT_ANCHORED_TOPIC0 = bytes_to_hex(RECEIPT_ANCHORED_TOPIC)
 RECEIPT_ANCHORED_TOPIC0 = bytes_to_hex(WORMGRAPH_RECEIPT_ANCHORED_TOPIC)
-ACTION_RECEIPT_ANCHORED_TOPIC0 = bytes_to_hex(ACTION_RECEIPT_ANCHORED_TOPIC)
 ACTION_RECEIPT_V2_ANCHORED_TOPIC0 = bytes_to_hex(ACTION_RECEIPT_V2_ANCHORED_TOPIC)
 REPLAY_SELECTOR = SELECTOR_REPLAY
 RESOLVE_SELECTOR = SELECTOR_RESOLVE
 MODEL_REGISTRY_SELECTOR = SELECTOR_MODEL_REGISTRY
 
 _STAGE3_VARIANT_LABELS = {
-    "v2-15": "v2-15",
+    "v2-15": "v2-anchored",
     "typed-11": "typed-11-field",
     "skill-bound-10": "skill-bound-10-field",
 }
@@ -556,6 +557,60 @@ def verify_receipt_replay(
     )
 
 
+@dataclass(frozen=True)
+class ActionReceiptV2AnchoredLog:
+    """Visão serializada em hex do evento canônico `ActionReceiptV2Anchored` (18 parâmetros)."""
+
+    receipt_hash: str
+    proposal_hash: str
+    model_id: str
+    nonce: int
+    chat_seed: str
+    reply_hash: str
+    gate_version: str
+    policy_id: str
+    signature_scheme: str
+    capability_flags: int
+    action_type: int
+    dapp_name: str
+    skill_id: str
+    skill_hash: str
+    proof_scheme_id: str
+    proof_digest: str
+    constitutional_root: str
+    quorum_digest: str
+    gate_address: str
+
+
+def decode_action_receipt_v2_log(log: Mapping[str, Any]) -> ActionReceiptV2AnchoredLog:
+    """Delega a decodificação de `ActionReceiptV2Anchored` para `agievm_verifier.abi`."""
+    try:
+        ev = decode_action_receipt_v2_anchored_log(dict(log))
+    except (AbiError, ValueError, TypeError, KeyError) as exc:
+        raise VerificationError(str(exc)) from exc
+    return ActionReceiptV2AnchoredLog(
+        receipt_hash=bytes_to_hex(ev.receipt_hash),
+        proposal_hash=bytes_to_hex(ev.proposal_hash),
+        model_id=bytes_to_hex(ev.model_id),
+        nonce=ev.nonce,
+        chat_seed=bytes_to_hex(ev.chat_seed),
+        reply_hash=bytes_to_hex(ev.reply_hash),
+        gate_version=bytes_to_hex(ev.gate_version),
+        policy_id=bytes_to_hex(ev.policy_id),
+        signature_scheme=bytes_to_hex(ev.signature_scheme),
+        capability_flags=ev.capability_flags,
+        action_type=ev.action_type,
+        dapp_name=ev.dapp_name,
+        skill_id=bytes_to_hex(ev.skill_id),
+        skill_hash=bytes_to_hex(ev.skill_hash),
+        proof_scheme_id=bytes_to_hex(ev.proof_scheme_id),
+        proof_digest=bytes_to_hex(ev.proof_digest),
+        constitutional_root=bytes_to_hex(ev.constitutional_root),
+        quorum_digest=bytes_to_hex(ev.quorum_digest),
+        gate_address=ev.emitter,
+    )
+
+
 def verify_stage3_tx_receipt(
     *,
     tx_hash: str,
@@ -572,10 +627,11 @@ def verify_stage3_tx_receipt(
     require_seam_s6: bool = False,
     reason_code: str | None = None,
     block: str | None = None,
-    allow_legacy: bool = True,
+    allow_legacy: bool = False,
 ) -> dict[str, Any]:
     """Verifica recibo Stage 3 / V2 delegando para `agievm_verifier.client.verify_tx_receipt_auto`."""
     rpc_client = _build_rpc_client(rpc_url=rpc_url, transport=transport)
+    allow_skill_bound_fallback = allow_legacy or (skill_id is not None and skill_hash is not None)
     try:
         auto_res: AutoReceiptVerificationResult = verify_tx_receipt_auto(
             rpc_client,
@@ -592,13 +648,17 @@ def verify_stage3_tx_receipt(
             require_seam_s6=require_seam_s6,
             reason_code=reason_code,
             block=block,
-            allow_legacy_stage3=allow_legacy,
+            allow_legacy_stage3=allow_skill_bound_fallback,
         )
     except (ReceiptVerificationError, JsonRpcError, ValueError) as exc:
         raise VerificationError(str(exc)) from exc
 
     assert auto_res.stage3 is not None
     res = auto_res.stage3
+    if not allow_legacy and isinstance(res.event, _LegacyActionReceiptAnchoredEvent):
+        raise VerificationError(
+            "Evento legado ActionReceiptAnchored rejeitado fail-closed; utilize ActionReceiptV2Anchored"
+        )
     payload: dict[str, Any] = {
         "valid": True,
         "ok": True,
@@ -634,7 +694,7 @@ def verify_stage3_tx_receipt(
                 "quorum_digest": bytes_to_hex(res.event.quorum_digest),
             }
         )
-    elif isinstance(res.event, ActionReceiptAnchoredEvent):
+    elif isinstance(res.event, _LegacyActionReceiptAnchoredEvent):
         payload.update(
             {
                 "action_type": res.event.action_type,
@@ -862,7 +922,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ),
                 reason_code=receipt_data.get("reason_code"),
                 block=args.block or receipt_data.get("block"),
-                allow_legacy=not args.no_legacy,
+                allow_legacy=False,
             )
             if args.json_output:
                 print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
@@ -949,8 +1009,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = [
-    "ACTION_RECEIPT_ANCHORED_SIGNATURE",
-    "ACTION_RECEIPT_ANCHORED_TOPIC0",
     "ACTION_RECEIPT_V2_ANCHORED_SIGNATURE",
     "ACTION_RECEIPT_V2_ANCHORED_TOPIC0",
     "MODEL_REGISTRY_SELECTOR",
@@ -962,6 +1020,7 @@ __all__ = [
     "STAGE0_RECEIPT_ANCHORED_TOPIC0",
     "ZERO_ADDRESS",
     "ZERO_BYTES32_HEX",
+    "ActionReceiptV2AnchoredLog",
     "ReplayVerificationResult",
     "VerificationError",
     "VerifiedAnchoredReceipt",
@@ -973,6 +1032,7 @@ __all__ = [
     "compute_stage3_skill_receipt_hash",
     "compute_stage3_typed_receipt_hash",
     "compute_stage3_v2_receipt_hash",
+    "decode_action_receipt_v2_log",
     "fetch_and_verify_receipts",
     "hash_mmr_leaf",
     "hash_mmr_node",

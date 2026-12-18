@@ -75,39 +75,53 @@ def _make_stage0_log(
     }
 
 
-def _make_stage3_action_log(
+def _make_stage3_v2_log(
     *,
     gate_address: str,
     receipt_hash: str,
     proposal_hash: str,
     model_id: str,
-    action_type: int,
-    dapp_name: str,
-    skill_hash: str,
+    nonce: int,
     chat_seed: str,
     reply_hash: str,
     gate_version: str,
     policy_id: str,
     signature_scheme: str,
+    capability_flags: int,
+    action_type: int,
+    dapp_name: str,
+    skill_id: str,
+    skill_hash: str,
+    proof_scheme_id: str,
+    proof_digest: str,
+    constitutional_root: str = verify_receipt.ZERO_BYTES32_HEX,
+    quorum_digest: str = verify_receipt.ZERO_BYTES32_HEX,
 ) -> dict[str, Any]:
     dapp_bytes = dapp_name.encode("utf-8")
     pad_len = (32 - (len(dapp_bytes) % 32)) % 32
     dapp_tail = len(dapp_bytes).to_bytes(32, "big") + dapp_bytes + (b"\x00" * pad_len)
     data = (
-        action_type.to_bytes(32, "big")
-        + (256).to_bytes(32, "big")
-        + bytes.fromhex(skill_hash[2:])
+        nonce.to_bytes(32, "big")
         + bytes.fromhex(chat_seed[2:])
         + bytes.fromhex(reply_hash[2:])
         + bytes.fromhex(gate_version[2:])
         + bytes.fromhex(policy_id[2:])
         + bytes.fromhex(signature_scheme[2:])
+        + capability_flags.to_bytes(32, "big")
+        + action_type.to_bytes(32, "big")
+        + (480).to_bytes(32, "big")
+        + bytes.fromhex(skill_id[2:])
+        + bytes.fromhex(skill_hash[2:])
+        + bytes.fromhex(proof_scheme_id[2:])
+        + bytes.fromhex(proof_digest[2:])
+        + bytes.fromhex(constitutional_root[2:])
+        + bytes.fromhex(quorum_digest[2:])
         + dapp_tail
     )
     return {
         "address": gate_address,
         "topics": [
-            verify_receipt.ACTION_RECEIPT_ANCHORED_TOPIC0,
+            verify_receipt.ACTION_RECEIPT_V2_ANCHORED_TOPIC0,
             receipt_hash,
             proposal_hash,
             model_id,
@@ -361,7 +375,7 @@ class VerifyReceiptTests(unittest.TestCase):
         self.assertTrue(any("parentHash" in err for err in errors))
         self.assertTrue(any("mmrRoot" in err for err in errors))
 
-    def test_stage3_skill_bound_10_field_and_typed_11_field_receipts(self) -> None:
+    def test_stage3_skill_bound_10_field_receipt(self) -> None:
         gate_addr = "0x000000000000000000000000000000000000bb01"
         model_addr = "0x000000000000000000000000000000000000bb02"
         proposal_hash = verify_receipt.keccak256_hex(b"proposal-stage3")
@@ -377,7 +391,6 @@ class VerifyReceiptTests(unittest.TestCase):
         skill_hash = verify_receipt.keccak256_hex(b"skill-sha256-v1")
         nonce = 42
 
-        # 1. 10-field skill-bound executeAction
         skill_receipt_hash = verify_receipt.compute_stage3_skill_receipt_hash(
             proposal_hash=proposal_hash,
             model_id=model_id,
@@ -422,10 +435,96 @@ class VerifyReceiptTests(unittest.TestCase):
         self.assertEqual(skill_res["variant"], "skill-bound-10-field")
         self.assertEqual(skill_res["receipt_hash"], skill_receipt_hash)
 
-        # 2. 11-field executeTypedAction (ActionReceiptAnchored) via CLI + HTTP RPC
-        dapp_name = "arkhe-dex-v1"
-        action_type = 1
-        typed_receipt_hash = verify_receipt.compute_stage3_typed_receipt_hash(
+    def test_verify_stage3_v2_anchored_event_matches_canonical_action_gate(self) -> None:
+        # 1. Remoção do evento legado inexistente em ActionGate.sol (delete first, then add)
+        self.assertFalse(hasattr(verify_receipt, "ACTION_RECEIPT_ANCHORED_SIGNATURE"))
+        self.assertFalse(hasattr(verify_receipt, "ActionReceiptAnchoredLog"))
+        self.assertFalse(hasattr(verify_receipt, "decode_action_receipt_log"))
+
+        # 2. Alinhamento 1:1 com ABI canônico ActionGate.json
+        abi_path = (
+            REPO_ROOT
+            / "tools"
+            / "agievm_verifier"
+            / "src"
+            / "agievm_verifier"
+            / "abi"
+            / "ActionGate.json"
+        )
+        abi_doc = json.loads(abi_path.read_text(encoding="utf-8"))
+        abi_items = abi_doc["abi"] if isinstance(abi_doc, dict) else abi_doc
+        v2_event_abi = next(
+            item
+            for item in abi_items
+            if item.get("type") == "event" and item.get("name") == "ActionReceiptV2Anchored"
+        )
+        canonical_sig = (
+            "ActionReceiptV2Anchored("
+            + ",".join(inp["type"] for inp in v2_event_abi["inputs"])
+            + ")"
+        )
+        self.assertEqual(len(v2_event_abi["inputs"]), 18)
+        self.assertEqual(sum(1 for inp in v2_event_abi["inputs"] if inp.get("indexed")), 3)
+        self.assertEqual(verify_receipt.ACTION_RECEIPT_V2_ANCHORED_SIGNATURE, canonical_sig)
+        self.assertEqual(
+            verify_receipt.ACTION_RECEIPT_V2_ANCHORED_TOPIC0,
+            verify_receipt.keccak256_hex(canonical_sig.encode("utf-8")),
+        )
+
+        # 3. Paridade direta com tools/agievm_verifier (sem acoplar verify_receipt.py)
+        verifier_src = str(REPO_ROOT / "tools" / "agievm_verifier" / "src")
+        if verifier_src not in sys.path:
+            sys.path.insert(0, verifier_src)
+        import importlib.util  # noqa: PLC0415
+        import types  # noqa: PLC0415
+        from unittest import mock  # noqa: PLC0415
+
+        if importlib.util.find_spec("eth_hash") is None:
+            eth_hash_pkg = types.ModuleType("eth_hash")
+            eth_hash_auto = types.ModuleType("eth_hash.auto")
+            eth_hash_auto.keccak = verify_receipt.keccak256  # type: ignore[attr-defined]
+            eth_hash_pkg.auto = eth_hash_auto  # type: ignore[attr-defined]
+            with mock.patch.dict(
+                sys.modules,
+                {"eth_hash": eth_hash_pkg, "eth_hash.auto": eth_hash_auto},
+            ):
+                from agievm_verifier import abi as verifier_abi  # noqa: PLC0415
+        else:
+            from agievm_verifier import abi as verifier_abi  # noqa: PLC0415
+
+        self.assertEqual(
+            verify_receipt.ACTION_RECEIPT_V2_ANCHORED_SIGNATURE,
+            verifier_abi.ACTION_RECEIPT_V2_ANCHORED_SIGNATURE,
+        )
+        self.assertEqual(
+            verify_receipt.ACTION_RECEIPT_V2_ANCHORED_TOPIC0,
+            "0x" + verifier_abi.ACTION_RECEIPT_V2_ANCHORED_TOPIC.hex(),
+        )
+
+        gate_addr = "0x000000000000000000000000000000000000bb01"
+        model_addr = "0x000000000000000000000000000000000000bb02"
+        proposal_hash = verify_receipt.keccak256_hex(b"proposal-stage3-v2")
+        model_id = verify_receipt.keccak256_hex(b"chatevm-stage3-v2")
+        chat_seed = verify_receipt.keccak256_hex(b"seed-stage3-v2")
+        prompt = b"stage3 v2 prompt"
+        reply = b"stage3 v2 reply"
+        reply_hash = verify_receipt.keccak256_hex(reply)
+        gate_version = verify_receipt.keccak256_hex(b"agievm-stage3-v2.0.0")
+        policy_id = verify_receipt.keccak256_hex(b"policy-stage3-v2")
+        sig_scheme = verify_receipt.keccak256_hex(b"ECDSA_SECP256K1")
+        capability_flags = 0b111
+        action_type = 2
+        dapp_name = "arkhe-dex-v2"
+        skill_id = verify_receipt.keccak256_hex(b"skill.swap.v2")
+        skill_hash = verify_receipt.keccak256_hex(b"skill-sha256-v2")
+        proof_scheme_id = verify_receipt.keccak256_hex(b"BN254_GROTH16")
+        proof_digest = verify_receipt.keccak256_hex(b"proof-digest-v2")
+        constitutional_root = verify_receipt.keccak256_hex(b"s6-constitutional-root")
+        quorum_digest = verify_receipt.keccak256_hex(b"s6-quorum-digest")
+        nonce = 99
+
+        # Paridade de receiptHash V2 (15 campos sem S6 e 17 campos com S6)
+        hash_15_script = verify_receipt.compute_stage3_v2_receipt_hash(
             proposal_hash=proposal_hash,
             model_id=model_id,
             nonce=nonce,
@@ -434,18 +533,134 @@ class VerifyReceiptTests(unittest.TestCase):
             gate_version=gate_version,
             policy_id=policy_id,
             signature_scheme=sig_scheme,
+            capability_flags=capability_flags,
             action_type=action_type,
             dapp_name=dapp_name,
+            skill_id=skill_id,
             skill_hash=skill_hash,
+            proof_scheme_id=proof_scheme_id,
+            proof_digest=proof_digest,
         )
-        typed_log = _make_stage3_action_log(
-            gate_address=gate_addr,
-            receipt_hash=typed_receipt_hash,
+        hash_15_pkg = (
+            "0x"
+            + verifier_abi.compute_receipt_hash_v2(
+                proposal_hash=proposal_hash,
+                model_id=model_id,
+                nonce=nonce,
+                chat_seed=chat_seed,
+                reply_hash=reply_hash,
+                gate_version=gate_version,
+                policy_id=policy_id,
+                signature_scheme=sig_scheme,
+                capability_flags=capability_flags,
+                action_type=action_type,
+                dapp_name=dapp_name,
+                skill_id=skill_id,
+                skill_hash=skill_hash,
+                proof_scheme_id=proof_scheme_id,
+                proof_digest=proof_digest,
+            ).hex()
+        )
+        self.assertEqual(hash_15_script, hash_15_pkg)
+
+        hash_17_script = verify_receipt.compute_stage3_v2_receipt_hash(
             proposal_hash=proposal_hash,
             model_id=model_id,
+            nonce=nonce,
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            gate_version=gate_version,
+            policy_id=policy_id,
+            signature_scheme=sig_scheme,
+            capability_flags=capability_flags,
             action_type=action_type,
             dapp_name=dapp_name,
+            skill_id=skill_id,
             skill_hash=skill_hash,
+            proof_scheme_id=proof_scheme_id,
+            proof_digest=proof_digest,
+            constitutional_root=constitutional_root,
+            quorum_digest=quorum_digest,
+        )
+        hash_17_pkg = (
+            "0x"
+            + verifier_abi.compute_receipt_hash_v2(
+                proposal_hash=proposal_hash,
+                model_id=model_id,
+                nonce=nonce,
+                chat_seed=chat_seed,
+                reply_hash=reply_hash,
+                gate_version=gate_version,
+                policy_id=policy_id,
+                signature_scheme=sig_scheme,
+                capability_flags=capability_flags,
+                action_type=action_type,
+                dapp_name=dapp_name,
+                skill_id=skill_id,
+                skill_hash=skill_hash,
+                proof_scheme_id=proof_scheme_id,
+                proof_digest=proof_digest,
+                constitutional_root=constitutional_root,
+                quorum_digest=quorum_digest,
+            ).hex()
+        )
+        self.assertEqual(hash_17_script, hash_17_pkg)
+        self.assertNotEqual(hash_15_script, hash_17_script)
+
+        # Log codificado pelo agievm_verifier decodificado identicamente por scripts/verify_receipt.py
+        pkg_event = verifier_abi.ActionReceiptV2AnchoredEvent(
+            receipt_hash=bytes.fromhex(hash_17_script[2:]),
+            proposal_hash=bytes.fromhex(proposal_hash[2:]),
+            model_id=bytes.fromhex(model_id[2:]),
+            nonce=nonce,
+            chat_seed=bytes.fromhex(chat_seed[2:]),
+            reply_hash=bytes.fromhex(reply_hash[2:]),
+            gate_version=bytes.fromhex(gate_version[2:]),
+            policy_id=bytes.fromhex(policy_id[2:]),
+            signature_scheme=bytes.fromhex(sig_scheme[2:]),
+            capability_flags=capability_flags,
+            action_type=action_type,
+            dapp_name=dapp_name,
+            skill_id=bytes.fromhex(skill_id[2:]),
+            skill_hash=bytes.fromhex(skill_hash[2:]),
+            proof_scheme_id=bytes.fromhex(proof_scheme_id[2:]),
+            proof_digest=bytes.fromhex(proof_digest[2:]),
+            constitutional_root=bytes.fromhex(constitutional_root[2:]),
+            quorum_digest=bytes.fromhex(quorum_digest[2:]),
+            emitter=gate_addr,
+        )
+        canonical_rpc_log = verifier_abi.encode_action_receipt_v2_anchored_log(pkg_event, gate_addr)
+        decoded_script = verify_receipt.decode_action_receipt_v2_log(canonical_rpc_log)
+        decoded_pkg = verifier_abi.decode_action_receipt_v2_anchored_log(canonical_rpc_log)
+
+        self.assertEqual(decoded_script.receipt_hash, "0x" + decoded_pkg.receipt_hash.hex())
+        self.assertEqual(decoded_script.proposal_hash, "0x" + decoded_pkg.proposal_hash.hex())
+        self.assertEqual(decoded_script.model_id, "0x" + decoded_pkg.model_id.hex())
+        self.assertEqual(decoded_script.nonce, decoded_pkg.nonce)
+        self.assertEqual(decoded_script.chat_seed, "0x" + decoded_pkg.chat_seed.hex())
+        self.assertEqual(decoded_script.reply_hash, "0x" + decoded_pkg.reply_hash.hex())
+        self.assertEqual(decoded_script.gate_version, "0x" + decoded_pkg.gate_version.hex())
+        self.assertEqual(decoded_script.policy_id, "0x" + decoded_pkg.policy_id.hex())
+        self.assertEqual(decoded_script.signature_scheme, "0x" + decoded_pkg.signature_scheme.hex())
+        self.assertEqual(decoded_script.capability_flags, decoded_pkg.capability_flags)
+        self.assertEqual(decoded_script.action_type, decoded_pkg.action_type)
+        self.assertEqual(decoded_script.dapp_name, decoded_pkg.dapp_name)
+        self.assertEqual(decoded_script.skill_id, "0x" + decoded_pkg.skill_id.hex())
+        self.assertEqual(decoded_script.skill_hash, "0x" + decoded_pkg.skill_hash.hex())
+        self.assertEqual(decoded_script.proof_scheme_id, "0x" + decoded_pkg.proof_scheme_id.hex())
+        self.assertEqual(decoded_script.proof_digest, "0x" + decoded_pkg.proof_digest.hex())
+        self.assertEqual(
+            decoded_script.constitutional_root, "0x" + decoded_pkg.constitutional_root.hex()
+        )
+        self.assertEqual(decoded_script.quorum_digest, "0x" + decoded_pkg.quorum_digest.hex())
+        self.assertEqual(decoded_script.gate_address, decoded_pkg.emitter)
+
+        # 4. Fluxo ponta a ponta com ActionReceiptV2Anchored + ReceiptAnchored co-emitidos via CLI + HTTP RPC
+        coemitted_base_log = _make_stage0_log(
+            gate_address=gate_addr,
+            receipt_hash=hash_17_script,
+            proposal_hash=proposal_hash,
+            model_id=model_id,
             chat_seed=chat_seed,
             reply_hash=reply_hash,
             gate_version=gate_version,
@@ -453,14 +668,18 @@ class VerifyReceiptTests(unittest.TestCase):
             signature_scheme=sig_scheme,
         )
 
-        def typed_handler(method: str, params: list[Any]) -> Any:
+        def v2_handler(method: str, params: list[Any]) -> Any:
             if method == "eth_getTransactionReceipt":
-                return {"status": "0x1", "blockNumber": "0x21", "logs": [typed_log]}
+                return {
+                    "status": "0x1",
+                    "blockNumber": "0x21",
+                    "logs": [canonical_rpc_log, coemitted_base_log],
+                }
             if method == "eth_call":
                 return _encode_answer(prompt, reply, chat_seed)
             raise AssertionError(method)
 
-        with _LocalRpcServer(typed_handler) as rpc:
+        with _LocalRpcServer(v2_handler) as rpc:
             proc = subprocess.run(
                 [
                     sys.executable,
@@ -470,7 +689,7 @@ class VerifyReceiptTests(unittest.TestCase):
                     "--rpc-url",
                     rpc.url,
                     "--tx-hash",
-                    verify_receipt.keccak256_hex(b"tx-typed"),
+                    verify_receipt.keccak256_hex(b"tx-v2"),
                     "--nonce",
                     str(nonce),
                     "--prompt",
@@ -486,9 +705,81 @@ class VerifyReceiptTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             parsed = json.loads(proc.stdout)
             self.assertTrue(parsed["valid"])
-            self.assertEqual(parsed["variant"], "typed-11-field")
+            self.assertEqual(parsed["variant"], "v2-anchored")
+            self.assertEqual(parsed["nonce"], nonce)
             self.assertEqual(parsed["dapp_name"], dapp_name)
-            self.assertEqual(parsed["receipt_hash"], typed_receipt_hash)
+            self.assertEqual(parsed["capability_flags"], capability_flags)
+            self.assertEqual(parsed["constitutional_root"], constitutional_root)
+            self.assertEqual(parsed["quorum_digest"], quorum_digest)
+            self.assertEqual(parsed["receipt_hash"], hash_17_script)
+
+        # 5. Rejeições fail-closed: nonce divergente, S6 incompleto, data truncada, offset inválido, evento legado
+        with self.assertRaises(verify_receipt.VerificationError):
+            verify_receipt.verify_stage3_tx_receipt(
+                tx_hash=verify_receipt.keccak256_hex(b"tx-v2-bad-nonce"),
+                prompt=prompt,
+                nonce=nonce + 1,
+                model_address=model_addr,
+                transport=v2_handler,
+            )
+
+        bad_s6_log = _make_stage3_v2_log(
+            gate_address=gate_addr,
+            receipt_hash=hash_17_script,
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=nonce,
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            gate_version=gate_version,
+            policy_id=policy_id,
+            signature_scheme=sig_scheme,
+            capability_flags=capability_flags,
+            action_type=action_type,
+            dapp_name=dapp_name,
+            skill_id=skill_id,
+            skill_hash=skill_hash,
+            proof_scheme_id=proof_scheme_id,
+            proof_digest=proof_digest,
+            constitutional_root=constitutional_root,
+            quorum_digest=verify_receipt.ZERO_BYTES32_HEX,
+        )
+        with self.assertRaises(verify_receipt.VerificationError):
+            verify_receipt.verify_stage3_tx_receipt(
+                tx_hash=verify_receipt.keccak256_hex(b"tx-v2-bad-s6"),
+                prompt=prompt,
+                nonce=nonce,
+                model_address=model_addr,
+                transport=lambda m, p: {
+                    "status": "0x1",
+                    "blockNumber": "0x22",
+                    "logs": [bad_s6_log],
+                },
+            )
+
+        truncated_log = dict(canonical_rpc_log, data="0x" + ("00" * 479))
+        with self.assertRaises(verify_receipt.VerificationError):
+            verify_receipt.decode_action_receipt_v2_log(truncated_log)
+
+        legacy_topic0 = verify_receipt.keccak256_hex(
+            b"ActionReceiptAnchored(bytes32,bytes32,bytes32,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
+        )
+        legacy_log = dict(
+            canonical_rpc_log,
+            topics=[legacy_topic0, hash_17_script, proposal_hash, model_id],
+        )
+        with self.assertRaises(verify_receipt.VerificationError):
+            verify_receipt.verify_stage3_tx_receipt(
+                tx_hash=verify_receipt.keccak256_hex(b"tx-legacy-rejected"),
+                prompt=prompt,
+                nonce=nonce,
+                model_address=model_addr,
+                transport=lambda m, p: {
+                    "status": "0x1",
+                    "blockNumber": "0x23",
+                    "logs": [legacy_log],
+                },
+            )
 
     def test_verify_stage3_decodes_canonical_action_receipt_v2_anchored(self) -> None:
         """Valida decodificação canônica `ActionReceiptV2Anchored` (18 parâmetros) + `replay()`."""
@@ -589,7 +880,7 @@ class VerifyReceiptTests(unittest.TestCase):
             transport=v2_transport,
         )
         self.assertTrue(res["valid"])
-        self.assertEqual(res["variant"], "v2-15")
+        self.assertEqual(res["variant"], "v2-anchored")
         self.assertEqual(res["nonce"], nonce)
         self.assertEqual(res["dapp_name"], dapp_name)
         self.assertEqual(res["receipt_hash"], receipt_hash)
@@ -609,19 +900,27 @@ class VerifyReceiptTests(unittest.TestCase):
             )
 
         # 3. verify_tx_receipt_auto rejeita evento legado quando allow_legacy_stage3=False (padrão)
-        legacy_log = _make_stage3_action_log(
-            gate_address=gate_addr,
-            receipt_hash=receipt_hash,
-            proposal_hash=proposal_hash,
-            model_id=model_id,
-            action_type=action_type,
-            dapp_name=dapp_name,
-            skill_hash=skill_hash,
-            chat_seed=chat_seed,
-            reply_hash=reply_hash,
-            gate_version=gate_version,
-            policy_id=policy_id,
-            signature_scheme=sig_scheme,
+        from agievm_verifier.abi import (
+            ActionReceiptAnchoredEvent,
+            encode_action_receipt_anchored_log,
+        )
+
+        legacy_log = encode_action_receipt_anchored_log(
+            ActionReceiptAnchoredEvent(
+                receipt_hash=hex_to_bytes(receipt_hash, expected_len=32),
+                proposal_hash=hex_to_bytes(proposal_hash, expected_len=32),
+                model_id=hex_to_bytes(model_id, expected_len=32),
+                action_type=action_type,
+                dapp_name=dapp_name,
+                skill_hash=hex_to_bytes(skill_hash, expected_len=32),
+                chat_seed=hex_to_bytes(chat_seed, expected_len=32),
+                reply_hash=hex_to_bytes(reply_hash, expected_len=32),
+                gate_version=hex_to_bytes(gate_version, expected_len=32),
+                policy_id=hex_to_bytes(policy_id, expected_len=32),
+                signature_scheme=hex_to_bytes(sig_scheme, expected_len=32),
+                emitter=gate_addr,
+            ),
+            gate_addr,
         )
         legacy_client = verify_receipt._build_rpc_client(
             transport=lambda m, p: (
@@ -666,7 +965,7 @@ class VerifyReceiptTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             parsed = json.loads(proc.stdout)
             self.assertTrue(parsed["valid"])
-            self.assertEqual(parsed["variant"], "v2-15")
+            self.assertEqual(parsed["variant"], "v2-anchored")
             self.assertEqual(parsed["nonce"], nonce)
             self.assertEqual(parsed["dapp_name"], dapp_name)
             self.assertEqual(parsed["receipt_hash"], receipt_hash)

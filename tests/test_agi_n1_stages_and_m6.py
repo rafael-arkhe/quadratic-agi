@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
 from agi_n1_stages.abi_client import AgiN1ABIRegistry
 from agi_n1_stages.compliance import (
     export_independent_audit_trail,
@@ -1094,6 +1095,105 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
         finally:
             server.shutdown()
             server.server_close()
+
+
+@pytest.mark.parametrize("seed", [7, 42, 101, 2026])
+def test_stage2_acal_calibration_and_reactive_baseline_dissociation(seed: int) -> None:
+    """Valida calibração ACAL (Brier/ECE), correlação erro-incerteza e superioridade sobre baseline reativo."""
+    from agi_n1_stages.orchestrator import (
+        run_reactive_baseline_simulation,
+        run_stage2_simulation,
+    )
+    from agi_n1_stages.telemetry import MAX_BRIER_SCORE, MAX_ECE
+
+    adaptive = run_stage2_simulation(num_tickets=200, seed=seed)
+    reactive = run_reactive_baseline_simulation(num_tickets=200, seed=seed)
+    summary = adaptive.telemetry
+
+    assert summary.brier_score <= MAX_BRIER_SCORE, (
+        f"seed={seed}: brier_score={summary.brier_score} acima de {MAX_BRIER_SCORE}"
+    )
+    assert summary.ece <= MAX_ECE, f"seed={seed}: ece={summary.ece} acima de {MAX_ECE}"
+    assert summary.calibration_gate_passed is True
+    assert summary.uncertainty_error_correlation > 0.0, (
+        f"seed={seed}: correlação incerteza-erro deve ser positiva, obtido {summary.uncertainty_error_correlation}"
+    )
+    assert summary.reactive_baseline_error_rate > 0.0
+    assert summary.adaptive_vs_reactive_error_delta > 0.0, (
+        f"seed={seed}: delta de erro adaptativo vs reativo deve ser positivo, obtido {summary.adaptive_vs_reactive_error_delta}"
+    )
+    assert summary.reactive_baseline_aht_delta > 0.0, (
+        f"seed={seed}: delta de AHT adaptativo vs reativo deve ser positivo, obtido {summary.reactive_baseline_aht_delta}"
+    )
+    assert summary.avg_assisted_aht_seconds < reactive.telemetry.avg_assisted_aht_seconds
+    assert summary.brier_score < reactive.telemetry.brier_score
+    assert summary.ece < reactive.telemetry.ece
+    for prop in adaptive.proposals:
+        assert prop.can_execute_final_action is False
+        assert prop.requires_human_decision is True
+        assert 0.0 <= prop.predicted_confidence <= 1.0
+        assert 0.0 <= prop.predicted_uncertainty <= 1.0
+
+
+@pytest.mark.parametrize("seed", [7, 42, 101, 2026])
+def test_stage2_anti_mimicry_negative_control_fails_calibration_gate(seed: int) -> None:
+    """Refutação ACAL: controle negativo superconfiante (0.99 fixo) deve violar os gates de ECE e Brier."""
+    from agi_n1_stages.orchestrator import (
+        run_anti_mimicry_negative_control,
+        run_stage2_simulation,
+    )
+    from agi_n1_stages.telemetry import MAX_BRIER_SCORE, MAX_ECE
+
+    adaptive = run_stage2_simulation(num_tickets=200, seed=seed)
+    negative = run_anti_mimicry_negative_control(num_tickets=200, seed=seed, fixed_confidence=0.99)
+
+    assert adaptive.telemetry.calibration_gate_passed is True
+    assert negative.telemetry.calibration_gate_passed is False
+    assert negative.telemetry.brier_score > MAX_BRIER_SCORE, (
+        f"seed={seed}: controle negativo mimético deveria violar brier_score > {MAX_BRIER_SCORE}, "
+        f"obtido {negative.telemetry.brier_score}"
+    )
+    assert negative.telemetry.ece > MAX_ECE, (
+        f"seed={seed}: controle negativo mimético deveria violar ece > {MAX_ECE}, "
+        f"obtido {negative.telemetry.ece}"
+    )
+    assert negative.telemetry.uncertainty_error_correlation <= 0.0
+    assert adaptive.telemetry.brier_score < negative.telemetry.brier_score
+    assert adaptive.telemetry.ece < negative.telemetry.ece
+
+
+def test_compute_calibration_metrics_contract_and_fail_closed() -> None:
+    """Valida o contrato puro de `compute_calibration_metrics` e rejeições fail-closed."""
+    from agi_n1_stages.telemetry import MAX_BRIER_SCORE, MAX_ECE, compute_calibration_metrics
+
+    calibrated = compute_calibration_metrics(
+        predicted_confidences=[0.95, 0.92, 0.90, 0.08, 0.05],
+        actual_outcomes=[True, True, True, False, False],
+        n_bins=5,
+    )
+    assert calibrated.brier_score <= MAX_BRIER_SCORE
+    assert calibrated.ece <= MAX_ECE
+    assert calibrated.uncertainty_error_correlation > 0.5
+    assert calibrated.passes_calibration_gate is True
+
+    mimic = compute_calibration_metrics(
+        predicted_confidences=[0.99, 0.99, 0.99, 0.99, 0.99],
+        actual_outcomes=[True, True, False, True, False],
+        n_bins=5,
+    )
+    assert mimic.brier_score > MAX_BRIER_SCORE
+    assert mimic.ece > MAX_ECE
+    assert mimic.uncertainty_error_correlation == 0.0
+    assert mimic.passes_calibration_gate is False
+
+    with pytest.raises(ValueError):
+        compute_calibration_metrics([], [])
+    with pytest.raises(ValueError):
+        compute_calibration_metrics([0.8], [True, False])
+    with pytest.raises(ValueError):
+        compute_calibration_metrics([1.2], [True])
+    with pytest.raises(ValueError):
+        compute_calibration_metrics([0.8], [True], n_bins=0)
 
 
 if __name__ == "__main__":
