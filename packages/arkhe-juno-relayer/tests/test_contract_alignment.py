@@ -265,7 +265,6 @@ def test_execute_msg_and_trust_response_match_exported_cosmwasm_schema() -> None
     schema = _load_exported_cosmwasm_schema()
     execute_schema = schema["execute"]
     trust_response_schema = schema["responses"]["get_trust_declaration"]
-
     sig_bytes = b"\x22" * 64
     sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
 
@@ -349,6 +348,7 @@ def test_execute_msg_and_trust_response_match_exported_cosmwasm_schema() -> None
         ("quorum_numerator", 1),
         ("quorum_denominator", 2),
         ("axelar_chain_id", ""),
+        ("axelar_chain_id", "   "),
     ):
         mutated = copy.deepcopy(onchain_trust_response)
         mutated["trust_declaration"][field_name] = bad_val

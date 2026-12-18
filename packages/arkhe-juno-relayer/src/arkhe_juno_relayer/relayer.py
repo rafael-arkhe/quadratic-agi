@@ -26,7 +26,6 @@ from typing import Any, Literal
 
 from .crypto import (
     canonical_receipt_digest,
-    is_low_s,
     normalize_low_s,
     verify_secp256k1_low_s,
 )
@@ -260,35 +259,34 @@ class AnchorRelayer:
             if isinstance(signature, (bytes, bytearray)) and len(signature) == 65
             else signature
         )
-        if not is_low_s(raw_sig):
-            try:
-                raw_sig, was_normalized = normalize_low_s(
-                    raw_sig, normalize=self.config.auto_normalize_low_s
-                )
-                if was_normalized:
-                    self.telemetry.record_low_s_normalized()
-            except (TypeError, ValueError) as exc:
-                err_detail = str(exc)
-                reason_code = (
-                    REJECTED_HIGH_S_SIGNATURE
-                    if REJECTED_HIGH_S_SIGNATURE in err_detail
-                    else REJECTED_INVALID_SIGNATURE
-                )
-                self.telemetry.record_rejection(
-                    reason_code=reason_code,
-                    receipt_hash=event.receipt_hash,
-                    source_chain=event.source_chain,
-                    relayer_address=self.config.relayer_address,
-                    details=err_detail,
-                )
-                res = RelaySubmissionResult(
-                    status="REJECTED",
-                    receipt_hash=event.receipt_hash,
-                    reason_code=reason_code,
-                    details=err_detail,
-                )
-                self.tracked_receipts[event.receipt_hash] = res
-                return res
+        try:
+            raw_sig, was_normalized = normalize_low_s(
+                raw_sig, normalize=self.config.auto_normalize_low_s
+            )
+            if was_normalized:
+                self.telemetry.record_low_s_normalized()
+        except (TypeError, ValueError) as exc:
+            err_detail = str(exc)
+            reason_code = (
+                REJECTED_HIGH_S_SIGNATURE
+                if REJECTED_HIGH_S_SIGNATURE in err_detail
+                else REJECTED_INVALID_SIGNATURE
+            )
+            self.telemetry.record_rejection(
+                reason_code=reason_code,
+                receipt_hash=event.receipt_hash,
+                source_chain=event.source_chain,
+                relayer_address=self.config.relayer_address,
+                details=err_detail,
+            )
+            res = RelaySubmissionResult(
+                status="REJECTED",
+                receipt_hash=event.receipt_hash,
+                reason_code=reason_code,
+                details=err_detail,
+            )
+            self.tracked_receipts[event.receipt_hash] = res
+            return res
 
         # 2. Proteção local contra esgotamento de `wallet_limit` do `x/feepay` (fail-closed).
         if (
@@ -757,12 +755,18 @@ class DirectAnchorRelayer:
 
     watcher: EvmActionGateWatcher
     juno_client: JunoReceiptAnchorClient
-    feepay_wallet_limit: int = DEFAULT_FEEPAY_WALLET_LIMIT
+    config: DirectRelayerConfig | None = None
+    feepay_wallet_limit: int | None = None
     feepay_tx_count: int = 0
     pending_receipts: list[EvmAnchoredReceiptEvent] = field(default_factory=list)
     rejection_log: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        if self.feepay_wallet_limit is None:
+            if self.config is not None:
+                self.feepay_wallet_limit = self.config.feepay_wallet_limit
+            else:
+                self.feepay_wallet_limit = DEFAULT_FEEPAY_WALLET_LIMIT
         if (
             isinstance(self.feepay_wallet_limit, bool)
             or not isinstance(self.feepay_wallet_limit, int)
@@ -813,10 +817,11 @@ class DirectAnchorRelayer:
                 reason_code=exc.reason_code,
             )
 
+        assert self.feepay_wallet_limit is not None
         if self.feepay_tx_count >= self.feepay_wallet_limit:
             detail = (
                 f"limite x/feepay atingido ({self.feepay_tx_count}/{self.feepay_wallet_limit}); "
-                "recibo preservado na fila pendente em modo fail-closed"
+                "recibo preservado em pending_receipts em modo fail-closed"
             )
             self.pending_receipts.append(event)
             self._record_rejection(event.receipt_hash, REJECTED_SPONSOR_EXHAUSTED, detail)

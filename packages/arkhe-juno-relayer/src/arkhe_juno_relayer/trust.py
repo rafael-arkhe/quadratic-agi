@@ -215,7 +215,9 @@ def validate_trust_declaration(declaration: Mapping[str, Any]) -> TrustDeclarati
     if "axelar_consensus_trust" in declaration:
         return _validate_legacy_schema(declaration)
 
-    return _reject("manifesto Axelar ausente de axelar_gmp_profile e target_network")
+    return _reject(
+        "manifesto Axelar ausente de axelar_gmp_profile, trust_declaration e target_network"
+    )
 
 
 def validate_axelar_trust_declaration(manifest: Mapping[str, Any]) -> None:
