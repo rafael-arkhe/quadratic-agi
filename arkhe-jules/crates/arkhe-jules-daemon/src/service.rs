@@ -1,4 +1,5 @@
 use crate::journal_actor::AsyncSqliteJournal;
+use crate::l10_quarantine::L10QuarantineGuard;
 use crate::policy::{approval_evidence_hash, promotion_approval_hash, JulesPolicy};
 use crate::shadow_eval::{
     canonical_effect_digest, DeterministicShadowEvaluator, ShadowActionRequest,
@@ -1052,6 +1053,7 @@ pub struct DaemonService {
     owner_lease_ttl: Duration,
     reconcile_actor: ReconcileActorHandle,
     heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
+    l10_quarantine: Option<Arc<L10QuarantineGuard>>,
 }
 
 impl Drop for DaemonService {
@@ -1234,6 +1236,7 @@ impl DaemonService {
             owner_lease_ttl: DEFAULT_OWNER_LEASE_TTL,
             reconcile_actor,
             heartbeat,
+            l10_quarantine: None,
         })
     }
 
@@ -1297,6 +1300,18 @@ impl DaemonService {
     pub fn with_shadow_evaluator(mut self, shadow_evaluator: Arc<dyn ShadowEvaluator>) -> Self {
         self.shadow_evaluator = shadow_evaluator;
         self
+    }
+
+    /// Conecta a guarda L10 de quarentena em rede e trilha de auditoria correlacionada.
+    pub fn with_l10_quarantine(mut self, guard: Arc<L10QuarantineGuard>) -> Self {
+        self.l10_quarantine = Some(guard);
+        self
+    }
+
+    /// Retorna a guarda L10 conectada ao daemon, quando configurada.
+    #[must_use]
+    pub fn l10_quarantine(&self) -> Option<&Arc<L10QuarantineGuard>> {
+        self.l10_quarantine.as_ref()
     }
 
     /// Configures the minimum number of distinct `SignerRole::Approver` signatures required
@@ -1508,6 +1523,32 @@ impl DaemonService {
                 code: "invalid_request".into(),
                 message: "repo, branch, and prompt must be non-empty".into(),
             };
+        }
+
+        if let Some(q) = &self.l10_quarantine {
+            let corr_id = req.idempotency_key.as_deref().unwrap_or(req.repo.as_str());
+            let intent_digest =
+                blake3::hash(format!("{}:{}:{}", req.repo, req.branch, req.prompt).as_bytes());
+            if let Err(err) =
+                q.check_dispatch_allowed("run_session", corr_id, intent_digest.as_bytes())
+            {
+                return DaemonResponse::Error {
+                    code: "network_quarantined".into(),
+                    message: err.to_string(),
+                };
+            }
+            if let Err(err) = q.record_dispatch_audit(
+                "run_session_admitted",
+                corr_id,
+                intent_digest.as_bytes(),
+                "",
+                &format!("repo={} branch={}", req.repo, req.branch),
+            ) {
+                return DaemonResponse::Error {
+                    code: "audit_sink_failed".into(),
+                    message: err.to_string(),
+                };
+            }
         }
 
         if let Some(ref key) = req.idempotency_key {
@@ -2448,6 +2489,17 @@ impl DaemonService {
             }
         };
         let op_id = ContentHash(op_bytes);
+
+        if let Some(q) = &self.l10_quarantine {
+            if let Err(err) =
+                q.check_dispatch_allowed("promote", req.operation_id.trim(), &op_bytes)
+            {
+                return DaemonResponse::Error {
+                    code: "network_quarantined".into(),
+                    message: err.to_string(),
+                };
+            }
+        }
 
         if req.approvals.is_empty() {
             return DaemonResponse::Error {
