@@ -761,8 +761,22 @@ class DirectAnchorRelayer:
 
     watcher: EvmActionGateWatcher
     juno_client: JunoReceiptAnchorClient
+    config: DirectRelayerConfig | None = None
+    feepay_wallet_limit: int | None = None
+    feepay_tx_count: int = 0
     pending_receipts: list[EvmAnchoredReceiptEvent] = field(default_factory=list)
     rejection_log: list[dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.feepay_wallet_limit is None:
+            if self.config is not None:
+                self.feepay_wallet_limit = self.config.feepay_wallet_limit
+            else:
+                self.feepay_wallet_limit = DEFAULT_FEEPAY_WALLET_LIMIT
+        if self.feepay_wallet_limit < 1 or self.feepay_wallet_limit > 1_000_000:
+            raise ValueError(
+                f"feepay_wallet_limit fora do intervalo [1, 1000000]: {self.feepay_wallet_limit}"
+            )
 
     def _record_rejection(self, receipt_hash: str, reason_code: str, detail: str) -> None:
         entry = {
