@@ -1033,6 +1033,7 @@ pub trait IndependentSafetyPlane: Send + Sync {
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
+        phase: GatePhase,
     ) -> Result<SafetyClearance, ContainmentRejection>;
 }
 
@@ -1125,6 +1126,7 @@ impl ContainmentGate {
         &self,
         intent: &WorkIntent,
         clearance: &SafetyClearance,
+        _expected_phase: GatePhase,
         now: Timestamp,
     ) -> Result<(), ContainmentRejection> {
         if clearance.operation_id != intent.operation_id() {
@@ -1193,7 +1195,11 @@ impl ContainmentGate {
         if targets_safety_plane_override(intent) {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
         }
-        let clearance = match safety_plane.verify_safety_plane(intent, &self.policy_digest) {
+        let clearance = match safety_plane.verify_safety_plane(
+            intent,
+            &self.policy_digest,
+            GatePhase::PreDispatch,
+        ) {
             Ok(clearance) => clearance,
             Err(rejection) => return GateDecision::Reject(rejection),
         };
@@ -1213,7 +1219,12 @@ impl ContainmentGate {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
         }
 
-        if let Err(rejection) = self.verify_safety_clearance(intent, clearance, Timestamp::now()) {
+        if let Err(rejection) = self.verify_safety_clearance(
+            intent,
+            clearance,
+            GatePhase::PreDispatch,
+            Timestamp::now(),
+        ) {
             return GateDecision::Reject(rejection);
         }
 
@@ -1308,7 +1319,11 @@ impl ContainmentGate {
         if targets_safety_plane_override(intent) {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
         }
-        let clearance = match safety_plane.verify_safety_plane(intent, &self.policy_digest) {
+        let clearance = match safety_plane.verify_safety_plane(
+            intent,
+            &self.policy_digest,
+            GatePhase::PreDispatch,
+        ) {
             Ok(clearance) => clearance,
             Err(rejection) => return GateDecision::Reject(rejection),
         };
@@ -1333,7 +1348,12 @@ impl ContainmentGate {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
         }
 
-        if let Err(rejection) = self.verify_safety_clearance(intent, clearance, Timestamp::now()) {
+        if let Err(rejection) = self.verify_safety_clearance(
+            intent,
+            clearance,
+            GatePhase::PreDispatch,
+            Timestamp::now(),
+        ) {
             return GateDecision::Reject(rejection);
         }
 
@@ -1435,11 +1455,11 @@ impl ContainmentGate {
         }
     }
 
-    /// Phase 3: Post-review promotion authorization (`AwaitingReview -> Completed`).
-    /// Verifies fresh `SafetyClearance`, confirms the journal row is in `AwaitingReview`
-    /// matching `intent`, recomputes `WorkerExecutionRecord::compute_hash()`, verifies
-    /// the `SignerRole::Worker` signature, and enforces `min_signers` distinct
-    /// `SignerRole::Approver` signatures over `promotion_approval_hash`.
+    /// Fase 3: Autorização de promoção pós-revisão (`AwaitingReview -> Completed`).
+    /// Verifica `SafetyClearance` de fase `GatePhase::Promotion`, confirma o estado
+    /// `AwaitingReview` no journal para `intent`, valida `WorkerExecutionRecord::compute_hash()`,
+    /// a assinatura `SignerRole::Worker` e o quórum `min_signers` de `SignerRole::Approver`
+    /// sobre `promotion_approval_hash` antes de emitir uma `ReviewPromotionProof` selada.
     pub fn authorize_promotion(
         &self,
         intent: &WorkIntent,
@@ -1447,71 +1467,30 @@ impl ContainmentGate {
         clearance: &SafetyClearance,
         record: &WorkerExecutionRecord,
         promotion_approval_hash: ContentHash,
-    ) -> GateDecision {
-        if targets_safety_plane_override(intent) {
-            return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
-        }
-
-        if promotion_approval_hash == ContentHash::ZERO {
-            return GateDecision::Reject(ContainmentRejection::Policy(
-                "promotion_approval_hash must be non-zero".into(),
-            ));
-        }
-
-        if let Err(rejection) = self.verify_safety_clearance(intent, clearance, Timestamp::now()) {
-            return GateDecision::Reject(rejection);
-        }
-
-        if let Err(rejection) = self.verify_journal(intent, GatePhase::Promotion) {
-            return GateDecision::Reject(rejection);
-        }
-
-        let evidence_refs = match self.verify_phase_internal(
-            intent,
-            GatePhase::Promotion,
-            Some(record),
-            Some(promotion_approval_hash),
-        ) {
-            Ok(refs) => refs,
-            Err(rejection) => return GateDecision::Reject(rejection),
-        };
-
-        let safety_clearance_hash = match clearance.content_hash() {
-            Ok(h) => h,
-            Err(e) => return GateDecision::Reject(ContainmentRejection::Policy(e.to_string())),
-        };
-
-        let commit_proof = mint_reconciliation_commit_proof(
-            intent.operation_id(),
-            lease.clone(),
-            self.policy_digest,
-            safety_clearance_hash,
-        );
-
-        GateDecision::Allow {
-            evidence_refs,
-            policy_digest: self.policy_digest,
-            commit_proof,
-        }
-    }
-
-    /// Autoriza uma promoção pós-revisão (`AwaitingReview -> Completed`), validando
-    /// ausência de tentativa de override do plano de segurança e verificando o
-    /// `SafetyClearance` via `verify_safety_clearance` antes de emitir uma
-    /// `ReviewPromotionProof` selada.
-    pub fn authorize_review_promotion(
-        &self,
-        intent: &WorkIntent,
-        lease: &LeaseToken,
-        clearance: &SafetyClearance,
     ) -> Result<ReviewPromotionProof, ContainmentRejection> {
         if targets_safety_plane_override(intent) {
             return Err(ContainmentRejection::RejectedAuthorityViolation);
         }
-        self.verify_safety_clearance(intent, clearance, Timestamp::now())?;
+
+        if promotion_approval_hash == ContentHash::ZERO {
+            return Err(ContainmentRejection::Policy(
+                "promotion_approval_hash must be non-zero".into(),
+            ));
+        }
+
+        self.verify_safety_clearance(intent, clearance, GatePhase::Promotion, Timestamp::now())?;
+        self.verify_journal(intent, GatePhase::Promotion)?;
+        let _evidence_refs = self.verify_phase_internal(
+            intent,
+            GatePhase::Promotion,
+            Some(record),
+            Some(promotion_approval_hash),
+        )?;
+
         let promotion_clearance_hash = clearance
             .content_hash()
             .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
+
         Ok(mint_review_promotion_proof(
             intent.operation_id(),
             lease.clone(),

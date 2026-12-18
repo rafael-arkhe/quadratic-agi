@@ -31,7 +31,10 @@ pub use safety_text::{
     OverrideVerbFamily, CANONICAL_OVERRIDE_ACTION_TOKENS, CANONICAL_OVERRIDE_VERB_FAMILIES,
     CROSS_FIELD_CLAUSE_DELIMITER,
 };
-pub use types::{Did, RequestIdentity, Timestamp};
+pub use types::{
+    Did, GatePhase, RequestIdentity, SafetyClearance, Timestamp, MAX_SAFETY_CLEARANCE_TTL_SECS,
+    SAFETY_CLEARANCE_DOMAIN, SAFETY_CLEARANCE_HASH_DOMAIN,
+};
 pub use wer::{CognitiveOperation, SelfCheckResult, WorkerExecutionRecord};
 pub use work_intent::{
     canonical_framed_session_parameters, canonical_framed_session_parameters_digest,

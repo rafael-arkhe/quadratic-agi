@@ -156,7 +156,7 @@ impl ReconciliationCommitProof {
     }
 }
 
-/// Prova selada de capacidade emitida exclusivamente por `ContainmentGate::authorize_review_promotion`
+/// Prova selada de capacidade emitida exclusivamente por `ContainmentGate::authorize_promotion`
 /// autorizando uma promoção pós-revisão `AwaitingReview -> Completed` no journal.
 ///
 /// Campos privados impedem chamadores externos de forjar uma prova sem passar por
@@ -788,8 +788,20 @@ fn reconcile_transition_in_map(
 fn promote_to_completed_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
+    proof: &ReviewPromotionProof,
     response: Vec<u8>,
 ) -> Result<(), JournalError> {
+    if proof.operation_id() != operation_id {
+        return Err(JournalError::LeaseMismatch { operation_id });
+    }
+    let promotion_clearance_hash = proof.promotion_clearance_hash();
+    if promotion_clearance_hash == ContentHash::ZERO {
+        return Err(JournalError::SafetyClearanceMismatch {
+            operation_id,
+            expected: ContentHash::ZERO,
+            found: ContentHash::ZERO,
+        });
+    }
     let entry = map
         .get_mut(&operation_id)
         .ok_or(JournalError::OperationNotFound { operation_id })?;
@@ -798,6 +810,18 @@ fn promote_to_completed_in_map(
             operation_id,
             from: entry.status,
             to: Status::Completed,
+        });
+    }
+    let lease_id = proof.lease_token().as_str();
+    if entry.lease_id.as_deref() != Some(lease_id) {
+        return Err(JournalError::LeaseMismatch { operation_id });
+    }
+    let expected_policy_digest = proof.policy_digest();
+    if entry.policy_digest != Some(expected_policy_digest) {
+        return Err(JournalError::PolicyDigestMismatch {
+            operation_id,
+            expected: expected_policy_digest,
+            found: entry.policy_digest.unwrap_or(ContentHash::ZERO),
         });
     }
     entry.status = Status::Completed;
@@ -1181,10 +1205,11 @@ impl InMemoryJournal {
     pub fn promote_to_completed(
         &self,
         operation_id: ContentHash,
+        proof: &ReviewPromotionProof,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        promote_to_completed_in_map(&mut g, operation_id, response)
+        promote_to_completed_in_map(&mut g, operation_id, proof, response)
     }
 }
 
@@ -1714,10 +1739,11 @@ impl FileJournal {
     pub fn promote_to_completed(
         &self,
         operation_id: ContentHash,
+        proof: &ReviewPromotionProof,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         self.with_locked_write(|map| {
-            promote_to_completed_in_map(map, operation_id, response)?;
+            promote_to_completed_in_map(map, operation_id, proof, response)?;
             Ok(((), true))
         })
     }
