@@ -316,6 +316,14 @@ async fn main() -> Result<()> {
         .safety_plane_timeout_ms
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_SAFETY_PLANE_TIMEOUT);
+    let shadow_backend_config = resolve_shadow_backend_config_from(
+        cli.shadow_backend,
+        cli.shadow_vm_boot_script,
+        cli.shadow_base_disk,
+        |k| std::env::var(k).ok(),
+    )
+    .context("configuração fail-closed do backend sombra falhou")?;
+    let shadow_evaluator = build_shadow_evaluator(shadow_backend_config);
 
     let pinned_root_key = parse_pinned_root_key(&root_pubkey_hex)?;
 
@@ -388,7 +396,8 @@ async fn main() -> Result<()> {
         Some(safety_plane),
     )
     .await
-    .context("inicialização fail-closed do arkhe-jules-daemon falhou")?;
+    .context("inicialização fail-closed do arkhe-jules-daemon falhou")?
+    .with_shadow_evaluator(shadow_evaluator);
 
     if cli.auto_accept {
         service = service.with_review_policy(ReviewPolicy {
@@ -462,5 +471,86 @@ mod tests {
         assert_eq!(cli.kms_client_cert, Some(PathBuf::from("/tmp/client.pem")));
         assert_eq!(cli.kms_client_key, Some(PathBuf::from("/tmp/client.key")));
         assert_eq!(cli.shutdown_timeout_secs, Some(15));
+    }
+
+    #[test]
+    fn daemon_cli_wires_kvm_shadow_backend_and_rejects_missing_disk() {
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let tmp_dir = std::env::temp_dir().join(format!("arkhe-daemon-cli-kvm-{unique}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let script_path = tmp_dir.join("vm-boot.py");
+        let disk_path = tmp_dir.join("base.qcow2");
+        std::fs::write(&script_path, "#!/usr/bin/env python3\n").unwrap();
+        std::fs::write(&disk_path, b"FAKE_QCOW2").unwrap();
+
+        // 1. Flags CLI configuram KvmVirtaxShadowBackend com caminhos válidos
+        let cli = DaemonCli::try_parse_from([
+            "arkhe-jules-daemon",
+            "--shadow-backend",
+            "kvm",
+            "--shadow-vm-boot-script",
+            script_path.to_str().unwrap(),
+            "--shadow-base-disk",
+            disk_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let cfg = resolve_shadow_backend_config_from(
+            cli.shadow_backend,
+            cli.shadow_vm_boot_script,
+            cli.shadow_base_disk,
+            |_| None,
+        )
+        .expect("config KVM via CLI deve ser aceita");
+        match &cfg {
+            ShadowBackendConfig::KvmVirtax(kvm_cfg) => {
+                assert_eq!(kvm_cfg.vm_boot_script, script_path);
+                assert_eq!(kvm_cfg.base_disk, disk_path);
+                assert!(kvm_cfg.require_airgapped_nic_none);
+            }
+            ShadowBackendConfig::Deterministic => {
+                panic!("esperava ShadowBackendConfig::KvmVirtax");
+            }
+        }
+        let _evaluator = build_shadow_evaluator(cfg);
+
+        // 2. Variáveis de ambiente configuram KvmVirtaxShadowBackend
+        let env_cfg = resolve_shadow_backend_config_from(None, None, None, |key| match key {
+            "ARKHE_SHADOW_BACKEND" => Some("kvm".into()),
+            "ARKHE_SHADOW_VM_BOOT_SCRIPT" => Some(script_path.to_string_lossy().into_owned()),
+            "ARKHE_SHADOW_BASE_DISK" => Some(disk_path.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .expect("config KVM via env deve ser aceita");
+        assert!(matches!(env_cfg, ShadowBackendConfig::KvmVirtax(_)));
+
+        // 3. Disco base inexistente falha fechado na subida
+        let missing_disk = tmp_dir.join("inexistente.qcow2");
+        let err = resolve_shadow_backend_config_from(
+            Some("kvm".into()),
+            Some(script_path.clone()),
+            Some(missing_disk),
+            |_| None,
+        )
+        .expect_err("disco base ausente deve falhar fechado");
+        assert!(err.to_string().contains("FAIL_CLOSED"));
+
+        // 4. Backend desconhecido falha fechado
+        let err_backend = resolve_shadow_backend_config_from(
+            Some("desconhecido".into()),
+            None,
+            None,
+            |_| None,
+        )
+        .expect_err("backend desconhecido deve falhar fechado");
+        assert!(err_backend.to_string().contains("FAIL_CLOSED"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

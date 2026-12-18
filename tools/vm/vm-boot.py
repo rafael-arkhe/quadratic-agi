@@ -142,6 +142,7 @@ def run_shadow_snapshot(
 
     temp_dir = Path(tempfile.mkdtemp(prefix="arkhe-shadow-kvm-"))
     overlay_path = temp_dir / "ephemeral-overlay.qcow2"
+    payload_disk = temp_dir / "shadow-payload.raw"
     serial_log = temp_dir / "shadow-serial.log"
 
     try:
@@ -150,11 +151,11 @@ def run_shadow_snapshot(
             "/usr/share/edk2/ovmf/OVMF_CODE.fd",
         ]
         ovmf = next((p for p in ovmf_candidates if os.path.exists(p)), None)
-        qemu_cmd = build_airgapped_qemu_cmd(overlay_path, ovmf=ovmf, memory_mb=memory_mb)
-        if "-nic" not in qemu_cmd or "none" not in qemu_cmd:
-            raise RuntimeError("FAIL_CLOSED: modo KVM sombra exige '-nic none'")
 
         if dry_run:
+            qemu_cmd = build_airgapped_qemu_cmd(overlay_path, ovmf=ovmf, memory_mb=memory_mb)
+            if "-nic" not in qemu_cmd or "none" not in qemu_cmd:
+                raise RuntimeError("FAIL_CLOSED: modo KVM sombra exige '-nic none'")
             # Em modo dry-run (CI sem /dev/kvm), cria e descarta o arquivo overlay temporário
             # e emite resumo determinístico preservando o contrato air-gapped.
             overlay_path.write_bytes(b"QCOW2_DRY_RUN_OVERLAY")
@@ -173,6 +174,23 @@ def run_shadow_snapshot(
             snapshot["qemu_cmd"] = qemu_cmd
         else:
             create_ephemeral_overlay(base_disk, overlay_path)
+            create_readonly_payload_disk(action_payload, payload_disk)
+            qemu_cmd = build_airgapped_qemu_cmd(
+                overlay_path,
+                payload_disk=payload_disk,
+                ovmf=ovmf,
+                memory_mb=memory_mb,
+            )
+            if "-nic" not in qemu_cmd or "none" not in qemu_cmd:
+                raise RuntimeError("FAIL_CLOSED: modo KVM sombra exige '-nic none'")
+            has_payload_drive = any(
+                "format=raw,readonly=on" in arg and f"serial={SHADOW_PAYLOAD_DRIVE_SERIAL}" in arg
+                for arg in qemu_cmd
+            )
+            if not has_payload_drive:
+                raise RuntimeError(
+                    "FAIL_CLOSED: comando QEMU sombra não anexou disco seed somente-leitura"
+                )
             with open(serial_log, "w", encoding="utf-8") as log:
                 proc = subprocess.Popen(
                     qemu_cmd,
@@ -218,6 +236,9 @@ def run_shadow_snapshot(
             )
         return snapshot
     finally:
+        if payload_disk.exists():
+            os.chmod(payload_disk, 0o600)
+            payload_disk.unlink()
         if overlay_path.exists():
             overlay_path.unlink()
         shutil.rmtree(temp_dir, ignore_errors=True)

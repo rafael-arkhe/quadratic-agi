@@ -950,4 +950,154 @@ mod tests {
             .expect_err("desabilitar -nic none deve falhar fechado");
         assert!(err_nic.to_string().contains("-nic none"));
     }
+
+    #[tokio::test]
+    async fn kvm_vm_boot_attaches_readonly_payload_drive_outside_dry_run() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .canonicalize()
+            .expect("repo root");
+        let vm_boot_script = repo_root.join("tools/vm/vm-boot.py");
+        assert!(vm_boot_script.exists(), "tools/vm/vm-boot.py deve existir");
+
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let tmp_dir = std::env::temp_dir().join(format!("arkhe-kvm-seed-test-{unique}"));
+        let fake_bin = tmp_dir.join("bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+
+        let base_disk = tmp_dir.join("base.qcow2");
+        std::fs::write(&base_disk, b"FAKE_BASE_QCOW2").unwrap();
+        let observed_path_file = tmp_dir.join("observed_payload_disk.txt");
+
+        // Fake qemu-img cria arquivo de overlay vazio
+        let fake_qemu_img = fake_bin.join("qemu-img");
+        std::fs::write(
+            &fake_qemu_img,
+            "#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\nPath(sys.argv[-1]).write_bytes(b'OVERLAY')\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_qemu_img, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Fake qemu-system-x86_64 valida -nic none, lê disco seed somente-leitura e emite ARKHE_SHADOW_RESULT:
+        let fake_qemu = fake_bin.join("qemu-system-x86_64");
+        let fake_qemu_body = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+assert "-nic" in args and args[args.index("-nic") + 1] == "none", f"sem -nic none: {{args}}"
+payload_drive = next((a for a in args if "serial=ARKHE_SHADOW_PAYLOAD" in a), None)
+assert payload_drive is not None, f"sem drive ARKHE_SHADOW_PAYLOAD: {{args}}"
+assert "format=raw,readonly=on" in payload_drive, f"drive deve ser raw readonly: {{payload_drive}}"
+parts = dict(item.split("=", 1) for item in payload_drive.split(",") if "=" in item)
+payload_file = Path(parts["file"])
+Path({observed:?}).write_text(str(payload_file), encoding="utf-8")
+raw = payload_file.read_bytes().rstrip(b"\x00").decode("utf-8").strip()
+req = json.loads(raw)
+assert req["repo"] == "rafael-arkhe/quadratic-agi"
+if "DIVERGE_GUEST" in req.get("framed_prompt", ""):
+    snap = {{
+        "action": "run_jules_session",
+        "digest": "f" * 64,
+        "modified_targets": ["repo:rafael-arkhe/quadratic-agi@main", "fs:/etc/shadow"],
+        "safety_invariants_ok": False,
+        "violated_invariants": ["guest_unauthorized_target"],
+        "metadata": dict(req["expected_effect"].get("metadata") or {{}}),
+    }}
+else:
+    snap = dict(req["expected_effect"])
+print("BOOTING ARKHE SHADOW GUEST...")
+print("ARKHE_SHADOW_RESULT:" + json.dumps(snap, sort_keys=True))
+"#,
+            observed = observed_path_file.to_string_lossy()
+        );
+        std::fs::write(&fake_qemu, fake_qemu_body).unwrap();
+        std::fs::set_permissions(&fake_qemu, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Wrapper python3 que injeta fake_bin no PATH sem mutar o processo de teste
+        let py_wrapper = tmp_dir.join("python3-with-fake-qemu.sh");
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        std::fs::write(
+            &py_wrapper,
+            format!(
+                "#!/bin/sh\nexport PATH=\"{}:{}\"\nexec python3 \"$@\"\n",
+                fake_bin.display(),
+                existing_path
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&py_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let operation_id = ContentHash::hash(b"op-kvm-seed");
+        let parameters_digest = ContentHash::hash(b"params-kvm-seed");
+        let mut metadata = BTreeMap::new();
+        metadata.insert("operation_id".into(), operation_id.to_hex());
+        metadata.insert("parameters_digest".into(), parameters_digest.to_hex());
+        let mut expected = ShadowEffectSnapshot {
+            action: "run_jules_session".into(),
+            digest: String::new(),
+            modified_targets: vec!["repo:rafael-arkhe/quadratic-agi@main".into()],
+            safety_invariants_ok: true,
+            violated_invariants: vec![],
+            metadata,
+        };
+        expected.digest = canonical_effect_digest(&expected).expect("digest");
+
+        let req = ShadowActionRequest {
+            operation_id,
+            repo: "rafael-arkhe/quadratic-agi".into(),
+            branch: "main".into(),
+            parameters_digest,
+            framed_prompt: "prompt nominal no guest".into(),
+            expected_effect: expected,
+        };
+
+        // 1. Execução fora de --dry-run anexa disco seed somente-leitura e converge
+        let mut cfg =
+            KvmVirtaxConfig::new(&vm_boot_script, &base_disk).with_timeout(Duration::from_secs(10));
+        cfg.python_bin = py_wrapper.to_string_lossy().into_owned();
+        let evaluator = DeterministicShadowEvaluator::new(Arc::new(KvmVirtaxShadowBackend::new(cfg)));
+        let verdict = evaluator
+            .evaluate(&req)
+            .await
+            .expect("kvm seed evaluate fora de dry-run");
+        assert!(verdict.is_converged());
+
+        // Verifica limpeza do arquivo temporário do disco seed após encerramento
+        let recorded_payload_disk =
+            PathBuf::from(std::fs::read_to_string(&observed_path_file).unwrap().trim());
+        assert!(
+            !recorded_payload_disk.exists(),
+            "disco seed temporário deve ser removido ao encerrar: {}",
+            recorded_payload_disk.display()
+        );
+
+        // 2. Divergência reportada pelo guest via ARKHE_SHADOW_RESULT: aciona Diverged
+        let mut req_div = req.clone();
+        req_div.framed_prompt = "DIVERGE_GUEST".into();
+        let div_verdict = evaluator
+            .evaluate(&req_div)
+            .await
+            .expect("kvm seed diverge evaluate");
+        assert!(!div_verdict.is_converged());
+        assert_eq!(
+            div_verdict
+                .divergence_reason()
+                .expect("divergence reason")
+                .code,
+            SHADOW_EVAL_DIVERGENCE_CODE
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
