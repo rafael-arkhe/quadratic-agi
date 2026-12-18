@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from ._http_pool import get_shared_http_pool
+from ._http_pool import HttpPoolStatusError, get_shared_http_pool
 from .crypto import RECEIPT_ANCHORED_TOPIC0
 
 
@@ -47,6 +47,10 @@ class EvmAnchoredReceiptEvent:
     signature: bytes = b""
 
 
+class _JsonRpcBatchRejectedError(RuntimeError):
+    """Sinaliza que o nó EVM rejeitou o lote JSON-RPC 2.0 e exige fallback individual."""
+
+
 def _evm_json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 15.0) -> Any:
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
@@ -64,6 +68,65 @@ def _evm_json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: fl
     if body.get("error") is not None:
         raise RuntimeError(f"erro JSON-RPC EVM em {method}: {body['error']}")
     return body.get("result")
+
+
+def _evm_json_rpc_batch(
+    rpc_url: str,
+    calls: Sequence[tuple[str, list[Any]]],
+    timeout_secs: float = 15.0,
+) -> list[Any]:
+    """Executa múltiplas chamadas JSON-RPC 2.0 em um único POST em lote."""
+    if not calls:
+        return []
+    batch_payload = [
+        {"jsonrpc": "2.0", "id": idx, "method": method, "params": params}
+        for idx, (method, params) in enumerate(calls, start=1)
+    ]
+    payload = json.dumps(batch_payload, separators=(",", ":")).encode("utf-8")
+    try:
+        raw = get_shared_http_pool().request(
+            "POST",
+            rpc_url,
+            body=payload,
+            headers={"Content-Type": "application/json"},
+            timeout_secs=timeout_secs,
+            retry_on_stale=True,
+        )
+    except HttpPoolStatusError as exc:
+        raise _JsonRpcBatchRejectedError(f"lote JSON-RPC rejeitado com HTTP {exc.status}") from exc
+
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except json.JSONDecodeError as exc:
+        raise _JsonRpcBatchRejectedError(f"resposta de lote JSON-RPC inválida: {exc}") from exc
+
+    if not isinstance(body, list) or len(body) != len(calls):
+        raise _JsonRpcBatchRejectedError("nó EVM não retornou array JSON-RPC de lote compatível")
+
+    by_id: dict[int, Mapping[str, Any]] = {}
+    for item in body:
+        if not isinstance(item, Mapping):
+            raise _JsonRpcBatchRejectedError("item inválido na resposta de lote JSON-RPC")
+        item_id = item.get("id")
+        if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id in by_id:
+            raise _JsonRpcBatchRejectedError("identificador inválido ou duplicado no lote JSON-RPC")
+        by_id[item_id] = item
+
+    results: list[Any] = []
+    for idx, (method, _params) in enumerate(calls, start=1):
+        item = by_id.get(idx)
+        if item is None:
+            raise _JsonRpcBatchRejectedError(f"resposta ausente para id {idx} no lote JSON-RPC")
+        if item.get("error") is not None:
+            raise RuntimeError(f"erro JSON-RPC EVM em {method}: {item['error']}")
+        results.append(item.get("result"))
+    return results
+
+
+def _parse_block_timestamp(block: Any) -> int:
+    ts_raw = (block or {}).get("timestamp", "0x0") if isinstance(block, Mapping) else "0x0"
+    ts_str = str(ts_raw)
+    return int(ts_str, 16) if ts_str.startswith(("0x", "0X")) else int(ts_str)
 
 
 def decode_receipt_anchored_log(
@@ -234,22 +297,54 @@ class EvmActionGateWatcher:
             ],
             self.timeout_secs,
         )
+        log_list = list(logs or [])
+        if not log_list:
+            return []
+
+        unique_block_hexes: list[str] = list(
+            dict.fromkeys(str(log.get("blockNumber", hex(from_block))).lower() for log in log_list)
+        )
+        blocks: list[Any]
+        if self._rpc_caller is _evm_json_rpc and len(unique_block_hexes) > 1:
+            batch_calls = [
+                ("eth_getBlockByNumber", [block_hex, False]) for block_hex in unique_block_hexes
+            ]
+            try:
+                blocks = _evm_json_rpc_batch(self.rpc_url, batch_calls, self.timeout_secs)
+            except _JsonRpcBatchRejectedError:
+                blocks = [
+                    self._rpc_caller(
+                        self.rpc_url,
+                        "eth_getBlockByNumber",
+                        [block_hex, False],
+                        self.timeout_secs,
+                    )
+                    for block_hex in unique_block_hexes
+                ]
+        else:
+            blocks = [
+                self._rpc_caller(
+                    self.rpc_url,
+                    "eth_getBlockByNumber",
+                    [block_hex, False],
+                    self.timeout_secs,
+                )
+                for block_hex in unique_block_hexes
+            ]
+
+        block_timestamps: dict[str, int] = {
+            block_hex: _parse_block_timestamp(block)
+            for block_hex, block in zip(unique_block_hexes, blocks, strict=True)
+        }
+
         events: list[EvmAnchoredReceiptEvent] = []
-        for log in logs or []:
-            block_hex = str(log.get("blockNumber", hex(from_block)))
-            block = self._rpc_caller(
-                self.rpc_url,
-                "eth_getBlockByNumber",
-                [block_hex, False],
-                self.timeout_secs,
-            )
-            ts_raw = (block or {}).get("timestamp", "0x0")
-            ts = int(str(ts_raw), 16) if str(ts_raw).startswith("0x") else int(ts_raw)
+        for log in log_list:
+            block_hex = str(log.get("blockNumber", hex(from_block))).lower()
             events.append(
                 decode_evm_anchored_receipt_log(
                     log,
                     source_chain=self.source_chain,
-                    timestamp=ts,
+                    timestamp=block_timestamps[block_hex],
                 )
             )
         return events
