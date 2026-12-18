@@ -321,7 +321,7 @@ jobs:
       actions: read
       id-token: write
       attestations: write
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-adversarial-harness.yml@784bc689737bc4cb98b558121a6fdce52b61f0aa # adversarial-harness-v2.0.0-rust-stdin
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-adversarial-harness.yml@ae5c14f1c56092dd32eb2ad4d5bb98bb14ec49f6 # adversarial-harness-v2.0.0-rust-stdin
     with:
       target_repo: quadratic-agi
       artifact_name: adversarial-verdict-quadratic-agi-${{ github.run_attempt }}
