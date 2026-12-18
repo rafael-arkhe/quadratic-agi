@@ -7,6 +7,7 @@ on:
       - 'spec/**'
       - 'README.md'
       - 'scripts/check_docs_i18n_parity.py'
+      - 'tests/test_check_docs_i18n_parity.py'
       - '.github/workflows/docs-i18n-parity.yml'
   push:
     paths:
@@ -14,6 +15,7 @@ on:
       - 'spec/**'
       - 'README.md'
       - 'scripts/check_docs_i18n_parity.py'
+      - 'tests/test_check_docs_i18n_parity.py'
       - '.github/workflows/docs-i18n-parity.yml'
   workflow_dispatch:
 
@@ -35,3 +37,5 @@ jobs:
           fetch-depth: 0
       - name: Run bilingual documentation parity check
         run: python3 scripts/check_docs_i18n_parity.py --mode strict
+      - name: Run docs i18n parity guardrail unit tests
+        run: python3 -m unittest tests/test_check_docs_i18n_parity.py -v
