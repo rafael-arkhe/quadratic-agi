@@ -56,6 +56,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             set(hashes.keys()),
             {"AgiN1GateFacade", "ModelRegistry", "N1EpisodeAnchor", "SafetyPlane"},
         )
+        self.assertIn("AgiN1ReceiptSealed", registry.get("AgiN1GateFacade").event_names)
         for contract_name in ("AgiN1GateFacade", "ModelRegistry", "N1EpisodeAnchor", "SafetyPlane"):
             self.assertEqual(len(hashes[contract_name]), 64)
         with self.assertWarns(DeprecationWarning):
@@ -333,6 +334,182 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             payload["abi_contracts_verified"],
             ["AgiN1GateFacade", "ModelRegistry", "N1EpisodeAnchor", "SafetyPlane"],
         )
+
+    def test_receipt_kernel_golden_vectors_parity(self) -> None:
+        """Valida paridade de 100% entre `receipt_kernel` e os golden vectors de `AgiN1GateFacade`."""
+        from agi_core.receipt_kernel import (
+            AGI_N1_RECEIPT_SEALED_TOPIC0,
+            APPROVED_CODE,
+            SCHEME_ECDSA_SECP256K1,
+            abi_encode_receipt_19_fields,
+            compute_human_decision_digest,
+            compute_mmr_root,
+            decode_agi_n1_receipt_sealed_log,
+            rederive_receipt_hash,
+            verify_human_decision_signature,
+        )
+
+        vectors_path = REPO_ROOT / "tests" / "fixtures" / "agi_n1_gate_facade_golden_vectors.json"
+        self.assertTrue(vectors_path.is_file(), f"Golden vectors ausente: {vectors_path}")
+        vectors = json.loads(vectors_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(
+            AGI_N1_RECEIPT_SEALED_TOPIC0,
+            vectors["constants"]["agi_n1_receipt_sealed_topic0"],
+        )
+        self.assertEqual(APPROVED_CODE, vectors["constants"]["approved_code"])
+        self.assertEqual(SCHEME_ECDSA_SECP256K1, vectors["constants"]["scheme_ecdsa_secp256k1"])
+
+        for vec in vectors["receipt_vectors"]:
+            fields = vec["fields"]
+            encoded = "0x" + abi_encode_receipt_19_fields(fields).hex()
+            self.assertEqual(encoded, vec["abi_encoded_hex"], msg=vec["name"])
+            self.assertEqual(
+                rederive_receipt_hash(fields),
+                vec["expected_receipt_hash"],
+                msg=vec["name"],
+            )
+            decoded = decode_agi_n1_receipt_sealed_log(vec["event_log"])
+            self.assertEqual(decoded["receipt_hash"], vec["expected_receipt_hash"])
+            self.assertEqual(decoded["proposal_hash"], fields["proposal_hash"])
+            self.assertEqual(decoded["decision_code"], fields["decision_code"])
+            self.assertEqual(decoded["model_id"], fields["model_id"])
+            self.assertEqual(decoded["model_name"], fields["model_name"])
+            self.assertEqual(decoded["model_version"], fields["model_version"])
+            self.assertEqual(decoded["policy_id"], fields["policy_id"])
+            self.assertEqual(decoded["policy_version"], fields["policy_version"])
+            self.assertEqual(decoded["evidence_coverage"], fields["evidence_coverage"])
+            self.assertEqual(decoded["risk_score"], fields["risk_score"])
+            self.assertEqual(decoded["safety_reason_code"], fields["safety_reason_code"])
+            self.assertEqual(decoded["safety_veto_hash"], fields["safety_veto_hash"])
+            self.assertEqual(decoded["consent_scope"], fields["consent_scope"])
+            self.assertEqual(decoded["pii_commitment"], fields["pii_commitment"])
+            self.assertEqual(decoded["regulatory_trail_hash"], fields["regulatory_trail_hash"])
+            self.assertEqual(decoded["pinned_model_id"], fields["pinned_model_id"])
+
+        for mmr_vec in vectors["mmr_vectors"]:
+            self.assertEqual(
+                compute_mmr_root(mmr_vec["leaves"]),
+                mmr_vec["expected_mmr_root"],
+                msg=f"MMR leaf_count={mmr_vec['leaf_count']}",
+            )
+
+        for hd_vec in vectors["human_decision_vectors"]:
+            inp = hd_vec["input"]
+            digest = compute_human_decision_digest(
+                chain_id=inp["chain_id"],
+                anchor_address=inp["anchor_address"],
+                receipt_hash=inp["receipt_hash"],
+                proposal_hash=inp["proposal_hash"],
+                decision_type=inp["decision_type"],
+                operator_id_hash=inp["operator_id_hash"],
+                rationale_hash=inp["rationale_hash"],
+                consent_scope=inp["consent_scope"],
+                decided_at=inp["decided_at"],
+            )
+            self.assertEqual(digest, hd_vec["expected_digest"])
+            self.assertTrue(
+                verify_human_decision_signature(
+                    chain_id=inp["chain_id"],
+                    anchor_address=inp["anchor_address"],
+                    receipt_hash=inp["receipt_hash"],
+                    proposal_hash=inp["proposal_hash"],
+                    decision_type=inp["decision_type"],
+                    operator_id_hash=inp["operator_id_hash"],
+                    rationale_hash=inp["rationale_hash"],
+                    consent_scope=inp["consent_scope"],
+                    decided_at=inp["decided_at"],
+                    operator_pubkey=inp["operator_pubkey"],
+                    signature=hd_vec["valid_signature"],
+                    signature_scheme=inp["signature_scheme"],
+                )
+            )
+            # Rejeição fail-closed de maleabilidade high-s e signatário incorreto.
+            self.assertFalse(
+                verify_human_decision_signature(
+                    chain_id=inp["chain_id"],
+                    anchor_address=inp["anchor_address"],
+                    receipt_hash=inp["receipt_hash"],
+                    proposal_hash=inp["proposal_hash"],
+                    decision_type=inp["decision_type"],
+                    operator_id_hash=inp["operator_id_hash"],
+                    rationale_hash=inp["rationale_hash"],
+                    consent_scope=inp["consent_scope"],
+                    decided_at=inp["decided_at"],
+                    operator_pubkey=inp["operator_pubkey"],
+                    signature=hd_vec["malleable_high_s_signature"],
+                    signature_scheme=inp["signature_scheme"],
+                )
+            )
+            self.assertFalse(
+                verify_human_decision_signature(
+                    chain_id=inp["chain_id"],
+                    anchor_address=inp["anchor_address"],
+                    receipt_hash=inp["receipt_hash"],
+                    proposal_hash=inp["proposal_hash"],
+                    decision_type=inp["decision_type"],
+                    operator_id_hash=inp["operator_id_hash"],
+                    rationale_hash=inp["rationale_hash"],
+                    consent_scope=inp["consent_scope"],
+                    decided_at=inp["decided_at"],
+                    operator_pubkey=hd_vec["wrong_signer"],
+                    signature=hd_vec["valid_signature"],
+                    signature_scheme=inp["signature_scheme"],
+                )
+            )
+
+    def test_verifier_fail_closed_on_missing_signature_forged_hash_and_tampered_mmr(self) -> None:
+        """Reprova em modo fail-closed assinatura ausente, receipt_hash forjado, mmr_root adulterado e HumanDecision falsa."""
+        probe_code = """
+import copy, json, sys
+from pathlib import Path
+sys.path.insert(0, str(Path("scripts").resolve()))
+from verify_agi_n1_receipts import build_reference_bundle
+from agi_n1_stages.verifier import verify_all_stages
+
+assert "agi_core.copilot" not in sys.modules
+base = build_reference_bundle()
+ok_report = verify_all_stages(base)
+assert ok_report.passed, ok_report.errors
+
+# Vetor combinado: 1) signature_valid ausente, 2) receipt_hash forjado, 3) mmr_root adulterado + HumanDecision sem assinatura
+tampered = copy.deepcopy(base)
+tampered["stage0_receipts"][0].pop("signature_valid")
+tampered["stage0_receipts"][0]["receipt_hash"] = "0x" + "aa" * 32
+tampered["stage1_episodes"][1]["mmr_root"] = "0x" + "bb" * 32
+tampered["stage1_episodes"][0]["human_decision"] = {
+    "proposal_hash": tampered["stage1_episodes"][0]["proposal_hash"],
+    "decision_type": "APPROVE",
+    "signature_verified": True,
+}
+bad_report = verify_all_stages(tampered)
+assert "agi_core.copilot" not in sys.modules
+print(json.dumps({
+    "passed": bad_report.passed,
+    "copilot_isolated": bad_report.copilot_isolated,
+    "stage0_ok": bad_report.stage0_ok,
+    "stage1_ok": bad_report.stage1_ok,
+    "errors": list(bad_report.errors),
+}))
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        result = json.loads(proc.stdout)
+        self.assertFalse(result["passed"])
+        self.assertTrue(result["copilot_isolated"])
+        self.assertFalse(result["stage0_ok"])
+        self.assertFalse(result["stage1_ok"])
+        joined_errors = "\n".join(result["errors"])
+        self.assertIn("REJECTED_INVALID_SIGNATURE", joined_errors)
+        self.assertIn("receipt_hash adulterado", joined_errors)
+        self.assertIn("mmr_root divergente", joined_errors)
+        self.assertIn("prova criptográfica completa de HumanDecision", joined_errors)
 
     def test_fail_closed_verifier_rejects_omitted_signature_tampered_hash_mmr_and_human_decision(
         self,

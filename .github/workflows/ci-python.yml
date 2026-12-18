@@ -120,6 +120,9 @@ jobs:
           MATRIX_PACKAGE: ${{ matrix.package }}
         run: |
           python -m pip install --no-cache-dir pytest
+          if [ "${MATRIX_PACKAGE}" = "packages/agi-n1-stages" ]; then
+            python -m pip install --no-cache-dir -e packages/agi-core
+          fi
           python -m pip install --no-cache-dir -e "${MATRIX_PACKAGE}"
       - name: Run pytest
         env:

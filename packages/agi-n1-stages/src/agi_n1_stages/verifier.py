@@ -21,6 +21,35 @@ assert "agi_core.copilot" not in sys.modules, (
     "Violação constitucional: agi_core.copilot não pode estar em sys.modules no verificador externo"
 )
 
+# Resolve o núcleo puro `agi_core.receipt_kernel` e `agievm_verifier` sem importar `agi_core.copilot`.
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+for _src in (
+    _REPO_ROOT / "packages" / "agi-core" / "src",
+    _REPO_ROOT / "tools" / "agievm_verifier" / "src",
+):
+    if _src.is_dir() and str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+
+from agi_core.receipt_kernel import (  # noqa: E402
+    FORBIDDEN_MODEL_ALIASES,
+    SCHEME_ECDSA_SECP256K1,
+    ZERO_ADDRESS,
+    ZERO_BYTES32,
+    compute_human_decision_digest,  # noqa: F401
+    compute_mmr_root,
+    ecrecover_secp256k1,
+    keccak256,  # noqa: F401
+    keccak256_hex,  # noqa: F401
+    normalize_address,
+    normalize_bytes32,
+    rederive_receipt_hash,
+    verify_human_decision_signature,
+)
+from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
+    derive_stage0_decision_fail_closed,
+    normalize_stage0_decision_label,
+)
+
 from agi_n1_stages.abi_client import AgiN1ABIRegistry  # noqa: E402
 from agi_n1_stages.compliance import validate_m6_compliance  # noqa: E402
 from agi_n1_stages.safety import detect_raw_pii  # noqa: E402
@@ -37,22 +66,6 @@ from agi_n1_stages.telemetry import (  # noqa: E402
     MIN_ESCALATION_RATE_PCT,
     CalibrationEpisodeRecord,
     CalibrationVerdict,
-)
-
-# Resolve o núcleo canônico stdlib puro `agievm_verifier` fora da árvore `agi_core.copilot`.
-_AGIEVM_VERIFIER_SRC = Path(__file__).resolve().parents[4] / "tools" / "agievm_verifier" / "src"
-if _AGIEVM_VERIFIER_SRC.is_dir() and str(_AGIEVM_VERIFIER_SRC) not in sys.path:
-    sys.path.insert(0, str(_AGIEVM_VERIFIER_SRC))
-
-from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
-    FORBIDDEN_MODEL_ALIASES as _CANON_FORBIDDEN_MODEL_ALIASES,
-)
-from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
-    ReceiptV19Fields,
-    derive_stage0_decision_fail_closed,
-    normalize_bytes32,
-    normalize_stage0_decision_label,
-    rederive_agi_n1_receipt_hash,
 )
 
 VALID_STAGE0_DECISIONS: frozenset[str] = frozenset(
@@ -73,313 +86,9 @@ VALID_MODES: frozenset[str] = frozenset(
         "HUMAN_ESCALATION",
     }
 )
-FORBIDDEN_MODEL_ALIASES: frozenset[str] = frozenset(a for a in _CANON_FORBIDDEN_MODEL_ALIASES if a)
-
-# Schema canônico de 19 campos do hash de recibo em `AgiN1GateFacade._finalize`.
-AGI_N1_RECEIPT_HASH_FIELDS: tuple[str, ...] = (
-    "chain_id",
-    "gate_address",
-    "proposal_hash",
-    "model_id",
-    "model_name",
-    "model_version",
-    "policy_id",
-    "policy_version",
-    "context_hash",
-    "evidence_coverage",
-    "risk_score",
-    "safety_approved",
-    "safety_reason_code",
-    "safety_veto_hash",
-    "decision_code",
-    "consent_scope",
-    "pii_commitment",
-    "regulatory_trail_hash",
-    "pinned_model_id",
-)
-
-AGI_N1_RECEIPT_SEALED_SIGNATURE: str = (
-    "AgiN1ReceiptSealed("
-    "bytes32,bytes32,bytes32,bytes32,string,string,bytes32,string,"
-    "uint16,uint16,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
-)
-
-HUMAN_DECISION_TYPE_TO_INT: dict[str, int] = {
-    "APPROVE": 0,
-    "EDIT_AND_APPROVE": 1,
-    "ESCALATE": 2,
-    "REJECT": 3,
-}
 
 SCHEME_ECDSA_SECP256K1_LABEL: str = "ECDSA_SECP256K1"
-
-# Constantes Keccak-f[1600] (Ethereum Keccak-256 com padding 0x01) — biblioteca padrão pura.
-_KECCAK_RC = (
-    0x0000000000000001,
-    0x0000000000008082,
-    0x800000000000808A,
-    0x8000000080008000,
-    0x000000000000808B,
-    0x0000000080000001,
-    0x8000000080008081,
-    0x8000000000008009,
-    0x000000000000008A,
-    0x0000000000000088,
-    0x0000000080008009,
-    0x000000008000000A,
-    0x000000008000808B,
-    0x800000000000008B,
-    0x8000000000008089,
-    0x8000000000008003,
-    0x8000000000008002,
-    0x8000000000000080,
-    0x000000000000800A,
-    0x800000008000000A,
-    0x8000000080008081,
-    0x8000000000008080,
-    0x0000000080000001,
-    0x8000000080008008,
-)
-_KECCAK_ROT = (
-    (0, 36, 3, 41, 18),
-    (1, 44, 10, 45, 2),
-    (62, 6, 43, 15, 61),
-    (28, 55, 25, 21, 56),
-    (27, 20, 39, 8, 14),
-)
-_MASK64 = (1 << 64) - 1
-
-# Parâmetros da curva secp256k1 para verificação ECDSA low-s compatível com ECDSAVerifier.sol.
-_SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
-_SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
-_SECP256K1_HALF_N = _SECP256K1_N >> 1
-_SECP256K1_G = (
-    0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
-    0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8,
-)
-ZERO_BYTES32 = "0x" + "00" * 32
-ZERO_ADDRESS = "0x" + "00" * 20
-
-
-def _rotl64(value: int, shift: int) -> int:
-    return ((value << shift) | (value >> (64 - shift))) & _MASK64
-
-
-def keccak256(data: bytes) -> bytes:
-    """Calcula Ethereum Keccak-256 (padding 0x01) sem dependências externas nem `agi_core.copilot`."""
-    rate = 136
-    padded = bytearray(data)
-    padded.append(0x01)
-    while len(padded) % rate != 0:
-        padded.append(0x00)
-    padded[-1] |= 0x80
-
-    state = [0] * 25
-    for offset in range(0, len(padded), rate):
-        block = padded[offset : offset + rate]
-        for lane in range(rate // 8):
-            state[lane] ^= int.from_bytes(block[lane * 8 : (lane + 1) * 8], "little")
-        for rc in _KECCAK_RC:
-            c = [
-                state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20]
-                for x in range(5)
-            ]
-            d = [c[(x - 1) % 5] ^ _rotl64(c[(x + 1) % 5], 1) for x in range(5)]
-            for x in range(5):
-                for y in range(5):
-                    state[x + 5 * y] ^= d[x]
-            b = [0] * 25
-            for x in range(5):
-                for y in range(5):
-                    b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(state[x + 5 * y], _KECCAK_ROT[x][y])
-            for x in range(5):
-                for y in range(5):
-                    state[x + 5 * y] = b[x + 5 * y] ^ (
-                        (~b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y]
-                    )
-            state[0] ^= rc
-
-    out = bytearray()
-    for lane in range(4):
-        out.extend(state[lane].to_bytes(8, "little"))
-    return bytes(out)
-
-
-def keccak256_hex(data: bytes) -> str:
-    return "0x" + keccak256(data).hex()
-
-
-SCHEME_ECDSA_SECP256K1_HASH: str = keccak256_hex(SCHEME_ECDSA_SECP256K1_LABEL.encode("utf-8"))
-STAGE0_DECISION_CODE_BY_LABEL: dict[str, str] = {
-    label: keccak256_hex(label.encode("utf-8")) for label in VALID_STAGE0_DECISIONS
-}
-STAGE0_LABEL_BY_DECISION_CODE: dict[str, str] = {
-    code: label for label, code in STAGE0_DECISION_CODE_BY_LABEL.items()
-}
-
-
-def _norm_bytes32(value: Any, name: str) -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"{name} deve ser string hexadecimal bytes32")
-    cleaned = value.lower()[2:] if value.lower().startswith("0x") else value.lower()
-    if len(cleaned) != 64:
-        raise ValueError(f"{name} inválido (esperados 64 hex chars): {value!r}")
-    bytes.fromhex(cleaned)
-    return "0x" + cleaned
-
-
-def _norm_address(value: Any, name: str) -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"{name} deve ser string hexadecimal address")
-    cleaned = value.lower()[2:] if value.lower().startswith("0x") else value.lower()
-    if len(cleaned) != 40:
-        raise ValueError(f"{name} inválido (esperados 40 hex chars): {value!r}")
-    bytes.fromhex(cleaned)
-    return "0x" + cleaned
-
-
-def _pad32(data: bytes) -> bytes:
-    rem = len(data) % 32
-    return data if rem == 0 else data + (b"\x00" * (32 - rem))
-
-
-def _enc_uint(val: int) -> bytes:
-    if isinstance(val, bool) or int(val) < 0:
-        raise ValueError(f"uint inválido: {val!r}")
-    return int(val).to_bytes(32, "big")
-
-
-def _enc_bool(val: bool) -> bytes:
-    return (1 if val else 0).to_bytes(32, "big")
-
-
-def _enc_address(addr: str) -> bytes:
-    return (b"\x00" * 12) + bytes.fromhex(_norm_address(addr, "address")[2:])
-
-
-def _enc_bytes32(val: str) -> bytes:
-    return bytes.fromhex(_norm_bytes32(val, "bytes32")[2:])
-
-
-def _enc_string(text: str) -> bytes:
-    raw = text.encode("utf-8")
-    return len(raw).to_bytes(32, "big") + _pad32(raw)
-
-
-def _abi_encode_fields(fields: list[tuple[bool, bytes]]) -> bytes:
-    head_size = 32 * len(fields)
-    head: list[bytes] = []
-    tail: list[bytes] = []
-    offset = head_size
-    for is_dynamic, data in fields:
-        if is_dynamic:
-            head.append(offset.to_bytes(32, "big"))
-            tail.append(data)
-            offset += len(data)
-        else:
-            head.append(data)
-    return b"".join(head) + b"".join(tail)
-
-
-def _jacobian_double(p: tuple[int, int, int]) -> tuple[int, int, int]:
-    x1, y1, z1 = p
-    if y1 == 0 or z1 == 0:
-        return (0, 1, 0)
-    y1_sq = (y1 * y1) % _SECP256K1_P
-    s = (4 * x1 * y1_sq) % _SECP256K1_P
-    m = (3 * x1 * x1) % _SECP256K1_P
-    x3 = (m * m - 2 * s) % _SECP256K1_P
-    y3 = (m * (s - x3) - 8 * y1_sq * y1_sq) % _SECP256K1_P
-    z3 = (2 * y1 * z1) % _SECP256K1_P
-    return (x3, y3, z3)
-
-
-def _jacobian_add(p1: tuple[int, int, int], p2: tuple[int, int, int]) -> tuple[int, int, int]:
-    x1, y1, z1 = p1
-    x2, y2, z2 = p2
-    if z1 == 0:
-        return p2
-    if z2 == 0:
-        return p1
-    z1_sq = (z1 * z1) % _SECP256K1_P
-    z2_sq = (z2 * z2) % _SECP256K1_P
-    u1 = (x1 * z2_sq) % _SECP256K1_P
-    u2 = (x2 * z1_sq) % _SECP256K1_P
-    s1 = (y1 * z2 * z2_sq) % _SECP256K1_P
-    s2 = (y2 * z1 * z1_sq) % _SECP256K1_P
-    if u1 == u2:
-        if s1 != s2:
-            return (0, 1, 0)
-        return _jacobian_double(p1)
-    h = (u2 - u1) % _SECP256K1_P
-    r = (s2 - s1) % _SECP256K1_P
-    h_sq = (h * h) % _SECP256K1_P
-    h_cu = (h * h_sq) % _SECP256K1_P
-    u1_h_sq = (u1 * h_sq) % _SECP256K1_P
-    x3 = (r * r - h_cu - 2 * u1_h_sq) % _SECP256K1_P
-    y3 = (r * (u1_h_sq - x3) - s1 * h_cu) % _SECP256K1_P
-    z3 = (h * z1 * z2) % _SECP256K1_P
-    return (x3, y3, z3)
-
-
-def _point_mul_jac(k: int, point: tuple[int, int]) -> tuple[int, int, int]:
-    scalar = k % _SECP256K1_N
-    if scalar == 0:
-        return (0, 1, 0)
-    result = (0, 1, 0)
-    addend = (point[0], point[1], 1)
-    while scalar > 0:
-        if scalar & 1:
-            result = _jacobian_add(result, addend)
-        addend = _jacobian_double(addend)
-        scalar >>= 1
-    return result
-
-
-def ecrecover_secp256k1(digest_hex: str, signature_hex: str) -> str | None:
-    """Recupera o endereço Ethereum a partir de digest 32B e assinatura ECDSA 65B (low-s, v em {27, 28})."""
-    try:
-        digest_bytes = bytes.fromhex(_norm_bytes32(digest_hex, "digest")[2:])
-        cleaned_sig = (
-            signature_hex.lower()[2:]
-            if isinstance(signature_hex, str) and signature_hex.lower().startswith("0x")
-            else str(signature_hex).lower()
-        )
-        sig_bytes = bytes.fromhex(cleaned_sig)
-    except Exception:
-        return None
-
-    if len(sig_bytes) != 65:
-        return None
-    r = int.from_bytes(sig_bytes[0:32], "big")
-    s = int.from_bytes(sig_bytes[32:64], "big")
-    v = sig_bytes[64]
-    if v not in (27, 28):
-        return None
-    if not (1 <= r < _SECP256K1_N) or not (1 <= s <= _SECP256K1_HALF_N):
-        return None
-
-    y_sq = (pow(r, 3, _SECP256K1_P) + 7) % _SECP256K1_P
-    y = pow(y_sq, (_SECP256K1_P + 1) // 4, _SECP256K1_P)
-    if (y * y) % _SECP256K1_P != y_sq:
-        return None
-    if (y & 1) != (v - 27):
-        y = _SECP256K1_P - y
-
-    z = int.from_bytes(digest_bytes, "big")
-    r_inv = pow(r, -1, _SECP256K1_N)
-    u1 = (-z * r_inv) % _SECP256K1_N
-    u2 = (s * r_inv) % _SECP256K1_N
-    q_jac = _jacobian_add(_point_mul_jac(u1, _SECP256K1_G), _point_mul_jac(u2, (r, y)))
-    qx, qy, qz = q_jac
-    if qz == 0:
-        return None
-    z_inv = pow(qz, -1, _SECP256K1_P)
-    z_inv2 = (z_inv * z_inv) % _SECP256K1_P
-    pub_x = (qx * z_inv2) % _SECP256K1_P
-    pub_y = (qy * z_inv2 * z_inv) % _SECP256K1_P
-    pub_bytes = pub_x.to_bytes(32, "big") + pub_y.to_bytes(32, "big")
-    return "0x" + keccak256(pub_bytes)[-20:].hex()
+SCHEME_ECDSA_SECP256K1_HASH: str = SCHEME_ECDSA_SECP256K1
 
 
 def verify_ecdsa_secp256k1(
@@ -388,7 +97,7 @@ def verify_ecdsa_secp256k1(
     expected_signer: str,
     signature_scheme: str | None = None,
 ) -> bool:
-    """Verifica assinatura ECDSA secp256k1 low-s conforme `ECDSAVerifier.sol`."""
+    """Verifica assinatura ECDSA secp256k1 low-s delegando ao núcleo puro `receipt_kernel`."""
     if signature_scheme is not None:
         scheme_str = str(signature_scheme)
         if (
@@ -397,7 +106,7 @@ def verify_ecdsa_secp256k1(
         ):
             return False
     try:
-        signer = _norm_address(expected_signer, "expected_signer")
+        signer = normalize_address(expected_signer, "expected_signer")
     except ValueError:
         return False
     if signer == ZERO_ADDRESS:
@@ -406,143 +115,9 @@ def verify_ecdsa_secp256k1(
     return recovered is not None and recovered == signer
 
 
-def _resolve_decision_code_bytes32(value: Any) -> str:
-    raw = str(value or "")
-    if raw in STAGE0_DECISION_CODE_BY_LABEL:
-        return STAGE0_DECISION_CODE_BY_LABEL[raw]
-    return _norm_bytes32(raw, "decision_code")
-
-
-def _resolve_decision_label(value: Any) -> str:
-    raw = str(value or "")
-    if raw in VALID_STAGE0_DECISIONS:
-        return raw
-    lowered = raw.lower()
-    if lowered in STAGE0_LABEL_BY_DECISION_CODE:
-        return STAGE0_LABEL_BY_DECISION_CODE[lowered]
-    return raw
-
-
 def rederive_stage0_receipt_hash(receipt: dict[str, Any]) -> str:
-    """Re-deriva `receiptHash` sobre os 19 campos exatos de `AgiN1GateFacade._finalize`."""
-    safety = receipt.get("safety_plane_decision")
-    if isinstance(safety, dict):
-        if "approved" not in safety and "safety_approved" not in receipt:
-            raise ValueError("Campo obrigatório ausente: safety_approved")
-        safety_approved = bool(
-            safety["approved"] if "approved" in safety else receipt["safety_approved"]
-        )
-        safety_reason_raw = safety.get("reason_code", receipt.get("safety_reason_code"))
-        safety_veto_raw = safety.get("veto_hash", receipt.get("safety_veto_hash"))
-    else:
-        if "safety_approved" not in receipt:
-            raise ValueError("Campo obrigatório ausente: safety_approved")
-        safety_approved = bool(receipt["safety_approved"])
-        safety_reason_raw = receipt.get("safety_reason_code")
-        safety_veto_raw = receipt.get("safety_veto_hash")
-
-    if safety_reason_raw is None or safety_veto_raw is None:
-        raise ValueError("Campos obrigatórios de SafetyPlane ausentes (reason_code/veto_hash)")
-
-    decision_code_b32 = _resolve_decision_code_bytes32(receipt["decision_code"])
-    encoded = _abi_encode_fields(
-        [
-            (False, _enc_uint(int(receipt["chain_id"]))),
-            (False, _enc_address(str(receipt["gate_address"]))),
-            (False, _enc_bytes32(str(receipt["proposal_hash"]))),
-            (False, _enc_bytes32(str(receipt["model_id"]))),
-            (True, _enc_string(str(receipt["model_name"]))),
-            (True, _enc_string(str(receipt["model_version"]))),
-            (False, _enc_bytes32(str(receipt["policy_id"]))),
-            (True, _enc_string(str(receipt["policy_version"]))),
-            (False, _enc_bytes32(str(receipt["context_hash"]))),
-            (False, _enc_uint(int(receipt["evidence_coverage"]))),
-            (False, _enc_uint(int(receipt["risk_score"]))),
-            (False, _enc_bool(safety_approved)),
-            (False, _enc_bytes32(str(safety_reason_raw))),
-            (False, _enc_bytes32(str(safety_veto_raw))),
-            (False, _enc_bytes32(decision_code_b32)),
-            (False, _enc_bytes32(str(receipt["consent_scope"]))),
-            (False, _enc_bytes32(str(receipt["pii_commitment"]))),
-            (False, _enc_bytes32(str(receipt["regulatory_trail_hash"]))),
-            (False, _enc_bytes32(str(receipt["pinned_model_id"]))),
-        ]
-    )
-    return keccak256_hex(encoded)
-
-
-def append_mmr_leaf(
-    peaks: dict[int, bytes],
-    max_peak_height: int,
-    leaf_hex: str,
-    leaf_index: int,
-) -> tuple[str, int]:
-    """Recomputa exatamente `WormGraphReceiptAnchor._appendMmrLeaf` (`WormGraphReceiptAnchor.sol:L222-L256`)."""
-    node = bytes.fromhex(_norm_bytes32(leaf_hex, "leaf")[2:])
-    height = 0
-    idx = int(leaf_index)
-
-    while (idx & 1) == 1:
-        left_peak = peaks.get(height, b"\x00" * 32)
-        peaks[height] = b"\x00" * 32
-        node = keccak256(left_peak + node)
-        idx >>= 1
-        height += 1
-
-    peaks[height] = node
-    if height > max_peak_height:
-        max_peak_height = height
-
-    root = b"\x00" * 32
-    current = max_peak_height
-    while True:
-        peak = peaks.get(current, b"\x00" * 32)
-        if peak != b"\x00" * 32:
-            root = peak if root == b"\x00" * 32 else keccak256(root + peak)
-        if current == 0:
-            break
-        current -= 1
-
-    return "0x" + root.hex(), max_peak_height
-
-
-def compute_human_decision_digest(
-    *,
-    chain_id: int,
-    anchor_address: str,
-    receipt_hash: str,
-    proposal_hash: str,
-    decision_type: str | int,
-    operator_id_hash: str,
-    rationale_hash: str,
-    consent_scope: str,
-    decided_at: int,
-) -> str:
-    """Recomputa exatamente `N1EpisodeAnchor.computeHumanDecisionDigest` (`N1EpisodeAnchor.sol:L88-L111`)."""
-    if isinstance(decision_type, str):
-        if decision_type not in HUMAN_DECISION_TYPE_TO_INT:
-            raise ValueError(f"decision_type desconhecido: {decision_type!r}")
-        decision_type_int = HUMAN_DECISION_TYPE_TO_INT[decision_type]
-    else:
-        decision_type_int = int(decision_type)
-        if decision_type_int not in (0, 1, 2, 3):
-            raise ValueError(f"decision_type fora do enum [0..3]: {decision_type_int}")
-
-    encoded = _abi_encode_fields(
-        [
-            (True, _enc_string("AGI_N1_HUMAN_DECISION")),
-            (False, _enc_uint(int(chain_id))),
-            (False, _enc_address(anchor_address)),
-            (False, _enc_bytes32(receipt_hash)),
-            (False, _enc_bytes32(proposal_hash)),
-            (False, _enc_uint(decision_type_int)),
-            (False, _enc_bytes32(operator_id_hash)),
-            (False, _enc_bytes32(rationale_hash)),
-            (False, _enc_bytes32(consent_scope)),
-            (False, _enc_uint(int(decided_at))),
-        ]
-    )
-    return keccak256_hex(encoded)
+    """Alias compatível para `rederive_receipt_hash` do núcleo puro `receipt_kernel`."""
+    return rederive_receipt_hash(receipt)
 
 
 @dataclass(frozen=True)
@@ -586,7 +161,7 @@ def _verify_stage0_signature(receipt: dict[str, Any]) -> bool:
 def derive_stage0_receipt_hash(receipt: dict[str, Any]) -> str:
     """Re-deriva o `receiptHash` canônico de 19 campos conforme `AgiN1GateFacade._finalize`."""
     assert_copilot_not_loaded()
-    return rederive_agi_n1_receipt_hash(ReceiptV19Fields.from_receipt_dict(receipt))
+    return rederive_receipt_hash(receipt)
 
 
 def _derive_stage0_decision(receipt: dict[str, Any]) -> str:
@@ -601,92 +176,94 @@ def _derive_stage0_decision(receipt: dict[str, Any]) -> str:
 
 
 def _verify_stage1_mmr(episodes: list[dict[str, Any]]) -> list[str]:
-    """Re-deriva MMR (`WormGraphReceiptAnchor._appendMmrLeaf`), assinatura `HumanDecision` e cadeia `parent_hash`."""
+    """Re-deriva finalização on-chain, MMR (`_appendMmrLeaf`), assinatura `HumanDecision` e cadeia `parent_hash`."""
     errors: list[str] = []
     if not episodes:
         return ["Estágio 1: lista de episódios vazia"]
 
     prev_receipt = ZERO_BYTES32
-    peaks: dict[int, bytes] = {}
-    max_peak_height = 0
-
+    seen_leaves: list[str] = []
     for idx, ep in enumerate(episodes):
-        if not ep.get("finalized_onchain"):
+        if ep.get("finalized_onchain") is not True:
             errors.append(f"Estágio 1: episódio #{idx} não finalizado on-chain")
-
-        tx = str(ep.get("evm_tx_hash", ""))
-        if not (tx.startswith("0x") and len(tx) == 66):
+        try:
+            normalize_bytes32(str(ep.get("evm_tx_hash", "")), "evm_tx_hash")
+        except ValueError:
             errors.append(f"Estágio 1: episódio #{idx} com evm_tx_hash inválido")
 
         try:
-            receipt_hash = _norm_bytes32(ep.get("receipt_hash"), "receipt_hash")
+            receipt_hash = normalize_bytes32(str(ep.get("receipt_hash", "")), "receipt_hash")
         except ValueError:
             errors.append(f"Estágio 1: episódio #{idx} com receipt_hash inválido")
-            prev_receipt = str(ep.get("receipt_hash", ""))
-            continue
+            receipt_hash = ""
 
         try:
-            proposal_hash = _norm_bytes32(ep.get("proposal_hash"), "proposal_hash")
+            parent_hash = normalize_bytes32(str(ep.get("parent_hash", "")), "parent_hash")
         except ValueError:
-            errors.append(f"Estágio 1: episódio #{idx} com proposal_hash inválido")
-            proposal_hash = ""
-
-        if str(ep.get("parent_hash", "")).lower() != prev_receipt.lower():
+            parent_hash = str(ep.get("parent_hash", ""))
+        if parent_hash != prev_receipt:
             errors.append(f"Estágio 1: episódio #{idx} quebrou encadeamento parent_hash")
 
-        expected_mmr_root, max_peak_height = append_mmr_leaf(
-            peaks, max_peak_height, receipt_hash, idx
-        )
-        try:
-            declared_mmr = _norm_bytes32(ep.get("mmr_root"), "mmr_root")
-            if declared_mmr != expected_mmr_root:
-                errors.append(
-                    f"Estágio 1: episódio #{idx} com mmr_root divergente "
-                    f"(declarado={declared_mmr}, esperado={expected_mmr_root})"
-                )
-        except ValueError:
-            errors.append(f"Estágio 1: episódio #{idx} com mmr_root inválido")
+        if receipt_hash:
+            seen_leaves.append(receipt_hash)
+            expected_mmr = compute_mmr_root(seen_leaves)
+            try:
+                declared_mmr = normalize_bytes32(str(ep.get("mmr_root", "")), "mmr_root")
+            except ValueError:
+                errors.append(f"Estágio 1: episódio #{idx} com mmr_root inválido")
+            else:
+                if declared_mmr != expected_mmr:
+                    errors.append(
+                        f"Estágio 1: episódio #{idx} com mmr_root divergente "
+                        f"(declarado={declared_mmr}, esperado={expected_mmr})"
+                    )
+        else:
+            errors.append(f"Estágio 1: episódio #{idx} sem receipt_hash para recomputar MMR")
 
         hd = ep.get("human_decision")
         if not isinstance(hd, dict):
-            errors.append(f"Estágio 1: episódio #{idx} sem HumanDecision assinada")
+            errors.append(f"Estágio 1: episódio #{idx} sem HumanDecision assinada/verificada")
+        elif hd.get("proposal_hash") != ep.get("proposal_hash"):
+            errors.append(
+                f"Estágio 1: episódio #{idx} com proposal_hash divergente em HumanDecision"
+            )
         else:
-            if str(hd.get("proposal_hash", "")).lower() != proposal_hash:
+            required_hd_fields = (
+                "chain_id",
+                "anchor_address",
+                "decision_type",
+                "operator_id_hash",
+                "rationale_hash",
+                "consent_scope",
+                "decided_at",
+                "operator_pubkey",
+                "signature",
+            )
+            missing_hd = [field for field in required_hd_fields if field not in hd]
+            if missing_hd or not receipt_hash:
                 errors.append(
-                    f"Estágio 1: episódio #{idx} com proposal_hash divergente em HumanDecision"
+                    f"Estágio 1: episódio #{idx} sem prova criptográfica completa de HumanDecision "
+                    f"(ausentes={missing_hd})"
                 )
-            try:
-                digest = compute_human_decision_digest(
-                    chain_id=int(hd.get("chain_id", ep.get("chain_id", 0))),
-                    anchor_address=str(hd.get("anchor_address", ep.get("anchor_address", ""))),
+            else:
+                sig_ok = verify_human_decision_signature(
+                    chain_id=int(hd["chain_id"]),
+                    anchor_address=str(hd["anchor_address"]),
                     receipt_hash=receipt_hash,
-                    proposal_hash=proposal_hash,
+                    proposal_hash=str(hd["proposal_hash"]),
                     decision_type=hd["decision_type"],
                     operator_id_hash=str(hd["operator_id_hash"]),
                     rationale_hash=str(hd["rationale_hash"]),
-                    consent_scope=str(hd.get("consent_scope", ep.get("consent_scope", ""))),
+                    consent_scope=str(hd["consent_scope"]),
                     decided_at=int(hd["decided_at"]),
+                    operator_pubkey=str(hd["operator_pubkey"]),
+                    signature=str(hd["signature"]),
+                    signature_scheme=str(hd.get("signature_scheme", SCHEME_ECDSA_SECP256K1)),
                 )
-                sig_hex = hd.get("signature")
-                op_pubkey = hd.get("operator_pubkey")
-                sig_scheme = hd.get("signature_scheme", SCHEME_ECDSA_SECP256K1_LABEL)
-                if not sig_hex or not op_pubkey:
+                if not sig_ok:
                     errors.append(
-                        f"Estágio 1: episódio #{idx} sem assinatura/operator_pubkey em HumanDecision"
+                        f"Estágio 1: episódio #{idx} com assinatura criptográfica de HumanDecision inválida"
                     )
-                elif not verify_ecdsa_secp256k1(
-                    digest,
-                    str(sig_hex),
-                    str(op_pubkey),
-                    signature_scheme=str(sig_scheme),
-                ):
-                    errors.append(
-                        f"Estágio 1: episódio #{idx} com assinatura criptográfica inválida em HumanDecision"
-                    )
-            except Exception as exc:
-                errors.append(
-                    f"Estágio 1: episódio #{idx} falhou na verificação criptográfica de HumanDecision: {exc}"
-                )
 
         prev_receipt = receipt_hash
     return errors
@@ -1126,21 +703,20 @@ def verify_all_stages(
             raw_hash = rec.get("receipt_hash")
             if not isinstance(raw_hash, str) or not raw_hash:
                 stage0_errors.append(f"Estágio 0: recibo #{idx} sem receipt_hash")
-                continue
-
-            try:
-                expected_hash = normalize_bytes32(raw_hash, "receipt_hash")
-                fields = ReceiptV19Fields.from_receipt_dict(rec)
-                rederived_hash = rederive_agi_n1_receipt_hash(fields)
-            except ValueError as exc:
-                stage0_errors.append(f"Estágio 0: recibo #{idx} inválido ({exc})")
-                continue
-
-            if rederived_hash != expected_hash:
-                stage0_errors.append(
-                    f"Estágio 0: recibo #{idx} com receipt_hash divergente "
-                    f"(declarado={expected_hash}, re-derivado={rederived_hash})"
-                )
+            else:
+                try:
+                    declared_hash = normalize_bytes32(raw_hash, "receipt_hash")
+                    expected_hash = rederive_receipt_hash(rec)
+                except (KeyError, TypeError, ValueError) as exc:
+                    stage0_errors.append(
+                        f"Estágio 0: recibo #{idx} incompleto ou inválido para re-derivação de 19 campos: {exc}"
+                    )
+                else:
+                    if declared_hash != expected_hash:
+                        stage0_errors.append(
+                            f"Estágio 0: recibo #{idx} com receipt_hash adulterado "
+                            f"(declarado={declared_hash}, re-derivado={expected_hash})"
+                        )
 
     # Estágio 1
     stage1_errors = _verify_stage1_mmr(bundle.get("stage1_episodes", []))
