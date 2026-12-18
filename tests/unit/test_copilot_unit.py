@@ -8,12 +8,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from agi_core.copilot.mock_backend import DEFAULT_MODEL_VERSION, MockCopilotBackend
 from agi_core.copilot.propose import (
     ActionGateCopilotClient,
+    encode_proposal_tuple,
+    encode_tuple,
     load_action_gate_abi,
     private_key_to_address,
 )
@@ -182,6 +186,8 @@ def test_unit_client_fail_closed_routing_and_14_field_receipt(unit_double_rpc: s
         backend.generate_proposal("approved"), attendant_callback=attendant
     )
     assert approved.receipt.approved is True
+    assert approved.receipt.signature_valid is True
+    assert approved.receipt.to_dict()["signature_valid"] is True
     assert approved.receipt.decision_code == REASON_APPROVED
     assert approved.receipt.model_version == DEFAULT_MODEL_VERSION
     assert approved.receipt.pii_commitment != ZERO_BYTES32
@@ -209,6 +215,135 @@ def test_unit_unreachable_rpc_fails_closed_indeterminate() -> None:
     )
     outcome = client.propose_and_deliver(backend.generate_proposal("approved"))
     assert outcome.receipt.approved is False
+    assert outcome.receipt.signature_valid is False
     assert outcome.receipt.decision_code == REASON_REJECTED_INDETERMINATE
     assert outcome.forwarded_to_attendant is False
     assert outcome.human_decision is None
+
+
+def test_unit_client_rejects_abi_arity_mismatch_before_eth_call(tmp_path: Path) -> None:
+    """Divergência de aridade na ABI deve levantar ValueError antes do eth_call (nunca mascarar como REJECTED_INDETERMINATE)."""
+    drifted_abi = [
+        {
+            "type": "function",
+            "name": "computeSigningDigest",
+            "inputs": [{"name": "proposalHash", "type": "bytes32"}],
+            "outputs": [{"name": "", "type": "bytes32"}],
+        },
+        {
+            "type": "function",
+            "name": "evaluateProposalWithCompliance",
+            "inputs": [
+                {"name": "proposal", "type": "bytes32"},
+                {"name": "compliance", "type": "bytes32"},
+                {"name": "signature", "type": "bytes"},
+            ],
+            "outputs": [{"name": "approved", "type": "bool"}],
+        },
+        {
+            "type": "event",
+            "name": "AgiN1ReceiptSealed",
+            "anonymous": False,
+            "inputs": [{"name": "receiptHash", "type": "bytes32", "indexed": True}],
+        },
+    ]
+    canonical = json.dumps(drifted_abi, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    abi_sha256 = hashlib.sha256(canonical).hexdigest()
+    abi_file = tmp_path / "AgiN1GateFacade.json"
+    abi_file.write_text(
+        json.dumps(
+            {
+                "schema_version": "agi-n1-abi-v1",
+                "contract": "AgiN1GateFacade",
+                "abi_sha256": abi_sha256,
+                "abi": drifted_abi,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    file_sha256 = hashlib.sha256(abi_file.read_bytes()).hexdigest()
+    (tmp_path / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "agi-n1-abi-v1",
+                "contracts": {
+                    "AgiN1GateFacade": {
+                        "file": "AgiN1GateFacade.json",
+                        "abi_sha256": abi_sha256,
+                        "file_sha256": file_sha256,
+                    }
+                },
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    signer_addr = private_key_to_address(UNIT_TEST_PK)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=33)
+    client = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:1",
+        gate_address=GATE_ADDRESS,
+        private_key=UNIT_TEST_PK,
+        abi_path=abi_file,
+        timeout_secs=0.2,
+    )
+    with pytest.raises(ValueError, match="computeSigningDigest"):
+        client.submit_proposal(backend.generate_proposal("approved"))
+
+
+def test_unit_anvil_double_rejects_compute_signing_digest_without_compliance_context() -> None:
+    """Dublê estrito rejeita calldata de 1 argumento (apenas Proposal) para computeSigningDigest."""
+    from tests.unit.fakes.anvil_double import LocalAnvilActionGateNode
+
+    node = LocalAnvilActionGateNode()
+    signer_addr = private_key_to_address(UNIT_TEST_PK)
+    proposal = MockCopilotBackend(signer_address=signer_addr, seed=44).generate_proposal("approved")
+    legacy_one_arg_body = encode_tuple([(True, encode_proposal_tuple(proposal, nonce=1))])
+    legacy_calldata = "0x" + (node.compute_digest_selector + legacy_one_arg_body).hex()
+
+    with pytest.raises(ValueError, match="computeSigningDigest"):
+        node.handle_rpc("eth_call", [{"to": GATE_ADDRESS, "data": legacy_calldata}, "latest"])
+
+
+def test_unit_external_verifier_approves_onchain_receipt_to_dict(
+    unit_double_rpc: str, tmp_path: Path
+) -> None:
+    """`scripts/verify_proposal_receipt.py` aprova diretamente `OnChainReceipt.to_dict()` em processo isolado."""
+    signer_addr = private_key_to_address(UNIT_TEST_PK)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=55)
+    client = ActionGateCopilotClient(
+        rpc_url=unit_double_rpc,
+        gate_address=GATE_ADDRESS,
+        private_key=UNIT_TEST_PK,
+    )
+    outcome = client.propose_and_deliver(backend.generate_proposal("approved"))
+    assert outcome.receipt.approved is True
+    assert outcome.receipt.signature_valid is True
+
+    receipt_file = tmp_path / "unit_approved_receipt.json"
+    receipt_file.write_text(
+        json.dumps(outcome.receipt.to_dict(), indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    verifier_script = Path(__file__).resolve().parents[2] / "scripts" / "verify_proposal_receipt.py"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(verifier_script),
+            "--receipt",
+            str(receipt_file),
+            "--rpc-url",
+            unit_double_rpc,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT={proc.stdout}\nSTDERR={proc.stderr}"
+    assert "agi_core.copilot_loaded=False" in proc.stdout

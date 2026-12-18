@@ -154,7 +154,9 @@ def test_compute_signing_digest_and_evaluate_parity(
             rpc_url = cfg["rpc_url"]
             gate_addr = cfg["gate_address"]
 
-        digest_calldata = encode_compute_signing_digest_calldata(proposal, digest_sel, nonce=nonce)
+        digest_calldata = encode_compute_signing_digest_calldata(
+            proposal, compliance, digest_sel, nonce=nonce, abi_bundle=abi_bundle
+        )
         digest_hex = str(
             _json_rpc(rpc_url, "eth_call", [{"to": gate_addr, "data": digest_calldata}, "latest"])
         ).lower()
