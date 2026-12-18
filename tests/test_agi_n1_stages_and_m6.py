@@ -1095,6 +1095,45 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             server.shutdown()
             server.server_close()
 
+    def test_stage2_calibration_verifier_contract_and_isolation(self) -> None:
+        """Valida contrato da interface `CalibrationVerdict` e `verify_stage2_calibration_report` sem importar copilot."""
+        probe = (
+            "import inspect, json, sys; "
+            f"sys.path.insert(0, {str(REPO_ROOT / 'packages' / 'agi-n1-stages' / 'src')!r}); "
+            f"sys.path.insert(0, {str(REPO_ROOT / 'tools' / 'agievm_verifier' / 'src')!r}); "
+            "from agi_n1_stages.telemetry import CALIBRATION_STATUS_REJECTED, CalibrationVerdict; "
+            "from agi_n1_stages.verifier import verify_stage2_calibration_report; "
+            "assert 'agi_core.copilot' not in sys.modules; "
+            "params = list(inspect.signature(verify_stage2_calibration_report).parameters.keys()); "
+            "verdict = verify_stage2_calibration_report([], [], 0.08, 0.16, 0.05); "
+            "assert isinstance(verdict, CalibrationVerdict); "
+            "assert 'agi_core.copilot' not in sys.modules; "
+            "print(json.dumps({"
+            "'params': params[:5], "
+            "'passed': verdict.passed, "
+            "'decision_code': verdict.decision_code, "
+            "'expected_rejected': CALIBRATION_STATUS_REJECTED, "
+            "'copilot_isolated': verdict.copilot_isolated, "
+            "'copilot_loaded': 'agi_core.copilot' in sys.modules"
+            "}))"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        res = json.loads(proc.stdout)
+        self.assertEqual(
+            res["params"],
+            ["episodes", "baseline_episodes", "max_ece", "max_brier", "min_delta"],
+        )
+        self.assertFalse(res["passed"])
+        self.assertEqual(res["decision_code"], res["expected_rejected"])
+        self.assertTrue(res["copilot_isolated"])
+        self.assertFalse(res["copilot_loaded"])
+
 
 if __name__ == "__main__":
     unittest.main()

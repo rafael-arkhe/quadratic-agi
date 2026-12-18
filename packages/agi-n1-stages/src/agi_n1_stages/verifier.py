@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,9 +24,17 @@ from agi_n1_stages.abi_client import AgiN1ABIRegistry  # noqa: E402
 from agi_n1_stages.compliance import validate_m6_compliance  # noqa: E402
 from agi_n1_stages.safety import detect_raw_pii  # noqa: E402
 from agi_n1_stages.telemetry import (  # noqa: E402
+    CALIBRATION_STATUS_REJECTED,
+    DEFAULT_CALIBRATION_BINS,
+    DEFAULT_MAX_BRIER,
+    DEFAULT_MAX_ECE,
+    DEFAULT_MIN_REACTIVE_DELTA,
     MAX_ESCALATION_RATE_PCT,
     MIN_AHT_REDUCTION_PCT,
+    MIN_CALIBRATION_SEEDS,
     MIN_ESCALATION_RATE_PCT,
+    CalibrationEpisodeRecord,
+    CalibrationVerdict,
 )
 
 # Resolve o núcleo canônico stdlib puro `agievm_verifier` fora da árvore `agi_core.copilot`.
@@ -679,6 +688,42 @@ def _verify_stage1_mmr(episodes: list[dict[str, Any]]) -> list[str]:
 
         prev_receipt = receipt_hash
     return errors
+
+
+def verify_stage2_calibration_report(
+    episodes: Sequence[Mapping[str, Any] | CalibrationEpisodeRecord],
+    baseline_episodes: Sequence[Mapping[str, Any] | CalibrationEpisodeRecord],
+    max_ece: float = DEFAULT_MAX_ECE,
+    max_brier: float = DEFAULT_MAX_BRIER,
+    min_delta: float = DEFAULT_MIN_REACTIVE_DELTA,
+    *,
+    num_bins: int = DEFAULT_CALIBRATION_BINS,
+    min_seeds: int = MIN_CALIBRATION_SEEDS,
+) -> CalibrationVerdict:
+    """Re-deriva independentemente ECE, Brier e separação multi-seed em modo fail-closed.
+
+    Contrato de interface (Commit 1): impõe `assert_copilot_not_loaded()` e retorna
+    veredito fail-closed até a implementação completa da re-derivação estatística.
+    """
+    assert_copilot_not_loaded()
+    _ = (episodes, baseline_episodes, max_ece, max_brier, min_delta, num_bins, min_seeds)
+    assert_copilot_not_loaded()
+    return CalibrationVerdict(
+        passed=False,
+        decision_code=CALIBRATION_STATUS_REJECTED,
+        ece=1.0,
+        brier_score=1.0,
+        baseline_ece=1.0,
+        baseline_brier_score=1.0,
+        reactive_delta=0.0,
+        seed_count=0,
+        per_seed_deltas={},
+        error_uncertainty_correlation=0.0,
+        copilot_isolated="agi_core.copilot" not in sys.modules,
+        errors=(
+            "Estágio 2 (ACAL): re-derivação independente ainda não implementada (fail-closed)",
+        ),
+    )
 
 
 def _verify_stage2_bundle(stage2_bundle: dict[str, Any]) -> list[str]:
