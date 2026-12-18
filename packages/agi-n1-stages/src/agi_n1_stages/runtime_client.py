@@ -26,10 +26,17 @@ RUNTIME_TOKEN_AUDIENCE = "arkhe-runtime"
 RUNTIME_DEFAULT_ISSUER = "quadratic-agi-n1"
 RUNTIME_DEFAULT_SCOPE = "work:submit evidence:read"
 DEFAULT_DELEGATED_TOKEN_TTL_SECS = 60
+MAX_DELEGATED_TOKEN_TTL_SECS = 300
+MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS = 30
+ADMITTED_HANDOFF_STATUS = "admitted"
 
 
 class RuntimeClientError(RuntimeError):
     """Erro fail-closed em chamadas delegadas ao `arkhe-runtime`."""
+
+    def __init__(self, message: str, *, quarantined: bool = False) -> None:
+        super().__init__(message)
+        self.quarantined = quarantined
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -162,7 +169,7 @@ class CognitionHandoffRequest:
 
 @dataclass(frozen=True)
 class CognitionHandoffResponse:
-    """Resposta normalizada de `POST /v1/cognition/handoff`."""
+    """Resposta normalizada de `POST /v1/cognition/handoff` (contrato fail-closed: somente `status == "admitted"` aprova)."""
 
     status: str
     record_hash: str
@@ -171,6 +178,11 @@ class CognitionHandoffResponse:
     intent_digest: str | None = None
     causal_envelopes: tuple[str, ...] = ()
     raw: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_admitted(self) -> bool:
+        """Indica se a proposta foi explicitamente admitida pelo `arkhe-runtime`."""
+        return self.status == ADMITTED_HANDOFF_STATUS
 
 
 @dataclass(frozen=True)
@@ -196,7 +208,11 @@ class RuntimeHandoffPort(Protocol):
         *,
         actor: str | None = None,
     ) -> CognitionHandoffResponse:
-        """Submete proposta cognitiva a `POST /v1/cognition/handoff` com HMAC-SHA256 delegado."""
+        """Submete proposta cognitiva a `POST /v1/cognition/handoff` com HMAC-SHA256 delegado.
+
+        Deve falhar fechado (levantar `RuntimeClientError`) sempre que o servidor rejeitar
+        a proposta (HTTP 403 `CONTAINMENT_QUARANTINED`) ou omitir/divergir de `status == "admitted"`.
+        """
         ...
 
     def get_evidence(
