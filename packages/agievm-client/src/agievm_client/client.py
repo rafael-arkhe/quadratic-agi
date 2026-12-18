@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -16,6 +17,7 @@ from agievm_client.constants import (
     ActionType,
     ReasonCodes,
     SeamS6Verdict,
+    decode_reason_code,
 )
 from agievm_client.crypto import (
     compute_message_hash,
@@ -26,6 +28,7 @@ from agievm_client.crypto import (
     compute_typed_message_hash,
     sign_message_hash,
 )
+from agievm_client.errors import classify_rpc_exception
 
 _EXECUTE_ACTION_8_SIG = "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
 _EXECUTE_ACTION_SKILL_SIG = (
@@ -60,6 +63,17 @@ class SafetyEvaluation:
 
     allowed: bool
     reason_code: bytes
+    reason_name: str | None = None
+    error_code: str | None = None
+    error_detail: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.reason_name is None and len(self.reason_code) == 32:
+            object.__setattr__(self, "reason_name", decode_reason_code(self.reason_code))
+
+    def __iter__(self) -> Iterator[bool | bytes]:
+        yield self.allowed
+        yield self.reason_code
 
 
 @dataclass(frozen=True)
@@ -70,6 +84,13 @@ class SeamS6Evaluation:
     reason_code: bytes
     constitutional_root: bytes = b"\x00" * 32
     quorum_digest: bytes = b"\x00" * 32
+    reason_name: str | None = None
+    error_code: str | None = None
+    error_detail: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.reason_name is None and len(self.reason_code) == 32:
+            object.__setattr__(self, "reason_name", decode_reason_code(self.reason_code))
 
     @property
     def verdict(self) -> SeamS6Verdict:
@@ -232,7 +253,7 @@ class SafetyPlaneProtocol(Protocol):
         proposal_hash: bytes,
         model_id: bytes,
         signer_key: bytes,
-    ) -> tuple[bool, bytes]: ...
+    ) -> SafetyEvaluation | tuple[bool, bytes]: ...
 
     def is_action_allowed(
         self,
@@ -309,9 +330,10 @@ class SafetyPlaneClient:
     ) -> str:
         """Codifica calldata S1 para `SafetyPlane.evaluateAction(bytes32,bytes32,bytes32)`."""
         return str(
-            self.contract.functions.evaluateAction(
-                proposal_hash, model_id, signer_key
-            )._encode_transaction_data()
+            self.contract.encode_abi(
+                "evaluateAction",
+                args=[proposal_hash, model_id, signer_key],
+            )
         )
 
     def evaluate_action(
@@ -319,11 +341,38 @@ class SafetyPlaneClient:
         proposal_hash: bytes,
         model_id: bytes,
         signer_key: bytes,
-    ) -> tuple[bool, bytes]:
-        allowed, reason_code = self.contract.functions.evaluateAction(
-            proposal_hash, model_id, signer_key
-        ).call()
-        return bool(allowed), bytes(reason_code)
+        *,
+        raise_on_rpc_error: bool = False,
+    ) -> SafetyEvaluation:
+        """Executa `SafetyPlane.evaluateAction(bytes32,bytes32,bytes32)` em modo fail-closed.
+
+        Por padrão retorna `SafetyEvaluation(False, ReasonCodes.REJECTED_INDETERMINATE, ...)` com
+        `error_code` e `error_detail` preenchidos quando ocorre falha RPC. Quando
+        `raise_on_rpc_error=True`, levanta `AgievmRpcError` / `AgievmContractError`.
+        """
+        try:
+            allowed, reason_code = self.contract.functions.evaluateAction(
+                proposal_hash,
+                model_id,
+                signer_key,
+            ).call()
+        except Exception as exc:
+            classified = classify_rpc_exception(exc, method="SafetyPlane.evaluateAction")
+            if raise_on_rpc_error:
+                raise classified from exc
+            return SafetyEvaluation(
+                allowed=False,
+                reason_code=ReasonCodes.REJECTED_INDETERMINATE,
+                reason_name=decode_reason_code(ReasonCodes.REJECTED_INDETERMINATE),
+                error_code=classified.error_code,
+                error_detail=classified.detail,
+            )
+        reason_bytes = bytes(reason_code)
+        return SafetyEvaluation(
+            allowed=bool(allowed),
+            reason_code=reason_bytes,
+            reason_name=decode_reason_code(reason_bytes),
+        )
 
     def record_signed_safety_veto(
         self,
@@ -508,6 +557,7 @@ class SeamS6Client:
         proposal_hash: bytes,
         model_id: bytes,
         signer_key: bytes,
+        raise_on_rpc_error: bool = False,
     ) -> SeamS6Evaluation:
         """Invoca `ISeamS6.evaluateSeamS6` em modo fail-closed (`REJECTED_SEAM_S6_UNAVAILABLE` em falha RPC)."""
         try:
@@ -518,16 +568,24 @@ class SeamS6Client:
                     signer_key,
                 ).call()
             )
-        except Exception:
+        except Exception as exc:
+            classified = classify_rpc_exception(exc, method="ISeamS6.evaluateSeamS6")
+            if raise_on_rpc_error:
+                raise classified from exc
             return SeamS6Evaluation(
                 allowed=False,
                 reason_code=ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE,
+                reason_name=decode_reason_code(ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE),
+                error_code=classified.error_code,
+                error_detail=classified.detail,
             )
+        reason_bytes = bytes(reason_code)
         return SeamS6Evaluation(
             allowed=bool(allowed),
-            reason_code=bytes(reason_code),
+            reason_code=reason_bytes,
             constitutional_root=bytes(constitutional_root),
             quorum_digest=bytes(quorum_digest),
+            reason_name=decode_reason_code(reason_bytes),
         )
 
     def constitutional_root(self) -> bytes:
@@ -588,18 +646,51 @@ class ActionGateClient:
         proposal_hash: bytes,
         model_id: bytes,
         signer_key: bytes,
+        raise_on_rpc_error: bool = False,
     ) -> SafetyEvaluation:
         """Invoca `SafetyPlane.evaluateAction(bytes32,bytes32,bytes32)` com fail-closed."""
         try:
             plane = self.resolve_safety_plane()
-            allowed, reason_code = plane.evaluate_action(
-                proposal_hash,
-                model_id,
-                signer_key,
+        except Exception as exc:
+            classified = classify_rpc_exception(exc, method="ActionGate.safetyPlane")
+            if raise_on_rpc_error:
+                raise classified from exc
+            return SafetyEvaluation(
+                allowed=False,
+                reason_code=ReasonCodes.REJECTED_INDETERMINATE,
+                reason_name=decode_reason_code(ReasonCodes.REJECTED_INDETERMINATE),
+                error_code=classified.error_code,
+                error_detail=classified.detail,
             )
-        except Exception:
-            return SafetyEvaluation(allowed=False, reason_code=ReasonCodes.REJECTED_INDETERMINATE)
-        return SafetyEvaluation(allowed=bool(allowed), reason_code=bytes(reason_code))
+        if isinstance(plane, SafetyPlaneClient):
+            return plane.evaluate_action(
+                proposal_hash=proposal_hash,
+                model_id=model_id,
+                signer_key=signer_key,
+                raise_on_rpc_error=raise_on_rpc_error,
+            )
+        try:
+            result = plane.evaluate_action(proposal_hash, model_id, signer_key)
+        except Exception as exc:
+            classified = classify_rpc_exception(exc, method="SafetyPlane.evaluateAction")
+            if raise_on_rpc_error:
+                raise classified from exc
+            return SafetyEvaluation(
+                allowed=False,
+                reason_code=ReasonCodes.REJECTED_INDETERMINATE,
+                reason_name=decode_reason_code(ReasonCodes.REJECTED_INDETERMINATE),
+                error_code=classified.error_code,
+                error_detail=classified.detail,
+            )
+        if isinstance(result, SafetyEvaluation):
+            return result
+        allowed, reason_code = result
+        reason_bytes = bytes(reason_code)
+        return SafetyEvaluation(
+            allowed=bool(allowed),
+            reason_code=reason_bytes,
+            reason_name=decode_reason_code(reason_bytes),
+        )
 
     def resolve_seam_s6(self) -> SeamS6Client:
         """Retorna o `SeamS6Client` configurado ou resolve `ActionGate.seamS6()`."""
@@ -614,19 +705,27 @@ class ActionGateClient:
         proposal_hash: bytes,
         model_id: bytes,
         signer_key: bytes,
+        raise_on_rpc_error: bool = False,
     ) -> SeamS6Evaluation:
         """Invoca `ISeamS6.evaluateSeamS6` com fail-closed (`REJECTED_SEAM_S6_UNAVAILABLE`)."""
         try:
             s6 = self.resolve_seam_s6()
-        except Exception:
+        except Exception as exc:
+            classified = classify_rpc_exception(exc, method="ActionGate.seamS6")
+            if raise_on_rpc_error:
+                raise classified from exc
             return SeamS6Evaluation(
                 allowed=False,
                 reason_code=ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE,
+                reason_name=decode_reason_code(ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE),
+                error_code=classified.error_code,
+                error_detail=classified.detail,
             )
         return s6.evaluate_seam_s6(
             proposal_hash=proposal_hash,
             model_id=model_id,
             signer_key=signer_key,
+            raise_on_rpc_error=raise_on_rpc_error,
         )
 
     def compute_message_hash_local(

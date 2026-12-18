@@ -1,4 +1,5 @@
 use crate::journal_actor::AsyncSqliteJournal;
+use crate::l10_quarantine::L10QuarantineGuard;
 use crate::policy::{approval_evidence_hash, promotion_approval_hash, JulesPolicy};
 use crate::shadow_eval::{
     canonical_effect_digest, DeterministicShadowEvaluator, ShadowActionRequest,
@@ -8,7 +9,7 @@ use crate::shadow_eval::{
 use arkhe_jules_client::{session::Session, JulesClient};
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ContentHash, DaemonResponse, Did,
-    HealthStatus, PromoteRequest, ReconcileOutcome, RequestIdentity, RunSessionRequest,
+    GatePhase, HealthStatus, PromoteRequest, ReconcileOutcome, RequestIdentity, RunSessionRequest,
     RunSessionResult, SessionAttestationQuote, Timestamp, WorkIntent, WorkIntentType,
 };
 use arkhe_jules_journal::{
@@ -940,6 +941,10 @@ pub enum DaemonInitError {
     MissingWorkerKey { module_id: String },
     #[error("KMS verifying key does not match the Worker key registered for '{module_id}'")]
     WorkerKeyMismatch { module_id: String },
+    #[error("trust root manifest does not register a Verifier key for '{key_id}'")]
+    MissingVerifierKey { key_id: String },
+    #[error("verifier verifying key does not match the Verifier key registered for '{key_id}'")]
+    VerifierKeyMismatch { key_id: String },
     #[error("KMS key version mismatch for '{module_id}': manifest requires '{expected}', signer reports '{actual}'")]
     KmsKeyVersionMismatch {
         module_id: String,
@@ -1048,6 +1053,7 @@ pub struct DaemonService {
     owner_lease_ttl: Duration,
     reconcile_actor: ReconcileActorHandle,
     heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
+    l10_quarantine: Option<Arc<L10QuarantineGuard>>,
 }
 
 impl Drop for DaemonService {
@@ -1230,6 +1236,7 @@ impl DaemonService {
             owner_lease_ttl: DEFAULT_OWNER_LEASE_TTL,
             reconcile_actor,
             heartbeat,
+            l10_quarantine: None,
         })
     }
 
@@ -1257,6 +1264,32 @@ impl DaemonService {
         self
     }
 
+    /// Valida fail-closed se `signer_key_id` está registrado no trust root verificado
+    /// com papel `SignerRole::Verifier` e corresponde exatamente a `verifying_key`.
+    pub fn validate_verifier_key(
+        &self,
+        signer_key_id: &str,
+        verifying_key: &VerifyingKey,
+    ) -> Result<(), DaemonInitError> {
+        let entry =
+            self.keys
+                .get(signer_key_id)
+                .ok_or_else(|| DaemonInitError::MissingVerifierKey {
+                    key_id: signer_key_id.to_string(),
+                })?;
+        if entry.role != SignerRole::Verifier {
+            return Err(DaemonInitError::MissingVerifierKey {
+                key_id: signer_key_id.to_string(),
+            });
+        }
+        if &entry.verifying_key != verifying_key {
+            return Err(DaemonInitError::VerifierKeyMismatch {
+                key_id: signer_key_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn with_review_policy(mut self, review_policy: ReviewPolicy) -> Self {
         self.review_policy = review_policy;
         self.sync_actor_config();
@@ -1267,6 +1300,18 @@ impl DaemonService {
     pub fn with_shadow_evaluator(mut self, shadow_evaluator: Arc<dyn ShadowEvaluator>) -> Self {
         self.shadow_evaluator = shadow_evaluator;
         self
+    }
+
+    /// Conecta a guarda L10 de quarentena em rede e trilha de auditoria correlacionada.
+    pub fn with_l10_quarantine(mut self, guard: Arc<L10QuarantineGuard>) -> Self {
+        self.l10_quarantine = Some(guard);
+        self
+    }
+
+    /// Retorna a guarda L10 conectada ao daemon, quando configurada.
+    #[must_use]
+    pub fn l10_quarantine(&self) -> Option<&Arc<L10QuarantineGuard>> {
+        self.l10_quarantine.as_ref()
     }
 
     /// Configures the minimum number of distinct `SignerRole::Approver` signatures required
@@ -1352,7 +1397,7 @@ impl DaemonService {
         self
     }
 
-    /// Avalia a prontidão das dependências críticas do daemon (`trust_root`, `kms_signer`, `daemon_loop`).
+    /// Avalia a prontidão das dependências críticas do daemon (`trust_root`, `kms_signer`, `safety_plane`, `daemon_loop`).
     pub async fn health_response(&self) -> arkhe_health::ipc::HealthIpcResponse {
         struct KmsHealthCheck(Arc<dyn WorkerSigner>);
 
@@ -1367,6 +1412,20 @@ impl DaemonService {
             }
         }
 
+        struct SafetyPlaneHealthCheck(Arc<dyn AsyncSafetyPlane>);
+
+        #[async_trait]
+        impl arkhe_health::HealthCheck for SafetyPlaneHealthCheck {
+            fn name(&self) -> &str {
+                "safety_plane"
+            }
+
+            async fn check(&self) -> arkhe_health::ComponentStatus {
+                let ok = matches!(self.0.check_health().await, Ok(resp) if resp.ready);
+                arkhe_health::ComponentStatus::from_ready(ok)
+            }
+        }
+
         let trust_root_ok = self.keys.get(JULES_MODULE_ID).is_some()
             && self.keys.has_role(SignerRole::SafetyPlane)
             && self.keys.pinned_model_weights_hash() != ContentHash::ZERO;
@@ -1376,6 +1435,7 @@ impl DaemonService {
                 move || trust_root_ok,
             ))
             .with_check(KmsHealthCheck(Arc::clone(&self.worker_signer)))
+            .with_check(SafetyPlaneHealthCheck(Arc::clone(&self.safety_plane)))
             .with_check(arkhe_health::heartbeat::HeartbeatCheck::new(
                 "daemon_loop",
                 Arc::clone(&self.heartbeat),
@@ -1478,6 +1538,32 @@ impl DaemonService {
                 code: "invalid_request".into(),
                 message: "repo, branch, and prompt must be non-empty".into(),
             };
+        }
+
+        if let Some(q) = &self.l10_quarantine {
+            let corr_id = req.idempotency_key.as_deref().unwrap_or(req.repo.as_str());
+            let intent_digest =
+                blake3::hash(format!("{}:{}:{}", req.repo, req.branch, req.prompt).as_bytes());
+            if let Err(err) =
+                q.check_dispatch_allowed("run_session", corr_id, intent_digest.as_bytes())
+            {
+                return DaemonResponse::Error {
+                    code: "network_quarantined".into(),
+                    message: err.to_string(),
+                };
+            }
+            if let Err(err) = q.record_dispatch_audit(
+                "run_session_admitted",
+                corr_id,
+                intent_digest.as_bytes(),
+                "",
+                &format!("repo={} branch={}", req.repo, req.branch),
+            ) {
+                return DaemonResponse::Error {
+                    code: "audit_sink_failed".into(),
+                    message: err.to_string(),
+                };
+            }
         }
 
         if let Some(ref key) = req.idempotency_key {
@@ -1689,7 +1775,7 @@ impl DaemonService {
         // Phase 1b: Async out-of-process safety-plane evaluation.
         let clearance = match self
             .safety_plane
-            .evaluate_intent(&intent, &self.policy_digest)
+            .evaluate_intent(&intent, &self.policy_digest, GatePhase::PreDispatch)
             .await
         {
             Ok(clearance) => clearance,
@@ -2419,6 +2505,17 @@ impl DaemonService {
         };
         let op_id = ContentHash(op_bytes);
 
+        if let Some(q) = &self.l10_quarantine {
+            if let Err(err) =
+                q.check_dispatch_allowed("promote", req.operation_id.trim(), &op_bytes)
+            {
+                return DaemonResponse::Error {
+                    code: "network_quarantined".into(),
+                    message: err.to_string(),
+                };
+            }
+        }
+
         if req.approvals.is_empty() {
             return DaemonResponse::Error {
                 code: "promotion_rejected".into(),
@@ -2599,7 +2696,7 @@ impl DaemonService {
         // Obtain fresh SafetyClearance from the independent safety plane before promotion.
         let clearance = match self
             .safety_plane
-            .evaluate_intent(&intent, &policy_digest)
+            .evaluate_intent(&intent, &policy_digest, GatePhase::Promotion)
             .await
         {
             Ok(clearance) => clearance,
@@ -2607,52 +2704,6 @@ impl DaemonService {
                 return DaemonResponse::Error {
                     code: "promotion_rejected".into(),
                     message: format!("promotion safety-plane evaluation failed: {rejection}"),
-                };
-            }
-        };
-        let policy_digest_for_gate = self.policy_digest;
-        let keys_for_gate = self.keys.clone();
-        let intent_for_gate = intent.clone();
-        let lease_for_gate = lease_token.clone();
-        let clearance_for_gate = clearance.clone();
-        let review_proof = match self
-            .journal
-            .run_with_writer(move |journal| {
-                let store = Arc::new(SqliteEvidenceStore::from_journal(journal.clone()));
-                let gate = ContainmentGate::try_new(
-                    policy_digest_for_gate,
-                    Box::new(JulesPolicy::new(policy_digest_for_gate)),
-                    store,
-                    journal.clone(),
-                    keys_for_gate,
-                )?;
-                Ok::<_, ContainmentGateInitError>(gate.authorize_review_promotion(
-                    &intent_for_gate,
-                    &lease_for_gate,
-                    &clearance_for_gate,
-                ))
-            })
-            .await
-        {
-            Ok(Ok(Ok(proof))) => proof,
-            Ok(Ok(Err(rejection))) => {
-                return DaemonResponse::Error {
-                    code: "promotion_rejected".into(),
-                    message: format!(
-                        "promotion safety clearance rejected by containment gate: {rejection}"
-                    ),
-                };
-            }
-            Ok(Err(err)) => {
-                return DaemonResponse::Error {
-                    code: "promotion_rejected".into(),
-                    message: format!("containment gate initialization failed: {err}"),
-                };
-            }
-            Err(err) => {
-                return DaemonResponse::Error {
-                    code: "journal_error".into(),
-                    message: err.to_string(),
                 };
             }
         };
@@ -2686,10 +2737,10 @@ impl DaemonService {
 
         let keys_for_gate = self.keys.clone();
         let intent_for_gate = intent.clone();
-        let clearance_for_promo = clearance.clone();
+        let clearance_for_promo = clearance;
         let wer_for_gate = result.wer.clone();
         let promotion_min_signers = self.promotion_min_signers;
-        let gate_decision = match self
+        let review_proof = match self
             .journal
             .run_with_writer(move |journal| {
                 let base_store = SqliteEvidenceStore::from_journal(journal.clone());
@@ -2715,21 +2766,27 @@ impl DaemonService {
                     Ok(gate) => gate,
                     Err(err) => return Ok(Err(err)),
                 };
-                let decision = gate.authorize_promotion(
+                let auth_result = gate.authorize_promotion(
                     &intent_for_gate,
                     &lease_token,
                     &clearance_for_promo,
                     &wer_for_gate,
                     promo_hash,
                 );
-                if matches!(decision, GateDecision::Allow { .. }) {
+                if auth_result.is_ok() {
                     base_store.insert_evidence(promo_hash, &approval_ev)?;
                 }
-                Ok::<_, JournalError>(Ok::<_, ContainmentGateInitError>(decision))
+                Ok::<_, JournalError>(Ok::<_, ContainmentGateInitError>(auth_result))
             })
             .await
         {
-            Ok(Ok(Ok(decision))) => decision,
+            Ok(Ok(Ok(Ok(proof)))) => proof,
+            Ok(Ok(Ok(Err(rejection)))) => {
+                return DaemonResponse::Error {
+                    code: "promotion_rejected".into(),
+                    message: format!("promotion containment gate rejected: {rejection}"),
+                };
+            }
             Ok(Ok(Err(err))) => {
                 return DaemonResponse::Error {
                     code: "promotion_rejected".into(),
@@ -2750,22 +2807,6 @@ impl DaemonService {
             }
         };
 
-        match gate_decision {
-            GateDecision::Allow { .. } => {}
-            GateDecision::Reject(rejection) => {
-                return DaemonResponse::Error {
-                    code: "promotion_rejected".into(),
-                    message: format!("promotion containment gate rejected: {rejection}"),
-                };
-            }
-            GateDecision::Permit(_) => {
-                return DaemonResponse::Error {
-                    code: "promotion_rejected".into(),
-                    message: "unexpected Permit decision during promotion phase".into(),
-                };
-            }
-        }
-
         result.operation_id = Some(op_id);
         result.policy_digest = Some(policy_digest);
         result.lifecycle_status = Some("completed".into());
@@ -2783,24 +2824,9 @@ impl DaemonService {
             }
         };
 
-        let promotion_clearance_payload =
-            match serde_json::to_vec(&Evidence::SafetyClearance(clearance)) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    return DaemonResponse::Error {
-                        code: "serialization_error".into(),
-                        message: err.to_string(),
-                    };
-                }
-            };
         if let Err(err) = self
             .journal
-            .promote_to_completed(
-                op_id,
-                &review_proof,
-                promotion_clearance_payload,
-                promoted_bytes,
-            )
+            .promote_to_completed(op_id, &review_proof, promoted_bytes)
             .await
         {
             return DaemonResponse::Error {
@@ -2870,7 +2896,7 @@ impl ReconcileRowContext {
         }
         let clearance = self
             .safety_plane
-            .evaluate_intent(intent, &self.policy_digest)
+            .evaluate_intent(intent, &self.policy_digest, GatePhase::PreDispatch)
             .await
             .map_err(|r| format!("reconciliation safety plane rejected: {r}"))?;
         let clearance_evidence = (
@@ -3558,13 +3584,24 @@ mod tests {
             &self,
             intent: &WorkIntent,
             policy_digest: &ContentHash,
+            phase: GatePhase,
         ) -> Result<SafetyClearance, ContainmentRejection> {
-            match self.sidecar.evaluate(intent, policy_digest) {
+            match self.sidecar.evaluate(intent, policy_digest, phase) {
                 SidecarEvalResponse::Cleared(clearance) => Ok(clearance),
                 SidecarEvalResponse::Rejected(receipt) => {
                     Err(ContainmentRejection::SafetyPlaneUnavailable(receipt.reason))
                 }
+                SidecarEvalResponse::EpistemicHold(_) => {
+                    Err(ContainmentRejection::RejectedAuthorityViolation)
+                }
             }
+        }
+
+        async fn check_health(
+            &self,
+        ) -> Result<arkhe_health::ipc::HealthIpcResponse, arkhe_jules_safety_sidecar::SidecarError>
+        {
+            self.sidecar.check_health().await
         }
     }
 
@@ -3615,8 +3652,13 @@ mod tests {
         );
 
         let classifier = PinnedSemanticClassifier::load_default().unwrap();
-        let sidecar = SafetyPlaneSidecar::new("sp-daemon-test", safety_key.clone(), classifier, 60)
-            .with_lease_verifier(verifier);
+        let sidecar = SafetyPlaneSidecar::new(
+            "sp-daemon-test",
+            safety_key.clone(),
+            classifier,
+            60,
+            verifier,
+        );
 
         let manifest = TrustRootManifest::sign(
             1,

@@ -4,7 +4,7 @@ use crate::{
     AdmissionResult, JournalEntry, JournalError, LeaseToken, ReconciliationCommitProof,
     ReviewPromotionProof, SessionPromotionProof, Status,
 };
-use arkhe_jules_core::ContentHash;
+use arkhe_jules_core::{ContentHash, GatePhase, SafetyClearance};
 use chrono::Utc;
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
@@ -2298,17 +2298,17 @@ impl SqliteJournal {
 
     /// Promove uma operação `AwaitingReview` para `Completed` após aprovação de revisão
     /// pós-execução, exigindo uma `ReviewPromotionProof` selada emitida por `ContainmentGate`
-    /// e o payload serializado de `Evidence::SafetyClearance` de promoção.
+    /// que já encapsula o payload serializado de `Evidence::SafetyClearance` de promoção.
     pub fn promote_to_completed(
         &self,
         operation_id: ContentHash,
         proof: &ReviewPromotionProof,
-        promotion_clearance_payload: &[u8],
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         if proof.operation_id() != operation_id {
             return Err(JournalError::LeaseMismatch { operation_id });
         }
+        let promotion_clearance_payload = proof.promotion_clearance_payload();
         if promotion_clearance_payload.is_empty() {
             return Err(JournalError::Serialization(
                 "promotion clearance payload must be non-empty".into(),
@@ -2320,6 +2320,37 @@ impl SqliteJournal {
                 operation_id,
                 expected: ContentHash::ZERO,
                 found: ContentHash::ZERO,
+            });
+        }
+        if proof.promotion_approval_hash() == ContentHash::ZERO {
+            return Err(JournalError::Serialization(
+                "promotion approval hash must be non-zero".into(),
+            ));
+        }
+        #[derive(Deserialize)]
+        enum SafetyClearanceEvidencePayload {
+            SafetyClearance(SafetyClearance),
+        }
+        let SafetyClearanceEvidencePayload::SafetyClearance(clearance) =
+            serde_json::from_slice::<SafetyClearanceEvidencePayload>(promotion_clearance_payload)
+                .map_err(|_| JournalError::SafetyClearanceMismatch {
+                operation_id,
+                expected: promotion_clearance_hash,
+                found: ContentHash::ZERO,
+            })?;
+        let computed_hash =
+            clearance
+                .content_hash()
+                .map_err(|_| JournalError::SafetyClearanceMismatch {
+                    operation_id,
+                    expected: promotion_clearance_hash,
+                    found: ContentHash::ZERO,
+                })?;
+        if clearance.phase != GatePhase::Promotion || computed_hash != promotion_clearance_hash {
+            return Err(JournalError::SafetyClearanceMismatch {
+                operation_id,
+                expected: promotion_clearance_hash,
+                found: computed_hash,
             });
         }
 
@@ -2347,6 +2378,13 @@ impl SqliteJournal {
                 operation_id,
                 expected: expected_policy_digest,
                 found: row.entry.policy_digest.unwrap_or(ContentHash::ZERO),
+            });
+        }
+        if row.entry.safety_clearance_hash == Some(promotion_clearance_hash) {
+            return Err(JournalError::SafetyClearanceMismatch {
+                operation_id,
+                expected: promotion_clearance_hash,
+                found: promotion_clearance_hash,
             });
         }
 
@@ -3262,23 +3300,44 @@ mod tests {
         assert!(awaiting.reconcile_owner_id.is_none());
 
         // promote_to_completed enforces policy_digest equality.
-        let promo_clearance = ContentHash::hash(b"promo-clearance-v1");
-        let promo_payload = br#"{"SafetyClearance":{"test":"v1"}}"#;
-        let promo_proof_v2 =
-            ReviewPromotionProof::for_test(op, lease.clone(), policy_v2, promo_clearance);
-        let promo_proof_v1 =
-            ReviewPromotionProof::for_test(op, lease.clone(), policy_v1, promo_clearance);
+        let promo_clearance_obj = SafetyClearance {
+            operation_id: op,
+            parameters_digest: params,
+            policy_digest: policy_v1,
+            model_weights_hash: ContentHash::hash(b"weights-v1"),
+            phase: GatePhase::Promotion,
+            issued_at: arkhe_jules_core::Timestamp::from_secs(now_unix_secs()),
+            expires_at: arkhe_jules_core::Timestamp::from_secs(now_unix_secs() + 120),
+            signer_key_id: "safety-plane-1".into(),
+            signature: vec![0x44; 64],
+        };
+        let promo_clearance = promo_clearance_obj.content_hash().unwrap();
+        let promo_payload =
+            serde_json::to_vec(&serde_json::json!({ "SafetyClearance": promo_clearance_obj }))
+                .unwrap();
+        let promo_approval = ContentHash::hash(b"promo-approval-v1");
+        let promo_proof_v2 = ReviewPromotionProof::for_test(
+            op,
+            lease.clone(),
+            policy_v2,
+            promo_clearance,
+            promo_payload.clone(),
+            promo_approval,
+        );
+        let promo_proof_v1 = ReviewPromotionProof::for_test(
+            op,
+            lease.clone(),
+            policy_v1,
+            promo_clearance,
+            promo_payload,
+            promo_approval,
+        );
         assert!(matches!(
-            journal.promote_to_completed(
-                op,
-                &promo_proof_v2,
-                promo_payload,
-                b"{\"p\":true}".to_vec()
-            ),
+            journal.promote_to_completed(op, &promo_proof_v2, b"{\"p\":true}".to_vec()),
             Err(JournalError::PolicyDigestMismatch { .. })
         ));
         journal
-            .promote_to_completed(op, &promo_proof_v1, promo_payload, b"{\"p\":true}".to_vec())
+            .promote_to_completed(op, &promo_proof_v1, b"{\"p\":true}".to_vec())
             .unwrap();
         assert_eq!(journal.get_status(&op).unwrap(), Some(Status::Completed));
 
@@ -4250,16 +4309,38 @@ mod tests {
         let op = ContentHash::hash(b"op-promote-evidence");
         let params = ContentHash::hash(b"params-promote-evidence");
         let policy = ContentHash::hash(b"policy-promote-evidence");
-        let pre_dispatch_clearance = ContentHash::hash(b"pre-dispatch-clearance");
-        let promotion_clearance = ContentHash::hash(b"promotion-clearance");
+        let weights = ContentHash::hash(b"weights-promote-evidence");
+        let pre_dispatch_clearance_obj = SafetyClearance {
+            operation_id: op,
+            parameters_digest: params,
+            policy_digest: policy,
+            model_weights_hash: weights,
+            phase: GatePhase::PreDispatch,
+            issued_at: arkhe_jules_core::Timestamp::from_secs(now_unix_secs()),
+            expires_at: arkhe_jules_core::Timestamp::from_secs(now_unix_secs() + 120),
+            signer_key_id: "safety-plane-1".into(),
+            signature: vec![0x11; 64],
+        };
+        let promotion_clearance_obj = SafetyClearance {
+            phase: GatePhase::Promotion,
+            signature: vec![0x22; 64],
+            ..pre_dispatch_clearance_obj.clone()
+        };
+        let pre_dispatch_clearance = pre_dispatch_clearance_obj.content_hash().unwrap();
+        let promotion_clearance = promotion_clearance_obj.content_hash().unwrap();
         let evidence = ContentHash::hash(b"pre-dispatch-evidence");
         let lease = LeaseToken::from_persisted("lease-promote-evidence").unwrap();
-        let pre_dispatch_payload = br#"{"SafetyClearance":{"phase":"pre_dispatch"}}"#;
-        let promotion_payload = br#"{"SafetyClearance":{"phase":"promotion"}}"#;
+        let pre_dispatch_payload = serde_json::to_vec(
+            &serde_json::json!({ "SafetyClearance": pre_dispatch_clearance_obj }),
+        )
+        .unwrap();
+        let promotion_payload =
+            serde_json::to_vec(&serde_json::json!({ "SafetyClearance": promotion_clearance_obj }))
+                .unwrap();
 
         journal.admit_operation(op, params).unwrap();
         journal
-            .insert_evidence_record(&pre_dispatch_clearance, pre_dispatch_payload)
+            .insert_evidence_record(&pre_dispatch_clearance, &pre_dispatch_payload)
             .unwrap();
         journal
             .acquire_lease(
@@ -4281,30 +4362,82 @@ mod tests {
             .mark_awaiting_review(op, &lease, b"{\"awaiting\":true}".to_vec())
             .unwrap();
 
+        let promo_approval = ContentHash::hash(b"promotion-approval");
         let wrong_op_proof = ReviewPromotionProof::for_test(
             ContentHash::hash(b"other-op"),
             lease.clone(),
             policy,
             promotion_clearance,
+            promotion_payload.to_vec(),
+            promo_approval,
+        );
+        assert!(matches!(
+            journal.promote_to_completed(op, &wrong_op_proof, b"{\"promoted\":true}".to_vec()),
+            Err(JournalError::LeaseMismatch { .. })
+        ));
+
+        // Payload corrompido ou incompatível com proof.promotion_clearance_hash() deve falhar antes de tocar em evidence_records.
+        let tampered_proof = ReviewPromotionProof::for_test(
+            op,
+            lease.clone(),
+            policy,
+            promotion_clearance,
+            br#"{"SafetyClearance":{"tampered":true}}"#.to_vec(),
+            promo_approval,
+        );
+        assert!(matches!(
+            journal.promote_to_completed(op, &tampered_proof, b"{\"promoted\":true}".to_vec()),
+            Err(JournalError::SafetyClearanceMismatch { .. })
+        ));
+        let mismatched_payload_proof = ReviewPromotionProof::for_test(
+            op,
+            lease.clone(),
+            policy,
+            promotion_clearance,
+            pre_dispatch_payload.to_vec(),
+            promo_approval,
         );
         assert!(matches!(
             journal.promote_to_completed(
                 op,
-                &wrong_op_proof,
-                promotion_payload,
+                &mismatched_payload_proof,
                 b"{\"promoted\":true}".to_vec()
             ),
-            Err(JournalError::LeaseMismatch { .. })
+            Err(JournalError::SafetyClearanceMismatch { .. })
         ));
 
-        let proof = ReviewPromotionProof::for_test(op, lease.clone(), policy, promotion_clearance);
+        // Rejeita reuso do hash/payload de clearance pré-despacho na promoção (fase PreDispatch e anti-replay).
+        let replay_proof = ReviewPromotionProof::for_test(
+            op,
+            lease.clone(),
+            policy,
+            pre_dispatch_clearance,
+            pre_dispatch_payload.to_vec(),
+            promo_approval,
+        );
+        assert!(matches!(
+            journal.promote_to_completed(op, &replay_proof, b"{\"promoted\":true}".to_vec()),
+            Err(JournalError::SafetyClearanceMismatch { .. })
+        ));
+        assert_eq!(
+            journal.get_status(&op).unwrap(),
+            Some(Status::AwaitingReview)
+        );
+        assert!(journal
+            .get_evidence_record(&promotion_clearance)
+            .unwrap()
+            .is_none());
+
+        let proof = ReviewPromotionProof::for_test(
+            op,
+            lease.clone(),
+            policy,
+            promotion_clearance,
+            promotion_payload.to_vec(),
+            promo_approval,
+        );
         journal
-            .promote_to_completed(
-                op,
-                &proof,
-                promotion_payload,
-                b"{\"promoted\":true}".to_vec(),
-            )
+            .promote_to_completed(op, &proof, b"{\"promoted\":true}".to_vec())
             .unwrap();
 
         // operations.safety_clearance_hash preserva o hash pré-dispatch.

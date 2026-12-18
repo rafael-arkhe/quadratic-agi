@@ -8,10 +8,16 @@ import json
 import logging
 import subprocess
 import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
+from arkhe_juno_relayer.watcher import EvmActionGateWatcher, _evm_json_rpc
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "scripts") not in sys.path:
@@ -944,3 +950,242 @@ def test_canonical_defaults_topic0_and_script_shims_delegate_consistently() -> N
     }
     assert validate_trust_declaration(canonical_manifest).valid is True
     assert root_script_shim.validate_trust_declaration(canonical_manifest).valid is True
+
+
+def test_watcher_deduplicates_blocks_and_batches_rpc() -> None:
+    """Garante deduplicação de blocos e loteamento JSON-RPC 2.0 (com fallback) em `EvmActionGateWatcher`."""
+
+    def _make_log(seq: int, block_hex: str) -> dict[str, Any]:
+        chat_seed = b"\x01" * 32
+        seq_bytes = seq.to_bytes(32, "big")
+        mmr_root = b"\x02" * 32
+        return {
+            "address": "0x1111111111111111111111111111111111111111",
+            "topics": [
+                RECEIPT_ANCHORED_TOPIC0,
+                f"0x{seq:064x}",
+                "0x" + ("00" * 32),
+                "0x" + ("aa" * 32),
+            ],
+            "data": "0x" + (chat_seed + seq_bytes + mmr_root).hex(),
+            "blockNumber": block_hex,
+            "transactionHash": f"0x{seq + 100:064x}",
+        }
+
+    # 5 logs compartilhando apenas 2 blocos únicos (0x10 e 0x11).
+    sample_logs = [
+        _make_log(1, "0x10"),
+        _make_log(2, "0x10"),
+        _make_log(3, "0x11"),
+        _make_log(4, "0x10"),
+        _make_log(5, "0x11"),
+    ]
+    block_timestamps = {
+        "0x10": "0x67000010",
+        "0x11": "0x67000020",
+    }
+
+    lock = threading.Lock()
+    reject_batches = [False]
+    http_post_count = [0]
+    batch_post_sizes: list[int] = []
+    block_rpc_calls: list[str] = []
+    accepted_connections = [0]
+
+    class _KeepAliveEvmServer(ThreadingHTTPServer):
+        def get_request(self) -> tuple[Any, Any]:
+            conn, addr = super().get_request()
+            with lock:
+                accepted_connections[0] += 1
+            return conn, addr
+
+    class _RpcHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _handle_single(self, req: dict[str, Any]) -> dict[str, Any]:
+            method = req["method"]
+            if method == "eth_getLogs":
+                return {"jsonrpc": "2.0", "id": req["id"], "result": sample_logs}
+            if method == "eth_getBlockByNumber":
+                block_hex = str(req["params"][0]).lower()
+                with lock:
+                    block_rpc_calls.append(block_hex)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {"number": block_hex, "timestamp": block_timestamps[block_hex]},
+                }
+            raise AssertionError(f"método JSON-RPC inesperado: {method}")
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            parsed = json.loads(self.rfile.read(length).decode("utf-8"))
+            with lock:
+                http_post_count[0] += 1
+            if isinstance(parsed, list):
+                if reject_batches[0]:
+                    err = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32600, "message": "batch disabled"},
+                        }
+                    ).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                with lock:
+                    batch_post_sizes.append(len(parsed))
+                response_obj: Any = [self._handle_single(item) for item in parsed]
+            else:
+                response_obj = self._handle_single(parsed)
+            body = json.dumps(response_obj).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+    server = _KeepAliveEvmServer(("127.0.0.1", 0), _RpcHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with EvmActionGateWatcher(
+            rpc_url=f"http://127.0.0.1:{port}",
+            anchor_address="0x1111111111111111111111111111111111111111",
+            source_chain="arbitrum",
+            timeout_secs=5.0,
+        ) as watcher:
+            events = watcher.poll_events(from_block=16, to_block=17)
+            assert len(events) == 5
+            assert [ev.timestamp for ev in events] == [
+                0x67000010,
+                0x67000010,
+                0x67000020,
+                0x67000010,
+                0x67000020,
+            ]
+            # 5 logs em 2 blocos únicos -> exatamente 2 chamadas eth_getBlockByNumber em 1 POST em lote.
+            assert block_rpc_calls == ["0x10", "0x11"]
+            assert batch_post_sizes == [2]
+            assert http_post_count[0] == 2
+            assert accepted_connections[0] == 1
+
+            # Fallback quando o nó rejeita lotes JSON-RPC: ainda deduplica em exatamente 2 chamadas.
+            reject_batches[0] = True
+            block_rpc_calls.clear()
+            events_fallback = watcher.poll_events(from_block=16, to_block=17)
+            assert len(events_fallback) == 5
+            assert len(block_rpc_calls) == 2
+            assert set(block_rpc_calls) == {"0x10", "0x11"}
+            assert [ev.timestamp for ev in events_fallback] == [
+                0x67000010,
+                0x67000010,
+                0x67000020,
+                0x67000010,
+                0x67000020,
+            ]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_watcher_deduplicates_blocks_with_bounded_workers() -> None:
+    """Garante deduplicação de `eth_getBlockByNumber`, paralelismo limitado por `max_workers` e preservação de ordem."""
+    anchor_address = "0x" + ("11" * 20)
+    block_sequence = ["0x10", "0x10", "0x11", "0x11", "0x12", "0x10"]
+    block_timestamps = {
+        "0x10": 1_700_000_010,
+        "0x11": 1_700_000_020,
+        "0x12": 1_700_000_030,
+    }
+
+    def _make_log(seq: int, block_hex: str) -> dict[str, Any]:
+        chat_seed = (seq).to_bytes(32, "big")
+        evm_seq = (seq).to_bytes(32, "big")
+        mmr_root = (seq + 100).to_bytes(32, "big")
+        return {
+            "address": anchor_address,
+            "topics": [
+                RECEIPT_ANCHORED_TOPIC0,
+                "0x" + f"{seq:064x}",
+                "0x" + f"{seq + 1:064x}",
+                "0x" + f"{seq + 2:064x}",
+            ],
+            "data": "0x" + (chat_seed + evm_seq + mmr_root).hex(),
+            "blockNumber": block_hex,
+            "transactionHash": "0x" + f"{seq + 1000:064x}",
+        }
+
+    raw_logs = [_make_log(idx + 1, blk) for idx, blk in enumerate(block_sequence)]
+
+    lock = threading.Lock()
+    barrier = threading.Barrier(2, timeout=2.0)
+    entered_barrier = 0
+    in_flight = 0
+    max_in_flight = 0
+    block_calls: list[str] = []
+
+    def _fake_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float) -> Any:
+        nonlocal entered_barrier, in_flight, max_in_flight
+        _ = (rpc_url, timeout_secs)
+        if method == "eth_getLogs":
+            return raw_logs
+        if method == "eth_getBlockByNumber":
+            block_hex = str(params[0])
+            with lock:
+                block_calls.append(block_hex)
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                should_wait = entered_barrier < 2
+                if should_wait:
+                    entered_barrier += 1
+            try:
+                if should_wait:
+                    barrier.wait()
+                else:
+                    time.sleep(0.01)
+                return {"timestamp": hex(block_timestamps[block_hex])}
+            finally:
+                with lock:
+                    in_flight -= 1
+        raise AssertionError(f"Método RPC inesperado: {method}")
+
+    with EvmActionGateWatcher(
+        "https://rpc.example.invalid",
+        anchor_address,
+        "arkhe-l1",
+        rpc_caller=_fake_rpc,
+        max_workers=2,
+    ) as watcher:
+        events = watcher.poll_events(from_block=0x10, to_block=0x12)
+
+    assert len(block_calls) == 3
+    assert set(block_calls) == {"0x10", "0x11", "0x12"}
+    assert max_in_flight == 2
+    assert len(events) == 6
+    assert [event.sequence for event in events] == [1, 2, 3, 4, 5, 6]
+    assert [event.timestamp for event in events] == [
+        block_timestamps[blk] for blk in block_sequence
+    ]
+
+    # Valida mapeamento de httpx.HTTPError para RuntimeError em _evm_json_rpc / watcher.
+    def _failing_http(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection reset", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(_failing_http)) as mock_http:
+        with pytest.raises(RuntimeError, match="erro HTTP JSON-RPC EVM"):
+            _evm_json_rpc(
+                "https://rpc.example.invalid",
+                "eth_blockNumber",
+                [],
+                client=mock_http,
+            )

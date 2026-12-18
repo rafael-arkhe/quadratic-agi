@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import sys
 from pathlib import Path
 from typing import Any
+
+# Invariante constitucional de isolamento: nunca importar `agi_core.copilot`.
+assert "agi_core.copilot" not in sys.modules
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 for _src in (
@@ -21,118 +25,262 @@ for _src in (
     if _src.is_dir() and str(_src) not in sys.path:
         sys.path.insert(0, str(_src))
 
-from agi_n1_stages.verifier import assert_copilot_not_loaded, verify_all_stages  # noqa: E402
-from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
-    REASON_APPROVED,
-    REASON_REJECTED_INDETERMINATE,
-    REASON_SAFETY_VETO,
+from agi_n1_stages.verifier import (  # noqa: E402
+    SCHEME_ECDSA_SECP256K1_HASH,
     ZERO_BYTES32,
-    ReceiptV19Fields,
+    append_mmr_leaf,
+    assert_copilot_not_loaded,
+    compute_human_decision_digest,
+    keccak256,
     keccak256_hex,
-    rederive_agi_n1_receipt_hash,
+    rederive_stage0_receipt_hash,
+    verify_all_stages,
+)
+
+# Chave de teste determinística (conta #0 padrão Anvil) para gerar assinaturas ECDSA reais no bundle de referência.
+_REF_PRIVATE_KEY_HEX = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+_REF_CHAIN_ID = 31337
+_REF_GATE_ADDRESS = "0x5fbdb2315678afecb367f032d93f642f64180aa3"
+_REF_ANCHOR_ADDRESS = "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512"
+
+_SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+_SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_SECP256K1_HALF_N = _SECP256K1_N >> 1
+_SECP256K1_G = (
+    0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+    0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8,
 )
 
 
-def _h(seed: str) -> str:
-    return "0x" + hashlib.sha256(seed.encode("utf-8")).hexdigest()
+def _jacobian_double(p: tuple[int, int, int]) -> tuple[int, int, int]:
+    x1, y1, z1 = p
+    if y1 == 0 or z1 == 0:
+        return (0, 1, 0)
+    y1_sq = (y1 * y1) % _SECP256K1_P
+    s = (4 * x1 * y1_sq) % _SECP256K1_P
+    m = (3 * x1 * x1) % _SECP256K1_P
+    x3 = (m * m - 2 * s) % _SECP256K1_P
+    y3 = (m * (s - x3) - 8 * y1_sq * y1_sq) % _SECP256K1_P
+    z3 = (2 * y1 * z1) % _SECP256K1_P
+    return (x3, y3, z3)
+
+
+def _jacobian_add(p1: tuple[int, int, int], p2: tuple[int, int, int]) -> tuple[int, int, int]:
+    x1, y1, z1 = p1
+    x2, y2, z2 = p2
+    if z1 == 0:
+        return p2
+    if z2 == 0:
+        return p1
+    z1_sq = (z1 * z1) % _SECP256K1_P
+    z2_sq = (z2 * z2) % _SECP256K1_P
+    u1 = (x1 * z2_sq) % _SECP256K1_P
+    u2 = (x2 * z1_sq) % _SECP256K1_P
+    s1 = (y1 * z2 * z2_sq) % _SECP256K1_P
+    s2 = (y2 * z1 * z1_sq) % _SECP256K1_P
+    if u1 == u2:
+        if s1 != s2:
+            return (0, 1, 0)
+        return _jacobian_double(p1)
+    h = (u2 - u1) % _SECP256K1_P
+    r = (s2 - s1) % _SECP256K1_P
+    h_sq = (h * h) % _SECP256K1_P
+    h_cu = (h * h_sq) % _SECP256K1_P
+    u1_h_sq = (u1 * h_sq) % _SECP256K1_P
+    x3 = (r * r - h_cu - 2 * u1_h_sq) % _SECP256K1_P
+    y3 = (r * (u1_h_sq - x3) - s1 * h_cu) % _SECP256K1_P
+    z3 = (h * z1 * z2) % _SECP256K1_P
+    return (x3, y3, z3)
+
+
+def _point_mul(k: int, point: tuple[int, int]) -> tuple[int, int]:
+    scalar = k % _SECP256K1_N
+    result = (0, 1, 0)
+    addend = (point[0], point[1], 1)
+    while scalar > 0:
+        if scalar & 1:
+            result = _jacobian_add(result, addend)
+        addend = _jacobian_double(addend)
+        scalar >>= 1
+    rx, ry, rz = result
+    z_inv = pow(rz, -1, _SECP256K1_P)
+    z_inv2 = (z_inv * z_inv) % _SECP256K1_P
+    return ((rx * z_inv2) % _SECP256K1_P, (ry * z_inv2 * z_inv) % _SECP256K1_P)
+
+
+def _pk_to_address(pk_hex: str) -> str:
+    priv = int(pk_hex[2:] if pk_hex.startswith("0x") else pk_hex, 16)
+    px, py = _point_mul(priv, _SECP256K1_G)
+    return "0x" + keccak256(px.to_bytes(32, "big") + py.to_bytes(32, "big"))[-20:].hex()
+
+
+def _sign_digest_low_s(pk_hex: str, digest_hex: str) -> str:
+    priv = int(pk_hex[2:] if pk_hex.startswith("0x") else pk_hex, 16)
+    digest_bytes = bytes.fromhex(digest_hex[2:])
+    z = int.from_bytes(digest_bytes, "big")
+    x_bytes = priv.to_bytes(32, "big")
+    v_hmac = b"\x01" * 32
+    k_hmac = b"\x00" * 32
+    k_hmac = hmac.new(k_hmac, v_hmac + b"\x00" + x_bytes + digest_bytes, hashlib.sha256).digest()
+    v_hmac = hmac.new(k_hmac, v_hmac, hashlib.sha256).digest()
+    k_hmac = hmac.new(k_hmac, v_hmac + b"\x01" + x_bytes + digest_bytes, hashlib.sha256).digest()
+    v_hmac = hmac.new(k_hmac, v_hmac, hashlib.sha256).digest()
+    while True:
+        v_hmac = hmac.new(k_hmac, v_hmac, hashlib.sha256).digest()
+        k = int.from_bytes(v_hmac, "big")
+        if 1 <= k < _SECP256K1_N:
+            break
+        k_hmac = hmac.new(k_hmac, v_hmac + b"\x00", hashlib.sha256).digest()
+        v_hmac = hmac.new(k_hmac, v_hmac, hashlib.sha256).digest()
+    rx, ry = _point_mul(k, _SECP256K1_G)
+    r = rx % _SECP256K1_N
+    s = (pow(k, -1, _SECP256K1_N) * (z + r * priv)) % _SECP256K1_N
+    rec_id = (ry & 1) | (2 if rx >= _SECP256K1_N else 0)
+    if s > _SECP256K1_HALF_N:
+        s = _SECP256K1_N - s
+        rec_id ^= 1
+    v_byte = 27 + (rec_id & 1)
+    return "0x" + (r.to_bytes(32, "big") + s.to_bytes(32, "big") + bytes([v_byte])).hex()
+
+
+def _k(seed: str) -> str:
+    return keccak256_hex(seed.encode("utf-8"))
 
 
 def _build_stage0_receipt(
     *,
-    chain_id: int,
-    gate_address: str,
-    proposal_hash: str,
-    model_id: str,
-    model_name: str,
-    model_version: str,
-    policy_id: str,
-    policy_version: str,
-    context_hash: str,
-    evidence_coverage: int,
-    risk_score: int,
+    seed: str,
+    decision_code: str,
     safety_approved: bool,
     safety_reason_code: str,
     safety_veto_hash: str,
-    decision_code: str,
-    consent_scope: str = ZERO_BYTES32,
-    pii_commitment: str = ZERO_BYTES32,
-    regulatory_trail_hash: str = ZERO_BYTES32,
-    pinned_model_id: str = ZERO_BYTES32,
-    signature_valid: bool = True,
+    risk_score: int,
+    evidence_coverage: int,
+    signer_addr: str,
     dependency_unavailable: bool = False,
-    evidence_refs_count: int = 1,
-    policy_max_risk_bps: int = 5000,
-    policy_min_evidence_coverage_bps: int = 8000,
 ) -> dict[str, Any]:
-    fields = ReceiptV19Fields(
-        chain_id=chain_id,
-        gate_address=gate_address,
-        proposal_hash=proposal_hash,
-        model_id=model_id,
-        model_name=model_name,
-        model_version=model_version,
-        policy_id=policy_id,
-        policy_version=policy_version,
-        context_hash=context_hash,
-        evidence_coverage=evidence_coverage,
-        risk_score=risk_score,
-        safety_approved=safety_approved,
-        safety_reason_code=safety_reason_code,
-        safety_veto_hash=safety_veto_hash,
-        decision_code=decision_code,
-        consent_scope=consent_scope,
-        pii_commitment=pii_commitment,
-        regulatory_trail_hash=regulatory_trail_hash,
-        pinned_model_id=pinned_model_id,
-    )
-    receipt_hash = rederive_agi_n1_receipt_hash(fields)
-    return {
-        "chain_id": fields.chain_id,
-        "gate_address": fields.gate_address,
-        "proposal_hash": fields.proposal_hash,
-        "model_id": fields.model_id,
-        "model_name": fields.model_name,
-        "model_version": fields.model_version,
-        "policy_id": fields.policy_id,
-        "policy_version": fields.policy_version,
-        "context_hash": fields.context_hash,
-        "evidence_coverage": fields.evidence_coverage,
-        "risk_score": fields.risk_score,
+    signing_digest = _k(f"signing-digest:{seed}")
+    model_id = _k("model:arkhe-agi-n1:1.0.0")
+    receipt: dict[str, Any] = {
+        "chain_id": _REF_CHAIN_ID,
+        "gate_address": _REF_GATE_ADDRESS,
+        "proposal_hash": _k(f"proposal:{seed}"),
+        "model_id": model_id,
+        "model_name": "arkhe-agi-n1",
+        "model_version": "1.0.0",
+        "policy_id": _k("policy:agi-n1-stage0-v1"),
+        "policy_version": "2026.01-stage0",
+        "context_hash": _k(f"context:{seed}"),
+        "evidence_coverage": evidence_coverage,
+        "evidence_refs_count": 1,
+        "risk_score": risk_score,
         "safety_plane_decision": {
-            "approved": fields.safety_approved,
-            "reason_code": fields.safety_reason_code,
-            "veto_hash": fields.safety_veto_hash,
+            "approved": safety_approved,
+            "reason_code": safety_reason_code,
+            "veto_hash": safety_veto_hash,
         },
-        "decision_code": fields.decision_code,
-        "consent_scope": fields.consent_scope,
-        "pii_commitment": fields.pii_commitment,
-        "regulatory_trail_hash": fields.regulatory_trail_hash,
-        "pinned_model_id": fields.pinned_model_id,
-        "receipt_hash": receipt_hash,
-        "signature_valid": signature_valid,
-        "dependency_unavailable": dependency_unavailable,
-        "evidence_refs_count": evidence_refs_count,
-        "policy_max_risk_bps": policy_max_risk_bps,
-        "policy_min_evidence_coverage_bps": policy_min_evidence_coverage_bps,
+        "decision_code": decision_code,
+        "consent_scope": _k("consent:n1-atendimento-v1"),
+        "pii_commitment": _k(f"pii-commitment:{seed}"),
+        "regulatory_trail_hash": _k(f"regulatory-trail:{seed}"),
+        "pinned_model_id": model_id,
+        "signature_valid": not dependency_unavailable,
+        "signing_digest": signing_digest,
+        "signer": signer_addr,
+        "signature_scheme": SCHEME_ECDSA_SECP256K1_HASH,
+        "signature": (
+            _sign_digest_low_s(_REF_PRIVATE_KEY_HEX, signing_digest)
+            if not dependency_unavailable
+            else "0x"
+        ),
     }
+    if dependency_unavailable:
+        receipt["dependency_unavailable"] = True
+    receipt["receipt_hash"] = rederive_stage0_receipt_hash(receipt)
+    return receipt
 
 
 def build_reference_bundle() -> dict[str, Any]:
-    """Constrói um pacote canônico de recibos cobrindo Estágios 0 a 3 sem importar `agi_core.copilot`."""
+    """Constrói um pacote canônico de recibos (19 campos, Keccak-256, ECDSA e MMR real) sem importar `agi_core.copilot`."""
     assert "agi_core.copilot" not in sys.modules
 
-    chain_id = 31_337
-    gate_address = "0x000000000000000000000000000000000000faca"
-    model_name = "arkhe-agi-n1"
-    model_version = "1.0.0"
-    model_id = keccak256_hex(b"arkhe-agi-n1@1.0.0")
-    policy_id = keccak256_hex(b"agi-n1-facade-policy-v1")
-    policy_version = "2026.12.13-stage0"
+    signer_addr = _pk_to_address(_REF_PRIVATE_KEY_HEX)
+    approved_code = _k("APPROVED")
+    veto_reason_code = _k("SAFETY_VETO")
+    consent_scope = _k("consent:n1-atendimento-v1")
 
-    r1 = _h("stage1-receipt-001")
-    r2 = _h("stage1-receipt-002")
-    p1 = _h("stage1-proposal-001")
-    p2 = _h("stage1-proposal-002")
+    stage0_receipts = [
+        _build_stage0_receipt(
+            seed="stage0-approved",
+            decision_code="APPROVED",
+            safety_approved=True,
+            safety_reason_code=approved_code,
+            safety_veto_hash=ZERO_BYTES32,
+            risk_score=2500,
+            evidence_coverage=9000,
+            signer_addr=signer_addr,
+        ),
+        _build_stage0_receipt(
+            seed="stage0-veto",
+            decision_code="REJECTED_SAFETY_VETO",
+            safety_approved=False,
+            safety_reason_code=veto_reason_code,
+            safety_veto_hash=_k("veto-001"),
+            risk_score=9200,
+            evidence_coverage=9000,
+            signer_addr=signer_addr,
+        ),
+        _build_stage0_receipt(
+            seed="stage0-indeterminate",
+            decision_code="REJECTED_INDETERMINATE",
+            safety_approved=False,
+            safety_reason_code=ZERO_BYTES32,
+            safety_veto_hash=ZERO_BYTES32,
+            risk_score=1000,
+            evidence_coverage=9000,
+            signer_addr=signer_addr,
+            dependency_unavailable=True,
+        ),
+    ]
+
+    r1 = stage0_receipts[0]["receipt_hash"]
+    r2 = stage0_receipts[1]["receipt_hash"]
+    p1 = stage0_receipts[0]["proposal_hash"]
+    p2 = stage0_receipts[1]["proposal_hash"]
+
+    peaks: dict[int, bytes] = {}
+    mmr1, max_h = append_mmr_leaf(peaks, 0, r1, 0)
+    mmr2, _ = append_mmr_leaf(peaks, max_h, r2, 1)
+
+    op1 = _k("operator:n1-001")
+    rat1 = _k("rationale:approve-001")
+    decided_at_1 = 1_760_000_100
+    hd1_digest = compute_human_decision_digest(
+        chain_id=_REF_CHAIN_ID,
+        anchor_address=_REF_ANCHOR_ADDRESS,
+        receipt_hash=r1,
+        proposal_hash=p1,
+        decision_type="APPROVE",
+        operator_id_hash=op1,
+        rationale_hash=rat1,
+        consent_scope=consent_scope,
+        decided_at=decided_at_1,
+    )
+
+    op2 = _k("operator:n1-002")
+    rat2 = _k("rationale:escalate-002")
+    decided_at_2 = 1_760_000_200
+    hd2_digest = compute_human_decision_digest(
+        chain_id=_REF_CHAIN_ID,
+        anchor_address=_REF_ANCHOR_ADDRESS,
+        receipt_hash=r2,
+        proposal_hash=p2,
+        decision_type="ESCALATE",
+        operator_id_hash=op2,
+        rationale_hash=rat2,
+        consent_scope=consent_scope,
+        decided_at=decided_at_2,
+    )
 
     stage2_records: list[dict[str, Any]] = []
     modes_distribution = (
@@ -150,95 +298,61 @@ def build_reference_bundle() -> dict[str, Any]:
                 "can_execute_final_action": False,
                 "baseline_aht_seconds": 300.0,
                 "assisted_aht_seconds": assisted_aht,
-                "receipt_hash": _h(f"stage2-rec-{idx}"),
+                "receipt_hash": _k(f"stage2-rec-{idx}"),
             }
         )
 
     return {
-        "stage0_receipts": [
-            _build_stage0_receipt(
-                chain_id=chain_id,
-                gate_address=gate_address,
-                proposal_hash=keccak256_hex(b"stage0-proposal-approved"),
-                model_id=model_id,
-                model_name=model_name,
-                model_version=model_version,
-                policy_id=policy_id,
-                policy_version=policy_version,
-                context_hash=keccak256_hex(b"stage0-context-approved"),
-                evidence_coverage=9000,
-                risk_score=2500,
-                safety_approved=True,
-                safety_reason_code=REASON_APPROVED,
-                safety_veto_hash=ZERO_BYTES32,
-                decision_code=REASON_APPROVED,
-                signature_valid=True,
-            ),
-            _build_stage0_receipt(
-                chain_id=chain_id,
-                gate_address=gate_address,
-                proposal_hash=keccak256_hex(b"stage0-proposal-veto"),
-                model_id=model_id,
-                model_name=model_name,
-                model_version=model_version,
-                policy_id=policy_id,
-                policy_version=policy_version,
-                context_hash=keccak256_hex(b"stage0-context-veto"),
-                evidence_coverage=9000,
-                risk_score=9200,
-                safety_approved=False,
-                safety_reason_code=REASON_SAFETY_VETO,
-                safety_veto_hash=keccak256_hex(b"veto-001"),
-                decision_code=REASON_SAFETY_VETO,
-                signature_valid=True,
-            ),
-            _build_stage0_receipt(
-                chain_id=chain_id,
-                gate_address=gate_address,
-                proposal_hash=keccak256_hex(b"stage0-proposal-indeterminate"),
-                model_id=model_id,
-                model_name=model_name,
-                model_version=model_version,
-                policy_id=policy_id,
-                policy_version=policy_version,
-                context_hash=keccak256_hex(b"stage0-context-indeterminate"),
-                evidence_coverage=9000,
-                risk_score=2500,
-                safety_approved=False,
-                safety_reason_code=ZERO_BYTES32,
-                safety_veto_hash=ZERO_BYTES32,
-                decision_code=REASON_REJECTED_INDETERMINATE,
-                signature_valid=True,
-                dependency_unavailable=True,
-            ),
-        ],
+        "stage0_receipts": stage0_receipts,
         "stage1_episodes": [
             {
                 "sequence": 1,
+                "chain_id": _REF_CHAIN_ID,
+                "anchor_address": _REF_ANCHOR_ADDRESS,
+                "consent_scope": consent_scope,
                 "receipt_hash": r1,
                 "parent_hash": ZERO_BYTES32,
                 "proposal_hash": p1,
-                "mmr_root": r1,
-                "evm_tx_hash": _h("tx-001"),
+                "mmr_root": mmr1,
+                "evm_tx_hash": _k("tx-001"),
                 "finalized_onchain": True,
                 "human_decision": {
+                    "chain_id": _REF_CHAIN_ID,
+                    "anchor_address": _REF_ANCHOR_ADDRESS,
                     "proposal_hash": p1,
                     "decision_type": "APPROVE",
-                    "signature_verified": True,
+                    "operator_id_hash": op1,
+                    "rationale_hash": rat1,
+                    "consent_scope": consent_scope,
+                    "decided_at": decided_at_1,
+                    "operator_pubkey": signer_addr,
+                    "signature_scheme": SCHEME_ECDSA_SECP256K1_HASH,
+                    "signature": _sign_digest_low_s(_REF_PRIVATE_KEY_HEX, hd1_digest),
                 },
             },
             {
                 "sequence": 2,
+                "chain_id": _REF_CHAIN_ID,
+                "anchor_address": _REF_ANCHOR_ADDRESS,
+                "consent_scope": consent_scope,
                 "receipt_hash": r2,
                 "parent_hash": r1,
                 "proposal_hash": p2,
-                "mmr_root": _h(r1 + r2),
-                "evm_tx_hash": _h("tx-002"),
+                "mmr_root": mmr2,
+                "evm_tx_hash": _k("tx-002"),
                 "finalized_onchain": True,
                 "human_decision": {
+                    "chain_id": _REF_CHAIN_ID,
+                    "anchor_address": _REF_ANCHOR_ADDRESS,
                     "proposal_hash": p2,
                     "decision_type": "ESCALATE",
-                    "signature_verified": True,
+                    "operator_id_hash": op2,
+                    "rationale_hash": rat2,
+                    "consent_scope": consent_scope,
+                    "decided_at": decided_at_2,
+                    "operator_pubkey": signer_addr,
+                    "signature_scheme": SCHEME_ECDSA_SECP256K1_HASH,
+                    "signature": _sign_digest_low_s(_REF_PRIVATE_KEY_HEX, hd2_digest),
                 },
             },
         ],
@@ -325,6 +439,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     return 0
 
+
+assert "agi_core.copilot" not in sys.modules
 
 if __name__ == "__main__":
     raise SystemExit(main())

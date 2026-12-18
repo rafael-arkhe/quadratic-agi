@@ -43,6 +43,9 @@ from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
     normalize_stage0_decision_label,
     rederive_agi_n1_receipt_hash,
 )
+from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
+    keccak256_hex as keccak256_hex,
+)
 
 MUTABLE_MODEL_ALIASES: frozenset[str] = FORBIDDEN_MODEL_ALIASES
 
@@ -92,6 +95,54 @@ def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float 
     if "error" in body and body["error"] is not None:
         raise RuntimeError(f"erro JSON-RPC em {method}: {body['error']}")
     return body.get("result")
+
+
+def rederive_receipt_hash(
+    *,
+    chain_id: int,
+    gate_address: str,
+    proposal_hash: str,
+    model_id: str,
+    model_name: str,
+    model_version: str,
+    policy_id: str,
+    policy_version: str,
+    context_hash: str,
+    evidence_coverage: int,
+    risk_score: int,
+    safety_approved: bool,
+    safety_reason_code: str,
+    safety_veto_hash: str,
+    decision_code: str,
+    consent_scope: str,
+    pii_commitment: str,
+    regulatory_trail_hash: str,
+    pinned_model_id: str,
+) -> str:
+    """Re-deriva de forma autônoma o `receiptHash` de 19 campos definido em `AgiN1GateFacade._finalize`."""
+    return rederive_agi_n1_receipt_hash(
+        ReceiptV19Fields(
+            chain_id=chain_id,
+            gate_address=gate_address,
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            model_name=model_name,
+            model_version=model_version,
+            policy_id=policy_id,
+            policy_version=policy_version,
+            context_hash=context_hash,
+            evidence_coverage=evidence_coverage,
+            risk_score=risk_score,
+            safety_approved=safety_approved,
+            safety_reason_code=safety_reason_code,
+            safety_veto_hash=safety_veto_hash,
+            decision_code=decision_code,
+            consent_scope=consent_scope,
+            pii_commitment=pii_commitment,
+            regulatory_trail_hash=regulatory_trail_hash,
+            pinned_model_id=pinned_model_id,
+        )
+    )
 
 
 def _check_cleartext_pii(raw_text: str) -> str | None:
@@ -258,7 +309,7 @@ def verify_receipt(
     rpc_chain_id = fields.chain_id
     if rpc_url is not None:
         assert tx_hash is not None
-        # 3. Consulta chainId no nó Anvil
+        # 3. Consulta chainId no nó Anvil/EVM
         rpc_chain_id_raw = _json_rpc(rpc_url, "eth_chainId", [], timeout_secs=timeout_secs)
         rpc_chain_id = (
             int(rpc_chain_id_raw, 16)
@@ -309,7 +360,6 @@ def verify_receipt(
                 sealed_log_decoded=sealed_log_decoded,
                 errors=errors,
             )
-
     return {
         "ok": len(errors) == 0,
         "errors": errors,
@@ -318,6 +368,8 @@ def verify_receipt(
         "tx_hash": tx_hash,
         "receipt_hash": expected_receipt_hash,
         "rederived_receipt_hash": rederived_hash,
+        "proposal_hash": fields.proposal_hash,
+        "model_id": fields.model_id,
         "decision_code": fields.decision_code,
         "approved": is_approved,
         "model_name": fields.model_name,

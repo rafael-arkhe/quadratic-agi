@@ -30,6 +30,7 @@ import threading
 import time
 import urllib.request
 from collections.abc import Iterator
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,11 @@ if _AGI_CORE_SRC.is_dir() and str(_AGI_CORE_SRC) not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from agi_core.copilot.facade_adapter import (  # noqa: E402
+    ADAPTER_REMOVAL_DEADLINE,
+    LEGACY_CONSUMERS,
+    check_adapter_sunset_gate,
+)
 from agi_core.copilot.mock_backend import (  # noqa: E402
     DEFAULT_MODEL_NAME,
     DEFAULT_MODEL_VERSION,
@@ -73,7 +79,6 @@ from tests.helpers.real_anvil import (  # noqa: E402
     RealAnvilEnvironment,
     record_signed_safety_veto,
     start_real_anvil_environment,
-    submit_facade_proposal,
 )
 
 try:
@@ -226,10 +231,33 @@ def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
             "AgiN1SafetyPlane.sol",
             "ModelRegistry.sol",
             "ModelVersionRegistry.sol",
+            "N1EpisodeAnchor.sol",
         }
         and "archive" not in p.parts
     ]
     assert forbidden_sol == [], f"Cópias proibidas de Solidity encontradas: {forbidden_sol}"
+
+
+def test_facade_adapter_sunset_gate_ci_guard(tmp_path: Path) -> None:
+    """Gate de sunset em CI: passa na janela atual e falha após prazo ou migração completa."""
+    ok_now, msg_now = check_adapter_sunset_gate(repo_root=REPO_ROOT)
+    assert ok_now is True, msg_now
+
+    # Após a data limite de remoção, o gate de CI deve falhar.
+    deadline = date.fromisoformat(ADAPTER_REMOVAL_DEADLINE)
+    after_deadline = date.fromordinal(deadline.toordinal() + 1)
+    ok_expired, msg_expired = check_adapter_sunset_gate(repo_root=REPO_ROOT, today=after_deadline)
+    assert ok_expired is False
+    assert ADAPTER_REMOVAL_DEADLINE in msg_expired
+
+    # Quando todos os consumidores legados migrarem, o gate de CI exige remoção do adaptador.
+    for rel_path in LEGACY_CONSUMERS:
+        target = tmp_path / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# consumidor migrado para AgiN1GateFacade canônico\n", encoding="utf-8")
+    ok_migrated, msg_migrated = check_adapter_sunset_gate(repo_root=tmp_path)
+    assert ok_migrated is False
+    assert "facade_adapter.py" in msg_migrated
 
 
 def test_transport_error_fails_closed_indeterminate(rpc_transport_error_url: str) -> None:
@@ -452,11 +480,24 @@ def test_lgpd_decreto_13135_blocks_plaintext_pii_and_mutable_aliases() -> None:
 def test_isolated_verifier_validates_and_rejects_tampering(
     real_anvil_env: RealAnvilEnvironment, tmp_path: Path
 ) -> None:
-    """Executa `scripts/verify_proposal_receipt.py` em processo isolado sobre recibos reais de `AgiN1GateFacade` no Anvil."""
-    approved_receipt = submit_facade_proposal(real_anvil_env, scenario="approved", nonce=101)
-    veto_receipt = submit_facade_proposal(
-        real_anvil_env, scenario="rejected_safety_veto", nonce=102
+    """Executa `scripts/verify_proposal_receipt.py` em processo isolado sobre `OnChainReceipt.to_dict()` em Anvil real."""
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=303)
+    client = ActionGateCopilotClient(
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
     )
+
+    approved_outcome = client.propose_and_deliver(backend.generate_proposal("approved"))
+    veto_outcome = client.propose_and_deliver(backend.generate_proposal("rejected_safety_veto"))
+    assert approved_outcome.receipt.approved is True
+    assert approved_outcome.receipt.signature_valid is True
+    assert veto_outcome.receipt.approved is False
+    assert veto_outcome.receipt.decision_code == REASON_REJECTED_COMPLIANCE_VIOLATION
+
+    approved_receipt = approved_outcome.receipt.to_dict()
+    veto_receipt = veto_outcome.receipt.to_dict()
 
     for name, receipt in (("approved", approved_receipt), ("veto", veto_receipt)):
         receipt_file = tmp_path / f"receipt_{name}.json"
@@ -486,6 +527,7 @@ def test_isolated_verifier_validates_and_rejects_tampering(
         ("bad_model_id", {"model_id": "0x" + ("bb" * 32)}),
         ("bad_risk", {"risk_score": int(approved_receipt["risk_score"]) + 1}),
         ("bad_decision", {"approved": False}),
+        ("bad_signature_valid", {"signature_valid": False}),
         ("bad_tx", {"tx_hash": "0x" + ("22" * 32)}),
         ("bad_pii_commitment", {"pii_commitment": "0x" + ("33" * 32)}),
         ("bad_pinned_model_id", {"pinned_model_id": "0x" + ("44" * 32)}),
@@ -605,10 +647,11 @@ def test_m5_metrics_latency_rejection_and_acceptance_rate(
     assert 0.0 < rejection_rate < 0.50, f"taxa de rejeição fora de (0%, 50%): {report}"
     assert acceptance_rate > 0.50, f"acceptance_rate <= 0.5: {report}"
 
-    # Valida um recibo aprovado canônico de 19 campos (`AgiN1GateFacade`) com o verificador isolado.
-    facade_sample = submit_facade_proposal(real_anvil_env, scenario="approved", nonce=201)
+    # Valida um recibo aprovado canônico gerado por `ActionGateCopilotClient` com o verificador isolado.
     sample_receipt = tmp_path / "m5_sample_receipt.json"
-    sample_receipt.write_text(json.dumps(facade_sample, indent=2, sort_keys=True), encoding="utf-8")
+    sample_receipt.write_text(
+        json.dumps(approved[0].receipt.to_dict(), indent=2, sort_keys=True), encoding="utf-8"
+    )
     verify_proc = subprocess.run(
         [
             sys.executable,

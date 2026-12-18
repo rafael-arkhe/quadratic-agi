@@ -1,0 +1,354 @@
+use arkhe_federation_proto::{
+    sign_quarantine_order, verify_correlated_audit_record, verify_quarantine_ack,
+    NetworkQuarantineOrder, PROTOCOL_VERSION,
+};
+use arkhe_jules_core::{
+    ContentHash, DaemonResponse, PromoteRequest, RunSessionRequest, Timestamp, WorkIntent,
+};
+use arkhe_jules_daemon::{
+    read_correlated_audit_log, AsyncSafetyPlane, AsyncSqliteJournal, CreatedSession, DaemonService,
+    ExecutedSession, L10QuarantineGuard, RemoteSessionStatus, SessionExecutionError,
+    SessionExecutor,
+};
+use arkhe_jules_kernel::{
+    ContainmentRejection, DispatchPermit, SafetyClearance, SignerRole, TrustRootKeyEntry,
+    TrustRootManifest,
+};
+use arkhe_jules_safety_sidecar::default_model_weights_hash;
+use arkhe_jules_worker::{SignedDigest, WorkerSigner, WorkerSignerError, JULES_MODULE_ID};
+use async_trait::async_trait;
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+const KMS_KEY_VERSION: &str =
+    "projects/arkhe/locations/global/keyRings/jules/cryptoKeys/worker/cryptoKeyVersions/1";
+
+struct StubKmsSigner {
+    key: SigningKey,
+}
+
+#[async_trait]
+impl WorkerSigner for StubKmsSigner {
+    fn key_version(&self) -> &str {
+        KMS_KEY_VERSION
+    }
+
+    async fn verifying_key(&self) -> Result<VerifyingKey, WorkerSignerError> {
+        Ok(self.key.verifying_key())
+    }
+
+    async fn sign_digest(&self, digest: &[u8]) -> Result<SignedDigest, WorkerSignerError> {
+        Ok(SignedDigest {
+            signature: self.key.sign(digest).to_bytes().to_vec(),
+            key_version: KMS_KEY_VERSION.to_string(),
+        })
+    }
+}
+
+struct CountingExecutor {
+    create_calls: AtomicUsize,
+}
+
+#[async_trait]
+impl SessionExecutor for CountingExecutor {
+    async fn create_session(
+        &self,
+        _permit: &DispatchPermit,
+        _prompt: &str,
+        _repo: &str,
+        _branch: &str,
+    ) -> Result<CreatedSession, SessionExecutionError> {
+        self.create_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(CreatedSession {
+            session_name: "sessions/l10-stub".into(),
+            session_url: Some("https://jules.example/sessions/l10-stub".into()),
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        session_name: &str,
+    ) -> Result<ExecutedSession, SessionExecutionError> {
+        Ok(ExecutedSession {
+            session_name: session_name.to_string(),
+            plan: serde_json::json!({"steps": ["noop"]}),
+            diff: "diff --git a/a.rs b/a.rs\n+fn ok() {}\n".into(),
+            diff_source: "stub".into(),
+            tests: Vec::new(),
+            vm_attestation: None,
+            completed_at: Timestamp::now(),
+        })
+    }
+
+    async fn poll_session(
+        &self,
+        session_name: &str,
+    ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        Ok(RemoteSessionStatus::Completed(
+            self.wait_for_completion(session_name).await?,
+        ))
+    }
+}
+
+struct StubSafetyPlane {
+    key: SigningKey,
+}
+
+#[async_trait]
+impl AsyncSafetyPlane for StubSafetyPlane {
+    async fn evaluate_intent(
+        &self,
+        intent: &WorkIntent,
+        policy_digest: &ContentHash,
+        phase: arkhe_jules_core::GatePhase,
+    ) -> Result<SafetyClearance, ContainmentRejection> {
+        let now = Timestamp::now();
+        let mut clearance = SafetyClearance {
+            operation_id: intent.operation_id(),
+            parameters_digest: intent.parameters_digest(),
+            policy_digest: *policy_digest,
+            model_weights_hash: default_model_weights_hash(),
+            phase,
+            issued_at: now,
+            expires_at: Timestamp::from_secs(now.0 + 60),
+            signer_key_id: "safety-plane-l10".into(),
+            signature: Vec::new(),
+        };
+        let payload = clearance.signing_payload().unwrap();
+        clearance.signature = self.key.sign(payload.as_bytes()).to_bytes().to_vec();
+        Ok(clearance)
+    }
+
+    async fn check_health(
+        &self,
+    ) -> Result<arkhe_health::ipc::HealthIpcResponse, arkhe_jules_safety_sidecar::SidecarError>
+    {
+        let report = arkhe_health::HealthRegistry::new("arkhe-jules-safety-sidecar")
+            .readiness()
+            .await;
+        Ok(arkhe_health::ipc::HealthIpcResponse::from_report(report))
+    }
+}
+
+#[tokio::test]
+async fn daemon_blocks_dispatch_on_l10_quarantine_and_writes_audit() {
+    let tmp_dir = std::env::temp_dir().join(format!("arkhe-jules-l10-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let journal_path = tmp_dir.join("journal.db");
+    let audit_path = tmp_dir.join("daemon_correlated_audit.ndjson");
+
+    let root_key = SigningKey::from_bytes(&[10u8; 32]);
+    let approver_key = SigningKey::from_bytes(&[20u8; 32]);
+    let verifier_key = SigningKey::from_bytes(&[30u8; 32]);
+    let worker_key = SigningKey::from_bytes(&[40u8; 32]);
+    let safety_key = SigningKey::from_bytes(&[50u8; 32]);
+    let daemon_l10_key = SigningKey::from_bytes(&[60u8; 32]);
+    let hub_key = SigningKey::from_bytes(&[61u8; 32]);
+    let rogue_key = SigningKey::from_bytes(&[62u8; 32]);
+
+    let manifest = TrustRootManifest::sign_with_model_weights_hash(
+        1,
+        Timestamp::from_secs(1_700_000_000),
+        vec![
+            TrustRootKeyEntry {
+                key_id: "approver-l10".into(),
+                role: SignerRole::Approver,
+                verifying_key_hex: hex::encode(approver_key.verifying_key().as_bytes()),
+                kms_key_version: None,
+            },
+            TrustRootKeyEntry {
+                key_id: "verifier-l10".into(),
+                role: SignerRole::Verifier,
+                verifying_key_hex: hex::encode(verifier_key.verifying_key().as_bytes()),
+                kms_key_version: None,
+            },
+            TrustRootKeyEntry {
+                key_id: "safety-plane-l10".into(),
+                role: SignerRole::SafetyPlane,
+                verifying_key_hex: hex::encode(safety_key.verifying_key().as_bytes()),
+                kms_key_version: None,
+            },
+            TrustRootKeyEntry {
+                key_id: JULES_MODULE_ID.into(),
+                role: SignerRole::Worker,
+                verifying_key_hex: hex::encode(worker_key.verifying_key().as_bytes()),
+                kms_key_version: Some(KMS_KEY_VERSION.into()),
+            },
+        ],
+        default_model_weights_hash(),
+        &root_key,
+    )
+    .unwrap();
+
+    let journal = Arc::new(AsyncSqliteJournal::open(&journal_path).unwrap());
+    let kms_signer = Arc::new(StubKmsSigner { key: worker_key });
+    let executor = Arc::new(CountingExecutor {
+        create_calls: AtomicUsize::new(0),
+    });
+    let safety_plane = Arc::new(StubSafetyPlane { key: safety_key });
+
+    let l10_guard = Arc::new(
+        L10QuarantineGuard::try_new(
+            "jules-daemon-us-east-1".into(),
+            "us-east-1".into(),
+            daemon_l10_key.clone(),
+            vec![hub_key.verifying_key()],
+            audit_path.clone(),
+        )
+        .unwrap(),
+    );
+
+    let service = DaemonService::try_new(
+        &manifest,
+        &root_key.verifying_key(),
+        ContentHash::hash(b"v1"),
+        journal,
+        kms_signer,
+        Arc::clone(&executor) as Arc<dyn SessionExecutor>,
+        Some(safety_plane),
+    )
+    .await
+    .unwrap()
+    .with_l10_quarantine(Arc::clone(&l10_guard));
+
+    // 1. Pre-quarantine: handle_run_session is not blocked by L10 and emits run_session_admitted audit.
+    let pre_resp = service
+        .handle_run_session(RunSessionRequest {
+            repo: "rafael-arkhe/quadratic-agi".into(),
+            branch: "main".into(),
+            prompt: "safe pre-quarantine check".into(),
+            approvals: Vec::new(),
+            idempotency_key: Some("corr-pre-l10".into()),
+        })
+        .await;
+    if let DaemonResponse::Error { ref code, .. } = pre_resp {
+        assert_ne!(
+            code, "network_quarantined",
+            "pre-quarantine request must not be blocked by L10"
+        );
+    }
+
+    // 2. Rogue-signed NetworkQuarantineOrder is rejected fail-closed.
+    let mut rogue_order = NetworkQuarantineOrder {
+        protocol_version: PROTOCOL_VERSION.into(),
+        order_id: "q-rogue-jules".into(),
+        issuer_hub_id: "rogue-hub".into(),
+        region_id: "us-east-1".into(),
+        reason: "forged".into(),
+        coherence_score_e6: 999_000,
+        threshold_e6: 850_000,
+        issued_at_unix: 1_700_000_000,
+        expires_at_unix: 1_700_003_600,
+        ..Default::default()
+    };
+    sign_quarantine_order(&mut rogue_order, &rogue_key);
+    assert!(l10_guard.apply_quarantine_order(rogue_order).is_err());
+    assert!(!l10_guard.is_quarantined());
+
+    // 3. Trusted-hub-signed NetworkQuarantineOrder activates quarantine and returns signed QuarantineAck.
+    let mut order = NetworkQuarantineOrder {
+        protocol_version: PROTOCOL_VERSION.into(),
+        order_id: "q-fleet-jules-001".into(),
+        issuer_hub_id: "hub-coord-a".into(),
+        region_id: "us-east-1".into(),
+        reason: "fleet_emergent_budget_breach".into(),
+        coherence_score_e6: 960_000,
+        threshold_e6: 850_000,
+        issued_at_unix: 1_700_000_200,
+        expires_at_unix: 1_700_003_800,
+        ..Default::default()
+    };
+    sign_quarantine_order(&mut order, &hub_key);
+    let ack = l10_guard.apply_quarantine_order(order).unwrap();
+    assert!(ack.quarantine_active);
+    assert_eq!(ack.order_id, "q-fleet-jules-001");
+    verify_quarantine_ack(&ack, &daemon_l10_key.verifying_key()).unwrap();
+    assert!(l10_guard.is_quarantined());
+
+    // 4. Under L10 quarantine, both handle_run_session and handle_promote fail closed without dispatching.
+    let calls_before = executor.create_calls.load(Ordering::SeqCst);
+    let blocked_run = service
+        .handle_run_session(RunSessionRequest {
+            repo: "rafael-arkhe/quadratic-agi".into(),
+            branch: "main".into(),
+            prompt: "must be blocked by L10 quarantine".into(),
+            approvals: Vec::new(),
+            idempotency_key: Some("corr-blocked-run".into()),
+        })
+        .await;
+    match blocked_run {
+        DaemonResponse::Error { code, message } => {
+            assert_eq!(code, "network_quarantined");
+            assert!(
+                message.contains("FAIL_CLOSED: NETWORK_QUARANTINED"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected network_quarantined error, got {other:?}"),
+    }
+    assert_eq!(
+        executor.create_calls.load(Ordering::SeqCst),
+        calls_before,
+        "quarantined daemon must never invoke SessionExecutor::create_session"
+    );
+
+    let blocked_promote = service
+        .handle_promote(PromoteRequest {
+            operation_id: hex::encode([0xab; 32]),
+            approvals: Vec::new(),
+        })
+        .await;
+    match blocked_promote {
+        DaemonResponse::Error { code, message } => {
+            assert_eq!(code, "network_quarantined");
+            assert!(
+                message.contains("FAIL_CLOSED: NETWORK_QUARANTINED"),
+                "unexpected promote message: {message}"
+            );
+        }
+        other => panic!("expected network_quarantined error on promote, got {other:?}"),
+    }
+
+    // 5. Re-open L10QuarantineGuard on the same NDJSON file to prove restart prev_hash continuity.
+    let reopened = L10QuarantineGuard::try_new(
+        "jules-daemon-us-east-1".into(),
+        "us-east-1".into(),
+        daemon_l10_key.clone(),
+        vec![hub_key.verifying_key()],
+        audit_path.clone(),
+    )
+    .unwrap();
+    reopened
+        .record_dispatch_audit(
+            "post_restart_heartbeat",
+            "corr-restart",
+            &[0x55; 32],
+            "",
+            "restart_chain_ok",
+        )
+        .unwrap();
+
+    // 6. Verify every CorrelatedAuditRecord in the durable NDJSON file (signatures + BLAKE3 chain).
+    let records = read_correlated_audit_log(&audit_path).unwrap();
+    assert_eq!(records.len(), 5, "expected 5 chained audit records");
+    assert_eq!(records[0].stage, "run_session_admitted");
+    assert_eq!(records[1].stage, "quarantine_applied");
+    assert_eq!(records[2].stage, "run_session_rejected_quarantined");
+    assert_eq!(records[3].stage, "promote_rejected_quarantined");
+    assert_eq!(records[4].stage, "post_restart_heartbeat");
+
+    let mut expected_prev = vec![0u8; 32];
+    let mut prev_clock = 0u64;
+    for rec in &records {
+        assert_eq!(rec.prev_hash, expected_prev);
+        assert!(rec.logical_clock > prev_clock);
+        let digest = verify_correlated_audit_record(rec, &daemon_l10_key.verifying_key()).unwrap();
+        expected_prev = digest.to_vec();
+        prev_clock = rec.logical_clock;
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
