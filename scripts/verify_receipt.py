@@ -11,7 +11,7 @@ Este módulo utiliza exclusivamente a biblioteca padrão do Python (zero importa
   `ReceiptAnchored` (6 campos), valida sequência monotônica, encadeamento `parentHash`,
   raiz MMR Keccak-256 e chama `IChatModel.replay(bytes,bytes32)`.
 - `stage3`: Decodifica recibos Stage 3 de `ActionGate` (`executeAction` skill-bound de
-  10 campos e `executeTypedAction` / `ActionReceiptAnchored` de 11 campos), rederiva
+  10 campos e `ActionReceiptV2Anchored` canônico de 18 parâmetros), rederiva
   `receiptHash`, resolve `IChatModel` e chama `IChatModel.replay(bytes,bytes32)`.
 - `offline-mmr`: Verifica offline o `receiptHash` de 8 campos do `ActionGate` e provas
   de inclusão `AKG-MMR-v2` com BLAKE3 puro em Python.
@@ -38,9 +38,10 @@ STAGE0_RECEIPT_ANCHORED_SIGNATURE = (
     "ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
 )
 RECEIPT_ANCHORED_EVENT_SIGNATURE = "ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,uint64,bytes32)"
-ACTION_RECEIPT_ANCHORED_SIGNATURE = (
-    "ActionReceiptAnchored(bytes32,bytes32,bytes32,uint8,string,bytes32,"
-    "bytes32,bytes32,bytes32,bytes32,bytes32)"
+ACTION_RECEIPT_V2_ANCHORED_SIGNATURE = (
+    "ActionReceiptV2Anchored("
+    "bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,"
+    "uint256,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
 )
 REPLAY_FUNCTION_SIGNATURE = "replay(bytes,bytes32)"
 RESOLVE_FUNCTION_SIGNATURE = "resolve(bytes32)"
@@ -147,7 +148,9 @@ def keccak256_hex(data: bytes) -> str:
 
 STAGE0_RECEIPT_ANCHORED_TOPIC0 = keccak256_hex(STAGE0_RECEIPT_ANCHORED_SIGNATURE.encode("utf-8"))
 RECEIPT_ANCHORED_TOPIC0 = keccak256_hex(RECEIPT_ANCHORED_EVENT_SIGNATURE.encode("utf-8"))
-ACTION_RECEIPT_ANCHORED_TOPIC0 = keccak256_hex(ACTION_RECEIPT_ANCHORED_SIGNATURE.encode("utf-8"))
+ACTION_RECEIPT_V2_ANCHORED_TOPIC0 = keccak256_hex(
+    ACTION_RECEIPT_V2_ANCHORED_SIGNATURE.encode("utf-8")
+)
 REPLAY_SELECTOR = keccak256(REPLAY_FUNCTION_SIGNATURE.encode("utf-8"))[:4]
 RESOLVE_SELECTOR = keccak256(RESOLVE_FUNCTION_SIGNATURE.encode("utf-8"))[:4]
 MODEL_REGISTRY_SELECTOR = keccak256(MODEL_REGISTRY_FUNCTION_SIGNATURE.encode("utf-8"))[:4]
@@ -521,7 +524,7 @@ def compute_stage3_skill_receipt_hash(
     return keccak256_hex(encoded)
 
 
-def compute_stage3_typed_receipt_hash(
+def compute_stage3_v2_receipt_hash(
     *,
     proposal_hash: str,
     model_id: str,
@@ -531,29 +534,42 @@ def compute_stage3_typed_receipt_hash(
     gate_version: str,
     policy_id: str,
     signature_scheme: str,
-    action_type: int,
-    dapp_name: str,
-    skill_hash: str,
+    capability_flags: int = 0,
+    action_type: int = 0,
+    dapp_name: str = "",
+    skill_id: str = ZERO_BYTES32_HEX,
+    skill_hash: str = ZERO_BYTES32_HEX,
+    proof_scheme_id: str = ZERO_BYTES32_HEX,
+    proof_digest: str = ZERO_BYTES32_HEX,
+    constitutional_root: str = ZERO_BYTES32_HEX,
+    quorum_digest: str = ZERO_BYTES32_HEX,
 ) -> str:
-    """Recomputa `ActionGate.sol` receiptHash tipado de 11 campos (`L723-737`)."""
+    """Recomputa `ActionGate._computeReceiptHashV2` (15 campos ou 17 campos com Seam S6)."""
     if action_type < 0 or action_type > 255:
         raise ValueError(f"action_type uint8 inválido: {action_type}")
-    encoded = b"".join(
-        [
-            _parse_bytes32(proposal_hash),
-            _parse_bytes32(model_id),
-            _encode_uint256(int(nonce)),
-            _parse_bytes32(chat_seed),
-            _parse_bytes32(reply_hash),
-            _parse_bytes32(gate_version),
-            _parse_bytes32(policy_id),
-            _parse_bytes32(signature_scheme),
-            _encode_uint256(int(action_type)),
-            keccak256(dapp_name.encode("utf-8")),
-            _parse_bytes32(skill_hash),
-        ]
-    )
-    return keccak256_hex(encoded)
+    s6_root = _parse_bytes32(constitutional_root)
+    s6_quorum = _parse_bytes32(quorum_digest)
+    zero32 = b"\x00" * 32
+    parts = [
+        _parse_bytes32(proposal_hash),
+        _parse_bytes32(model_id),
+        _encode_uint256(int(nonce)),
+        _parse_bytes32(chat_seed),
+        _parse_bytes32(reply_hash),
+        _parse_bytes32(gate_version),
+        _parse_bytes32(policy_id),
+        _parse_bytes32(signature_scheme),
+        _encode_uint256(int(capability_flags)),
+        _encode_uint256(int(action_type)),
+        keccak256(dapp_name.encode("utf-8")),
+        _parse_bytes32(skill_id),
+        _parse_bytes32(skill_hash),
+        _parse_bytes32(proof_scheme_id),
+        _parse_bytes32(proof_digest),
+    ]
+    if s6_root != zero32 or s6_quorum != zero32:
+        parts.extend([s6_root, s6_quorum])
+    return keccak256_hex(b"".join(parts))
 
 
 # ---------------------------------------------------------------------------
@@ -1037,73 +1053,106 @@ def verify_receipt_replay(
 
 
 # ---------------------------------------------------------------------------
-# Modo `stage3`: ActionGate 10-field skill-bound e 11-field ActionReceiptAnchored
+# Modo `stage3`: ActionGate 10-field skill-bound e ActionReceiptV2Anchored (18 parâmetros)
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
-class ActionReceiptAnchoredLog:
-    """Evento `ActionGate.ActionReceiptAnchored` (11 campos tipados)."""
+class ActionReceiptV2AnchoredLog:
+    """Evento canônico `ActionGate.ActionReceiptV2Anchored` (18 parâmetros, 4 topics + 15 palavras ABI)."""
 
     receipt_hash: str
     proposal_hash: str
     model_id: str
-    action_type: int
-    dapp_name: str
-    skill_hash: str
+    nonce: int
     chat_seed: str
     reply_hash: str
     gate_version: str
     policy_id: str
     signature_scheme: str
+    capability_flags: int
+    action_type: int
+    dapp_name: str
+    skill_id: str
+    skill_hash: str
+    proof_scheme_id: str
+    proof_digest: str
+    constitutional_root: str = ZERO_BYTES32_HEX
+    quorum_digest: str = ZERO_BYTES32_HEX
     gate_address: str | None = None
 
 
-def decode_action_receipt_log(log: Mapping[str, Any]) -> ActionReceiptAnchoredLog:
-    """Decodifica um log `ActionGate.ActionReceiptAnchored` (11 campos com string dinâmica)."""
+def decode_action_receipt_v2_log(log: Mapping[str, Any]) -> ActionReceiptV2AnchoredLog:
+    """Decodifica um log canônico `ActionGate.ActionReceiptV2Anchored` (4 topics + 15 palavras ABI)."""
     topics = log.get("topics")
     if not isinstance(topics, Sequence) or isinstance(topics, (str, bytes)) or len(topics) != 4:
-        raise VerificationError("log ActionReceiptAnchored requer exatamente 4 topics")
+        raise VerificationError("log ActionReceiptV2Anchored requer exatamente 4 topics")
     topic0 = _normalize_hex32(str(topics[0]))
-    if topic0 != ACTION_RECEIPT_ANCHORED_TOPIC0:
+    if topic0 != ACTION_RECEIPT_V2_ANCHORED_TOPIC0:
         raise VerificationError(
-            f"topic0 inválido: obtido {topic0}, esperado {ACTION_RECEIPT_ANCHORED_TOPIC0}"
+            f"topic0 inválido: obtido {topic0}, esperado {ACTION_RECEIPT_V2_ANCHORED_TOPIC0}"
         )
     raw = _parse_hex_bytes(str(log.get("data", "0x")))
-    if len(raw) < 256:
+    if len(raw) < 480:
         raise VerificationError(
-            f"campo data de ActionReceiptAnchored truncado ({len(raw)} bytes, mínimo 256)"
+            f"campo data de ActionReceiptV2Anchored truncado ({len(raw)} bytes, mínimo 480)"
         )
-    action_type = int.from_bytes(raw[0:32], "big")
-    dapp_offset = int.from_bytes(raw[32:64], "big")
-    skill_hash = "0x" + raw[64:96].hex()
-    chat_seed = "0x" + raw[96:128].hex()
-    reply_hash = "0x" + raw[128:160].hex()
-    gate_version = "0x" + raw[160:192].hex()
-    policy_id = "0x" + raw[192:224].hex()
-    signature_scheme = "0x" + raw[224:256].hex()
+    nonce = int.from_bytes(raw[0:32], "big")
+    chat_seed = "0x" + raw[32:64].hex()
+    reply_hash = "0x" + raw[64:96].hex()
+    gate_version = "0x" + raw[96:128].hex()
+    policy_id = "0x" + raw[128:160].hex()
+    signature_scheme = "0x" + raw[160:192].hex()
+    capability_flags = int.from_bytes(raw[192:224], "big")
+    action_type = int.from_bytes(raw[224:256], "big")
+    if action_type >= 256:
+        raise VerificationError(
+            f"actionType uint8 fora dos limites em ActionReceiptV2Anchored: {action_type}"
+        )
+    dapp_offset = int.from_bytes(raw[256:288], "big")
+    if dapp_offset != 480 or dapp_offset + 32 > len(raw):
+        raise VerificationError(
+            f"offset de dappName inválido em ActionReceiptV2Anchored: "
+            f"esperado 480 dentro de {len(raw)} bytes, obtido {dapp_offset}"
+        )
+    skill_id = "0x" + raw[288:320].hex()
+    skill_hash = "0x" + raw[320:352].hex()
+    proof_scheme_id = "0x" + raw[352:384].hex()
+    proof_digest = "0x" + raw[384:416].hex()
+    constitutional_root = "0x" + raw[416:448].hex()
+    quorum_digest = "0x" + raw[448:480].hex()
 
-    if dapp_offset + 32 > len(raw):
-        raise VerificationError("offset de dappName fora dos limites em ActionReceiptAnchored")
     dapp_len = int.from_bytes(raw[dapp_offset : dapp_offset + 32], "big")
     dapp_end = dapp_offset + 32 + dapp_len
     if dapp_end > len(raw):
-        raise VerificationError("string dappName truncada em ActionReceiptAnchored")
-    dapp_name = raw[dapp_offset + 32 : dapp_end].decode("utf-8")
+        raise VerificationError("string dappName truncada em ActionReceiptV2Anchored")
+    try:
+        dapp_name = raw[dapp_offset + 32 : dapp_end].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise VerificationError(
+            f"string dappName com UTF-8 inválido em ActionReceiptV2Anchored: {exc}"
+        ) from exc
 
     gate_addr = str(log["address"]).lower() if log.get("address") else None
-    return ActionReceiptAnchoredLog(
+    return ActionReceiptV2AnchoredLog(
         receipt_hash=_normalize_hex32(str(topics[1])),
         proposal_hash=_normalize_hex32(str(topics[2])),
         model_id=_normalize_hex32(str(topics[3])),
-        action_type=action_type,
-        dapp_name=dapp_name,
-        skill_hash=skill_hash,
+        nonce=nonce,
         chat_seed=chat_seed,
         reply_hash=reply_hash,
         gate_version=gate_version,
         policy_id=policy_id,
         signature_scheme=signature_scheme,
+        capability_flags=capability_flags,
+        action_type=action_type,
+        dapp_name=dapp_name,
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        proof_scheme_id=proof_scheme_id,
+        proof_digest=proof_digest,
+        constitutional_root=constitutional_root,
+        quorum_digest=quorum_digest,
         gate_address=gate_addr,
     )
 
@@ -1112,7 +1161,7 @@ def verify_stage3_tx_receipt(
     *,
     tx_hash: str,
     prompt: bytes,
-    nonce: int,
+    nonce: int | None = None,
     rpc_url: str | None = None,
     transport: Callable[[str, list[Any]], Any] | None = None,
     gate_address: str | None = None,
@@ -1122,7 +1171,7 @@ def verify_stage3_tx_receipt(
     skill_hash: str | None = None,
     block: str | None = None,
 ) -> dict[str, Any]:
-    """Verifica recibo Stage 3 (10-field skill-bound ou 11-field `ActionReceiptAnchored`) + `replay()`."""
+    """Verifica recibo Stage 3 (10-field skill-bound ou `ActionReceiptV2Anchored`) + `replay()`."""
     tx_receipt = _rpc_call(
         method="eth_getTransactionReceipt",
         params=[tx_hash],
@@ -1136,7 +1185,7 @@ def verify_stage3_tx_receipt(
         raise VerificationError(f"Transação falhou on-chain (status={status!r})")
 
     target_gate = _normalize_address(gate_address) if gate_address else None
-    typed_log: ActionReceiptAnchoredLog | None = None
+    v2_log: ActionReceiptV2AnchoredLog | None = None
     base_log: ActionGateReceiptLog | None = None
 
     for log in tx_receipt.get("logs", []):
@@ -1149,39 +1198,66 @@ def verify_stage3_tx_receipt(
         if not isinstance(topics, list) or len(topics) != 4:
             continue
         t0 = _normalize_hex32(str(topics[0]))
-        if t0 == ACTION_RECEIPT_ANCHORED_TOPIC0 and typed_log is None:
-            typed_log = decode_action_receipt_log(log)
+        if t0 == ACTION_RECEIPT_V2_ANCHORED_TOPIC0 and v2_log is None:
+            v2_log = decode_action_receipt_v2_log(log)
         elif t0 == STAGE0_RECEIPT_ANCHORED_TOPIC0 and base_log is None:
             base_log = decode_stage0_receipt_log(log)
 
     call_block = block or str(tx_receipt.get("blockNumber") or "latest")
 
-    if typed_log is not None:
-        recomputed = compute_stage3_typed_receipt_hash(
-            proposal_hash=typed_log.proposal_hash,
-            model_id=typed_log.model_id,
-            nonce=nonce,
-            chat_seed=typed_log.chat_seed,
-            reply_hash=typed_log.reply_hash,
-            gate_version=typed_log.gate_version,
-            policy_id=typed_log.policy_id,
-            signature_scheme=typed_log.signature_scheme,
-            action_type=typed_log.action_type,
-            dapp_name=typed_log.dapp_name,
-            skill_hash=typed_log.skill_hash,
+    if v2_log is not None:
+        if nonce is not None and v2_log.nonce != nonce:
+            raise VerificationError(
+                f"Divergência em nonce de ActionReceiptV2Anchored: esperado={nonce}, "
+                f"ancorado={v2_log.nonce}"
+            )
+        if skill_id is not None and _normalize_hex32(skill_id) != v2_log.skill_id:
+            raise VerificationError(
+                f"Divergência em skillId de ActionReceiptV2Anchored: "
+                f"esperado={_normalize_hex32(skill_id)}, ancorado={v2_log.skill_id}"
+            )
+        if skill_hash is not None and _normalize_hex32(skill_hash) != v2_log.skill_hash:
+            raise VerificationError(
+                f"Divergência em skillHash de ActionReceiptV2Anchored: "
+                f"esperado={_normalize_hex32(skill_hash)}, ancorado={v2_log.skill_hash}"
+            )
+        if (
+            v2_log.constitutional_root != ZERO_BYTES32_HEX
+            and v2_log.quorum_digest == ZERO_BYTES32_HEX
+        ):
+            raise VerificationError(
+                "Recibo rejeitado fail-closed: constitutionalRoot ancorado sem quorumDigest"
+            )
+        recomputed = compute_stage3_v2_receipt_hash(
+            proposal_hash=v2_log.proposal_hash,
+            model_id=v2_log.model_id,
+            nonce=v2_log.nonce,
+            chat_seed=v2_log.chat_seed,
+            reply_hash=v2_log.reply_hash,
+            gate_version=v2_log.gate_version,
+            policy_id=v2_log.policy_id,
+            signature_scheme=v2_log.signature_scheme,
+            capability_flags=v2_log.capability_flags,
+            action_type=v2_log.action_type,
+            dapp_name=v2_log.dapp_name,
+            skill_id=v2_log.skill_id,
+            skill_hash=v2_log.skill_hash,
+            proof_scheme_id=v2_log.proof_scheme_id,
+            proof_digest=v2_log.proof_digest,
+            constitutional_root=v2_log.constitutional_root,
+            quorum_digest=v2_log.quorum_digest,
         )
-        if recomputed != typed_log.receipt_hash:
+        if recomputed != v2_log.receipt_hash:
             raise VerificationError(
-                f"receiptHash tipado (11 campos) divergente: calculado={recomputed}, "
-                f"ancorado={typed_log.receipt_hash}"
+                f"receiptHash V2 divergente: calculado={recomputed}, ancorado={v2_log.receipt_hash}"
             )
-        if base_log is not None and base_log.receipt_hash != typed_log.receipt_hash:
+        if base_log is not None and base_log.receipt_hash != v2_log.receipt_hash:
             raise VerificationError(
-                "Divergência entre receiptHash de ActionReceiptAnchored e ReceiptAnchored"
+                "Divergência entre receiptHash de ActionReceiptV2Anchored e ReceiptAnchored"
             )
-        resolved_gate = target_gate or typed_log.gate_address
+        resolved_gate = target_gate or v2_log.gate_address
         resolved_model = _resolve_model_address(
-            model_id_hex=typed_log.model_id,
+            model_id_hex=v2_log.model_id,
             block=call_block,
             model_address=model_address,
             model_registry=model_registry,
@@ -1192,8 +1268,8 @@ def verify_stage3_tx_receipt(
         reply_bytes, reply_hash = _check_replay_against_rpc(
             model_address=resolved_model,
             prompt=prompt,
-            chat_seed_hex=typed_log.chat_seed,
-            expected_reply_hash=typed_log.reply_hash,
+            chat_seed_hex=v2_log.chat_seed,
+            expected_reply_hash=v2_log.reply_hash,
             block=call_block,
             rpc_url=rpc_url,
             transport=transport,
@@ -1202,25 +1278,34 @@ def verify_stage3_tx_receipt(
             "valid": True,
             "ok": True,
             "mode": "stage3",
-            "variant": "typed-11-field",
+            "variant": "v2-anchored",
             "tx_hash": tx_hash,
             "block": call_block,
             "gate_address": resolved_gate,
             "model_address": resolved_model,
-            "model_id": typed_log.model_id,
-            "chat_seed": typed_log.chat_seed,
+            "model_id": v2_log.model_id,
+            "nonce": v2_log.nonce,
+            "chat_seed": v2_log.chat_seed,
             "reply_hash": reply_hash,
-            "receipt_hash": typed_log.receipt_hash,
-            "action_type": typed_log.action_type,
-            "dapp_name": typed_log.dapp_name,
-            "skill_hash": typed_log.skill_hash,
+            "receipt_hash": v2_log.receipt_hash,
+            "capability_flags": v2_log.capability_flags,
+            "action_type": v2_log.action_type,
+            "dapp_name": v2_log.dapp_name,
+            "skill_id": v2_log.skill_id,
+            "skill_hash": v2_log.skill_hash,
+            "proof_scheme_id": v2_log.proof_scheme_id,
+            "proof_digest": v2_log.proof_digest,
+            "constitutional_root": v2_log.constitutional_root,
+            "quorum_digest": v2_log.quorum_digest,
             "replay_reply_hex": "0x" + reply_bytes.hex(),
         }
 
     if base_log is None:
         raise VerificationError(
-            "Nenhum evento ActionReceiptAnchored ou ReceiptAnchored encontrado nos logs da tx"
+            "Nenhum evento ActionReceiptV2Anchored ou ReceiptAnchored encontrado nos logs da tx"
         )
+    if nonce is None:
+        raise VerificationError("Modo stage3 skill-bound (10 campos) exige --nonce")
     if not skill_id or not skill_hash:
         raise VerificationError(
             "Modo stage3 skill-bound (10 campos) exige --skill-id e --skill-hash"
@@ -1565,17 +1650,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     json_output=args.json_output,
                 )
             nonce_val = args.nonce if args.nonce is not None else receipt_data.get("nonce")
-            if nonce_val is None:
-                return _emit_error(
-                    "Informe --nonce ou forneça 'nonce' em --receipt para --mode stage3",
-                    json_output=args.json_output,
-                )
             prompt_bytes = _load_prompt_from_args(args, receipt_data)
             summary = verify_stage3_tx_receipt(
                 rpc_url=args.rpc_url,
                 tx_hash=str(tx_hash),
                 prompt=prompt_bytes,
-                nonce=int(nonce_val),
+                nonce=int(nonce_val) if nonce_val is not None else None,
                 gate_address=args.gate_address or receipt_data.get("gate_address"),
                 model_registry=args.model_registry
                 or receipt_data.get("model_registry")
