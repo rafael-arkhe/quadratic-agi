@@ -30,7 +30,7 @@ O monorepo integra diferentes camadas de abstração, abrangendo desde o enlace 
 ## 2. A Pilha Tecnológica Multicamada (L0 a L4)
 
 ### 2.1. L0 — Enlace Físico Quântico e Criptografia Teórica da Informação
-Localização: `causal-topological-blockchain/`, `packages/q-agi`
+Localização canônica: `rafael-arkhe/arkhe-chain` (`python/packages/causal-topological-blockchain/`), `packages/q-agi`
 - **QKD-ICO (Quantum Key Distribution with Internal Control Operators)**:
   - Distribuição quântica de chaves baseada em estados entrelaçados e verificação de operadores internos.
   - Detecção imediata de eavesdropping (Eve) via medições de controle que excedem o limiar de perturbação estatística de Bell/CHSH.
@@ -162,8 +162,9 @@ O ecossistema Arkhe opera sob os 18 invariantes constitucionais tipados e centra
 
 ### 5.1. Testes dos Módulos Python
 ```bash
-# Executa todos os testes Python (agi-core, q-agi, quadratic-agi, causal-topological-blockchain)
-uv run pytest packages/ tests/ tools/ causal-topological-blockchain/tests/
+# Executa todos os testes Python ativos em quadratic-agi (q-agi, quadratic-agi, cross_verification)
+uv run pytest packages/ tests/ tools/
+# Os testes de causal-topological-blockchain residem em rafael-arkhe/arkhe-chain:python/packages/causal-topological-blockchain/tests/
 ```
 
 ### 5.2. Testes dos Workspaces Rust
