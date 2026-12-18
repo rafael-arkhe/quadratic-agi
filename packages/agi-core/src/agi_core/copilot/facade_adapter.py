@@ -16,6 +16,11 @@ from typing import Any
 
 from agi_core.copilot.schemas import (
     REASON_APPROVED,
+    REASON_REJECTED_INDETERMINATE,
+    REASON_REJECTED_INVALID_SIGNATURE,
+    REASON_REJECTED_REPLAY_NONCE,
+    REASON_REJECTED_UNAUTHORIZED_SIGNER,
+    REASON_REJECTED_UNSUPPORTED_SIGNATURE_SCHEME,
     ZERO_ADDRESS,
     N1Proposal,
     OnChainReceipt,
@@ -474,6 +479,13 @@ def facade_decision_to_onchain_receipt(
     approved = (
         bool(decoded["approved"]) and decision_code == REASON_APPROVED and safety_decision.approved
     )
+    signature_valid = decision_code not in {
+        REASON_REJECTED_INVALID_SIGNATURE,
+        REASON_REJECTED_UNAUTHORIZED_SIGNER,
+        REASON_REJECTED_REPLAY_NONCE,
+        REASON_REJECTED_UNSUPPORTED_SIGNATURE_SCHEME,
+        REASON_REJECTED_INDETERMINATE,
+    }
     return OnChainReceipt(
         approved=approved,
         decision_code=decision_code,
@@ -502,6 +514,7 @@ def facade_decision_to_onchain_receipt(
         pinned_model_id=str(decoded["pinned_model_id"]),
         proposal_hash=str(decoded["proposal_hash"]),
         model_id=str(decoded["model_id"]),
+        signature_valid=signature_valid,
     )
 
 

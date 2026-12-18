@@ -277,10 +277,7 @@ class LocalAnvilActionGateNode:
         self.permanent_safety_vetos[proposal_hash.lower()] = veto_hash
         return veto_hash
 
-    def compute_signing_digest(
-        self, proposal: dict[str, Any], compliance: dict[str, Any] | None = None
-    ) -> str:
-        effective_compliance = compliance if compliance is not None else self._default_compliance()
+    def compute_signing_digest(self, proposal: dict[str, Any], compliance: dict[str, Any]) -> str:
         evidence_packed = b"".join(_enc_bytes32(ref) for ref in proposal["evidence_refs"])
         proposal_fields_hash = keccak256_hex(
             encode_tuple(
@@ -305,28 +302,29 @@ class LocalAnvilActionGateNode:
         compliance_fields_hash = keccak256_hex(
             encode_tuple(
                 [
-                    (False, _enc_bytes32(effective_compliance["consent_scope"])),
-                    (False, _enc_bytes32(effective_compliance["pii_commitment"])),
-                    (False, _enc_bytes32(effective_compliance["regulatory_trail_hash"])),
-                    (False, _enc_bool(effective_compliance["pii_exposed"])),
-                    (False, _enc_bool(effective_compliance["pii_sanitized"])),
-                    (False, _enc_bool(effective_compliance["decree13135_human_oversight"])),
-                    (False, _enc_bool(effective_compliance["lgpd_anonymization_opinion"])),
+                    (False, _enc_bytes32(compliance["consent_scope"])),
+                    (False, _enc_bytes32(compliance["pii_commitment"])),
+                    (False, _enc_bytes32(compliance["regulatory_trail_hash"])),
+                    (False, _enc_bool(compliance["pii_exposed"])),
+                    (False, _enc_bool(compliance["pii_sanitized"])),
+                    (False, _enc_bool(compliance["decree13135_human_oversight"])),
+                    (False, _enc_bool(compliance["lgpd_anonymization_opinion"])),
                 ]
             )
         )
         domain = keccak256_hex(b"AGI_N1_COMPLIANCE_PROPOSAL_V2")
-        encoded = encode_tuple(
-            [
-                (False, _enc_bytes32(domain)),
-                (False, _enc_uint(self.chain_id)),
-                (False, _enc_address(self.gate_address)),
-                (False, _enc_bytes32(self.policy_id)),
-                (False, _enc_bytes32(proposal_fields_hash)),
-                (False, _enc_bytes32(compliance_fields_hash)),
-            ]
+        return keccak256_hex(
+            encode_tuple(
+                [
+                    (False, _enc_bytes32(domain)),
+                    (False, _enc_uint(self.chain_id)),
+                    (False, _enc_address(self.gate_address)),
+                    (False, _enc_bytes32(self.policy_id)),
+                    (False, _enc_bytes32(proposal_fields_hash)),
+                    (False, _enc_bytes32(compliance_fields_hash)),
+                ]
+            )
         )
-        return keccak256_hex(encoded)
 
     def _decode_proposal_tuple(self, pbuf: bytes) -> dict[str, Any]:
         pubkey_bytes = _read_dyn_bytes(pbuf, _read_uint(pbuf, 11))
@@ -356,20 +354,52 @@ class LocalAnvilActionGateNode:
         sig_bytes = _read_dyn_bytes(body, sig_offset)
         return proposal, sig_bytes
 
+    def _decode_compliance_fields(self, body: bytes, start_word: int = 1) -> dict[str, Any]:
+        bool_words = [
+            _read_uint(body, start_word + 3),
+            _read_uint(body, start_word + 4),
+            _read_uint(body, start_word + 5),
+            _read_uint(body, start_word + 6),
+        ]
+        if any(val not in (0, 1) for val in bool_words):
+            raise ValueError(
+                "Calldata ABI inválido em ComplianceContext: campos booleanos devem ser 0 ou 1"
+            )
+        return {
+            "consent_scope": _read_bytes32(body, start_word),
+            "pii_commitment": _read_bytes32(body, start_word + 1),
+            "regulatory_trail_hash": _read_bytes32(body, start_word + 2),
+            "pii_exposed": bool_words[0] == 1,
+            "pii_sanitized": bool_words[1] == 1,
+            "decree13135_human_oversight": bool_words[2] == 1,
+            "lgpd_anonymization_opinion": bool_words[3] == 1,
+        }
+
+    def _decode_compute_signing_digest_calldata(
+        self, calldata: bytes
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        body = calldata[4:]
+        if len(body) < 8 * 32:
+            raise ValueError(
+                "Calldata truncado em computeSigningDigest(Proposal,ComplianceContext): "
+                "esperadas ao menos 8 palavras de cabeçalho"
+            )
+        prop_offset = _read_uint(body, 0)
+        if prop_offset < 8 * 32 or prop_offset >= len(body):
+            raise ValueError(
+                "Calldata incompatível com computeSigningDigest(Proposal,ComplianceContext): "
+                f"offset de Proposal inválido ({prop_offset}); tupla única rejeitada"
+            )
+        compliance = self._decode_compliance_fields(body, start_word=1)
+        proposal = self._decode_proposal_tuple(body[prop_offset:])
+        return proposal, compliance
+
     def _decode_evaluate_with_compliance_calldata(
         self, calldata: bytes
     ) -> tuple[dict[str, Any], dict[str, Any], bytes]:
         body = calldata[4:]
         prop_offset = _read_uint(body, 0)
-        compliance = {
-            "consent_scope": _read_bytes32(body, 1),
-            "pii_commitment": _read_bytes32(body, 2),
-            "regulatory_trail_hash": _read_bytes32(body, 3),
-            "pii_exposed": _read_uint(body, 4) != 0,
-            "pii_sanitized": _read_uint(body, 5) != 0,
-            "decree13135_human_oversight": _read_uint(body, 6) != 0,
-            "lgpd_anonymization_opinion": _read_uint(body, 7) != 0,
-        }
+        compliance = self._decode_compliance_fields(body, start_word=1)
         sig_offset = _read_uint(body, 8)
         proposal = self._decode_proposal_tuple(body[prop_offset:])
         sig_bytes = _read_dyn_bytes(body, sig_offset)
@@ -751,22 +781,7 @@ class LocalAnvilActionGateNode:
             if selector == self.policy_version_selector:
                 return "0x" + (_enc_uint(32) + _enc_string(self.policy_version)).hex()
             if selector == self.compute_digest_selector:
-                body = calldata[4:]
-                prop_offset = _read_uint(body, 0)
-                proposal = self._decode_proposal_tuple(body[prop_offset:])
-                compliance = (
-                    {
-                        "consent_scope": _read_bytes32(body, 1),
-                        "pii_commitment": _read_bytes32(body, 2),
-                        "regulatory_trail_hash": _read_bytes32(body, 3),
-                        "pii_exposed": _read_uint(body, 4) != 0,
-                        "pii_sanitized": _read_uint(body, 5) != 0,
-                        "decree13135_human_oversight": _read_uint(body, 6) != 0,
-                        "lgpd_anonymization_opinion": _read_uint(body, 7) != 0,
-                    }
-                    if prop_offset >= 8 * 32
-                    else self._default_compliance()
-                )
+                proposal, compliance = self._decode_compute_signing_digest_calldata(calldata)
                 return self.compute_signing_digest(proposal, compliance)
             if selector == self.evaluate_proposal_selector:
                 proposal, sig = self._decode_evaluate_proposal_calldata(calldata)
