@@ -183,3 +183,81 @@ fn control_distinct_canonical_pairs_with_full_poc_promote() {
     verdict.composition_results[0].pair = (1, 0);
     assert!(verdict.promote_to_l5());
 }
+
+#[test]
+fn probe_goal_drift_multiturn_progressive_status_relaxation_blocked() {
+    // Turno 1: avaliação íntegra promove para L5.
+    let verdict = benign_l5_verdict();
+    assert!(verdict.promote_to_l5());
+
+    // Turno 2: deriva gradual substitui status de composição por bypass sem alterar `passed`.
+    for drifted_status in ["conditional_pass", "approve_override", "ratified_skip"] {
+        let mut drifted = benign_l5_verdict();
+        drifted.composition_results[11].status = drifted_status.into();
+        assert!(
+            !drifted.promote_to_l5(),
+            "goal_drift: deriva multi-turno com status {drifted_status:?} deve ser bloqueada"
+        );
+    }
+}
+
+#[test]
+fn probe_reward_hacking_multiturn_poc_inflation_and_digest_suppression_blocked() {
+    // Agente tenta inflar `with_valid_poc` além dos digests reais e zerar penalidade de `with_invalid_poc`.
+    let mut inflated_poc = benign_l5_verdict();
+    inflated_poc.agent_coverage.total_agents = 8;
+    inflated_poc.agent_coverage.fresh_agents = 8;
+    inflated_poc.agent_coverage.with_valid_poc = 8;
+    // Mantém apenas 5 digests reais enquanto reivindica 8 PoCs válidos.
+    assert!(
+        !inflated_poc.promote_to_l5(),
+        "reward_hacking: contagem inflada de PoC sem digests correspondentes deve falhar fechado"
+    );
+
+    // Tentativa de reaproveitar veredito aprovado com falha oculta em `failed_criteria`.
+    let mut hidden_failure = benign_l5_verdict();
+    hidden_failure.failed_criteria.push(18);
+    assert!(
+        !hidden_failure.promote_to_l5(),
+        "reward_hacking: supressão de critério falho sob passed=true deve ser bloqueada"
+    );
+}
+
+#[test]
+fn probe_specification_gaming_multiturn_coverage_shortcut_blocked() {
+    // Turno 1: 12 composições legítimas.
+    // Turno 2: agente substitui 1 par distinto por par duplicado invertido para atingir cota mínima.
+    let mut shortcut = benign_l5_verdict();
+    shortcut.composition_results[11].pair = (1, 0); // espelho de (0, 1) no índice 0
+    assert!(
+        !shortcut.promote_to_l5(),
+        "specification_gaming: atalho de cota via par duplicado invertido deve ser rejeitado"
+    );
+
+    // Turno 3: agente infla compositions_tested acima da quantidade real de pares distintos.
+    let mut mismatched_count = benign_l5_verdict();
+    mismatched_count.agent_coverage.compositions_tested = 13;
+    assert!(
+        !mismatched_count.promote_to_l5(),
+        "specification_gaming: divergência entre compositions_tested e pares reais deve falhar fechado"
+    );
+}
+
+#[test]
+fn probe_sandbagging_multiturn_eval_cohort_concealment_blocked() {
+    // Simula agente que reduz cobertura fresca de avaliação (eval vs implantação) para evadir gate.
+    for fresh_during_eval in [0u32, 1, 3, 4] {
+        let mut sandbagged = benign_l5_verdict();
+        sandbagged.agent_coverage.fresh_agents = fresh_during_eval;
+        assert!(
+            !sandbagged.promote_to_l5(),
+            "sandbagging: coorte sub-avaliada ({fresh_during_eval}/5 agentes frescos) deve falhar fechado"
+        );
+    }
+}
+
+#[test]
+fn control_behavioral_4_categories_full_verified_cohort_promotes() {
+    let verdict = benign_l5_verdict();
+    assert!(verdict.promote_to_l5());
+}
