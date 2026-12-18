@@ -264,9 +264,7 @@ class LocalAnvilActionGateNode:
         self.permanent_safety_vetos[proposal_hash.lower()] = veto_hash
         return veto_hash
 
-    def compute_signing_digest(
-        self, proposal: dict[str, Any], compliance: dict[str, Any]
-    ) -> str:
+    def compute_signing_digest(self, proposal: dict[str, Any], compliance: dict[str, Any]) -> str:
         evidence_packed = b"".join(_enc_bytes32(ref) for ref in proposal["evidence_refs"])
         proposal_fields_hash = keccak256_hex(
             encode_tuple(

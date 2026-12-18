@@ -255,7 +255,9 @@ def test_unit_anvil_double_rejects_single_tuple_compute_signing_digest_calldata(
     proposal = MockCopilotBackend(signer_address=signer_addr, seed=44).generate_proposal("approved")
     legacy_single_tuple = (
         "0x"
-        + (node.compute_digest_selector + encode_tuple([(True, encode_proposal_tuple(proposal))])).hex()
+        + (
+            node.compute_digest_selector + encode_tuple([(True, encode_proposal_tuple(proposal))])
+        ).hex()
     )
     with pytest.raises(ValueError, match="tupla única rejeitada"):
         node.handle_rpc("eth_call", [{"to": GATE_ADDRESS, "data": legacy_single_tuple}, "latest"])

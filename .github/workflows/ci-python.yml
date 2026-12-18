@@ -161,10 +161,36 @@ jobs:
       contents: read
     env:
       ARKHE_CHAIN_COMMIT_SHA: "fed3a8260f620025a14ec20b32ffa49691c331ea"
+      ARKHE_CHAIN_CONTRACTS_REV: "7be877d698b87f8d9a0cd2497513dda2608f8c37"
+      FOUNDRY_VERSION: "v1.10.1"
+      FOUNDRY_SHA256: "577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc"
+      ARKHE_CHAIN_DIR: "${{ github.workspace }}/.arkhe-chain-contracts"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Checkout pinned arkhe-chain contracts for real Anvil gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe-chain
+          ref: 7be877d698b87f8d9a0cd2497513dda2608f8c37
+          path: .arkhe-chain-contracts
+          submodules: true
+          persist-credentials: false
+      - name: Install SHA-256 verified Foundry and Anvil
+        run: |
+          set -euo pipefail
+          TARBALL="/tmp/foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz"
+          mkdir -p "${HOME}/.local/bin"
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz" \
+            -o "${TARBALL}"
+          echo "${FOUNDRY_SHA256}  ${TARBALL}" | sha256sum -c -
+          tar -xzf "${TARBALL}" -C "${HOME}/.local/bin"
+          rm -f "${TARBALL}"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/forge" --version
+          "${HOME}/.local/bin/anvil" --version
       - name: Setup Python CI (with pip cache)
         uses: rafael-arkhe/arkhe/.github/actions/setup-python-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
         with:
@@ -175,5 +201,25 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install pytest "arkhe-runtime[agi-n1] @ git+https://github.com/rafael-arkhe/arkhe-chain.git@${ARKHE_CHAIN_COMMIT_SHA}#subdirectory=cognition/arkhe-runtime"
+      - name: Run real Anvil integration tests without silent skips
+        run: |
+          set -euo pipefail
+          pytest tests/test_copilot_path.py -m anvil_integration -v -rs --junitxml=/tmp/anvil-integration.xml
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          root = ET.fromstring(Path("/tmp/anvil-integration.xml").read_text(encoding="utf-8"))
+          suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+          total = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          if total == 0:
+              raise SystemExit("Falha fail-closed: nenhum teste @pytest.mark.anvil_integration foi executado.")
+          if skipped > 0:
+              raise SystemExit(
+                  f"Falha fail-closed: {skipped} de {total} testes @pytest.mark.anvil_integration foram pulados."
+              )
+          print(f"ok: {total} testes @pytest.mark.anvil_integration executados sem skips em Anvil real.")
+          PY
       - name: Run M3/M5 copilot path and external verifier tests
         run: pytest tests/test_copilot_path.py -v
