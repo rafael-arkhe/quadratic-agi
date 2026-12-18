@@ -2743,11 +2743,19 @@ async fn fetch_completed_artifacts_issues_single_activities_request_when_outputs
     }
 }
 
+struct SlowSessionGate {
+    slow_session: String,
+    required_fast_completions: usize,
+    fast_completed: AtomicUsize,
+    release: tokio::sync::Notify,
+}
+
 struct DelayedPollExecutor {
     next_session_idx: AtomicUsize,
     delays: Mutex<HashMap<String, Duration>>,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    slow_gate: Mutex<Option<Arc<SlowSessionGate>>>,
 }
 
 impl DelayedPollExecutor {
@@ -2757,6 +2765,7 @@ impl DelayedPollExecutor {
             delays: Mutex::new(HashMap::new()),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
+            slow_gate: Mutex::new(None),
         }
     }
 
@@ -2765,6 +2774,28 @@ impl DelayedPollExecutor {
             .lock()
             .unwrap()
             .insert(session_name.to_string(), delay);
+    }
+
+    fn hold_session_until_fast_complete(
+        &self,
+        slow_session: &str,
+        required_fast_completions: usize,
+    ) {
+        *self.slow_gate.lock().unwrap() = Some(Arc::new(SlowSessionGate {
+            slow_session: slow_session.to_string(),
+            required_fast_completions,
+            fast_completed: AtomicUsize::new(0),
+            release: tokio::sync::Notify::new(),
+        }));
+    }
+
+    fn fast_completions_before_release(&self) -> usize {
+        self.slow_gate
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|gate| gate.fast_completed.load(Ordering::SeqCst))
+            .unwrap_or(0)
     }
 
     fn max_in_flight(&self) -> usize {
@@ -2830,6 +2861,22 @@ impl SessionExecutor for DelayedPollExecutor {
             .unwrap_or(Duration::ZERO);
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
+        }
+
+        let gate = self.slow_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            if session_name == gate.slow_session {
+                tokio::time::timeout(Duration::from_secs(5), gate.release.notified())
+                    .await
+                    .expect(
+                        "slow session must be released once fast sessions complete concurrently",
+                    );
+            } else {
+                let completed = gate.fast_completed.fetch_add(1, Ordering::SeqCst) + 1;
+                if completed == gate.required_fast_completions {
+                    gate.release.notify_one();
+                }
+            }
         }
 
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -2908,10 +2955,12 @@ async fn bounded_parallel_reconcile_runs_concurrently_without_stalling_behind_sl
     .with_reconcile_concurrency(4);
 
     let seeded = seed_manual_reconciliation_rows(&env, &service, 6).await;
-    // Row 0 is deliberately much slower than rows 1..=5, yet must remain first in outcomes.
-    executor.set_delay(&seeded[0].1, Duration::from_millis(350));
+    let fast_row_count = seeded.len() - 1;
+    // Hold row 0 until all fast rows (1..=5) have completed polling concurrently, proving
+    // fast sessions do not stall behind the slow session while row 0 remains first in outcomes.
+    executor.hold_session_until_fast_complete(&seeded[0].1, fast_row_count);
     for (_, session_name) in &seeded[1..] {
-        executor.set_delay(session_name, Duration::from_millis(90));
+        executor.set_delay(session_name, Duration::from_millis(20));
     }
 
     let expected_order: Vec<String> = SqliteJournal::open(&env.journal_path)
@@ -2923,9 +2972,7 @@ async fn bounded_parallel_reconcile_runs_concurrently_without_stalling_behind_sl
         .collect();
     assert_eq!(expected_order.len(), 6);
 
-    let started = std::time::Instant::now();
     let resp = service.handle_reconcile().await;
-    let elapsed = started.elapsed();
 
     let outcomes = match resp {
         DaemonResponse::Reconciled { outcomes } => outcomes,
@@ -2950,10 +2997,10 @@ async fn bounded_parallel_reconcile_runs_concurrently_without_stalling_behind_sl
         (2..=4).contains(&peak),
         "expected bounded concurrency in 2..=4, observed peak={peak}"
     );
-    // Serial sum would be 350 + 5*90 = 800ms; bounded parallel should finish near 350ms.
-    assert!(
-        elapsed < Duration::from_millis(650),
-        "expected bounded-parallel pass to stay near slowest row (~350ms), took {elapsed:?}"
+    assert_eq!(
+        executor.fast_completions_before_release(),
+        fast_row_count,
+        "all fast rows must complete without stalling behind the slow session"
     );
 
     // Also verify concurrency=0 clamps to 1 without deadlocking.
