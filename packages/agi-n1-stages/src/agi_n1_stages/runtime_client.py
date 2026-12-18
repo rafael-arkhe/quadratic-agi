@@ -132,17 +132,31 @@ def verify_delegated_runtime_token(
     if not isinstance(claims, dict):
         raise RuntimeClientError("FAIL_CLOSED: claims inválidos.")
     now = int(time.time()) if now_unix is None else int(now_unix)
-    tenant = str(claims.get("tenant_id", "")).strip()
+    tenant_raw = claims.get("tenant_id")
+    iss_raw = claims.get("iss")
+    jti_raw = claims.get("jti")
+    scope_raw = claims.get("scope")
     aud = claims.get("aud")
     iat = claims.get("iat")
     exp = claims.get("exp")
+    tenant = tenant_raw.strip() if isinstance(tenant_raw, str) else ""
+    iss = iss_raw.strip() if isinstance(iss_raw, str) else ""
+    jti = jti_raw.strip() if isinstance(jti_raw, str) else ""
+    has_scope = isinstance(scope_raw, str) and bool(scope_raw.split())
+    valid_iat = isinstance(iat, int) and not isinstance(iat, bool)
+    valid_exp = isinstance(exp, int) and not isinstance(exp, bool)
     if (
         not tenant
+        or not iss
+        or not jti
+        or not has_scope
         or aud != RUNTIME_TOKEN_AUDIENCE
-        or not isinstance(iat, int)
-        or not isinstance(exp, int)
+        or not valid_iat
+        or not valid_exp
         or exp <= now
+        or iat > now + MAX_DELEGATED_TOKEN_IAT_SKEW_SECS
         or exp <= iat
+        or (exp - iat) > MAX_DELEGATED_TOKEN_TTL_SECS
     ):
         raise RuntimeClientError("FAIL_CLOSED: token delegado expirado ou com claims inválidos.")
     return claims
@@ -378,10 +392,18 @@ class HttpRuntimeClient:
             raise RuntimeClientError(
                 "FAIL_CLOSED: resposta de /v1/cognition/handoff sem record_hash."
             )
+        raw_status = body.get("status")
+        status = raw_status.strip() if isinstance(raw_status, str) else ""
+        if status != RUNTIME_HANDOFF_ADMITTED_STATUS:
+            raise RuntimeHandoffRejectedError(
+                f"FAIL_CLOSED: resposta de /v1/cognition/handoff com status não admitido ({status or 'ausente'}).",
+                status=status or None,
+                record_hash=record_hash,
+            )
         causal_raw = body.get("causal_envelopes", [])
         causal = tuple(str(item) for item in causal_raw) if isinstance(causal_raw, list) else ()
         return CognitionHandoffResponse(
-            status=str(body.get("status", "admitted")),
+            status=status,
             record_hash=record_hash,
             worker_digest=str(body.get("worker_digest", record_hash)),
             execution_id=str(body.get("execution_id", normalized_req.execution_id)),
