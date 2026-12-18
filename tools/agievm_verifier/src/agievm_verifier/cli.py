@@ -31,7 +31,7 @@ from agievm_verifier.client import (
     verify_stage1_receipts,
     verify_stage3_receipt,
 )
-from agievm_verifier.rpc import JsonRpcClient, JsonRpcError
+from agievm_verifier.rpc import JsonRpcClient, JsonRpcError, resolve_rpc_url
 
 
 class ExitCodes:
@@ -283,9 +283,10 @@ def _load_optional_prompt(args: argparse.Namespace, receipt_data: dict[str, Any]
 
 
 def _run_stage0(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[str, Any]:
-    if not args.rpc_url:
+    rpc_url = resolve_rpc_url(args.rpc_url)
+    if not rpc_url:
         raise VerificationError(
-            "--rpc-url é obrigatório no modo stage0",
+            "--rpc-url é obrigatório no modo stage0 (ou defina AGIEVM_RPC_URL / ETH_RPC_URL)",
             error_code=VerifierErrorCode.CLI_USAGE_ERROR,
             exit_code=EXIT_CLI_USAGE,
         )
@@ -299,7 +300,7 @@ def _run_stage0(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
     prompt_bytes = _load_prompt(args, receipt_data)
     nonce = args.nonce if args.nonce is not None else receipt_data.get("nonce")
     return verify_receipt(
-        rpc_url=args.rpc_url,
+        rpc_url=rpc_url,
         tx_hash=str(tx_hash),
         prompt=prompt_bytes,
         gate_address=args.gate_address or receipt_data.get("gate_address"),
@@ -317,9 +318,10 @@ def _run_stage0(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
 
 
 def _run_stage1(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[str, Any]:
-    if not args.rpc_url:
+    rpc_url = resolve_rpc_url(args.rpc_url)
+    if not rpc_url:
         raise VerificationError(
-            "--rpc-url é obrigatório no modo stage1",
+            "--rpc-url é obrigatório no modo stage1 (ou defina AGIEVM_RPC_URL / ETH_RPC_URL)",
             error_code=VerifierErrorCode.CLI_USAGE_ERROR,
             exit_code=EXIT_CLI_USAGE,
         )
@@ -330,7 +332,7 @@ def _run_stage1(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
             error_code=VerifierErrorCode.CLI_USAGE_ERROR,
             exit_code=EXIT_CLI_USAGE,
         )
-    rpc_client = JsonRpcClient(args.rpc_url, timeout=args.timeout)
+    rpc_client = JsonRpcClient(rpc_url, timeout=args.timeout)
     prompt_bytes = _load_optional_prompt(args, receipt_data)
     try:
         res = verify_stage1_receipts(
@@ -372,9 +374,10 @@ def _run_stage1(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
 
 
 def _run_stage3(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[str, Any]:
-    if not args.rpc_url:
+    rpc_url = resolve_rpc_url(args.rpc_url)
+    if not rpc_url:
         raise VerificationError(
-            "--rpc-url é obrigatório no modo stage3",
+            "--rpc-url é obrigatório no modo stage3 (ou defina AGIEVM_RPC_URL / ETH_RPC_URL)",
             error_code=VerifierErrorCode.CLI_USAGE_ERROR,
             exit_code=EXIT_CLI_USAGE,
         )
@@ -387,7 +390,7 @@ def _run_stage3(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
         )
     prompt_bytes = _load_prompt(args, receipt_data)
     nonce = args.nonce if args.nonce is not None else receipt_data.get("nonce")
-    rpc_client = JsonRpcClient(args.rpc_url, timeout=args.timeout)
+    rpc_client = JsonRpcClient(rpc_url, timeout=args.timeout)
     try:
         res = verify_stage3_receipt(
             rpc_client,
@@ -514,7 +517,10 @@ def build_parser(*, prog: str | None = "agievm-verify") -> _JsonArgumentParser:
     parser.add_argument(
         "--rpc-url",
         default=None,
-        help="URL HTTP/HTTPS do endpoint JSON-RPC (obrigatório em stage0/stage1/stage3)",
+        help=(
+            "URL HTTP/HTTPS do endpoint JSON-RPC (obrigatório em stage0/stage1/stage3; "
+            "fallback: AGIEVM_RPC_URL, depois ETH_RPC_URL)"
+        ),
     )
     parser.add_argument(
         "--receipt",

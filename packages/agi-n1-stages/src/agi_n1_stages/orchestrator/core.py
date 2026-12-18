@@ -76,6 +76,8 @@ class CopilotProposal:
     assisted_aht_seconds: float
     abi_manifest_hashes: dict[str, str]
     runtime_handoff_record_hash: str | None = None
+    predicted_confidence: float = 0.0
+    predicted_uncertainty: float = 1.0
 
 
 class N1AdaptiveOrchestrator:
@@ -90,7 +92,12 @@ class N1AdaptiveOrchestrator:
         abi_registry: AgiN1ABIRegistry | None = None,
         model_name: str = "arkhe-agi-n1",
         runtime_client: RuntimeHandoffPort | None = None,
+        confidence_override: float | None = None,
     ) -> None:
+        if confidence_override is not None and not (0.0 <= confidence_override <= 1.0):
+            raise ValueError(
+                f"confidence_override deve estar no intervalo [0.0, 1.0]: {confidence_override!r}"
+            )
         self.episodic_reader = episodic_reader
         self.safety_plane = safety_plane
         self.model_registry = model_registry
@@ -98,6 +105,7 @@ class N1AdaptiveOrchestrator:
         self.abi_hashes = self.abi_registry.verify_stage_contracts()
         self.model_name = model_name
         self.runtime_client = runtime_client
+        self.confidence_override = confidence_override
 
     def fetch_runtime_evidence(
         self,
@@ -134,15 +142,66 @@ class N1AdaptiveOrchestrator:
         return AdaptiveMode.GUIDED_DRAFT
 
     @staticmethod
-    def estimate_assisted_aht(mode: AdaptiveMode, baseline_aht_seconds: float) -> float:
-        """Calcula o AHT assistido esperado para cada modo operacional."""
-        factors = {
-            AdaptiveMode.ASSISTED_FAST_TRACK: 0.42,  # redução de 58%
-            AdaptiveMode.GUIDED_DRAFT: 0.56,  # redução de 44%
-            AdaptiveMode.VERIFICATION_REQUIRED: 0.68,  # redução de 32%
-            AdaptiveMode.HUMAN_ESCALATION: 0.90,  # triagem prévia economiza ~10%
+    def estimate_epistemic_confidence(
+        *,
+        risk_score_bps: int,
+        evidence_coverage_bps: int,
+        finalized_episode_count: int,
+        pii_exposed: bool,
+        mode: AdaptiveMode,
+        confidence_override: float | None = None,
+    ) -> tuple[float, float]:
+        """Estima confiança e incerteza epistêmica calibradas a partir de risco, evidência e episódios."""
+        if confidence_override is not None:
+            conf = round(float(confidence_override), 6)
+            return conf, round(1.0 - conf, 6)
+
+        risk_norm = min(max(risk_score_bps, 0), 10_000) / 10_000.0
+        cov_norm = min(max(evidence_coverage_bps, 0), 10_000) / 10_000.0
+        episode_penalty = (
+            0.12
+            if finalized_episode_count == 0
+            else (0.04 if finalized_episode_count == 1 else 0.0)
+        )
+        pii_penalty = 0.08 if pii_exposed else 0.0
+        raw_uncertainty = 0.35 * risk_norm + 0.45 * (1.0 - cov_norm) + episode_penalty + pii_penalty
+
+        mode_mitigation = {
+            AdaptiveMode.ASSISTED_FAST_TRACK: 1.00,
+            AdaptiveMode.GUIDED_DRAFT: 0.85,
+            AdaptiveMode.VERIFICATION_REQUIRED: 0.75,
+            AdaptiveMode.HUMAN_ESCALATION: 0.68,
+        }[mode]
+        uncertainty = round(min(max(raw_uncertainty * mode_mitigation, 0.02), 0.95), 6)
+        confidence = round(1.0 - uncertainty, 6)
+        return confidence, uncertainty
+
+    @staticmethod
+    def estimate_assisted_aht(
+        mode: AdaptiveMode,
+        baseline_aht_seconds: float,
+        *,
+        predicted_uncertainty: float | None = None,
+    ) -> float:
+        """Calcula o AHT assistido esperado combinando modo operacional e sobrecarga de incerteza."""
+        if predicted_uncertainty is None:
+            legacy_factors = {
+                AdaptiveMode.ASSISTED_FAST_TRACK: 0.42,  # redução de 58%
+                AdaptiveMode.GUIDED_DRAFT: 0.56,  # redução de 44%
+                AdaptiveMode.VERIFICATION_REQUIRED: 0.68,  # redução de 32%
+                AdaptiveMode.HUMAN_ESCALATION: 0.90,  # triagem prévia economiza ~10%
+            }
+            return round(baseline_aht_seconds * legacy_factors[mode], 2)
+
+        base_factors = {
+            AdaptiveMode.ASSISTED_FAST_TRACK: 0.40,
+            AdaptiveMode.GUIDED_DRAFT: 0.54,
+            AdaptiveMode.VERIFICATION_REQUIRED: 0.65,
+            AdaptiveMode.HUMAN_ESCALATION: 0.86,
         }
-        return round(baseline_aht_seconds * factors[mode], 2)
+        uncertainty_clamped = min(max(float(predicted_uncertainty), 0.0), 1.0)
+        effective_factor = min(max(base_factors[mode] + 0.15 * uncertainty_clamped, 0.35), 0.98)
+        return round(baseline_aht_seconds * effective_factor, 2)
 
     def propose(self, request: N1TicketRequest) -> CopilotProposal:
         """Gera proposta N1 auditável para revisão humana sem nunca executar o efeito final."""
@@ -195,15 +254,27 @@ class N1AdaptiveOrchestrator:
                 matched_episodes=matched_hashes,
             )
 
-        # 3. Seleção determinística de um dos 4 modos adaptativos.
+        # 3. Seleção determinística de um dos 4 modos adaptativos e estimação de incerteza calibrada.
         mode = self.select_mode(
             risk_score_bps=request.risk_score_bps,
             evidence_coverage_bps=request.evidence_coverage_bps,
             finalized_episode_count=len(matched_hashes),
             pii_exposed=request.pii_exposed,
         )
+        predicted_confidence, predicted_uncertainty = self.estimate_epistemic_confidence(
+            risk_score_bps=request.risk_score_bps,
+            evidence_coverage_bps=request.evidence_coverage_bps,
+            finalized_episode_count=len(matched_hashes),
+            pii_exposed=request.pii_exposed,
+            mode=mode,
+            confidence_override=self.confidence_override,
+        )
         escalated = mode == AdaptiveMode.HUMAN_ESCALATION
-        assisted_aht = self.estimate_assisted_aht(mode, request.baseline_aht_seconds)
+        assisted_aht = self.estimate_assisted_aht(
+            mode,
+            request.baseline_aht_seconds,
+            predicted_uncertainty=predicted_uncertainty,
+        )
 
         proposal_hash = self._compute_hash(
             "N1_PROPOSAL",
@@ -290,6 +361,8 @@ class N1AdaptiveOrchestrator:
             assisted_aht_seconds=assisted_aht,
             abi_manifest_hashes=dict(self.abi_hashes),
             runtime_handoff_record_hash=runtime_handoff_record_hash,
+            predicted_confidence=predicted_confidence,
+            predicted_uncertainty=predicted_uncertainty,
         )
 
     def _build_rejected_proposal(
@@ -334,6 +407,8 @@ class N1AdaptiveOrchestrator:
             veto_hash=veto_hash,
             assisted_aht_seconds=request.baseline_aht_seconds,
             abi_manifest_hashes=dict(self.abi_hashes),
+            predicted_confidence=0.0,
+            predicted_uncertainty=1.0,
         )
 
     @staticmethod

@@ -2364,3 +2364,133 @@ def test_verifier_cli_structured_exit_codes(
     wrapper_err = json.loads(proc.stderr)
     assert wrapper_err["error_code"] == "MMR_PROOF_INVALID"
     assert wrapper_err["verified"] is False
+
+
+def test_verifier_cli_resolves_rpc_url_from_env_with_flag_precedence(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Teste consumidor: fallback `AGIEVM_RPC_URL`/`ETH_RPC_URL` e precedência em `agievm-verify`."""
+    from agievm_verifier import cli as verifier_cli
+    from agievm_verifier.rpc import resolve_rpc_url
+
+    # 1. Contrato de resolução: flag > AGIEVM_RPC_URL > ETH_RPC_URL
+    assert (
+        resolve_rpc_url(
+            "http://flag.local",
+            environ={"AGIEVM_RPC_URL": "http://agievm.local", "ETH_RPC_URL": "http://eth.local"},
+        )
+        == "http://flag.local"
+    )
+    assert (
+        resolve_rpc_url(
+            None,
+            environ={"AGIEVM_RPC_URL": "http://agievm.local", "ETH_RPC_URL": "http://eth.local"},
+        )
+        == "http://agievm.local"
+    )
+    assert (
+        resolve_rpc_url(
+            None,
+            environ={"AGIEVM_RPC_URL": "", "ETH_RPC_URL": "http://eth.local"},
+        )
+        == "http://eth.local"
+    )
+    assert resolve_rpc_url(None, environ={}) is None
+
+    # 2. `--help` documenta os fallbacks AGIEVM_RPC_URL e ETH_RPC_URL
+    help_text = verifier_cli.build_parser().format_help()
+    assert "AGIEVM_RPC_URL" in help_text
+    assert "ETH_RPC_URL" in help_text
+
+    # Limpa variáveis de ambiente para validar erro CLI_USAGE_ERROR em stage0/stage1/stage3
+    monkeypatch.delenv("AGIEVM_RPC_URL", raising=False)
+    monkeypatch.delenv("ETH_RPC_URL", raising=False)
+
+    tx_hash = bytes_to_hex(keccak256(b"env-fallback-tx"))
+    anchor_addr = "0x000000000000000000000000000000000000a11c"
+    mode_invocations: list[tuple[str, list[str]]] = [
+        ("stage0", ["--mode", "stage0", "--tx-hash", tx_hash, "--prompt", "teste"]),
+        ("stage1", ["--mode", "stage1", "--anchor-address", anchor_addr]),
+        ("stage3", ["--mode", "stage3", "--tx-hash", tx_hash, "--prompt", "teste"]),
+    ]
+
+    for mode, argv in mode_invocations:
+        rc_missing = verifier_cli.main(argv)
+        captured = capsys.readouterr()
+        assert rc_missing == 2
+        err_missing = json.loads(captured.err)
+        assert err_missing["ok"] is False
+        assert err_missing["mode"] == mode
+        assert err_missing["error_code"] == "CLI_USAGE_ERROR"
+
+    hits: list[str] = []
+
+    def _start_probe_rpc(label: str) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
+        class _ProbeHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                hits.append(label)
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "error": {"code": -32000, "message": f"probe:{label}"},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                _ = (format, args)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _ProbeHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread, f"http://127.0.0.1:{server.server_address[1]}"
+
+    eth_srv, eth_thr, eth_url = _start_probe_rpc("eth_env")
+    agievm_srv, agievm_thr, agievm_url = _start_probe_rpc("agievm_env")
+    flag_srv, flag_thr, flag_url = _start_probe_rpc("flag_explicit")
+    try:
+        # 3. Apenas ETH_RPC_URL definido -> stage0/stage1/stage3 usam ETH_RPC_URL
+        monkeypatch.setenv("ETH_RPC_URL", eth_url)
+        for _mode, argv in mode_invocations:
+            rc = verifier_cli.main(argv)
+            captured = capsys.readouterr()
+            assert rc == 4
+            err_payload = json.loads(captured.err)
+            assert err_payload["error_code"] == "RPC_PROTOCOL_ERROR"
+            assert "probe:eth_env" in err_payload["error"]
+        assert hits == ["eth_env", "eth_env", "eth_env"]
+
+        # 4. AGIEVM_RPC_URL + ETH_RPC_URL -> AGIEVM_RPC_URL tem precedência
+        hits.clear()
+        monkeypatch.setenv("AGIEVM_RPC_URL", agievm_url)
+        for _mode, argv in mode_invocations:
+            rc = verifier_cli.main(argv)
+            captured = capsys.readouterr()
+            assert rc == 4
+            err_payload = json.loads(captured.err)
+            assert err_payload["error_code"] == "RPC_PROTOCOL_ERROR"
+            assert "probe:agievm_env" in err_payload["error"]
+        assert hits == ["agievm_env", "agievm_env", "agievm_env"]
+
+        # 5. Flag explícita `--rpc-url` tem precedência sobre AGIEVM_RPC_URL e ETH_RPC_URL
+        hits.clear()
+        for _mode, argv in mode_invocations:
+            rc = verifier_cli.main([*argv, "--rpc-url", flag_url])
+            captured = capsys.readouterr()
+            assert rc == 4
+            err_payload = json.loads(captured.err)
+            assert err_payload["error_code"] == "RPC_PROTOCOL_ERROR"
+            assert "probe:flag_explicit" in err_payload["error"]
+        assert hits == ["flag_explicit", "flag_explicit", "flag_explicit"]
+    finally:
+        for srv, thr in ((eth_srv, eth_thr), (agievm_srv, agievm_thr), (flag_srv, flag_thr)):
+            srv.shutdown()
+            srv.server_close()
+            thr.join(timeout=2.0)
