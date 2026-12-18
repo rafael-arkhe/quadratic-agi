@@ -243,3 +243,19 @@ def test_unit_compute_signing_digest_calldata_encodes_proposal_and_compliance() 
     assert (int.from_bytes(body[160:192], "big") != 0) is compliance.pii_sanitized
     assert (int.from_bytes(body[192:224], "big") != 0) is compliance.decree13135_human_oversight
     assert (int.from_bytes(body[224:256], "big") != 0) is compliance.lgpd_anonymization_opinion
+
+
+def test_unit_anvil_double_rejects_single_tuple_compute_signing_digest_calldata() -> None:
+    from agi_core.copilot.propose import encode_proposal_tuple, encode_tuple
+
+    from tests.unit.fakes.anvil_double import LocalAnvilActionGateNode
+
+    node = LocalAnvilActionGateNode()
+    signer_addr = private_key_to_address(UNIT_TEST_PK)
+    proposal = MockCopilotBackend(signer_address=signer_addr, seed=44).generate_proposal("approved")
+    legacy_single_tuple = (
+        "0x"
+        + (node.compute_digest_selector + encode_tuple([(True, encode_proposal_tuple(proposal))])).hex()
+    )
+    with pytest.raises(ValueError, match="tupla única rejeitada"):
+        node.handle_rpc("eth_call", [{"to": GATE_ADDRESS, "data": legacy_single_tuple}, "latest"])
