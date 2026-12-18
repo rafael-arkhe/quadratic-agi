@@ -3,7 +3,7 @@ use crate::{
     SidecarEvalRequest, SidecarEvalResponse, SidecarIpcRequest, DEFAULT_MAX_CONCURRENT_EVALS,
 };
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
-use arkhe_jules_core::{ContentHash, WorkIntent, MAX_IPC_FRAME_BYTES};
+use arkhe_jules_core::{ContentHash, GatePhase, WorkIntent, MAX_IPC_FRAME_BYTES};
 use arkhe_jules_kernel::{ContainmentRejection, SafetyClearance};
 use arkhe_safety_protocol::{decode_json_line, encode_json_line};
 use arkhe_supervisor::{serve_unix_ipc_with_lifecycle, ShutdownToken, UnixIpcLifecycleReport};
@@ -183,7 +183,7 @@ async fn handle_sidecar_connection(
                     }
                 };
             let resp = match sidecar
-                .evaluate_blocking(eval_req.intent, eval_req.policy_digest)
+                .evaluate_blocking(eval_req.intent, eval_req.policy_digest, eval_req.phase)
                 .await
             {
                 Ok(resp) => resp,
@@ -355,6 +355,7 @@ impl UnixSafetyPlaneClient {
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
+        phase: GatePhase,
     ) -> Result<SidecarEvalResponse, SidecarError> {
         let mut stream = tokio::time::timeout(self.timeout, UnixStream::connect(&self.socket_path))
             .await
@@ -362,6 +363,7 @@ impl UnixSafetyPlaneClient {
         let req = SidecarEvalRequest {
             intent: intent.clone(),
             policy_digest: *policy_digest,
+            phase,
         };
         write_json_line(&mut stream, &req, MAX_IPC_FRAME_BYTES, self.timeout).await?;
         let resp_line = read_json_line(&mut stream, MAX_IPC_FRAME_BYTES, self.timeout).await?;
@@ -377,9 +379,10 @@ impl AsyncSafetyPlane for UnixSafetyPlaneClient {
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
+        phase: GatePhase,
     ) -> Result<SafetyClearance, ContainmentRejection> {
         let resp = self
-            .evaluate_raw(intent, policy_digest)
+            .evaluate_raw(intent, policy_digest, phase)
             .await
             .map_err(|e| ContainmentRejection::SafetyPlaneUnavailable(e.to_string()))?;
         match resp {

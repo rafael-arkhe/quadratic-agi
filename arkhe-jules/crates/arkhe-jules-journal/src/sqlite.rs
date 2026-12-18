@@ -4,7 +4,7 @@ use crate::{
     AdmissionResult, JournalEntry, JournalError, LeaseToken, ReconciliationCommitProof,
     ReviewPromotionProof, SessionPromotionProof, Status,
 };
-use arkhe_jules_core::ContentHash;
+use arkhe_jules_core::{ContentHash, GatePhase, SafetyClearance};
 use chrono::Utc;
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
@@ -2320,6 +2320,32 @@ impl SqliteJournal {
                 operation_id,
                 expected: ContentHash::ZERO,
                 found: ContentHash::ZERO,
+            });
+        }
+        #[derive(Deserialize)]
+        enum SafetyClearanceEvidencePayload {
+            SafetyClearance(SafetyClearance),
+        }
+        let SafetyClearanceEvidencePayload::SafetyClearance(clearance) =
+            serde_json::from_slice::<SafetyClearanceEvidencePayload>(promotion_clearance_payload)
+                .map_err(|_| JournalError::SafetyClearanceMismatch {
+                    operation_id,
+                    expected: promotion_clearance_hash,
+                    found: ContentHash::ZERO,
+                })?;
+        let computed_hash =
+            clearance
+                .content_hash()
+                .map_err(|_| JournalError::SafetyClearanceMismatch {
+                    operation_id,
+                    expected: promotion_clearance_hash,
+                    found: ContentHash::ZERO,
+                })?;
+        if clearance.phase != GatePhase::Promotion || computed_hash != promotion_clearance_hash {
+            return Err(JournalError::SafetyClearanceMismatch {
+                operation_id,
+                expected: promotion_clearance_hash,
+                found: computed_hash,
             });
         }
 

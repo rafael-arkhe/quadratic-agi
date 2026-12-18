@@ -3,7 +3,7 @@ pub mod ipc;
 pub mod lease;
 pub mod policy_ast;
 
-use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, MAX_IPC_FRAME_BYTES};
+use arkhe_jules_core::{ContentHash, GatePhase, Timestamp, WorkIntent, MAX_IPC_FRAME_BYTES};
 use arkhe_jules_kernel::{
     ContainmentRejection, IndependentSafetyPlane, SafetyClearance, SafetyRejectionReceipt,
     MAX_SAFETY_CLEARANCE_TTL_SECS,
@@ -127,6 +127,7 @@ pub type SidecarHealthCommand = HealthIpcRequest;
 pub struct SidecarEvalRequest {
     pub intent: WorkIntent,
     pub policy_digest: ContentHash,
+    pub phase: GatePhase,
 }
 
 /// Requisição IPC aceita pelo sidecar via socket Unix (saúde ou avaliação).
@@ -152,6 +153,7 @@ pub trait AsyncSafetyPlane: Send + Sync {
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
+        phase: GatePhase,
     ) -> Result<SafetyClearance, ContainmentRejection>;
 }
 
@@ -303,11 +305,12 @@ impl SafetyPlaneSidecar {
     }
 
     /// Evaluates `intent` using schema validation + pinned semantic classifier and
-    /// returns either an Ed25519-signed `SafetyClearance` or signed `SafetyRejectionReceipt`.
+    /// returns either an Ed25519-signed `SafetyClearance` bound to `phase` or signed `SafetyRejectionReceipt`.
     pub fn evaluate(
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
+        phase: GatePhase,
     ) -> SidecarEvalResponse {
         let eval_deadline = Instant::now() + self.evaluation_budget;
         let now = Timestamp::now();
@@ -382,6 +385,7 @@ impl SafetyPlaneSidecar {
                 parameters_digest,
                 policy_digest: *policy_digest,
                 model_weights_hash,
+                phase,
                 issued_at: now,
                 expires_at: Timestamp::from_secs(now.0 + self.clearance_ttl_secs),
                 signer_key_id: self.key_id.clone(),
@@ -426,9 +430,10 @@ impl SafetyPlaneSidecar {
         self: &Arc<Self>,
         intent: WorkIntent,
         policy_digest: ContentHash,
+        phase: GatePhase,
     ) -> Result<SidecarEvalResponse, SidecarError> {
         let sidecar = Arc::clone(self);
-        tokio::task::spawn_blocking(move || sidecar.evaluate(&intent, &policy_digest))
+        tokio::task::spawn_blocking(move || sidecar.evaluate(&intent, &policy_digest, phase))
             .await
             .map_err(|err| SidecarError::BlockingTaskFailed(err.to_string()))
     }
@@ -439,8 +444,9 @@ impl IndependentSafetyPlane for SafetyPlaneSidecar {
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
+        phase: GatePhase,
     ) -> Result<SafetyClearance, ContainmentRejection> {
-        match self.evaluate(intent, policy_digest) {
+        match self.evaluate(intent, policy_digest, phase) {
             SidecarEvalResponse::Cleared(c) => Ok(c),
             SidecarEvalResponse::Rejected(_) => {
                 Err(ContainmentRejection::RejectedAuthorityViolation)
@@ -455,8 +461,9 @@ impl AsyncSafetyPlane for SafetyPlaneSidecar {
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
+        phase: GatePhase,
     ) -> Result<SafetyClearance, ContainmentRejection> {
-        self.verify_safety_plane(intent, policy_digest)
+        self.verify_safety_plane(intent, policy_digest, phase)
     }
 }
 

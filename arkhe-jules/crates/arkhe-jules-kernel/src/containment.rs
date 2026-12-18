@@ -1126,9 +1126,14 @@ impl ContainmentGate {
         &self,
         intent: &WorkIntent,
         clearance: &SafetyClearance,
-        _expected_phase: GatePhase,
+        expected_phase: GatePhase,
         now: Timestamp,
     ) -> Result<(), ContainmentRejection> {
+        if clearance.phase != expected_phase {
+            return Err(ContainmentRejection::SafetyClearanceMismatch {
+                field: "phase".into(),
+            });
+        }
         if clearance.operation_id != intent.operation_id() {
             return Err(ContainmentRejection::SafetyClearanceMismatch {
                 field: "operation_id".into(),
