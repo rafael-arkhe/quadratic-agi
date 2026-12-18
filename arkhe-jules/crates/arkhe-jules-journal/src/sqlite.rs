@@ -1,8 +1,8 @@
 use crate::state_machine::{self, EntrySnapshot};
-pub use crate::DEFAULT_ADMITTED_TTL_SECS;
+pub use crate::{DEFAULT_ADMITTED_TTL_SECS, DEFAULT_RECONCILE_BATCH_SIZE};
 use crate::{
-    AdmissionResult, JournalEntry, JournalError, LeaseToken, ReconciliationCommitProof,
-    ReviewPromotionProof, SessionPromotionProof, Status,
+    AdmissionResult, JournalEntry, JournalError, LeaseToken, ReconcileCandidate,
+    ReconciliationCommitProof, ReviewPromotionProof, SessionPromotionProof, Status,
 };
 use arkhe_jules_core::{ContentHash, GatePhase, SafetyClearance};
 use chrono::Utc;
@@ -345,14 +345,30 @@ fn load_row(conn: &Connection, op_hex: &str) -> Result<Option<StoredRow>, Journa
     }))
 }
 
-fn list_reconcilable_from_conn(conn: &Connection) -> Result<Vec<JournalEntry>, JournalError> {
+fn load_request_payload(
+    conn: &Connection,
+    op_hex: &str,
+) -> Result<Option<Vec<u8>>, JournalError> {
+    let mut stmt =
+        conn.prepare("SELECT request_payload FROM operations WHERE operation_id = ?1")?;
+    let payload: Option<Option<Vec<u8>>> = stmt
+        .query_row(params![op_hex], |row| row.get(0))
+        .optional()?;
+    Ok(payload.flatten())
+}
+
+fn list_reconcilable_from_conn(
+    conn: &Connection,
+    _limit: usize,
+    _after_cursor: Option<(i64, String)>,
+) -> Result<Vec<ReconcileCandidate>, JournalError> {
     let mut stmt = conn.prepare(
         "SELECT operation_id, parameters_digest, status, conflicted, lease_id, \
                 lease_expires_at, policy_digest, safety_clearance_hash, \
                 pre_dispatch_evidence_digest, \
                 session_name, session_url, failure_reason, request_payload, \
                 admitted_expires_at, reconcile_owner_id, reconcile_lease_expires_at, \
-                fencing_epoch \
+                fencing_epoch, updated_at \
          FROM operations \
          WHERE conflicted = 0 AND status IN ('InFlight', 'ManualReconciliationRequired') \
          ORDER BY created_at ASC",
@@ -367,8 +383,9 @@ fn list_reconcilable_from_conn(conn: &Connection) -> Result<Vec<JournalEntry>, J
         let policy_hex: Option<String> = row.get(6)?;
         let clearance_hex: Option<String> = row.get(7)?;
         let evidence_hex: Option<String> = row.get(8)?;
+        let _request_payload: Option<Vec<u8>> = row.get(12)?;
         let fencing_epoch_raw: i64 = row.get(16)?;
-        entries.push(JournalEntry {
+        entries.push(ReconcileCandidate {
             operation_id: decode_hash(&op_hex, "operation_id")?,
             parameters_digest: decode_hash(&params_hex, "parameters_digest")?,
             status: str_to_status(&status_str)?,
@@ -384,11 +401,11 @@ fn list_reconcilable_from_conn(conn: &Connection) -> Result<Vec<JournalEntry>, J
             session_name: row.get(9)?,
             session_url: row.get(10)?,
             failure_reason: row.get(11)?,
-            request_payload: row.get(12)?,
             admitted_expires_at: row.get(13)?,
             reconcile_owner_id: row.get(14)?,
             reconcile_lease_expires_at: row.get(15)?,
             fencing_epoch: decode_fencing_epoch(fencing_epoch_raw)?,
+            updated_at: row.get(17)?,
         });
     }
     Ok(entries)
@@ -462,8 +479,19 @@ impl SqliteJournalReader {
         Ok(row.and_then(|r| r.response_payload))
     }
 
-    pub fn list_reconcilable(&self) -> Result<Vec<JournalEntry>, JournalError> {
-        list_reconcilable_from_conn(&self.conn)
+    pub fn get_request_payload(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, JournalError> {
+        load_request_payload(&self.conn, &operation_id.to_hex())
+    }
+
+    pub fn list_reconcilable(
+        &self,
+        limit: usize,
+        after_cursor: Option<(i64, String)>,
+    ) -> Result<Vec<ReconcileCandidate>, JournalError> {
+        list_reconcilable_from_conn(&self.conn, limit, after_cursor)
     }
 
     pub fn pending_reconciliation_count(&self) -> Result<usize, JournalError> {
@@ -1016,9 +1044,21 @@ impl SqliteJournal {
         Ok(row.and_then(|r| r.response_payload))
     }
 
-    pub fn list_reconcilable(&self) -> Result<Vec<JournalEntry>, JournalError> {
+    pub fn get_request_payload(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, JournalError> {
         let conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
-        list_reconcilable_from_conn(&conn)
+        load_request_payload(&conn, &operation_id.to_hex())
+    }
+
+    pub fn list_reconcilable(
+        &self,
+        limit: usize,
+        after_cursor: Option<(i64, String)>,
+    ) -> Result<Vec<ReconcileCandidate>, JournalError> {
+        let conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        list_reconcilable_from_conn(&conn, limit, after_cursor)
     }
 
     pub fn pending_reconciliation_count(&self) -> Result<usize, JournalError> {
@@ -2780,7 +2820,10 @@ mod tests {
 
         assert_eq!(reader.journal_mode().unwrap(), "wal");
         assert_eq!(reader.pending_reconciliation_count().unwrap(), 0);
-        assert!(reader.list_reconcilable().unwrap().is_empty());
+        assert!(reader
+            .list_reconcilable(DEFAULT_RECONCILE_BATCH_SIZE, None)
+            .unwrap()
+            .is_empty());
 
         let op_manual = ContentHash::hash(b"op-manual");
         let op_done = ContentHash::hash(b"op-done");
@@ -2828,7 +2871,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(reader.pending_reconciliation_count().unwrap(), 1);
-        let reconcilable = reader.list_reconcilable().unwrap();
+        let reconcilable = reader
+            .list_reconcilable(DEFAULT_RECONCILE_BATCH_SIZE, None)
+            .unwrap();
         assert_eq!(reconcilable.len(), 1);
         assert_eq!(reconcilable[0].pre_dispatch_evidence_digest, Some(evidence));
         assert_eq!(
@@ -2905,7 +2950,9 @@ mod tests {
         assert_eq!(sess_entry.session_name.as_deref(), Some("sessions/42"));
 
         // list_reconcilable only includes InFlight/ManualReconciliationRequired, never Leased.
-        let reconcilable = journal.list_reconcilable().unwrap();
+        let reconcilable = journal
+            .list_reconcilable(DEFAULT_RECONCILE_BATCH_SIZE, None)
+            .unwrap();
         assert_eq!(reconcilable.len(), 1);
         assert_eq!(reconcilable[0].operation_id, op_with_session);
 
