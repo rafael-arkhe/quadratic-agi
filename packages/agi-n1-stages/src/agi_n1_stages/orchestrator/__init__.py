@@ -12,13 +12,22 @@ from .core import (
     N1AdaptiveOrchestrator,
     N1TicketRequest,
 )
-from .simulation import Stage2SimulationResult, run_stage2_simulation
+from .simulation import (
+    DEFAULT_CALIBRATION_SEEDS,
+    Stage2MultiSeedSimulationResult,
+    Stage2SimulationResult,
+    run_stage2_multi_seed_calibration_simulation,
+    run_stage2_simulation,
+)
 
 __all__ = [
     "AdaptiveMode",
     "CopilotProposal",
+    "DEFAULT_CALIBRATION_SEEDS",
     "N1AdaptiveOrchestrator",
     "N1TicketRequest",
+    "Stage2MultiSeedSimulationResult",
     "Stage2SimulationResult",
+    "run_stage2_multi_seed_calibration_simulation",
     "run_stage2_simulation",
 ]

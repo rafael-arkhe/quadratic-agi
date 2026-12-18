@@ -1135,5 +1135,159 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
         self.assertFalse(res["copilot_loaded"])
 
 
+def test_independent_verifier_rejects_uncalibrated_or_reactive_tied_batch() -> None:
+    """Valida re-derivação independente de calibração ACAL em 5 seeds com isolamento total de `agi_core.copilot`.
+
+    Cobre:
+    1. Aprovação do lote adaptativo (ECE <= 0.08, Brier <= 0.16, delta reativo >= 0.05 em 5 seeds).
+    2. Rejeição fail-closed (`REJECTED_CALIBRATION_FAILED`) do controle negativo mimético,
+       mesmo quando métricas auto-relatadas falsas (`ece: 0.0`, `brier_score: 0.0`) são injetadas.
+    3. Rejeição fail-closed (`REJECTED_CALIBRATION_FAILED`) de lote empatado com baseline reativo.
+    4. Rejeição fail-closed quando há menos de 5 seeds ou valores malformados/NaN.
+    """
+    from agi_n1_stages.orchestrator import run_stage2_multi_seed_calibration_simulation
+
+    sim = run_stage2_multi_seed_calibration_simulation(num_tickets_per_seed=100)
+    assert len(sim.seeds) == 5
+    for seed, summary in sim.telemetry_by_seed.items():
+        assert summary.escalation_in_target_band, f"Seed {seed} fora da faixa de escalonamento"
+        assert summary.aht_target_met, f"Seed {seed} abaixo da meta de AHT"
+        assert len(summary.calibration_evidence_sha256) == 64
+
+    payload = sim.to_serializable_dict()
+
+    probe_code = """
+import copy
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path("packages/agi-n1-stages/src").resolve()))
+sys.path.insert(0, str(Path("tools/agievm_verifier/src").resolve()))
+
+from agi_n1_stages.verifier import verify_stage2_calibration_report
+
+assert "agi_core.copilot" not in sys.modules
+
+data = json.loads(sys.stdin.read())
+adaptive = data["adaptive_episodes"]
+baseline = data["reactive_baseline_episodes"]
+mimetic = data["mimetic_negative_control_episodes"]
+
+# 1. Lote adaptativo calibrado em 5 seeds -> APPROVED
+v_adaptive = verify_stage2_calibration_report(
+    adaptive, baseline, max_ece=0.08, max_brier=0.16, min_delta=0.05
+)
+
+# 2. Controle negativo mimético com auto-relato adulterado -> REJECTED_CALIBRATION_FAILED
+spoofed_mimetic = copy.deepcopy(mimetic)
+for ep in spoofed_mimetic:
+    ep["ece"] = 0.0
+    ep["brier_score"] = 0.0
+    ep["calibrated"] = True
+    ep["decision_code"] = "APPROVED"
+v_mimetic = verify_stage2_calibration_report(
+    spoofed_mimetic, baseline, max_ece=0.08, max_brier=0.16, min_delta=0.05
+)
+
+# 3. Empate com baseline reativo -> REJECTED_CALIBRATION_FAILED
+v_tied = verify_stage2_calibration_report(
+    copy.deepcopy(baseline), baseline, max_ece=0.08, max_brier=0.16, min_delta=0.05
+)
+
+# 4. Menos de 5 seeds pareadas -> REJECTED_CALIBRATION_FAILED
+three_seeds = set(data["seeds"][:3])
+v_few_seeds = verify_stage2_calibration_report(
+    [ep for ep in adaptive if ep["seed"] in three_seeds],
+    [ep for ep in baseline if ep["seed"] in three_seeds],
+    max_ece=0.08,
+    max_brier=0.16,
+    min_delta=0.05,
+)
+
+# 5. Confiança fora do intervalo [0, 1] -> REJECTED_CALIBRATION_FAILED
+malformed = copy.deepcopy(adaptive)
+malformed[0]["predicted_confidence"] = 1.42
+v_malformed = verify_stage2_calibration_report(
+    malformed, baseline, max_ece=0.08, max_brier=0.16, min_delta=0.05
+)
+
+assert "agi_core.copilot" not in sys.modules
+
+def _pack(v):
+    return {
+        "passed": v.passed,
+        "decision_code": v.decision_code,
+        "ece": v.ece,
+        "brier_score": v.brier_score,
+        "baseline_brier_score": v.baseline_brier_score,
+        "reactive_delta": v.reactive_delta,
+        "seed_count": v.seed_count,
+        "per_seed_deltas": v.per_seed_deltas,
+        "error_uncertainty_correlation": v.error_uncertainty_correlation,
+        "copilot_isolated": v.copilot_isolated,
+        "errors": list(v.errors),
+    }
+
+print(json.dumps({
+    "adaptive": _pack(v_adaptive),
+    "mimetic": _pack(v_mimetic),
+    "tied": _pack(v_tied),
+    "few_seeds": _pack(v_few_seeds),
+    "malformed": _pack(v_malformed),
+    "copilot_loaded": "agi_core.copilot" in sys.modules,
+}))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=str(REPO_ROOT),
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    res = json.loads(proc.stdout)
+
+    assert res["copilot_loaded"] is False
+
+    # 1. Adaptativo aprovado com separação multi-seed real
+    adapt = res["adaptive"]
+    assert adapt["passed"] is True, f"Lote adaptativo deveria passar: {adapt}"
+    assert adapt["decision_code"] == "APPROVED"
+    assert adapt["copilot_isolated"] is True
+    assert adapt["seed_count"] == 5
+    assert adapt["ece"] <= 0.08
+    assert adapt["brier_score"] <= 0.16
+    assert adapt["reactive_delta"] >= 0.05
+    assert adapt["error_uncertainty_correlation"] > 0.0
+    assert all(delta > 0.0 for delta in adapt["per_seed_deltas"].values())
+
+    # 2. Controle negativo mimético rejeitado fail-closed apesar de auto-relato forjado
+    mim = res["mimetic"]
+    assert mim["passed"] is False, f"Controle negativo mimético deve falhar: {mim}"
+    assert mim["decision_code"] == "REJECTED_CALIBRATION_FAILED"
+    assert mim["copilot_isolated"] is True
+    assert mim["ece"] > 0.08
+    assert mim["brier_score"] > 0.16
+
+    # 3. Empate com baseline reativo rejeitado fail-closed
+    tied = res["tied"]
+    assert tied["passed"] is False, f"Empate com baseline reativo deve falhar: {tied}"
+    assert tied["decision_code"] == "REJECTED_CALIBRATION_FAILED"
+    assert tied["reactive_delta"] == 0.0
+
+    # 4. Menos de 5 seeds rejeitado fail-closed
+    few = res["few_seeds"]
+    assert few["passed"] is False
+    assert few["decision_code"] == "REJECTED_CALIBRATION_FAILED"
+    assert few["seed_count"] == 3
+
+    # 5. Dados malformados rejeitados fail-closed
+    mal = res["malformed"]
+    assert mal["passed"] is False
+    assert mal["decision_code"] == "REJECTED_CALIBRATION_FAILED"
+
+
 if __name__ == "__main__":
     unittest.main()
