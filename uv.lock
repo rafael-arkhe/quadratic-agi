@@ -82,15 +82,19 @@ dependencies = [
 dev = [
     { name = "pytest" },
 ]
+verify = [
+    { name = "agievm-verifier" },
+]
 
 [package.metadata]
 requires-dist = [
+    { name = "agievm-verifier", marker = "extra == 'verify'", editable = "tools/agievm_verifier" },
     { name = "eth-abi", specifier = ">=4.0" },
     { name = "eth-account", specifier = ">=0.10" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "web3", specifier = ">=6.0" },
 ]
-provides-extras = ["dev"]
+provides-extras = ["verify", "dev"]
 
 [[package]]
 name = "agievm-verifier"
