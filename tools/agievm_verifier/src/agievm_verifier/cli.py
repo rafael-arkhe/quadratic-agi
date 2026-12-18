@@ -456,9 +456,6 @@ def _run_stage3(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
         payload["skill_hash"] = bytes_to_hex(res.event.skill_hash)
         payload["proof_scheme_id"] = bytes_to_hex(res.event.proof_scheme_id)
         payload["proof_digest"] = bytes_to_hex(res.event.proof_digest)
-        payload["plan_id"] = bytes_to_hex(res.event.plan_id)
-        payload["step_index"] = res.event.step_index
-        payload["parent_receipt_hash"] = bytes_to_hex(res.event.parent_receipt_hash)
         payload["constitutional_root"] = bytes_to_hex(res.event.constitutional_root)
         payload["quorum_digest"] = bytes_to_hex(res.event.quorum_digest)
     elif isinstance(res.event, ActionReceiptAnchoredEvent):
