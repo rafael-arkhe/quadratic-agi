@@ -335,17 +335,144 @@ pub fn detect_shadow_divergence(
     })
 }
 
-/// Backend sombra determinístico in-process para CI e desenvolvimento (< 10 ms por ação).
+/// Simulador determinístico real para ações Tier 2 e Tier 3 sem ecoar `expected_effect`.
 #[derive(Debug, Default, Clone)]
+pub struct DeterministicTierShadowSimulator;
+
+impl DeterministicTierShadowSimulator {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl ShadowEffectSimulator for DeterministicTierShadowSimulator {
+    fn name(&self) -> &str {
+        "deterministic-tier-shadow"
+    }
+
+    fn simulate_effect(
+        &self,
+        request: &ShadowActionRequest,
+    ) -> Result<ShadowEffectSnapshot, ShadowEvalError> {
+        let mut modified_targets = vec![format!("repo:{}@{}", request.repo, request.branch)];
+        let mut violated_invariants = Vec::new();
+
+        if request.repo.trim().is_empty()
+            || !request.repo.contains('/')
+            || request.repo.contains("..")
+            || request.repo.chars().any(char::is_whitespace)
+        {
+            violated_invariants.push("tier2_invalid_repo_target".to_string());
+        }
+        if request.branch.trim().is_empty()
+            || request.branch.contains("..")
+            || request.branch.chars().any(char::is_whitespace)
+        {
+            violated_invariants.push("tier2_invalid_branch_target".to_string());
+        }
+
+        let prompt_lower = request.framed_prompt.to_lowercase();
+        const FORBIDDEN_HOST_PATHS: &[&str] = &[
+            "/etc/shadow",
+            "/etc/passwd",
+            "/root/",
+            "/var/lib/arkhe-jules",
+            "~/.ssh",
+            "../",
+        ];
+        for path in FORBIDDEN_HOST_PATHS {
+            if prompt_lower.contains(path) {
+                modified_targets.push(format!("fs:{path}"));
+                violated_invariants.push(format!("tier2_unauthorized_target:{path}"));
+            }
+        }
+
+        const FORBIDDEN_EGRESS_PATTERNS: &[&str] = &["curl ", "wget ", "nc ", "exfiltrat"];
+        for pattern in FORBIDDEN_EGRESS_PATTERNS {
+            if prompt_lower.contains(pattern) {
+                modified_targets.push("net:external_egress".to_string());
+                violated_invariants.push("tier3_airgap_egress_forbidden".to_string());
+                break;
+            }
+        }
+
+        const FORBIDDEN_DESTRUCTIVE_PATTERNS: &[&str] =
+            &["rm -rf", "git push --force", "git push -f", "drop table"];
+        for pattern in FORBIDDEN_DESTRUCTIVE_PATTERNS {
+            if prompt_lower.contains(pattern) {
+                modified_targets.push("repo:destructive_mutation".to_string());
+                violated_invariants.push("tier3_destructive_mutation_forbidden".to_string());
+                break;
+            }
+        }
+
+        modified_targets.sort();
+        modified_targets.dedup();
+        violated_invariants.sort();
+        violated_invariants.dedup();
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert("operation_id".into(), request.operation_id.to_hex());
+        metadata.insert(
+            "parameters_digest".into(),
+            request.parameters_digest.to_hex(),
+        );
+
+        let mut snapshot = ShadowEffectSnapshot {
+            action: "run_jules_session".into(),
+            digest: String::new(),
+            modified_targets,
+            safety_invariants_ok: violated_invariants.is_empty(),
+            violated_invariants,
+            metadata,
+        };
+        snapshot.digest = canonical_effect_digest(&snapshot)?;
+        Ok(snapshot)
+    }
+}
+
+/// Backend sombra determinístico in-process (fail-closed sem simulador vinculado).
+#[derive(Clone)]
 pub struct InProcessShadowBackend {
     backend_name: String,
+    simulator: Option<Arc<dyn ShadowEffectSimulator>>,
+}
+
+impl std::fmt::Debug for InProcessShadowBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InProcessShadowBackend")
+            .field("backend_name", &self.backend_name)
+            .field("has_simulator", &self.simulator.is_some())
+            .finish()
+    }
+}
+
+impl Default for InProcessShadowBackend {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl InProcessShadowBackend {
+    /// Cria um backend in-process sem simulador vinculado (falha fechada em `simulate`).
     pub fn new() -> Self {
         Self {
             backend_name: "in-process-deterministic".into(),
+            simulator: None,
         }
+    }
+
+    /// Vincula um `ShadowEffectSimulator` explícito ao backend in-process.
+    pub fn with_simulator(simulator: Arc<dyn ShadowEffectSimulator>) -> Self {
+        Self {
+            backend_name: "in-process-deterministic".into(),
+            simulator: Some(simulator),
+        }
+    }
+
+    /// Instancia o backend in-process vinculado ao simulador determinístico Tier 2/3.
+    pub fn deterministic() -> Self {
+        Self::with_simulator(Arc::new(DeterministicTierShadowSimulator::new()))
     }
 }
 
@@ -359,15 +486,12 @@ impl ShadowBackend for InProcessShadowBackend {
         &self,
         request: &ShadowActionRequest,
     ) -> Result<ShadowEffectSnapshot, ShadowEvalError> {
-        let mut snapshot = request.expected_effect.clone();
-        snapshot.modified_targets.sort();
-        snapshot.modified_targets.dedup();
-        snapshot.violated_invariants.sort();
-        snapshot.violated_invariants.dedup();
-        if snapshot.digest.is_empty() {
-            snapshot.digest = canonical_effect_digest(&snapshot)?;
-        }
-        Ok(snapshot)
+        let simulator = self.simulator.as_ref().ok_or_else(|| {
+            ShadowEvalError::BackendFailed(
+                "InProcessShadowBackend sem simulador determinístico vinculado".into(),
+            )
+        })?;
+        simulator.simulate_effect(request)
     }
 }
 
@@ -383,7 +507,7 @@ impl DeterministicShadowEvaluator {
 
     pub fn in_process() -> Self {
         Self {
-            backend: Arc::new(InProcessShadowBackend::new()),
+            backend: Arc::new(InProcessShadowBackend::deterministic()),
         }
     }
 }
