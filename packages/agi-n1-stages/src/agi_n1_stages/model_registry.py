@@ -2,7 +2,7 @@
 
 Implementa o ciclo `register_model` / `pin` / `promote` / `resolve` com histórico
 append-only imutável e rejeição estrita de aliases mutáveis, alinhado ao ABI de
-`arkhe-chain/contracts/agi-n1/ModelRegistry.sol`.
+`arkhe-chain/contracts/agievm/src/ModelRegistry.sol`.
 """
 
 from __future__ import annotations
@@ -50,12 +50,14 @@ def _rotl64(value: int, shift: int) -> int:
 
 
 def _keccak256(data: bytes) -> bytes:
+    """Calcula Ethereum Keccak-256 (padding 0x01) em Python puro sem importar `agi_core.copilot`."""
     rate = 136
     padded = bytearray(data)
     padded.append(0x01)
     while len(padded) % rate != 0:
         padded.append(0x00)
     padded[-1] |= 0x80
+
     state = [0] * 25
     for offset in range(0, len(padded), rate):
         block = padded[offset : offset + rate]
@@ -80,6 +82,7 @@ def _keccak256(data: bytes) -> bytes:
                         (~b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y]
                     )
             state[0] ^= rc
+
     out = bytearray()
     for lane in range(4):
         out.extend(state[lane].to_bytes(8, "little"))

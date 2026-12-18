@@ -140,6 +140,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Checkout pinned arkhe-chain ReceiptAnchor CosmWasm schema
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe-chain
+          ref: e470a6c997a56ae2ede5219136602ccdf7ba96c6
+          path: .arkhe-chain-canonical
+          sparse-checkout: |
+            contracts/cosmwasm/receipt-anchor/schema
+            contracts/cosmwasm/receipt-anchor/axelar-trust-declaration.v1.json
+            contracts/cosmwasm/receipt-anchor/axelar-trust-declaration.schema.json
+          persist-credentials: false
+
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"

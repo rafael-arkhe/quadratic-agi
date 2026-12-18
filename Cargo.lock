@@ -793,7 +793,7 @@ source = "git+https://github.com/rafael-arkhe/arkhe-chain.git?rev=ed9f2a4918998b
 [[package]]
 name = "arkhe-safety-lease-core"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=7632fc86f5f66847baed3630a44571fc824dfe01#7632fc86f5f66847baed3630a44571fc824dfe01"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7e335ec55195123aeb0a886e82b5a4d859fec609#7e335ec55195123aeb0a886e82b5a4d859fec609"
 dependencies = [
  "ed25519-dalek",
  "hex",
