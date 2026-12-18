@@ -42,6 +42,7 @@ EXPECTED_CONTRACTS = (
     "IChatModel",
     "IOpenACVerifier",
     "ISeamS6",
+    "ISeamS7",
     "LeanIMTPlus",
     "MetacognitiveGate",
     "ModelRegistry",
@@ -49,6 +50,7 @@ EXPECTED_CONTRACTS = (
     "ProofSchemeRouter",
     "SafetyPlane",
     "SeamS6AxiomaticCore",
+    "SeamS7AuthorityVerifier",
     "Uni7BridgeReceiver",
     "WavsSgxTeeVerifier",
 )

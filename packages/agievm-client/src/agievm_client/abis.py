@@ -22,6 +22,7 @@ CANONICAL_CONTRACTS: tuple[str, ...] = (
     "IChatModel",
     "IOpenACVerifier",
     "ISeamS6",
+    "ISeamS7",
     "LeanIMTPlus",
     "MetacognitiveGate",
     "ModelRegistry",
@@ -29,6 +30,7 @@ CANONICAL_CONTRACTS: tuple[str, ...] = (
     "ProofSchemeRouter",
     "SafetyPlane",
     "SeamS6AxiomaticCore",
+    "SeamS7AuthorityVerifier",
     "Uni7BridgeReceiver",
     "WavsSgxTeeVerifier",
 )

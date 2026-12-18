@@ -72,6 +72,12 @@ class ReasonCodes:
     REJECTED_AXIOMATIC_INVARIANT: bytes = _keccak_str("REJECTED_AXIOMATIC_INVARIANT")
     REJECTED_SEAM_S6_UNAVAILABLE: bytes = _keccak_str("REJECTED_SEAM_S6_UNAVAILABLE")
 
+    # Códigos canônicos do Seam S7 e estado terminal de curto-circuito G_FAIL.
+    G_FAIL: bytes = _keccak_str("G_FAIL")
+    REJECTED_SEAM_S7_MISSING: bytes = _keccak_str("REJECTED_SEAM_S7_MISSING")
+    REJECTED_SEAM_S7_FAILED: bytes = _keccak_str("REJECTED_SEAM_S7_FAILED")
+    REJECTED_SEAM_S7_REVOKED: bytes = _keccak_str("REJECTED_SEAM_S7_REVOKED")
+
     SCHEME_ECDSA_SECP256K1: bytes = _keccak_str("ECDSA_SECP256K1")
     SCHEME_EIP1271: bytes = _keccak_str("EIP1271")
     SCHEME_P256_SECP256R1: bytes = _keccak_str("P256_SECP256R1")
