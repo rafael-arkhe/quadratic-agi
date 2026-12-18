@@ -1,63 +1,21 @@
 use arkhe_jules_core::{
     cbor, ArkheError, ContentHash, SessionAttestationQuote, Timestamp, WorkerExecutionRecord,
 };
+pub use arkhe_jules_core::{
+    SafetyClearance, MAX_SAFETY_CLEARANCE_TTL_SECS, SAFETY_CLEARANCE_DOMAIN,
+    SAFETY_CLEARANCE_HASH_DOMAIN,
+};
+pub use arkhe_jules_journal::{
+    ContentAddressedEvidenceStore, EvidenceChainHead, EvidenceReceipt, EvidenceStoreError,
+};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub const SAFETY_CLEARANCE_DOMAIN: &str = "ARKHE/JULES/SAFETY_CLEARANCE/v1";
 pub const SAFETY_REJECTION_DOMAIN: &str = "ARKHE/JULES/SAFETY_REJECTION/v1";
-pub const MAX_SAFETY_CLEARANCE_TTL_SECS: i64 = 300;
-
-/// Short-lived Ed25519-signed clearance token issued by the isolated semantic
-/// safety-plane sidecar for a specific `(operation_id, parameters_digest, policy_digest)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SafetyClearance {
-    pub operation_id: ContentHash,
-    pub parameters_digest: ContentHash,
-    pub policy_digest: ContentHash,
-    pub model_weights_hash: ContentHash,
-    pub issued_at: Timestamp,
-    pub expires_at: Timestamp,
-    pub signer_key_id: String,
-    pub signature: Vec<u8>,
-}
-
-#[derive(Serialize)]
-struct UnsignedSafetyClearance<'a> {
-    operation_id: &'a ContentHash,
-    parameters_digest: &'a ContentHash,
-    policy_digest: &'a ContentHash,
-    model_weights_hash: &'a ContentHash,
-    issued_at: Timestamp,
-    expires_at: Timestamp,
-    signer_key_id: &'a str,
-}
-
-impl SafetyClearance {
-    pub fn signing_payload(&self) -> Result<ContentHash, ArkheError> {
-        let unsigned = UnsignedSafetyClearance {
-            operation_id: &self.operation_id,
-            parameters_digest: &self.parameters_digest,
-            policy_digest: &self.policy_digest,
-            model_weights_hash: &self.model_weights_hash,
-            issued_at: self.issued_at,
-            expires_at: self.expires_at,
-            signer_key_id: &self.signer_key_id,
-        };
-        let bytes = cbor::canonical(&unsigned)?;
-        Ok(ContentHash::domain(SAFETY_CLEARANCE_DOMAIN, &[&bytes]))
-    }
-
-    pub fn content_hash(&self) -> Result<ContentHash, ArkheError> {
-        let bytes = cbor::canonical(self)?;
-        Ok(ContentHash::domain(
-            "ARKHE/JULES/SAFETY_CLEARANCE_HASH/v1",
-            &[&bytes],
-        ))
-    }
-}
+pub const EVIDENCE_CONTENT_DOMAIN: &str = "ARKHE/JULES/EVIDENCE_CONTENT/v1";
+pub const EVIDENCE_CHAIN_DOMAIN: &str = "ARKHE/JULES/EVIDENCE_CHAIN/v1";
 
 /// Cryptographically signed rejection receipt issued by the semantic safety-plane sidecar
 /// when a `WorkIntent` fails schema validation or semantic safety classification.
@@ -141,6 +99,58 @@ pub enum Evidence {
         approvals: Vec<SignerAttestation>,
     },
     SafetyClearance(SafetyClearance),
+}
+
+fn sort_json_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let sorted: std::collections::BTreeMap<String, serde_json::Value> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), sort_json_value(v)))
+                .collect();
+            serde_json::Value::Object(sorted.into_iter().collect())
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(sort_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+impl Evidence {
+    /// Deterministic canonical serialization for content-addressed evidence storage.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, ArkheError> {
+        let value = serde_json::to_value(self)?;
+        let sorted = sort_json_value(&value);
+        Ok(serde_json::to_vec(&sorted)?)
+    }
+
+    /// Deserializes an `Evidence` record from canonical bytes.
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ArkheError> {
+        Ok(serde_json::from_slice(bytes)?)
+    }
+
+    /// Domain-separated content hash over canonical evidence bytes.
+    pub fn content_hash(&self) -> Result<ContentHash, ArkheError> {
+        let bytes = self.canonical_bytes()?;
+        Ok(ContentHash::domain(EVIDENCE_CONTENT_DOMAIN, &[&bytes]))
+    }
+}
+
+/// Computes the cryptographic hash-chain link binding `(prev_chain_hash, lookup_key, content_hash)`.
+pub fn evidence_chain_hash(
+    prev_chain_hash: &ContentHash,
+    lookup_key: &ContentHash,
+    content_hash: &ContentHash,
+) -> ContentHash {
+    ContentHash::domain(
+        EVIDENCE_CHAIN_DOMAIN,
+        &[
+            prev_chain_hash.as_bytes(),
+            lookup_key.as_bytes(),
+            content_hash.as_bytes(),
+        ],
+    )
 }
 
 /// Canonical domain-separated signing payload for `Evidence::Verification`.
@@ -328,6 +338,25 @@ pub trait EvidenceStore: Send + Sync {
 impl<T: EvidenceStore + ?Sized> EvidenceStore for Arc<T> {
     fn get(&self, hash: &ContentHash) -> Option<Evidence> {
         (**self).get(hash)
+    }
+}
+
+/// Persists a typed `Evidence` record into a SQLite `ContentAddressedEvidenceStore`.
+pub fn put_evidence(
+    store: &ContentAddressedEvidenceStore,
+    lookup_key: ContentHash,
+    evidence: &Evidence,
+) -> Result<EvidenceReceipt, EvidenceStoreError> {
+    let bytes = evidence
+        .canonical_bytes()
+        .map_err(|err| EvidenceStoreError::Serialization(err.to_string()))?;
+    store.put_raw(lookup_key, &bytes)
+}
+
+impl EvidenceStore for ContentAddressedEvidenceStore {
+    fn get(&self, hash: &ContentHash) -> Option<Evidence> {
+        let bytes = self.get_raw(hash).ok()??;
+        Evidence::from_canonical_bytes(&bytes).ok()
     }
 }
 
@@ -521,6 +550,78 @@ mod tests {
         let valid = ContentHash::hash(b"model-weights-v2");
         registry.set_pinned_model_weights_hash(valid).unwrap();
         assert_eq!(registry.pinned_model_weights_hash(), valid);
+    }
+
+    #[test]
+    fn evidence_store_hash_chain_contract_detects_tampering_and_preserves_round_trip() {
+        let op_id = ContentHash::hash(b"contract-op-1");
+        let rec_hash_1 = ContentHash::hash(b"contract-rec-1");
+        let rec_hash_2 = ContentHash::hash(b"contract-rec-2");
+
+        let ev_approval = Evidence::Approval {
+            record_hash: rec_hash_1,
+            operation_id: op_id,
+            approvals: vec![SignerAttestation {
+                key_id: "approver-1".into(),
+                signature: vec![0xAA; 64],
+            }],
+        };
+        let ev_verification = Evidence::Verification {
+            record_hash: rec_hash_2,
+            operation_id: op_id,
+            verified: true,
+            signer_key_id: "verifier-1".into(),
+            signature: vec![0xBB; 64],
+        };
+
+        // 1. Canonical serialization and content hashing must be deterministic and round-trip.
+        let bytes_1 = ev_approval.canonical_bytes().unwrap();
+        let bytes_1_repeat = ev_approval.canonical_bytes().unwrap();
+        assert_eq!(bytes_1, bytes_1_repeat);
+        assert_eq!(
+            Evidence::from_canonical_bytes(&bytes_1)
+                .unwrap()
+                .canonical_bytes()
+                .unwrap(),
+            bytes_1
+        );
+
+        let content_1 = ev_approval.content_hash().unwrap();
+        let content_2 = ev_verification.content_hash().unwrap();
+        assert_ne!(content_1, content_2);
+
+        // 2. Hash-chain contract binds genesis -> link1 -> link2.
+        let link_1 = evidence_chain_hash(&ContentHash::ZERO, &rec_hash_1, &content_1);
+        let link_2 = evidence_chain_hash(&link_1, &rec_hash_2, &content_2);
+        assert_ne!(link_1, ContentHash::ZERO);
+        assert_ne!(link_2, link_1);
+
+        // Tampering with any payload byte or previous link must break downstream chain hashes.
+        let mut tampered_approval = ev_approval.clone();
+        if let Evidence::Approval { approvals, .. } = &mut tampered_approval {
+            approvals[0].signature[0] ^= 0x01;
+        }
+        let tampered_content_1 = tampered_approval.content_hash().unwrap();
+        assert_ne!(tampered_content_1, content_1);
+        let tampered_link_1 =
+            evidence_chain_hash(&ContentHash::ZERO, &rec_hash_1, &tampered_content_1);
+        let tampered_link_2 = evidence_chain_hash(&tampered_link_1, &rec_hash_2, &content_2);
+        assert_ne!(tampered_link_1, link_1);
+        assert_ne!(tampered_link_2, link_2);
+
+        // 3. EvidenceStore lookup contract preserves exact evidence payloads.
+        let store = InMemoryEvidenceStore::new();
+        store.insert(rec_hash_1, ev_approval.clone());
+        store.insert(rec_hash_2, ev_verification.clone());
+        assert_eq!(
+            store.get(&rec_hash_1).unwrap().canonical_bytes().unwrap(),
+            bytes_1
+        );
+        assert_eq!(
+            store.get(&rec_hash_2).unwrap().canonical_bytes().unwrap(),
+            ev_verification.canonical_bytes().unwrap()
+        );
+        assert!(store.get(&ContentHash::hash(b"missing")).is_none());
     }
 
     #[test]

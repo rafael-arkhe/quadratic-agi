@@ -526,7 +526,6 @@ class OnChainReceipt:
         return {
             "schema_version": "agi-n1-receipt-v1",
             "approved": self.approved,
-            "signature_valid": self.signature_valid,
             "decision_code": self.decision_code,
             "decision_label": self.decision_label,
             "receipt_hash": self.receipt_hash,
@@ -553,6 +552,7 @@ class OnChainReceipt:
             "action_type": self.action_type,
             "signing_digest": self.signing_digest,
             "signature": self.signature,
+            "signature_valid": self.signature_valid,
         }
 
     @classmethod

@@ -49,8 +49,6 @@ class ReasonCodes:
     REJECTED_RATE_LIMIT: bytes = _keccak_str("REJECTED_RATE_LIMIT")
     REJECTED_POLICY_VIOLATION: bytes = _keccak_str("REJECTED_POLICY_VIOLATION")
     REJECTED_MODEL_NOT_ALLOWED: bytes = _keccak_str("REJECTED_MODEL_NOT_ALLOWED")
-    REJECTED_CIRCUIT_BREAKER: bytes = _keccak_str("REJECTED_CIRCUIT_BREAKER")
-    REJECTED_INDETERMINATE: bytes = _keccak_str("REJECTED_INDETERMINATE")
     REJECTED_UNSUPPORTED_SIGNATURE_SCHEME: bytes = _keccak_str(
         "REJECTED_UNSUPPORTED_SIGNATURE_SCHEME"
     )
@@ -58,6 +56,15 @@ class ReasonCodes:
     REJECTED_HIGH_S_SIGNATURE: bytes = _keccak_str("REJECTED_HIGH_S_SIGNATURE")
     REJECTED_REPLAY_NONCE: bytes = _keccak_str("REJECTED_REPLAY_NONCE")
     REJECTED_UNKNOWN_MODEL: bytes = _keccak_str("REJECTED_UNKNOWN_MODEL")
+
+    # Códigos Stage 3 (SafetyPlane + AegisPolicyRegistry + AGI-N1 fail-closed)
+    REJECTED_CIRCUIT_BREAKER: bytes = _keccak_str("REJECTED_CIRCUIT_BREAKER")
+    REJECTED_UNKNOWN_POLICY: bytes = _keccak_str("REJECTED_UNKNOWN_POLICY")
+    REJECTED_POLICY_EXPIRED: bytes = _keccak_str("REJECTED_POLICY_EXPIRED")
+    REJECTED_POLICY_REVOKED: bytes = _keccak_str("REJECTED_POLICY_REVOKED")
+    REJECTED_POLICY_MODEL_MISMATCH: bytes = _keccak_str("REJECTED_POLICY_MODEL_MISMATCH")
+    REJECTED_INSUFFICIENT_EVIDENCE: bytes = _keccak_str("REJECTED_INSUFFICIENT_EVIDENCE")
+    REJECTED_INDETERMINATE: bytes = _keccak_str("REJECTED_INDETERMINATE")
     REJECTED_UNPINNED_SKILL: bytes = _keccak_str("REJECTED_UNPINNED_SKILL")
     REJECTED_REVOKED_SKILL: bytes = _keccak_str("REJECTED_REVOKED_SKILL")
     REJECTED_SKILL_HASH_MISMATCH: bytes = _keccak_str("REJECTED_SKILL_HASH_MISMATCH")
@@ -108,7 +115,7 @@ def decode_reason_code(reason_code: bytes | str) -> str:
     return f"UNKNOWN(0x{raw.hex()})"
 
 
-DEFAULT_GATE_VERSION: bytes = _keccak_str("agievm-stage3-v1.0.0")
+DEFAULT_GATE_VERSION: bytes = _keccak_str("agievm-stage3-v1.5.0")
 DEFAULT_POLICY_ID: bytes = _keccak_str("policy-stage3-default")
 DEFAULT_MODEL_ID: bytes = _keccak_str("chatevm-mock-v0")
 

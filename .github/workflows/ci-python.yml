@@ -131,6 +131,23 @@ jobs:
         if: matrix.name == 'agi-core-copilot'
         run: python3 scripts/verify_proposal_receipt.py --help
 
+  verify-receipt-and-abi-drift:
+    name: Unified Receipt Verifier & ABI Drift Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Install pytest
+        run: python -m pip install --no-cache-dir pytest
+      - name: Run unified receipt verifier tests
+        run: pytest tests/test_verify_receipt.py -v
+      - name: Check agievm-abi-v1 manifest drift
+        run: python3 scripts/check_agievm_abi_drift.py
   test-relayer:
     name: Python (arkhe-juno-relayer)
     runs-on: ubuntu-latest
@@ -171,7 +188,7 @@ jobs:
   agi-n1-copilot-verifier:
     name: Python (AGI-N1 Copilot & External Verifier)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -276,8 +293,25 @@ jobs:
           python -m pip install --no-cache-dir pytest
           python -m pip install --no-cache-dir -e packages/agi-core
 
-      - name: Run AGI-N1 real Anvil integration and parity tests
+      - name: Run AGI-N1 real Anvil integration and parity tests without silent skips
         env:
           ARKHE_CHAIN_DIR: ${{ github.workspace }}/.arkhe-chain
         run: |
-          python -m pytest tests/test_copilot_path.py tests/test_action_gate_contract_parity.py -m anvil_integration -v
+          set -euo pipefail
+          python -m pytest tests/test_copilot_path.py tests/test_action_gate_contract_parity.py -m anvil_integration -v -rs --junitxml=/tmp/anvil-integration.xml
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          root = ET.fromstring(Path("/tmp/anvil-integration.xml").read_text(encoding="utf-8"))
+          suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+          total = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          if total == 0:
+              raise SystemExit("Falha fail-closed: nenhum teste @pytest.mark.anvil_integration foi executado.")
+          if skipped > 0:
+              raise SystemExit(
+                  f"Falha fail-closed: {skipped} de {total} testes @pytest.mark.anvil_integration foram pulados."
+              )
+          print(f"ok: {total} testes @pytest.mark.anvil_integration executados sem skips em Anvil real.")
+          PY

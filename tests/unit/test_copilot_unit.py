@@ -17,6 +17,8 @@ import pytest
 from agi_core.copilot.mock_backend import DEFAULT_MODEL_VERSION, MockCopilotBackend
 from agi_core.copilot.propose import (
     ActionGateCopilotClient,
+    build_default_compliance_context,
+    encode_compute_signing_digest_calldata,
     encode_proposal_tuple,
     encode_tuple,
     load_action_gate_abi,
@@ -192,6 +194,7 @@ def test_unit_client_fail_closed_routing_and_14_field_receipt(unit_double_rpc: s
     assert approved.receipt.approved is True
     assert approved.receipt.signature_valid is True
     assert approved.receipt.to_dict()["signature_valid"] is True
+    assert OnChainReceipt.from_dict(approved.receipt.to_dict()).signature_valid is True
     assert approved.receipt.decision_code == REASON_APPROVED
     assert approved.receipt.model_version == DEFAULT_MODEL_VERSION
     assert approved.receipt.pii_commitment != ZERO_BYTES32
@@ -221,6 +224,7 @@ def test_unit_unreachable_rpc_fails_closed_indeterminate() -> None:
     outcome = client.propose_and_deliver(backend.generate_proposal("approved"))
     assert outcome.receipt.approved is False
     assert outcome.receipt.signature_valid is False
+    assert outcome.receipt.to_dict()["signature_valid"] is False
     assert outcome.receipt.decision_code == REASON_REJECTED_INDETERMINATE
     assert outcome.forwarded_to_attendant is False
     assert outcome.human_decision is None
@@ -302,6 +306,33 @@ def test_unit_client_rejects_abi_arity_mismatch_before_eth_call(tmp_path: Path) 
         client.submit_proposal(backend.generate_proposal("approved"))
 
 
+def test_unit_compute_signing_digest_calldata_encodes_proposal_and_compliance() -> None:
+    signer_addr = private_key_to_address(UNIT_TEST_PK)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=33)
+    proposal = backend.generate_proposal("approved")
+    compliance = build_default_compliance_context(proposal)
+    abi_bundle = load_action_gate_abi()
+    selector = abi_bundle["selectors"]["computeSigningDigest"]
+
+    calldata_hex = encode_compute_signing_digest_calldata(
+        proposal, compliance, selector, nonce=1, abi_bundle=abi_bundle
+    )
+    calldata = bytes.fromhex(calldata_hex[2:])
+    assert calldata[:4] == selector
+    body = calldata[4:]
+    # Cabeçalho ABI: 1 offset de Proposal + 7 palavras estáticas de ComplianceContext = 8 * 32 bytes.
+    assert len(body) >= 8 * 32
+    prop_offset = int.from_bytes(body[:32], "big")
+    assert prop_offset == 8 * 32
+    assert "0x" + body[32:64].hex() == compliance.consent_scope
+    assert "0x" + body[64:96].hex() == compliance.pii_commitment
+    assert "0x" + body[96:128].hex() == compliance.regulatory_trail_hash
+    assert (int.from_bytes(body[128:160], "big") != 0) is compliance.pii_exposed
+    assert (int.from_bytes(body[160:192], "big") != 0) is compliance.pii_sanitized
+    assert (int.from_bytes(body[192:224], "big") != 0) is compliance.decree13135_human_oversight
+    assert (int.from_bytes(body[224:256], "big") != 0) is compliance.lgpd_anonymization_opinion
+
+
 def test_unit_anvil_double_rejects_compute_signing_digest_without_compliance_context() -> None:
     """Dublê estrito rejeita calldata de 1 argumento (apenas Proposal) para computeSigningDigest."""
     from tests.unit.fakes.anvil_double import LocalAnvilActionGateNode
@@ -312,7 +343,7 @@ def test_unit_anvil_double_rejects_compute_signing_digest_without_compliance_con
     legacy_one_arg_body = encode_tuple([(True, encode_proposal_tuple(proposal, nonce=1))])
     legacy_calldata = "0x" + (node.compute_digest_selector + legacy_one_arg_body).hex()
 
-    with pytest.raises(ValueError, match="computeSigningDigest"):
+    with pytest.raises(ValueError, match="tupla única rejeitada"):
         node.handle_rpc("eth_call", [{"to": GATE_ADDRESS, "data": legacy_calldata}, "latest"])
 
 

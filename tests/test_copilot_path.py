@@ -484,7 +484,7 @@ def test_lgpd_decreto_13135_blocks_plaintext_pii_and_mutable_aliases() -> None:
 def test_isolated_verifier_validates_and_rejects_tampering(
     real_anvil_env: RealAnvilEnvironment, tmp_path: Path
 ) -> None:
-    """Executa `scripts/verify_proposal_receipt.py` em processo isolado sobre `OnChainReceipt.to_dict()` real no Anvil."""
+    """Executa `scripts/verify_proposal_receipt.py` em processo isolado sobre `OnChainReceipt.to_dict()` em Anvil real."""
     signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=303)
     client = ActionGateCopilotClient(
@@ -499,6 +499,7 @@ def test_isolated_verifier_validates_and_rejects_tampering(
     assert approved_outcome.receipt.signature_valid is True
     assert veto_outcome.receipt.approved is False
     assert veto_outcome.receipt.signature_valid is True
+    assert veto_outcome.receipt.decision_code == REASON_REJECTED_COMPLIANCE_VIOLATION
 
     approved_receipt = approved_outcome.receipt.to_dict()
     veto_receipt = veto_outcome.receipt.to_dict()
@@ -531,6 +532,7 @@ def test_isolated_verifier_validates_and_rejects_tampering(
         ("bad_model_id", {"model_id": "0x" + ("bb" * 32)}),
         ("bad_risk", {"risk_score": int(approved_receipt["risk_score"]) + 1}),
         ("bad_decision", {"approved": False}),
+        ("bad_signature_valid", {"signature_valid": False}),
         ("bad_tx", {"tx_hash": "0x" + ("22" * 32)}),
         ("bad_pii_commitment", {"pii_commitment": "0x" + ("33" * 32)}),
         ("bad_pinned_model_id", {"pinned_model_id": "0x" + ("44" * 32)}),
@@ -650,10 +652,11 @@ def test_m5_metrics_latency_rejection_and_acceptance_rate(
     assert 0.0 < rejection_rate < 0.50, f"taxa de rejeição fora de (0%, 50%): {report}"
     assert acceptance_rate > 0.50, f"acceptance_rate <= 0.5: {report}"
 
-    # Valida um recibo aprovado canônico (`OnChainReceipt.to_dict()`) com o verificador isolado.
-    facade_sample = approved[0].receipt.to_dict()
+    # Valida um recibo aprovado canônico gerado por `ActionGateCopilotClient` com o verificador isolado.
     sample_receipt = tmp_path / "m5_sample_receipt.json"
-    sample_receipt.write_text(json.dumps(facade_sample, indent=2, sort_keys=True), encoding="utf-8")
+    sample_receipt.write_text(
+        json.dumps(approved[0].receipt.to_dict(), indent=2, sort_keys=True), encoding="utf-8"
+    )
     verify_proc = subprocess.run(
         [
             sys.executable,

@@ -1,0 +1,10 @@
+{
+  "schema_version": "humanoid-spec-lock/v1",
+  "spec_version": "1.0.0",
+  "canonical_repository": "rafael-arkhe/arkhe-chain",
+  "canonical_document_path": "docs/humanoid/architecture-spec-v1.md",
+  "canonical_manifest_path": "docs/humanoid/humanoid-invariants-v1.json",
+  "document_sha256": "0c2f72ba8ab0a2bb4f6411d735a837280119d3f0c56f0cc54bbebd6bf39cc06d",
+  "aae_section_range": "L173-L183",
+  "aae_section_sha256": "a17bf900dbc3fa55be150254188b6d78f33a3043658f47ffb3bd9a04d81c7cc0"
+}

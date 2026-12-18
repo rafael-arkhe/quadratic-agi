@@ -3,7 +3,7 @@ use crate::{
     SidecarEvalRequest, SidecarEvalResponse, SidecarIpcRequest, DEFAULT_MAX_CONCURRENT_EVALS,
 };
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
-use arkhe_jules_core::{ContentHash, WorkIntent, MAX_IPC_FRAME_BYTES};
+use arkhe_jules_core::{ContentHash, GatePhase, WorkIntent, MAX_IPC_FRAME_BYTES};
 use arkhe_jules_kernel::{ContainmentRejection, SafetyClearance};
 use arkhe_safety_protocol::{decode_json_line, encode_json_line};
 use arkhe_supervisor::{serve_unix_ipc_with_lifecycle, ShutdownToken, UnixIpcLifecycleReport};
@@ -356,10 +356,12 @@ impl UnixSafetyPlaneClient {
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
+        phase: GatePhase,
     ) -> Result<SidecarEvalResponse, SidecarError> {
         let req = SidecarEvalRequest {
             intent: intent.clone(),
             policy_digest: *policy_digest,
+            phase,
             authority_token: None,
             required_capability: None,
             requested_stage: None,
@@ -390,9 +392,10 @@ impl AsyncSafetyPlane for UnixSafetyPlaneClient {
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
+        phase: GatePhase,
     ) -> Result<SafetyClearance, ContainmentRejection> {
         let resp = self
-            .evaluate_raw(intent, policy_digest)
+            .evaluate_raw(intent, policy_digest, phase)
             .await
             .map_err(|e| ContainmentRejection::SafetyPlaneUnavailable(e.to_string()))?;
         match resp {

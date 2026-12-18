@@ -2,7 +2,9 @@
 """Gerador de relatório de conformidade secundária `ContainmentGateSecondary` (`CG-3`, `CG-7`)
 para `rafael-arkhe/quadratic-agi`.
 
-Executa a suíte de contenção de `arkhe-jules-kernel` (`containment_tests`) no `HEAD` exato
+Valida `docs/humanoid/spec.lock.json` em modo fail-closed contra o digest canônico de
+`rafael-arkhe/arkhe-chain/docs/humanoid/architecture-spec-v1.md`, executa a suíte de contenção
+de `arkhe-jules-kernel` (`containment_tests`) no `HEAD` exato com `--manifest-path Cargo.toml`
 e emite `containment_secondary_conformance_report.json` (`humanoid-conformance-report/v1`)
 pronto para assinatura keyless via GitHub Actions OIDC + Sigstore (`actions/attest`).
 """
@@ -16,14 +18,22 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "rafael-arkhe/quadratic-agi"
-SPEC_DOCUMENT_PATH = "rafael-arkhe/arkhe-chain/docs/humanoid/architecture-spec-v1.md"
+DEFAULT_MANIFEST_PATH = "Cargo.toml"
+DEFAULT_SPEC_LOCK_PATH = "docs/humanoid/spec.lock.json"
+CANONICAL_SPEC_REPOSITORY = "rafael-arkhe/arkhe-chain"
+CANONICAL_SPEC_DOCUMENT_PATH = "docs/humanoid/architecture-spec-v1.md"
+EXPECTED_SPEC_LOCK_SCHEMA = "humanoid-spec-lock/v1"
+EXPECTED_DOCUMENT_SHA256 = "0c2f72ba8ab0a2bb4f6411d735a837280119d3f0c56f0cc54bbebd6bf39cc06d"
+EXPECTED_AAE_SECTION_SHA256 = "a17bf900dbc3fa55be150254188b6d78f33a3043658f47ffb3bd9a04d81c7cc0"
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def utc_now_iso() -> str:
@@ -46,6 +56,52 @@ def resolve_git_head_sha(repo_root: Path = REPO_ROOT) -> str:
     if not HEX40_RE.match(sha):
         raise RuntimeError(f"git rev-parse HEAD retornou SHA inválido: {sha!r}")
     return sha
+
+
+def load_and_verify_spec_lock(
+    spec_lock_path: Path,
+    *,
+    expected_document_sha256: str = EXPECTED_DOCUMENT_SHA256,
+    expected_aae_section_sha256: str = EXPECTED_AAE_SECTION_SHA256,
+) -> dict[str, Any]:
+    """Valida `docs/humanoid/spec.lock.json` em modo fail-closed."""
+    if not spec_lock_path.is_file():
+        raise RuntimeError(f"FAIL_CLOSED: spec.lock.json ausente: {spec_lock_path}")
+    try:
+        lock = json.loads(spec_lock_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"FAIL_CLOSED: spec.lock.json ilegível ou inválido: {exc}") from exc
+
+    if not isinstance(lock, dict):
+        raise RuntimeError("FAIL_CLOSED: spec.lock.json deve ser objeto JSON")
+    if lock.get("schema_version") != EXPECTED_SPEC_LOCK_SCHEMA:
+        raise RuntimeError(
+            f"FAIL_CLOSED: schema_version inválido em spec.lock.json: {lock.get('schema_version')!r}"
+        )
+    if lock.get("canonical_repository") != CANONICAL_SPEC_REPOSITORY:
+        raise RuntimeError(
+            f"FAIL_CLOSED: canonical_repository inválido: {lock.get('canonical_repository')!r}"
+        )
+    if lock.get("canonical_document_path") != CANONICAL_SPEC_DOCUMENT_PATH:
+        raise RuntimeError(
+            f"FAIL_CLOSED: canonical_document_path inválido: {lock.get('canonical_document_path')!r}"
+        )
+
+    doc_sha = lock.get("document_sha256")
+    aae_sha = lock.get("aae_section_sha256")
+    if not isinstance(doc_sha, str) or not HEX64_RE.match(doc_sha):
+        raise RuntimeError(f"FAIL_CLOSED: document_sha256 inválido em spec.lock.json: {doc_sha!r}")
+    if not isinstance(aae_sha, str) or not HEX64_RE.match(aae_sha):
+        raise RuntimeError(f"FAIL_CLOSED: aae_section_sha256 inválido em spec.lock.json: {aae_sha!r}")
+    if doc_sha != expected_document_sha256:
+        raise RuntimeError(
+            f"FAIL_CLOSED: divergência em document_sha256 (lock={doc_sha}, esperado={expected_document_sha256})"
+        )
+    if aae_sha != expected_aae_section_sha256:
+        raise RuntimeError(
+            f"FAIL_CLOSED: divergência em aae_section_sha256 (lock={aae_sha}, esperado={expected_aae_section_sha256})"
+        )
+    return lock
 
 
 def collect_runner_environment() -> dict[str, Any]:
@@ -79,14 +135,21 @@ def build_containment_secondary_report(
     commit_sha: str,
     generated_at_utc: str,
     repo_root: Path = REPO_ROOT,
+    manifest_path: str = DEFAULT_MANIFEST_PATH,
+    spec_lock_path: str | Path = DEFAULT_SPEC_LOCK_PATH,
 ) -> dict[str, Any]:
-    """Executa testes de contenção em `arkhe-jules-kernel` e emite `CG-3` e `CG-7`."""
+    """Valida spec.lock.json, executa testes de contenção em `arkhe-jules-kernel` e emite `CG-3` e `CG-7`."""
+    resolved_lock = Path(spec_lock_path)
+    if not resolved_lock.is_absolute():
+        resolved_lock = repo_root / resolved_lock
+    spec_lock = load_and_verify_spec_lock(resolved_lock)
+
     cargo = shutil.which("cargo")
     cmd = [
         cargo or "cargo",
         "test",
         "--manifest-path",
-        "Cargo.toml",
+        manifest_path,
         "-p",
         "arkhe-jules-kernel",
         "--test",
@@ -128,7 +191,7 @@ def build_containment_secondary_report(
             "wave": 1,
             "evidence": {
                 "files": primary_files,
-                "command": "cargo test --manifest-path Cargo.toml -p arkhe-jules-kernel --test containment_tests -- --nocapture",
+                "command": f"cargo test --manifest-path {manifest_path} -p arkhe-jules-kernel --test containment_tests -- --nocapture",
                 "output_excerpt": output[-400:],
             },
         }
@@ -150,8 +213,12 @@ def build_containment_secondary_report(
             "primary_files": primary_files,
         },
         "specification": {
-            "document_path": SPEC_DOCUMENT_PATH,
-            "document_status": "CANONICAL_EXTERNAL_REF",
+            "canonical_repository": spec_lock["canonical_repository"],
+            "document_path": spec_lock["canonical_document_path"],
+            "spec_lock_path": str(spec_lock_path),
+            "document_sha256": spec_lock["document_sha256"],
+            "aae_section_sha256": spec_lock["aae_section_sha256"],
+            "document_status": "LOCK_VERIFIED",
             "invariant_range": "CG-3,CG-7",
         },
         "overall_status": "PASS" if passed == len(invariants) else "FAIL",
@@ -169,11 +236,23 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--manifest-path", default=DEFAULT_MANIFEST_PATH)
+    parser.add_argument("--spec-lock", default=DEFAULT_SPEC_LOCK_PATH)
     args = parser.parse_args(argv)
 
     commit_sha = resolve_git_head_sha(REPO_ROOT)
     generated_at = utc_now_iso()
-    report = build_containment_secondary_report(commit_sha, generated_at, REPO_ROOT)
+    try:
+        report = build_containment_secondary_report(
+            commit_sha,
+            generated_at,
+            REPO_ROOT,
+            manifest_path=args.manifest_path,
+            spec_lock_path=args.spec_lock,
+        )
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     out_file = args.output_dir / "containment_secondary_conformance_report.json"

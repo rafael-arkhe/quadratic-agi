@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 arkhe-evidence-client = { path = "../arkhe-evidence-client" }
-arkhe-observability = { path = "../arkhe-observability" }
+arkhe-observability = { workspace = true }
 blake3.workspace = true
 ed25519-dalek.workspace = true
 fips204.workspace = true

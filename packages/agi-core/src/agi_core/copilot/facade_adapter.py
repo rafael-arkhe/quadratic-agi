@@ -479,14 +479,13 @@ def facade_decision_to_onchain_receipt(
     approved = (
         bool(decoded["approved"]) and decision_code == REASON_APPROVED and safety_decision.approved
     )
-    invalid_signature_codes = {
+    signature_valid = decision_code not in {
+        REASON_REJECTED_INVALID_SIGNATURE,
         REASON_REJECTED_UNAUTHORIZED_SIGNER,
         REASON_REJECTED_REPLAY_NONCE,
         REASON_REJECTED_UNSUPPORTED_SIGNATURE_SCHEME,
-        REASON_REJECTED_INVALID_SIGNATURE,
         REASON_REJECTED_INDETERMINATE,
     }
-    signature_valid = decision_code not in invalid_signature_codes
     return OnChainReceipt(
         approved=approved,
         decision_code=decision_code,
