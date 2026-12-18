@@ -5,8 +5,8 @@ use arkhe_jules_core::{ContentHash, DaemonResponse, DEFAULT_DAEMON_SOCKET_PATH};
 use arkhe_jules_daemon::{
     bind_restricted_unix_listener, check_daemon_health, run_unix_server_with_shutdown,
     shutdown_signal, AsyncSqliteJournal, DaemonService, HttpKmsSigner, JulesSessionExecutor,
-    KmsTlsConfig, PeerAuthPolicy, UnixSafetyPlaneClient, DEFAULT_SAFETY_PLANE_TIMEOUT,
-    DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+    KmsTlsConfig, L10QuarantineGuard, PeerAuthPolicy, UnixSafetyPlaneClient,
+    DEFAULT_SAFETY_PLANE_TIMEOUT, DEFAULT_SHUTDOWN_TIMEOUT_SECS,
 };
 use arkhe_jules_kernel::TrustRootManifest;
 use arkhe_jules_router::ReviewPolicy;
@@ -76,6 +76,15 @@ struct DaemonCli {
     /// Permite autoaceitação quando a política e todos os testes aprovarem.
     #[arg(long, default_value_t = false)]
     auto_accept: bool,
+    /// Caminho opcional do log NDJSON durável de auditoria correlacionada L10 (`ARKHE_CORRELATED_AUDIT_PATH`).
+    #[arg(long)]
+    l10_correlated_audit_path: Option<PathBuf>,
+    /// Chaves públicas Ed25519 (CSV hex) autorizadas a emitir `NetworkQuarantineOrder` L10 (`ARKHE_TRUSTED_QUARANTINE_KEYS_HEX`).
+    #[arg(long)]
+    l10_trusted_quarantine_keys_hex: Option<String>,
+    /// Chave privada Ed25519 (hex) usada pelo daemon para assinar `QuarantineAck` e `CorrelatedAuditRecord` (`ARKHE_L10_SIGNING_KEY_HEX`).
+    #[arg(long)]
+    l10_signing_key_hex: Option<String>,
 }
 
 fn require_arg_or_env(arg: Option<String>, env_var: &str) -> Result<String> {
@@ -316,6 +325,15 @@ async fn main() -> Result<()> {
             max_diff_digest_allowed_to_autaccept: true,
             ..ReviewPolicy::default()
         });
+    }
+    if let Some(l10_guard) = L10QuarantineGuard::from_env(
+        cli.l10_correlated_audit_path,
+        cli.l10_trusted_quarantine_keys_hex,
+        cli.l10_signing_key_hex,
+    )
+    .map_err(anyhow::Error::msg)?
+    {
+        service = service.with_l10_quarantine(l10_guard);
     }
     let service = Arc::new(service);
 

@@ -1495,6 +1495,32 @@ impl DaemonService {
             };
         }
 
+        if let Some(q) = &self.l10_quarantine {
+            let corr_id = req.idempotency_key.as_deref().unwrap_or(req.repo.as_str());
+            let intent_digest =
+                blake3::hash(format!("{}:{}:{}", req.repo, req.branch, req.prompt).as_bytes());
+            if let Err(err) =
+                q.check_dispatch_allowed("run_session", corr_id, intent_digest.as_bytes())
+            {
+                return DaemonResponse::Error {
+                    code: "network_quarantined".into(),
+                    message: err.to_string(),
+                };
+            }
+            if let Err(err) = q.record_dispatch_audit(
+                "run_session_admitted",
+                corr_id,
+                intent_digest.as_bytes(),
+                "",
+                &format!("repo={} branch={}", req.repo, req.branch),
+            ) {
+                return DaemonResponse::Error {
+                    code: "audit_sink_failed".into(),
+                    message: err.to_string(),
+                };
+            }
+        }
+
         if let Some(ref key) = req.idempotency_key {
             if key.trim().is_empty() {
                 return DaemonResponse::Error {
@@ -2433,6 +2459,17 @@ impl DaemonService {
             }
         };
         let op_id = ContentHash(op_bytes);
+
+        if let Some(q) = &self.l10_quarantine {
+            if let Err(err) =
+                q.check_dispatch_allowed("promote", req.operation_id.trim(), &op_bytes)
+            {
+                return DaemonResponse::Error {
+                    code: "network_quarantined".into(),
+                    message: err.to_string(),
+                };
+            }
+        }
 
         if req.approvals.is_empty() {
             return DaemonResponse::Error {
