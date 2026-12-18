@@ -26,7 +26,10 @@ use arkhe_jules_safety_sidecar::{
     SafetyEpochLeaseVerifier, SafetyPlaneSidecar, SharedMemoryLeaseBus, SidecarEvalRequest,
     SidecarEvalResponse, DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
 };
-use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
+use arkhe_jules_verifier::{
+    DiffVerifier, SandboxVerificationRunner, SandboxVerifierConfig, VerificationRequest,
+    VerifierError,
+};
 use arkhe_jules_worker::{
     JulesTestResult, SignedDigest, WorkerSigner, WorkerSignerError, JULES_MODULE_ID,
 };
@@ -5127,4 +5130,612 @@ async fn dispatch_halts_fail_closed_on_shadow_divergence_before_create_session()
 
     let sqlite_err = SqliteJournal::open(&env_err.journal_path).unwrap();
     assert_eq!(sqlite_err.get_status(&op_id).unwrap(), Some(Status::Failed));
+}
+
+struct ChildProcessGuard {
+    child: Option<std::process::Child>,
+}
+
+impl ChildProcessGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self { child: Some(child) }
+    }
+}
+
+impl Drop for ChildProcessGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+struct FixedDiffSessionExecutor {
+    diff: String,
+    verifier_key: SigningKey,
+}
+
+#[async_trait]
+impl SessionExecutor for FixedDiffSessionExecutor {
+    async fn create_session(
+        &self,
+        _permit: &DispatchPermit,
+        _prompt: &str,
+        _repo: &str,
+        _branch: &str,
+    ) -> Result<CreatedSession, SessionExecutionError> {
+        Ok(CreatedSession {
+            session_name: "sessions/sandbox-e2e-1".into(),
+            session_url: Some("https://jules.example/sessions/sandbox-e2e-1".into()),
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        session_name: &str,
+    ) -> Result<ExecutedSession, SessionExecutionError> {
+        let quote = signed_attestation_quote_json(
+            session_name,
+            &self.diff,
+            &self.verifier_key,
+            VERIFIER_ID,
+            Timestamp::now(),
+        );
+        Ok(ExecutedSession {
+            session_name: session_name.to_string(),
+            plan: serde_json::json!({"plan": "apply verified patch"}),
+            diff: self.diff.clone(),
+            diff_source: "sandbox-test".into(),
+            tests: vec![JulesTestResult {
+                command: "grep -q patched hello.txt".into(),
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+            }],
+            vm_attestation: Some(quote),
+            completed_at: Timestamp::now(),
+        })
+    }
+
+    async fn poll_session(
+        &self,
+        session_name: &str,
+    ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        Ok(RemoteSessionStatus::Completed(
+            self.wait_for_completion(session_name).await?,
+        ))
+    }
+}
+
+fn init_temp_git_repo_for_daemon(base_dir: &std::path::Path) -> PathBuf {
+    let repo_dir = base_dir.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "test@arkhe.local"],
+        vec!["config", "user.name", "Arkhe Test"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(repo_dir.join("hello.txt"), "hello\n").unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["add", "hello.txt"])
+        .current_dir(&repo_dir)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(&repo_dir)
+        .status()
+        .unwrap()
+        .success());
+    repo_dir
+}
+
+#[tokio::test]
+async fn daemon_binary_fails_closed_without_verifier_config_and_starts_with_valid_verifier() {
+    let env = TestEnv::new("binary-verifier-startup");
+    let work_dir = std::env::temp_dir().join(format!(
+        "arkhe-daemon-bin-verifier-{}-{}",
+        std::process::id(),
+        Timestamp::now().0
+    ));
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let repo_dir = init_temp_git_repo_for_daemon(&work_dir);
+    let manifest_path = work_dir.join("trust-root-manifest.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&env.manifest).unwrap(),
+    )
+    .unwrap();
+    let root_pubkey_hex = hex::encode(env.root_signing_key.verifying_key().as_bytes());
+    let worker_vk_hex = hex::encode(env.worker_kms.key.verifying_key().as_bytes());
+
+    // Generate ephemeral CA + leaf server TLS certificate for localhost HTTPS KMS stub
+    // (rustls-webpki rejects CA certs used directly as end-entity certificates).
+    let ca_cert_path = work_dir.join("kms-ca-cert.pem");
+    let ca_key_path = work_dir.join("kms-ca-key.pem");
+    let server_key_path = work_dir.join("kms-server-key.pem");
+    let server_csr_path = work_dir.join("kms-server.csr");
+    let server_cert_path = work_dir.join("kms-server-cert.pem");
+    let server_ext_path = work_dir.join("kms-server-ext.cnf");
+    std::fs::write(
+        &server_ext_path,
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n",
+    )
+    .unwrap();
+    assert!(std::process::Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            ca_key_path.to_str().unwrap(),
+            "-out",
+            ca_cert_path.to_str().unwrap(),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=Arkhe Test KMS CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("openssl")
+        .args([
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            server_key_path.to_str().unwrap(),
+            "-out",
+            server_csr_path.to_str().unwrap(),
+            "-nodes",
+            "-subj",
+            "/CN=127.0.0.1",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("openssl")
+        .args([
+            "x509",
+            "-req",
+            "-in",
+            server_csr_path.to_str().unwrap(),
+            "-CA",
+            ca_cert_path.to_str().unwrap(),
+            "-CAkey",
+            ca_key_path.to_str().unwrap(),
+            "-CAcreateserial",
+            "-out",
+            server_cert_path.to_str().unwrap(),
+            "-days",
+            "1",
+            "-extfile",
+            server_ext_path.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success());
+    let cert_path = ca_cert_path;
+
+    let kms_script = work_dir.join("kms_stub.py");
+    std::fs::write(
+        &kms_script,
+        r#"import http.server, json, ssl, sys
+cert, key, vk_hex = sys.argv[1], sys.argv[2], sys.argv[3]
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"verifying_key_hex": vk_hex}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(certfile=cert, keyfile=key)
+httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+print(httpd.server_address[1], flush=True)
+httpd.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    let mut kms_child = std::process::Command::new("python3")
+        .arg(&kms_script)
+        .arg(&server_cert_path)
+        .arg(&server_key_path)
+        .arg(&worker_vk_hex)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut port_line = String::new();
+    {
+        use std::io::BufRead;
+        let stdout = kms_child.stdout.as_mut().unwrap();
+        std::io::BufReader::new(stdout)
+            .read_line(&mut port_line)
+            .unwrap();
+    }
+    let kms_port: u16 = port_line.trim().parse().expect("valid ephemeral KMS port");
+    let _kms_guard = ChildProcessGuard::new(kms_child);
+    let kms_endpoint = format!("https://127.0.0.1:{kms_port}");
+
+    let bin = env!("CARGO_BIN_EXE_arkhe-jules-daemon");
+
+    // 1. Missing --verifier-config / --verifier-signing-key-path must fail closed.
+    let missing_out = tokio::process::Command::new(bin)
+        .env("JULES_API_KEY", "test-api-key")
+        .env_remove("ARKHE_VERIFIER_CONFIG")
+        .env_remove("ARKHE_VERIFIER_SIGNING_KEY_PATH")
+        .arg("--socket")
+        .arg(&env.socket_path)
+        .arg("--journal-path")
+        .arg(&env.journal_path)
+        .arg("--trust-root-manifest")
+        .arg(&manifest_path)
+        .arg("--root-pubkey-hex")
+        .arg(&root_pubkey_hex)
+        .arg("--kms-endpoint")
+        .arg(&kms_endpoint)
+        .arg("--kms-key-version")
+        .arg(KMS_KEY_VERSION)
+        .arg("--kms-ca-cert")
+        .arg(&cert_path)
+        .arg("--safety-plane-socket")
+        .arg(&env.safety_plane_socket_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !missing_out.status.success(),
+        "daemon binary must fail closed when verifier config is omitted"
+    );
+    let missing_stderr = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        missing_stderr.contains("ARKHE_VERIFIER_CONFIG"),
+        "expected ARKHE_VERIFIER_CONFIG hint in stderr, got: {missing_stderr}"
+    );
+
+    // Prepare valid SandboxVerifierConfig JSON.
+    let mut repo_sources = HashMap::new();
+    repo_sources.insert("owner/demo".into(), repo_dir.to_string_lossy().into_owned());
+    let verifier_cfg = SandboxVerifierConfig {
+        signer_key_id: VERIFIER_ID.into(),
+        repo_sources,
+        allowed_commands: vec![vec![
+            "grep".into(),
+            "-q".into(),
+            "patched".into(),
+            "hello.txt".into(),
+        ]],
+        ..SandboxVerifierConfig::default()
+    };
+    let verifier_cfg_path = work_dir.join("verifier-config.json");
+    std::fs::write(
+        &verifier_cfg_path,
+        serde_json::to_string_pretty(&verifier_cfg).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Unix world-readable key file must be rejected fail-closed.
+    let verifier_key_path = work_dir.join("verifier.key");
+    std::fs::write(&verifier_key_path, env.verifier_key.to_bytes()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&verifier_key_path, std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let perms_out = tokio::process::Command::new(bin)
+            .env("JULES_API_KEY", "test-api-key")
+            .arg("--socket")
+            .arg(&env.socket_path)
+            .arg("--journal-path")
+            .arg(&env.journal_path)
+            .arg("--trust-root-manifest")
+            .arg(&manifest_path)
+            .arg("--root-pubkey-hex")
+            .arg(&root_pubkey_hex)
+            .arg("--kms-endpoint")
+            .arg(&kms_endpoint)
+            .arg("--kms-key-version")
+            .arg(KMS_KEY_VERSION)
+            .arg("--kms-ca-cert")
+            .arg(&cert_path)
+            .arg("--safety-plane-socket")
+            .arg(&env.safety_plane_socket_path)
+            .arg("--verifier-config")
+            .arg(&verifier_cfg_path)
+            .arg("--verifier-signing-key-path")
+            .arg(&verifier_key_path)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            !perms_out.status.success(),
+            "daemon binary must reject group/world-readable verifier key"
+        );
+        std::fs::set_permissions(&verifier_key_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+
+    // 2b. Valid permissions but wrong verifier signing key must fail closed against TrustRootManifest.
+    let wrong_key_path = work_dir.join("wrong-verifier.key");
+    std::fs::write(&wrong_key_path, [0x99u8; 32]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrong_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mismatch_out = tokio::process::Command::new(bin)
+        .env("JULES_API_KEY", "test-api-key")
+        .arg("--socket")
+        .arg(&env.socket_path)
+        .arg("--journal-path")
+        .arg(&env.journal_path)
+        .arg("--trust-root-manifest")
+        .arg(&manifest_path)
+        .arg("--root-pubkey-hex")
+        .arg(&root_pubkey_hex)
+        .arg("--kms-endpoint")
+        .arg(&kms_endpoint)
+        .arg("--kms-key-version")
+        .arg(KMS_KEY_VERSION)
+        .arg("--kms-ca-cert")
+        .arg(&cert_path)
+        .arg("--safety-plane-socket")
+        .arg(&env.safety_plane_socket_path)
+        .arg("--verifier-config")
+        .arg(&verifier_cfg_path)
+        .arg("--verifier-signing-key-path")
+        .arg(&wrong_key_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !mismatch_out.status.success(),
+        "daemon binary must fail closed when verifier key does not match TrustRootManifest"
+    );
+
+    // 3. Valid verifier config + 0o600 matching key starts daemon and passes --check-health.
+    let daemon_child = std::process::Command::new(bin)
+        .env("JULES_API_KEY", "test-api-key")
+        .arg("--socket")
+        .arg(&env.socket_path)
+        .arg("--journal-path")
+        .arg(&env.journal_path)
+        .arg("--trust-root-manifest")
+        .arg(&manifest_path)
+        .arg("--root-pubkey-hex")
+        .arg(&root_pubkey_hex)
+        .arg("--kms-endpoint")
+        .arg(&kms_endpoint)
+        .arg("--kms-key-version")
+        .arg(KMS_KEY_VERSION)
+        .arg("--kms-ca-cert")
+        .arg(&cert_path)
+        .arg("--safety-plane-socket")
+        .arg(&env.safety_plane_socket_path)
+        .arg("--verifier-config")
+        .arg(&verifier_cfg_path)
+        .arg("--verifier-signing-key-path")
+        .arg(&verifier_key_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut daemon_guard = ChildProcessGuard::new(daemon_child);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut became_ready = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(child) = daemon_guard.child.as_mut() {
+            if let Some(status) = child.try_wait().unwrap() {
+                let mut stderr_buf = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = stderr.read_to_string(&mut stderr_buf);
+                }
+                panic!(
+                    "daemon binary exited prematurely with status {status}; stderr:\n{stderr_buf}"
+                );
+            }
+        }
+        let probe = tokio::process::Command::new(bin)
+            .arg("--check-health")
+            .arg("--socket")
+            .arg(&env.socket_path)
+            .output()
+            .await
+            .unwrap();
+        if probe.status.success() {
+            let json: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+            assert_eq!(json["ready"], true);
+            assert_eq!(json["journal_mode"], "wal");
+            became_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        became_ready,
+        "daemon binary did not become healthy with valid verifier config within 10s"
+    );
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[tokio::test]
+async fn daemon_with_sandbox_verifier_approves_valid_diff_instead_of_review_rejected() {
+    let work_dir = std::env::temp_dir().join(format!(
+        "arkhe-daemon-sandbox-e2e-{}-{}",
+        std::process::id(),
+        Timestamp::now().0
+    ));
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let repo_dir = init_temp_git_repo_for_daemon(&work_dir);
+
+    let diff = "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello\n+patched\n";
+    let repo = "owner/demo";
+    let branch = "main";
+    let prompt = "atualizar hello.txt com teste em sandbox";
+
+    // 1. Without DiffVerifier, daemon fails closed with review_rejected.
+    let env_without = TestEnv::new("without-sandbox-verifier");
+    let executor_without = Arc::new(FixedDiffSessionExecutor {
+        diff: diff.into(),
+        verifier_key: env_without.verifier_key.clone(),
+    });
+    let journal_without = Arc::new(AsyncSqliteJournal::open(&env_without.journal_path).unwrap());
+    let service_without = DaemonService::try_new(
+        &env_without.manifest,
+        &env_without.root_signing_key.verifying_key(),
+        env_without.policy_digest,
+        journal_without,
+        env_without.worker_kms.clone(),
+        executor_without,
+        Some(env_without.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_review_policy(ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: true,
+        ..ReviewPolicy::default()
+    });
+
+    // Validate verifier key checks on DaemonService.
+    service_without
+        .validate_verifier_key(VERIFIER_ID, &env_without.verifier_key.verifying_key())
+        .unwrap();
+    assert!(matches!(
+        service_without.validate_verifier_key(
+            "unknown-verifier",
+            &env_without.verifier_key.verifying_key()
+        ),
+        Err(DaemonInitError::MissingVerifierKey { .. })
+    ));
+    assert!(matches!(
+        service_without
+            .validate_verifier_key(APPROVER_ID, &env_without.approver_key.verifying_key()),
+        Err(DaemonInitError::MissingVerifierKey { .. })
+    ));
+    assert!(matches!(
+        service_without.validate_verifier_key(
+            VERIFIER_ID,
+            &SigningKey::from_bytes(&[99u8; 32]).verifying_key()
+        ),
+        Err(DaemonInitError::VerifierKeyMismatch { .. })
+    ));
+
+    let approval_without =
+        env_without.sign_approval(repo, branch, prompt, APPROVER_ID, &env_without.approver_key);
+    let resp_without = service_without
+        .handle_run_session(RunSessionRequest {
+            repo: repo.into(),
+            branch: branch.into(),
+            prompt: prompt.into(),
+            idempotency_key: None,
+            approvals: vec![approval_without],
+        })
+        .await;
+    assert!(
+        matches!(resp_without, DaemonResponse::Error { ref code, .. } if code == "review_rejected"),
+        "expected review_rejected without DiffVerifier, got {resp_without:?}"
+    );
+
+    // 2. With SandboxVerificationRunner wired via with_diff_verifier, valid diff is approved.
+    let env_with = TestEnv::new("with-sandbox-verifier");
+    let executor_with = Arc::new(FixedDiffSessionExecutor {
+        diff: diff.into(),
+        verifier_key: env_with.verifier_key.clone(),
+    });
+    let journal_with = Arc::new(AsyncSqliteJournal::open(&env_with.journal_path).unwrap());
+    let mut repo_sources = HashMap::new();
+    repo_sources.insert(repo.into(), repo_dir.to_string_lossy().into_owned());
+    let verifier_cfg = SandboxVerifierConfig {
+        signer_key_id: VERIFIER_ID.into(),
+        repo_sources,
+        allowed_commands: vec![vec![
+            "grep".into(),
+            "-q".into(),
+            "patched".into(),
+            "hello.txt".into(),
+        ]],
+        ..SandboxVerifierConfig::default()
+    };
+    let runner = SandboxVerificationRunner::new(verifier_cfg, env_with.verifier_key.clone());
+
+    let service_with = DaemonService::try_new(
+        &env_with.manifest,
+        &env_with.root_signing_key.verifying_key(),
+        env_with.policy_digest,
+        journal_with,
+        env_with.worker_kms.clone(),
+        executor_with,
+        Some(env_with.default_safety_plane()),
+    )
+    .await
+    .unwrap();
+    service_with
+        .validate_verifier_key(runner.signer_key_id(), &runner.verifying_key())
+        .unwrap();
+    let service_with = service_with
+        .with_diff_verifier(Arc::new(runner))
+        .with_review_policy(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            allowed_test_commands: vec!["grep -q patched hello.txt".into()],
+            ..ReviewPolicy::default()
+        });
+
+    let approval_with =
+        env_with.sign_approval(repo, branch, prompt, APPROVER_ID, &env_with.approver_key);
+    let resp_with = service_with
+        .handle_run_session(RunSessionRequest {
+            repo: repo.into(),
+            branch: branch.into(),
+            prompt: prompt.into(),
+            idempotency_key: None,
+            approvals: vec![approval_with],
+        })
+        .await;
+    match resp_with {
+        DaemonResponse::Ok(result) => {
+            assert_eq!(result.lifecycle_status.as_deref(), Some("completed"));
+            assert_eq!(
+                result.record["diff_digest"],
+                serde_json::to_value(ContentHash::hash(diff.as_bytes())).unwrap()
+            );
+            assert!(result.wer.signature.is_some());
+        }
+        other => panic!(
+            "expected DaemonResponse::Ok with SandboxVerificationRunner wired, got {other:?}"
+        ),
+    }
+
+    let _ = std::fs::remove_dir_all(&work_dir);
 }

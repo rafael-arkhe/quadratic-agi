@@ -1268,11 +1268,12 @@ impl DaemonService {
         signer_key_id: &str,
         verifying_key: &VerifyingKey,
     ) -> Result<(), DaemonInitError> {
-        let entry = self.keys.get(signer_key_id).ok_or_else(|| {
-            DaemonInitError::MissingVerifierKey {
-                key_id: signer_key_id.to_string(),
-            }
-        })?;
+        let entry =
+            self.keys
+                .get(signer_key_id)
+                .ok_or_else(|| DaemonInitError::MissingVerifierKey {
+                    key_id: signer_key_id.to_string(),
+                })?;
         if entry.role != SignerRole::Verifier {
             return Err(DaemonInitError::MissingVerifierKey {
                 key_id: signer_key_id.to_string(),
