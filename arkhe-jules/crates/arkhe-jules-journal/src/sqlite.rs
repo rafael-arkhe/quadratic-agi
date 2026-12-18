@@ -1,9 +1,9 @@
 use crate::state_machine::{self, EntrySnapshot};
-pub use crate::{DEFAULT_ADMITTED_TTL_SECS, DEFAULT_RECONCILE_BATCH_SIZE};
 use crate::{
     AdmissionResult, JournalEntry, JournalError, LeaseToken, ReconcileCandidate,
     ReconciliationCommitProof, ReviewPromotionProof, SessionPromotionProof, Status,
 };
+pub use crate::{DEFAULT_ADMITTED_TTL_SECS, DEFAULT_RECONCILE_BATCH_SIZE};
 use arkhe_jules_core::{ContentHash, GatePhase, SafetyClearance};
 use chrono::Utc;
 use rusqlite::{
@@ -345,10 +345,7 @@ fn load_row(conn: &Connection, op_hex: &str) -> Result<Option<StoredRow>, Journa
     }))
 }
 
-fn load_request_payload(
-    conn: &Connection,
-    op_hex: &str,
-) -> Result<Option<Vec<u8>>, JournalError> {
+fn load_request_payload(conn: &Connection, op_hex: &str) -> Result<Option<Vec<u8>>, JournalError> {
     let mut stmt =
         conn.prepare("SELECT request_payload FROM operations WHERE operation_id = ?1")?;
     let payload: Option<Option<Vec<u8>>> = stmt
@@ -359,23 +356,15 @@ fn load_request_payload(
 
 fn list_reconcilable_from_conn(
     conn: &Connection,
-    _limit: usize,
-    _after_cursor: Option<(i64, String)>,
+    limit: usize,
+    after_cursor: Option<(i64, String)>,
 ) -> Result<Vec<ReconcileCandidate>, JournalError> {
-    let mut stmt = conn.prepare(
-        "SELECT operation_id, parameters_digest, status, conflicted, lease_id, \
-                lease_expires_at, policy_digest, safety_clearance_hash, \
-                pre_dispatch_evidence_digest, \
-                session_name, session_url, failure_reason, request_payload, \
-                admitted_expires_at, reconcile_owner_id, reconcile_lease_expires_at, \
-                fencing_epoch, updated_at \
-         FROM operations \
-         WHERE conflicted = 0 AND status IN ('InFlight', 'ManualReconciliationRequired') \
-         ORDER BY created_at ASC",
-    )?;
-    let mut rows = stmt.query([])?;
-    let mut entries = Vec::new();
-    while let Some(row) = rows.next()? {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+
+    let parse_row = |row: &rusqlite::Row<'_>| -> Result<ReconcileCandidate, JournalError> {
         let op_hex: String = row.get(0)?;
         let params_hex: String = row.get(1)?;
         let status_str: String = row.get(2)?;
@@ -383,9 +372,8 @@ fn list_reconcilable_from_conn(
         let policy_hex: Option<String> = row.get(6)?;
         let clearance_hex: Option<String> = row.get(7)?;
         let evidence_hex: Option<String> = row.get(8)?;
-        let _request_payload: Option<Vec<u8>> = row.get(12)?;
-        let fencing_epoch_raw: i64 = row.get(16)?;
-        entries.push(ReconcileCandidate {
+        let fencing_epoch_raw: i64 = row.get(15)?;
+        Ok(ReconcileCandidate {
             operation_id: decode_hash(&op_hex, "operation_id")?,
             parameters_digest: decode_hash(&params_hex, "parameters_digest")?,
             status: str_to_status(&status_str)?,
@@ -401,12 +389,54 @@ fn list_reconcilable_from_conn(
             session_name: row.get(9)?,
             session_url: row.get(10)?,
             failure_reason: row.get(11)?,
-            admitted_expires_at: row.get(13)?,
-            reconcile_owner_id: row.get(14)?,
-            reconcile_lease_expires_at: row.get(15)?,
+            admitted_expires_at: row.get(12)?,
+            reconcile_owner_id: row.get(13)?,
+            reconcile_lease_expires_at: row.get(14)?,
             fencing_epoch: decode_fencing_epoch(fencing_epoch_raw)?,
-            updated_at: row.get(17)?,
-        });
+            updated_at: row.get(16)?,
+        })
+    };
+
+    let mut entries = Vec::with_capacity(limit.min(1024));
+    match after_cursor {
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT operation_id, parameters_digest, status, conflicted, lease_id, \
+                        lease_expires_at, policy_digest, safety_clearance_hash, \
+                        pre_dispatch_evidence_digest, \
+                        session_name, session_url, failure_reason, \
+                        admitted_expires_at, reconcile_owner_id, reconcile_lease_expires_at, \
+                        fencing_epoch, updated_at \
+                 FROM operations \
+                 WHERE conflicted = 0 AND status IN ('InFlight', 'ManualReconciliationRequired') \
+                 ORDER BY updated_at ASC, operation_id ASC \
+                 LIMIT ?1",
+            )?;
+            let mut rows = stmt.query(params![limit_i64])?;
+            while let Some(row) = rows.next()? {
+                entries.push(parse_row(row)?);
+            }
+        }
+        Some((after_updated_at, after_op_id)) => {
+            let mut stmt = conn.prepare(
+                "SELECT operation_id, parameters_digest, status, conflicted, lease_id, \
+                        lease_expires_at, policy_digest, safety_clearance_hash, \
+                        pre_dispatch_evidence_digest, \
+                        session_name, session_url, failure_reason, \
+                        admitted_expires_at, reconcile_owner_id, reconcile_lease_expires_at, \
+                        fencing_epoch, updated_at \
+                 FROM operations \
+                 WHERE conflicted = 0 \
+                   AND status IN ('InFlight', 'ManualReconciliationRequired') \
+                   AND (updated_at > ?2 OR (updated_at = ?2 AND operation_id > ?3)) \
+                 ORDER BY updated_at ASC, operation_id ASC \
+                 LIMIT ?1",
+            )?;
+            let mut rows = stmt.query(params![limit_i64, after_updated_at, after_op_id])?;
+            while let Some(row) = rows.next()? {
+                entries.push(parse_row(row)?);
+            }
+        }
     }
     Ok(entries)
 }

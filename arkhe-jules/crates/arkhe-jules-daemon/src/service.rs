@@ -13,8 +13,9 @@ use arkhe_jules_core::{
     RunSessionResult, SessionAttestationQuote, Timestamp, WorkIntent, WorkIntentType,
 };
 use arkhe_jules_journal::{
-    AdmissionResult, JournalEntry, JournalError, LeaseToken, Status, DEFAULT_ADMITTED_TTL_SECS,
-    DEFAULT_LEASE_TTL_SECS, DEFAULT_RECONCILE_LEASE_TTL_SECS,
+    AdmissionResult, JournalError, LeaseToken, ReconcileCandidate, Status,
+    DEFAULT_ADMITTED_TTL_SECS, DEFAULT_LEASE_TTL_SECS, DEFAULT_RECONCILE_BATCH_SIZE,
+    DEFAULT_RECONCILE_LEASE_TTL_SECS,
 };
 use arkhe_jules_kernel::{
     put_evidence, safety_clearance_evidence_hash, targets_safety_plane_override,
@@ -33,7 +34,7 @@ use arkhe_jules_worker::{
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -463,6 +464,7 @@ struct ReconcileActorConfig {
     review_policy: ReviewPolicy,
     reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
+    reconcile_batch_size: usize,
     sweep_interval: Duration,
     admitted_ttl: Duration,
     owner_lease_ttl: Duration,
@@ -471,7 +473,12 @@ struct ReconcileActorConfig {
 
 struct PendingReconcileRequest {
     outcomes: Vec<Option<ReconcileOutcome>>,
-    remaining: usize,
+    queued: VecDeque<(usize, ReconcileCandidate)>,
+    in_flight: usize,
+    next_cursor: Option<(i64, String)>,
+    exhausted: bool,
+    page_limit: usize,
+    seen: HashSet<ContentHash>,
     respond_to: Option<oneshot::Sender<DaemonResponse>>,
 }
 
@@ -624,6 +631,7 @@ impl ReconcileActor {
             *sweep_timer = next;
         }
         self.config = new_config;
+        self.pump_all_pending_tasks();
     }
 
     fn apply_pending_config(&mut self, sweep_timer: &mut tokio::time::Interval) {
@@ -644,6 +652,24 @@ impl ReconcileActor {
                             code: "shutting_down".into(),
                             message: "arkhe-jules-daemon is shutting down".into(),
                         });
+                    }
+                }
+            }
+            let mut ready_to_finish = Vec::new();
+            for (&req_id, pending) in self.pending_requests.iter_mut() {
+                pending.exhausted = true;
+                while let Some((_, row)) = pending.queued.pop_front() {
+                    self.reconciling.remove(&row.operation_id);
+                }
+                if pending.in_flight == 0 {
+                    ready_to_finish.push(req_id);
+                }
+            }
+            for req_id in ready_to_finish {
+                if let Some(mut pending) = self.pending_requests.remove(&req_id) {
+                    let outcomes = pending.outcomes.into_iter().flatten().collect();
+                    if let Some(respond_to) = pending.respond_to.take() {
+                        let _ = respond_to.send(DaemonResponse::Reconciled { outcomes });
                     }
                 }
             }
@@ -699,72 +725,27 @@ impl ReconcileActor {
         }
     }
 
-    async fn handle_reconcile_command(
-        &mut self,
-        respond_to: oneshot::Sender<DaemonResponse>,
-        sweep_timer: &mut tokio::time::Interval,
-    ) {
-        self.drain_active_op_events();
-        self.apply_pending_config(sweep_timer);
-
-        if self.draining || self.shutting_down.load(Ordering::SeqCst) {
-            self.enter_draining();
-            let _ = respond_to.send(DaemonResponse::Error {
-                code: "shutting_down".into(),
-                message: "arkhe-jules-daemon is shutting down".into(),
-            });
+    fn pump_pending_tasks(&mut self, req_id: u64) {
+        if self.draining {
             return;
         }
-
-        self.run_expired_sweep().await;
-
-        let rows = match self.journal.list_reconcilable().await {
-            Ok(rows) => rows,
-            Err(err) => {
-                let _ = respond_to.send(DaemonResponse::Error {
-                    code: "journal_error".into(),
-                    message: err.to_string(),
-                });
-                return;
-            }
-        };
-
-        if rows.is_empty() {
-            let _ = respond_to.send(DaemonResponse::Reconciled { outcomes: vec![] });
-            return;
-        }
-
-        let req_id = self.next_req_id;
-        self.next_req_id = self.next_req_id.wrapping_add(1);
-
-        let total = rows.len();
-        let mut outcomes = vec![None; total];
-        let mut remaining = 0usize;
+        let concurrency = self.config.reconcile_concurrency.max(1);
         let base_ctx = self.row_context();
 
-        for (idx, row) in rows.into_iter().enumerate() {
+        while self.in_flight_tasks.len() < concurrency {
+            let next_item = self
+                .pending_requests
+                .get_mut(&req_id)
+                .and_then(|pending| pending.queued.pop_front());
+            let Some((idx, row)) = next_item else {
+                break;
+            };
+
             let op_id = row.operation_id;
             let op_hex = op_id.to_hex();
-
-            if self.active_operations.contains_key(&op_id) {
-                outcomes[idx] = Some(ReconcileOutcome::StillRunning {
-                    operation_id: op_hex,
-                    session_name: row.session_name.unwrap_or_default(),
-                    state: "ACTIVE_IN_DAEMON".into(),
-                });
-                continue;
+            if let Some(pending) = self.pending_requests.get_mut(&req_id) {
+                pending.in_flight += 1;
             }
-
-            if !self.reconciling.insert(op_id) {
-                outcomes[idx] = Some(ReconcileOutcome::StillRunning {
-                    operation_id: op_hex,
-                    session_name: row.session_name.unwrap_or_default(),
-                    state: "ALREADY_RECONCILING".into(),
-                });
-                continue;
-            }
-
-            remaining += 1;
             let semaphore = Arc::clone(&self.reconcile_semaphore);
             let ctx = base_ctx.clone();
             let abort_handle = self.in_flight_tasks.spawn(async move {
@@ -793,25 +774,165 @@ impl ReconcileActor {
             self.task_meta
                 .insert(abort_handle.id(), RowTaskMeta { req_id, idx, op_id });
         }
+    }
 
-        if remaining == 0 {
-            let finalized = outcomes.into_iter().flatten().collect();
-            let _ = respond_to.send(DaemonResponse::Reconciled {
-                outcomes: finalized,
-            });
-        } else {
-            self.pending_requests.insert(
-                req_id,
-                PendingReconcileRequest {
-                    outcomes,
-                    remaining,
-                    respond_to: Some(respond_to),
-                },
-            );
+    fn pump_all_pending_tasks(&mut self) {
+        if self.draining {
+            return;
+        }
+        let concurrency = self.config.reconcile_concurrency.max(1);
+        if self.in_flight_tasks.len() >= concurrency {
+            return;
+        }
+        let mut req_ids: Vec<u64> = self
+            .pending_requests
+            .iter()
+            .filter(|(_, p)| !p.queued.is_empty())
+            .map(|(&id, _)| id)
+            .collect();
+        req_ids.sort_unstable();
+        for req_id in req_ids {
+            if self.in_flight_tasks.len() >= concurrency {
+                break;
+            }
+            self.pump_pending_tasks(req_id);
         }
     }
 
-    fn record_task_outcome(
+    async fn advance_reconcile_request(&mut self, req_id: u64) {
+        loop {
+            let (needs_page, page_limit, cursor, should_finish) =
+                match self.pending_requests.get(&req_id) {
+                    Some(pending) => {
+                        if pending.in_flight > 0 || !pending.queued.is_empty() {
+                            (false, 0, None, false)
+                        } else if pending.exhausted || self.draining {
+                            (false, 0, None, true)
+                        } else {
+                            (true, pending.page_limit, pending.next_cursor.clone(), false)
+                        }
+                    }
+                    None => return,
+                };
+
+            if should_finish {
+                if let Some(mut pending) = self.pending_requests.remove(&req_id) {
+                    let outcomes = pending.outcomes.into_iter().flatten().collect();
+                    if let Some(respond_to) = pending.respond_to.take() {
+                        let _ = respond_to.send(DaemonResponse::Reconciled { outcomes });
+                    }
+                }
+                return;
+            }
+
+            if !needs_page {
+                return;
+            }
+
+            let page = match self.journal.list_reconcilable(page_limit, cursor).await {
+                Ok(page) => page,
+                Err(err) => {
+                    if let Some(mut pending) = self.pending_requests.remove(&req_id) {
+                        if let Some(respond_to) = pending.respond_to.take() {
+                            let _ = respond_to.send(DaemonResponse::Error {
+                                code: "journal_error".into(),
+                                message: err.to_string(),
+                            });
+                        }
+                    }
+                    return;
+                }
+            };
+
+            let page_len = page.len();
+            let last_cursor = page.last().map(ReconcileCandidate::cursor);
+
+            if let Some(pending) = self.pending_requests.get_mut(&req_id) {
+                if let Some(c) = last_cursor {
+                    pending.next_cursor = Some(c);
+                }
+                if page_len < pending.page_limit {
+                    pending.exhausted = true;
+                }
+
+                for row in page {
+                    let op_id = row.operation_id;
+                    if !pending.seen.insert(op_id) {
+                        continue;
+                    }
+                    let op_hex = op_id.to_hex();
+                    let idx = pending.outcomes.len();
+                    pending.outcomes.push(None);
+
+                    if self.active_operations.contains_key(&op_id) {
+                        pending.outcomes[idx] = Some(ReconcileOutcome::StillRunning {
+                            operation_id: op_hex,
+                            session_name: row.session_name.unwrap_or_default(),
+                            state: "ACTIVE_IN_DAEMON".into(),
+                        });
+                        continue;
+                    }
+
+                    if !self.reconciling.insert(op_id) {
+                        pending.outcomes[idx] = Some(ReconcileOutcome::StillRunning {
+                            operation_id: op_hex,
+                            session_name: row.session_name.unwrap_or_default(),
+                            state: "ALREADY_RECONCILING".into(),
+                        });
+                        continue;
+                    }
+
+                    pending.queued.push_back((idx, row));
+                }
+            } else {
+                return;
+            }
+
+            self.pump_pending_tasks(req_id);
+        }
+    }
+
+    async fn handle_reconcile_command(
+        &mut self,
+        respond_to: oneshot::Sender<DaemonResponse>,
+        sweep_timer: &mut tokio::time::Interval,
+    ) {
+        self.drain_active_op_events();
+        self.apply_pending_config(sweep_timer);
+
+        if self.draining || self.shutting_down.load(Ordering::SeqCst) {
+            self.enter_draining();
+            let _ = respond_to.send(DaemonResponse::Error {
+                code: "shutting_down".into(),
+                message: "arkhe-jules-daemon is shutting down".into(),
+            });
+            return;
+        }
+
+        self.run_expired_sweep().await;
+
+        let req_id = self.next_req_id;
+        self.next_req_id = self.next_req_id.wrapping_add(1);
+
+        let page_limit = self.config.reconcile_batch_size.max(1);
+        self.pending_requests.insert(
+            req_id,
+            PendingReconcileRequest {
+                outcomes: Vec::new(),
+                queued: VecDeque::new(),
+                in_flight: 0,
+                next_cursor: None,
+                exhausted: false,
+                page_limit,
+                seen: HashSet::new(),
+                respond_to: Some(respond_to),
+            },
+        );
+
+        self.advance_reconcile_request(req_id).await;
+    }
+
+    async fn record_task_outcome(
         &mut self,
         req_id: u64,
         idx: usize,
@@ -819,24 +940,15 @@ impl ReconcileActor {
         outcome: ReconcileOutcome,
     ) {
         self.reconciling.remove(&op_id);
-        let completed = if let Some(pending) = self.pending_requests.get_mut(&req_id) {
+        if let Some(pending) = self.pending_requests.get_mut(&req_id) {
             if idx < pending.outcomes.len() {
                 pending.outcomes[idx] = Some(outcome);
             }
-            pending.remaining = pending.remaining.saturating_sub(1);
-            pending.remaining == 0
-        } else {
-            false
-        };
-
-        if completed {
-            if let Some(mut pending) = self.pending_requests.remove(&req_id) {
-                let outcomes = pending.outcomes.into_iter().flatten().collect();
-                if let Some(respond_to) = pending.respond_to.take() {
-                    let _ = respond_to.send(DaemonResponse::Reconciled { outcomes });
-                }
-            }
+            pending.in_flight = pending.in_flight.saturating_sub(1);
         }
+
+        self.pump_all_pending_tasks();
+        self.advance_reconcile_request(req_id).await;
     }
 
     async fn run(mut self) {
@@ -892,7 +1004,8 @@ impl ReconcileActor {
                                 completion.idx,
                                 completion.op_id,
                                 completion.outcome,
-                            );
+                            )
+                            .await;
                         }
                         Err(err) => {
                             let task_id = err.id();
@@ -921,7 +1034,8 @@ impl ReconcileActor {
                                         operation_id: meta.op_id.to_hex(),
                                         reason,
                                     },
-                                );
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1054,6 +1168,7 @@ pub struct DaemonService {
     promotion_min_signers: usize,
     reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
+    reconcile_batch_size: usize,
     daemon_instance_id: String,
     reconcile_sweep_interval: Duration,
     admitted_ttl: Duration,
@@ -1155,28 +1270,47 @@ impl DaemonService {
                 "expired stale pre-lease Admitted journal entries during daemon startup"
             );
         }
-        let reconcilable = journal.list_reconcilable().await?;
         let mut startup_quarantined_count = 0usize;
         let mut pending_reconciliation_count = 0usize;
+        let mut startup_seen = HashSet::new();
+        let mut startup_cursor: Option<(i64, String)> = None;
 
-        for entry in reconcilable {
-            match entry.status {
-                Status::InFlight => {
-                    if journal
-                        .quarantine_inflight_on_startup(
-                            entry.operation_id,
-                            CRASH_RECOVERY_QUARANTINE_REASON,
-                        )
-                        .await?
-                    {
-                        startup_quarantined_count += 1;
+        loop {
+            let page = journal
+                .list_reconcilable(DEFAULT_RECONCILE_BATCH_SIZE, startup_cursor.clone())
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            let page_len = page.len();
+            startup_cursor = page.last().map(ReconcileCandidate::cursor);
+
+            for entry in page {
+                if !startup_seen.insert(entry.operation_id) {
+                    continue;
+                }
+                match entry.status {
+                    Status::InFlight => {
+                        if journal
+                            .quarantine_inflight_on_startup(
+                                entry.operation_id,
+                                CRASH_RECOVERY_QUARANTINE_REASON,
+                            )
+                            .await?
+                        {
+                            startup_quarantined_count += 1;
+                        }
+                        pending_reconciliation_count += 1;
                     }
-                    pending_reconciliation_count += 1;
+                    Status::ManualReconciliationRequired => {
+                        pending_reconciliation_count += 1;
+                    }
+                    _ => {}
                 }
-                Status::ManualReconciliationRequired => {
-                    pending_reconciliation_count += 1;
-                }
-                _ => {}
+            }
+
+            if page_len < DEFAULT_RECONCILE_BATCH_SIZE {
+                break;
             }
         }
 
@@ -1205,6 +1339,7 @@ impl DaemonService {
             review_policy: review_policy.clone(),
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
+            reconcile_batch_size: DEFAULT_RECONCILE_BATCH_SIZE,
             sweep_interval: DEFAULT_RECONCILE_SWEEP_INTERVAL,
             admitted_ttl: DEFAULT_ADMITTED_TTL,
             owner_lease_ttl: DEFAULT_OWNER_LEASE_TTL,
@@ -1245,6 +1380,7 @@ impl DaemonService {
             promotion_min_signers: 1,
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
+            reconcile_batch_size: DEFAULT_RECONCILE_BATCH_SIZE,
             daemon_instance_id,
             reconcile_sweep_interval: DEFAULT_RECONCILE_SWEEP_INTERVAL,
             admitted_ttl: DEFAULT_ADMITTED_TTL,
@@ -1261,6 +1397,7 @@ impl DaemonService {
             review_policy: self.review_policy.clone(),
             reconcile_poll_timeout: self.reconcile_poll_timeout,
             reconcile_concurrency: self.reconcile_concurrency,
+            reconcile_batch_size: self.reconcile_batch_size,
             sweep_interval: self.reconcile_sweep_interval,
             admitted_ttl: self.admitted_ttl,
             owner_lease_ttl: self.owner_lease_ttl,
@@ -1347,6 +1484,13 @@ impl DaemonService {
 
     pub fn with_reconcile_concurrency(mut self, concurrency: usize) -> Self {
         self.reconcile_concurrency = concurrency.max(1);
+        self.sync_actor_config();
+        self
+    }
+
+    /// Configura o tamanho máximo de página consultado por lote durante a reconciliação (mínimo 1).
+    pub fn with_reconcile_batch_size(mut self, batch_size: usize) -> Self {
+        self.reconcile_batch_size = batch_size.max(1);
         self.sync_actor_config();
         self
     }
@@ -2980,7 +3124,7 @@ impl ReconcileRowContext {
         }
     }
 
-    async fn reconcile_row(self, row: JournalEntry) -> ReconcileOutcome {
+    async fn reconcile_row(self, row: ReconcileCandidate) -> ReconcileOutcome {
         let op_id = row.operation_id;
         let op_hex = op_id.to_hex();
 
@@ -3081,14 +3225,23 @@ impl ReconcileRowContext {
             }
         }
 
-        let Some(req_bytes) = row.request_payload.as_deref() else {
-            return ReconcileOutcome::RequiresOperatorResolution {
-                operation_id: op_hex,
-                reason: "no persisted request_payload; operator resolution required".into(),
-            };
+        let req_bytes = match self.journal.get_request_payload(&op_id).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                return ReconcileOutcome::RequiresOperatorResolution {
+                    operation_id: op_hex,
+                    reason: "no persisted request_payload; operator resolution required".into(),
+                };
+            }
+            Err(err) => {
+                return ReconcileOutcome::RequiresOperatorResolution {
+                    operation_id: op_hex,
+                    reason: format!("failed to load persisted request_payload: {err}"),
+                };
+            }
         };
 
-        let stored_req: StoredDaemonRequest = match serde_json::from_slice(req_bytes) {
+        let stored_req: StoredDaemonRequest = match serde_json::from_slice(&req_bytes) {
             Ok(r) => r,
             Err(err) => {
                 return ReconcileOutcome::RequiresOperatorResolution {

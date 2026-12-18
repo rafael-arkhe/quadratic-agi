@@ -12,7 +12,10 @@ use arkhe_jules_daemon::{
     SessionExecutionError, SessionExecutor, SocketCleanupGuard, UnixSafetyPlaneClient,
     CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
-use arkhe_jules_journal::{FileJournal, LeaseToken, SqliteJournal, Status};
+use arkhe_jules_journal::{
+    FileJournal, LeaseToken, ReconcileCandidate, SessionPromotionProof, SqliteJournal, Status,
+    DEFAULT_RECONCILE_BATCH_SIZE,
+};
 use arkhe_jules_kernel::{
     approval_signing_payload, verify_worker_record_offline, ContainmentRejection, DispatchPermit,
     Evidence, EvidenceStore, SafetyClearance, SafetyRejectionReceipt, SignerRole,
@@ -2916,7 +2919,7 @@ async fn bounded_parallel_reconcile_runs_concurrently_without_stalling_behind_sl
 
     let expected_order: Vec<String> = SqliteJournal::open(&env.journal_path)
         .unwrap()
-        .list_reconcilable()
+        .list_reconcilable(DEFAULT_RECONCILE_BATCH_SIZE, None)
         .unwrap()
         .into_iter()
         .map(|row| row.operation_id.to_hex())
@@ -6124,4 +6127,183 @@ async fn daemon_with_sandbox_verifier_approves_valid_diff_instead_of_review_reje
     }
 
     let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[tokio::test]
+async fn jules_daemon_reconcile_respects_page_limit_and_omits_payload() {
+    const TOTAL_ROWS: usize = 500;
+    const PAGE_LIMIT: usize = 50;
+    const PAYLOAD_BYTES: usize = 64 * 1024;
+
+    let env = TestEnv::new("reconcile-paginated-64k");
+    let sync_journal = SqliteJournal::open(&env.journal_path).unwrap();
+    let clearance = ContentHash::hash(b"paginated-clearance");
+    let evidence = ContentHash::hash(b"paginated-evidence");
+    let now_secs = Timestamp::now().0;
+
+    let mut seeded_ids = std::collections::HashSet::with_capacity(TOTAL_ROWS);
+    let large_payload = vec![b'A'; PAYLOAD_BYTES];
+
+    for i in 0..TOTAL_ROWS {
+        let op_id = ContentHash::hash(format!("paginated-reconcile-op-{i:04}").as_bytes());
+        let params_digest =
+            ContentHash::hash(format!("paginated-reconcile-params-{i:04}").as_bytes());
+        let lease = LeaseToken::generate();
+        let session_name = format!("sessions/paginated-{i:04}");
+
+        sync_journal
+            .admit_operation_with_payload(
+                op_id,
+                params_digest,
+                large_payload.clone(),
+                now_secs + 3_600,
+                None,
+                None,
+            )
+            .unwrap();
+        sync_journal
+            .acquire_lease(
+                op_id,
+                params_digest,
+                &lease,
+                env.policy_digest,
+                clearance,
+                evidence,
+                now_secs + 3_600,
+            )
+            .unwrap();
+        let proof =
+            SessionPromotionProof::for_test(op_id, lease.clone(), env.policy_digest, clearance);
+        sync_journal
+            .record_session(op_id, &proof, &session_name, None)
+            .unwrap();
+        sync_journal
+            .mark_manual_reconciliation_with_reason(op_id, &lease, "seeded for pagination test")
+            .unwrap();
+        seeded_ids.insert(op_id);
+    }
+    drop(sync_journal);
+
+    let async_journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
+
+    // (a) Single query with limit = 50 must return at most 50 rows (and limit = 0 returns empty).
+    assert!(async_journal
+        .list_reconcilable(0, None)
+        .await
+        .unwrap()
+        .is_empty());
+    let first_page = async_journal
+        .list_reconcilable(PAGE_LIMIT, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        first_page.len(),
+        PAGE_LIMIT,
+        "expected exactly {PAGE_LIMIT} candidates on first page"
+    );
+
+    // (b) ReconcileCandidate omits request_payload during listing; lazy getter retrieves the 64 KiB blob.
+    let serialized_candidate = serde_json::to_value(&first_page[0]).unwrap();
+    assert!(
+        serialized_candidate.get("request_payload").is_none(),
+        "ReconcileCandidate must not include request_payload"
+    );
+    let lazy_payload = async_journal
+        .get_request_payload(&first_page[0].operation_id)
+        .await
+        .unwrap()
+        .expect("64 KiB request_payload must remain persisted in SQLite for lazy loading");
+    assert_eq!(lazy_payload.len(), PAYLOAD_BYTES);
+
+    // (c) Consecutive keyset cursor calls with limit = 50 cover all 500 rows with zero duplicates.
+    let mut visited = std::collections::HashSet::with_capacity(TOTAL_ROWS);
+    let mut cursor: Option<(i64, String)> = None;
+    let mut page_count = 0usize;
+
+    loop {
+        let page = async_journal
+            .list_reconcilable(PAGE_LIMIT, cursor.clone())
+            .await
+            .unwrap();
+        assert!(
+            page.len() <= PAGE_LIMIT,
+            "page returned {} rows, exceeding limit {PAGE_LIMIT}",
+            page.len()
+        );
+        if page.is_empty() {
+            break;
+        }
+        page_count += 1;
+
+        for candidate in &page {
+            if let Some(ref prev) = cursor {
+                assert!(
+                    candidate.cursor() > *prev,
+                    "keyset cursor must strictly advance across pages"
+                );
+            }
+            assert!(
+                visited.insert(candidate.operation_id),
+                "duplicate operation_id {} returned during paginated scan",
+                candidate.operation_id
+            );
+        }
+
+        cursor = page.last().map(ReconcileCandidate::cursor);
+        if page.len() < PAGE_LIMIT {
+            break;
+        }
+    }
+
+    assert_eq!(page_count, TOTAL_ROWS / PAGE_LIMIT);
+    assert_eq!(visited.len(), TOTAL_ROWS);
+    assert_eq!(visited, seeded_ids);
+
+    // (d) End-to-end daemon reconcile processes all 500 rows across bounded pages (limit = 50)
+    //     and bounded concurrency (4) without duplicates.
+    let executor = Arc::new(DelayedPollExecutor::new());
+    let service = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        Arc::clone(&async_journal),
+        env.worker_kms.clone(),
+        executor.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_reconcile_batch_size(PAGE_LIMIT)
+    .with_reconcile_concurrency(4);
+
+    let resp = service.handle_reconcile().await;
+    let outcomes = match resp {
+        DaemonResponse::Reconciled { outcomes } => outcomes,
+        other => panic!("expected DaemonResponse::Reconciled, got {other:?}"),
+    };
+    assert_eq!(
+        outcomes.len(),
+        TOTAL_ROWS,
+        "daemon handle_reconcile must cover all {TOTAL_ROWS} rows across bounded pages"
+    );
+
+    let mut outcome_ids = std::collections::HashSet::with_capacity(TOTAL_ROWS);
+    for outcome in outcomes {
+        let op_hex = match outcome {
+            ReconcileOutcome::RequiresOperatorResolution { operation_id, .. }
+            | ReconcileOutcome::StillRunning { operation_id, .. }
+            | ReconcileOutcome::Completed { operation_id, .. }
+            | ReconcileOutcome::Failed { operation_id, .. }
+            | ReconcileOutcome::AwaitingReview { operation_id, .. } => operation_id,
+        };
+        assert!(
+            outcome_ids.insert(op_hex),
+            "duplicate outcome returned by paginated handle_reconcile"
+        );
+    }
+    assert_eq!(outcome_ids.len(), TOTAL_ROWS);
+    assert!(
+        executor.max_in_flight() <= 4,
+        "bounded concurrency must never exceed 4"
+    );
 }
