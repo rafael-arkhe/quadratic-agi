@@ -16,6 +16,8 @@ from .simulation import (
     DEFAULT_CALIBRATION_SEEDS,
     Stage2MultiSeedSimulationResult,
     Stage2SimulationResult,
+    run_anti_mimicry_negative_control,
+    run_reactive_baseline_simulation,
     run_stage2_multi_seed_calibration_simulation,
     run_stage2_simulation,
 )
@@ -28,6 +30,8 @@ __all__ = [
     "N1TicketRequest",
     "Stage2MultiSeedSimulationResult",
     "Stage2SimulationResult",
+    "run_anti_mimicry_negative_control",
+    "run_reactive_baseline_simulation",
     "run_stage2_multi_seed_calibration_simulation",
     "run_stage2_simulation",
 ]

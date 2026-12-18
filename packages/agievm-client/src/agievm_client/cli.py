@@ -10,7 +10,13 @@ from typing import Any, NoReturn
 from web3 import Web3
 
 from agievm_client.client import ActionGateClient, SafetyPlaneClient
-from agievm_client.constants import decode_reason_code
+from agievm_client.constants import (
+    GATE_ADDRESS_ENV_VAR,
+    SAFETY_PLANE_ENV_VAR,
+    decode_reason_code,
+    resolve_env_option,
+    resolve_rpc_url,
+)
 from agievm_client.errors import (
     AgievmClientError,
     AgievmContractError,
@@ -117,18 +123,21 @@ def _build_eval_parser(
     )
     parser.add_argument(
         "--rpc-url",
-        required=True,
-        help="URL HTTP/HTTPS do endpoint JSON-RPC",
+        default=None,
+        help="URL HTTP/HTTPS do endpoint JSON-RPC (fallback: AGIEVM_RPC_URL, depois ETH_RPC_URL)",
     )
     parser.add_argument(
         "--safety-plane",
         default=None,
-        help="Endereço do contrato SafetyPlane",
+        help="Endereço do contrato SafetyPlane (fallback: AGIEVM_SAFETY_PLANE)",
     )
     parser.add_argument(
         "--gate-address",
         default=None,
-        help="Endereço do contrato ActionGate (resolve safetyPlane() on-chain)",
+        help=(
+            "Endereço do contrato ActionGate (resolve safetyPlane() on-chain; "
+            "fallback: AGIEVM_GATE_ADDRESS)"
+        ),
     )
     parser.add_argument(
         "--proposal-hash",
@@ -160,14 +169,38 @@ def _build_eval_parser(
     return parser
 
 
+def _resolve_eval_connection(
+    args: argparse.Namespace, *, command: str
+) -> tuple[str, str | None, str | None]:
+    rpc_url = resolve_rpc_url(args.rpc_url)
+    if not rpc_url:
+        raise _CliUsageError(
+            "Informe --rpc-url ou defina AGIEVM_RPC_URL / ETH_RPC_URL",
+            command=command,
+        )
+
+    explicit_safety_plane = resolve_env_option(args.safety_plane, ())
+    explicit_gate_address = resolve_env_option(args.gate_address, ())
+    if explicit_safety_plane or explicit_gate_address:
+        safety_plane = explicit_safety_plane
+        gate_address = explicit_gate_address
+    else:
+        safety_plane = resolve_env_option(None, (SAFETY_PLANE_ENV_VAR,))
+        gate_address = resolve_env_option(None, (GATE_ADDRESS_ENV_VAR,))
+
+    if not safety_plane and not gate_address:
+        raise _CliUsageError(
+            "Informe --safety-plane ou --gate-address "
+            "(ou defina AGIEVM_SAFETY_PLANE / AGIEVM_GATE_ADDRESS)",
+            command=command,
+        )
+    return rpc_url, safety_plane, gate_address
+
+
 def _run_evaluate(eval_argv: list[str]) -> int:
     parser = _build_eval_parser(prog="agievm evaluate", command_name="evaluate")
     args = parser.parse_args(eval_argv)
-    if not args.safety_plane and not args.gate_address:
-        raise _CliUsageError(
-            "Informe --safety-plane ou --gate-address para avaliar a ação",
-            command="evaluate",
-        )
+    rpc_url, safety_plane, gate_address = _resolve_eval_connection(args, command="evaluate")
 
     proposal_hash = _parse_bytes32(
         args.proposal_hash, field_name="--proposal-hash", command="evaluate"
@@ -175,12 +208,12 @@ def _run_evaluate(eval_argv: list[str]) -> int:
     model_id = _parse_bytes32(args.model_id, field_name="--model-id", command="evaluate")
     signer_key = _parse_bytes32(args.signer_key, field_name="--signer-key", command="evaluate")
 
-    provider = Web3.HTTPProvider(args.rpc_url, request_kwargs={"timeout": args.timeout})
+    provider = Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": args.timeout})
     w3 = Web3(provider)
 
     try:
-        if args.safety_plane:
-            plane = SafetyPlaneClient(w3, args.safety_plane)
+        if safety_plane:
+            plane = SafetyPlaneClient(w3, safety_plane)
             evaluation = plane.evaluate_action(
                 proposal_hash=proposal_hash,
                 model_id=model_id,
@@ -188,7 +221,8 @@ def _run_evaluate(eval_argv: list[str]) -> int:
                 raise_on_rpc_error=True,
             )
         else:
-            gate = ActionGateClient(w3, args.gate_address)
+            assert gate_address is not None
+            gate = ActionGateClient(w3, gate_address)
             evaluation = gate.evaluate_safety_action(
                 proposal_hash=proposal_hash,
                 model_id=model_id,
@@ -241,11 +275,7 @@ def _run_evaluate_safety(eval_argv: list[str]) -> int:
         include_raise_flag=True,
     )
     args = parser.parse_args(eval_argv)
-    if not args.safety_plane and not args.gate_address:
-        raise _CliUsageError(
-            "Informe --safety-plane ou --gate-address",
-            command="evaluate-safety",
-        )
+    rpc_url, safety_plane, gate_address = _resolve_eval_connection(args, command="evaluate-safety")
 
     proposal_hash = _parse_bytes32(
         args.proposal_hash, field_name="--proposal-hash", command="evaluate-safety"
@@ -255,10 +285,10 @@ def _run_evaluate_safety(eval_argv: list[str]) -> int:
         args.signer_key, field_name="--signer-key", command="evaluate-safety"
     )
 
-    w3 = Web3(Web3.HTTPProvider(args.rpc_url, request_kwargs={"timeout": args.timeout}))
+    w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": args.timeout}))
     try:
-        if args.safety_plane:
-            plane = SafetyPlaneClient(w3, args.safety_plane)
+        if safety_plane:
+            plane = SafetyPlaneClient(w3, safety_plane)
             evaluation = plane.evaluate_action(
                 proposal_hash=proposal_hash,
                 model_id=model_id,
@@ -266,7 +296,8 @@ def _run_evaluate_safety(eval_argv: list[str]) -> int:
                 raise_on_rpc_error=bool(args.raise_on_rpc_error),
             )
         else:
-            gate = ActionGateClient(w3, args.gate_address)
+            assert gate_address is not None
+            gate = ActionGateClient(w3, gate_address)
             evaluation = gate.evaluate_safety_action(
                 proposal_hash=proposal_hash,
                 model_id=model_id,

@@ -19,9 +19,9 @@
       "source": "contracts/agi-n1/N1EpisodeAnchor.sol"
     },
     "SafetyPlane": {
-      "abi_sha256": "ef5c8a6910628c79787fc29cbe61ea1a5ab187f4ee1bcc897f2ed184f650dd0a",
+      "abi_sha256": "d91768a5e94960cf77695cb914388992c2e80390c20da776a14b6fe805bf50a9",
       "file": "SafetyPlane.json",
-      "file_sha256": "2d5baea49524e03b62a4cbae69439efb67b2793c7e8e254d0255bda7f7aa5397",
+      "file_sha256": "6670e3917cea2ac0d0b00f7c9e527d497280233367e4c7d9f10ce4da9f48e0aa",
       "source": "contracts/agievm/src/SafetyPlane.sol"
     }
   },

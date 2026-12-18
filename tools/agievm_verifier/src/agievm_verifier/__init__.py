@@ -122,7 +122,7 @@ try:
         verify_mmr_inclusion_proof,
         verify_wormgraph_receipt_chain,
     )
-    from .rpc import JsonRpcClient, JsonRpcError
+    from .rpc import RPC_URL_ENV_VARS, JsonRpcClient, JsonRpcError, resolve_rpc_url
     from .signing import (
         SECP256K1_HALF_N,
         SECP256K1_N,
@@ -151,6 +151,7 @@ __all__ = [
     "EXPECTED_ABI_SCHEMA_VERSION",
     "RECEIPT_ANCHORED_SIGNATURE",
     "RECEIPT_ANCHORED_TOPIC",
+    "RPC_URL_ENV_VARS",
     "SECP256K1_HALF_N",
     "SECP256K1_N",
     "SELECTOR_CARD",
@@ -244,6 +245,7 @@ __all__ = [
     "load_contract_abi",
     "make_high_s_malleable",
     "normalize_low_s",
+    "resolve_rpc_url",
     "selector_from_abi",
     "sign_digest_low_s",
     "signature_from_abi",
