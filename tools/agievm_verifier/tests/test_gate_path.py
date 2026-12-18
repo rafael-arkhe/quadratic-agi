@@ -2364,3 +2364,126 @@ def test_verifier_cli_structured_exit_codes(
     wrapper_err = json.loads(proc.stderr)
     assert wrapper_err["error_code"] == "MMR_PROOF_INVALID"
     assert wrapper_err["verified"] is False
+
+
+def test_cli_verifies_v2_action_receipt_and_replay(tmp_path: Path) -> None:
+    """Valida `verify_tx_receipt_auto` (modo auto/stage3) e CLI sobre `ActionReceiptV2Anchored` + `replay()`."""
+    from agievm_verifier.client import verify_tx_receipt_auto
+
+    chat_seed = keccak256(b"cli-v2-auto-seed")
+    reply_hash = keccak256(DEFAULT_REPLY)
+    skill_id = keccak256(b"skill.auto.v2")
+    skill_hash = keccak256(b"skill.auto.v2.hash")
+    proof_scheme_id = keccak256(b"PROOF_BN254_GROTH16")
+    proof_digest = keccak256(b"proof.auto.v2")
+    constitutional_root = keccak256(b"constitutional.root.v2")
+    quorum_digest = keccak256(b"quorum.digest.v2")
+    nonce = 77
+    dapp_name = "arkhe-auto-v2"
+
+    v2_receipt_hash = compute_receipt_hash_v2(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=nonce,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=3,
+        action_type=1,
+        dapp_name=dapp_name,
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        proof_scheme_id=proof_scheme_id,
+        proof_digest=proof_digest,
+        constitutional_root=constitutional_root,
+        quorum_digest=quorum_digest,
+    )
+    v2_event = ActionReceiptV2AnchoredEvent(
+        receipt_hash=v2_receipt_hash,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=nonce,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=3,
+        action_type=1,
+        dapp_name=dapp_name,
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        proof_scheme_id=proof_scheme_id,
+        proof_digest=proof_digest,
+        constitutional_root=constitutional_root,
+        quorum_digest=quorum_digest,
+        emitter=GATE_ADDR,
+    )
+    v2_log = encode_action_receipt_v2_anchored_log(v2_event, GATE_ADDR)
+    tx_v2 = bytes_to_hex(keccak256(b"tx-cli-v2-auto"))
+
+    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
+        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
+
+    with MockJsonRpcServer(
+        tx_receipts={
+            tx_v2: {
+                "transactionHash": tx_v2,
+                "blockNumber": "0x55",
+                "status": "0x1",
+                "logs": [v2_log],
+            }
+        },
+        models={MODEL_ID: MOCK_MODEL_ADDR},
+        replay_handler=replay_ok,
+    ) as rpc_server:
+        client = JsonRpcClient(rpc_server.url)
+        auto_res = verify_tx_receipt_auto(
+            client,
+            mode="auto",
+            tx_hash=tx_v2,
+            prompt=PROMPT,
+            expected_constitutional_root=constitutional_root,
+            require_seam_s6=True,
+        )
+        assert auto_res.verified is True
+        assert auto_res.mode == "stage3"
+        assert auto_res.variant == "v2-15"
+        assert auto_res.stage3 is not None
+        assert auto_res.stage3.computed_receipt_hash == v2_receipt_hash
+
+        receipt_json = tmp_path / "v2_auto_receipt.json"
+        receipt_json.write_text(
+            json.dumps(
+                {
+                    "tx_hash": tx_v2,
+                    "prompt": PROMPT.decode("utf-8"),
+                    "expected_constitutional_root": bytes_to_hex(constitutional_root),
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--mode",
+                "stage3",
+                "--rpc-url",
+                rpc_server.url,
+                "--receipt",
+                str(receipt_json),
+                "--require-seam-s6",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        parsed = json.loads(proc.stdout)
+        assert parsed["verified"] is True
+        assert parsed["variant"] == "v2-15"
+        assert parsed["dapp_name"] == dapp_name
+        assert parsed["receipt_hash"] == bytes_to_hex(v2_receipt_hash)

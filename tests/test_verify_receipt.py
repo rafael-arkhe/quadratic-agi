@@ -182,16 +182,35 @@ class _LocalRpcServer:
 
 class VerifyReceiptTests(unittest.TestCase):
     def test_stdlib_only_no_arkhe_or_web3_imports_ast(self) -> None:
+        def _imported_modules(path: Path) -> list[str]:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            mods: list[str] = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    mods.extend(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    mods.append(node.module)
+            return mods
+
         source = VERIFY_SCRIPT.read_text(encoding="utf-8")
         tree = ast.parse(source)
-        imported: list[str] = []
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imported.extend(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imported.append(node.module)
+        defined_names = {
+            node.name
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
+        for removed in (
+            "ActionReceiptAnchoredLog",
+            "decode_action_receipt_log",
+            "decode_stage0_receipt_log",
+        ):
+            self.assertNotIn(
+                removed,
+                defined_names,
+                f"Codec ABI duplicado {removed!r} deve permanecer removido de verify_receipt.py",
+            )
 
-        for mod in imported:
+        for mod in _imported_modules(VERIFY_SCRIPT):
             root = mod.split(".")[0]
             self.assertFalse(
                 root == "arkhe" or root.startswith("arkhe_") or root == "web3",
@@ -199,9 +218,18 @@ class VerifyReceiptTests(unittest.TestCase):
             )
             self.assertIn(
                 root,
-                sys.stdlib_module_names,
-                f"verify_receipt.py deve usar apenas stdlib Python (encontrado {mod!r})",
+                sys.stdlib_module_names | {"agievm_verifier"},
+                f"verify_receipt.py deve importar apenas stdlib ou agievm_verifier (encontrado {mod!r})",
             )
+
+        verifier_src = REPO_ROOT / "tools" / "agievm_verifier" / "src"
+        for py_file in sorted(verifier_src.rglob("*.py")):
+            for mod in _imported_modules(py_file):
+                root = mod.split(".")[0]
+                self.assertFalse(
+                    root == "arkhe" or root.startswith("arkhe_") or root == "web3",
+                    f"Seam S3 violado: {py_file.name} não pode importar {mod!r}",
+                )
 
     def test_stage0_tx_receipt_resolution_and_replay(self) -> None:
         gate_addr = "0x000000000000000000000000000000000000aa01"
@@ -461,6 +489,188 @@ class VerifyReceiptTests(unittest.TestCase):
             self.assertEqual(parsed["variant"], "typed-11-field")
             self.assertEqual(parsed["dapp_name"], dapp_name)
             self.assertEqual(parsed["receipt_hash"], typed_receipt_hash)
+
+    def test_verify_stage3_decodes_canonical_action_receipt_v2_anchored(self) -> None:
+        """Valida decodificação canônica `ActionReceiptV2Anchored` (18 parâmetros) + `replay()`."""
+        from agievm_verifier.abi import (
+            ActionReceiptV2AnchoredEvent,
+            encode_action_receipt_v2_anchored_log,
+            hex_to_bytes,
+        )
+        from agievm_verifier.client import ReceiptVerificationError, verify_tx_receipt_auto
+
+        gate_addr = "0x000000000000000000000000000000000000cc01"
+        registry_addr = "0x000000000000000000000000000000000000cc02"
+        model_addr = "0x000000000000000000000000000000000000cc03"
+        tx_hash = verify_receipt.keccak256_hex(b"tx-v2-canonical")
+        proposal_hash = verify_receipt.keccak256_hex(b"proposal-v2")
+        model_id = verify_receipt.keccak256_hex(b"chatevm-v2-canonical")
+        chat_seed = verify_receipt.keccak256_hex(b"seed-v2")
+        prompt = b"executar swap canonico v2"
+        reply = b"resposta-v2-deterministica"
+        reply_hash = verify_receipt.keccak256_hex(reply)
+        gate_version = verify_receipt.keccak256_hex(b"agievm-stage3-v2.0.0")
+        policy_id = verify_receipt.keccak256_hex(b"policy-v2")
+        sig_scheme = verify_receipt.keccak256_hex(b"ECDSA_SECP256K1")
+        capability_flags = 0x07
+        action_type = 2
+        dapp_name = "arkhe-dex-v2"
+        skill_id = verify_receipt.keccak256_hex(b"skill.swap.v2")
+        skill_hash = verify_receipt.keccak256_hex(b"skill-sha256-v2")
+        proof_scheme_id = verify_receipt.keccak256_hex(b"PROOF_BN254_GROTH16")
+        proof_digest = verify_receipt.keccak256_hex(b"proof-digest-v2")
+        constitutional_root = verify_receipt.keccak256_hex(b"constitutional-root-s6")
+        quorum_digest = verify_receipt.keccak256_hex(b"quorum-digest-s6")
+        nonce = 108
+
+        receipt_hash = verify_receipt.compute_stage3_v2_receipt_hash(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=nonce,
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            gate_version=gate_version,
+            policy_id=policy_id,
+            signature_scheme=sig_scheme,
+            capability_flags=capability_flags,
+            action_type=action_type,
+            dapp_name=dapp_name,
+            skill_id=skill_id,
+            skill_hash=skill_hash,
+            proof_scheme_id=proof_scheme_id,
+            proof_digest=proof_digest,
+            constitutional_root=constitutional_root,
+            quorum_digest=quorum_digest,
+        )
+
+        v2_event = ActionReceiptV2AnchoredEvent(
+            receipt_hash=hex_to_bytes(receipt_hash, expected_len=32),
+            proposal_hash=hex_to_bytes(proposal_hash, expected_len=32),
+            model_id=hex_to_bytes(model_id, expected_len=32),
+            nonce=nonce,
+            chat_seed=hex_to_bytes(chat_seed, expected_len=32),
+            reply_hash=hex_to_bytes(reply_hash, expected_len=32),
+            gate_version=hex_to_bytes(gate_version, expected_len=32),
+            policy_id=hex_to_bytes(policy_id, expected_len=32),
+            signature_scheme=hex_to_bytes(sig_scheme, expected_len=32),
+            capability_flags=capability_flags,
+            action_type=action_type,
+            dapp_name=dapp_name,
+            skill_id=hex_to_bytes(skill_id, expected_len=32),
+            skill_hash=hex_to_bytes(skill_hash, expected_len=32),
+            proof_scheme_id=hex_to_bytes(proof_scheme_id, expected_len=32),
+            proof_digest=hex_to_bytes(proof_digest, expected_len=32),
+            constitutional_root=hex_to_bytes(constitutional_root, expected_len=32),
+            quorum_digest=hex_to_bytes(quorum_digest, expected_len=32),
+            emitter=gate_addr,
+        )
+        v2_log = encode_action_receipt_v2_anchored_log(v2_event, gate_addr)
+
+        def v2_transport(method: str, params: list[Any]) -> Any:
+            if method == "eth_getTransactionReceipt":
+                return {"status": "0x1", "blockNumber": "0x30", "logs": [v2_log]}
+            if method == "eth_call":
+                to = params[0]["to"].lower()
+                if to == gate_addr:
+                    return _encode_address(registry_addr)
+                if to == registry_addr:
+                    return _encode_address(model_addr)
+                if to == model_addr:
+                    return _encode_answer(prompt, reply, chat_seed)
+            raise AssertionError(f"chamada inesperada: {method} {params}")
+
+        # 1. API Python delegada com allow_legacy=False (sem precisar passar nonce)
+        res = verify_receipt.verify_stage3_tx_receipt(
+            tx_hash=tx_hash,
+            prompt=prompt,
+            expected_constitutional_root=constitutional_root,
+            require_seam_s6=True,
+            allow_legacy=False,
+            transport=v2_transport,
+        )
+        self.assertTrue(res["valid"])
+        self.assertEqual(res["variant"], "v2-15")
+        self.assertEqual(res["nonce"], nonce)
+        self.assertEqual(res["dapp_name"], dapp_name)
+        self.assertEqual(res["receipt_hash"], receipt_hash)
+        self.assertEqual(res["constitutional_root"], constitutional_root)
+        self.assertEqual(res["quorum_digest"], quorum_digest)
+        self.assertEqual(res["model_address"], model_addr)
+
+        # 2. Divergência de constitutionalRoot falha fechado
+        with self.assertRaises(verify_receipt.VerificationError):
+            verify_receipt.verify_stage3_tx_receipt(
+                tx_hash=tx_hash,
+                prompt=prompt,
+                expected_constitutional_root=verify_receipt.keccak256_hex(b"wrong-root"),
+                require_seam_s6=True,
+                allow_legacy=False,
+                transport=v2_transport,
+            )
+
+        # 3. verify_tx_receipt_auto rejeita evento legado quando allow_legacy_stage3=False (padrão)
+        legacy_log = _make_stage3_action_log(
+            gate_address=gate_addr,
+            receipt_hash=receipt_hash,
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            action_type=action_type,
+            dapp_name=dapp_name,
+            skill_hash=skill_hash,
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            gate_version=gate_version,
+            policy_id=policy_id,
+            signature_scheme=sig_scheme,
+        )
+        legacy_client = verify_receipt._build_rpc_client(
+            transport=lambda m, p: (
+                {"status": "0x1", "blockNumber": "0x31", "logs": [legacy_log]}
+                if m == "eth_getTransactionReceipt"
+                else _encode_answer(prompt, reply, chat_seed)
+            )
+        )
+        with self.assertRaises(ReceiptVerificationError):
+            verify_tx_receipt_auto(
+                legacy_client,
+                mode="stage3",
+                tx_hash=tx_hash,
+                prompt=prompt,
+                model_address=model_addr,
+            )
+
+        # 4. CLI scripts/verify_receipt.py --mode stage3 --no-legacy --require-seam-s6 --json
+        with _LocalRpcServer(v2_transport) as rpc:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(VERIFY_SCRIPT),
+                    "--mode",
+                    "stage3",
+                    "--rpc-url",
+                    rpc.url,
+                    "--tx-hash",
+                    tx_hash,
+                    "--prompt",
+                    prompt.decode("utf-8"),
+                    "--expected-constitutional-root",
+                    constitutional_root,
+                    "--require-seam-s6",
+                    "--no-legacy",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            parsed = json.loads(proc.stdout)
+            self.assertTrue(parsed["valid"])
+            self.assertEqual(parsed["variant"], "v2-15")
+            self.assertEqual(parsed["nonce"], nonce)
+            self.assertEqual(parsed["dapp_name"], dapp_name)
+            self.assertEqual(parsed["receipt_hash"], receipt_hash)
+            self.assertEqual(parsed["constitutional_root"], constitutional_root)
 
     def test_offline_mmr_vectors_and_bundle_verification(self) -> None:
         self.assertEqual(
