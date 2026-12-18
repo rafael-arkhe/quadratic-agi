@@ -194,8 +194,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
     verified = verify_pinned_abis()
     expected_hashes: dict[str, tuple[str, str]] = {
         "ActionGate": (
-            "05e793fe5b1fcb8d365ba1039919360ff922524c990fb7d0fcd761e485497df0",
-            "597a4341b8fcce9bc55ad16cd9da9a836893bd2db49eb2919d20f9a3adc30f69",
+            "92e25e7cd1f0506663477f9cc5750203613a2c860239d1620a76b572f1ff5759",
+            "4e40b0bd6d815dfa77c728f98d2e5151b63feda695a502db71cfe18233060dcf",
         ),
         "AegisPolicyRegistry": (
             "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
@@ -222,16 +222,16 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b",
         ),
         "IOpenACVerifier": (
-            "3f08c0879a741a79610516907cc126cab874716253a0ceedf75037d36b631f1c",
-            "e027dac48e92d1d19cd68bd636909fa9e14db7c066e322d643f9c7fa4696e0b8",
+            "c513df7ed4e0c85e0bcbfabffda5055bc91c4bedae4fc63bfe868314ae0f30e7",
+            "278030e2c8888c955e77c434829f361d39cb3e5af0fd945dece04347182dfbec",
         ),
         "ISeamS6": (
             "bfd399f1c2b85f67690f1e00969796e3f15a7b53841f529674a0fd02fd2b0bf0",
             "e8362f6622f912f5733fad228b6a2fdc49ada0bf830a86ef6fcab02973f7ce2f",
         ),
         "LeanIMTPlus": (
-            "51740c7616c2267d80e83903d564f1b5b0f08676ef26da82bccd4fe48580066a",
-            "bf5ced2d78d4219391d7e56b65e92fc0a29eb69348115d06dcc8a79ffb6ee9ca",
+            "624f82fd3368bd46d685b9710bc9f4ef75fd1c7d6d6be6c7dea973b0139544ad",
+            "8512d792731e9a938cc2d7900a1133bc5c9f26ae807837d77871d530370f90fd",
         ),
         "MetacognitiveGate": (
             "8f9cae693698430c52520149be89a956987907cba2402d94c4259526c3801d89",
@@ -242,16 +242,16 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "def885030bd837e30843d1653eee0ecc414fd197deaaf057c39f4f6ed189ca2e",
         ),
         "PqStarkVerifierAdapter": (
-            "4f2972637545352d3bf6da1ca282369eb81377a2d086ed2c614dc9012aa511d9",
-            "a7f5ff9d4388ebdec885c6822db6a4a118d314035077f73ec30f24341ef7ee0f",
+            "1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7",
+            "a077f81e998b5cfba3c1c4f1b311b77ef65047f21daf6ae338d8264eff005610",
         ),
         "ProofSchemeRouter": (
             "d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5",
             "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96",
         ),
         "SafetyPlane": (
-            "ef5c8a6910628c79787fc29cbe61ea1a5ab187f4ee1bcc897f2ed184f650dd0a",
-            "764bfe1aeed9920eb3302eee9e99560ba88091c6354933180c29430ce6bff274",
+            "d91768a5e94960cf77695cb914388992c2e80390c20da776a14b6fe805bf50a9",
+            "346b648d2f94540b51237cc7c206c522549ca2a224af050a4c744081c46f0d09",
         ),
         "SeamS6AxiomaticCore": (
             "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
@@ -277,6 +277,21 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
         "ActionGate",
     ):
         assert len(load_abi(juno_or_dcap)) > 0
+
+    pq_stark_ctor = next(
+        entry for entry in load_abi("PqStarkVerifierAdapter") if entry.get("type") == "constructor"
+    )
+    pq_stark_ctor_inputs = [(inp["name"], inp["type"]) for inp in pq_stark_ctor["inputs"]]
+    assert pq_stark_ctor_inputs == [
+        ("governance_", "address"),
+        ("pinnedImageId_", "bytes32"),
+        ("minSecurityBits_", "uint32"),
+        ("externalVerifier_", "address"),
+    ]
+    action_gate_errors = {
+        entry["name"] for entry in load_abi("ActionGate") if entry.get("type") == "error"
+    }
+    assert "NonProductionOpenACVerifier" in action_gate_errors
 
 
 def test_ichatmodel_abi_matches_whitepaper_signature() -> None:

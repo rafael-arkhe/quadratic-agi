@@ -1713,6 +1713,19 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "wardenEpoch",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -2557,7 +2570,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "ef5c8a6910628c79787fc29cbe61ea1a5ab187f4ee1bcc897f2ed184f650dd0a",
+  "abi_sha256": "d91768a5e94960cf77695cb914388992c2e80390c20da776a14b6fe805bf50a9",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agi-n1-abi-v1",
