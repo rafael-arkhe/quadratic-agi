@@ -221,6 +221,7 @@ O WormGraph é o grafo de evidência que conecta eventos. Tem duas superfícies 
 - **Evidencial** — append-only, fail-closed. Imutável. Esta é a superfície ancorada em Bitcoin.
 
 **Invariantes canônicas:** I-WG-01 a I-WG-08. Key rotation: ML-DSA-65 canônico; SLH-DSA fallback por decisão constitucional (I-WG-06).
+- **Estado de rollout SLH-DSA (Fase 1 ativa / Fase 2 diferida):** A **Fase 1** ativa a verificação off-chain `SLH-DSA-SHA2-128s` (NIST FIPS 205 via `arkhe-pqc-core`, contexto não vazio obrigatório) em `arkhe-crypto`, `arkhe-governance-journal` (diário SQLite WAL anti-replay) e `arkhe-attestation`, ancorando o compromisso de 32 bytes em `MmrRootCheckpoint.slh_dsa_root_commitment` (Solana, abaixo de 1232 B/tx) e em `Governance.sol` (`slhDsaQuorumRoot`, canônico em `arkhe-chain`). A **Fase 2** (verificação on-chain trustless de prova PQ-STARK sobre `slh_dsa_root_commitment`) permanece explicitamente bloqueada (fail-closed, sem verificador stubado) até a entrega auditada da correção de solidez do verificador PQ-STARK.
 
 **EventTypes canônicos:** ExperimentRoot, IndependentEvaluation, Decision, Rejection, Rollback, Revocation, InstitutionalCommitment, AgiStatusProposal, AgiStatusDecision, RecoveryRequested.
 

@@ -40,6 +40,7 @@ EXPECTED_CONTRACTS = (
     "Bn254Groth16Adapter",
     "IChatModel",
     "IOpenACVerifier",
+    "ISeamS6",
     "LeanIMTPlus",
     "MetacognitiveGate",
     "ModelRegistry",

@@ -55,8 +55,28 @@ struct Fips204ContextEntry {
 #[derive(Deserialize)]
 struct VectorIndex {
     schema_version: u32,
+    generator: String,
+    unified_entrypoint: String,
     fips204_contexts: Vec<Fips204ContextEntry>,
     manifests: Vec<IndexManifestEntry>,
+}
+
+fn validate_index_entrypoint(root: &Path, field: &str, value: &str, errors: &mut Vec<String>) {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        errors.push(format!(
+            "campo '{field}' em tests/vectors/index.json não pode estar vazio"
+        ));
+        return;
+    }
+    if trimmed.starts_with("scripts/") && trimmed.ends_with(".py") {
+        let local_path = root.join(trimmed);
+        if !local_path.is_file() {
+            errors.push(format!(
+                "campo '{field}' em tests/vectors/index.json aponta para gerador local inexistente: {trimmed}"
+            ));
+        }
+    }
 }
 
 fn sha256_file_hex(path: &Path) -> Result<String, String> {
@@ -869,6 +889,17 @@ fn unified_index_and_all_domain_manifests_are_consistent_and_valid() {
                 "schema_version esperado 2, encontrado {}",
                 index.schema_version
             ));
+    }
+
+    {
+        let index_errors = failures.entry("index".to_string()).or_default();
+        validate_index_entrypoint(&root, "generator", &index.generator, index_errors);
+        validate_index_entrypoint(
+            &root,
+            "unified_entrypoint",
+            &index.unified_entrypoint,
+            index_errors,
+        );
     }
 
     let registered: BTreeSet<&str> = index.manifests.iter().map(|m| m.domain.as_str()).collect();

@@ -64,18 +64,10 @@ def test_unit_abi_loader_verifies_agi_n1_gate_facade_contract(tmp_path: Path) ->
         },
         {
             "type": "function",
-            "name": "evaluateProposal",
-            "inputs": [
-                {"name": "proposalHash", "type": "bytes32"},
-                {"name": "signature", "type": "bytes"},
-            ],
-            "outputs": [{"name": "approved", "type": "bool"}],
-        },
-        {
-            "type": "function",
             "name": "evaluateProposalWithCompliance",
             "inputs": [
                 {"name": "proposalHash", "type": "bytes32"},
+                {"name": "complianceHash", "type": "bytes32"},
                 {"name": "signature", "type": "bytes"},
             ],
             "outputs": [{"name": "approved", "type": "bool"}],
@@ -244,9 +236,9 @@ def test_unit_isolated_verifier_validates_19_field_receipt_and_rejects_tampering
 
     for label, receipt in (("approved", approved.receipt), ("veto", veto.receipt)):
         receipt_file = tmp_path / f"unit_{label}.json"
-        receipt_file.write_text(
-            json.dumps(receipt.to_dict(), indent=2, sort_keys=True), encoding="utf-8"
-        )
+        payload = receipt.to_dict()
+        payload["signature_valid"] = True
+        receipt_file.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
         proc = subprocess.run(
             [
                 sys.executable,
@@ -260,7 +252,9 @@ def test_unit_isolated_verifier_validates_19_field_receipt_and_rejects_tampering
             text=True,
             check=False,
         )
-        assert proc.returncode == 0, f"Verificador falhou para {label}: {proc.stderr}"
+        assert proc.returncode == 0, (
+            f"Verificador falhou para {label}: stdout={proc.stdout}\nstderr={proc.stderr}"
+        )
         assert "agi_core.copilot_loaded=False" in proc.stdout
 
     for label, patch in (
@@ -270,8 +264,10 @@ def test_unit_isolated_verifier_validates_19_field_receipt_and_rejects_tampering
         ("bad_pii_commitment", {"pii_commitment": "0x" + "44" * 32}),
         ("bad_pinned_model_id", {"pinned_model_id": "0x" + "55" * 32}),
         ("bad_tx_hash", {"tx_hash": "0x" + "66" * 32}),
+        ("bad_signature_valid", {"signature_valid": False}),
     ):
         tampered = approved.receipt.to_dict()
+        tampered["signature_valid"] = True
         tampered.update(patch)
         tampered_file = tmp_path / f"unit_tampered_{label}.json"
         tampered_file.write_text(json.dumps(tampered, indent=2), encoding="utf-8")

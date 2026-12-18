@@ -28,6 +28,22 @@ from agi_n1_stages.telemetry import (  # noqa: E402
     MIN_ESCALATION_RATE_PCT,
 )
 
+# Resolve o núcleo canônico stdlib puro `agievm_verifier` fora da árvore `agi_core.copilot`.
+_AGIEVM_VERIFIER_SRC = Path(__file__).resolve().parents[4] / "tools" / "agievm_verifier" / "src"
+if _AGIEVM_VERIFIER_SRC.is_dir() and str(_AGIEVM_VERIFIER_SRC) not in sys.path:
+    sys.path.insert(0, str(_AGIEVM_VERIFIER_SRC))
+
+from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
+    FORBIDDEN_MODEL_ALIASES as _CANON_FORBIDDEN_MODEL_ALIASES,
+)
+from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
+    ReceiptV19Fields,
+    derive_stage0_decision_fail_closed,
+    normalize_bytes32,
+    normalize_stage0_decision_label,
+    rederive_agi_n1_receipt_hash,
+)
+
 VALID_STAGE0_DECISIONS: frozenset[str] = frozenset(
     {
         "APPROVED",
@@ -46,20 +62,7 @@ VALID_MODES: frozenset[str] = frozenset(
         "HUMAN_ESCALATION",
     }
 )
-FORBIDDEN_MODEL_ALIASES: frozenset[str] = frozenset(
-    {
-        "latest",
-        "current",
-        "stable",
-        "prod",
-        "production",
-        "default",
-        "canary",
-        "staging",
-        "head",
-        "main",
-    }
-)
+FORBIDDEN_MODEL_ALIASES: frozenset[str] = frozenset(a for a in _CANON_FORBIDDEN_MODEL_ALIASES if a)
 
 # Schema canônico de 19 campos do hash de recibo em `AgiN1GateFacade._finalize`.
 AGI_N1_RECEIPT_HASH_FIELDS: tuple[str, ...] = (
@@ -570,37 +573,14 @@ def _verify_stage0_signature(receipt: dict[str, Any]) -> bool:
 
 
 def _derive_stage0_decision(receipt: dict[str, Any]) -> str:
-    """Re-deriva a decisão fail-closed G1 -> G2 -> G3 -> G4 do Estágio 0 independentemente do copiloto."""
-    if receipt.get("dependency_unavailable"):
+    """Re-deriva a decisão G1 -> G2 -> G3 -> G4 do Estágio 0 em modo estritamente fail-closed."""
+    if receipt.get("dependency_unavailable") is True:
         return "REJECTED_INDETERMINATE"
     if receipt.get("signature_valid") is not True:
         return "REJECTED_INVALID_SIGNATURE"
     if not _verify_stage0_signature(receipt):
         return "REJECTED_INVALID_SIGNATURE"
-
-    model_version = str(receipt.get("model_version", ""))
-    if not model_version or model_version.lower() in FORBIDDEN_MODEL_ALIASES:
-        return "REJECTED_INVALID_SIGNATURE"
-
-    safety = receipt.get("safety_plane_decision", {})
-    safety_approved = (
-        safety.get("approved") if isinstance(safety, dict) else receipt.get("safety_approved")
-    )
-    if safety_approved is not True:
-        return "REJECTED_SAFETY_VETO"
-
-    max_risk = int(receipt.get("policy_max_risk_bps", 5000))
-    if int(receipt.get("risk_score", 0)) > max_risk:
-        return "REJECTED_POLICY_VIOLATION"
-
-    min_cov = int(receipt.get("policy_min_evidence_coverage_bps", 8000))
-    if (
-        int(receipt.get("evidence_coverage", 0)) < min_cov
-        or int(receipt.get("evidence_refs_count", 1)) < 1
-    ):
-        return "REJECTED_INSUFFICIENT_EVIDENCE"
-
-    return "APPROVED"
+    return derive_stage0_decision_fail_closed(receipt)
 
 
 def _verify_stage1_mmr(episodes: list[dict[str, Any]]) -> list[str]:
@@ -847,29 +827,32 @@ def verify_all_stages(
                         f"Estágio 0: recibo #{idx} com assinatura criptográfica ausente ou inválida"
                     )
 
-            declared = _resolve_decision_label(rec.get("decision_code", ""))
+            declared_raw = str(rec.get("decision_code", ""))
+            declared = normalize_stage0_decision_label(declared_raw)
             derived = _derive_stage0_decision(rec)
             if declared not in VALID_STAGE0_DECISIONS or declared != derived:
                 stage0_errors.append(
-                    f"Estágio 0: recibo #{idx} divergente (declarado={declared}, re-derivado={derived})"
+                    f"Estágio 0: recibo #{idx} divergente (declarado={declared_raw}, re-derivado={derived})"
                 )
 
-            raw_receipt_hash = rec.get("receipt_hash")
-            if not raw_receipt_hash:
+            raw_hash = rec.get("receipt_hash")
+            if not isinstance(raw_hash, str) or not raw_hash:
                 stage0_errors.append(f"Estágio 0: recibo #{idx} sem receipt_hash")
-            else:
-                try:
-                    declared_hash = _norm_bytes32(raw_receipt_hash, "receipt_hash")
-                    expected_hash = rederive_stage0_receipt_hash(rec)
-                    if declared_hash != expected_hash:
-                        stage0_errors.append(
-                            f"Estágio 0: recibo #{idx} com receipt_hash divergente "
-                            f"(declarado={declared_hash}, re-derivado={expected_hash})"
-                        )
-                except Exception as exc:
-                    stage0_errors.append(
-                        f"Estágio 0: recibo #{idx} falhou na re-derivação de receipt_hash (19 campos): {exc}"
-                    )
+                continue
+
+            try:
+                expected_hash = normalize_bytes32(raw_hash, "receipt_hash")
+                fields = ReceiptV19Fields.from_receipt_dict(rec)
+                rederived_hash = rederive_agi_n1_receipt_hash(fields)
+            except ValueError as exc:
+                stage0_errors.append(f"Estágio 0: recibo #{idx} inválido ({exc})")
+                continue
+
+            if rederived_hash != expected_hash:
+                stage0_errors.append(
+                    f"Estágio 0: recibo #{idx} com receipt_hash divergente "
+                    f"(declarado={expected_hash}, re-derivado={rederived_hash})"
+                )
 
     # Estágio 1
     stage1_errors = _verify_stage1_mmr(bundle.get("stage1_episodes", []))

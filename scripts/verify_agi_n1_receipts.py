@@ -17,6 +17,14 @@ from typing import Any
 # Invariante constitucional de isolamento: nunca importar `agi_core.copilot`.
 assert "agi_core.copilot" not in sys.modules
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+for _src in (
+    _REPO_ROOT / "packages" / "agi-n1-stages" / "src",
+    _REPO_ROOT / "tools" / "agievm_verifier" / "src",
+):
+    if _src.is_dir() and str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+
 from agi_n1_stages.verifier import (  # noqa: E402
     SCHEME_ECDSA_SECP256K1_HASH,
     ZERO_BYTES32,

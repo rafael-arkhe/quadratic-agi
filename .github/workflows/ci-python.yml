@@ -65,6 +65,12 @@ jobs:
       - name: Verify deterministic uv.lock
         run: uv lock --check
 
+      - name: Verify locked arkhe-formal-bundle SHA-256 (fail-closed)
+        run: python3 scripts/verify_formal_bundle.py --check
+
+      - name: Run formal bundle unit tests
+        run: python3 -m unittest tests/test_formal_bundle.py -v
+
       - name: Check local AGIEVM and AGI-N1 ABI drift
         run: python3 scripts/check_agievm_abi_drift.py
 
@@ -137,8 +143,11 @@ jobs:
 
       - name: Install arkhe-juno-relayer and pytest
         run: |
-          python -m pip install --no-cache-dir pytest
-          python -m pip install --no-cache-dir -e packages/arkhe-juno-relayer
+          python -m pip install --no-cache-dir pytest pyyaml
+          python -m pip install --no-cache-dir -e packages/arkhe-juno-relayer -e packages/agi-core
+
+      - name: Verify pytest test collection across tests/
+        run: PYTHONPATH=. pytest --collect-only tests/
 
       - name: Run relayer and parity pytest suites
         run: |

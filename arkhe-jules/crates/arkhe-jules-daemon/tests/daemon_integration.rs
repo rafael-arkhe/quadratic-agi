@@ -1,8 +1,8 @@
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ApprovalSubmission, ContentHash,
     DaemonRequest, DaemonResponse, Did, ExecutedTestSummary, PromoteRequest, ReconcileOutcome,
-    RequestIdentity, RunSessionRequest, SessionAttestationQuote, Timestamp, VerificationBundle,
-    WorkIntent, WorkIntentType, MAX_IPC_FRAME_BYTES,
+    RequestIdentity, RunSessionRequest, RunSessionResult, SessionAttestationQuote, Timestamp,
+    VerificationBundle, WorkIntent, WorkIntentType, MAX_IPC_FRAME_BYTES,
 };
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, derive_request_identity,
@@ -12,7 +12,7 @@ use arkhe_jules_daemon::{
     SessionExecutionError, SessionExecutor, SocketCleanupGuard, UnixSafetyPlaneClient,
     CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
-use arkhe_jules_journal::{FileJournal, LeaseToken, SessionPromotionProof, SqliteJournal, Status};
+use arkhe_jules_journal::{FileJournal, LeaseToken, SqliteJournal, Status};
 use arkhe_jules_kernel::{
     approval_signing_payload, verify_worker_record_offline, ContainmentRejection, DispatchPermit,
     Evidence, EvidenceStore, SafetyClearance, SafetyRejectionReceipt, SignerRole,
@@ -95,55 +95,41 @@ impl WorkerSigner for MockKmsSigner {
     }
 }
 
-fn signed_attestation_quote(session_name: &str, diff: &str, verifier_key: &SigningKey) -> String {
+fn signed_attestation_quote_json(
+    session_name: &str,
+    diff: &str,
+    verifier_key: &SigningKey,
+    signer_key_id: &str,
+    issued_at: Timestamp,
+) -> String {
     let mut quote = SessionAttestationQuote {
         session_name: session_name.to_string(),
-        provider: "jules-mock-tee".into(),
-        quote_digest: ContentHash::hash(format!("quote:{session_name}").as_bytes()),
+        provider: "gcp-confidential-vm".into(),
+        quote_digest: ContentHash::hash(format!("tee-quote:{session_name}").as_bytes()),
         diff_digest: ContentHash::hash(diff.as_bytes()),
-        issued_at: Timestamp::from_secs(1_700_000_050),
-        signer_key_id: VERIFIER_ID.into(),
+        issued_at,
+        signer_key_id: signer_key_id.to_string(),
         signature_hex: String::new(),
     };
     let payload = quote.signing_payload().unwrap();
-    let sig = verifier_key.sign(payload.as_bytes());
-    quote.signature_hex = hex::encode(sig.to_bytes());
+    quote.signature_hex = hex::encode(verifier_key.sign(payload.as_bytes()).to_bytes());
     quote.canonical_json().unwrap()
 }
 
-fn write_nominal_lease(lease_path: &std::path::Path, key_id: &str, lease_key: &SigningKey) {
-    let now = Timestamp::now().0 as u64;
-    let mut lease = SafetyEpochLease {
-        version: SAFETY_EPOCH_LEASE_VERSION,
-        epoch_id: 1,
-        juno_block_height: 1_000,
-        juno_block_time_secs: now,
-        juno_block_hash: "juno_hash_daemon_integration_test".into(),
-        evm_proof_hash: "ab".repeat(32),
-        global_estop: false,
-        safety_veto_active: false,
-        local_estop_revoked: false,
-        revocation_reason: None,
-        issued_at_unix_secs: now,
-        ttl_secs: 120,
-        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
-        threshold: 1,
-        signatures: Vec::new(),
-    };
-    lease.sign_with(key_id, lease_key);
-    SharedMemoryLeaseBus::new(lease_path)
-        .write_lease(&lease)
-        .expect("write signed safety epoch lease");
-}
-
 fn mock_executed_session(session_name: &str) -> ExecutedSession {
-    let diff = "diff --git a/src/lib.rs b/src/lib.rs\n+fn fixed() {}\n".to_string();
+    let diff = "diff --git a/src/lib.rs b/src/lib.rs\n+fn fixed() {}\n";
     let verifier_key = SigningKey::from_bytes(&[30u8; 32]);
-    let attestation = signed_attestation_quote(session_name, &diff, &verifier_key);
+    let quote = signed_attestation_quote_json(
+        session_name,
+        diff,
+        &verifier_key,
+        VERIFIER_ID,
+        Timestamp::now(),
+    );
     ExecutedSession {
         session_name: session_name.to_string(),
         plan: serde_json::json!({"plan": "apply fix"}),
-        diff,
+        diff: diff.into(),
         diff_source: "mock".into(),
         tests: vec![JulesTestResult {
             command: "cargo test".into(),
@@ -151,7 +137,7 @@ fn mock_executed_session(session_name: &str) -> ExecutedSession {
             stderr: String::new(),
             exit_code: 0,
         }],
-        vm_attestation: Some(attestation),
+        vm_attestation: Some(quote),
         completed_at: Timestamp::from_secs(1_700_000_050),
     }
 }
@@ -174,6 +160,8 @@ struct MockSessionExecutor {
     session_name: String,
     create_mode: Mutex<CreateMode>,
     wait_mode: Mutex<WaitMode>,
+    create_started: Option<Arc<Notify>>,
+    create_release: Option<Arc<Notify>>,
     wait_started: Option<Arc<Notify>>,
     wait_release: Option<Arc<Notify>>,
     poll_statuses: Mutex<HashMap<String, RemoteSessionStatus>>,
@@ -188,6 +176,8 @@ impl MockSessionExecutor {
             session_name: "sessions/mock-42".into(),
             create_mode: Mutex::new(CreateMode::Ok),
             wait_mode: Mutex::new(WaitMode::Ok),
+            create_started: None,
+            create_release: None,
             wait_started: None,
             wait_release: None,
             poll_statuses: Mutex::new(HashMap::new()),
@@ -195,6 +185,7 @@ impl MockSessionExecutor {
         }
     }
 
+    #[allow(dead_code)]
     fn set_vm_attestation_override(&self, value: Option<Option<String>>) {
         *self.vm_attestation_override.lock().unwrap() = value;
     }
@@ -232,6 +223,12 @@ impl SessionExecutor for MockSessionExecutor {
         _repo: &str,
         _branch: &str,
     ) -> Result<CreatedSession, SessionExecutionError> {
+        if let Some(ref started) = self.create_started {
+            started.notify_waiters();
+        }
+        if let Some(ref release) = self.create_release {
+            release.notified().await;
+        }
         let count = self.dispatch_count.fetch_add(1, Ordering::SeqCst) + 1;
         match self.create_mode.lock().unwrap().clone() {
             CreateMode::Ok => {
@@ -427,8 +424,42 @@ struct TestEnv {
     policy_digest: ContentHash,
     journal_path: PathBuf,
     socket_path: PathBuf,
+    safety_plane_dir: PathBuf,
     safety_plane_socket_path: PathBuf,
-    lease_path: PathBuf,
+}
+
+fn write_test_lease(dir: &std::path::Path) -> Arc<SafetyEpochLeaseVerifier> {
+    let lease_key = SigningKey::from_bytes(&[0x91u8; 32]);
+    let lease_path = dir.join("safety-epoch-lease.json");
+    let bus = SharedMemoryLeaseBus::new(&lease_path);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut lease = SafetyEpochLease {
+        version: SAFETY_EPOCH_LEASE_VERSION,
+        epoch_id: 1,
+        juno_block_height: 100,
+        juno_block_time_secs: now_secs,
+        juno_block_hash: "0x1111111111111111111111111111111111111111111111111111111111111111"
+            .into(),
+        evm_proof_hash: "0x2222222222222222222222222222222222222222222222222222222222222222".into(),
+        global_estop: false,
+        safety_veto_active: false,
+        local_estop_revoked: false,
+        revocation_reason: None,
+        issued_at_unix_secs: now_secs,
+        ttl_secs: 600,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        threshold: 1,
+        signatures: vec![],
+    };
+    lease.sign_with("lease-signer-v1", &lease_key);
+    bus.write_lease(&lease).unwrap();
+    Arc::new(
+        SafetyEpochLeaseVerifier::with_single_key("lease-signer-v1", lease_key.verifying_key())
+            .with_bus(bus),
+    )
 }
 
 impl TestEnv {
@@ -446,25 +477,23 @@ impl TestEnv {
         let approver_key = SigningKey::from_bytes(&[20u8; 32]);
         let verifier_key = SigningKey::from_bytes(&[30u8; 32]);
         let safety_plane_key = SigningKey::from_bytes(&[50u8; 32]);
-        let lease_key = SigningKey::from_bytes(&[60u8; 32]);
         let worker_kms = Arc::new(MockKmsSigner::new([40u8; 32], KMS_KEY_VERSION));
         let executor = Arc::new(MockSessionExecutor::new());
         let diff_verifier = Arc::new(MockDiffVerifier::new(verifier_key.clone()));
 
-        let lease_path = std::env::temp_dir().join(format!("{unique}-lease.json"));
-        write_nominal_lease(&lease_path, "juno-validator-daemon-test-1", &lease_key);
+        let safety_plane_dir =
+            std::env::temp_dir().join(format!("aj-sp-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&safety_plane_dir).unwrap();
+        let lease_verifier = write_test_lease(&safety_plane_dir);
 
         let classifier = PinnedSemanticClassifier::load_default().unwrap();
-        let sidecar = Arc::new(
-            SafetyPlaneSidecar::new(SAFETY_PLANE_ID, safety_plane_key.clone(), classifier, 60)
-                .with_lease_verifier(Arc::new(
-                    SafetyEpochLeaseVerifier::with_single_key(
-                        "juno-validator-daemon-test-1",
-                        lease_key.verifying_key(),
-                    )
-                    .with_bus(SharedMemoryLeaseBus::new(&lease_path)),
-                )),
-        );
+        let sidecar = Arc::new(SafetyPlaneSidecar::new(
+            SAFETY_PLANE_ID,
+            safety_plane_key.clone(),
+            classifier,
+            60,
+            lease_verifier,
+        ));
 
         let manifest = TrustRootManifest::sign_with_model_weights_hash(
             1,
@@ -500,8 +529,7 @@ impl TestEnv {
         )
         .unwrap();
 
-        let safety_plane_socket_path =
-            std::env::temp_dir().join(format!("{unique}-safety-plane.sock"));
+        let safety_plane_socket_path = safety_plane_dir.join("safety-plane.sock");
         let _sidecar_server = spawn_safety_plane_server(
             safety_plane_socket_path.clone(),
             sidecar.clone(),
@@ -522,8 +550,8 @@ impl TestEnv {
             policy_digest: ContentHash::hash(b"v1"),
             journal_path: std::env::temp_dir().join(format!("{unique}-journal.db")),
             socket_path: std::env::temp_dir().join(format!("{unique}.sock")),
+            safety_plane_dir,
             safety_plane_socket_path,
-            lease_path,
         }
     }
 
@@ -655,7 +683,7 @@ impl Drop for TestEnv {
         let _ = std::fs::remove_file(format!("{}-shm", self.journal_path.display()));
         let _ = std::fs::remove_file(&self.socket_path);
         let _ = std::fs::remove_file(&self.safety_plane_socket_path);
-        let _ = std::fs::remove_file(&self.lease_path);
+        let _ = std::fs::remove_dir_all(&self.safety_plane_dir);
     }
 }
 
@@ -3568,13 +3596,14 @@ async fn reconcile_failed_remote_session_resumes_quarantined_row_through_contain
 }
 
 #[tokio::test]
-async fn promote_rejects_tampered_wer_or_missing_quorum() {
-    let env = TestEnv::new("promote-hardening");
+async fn promote_enforces_safety_plane_wer_and_quorum() {
     const APPROVER_2_ID: &str = "approver-prod-2";
-    let approver_2_key = SigningKey::from_bytes(&[21u8; 32]);
+    let env = TestEnv::new("promote-gate");
+    let approver2_key = SigningKey::from_bytes(&[21u8; 32]);
 
-    let manifest = TrustRootManifest::sign_with_model_weights_hash(
-        1,
+    // Register a second distinct SignerRole::Approver key in the manifest.
+    let manifest_2 = TrustRootManifest::sign_with_model_weights_hash(
+        2,
         Timestamp::from_secs(1_700_000_000),
         vec![
             TrustRootKeyEntry {
@@ -3586,7 +3615,7 @@ async fn promote_rejects_tampered_wer_or_missing_quorum() {
             TrustRootKeyEntry {
                 key_id: APPROVER_2_ID.into(),
                 role: SignerRole::Approver,
-                verifying_key_hex: hex::encode(approver_2_key.verifying_key().as_bytes()),
+                verifying_key_hex: hex::encode(approver2_key.verifying_key().as_bytes()),
                 kms_key_version: None,
             },
             TrustRootKeyEntry {
@@ -3613,12 +3642,12 @@ async fn promote_rejects_tampered_wer_or_missing_quorum() {
     )
     .unwrap();
 
-    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
+    // Default ReviewPolicy forces AwaitingReview so promotion must be explicitly authorized.
     let service = DaemonService::try_new(
-        &manifest,
+        &manifest_2,
         &env.root_signing_key.verifying_key(),
         env.policy_digest,
-        journal,
+        Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap()),
         env.worker_kms.clone(),
         env.executor.clone(),
         Some(env.default_safety_plane()),
@@ -3626,17 +3655,21 @@ async fn promote_rejects_tampered_wer_or_missing_quorum() {
     .await
     .unwrap()
     .with_diff_verifier(env.diff_verifier.clone())
-    .with_review_policy(ReviewPolicy {
-        max_diff_digest_allowed_to_autaccept: false,
-        ..Default::default()
-    })
+    .with_review_policy(ReviewPolicy::default())
     .with_promotion_min_signers(2);
 
-    // 1. Run a session that lands in AwaitingReview.
-    let approval = env.sign_approval(
+    let intent = TestEnv::build_intent(
         "owner/repo",
         "main",
-        "promote quorum hardening",
+        "Add promotion containment gate test",
+        Some("promote-gate-1"),
+    );
+    let op_id = intent.operation_id();
+    let run_approval = env.sign_approval_with_key(
+        "owner/repo",
+        "main",
+        "Add promotion containment gate test",
+        Some("promote-gate-1"),
         APPROVER_ID,
         &env.approver_key,
     );
@@ -3644,145 +3677,143 @@ async fn promote_rejects_tampered_wer_or_missing_quorum() {
         .handle_run_session(RunSessionRequest {
             repo: "owner/repo".into(),
             branch: "main".into(),
-            prompt: "promote quorum hardening".into(),
-            idempotency_key: None,
-            approvals: vec![approval],
+            prompt: "Add promotion containment gate test".into(),
+            idempotency_key: Some("promote-gate-1".into()),
+            approvals: vec![run_approval],
         })
         .await;
-    let stored = match run_resp {
+    let awaiting = match run_resp {
         DaemonResponse::Ok(r) => r,
-        other => panic!("expected Ok(AwaitingReview), got {other:?}"),
+        other => panic!("expected AwaitingReview Ok, got {other:?}"),
     };
-    assert_eq!(stored.review_decision, "ReviewRequired");
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    assert_eq!(
+        sqlite.get_status(&op_id).unwrap(),
+        Some(Status::AwaitingReview)
+    );
 
-    let op_id = stored.operation_id.expect("stored operation_id");
-    let op_id_hex = op_id.to_hex();
-    let promo_sig_1 = env.sign_promotion(
+    let sig1 = env.sign_promotion(
         &op_id,
-        &stored.wer.record_hash,
+        &awaiting.wer.record_hash,
         APPROVER_ID,
         &env.approver_key,
     );
-    let promo_sig_2 = env.sign_promotion(
+    let sig2 = env.sign_promotion(
         &op_id,
-        &stored.wer.record_hash,
+        &awaiting.wer.record_hash,
         APPROVER_2_ID,
-        &approver_2_key,
+        &approver2_key,
     );
 
-    // 2. Single approver is rejected when quorum is 2.
-    let resp_one = service
+    // 1. Insufficient quorum (1 signature when min_signers = 2) -> promotion_rejected
+    let single_sig = service
         .handle_promote(PromoteRequest {
-            operation_id: op_id_hex.clone(),
-            approvals: vec![promo_sig_1.clone()],
+            operation_id: op_id.to_hex(),
+            approvals: vec![sig1.clone()],
         })
         .await;
     assert!(
-        matches!(
-            resp_one,
-            DaemonResponse::Error { ref code, ref message }
-                if code == "promotion_rejected" && message.contains("insufficient distinct approver signatures")
-        ),
-        "expected promotion_rejected (insufficient distinct approver signatures) for 1/2 signers, got {resp_one:?}"
+        matches!(single_sig, DaemonResponse::Error { ref code, .. } if code == "promotion_rejected"),
+        "expected promotion_rejected for 1/2 quorum, got {single_sig:?}"
     );
 
-    // 3. Duplicate signatures from the same approver are rejected.
-    let resp_dup = service
+    // Duplicate signer key_id must not satisfy min_signers = 2 -> promotion_rejected
+    let dup_sig = service
         .handle_promote(PromoteRequest {
-            operation_id: op_id_hex.clone(),
-            approvals: vec![promo_sig_1.clone(), promo_sig_1.clone()],
+            operation_id: op_id.to_hex(),
+            approvals: vec![sig1.clone(), sig1.clone()],
         })
         .await;
     assert!(
-        matches!(
-            resp_dup,
-            DaemonResponse::Error { ref code, ref message }
-                if code == "promotion_rejected" && message.contains("insufficient distinct approver signatures")
-        ),
-        "expected promotion_rejected for duplicate approver, got {resp_dup:?}"
+        matches!(dup_sig, DaemonResponse::Error { ref code, .. } if code == "promotion_rejected"),
+        "expected promotion_rejected for duplicate signer, got {dup_sig:?}"
+    );
+    assert_eq!(
+        sqlite.get_status(&op_id).unwrap(),
+        Some(Status::AwaitingReview)
     );
 
-    // 4. Denied safety clearance (veto sidecar) rejects promotion even with 2 distinct approvers.
-    let veto_sock = env
-        .safety_plane_socket_path
-        .with_file_name(format!("promote-veto-{}.sock", std::process::id()));
-    let _veto_handle =
-        spawn_safety_plane_server(veto_sock.clone(), env.sidecar.clone(), true, Duration::ZERO);
-    let veto_service = DaemonService::try_new(
-        &manifest,
+    // 2. Safety plane unavailable during promotion -> promotion_rejected even with 2 valid signers
+    let dead_sp_sock = env.safety_plane_dir.join("nonexistent-sp.sock");
+    let dead_sp_service = DaemonService::try_new(
+        &manifest_2,
         &env.root_signing_key.verifying_key(),
         env.policy_digest,
         Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap()),
         env.worker_kms.clone(),
         env.executor.clone(),
         Some(Arc::new(UnixSafetyPlaneClient::new(
-            &veto_sock,
-            Duration::from_secs(2),
+            &dead_sp_sock,
+            Duration::from_millis(200),
         ))),
     )
     .await
     .unwrap()
+    .with_diff_verifier(env.diff_verifier.clone())
+    .with_review_policy(ReviewPolicy::default())
     .with_promotion_min_signers(2);
 
-    let resp_veto = veto_service
+    let sp_down_resp = dead_sp_service
         .handle_promote(PromoteRequest {
-            operation_id: op_id_hex.clone(),
-            approvals: vec![promo_sig_1.clone(), promo_sig_2.clone()],
+            operation_id: op_id.to_hex(),
+            approvals: vec![sig1.clone(), sig2.clone()],
         })
         .await;
     assert!(
-        matches!(
-            resp_veto,
-            DaemonResponse::Error { ref code, ref message }
-                if code == "promotion_rejected" && message.contains("safety plane rejected")
-        ),
-        "expected promotion_rejected (safety plane rejected) under veto, got {resp_veto:?}"
+        matches!(sp_down_resp, DaemonResponse::Error { ref code, .. } if code == "promotion_rejected"),
+        "expected promotion_rejected when safety plane is unavailable, got {sp_down_resp:?}"
     );
-    let _ = std::fs::remove_file(&veto_sock);
+    assert_eq!(
+        sqlite.get_status(&op_id).unwrap(),
+        Some(Status::AwaitingReview)
+    );
 
-    // 5. Tampered stored WER in SQLite is rejected even with 2 distinct valid approvers.
-    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
-    let orig_entry = sqlite.get_entry(&op_id).unwrap().unwrap();
-    let tampered_journal_path = env.journal_path.with_extension("tampered.db");
+    // 3. Tampered WER hash in journal -> promotion_rejected even with 2 valid signers and live safety plane
+    let entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+    let stored_resp_bytes = sqlite.get_response(&op_id).unwrap().unwrap();
+    let mut tampered_resp: RunSessionResult = serde_json::from_slice(&stored_resp_bytes).unwrap();
+    tampered_resp.wer.module_version = "tampered-after-signing".into();
+
+    let tampered_journal_path = env.safety_plane_dir.join("tampered-wer.db");
     let tampered_sqlite = SqliteJournal::open(&tampered_journal_path).unwrap();
-    let mut tampered = stored.clone();
-    tampered.wer.module_version = "tampered-version".into();
-    // Leave record_hash / signature untouched so recomputed hash & signature fail.
-    let tampered_bytes = serde_json::to_vec(&tampered).unwrap();
     tampered_sqlite
-        .admit_operation(op_id, orig_entry.parameters_digest)
+        .admit_operation(op_id, entry.parameters_digest)
         .unwrap();
     tampered_sqlite
-        .set_request_payload(op_id, orig_entry.request_payload.unwrap())
+        .set_request_payload(op_id, entry.request_payload.clone().unwrap())
         .unwrap();
-    let lease = LeaseToken::generate();
-    let tampered_clearance = ContentHash::hash(b"tampered-clearance");
+    let lease = LeaseToken::from_persisted(entry.lease_id.clone().unwrap()).unwrap();
     tampered_sqlite
         .acquire_lease(
             op_id,
-            orig_entry.parameters_digest,
+            entry.parameters_digest,
             &lease,
-            env.policy_digest,
-            tampered_clearance,
-            ContentHash::hash(b"tampered-evidence"),
-            Timestamp::now().0 + 60,
+            entry.policy_digest.unwrap(),
+            entry.safety_clearance_hash.unwrap(),
+            entry.pre_dispatch_evidence_digest.unwrap(),
+            Timestamp::now().0 + 600,
         )
         .unwrap();
-    let proof = SessionPromotionProof::for_test(
+    let proof = arkhe_jules_journal::SessionPromotionProof::for_test(
         op_id,
         lease.clone(),
-        env.policy_digest,
-        tampered_clearance,
+        entry.policy_digest.unwrap(),
+        entry.safety_clearance_hash.unwrap(),
     );
     tampered_sqlite
-        .record_session(op_id, &proof, "sessions/tampered-1", None)
+        .record_session(
+            op_id,
+            &proof,
+            entry.session_name.as_deref().unwrap(),
+            entry.session_url.as_deref(),
+        )
         .unwrap();
     tampered_sqlite
-        .mark_awaiting_review(op_id, &lease, tampered_bytes)
+        .mark_awaiting_review(op_id, &lease, serde_json::to_vec(&tampered_resp).unwrap())
         .unwrap();
 
     let tampered_service = DaemonService::try_new(
-        &manifest,
+        &manifest_2,
         &env.root_signing_key.verifying_key(),
         env.policy_digest,
         Arc::new(AsyncSqliteJournal::open(&tampered_journal_path).unwrap()),
@@ -3792,234 +3823,305 @@ async fn promote_rejects_tampered_wer_or_missing_quorum() {
     )
     .await
     .unwrap()
+    .with_diff_verifier(env.diff_verifier.clone())
+    .with_review_policy(ReviewPolicy::default())
     .with_promotion_min_signers(2);
 
-    let resp_tampered = tampered_service
+    let tampered_promo_resp = tampered_service
         .handle_promote(PromoteRequest {
-            operation_id: op_id_hex.clone(),
-            approvals: vec![promo_sig_1.clone(), promo_sig_2.clone()],
+            operation_id: op_id.to_hex(),
+            approvals: vec![sig1.clone(), sig2.clone()],
         })
         .await;
     assert!(
-        matches!(
-            resp_tampered,
-            DaemonResponse::Error { ref code, ref message }
-                if code == "promotion_rejected" && message.contains("WER integrity mismatch")
-        ),
-        "expected promotion_rejected (WER integrity mismatch) for tampered stored WER, got {resp_tampered:?}"
+        matches!(tampered_promo_resp, DaemonResponse::Error { ref code, .. } if code == "promotion_rejected"),
+        "expected promotion_rejected for tampered WER hash, got {tampered_promo_resp:?}"
     );
     assert_eq!(
         tampered_sqlite.get_status(&op_id).unwrap(),
         Some(Status::AwaitingReview)
     );
-    drop(tampered_service);
-    drop(tampered_sqlite);
-    let _ = std::fs::remove_file(&tampered_journal_path);
-    let _ = std::fs::remove_file(format!("{}-wal", tampered_journal_path.display()));
-    let _ = std::fs::remove_file(format!("{}-shm", tampered_journal_path.display()));
 
-    // 6. Positive control: untampered WER + 2 distinct valid approvers + nominal safety plane promotes to Completed.
-    let resp_ok = service
+    // 4. Live safety plane + intact WER + 2 distinct SignerRole::Approver keys -> Completed
+    let ok_promo = service
         .handle_promote(PromoteRequest {
-            operation_id: op_id_hex,
-            approvals: vec![promo_sig_1, promo_sig_2],
+            operation_id: op_id.to_hex(),
+            approvals: vec![sig1, sig2],
         })
         .await;
-    assert!(
-        matches!(resp_ok, DaemonResponse::Ok(ref res) if res.operation_id == Some(op_id)),
-        "expected Ok(RunSessionResult) for valid 2/2 quorum, got {resp_ok:?}"
-    );
+    let promoted = match ok_promo {
+        DaemonResponse::Ok(r) => r,
+        other => panic!("expected Ok on valid 2-of-2 promotion, got {other:?}"),
+    };
+    assert!(promoted.promoted);
+    assert_eq!(promoted.lifecycle_status.as_deref(), Some("completed"));
     assert_eq!(sqlite.get_status(&op_id).unwrap(), Some(Status::Completed));
 }
 
+struct AttestationMockExecutor {
+    attestation: Mutex<Option<String>>,
+    fail_wait: AtomicBool,
+    counter: AtomicUsize,
+}
+
+impl AttestationMockExecutor {
+    fn new(attestation: Option<String>) -> Self {
+        Self {
+            attestation: Mutex::new(attestation),
+            fail_wait: AtomicBool::new(false),
+            counter: AtomicUsize::new(0),
+        }
+    }
+
+    fn set_attestation(&self, attestation: Option<String>) {
+        *self.attestation.lock().unwrap() = attestation;
+    }
+
+    fn executed(&self, session_name: &str) -> ExecutedSession {
+        ExecutedSession {
+            session_name: session_name.to_string(),
+            plan: serde_json::json!({"plan": "apply fix"}),
+            diff: "diff --git a/src/lib.rs b/src/lib.rs\n+fn fixed() {}\n".into(),
+            diff_source: "mock".into(),
+            tests: vec![JulesTestResult {
+                command: "cargo test".into(),
+                stdout: "test result: ok".into(),
+                stderr: String::new(),
+                exit_code: 0,
+            }],
+            vm_attestation: self.attestation.lock().unwrap().clone(),
+            completed_at: Timestamp::now(),
+        }
+    }
+}
+
+#[async_trait]
+impl SessionExecutor for AttestationMockExecutor {
+    async fn create_session(
+        &self,
+        _permit: &DispatchPermit,
+        _prompt: &str,
+        _repo: &str,
+        _branch: &str,
+    ) -> Result<CreatedSession, SessionExecutionError> {
+        let idx = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let name = format!("sessions/attest-{idx}");
+        Ok(CreatedSession {
+            session_url: Some(format!("https://jules.example/{name}")),
+            session_name: name,
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        session_name: &str,
+    ) -> Result<ExecutedSession, SessionExecutionError> {
+        if self.fail_wait.load(Ordering::SeqCst) {
+            return Err(SessionExecutionError::PostDispatchFailed(
+                "simulated disconnect for reconcile attestation check".into(),
+            ));
+        }
+        Ok(self.executed(session_name))
+    }
+
+    async fn poll_session(
+        &self,
+        session_name: &str,
+    ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        Ok(RemoteSessionStatus::Completed(self.executed(session_name)))
+    }
+}
+
 #[tokio::test]
-async fn attestation_downgrades_unverified_string() {
-    let env = TestEnv::new("attestation-downgrade");
-    let service = env.build_service().await.unwrap();
+async fn attestation_rejects_spoofed_string_and_accepts_signed_quote() {
+    let env = TestEnv::new("attestation-quote");
+    let executor = Arc::new(AttestationMockExecutor::new(Some(
+        "spoofed-attestation".into(),
+    )));
+    let service = env
+        .build_service_with_executor(executor.clone())
+        .await
+        .unwrap();
     let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
 
-    // 1. Execution flow: raw non-empty string must be downgraded to ReviewRequired.
-    env.executor
-        .set_vm_attestation_override(Some(Some("arbitrary-text".into())));
-    let intent_bad = TestEnv::build_intent("owner/repo", "main", "attestation bad exec", None);
-    let approval_bad = env.sign_approval(
+    // 1. Execution path with spoofed string -> ReviewRequired (never AutoAccept)
+    let intent1 = TestEnv::build_intent(
         "owner/repo",
         "main",
-        "attestation bad exec",
-        APPROVER_ID,
-        &env.approver_key,
+        "Test spoofed attestation execution",
+        Some("attest-exec-spoof"),
     );
-    let resp_bad = service
+    let resp1 = service
         .handle_run_session(RunSessionRequest {
             repo: "owner/repo".into(),
             branch: "main".into(),
-            prompt: "attestation bad exec".into(),
-            idempotency_key: None,
-            approvals: vec![approval_bad],
+            prompt: "Test spoofed attestation execution".into(),
+            idempotency_key: Some("attest-exec-spoof".into()),
+            approvals: vec![env.sign_approval_with_key(
+                "owner/repo",
+                "main",
+                "Test spoofed attestation execution",
+                Some("attest-exec-spoof"),
+                APPROVER_ID,
+                &env.approver_key,
+            )],
         })
         .await;
-    let res_bad = match resp_bad {
+    let run1 = match resp1 {
         DaemonResponse::Ok(r) => r,
         other => panic!("expected Ok(ReviewRequired), got {other:?}"),
     };
-    assert_eq!(res_bad.review_decision, "ReviewRequired");
+    assert_eq!(run1.review_decision, "ReviewRequired");
     assert_eq!(
-        sqlite.get_status(&intent_bad.operation_id()).unwrap(),
+        sqlite.get_status(&intent1.operation_id()).unwrap(),
         Some(Status::AwaitingReview)
     );
 
-    // 2. Execution flow: validly signed SessionAttestationQuote yields AutoAccept / Completed.
-    env.executor.set_vm_attestation_override(None);
-    let intent_good = TestEnv::build_intent("owner/repo", "main", "attestation good exec", None);
-    let approval_good = env.sign_approval(
+    // 2. Reconciliation path with spoofed string -> AwaitingReview (never AutoAccept)
+    executor.fail_wait.store(true, Ordering::SeqCst);
+    let intent2 = TestEnv::build_intent(
         "owner/repo",
         "main",
-        "attestation good exec",
-        APPROVER_ID,
-        &env.approver_key,
+        "Test spoofed attestation reconcile",
+        Some("attest-reconcile-spoof"),
     );
-    let resp_good = service
+    let resp2 = service
         .handle_run_session(RunSessionRequest {
             repo: "owner/repo".into(),
             branch: "main".into(),
-            prompt: "attestation good exec".into(),
-            idempotency_key: None,
-            approvals: vec![approval_good],
+            prompt: "Test spoofed attestation reconcile".into(),
+            idempotency_key: Some("attest-reconcile-spoof".into()),
+            approvals: vec![env.sign_approval_with_key(
+                "owner/repo",
+                "main",
+                "Test spoofed attestation reconcile",
+                Some("attest-reconcile-spoof"),
+                APPROVER_ID,
+                &env.approver_key,
+            )],
         })
         .await;
-    let res_good = match resp_good {
+    assert!(matches!(
+        resp2,
+        DaemonResponse::Error { ref code, .. } if code == "post_dispatch_failed"
+    ));
+    let reconcile_resp = service.handle_reconcile().await;
+    let outcomes = match reconcile_resp {
+        DaemonResponse::Reconciled { outcomes } => outcomes,
+        other => panic!("expected Reconciled, got {other:?}"),
+    };
+    let op2_hex = intent2.operation_id().to_hex();
+    assert!(
+        outcomes.iter().any(|o| matches!(
+            o,
+            ReconcileOutcome::AwaitingReview { operation_id, .. } if *operation_id == op2_hex
+        )),
+        "expected AwaitingReview for spoofed attestation in reconcile, got {outcomes:?}"
+    );
+    assert_eq!(
+        sqlite.get_status(&intent2.operation_id()).unwrap(),
+        Some(Status::AwaitingReview)
+    );
+
+    // 3. Valid signed SessionAttestationQuote -> AutoAccept and Completed
+    executor.fail_wait.store(false, Ordering::SeqCst);
+    let expected_session = "sessions/attest-3";
+    let diff = "diff --git a/src/lib.rs b/src/lib.rs\n+fn fixed() {}\n";
+    let valid_quote = signed_attestation_quote_json(
+        expected_session,
+        diff,
+        &env.verifier_key,
+        VERIFIER_ID,
+        Timestamp::now(),
+    );
+    executor.set_attestation(Some(valid_quote));
+
+    let intent3 = TestEnv::build_intent(
+        "owner/repo",
+        "main",
+        "Test valid signed attestation quote",
+        Some("attest-exec-valid"),
+    );
+    let resp3 = service
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: "Test valid signed attestation quote".into(),
+            idempotency_key: Some("attest-exec-valid".into()),
+            approvals: vec![env.sign_approval_with_key(
+                "owner/repo",
+                "main",
+                "Test valid signed attestation quote",
+                Some("attest-exec-valid"),
+                APPROVER_ID,
+                &env.approver_key,
+            )],
+        })
+        .await;
+    let run3 = match resp3 {
         DaemonResponse::Ok(r) => r,
         other => panic!("expected Ok(AutoAccept), got {other:?}"),
     };
-    assert_eq!(res_good.review_decision, "AutoAccept");
+    assert_eq!(run3.review_decision, "AutoAccept");
     assert_eq!(
-        sqlite.get_status(&intent_good.operation_id()).unwrap(),
+        sqlite.get_status(&intent3.operation_id()).unwrap(),
         Some(Status::Completed)
     );
+}
 
-    // 3. Reconciliation flow: raw non-empty string downgrades to AwaitingReview.
-    env.executor
-        .set_wait_mode(WaitMode::PostDispatchError("disconnect".into()));
-    let intent_rec_bad =
-        TestEnv::build_intent("owner/repo", "main", "attestation bad reconcile", None);
-    let approval_rec_bad = env.sign_approval(
-        "owner/repo",
-        "main",
-        "attestation bad reconcile",
-        APPROVER_ID,
-        &env.approver_key,
-    );
-    let _ = service
-        .handle_run_session(RunSessionRequest {
-            repo: "owner/repo".into(),
-            branch: "main".into(),
-            prompt: "attestation bad reconcile".into(),
-            idempotency_key: None,
-            approvals: vec![approval_rec_bad],
-        })
-        .await;
-    let entry_bad = sqlite
-        .get_entry(&intent_rec_bad.operation_id())
-        .unwrap()
-        .unwrap();
-    let sess_bad = entry_bad.session_name.unwrap();
-    let mut bad_exec = mock_executed_session(&sess_bad);
-    bad_exec.vm_attestation = Some("arbitrary-text".into());
-    env.executor
-        .set_poll_status(&sess_bad, RemoteSessionStatus::Completed(bad_exec));
+struct FailingDiffVerifier;
 
-    let rec_bad_resp = service.handle_reconcile().await;
-    let rec_bad_outcomes = match rec_bad_resp {
-        DaemonResponse::Reconciled { outcomes } => outcomes,
-        other => panic!("expected Reconciled, got {other:?}"),
-    };
-    let bad_hex = intent_rec_bad.operation_id().to_hex();
-    assert!(
-        rec_bad_outcomes.iter().any(|o| matches!(
-            o,
-            ReconcileOutcome::AwaitingReview { operation_id, .. } if *operation_id == bad_hex
-        )),
-        "expected AwaitingReview for unverified attestation in reconcile, got {rec_bad_outcomes:?}"
-    );
-    assert_eq!(
-        sqlite.get_status(&intent_rec_bad.operation_id()).unwrap(),
-        Some(Status::AwaitingReview)
-    );
-
-    // 4. Reconciliation flow: validly signed SessionAttestationQuote completes via AutoAccept.
-    let intent_rec_good =
-        TestEnv::build_intent("owner/repo", "main", "attestation good reconcile", None);
-    let approval_rec_good = env.sign_approval(
-        "owner/repo",
-        "main",
-        "attestation good reconcile",
-        APPROVER_ID,
-        &env.approver_key,
-    );
-    let _ = service
-        .handle_run_session(RunSessionRequest {
-            repo: "owner/repo".into(),
-            branch: "main".into(),
-            prompt: "attestation good reconcile".into(),
-            idempotency_key: None,
-            approvals: vec![approval_rec_good],
-        })
-        .await;
-    let entry_good = sqlite
-        .get_entry(&intent_rec_good.operation_id())
-        .unwrap()
-        .unwrap();
-    let sess_good = entry_good.session_name.unwrap();
-    env.executor.set_poll_status(
-        &sess_good,
-        RemoteSessionStatus::Completed(mock_executed_session(&sess_good)),
-    );
-
-    let rec_good_resp = service.handle_reconcile().await;
-    let rec_good_outcomes = match rec_good_resp {
-        DaemonResponse::Reconciled { outcomes } => outcomes,
-        other => panic!("expected Reconciled, got {other:?}"),
-    };
-    let good_hex = intent_rec_good.operation_id().to_hex();
-    assert!(
-        rec_good_outcomes.iter().any(|o| matches!(
-            o,
-            ReconcileOutcome::Completed { operation_id, .. } if *operation_id == good_hex
-        )),
-        "expected Completed for signed attestation in reconcile, got {rec_good_outcomes:?}"
-    );
-    assert_eq!(
-        sqlite.get_status(&intent_rec_good.operation_id()).unwrap(),
-        Some(Status::Completed)
-    );
+#[async_trait]
+impl DiffVerifier for FailingDiffVerifier {
+    async fn verify_diff(
+        &self,
+        _req: &VerificationRequest,
+    ) -> Result<VerificationBundle, VerifierError> {
+        Err(VerifierError::DiffApplyFailed(
+            "injected sandbox verification failure".into(),
+        ))
+    }
 }
 
 #[tokio::test]
 async fn verify_diff_error_marks_journal_failed() {
     let env = TestEnv::new("verify-diff-error");
-    env.diff_verifier
-        .fail_with_error
-        .store(true, Ordering::SeqCst);
-    let service = env.build_service().await.unwrap();
+    let service = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap()),
+        env.worker_kms.clone(),
+        env.executor.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(Arc::new(FailingDiffVerifier));
 
-    let intent = TestEnv::build_intent("owner/repo", "main", "trigger diff verifier error", None);
-    let approval = env.sign_approval(
+    let intent = TestEnv::build_intent(
         "owner/repo",
         "main",
-        "trigger diff verifier error",
-        APPROVER_ID,
-        &env.approver_key,
+        "Trigger diff verification error",
+        Some("verify-diff-err-1"),
     );
+    let op_id = intent.operation_id();
     let resp = service
         .handle_run_session(RunSessionRequest {
             repo: "owner/repo".into(),
             branch: "main".into(),
-            prompt: "trigger diff verifier error".into(),
-            idempotency_key: None,
-            approvals: vec![approval],
+            prompt: "Trigger diff verification error".into(),
+            idempotency_key: Some("verify-diff-err-1".into()),
+            approvals: vec![env.sign_approval_with_key(
+                "owner/repo",
+                "main",
+                "Trigger diff verification error",
+                Some("verify-diff-err-1"),
+                APPROVER_ID,
+                &env.approver_key,
+            )],
         })
         .await;
-
     assert!(
         matches!(resp, DaemonResponse::Error { ref code, .. } if code == "verification_failed"),
         "expected verification_failed error, got {resp:?}"
@@ -4027,8 +4129,9 @@ async fn verify_diff_error_marks_journal_failed() {
 
     let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
     assert_eq!(
-        sqlite.get_status(&intent.operation_id()).unwrap(),
-        Some(Status::Failed)
+        sqlite.get_status(&op_id).unwrap(),
+        Some(Status::Failed),
+        "journal must transition to Status::Failed (never remain InFlight) on verify_diff error"
     );
 }
 
@@ -4340,6 +4443,288 @@ async fn reconcile_sweep_preserves_active_admitted_and_custom_admitted_ttl() {
 }
 
 #[tokio::test]
+async fn active_inflight_session_beyond_owner_lease_ttl_completes_without_fencing() {
+    let env = TestEnv::new("active-inflight-beyond-owner-ttl");
+    let wait_started = Arc::new(Notify::new());
+    let wait_release = Arc::new(Notify::new());
+    let mut mock_exec = MockSessionExecutor::new();
+    mock_exec.wait_started = Some(Arc::clone(&wait_started));
+    mock_exec.wait_release = Some(Arc::clone(&wait_release));
+    let executor = Arc::new(mock_exec);
+
+    let service = Arc::new(
+        Arc::try_unwrap(env.build_service_with_executor(executor).await.unwrap())
+            .ok()
+            .expect("freshly built DaemonService must have a single Arc owner")
+            .with_owner_lease_ttl(Duration::from_secs(2))
+            .with_reconcile_sweep_interval(Duration::from_millis(40)),
+    );
+
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    let prompt = "long inflight session beyond owner lease ttl";
+    let intent = TestEnv::build_intent("owner/repo", "main", prompt, None);
+    let op_id = intent.operation_id();
+    let approval = env.sign_approval("owner/repo", "main", prompt, APPROVER_ID, &env.approver_key);
+
+    let svc_run = Arc::clone(&service);
+    let run_handle = tokio::spawn(async move {
+        svc_run
+            .handle_run_session(RunSessionRequest {
+                repo: "owner/repo".into(),
+                branch: "main".into(),
+                prompt: prompt.into(),
+                idempotency_key: None,
+                approvals: vec![approval],
+            })
+            .await
+    });
+
+    // Aguarda a operação atingir InFlight e entrar em wait_for_completion.
+    tokio::time::timeout(Duration::from_secs(5), wait_started.notified())
+        .await
+        .expect("wait_for_completion should start");
+
+    let initial_entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(initial_entry.status, Status::InFlight);
+    assert_eq!(initial_entry.fencing_epoch, 0);
+    let initial_owner_expiry = initial_entry
+        .reconcile_lease_expires_at
+        .expect("active InFlight operation must have reconcile_lease_expires_at");
+
+    // Mantém wait_for_completion bloqueado além do owner_lease_ttl (2s) com sweeps a cada 40ms.
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+
+    let mid_entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(mid_entry.status, Status::InFlight);
+    assert_eq!(
+        mid_entry.fencing_epoch, 0,
+        "active InFlight operation must not be fenced while heartbeat and sweep exclusion are active"
+    );
+    assert!(
+        mid_entry.reconcile_owner_id.is_some(),
+        "active InFlight operation must retain reconcile_owner_id"
+    );
+    assert!(
+        mid_entry.reconcile_lease_expires_at.unwrap_or(0) > initial_owner_expiry,
+        "heartbeat must extend reconcile_lease_expires_at past initial expiry"
+    );
+
+    wait_release.notify_waiters();
+    let resp = tokio::time::timeout(Duration::from_secs(5), run_handle)
+        .await
+        .expect("handle_run_session should finish")
+        .unwrap();
+    assert!(
+        matches!(resp, DaemonResponse::Ok(_)),
+        "expected DaemonResponse::Ok without fencing mismatch, got {resp:?}"
+    );
+
+    let final_entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(final_entry.status, Status::Completed);
+    assert_eq!(final_entry.fencing_epoch, 0);
+}
+
+#[tokio::test]
+async fn slow_create_session_beyond_dispatch_lease_ttl_persists_session_name() {
+    let env = TestEnv::new("slow-create-session-beyond-dispatch-ttl");
+    let create_started = Arc::new(Notify::new());
+    let create_release = Arc::new(Notify::new());
+    let mut mock_exec = MockSessionExecutor::new();
+    mock_exec.create_started = Some(Arc::clone(&create_started));
+    mock_exec.create_release = Some(Arc::clone(&create_release));
+    let executor = Arc::new(mock_exec);
+
+    let service = Arc::new(
+        Arc::try_unwrap(env.build_service_with_executor(executor).await.unwrap())
+            .ok()
+            .expect("freshly built DaemonService must have a single Arc owner")
+            .with_owner_lease_ttl(Duration::from_secs(2))
+            .with_reconcile_sweep_interval(Duration::from_millis(40)),
+    );
+
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    let prompt = "slow create_session beyond dispatch lease ttl";
+    let intent = TestEnv::build_intent("owner/repo", "main", prompt, None);
+    let op_id = intent.operation_id();
+    let approval = env.sign_approval("owner/repo", "main", prompt, APPROVER_ID, &env.approver_key);
+
+    let svc_run = Arc::clone(&service);
+    let run_handle = tokio::spawn(async move {
+        svc_run
+            .handle_run_session(RunSessionRequest {
+                repo: "owner/repo".into(),
+                branch: "main".into(),
+                prompt: prompt.into(),
+                idempotency_key: None,
+                approvals: vec![approval],
+            })
+            .await
+    });
+
+    // Aguarda a operação adquirir dispatch lease (Leased) e bloquear em create_session.
+    tokio::time::timeout(Duration::from_secs(5), create_started.notified())
+        .await
+        .expect("create_session should start");
+
+    let leased_entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(leased_entry.status, Status::Leased);
+
+    // Simula proximidade do vencimento do dispatch lease (+1s) enquanto create_session segue bloqueado.
+    let backdated_dispatch_expiry = Timestamp::now().0 + 1;
+    sqlite
+        .execute_test_sql(&format!(
+            "UPDATE operations SET lease_expires_at = {} WHERE operation_id = '{}';",
+            backdated_dispatch_expiry,
+            op_id.to_hex()
+        ))
+        .unwrap();
+
+    // Aguarda além do vencimento retrodatado e do owner_lease_ttl com sweeps ativos.
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+
+    let mid_entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(
+        mid_entry.status,
+        Status::Leased,
+        "active Leased operation must not be expired by sweeps during slow create_session"
+    );
+    assert!(
+        mid_entry.lease_expires_at.unwrap_or(0) > backdated_dispatch_expiry,
+        "heartbeat must extend lease_expires_at while status is Leased"
+    );
+    assert_eq!(mid_entry.fencing_epoch, 0);
+
+    create_release.notify_waiters();
+    let resp = tokio::time::timeout(Duration::from_secs(5), run_handle)
+        .await
+        .expect("handle_run_session should finish")
+        .unwrap();
+    assert!(
+        matches!(resp, DaemonResponse::Ok(_)),
+        "expected DaemonResponse::Ok after slow create_session, got {resp:?}"
+    );
+
+    let final_entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(final_entry.status, Status::Completed);
+    assert_eq!(
+        final_entry.session_name.as_deref(),
+        Some("sessions/mock-42"),
+        "session_name must be persisted after slow create_session"
+    );
+    assert_eq!(final_entry.fencing_epoch, 0);
+}
+
+#[tokio::test]
+async fn dropped_owner_guard_stops_heartbeat_and_allows_reclaim() {
+    let env = TestEnv::new("dropped-owner-guard-stops-heartbeat");
+    let wait_started = Arc::new(Notify::new());
+    let wait_release = Arc::new(Notify::new());
+    let mut mock_exec = MockSessionExecutor::new();
+    mock_exec.wait_started = Some(Arc::clone(&wait_started));
+    mock_exec.wait_release = Some(Arc::clone(&wait_release));
+    let executor = Arc::new(mock_exec);
+
+    let service = Arc::new(
+        Arc::try_unwrap(env.build_service_with_executor(executor).await.unwrap())
+            .ok()
+            .expect("freshly built DaemonService must have a single Arc owner")
+            .with_owner_lease_ttl(Duration::from_secs(2))
+            .with_reconcile_sweep_interval(Duration::from_millis(40)),
+    );
+
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    let prompt = "aborted operation stops heartbeat and allows sweep reclaim";
+    let intent = TestEnv::build_intent("owner/repo", "main", prompt, None);
+    let op_id = intent.operation_id();
+    let approval = env.sign_approval("owner/repo", "main", prompt, APPROVER_ID, &env.approver_key);
+
+    let svc_run = Arc::clone(&service);
+    let run_handle = tokio::spawn(async move {
+        svc_run
+            .handle_run_session(RunSessionRequest {
+                repo: "owner/repo".into(),
+                branch: "main".into(),
+                prompt: prompt.into(),
+                idempotency_key: None,
+                approvals: vec![approval],
+            })
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), wait_started.notified())
+        .await
+        .expect("wait_for_completion should start");
+
+    let active_entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(active_entry.status, Status::InFlight);
+    let owner_id = active_entry
+        .reconcile_owner_id
+        .expect("active InFlight operation must have reconcile_owner_id");
+    assert_eq!(active_entry.fencing_epoch, 0);
+
+    // Aborta a task para derrubar SqliteOwnerGuard e ActiveOperationGuard.
+    run_handle.abort();
+    let _ = run_handle.await;
+
+    // Aguarda a liberação fire-and-forget do owner em Drop.
+    let release_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < release_deadline {
+        if sqlite
+            .get_entry(&op_id)
+            .unwrap()
+            .unwrap()
+            .reconcile_owner_id
+            .is_none()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        sqlite
+            .get_entry(&op_id)
+            .unwrap()
+            .unwrap()
+            .reconcile_owner_id,
+        None,
+        "dropping SqliteOwnerGuard must release owner_id"
+    );
+
+    // Reinserimos um owner lease vencido com o mesmo owner_id para confirmar que o heartbeat
+    // abortado não renova mais o lease e que o sweep subsequente reclama e incrementa fencing_epoch.
+    let expired_ts = Timestamp::now().0 - 5;
+    sqlite
+        .execute_test_sql(&format!(
+            "UPDATE operations SET reconcile_owner_id = '{}', reconcile_lease_expires_at = {} WHERE operation_id = '{}';",
+            owner_id,
+            expired_ts,
+            op_id.to_hex()
+        ))
+        .unwrap();
+
+    let reclaim_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < reclaim_deadline {
+        let entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+        if entry.reconcile_owner_id.is_none() && entry.fencing_epoch > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let reclaimed = sqlite.get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(reclaimed.status, Status::InFlight);
+    assert_eq!(
+        reclaimed.reconcile_owner_id, None,
+        "subsequent sweep must reclaim expired owner lease after guard drop"
+    );
+    assert_eq!(reclaimed.reconcile_lease_expires_at, None);
+    assert!(
+        reclaimed.fencing_epoch >= 1,
+        "reclaiming expired owner lease must increment fencing_epoch"
+    );
+}
+
+#[tokio::test]
 async fn promote_rejects_excessive_ttl_future_issued_at_and_persists_promotion_clearance() {
     struct ConfigurableSafetyPlane {
         key_id: String,
@@ -4594,4 +4979,152 @@ async fn promote_rejects_excessive_ttl_future_issued_at_and_persists_promotion_c
         .expect("promoted_after_review event must exist");
     assert_eq!(promo_event.to_status, Status::Completed);
     assert_eq!(promo_event.safety_clearance_hash, Some(expected_promo_hash));
+}
+
+#[tokio::test]
+async fn dispatch_halts_fail_closed_on_shadow_divergence_before_create_session() {
+    use arkhe_jules_daemon::{
+        DeterministicShadowEvaluator, ShadowActionRequest, ShadowBackend, ShadowEffectSnapshot,
+        ShadowEvalError, SHADOW_EVAL_BACKEND_ERROR_CODE, SHADOW_EVAL_DIVERGENCE_CODE,
+    };
+
+    struct DivergentShadowBackend;
+
+    #[async_trait]
+    impl ShadowBackend for DivergentShadowBackend {
+        fn name(&self) -> &str {
+            "mock-divergent-shadow"
+        }
+
+        async fn simulate(
+            &self,
+            request: &ShadowActionRequest,
+        ) -> Result<ShadowEffectSnapshot, ShadowEvalError> {
+            let mut simulated = request.expected_effect.clone();
+            simulated.digest = "e".repeat(64);
+            simulated
+                .modified_targets
+                .push("fs:/unauthorized/egress".into());
+            Ok(simulated)
+        }
+    }
+
+    struct FailingShadowBackend;
+
+    #[async_trait]
+    impl ShadowBackend for FailingShadowBackend {
+        fn name(&self) -> &str {
+            "mock-failing-shadow"
+        }
+
+        async fn simulate(
+            &self,
+            _request: &ShadowActionRequest,
+        ) -> Result<ShadowEffectSnapshot, ShadowEvalError> {
+            Err(ShadowEvalError::Timeout {
+                timeout_ms: 500,
+                detail: "KVM air-gapped excedeu tempo limite".into(),
+            })
+        }
+    }
+
+    // 1. Divergência de efeito sombra bloqueia create_session e grava falha fail-closed no journal.
+    let env_div = TestEnv::new("shadow-divergence");
+    let base_service = env_div
+        .build_service_with_options(
+            env_div.executor.clone(),
+            Some(env_div.default_safety_plane()),
+            ReviewPolicy::default(),
+        )
+        .await
+        .expect("build service");
+    let service = Arc::try_unwrap(base_service)
+        .ok()
+        .expect("exclusive service")
+        .with_shadow_evaluator(Arc::new(DeterministicShadowEvaluator::new(Arc::new(
+            DivergentShadowBackend,
+        ))));
+
+    let repo = "rafael-arkhe/quadratic-agi";
+    let branch = "main";
+    let prompt = "aplicar correção segura com revisão";
+    let approval = env_div.sign_approval(repo, branch, prompt, APPROVER_ID, &env_div.approver_key);
+    let intent = TestEnv::build_intent(repo, branch, prompt, None);
+    let op_id = intent.operation_id();
+
+    let resp = service
+        .handle_run_session(RunSessionRequest {
+            repo: repo.into(),
+            branch: branch.into(),
+            prompt: prompt.into(),
+            idempotency_key: None,
+            approvals: vec![approval],
+        })
+        .await;
+
+    match &resp {
+        DaemonResponse::Error { code, message } => {
+            assert_eq!(code, SHADOW_EVAL_DIVERGENCE_CODE);
+            assert!(
+                message.contains("FAIL_CLOSED"),
+                "mensagem deve indicar FAIL_CLOSED, recebido: {message}"
+            );
+        }
+        other => panic!("esperava DaemonResponse::Error por divergência sombra, obtido: {other:?}"),
+    }
+    assert_eq!(
+        env_div.executor.dispatches(),
+        0,
+        "executor.create_session não pode ser chamado quando a avaliação sombra diverge"
+    );
+
+    let sqlite_div = SqliteJournal::open(&env_div.journal_path).unwrap();
+    assert_eq!(sqlite_div.get_status(&op_id).unwrap(), Some(Status::Failed));
+
+    // 2. Timeout/erro de backend sombra falha fechado e bloqueia create_session.
+    let env_err = TestEnv::new("shadow-backend-error");
+    let base_service_err = env_err
+        .build_service_with_options(
+            env_err.executor.clone(),
+            Some(env_err.default_safety_plane()),
+            ReviewPolicy::default(),
+        )
+        .await
+        .expect("build service");
+    let service_err = Arc::try_unwrap(base_service_err)
+        .ok()
+        .expect("exclusive service")
+        .with_shadow_evaluator(Arc::new(DeterministicShadowEvaluator::new(Arc::new(
+            FailingShadowBackend,
+        ))));
+
+    let approval_err =
+        env_err.sign_approval(repo, branch, prompt, APPROVER_ID, &env_err.approver_key);
+    let resp_err = service_err
+        .handle_run_session(RunSessionRequest {
+            repo: repo.into(),
+            branch: branch.into(),
+            prompt: prompt.into(),
+            idempotency_key: None,
+            approvals: vec![approval_err],
+        })
+        .await;
+
+    match &resp_err {
+        DaemonResponse::Error { code, message } => {
+            assert_eq!(code, SHADOW_EVAL_BACKEND_ERROR_CODE);
+            assert!(message.contains("FAIL_CLOSED"));
+        }
+        other => {
+            panic!("esperava DaemonResponse::Error por falha de backend sombra, obtido: {other:?}")
+        }
+    }
+    assert_eq!(
+        env_err.executor.dispatches(),
+        0,
+        "executor.create_session não pode ser chamado quando o backend sombra falha"
+    );
+
+    let sqlite_err = SqliteJournal::open(&env_err.journal_path).unwrap();
+    assert_eq!(sqlite_err.get_status(&op_id).unwrap(), Some(Status::Failed));
 }

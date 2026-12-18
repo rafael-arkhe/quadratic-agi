@@ -80,9 +80,8 @@ async fn write_json_line<W: AsyncWrite + Unpin, T: serde::Serialize>(
     Ok(())
 }
 
-/// Binds a restricted (`0o600`) Unix domain socket for the out-of-process safety sidecar,
-/// securing the socket parent directory with mode `0o700` prior to `bind`.
-/// No network sockets are ever opened (CG-7 isolation).
+/// Binds a restricted (`0o600`) Unix domain socket inside a `0o700` parent directory
+/// for the out-of-process safety sidecar. No network sockets are ever opened (CG-7 isolation).
 pub fn bind_sidecar_unix_listener(socket_path: &Path) -> Result<UnixListener, SidecarError> {
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -95,6 +94,17 @@ pub fn bind_sidecar_unix_listener(socket_path: &Path) -> Result<UnixListener, Si
             let current_uid = std::fs::metadata("/proc/self")?.uid();
             if std::fs::metadata(parent)?.uid() == current_uid {
                 std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+            let mode = std::fs::metadata(parent)?.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(SidecarError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "sidecar socket parent directory {} has insecure permissions {:o} (expected 0o700)",
+                        parent.display(),
+                        mode
+                    ),
+                )));
             }
         }
     }
@@ -118,24 +128,24 @@ pub fn build_sidecar_health_registry(sidecar: &Arc<SafetyPlaneSidecar>) -> Healt
 async fn handle_sidecar_connection(
     mut stream: UnixStream,
     sidecar: Arc<SafetyPlaneSidecar>,
-    auth: Arc<PeerAuthPolicy>,
     health: Arc<HealthRegistry>,
+    peer_auth: Arc<PeerAuthPolicy>,
     eval_semaphore: Arc<Semaphore>,
     io_timeout: Duration,
 ) {
     let cred = match stream.peer_cred() {
         Ok(cred) => cred,
         Err(err) => {
-            tracing::warn!(error = %err, "failed to read SO_PEERCRED on sidecar Unix socket");
+            tracing::warn!(error = %err, "failed to read SO_PEERCRED for sidecar IPC peer");
             return;
         }
     };
     let peer_uid = cred.uid();
-    if !auth.is_allowed(peer_uid) {
+    if !peer_auth.is_allowed(peer_uid) {
         tracing::warn!(
             peer_uid,
             peer_pid = ?cred.pid(),
-            "rejected unauthorized IPC peer on arkhe-jules-safety-sidecar"
+            "rejected unauthorized sidecar IPC peer"
         );
         return;
     }
@@ -191,7 +201,7 @@ async fn handle_sidecar_connection(
 async fn run_sidecar_unix_server_with_shutdown_and_semaphore(
     listener: UnixListener,
     sidecar: Arc<SafetyPlaneSidecar>,
-    auth: Arc<PeerAuthPolicy>,
+    peer_auth: Arc<PeerAuthPolicy>,
     shutdown: ShutdownToken,
     drain_timeout: Duration,
     eval_semaphore: Arc<Semaphore>,
@@ -205,14 +215,14 @@ async fn run_sidecar_unix_server_with_shutdown_and_semaphore(
         drain_timeout,
         move |stream, health| {
             let sidecar = Arc::clone(&sidecar);
-            let auth = Arc::clone(&auth);
+            let peer_auth = Arc::clone(&peer_auth);
             let eval_semaphore = Arc::clone(&eval_semaphore);
             async move {
                 handle_sidecar_connection(
                     stream,
                     sidecar,
-                    auth,
                     health,
+                    peer_auth,
                     eval_semaphore,
                     io_timeout,
                 )
@@ -229,7 +239,7 @@ async fn run_sidecar_unix_server_with_shutdown_and_semaphore(
 pub(crate) async fn run_sidecar_unix_server_with_semaphore(
     listener: UnixListener,
     sidecar: Arc<SafetyPlaneSidecar>,
-    auth: Arc<PeerAuthPolicy>,
+    peer_auth: Arc<PeerAuthPolicy>,
     eval_semaphore: Arc<Semaphore>,
     io_timeout: Duration,
 ) -> Result<(), SidecarError> {
@@ -237,7 +247,7 @@ pub(crate) async fn run_sidecar_unix_server_with_semaphore(
     let _report = run_sidecar_unix_server_with_shutdown_and_semaphore(
         listener,
         sidecar,
-        auth,
+        peer_auth,
         shutdown,
         DEFAULT_SIDECAR_DRAIN_TIMEOUT,
         eval_semaphore,
@@ -249,12 +259,11 @@ pub(crate) async fn run_sidecar_unix_server_with_semaphore(
 }
 
 /// Executa o servidor IPC Unix do sidecar sob `arkhe_supervisor::serve_unix_ipc_with_lifecycle`,
-/// garantindo rastreamento `JoinSet`, drenagem limitada, limpeza de socket verificada por inode
-/// e isolamento completo sem sockets TCP (CG-7).
-pub async fn run_sidecar_unix_server_with_shutdown(
+/// impondo autenticação explícita de peer (`SO_PEERCRED`), drenagem limitada e isolamento UDS (CG-7).
+pub async fn run_sidecar_unix_server_with_peer_auth(
     listener: UnixListener,
     sidecar: Arc<SafetyPlaneSidecar>,
-    auth: Arc<PeerAuthPolicy>,
+    peer_auth: Arc<PeerAuthPolicy>,
     shutdown: ShutdownToken,
     drain_timeout: Duration,
 ) -> Result<UnixIpcLifecycleReport, SidecarError> {
@@ -262,13 +271,26 @@ pub async fn run_sidecar_unix_server_with_shutdown(
     run_sidecar_unix_server_with_shutdown_and_semaphore(
         listener,
         sidecar,
-        auth,
+        peer_auth,
         shutdown,
         drain_timeout,
         eval_semaphore,
         Duration::from_secs(5),
     )
     .await
+}
+
+/// Executa o servidor IPC Unix do sidecar sob `arkhe_supervisor::serve_unix_ipc_with_lifecycle`,
+/// garantindo autenticação `SO_PEERCRED`, rastreamento `JoinSet`, drenagem limitada,
+/// limpeza de socket verificada por inode e isolamento completo sem TCP (CG-7).
+pub async fn run_sidecar_unix_server_with_shutdown(
+    listener: UnixListener,
+    sidecar: Arc<SafetyPlaneSidecar>,
+    auth: Arc<PeerAuthPolicy>,
+    shutdown: ShutdownToken,
+    drain_timeout: Duration,
+) -> Result<UnixIpcLifecycleReport, SidecarError> {
+    run_sidecar_unix_server_with_peer_auth(listener, sidecar, auth, shutdown, drain_timeout).await
 }
 
 /// Runs the Unix domain socket accept loop for the out-of-process safety-plane sidecar
