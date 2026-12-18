@@ -942,3 +942,141 @@ def test_agievm_client_decodes_seam_s6_hold_and_quorum() -> None:
     assert len(anchored_hash) == 32
     assert anchored_hash != base_hash
 
+
+def test_safety_plane_client_l7_hold_and_recovery_write_abi() -> None:
+    """Valida ABI canônica atualizada e escrita L7 HOLD/recovery no SafetyPlaneClient."""
+    from web3.providers.base import BaseProvider
+
+    # 1. Manifestos e hashes SHA-256 das ABIs pinadas íntegros
+    verified = verify_pinned_abis()
+    assert "SafetyPlane" in verified
+
+    # 2. ABI SafetyPlane remove funções legadas pré-PR #836 e expõe superfície L7 + quórum admin
+    safety_abi = load_abi("SafetyPlane")
+    fn_names = {entry["name"] for entry in safety_abi if entry.get("type") == "function"}
+    event_names = {entry["name"] for entry in safety_abi if entry.get("type") == "event"}
+
+    legacy_removed = {
+        "guardians",
+        "setGuardian",
+        "setCircuitBreaker",
+        "setModelPaused",
+        "setProposalVeto",
+    }
+    assert fn_names.isdisjoint(legacy_removed), (
+        f"Funções legadas não deveriam constar em SafetyPlane.json: {fn_names & legacy_removed}"
+    )
+    required_l7_fns = {
+        "placeProposalHold",
+        "approveRecoveryAction",
+        "releaseProposalHold",
+        "disarmCircuitBreaker",
+        "computeRecoveryActionHash",
+        "RECOVERY_SET_GUARDIAN_AI",
+        "RECOVERY_SET_AUTHORIZED_GATE",
+        "RECOVERY_SET_SIGNATURE_VERIFIER",
+        "RECOVERY_SET_ACTIVE_POLICY",
+        "RECOVERY_SET_HEARTBEAT_CONFIG",
+    }
+    assert required_l7_fns.issubset(fn_names)
+    assert "GovernanceMutationExecuted" in event_names
+
+    # 3. Codificação determinística de calldata L7
+    safety_addr = Web3.to_checksum_address("0x5FbDB2315678afecb367f032d93F642f64180aa3")
+    action_hash = bytes(Web3.keccak(text="recovery-action-l7-release"))
+
+    class _MockWriteProvider(BaseProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.raw_txs: list[str] = []
+            self.sent_txs: list[dict[str, Any]] = []
+
+        def make_request(self, method: Any, params: Any) -> Any:
+            if method == "eth_chainId":
+                return {"jsonrpc": "2.0", "id": 1, "result": hex(ARBITRUM_SEPOLIA_CHAIN_ID)}
+            if method == "eth_getTransactionCount":
+                return {"jsonrpc": "2.0", "id": 1, "result": "0x7"}
+            if method == "eth_gasPrice":
+                return {"jsonrpc": "2.0", "id": 1, "result": hex(1_000_000_000)}
+            if method == "eth_maxPriorityFeePerGas":
+                return {"jsonrpc": "2.0", "id": 1, "result": hex(1_000_000_000)}
+            if method == "eth_getBlockByNumber":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "baseFeePerGas": hex(1_000_000_000),
+                        "gasLimit": hex(30_000_000),
+                    },
+                }
+            if method == "eth_estimateGas":
+                return {"jsonrpc": "2.0", "id": 1, "result": hex(120_000)}
+            if method == "eth_sendRawTransaction":
+                self.raw_txs.append(str(params[0]))
+                tx_hash = "0x" + Web3.keccak(text=f"raw-{len(self.raw_txs)}").hex()
+                return {"jsonrpc": "2.0", "id": 1, "result": tx_hash}
+            if method == "eth_sendTransaction":
+                self.sent_txs.append(dict(params[0]))
+                tx_hash = "0x" + Web3.keccak(text=f"tx-{len(self.sent_txs)}").hex()
+                return {"jsonrpc": "2.0", "id": 1, "result": tx_hash}
+            raise AssertionError(f"Método RPC inesperado no mock: {method}")
+
+    provider = _MockWriteProvider()
+    w3 = Web3(provider)
+    plane = SafetyPlaneClient(w3, safety_addr)
+
+    hold_cd = plane.encode_place_proposal_hold(
+        proposal_hash=PROPOSAL_HASH,
+        reason_code=ReasonCodes.SAFETY_HOLD,
+    )
+    assert hold_cd == (
+        "0x"
+        + Web3.keccak(text="placeProposalHold(bytes32,bytes32)")[:4].hex()
+        + PROPOSAL_HASH.hex()
+        + ReasonCodes.SAFETY_HOLD.hex()
+    )
+
+    approve_cd = plane.encode_approve_recovery_action(action_hash=action_hash)
+    assert approve_cd == (
+        "0x" + Web3.keccak(text="approveRecoveryAction(bytes32)")[:4].hex() + action_hash.hex()
+    )
+
+    release_cd = plane.encode_release_proposal_hold(proposal_hash=PROPOSAL_HASH)
+    assert release_cd == (
+        "0x" + Web3.keccak(text="releaseProposalHold(bytes32)")[:4].hex() + PROPOSAL_HASH.hex()
+    )
+
+    disarm_cd = plane.encode_disarm_circuit_breaker()
+    assert disarm_cd == "0x" + Web3.keccak(text="disarmCircuitBreaker()")[:4].hex()
+
+    # 4. Escrita via sender (eth_sendTransaction) preserva calldata exato para os 4 métodos
+    sender = w3.eth.account.from_key(SIGNER_PK).address
+    tx1 = plane.place_proposal_hold(
+        proposal_hash=PROPOSAL_HASH,
+        reason_code=ReasonCodes.SAFETY_HOLD,
+        sender=sender,
+    )
+    tx2 = plane.approve_recovery_action(action_hash=action_hash, sender=sender)
+    tx3 = plane.release_proposal_hold(proposal_hash=PROPOSAL_HASH, sender=sender)
+    tx4 = plane.disarm_circuit_breaker(sender=sender)
+    assert all(len(tx) == 32 for tx in (tx1, tx2, tx3, tx4))
+    assert [tx["data"] for tx in provider.sent_txs] == [
+        hold_cd,
+        approve_cd,
+        release_cd,
+        disarm_cd,
+    ]
+
+    # 5. Escrita assinada localmente via private_key (eth_sendRawTransaction)
+    raw_tx_hash = plane.place_proposal_hold(
+        proposal_hash=PROPOSAL_HASH,
+        reason_code=ReasonCodes.SAFETY_HOLD,
+        private_key=SIGNER_PK,
+        tx_params={"gas": 120_000, "gasPrice": 1_000_000_000},
+    )
+    assert len(raw_tx_hash) == 32
+    assert len(provider.raw_txs) == 1
+
+    # 6. Fail-closed sem credencial de envio
+    with pytest.raises(ValueError, match="private_key ou sender"):
+        plane.disarm_circuit_breaker()
