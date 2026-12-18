@@ -940,6 +940,10 @@ pub enum DaemonInitError {
     MissingWorkerKey { module_id: String },
     #[error("KMS verifying key does not match the Worker key registered for '{module_id}'")]
     WorkerKeyMismatch { module_id: String },
+    #[error("trust root manifest does not register a Verifier key for '{key_id}'")]
+    MissingVerifierKey { key_id: String },
+    #[error("verifier verifying key does not match the Verifier key registered for '{key_id}'")]
+    VerifierKeyMismatch { key_id: String },
     #[error("KMS key version mismatch for '{module_id}': manifest requires '{expected}', signer reports '{actual}'")]
     KmsKeyVersionMismatch {
         module_id: String,
@@ -1255,6 +1259,32 @@ impl DaemonService {
         self.diff_verifier = Some(diff_verifier);
         self.sync_actor_config();
         self
+    }
+
+    /// Valida fail-closed se `signer_key_id` está registrado no trust root verificado
+    /// com papel `SignerRole::Verifier` e corresponde exatamente a `verifying_key`.
+    pub fn validate_verifier_key(
+        &self,
+        signer_key_id: &str,
+        verifying_key: &VerifyingKey,
+    ) -> Result<(), DaemonInitError> {
+        let entry =
+            self.keys
+                .get(signer_key_id)
+                .ok_or_else(|| DaemonInitError::MissingVerifierKey {
+                    key_id: signer_key_id.to_string(),
+                })?;
+        if entry.role != SignerRole::Verifier {
+            return Err(DaemonInitError::MissingVerifierKey {
+                key_id: signer_key_id.to_string(),
+            });
+        }
+        if &entry.verifying_key != verifying_key {
+            return Err(DaemonInitError::VerifierKeyMismatch {
+                key_id: signer_key_id.to_string(),
+            });
+        }
+        Ok(())
     }
 
     pub fn with_review_policy(mut self, review_policy: ReviewPolicy) -> Self {

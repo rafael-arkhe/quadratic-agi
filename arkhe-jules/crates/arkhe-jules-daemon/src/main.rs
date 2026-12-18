@@ -10,8 +10,9 @@ use arkhe_jules_daemon::{
 };
 use arkhe_jules_kernel::TrustRootManifest;
 use arkhe_jules_router::ReviewPolicy;
+use arkhe_jules_verifier::{SandboxVerificationRunner, SandboxVerifierConfig};
 use clap::Parser;
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,6 +71,12 @@ struct DaemonCli {
     /// Timeout em milissegundos para chamadas IPC ao plano de segurança independente.
     #[arg(long)]
     safety_plane_timeout_ms: Option<u64>,
+    /// Caminho do arquivo JSON de configuração do verificador em sandbox (`SandboxVerifierConfig`).
+    #[arg(long)]
+    verifier_config: Option<PathBuf>,
+    /// Caminho do arquivo com a chave privada Ed25519 (32 bytes) do verificador em sandbox.
+    #[arg(long)]
+    verifier_signing_key_path: Option<PathBuf>,
     /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
     #[arg(long = "allowed-peer-uid")]
     allowed_peer_uids: Vec<u32>,
@@ -118,6 +125,77 @@ fn parse_pinned_root_key(hex_str: &str) -> Result<VerifyingKey> {
         anyhow::anyhow!("root_pubkey_hex deve ter 32 bytes (recebido {})", v.len())
     })?;
     VerifyingKey::from_bytes(&arr).context("chave pública Ed25519 raiz inválida")
+}
+
+fn load_verifier_config(path: &Path) -> Result<SandboxVerifierConfig> {
+    let raw = std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "falha ao ler configuração do verificador em sandbox em {}",
+            path.display()
+        )
+    })?;
+    let config: SandboxVerifierConfig = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "falha ao interpretar JSON de SandboxVerifierConfig em {}",
+            path.display()
+        )
+    })?;
+    if config.repo_sources.is_empty() {
+        anyhow::bail!(
+            "FAIL_CLOSED: configuração do verificador em {} deve definir ao menos um repositório em repo_sources",
+            path.display()
+        );
+    }
+    if config.allowed_commands.is_empty() {
+        anyhow::bail!(
+            "FAIL_CLOSED: configuração do verificador em {} deve definir ao menos um comando em allowed_commands",
+            path.display()
+        );
+    }
+    if config
+        .allowed_commands
+        .iter()
+        .any(|cmd| cmd.is_empty() || cmd[0].trim().is_empty())
+    {
+        anyhow::bail!(
+            "FAIL_CLOSED: configuração do verificador em {} contém comando vazio em allowed_commands",
+            path.display()
+        );
+    }
+    Ok(config)
+}
+
+fn load_verifier_signing_key(path: &Path) -> Result<SigningKey> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::metadata(path).with_context(|| {
+            format!(
+                "falha ao consultar metadados da chave do verificador em {}",
+                path.display()
+            )
+        })?;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            anyhow::bail!(
+                "FAIL_CLOSED: chave privada do verificador em {} possui permissões inseguras ({mode:04o}); remova permissões de grupo e outros (ex.: chmod 600)",
+                path.display()
+            );
+        }
+    }
+    let bytes = std::fs::read(path).with_context(|| {
+        format!(
+            "falha ao ler chave privada do verificador em {}",
+            path.display()
+        )
+    })?;
+    let arr: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
+        anyhow::anyhow!(
+            "FAIL_CLOSED: chave de assinatura Ed25519 do verificador deve ter exatamente 32 bytes (recebido {})",
+            v.len()
+        )
+    })?;
+    Ok(SigningKey::from_bytes(&arr))
 }
 
 fn resolve_legacy_journal_path(
@@ -237,6 +315,14 @@ async fn main() -> Result<()> {
         .safety_plane_timeout_ms
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_SAFETY_PLANE_TIMEOUT);
+    let verifier_config_path = require_path_or_env(cli.verifier_config, "ARKHE_VERIFIER_CONFIG")?;
+    let verifier_signing_key_path = require_path_or_env(
+        cli.verifier_signing_key_path,
+        "ARKHE_VERIFIER_SIGNING_KEY_PATH",
+    )?;
+
+    let verifier_config = load_verifier_config(&verifier_config_path)?;
+    let verifier_signing_key = load_verifier_signing_key(&verifier_signing_key_path)?;
 
     let pinned_root_key = parse_pinned_root_key(&root_pubkey_hex)?;
 
@@ -311,6 +397,15 @@ async fn main() -> Result<()> {
     .await
     .context("inicialização fail-closed do arkhe-jules-daemon falhou")?;
 
+    service
+        .validate_verifier_key(
+            &verifier_config.signer_key_id,
+            &verifier_signing_key.verifying_key(),
+        )
+        .context("validação fail-closed da chave do verificador no trust root falhou")?;
+    let verifier_runner = SandboxVerificationRunner::new(verifier_config, verifier_signing_key);
+    service = service.with_diff_verifier(Arc::new(verifier_runner));
+
     if cli.auto_accept {
         service = service.with_review_policy(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
@@ -383,5 +478,116 @@ mod tests {
         assert_eq!(cli.kms_client_cert, Some(PathBuf::from("/tmp/client.pem")));
         assert_eq!(cli.kms_client_key, Some(PathBuf::from("/tmp/client.key")));
         assert_eq!(cli.shutdown_timeout_secs, Some(15));
+    }
+
+    #[test]
+    fn cli_accepts_verifier_config_and_signing_key_flags() {
+        let default_cli = DaemonCli::try_parse_from(["arkhe-jules-daemon"]).unwrap();
+        assert_eq!(default_cli.verifier_config, None);
+        assert_eq!(default_cli.verifier_signing_key_path, None);
+
+        let cli = DaemonCli::try_parse_from([
+            "arkhe-jules-daemon",
+            "--verifier-config",
+            "/etc/arkhe-jules/verifier.json",
+            "--verifier-signing-key-path",
+            "/etc/arkhe-jules/verifier.key",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.verifier_config,
+            Some(PathBuf::from("/etc/arkhe-jules/verifier.json"))
+        );
+        assert_eq!(
+            cli.verifier_signing_key_path,
+            Some(PathBuf::from("/etc/arkhe-jules/verifier.key"))
+        );
+    }
+
+    #[test]
+    fn load_verifier_config_applies_defaults_and_fails_closed_on_empty_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-verifier-cfg-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let valid_path = dir.join("valid.json");
+        std::fs::write(
+            &valid_path,
+            r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]]}"#,
+        )
+        .unwrap();
+        let cfg = load_verifier_config(&valid_path).unwrap();
+        assert_eq!(cfg.signer_key_id, "verifier-sandbox-v1");
+        assert_eq!(
+            cfg.command_timeout,
+            arkhe_jules_verifier::DEFAULT_COMMAND_TIMEOUT
+        );
+        assert!(!cfg.disallowed_path_prefixes.is_empty());
+
+        let empty_repos = dir.join("empty-repos.json");
+        std::fs::write(
+            &empty_repos,
+            r#"{"repo_sources":{},"allowed_commands":[["cargo","test"]]}"#,
+        )
+        .unwrap();
+        assert!(load_verifier_config(&empty_repos).is_err());
+
+        let empty_cmds = dir.join("empty-cmds.json");
+        std::fs::write(
+            &empty_cmds,
+            r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[]}"#,
+        )
+        .unwrap();
+        assert!(load_verifier_config(&empty_cmds).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_verifier_signing_key_enforces_length_and_unix_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-verifier-key-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let key_path = dir.join("verifier.key");
+        std::fs::write(&key_path, [0x42u8; 32]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = load_verifier_signing_key(&key_path).unwrap_err();
+            assert!(
+                err.to_string().contains("FAIL_CLOSED"),
+                "permissões inseguras devem falhar fechado: {err}"
+            );
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+            assert!(load_verifier_signing_key(&key_path).is_err());
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let loaded = load_verifier_signing_key(&key_path).unwrap();
+        assert_eq!(loaded.to_bytes(), [0x42u8; 32]);
+
+        let short_path = dir.join("short.key");
+        std::fs::write(&short_path, [0x42u8; 16]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&short_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(load_verifier_signing_key(&short_path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
