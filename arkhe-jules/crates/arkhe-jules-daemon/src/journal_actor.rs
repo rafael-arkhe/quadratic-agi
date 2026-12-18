@@ -82,59 +82,41 @@ enum WriteCommand {
     },
     MarkAwaitingReview {
         operation_id: ContentHash,
-        lease: LeaseToken,
-        response: Vec<u8>,
-        reply: oneshot::Sender<Result<(), JournalError>>,
-    },
-    MarkAwaitingReviewFenced {
-        operation_id: ContentHash,
-        lease: LeaseToken,
+        proof: ReconciliationCommitProof,
         expected_fencing_epoch: u64,
-        expected_policy_digest: ContentHash,
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     MarkCompleted {
         operation_id: ContentHash,
-        lease: LeaseToken,
-        response: Vec<u8>,
-        reply: oneshot::Sender<Result<(), JournalError>>,
-    },
-    MarkCompletedFenced {
-        operation_id: ContentHash,
-        lease: LeaseToken,
+        proof: ReconciliationCommitProof,
         expected_fencing_epoch: u64,
-        expected_policy_digest: ContentHash,
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     MarkFailed {
         operation_id: ContentHash,
-        lease: LeaseToken,
+        proof: ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     MarkFailedWithReason {
         operation_id: ContentHash,
-        lease: LeaseToken,
-        reason: String,
-        reply: oneshot::Sender<Result<(), JournalError>>,
-    },
-    MarkFailedWithReasonFenced {
-        operation_id: ContentHash,
-        lease: LeaseToken,
+        proof: ReconciliationCommitProof,
         expected_fencing_epoch: u64,
-        expected_policy_digest: ContentHash,
         reason: String,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     MarkManualReconciliation {
         operation_id: ContentHash,
-        lease: LeaseToken,
+        proof: ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     MarkManualReconciliationWithReason {
         operation_id: ContentHash,
-        lease: LeaseToken,
+        proof: ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         reason: String,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
@@ -393,114 +375,82 @@ impl AsyncSqliteJournal {
                         }
                         WriteCommand::MarkAwaitingReview {
                             operation_id,
-                            lease,
+                            proof,
+                            expected_fencing_epoch,
                             response,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.mark_awaiting_review(
                                 operation_id,
-                                &lease,
-                                response,
-                            ));
-                        }
-                        WriteCommand::MarkAwaitingReviewFenced {
-                            operation_id,
-                            lease,
-                            expected_fencing_epoch,
-                            expected_policy_digest,
-                            response,
-                            reply,
-                        } => {
-                            let _ = reply.send(writer_journal.mark_awaiting_review_fenced(
-                                operation_id,
-                                &lease,
+                                &proof,
                                 expected_fencing_epoch,
-                                expected_policy_digest,
                                 response,
                             ));
                         }
                         WriteCommand::MarkCompleted {
                             operation_id,
-                            lease,
+                            proof,
+                            expected_fencing_epoch,
                             response,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.mark_completed(
                                 operation_id,
-                                &lease,
-                                response,
-                            ));
-                        }
-                        WriteCommand::MarkCompletedFenced {
-                            operation_id,
-                            lease,
-                            expected_fencing_epoch,
-                            expected_policy_digest,
-                            response,
-                            reply,
-                        } => {
-                            let _ = reply.send(writer_journal.mark_completed_fenced(
-                                operation_id,
-                                &lease,
+                                &proof,
                                 expected_fencing_epoch,
-                                expected_policy_digest,
                                 response,
                             ));
                         }
                         WriteCommand::MarkFailed {
                             operation_id,
-                            lease,
+                            proof,
+                            expected_fencing_epoch,
                             reply,
                         } => {
-                            let _ = reply.send(writer_journal.mark_failed(operation_id, &lease));
+                            let _ = reply.send(writer_journal.mark_failed(
+                                operation_id,
+                                &proof,
+                                expected_fencing_epoch,
+                            ));
                         }
                         WriteCommand::MarkFailedWithReason {
                             operation_id,
-                            lease,
+                            proof,
+                            expected_fencing_epoch,
                             reason,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.mark_failed_with_reason(
                                 operation_id,
-                                &lease,
-                                &reason,
-                            ));
-                        }
-                        WriteCommand::MarkFailedWithReasonFenced {
-                            operation_id,
-                            lease,
-                            expected_fencing_epoch,
-                            expected_policy_digest,
-                            reason,
-                            reply,
-                        } => {
-                            let _ = reply.send(writer_journal.mark_failed_with_reason_fenced(
-                                operation_id,
-                                &lease,
+                                &proof,
                                 expected_fencing_epoch,
-                                expected_policy_digest,
                                 &reason,
                             ));
                         }
                         WriteCommand::MarkManualReconciliation {
                             operation_id,
-                            lease,
+                            proof,
+                            expected_fencing_epoch,
                             reply,
                         } => {
-                            let _ = reply.send(
-                                writer_journal.mark_manual_reconciliation(operation_id, &lease),
-                            );
+                            let _ = reply.send(writer_journal.mark_manual_reconciliation(
+                                operation_id,
+                                &proof,
+                                expected_fencing_epoch,
+                            ));
                         }
                         WriteCommand::MarkManualReconciliationWithReason {
                             operation_id,
-                            lease,
+                            proof,
+                            expected_fencing_epoch,
                             reason,
                             reply,
                         } => {
                             let _ =
                                 reply.send(writer_journal.mark_manual_reconciliation_with_reason(
                                     operation_id,
-                                    &lease,
+                                    &proof,
+                                    expected_fencing_epoch,
                                     &reason,
                                 ));
                         }
@@ -947,33 +897,15 @@ impl AsyncSqliteJournal {
     pub async fn mark_awaiting_review(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
-        let lease = lease.clone();
+        let proof = proof.clone();
         self.send_write(|reply| WriteCommand::MarkAwaitingReview {
             operation_id,
-            lease,
-            response,
-            reply,
-        })
-        .await
-    }
-
-    pub async fn mark_awaiting_review_fenced(
-        &self,
-        operation_id: ContentHash,
-        lease: &LeaseToken,
-        expected_fencing_epoch: u64,
-        expected_policy_digest: ContentHash,
-        response: Vec<u8>,
-    ) -> Result<(), JournalError> {
-        let lease = lease.clone();
-        self.send_write(|reply| WriteCommand::MarkAwaitingReviewFenced {
-            operation_id,
-            lease,
+            proof,
             expected_fencing_epoch,
-            expected_policy_digest,
             response,
             reply,
         })
@@ -983,33 +915,15 @@ impl AsyncSqliteJournal {
     pub async fn mark_completed(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
-        let lease = lease.clone();
+        let proof = proof.clone();
         self.send_write(|reply| WriteCommand::MarkCompleted {
             operation_id,
-            lease,
-            response,
-            reply,
-        })
-        .await
-    }
-
-    pub async fn mark_completed_fenced(
-        &self,
-        operation_id: ContentHash,
-        lease: &LeaseToken,
-        expected_fencing_epoch: u64,
-        expected_policy_digest: ContentHash,
-        response: Vec<u8>,
-    ) -> Result<(), JournalError> {
-        let lease = lease.clone();
-        self.send_write(|reply| WriteCommand::MarkCompletedFenced {
-            operation_id,
-            lease,
+            proof,
             expected_fencing_epoch,
-            expected_policy_digest,
             response,
             reply,
         })
@@ -1019,12 +933,14 @@ impl AsyncSqliteJournal {
     pub async fn mark_failed(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
     ) -> Result<(), JournalError> {
-        let lease = lease.clone();
+        let proof = proof.clone();
         self.send_write(|reply| WriteCommand::MarkFailed {
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             reply,
         })
         .await
@@ -1033,35 +949,16 @@ impl AsyncSqliteJournal {
     pub async fn mark_failed_with_reason(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         reason: &str,
     ) -> Result<(), JournalError> {
-        let lease = lease.clone();
+        let proof = proof.clone();
         let reason = reason.to_owned();
         self.send_write(|reply| WriteCommand::MarkFailedWithReason {
             operation_id,
-            lease,
-            reason,
-            reply,
-        })
-        .await
-    }
-
-    pub async fn mark_failed_with_reason_fenced(
-        &self,
-        operation_id: ContentHash,
-        lease: &LeaseToken,
-        expected_fencing_epoch: u64,
-        expected_policy_digest: ContentHash,
-        reason: &str,
-    ) -> Result<(), JournalError> {
-        let lease = lease.clone();
-        let reason = reason.to_owned();
-        self.send_write(|reply| WriteCommand::MarkFailedWithReasonFenced {
-            operation_id,
-            lease,
+            proof,
             expected_fencing_epoch,
-            expected_policy_digest,
             reason,
             reply,
         })
@@ -1071,12 +968,14 @@ impl AsyncSqliteJournal {
     pub async fn mark_manual_reconciliation(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
     ) -> Result<(), JournalError> {
-        let lease = lease.clone();
+        let proof = proof.clone();
         self.send_write(|reply| WriteCommand::MarkManualReconciliation {
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             reply,
         })
         .await
@@ -1085,14 +984,16 @@ impl AsyncSqliteJournal {
     pub async fn mark_manual_reconciliation_with_reason(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         reason: &str,
     ) -> Result<(), JournalError> {
-        let lease = lease.clone();
+        let proof = proof.clone();
         let reason = reason.to_owned();
         self.send_write(|reply| WriteCommand::MarkManualReconciliationWithReason {
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             reason,
             reply,
         })

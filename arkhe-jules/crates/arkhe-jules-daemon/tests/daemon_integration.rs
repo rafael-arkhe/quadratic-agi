@@ -1613,10 +1613,17 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let commit_manual = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+            op_existing_manual,
+            lease_manual.clone(),
+            policy,
+            clearance,
+        );
         sqlite
             .mark_manual_reconciliation_with_reason(
                 op_existing_manual,
-                &lease_manual,
+                &commit_manual,
+                0,
                 "prior operator hold",
             )
             .unwrap();
@@ -1643,8 +1650,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
         sqlite
             .record_session(op_completed, &proof_done, "sessions/done-1", None)
             .unwrap();
+        let commit_done = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+            op_completed,
+            lease_done.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .mark_completed(op_completed, &lease_done, b"{\"ok\":true}".to_vec())
+            .mark_completed(op_completed, &commit_done, 0, b"{\"ok\":true}".to_vec())
             .unwrap();
     }
 
@@ -3843,8 +3856,19 @@ async fn promote_enforces_safety_plane_wer_and_quorum() {
             entry.session_url.as_deref(),
         )
         .unwrap();
+    let commit_proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+        op_id,
+        lease.clone(),
+        entry.policy_digest.unwrap(),
+        entry.safety_clearance_hash.unwrap(),
+    );
     tampered_sqlite
-        .mark_awaiting_review(op_id, &lease, serde_json::to_vec(&tampered_resp).unwrap())
+        .mark_awaiting_review(
+            op_id,
+            &commit_proof,
+            0,
+            serde_json::to_vec(&tampered_resp).unwrap(),
+        )
         .unwrap();
 
     let tampered_service = DaemonService::try_new(
@@ -6124,4 +6148,117 @@ async fn daemon_with_sandbox_verifier_approves_valid_diff_instead_of_review_reje
     }
 
     let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[tokio::test]
+async fn daemon_finalization_requires_valid_commit_proof_and_rejects_mismatched_proofs() {
+    let env = TestEnv::new("commit-proof-finalization");
+    let service = env.build_service().await.unwrap();
+
+    // 1. Fluxo normal de finalização do daemon deve propagar o commit_proof selado de
+    // GateDecision::Allow e persistir o estado terminal no SQLiteJournal.
+    let repo = "rafael-arkhe/quadratic-agi";
+    let branch = "main";
+    let prompt = "validar propagacao de commit_proof na finalizacao";
+    let approval = env.sign_approval(repo, branch, prompt, APPROVER_ID, &env.approver_key);
+    let resp = service
+        .handle_run_session(RunSessionRequest {
+            repo: repo.into(),
+            branch: branch.into(),
+            prompt: prompt.into(),
+            idempotency_key: None,
+            approvals: vec![approval],
+        })
+        .await;
+    let op_id = match resp {
+        DaemonResponse::Ok(result) => {
+            assert_eq!(result.lifecycle_status.as_deref(), Some("completed"));
+            result.operation_id.expect("operation_id presente")
+        }
+        other => {
+            panic!("esperado DaemonResponse::Ok na finalizacao com commit_proof, veio {other:?}")
+        }
+    };
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    let entry = sqlite.get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(entry.status, arkhe_jules_journal::Status::Completed);
+
+    // 2. Tentativa direta de finalizar uma operação InFlight com prova adulterada
+    // (policy_digest, safety_clearance_hash ou fencing_epoch divergentes) deve falhar fail-closed.
+    let op_guard = ContentHash::hash(b"commit-proof-guard-op");
+    let params = ContentHash::hash(b"commit-proof-guard-params");
+    let lease = LeaseToken::generate();
+    let clearance = ContentHash::hash(b"commit-proof-guard-clearance");
+    let evidence = ContentHash::hash(b"commit-proof-guard-evidence");
+    sqlite.admit_operation(op_guard, params).unwrap();
+    sqlite
+        .acquire_lease(
+            op_guard,
+            params,
+            &lease,
+            env.policy_digest,
+            clearance,
+            evidence,
+            Timestamp::now().0 + 300,
+        )
+        .unwrap();
+    let promo = arkhe_jules_journal::SessionPromotionProof::for_test(
+        op_guard,
+        lease.clone(),
+        env.policy_digest,
+        clearance,
+    );
+    sqlite
+        .record_session(op_guard, &promo, "sessions/commit-proof-guard", None)
+        .unwrap();
+
+    let wrong_policy_proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+        op_guard,
+        lease.clone(),
+        ContentHash::hash(b"wrong-policy"),
+        clearance,
+    );
+    assert!(matches!(
+        sqlite.mark_completed(op_guard, &wrong_policy_proof, 0, b"{}".to_vec()),
+        Err(arkhe_jules_journal::JournalError::PolicyDigestMismatch { .. })
+    ));
+
+    let wrong_clearance_proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+        op_guard,
+        lease.clone(),
+        env.policy_digest,
+        ContentHash::hash(b"wrong-clearance"),
+    );
+    assert!(matches!(
+        sqlite.mark_awaiting_review(op_guard, &wrong_clearance_proof, 0, b"{}".to_vec()),
+        Err(arkhe_jules_journal::JournalError::SafetyClearanceMismatch { .. })
+    ));
+
+    let valid_proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+        op_guard,
+        lease,
+        env.policy_digest,
+        clearance,
+    );
+    assert!(matches!(
+        sqlite.mark_completed(op_guard, &valid_proof, 99, b"{}".to_vec()),
+        Err(arkhe_jules_journal::JournalError::FencingEpochMismatch {
+            expected: 0,
+            found: 99,
+            ..
+        })
+    ));
+    assert_eq!(
+        sqlite.get_status(&op_guard).unwrap(),
+        Some(arkhe_jules_journal::Status::InFlight),
+        "falhas de commit_proof nao devem mutar o status do journal"
+    );
+
+    sqlite
+        .mark_completed(op_guard, &valid_proof, 0, b"{\"ok\":true}".to_vec())
+        .unwrap();
+    assert_eq!(
+        sqlite.get_status(&op_guard).unwrap(),
+        Some(arkhe_jules_journal::Status::Completed)
+    );
 }

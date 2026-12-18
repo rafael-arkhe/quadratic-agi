@@ -1301,10 +1301,17 @@ fn file_journal_enforces_fail_closed_gate_across_lifecycle() {
             None,
         )
         .unwrap();
+    let commit_proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+        fx.intent.operation_id(),
+        permit.lease_token().clone(),
+        permit.policy_digest(),
+        permit.safety_clearance_hash(),
+    );
     file_journal
         .mark_completed(
             fx.intent.operation_id(),
-            permit.lease_token(),
+            &commit_proof,
+            permit.fencing_epoch(),
             b"done".to_vec(),
         )
         .unwrap();
@@ -1331,19 +1338,26 @@ fn file_journal_enforces_fail_closed_gate_across_lifecycle() {
         )
         .unwrap();
     let manual_lease = LeaseToken::generate();
+    let manual_clearance = ContentHash::hash(b"manual-clearance");
     file_journal
         .acquire_lease(
             manual_intent.operation_id(),
             manual_intent.parameters_digest(),
             &manual_lease,
             fx.policy_digest,
-            ContentHash::hash(b"manual-clearance"),
+            manual_clearance,
             ContentHash::hash(b"manual-evidence"),
             Timestamp::now().0 + 60,
         )
         .unwrap();
+    let manual_proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+        manual_intent.operation_id(),
+        manual_lease.clone(),
+        fx.policy_digest,
+        manual_clearance,
+    );
     file_journal
-        .mark_manual_reconciliation(manual_intent.operation_id(), &manual_lease)
+        .mark_manual_reconciliation(manual_intent.operation_id(), &manual_proof, 0)
         .unwrap();
     assert_eq!(
         fx.authorize(&gate, &manual_intent),
@@ -1772,7 +1786,11 @@ fn sqlite_journal_atomic_lease_prevents_double_dispatch_and_verifies_lease_id() 
         )
         .unwrap();
     sqlite_journal
-        .mark_manual_reconciliation(fx.intent.operation_id(), permit.lease_token())
+        .mark_manual_reconciliation(
+            fx.intent.operation_id(),
+            permit.abort_commit_proof(),
+            permit.fencing_epoch(),
+        )
         .unwrap();
 
     // Verify policy_digest, safety_clearance_hash, and pre_dispatch_evidence_digest were persisted in journal.
@@ -2221,7 +2239,11 @@ fn authorize_dispatch_and_reconciliation_unconditionally_require_clearance_pinne
         )
         .unwrap();
     fx.journal
-        .mark_manual_reconciliation(fx.intent.operation_id(), permit.lease_token())
+        .mark_manual_reconciliation(
+            fx.intent.operation_id(),
+            permit.abort_commit_proof(),
+            permit.fencing_epoch(),
+        )
         .unwrap();
 
     // 4. authorize_reconciliation rejects mismatched model_weights_hash.
@@ -2337,7 +2359,11 @@ fn authorize_reconciliation_rejects_missing_invalid_or_substituted_approvals_wit
         )
         .unwrap();
     fx.journal
-        .mark_manual_reconciliation(fx.intent.operation_id(), permit.lease_token())
+        .mark_manual_reconciliation(
+            fx.intent.operation_id(),
+            permit.abort_commit_proof(),
+            permit.fencing_epoch(),
+        )
         .unwrap();
 
     let fresh_clearance = fx.sign_safety_clearance(&fx.intent);
@@ -2482,7 +2508,11 @@ fn authorize_reconciliation_verifies_predispatch_evidence_and_preserves_provenan
         )
         .unwrap();
     fx.journal
-        .mark_manual_reconciliation(fx.intent.operation_id(), permit.lease_token())
+        .mark_manual_reconciliation(
+            fx.intent.operation_id(),
+            permit.abort_commit_proof(),
+            permit.fencing_epoch(),
+        )
         .unwrap();
 
     let fresh_clearance = fx.sign_safety_clearance(&fx.intent);

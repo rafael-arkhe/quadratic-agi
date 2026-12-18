@@ -295,8 +295,18 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
                 .is_none(),
             "lease_expires_at must be cleared on InFlight promotion"
         );
+        // Abort-scoped proof from pre-dispatch permit must never allow positive completion.
+        assert!(matches!(
+            reopened.mark_completed(
+                op_id,
+                permit.abort_commit_proof(),
+                permit.fencing_epoch(),
+                b"{\"bypass\":true}".to_vec(),
+            ),
+            Err(arkhe_jules_journal::JournalError::InvalidTransition { .. })
+        ));
         reopened
-            .mark_manual_reconciliation(op_id, permit.lease_token())
+            .mark_manual_reconciliation(op_id, permit.abort_commit_proof(), permit.fencing_epoch())
             .unwrap();
     }
 
@@ -498,7 +508,7 @@ fn containment_gate_sqlite_restart_rejects_missing_or_substituted_reconciliation
             )
             .unwrap();
         journal
-            .mark_manual_reconciliation(op_id, permit.lease_token())
+            .mark_manual_reconciliation(op_id, permit.abort_commit_proof(), permit.fencing_epoch())
             .unwrap();
         permit
     };
@@ -653,7 +663,7 @@ fn content_addressed_evidence_store_persists_across_sqlite_restart_and_fails_clo
             )
             .unwrap();
         journal
-            .mark_manual_reconciliation(op_id, permit.lease_token())
+            .mark_manual_reconciliation(op_id, permit.abort_commit_proof(), permit.fencing_epoch())
             .unwrap();
         (permit, head.count)
     };
@@ -805,7 +815,7 @@ fn containment_gate_sqlite_evidence_store_survives_restart_for_reconciliation() 
             )
             .unwrap();
         journal
-            .mark_manual_reconciliation(op_id, permit.lease_token())
+            .mark_manual_reconciliation(op_id, permit.abort_commit_proof(), permit.fencing_epoch())
             .unwrap();
         permit
     };
@@ -838,16 +848,25 @@ fn containment_gate_sqlite_evidence_store_survives_restart_for_reconciliation() 
                 }
             };
         assert_eq!(rec_permit.evidence_refs(), &[approval_hash]);
-        assert!(matches!(
-            gate.verify_execution(&intent, &rec_permit, Some(&wer)),
+        let commit_proof = match gate.verify_execution(&intent, &rec_permit, Some(&wer)) {
             GateDecision::Allow {
                 evidence_refs,
                 policy_digest: pd,
-                ..
-            } if evidence_refs == vec![approval_hash, wer.record_hash] && pd == policy_digest
-        ));
+                commit_proof,
+            } => {
+                assert_eq!(evidence_refs, vec![approval_hash, wer.record_hash]);
+                assert_eq!(pd, policy_digest);
+                commit_proof
+            }
+            other => panic!("expected Allow on verify_execution, got {other:?}"),
+        };
         reopened
-            .mark_completed(op_id, rec_permit.lease_token(), b"{\"done\":true}".to_vec())
+            .mark_completed(
+                op_id,
+                &commit_proof,
+                rec_permit.fencing_epoch(),
+                b"{\"done\":true}".to_vec(),
+            )
             .unwrap();
     }
 
