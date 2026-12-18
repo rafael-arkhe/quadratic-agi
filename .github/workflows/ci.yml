@@ -265,7 +265,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Verify arkhe-jules MATURITY.md claims
-        run: python3 scripts/verify_maturity.py --workspace-dir .
+        run: |
+          python3 -m unittest tests/test_verify_maturity.py
+          python3 scripts/verify_maturity.py --workspace-dir .
 
   pre-commit-validate:
     name: Validate .pre-commit-config.yaml & SHA pinning
