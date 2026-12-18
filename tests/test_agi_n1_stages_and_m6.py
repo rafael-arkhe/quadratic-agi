@@ -55,6 +55,8 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             set(hashes.keys()),
             {"AgiN1GateFacade", "ModelRegistry", "N1EpisodeAnchor", "SafetyPlane"},
         )
+        for contract_name in ("AgiN1GateFacade", "ModelRegistry", "N1EpisodeAnchor", "SafetyPlane"):
+            self.assertEqual(len(hashes[contract_name]), 64)
         with self.assertWarns(DeprecationWarning):
             self.assertEqual(registry.get("AgiN1ActionGate").name, "AgiN1GateFacade")
         with self.assertWarns(DeprecationWarning):
@@ -326,6 +328,68 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         self.assertTrue(payload["stage2_ok"])
         self.assertTrue(payload["stage3_ok"])
         self.assertTrue(payload["m6_ok"])
+        self.assertEqual(
+            payload["abi_contracts_verified"],
+            ["AgiN1GateFacade", "ModelRegistry", "N1EpisodeAnchor", "SafetyPlane"],
+        )
+
+    def test_fail_closed_verifier_rejects_omitted_signature_tampered_hash_mmr_and_human_decision(
+        self,
+    ) -> None:
+        """Regressão fail-closed: rejeita assinatura omitida, receipt_hash/MMR adulterados e HumanDecision sem ECDSA."""
+        probe_code = """
+import copy
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path("packages/agi-n1-stages/src").resolve()))
+sys.path.insert(0, str(Path("scripts").resolve()))
+
+from agi_n1_stages.verifier import verify_all_stages
+from verify_agi_n1_receipts import build_reference_bundle
+
+base = build_reference_bundle()
+assert verify_all_stages(base).passed, "Bundle de referência válido deveria passar"
+
+# 1. Omitir assinatura / inserir flag legada signature_valid=True sem ECDSA válida -> DEVE FALHAR.
+b_no_sig = copy.deepcopy(base)
+b_no_sig["stage0_receipts"][0].pop("signature", None)
+b_no_sig["stage0_receipts"][0]["signature_valid"] = True
+r_no_sig = verify_all_stages(b_no_sig)
+assert not r_no_sig.passed and not r_no_sig.stage0_ok
+
+# 2. Adulterar receipt_hash (19 campos) -> DEVE FALHAR.
+b_bad_hash = copy.deepcopy(base)
+b_bad_hash["stage0_receipts"][0]["receipt_hash"] = "0x" + "11" * 32
+r_bad_hash = verify_all_stages(b_bad_hash)
+assert not r_bad_hash.passed and not r_bad_hash.stage0_ok
+
+# 3. Forjar mmr_root sintético em vez de _appendMmrLeaf -> DEVE FALHAR.
+b_bad_mmr = copy.deepcopy(base)
+b_bad_mmr["stage1_episodes"][0]["mmr_root"] = "0x" + "22" * 32
+r_bad_mmr = verify_all_stages(b_bad_mmr)
+assert not r_bad_mmr.passed and not r_bad_mmr.stage1_ok
+
+# 4. HumanDecision com signature_verified=True mas assinatura ECDSA ausente/inválida -> DEVE FALHAR.
+b_bad_hd = copy.deepcopy(base)
+b_bad_hd["stage1_episodes"][0]["human_decision"]["signature"] = "0x" + "00" * 65
+b_bad_hd["stage1_episodes"][0]["human_decision"]["signature_verified"] = True
+r_bad_hd = verify_all_stages(b_bad_hd)
+assert not r_bad_hd.passed and not r_bad_hd.stage1_ok
+
+assert "agi_core.copilot" not in sys.modules
+print(json.dumps({"ok": True, "copilot_isolated": True}))
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertTrue(json.loads(proc.stdout)["ok"])
 
     def test_independent_verifier_rejects_missing_signature_and_forged_receipt_hash(self) -> None:
         """Comprova que `verifier.py` falha fechado sem `signature_valid=True` ou com `receipt_hash` forjado/ausente."""

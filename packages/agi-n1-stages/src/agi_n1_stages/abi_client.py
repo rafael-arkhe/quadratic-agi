@@ -19,12 +19,14 @@ _ADAPTER_DEPRECATION_STAGE = "agi-n1-facade-compat-v1"
 _ADAPTER_SUNSET_RELEASE = "0.2.0"
 _ADAPTER_REMOVAL_DEADLINE = "2027-03-31"
 
-REQUIRED_CONTRACTS: tuple[str, ...] = (
+CANONICAL_CONTRACTS: tuple[str, ...] = (
     "AgiN1GateFacade",
     "ModelRegistry",
     "N1EpisodeAnchor",
     "SafetyPlane",
 )
+
+REQUIRED_CONTRACTS: tuple[str, ...] = CANONICAL_CONTRACTS
 
 LEGACY_CONTRACT_ALIASES: dict[str, str] = {
     "AgiN1ActionGate": "AgiN1GateFacade",
@@ -62,6 +64,11 @@ class PublishedContractABI:
         missing = [name for name in names if name not in self.function_names]
         if missing:
             raise ValueError(f"ABI '{self.name}' não expõe funções obrigatórias: {missing}")
+
+    def require_events(self, *names: str) -> None:
+        missing = [name for name in names if name not in self.event_names]
+        if missing:
+            raise ValueError(f"ABI '{self.name}' não expõe eventos obrigatórios: {missing}")
 
 
 class AgiN1ABIRegistry:
@@ -133,7 +140,6 @@ class AgiN1ABIRegistry:
                     f"Divergência abi_sha256 interno em {file_name}: "
                     f"declarado={parsed.get('abi_sha256')}, obtido={actual_abi_sha256}"
                 )
-
             self._contracts[name] = PublishedContractABI(
                 name=name,
                 source=str(meta["source"]),
@@ -166,14 +172,17 @@ class AgiN1ABIRegistry:
         return self._contracts[resolved_name]
 
     def verify_stage_contracts(self) -> dict[str, str]:
-        """Valida que todos os ABIs canônicos exigidos pelos Estágios 0 a 3 expõem as funções esperadas."""
-        self.get("AgiN1GateFacade").require_functions(
+        """Valida que todos os ABIs canônicos exigidos pelos Estágios 0 a 3 expõem as funções e eventos esperados."""
+        facade = self.get("AgiN1GateFacade")
+        facade.require_functions(
             "computeSigningDigest",
             "evaluateProposalWithCompliance",
             "evaluateAndAnchorWithCompliance",
             "isReceiptSealed",
             "getSealedReceipt",
         )
+        facade.require_events("AgiN1ReceiptSealed")
+
         self.get("SafetyPlane").require_functions(
             "isActionAllowed",
             "evaluateAction",
@@ -185,6 +194,7 @@ class AgiN1ABIRegistry:
         )
         self.get("ModelRegistry").require_functions(
             "computeModelId",
+            "registerModel",
             "registerModelVersion",
             "pinModelVersion",
             "promote",
@@ -196,6 +206,7 @@ class AgiN1ABIRegistry:
         )
         self.get("N1EpisodeAnchor").require_functions(
             "anchorN1Episode",
+            "computeHumanDecisionDigest",
             "isEpisodeFinalized",
             "verifyFinalizedEpisode",
             "getFinalizedEpisode",

@@ -1,13 +1,16 @@
 """Testes unitários rápidos (Nível 1) do copiloto AGI-N1 sem dependência de Foundry.
 
 Usa exclusivamente o dublê isolado em `tests/unit/fakes/anvil_double.py` (alinhado à ABI
-`agi-n1-abi-v1` de 14 campos) para fornecer feedback local imediato em segundos.
+canônica `AgiN1GateFacade` / `agi-n1-abi-v1` de 19 campos e evento `AgiN1ReceiptSealed`)
+para fornecer feedback local imediato em segundos.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -30,6 +33,8 @@ from agi_core.copilot.schemas import (
 from tests.unit.fakes.anvil_double import GATE_ADDRESS, serve_local_anvil_double
 
 UNIT_TEST_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+VERIFIER_SCRIPT = REPO_ROOT / "scripts" / "verify_proposal_receipt.py"
 
 
 @pytest.fixture()
@@ -214,3 +219,91 @@ def test_unit_unreachable_rpc_fails_closed_indeterminate() -> None:
     assert outcome.receipt.decision_code == REASON_REJECTED_INDETERMINATE
     assert outcome.forwarded_to_attendant is False
     assert outcome.human_decision is None
+
+
+def test_unit_isolated_verifier_validates_19_field_receipt_and_rejects_tampering(
+    unit_double_rpc: str, tmp_path: Path
+) -> None:
+    """Valida `scripts/verify_proposal_receipt.py` contra evento `AgiN1ReceiptSealed` de 19 campos."""
+    signer_addr = private_key_to_address(UNIT_TEST_PK)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=33)
+    client = ActionGateCopilotClient(
+        rpc_url=unit_double_rpc,
+        gate_address=GATE_ADDRESS,
+        private_key=UNIT_TEST_PK,
+    )
+
+    approved = client.propose_and_deliver(backend.generate_proposal("approved"))
+    veto = client.propose_and_deliver(backend.generate_proposal("rejected_safety_veto"))
+
+    for label, receipt in (("approved", approved.receipt), ("veto", veto.receipt)):
+        receipt_file = tmp_path / f"unit_{label}.json"
+        payload = receipt.to_dict()
+        payload["signature_valid"] = True
+        receipt_file.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFIER_SCRIPT),
+                "--receipt",
+                str(receipt_file),
+                "--rpc-url",
+                unit_double_rpc,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, (
+            f"Verificador falhou para {label}: stdout={proc.stdout}\nstderr={proc.stderr}"
+        )
+        assert "agi_core.copilot_loaded=False" in proc.stdout
+
+    for label, patch in (
+        ("bad_receipt_hash", {"receipt_hash": "0x" + "11" * 32}),
+        ("bad_proposal_hash", {"proposal_hash": "0x" + "22" * 32}),
+        ("bad_model_id", {"model_id": "0x" + "33" * 32}),
+        ("bad_pii_commitment", {"pii_commitment": "0x" + "44" * 32}),
+        ("bad_pinned_model_id", {"pinned_model_id": "0x" + "55" * 32}),
+        ("bad_tx_hash", {"tx_hash": "0x" + "66" * 32}),
+        ("bad_signature_valid", {"signature_valid": False}),
+    ):
+        tampered = approved.receipt.to_dict()
+        tampered["signature_valid"] = True
+        tampered.update(patch)
+        tampered_file = tmp_path / f"unit_tampered_{label}.json"
+        tampered_file.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFIER_SCRIPT),
+                "--receipt",
+                str(tampered_file),
+                "--rpc-url",
+                unit_double_rpc,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, f"Verificador deveria rejeitar adulteração em {label}"
+
+    # Confirma guarda constitucional: pré-carregar agi_core.copilot falha fechado (exit 2).
+    script_dir = str(VERIFIER_SCRIPT.parent)
+    isolation_probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                f"import sys, types; sys.path.insert(0, {script_dir!r}); "
+                "sys.modules['agi_core.copilot'] = types.ModuleType('agi_core.copilot'); "
+                "import verify_proposal_receipt as v; "
+                "raise SystemExit(v.main(['--receipt', 'nao-usado.json', '--rpc-url', 'http://127.0.0.1:1']))"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert isolation_probe.returncode == 2
+    assert "agi_core.copilot" in isolation_probe.stderr
