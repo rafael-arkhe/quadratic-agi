@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable
-from dataclasses import dataclass, field
+import http.server
+import json
+import subprocess
+import sys
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
-from agievm_client import (
+
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from agievm_client import (  # noqa: E402
     ARBITRUM_SEPOLIA_CHAIN_ID,
     CAP_DUAL_FACTOR_BN254_TEE,
     CAP_SKILL_PIN,
@@ -21,10 +29,8 @@ from agievm_client import (
     ActionGateClient,
     ActionType,
     ChatAnswer,
-    GateExecutionResult,
     ReasonCodes,
     SafetyPlaneClient,
-    compute_message_hash,
     compute_receipt_hash,
     compute_receipt_hash_v2,
     compute_signer_key,
@@ -40,9 +46,14 @@ from agievm_client import (
     verify_ecdsa_signature,
     verify_pinned_abis,
 )
-from web3 import Web3
+from eth_abi import decode as abi_decode  # noqa: E402
+from eth_abi import encode as abi_encode  # noqa: E402
+from fakes import LocalGateSimulator  # noqa: E402
+from web3 import Web3  # noqa: E402
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = PACKAGE_ROOT.parents[1]
+VERIFY_RECEIPT_SCRIPT = REPO_ROOT / "scripts" / "verify_receipt.py"
 SRC_ROOT = PACKAGE_ROOT / "src" / "agievm_client"
 
 SIGNER_PK = "0x" + f"{0xA11CE:064x}"
@@ -59,163 +70,6 @@ PROPOSAL_HASH = bytes(Web3.keccak(text="proposal-stage0-001"))
 PROMPT = b"verificar acao stage0"
 DEFAULT_REPLY = b"resposta-stage0-ok"
 SEED_SALT = bytes(Web3.keccak(text="agievm-stage0-seed-salt"))
-
-
-@dataclass
-class LocalGateSimulator:
-    """Simulador restrito a `tests/` do pipeline `ActionGate.sol` para testes determinísticos.
-
-    Impõe exatamente a ordem:
-    `SafetyPlane.evaluateAction(proposalHash, modelId, signerKey) -> ECDSAVerifier.verify
-    -> nonce monotônico -> ModelRegistry.resolve -> IChatModel.chat(bytes) -> ReceiptAnchored`.
-    """
-
-    chain_id: int
-    gate_address: str
-    gate_version: bytes = DEFAULT_GATE_VERSION
-    policy_id: bytes = DEFAULT_POLICY_ID
-    veto_all: bool = False
-    vetoed_proposals: set[bytes] = field(default_factory=set)
-    vetoed_models: set[bytes] = field(default_factory=set)
-    vetoed_signers: set[bytes] = field(default_factory=set)
-    models: dict[bytes, tuple[str, Callable[[bytes], ChatAnswer]]] = field(default_factory=dict)
-    last_nonce: dict[bytes, int] = field(default_factory=dict)
-    anchored_receipts: list[dict[str, Any]] = field(default_factory=list)
-    call_trace: list[str] = field(default_factory=list)
-    chat_call_count: int = 0
-    verifier_call_count: int = 0
-    safety_plane_call_count: int = 0
-
-    def register_model(
-        self,
-        model_id: bytes,
-        model_address: str,
-        chat_fn: Callable[[bytes], ChatAnswer],
-    ) -> None:
-        self.models[model_id] = (Web3.to_checksum_address(model_address), chat_fn)
-
-    def reset_trace(self) -> None:
-        self.call_trace.clear()
-        self.chat_call_count = 0
-        self.verifier_call_count = 0
-        self.safety_plane_call_count = 0
-
-    def _evaluate_action(
-        self, proposal_hash: bytes, model_id: bytes, signer_key: bytes
-    ) -> tuple[bool, bytes]:
-        self.safety_plane_call_count += 1
-        self.call_trace.append("safety_plane")
-        if (
-            self.veto_all
-            or proposal_hash in self.vetoed_proposals
-            or model_id in self.vetoed_models
-            or signer_key in self.vetoed_signers
-        ):
-            return False, ReasonCodes.REJECTED_SAFETY_PLANE
-        return True, ReasonCodes.APPROVED
-
-    @staticmethod
-    def _rejected(reason_code: bytes) -> GateExecutionResult:
-        zero = b"\x00" * 32
-        return GateExecutionResult(
-            approved=False,
-            reason_code=reason_code,
-            receipt_hash=zero,
-            chat_seed=zero,
-            reply_hash=zero,
-            reply=b"",
-        )
-
-    def execute_action(
-        self,
-        *,
-        proposal_hash: bytes,
-        model_id: bytes,
-        nonce: int,
-        prompt: bytes,
-        signature: bytes,
-        pubkey: bytes,
-        signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1,
-    ) -> GateExecutionResult:
-        signer_key = compute_signer_key(signature_scheme, pubkey)
-
-        # 1. Plano de segurança (`SafetyPlane.evaluateAction`)
-        allowed, safety_reason = self._evaluate_action(proposal_hash, model_id, signer_key)
-        if not allowed:
-            return self._rejected(safety_reason)
-
-        # 2. Verificador criptográfico (`ECDSAVerifier`)
-        self.verifier_call_count += 1
-        self.call_trace.append("signature_verifier")
-        message_hash = compute_message_hash(
-            chain_id=self.chain_id,
-            gate_address=self.gate_address,
-            gate_version=self.gate_version,
-            policy_id=self.policy_id,
-            proposal_hash=proposal_hash,
-            model_id=model_id,
-            nonce=nonce,
-            prompt=prompt,
-        )
-        valid_sig, verify_reason = verify_ecdsa_signature(
-            message_hash=message_hash,
-            signature=signature,
-            pubkey=pubkey,
-            signature_scheme=signature_scheme,
-        )
-        if not valid_sig:
-            return self._rejected(verify_reason)
-
-        # 3. Nonce monotônico por signatário + esquema
-        self.call_trace.append("nonce_check")
-        if nonce <= self.last_nonce.get(signer_key, 0):
-            return self._rejected(ReasonCodes.REJECTED_REPLAY_NONCE)
-
-        # 4. Resolução de modelo (`ModelRegistry`)
-        self.call_trace.append("model_registry")
-        entry = self.models.get(model_id)
-        if entry is None:
-            return self._rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL)
-        _model_address, chat_fn = entry
-
-        # 5. Execução de `IChatModel.chat(bytes)`
-        self.last_nonce[signer_key] = nonce
-        self.chat_call_count += 1
-        self.call_trace.append("chat_execution")
-        answer = chat_fn(prompt)
-
-        # 6. Ancoragem de recibo (`ReceiptAnchored`)
-        reply_hash = bytes(Web3.keccak(answer.reply))
-        receipt_hash = compute_receipt_hash(
-            proposal_hash=proposal_hash,
-            model_id=model_id,
-            nonce=nonce,
-            chat_seed=answer.seed,
-            reply_hash=reply_hash,
-            gate_version=self.gate_version,
-            policy_id=self.policy_id,
-            signature_scheme=signature_scheme,
-        )
-        self.anchored_receipts.append(
-            {
-                "receipt_hash": receipt_hash,
-                "proposal_hash": proposal_hash,
-                "model_id": model_id,
-                "chat_seed": answer.seed,
-                "reply_hash": reply_hash,
-                "gate_version": self.gate_version,
-                "policy_id": self.policy_id,
-                "signature_scheme": signature_scheme,
-            }
-        )
-        return GateExecutionResult(
-            approved=True,
-            reason_code=ReasonCodes.APPROVED,
-            receipt_hash=receipt_hash,
-            chat_seed=answer.seed,
-            reply_hash=reply_hash,
-            reply=answer.reply,
-        )
 
 
 def _mock_chat_model(prompt: bytes) -> ChatAnswer:
@@ -244,29 +98,176 @@ def _build_client() -> ActionGateClient:
     )
 
 
+class _MockArbitrumSepoliaRPC:
+    """Servidor JSON-RPC HTTP local simulando `IChatModel.replay` e `ModelRegistry.resolve`."""
+
+    REPLAY_SELECTOR = bytes(Web3.keccak(text="replay(bytes,bytes32)"))[:4]
+    RESOLVE_SELECTOR = bytes(Web3.keccak(text="resolve(bytes32)"))[:4]
+
+    def __init__(self, *, reply_override: bytes | None = None) -> None:
+        self.reply_override = reply_override
+        self.replay_calls: list[tuple[bytes, bytes]] = []
+        self._server: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.url: str = ""
+
+    def _handle_eth_call(self, call_obj: dict[str, Any]) -> str:
+        to_addr = Web3.to_checksum_address(call_obj["to"])
+        data_hex = call_obj.get("data") or call_obj.get("input") or "0x"
+        calldata = bytes.fromhex(data_hex.removeprefix("0x"))
+        selector = calldata[:4]
+        payload = calldata[4:]
+
+        if to_addr == MODEL_REGISTRY_ADDRESS and selector == self.RESOLVE_SELECTOR:
+            (requested_model_id,) = abi_decode(["bytes32"], payload)
+            resolved = MODEL_ADDRESS if requested_model_id == MODEL_ID else "0x" + "00" * 20
+            return "0x" + abi_encode(["address"], [resolved]).hex()
+
+        if to_addr == MODEL_ADDRESS and selector == self.REPLAY_SELECTOR:
+            prompt, seed = abi_decode(["bytes", "bytes32"], payload)
+            self.replay_calls.append((bytes(prompt), bytes(seed)))
+            reply = self.reply_override if self.reply_override is not None else DEFAULT_REPLY
+            encoded = abi_encode(
+                ["(bytes,bytes,bytes32)"],
+                [(bytes(prompt), reply, bytes(seed))],
+            )
+            return "0x" + encoded.hex()
+
+        raise ValueError(
+            f"Chamada eth_call não suportada: to={to_addr}, selector=0x{selector.hex()}"
+        )
+
+    def __enter__(self) -> Self:
+        rpc = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                method = req.get("method")
+                req_id = req.get("id", 1)
+
+                try:
+                    if method == "eth_chainId":
+                        result = hex(ARBITRUM_SEPOLIA_CHAIN_ID)
+                    elif method == "eth_call":
+                        result = rpc._handle_eth_call(req["params"][0])
+                    else:
+                        raise ValueError(f"Método RPC não suportado: {method}")
+                    body = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}).encode(
+                        "utf-8"
+                    )
+                except (KeyError, TypeError, ValueError) as exc:
+                    body = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32000, "message": str(exc)},
+                        }
+                    ).encode("utf-8")
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = self._server.server_address[1]
+        self.url = f"http://127.0.0.1:{port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+
 def test_pinned_abis_match_arkhe_chain_hashes() -> None:
     verified = verify_pinned_abis()
-    expected_contracts = {
-        "ActionGate",
-        "AegisPolicyRegistry",
-        "AgiN1GateFacade",
-        "AutomataDcapQuoteAdapter",
-        "Bls12381VerifierAdapter",
-        "Bn254Groth16Adapter",
-        "IChatModel",
-        "IOpenACVerifier",
-        "ISeamS6",
-        "LeanIMTPlus",
-        "MetacognitiveGate",
-        "ModelRegistry",
-        "PqStarkVerifierAdapter",
-        "ProofSchemeRouter",
-        "SafetyPlane",
-        "SeamS6AxiomaticCore",
-        "Uni7BridgeReceiver",
-        "WavsSgxTeeVerifier",
+    expected_hashes: dict[str, tuple[str, str]] = {
+        "ActionGate": (
+            "05e793fe5b1fcb8d365ba1039919360ff922524c990fb7d0fcd761e485497df0",
+            "597a4341b8fcce9bc55ad16cd9da9a836893bd2db49eb2919d20f9a3adc30f69",
+        ),
+        "AegisPolicyRegistry": (
+            "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
+            "45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1",
+        ),
+        "AgiN1GateFacade": (
+            "175657c0604332de5adac612ac5eba82f2a4bfbb7e5021d63d4c81e39826ba8c",
+            "73f6963a35deaae7e03f96f235524afe221fbe91be9e7ae30288c6030d8286dc",
+        ),
+        "AutomataDcapQuoteAdapter": (
+            "054544b6d3c0b0235be75591ec4ca12bd541da74df45a833119b5021234784ba",
+            "36faff83a2f832c0bdfd086952f2719d5c0b260f167202f28a7a5e573b0be20c",
+        ),
+        "Bls12381VerifierAdapter": (
+            "7e70f94f698e9d8d2a382e0b05bd416a4bde05df89cf915166e4133e0b92c73e",
+            "2fc35828b716760980f33c64f4ccc8de01602a07c101d30e184f15416c0596b8",
+        ),
+        "Bn254Groth16Adapter": (
+            "e937322e9c66dfd8a9dd1d86b80c933ca4d8a507aee1cbdf29ad8aa05a841c55",
+            "1640ac86350a334a8ddd3a4c3054c4343e857a2d3b09376e2bc8ca3e30915b35",
+        ),
+        "IChatModel": (
+            "e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b",
+            "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b",
+        ),
+        "IOpenACVerifier": (
+            "3f08c0879a741a79610516907cc126cab874716253a0ceedf75037d36b631f1c",
+            "e027dac48e92d1d19cd68bd636909fa9e14db7c066e322d643f9c7fa4696e0b8",
+        ),
+        "ISeamS6": (
+            "bfd399f1c2b85f67690f1e00969796e3f15a7b53841f529674a0fd02fd2b0bf0",
+            "e8362f6622f912f5733fad228b6a2fdc49ada0bf830a86ef6fcab02973f7ce2f",
+        ),
+        "LeanIMTPlus": (
+            "51740c7616c2267d80e83903d564f1b5b0f08676ef26da82bccd4fe48580066a",
+            "bf5ced2d78d4219391d7e56b65e92fc0a29eb69348115d06dcc8a79ffb6ee9ca",
+        ),
+        "MetacognitiveGate": (
+            "8f9cae693698430c52520149be89a956987907cba2402d94c4259526c3801d89",
+            "60af992b86c6cba14b66170713980a2164e81aed88000e7e3893a46c87f403ea",
+        ),
+        "ModelRegistry": (
+            "30a6be1e3bc65e8f9554839e48b873280a132326cde8d2f0cf8164b473bb5270",
+            "def885030bd837e30843d1653eee0ecc414fd197deaaf057c39f4f6ed189ca2e",
+        ),
+        "PqStarkVerifierAdapter": (
+            "4f2972637545352d3bf6da1ca282369eb81377a2d086ed2c614dc9012aa511d9",
+            "a7f5ff9d4388ebdec885c6822db6a4a118d314035077f73ec30f24341ef7ee0f",
+        ),
+        "ProofSchemeRouter": (
+            "d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5",
+            "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96",
+        ),
+        "SafetyPlane": (
+            "ef5c8a6910628c79787fc29cbe61ea1a5ab187f4ee1bcc897f2ed184f650dd0a",
+            "764bfe1aeed9920eb3302eee9e99560ba88091c6354933180c29430ce6bff274",
+        ),
+        "SeamS6AxiomaticCore": (
+            "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
+            "7dadcd4eb0186d342836704bd125160fe50977c78dfda10e458e73dcde492120",
+        ),
+        "Uni7BridgeReceiver": (
+            "a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce",
+            "7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f",
+        ),
+        "WavsSgxTeeVerifier": (
+            "e16c8a3c6ad7f8a5404f30612cbbc2c0e85c56bbfc78322bbc54c85c724cdd19",
+            "bb64dd844f1e0b5b01d5dbb553fa47a249de2ed672c018817021257c580ee751",
+        ),
     }
-    assert set(verified.keys()) == expected_contracts
+    assert set(verified.keys()) == set(expected_hashes.keys())
+    assert verified == expected_hashes
     assert not (SRC_ROOT / "abi" / "SafetyPlaneStub.json").exists()
     for juno_or_dcap in (
         "Uni7BridgeReceiver",
@@ -539,6 +540,139 @@ def test_s2_unsupported_scheme_and_replay_nonce_never_call_chat() -> None:
     assert sim.chat_call_count == 0
 
 
+def test_s3_verify_receipt_cli_rederives_seed_model_id_and_checks_replay(
+    tmp_path: Path,
+) -> None:
+    client = _build_client()
+    sim = _build_simulator()
+
+    request = client.sign_action(
+        private_key=SIGNER_PK,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        prompt=PROMPT,
+    )
+    result = sim.execute_action(
+        proposal_hash=request.proposal_hash,
+        model_id=request.model_id,
+        nonce=request.nonce,
+        prompt=request.prompt,
+        signature=request.signature,
+        pubkey=request.pubkey,
+        signature_scheme=request.signature_scheme,
+    )
+    receipt = client.build_receipt(
+        request=request,
+        result=result,
+        model_address=MODEL_ADDRESS,
+        model_name=MODEL_NAME,
+        seed_salt=SEED_SALT,
+        model_registry_address=MODEL_REGISTRY_ADDRESS,
+    )
+
+    receipt_path = tmp_path / "stage0_receipt.json"
+    receipt_path.write_text(json.dumps(receipt.to_dict(), indent=2), encoding="utf-8")
+
+    with _MockArbitrumSepoliaRPC() as rpc:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--mode",
+                "stage0",
+                "--receipt",
+                str(receipt_path),
+                "--rpc-url",
+                rpc.url,
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        parsed = json.loads(proc.stdout)
+        assert parsed["valid"] is True
+        assert parsed["model_id"] == "0x" + MODEL_ID.hex()
+        assert parsed["chat_seed"] == "0x" + result.chat_seed.hex()
+        assert parsed["receipt_hash"] == "0x" + result.receipt_hash.hex()
+        assert len(rpc.replay_calls) == 1
+        assert rpc.replay_calls[0] == (PROMPT, result.chat_seed)
+
+        # Recibo adulterado em chat_seed deve falhar com código de saída diferente de zero
+        tampered = receipt.to_dict()
+        tampered["chat_seed"] = "0x" + ("ff" * 32)
+        tampered_path = tmp_path / "tampered_receipt.json"
+        tampered_path.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+
+        bad_proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--mode",
+                "stage0",
+                "--receipt",
+                str(tampered_path),
+                "--rpc-url",
+                rpc.url,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_proc.returncode != 0
+
+    # Divergência na resposta on-chain de replay() também deve falhar
+    with _MockArbitrumSepoliaRPC(reply_override=b"resposta-adulterada") as bad_rpc:
+        mismatch_proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--mode",
+                "stage0",
+                "--receipt",
+                str(receipt_path),
+                "--rpc-url",
+                bad_rpc.url,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert mismatch_proc.returncode != 0
+
+
+def _collect_imported_modules(file_path: Path) -> list[str]:
+    tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+    imports: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.append(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imports.append(node.module)
+    return imports
+
+
+def test_verify_receipt_has_zero_arkhe_imports_ast() -> None:
+    assert VERIFY_RECEIPT_SCRIPT.is_file()
+    imported = _collect_imported_modules(VERIFY_RECEIPT_SCRIPT)
+    forbidden = [mod for mod in imported if mod.startswith("arkhe")]
+    assert forbidden == [], (
+        f"Importações proibidas 'arkhe*' encontradas em verify_receipt.py: {forbidden}"
+    )
+
+    # Confirma também que nenhum módulo do pacote agievm_client importa arkhe*
+    assert not (PACKAGE_ROOT / "scripts" / "verify_receipt.py").exists()
+    for py_file in sorted(SRC_ROOT.rglob("*.py")):
+        pkg_imports = _collect_imported_modules(py_file)
+        pkg_forbidden = [mod for mod in pkg_imports if mod.startswith("arkhe")]
+        assert pkg_forbidden == [], (
+            f"Importações proibidas 'arkhe*' encontradas em {py_file.name}: {pkg_forbidden}"
+        )
+
+
 def test_action_gate_abi_preserves_stage0_selector() -> None:
     # Preserva compatibilidade do seletor Stage 0 de 7 argumentos em ActionGateClient.
     client = _build_client()
@@ -557,18 +691,6 @@ def test_action_gate_abi_preserves_stage0_selector() -> None:
         ].hex()
     )
     assert encoded.startswith(expected_selector)
-
-
-def _collect_imported_modules(file_path: Path) -> list[str]:
-    tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
-    imports: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                imports.append(alias.name)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imports.append(node.module)
-    return imports
 
 
 def test_action_gate_abi_exposes_only_stage0_and_v2_entrypoints() -> None:
@@ -609,16 +731,6 @@ def test_action_gate_abi_exposes_only_stage0_and_v2_entrypoints() -> None:
         "constitutionalRoot",
         "quorumDigest",
     ]
-
-
-def test_agievm_client_has_zero_arkhe_imports_ast() -> None:
-    assert not (PACKAGE_ROOT / "scripts" / "verify_receipt.py").exists()
-    for py_file in sorted(SRC_ROOT.rglob("*.py")):
-        pkg_imports = _collect_imported_modules(py_file)
-        pkg_forbidden = [mod for mod in pkg_imports if mod.startswith("arkhe")]
-        assert pkg_forbidden == [], (
-            f"Importações proibidas 'arkhe*' encontradas em {py_file.name}: {pkg_forbidden}"
-        )
 
 
 class _FakeSafetyPlaneStubContract:
@@ -738,13 +850,14 @@ def test_seam_action_gate_client_stage3_abi_bindings() -> None:
 def test_stage3_s1_skill_bound_typed_and_safety_plane_client() -> None:
     """Valida assinatura S1 e codificação ABI V2 (`executeRequestV2`) e SafetyPlane.evaluateAction."""
     safety_addr = Web3.to_checksum_address("0x5FbDB2315678afecb367f032d93F642f64180aa3")
+    plane = SafetyPlaneClient(Web3(), safety_addr, chain_id=ARBITRUM_SEPOLIA_CHAIN_ID)
     client = ActionGateClient(
         Web3(),
         GATE_ADDRESS,
         chain_id=ARBITRUM_SEPOLIA_CHAIN_ID,
         gate_version=DEFAULT_GATE_VERSION,
         policy_id=DEFAULT_POLICY_ID,
-        safety_plane_address=safety_addr,
+        safety_plane=plane,
     )
     skill_id = bytes(Web3.keccak(text="skill-swap-v1"))
     skill_hash = bytes(Web3.keccak(text="sha256-skill-bundle-v1"))
@@ -821,12 +934,14 @@ def test_stage3_s1_skill_bound_typed_and_safety_plane_client() -> None:
 
     # SafetyPlaneClient.evaluateAction fail-closed sem provider RPC conectado
     signer_key = compute_signer_key(v2_req.signature_scheme, v2_req.pubkey)
-    plane = SafetyPlaneClient(Web3(), safety_addr)
     assert plane.encode_evaluate_action(
         proposal_hash=PROPOSAL_HASH,
         model_id=MODEL_ID,
         signer_key=signer_key,
     ).startswith("0x" + Web3.keccak(text="evaluateAction(bytes32,bytes32,bytes32)")[:4].hex())
+    v2_res = client.execute_request_v2_call(v2_req)
+    assert v2_res.approved is False
+    assert v2_res.reason_code == ReasonCodes.REJECTED_INDETERMINATE
     eval_res = client.evaluate_safety_action(
         proposal_hash=PROPOSAL_HASH,
         model_id=MODEL_ID,
@@ -844,7 +959,6 @@ def test_agievm_client_decodes_seam_s6_hold_and_quorum() -> None:
         SeamS6Evaluation,
         SeamS6Verdict,
     )
-    from eth_abi import encode as abi_encode
 
     seam_s6_addr = Web3.to_checksum_address(
         "0x00000000000000000000000000000000000000s6".replace("s", "5")

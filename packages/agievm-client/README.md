@@ -1,8 +1,6 @@
 # `agievm-client`
 
-Adaptador Python **S1** (`web3.py`, `setuptools`) para submissão e assinatura de ações contra os contratos canônicos do **AGIEVM Stage 3** (`ActionGate`, `SafetyPlane`, `IChatModel`, `ModelRegistry`, `AegisPolicyRegistry`, `AgiN1GateFacade` e `WavsSgxTeeVerifier`), sem dependência de compilador Rust, `maturin`, PyO3 ou importação de módulos `arkhe`.
-
-> **Fronteira de responsabilidade**: `packages/agievm-client` é exclusivamente o adaptador **S1** (assinatura e submissão via `web3.py`). A verificação independente de recibos **S3** (zero-`web3`, zero-`arkhe`) vive exclusivamente em `tools/agievm_verifier`.
+Pacote Python puro (`setuptools`) para interação com os contratos canônicos **AGIEVM Stage 3** (`ActionGate`, `AegisPolicyRegistry`, `AgiN1GateFacade`, `IChatModel`, `ModelRegistry`, `SafetyPlane` e `WavsSgxTeeVerifier`), sem necessidade de compilador Rust, `maturin`, PyO3 ou importação de módulos `arkhe`.
 
 ## Instalação
 
@@ -30,29 +28,24 @@ agievm decode-reason 0x...
 
 ## Artefatos de ABI Fixados (`agievm-abi-v1`)
 
-Os 15 arquivos JSON em `src/agievm_client/abi/` e `src/agievm_client/abi/manifest.json` são sincronizados a partir de `rafael-arkhe/arkhe-chain/contracts/agievm/abi/` (`solc 0.8.28`, `evm_version: cancun`, schema `agievm-abi-v1`). A integridade e a paridade com `tools/agievm_verifier` e `packages/agi-core` são validadas continuamente por:
+Os 15 arquivos JSON em `src/agievm_client/abi/` e `src/agievm_client/abi/manifest.json` são sincronizados a partir de `rafael-arkhe/arkhe-chain/contracts/agievm/abi/` (`solc 0.8.28`, `evm_version: cancun`, schema `agievm-abi-v1`). O manifesto fixa `abi_sha256` e `file_sha256` de cada contrato e tem integridade e paridade com `packages/agi-core` validadas continuamente por `python3 scripts/check_agievm_abi_drift.py`.
 
-```bash
-python3 scripts/check_agievm_abi_drift.py
-```
-
-A interface `IChatModel` preserva integralmente o whitepaper ChatEVM:
+A assinatura da interface `IChatModel` preserva integralmente o whitepaper ChatEVM:
 
 - `Answer(bytes read, bytes reply, bytes32 seed)`
 - `chat(bytes)`
 - `replay(bytes, bytes32)`
 - `card()`
 
-## Recursos S1 Stage 3
+## Assinatura S1 e Verificação S2/S3
 
-- **`SafetyPlaneClient`**: chama `SafetyPlane.evaluateAction(bytes32,bytes32,bytes32)` em modo fail-closed (`REJECTED_INDETERMINATE` se indisponível).
-- **`ActionGateClient`**:
-  - Assinatura ECDSA secp256k1 normalizada em `low-s` com `v ∈ {27, 28}`.
-  - `executeAction` (8 campos legado e 10 campos skill-bound com `skillId` + `skillHash`).
-  - `executeTypedAction` (11 campos com `ActionType`, `dappName` e `skillHash`).
+- **S1**: O adaptador `agievm_client.crypto` normaliza assinaturas ECDSA secp256k1 para `s` na metade inferior da ordem da curva (`low-s`) e `v ∈ {27, 28}`, suportando ações de 8 campos, ações vinculadas a skill (10 campos), ações tipadas `executeTypedAction` (11 campos) e `SafetyPlane.recordSignedSafetyVeto`.
+- **S2**: Rejeições (`SAFETY_VETO`, `REJECTED_INDETERMINATE`, `REJECTED_SAFETY_PLANE`, `REJECTED_UNSUPPORTED_SIGNATURE_SCHEME`, `REJECTED_INVALID_SIGNATURE`, `REJECTED_REPLAY_NONCE`, `REJECTED_UNKNOWN_MODEL`) respeitam a ordem fail-closed `G1 (SafetyPlane.evaluateAction) -> G2 (assinatura) -> G3 (nonce) -> G4 (ModelRegistry)` e nunca invocam `IChatModel.chat()`.
+- **S3**: O script unificado `scripts/verify_receipt.py` na raiz do repositório utiliza apenas a biblioteca padrão Python (zero importações `arkhe` ou `web3`) e suporta os modos `--mode stage0`, `--mode stage1`, `--mode stage3` e `--mode offline-mmr`.
 
-## Execução dos Testes
+## Execução dos Testes e Verificador
 
 ```bash
-pytest packages/agievm-client/tests/test_gate_path.py -v
+pytest packages/agievm-client/tests/ -v
+python3 scripts/verify_receipt.py --mode stage0 --receipt <caminho-recibo.json> --rpc-url <url-rpc>
 ```
