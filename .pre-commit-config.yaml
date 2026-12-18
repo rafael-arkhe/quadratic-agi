@@ -105,3 +105,13 @@ repos:
         entry: python3 scripts/check_workflow_permissions.py
         language: system
         pass_filenames: false
+      - id: check-agievm-abi-drift
+        name: Guardrail Python de CI (scripts/check_agievm_abi_drift.py)
+        entry: python3 scripts/check_agievm_abi_drift.py
+        language: system
+        pass_filenames: false
+      - id: check-single-workspace
+        name: Guardrail Python de CI (scripts/check_single_workspace.py)
+        entry: python3 scripts/check_single_workspace.py --repo-root .
+        language: system
+        pass_filenames: false

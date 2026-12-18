@@ -90,6 +90,14 @@ try:
         signature_from_abi,
         verify_pinned_abis,
     )
+    from .cli import (
+        EXIT_CLI_USAGE,
+        EXIT_OK,
+        EXIT_RPC_ERROR,
+        EXIT_VERIFICATION_FAILED,
+        VerificationError,
+        VerifierErrorCode,
+    )
     from .client import (
         OfflineMmrVerificationResult,
         ReceiptVerificationError,
@@ -136,6 +144,10 @@ __all__ = [
     "ACTION_RECEIPT_V2_ANCHORED_TOPIC",
     "AGI_N1_RECEIPT_SEALED_EVENT_SIGNATURE",
     "AGI_N1_RECEIPT_SEALED_TOPIC0",
+    "EXIT_CLI_USAGE",
+    "EXIT_OK",
+    "EXIT_RPC_ERROR",
+    "EXIT_VERIFICATION_FAILED",
     "EXPECTED_ABI_SCHEMA_VERSION",
     "RECEIPT_ANCHORED_SIGNATURE",
     "RECEIPT_ANCHORED_TOPIC",
@@ -178,6 +190,8 @@ __all__ = [
     "ReceiptVerificationResult",
     "Stage1VerificationResult",
     "Stage3VerificationResult",
+    "VerificationError",
+    "VerifierErrorCode",
     "WormGraphReceiptAnchoredEvent",
     "bag_mmr_peaks",
     "blake3_hash",
