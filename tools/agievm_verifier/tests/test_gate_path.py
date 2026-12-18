@@ -1929,3 +1929,201 @@ def test_verify_receipt_s6_rejects_hold_or_root_mismatch(tmp_path: Path) -> None
         assert cli_out["constitutional_root"] == bytes_to_hex(CANONICAL_CONSTITUTIONAL_ROOT)
         assert cli_out["quorum_digest"] == bytes_to_hex(quorum_digest)
 
+
+def test_verifier_cli_structured_exit_codes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Teste consumidor exigindo códigos de erro e saída (0, 2, 3, 4) em `agievm_verifier.cli`."""
+    from agievm_verifier import cli as verifier_cli
+
+    assert verifier_cli.EXIT_OK == 0
+    assert verifier_cli.EXIT_USAGE_ERROR == 2
+    assert verifier_cli.EXIT_VERIFICATION_ERROR == 3
+    assert verifier_cli.EXIT_RPC_ERROR == 4
+    assert verifier_cli.ERROR_CLI_USAGE == "CLI_USAGE_ERROR"
+    assert verifier_cli.ERROR_INVALID_RECEIPT_JSON == "INVALID_RECEIPT_JSON"
+    assert verifier_cli.ERROR_VERIFICATION_MISMATCH == "VERIFICATION_MISMATCH"
+    assert verifier_cli.ERROR_RPC_TRANSPORT == "RPC_TRANSPORT_ERROR"
+    assert verifier_cli.ERROR_RPC_PROTOCOL == "RPC_PROTOCOL_ERROR"
+
+    # 1. Erro de uso CLI (flag desconhecida e falta de --rpc-url) -> exit 2 + CLI_USAGE_ERROR
+    rc_flag = verifier_cli.main(["--flag-inexistente"])
+    captured = capsys.readouterr()
+    assert rc_flag == 2
+    err_flag = json.loads(captured.err)
+    assert err_flag["ok"] is False
+    assert err_flag["command"] == "verify"
+    assert err_flag["verified"] is False
+    assert err_flag["error_code"] == "CLI_USAGE_ERROR"
+
+    rc_usage = verifier_cli.main(["--mode", "stage0"])
+    captured = capsys.readouterr()
+    assert rc_usage == 2
+    err_usage = json.loads(captured.err)
+    assert err_usage["ok"] is False
+    assert err_usage["verified"] is False
+    assert err_usage["error_code"] == "CLI_USAGE_ERROR"
+
+    # 2. JSON inválido e JSON não-objeto -> exit 2 + INVALID_RECEIPT_JSON
+    bad_json = tmp_path / "broken.json"
+    bad_json.write_text("{json-invalido", encoding="utf-8")
+    rc_bad_json = verifier_cli.main(["--mode", "offline-mmr", "--bundle", str(bad_json)])
+    captured = capsys.readouterr()
+    assert rc_bad_json == 2
+    err_bad_json = json.loads(captured.err)
+    assert err_bad_json["ok"] is False
+    assert err_bad_json["verified"] is False
+    assert err_bad_json["error_code"] == "INVALID_RECEIPT_JSON"
+
+    list_json = tmp_path / "list.json"
+    list_json.write_text("[]", encoding="utf-8")
+    rc_list_json = verifier_cli.main(["--mode", "offline-mmr", "--bundle", str(list_json)])
+    captured = capsys.readouterr()
+    assert rc_list_json == 2
+    assert json.loads(captured.err)["error_code"] == "INVALID_RECEIPT_JSON"
+
+    # 3. Divergência criptográfica offline-mmr -> exit 3 + VERIFICATION_MISMATCH (e 0 quando válido)
+    chat_seed = keccak256(b"cli-structured-seed")
+    reply_hash = keccak256(DEFAULT_REPLY)
+    receipt_hash = compute_receipt_hash(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=11,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    )
+    leaf0 = hash_mmr_leaf(receipt_hash)
+    onchain_root = bag_mmr_peaks([leaf0])
+    valid_bundle = {
+        "onchain_root": bytes_to_hex(onchain_root),
+        "receipt": {
+            "receipt_hash": bytes_to_hex(receipt_hash),
+            "proposal_hash": bytes_to_hex(PROPOSAL_HASH),
+            "model_id": bytes_to_hex(MODEL_ID),
+            "nonce": 11,
+            "chat_seed": bytes_to_hex(chat_seed),
+            "reply_hash": bytes_to_hex(reply_hash),
+            "gate_version": bytes_to_hex(GATE_VERSION),
+            "policy_id": bytes_to_hex(POLICY_ID),
+            "signature_scheme": bytes_to_hex(ReasonCodes.SCHEME_ECDSA_SECP256K1),
+        },
+        "mmr_proof": {
+            "leaf_digest": bytes_to_hex(receipt_hash),
+            "siblings": [],
+            "peaks": [bytes_to_hex(leaf0)],
+            "peak_index": 0,
+        },
+    }
+    valid_bundle_file = tmp_path / "valid_bundle.json"
+    valid_bundle_file.write_text(json.dumps(valid_bundle), encoding="utf-8")
+    rc_ok = verifier_cli.main(["--mode", "offline-mmr", "--bundle", str(valid_bundle_file)])
+    captured = capsys.readouterr()
+    assert rc_ok == 0
+    ok_payload = json.loads(captured.out)
+    assert ok_payload["ok"] is True
+    assert ok_payload["verified"] is True
+
+    tampered_bundle = dict(valid_bundle)
+    tampered_bundle["onchain_root"] = bytes_to_hex(keccak256(b"tampered-root"))
+    tampered_file = tmp_path / "tampered_bundle.json"
+    tampered_file.write_text(json.dumps(tampered_bundle), encoding="utf-8")
+    rc_mismatch = verifier_cli.main(["--mode", "offline-mmr", "--bundle", str(tampered_file)])
+    captured = capsys.readouterr()
+    assert rc_mismatch == 3
+    err_mismatch = json.loads(captured.err)
+    assert err_mismatch["ok"] is False
+    assert err_mismatch["verified"] is False
+    assert err_mismatch["error_code"] == "VERIFICATION_MISMATCH"
+
+    # 4. Erro de transporte RPC (porta indisponível) -> exit 4 + RPC_TRANSPORT_ERROR
+    rc_transport = verifier_cli.main(
+        [
+            "--mode",
+            "stage0",
+            "--rpc-url",
+            "http://127.0.0.1:1",
+            "--tx-hash",
+            bytes_to_hex(keccak256(b"tx-unreachable")),
+            "--prompt",
+            "teste",
+            "--timeout",
+            "1.0",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc_transport == 4
+    err_transport = json.loads(captured.err)
+    assert err_transport["ok"] is False
+    assert err_transport["verified"] is False
+    assert err_transport["error_code"] == "RPC_TRANSPORT_ERROR"
+
+    # 5. Erro de protocolo JSON-RPC -> exit 4 + RPC_PROTOCOL_ERROR
+    class _ProtocolErrorHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": {"code": -32000, "message": "execution reverted"},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            _ = (format, args)
+
+    err_server = ThreadingHTTPServer(("127.0.0.1", 0), _ProtocolErrorHandler)
+    err_thread = threading.Thread(target=err_server.serve_forever, daemon=True)
+    err_thread.start()
+    try:
+        err_url = f"http://127.0.0.1:{err_server.server_address[1]}"
+        rc_proto = verifier_cli.main(
+            [
+                "--mode",
+                "stage0",
+                "--rpc-url",
+                err_url,
+                "--tx-hash",
+                bytes_to_hex(keccak256(b"tx-proto-error")),
+                "--prompt",
+                "teste",
+            ]
+        )
+        captured = capsys.readouterr()
+        assert rc_proto == 4
+        err_proto = json.loads(captured.err)
+        assert err_proto["ok"] is False
+        assert err_proto["verified"] is False
+        assert err_proto["error_code"] == "RPC_PROTOCOL_ERROR"
+    finally:
+        err_server.shutdown()
+        err_server.server_close()
+        err_thread.join(timeout=2.0)
+
+    # 6. Wrapper verify_receipt.py preserva exatamente o mesmo código de saída e envelope
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(VERIFY_RECEIPT_SCRIPT),
+            "--mode",
+            "offline-mmr",
+            "--bundle",
+            str(tampered_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 3
+    wrapper_err = json.loads(proc.stderr)
+    assert wrapper_err["error_code"] == "VERIFICATION_MISMATCH"
+    assert wrapper_err["verified"] is False
