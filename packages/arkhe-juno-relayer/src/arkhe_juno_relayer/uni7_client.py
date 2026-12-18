@@ -546,8 +546,9 @@ class Uni7ReadOnlyClient:
                     f"Chain ID divergente no endpoint: esperado '{PINNED_JUNO_CHAIN_ID}', "
                     f"obtido {network!r}."
                 )
-            with self._cache_lock:
-                self._verified_chain_at = time.monotonic()
+            if ttl > 0:
+                with self._cache_lock:
+                    self._verified_chain_at = time.monotonic()
             return network
 
     def verify_contract_code_id(self, contract_address: str, expected_code_id: int) -> int:
@@ -583,9 +584,10 @@ class Uni7ReadOnlyClient:
                 f"Contrato '{contract_address}' possui codeId {actual_code_id}, "
                 f"divergente do codeId pinado {expected}."
             )
-        with self._cache_lock:
-            self._verified_code_ids[contract_address] = actual_code_id
-            self._verified_code_id_at[contract_address] = time.monotonic()
+        if ttl > 0:
+            with self._cache_lock:
+                self._verified_code_ids[contract_address] = actual_code_id
+                self._verified_code_id_at[contract_address] = time.monotonic()
         return actual_code_id
 
     def verify_agent_registry_code_id(self) -> int:
@@ -776,6 +778,15 @@ class Uni7ReadOnlyClient:
         now_secs: int | None = None,
     ) -> Uni7AgentTelemetry:
         """Retorna telemetria consolidada de confiança (com decay) e escrow na Juno `uni-7`."""
+        if not isinstance(agent_id, str) or not agent_id.strip():
+            raise Uni7QueryError("agent_id não pode ser vazio.")
+        if not isinstance(proposal_id, str) or not proposal_id.strip():
+            raise Uni7QueryError("agent_id e proposal_id não podem ser vazios.")
+        if self.config.task_ledger_escrow_code_id is None:
+            raise Uni7ScopeError(
+                "task_ledger_escrow_code_id deve estar pinado para consultar task-ledger/escrow em modo fail-closed."
+            )
+
         observed_at = int(time.time()) if now_secs is None else int(now_secs)
         with ThreadPoolExecutor(max_workers=2) as executor:
             agent_future = executor.submit(self.read_agent_trust, agent_id)

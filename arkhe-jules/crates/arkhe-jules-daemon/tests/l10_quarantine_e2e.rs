@@ -119,6 +119,16 @@ impl AsyncSafetyPlane for StubSafetyPlane {
         clearance.signature = self.key.sign(payload.as_bytes()).to_bytes().to_vec();
         Ok(clearance)
     }
+
+    async fn check_health(
+        &self,
+    ) -> Result<arkhe_health::ipc::HealthIpcResponse, arkhe_jules_safety_sidecar::SidecarError>
+    {
+        let report = arkhe_health::HealthRegistry::new("arkhe-jules-safety-sidecar")
+            .readiness()
+            .await;
+        Ok(arkhe_health::ipc::HealthIpcResponse::from_report(report))
+    }
 }
 
 #[tokio::test]

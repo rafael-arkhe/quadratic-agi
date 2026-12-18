@@ -254,7 +254,7 @@ class AnchorRelayer:
     ) -> RelaySubmissionResult:
         """Valida/normaliza low-`s`, aplica `wallet_limit` do `x/feepay` e submete à Juno."""
         # 1. Verificação/normalização low-s antes de submeter.
-        raw_sig = (
+        raw_sig: Any = (
             signature[:64]
             if isinstance(signature, (bytes, bytearray)) and len(signature) == 65
             else signature
@@ -767,10 +767,21 @@ class DirectAnchorRelayer:
                 self.feepay_wallet_limit = self.config.feepay_wallet_limit
             else:
                 self.feepay_wallet_limit = DEFAULT_FEEPAY_WALLET_LIMIT
-        if self.feepay_wallet_limit < 1 or self.feepay_wallet_limit > 1_000_000:
+        if (
+            isinstance(self.feepay_wallet_limit, bool)
+            or not isinstance(self.feepay_wallet_limit, int)
+            or self.feepay_wallet_limit < 1
+            or self.feepay_wallet_limit > 1_000_000
+        ):
             raise ValueError(
                 f"feepay_wallet_limit fora do intervalo [1, 1000000]: {self.feepay_wallet_limit}"
             )
+        if (
+            isinstance(self.feepay_tx_count, bool)
+            or not isinstance(self.feepay_tx_count, int)
+            or self.feepay_tx_count < 0
+        ):
+            raise ValueError(f"feepay_tx_count deve ser um inteiro >= 0: {self.feepay_tx_count}")
 
     def _record_rejection(self, receipt_hash: str, reason_code: str, detail: str) -> None:
         entry = {

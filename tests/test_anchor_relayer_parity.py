@@ -82,7 +82,7 @@ CANONICAL_AXELAR_TRUST_DECLARATION_V1: dict[str, Any] = {
         },
         "activation_procedure": [
             "ExecuteMsg::UpdateAllowedRelayers com o endereço do contrato receptor Axelar GMP",
-            "ExecuteMsg::UpdateAxelarConfig com a configuração da ponte Axelar GMP e declaração de confiança sem migração de estado",
+            "ExecuteMsg::UpdateAxelarConfig com ibc_receiver, allowlists de origem e trust_declaration sem migração de estado",
         ],
     },
     "reason_codes": [

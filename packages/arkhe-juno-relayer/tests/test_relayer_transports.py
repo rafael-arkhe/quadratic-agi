@@ -402,3 +402,16 @@ def test_malformed_sig_and_rpc_error_and_direct_wallet_limit() -> None:
     assert res2.reason_code == REJECTED_SPONSOR_EXHAUSTED
     assert len(stub_client.submitted) == 1
     assert direct_relayer.pending_receipts == [ev2]
+    assert direct_relayer.rejection_log[-1]["reason_code"] == REJECTED_SPONSOR_EXHAUSTED
+
+    # Também valida imposição direta de feepay_wallet_limit sem DirectRelayerConfig.
+    direct_relayer_override = DirectAnchorRelayer(
+        watcher=MagicMock(),
+        juno_client=StubDirectJunoClient(),  # type: ignore[arg-type]
+        feepay_wallet_limit=1,
+    )
+    assert direct_relayer_override.relay_event(ev1).verified is True
+    override_res2 = direct_relayer_override.relay_event(ev2)
+    assert override_res2.verified is False
+    assert override_res2.reason_code == REJECTED_SPONSOR_EXHAUSTED
+    assert direct_relayer_override.pending_receipts == [ev2]

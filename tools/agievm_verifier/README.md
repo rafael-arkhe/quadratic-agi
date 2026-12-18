@@ -16,9 +16,9 @@ pip install -e tools/agievm_verifier[dev]
 pytest tools/agievm_verifier/tests/test_gate_path.py -v
 ```
 
-## Verificador Unificado S3 (`agievm-verify`)
+## Verificador Unificado S3 (`agievm-verify`, `agievm_verifier.cli` e `agievm verify`)
 
-Após instalar o pacote (`pip install tools/agievm_verifier`), o comando `agievm-verify` fica disponível no `PATH` sem necessidade de clonar o repositório. Para compatibilidade legada em checkouts locais, `python3 tools/agievm_verifier/verify_receipt.py` delega diretamente para `agievm_verifier.cli:main`.
+Após instalar o pacote (`pip install tools/agievm_verifier`), o comando `agievm-verify` fica disponível no `PATH` sem necessidade de clonar o repositório. A lógica de CLI S3 vive em `agievm_verifier.cli`, pode ser acionada via `agievm verify` quando instalado junto a `agievm-client[verify]`, e `python3 tools/agievm_verifier/verify_receipt.py` permanece como wrapper fino de compatibilidade.
 
 O verificador suporta 4 modos via `--mode`:
 
@@ -30,6 +30,9 @@ O verificador suporta 4 modos via `--mode`:
 Exemplos de uso:
 
 ```bash
+# Via módulo instalado (sem web3)
+python3 -m agievm_verifier.cli --mode offline-mmr --bundle bundle_mmr.json
+
 # Stage 0 (padrão)
 agievm-verify --mode stage0 --rpc-url http://127.0.0.1:8545 --receipt recibo.json
 
@@ -43,12 +46,12 @@ agievm-verify --mode stage3 --rpc-url http://127.0.0.1:8545 --receipt recibo_sta
 agievm-verify --mode offline-mmr --bundle bundle_mmr.json
 ```
 
-### Códigos de Saída e Erros Estruturados (`stderr`)
+### Códigos de Saída e Taxonomia de Erros (`stderr`)
 
-Em qualquer falha, `agievm-verify` emite um objeto JSON estruturado em `stderr` com as chaves `verified`, `mode`, `error_code` e `error`:
+Em qualquer falha, `agievm-verify` / `agievm verify` emite um objeto JSON estruturado em `stderr` com as chaves `ok`, `command`, `verified`, `mode`, `error_code` e `error`:
 
 ```json
-{"verified": false, "mode": "stage3", "error_code": "RPC_TRANSPORT_ERROR", "error": "..."}
+{"ok": false, "command": "verify", "verified": false, "mode": "stage3", "error_code": "RPC_TRANSPORT_ERROR", "error": "..."}
 ```
 
 | Código de saída | Classe de falha | Valores de `error_code` |
