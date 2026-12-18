@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     # Crates de verificação, criptografia e observabilidade (antes em arkhe/)
     "arkhe/crates/arkhe-l10n",
-    "arkhe/crates/arkhe-observability",
     "arkhe/crates/arkhe-evidence-client",
     "arkhe/crates/arkhe-evidence-service",
     "arkhe/crates/arkhe-verify",
