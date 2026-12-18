@@ -561,11 +561,7 @@ class Uni7ReadOnlyClient:
             with self._cache_lock:
                 cached_code_id = self._verified_code_ids.get(contract_address)
                 cached_at = self._verified_code_id_at.get(contract_address)
-                if (
-                    cached_code_id is not None
-                    and cached_at is not None
-                    and (now - cached_at) < ttl
-                ):
+                if cached_code_id is not None and cached_at is not None and (now - cached_at) < ttl:
                     if cached_code_id != expected:
                         raise Uni7ScopeError(
                             f"Contrato '{contract_address}' possui codeId {cached_code_id}, "
@@ -1226,7 +1222,11 @@ class Uni7EvmAdapter:
 
     def close(self) -> None:
         """Fecha o transporte RPC EVM interno quando criado pelo adaptador."""
-        if self._owns_evm_transport and self._evm_transport is not None and hasattr(self._evm_transport, "close"):
+        if (
+            self._owns_evm_transport
+            and self._evm_transport is not None
+            and hasattr(self._evm_transport, "close")
+        ):
             self._evm_transport.close()
 
     def __enter__(self) -> Uni7EvmAdapter:
