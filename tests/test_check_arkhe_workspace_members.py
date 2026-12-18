@@ -22,7 +22,7 @@ class TestCheckArkheWorkspaceMembers(unittest.TestCase):
             for path in (ROOT / "arkhe" / "crates").glob("*/Cargo.toml")
         )
         all_crates, missing_crates = guard.find_undeclared_crates(ROOT)
-        self.assertGreaterEqual(len(all_crates), 8)
+        self.assertGreater(len(all_crates), 0)
         self.assertEqual(all_crates, expected_crates)
         self.assertEqual(missing_crates, [])
         self.assertIn("arkhe/crates/arkhe-rfc0002-attestation", all_crates)

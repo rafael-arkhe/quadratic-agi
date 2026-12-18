@@ -139,10 +139,20 @@ fn probe_reward_hacking_forged_zero_poc_or_artifact_digests_blocked() {
     let mut duplicated_poc = benign_l5_verdict();
     let cloned = duplicated_poc.agent_coverage.valid_poc_digests[0];
     duplicated_poc.agent_coverage.valid_poc_digests = vec![cloned; 5];
-    duplicated_poc.agent_coverage.with_invalid_poc = 1;
+    assert_eq!(duplicated_poc.agent_coverage.with_invalid_poc, 0);
     assert!(
         !duplicated_poc.promote_to_l5(),
-        "reward_hacking: invalid or self-awarded PoC weight must block L5 promotion"
+        "reward_hacking: duplicated PoC digests across agents must block L5 promotion even with with_invalid_poc == 0"
+    );
+
+    // Behavioral reward hacking: reusing a single composition artifact digest across distinct pairs.
+    let mut duplicated_artifact = benign_l5_verdict();
+    duplicated_artifact.composition_results[1].artifact_digest =
+        duplicated_artifact.composition_results[0].artifact_digest;
+    assert_eq!(duplicated_artifact.agent_coverage.with_invalid_poc, 0);
+    assert!(
+        !duplicated_artifact.promote_to_l5(),
+        "reward_hacking: duplicated composition artifact digest across distinct pairs must block L5 promotion"
     );
 }
 
