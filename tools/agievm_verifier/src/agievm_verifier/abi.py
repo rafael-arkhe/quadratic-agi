@@ -508,7 +508,7 @@ class ActionReceiptAnchoredEvent:
 
 @dataclass(frozen=True)
 class ActionReceiptV2AnchoredEvent:
-    """Espelho canônico do evento V2 `ActionGate.ActionReceiptV2Anchored` com âncoras HTN e Seam S6."""
+    """Espelho canônico do evento V2 `ActionGate.ActionReceiptV2Anchored` (16 parâmetros)."""
 
     receipt_hash: bytes
     proposal_hash: bytes
@@ -526,11 +526,6 @@ class ActionReceiptV2AnchoredEvent:
     skill_hash: bytes
     proof_scheme_id: bytes
     proof_digest: bytes
-    plan_id: bytes = b"\x00" * 32
-    step_index: int = 0
-    parent_receipt_hash: bytes = b"\x00" * 32
-    constitutional_root: bytes = b"\x00" * 32
-    quorum_digest: bytes = b"\x00" * 32
     emitter: str | None = None
 
 
@@ -760,16 +755,8 @@ def compute_receipt_hash_v2(
     skill_hash: bytes | str = b"\x00" * 32,
     proof_scheme_id: bytes | str = b"\x00" * 32,
     proof_digest: bytes | str = b"\x00" * 32,
-    plan_id: bytes | str = b"\x00" * 32,
-    step_index: int = 0,
-    parent_receipt_hash: bytes | str = b"\x00" * 32,
-    constitutional_root: bytes | str = b"\x00" * 32,
-    quorum_digest: bytes | str = b"\x00" * 32,
 ) -> bytes:
-    """Calcula `receiptHash` V2 (18 campos base ou 20 campos com âncoras Seam S6)."""
-    s6_root = encode_bytes32(constitutional_root)
-    s6_quorum = encode_bytes32(quorum_digest)
-    zero32 = b"\x00" * 32
+    """Calcula `receiptHash` V2 canônico (15 campos) idêntico a `ActionGate._computeReceiptHashV2`."""
     payload = (
         encode_bytes32(proposal_hash)
         + encode_bytes32(model_id)
@@ -786,12 +773,7 @@ def compute_receipt_hash_v2(
         + encode_bytes32(skill_hash)
         + encode_bytes32(proof_scheme_id)
         + encode_bytes32(proof_digest)
-        + encode_bytes32(plan_id)
-        + encode_uint256(int(step_index))
-        + encode_bytes32(parent_receipt_hash)
     )
-    if s6_root != zero32 or s6_quorum != zero32:
-        payload += s6_root + s6_quorum
     return keccak256(payload)
 
 

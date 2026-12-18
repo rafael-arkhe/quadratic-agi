@@ -1,9 +1,9 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "e9fdc303eab290675fa1eebb150b3675648acd41d8ca9893ae0413e9cfa9e9a1",
+      "abi_sha256": "cb760352c8d56369401ba9643655a6f7d954d2f7a9e8c6f6554bd4fba911c6d5",
       "file": "ActionGate.json",
-      "file_sha256": "10891f5d85b98c33061fdb0056fc8795430a8072c33529be0c2516d368ddf856"
+      "file_sha256": "7246dff89d50de050f7410a80c70a7cade8c6cd1d5614580c10319dfd250d22a"
     },
     "AegisPolicyRegistry": {
       "abi_sha256": "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
