@@ -15,9 +15,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+verify = [
+    "agievm-verifier>=0.2.0",
+]
 dev = [
     "pytest>=8.0",
 ]
+
+[project.scripts]
+agievm = "agievm_client.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
