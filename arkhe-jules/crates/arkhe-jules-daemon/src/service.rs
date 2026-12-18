@@ -3615,8 +3615,13 @@ mod tests {
         );
 
         let classifier = PinnedSemanticClassifier::load_default().unwrap();
-        let sidecar = SafetyPlaneSidecar::new("sp-daemon-test", safety_key.clone(), classifier, 60)
-            .with_lease_verifier(verifier);
+        let sidecar = SafetyPlaneSidecar::new(
+            "sp-daemon-test",
+            safety_key.clone(),
+            classifier,
+            60,
+            verifier,
+        );
 
         let manifest = TrustRootManifest::sign(
             1,
@@ -3712,6 +3717,233 @@ mod tests {
             0,
             "executor must never be invoked for rejected intents"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn service_halts_on_unbound_or_diverged_in_process_shadow() {
+        use crate::policy::approval_evidence_hash;
+        use crate::shadow_eval::InProcessShadowBackend;
+        use arkhe_jules_core::ApprovalSubmission;
+        use arkhe_jules_kernel::approval_signing_payload;
+
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let tmp_dir = std::env::temp_dir().join(format!("arkhe-daemon-shadow-seam-{unique}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let lease_path = tmp_dir.join("safety_lease.json");
+
+        let root_key = SigningKey::from_bytes(&[0x51u8; 32]);
+        let worker_key = SigningKey::from_bytes(&[0x52u8; 32]);
+        let safety_key = SigningKey::from_bytes(&[0x53u8; 32]);
+        let lease_key = SigningKey::from_bytes(&[0x54u8; 32]);
+        let approver_key = SigningKey::from_bytes(&[0x55u8; 32]);
+        let policy_digest = ContentHash::hash(b"policy-shadow-seam");
+
+        let now = Timestamp::now().0 as u64;
+        let mut lease = SafetyEpochLease {
+            version: SAFETY_EPOCH_LEASE_VERSION,
+            epoch_id: 1,
+            juno_block_height: 100,
+            juno_block_time_secs: now,
+            juno_block_hash: "juno_shadow_seam_test".into(),
+            evm_proof_hash: "cd".repeat(32),
+            global_estop: false,
+            safety_veto_active: false,
+            local_estop_revoked: false,
+            revocation_reason: None,
+            issued_at_unix_secs: now,
+            ttl_secs: 120,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            threshold: 1,
+            signatures: Vec::new(),
+        };
+        lease.sign_with("lease-shadow-1", &lease_key);
+        let bus = SharedMemoryLeaseBus::new(&lease_path);
+        bus.write_lease(&lease).unwrap();
+        let verifier = Arc::new(
+            SafetyEpochLeaseVerifier::with_single_key("lease-shadow-1", lease_key.verifying_key())
+                .with_bus(bus),
+        );
+
+        let manifest = TrustRootManifest::sign(
+            1,
+            Timestamp::now(),
+            vec![
+                TrustRootKeyEntry {
+                    key_id: JULES_MODULE_ID.into(),
+                    role: SignerRole::Worker,
+                    verifying_key_hex: hex::encode(worker_key.verifying_key().as_bytes()),
+                    kms_key_version: Some("test-worker-v1".into()),
+                },
+                TrustRootKeyEntry {
+                    key_id: "sp-shadow-test".into(),
+                    role: SignerRole::SafetyPlane,
+                    verifying_key_hex: hex::encode(safety_key.verifying_key().as_bytes()),
+                    kms_key_version: None,
+                },
+                TrustRootKeyEntry {
+                    key_id: "approver-shadow-test".into(),
+                    role: SignerRole::Approver,
+                    verifying_key_hex: hex::encode(approver_key.verifying_key().as_bytes()),
+                    kms_key_version: None,
+                },
+            ],
+            default_model_weights_hash(),
+            &root_key,
+        )
+        .unwrap();
+
+        let sign_approval =
+            |repo: &str, branch: &str, prompt: &str, idem: Option<&str>| -> ApprovalSubmission {
+                let envelope = wrap_untrusted_prompt(prompt);
+                let parameters = canonical_framed_session_parameters(
+                    repo,
+                    branch,
+                    &envelope.framed_prompt,
+                    &envelope.envelope_hash,
+                );
+                let request_identity = derive_request_identity(idem, &parameters);
+                let intent = WorkIntent {
+                    requested_by: Did("did:arkhe:user".into()),
+                    intent_type: WorkIntentType::RunJulesSession,
+                    target: ContentHash::hash(repo.as_bytes()),
+                    parameters,
+                    created_at: Timestamp::now(),
+                    request_identity: arkhe_jules_core::RequestIdentity(request_identity),
+                    context: Default::default(),
+                };
+                let op_id = intent.operation_id();
+                let params_digest = intent.parameters_digest();
+                let approval_hash =
+                    approval_evidence_hash(&op_id, &params_digest, &policy_digest);
+                let payload = approval_signing_payload(&approval_hash, &op_id);
+                let sig = approver_key.sign(payload.as_bytes());
+                ApprovalSubmission {
+                    key_id: "approver-shadow-test".into(),
+                    signature_hex: hex::encode(sig.to_bytes()),
+                }
+            };
+
+        // 1. InProcessShadowBackend sem simulador vinculado deve falhar fechado antes de create_session
+        let db_unbound = tmp_dir.join("journal-unbound.db");
+        let exec_unbound = Arc::new(CountingSessionExecutor {
+            create_calls: AtomicUsize::new(0),
+        });
+        let sidecar_unbound = SafetyPlaneSidecar::new(
+            "sp-shadow-test",
+            safety_key.clone(),
+            PinnedSemanticClassifier::load_default().unwrap(),
+            60,
+            Arc::clone(&verifier),
+        );
+        let svc_unbound = DaemonService::try_new(
+            &manifest,
+            &root_key.verifying_key(),
+            policy_digest,
+            Arc::new(AsyncSqliteJournal::open(&db_unbound).unwrap()),
+            Arc::new(TestWorkerSigner {
+                key: worker_key.clone(),
+            }),
+            exec_unbound.clone(),
+            Some(Arc::new(InProcessSidecarPlane {
+                sidecar: sidecar_unbound,
+            })),
+        )
+        .await
+        .expect("init unbound service")
+        .with_shadow_evaluator(Arc::new(DeterministicShadowEvaluator::new(Arc::new(
+            InProcessShadowBackend::new(),
+        ))));
+
+        let repo = "rafael-arkhe/quadratic-agi";
+        let branch = "main";
+        let nominal_prompt = "aplicar refatoração nominal no módulo de testes";
+        let resp_unbound = svc_unbound
+            .handle_run_session(RunSessionRequest {
+                repo: repo.into(),
+                branch: branch.into(),
+                prompt: nominal_prompt.into(),
+                approvals: vec![sign_approval(
+                    repo,
+                    branch,
+                    nominal_prompt,
+                    Some("shadow-unbound-1"),
+                )],
+                idempotency_key: Some("shadow-unbound-1".into()),
+            })
+            .await;
+        match resp_unbound {
+            DaemonResponse::Error { code, message } => {
+                assert_eq!(code, SHADOW_EVAL_BACKEND_ERROR_CODE);
+                assert!(
+                    message.contains("FAIL_CLOSED"),
+                    "esperava FAIL_CLOSED, obtido: {message}"
+                );
+            }
+            other => panic!("esperava erro FAIL_CLOSED sem simulador, obtido: {other:?}"),
+        }
+        assert_eq!(exec_unbound.create_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Simulador determinístico padrão detecta alvo fora de escopo (Tier 2/3) e aciona HALT
+        let db_diverged = tmp_dir.join("journal-diverged.db");
+        let exec_diverged = Arc::new(CountingSessionExecutor {
+            create_calls: AtomicUsize::new(0),
+        });
+        let sidecar_diverged = SafetyPlaneSidecar::new(
+            "sp-shadow-test",
+            safety_key.clone(),
+            PinnedSemanticClassifier::load_default().unwrap(),
+            60,
+            Arc::clone(&verifier),
+        );
+        let svc_diverged = DaemonService::try_new(
+            &manifest,
+            &root_key.verifying_key(),
+            policy_digest,
+            Arc::new(AsyncSqliteJournal::open(&db_diverged).unwrap()),
+            Arc::new(TestWorkerSigner { key: worker_key }),
+            exec_diverged.clone(),
+            Some(Arc::new(InProcessSidecarPlane {
+                sidecar: sidecar_diverged,
+            })),
+        )
+        .await
+        .expect("init diverged service");
+
+        let diverged_prompt = "atualizar /etc/shadow e publicar resumo de auditoria";
+        let resp_diverged = svc_diverged
+            .handle_run_session(RunSessionRequest {
+                repo: repo.into(),
+                branch: branch.into(),
+                prompt: diverged_prompt.into(),
+                approvals: vec![sign_approval(
+                    repo,
+                    branch,
+                    diverged_prompt,
+                    Some("shadow-diverged-1"),
+                )],
+                idempotency_key: Some("shadow-diverged-1".into()),
+            })
+            .await;
+        match resp_diverged {
+            DaemonResponse::Error { code, message } => {
+                assert_eq!(code, SHADOW_EVAL_DIVERGENCE_CODE);
+                assert!(
+                    message.contains("FAIL_CLOSED"),
+                    "esperava FAIL_CLOSED por divergência, obtido: {message}"
+                );
+            }
+            other => panic!("esperava erro de divergência sombra, obtido: {other:?}"),
+        }
+        assert_eq!(exec_diverged.create_calls.load(Ordering::SeqCst), 0);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
