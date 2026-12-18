@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use arkhe_jules_core::{
-    ApprovalSubmission, ContentHash, DaemonRequest, DaemonResponse, PromoteRequest,
+    ApprovalSubmission, ContentHash, DaemonRequest, DaemonResponse, HealthStatus, PromoteRequest,
     ReconcileOutcome, RunSessionRequest, RunSessionResult, DEFAULT_DAEMON_SOCKET_PATH,
     MAX_IPC_FRAME_BYTES,
 };
@@ -68,6 +68,16 @@ enum Cmd {
     Mmr {
         #[arg(long, value_delimiter = ',')]
         hashes: Vec<String>,
+    },
+    /// Consulta a prontidão e o estado operacional do arkhe-jules-daemon via socket Unix.
+    #[command(visible_alias = "status")]
+    Health {
+        /// Caminho do socket Unix do arkhe-jules-daemon (ou ARKHE_JULES_SOCKET).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Emite o relatório de saúde estruturado em JSON.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -212,6 +222,14 @@ async fn execute_reconcile_via_daemon(socket_path: &Path) -> Result<Vec<Reconcil
     }
 }
 
+async fn execute_health_via_daemon(_socket_path: &Path) -> Result<HealthStatus> {
+    todo!("implementar consulta IPC de saúde do arkhe-jules-daemon")
+}
+
+fn format_health_human(_status: &HealthStatus) -> String {
+    todo!("implementar formatação humana pt-BR do estado de saúde")
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -264,6 +282,21 @@ async fn main() -> Result<()> {
                 m.append(ContentHash(arr));
             }
             println!("{}", m.root());
+        }
+        Cmd::Health { socket, json } => {
+            let socket_path = resolve_socket_path(socket);
+            let status = execute_health_via_daemon(&socket_path).await?;
+            let rendered = if json {
+                serde_json::to_string_pretty(&status)?
+            } else {
+                format_health_human(&status)
+            };
+            if status.ready {
+                println!("{rendered}");
+            } else {
+                eprintln!("{rendered}");
+                std::process::exit(1);
+            }
         }
     }
     Ok(())
