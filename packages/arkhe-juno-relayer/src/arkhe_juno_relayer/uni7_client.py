@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -294,6 +295,7 @@ class Uni7ClientConfig:
     metacognitive_gate_address: str | None = None
     rest_endpoint: str = "https://lcd.uni.junonetwork.io"
     timeout_secs: float = 5.0
+    verification_cache_ttl_secs: float = 300.0
 
     def __post_init__(self) -> None:
         normalized_chain = self.chain_id.strip()
@@ -345,6 +347,13 @@ class Uni7ClientConfig:
             or self.timeout_secs <= 0
         ):
             raise Uni7QueryError("timeout_secs deve ser positivo.")
+        if (
+            isinstance(self.verification_cache_ttl_secs, bool)
+            or not isinstance(self.verification_cache_ttl_secs, (int, float))
+            or not math.isfinite(self.verification_cache_ttl_secs)
+            or self.verification_cache_ttl_secs < 0
+        ):
+            raise Uni7QueryError("verification_cache_ttl_secs deve ser finito e não negativo.")
 
 
 @dataclass(frozen=True)

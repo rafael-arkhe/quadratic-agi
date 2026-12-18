@@ -201,12 +201,16 @@ class EvmActionGateWatcher:
         *,
         timeout_secs: float = 15.0,
         rpc_caller: Callable[[str, str, list[Any], float], Any] = _evm_json_rpc,
+        max_workers: int = 8,
     ) -> None:
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers <= 0:
+            raise ValueError(f"max_workers deve ser um inteiro positivo: {max_workers!r}")
         self.rpc_url = rpc_url
         self.anchor_address = anchor_address
         self.source_chain = source_chain
         self.timeout_secs = timeout_secs
         self._rpc_caller = rpc_caller
+        self.max_workers = max_workers
 
     def get_latest_block(self) -> int:
         raw = self._rpc_caller(self.rpc_url, "eth_blockNumber", [], self.timeout_secs)

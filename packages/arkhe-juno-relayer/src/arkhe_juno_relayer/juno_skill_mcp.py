@@ -471,6 +471,7 @@ class JunoSkillMcpClient:
         chain_id: str = JUNO_MAINNET_CHAIN_ID,
         code_id: int = JUNO_SKILL_REGISTRY_CODE_ID,
         discovery_tool: str = DEFAULT_MCP_DISCOVERY_TOOL,
+        max_workers: int = 8,
     ) -> None:
         if chain_id != JUNO_MAINNET_CHAIN_ID:
             raise JunoSkillMcpError(
@@ -484,6 +485,8 @@ class JunoSkillMcpClient:
             raise JunoSkillMcpError(
                 f"codeId do skill-registry incompatível: esperado {JUNO_SKILL_REGISTRY_CODE_ID}, recebido {code_id!r}."
             )
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers <= 0:
+            raise JunoSkillMcpError(f"max_workers deve ser um inteiro positivo: {max_workers!r}")
 
         self.mcp_transport = mcp_transport
         self.evm_transport = evm_transport
@@ -494,6 +497,7 @@ class JunoSkillMcpClient:
         self.chain_id = chain_id
         self.code_id = code_id
         self.discovery_tool = discovery_tool
+        self.max_workers = max_workers
 
     def discover_skills(
         self,
