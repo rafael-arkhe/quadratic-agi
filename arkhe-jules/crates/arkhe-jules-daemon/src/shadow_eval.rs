@@ -112,6 +112,16 @@ impl ShadowVerdict {
     }
 }
 
+/// Simulador determinístico de efeitos vinculado ao `InProcessShadowBackend`.
+pub trait ShadowEffectSimulator: Send + Sync {
+    fn name(&self) -> &str;
+
+    fn simulate_effect(
+        &self,
+        request: &ShadowActionRequest,
+    ) -> Result<ShadowEffectSnapshot, ShadowEvalError>;
+}
+
 /// Backend plugável que executa a simulação sombra isolada (in-process ou KVM air-gapped).
 #[async_trait]
 pub trait ShadowBackend: Send + Sync {
@@ -567,6 +577,21 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    struct StubSimulator;
+
+    impl ShadowEffectSimulator for StubSimulator {
+        fn name(&self) -> &str {
+            "stub-simulator"
+        }
+
+        fn simulate_effect(
+            &self,
+            request: &ShadowActionRequest,
+        ) -> Result<ShadowEffectSnapshot, ShadowEvalError> {
+            Ok(request.expected_effect.clone())
+        }
+    }
+
     struct StubBackend;
 
     #[async_trait]
@@ -602,6 +627,7 @@ mod tests {
 
     #[tokio::test]
     async fn shadow_eval_interface_contracts_are_object_safe_and_serializable() {
+        let simulator: Arc<dyn ShadowEffectSimulator> = Arc::new(StubSimulator);
         let backend: Arc<dyn ShadowBackend> = Arc::new(StubBackend);
         let evaluator: Arc<dyn ShadowEvaluator> = Arc::new(StubEvaluator);
 
@@ -621,6 +647,10 @@ mod tests {
             framed_prompt: "prompt seguro".into(),
             expected_effect: expected.clone(),
         };
+
+        let sim_effect = simulator.simulate_effect(&req).expect("stub simulator");
+        assert_eq!(sim_effect, expected);
+        assert_eq!(simulator.name(), "stub-simulator");
 
         let simulated = backend.simulate(&req).await.expect("stub simulate");
         assert_eq!(simulated, expected);
