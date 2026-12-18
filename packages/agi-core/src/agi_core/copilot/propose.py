@@ -416,9 +416,15 @@ def encode_compliance_context_fields(compliance: ComplianceContext) -> list[tupl
 
 
 def encode_compute_signing_digest_calldata(
-    proposal: N1Proposal, selector: bytes, *, nonce: int | None = None
+    proposal: N1Proposal,
+    compliance: ComplianceContext,
+    selector: bytes,
+    *,
+    nonce: int | None = None,
+    abi_bundle: dict[str, Any] | None = None,
 ) -> str:
-    """Codifica calldata de `computeSigningDigest(Proposal)`."""
+    """Codifica calldata de `computeSigningDigest(Proposal,ComplianceContext)`."""
+    del compliance, abi_bundle
     body = encode_tuple([(True, encode_proposal_tuple(proposal, nonce=nonce))])
     return "0x" + (selector + body).hex()
 

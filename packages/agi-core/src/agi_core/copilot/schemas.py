@@ -482,6 +482,7 @@ class OnChainReceipt:
     pinned_model_id: str = ZERO_BYTES32
     proposal_hash: str = ZERO_BYTES32
     model_id: str = ZERO_BYTES32
+    signature_valid: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -525,6 +526,7 @@ class OnChainReceipt:
         return {
             "schema_version": "agi-n1-receipt-v1",
             "approved": self.approved,
+            "signature_valid": self.signature_valid,
             "decision_code": self.decision_code,
             "decision_label": self.decision_label,
             "receipt_hash": self.receipt_hash,
@@ -583,6 +585,7 @@ class OnChainReceipt:
             pinned_model_id=str(data.get("pinned_model_id", ZERO_BYTES32)),
             proposal_hash=str(data.get("proposal_hash", ZERO_BYTES32)),
             model_id=str(data.get("model_id", ZERO_BYTES32)),
+            signature_valid=bool(data.get("signature_valid", False)),
         )
 
 
