@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import time
-import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
+
+import httpx
 
 from .crypto import RECEIPT_ANCHORED_TOPIC0
 
@@ -47,19 +48,42 @@ class EvmAnchoredReceiptEvent:
     signature: bytes = b""
 
 
-def _evm_json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 15.0) -> Any:
+def _evm_json_rpc(
+    rpc_url: str,
+    method: str,
+    params: list[Any],
+    timeout_secs: float = 15.0,
+    *,
+    client: httpx.Client | None = None,
+) -> Any:
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         separators=(",", ":"),
     ).encode("utf-8")
-    req = urllib.request.Request(
-        rpc_url,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+    try:
+        if client is not None:
+            resp = client.post(
+                rpc_url,
+                content=payload,
+                headers={"Content-Type": "application/json"},
+                timeout=timeout_secs,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+        else:
+            with httpx.Client(timeout=timeout_secs) as transient_client:
+                resp = transient_client.post(
+                    rpc_url,
+                    content=payload,
+                    headers={"Content-Type": "application/json"},
+                    timeout=timeout_secs,
+                )
+                resp.raise_for_status()
+                body = resp.json()
+    except (httpx.HTTPError, OSError, ValueError) as exc:
+        raise RuntimeError(f"erro HTTP JSON-RPC EVM em {method}: {exc}") from exc
+    if not isinstance(body, Mapping):
+        raise RuntimeError(f"resposta JSON-RPC EVM inválida em {method}: objeto JSON esperado")
     if body.get("error") is not None:
         raise RuntimeError(f"erro JSON-RPC EVM em {method}: {body['error']}")
     return body.get("result")
@@ -149,12 +173,38 @@ class ActionGateEventWatcher:
         self.rpc_url = rpc_url
         self.source_chain = source_chain.strip().lower()
         self.anchor_contract_address = anchor_contract_address.strip().lower()
+        self._http_client: httpx.Client | None = (
+            httpx.Client(
+                headers={"Content-Type": "application/json"},
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+                timeout=15.0,
+            )
+            if rpc_call is None
+            else None
+        )
         self._rpc_call = rpc_call or self._default_json_rpc
         self.last_processed_block = start_block
         self._seen_receipt_hashes: set[str] = set()
 
+    def close(self) -> None:
+        """Fecha o `httpx.Client` interno quando gerenciado pelo observador."""
+        if self._http_client is not None:
+            self._http_client.close()
+
+    def __enter__(self) -> ActionGateEventWatcher:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
     def _default_json_rpc(self, method: str, params: list[Any]) -> Any:
-        return _evm_json_rpc(self.rpc_url, method, params, timeout_secs=15.0)
+        return _evm_json_rpc(
+            self.rpc_url,
+            method,
+            params,
+            timeout_secs=15.0,
+            client=self._http_client,
+        )
 
     def poll_new_events(
         self, *, to_block: int | str = "latest", default_timestamp: int | None = None
@@ -200,8 +250,9 @@ class EvmActionGateWatcher:
         source_chain: str,
         *,
         timeout_secs: float = 15.0,
-        rpc_caller: Callable[[str, str, list[Any], float], Any] = _evm_json_rpc,
+        rpc_caller: Callable[[str, str, list[Any], float], Any] | None = None,
         max_workers: int = 8,
+        http_client: httpx.Client | None = None,
     ) -> None:
         if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers <= 0:
             raise ValueError(f"max_workers deve ser um inteiro positivo: {max_workers!r}")
@@ -209,8 +260,48 @@ class EvmActionGateWatcher:
         self.anchor_address = anchor_address
         self.source_chain = source_chain
         self.timeout_secs = timeout_secs
-        self._rpc_caller = rpc_caller
         self.max_workers = max_workers
+        if rpc_caller is not None:
+            self._http_client: httpx.Client | None = None
+            self._owns_http_client = False
+            self._rpc_caller = rpc_caller
+        else:
+            if http_client is not None:
+                self._http_client = http_client
+                self._owns_http_client = False
+            else:
+                self._http_client = httpx.Client(
+                    headers={"Content-Type": "application/json"},
+                    limits=httpx.Limits(
+                        max_connections=max(16, max_workers * 2),
+                        max_keepalive_connections=max(8, max_workers),
+                    ),
+                    timeout=timeout_secs,
+                )
+                self._owns_http_client = True
+            self._rpc_caller = self._pooled_json_rpc
+
+    def close(self) -> None:
+        """Fecha o `httpx.Client` interno quando gerenciado pelo observador."""
+        if self._owns_http_client and self._http_client is not None:
+            self._http_client.close()
+
+    def __enter__(self) -> EvmActionGateWatcher:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _pooled_json_rpc(
+        self, rpc_url: str, method: str, params: list[Any], timeout_secs: float
+    ) -> Any:
+        return _evm_json_rpc(
+            rpc_url,
+            method,
+            params,
+            timeout_secs=timeout_secs,
+            client=self._http_client,
+        )
 
     def get_latest_block(self) -> int:
         raw = self._rpc_caller(self.rpc_url, "eth_blockNumber", [], self.timeout_secs)

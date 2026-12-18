@@ -13,12 +13,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import urllib.error
-import urllib.request
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+
+import httpx
 
 from .crypto import keccak256, keccak256_hex
 
@@ -351,9 +352,17 @@ def load_pinned_skill_registry_abi(
 
 
 class HttpMcpTransport:
-    """Transporte MCP HTTP JSON-RPC 2.0 (`tools/call`) usando apenas biblioteca padrão Python."""
+    """Transporte MCP HTTP JSON-RPC 2.0 (`tools/call`) com pool de conexões `httpx.Client`."""
 
-    def __init__(self, endpoint_url: str, *, timeout_secs: float = 10.0) -> None:
+    def __init__(
+        self,
+        endpoint_url: str,
+        *,
+        timeout_secs: float = 10.0,
+        max_connections: int = 16,
+        max_keepalive_connections: int = 8,
+        client: httpx.Client | None = None,
+    ) -> None:
         if not endpoint_url or not endpoint_url.startswith(("http://", "https://")):
             raise JunoSkillMcpError(f"Endpoint MCP inválido: {endpoint_url!r}")
         if isinstance(timeout_secs, bool) or timeout_secs <= 0:
@@ -361,26 +370,53 @@ class HttpMcpTransport:
         self.endpoint_url = endpoint_url
         self.timeout_secs = timeout_secs
         self._req_id = 0
+        self._req_id_lock = threading.Lock()
+        if client is not None:
+            self._client = client
+            self._owns_client = False
+        else:
+            self._client = httpx.Client(
+                headers={"Content-Type": "application/json"},
+                limits=httpx.Limits(
+                    max_connections=max_connections,
+                    max_keepalive_connections=max_keepalive_connections,
+                ),
+                timeout=timeout_secs,
+            )
+            self._owns_client = True
+
+    def close(self) -> None:
+        """Fecha o `httpx.Client` interno quando gerenciado pelo transporte."""
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> HttpMcpTransport:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def call_tool(self, tool_name: str, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
-        self._req_id += 1
+        with self._req_id_lock:
+            self._req_id += 1
+            req_id = self._req_id
         envelope = {
             "jsonrpc": "2.0",
-            "id": self._req_id,
+            "id": req_id,
             "method": "tools/call",
             "params": {"name": tool_name, "arguments": dict(arguments)},
         }
         body = json.dumps(envelope, sort_keys=True).encode("utf-8")
-        req = urllib.request.Request(
-            self.endpoint_url,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_secs) as resp:
-                raw = resp.read().decode("utf-8")
-        except (urllib.error.URLError, OSError) as exc:
+            resp = self._client.post(
+                self.endpoint_url,
+                content=body,
+                headers={"Content-Type": "application/json"},
+                timeout=self.timeout_secs,
+            )
+            resp.raise_for_status()
+            raw = resp.text
+        except (httpx.HTTPError, OSError) as exc:
             raise JunoSkillMcpError(
                 f"Falha ao consultar servidor MCP em {self.endpoint_url}: {exc}"
             ) from exc
@@ -401,9 +437,17 @@ class HttpMcpTransport:
 
 
 class HttpEvmRpcTransport:
-    """Transporte JSON-RPC 2.0 HTTP para leituras `eth_call` em nós EVM."""
+    """Transporte JSON-RPC 2.0 HTTP com pool de conexões `httpx.Client` para leituras `eth_call`."""
 
-    def __init__(self, rpc_url: str, *, timeout_secs: float = 10.0) -> None:
+    def __init__(
+        self,
+        rpc_url: str,
+        *,
+        timeout_secs: float = 10.0,
+        max_connections: int = 16,
+        max_keepalive_connections: int = 8,
+        client: httpx.Client | None = None,
+    ) -> None:
         if not rpc_url or not rpc_url.startswith(("http://", "https://")):
             raise JunoSkillMcpError(f"URL RPC EVM inválida: {rpc_url!r}")
         if isinstance(timeout_secs, bool) or timeout_secs <= 0:
@@ -411,26 +455,53 @@ class HttpEvmRpcTransport:
         self.rpc_url = rpc_url
         self.timeout_secs = timeout_secs
         self._req_id = 0
+        self._req_id_lock = threading.Lock()
+        if client is not None:
+            self._client = client
+            self._owns_client = False
+        else:
+            self._client = httpx.Client(
+                headers={"Content-Type": "application/json"},
+                limits=httpx.Limits(
+                    max_connections=max_connections,
+                    max_keepalive_connections=max_keepalive_connections,
+                ),
+                timeout=timeout_secs,
+            )
+            self._owns_client = True
+
+    def close(self) -> None:
+        """Fecha o `httpx.Client` interno quando gerenciado pelo transporte."""
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> HttpEvmRpcTransport:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def eth_call(self, to: str, data: str) -> str:
-        self._req_id += 1
+        with self._req_id_lock:
+            self._req_id += 1
+            req_id = self._req_id
         envelope = {
             "jsonrpc": "2.0",
-            "id": self._req_id,
+            "id": req_id,
             "method": "eth_call",
             "params": [{"to": to, "data": data}, "latest"],
         }
         body = json.dumps(envelope, sort_keys=True).encode("utf-8")
-        req = urllib.request.Request(
-            self.rpc_url,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_secs) as resp:
-                raw = resp.read().decode("utf-8")
-        except (urllib.error.URLError, OSError) as exc:
+            resp = self._client.post(
+                self.rpc_url,
+                content=body,
+                headers={"Content-Type": "application/json"},
+                timeout=self.timeout_secs,
+            )
+            resp.raise_for_status()
+            raw = resp.text
+        except (httpx.HTTPError, OSError) as exc:
             raise JunoSkillMcpError(f"Falha em `eth_call` para {self.rpc_url}: {exc}") from exc
 
         try:
@@ -498,6 +569,19 @@ class JunoSkillMcpClient:
         self.code_id = code_id
         self.discovery_tool = discovery_tool
         self.max_workers = max_workers
+
+    def close(self) -> None:
+        """Fecha transportes configurados que exponham o método `close()`."""
+        for transport in (self.mcp_transport, self.evm_transport):
+            close_fn = getattr(transport, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    def __enter__(self) -> JunoSkillMcpClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def discover_skills(
         self,
