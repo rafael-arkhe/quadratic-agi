@@ -5,6 +5,7 @@ use thiserror::Error;
 pub enum GatePhase {
     PreDispatch,
     PostExecution,
+    Promotion,
 }
 
 #[derive(Debug, Clone)]

@@ -101,10 +101,13 @@ async fn jules_4byte_framing_gateway_preserves_pinned_classifier_and_fails_close
         SafetyEpochLeaseVerifier::with_single_key("gw-lease-v1", lease_key.verifying_key())
             .with_bus(SharedMemoryLeaseBus::new(&lease_path)),
     );
-    let sidecar = Arc::new(
-        SafetyPlaneSidecar::new("sidecar-1", sidecar_key, classifier, 60)
-            .with_lease_verifier(lease_verifier),
-    );
+    let sidecar = Arc::new(SafetyPlaneSidecar::new(
+        "sidecar-1",
+        sidecar_key,
+        classifier,
+        60,
+        lease_verifier,
+    ));
 
     let mut keys = TrustedKeyRegistry::try_new(sidecar.model_weights_hash())
         .expect("non-zero model weights hash");

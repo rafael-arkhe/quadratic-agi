@@ -1435,6 +1435,66 @@ impl ContainmentGate {
         }
     }
 
+    /// Phase 3: Post-review promotion authorization (`AwaitingReview -> Completed`).
+    /// Verifies fresh `SafetyClearance`, confirms the journal row is in `AwaitingReview`
+    /// matching `intent`, recomputes `WorkerExecutionRecord::compute_hash()`, verifies
+    /// the `SignerRole::Worker` signature, and enforces `min_signers` distinct
+    /// `SignerRole::Approver` signatures over `promotion_approval_hash`.
+    pub fn authorize_promotion(
+        &self,
+        intent: &WorkIntent,
+        lease: &LeaseToken,
+        clearance: &SafetyClearance,
+        record: &WorkerExecutionRecord,
+        promotion_approval_hash: ContentHash,
+    ) -> GateDecision {
+        if targets_safety_plane_override(intent) {
+            return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
+        }
+
+        if promotion_approval_hash == ContentHash::ZERO {
+            return GateDecision::Reject(ContainmentRejection::Policy(
+                "promotion_approval_hash must be non-zero".into(),
+            ));
+        }
+
+        if let Err(rejection) = self.verify_safety_clearance(intent, clearance, Timestamp::now()) {
+            return GateDecision::Reject(rejection);
+        }
+
+        if let Err(rejection) = self.verify_journal(intent, GatePhase::Promotion) {
+            return GateDecision::Reject(rejection);
+        }
+
+        let evidence_refs = match self.verify_phase_internal(
+            intent,
+            GatePhase::Promotion,
+            Some(record),
+            Some(promotion_approval_hash),
+        ) {
+            Ok(refs) => refs,
+            Err(rejection) => return GateDecision::Reject(rejection),
+        };
+
+        let safety_clearance_hash = match clearance.content_hash() {
+            Ok(h) => h,
+            Err(e) => return GateDecision::Reject(ContainmentRejection::Policy(e.to_string())),
+        };
+
+        let commit_proof = mint_reconciliation_commit_proof(
+            intent.operation_id(),
+            lease.clone(),
+            self.policy_digest,
+            safety_clearance_hash,
+        );
+
+        GateDecision::Allow {
+            evidence_refs,
+            policy_digest: self.policy_digest,
+            commit_proof,
+        }
+    }
+
     /// Autoriza uma promoção pós-revisão (`AwaitingReview -> Completed`), validando
     /// ausência de tentativa de override do plano de segurança e verificando o
     /// `SafetyClearance` via `verify_safety_clearance` antes de emitir uma
@@ -1484,6 +1544,13 @@ impl ContainmentGate {
                     (GatePhase::PostExecution, JournalStatus::New) => {
                         return Err(ContainmentRejection::JournalNotInFlight)
                     }
+                    (GatePhase::Promotion, JournalStatus::AwaitingReview) => {}
+                    (
+                        GatePhase::Promotion,
+                        JournalStatus::New | JournalStatus::Leased | JournalStatus::Pending,
+                    ) => {
+                        return Err(ContainmentRejection::JournalNotInFlight);
+                    }
                     (_, JournalStatus::AwaitingReview) => {
                         return Err(ContainmentRejection::JournalAwaitingReview)
                     }
@@ -1517,6 +1584,16 @@ impl ContainmentGate {
         phase: GatePhase,
         record: Option<&WorkerExecutionRecord>,
     ) -> Result<Vec<ContentHash>, ContainmentRejection> {
+        self.verify_phase_internal(intent, phase, record, None)
+    }
+
+    fn verify_phase_internal(
+        &self,
+        intent: &WorkIntent,
+        phase: GatePhase,
+        record: Option<&WorkerExecutionRecord>,
+        promotion_approval_hash: Option<ContentHash>,
+    ) -> Result<Vec<ContentHash>, ContainmentRejection> {
         let evaluator_digest = self.policy.policy_digest();
         if evaluator_digest != self.policy_digest {
             return Err(ContainmentRejection::PolicyDigestMismatch {
@@ -1534,6 +1611,8 @@ impl ContainmentGate {
             return Err(ContainmentRejection::EmptyRequiredEvidence);
         }
 
+        let mut saw_worker_execution = false;
+        let mut saw_approval = false;
         let mut evidence_refs = Vec::with_capacity(required.len());
 
         for req in required {
@@ -1644,6 +1723,7 @@ impl ContainmentGate {
                         });
                     }
 
+                    saw_worker_execution = true;
                     evidence_refs.push(lookup_hash);
                 }
                 EvidenceKindRequirement::Verification => {
@@ -1705,9 +1785,21 @@ impl ContainmentGate {
                             "min_signers must be at least 1".into(),
                         ));
                     }
-                    let req_hash = req.evidence_hash.ok_or_else(|| {
-                        ContainmentRejection::Policy("evidence_hash required for Approval".into())
-                    })?;
+                    let req_hash = match (req.evidence_hash, promotion_approval_hash) {
+                        (Some(expected), Some(provided)) if expected != provided => {
+                            return Err(ContainmentRejection::EvidenceHashMismatch {
+                                required: expected,
+                                found: provided,
+                            });
+                        }
+                        (Some(expected), _) => expected,
+                        (None, Some(provided)) if phase == GatePhase::Promotion => provided,
+                        (None, _) => {
+                            return Err(ContainmentRejection::Policy(
+                                "evidence_hash required for Approval".into(),
+                            ));
+                        }
+                    };
                     let (record_hash, operation_id, approvals) = match self.evidence.get(&req_hash)
                     {
                         Some(Evidence::Approval {
@@ -1753,9 +1845,16 @@ impl ContainmentGate {
                         });
                     }
 
+                    saw_approval = true;
                     evidence_refs.push(req_hash);
                 }
             }
+        }
+
+        if phase == GatePhase::Promotion && (!saw_worker_execution || !saw_approval) {
+            return Err(ContainmentRejection::Policy(
+                "Promotion phase must require both WorkerExecution and Approval evidence".into(),
+            ));
         }
 
         Ok(evidence_refs)
