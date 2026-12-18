@@ -311,7 +311,8 @@ impl AsyncTestHarness {
                                     if !safety_plane_delay.is_zero() {
                                         tokio::time::sleep(safety_plane_delay).await;
                                     }
-                                    let resp = sc.evaluate(&req.intent, &req.policy_digest);
+                                    let resp =
+                                        sc.evaluate(&req.intent, &req.policy_digest, req.phase);
                                     if let Ok(encoded) = encode_json_line(&resp) {
                                         if !encoded.is_empty()
                                             && encoded.len() <= MAX_IPC_FRAME_BYTES

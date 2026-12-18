@@ -121,7 +121,11 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
     let intent = build_benign_intent(b"health-compat-1");
     let policy_digest = ContentHash::hash(b"policy-v1");
     let clearance = client
-        .evaluate_intent(&intent, &policy_digest)
+        .evaluate_intent(
+            &intent,
+            &policy_digest,
+            arkhe_jules_core::GatePhase::PreDispatch,
+        )
         .await
         .expect("benign intent cleared");
     assert_eq!(clearance.operation_id, intent.operation_id());
@@ -135,6 +139,7 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
     let req = SidecarEvalRequest {
         intent: build_benign_intent(b"health-drain-2"),
         policy_digest,
+        phase: arkhe_jules_core::GatePhase::PreDispatch,
     };
     let payload = encode_json_line(&req).unwrap();
     inflight.write_all(&payload).await.unwrap();

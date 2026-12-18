@@ -1,9 +1,9 @@
+use arkhe_jules_core::{
+    cbor, ArkheError, ContentHash, SessionAttestationQuote, Timestamp, WorkerExecutionRecord,
+};
 pub use arkhe_jules_core::{
     SafetyClearance, MAX_SAFETY_CLEARANCE_TTL_SECS, SAFETY_CLEARANCE_DOMAIN,
     SAFETY_CLEARANCE_HASH_DOMAIN,
-};
-use arkhe_jules_core::{
-    cbor, ArkheError, ContentHash, SessionAttestationQuote, Timestamp, WorkerExecutionRecord,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};

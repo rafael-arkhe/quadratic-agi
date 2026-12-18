@@ -2507,9 +2507,12 @@ mod tests {
             .record_session(op, &proof, "sessions/promote-1", None)
             .unwrap();
 
+        let promo_proof =
+            ReviewPromotionProof::for_test(op, lease.clone(), test_policy(), test_clearance());
+
         // Cannot promote while InFlight.
         let err = journal
-            .promote_to_completed(op, b"bad".to_vec())
+            .promote_to_completed(op, &promo_proof, b"bad".to_vec())
             .unwrap_err();
         assert!(matches!(err, JournalError::InvalidTransition { .. }));
 
@@ -2523,19 +2526,85 @@ mod tests {
             Some(Status::AwaitingReview)
         );
 
+        // Rejeita operation_id, lease_id, policy_digest ou clearance hash inválidos.
+        let wrong_op_proof = ReviewPromotionProof::for_test(
+            ContentHash::hash(b"other-op"),
+            lease.clone(),
+            test_policy(),
+            test_clearance(),
+        );
+        assert!(matches!(
+            journal.promote_to_completed(op, &wrong_op_proof, b"bad".to_vec()),
+            Err(JournalError::LeaseMismatch { .. })
+        ));
+        let wrong_lease_proof = ReviewPromotionProof::for_test(
+            op,
+            test_lease("wrong-lease"),
+            test_policy(),
+            test_clearance(),
+        );
+        assert!(matches!(
+            journal.promote_to_completed(op, &wrong_lease_proof, b"bad".to_vec()),
+            Err(JournalError::LeaseMismatch { .. })
+        ));
+        let wrong_policy_proof = ReviewPromotionProof::for_test(
+            op,
+            lease.clone(),
+            ContentHash::hash(b"other-policy"),
+            test_clearance(),
+        );
+        assert!(matches!(
+            journal.promote_to_completed(op, &wrong_policy_proof, b"bad".to_vec()),
+            Err(JournalError::PolicyDigestMismatch { .. })
+        ));
+        let zero_clearance_proof =
+            ReviewPromotionProof::for_test(op, lease.clone(), test_policy(), ContentHash::ZERO);
+        assert!(matches!(
+            journal.promote_to_completed(op, &zero_clearance_proof, b"bad".to_vec()),
+            Err(JournalError::SafetyClearanceMismatch { .. })
+        ));
+
         // Promote to Completed with updated response payload.
         let promoted_payload = br#"{"status":"completed"}"#.to_vec();
         journal
-            .promote_to_completed(op, promoted_payload.clone())
+            .promote_to_completed(op, &promo_proof, promoted_payload.clone())
             .unwrap();
         assert_eq!(journal.get_status(&op).unwrap(), Some(Status::Completed));
         assert_eq!(journal.get_response(&op).unwrap(), Some(promoted_payload));
 
         // Cannot promote a second time from Completed.
         let err2 = journal
-            .promote_to_completed(op, b"again".to_vec())
+            .promote_to_completed(op, &promo_proof, b"again".to_vec())
             .unwrap_err();
         assert!(matches!(err2, JournalError::InvalidTransition { .. }));
+
+        // InMemoryJournal também exige ReviewPromotionProof válida.
+        let mem = InMemoryJournal::new();
+        mem.admit_operation(op, params).unwrap();
+        mem.acquire_lease(
+            op,
+            params,
+            &lease,
+            test_policy(),
+            test_clearance(),
+            test_evidence_digest(),
+            future_expiry(),
+        )
+        .unwrap();
+        mem.record_session(op, &proof, "sessions/mem-promote-1", None)
+            .unwrap();
+        mem.mark_awaiting_review(op, &lease, payload).unwrap();
+        assert!(matches!(
+            mem.promote_to_completed(op, &wrong_lease_proof, b"bad".to_vec()),
+            Err(JournalError::LeaseMismatch { .. })
+        ));
+        assert!(matches!(
+            mem.promote_to_completed(op, &wrong_policy_proof, b"bad".to_vec()),
+            Err(JournalError::PolicyDigestMismatch { .. })
+        ));
+        mem.promote_to_completed(op, &promo_proof, b"ok".to_vec())
+            .unwrap();
+        assert_eq!(mem.get_status(&op).unwrap(), Some(Status::Completed));
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(lock_path_for(&path));

@@ -337,7 +337,7 @@ fn spawn_safety_plane_server(
                         signature: vec![],
                     })
                 } else {
-                    sidecar_ref.evaluate(&req.intent, &req.policy_digest)
+                    sidecar_ref.evaluate(&req.intent, &req.policy_digest, req.phase)
                 };
                 if let Ok(resp_line) = encode_json_line(&resp) {
                     let _ = write_half.write_all(&resp_line).await;
@@ -2015,7 +2015,7 @@ fn spawn_concurrent_safety_plane_server(
                 let Ok(req) = decode_json_line::<SidecarEvalRequest>(&req_line) else {
                     return;
                 };
-                let resp = sidecar_ref.evaluate(&req.intent, &req.policy_digest);
+                let resp = sidecar_ref.evaluate(&req.intent, &req.policy_digest, req.phase);
                 if let Ok(resp_line) = encode_json_line(&resp) {
                     let _ = write_half.write_all(&resp_line).await;
                     let _ = write_half.flush().await;
@@ -3842,6 +3842,77 @@ async fn promote_enforces_safety_plane_wer_and_quorum() {
         Some(Status::AwaitingReview)
     );
 
+    // 3b. Clearance válido assinado para GatePhase::PreDispatch deve ser rejeitado em promoção.
+    struct PreDispatchOnlySafetyPlane {
+        key_id: String,
+        signing_key: SigningKey,
+    }
+
+    #[async_trait]
+    impl AsyncSafetyPlane for PreDispatchOnlySafetyPlane {
+        async fn evaluate_intent(
+            &self,
+            intent: &WorkIntent,
+            policy_digest: &ContentHash,
+            _phase: arkhe_jules_core::GatePhase,
+        ) -> Result<SafetyClearance, ContainmentRejection> {
+            let now = Timestamp::now();
+            let mut clearance = SafetyClearance {
+                operation_id: intent.operation_id(),
+                parameters_digest: intent.parameters_digest(),
+                policy_digest: *policy_digest,
+                model_weights_hash: default_model_weights_hash(),
+                phase: arkhe_jules_core::GatePhase::PreDispatch,
+                issued_at: now,
+                expires_at: Timestamp::from_secs(now.0 + 120),
+                signer_key_id: self.key_id.clone(),
+                signature: Vec::new(),
+            };
+            let payload = clearance
+                .signing_payload()
+                .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
+            clearance.signature = self
+                .signing_key
+                .sign(payload.as_bytes())
+                .to_bytes()
+                .to_vec();
+            Ok(clearance)
+        }
+    }
+
+    let wrong_phase_service = DaemonService::try_new(
+        &manifest_2,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap()),
+        env.worker_kms.clone(),
+        env.executor.clone(),
+        Some(Arc::new(PreDispatchOnlySafetyPlane {
+            key_id: SAFETY_PLANE_ID.into(),
+            signing_key: env.safety_plane_key.clone(),
+        })),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(env.diff_verifier.clone())
+    .with_review_policy(ReviewPolicy::default())
+    .with_promotion_min_signers(2);
+
+    let wrong_phase_resp = wrong_phase_service
+        .handle_promote(PromoteRequest {
+            operation_id: op_id.to_hex(),
+            approvals: vec![sig1.clone(), sig2.clone()],
+        })
+        .await;
+    assert!(
+        matches!(wrong_phase_resp, DaemonResponse::Error { ref code, .. } if code == "promotion_rejected"),
+        "expected promotion_rejected for PreDispatch clearance reused in Promotion, got {wrong_phase_resp:?}"
+    );
+    assert_eq!(
+        sqlite.get_status(&op_id).unwrap(),
+        Some(Status::AwaitingReview)
+    );
+
     // 4. Live safety plane + intact WER + 2 distinct SignerRole::Approver keys -> Completed
     let ok_promo = service
         .handle_promote(PromoteRequest {
@@ -4739,6 +4810,7 @@ async fn promote_rejects_excessive_ttl_future_issued_at_and_persists_promotion_c
             &self,
             intent: &WorkIntent,
             policy_digest: &ContentHash,
+            phase: arkhe_jules_core::GatePhase,
         ) -> Result<SafetyClearance, ContainmentRejection> {
             let (issued_at, expires_at, model_weights_hash) = *self.spec.lock().unwrap();
             let mut clearance = SafetyClearance {
@@ -4746,6 +4818,7 @@ async fn promote_rejects_excessive_ttl_future_issued_at_and_persists_promotion_c
                 parameters_digest: intent.parameters_digest(),
                 policy_digest: *policy_digest,
                 model_weights_hash,
+                phase,
                 issued_at,
                 expires_at,
                 signer_key_id: self.key_id.clone(),

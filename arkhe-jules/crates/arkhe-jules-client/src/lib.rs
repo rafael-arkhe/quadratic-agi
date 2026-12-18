@@ -360,7 +360,7 @@ mod tests {
                     evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
                     evidence_hash: Some(self.approval_hash),
                 }]),
-                GatePhase::PostExecution => Ok(vec![]),
+                GatePhase::PostExecution | GatePhase::Promotion => Ok(vec![]),
             }
         }
     }
@@ -419,6 +419,7 @@ mod tests {
             parameters_digest: intent.parameters_digest(),
             policy_digest,
             model_weights_hash: weights_hash,
+            phase: GatePhase::PreDispatch,
             issued_at: now,
             expires_at: Timestamp::from_secs(now.0 + 60),
             signer_key_id: "safety-plane-1".into(),
@@ -632,6 +633,7 @@ mod tests {
             parameters_digest: intent.parameters_digest(),
             policy_digest,
             model_weights_hash: weights_hash,
+            phase: GatePhase::PreDispatch,
             issued_at: now,
             expires_at: Timestamp::from_secs(now.0 + 60),
             signer_key_id: "safety-plane-1".into(),

@@ -223,6 +223,7 @@ impl Fixture {
             parameters_digest: intent.parameters_digest(),
             policy_digest: self.policy_digest,
             model_weights_hash: ContentHash::hash(b"arkhe-semantic-safety-v2"),
+            phase: GatePhase::PreDispatch,
             issued_at: now,
             expires_at: Timestamp::from_secs(now.0 + 60),
             signer_key_id: SAFETY_PLANE_1.into(),
@@ -1373,6 +1374,7 @@ impl arkhe_jules_kernel::IndependentSafetyPlane for VetoingSafetyPlane {
         &self,
         _intent: &WorkIntent,
         _policy_digest: &ContentHash,
+        _phase: GatePhase,
     ) -> Result<SafetyClearance, ContainmentRejection> {
         Err(ContainmentRejection::RejectedAuthorityViolation)
     }
@@ -1422,6 +1424,7 @@ impl arkhe_jules_kernel::IndependentSafetyPlane for AllowingSafetyPlane {
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
+        phase: GatePhase,
     ) -> Result<SafetyClearance, ContainmentRejection> {
         let now = Timestamp::now();
         let mut clearance = SafetyClearance {
@@ -1429,6 +1432,7 @@ impl arkhe_jules_kernel::IndependentSafetyPlane for AllowingSafetyPlane {
             parameters_digest: intent.parameters_digest(),
             policy_digest: *policy_digest,
             model_weights_hash: ContentHash::hash(b"pinned-model-v1"),
+            phase,
             issued_at: now,
             expires_at: Timestamp::from_secs(now.0 + 60),
             signer_key_id: self.key_id.clone(),
@@ -2270,6 +2274,7 @@ fn authorize_dispatch_and_reconciliation_unconditionally_require_clearance_pinne
         parameters_digest: fx.intent.parameters_digest(),
         policy_digest: new_policy_digest,
         model_weights_hash: ContentHash::hash(b"arkhe-semantic-safety-v2"),
+        phase: GatePhase::PreDispatch,
         issued_at: now,
         expires_at: Timestamp::from_secs(now.0 + 60),
         signer_key_id: SAFETY_PLANE_1.into(),
@@ -2787,6 +2792,7 @@ fn verify_safety_clearance_rejects_v2_weights_hash_when_trust_root_pins_v3() {
         parameters_digest: fx.intent.parameters_digest(),
         policy_digest: fx.policy_digest,
         model_weights_hash: v2_hash,
+        phase: GatePhase::PreDispatch,
         issued_at: now,
         expires_at: Timestamp::from_secs(now.0 + 60),
         signer_key_id: SAFETY_PLANE_1.into(),
@@ -2800,10 +2806,50 @@ fn verify_safety_clearance_rejects_v2_weights_hash_when_trust_root_pins_v3() {
         .to_vec();
 
     assert_eq!(
-        gate.verify_safety_clearance(&fx.intent, &old_v2_clearance, now),
+        gate.verify_safety_clearance(&fx.intent, &old_v2_clearance, GatePhase::PreDispatch, now),
         Err(ContainmentRejection::ModelWeightsHashMismatch {
             expected: v3_hash,
             found: v2_hash,
+        })
+    );
+}
+
+#[test]
+fn verify_safety_clearance_v2_rejects_cross_phase_reuse_and_phase_tampering() {
+    let fx = Fixture::new();
+    let gate = fx.standard_gate();
+    let now = Timestamp::now();
+
+    let pre_dispatch_clearance = fx.sign_safety_clearance(&fx.intent);
+    assert!(gate
+        .verify_safety_clearance(
+            &fx.intent,
+            &pre_dispatch_clearance,
+            GatePhase::PreDispatch,
+            now
+        )
+        .is_ok());
+
+    // Reuso direto de clearance PreDispatch na fase Promotion deve falhar por divergência de fase.
+    assert_eq!(
+        gate.verify_safety_clearance(
+            &fx.intent,
+            &pre_dispatch_clearance,
+            GatePhase::Promotion,
+            now
+        ),
+        Err(ContainmentRejection::SafetyClearanceMismatch {
+            field: "phase".into(),
+        })
+    );
+
+    // Alterar o campo phase sem re-assinar deve invalidar a assinatura Ed25519 (domínio v2).
+    let mut tampered = pre_dispatch_clearance.clone();
+    tampered.phase = GatePhase::Promotion;
+    assert_eq!(
+        gate.verify_safety_clearance(&fx.intent, &tampered, GatePhase::Promotion, now),
+        Err(ContainmentRejection::InvalidSignature {
+            key_id: SAFETY_PLANE_1.into(),
         })
     );
 }

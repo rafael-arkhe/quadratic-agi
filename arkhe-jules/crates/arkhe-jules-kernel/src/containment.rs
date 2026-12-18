@@ -1934,6 +1934,7 @@ mod tests {
                 &self,
                 _intent: &WorkIntent,
                 _policy_digest: &ContentHash,
+                _phase: GatePhase,
             ) -> Result<SafetyClearance, ContainmentRejection> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Err(ContainmentRejection::SafetyPlaneUnavailable(
