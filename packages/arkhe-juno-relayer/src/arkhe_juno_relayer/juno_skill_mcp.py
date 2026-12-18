@@ -73,6 +73,15 @@ class EvmRpcTransport(Protocol):
         ...
 
 
+@runtime_checkable
+class BatchEvmRpcTransport(EvmRpcTransport, Protocol):
+    """Protocolo opcional de transporte JSON-RPC EVM com suporte a lotes `eth_call`."""
+
+    def eth_call_batch(self, calls: Sequence[tuple[str, str]]) -> list[str]:
+        """Executa leituras `eth_call` em lote e retorna as saídas hexadecimais na mesma ordem."""
+        ...
+
+
 def normalize_bytes32(value: str | bytes) -> str:
     """Normaliza um valor `bytes32` para o formato canônico `0x` + 64 dígitos hex minúsculos."""
     if isinstance(value, (bytes, bytearray)):
