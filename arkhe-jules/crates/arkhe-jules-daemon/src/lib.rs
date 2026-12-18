@@ -3,9 +3,11 @@
 pub mod ipc;
 pub mod journal_actor;
 pub mod kms;
+pub mod l10_quarantine;
 pub mod policy;
 pub mod safety_plane;
 pub mod service;
+pub mod shadow_eval;
 pub mod telemetry;
 
 pub use ipc::{
@@ -18,6 +20,7 @@ pub use journal_actor::{
     DEFAULT_WRITE_QUEUE_CAPACITY,
 };
 pub use kms::{HttpKmsSigner, KmsTlsConfig};
+pub use l10_quarantine::{read_correlated_audit_log, L10BlockError, L10QuarantineGuard};
 pub use policy::{approval_evidence_hash, promotion_approval_hash, JulesPolicy};
 pub use safety_plane::{
     serve_safety_plane_connection, AsyncSafetyPlane, UnixSafetyPlaneClient,
@@ -29,4 +32,10 @@ pub use service::{
     SessionExecutionError, SessionExecutor, CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_ADMITTED_TTL,
     DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_RECONCILE_POLL_TIMEOUT,
     DEFAULT_RECONCILE_QUEUE_CAPACITY, DEFAULT_RECONCILE_SWEEP_INTERVAL,
+};
+pub use shadow_eval::{
+    canonical_effect_digest, detect_shadow_divergence, DeterministicShadowEvaluator,
+    InProcessShadowBackend, KvmVirtaxConfig, KvmVirtaxShadowBackend, ShadowActionRequest,
+    ShadowBackend, ShadowDivergenceReason, ShadowEffectSnapshot, ShadowEvalError, ShadowEvaluator,
+    ShadowVerdict, SHADOW_EVAL_BACKEND_ERROR_CODE, SHADOW_EVAL_DIVERGENCE_CODE,
 };

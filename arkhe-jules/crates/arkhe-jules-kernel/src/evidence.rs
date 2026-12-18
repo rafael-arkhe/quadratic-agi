@@ -1,6 +1,10 @@
 use arkhe_jules_core::{
     cbor, ArkheError, ContentHash, SessionAttestationQuote, Timestamp, WorkerExecutionRecord,
 };
+pub use arkhe_jules_core::{
+    SafetyClearance, MAX_SAFETY_CLEARANCE_TTL_SECS, SAFETY_CLEARANCE_DOMAIN,
+    SAFETY_CLEARANCE_HASH_DOMAIN,
+};
 pub use arkhe_jules_journal::{
     ContentAddressedEvidenceStore, EvidenceChainHead, EvidenceReceipt, EvidenceStoreError,
 };
@@ -9,60 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub const SAFETY_CLEARANCE_DOMAIN: &str = "ARKHE/JULES/SAFETY_CLEARANCE/v1";
 pub const SAFETY_REJECTION_DOMAIN: &str = "ARKHE/JULES/SAFETY_REJECTION/v1";
 pub const EVIDENCE_CONTENT_DOMAIN: &str = "ARKHE/JULES/EVIDENCE_CONTENT/v1";
 pub const EVIDENCE_CHAIN_DOMAIN: &str = "ARKHE/JULES/EVIDENCE_CHAIN/v1";
-pub const MAX_SAFETY_CLEARANCE_TTL_SECS: i64 = 300;
-
-/// Short-lived Ed25519-signed clearance token issued by the isolated semantic
-/// safety-plane sidecar for a specific `(operation_id, parameters_digest, policy_digest)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SafetyClearance {
-    pub operation_id: ContentHash,
-    pub parameters_digest: ContentHash,
-    pub policy_digest: ContentHash,
-    pub model_weights_hash: ContentHash,
-    pub issued_at: Timestamp,
-    pub expires_at: Timestamp,
-    pub signer_key_id: String,
-    pub signature: Vec<u8>,
-}
-
-#[derive(Serialize)]
-struct UnsignedSafetyClearance<'a> {
-    operation_id: &'a ContentHash,
-    parameters_digest: &'a ContentHash,
-    policy_digest: &'a ContentHash,
-    model_weights_hash: &'a ContentHash,
-    issued_at: Timestamp,
-    expires_at: Timestamp,
-    signer_key_id: &'a str,
-}
-
-impl SafetyClearance {
-    pub fn signing_payload(&self) -> Result<ContentHash, ArkheError> {
-        let unsigned = UnsignedSafetyClearance {
-            operation_id: &self.operation_id,
-            parameters_digest: &self.parameters_digest,
-            policy_digest: &self.policy_digest,
-            model_weights_hash: &self.model_weights_hash,
-            issued_at: self.issued_at,
-            expires_at: self.expires_at,
-            signer_key_id: &self.signer_key_id,
-        };
-        let bytes = cbor::canonical(&unsigned)?;
-        Ok(ContentHash::domain(SAFETY_CLEARANCE_DOMAIN, &[&bytes]))
-    }
-
-    pub fn content_hash(&self) -> Result<ContentHash, ArkheError> {
-        let bytes = cbor::canonical(self)?;
-        Ok(ContentHash::domain(
-            "ARKHE/JULES/SAFETY_CLEARANCE_HASH/v1",
-            &[&bytes],
-        ))
-    }
-}
 
 /// Cryptographically signed rejection receipt issued by the semantic safety-plane sidecar
 /// when a `WorkIntent` fails schema validation or semantic safety classification.

@@ -21,6 +21,20 @@ class ActionType(IntEnum):
     TOOL_CALL = 1
 
 
+class SeamS6Verdict(IntEnum):
+    """Espelho canônico do enum `ISeamS6.SeamS6Verdict` (Camada L7 constitucional)."""
+
+    ALLOW = 0
+    HOLD = 1
+    REJECT = 2
+
+
+# Raiz SHA-256 canônica de `formal/constitutional_invariants.json` (INV-ARKHE-01..18).
+CANONICAL_CONSTITUTIONAL_ROOT: bytes = bytes.fromhex(
+    "c5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e"
+)
+
+
 def _keccak_str(value: str) -> bytes:
     return bytes(Web3.keccak(text=value))
 
@@ -47,11 +61,51 @@ class ReasonCodes:
     REJECTED_UNPINNED_SKILL: bytes = _keccak_str("REJECTED_UNPINNED_SKILL")
     REJECTED_REVOKED_SKILL: bytes = _keccak_str("REJECTED_REVOKED_SKILL")
     REJECTED_SKILL_HASH_MISMATCH: bytes = _keccak_str("REJECTED_SKILL_HASH_MISMATCH")
+    WARDEN_HOLD: bytes = _keccak_str("WARDEN_HOLD")
+    REJECTED_AXIOMATIC_INVARIANT: bytes = _keccak_str("REJECTED_AXIOMATIC_INVARIANT")
+    REJECTED_SEAM_S6_UNAVAILABLE: bytes = _keccak_str("REJECTED_SEAM_S6_UNAVAILABLE")
 
     SCHEME_ECDSA_SECP256K1: bytes = _keccak_str("ECDSA_SECP256K1")
     SCHEME_EIP1271: bytes = _keccak_str("EIP1271")
     SCHEME_P256_SECP256R1: bytes = _keccak_str("P256_SECP256R1")
     SCHEME_ED25519: bytes = _keccak_str("ED25519")
+
+
+_REASON_CODE_NAMES: dict[bytes, str] = {
+    value: name
+    for name, value in vars(ReasonCodes).items()
+    if not name.startswith("_") and isinstance(value, bytes)
+}
+
+
+def decode_reason_code(reason_code: bytes | str) -> str:
+    """Decodifica um hash `bytes32` (ou string hexadecimal) de `ReasonCodes` para seu nome simbólico.
+
+    Retorna `"UNKNOWN(0x...)"` para valores `bytes32` válidos que não constem em `ReasonCodes`.
+    Levanta `ValueError` quando a entrada não for um `bytes32` hexadecimal válido.
+    """
+    if isinstance(reason_code, (bytes, bytearray)):
+        raw = bytes(reason_code)
+    elif isinstance(reason_code, str):
+        cleaned = reason_code.strip()
+        if cleaned.startswith(("0x", "0X")):
+            cleaned = cleaned[2:]
+        try:
+            raw = bytes.fromhex(cleaned)
+        except ValueError as exc:
+            raise ValueError(f"reason_code hexadecimal inválido: {reason_code!r}") from exc
+    else:
+        raise ValueError(
+            f"reason_code deve ser bytes ou str hexadecimal, obtido {type(reason_code).__name__}"
+        )
+
+    if len(raw) != 32:
+        raise ValueError(f"reason_code deve ter exatamente 32 bytes (recebido {len(raw)} bytes)")
+
+    known = _REASON_CODE_NAMES.get(raw)
+    if known is not None:
+        return known
+    return f"UNKNOWN(0x{raw.hex()})"
 
 
 DEFAULT_GATE_VERSION: bytes = _keccak_str("agievm-stage3-v1.0.0")

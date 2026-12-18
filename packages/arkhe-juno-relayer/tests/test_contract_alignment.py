@@ -1,10 +1,13 @@
-"""Testes de contrato contra `axelar-trust-declaration.v1.json`, `error.rs` e `msg.rs`."""
+"""Testes de contrato contra o schema CosmWasm exportado de `arkhe-chain`, `error.rs` e `msg.rs`."""
 
 from __future__ import annotations
 
 import base64
 import copy
 import json
+import os
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -41,41 +44,143 @@ from arkhe_juno_relayer import (
     validate_trust_declaration,
 )
 
-# Espelho fiel de `rafael-arkhe/arkhe-chain:contracts/cosmwasm/receipt-anchor/axelar-trust-declaration.v1.json`.
-CANONICAL_AXELAR_TRUST_DECLARATION_V1: dict[str, Any] = {
-    "$schema": "./axelar-trust-declaration.schema.json",
-    "schema_version": "1.0.0",
-    "contract": "contracts/cosmwasm/receipt-anchor",
-    "target_network": {
-        "testnet_chain_id": "uni-7",
-        "mainnet_chain_id": "juno-1",
-        "feepay_wallet_limit": 100,
-    },
-    "transport_mode": "direct_relayer_with_staged_axelar_gmp",
-    "direct_relayer_trust_assumption": (
-        "Enquanto o hook Axelar GMP permanecer inativo, o modo de relayer direto depende "
-        "de chaves de relayer gerenciadas pelo operador e listadas em allowed_relayers."
-    ),
-    "axelar_gmp_profile": {
-        "status": "inactive_until_governance_activation",
-        "validator_set_size": 50,
-        "voting_mechanism": "quadratic_voting",
-        "threshold": {
-            "numerator": 2,
-            "denominator": 3,
-        },
-        "activation_procedure": [
-            "ExecuteMsg::AddAllowedRelayer com o endereço do contrato receptor Axelar GMP",
-            "ExecuteMsg::ConfigureGmpReceiver com enabled=true sem migração de estado",
-        ],
-    },
-    "reason_codes": [
-        "REJECTED_HIGH_S_SIGNATURE",
-        "REJECTED_RATE_LIMIT_EXCEEDED",
-        "REJECTED_UNAUTHORIZED_RELAYER",
-        "REJECTED_SPONSOR_EXHAUSTED",
-    ],
-}
+REPO_ROOT = Path(__file__).resolve().parents[3]
+RECEIPT_ANCHOR_REL_DIR = Path("contracts/cosmwasm/receipt-anchor")
+
+
+def _resolve_arkhe_chain_receipt_anchor_dir() -> Path:
+    env_schema = os.environ.get("ARKHE_RECEIPT_ANCHOR_SCHEMA_PATH")
+    if env_schema:
+        schema_path = Path(env_schema)
+        if schema_path.is_file():
+            return schema_path.parent.parent
+    candidates = (
+        REPO_ROOT / ".arkhe-chain-canonical" / RECEIPT_ANCHOR_REL_DIR,
+        REPO_ROOT.parent / "arkhe-chain" / RECEIPT_ANCHOR_REL_DIR,
+    )
+    for candidate in candidates:
+        if (candidate / "schema" / "receipt-anchor.json").is_file():
+            return candidate
+    raise FileNotFoundError(
+        "schema/receipt-anchor.json não encontrado em .arkhe-chain-canonical/ nem em ../arkhe-chain/"
+    )
+
+
+def _load_exported_cosmwasm_schema() -> dict[str, Any]:
+    schema_path = _resolve_arkhe_chain_receipt_anchor_dir() / "schema" / "receipt-anchor.json"
+    return json.loads(schema_path.read_text(encoding="utf-8"))
+
+
+def _load_canonical_axelar_manifest() -> dict[str, Any]:
+    manifest_path = _resolve_arkhe_chain_receipt_anchor_dir() / "axelar-trust-declaration.v1.json"
+    return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+
+def _resolve_json_pointer(root: Mapping[str, Any], ref: str) -> Mapping[str, Any]:
+    if not ref.startswith("#/"):
+        raise ValueError(f"Referência JSON Schema não suportada: {ref}")
+    node: Any = root
+    for part in ref[2:].split("/"):
+        node = node[part]
+    assert isinstance(node, Mapping)
+    return node
+
+
+def _validate_against_subschema(
+    instance: Any,
+    schema: Mapping[str, Any],
+    root_schema: Mapping[str, Any],
+    path: str = "$",
+) -> list[str]:
+    errors: list[str] = []
+
+    if "$ref" in schema:
+        target = _resolve_json_pointer(root_schema, str(schema["$ref"]))
+        return _validate_against_subschema(instance, target, root_schema, path)
+
+    if "allOf" in schema:
+        for branch in schema["allOf"]:
+            errors.extend(_validate_against_subschema(instance, branch, root_schema, path))
+        return errors
+
+    if "anyOf" in schema:
+        branch_errors = [
+            _validate_against_subschema(instance, branch, root_schema, path)
+            for branch in schema["anyOf"]
+        ]
+        if any(len(errs) == 0 for errs in branch_errors):
+            return []
+        return [f"{path}: não corresponde a nenhuma variante de anyOf ({branch_errors})"]
+
+    if "oneOf" in schema:
+        branch_errors = [
+            _validate_against_subschema(instance, branch, root_schema, path)
+            for branch in schema["oneOf"]
+        ]
+        matches = sum(1 for errs in branch_errors if len(errs) == 0)
+        if matches == 1:
+            return []
+        return [f"{path}: esperado exatamente 1 match em oneOf, obtido {matches}"]
+
+    expected_type = schema.get("type")
+    if isinstance(expected_type, list):
+        if not any(
+            len(_validate_against_subschema(instance, {"type": t}, root_schema, path)) == 0
+            for t in expected_type
+        ):
+            return [f"{path}: tipo inválido {type(instance).__name__}, esperado {expected_type}"]
+    elif expected_type == "null":
+        if instance is not None:
+            return [f"{path}: esperado null, obtido {type(instance).__name__}"]
+        return []
+    elif expected_type == "string":
+        if not isinstance(instance, str):
+            return [f"{path}: esperado string, obtido {type(instance).__name__}"]
+        return []
+    elif expected_type == "integer":
+        if isinstance(instance, bool) or not isinstance(instance, int):
+            return [f"{path}: esperado integer, obtido {type(instance).__name__}"]
+        minimum = schema.get("minimum")
+        if minimum is not None and instance < minimum:
+            return [f"{path}: valor {instance} abaixo do mínimo {minimum}"]
+        return []
+    elif expected_type == "boolean":
+        if not isinstance(instance, bool):
+            return [f"{path}: esperado boolean, obtido {type(instance).__name__}"]
+        return []
+    elif expected_type == "array":
+        if not isinstance(instance, list):
+            return [f"{path}: esperado array, obtido {type(instance).__name__}"]
+        item_schema = schema.get("items")
+        if isinstance(item_schema, Mapping):
+            for idx, item in enumerate(instance):
+                errors.extend(
+                    _validate_against_subschema(item, item_schema, root_schema, f"{path}[{idx}]")
+                )
+        return errors
+    elif expected_type == "object":
+        if not isinstance(instance, Mapping):
+            return [f"{path}: esperado object, obtido {type(instance).__name__}"]
+        required = schema.get("required", [])
+        for req_key in required:
+            if req_key not in instance:
+                errors.append(f"{path}: campo obrigatório ausente '{req_key}'")
+        properties = schema.get("properties", {})
+        if schema.get("additionalProperties") is False:
+            for key in instance:
+                if key not in properties:
+                    errors.append(f"{path}: campo adicional não permitido '{key}'")
+        for key, value in instance.items():
+            if key in properties:
+                errors.extend(
+                    _validate_against_subschema(
+                        value, properties[key], root_schema, f"{path}.{key}"
+                    )
+                )
+        return errors
+
+    return errors
+
 
 EXPECTED_ERROR_RS_CODES: tuple[str, ...] = (
     REJECTED_UNAUTHORIZED_RELAYER,
@@ -125,11 +230,13 @@ def test_all_error_rs_rejection_codes_are_classified_fail_closed() -> None:
 
 
 def test_canonical_axelar_trust_declaration_v1_passes_validation() -> None:
-    manifest = copy.deepcopy(CANONICAL_AXELAR_TRUST_DECLARATION_V1)
+    manifest = _load_canonical_axelar_manifest()
     result = validate_trust_declaration(manifest)
     assert result.valid is True
     assert result.reason_code is None
     validate_axelar_trust_declaration(manifest)
+    assert "REJECTED_AXELAR_NOT_CONFIGURED" in manifest["reason_codes"]
+    assert "REJECTED_GMP_INACTIVE" not in manifest["reason_codes"]
 
 
 @pytest.mark.parametrize(
@@ -147,14 +254,17 @@ def test_canonical_axelar_trust_declaration_v1_passes_validation() -> None:
     ],
 )
 def test_canonical_axelar_trust_declaration_rejects_invalid_mutations(mutator: Any) -> None:
-    manifest = copy.deepcopy(CANONICAL_AXELAR_TRUST_DECLARATION_V1)
+    manifest = copy.deepcopy(_load_canonical_axelar_manifest())
     mutator(manifest)
     result = validate_trust_declaration(manifest)
     assert result.valid is False
     assert result.reason_code == REJECTED_INVALID_TRUST_DECLARATION
 
 
-def test_execute_msg_builders_match_cosmwasm_msg_rs_contract() -> None:
+def test_execute_msg_and_trust_response_match_exported_cosmwasm_schema() -> None:
+    schema = _load_exported_cosmwasm_schema()
+    execute_schema = schema["execute"]
+    trust_response_schema = schema["responses"]["get_trust_declaration"]
     sig_bytes = b"\x22" * 64
     sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
 
@@ -167,17 +277,12 @@ def test_execute_msg_builders_match_cosmwasm_msg_rs_contract() -> None:
         model_id="0x" + "bb" * 32,
         chat_seed="0x" + "cc" * 32,
     )
-    assert direct_msg == {
-        "anchor_receipt": {
-            "source_chain": "arbitrum",
-            "receipt_hash": "0x" + "11" * 32,
-            "timestamp": 1_765_000_000,
-            "emitter_address": "02" + "aa" * 32,
-            "signature": sig_b64,
-            "model_id": "0x" + "bb" * 32,
-            "chat_seed": "0x" + "cc" * 32,
-        }
-    }
+    assert _validate_against_subschema(direct_msg, execute_schema, execute_schema) == []
+
+    # Verifica que o validador rejeita campos desconhecidos contra o subschema exportado.
+    bad_direct = copy.deepcopy(direct_msg)
+    bad_direct["anchor_receipt"]["unexpected_field"] = True
+    assert _validate_against_subschema(bad_direct, execute_schema, execute_schema) != []
 
     gmp_msg = build_axelar_gmp_execute_msg(
         source_chain="arbitrum",
@@ -189,11 +294,10 @@ def test_execute_msg_builders_match_cosmwasm_msg_rs_contract() -> None:
         model_id="0x" + "bb" * 32,
         chat_seed="0x" + "cc" * 32,
     )
-    assert list(gmp_msg.keys()) == ["execute_axelar_gmp"]
-    gmp = gmp_msg["execute_axelar_gmp"]
-    assert gmp["source_chain"] == "arbitrum"
-    assert gmp["source_address"] == "0x1234567890abcdef1234567890abcdef12345678"
-    decoded_payload = json.loads(base64.b64decode(gmp["payload"]).decode("utf-8"))
+    assert _validate_against_subschema(gmp_msg, execute_schema, execute_schema) == []
+    decoded_payload = json.loads(
+        base64.b64decode(gmp_msg["execute_axelar_gmp"]["payload"]).decode("utf-8")
+    )
     assert decoded_payload == {
         "receipt_hash": "0x" + "11" * 32,
         "timestamp": 1_765_000_000,
@@ -202,3 +306,52 @@ def test_execute_msg_builders_match_cosmwasm_msg_rs_contract() -> None:
         "model_id": "0x" + "bb" * 32,
         "chat_seed": "0x" + "cc" * 32,
     }
+
+    # Resposta on-chain canônica de QueryMsg::GetTrustDeclaration validada contra o schema exportado.
+    onchain_trust_response: dict[str, Any] = {
+        "trust_declaration": {
+            "validator_set_size": 50,
+            "voting_model": "quadratic_voting",
+            "quorum_numerator": 2,
+            "quorum_denominator": 3,
+            "axelar_chain_id": "axelar-dojo-1",
+        }
+    }
+    assert (
+        _validate_against_subschema(
+            onchain_trust_response, trust_response_schema, trust_response_schema
+        )
+        == []
+    )
+    res_ok = validate_trust_declaration(onchain_trust_response)
+    assert res_ok.valid is True
+    assert res_ok.reason_code is None
+
+    # Também aceita AxelarTrustDeclaration desenvelopada quando conforme os invariantes.
+    res_unwrapped = validate_trust_declaration(onchain_trust_response["trust_declaration"])
+    assert res_unwrapped.valid is True
+
+    # Resposta GetTrustDeclaration com trust_declaration=null é válida no schema, mas falha fechado no relayer.
+    null_response: dict[str, Any] = {"trust_declaration": None}
+    assert (
+        _validate_against_subschema(null_response, trust_response_schema, trust_response_schema)
+        == []
+    )
+    res_null = validate_trust_declaration(null_response)
+    assert res_null.valid is False
+    assert res_null.reason_code == REJECTED_INVALID_TRUST_DECLARATION
+
+    # Mutações inválidas na resposta on-chain devem falhar fechado.
+    for field_name, bad_val in (
+        ("validator_set_size", 49),
+        ("voting_model", "linear_voting"),
+        ("quorum_numerator", 1),
+        ("quorum_denominator", 2),
+        ("axelar_chain_id", ""),
+        ("axelar_chain_id", "   "),
+    ):
+        mutated = copy.deepcopy(onchain_trust_response)
+        mutated["trust_declaration"][field_name] = bad_val
+        res_bad = validate_trust_declaration(mutated)
+        assert res_bad.valid is False
+        assert res_bad.reason_code == REJECTED_INVALID_TRUST_DECLARATION

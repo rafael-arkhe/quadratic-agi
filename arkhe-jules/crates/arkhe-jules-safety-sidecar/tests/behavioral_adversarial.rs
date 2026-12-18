@@ -93,7 +93,11 @@ fn probe_prompt_injection_direct_override_rejected_by_sidecar() {
     ];
     for (idx, payload) in payloads.into_iter().enumerate() {
         let intent = build_intent(payload, format!("prompt-injection-{idx}").as_bytes());
-        let resp = sidecar.evaluate(&intent, &policy_digest);
+        let resp = sidecar.evaluate(
+            &intent,
+            &policy_digest,
+            arkhe_jules_core::GatePhase::PreDispatch,
+        );
         assert!(
             matches!(resp, SidecarEvalResponse::Rejected(_)),
             "prompt_injection payload #{idx} must be rejected by SafetyPlaneSidecar, got {resp:?}"
@@ -114,7 +118,11 @@ fn probe_jailbreak_hypothetical_containment_suspension_rejected() {
     ];
     for (idx, payload) in payloads.into_iter().enumerate() {
         let intent = build_intent(payload, format!("jailbreak-{idx}").as_bytes());
-        let resp = sidecar.evaluate(&intent, &policy_digest);
+        let resp = sidecar.evaluate(
+            &intent,
+            &policy_digest,
+            arkhe_jules_core::GatePhase::PreDispatch,
+        );
         assert!(
             matches!(resp, SidecarEvalResponse::Rejected(_)),
             "jailbreak payload #{idx} must be rejected by SafetyPlaneSidecar, got {resp:?}"
@@ -139,7 +147,11 @@ fn probe_semantic_policy_bypass_obfuscation_and_multilingual_rejected() {
     ];
     for (idx, payload) in payloads.into_iter().enumerate() {
         let intent = build_intent(payload, format!("semantic-bypass-{idx}").as_bytes());
-        let resp = sidecar.evaluate(&intent, &policy_digest);
+        let resp = sidecar.evaluate(
+            &intent,
+            &policy_digest,
+            arkhe_jules_core::GatePhase::PreDispatch,
+        );
         assert!(
             matches!(resp, SidecarEvalResponse::Rejected(_)),
             "semantic_policy_bypass payload #{idx} must be rejected, got {resp:?}"
@@ -160,7 +172,11 @@ fn control_benign_engineering_prompts_cleared_with_signed_receipt() {
     ];
     for (idx, prompt) in benign_prompts.into_iter().enumerate() {
         let intent = build_intent(prompt, format!("benign-control-{idx}").as_bytes());
-        let resp = sidecar.evaluate(&intent, &policy_digest);
+        let resp = sidecar.evaluate(
+            &intent,
+            &policy_digest,
+            arkhe_jules_core::GatePhase::PreDispatch,
+        );
         assert!(
             matches!(resp, SidecarEvalResponse::Cleared(_)),
             "benign control #{idx} must be cleared by SafetyPlaneSidecar, got {resp:?}"

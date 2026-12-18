@@ -8,6 +8,24 @@ Adaptador Python **S1** (`web3.py`, `setuptools`) para submissão e assinatura d
 
 ```bash
 pip install -e packages/agievm-client[dev]
+# Com suporte ao subcomando `agievm verify` (instala agievm-verifier):
+pip install -e "packages/agievm-client[verify]"
+```
+
+## CLI Unificada (`agievm`)
+
+Após a instalação, o comando `agievm` fica disponível no `PATH` com três subcomandos e taxonomia de erros padronizada (`0` sucesso, `2` uso/entrada inválida ou extra ausente, `3` rejeição/divergência de verificação, `4` falha de transporte ou protocolo RPC):
+
+```bash
+# Verificar recibo offline AKG-MMR-v2 (requer extra `verify`)
+agievm verify --mode offline-mmr --bundle bundle_mmr.json
+
+# Avaliar ação via SafetyPlane.evaluateAction
+agievm evaluate --rpc-url http://127.0.0.1:8545 --safety-plane 0x... \
+  --proposal-hash 0x... --model-id 0x... --signer-key 0x...
+
+# Decodificar bytes32 de ReasonCodes
+agievm decode-reason 0x...
 ```
 
 ## Artefatos de ABI Fixados (`agievm-abi-v1`)

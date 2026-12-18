@@ -11,15 +11,15 @@ Critérios:
 
 | Componente | Estado | Observação |
 |:---|:---:|:---|
-| `core` | `LEMMA` | Compila e passa no clippy no CI; 0 testes unitários |
-| `kernel` | `THEOREM` | Aprovado em build/testes/clippy no CI (9 testes) |
-| `journal` | `LEMMA` | Compila e passa no clippy no CI; 0 testes unitários |
-| `wormgraph` | `THEOREM` | Aprovado em build/testes/clippy no CI (2 testes) |
-| `worker` | `LEMMA` | Compila e passa no clippy no CI; 0 testes unitários |
-| `client` | `LEMMA` | Compila e passa no clippy no CI; 0 testes unitários |
-| `router` | `THEOREM` | Aprovado em build/testes/clippy no CI (8 testes) |
-| `cli` | `THEOREM` | Aprovado em build/testes/clippy no CI (2 testes) |
-| `cost` | `LEMMA` | Compila e passa no clippy no CI; 0 testes unitários |
+| `core` | LEMMA | Compila e passa no clippy no CI; 0 testes unitários |
+| `kernel` | THEOREM | Aprovado em build/testes/clippy no CI (9 testes) |
+| `journal` | LEMMA | Compila e passa no clippy no CI; 0 testes unitários |
+| `wormgraph` | THEOREM | Aprovado em build/testes/clippy no CI (2 testes) |
+| `worker` | LEMMA | Compila e passa no clippy no CI; 0 testes unitários |
+| `client` | LEMMA | Compila e passa no clippy no CI; 0 testes unitários |
+| `router` | THEOREM | Aprovado em build/testes/clippy no CI (8 testes) |
+| `cli` | THEOREM | Aprovado em build/testes/clippy no CI (2 testes) |
+| `cost` | LEMMA | Compila e passa no clippy no CI; 0 testes unitários |
 | Journal Durável (PostgreSQL) | `PENDING` | Migração existe; implementação PG ainda não |
 | E2E contra Jules real | `PENDING` | Requer `JULES_API_KEY` |
 | Reconciliador automático | `PENDING` | `ManualReconciliationRequired` definido, sem processo ativo |

@@ -2,14 +2,14 @@
 """Detector de drift de ABI `agievm-abi-v1` e `agi-n1-abi-v1` (stdlib puro).
 
 Valida que os artefatos de ABI sincronizados em:
-- `packages/agievm-client/src/agievm_client/abi/` (`agievm-abi-v1`, 15 contratos)
-- `tools/agievm_verifier/src/agievm_verifier/abi/` (`agievm-abi-v1`, 15 contratos)
+- `packages/agievm-client/src/agievm_client/abi/` (`agievm-abi-v1`, 18 contratos)
+- `tools/agievm_verifier/src/agievm_verifier/abi/` (`agievm-abi-v1`, 18 contratos)
 - `packages/agi-n1-stages/src/agi_n1_stages/abi/` (`agi-n1-abi-v1`, 4 contratos, compartilhando
   `AgiN1GateFacade`, `ModelRegistry` e `SafetyPlane`)
 - `packages/agi-core/src/agi_core/abi/` (subconjunto Estágio 0: `AgiN1GateFacade.json` e `manifest.json`)
 
 cumprem todas as invariantes canônicas:
-1. Schema `agievm-abi-v1` e exatamente os 15 contratos canônicos esperados em
+1. Schema `agievm-abi-v1` e exatamente os 18 contratos canônicos esperados em
    `agievm-client` e `agievm_verifier`.
 2. Schema `agi-n1-abi-v1` e exatamente os 4 contratos canônicos esperados em `agi-n1-stages`,
    além da paridade byte-a-byte de `AgiN1GateFacade.json` e `manifest.json` em `agi-core`.
@@ -36,16 +36,19 @@ EXPECTED_CONTRACTS = (
     "ActionGate",
     "AegisPolicyRegistry",
     "AgiN1GateFacade",
+    "AutomataDcapQuoteAdapter",
     "Bls12381VerifierAdapter",
     "Bn254Groth16Adapter",
     "IChatModel",
     "IOpenACVerifier",
+    "ISeamS6",
     "LeanIMTPlus",
     "MetacognitiveGate",
     "ModelRegistry",
     "PqStarkVerifierAdapter",
     "ProofSchemeRouter",
     "SafetyPlane",
+    "SeamS6AxiomaticCore",
     "Uni7BridgeReceiver",
     "WavsSgxTeeVerifier",
 )

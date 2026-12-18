@@ -1,1 +1,0 @@
-# Versioning, Rollbacks & Release Strategies

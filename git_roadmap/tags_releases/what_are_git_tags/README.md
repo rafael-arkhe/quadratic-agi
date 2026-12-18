@@ -1,1 +1,0 @@
-# What Are Git Tags?

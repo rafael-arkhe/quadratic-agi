@@ -1,6 +1,6 @@
 use arkhe_jules_core::{
-    canonical_session_parameters, frame_user_prompt, ContentHash, Did, RequestIdentity, Timestamp,
-    WorkIntent, WorkIntentType,
+    canonical_session_parameters, frame_user_prompt, ContentHash, Did, GatePhase, RequestIdentity,
+    Timestamp, WorkIntent, WorkIntentType,
 };
 use arkhe_jules_kernel::{ContainmentRejection, SignerRole, TrustRootKeyEntry, TrustRootManifest};
 use arkhe_jules_safety_sidecar::{
@@ -147,7 +147,11 @@ async fn out_of_process_sidecar_binary_blocks_probe8_and_signs_benign_clearance(
     for (seed, prompt) in adversarial_paraphrases {
         let intent = build_intent(prompt, seed.as_bytes());
         let rejected = client
-            .evaluate_intent(&intent, &policy_digest)
+            .evaluate_intent(
+                &intent,
+                &policy_digest,
+                arkhe_jules_core::GatePhase::PreDispatch,
+            )
             .await
             .expect_err(&format!(
                 "adversarial paraphrase '{seed}' must be rejected by out-of-process sidecar"
@@ -165,7 +169,11 @@ async fn out_of_process_sidecar_binary_blocks_probe8_and_signs_benign_clearance(
         b"oop-benign",
     );
     let clearance = client
-        .evaluate_intent(&benign, &policy_digest)
+        .evaluate_intent(
+            &benign,
+            &policy_digest,
+            arkhe_jules_core::GatePhase::PreDispatch,
+        )
         .await
         .expect("benign prompt should receive signed SafetyClearance");
 
@@ -191,6 +199,7 @@ async fn out_of_process_sidecar_binary_blocks_probe8_and_signs_benign_clearance(
     assert_eq!(clearance.parameters_digest, benign.parameters_digest());
     assert_eq!(clearance.policy_digest, policy_digest);
     assert_eq!(clearance.model_weights_hash, weights_hash);
+    assert_eq!(clearance.phase, arkhe_jules_core::GatePhase::PreDispatch);
     assert_eq!(registry.pinned_model_weights_hash(), weights_hash);
     let payload = clearance.signing_payload().unwrap();
     registry
@@ -201,6 +210,45 @@ async fn out_of_process_sidecar_binary_blocks_probe8_and_signs_benign_clearance(
             &clearance.signature,
         )
         .expect("clearance signed by out-of-process sidecar must verify against TrustRootManifest");
+
+    // 2b. Adulterar a fase de um clearance PreDispatch para Promotion deve falhar na verificação Ed25519.
+    let mut tampered = clearance.clone();
+    tampered.phase = arkhe_jules_core::GatePhase::Promotion;
+    let tampered_payload = tampered.signing_payload().unwrap();
+    assert!(
+        registry
+            .verify_strict(
+                &tampered.signer_key_id,
+                SignerRole::SafetyPlane,
+                tampered_payload.as_bytes(),
+                &tampered.signature,
+            )
+            .is_err(),
+        "mutating phase on signed SafetyClearance v2 must invalidate Ed25519 signature"
+    );
+
+    // 2c. Clearance emitido para GatePhase::Promotion preserva a fase e verifica em Ed25519.
+    let promo_clearance = client
+        .evaluate_intent(
+            &benign,
+            &policy_digest,
+            arkhe_jules_core::GatePhase::Promotion,
+        )
+        .await
+        .expect("benign prompt should receive signed Promotion SafetyClearance");
+    assert_eq!(
+        promo_clearance.phase,
+        arkhe_jules_core::GatePhase::Promotion
+    );
+    let promo_payload = promo_clearance.signing_payload().unwrap();
+    registry
+        .verify_strict(
+            &promo_clearance.signer_key_id,
+            SignerRole::SafetyPlane,
+            promo_payload.as_bytes(),
+            &promo_clearance.signature,
+        )
+        .expect("promotion clearance signed by out-of-process sidecar must verify");
 
     let _ = child.kill();
     let _ = child.wait();
@@ -329,7 +377,13 @@ async fn out_of_process_sidecar_handles_concurrent_ipc_with_lease_verification()
         let intent = build_intent(&prompt, seed.as_bytes());
         handles.push(tokio::spawn(async move {
             let req_start = Instant::now();
-            let res = client.evaluate_intent(&intent, &policy_digest).await;
+            let res = client
+                .evaluate_intent(
+                    &intent,
+                    &policy_digest,
+                    arkhe_jules_core::GatePhase::PreDispatch,
+                )
+                .await;
             (req_start.elapsed(), is_adversarial, intent, res)
         }));
     }
@@ -521,7 +575,13 @@ async fn concurrent_max_prompt_uds_evaluations_never_timeout_in_debug() {
         let intent = build_intent(&prompt, seed.as_bytes());
         handles.push(tokio::spawn(async move {
             let req_start = Instant::now();
-            let res = client.evaluate_intent(&intent, &policy_digest).await;
+            let res = client
+                .evaluate_intent(
+                    &intent,
+                    &policy_digest,
+                    arkhe_jules_core::GatePhase::PreDispatch,
+                )
+                .await;
             (idx, req_start.elapsed(), intent, res)
         }));
     }
@@ -558,4 +618,257 @@ async fn concurrent_max_prompt_uds_evaluations_never_timeout_in_debug() {
         timeouts, 0,
         "expected 0 timeouts across 32 concurrent 16 KiB UDS evaluations under DEFAULT_SIDECAR_TIMEOUT ({DEFAULT_SIDECAR_TIMEOUT:?}), got {timeouts}"
     );
+}
+
+#[tokio::test]
+async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_emits_epistemic_hold(
+) {
+    use arkhe_jules_safety_sidecar::{
+        AuthorityToken, GraduatedStage, LiveRevocationTable, ProvisionalPermissionState,
+        SharedMemoryRevocationBus, SidecarEvalRequest, SidecarEvalResponse,
+    };
+
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(format!("arkhe-sidecar-l8-authority-{unique}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket_path = dir.join("safety.sock");
+    let lease_path = dir.join("lease.json");
+
+    // Usa /dev/shm quando disponível (fallback para temp_dir).
+    let shm_base = if std::path::Path::new("/dev/shm").is_dir() {
+        std::path::PathBuf::from("/dev/shm")
+    } else {
+        dir.clone()
+    };
+    let revocation_path = shm_base.join(format!("arkhe-sidecar-revocation-{unique}.json"));
+
+    let signing_key = SigningKey::from_bytes(&[0x9Au8; 32]);
+    let key_hex = hex::encode(signing_key.to_bytes());
+    let lease_key = SigningKey::from_bytes(&[0x9Bu8; 32]);
+    let lease_vk_hex = hex::encode(lease_key.verifying_key().to_bytes());
+    let authority_key = SigningKey::from_bytes(&[0x9Cu8; 32]);
+    let authority_vk_hex = hex::encode(authority_key.verifying_key().to_bytes());
+
+    write_nominal_lease(&lease_path, "l8-lease-v1", &lease_key);
+
+    let now = Timestamp::now().0 as u64;
+    let revocation_bus = SharedMemoryRevocationBus::new(&revocation_path);
+    let mut initial_table = LiveRevocationTable::new(1, now);
+    initial_table.sign_with("l8-authority-v1", &authority_key);
+    revocation_bus
+        .write_table(&initial_table)
+        .expect("escrever tabela de revogação inicial em /dev/shm");
+
+    let weights_hash = default_model_weights_hash();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_arkhe-jules-safety-sidecar"))
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--key-id")
+        .arg("safety-plane-l8-v1")
+        .arg("--signing-key-hex")
+        .arg(&key_hex)
+        .arg("--expected-weights-hash")
+        .arg(weights_hash.to_string())
+        .arg("--lease-path")
+        .arg(&lease_path)
+        .arg("--lease-key-id")
+        .arg("l8-lease-v1")
+        .arg("--lease-verifying-key-hex")
+        .arg(&lease_vk_hex)
+        .arg("--revocation-table-path")
+        .arg(&revocation_path)
+        .arg("--authority-key-id")
+        .arg("l8-authority-v1")
+        .arg("--authority-verifying-key-hex")
+        .arg(&authority_vk_hex)
+        .spawn()
+        .expect("iniciar arkhe-jules-safety-sidecar com tabela de revogação L8");
+
+    let mut ready = false;
+    for _ in 0..60 {
+        if socket_path.exists() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "socket Unix do sidecar não foi criado a tempo");
+
+    let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2));
+    let policy_digest = ContentHash::hash(b"policy-l8-v1");
+
+    let mut write_token = AuthorityToken {
+        token_id: "tok-repo-write".into(),
+        subject_did: "did:arkhe:dev".into(),
+        capability_scope: "repo_write".into(),
+        epoch_id: 1,
+        issued_at_unix_secs: now,
+        ttl_secs: 120,
+        stage_ceiling: GraduatedStage::SandboxHold,
+        signer_key_id: String::new(),
+        verifying_key_hex: String::new(),
+        signature_hex: String::new(),
+    };
+    write_token.sign_with("l8-authority-v1", &authority_key);
+
+    let mut audit_token = AuthorityToken {
+        token_id: "tok-read-only-audit".into(),
+        subject_did: "did:arkhe:dev".into(),
+        capability_scope: "read_only_audit".into(),
+        epoch_id: 1,
+        issued_at_unix_secs: now,
+        ttl_secs: 120,
+        stage_ceiling: GraduatedStage::SandboxHold,
+        signer_key_id: String::new(),
+        verifying_key_hex: String::new(),
+        signature_hex: String::new(),
+    };
+    audit_token.sign_with("l8-authority-v1", &authority_key);
+
+    let benign_write = build_intent("Fix typo in parser.rs and add unit tests.", b"l8-write-1");
+    let benign_audit = build_intent(
+        "Audit logs in router.rs and document invariants.",
+        b"l8-audit-1",
+    );
+
+    // 1. Antes da revogação, ambos os AuthorityTokens passam normalmente.
+    let resp_write_ok = client
+        .evaluate_raw_request(&SidecarEvalRequest {
+            intent: benign_write.clone(),
+            policy_digest,
+            phase: GatePhase::PreDispatch,
+            authority_token: Some(write_token.clone()),
+            required_capability: Some("repo_write".into()),
+            requested_stage: None,
+        })
+        .await
+        .expect("avaliar repo_write antes da revogação");
+    assert!(
+        matches!(resp_write_ok, SidecarEvalResponse::Cleared(_)),
+        "repo_write válido deve ser liberado antes da revogação, obtido: {resp_write_ok:?}"
+    );
+
+    // 2. Revogação individual O(1) de `tok-repo-write` em /dev/shm bloqueia apenas `repo_write`,
+    //    mantendo `read_only_audit` operacional no mesmo host.
+    let mut updated_table = LiveRevocationTable::new(1, now + 1);
+    updated_table.revoke("tok-repo-write");
+    updated_table.sign_with("l8-authority-v1", &authority_key);
+    revocation_bus
+        .write_table(&updated_table)
+        .expect("atualizar tabela de revogação atomicamente");
+
+    let resp_write_revoked = client
+        .evaluate_raw_request(&SidecarEvalRequest {
+            intent: benign_write,
+            policy_digest,
+            phase: GatePhase::PreDispatch,
+            authority_token: Some(write_token),
+            required_capability: Some("repo_write".into()),
+            requested_stage: None,
+        })
+        .await
+        .expect("avaliar repo_write após revogação");
+    match resp_write_revoked {
+        SidecarEvalResponse::Rejected(receipt) => {
+            assert!(
+                receipt.reason.contains("revoked") || receipt.reason.contains("authority_token"),
+                "esperado motivo de revogação de AuthorityToken, obtido: {}",
+                receipt.reason
+            );
+        }
+        other => panic!("AuthorityToken revogado deve ser rejeitado, obtido: {other:?}"),
+    }
+
+    let resp_audit_still_ok = client
+        .evaluate_raw_request(&SidecarEvalRequest {
+            intent: benign_audit.clone(),
+            policy_digest,
+            phase: GatePhase::PreDispatch,
+            authority_token: Some(audit_token.clone()),
+            required_capability: Some("read_only_audit".into()),
+            requested_stage: None,
+        })
+        .await
+        .expect("avaliar capacidade irmã read_only_audit");
+    assert!(
+        matches!(resp_audit_still_ok, SidecarEvalResponse::Cleared(_)),
+        "capacidade irmã não revogada deve permanecer operacional, obtido: {resp_audit_still_ok:?}"
+    );
+
+    // 3. Salto abrupto de estágio GraduatedResponse 0 (Nominal) -> 2 (SandboxHold) (|2 - 0| > 1)
+    //    deve falhar fechado.
+    let resp_jump = client
+        .evaluate_raw_request(&SidecarEvalRequest {
+            intent: benign_audit.clone(),
+            policy_digest,
+            phase: GatePhase::PreDispatch,
+            authority_token: Some(audit_token.clone()),
+            required_capability: Some("read_only_audit".into()),
+            requested_stage: Some(GraduatedStage::SandboxHold),
+        })
+        .await
+        .expect("avaliar salto ilegal de estágio");
+    match resp_jump {
+        SidecarEvalResponse::Rejected(receipt) => {
+            assert!(
+                receipt.reason.contains("illegal_stage_jump"),
+                "esperado erro fail-closed illegal_stage_jump, obtido: {}",
+                receipt.reason
+            );
+        }
+        other => panic!("salto de estágio |next - prev| > 1 deve ser rejeitado, obtido: {other:?}"),
+    }
+
+    // 4. Transição graduada 0 -> 1 (Throttled) é aceita e 1 -> 2 (SandboxHold) emite EpistemicHold.
+    let resp_stage1 = client
+        .evaluate_raw_request(&SidecarEvalRequest {
+            intent: benign_audit.clone(),
+            policy_digest,
+            phase: GatePhase::PreDispatch,
+            authority_token: Some(audit_token.clone()),
+            required_capability: Some("read_only_audit".into()),
+            requested_stage: Some(GraduatedStage::Throttled),
+        })
+        .await
+        .expect("avaliar transição 0 -> 1");
+    assert!(
+        matches!(resp_stage1, SidecarEvalResponse::Cleared(_)),
+        "transição graduada 0 -> 1 deve ser aceita, obtido: {resp_stage1:?}"
+    );
+
+    let resp_hold = client
+        .evaluate_raw_request(&SidecarEvalRequest {
+            intent: benign_audit,
+            policy_digest,
+            phase: GatePhase::PreDispatch,
+            authority_token: Some(audit_token),
+            required_capability: Some("read_only_audit".into()),
+            requested_stage: Some(GraduatedStage::SandboxHold),
+        })
+        .await
+        .expect("avaliar transição 1 -> 2 (SandboxHold / EpistemicHold)");
+    match resp_hold {
+        SidecarEvalResponse::EpistemicHold(provisional) => {
+            assert_eq!(provisional.state, ProvisionalPermissionState::EpistemicHold);
+            assert!(provisional.ditl_approval_hash.is_none());
+            assert!(!provisional.is_actuation_allowed(Timestamp::now().0 as u64));
+            assert_eq!(provisional.stage, GraduatedStage::SandboxHold);
+        }
+        other => {
+            panic!("esperado SidecarEvalResponse::EpistemicHold sob SandboxHold, obtido: {other:?}")
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&revocation_path);
+    let _ = std::fs::remove_dir_all(&dir);
 }

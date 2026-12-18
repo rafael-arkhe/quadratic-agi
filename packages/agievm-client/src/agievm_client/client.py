@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from eth_abi import decode as abi_decode
 from web3 import Web3
 from web3.contract import Contract
 
@@ -13,6 +14,8 @@ from agievm_client.constants import (
     DEFAULT_POLICY_ID,
     ActionType,
     ReasonCodes,
+    SeamS6Verdict,
+    decode_reason_code,
 )
 from agievm_client.crypto import (
     compute_message_hash,
@@ -21,6 +24,7 @@ from agievm_client.crypto import (
     compute_typed_message_hash,
     sign_message_hash,
 )
+from agievm_client.errors import classify_rpc_exception
 
 
 def _to_hex(data: bytes) -> str:
@@ -48,6 +52,46 @@ class SafetyEvaluation:
 
     allowed: bool
     reason_code: bytes
+    reason_name: str | None = None
+    error_code: str | None = None
+    error_detail: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.reason_name is None and len(self.reason_code) == 32:
+            object.__setattr__(self, "reason_name", decode_reason_code(self.reason_code))
+
+
+@dataclass(frozen=True)
+class SeamS6Evaluation:
+    """Resultado de avaliação do `ISeamS6` (`(bool allowed, bytes32 reasonCode, bytes32 constitutionalRoot, bytes32 quorumDigest)`)."""
+
+    allowed: bool
+    reason_code: bytes
+    constitutional_root: bytes = b"\x00" * 32
+    quorum_digest: bytes = b"\x00" * 32
+    reason_name: str | None = None
+    error_code: str | None = None
+    error_detail: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.reason_name is None and len(self.reason_code) == 32:
+            object.__setattr__(self, "reason_name", decode_reason_code(self.reason_code))
+
+    @property
+    def verdict(self) -> SeamS6Verdict:
+        if self.allowed:
+            return SeamS6Verdict.ALLOW
+        if self.reason_code == ReasonCodes.WARDEN_HOLD:
+            return SeamS6Verdict.HOLD
+        return SeamS6Verdict.REJECT
+
+    @property
+    def is_allowed(self) -> bool:
+        return self.allowed
+
+    @property
+    def is_hold(self) -> bool:
+        return not self.allowed and self.reason_code == ReasonCodes.WARDEN_HOLD
 
 
 @dataclass(frozen=True)
@@ -238,11 +282,13 @@ class SafetyPlaneClient:
         proposal_hash: bytes,
         model_id: bytes,
         signer_key: bytes,
+        raise_on_rpc_error: bool = False,
     ) -> SafetyEvaluation:
         """Executa `SafetyPlane.evaluateAction(bytes32,bytes32,bytes32)` em modo fail-closed.
 
-        Retorna `SafetyEvaluation(False, ReasonCodes.REJECTED_INDETERMINATE)` se a dependência
-        estiver indisponível.
+        Por padrão retorna `SafetyEvaluation(False, ReasonCodes.REJECTED_INDETERMINATE, ...)` com
+        `error_code` e `error_detail` preenchidos quando ocorre falha RPC. Quando
+        `raise_on_rpc_error=True`, levanta `AgievmRpcError` / `AgievmContractError`.
         """
         try:
             allowed, reason_code = self.contract.functions.evaluateAction(
@@ -250,9 +296,106 @@ class SafetyPlaneClient:
                 model_id,
                 signer_key,
             ).call()
-        except Exception:
-            return SafetyEvaluation(allowed=False, reason_code=ReasonCodes.REJECTED_INDETERMINATE)
-        return SafetyEvaluation(allowed=bool(allowed), reason_code=bytes(reason_code))
+        except Exception as exc:
+            classified = classify_rpc_exception(exc, method="SafetyPlane.evaluateAction")
+            if raise_on_rpc_error:
+                raise classified from exc
+            return SafetyEvaluation(
+                allowed=False,
+                reason_code=ReasonCodes.REJECTED_INDETERMINATE,
+                reason_name=decode_reason_code(ReasonCodes.REJECTED_INDETERMINATE),
+                error_code=classified.error_code,
+                error_detail=classified.detail,
+            )
+        reason_bytes = bytes(reason_code)
+        return SafetyEvaluation(
+            allowed=bool(allowed),
+            reason_code=reason_bytes,
+            reason_name=decode_reason_code(reason_bytes),
+        )
+
+
+class SeamS6Client:
+    """Adaptador `web3.py` S1 para `ISeamS6` (Camada L7 constitucional e estado `HOLD`)."""
+
+    def __init__(self, w3: Web3, address: str) -> None:
+        self.w3 = w3
+        self.address = Web3.to_checksum_address(address)
+        self.contract: Contract = w3.eth.contract(
+            address=self.address,
+            abi=load_abi("ISeamS6"),
+        )
+
+    def encode_evaluate_seam_s6(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        signer_key: bytes,
+    ) -> str:
+        """Codifica calldata para `ISeamS6.evaluateSeamS6(bytes32,bytes32,bytes32)`."""
+        return str(
+            self.contract.encode_abi(
+                "evaluateSeamS6",
+                args=[proposal_hash, model_id, signer_key],
+            )
+        )
+
+    @staticmethod
+    def decode_seam_s6_evaluation(raw: bytes | str) -> SeamS6Evaluation:
+        """Decodifica retorno ABI `SeamS6Evaluation(bool allowed, bytes32 reasonCode, bytes32 constitutionalRoot, bytes32 quorumDigest)`."""
+        data = _from_hex(raw)
+        allowed, reason_code, constitutional_root, quorum_digest = abi_decode(
+            ["bool", "bytes32", "bytes32", "bytes32"],
+            data,
+        )
+        return SeamS6Evaluation(
+            allowed=bool(allowed),
+            reason_code=bytes(reason_code),
+            constitutional_root=bytes(constitutional_root),
+            quorum_digest=bytes(quorum_digest),
+        )
+
+    def evaluate_seam_s6(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        signer_key: bytes,
+        raise_on_rpc_error: bool = False,
+    ) -> SeamS6Evaluation:
+        """Invoca `ISeamS6.evaluateSeamS6` em modo fail-closed (`REJECTED_SEAM_S6_UNAVAILABLE` em falha RPC)."""
+        try:
+            allowed, reason_code, constitutional_root, quorum_digest = (
+                self.contract.functions.evaluateSeamS6(
+                    proposal_hash,
+                    model_id,
+                    signer_key,
+                ).call()
+            )
+        except Exception as exc:
+            classified = classify_rpc_exception(exc, method="ISeamS6.evaluateSeamS6")
+            if raise_on_rpc_error:
+                raise classified from exc
+            return SeamS6Evaluation(
+                allowed=False,
+                reason_code=ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE,
+                reason_name=decode_reason_code(ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE),
+                error_code=classified.error_code,
+                error_detail=classified.detail,
+            )
+        reason_bytes = bytes(reason_code)
+        return SeamS6Evaluation(
+            allowed=bool(allowed),
+            reason_code=reason_bytes,
+            constitutional_root=bytes(constitutional_root),
+            quorum_digest=bytes(quorum_digest),
+            reason_name=decode_reason_code(reason_bytes),
+        )
+
+    def constitutional_root(self) -> bytes:
+        """Retorna a raiz constitucional imutável ancorada em `ISeamS6.constitutionalRoot()`."""
+        return bytes(self.contract.functions.constitutionalRoot().call())
 
 
 class ActionGateClient:
@@ -278,6 +421,7 @@ class ActionGateClient:
         gate_version: bytes = DEFAULT_GATE_VERSION,
         policy_id: bytes = DEFAULT_POLICY_ID,
         safety_plane_address: str | None = None,
+        seam_s6_address: str | None = None,
     ) -> None:
         self.w3 = w3
         self.gate_address = Web3.to_checksum_address(gate_address)
@@ -292,6 +436,9 @@ class ActionGateClient:
             SafetyPlaneClient(w3, safety_plane_address)
             if safety_plane_address is not None
             else None
+        )
+        self.seam_s6: SeamS6Client | None = (
+            SeamS6Client(w3, seam_s6_address) if seam_s6_address is not None else None
         )
 
     @property
@@ -313,16 +460,63 @@ class ActionGateClient:
         proposal_hash: bytes,
         model_id: bytes,
         signer_key: bytes,
+        raise_on_rpc_error: bool = False,
     ) -> SafetyEvaluation:
         """Invoca `SafetyPlane.evaluateAction(bytes32,bytes32,bytes32)` com fail-closed."""
         try:
             plane = self.resolve_safety_plane()
-        except Exception:
-            return SafetyEvaluation(allowed=False, reason_code=ReasonCodes.REJECTED_INDETERMINATE)
+        except Exception as exc:
+            classified = classify_rpc_exception(exc, method="ActionGate.safetyPlane")
+            if raise_on_rpc_error:
+                raise classified from exc
+            return SafetyEvaluation(
+                allowed=False,
+                reason_code=ReasonCodes.REJECTED_INDETERMINATE,
+                reason_name=decode_reason_code(ReasonCodes.REJECTED_INDETERMINATE),
+                error_code=classified.error_code,
+                error_detail=classified.detail,
+            )
         return plane.evaluate_action(
             proposal_hash=proposal_hash,
             model_id=model_id,
             signer_key=signer_key,
+            raise_on_rpc_error=raise_on_rpc_error,
+        )
+
+    def resolve_seam_s6(self) -> SeamS6Client:
+        """Retorna o `SeamS6Client` configurado ou resolve `ActionGate.seamS6()`."""
+        if self.seam_s6 is None:
+            addr = str(self.contract.functions.seamS6().call())
+            self.seam_s6 = SeamS6Client(self.w3, addr)
+        return self.seam_s6
+
+    def evaluate_seam_s6(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        signer_key: bytes,
+        raise_on_rpc_error: bool = False,
+    ) -> SeamS6Evaluation:
+        """Invoca `ISeamS6.evaluateSeamS6` com fail-closed (`REJECTED_SEAM_S6_UNAVAILABLE`)."""
+        try:
+            s6 = self.resolve_seam_s6()
+        except Exception as exc:
+            classified = classify_rpc_exception(exc, method="ActionGate.seamS6")
+            if raise_on_rpc_error:
+                raise classified from exc
+            return SeamS6Evaluation(
+                allowed=False,
+                reason_code=ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE,
+                reason_name=decode_reason_code(ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE),
+                error_code=classified.error_code,
+                error_detail=classified.detail,
+            )
+        return s6.evaluate_seam_s6(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            signer_key=signer_key,
+            raise_on_rpc_error=raise_on_rpc_error,
         )
 
     def compute_message_hash_local(

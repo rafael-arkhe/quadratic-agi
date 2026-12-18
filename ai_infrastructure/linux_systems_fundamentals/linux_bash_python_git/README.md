@@ -1,1 +1,0 @@
-# Linux, Bash, Python & Git
