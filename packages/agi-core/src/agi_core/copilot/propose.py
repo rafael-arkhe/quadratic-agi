@@ -21,8 +21,12 @@ from agi_core.copilot.schemas import (
     REASON_APPROVED,
     REASON_REJECTED_COMPLIANCE_VIOLATION,
     REASON_REJECTED_INDETERMINATE,
+    REASON_REJECTED_INVALID_SIGNATURE,
+    REASON_REJECTED_REPLAY_NONCE,
     REASON_REJECTED_SAFETY_PLANE,
     REASON_REJECTED_SAFETY_VETO,
+    REASON_REJECTED_UNAUTHORIZED_SIGNER,
+    REASON_REJECTED_UNSUPPORTED_SIGNATURE_SCHEME,
     REASON_SAFETY_VETO,
     ZERO_ADDRESS,
     ZERO_BYTES32,
@@ -423,8 +427,12 @@ def encode_compute_signing_digest_calldata(
     nonce: int | None = None,
 ) -> str:
     """Codifica calldata de `computeSigningDigest(Proposal,ComplianceContext)`."""
-    _ = compliance
-    body = encode_tuple([(True, encode_proposal_tuple(proposal, nonce=nonce))])
+    body = encode_tuple(
+        [
+            (True, encode_proposal_tuple(proposal, nonce=nonce)),
+            *encode_compliance_context_fields(compliance),
+        ]
+    )
     return "0x" + (selector + body).hex()
 
 
@@ -657,6 +665,7 @@ class ActionGateCopilotClient:
             pinned_model_id=ZERO_BYTES32,
             proposal_hash=proposal.proposal_hash,
             model_id=proposal.model_id,
+            signature_valid=False,
         )
 
     def _resolve_next_nonce(self, proposal: N1Proposal) -> int:
@@ -692,9 +701,13 @@ class ActionGateCopilotClient:
             chain_id = int(chain_id_hex, 16) if isinstance(chain_id_hex, str) else int(chain_id_hex)
 
             effective_nonce = self._resolve_next_nonce(proposal)
+            effective_compliance = (
+                compliance if compliance is not None else build_default_compliance_context(proposal)
+            )
 
             digest_calldata = encode_compute_signing_digest_calldata(
                 proposal,
+                effective_compliance,
                 self._compute_digest_selector,
                 nonce=effective_nonce,
             )
@@ -713,11 +726,6 @@ class ActionGateCopilotClient:
             signature_hex = "0x" + signature.hex()
 
             if use_compliance_endpoint or compliance is not None:
-                effective_compliance = (
-                    compliance
-                    if compliance is not None
-                    else build_default_compliance_context(proposal)
-                )
                 eval_calldata = encode_evaluate_proposal_with_compliance_calldata(
                     proposal,
                     effective_compliance,
@@ -810,6 +818,13 @@ class ActionGateCopilotClient:
                 and decision_code == REASON_APPROVED
                 and safety_decision.approved
             )
+            signature_valid = decision_code not in {
+                REASON_REJECTED_INVALID_SIGNATURE,
+                REASON_REJECTED_UNAUTHORIZED_SIGNER,
+                REASON_REJECTED_REPLAY_NONCE,
+                REASON_REJECTED_UNSUPPORTED_SIGNATURE_SCHEME,
+                REASON_REJECTED_INDETERMINATE,
+            }
 
             return OnChainReceipt(
                 approved=approved,
@@ -839,6 +854,7 @@ class ActionGateCopilotClient:
                 pinned_model_id=decoded["pinned_model_id"],
                 proposal_hash=decoded["proposal_hash"],
                 model_id=decoded["model_id"],
+                signature_valid=signature_valid,
             )
         except Exception:
             return self._fail_closed_indeterminate_receipt(proposal, chain_id=chain_id)
