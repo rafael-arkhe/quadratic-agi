@@ -14,23 +14,13 @@
         },
         {
           "internalType": "uint32",
-          "name": "traceLength_",
+          "name": "minSecurityBits_",
           "type": "uint32"
         },
         {
-          "internalType": "uint32",
-          "name": "blowupFactor_",
-          "type": "uint32"
-        },
-        {
-          "internalType": "uint8",
-          "name": "minFriLayers_",
-          "type": "uint8"
-        },
-        {
-          "internalType": "uint8",
-          "name": "minQueries_",
-          "type": "uint8"
+          "internalType": "address",
+          "name": "externalVerifier_",
+          "type": "address"
         }
       ],
       "stateMutability": "nonpayable",
@@ -39,6 +29,19 @@
     {
       "inputs": [],
       "name": "MIN_SECURITY_BITS",
+      "outputs": [
+        {
+          "internalType": "uint32",
+          "name": "",
+          "type": "uint32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "MIN_WINTERFELL_ENVELOPE_BYTES",
       "outputs": [
         {
           "internalType": "uint256",
@@ -57,148 +60,6 @@
           "internalType": "bytes32",
           "name": "",
           "type": "bytes32"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "STARK_P",
-      "outputs": [
-        {
-          "internalType": "uint256",
-          "name": "",
-          "type": "uint256"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "blowupFactor",
-      "outputs": [
-        {
-          "internalType": "uint32",
-          "name": "",
-          "type": "uint32"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bytes",
-          "name": "proofEnvelope",
-          "type": "bytes"
-        }
-      ],
-      "name": "decodeStarkProof",
-      "outputs": [
-        {
-          "components": [
-            {
-              "internalType": "bytes32",
-              "name": "imageId",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "uint256",
-              "name": "finalState",
-              "type": "uint256"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "traceRoot",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "compRoot",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "uint256",
-              "name": "oodTraceZ",
-              "type": "uint256"
-            },
-            {
-              "internalType": "uint256",
-              "name": "oodTraceGz",
-              "type": "uint256"
-            },
-            {
-              "internalType": "uint256",
-              "name": "oodCompZ",
-              "type": "uint256"
-            },
-            {
-              "internalType": "bytes32[]",
-              "name": "friRoots",
-              "type": "bytes32[]"
-            },
-            {
-              "internalType": "uint256[]",
-              "name": "finalPoly",
-              "type": "uint256[]"
-            },
-            {
-              "components": [
-                {
-                  "internalType": "uint256",
-                  "name": "traceVal",
-                  "type": "uint256"
-                },
-                {
-                  "internalType": "bytes32[]",
-                  "name": "traceBranch",
-                  "type": "bytes32[]"
-                },
-                {
-                  "internalType": "uint256",
-                  "name": "compVal",
-                  "type": "uint256"
-                },
-                {
-                  "internalType": "bytes32[]",
-                  "name": "compBranch",
-                  "type": "bytes32[]"
-                },
-                {
-                  "internalType": "uint256[]",
-                  "name": "friSiblingVals",
-                  "type": "uint256[]"
-                },
-                {
-                  "internalType": "bytes32[][]",
-                  "name": "friBranches",
-                  "type": "bytes32[][]"
-                }
-              ],
-              "internalType": "struct PqStarkVerifierAdapter.QueryOpening[]",
-              "name": "queries",
-              "type": "tuple[]"
-            }
-          ],
-          "internalType": "struct PqStarkVerifierAdapter.StarkProof",
-          "name": "",
-          "type": "tuple"
-        }
-      ],
-      "stateMutability": "pure",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "domainGenerator",
-      "outputs": [
-        {
-          "internalType": "uint256",
-          "name": "",
-          "type": "uint256"
         }
       ],
       "stateMutability": "view",
@@ -232,57 +93,12 @@
     },
     {
       "inputs": [],
-      "name": "lastStepPoint",
+      "name": "minSecurityBits",
       "outputs": [
         {
-          "internalType": "uint256",
+          "internalType": "uint32",
           "name": "",
-          "type": "uint256"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "uint256",
-          "name": "numLayers",
-          "type": "uint256"
-        }
-      ],
-      "name": "maxFinalPolyLength",
-      "outputs": [
-        {
-          "internalType": "uint256",
-          "name": "",
-          "type": "uint256"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "minFriLayers",
-      "outputs": [
-        {
-          "internalType": "uint8",
-          "name": "",
-          "type": "uint8"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "minQueries",
-      "outputs": [
-        {
-          "internalType": "uint8",
-          "name": "",
-          "type": "uint8"
+          "type": "uint32"
         }
       ],
       "stateMutability": "view",
@@ -312,32 +128,6 @@
       "name": "setExternalVerifier",
       "outputs": [],
       "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "traceGenerator",
-      "outputs": [
-        {
-          "internalType": "uint256",
-          "name": "",
-          "type": "uint256"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "traceLength",
-      "outputs": [
-        {
-          "internalType": "uint32",
-          "name": "",
-          "type": "uint32"
-        }
-      ],
-      "stateMutability": "view",
       "type": "function"
     },
     {
@@ -404,7 +194,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "4f2972637545352d3bf6da1ca282369eb81377a2d086ed2c614dc9012aa511d9",
+  "abi_sha256": "1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7",
   "contract": "PqStarkVerifierAdapter",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

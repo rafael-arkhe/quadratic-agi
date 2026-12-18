@@ -1644,7 +1644,7 @@ impl FileJournal {
         )
     }
 
-    pub fn list_reconcilable(&self) -> Result<Vec<JournalEntry>, JournalError> {
+    pub fn list_reconcilable(&self, limit: usize) -> Result<Vec<JournalEntry>, JournalError> {
         self.with_locked_read(|map| {
             let mut entries: Vec<JournalEntry> = map
                 .iter()
@@ -1676,6 +1676,7 @@ impl FileJournal {
                 })
                 .collect();
             entries.sort_by_key(|e| e.operation_id.to_hex());
+            entries.truncate(limit);
             entries
         })
     }
@@ -2767,7 +2768,7 @@ mod tests {
         // Reopen journal from disk to confirm request_payload and session_name persisted.
         drop(journal);
         let journal = FileJournal::open(&path).unwrap();
-        let reconcilable = journal.list_reconcilable().unwrap();
+        let reconcilable = journal.list_reconcilable(usize::MAX).unwrap();
         assert_eq!(reconcilable.len(), 4);
         assert!(reconcilable
             .iter()

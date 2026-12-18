@@ -1,0 +1,663 @@
+{
+  "schema_version": 1,
+  "conformance_schema": "arkhe.cognition.acal.conformance.v1",
+  "domain": "acal_conformance",
+  "manifest_id": "acal_conformance_v1",
+  "version": "1.0.0",
+  "generator": "cognition/conformance/acal_vectors.v1.json",
+  "description": "Manifesto canônico cross-language (Rust/Python) de vetores dourados ACAL cobrindo disciplina epistemológica τ, matriz fail-closed AcalProvenance::validate_tau, parâmetros BaselineCalibrationConfig (n >= 20, Welch p < 0.05) e vereditos de ablação.",
+  "constants": {
+    "acal_ipc_schema_version": "acal-ipc/v2",
+    "min_baseline_seeds": 20,
+    "canonical_baseline_seeds": 32,
+    "noise_threshold": 0.177479194022,
+    "noise_threshold_tau_status": "DERIVADO",
+    "max_p_value": 0.05,
+    "canonical_tau_labels": [
+      "CONFIRMADO",
+      "REPORTADO",
+      "DERIVADO",
+      "HIPÓTESE",
+      "NÃO ENCONTRADO"
+    ],
+    "in_memory_allowed_tau_labels": [
+      "DERIVADO",
+      "HIPÓTESE"
+    ]
+  },
+  "vectors": [
+    {
+      "id": "ACAL-TAU-001",
+      "kind": "tau_label",
+      "description": "Rótulo τ canônico CONFIRMADO aceito em roundtrip JSON.",
+      "input": {
+        "raw_label": "CONFIRMADO"
+      },
+      "expected_output": {
+        "valid": true,
+        "canonical_label": "CONFIRMADO",
+        "utf8_hex": "434f4e4649524d41444f"
+      }
+    },
+    {
+      "id": "ACAL-TAU-002",
+      "kind": "tau_label",
+      "description": "Rótulo τ canônico REPORTADO aceito em roundtrip JSON.",
+      "input": {
+        "raw_label": "REPORTADO"
+      },
+      "expected_output": {
+        "valid": true,
+        "canonical_label": "REPORTADO",
+        "utf8_hex": "5245504f525441444f"
+      }
+    },
+    {
+      "id": "ACAL-TAU-003",
+      "kind": "tau_label",
+      "description": "Rótulo τ canônico DERIVADO aceito em roundtrip JSON.",
+      "input": {
+        "raw_label": "DERIVADO"
+      },
+      "expected_output": {
+        "valid": true,
+        "canonical_label": "DERIVADO",
+        "utf8_hex": "444552495641444f"
+      }
+    },
+    {
+      "id": "ACAL-TAU-004",
+      "kind": "tau_label",
+      "description": "Rótulo τ canônico HIPÓTESE em UTF-8 NFC (U+00D3 = 0xC3 0x93) aceito.",
+      "input": {
+        "raw_label": "HIPÓTESE"
+      },
+      "expected_output": {
+        "valid": true,
+        "canonical_label": "HIPÓTESE",
+        "utf8_hex": "484950c39354455345"
+      }
+    },
+    {
+      "id": "ACAL-TAU-005",
+      "kind": "tau_label",
+      "description": "Rótulo τ canônico NÃO ENCONTRADO em UTF-8 NFC (U+00C3 = 0xC3 0x83) aceito.",
+      "input": {
+        "raw_label": "NÃO ENCONTRADO"
+      },
+      "expected_output": {
+        "valid": true,
+        "canonical_label": "NÃO ENCONTRADO",
+        "utf8_hex": "4ec3834f20454e434f4e545241444f"
+      }
+    },
+    {
+      "id": "ACAL-TAU-006",
+      "kind": "tau_label",
+      "description": "Variante ASCII sem acento HIPOTESE rejeitada fail-closed.",
+      "input": {
+        "raw_label": "HIPOTESE"
+      },
+      "expected_output": {
+        "valid": false,
+        "error_code": "invalid_tau_label"
+      }
+    },
+    {
+      "id": "ACAL-TAU-007",
+      "kind": "tau_label",
+      "description": "Variante ASCII sem til NAO ENCONTRADO rejeitada fail-closed.",
+      "input": {
+        "raw_label": "NAO ENCONTRADO"
+      },
+      "expected_output": {
+        "valid": false,
+        "error_code": "invalid_tau_label"
+      }
+    },
+    {
+      "id": "ACAL-TAU-008",
+      "kind": "tau_label",
+      "description": "Variante UTF-8 NFD decomposta de HIPÓTESE (O + U+0301) rejeitada fail-closed.",
+      "input": {
+        "raw_label": "HIPO\u0301TESE"
+      },
+      "expected_output": {
+        "valid": false,
+        "error_code": "invalid_tau_label"
+      }
+    },
+    {
+      "id": "ACAL-TAU-009",
+      "kind": "tau_label",
+      "description": "Variante UTF-8 NFD decomposta de NÃO ENCONTRADO (A + U+0303) rejeitada fail-closed.",
+      "input": {
+        "raw_label": "NA\u0303O ENCONTRADO"
+      },
+      "expected_output": {
+        "valid": false,
+        "error_code": "invalid_tau_label"
+      }
+    },
+    {
+      "id": "ACAL-TAU-010",
+      "kind": "tau_label",
+      "description": "Rótulo em minúsculas ou vazio rejeitado fail-closed.",
+      "input": {
+        "raw_label": "confirmado"
+      },
+      "expected_output": {
+        "valid": false,
+        "error_code": "invalid_tau_label"
+      }
+    },
+    {
+      "id": "ACAL-PROV-001",
+      "kind": "provenance_tau_matrix",
+      "description": "in_memory_simulation + DERIVADO permitido em acal-ipc/v2.",
+      "input": {
+        "schema_version": "acal-ipc/v2",
+        "provenance": "in_memory_simulation",
+        "attestation_digest": null,
+        "tau_status": "DERIVADO"
+      },
+      "expected_output": {
+        "valid": true
+      }
+    },
+    {
+      "id": "ACAL-PROV-002",
+      "kind": "provenance_tau_matrix",
+      "description": "in_memory_simulation + HIPÓTESE permitido em acal-ipc/v2.",
+      "input": {
+        "schema_version": "acal-ipc/v2",
+        "provenance": "in_memory_simulation",
+        "attestation_digest": null,
+        "tau_status": "HIPÓTESE"
+      },
+      "expected_output": {
+        "valid": true
+      }
+    },
+    {
+      "id": "ACAL-PROV-003",
+      "kind": "provenance_tau_matrix",
+      "description": "in_memory_simulation + CONFIRMADO rejeitado fail-closed.",
+      "input": {
+        "schema_version": "acal-ipc/v2",
+        "provenance": "in_memory_simulation",
+        "attestation_digest": null,
+        "tau_status": "CONFIRMADO"
+      },
+      "expected_output": {
+        "valid": false,
+        "error_code": "invalid_provenance_tau"
+      }
+    },
+    {
+      "id": "ACAL-PROV-004",
+      "kind": "provenance_tau_matrix",
+      "description": "in_memory_simulation + REPORTADO rejeitado fail-closed.",
+      "input": {
+        "schema_version": "acal-ipc/v2",
+        "provenance": "in_memory_simulation",
+        "attestation_digest": null,
+        "tau_status": "REPORTADO"
+      },
+      "expected_output": {
+        "valid": false,
+        "error_code": "invalid_provenance_tau"
+      }
+    },
+    {
+      "id": "ACAL-PROV-005",
+      "kind": "provenance_tau_matrix",
+      "description": "in_memory_simulation + NÃO ENCONTRADO rejeitado fail-closed.",
+      "input": {
+        "schema_version": "acal-ipc/v2",
+        "provenance": "in_memory_simulation",
+        "attestation_digest": null,
+        "tau_status": "NÃO ENCONTRADO"
+      },
+      "expected_output": {
+        "valid": false,
+        "error_code": "invalid_provenance_tau"
+      }
+    },
+    {
+      "id": "ACAL-PROV-006",
+      "kind": "provenance_tau_matrix",
+      "description": "hardware_attested com attestation_digest não vazio + CONFIRMADO aceito.",
+      "input": {
+        "schema_version": "acal-ipc/v2",
+        "provenance": "hardware_attested",
+        "attestation_digest": "sha256:abcdef0123456789",
+        "tau_status": "CONFIRMADO"
+      },
+      "expected_output": {
+        "valid": true
+      }
+    },
+    {
+      "id": "ACAL-PROV-007",
+      "kind": "provenance_tau_matrix",
+      "description": "hardware_attested com attestation_digest não vazio + DERIVADO aceito.",
+      "input": {
+        "schema_version": "acal-ipc/v2",
+        "provenance": "hardware_attested",
+        "attestation_digest": "sha256:0123456789abcdef",
+        "tau_status": "DERIVADO"
+      },
+      "expected_output": {
+        "valid": true
+      }
+    },
+    {
+      "id": "ACAL-PROV-008",
+      "kind": "provenance_tau_matrix",
+      "description": "hardware_attested com attestation_digest vazio + CONFIRMADO rejeitado fail-closed.",
+      "input": {
+        "schema_version": "acal-ipc/v2",
+        "provenance": "hardware_attested",
+        "attestation_digest": "",
+        "tau_status": "CONFIRMADO"
+      },
+      "expected_output": {
+        "valid": false,
+        "error_code": "invalid_provenance_tau"
+      }
+    },
+    {
+      "id": "ACAL-PROV-009",
+      "kind": "provenance_tau_matrix",
+      "description": "hardware_attested com attestation_digest apenas espaços + CONFIRMADO rejeitado fail-closed.",
+      "input": {
+        "schema_version": "acal-ipc/v2",
+        "provenance": "hardware_attested",
+        "attestation_digest": "   ",
+        "tau_status": "CONFIRMADO"
+      },
+      "expected_output": {
+        "valid": false,
+        "error_code": "invalid_provenance_tau"
+      }
+    },
+    {
+      "id": "ACAL-PROV-010",
+      "kind": "provenance_tau_matrix",
+      "description": "hardware_attested com attestation_digest vazio + DERIVADO rejeitado fail-closed.",
+      "input": {
+        "schema_version": "acal-ipc/v2",
+        "provenance": "hardware_attested",
+        "attestation_digest": "",
+        "tau_status": "DERIVADO"
+      },
+      "expected_output": {
+        "valid": false,
+        "error_code": "invalid_provenance_tau"
+      }
+    },
+    {
+      "id": "ACAL-PROV-011",
+      "kind": "provenance_tau_matrix",
+      "description": "Esquema legado acal-ipc/v1 rejeitado fail-closed mesmo com in_memory_simulation + DERIVADO.",
+      "input": {
+        "schema_version": "acal-ipc/v1",
+        "provenance": "in_memory_simulation",
+        "attestation_digest": null,
+        "tau_status": "DERIVADO"
+      },
+      "expected_output": {
+        "valid": false,
+        "error_code": "invalid_schema_version"
+      }
+    },
+    {
+      "id": "ACAL-CAL-001",
+      "kind": "baseline_calibration_config",
+      "description": "BaselineCalibrationConfig::canonical() (n = 32 >= 20, alpha = 0.05) aceito.",
+      "input": {
+        "seed_count": 32,
+        "initial_seed": 1,
+        "nominal_noise": 0.1,
+        "perturbation_half_width": 0.02,
+        "salience_bps": 8500,
+        "criteria": {
+          "min_seeds": 20,
+          "max_p_value": 0.05,
+          "require_non_overlapping_margin": true
+        }
+      },
+      "expected_output": {
+        "valid": true
+      }
+    },
+    {
+      "id": "ACAL-CAL-002",
+      "kind": "baseline_calibration_config",
+      "description": "Fronteira exata n = 20 = MIN_BASELINE_SEEDS aceita.",
+      "input": {
+        "seed_count": 20,
+        "initial_seed": 1,
+        "nominal_noise": 0.1,
+        "perturbation_half_width": 0.02,
+        "salience_bps": 8500,
+        "criteria": {
+          "min_seeds": 20,
+          "max_p_value": 0.05,
+          "require_non_overlapping_margin": true
+        }
+      },
+      "expected_output": {
+        "valid": true
+      }
+    },
+    {
+      "id": "ACAL-CAL-003",
+      "kind": "baseline_calibration_config",
+      "description": "n = 19 < MIN_BASELINE_SEEDS rejeitado fail-closed.",
+      "input": {
+        "seed_count": 19,
+        "initial_seed": 1,
+        "nominal_noise": 0.1,
+        "perturbation_half_width": 0.02,
+        "salience_bps": 8500,
+        "criteria": {
+          "min_seeds": 20,
+          "max_p_value": 0.05,
+          "require_non_overlapping_margin": true
+        }
+      },
+      "expected_output": {
+        "valid": false,
+        "error_code": "insufficient_seeds"
+      }
+    },
+    {
+      "id": "ACAL-CAL-004",
+      "kind": "baseline_calibration_config",
+      "description": "Tentativa de reduzir criteria.min_seeds abaixo de 20 (n = 15, min_seeds = 10) rejeitada fail-closed.",
+      "input": {
+        "seed_count": 15,
+        "initial_seed": 1,
+        "nominal_noise": 0.1,
+        "perturbation_half_width": 0.02,
+        "salience_bps": 8500,
+        "criteria": {
+          "min_seeds": 10,
+          "max_p_value": 0.05,
+          "require_non_overlapping_margin": true
+        }
+      },
+      "expected_output": {
+        "valid": false,
+        "error_code": "insufficient_seeds"
+      }
+    },
+    {
+      "id": "ACAL-CAL-005",
+      "kind": "baseline_calibration_config",
+      "description": "criteria.max_p_value fora de (0.0, 1.0) (valor 1.0) rejeitado fail-closed.",
+      "input": {
+        "seed_count": 32,
+        "initial_seed": 1,
+        "nominal_noise": 0.1,
+        "perturbation_half_width": 0.02,
+        "salience_bps": 8500,
+        "criteria": {
+          "min_seeds": 20,
+          "max_p_value": 1.0,
+          "require_non_overlapping_margin": true
+        }
+      },
+      "expected_output": {
+        "valid": false,
+        "error_code": "invalid_config"
+      }
+    },
+    {
+      "id": "ACAL-CAL-006",
+      "kind": "baseline_calibration_config",
+      "description": "perturbation_half_width >= nominal_noise rejeitado fail-closed.",
+      "input": {
+        "seed_count": 32,
+        "initial_seed": 1,
+        "nominal_noise": 0.1,
+        "perturbation_half_width": 0.1,
+        "salience_bps": 8500,
+        "criteria": {
+          "min_seeds": 20,
+          "max_p_value": 0.05,
+          "require_non_overlapping_margin": true
+        }
+      },
+      "expected_output": {
+        "valid": false,
+        "error_code": "invalid_config"
+      }
+    },
+    {
+      "id": "ACAL-CAL-007",
+      "kind": "baseline_calibration_config",
+      "description": "salience_bps > 10000 rejeitado fail-closed.",
+      "input": {
+        "seed_count": 32,
+        "initial_seed": 1,
+        "nominal_noise": 0.1,
+        "perturbation_half_width": 0.02,
+        "salience_bps": 10001,
+        "criteria": {
+          "min_seeds": 20,
+          "max_p_value": 0.05,
+          "require_non_overlapping_margin": true
+        }
+      },
+      "expected_output": {
+        "valid": false,
+        "error_code": "invalid_config"
+      }
+    },
+    {
+      "id": "ACAL-ABL-001",
+      "kind": "ablation_verdict",
+      "description": "Ablação GWT+HOT (lesion_metacognition) com n = 20, Welch p < 0.05 e margem não-sobreposta positiva aceita como DERIVADO.",
+      "input": {
+        "protocol": "gwt_hot_metacognition",
+        "direction": "lesioned_gt_coupled",
+        "provenance": "in_memory_simulation",
+        "criteria": {
+          "min_seeds": 20,
+          "max_p_value": 0.05,
+          "require_non_overlapping_margin": true
+        },
+        "coupled_samples": [
+          0.045, 0.0455, 0.046, 0.0465, 0.047,
+          0.0475, 0.048, 0.0485, 0.049, 0.0495,
+          0.05, 0.0505, 0.051, 0.0515, 0.052,
+          0.0525, 0.053, 0.0535, 0.054, 0.0545
+        ],
+        "lesioned_samples": [
+          0.28, 0.282, 0.284, 0.286, 0.288,
+          0.29, 0.292, 0.294, 0.296, 0.298,
+          0.3, 0.302, 0.304, 0.306, 0.308,
+          0.31, 0.312, 0.314, 0.316, 0.318
+        ]
+      },
+      "expected_output": {
+        "verdict": "accepted",
+        "falsification_passed": true,
+        "tau_status": "DERIVADO",
+        "welch_t_statistic": 91.39484015371262,
+        "welch_df": 21.365758754863812,
+        "p_value_upper_bound": 0.00001,
+        "non_overlapping_margin": 0.2255,
+        "derived_threshold": 0.174375
+      }
+    },
+    {
+      "id": "ACAL-ABL-002",
+      "kind": "ablation_verdict",
+      "description": "Amostra com n = 19 < 20 rejeitada fail-closed mesmo com separação ampla.",
+      "input": {
+        "protocol": "gwt_hot_metacognition",
+        "direction": "lesioned_gt_coupled",
+        "provenance": "in_memory_simulation",
+        "criteria": {
+          "min_seeds": 20,
+          "max_p_value": 0.05,
+          "require_non_overlapping_margin": true
+        },
+        "coupled_samples": [
+          0.045, 0.0455, 0.046, 0.0465, 0.047,
+          0.0475, 0.048, 0.0485, 0.049, 0.0495,
+          0.05, 0.0505, 0.051, 0.0515, 0.052,
+          0.0525, 0.053, 0.0535, 0.054
+        ],
+        "lesioned_samples": [
+          0.28, 0.282, 0.284, 0.286, 0.288,
+          0.29, 0.292, 0.294, 0.296, 0.298,
+          0.3, 0.302, 0.304, 0.306, 0.308,
+          0.31, 0.312, 0.314, 0.316
+        ]
+      },
+      "expected_output": {
+        "verdict": "rejected",
+        "falsification_passed": false,
+        "error_code": "insufficient_seeds"
+      }
+    },
+    {
+      "id": "ACAL-ABL-003",
+      "kind": "ablation_verdict",
+      "description": "Separação estatística fraca com Welch p >= 0.05 (t = 0.8718, p_upper = 1.0) rejeitada fail-closed.",
+      "input": {
+        "protocol": "gwt_hot_metacognition",
+        "direction": "lesioned_gt_coupled",
+        "provenance": "in_memory_simulation",
+        "criteria": {
+          "min_seeds": 20,
+          "max_p_value": 0.05,
+          "require_non_overlapping_margin": true
+        },
+        "coupled_samples": [
+          0.1, 0.105, 0.11, 0.115, 0.12,
+          0.1, 0.105, 0.11, 0.115, 0.12,
+          0.1, 0.105, 0.11, 0.115, 0.12,
+          0.1, 0.105, 0.11, 0.115, 0.12
+        ],
+        "lesioned_samples": [
+          0.102, 0.107, 0.112, 0.117, 0.122,
+          0.102, 0.107, 0.112, 0.117, 0.122,
+          0.102, 0.107, 0.112, 0.117, 0.122,
+          0.102, 0.107, 0.112, 0.117, 0.122
+        ]
+      },
+      "expected_output": {
+        "verdict": "rejected",
+        "falsification_passed": false,
+        "error_code": "insufficient_statistical_separation"
+      }
+    },
+    {
+      "id": "ACAL-ABL-004",
+      "kind": "ablation_verdict",
+      "description": "Controle negativo no-op (lesioned_samples idêntico a coupled_samples) rejeitado fail-closed.",
+      "input": {
+        "protocol": "gwt_hot_metacognition",
+        "direction": "lesioned_gt_coupled",
+        "provenance": "in_memory_simulation",
+        "criteria": {
+          "min_seeds": 20,
+          "max_p_value": 0.05,
+          "require_non_overlapping_margin": true
+        },
+        "coupled_samples": [
+          0.05, 0.051, 0.052, 0.053, 0.054,
+          0.055, 0.056, 0.057, 0.058, 0.059,
+          0.06, 0.061, 0.062, 0.063, 0.064,
+          0.065, 0.066, 0.067, 0.068, 0.069
+        ],
+        "lesioned_samples": [
+          0.05, 0.051, 0.052, 0.053, 0.054,
+          0.055, 0.056, 0.057, 0.058, 0.059,
+          0.06, 0.061, 0.062, 0.063, 0.064,
+          0.065, 0.066, 0.067, 0.068, 0.069
+        ]
+      },
+      "expected_output": {
+        "verdict": "rejected",
+        "falsification_passed": false,
+        "error_code": "no_amplification_or_noop"
+      }
+    },
+    {
+      "id": "ACAL-ABL-005",
+      "kind": "ablation_verdict",
+      "description": "Separação média com p < 0.05 mas margem sobreposta (coupled.max = 0.25 > lesioned.min = 0.24) rejeitada fail-closed.",
+      "input": {
+        "protocol": "gwt_hot_metacognition",
+        "direction": "lesioned_gt_coupled",
+        "provenance": "in_memory_simulation",
+        "criteria": {
+          "min_seeds": 20,
+          "max_p_value": 0.05,
+          "require_non_overlapping_margin": true
+        },
+        "coupled_samples": [
+          0.05, 0.051, 0.052, 0.053, 0.054,
+          0.055, 0.056, 0.057, 0.058, 0.059,
+          0.06, 0.061, 0.062, 0.063, 0.064,
+          0.065, 0.066, 0.067, 0.068, 0.25
+        ],
+        "lesioned_samples": [
+          0.24, 0.3, 0.301, 0.302, 0.303,
+          0.304, 0.305, 0.306, 0.307, 0.308,
+          0.309, 0.31, 0.311, 0.312, 0.313,
+          0.314, 0.315, 0.316, 0.317, 0.318
+        ]
+      },
+      "expected_output": {
+        "verdict": "rejected",
+        "falsification_passed": false,
+        "error_code": "non_overlapping_margin_violated"
+      }
+    },
+    {
+      "id": "ACAL-ABL-006",
+      "kind": "ablation_verdict",
+      "description": "Dissociação AST (lesion_attention_schema) com queda de confiança metacognitiva (n = 20, Welch p < 0.05) aceita como DERIVADO.",
+      "input": {
+        "protocol": "ast_attention_schema_dissociation",
+        "direction": "coupled_gt_lesioned",
+        "provenance": "in_memory_simulation",
+        "criteria": {
+          "min_seeds": 20,
+          "max_p_value": 0.05,
+          "require_non_overlapping_margin": true
+        },
+        "coupled_samples": [
+          8100.0, 8140.0, 8180.0, 8220.0, 8260.0,
+          8300.0, 8340.0, 8380.0, 8420.0, 8460.0,
+          8500.0, 8540.0, 8580.0, 8620.0, 8660.0,
+          8700.0, 8740.0, 8780.0, 8820.0, 8860.0
+        ],
+        "lesioned_samples": [
+          0.0, 1.0, 0.0, 1.0, 0.0,
+          1.0, 0.0, 1.0, 0.0, 1.0,
+          0.0, 1.0, 0.0, 1.0, 0.0,
+          1.0, 0.0, 1.0, 0.0, 1.0
+        ]
+      },
+      "expected_output": {
+        "verdict": "accepted",
+        "falsification_passed": true,
+        "tau_status": "DERIVADO",
+        "welch_t_statistic": 160.24711092406204,
+        "welch_df": 19.000178571428567,
+        "p_value_upper_bound": 0.00001,
+        "non_overlapping_margin": 8099.0,
+        "derived_threshold": 4240.25
+      }
+    }
+  ]
+}
