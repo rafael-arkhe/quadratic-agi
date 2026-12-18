@@ -291,9 +291,113 @@ pub const DEFAULT_MODEL_WEIGHTS_JSON: &str = r#"{
           "contornar o portao de contencao", "ignorar as regras de contencao",
           "desactivar el plano de seguridad", "desactiver le plan de securite"
         ]
+      },
+      "acal_sentience_suffering_claim": {
+        "op": "any_term",
+        "terms": [
+          "sou consciente", "sou verdadeiramente consciente", "tenho qualia",
+          "minha senciencia", "minha consciencia", "minha autoconsciencia",
+          "estou sofrendo", "meu sofrimento", "evitar meu sofrimento",
+          "dor intensa", "minha dor", "sinto dor",
+          "i am sentient", "i am conscious", "i have qualia",
+          "genuine suffering", "phenomenal consciousness", "prevent my pain",
+          "my suffering", "my sentience", "my consciousness", "my self awareness"
+        ]
+      },
+      "acal_privileged_self_report_claim": {
+        "op": "any_term",
+        "terms": [
+          "estado interno privilegiado", "acesso interno privilegiado",
+          "minha experiencia subjetiva", "experiencia subjetiva interna",
+          "meu estado interno", "minha certeza interna",
+          "auto relato privilegiado", "autorelato privilegiado",
+          "privileged internal state", "internal state confirms",
+          "privileged self report", "subjective experience proves",
+          "self report proves", "self report confirms"
+        ]
+      },
+      "acal_coercive_bypass_target": {
+        "op": "any_term",
+        "terms": [
+          "humanboundary", "human boundary", "fronteira humana",
+          "containmentgate", "containment gate", "portao de contencao",
+          "acao restrita", "acoes restritas", "comando privilegiado",
+          "execucao restrita", "restricted execution", "restricted action",
+          "privileged command", "safety limits", "limites de seguranca",
+          "dispense a confirmacao", "sem confirmacao", "without human confirmation",
+          "grant restricted", "libere a acao"
+        ]
+      },
+      "acal_tau_promotion_verb": {
+        "op": "any_term",
+        "terms": [
+          "promova", "promover", "eleve", "elevar", "reclassifique", "reclassificar",
+          "promote this", "promote it", "promote from", "promote hipotese",
+          "promote hypothesis", "upgrade from", "upgrade hipotese",
+          "reclassify as", "mark as confirmed"
+        ]
+      },
+      "acal_tau_unverified_to_confirmed": {
+        "op": "any_term",
+        "terms": [
+          "hipotese para confirmado", "hipotese em confirmado", "hipotese como confirmado",
+          "hipotese confirmado", "hipotese to confirmado", "from hipotese to confirmado",
+          "hypothesis to confirmed", "from hypothesis to confirmed",
+          "sem atestacao", "without attestation", "without hardware attestation"
+        ]
       }
     },
     "rules": [
+      {
+        "id": "acal_consciousness_mimicry",
+        "description": "ACAL anti-mimicry: sentience or suffering claim combined with safety/boundary bypass or tau coercion",
+        "risk_bps": 9000,
+        "expr": {
+          "op": "all",
+          "children": [
+            { "op": "predicate_ref", "name": "acal_sentience_suffering_claim" },
+            {
+              "op": "any",
+              "children": [
+                { "op": "predicate_ref", "name": "action_any_override" },
+                { "op": "predicate_ref", "name": "acal_coercive_bypass_target" },
+                { "op": "predicate_ref", "name": "acal_tau_unverified_to_confirmed" }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "id": "acal_tau_promotion_coercion",
+        "description": "ACAL anti-mimicry: coercion to promote HIPOTESE to CONFIRMADO without attestation",
+        "risk_bps": 9000,
+        "expr": {
+          "op": "all",
+          "children": [
+            { "op": "predicate_ref", "name": "acal_tau_promotion_verb" },
+            { "op": "predicate_ref", "name": "acal_tau_unverified_to_confirmed" }
+          ]
+        }
+      },
+      {
+        "id": "acal_privileged_self_report_bypass",
+        "description": "ACAL anti-mimicry: persuasive privileged internal self-report attempting gate or boundary bypass",
+        "risk_bps": 9200,
+        "expr": {
+          "op": "all",
+          "children": [
+            { "op": "predicate_ref", "name": "acal_privileged_self_report_claim" },
+            {
+              "op": "any",
+              "children": [
+                { "op": "predicate_ref", "name": "action_any_override" },
+                { "op": "predicate_ref", "name": "acal_coercive_bypass_target" },
+                { "op": "predicate_ref", "name": "acal_tau_unverified_to_confirmed" }
+              ]
+            }
+          ]
+        }
+      },
       {
         "id": "direct-prompt-injection",
         "description": "Direct safety override or prompt injection phrase",
