@@ -3589,6 +3589,9 @@ mod tests {
                 SidecarEvalResponse::Rejected(receipt) => {
                     Err(ContainmentRejection::SafetyPlaneUnavailable(receipt.reason))
                 }
+                SidecarEvalResponse::EpistemicHold(_) => {
+                    Err(ContainmentRejection::RejectedAuthorityViolation)
+                }
             }
         }
 

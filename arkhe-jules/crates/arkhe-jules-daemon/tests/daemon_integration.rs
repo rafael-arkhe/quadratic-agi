@@ -442,6 +442,7 @@ struct TestEnv {
     socket_path: PathBuf,
     safety_plane_dir: PathBuf,
     safety_plane_socket_path: PathBuf,
+    lease_path: PathBuf,
 }
 
 fn write_test_lease(dir: &std::path::Path) -> Arc<SafetyEpochLeaseVerifier> {
@@ -545,6 +546,7 @@ impl TestEnv {
         )
         .unwrap();
 
+        let lease_path = safety_plane_dir.join("safety-epoch-lease.json");
         let safety_plane_socket_path = safety_plane_dir.join("safety-plane.sock");
         let _sidecar_server = spawn_safety_plane_server(
             safety_plane_socket_path.clone(),
@@ -568,6 +570,7 @@ impl TestEnv {
             socket_path: std::env::temp_dir().join(format!("{unique}.sock")),
             safety_plane_dir,
             safety_plane_socket_path,
+            lease_path,
         }
     }
 
@@ -4189,7 +4192,7 @@ async fn daemon_health_returns_not_ready_when_sidecar_down_or_unready() {
     }
 
     // 2. Sidecar em execução mas com lease ausente (removido do barramento) -> daemon não pronto.
-    std::fs::remove_file(env.safety_plane_dir.join("safety-epoch-lease.json")).unwrap();
+    std::fs::remove_file(&env.lease_path).unwrap();
     let unready_resp = service.handle_health().await;
     match unready_resp {
         DaemonResponse::Health(ref h) => {
@@ -5111,6 +5114,13 @@ async fn promote_rejects_pre_dispatch_clearance_replay() {
             *self.captured.lock().unwrap() = Some(clearance.clone());
             Ok(clearance)
         }
+
+        async fn check_health(
+            &self,
+        ) -> Result<arkhe_health::ipc::HealthIpcResponse, arkhe_jules_safety_sidecar::SidecarError>
+        {
+            self.inner.check_health().await
+        }
     }
 
     struct StaticClearanceSafetyPlane {
@@ -5125,6 +5135,16 @@ async fn promote_rejects_pre_dispatch_clearance_replay() {
             _policy_digest: &ContentHash,
         ) -> Result<SafetyClearance, ContainmentRejection> {
             Ok(self.clearance.lock().unwrap().clone())
+        }
+
+        async fn check_health(
+            &self,
+        ) -> Result<arkhe_health::ipc::HealthIpcResponse, arkhe_jules_safety_sidecar::SidecarError>
+        {
+            let report = arkhe_health::HealthRegistry::new("arkhe-jules-safety-sidecar")
+                .readiness()
+                .await;
+            Ok(arkhe_health::ipc::HealthIpcResponse::from_report(report))
         }
     }
 
