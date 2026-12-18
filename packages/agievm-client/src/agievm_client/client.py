@@ -282,6 +282,89 @@ class SafetyPlaneClient:
             return SafetyEvaluation(allowed=False, reason_code=ReasonCodes.REJECTED_INDETERMINATE)
         return SafetyEvaluation(allowed=bool(allowed), reason_code=bytes(reason_code))
 
+    def encode_place_proposal_hold(
+        self,
+        *,
+        proposal_hash: bytes,
+        reason_code: bytes = ReasonCodes.SAFETY_HOLD,
+    ) -> str:
+        """Codifica calldata para `SafetyPlane.placeProposalHold(bytes32,bytes32)`."""
+        return str(
+            self.contract.encode_abi(
+                "placeProposalHold",
+                args=[proposal_hash, reason_code],
+            )
+        )
+
+    def place_proposal_hold(
+        self,
+        *,
+        proposal_hash: bytes,
+        reason_code: bytes = ReasonCodes.SAFETY_HOLD,
+        tx_params: dict[str, object] | None = None,
+    ) -> bytes:
+        """Envia transação `SafetyPlane.placeProposalHold(bytes32,bytes32)`."""
+        tx_hash = self.contract.functions.placeProposalHold(
+            proposal_hash,
+            reason_code,
+        ).transact(tx_params or {})
+        return bytes(tx_hash)
+
+    def encode_approve_recovery_action(self, *, action_hash: bytes) -> str:
+        """Codifica calldata para `SafetyPlane.approveRecoveryAction(bytes32)`."""
+        return str(
+            self.contract.encode_abi(
+                "approveRecoveryAction",
+                args=[action_hash],
+            )
+        )
+
+    def approve_recovery_action(
+        self,
+        *,
+        action_hash: bytes,
+        tx_params: dict[str, object] | None = None,
+    ) -> bytes:
+        """Envia transação `SafetyPlane.approveRecoveryAction(bytes32)` para quórum 2-de-3."""
+        tx_hash = self.contract.functions.approveRecoveryAction(action_hash).transact(
+            tx_params or {}
+        )
+        return bytes(tx_hash)
+
+    def encode_release_proposal_hold(self, *, proposal_hash: bytes) -> str:
+        """Codifica calldata para `SafetyPlane.releaseProposalHold(bytes32)`."""
+        return str(
+            self.contract.encode_abi(
+                "releaseProposalHold",
+                args=[proposal_hash],
+            )
+        )
+
+    def release_proposal_hold(
+        self,
+        *,
+        proposal_hash: bytes,
+        tx_params: dict[str, object] | None = None,
+    ) -> bytes:
+        """Envia transação `SafetyPlane.releaseProposalHold(bytes32)` sob quórum do Triunvirato."""
+        tx_hash = self.contract.functions.releaseProposalHold(proposal_hash).transact(
+            tx_params or {}
+        )
+        return bytes(tx_hash)
+
+    def encode_disarm_circuit_breaker(self) -> str:
+        """Codifica calldata para `SafetyPlane.disarmCircuitBreaker()`."""
+        return str(self.contract.encode_abi("disarmCircuitBreaker", args=[]))
+
+    def disarm_circuit_breaker(
+        self,
+        *,
+        tx_params: dict[str, object] | None = None,
+    ) -> bytes:
+        """Envia transação `SafetyPlane.disarmCircuitBreaker()` sob quórum do Triunvirato."""
+        tx_hash = self.contract.functions.disarmCircuitBreaker().transact(tx_params or {})
+        return bytes(tx_hash)
+
 
 class SeamS6Client:
     """Adaptador `web3.py` S1 para `ISeamS6` (Camada L7 constitucional e estado `HOLD`)."""
