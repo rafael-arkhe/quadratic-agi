@@ -101,6 +101,7 @@ impl AsyncSafetyPlane for StubSafetyPlane {
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
+        phase: arkhe_jules_core::GatePhase,
     ) -> Result<SafetyClearance, ContainmentRejection> {
         let now = Timestamp::now();
         let mut clearance = SafetyClearance {
@@ -108,6 +109,7 @@ impl AsyncSafetyPlane for StubSafetyPlane {
             parameters_digest: intent.parameters_digest(),
             policy_digest: *policy_digest,
             model_weights_hash: default_model_weights_hash(),
+            phase,
             issued_at: now,
             expires_at: Timestamp::from_secs(now.0 + 60),
             signer_key_id: "safety-plane-l10".into(),
@@ -116,6 +118,16 @@ impl AsyncSafetyPlane for StubSafetyPlane {
         let payload = clearance.signing_payload().unwrap();
         clearance.signature = self.key.sign(payload.as_bytes()).to_bytes().to_vec();
         Ok(clearance)
+    }
+
+    async fn check_health(
+        &self,
+    ) -> Result<arkhe_health::ipc::HealthIpcResponse, arkhe_jules_safety_sidecar::SidecarError>
+    {
+        let report = arkhe_health::HealthRegistry::new("arkhe-jules-safety-sidecar")
+            .readiness()
+            .await;
+        Ok(arkhe_health::ipc::HealthIpcResponse::from_report(report))
     }
 }
 

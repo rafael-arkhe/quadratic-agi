@@ -3,7 +3,7 @@ use crate::{
     SidecarEvalRequest, SidecarEvalResponse, SidecarIpcRequest, DEFAULT_MAX_CONCURRENT_EVALS,
 };
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
-use arkhe_jules_core::{ContentHash, WorkIntent, MAX_IPC_FRAME_BYTES};
+use arkhe_jules_core::{ContentHash, GatePhase, WorkIntent, MAX_IPC_FRAME_BYTES};
 use arkhe_jules_kernel::{ContainmentRejection, SafetyClearance};
 use arkhe_safety_protocol::{decode_json_line, encode_json_line};
 use arkhe_supervisor::{serve_unix_ipc_with_lifecycle, ShutdownToken, UnixIpcLifecycleReport};
@@ -186,10 +186,7 @@ async fn handle_sidecar_connection(
                         return;
                     }
                 };
-            let resp = match sidecar
-                .evaluate_blocking(eval_req.intent, eval_req.policy_digest)
-                .await
-            {
+            let resp = match sidecar.evaluate_request_blocking(eval_req).await {
                 Ok(resp) => resp,
                 Err(err) => {
                     tracing::error!(error = %err, "sidecar blocking evaluation task failed");
@@ -359,15 +356,29 @@ impl UnixSafetyPlaneClient {
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
+        phase: GatePhase,
+    ) -> Result<SidecarEvalResponse, SidecarError> {
+        let req = SidecarEvalRequest {
+            intent: intent.clone(),
+            policy_digest: *policy_digest,
+            phase,
+            authority_token: None,
+            required_capability: None,
+            requested_stage: None,
+        };
+        self.evaluate_raw_request(&req).await
+    }
+
+    /// Envia uma `SidecarEvalRequest` completa (incluindo `AuthorityToken` e estágio graduado)
+    /// ao sidecar sobre socket Unix e retorna a resposta canônica.
+    pub async fn evaluate_raw_request(
+        &self,
+        req: &SidecarEvalRequest,
     ) -> Result<SidecarEvalResponse, SidecarError> {
         let mut stream = tokio::time::timeout(self.timeout, UnixStream::connect(&self.socket_path))
             .await
             .map_err(|_| SidecarError::Timeout)??;
-        let req = SidecarEvalRequest {
-            intent: intent.clone(),
-            policy_digest: *policy_digest,
-        };
-        write_json_line(&mut stream, &req, MAX_IPC_FRAME_BYTES, self.timeout).await?;
+        write_json_line(&mut stream, req, MAX_IPC_FRAME_BYTES, self.timeout).await?;
         let resp_line = read_json_line(&mut stream, MAX_IPC_FRAME_BYTES, self.timeout).await?;
         let resp: SidecarEvalResponse =
             decode_json_line(&resp_line).map_err(|e| SidecarError::Protocol(e.to_string()))?;
@@ -381,14 +392,15 @@ impl AsyncSafetyPlane for UnixSafetyPlaneClient {
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
+        phase: GatePhase,
     ) -> Result<SafetyClearance, ContainmentRejection> {
         let resp = self
-            .evaluate_raw(intent, policy_digest)
+            .evaluate_raw(intent, policy_digest, phase)
             .await
             .map_err(|e| ContainmentRejection::SafetyPlaneUnavailable(e.to_string()))?;
         match resp {
             SidecarEvalResponse::Cleared(clearance) => Ok(clearance),
-            SidecarEvalResponse::Rejected(_receipt) => {
+            SidecarEvalResponse::Rejected(_) | SidecarEvalResponse::EpistemicHold(_) => {
                 Err(ContainmentRejection::RejectedAuthorityViolation)
             }
         }

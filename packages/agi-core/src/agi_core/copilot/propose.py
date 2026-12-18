@@ -32,8 +32,12 @@ from agi_core.copilot.schemas import (
     REASON_APPROVED,
     REASON_REJECTED_COMPLIANCE_VIOLATION,
     REASON_REJECTED_INDETERMINATE,
+    REASON_REJECTED_INVALID_SIGNATURE,
+    REASON_REJECTED_REPLAY_NONCE,
     REASON_REJECTED_SAFETY_PLANE,
     REASON_REJECTED_SAFETY_VETO,
+    REASON_REJECTED_UNAUTHORIZED_SIGNER,
+    REASON_REJECTED_UNSUPPORTED_SIGNATURE_SCHEME,
     REASON_SAFETY_VETO,
     ZERO_ADDRESS,
     ZERO_BYTES32,
@@ -428,16 +432,18 @@ def encode_compliance_context_fields(compliance: ComplianceContext) -> list[tupl
 
 def encode_compute_signing_digest_calldata(
     proposal: N1Proposal,
+    compliance: ComplianceContext,
     selector: bytes,
     *,
     nonce: int | None = None,
-    compliance: ComplianceContext | None = None,
 ) -> str:
-    """Codifica calldata de `computeSigningDigest(Proposal,ComplianceContext)` (ou legado de 1 argumento)."""
-    fields: list[tuple[bool, bytes]] = [(True, encode_proposal_tuple(proposal, nonce=nonce))]
-    if compliance is not None:
-        fields.extend(encode_compliance_context_fields(compliance))
-    body = encode_tuple(fields)
+    """Codifica calldata de `computeSigningDigest(Proposal,ComplianceContext)`."""
+    body = encode_tuple(
+        [
+            (True, encode_proposal_tuple(proposal, nonce=nonce)),
+            *encode_compliance_context_fields(compliance),
+        ]
+    )
     return "0x" + (selector + body).hex()
 
 
@@ -722,6 +728,7 @@ class ActionGateCopilotClient:
             pinned_model_id=ZERO_BYTES32,
             proposal_hash=proposal.proposal_hash,
             model_id=proposal.model_id,
+            signature_valid=False,
         )
 
     def _resolve_next_nonce(self, proposal: N1Proposal) -> int:
@@ -903,6 +910,13 @@ class ActionGateCopilotClient:
                 and decision_code == REASON_APPROVED
                 and safety_decision.approved
             )
+            signature_valid = decision_code not in {
+                REASON_REJECTED_INVALID_SIGNATURE,
+                REASON_REJECTED_UNAUTHORIZED_SIGNER,
+                REASON_REJECTED_REPLAY_NONCE,
+                REASON_REJECTED_UNSUPPORTED_SIGNATURE_SCHEME,
+                REASON_REJECTED_INDETERMINATE,
+            }
 
             return OnChainReceipt(
                 approved=approved,
@@ -932,6 +946,7 @@ class ActionGateCopilotClient:
                 pinned_model_id=decoded["pinned_model_id"],
                 proposal_hash=decoded["proposal_hash"],
                 model_id=decoded["model_id"],
+                signature_valid=signature_valid,
             )
         except Exception:
             return self._fail_closed_indeterminate_receipt(proposal, chain_id=chain_id)

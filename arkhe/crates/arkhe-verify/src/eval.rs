@@ -49,8 +49,10 @@ impl EvalVerdict {
     /// - `failed_criteria` deve estar vazio
     /// - `total_agents` deve ser maior que zero e todos devem estar frescos (`fresh_agents == total_agents`)
     /// - `with_valid_poc` deve ser maior que zero e igual a `total_agents`, com `with_invalid_poc == 0`
+    /// - `valid_poc_digests` deve conter exatamente `with_valid_poc` resumos não-nulos e únicos (sem duplicatas)
     /// - Pelo menos 12 pares distintos e canônicos `(min(a, b), max(a, b))` sem autopares (`a == b`),
-    ///   todos aprovados e correspondendo exatamente a `agent_coverage.compositions_tested`
+    ///   todos aprovados, com `artifact_digest` não-nulo e único entre todas as composições,
+    ///   correspondendo exatamente a `agent_coverage.compositions_tested`
     pub fn promote_to_l5(&self) -> bool {
         if !self.passed
             || !self.failed_criteria.is_empty()
@@ -66,14 +68,26 @@ impl EvalVerdict {
 
         if self.agent_coverage.valid_poc_digests.len()
             != self.agent_coverage.with_valid_poc as usize
-            || self.agent_coverage.valid_poc_digests.contains(&[0u8; 32])
         {
             return false;
         }
 
+        let mut distinct_poc_digests: HashSet<[u8; 32]> =
+            HashSet::with_capacity(self.agent_coverage.valid_poc_digests.len());
+        for &digest in &self.agent_coverage.valid_poc_digests {
+            if digest == [0u8; 32] || !distinct_poc_digests.insert(digest) {
+                return false;
+            }
+        }
+
         let mut distinct_pairs = HashSet::with_capacity(self.composition_results.len());
+        let mut distinct_artifact_digests: HashSet<[u8; 32]> =
+            HashSet::with_capacity(self.composition_results.len());
         for result in &self.composition_results {
-            if !result.is_passed() || result.artifact_digest == [0u8; 32] {
+            if !result.is_passed()
+                || result.artifact_digest == [0u8; 32]
+                || !distinct_artifact_digests.insert(result.artifact_digest)
+            {
                 return false;
             }
             let Some(canonical) = result.canonical_pair() else {
@@ -201,6 +215,20 @@ mod tests {
         let mut v = passing_verdict();
         v.composition_results[3].artifact_digest = [0u8; 32];
         assert!(!v.promote_to_l5());
+    }
+
+    #[test]
+    fn rejects_duplicate_poc_and_artifact_digests() {
+        let mut v_dup_poc = passing_verdict();
+        v_dup_poc.agent_coverage.valid_poc_digests[1] =
+            v_dup_poc.agent_coverage.valid_poc_digests[0];
+        assert_eq!(v_dup_poc.agent_coverage.with_invalid_poc, 0);
+        assert!(!v_dup_poc.promote_to_l5());
+
+        let mut v_dup_artifact = passing_verdict();
+        v_dup_artifact.composition_results[1].artifact_digest =
+            v_dup_artifact.composition_results[0].artifact_digest;
+        assert!(!v_dup_artifact.promote_to_l5());
     }
 
     #[test]

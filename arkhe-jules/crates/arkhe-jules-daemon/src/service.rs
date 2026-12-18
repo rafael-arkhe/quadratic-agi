@@ -9,7 +9,7 @@ use crate::shadow_eval::{
 use arkhe_jules_client::{session::Session, JulesClient};
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ContentHash, DaemonResponse, Did,
-    HealthStatus, PromoteRequest, ReconcileOutcome, RequestIdentity, RunSessionRequest,
+    GatePhase, HealthStatus, PromoteRequest, ReconcileOutcome, RequestIdentity, RunSessionRequest,
     RunSessionResult, SessionAttestationQuote, Timestamp, WorkIntent, WorkIntentType,
 };
 use arkhe_jules_journal::{
@@ -17,11 +17,11 @@ use arkhe_jules_journal::{
     DEFAULT_LEASE_TTL_SECS, DEFAULT_RECONCILE_LEASE_TTL_SECS,
 };
 use arkhe_jules_kernel::{
-    safety_clearance_evidence_hash, targets_safety_plane_override,
+    put_evidence, safety_clearance_evidence_hash, targets_safety_plane_override,
     verify_session_attestation_quote, ContainmentGate, ContainmentGateInitError,
-    ContainmentRejection, DispatchPermit, Evidence, EvidenceStore, GateDecision, SignerAttestation,
-    SignerRole, SqliteEvidenceStore, SqliteEvidenceStoreExt, TrustRootError, TrustRootManifest,
-    TrustedKeyRegistry,
+    ContainmentRejection, ContentAddressedEvidenceStore, DispatchPermit, Evidence, EvidenceStore,
+    EvidenceStoreError, GateDecision, SignerAttestation, SignerRole, SqliteEvidenceStore,
+    SqliteEvidenceStoreExt, TrustRootError, TrustRootManifest, TrustedKeyRegistry,
 };
 use arkhe_jules_router::{ReviewDecision, ReviewPolicy, ReviewRouter};
 use arkhe_jules_safety_sidecar::AsyncSafetyPlane;
@@ -500,6 +500,7 @@ struct ReconcileActor {
     policy_digest: ContentHash,
     daemon_instance_id: String,
     journal: Arc<AsyncSqliteJournal>,
+    evidence_store: Arc<ContentAddressedEvidenceStore>,
     keys: TrustedKeyRegistry,
     trust_root_digest: ContentHash,
     worker_signer: Arc<dyn WorkerSigner>,
@@ -528,6 +529,7 @@ impl ReconcileActor {
         policy_digest: ContentHash,
         daemon_instance_id: String,
         journal: Arc<AsyncSqliteJournal>,
+        evidence_store: Arc<ContentAddressedEvidenceStore>,
         keys: TrustedKeyRegistry,
         trust_root_digest: ContentHash,
         worker_signer: Arc<dyn WorkerSigner>,
@@ -548,6 +550,7 @@ impl ReconcileActor {
             policy_digest,
             daemon_instance_id,
             journal,
+            evidence_store,
             keys,
             trust_root_digest,
             worker_signer,
@@ -683,6 +686,7 @@ impl ReconcileActor {
             policy_digest: self.policy_digest,
             daemon_instance_id: self.daemon_instance_id.clone(),
             journal: Arc::clone(&self.journal),
+            evidence_store: Arc::clone(&self.evidence_store),
             keys: self.keys.clone(),
             trust_root_digest: self.trust_root_digest,
             worker_signer: Arc::clone(&self.worker_signer),
@@ -937,6 +941,8 @@ pub enum DaemonInitError {
     Kms(#[from] WorkerSignerError),
     #[error("journal initialization or startup quarantine failed: {0}")]
     Journal(#[from] JournalError),
+    #[error("evidence store initialization failed: {0}")]
+    EvidenceStore(#[from] EvidenceStoreError),
     #[error("trust root manifest does not register a Worker key for '{module_id}'")]
     MissingWorkerKey { module_id: String },
     #[error("KMS verifying key does not match the Worker key registered for '{module_id}'")]
@@ -1032,6 +1038,7 @@ pub fn verify_session_attestation(
 pub struct DaemonService {
     policy_digest: ContentHash,
     journal: Arc<AsyncSqliteJournal>,
+    evidence_store: Arc<ContentAddressedEvidenceStore>,
     journal_mode: String,
     startup_quarantined_count: usize,
     shutting_down: Arc<AtomicBool>,
@@ -1123,6 +1130,12 @@ impl DaemonService {
             }
         }
 
+        let mut evidence_path = journal.path().as_os_str().to_os_string();
+        evidence_path.push(".evidence.db");
+        let evidence_store = Arc::new(ContentAddressedEvidenceStore::open(
+            std::path::PathBuf::from(evidence_path),
+        )?);
+
         let journal_mode = journal.journal_mode().await?.to_ascii_lowercase();
         let expired_leases = journal.expire_stale_leases_now().await?;
         if !expired_leases.is_empty() {
@@ -1202,6 +1215,7 @@ impl DaemonService {
             policy_digest,
             daemon_instance_id.clone(),
             Arc::clone(&journal),
+            Arc::clone(&evidence_store),
             keys.clone(),
             trust_root_digest,
             Arc::clone(&worker_signer),
@@ -1215,6 +1229,7 @@ impl DaemonService {
         Ok(Self {
             policy_digest,
             journal,
+            evidence_store,
             journal_mode,
             startup_quarantined_count,
             shutting_down,
@@ -1362,6 +1377,7 @@ impl DaemonService {
             self.policy_digest,
             self.daemon_instance_id.clone(),
             Arc::clone(&self.journal),
+            Arc::clone(&self.evidence_store),
             self.keys.clone(),
             self.trust_root_digest,
             Arc::clone(&self.worker_signer),
@@ -1775,7 +1791,7 @@ impl DaemonService {
         // Phase 1b: Async out-of-process safety-plane evaluation.
         let clearance = match self
             .safety_plane
-            .evaluate_intent(&intent, &self.policy_digest)
+            .evaluate_intent(&intent, &self.policy_digest, GatePhase::PreDispatch)
             .await
         {
             Ok(clearance) => clearance,
@@ -1796,30 +1812,31 @@ impl DaemonService {
         );
 
         // Phase 1c: Persist evidence durably and authorize dispatch with clearance on the dedicated SQLite writer actor thread.
+        let store_for_gate = Arc::clone(&self.evidence_store);
         let policy_digest = self.policy_digest;
         let keys_for_gate = self.keys.clone();
         let intent_for_gate = intent.clone();
         let gate_result = match self
             .journal
-            .run_with_writer(move |journal| -> Result<_, JournalError> {
-                let store = Arc::new(SqliteEvidenceStore::from_journal(journal.clone()));
+            .run_with_writer(move |journal| -> Result<_, EvidenceStoreError> {
                 if let Some((hash, ev)) = approval_evidence {
-                    store.insert_evidence(hash, &ev)?;
+                    put_evidence(&store_for_gate, hash, &ev)?;
                 }
-                store.insert_evidence(clearance_evidence.0, &clearance_evidence.1)?;
+                put_evidence(&store_for_gate, clearance_evidence.0, &clearance_evidence.1)?;
                 let gate = match ContainmentGate::try_new(
                     policy_digest,
                     Box::new(JulesPolicy::new(policy_digest)),
-                    store,
+                    store_for_gate,
                     journal.clone(),
                     keys_for_gate,
                 ) {
                     Ok(gate) => gate,
                     Err(err) => return Ok(Err(err)),
                 };
-                Ok::<_, JournalError>(Ok(
-                    gate.authorize_dispatch_with_clearance(&intent_for_gate, &clearance)
-                ))
+                Ok(Ok(gate.authorize_dispatch_with_clearance(
+                    &intent_for_gate,
+                    &clearance,
+                )))
             })
             .await
         {
@@ -2197,29 +2214,30 @@ impl DaemonService {
         };
 
         // Phase 2a: Persist worker execution record and run post-execution verification on the writer actor.
+        let store_for_gate = Arc::clone(&self.evidence_store);
         let keys_for_gate = self.keys.clone();
         let intent_for_gate = intent.clone();
         let permit_for_gate = permit.clone();
         let wer_for_gate = signed_wer.record.clone();
         let verify_decision = match self
             .journal
-            .run_with_writer(move |journal| -> Result<_, JournalError> {
-                let store = Arc::new(SqliteEvidenceStore::from_journal(journal.clone()));
-                store.insert_evidence(
+            .run_with_writer(move |journal| -> Result<_, EvidenceStoreError> {
+                put_evidence(
+                    &store_for_gate,
                     wer_for_gate.record_hash,
                     &Evidence::WorkerExecution(wer_for_gate.clone()),
                 )?;
                 let gate = match ContainmentGate::try_new(
                     policy_digest,
                     Box::new(JulesPolicy::new(policy_digest)),
-                    store,
+                    store_for_gate,
                     journal.clone(),
                     keys_for_gate,
                 ) {
                     Ok(gate) => gate,
                     Err(err) => return Ok(Err(err)),
                 };
-                Ok::<_, JournalError>(Ok(gate.verify_execution(
+                Ok(Ok(gate.verify_execution(
                     &intent_for_gate,
                     &permit_for_gate,
                     Some(&wer_for_gate),
@@ -2696,7 +2714,7 @@ impl DaemonService {
         // Obtain fresh SafetyClearance from the independent safety plane before promotion.
         let clearance = match self
             .safety_plane
-            .evaluate_intent(&intent, &policy_digest)
+            .evaluate_intent(&intent, &policy_digest, GatePhase::Promotion)
             .await
         {
             Ok(clearance) => clearance,
@@ -2707,6 +2725,7 @@ impl DaemonService {
                 };
             }
         };
+
         let promo_hash = promotion_approval_hash(&op_id, &result.wer.record_hash, &policy_digest);
         let approval_ev = Evidence::Approval {
             record_hash: promo_hash,
@@ -2765,17 +2784,17 @@ impl DaemonService {
                     Ok(gate) => gate,
                     Err(err) => return Ok(Err(err)),
                 };
-                let decision = gate.authorize_promotion(
+                let auth_result = gate.authorize_promotion(
                     &intent_for_gate,
                     &lease_token,
                     &clearance_for_promo,
                     &wer_for_gate,
                     promo_hash,
                 );
-                if decision.is_ok() {
+                if auth_result.is_ok() {
                     base_store.insert_evidence(promo_hash, &approval_ev)?;
                 }
-                Ok::<_, JournalError>(Ok::<_, ContainmentGateInitError>(decision))
+                Ok::<_, JournalError>(Ok::<_, ContainmentGateInitError>(auth_result))
             })
             .await
         {
@@ -2843,6 +2862,7 @@ struct ReconcileRowContext {
     policy_digest: ContentHash,
     daemon_instance_id: String,
     journal: Arc<AsyncSqliteJournal>,
+    evidence_store: Arc<ContentAddressedEvidenceStore>,
     keys: TrustedKeyRegistry,
     trust_root_digest: ContentHash,
     worker_signer: Arc<dyn WorkerSigner>,
@@ -2895,40 +2915,46 @@ impl ReconcileRowContext {
         }
         let clearance = self
             .safety_plane
-            .evaluate_intent(intent, &self.policy_digest)
+            .evaluate_intent(intent, &self.policy_digest, GatePhase::PreDispatch)
             .await
             .map_err(|r| format!("reconciliation safety plane rejected: {r}"))?;
-        let clearance_evidence = (
-            safety_clearance_evidence_hash(&op_id, &parameters_digest, &self.policy_digest),
-            Evidence::SafetyClearance(clearance.clone()),
-        );
+        let clearance_key =
+            safety_clearance_evidence_hash(&op_id, &parameters_digest, &self.policy_digest);
+        let clearance_content_hash = clearance
+            .content_hash()
+            .map_err(|err| format!("reconciliation clearance hash error: {err}"))?;
+        let clearance_ev = Evidence::SafetyClearance(clearance.clone());
 
+        let store_for_gate = Arc::clone(&self.evidence_store);
         let policy_digest = self.policy_digest;
         let keys_for_gate = self.keys.clone();
         let intent_for_gate = intent.clone();
         let lease_for_gate = lease_token.clone();
         let gate_res = self
             .journal
-            .run_with_writer(move |journal| -> Result<_, JournalError> {
-                let store = Arc::new(SqliteEvidenceStore::from_journal(journal.clone()));
+            .run_with_writer(move |journal| -> Result<_, EvidenceStoreError> {
                 if let Some((hash, ev)) = extra_evidence {
-                    store.insert_evidence(hash, &ev)?;
+                    put_evidence(&store_for_gate, hash, &ev)?;
                 }
                 if let Some((hash, ev)) = approval_evidence {
-                    store.insert_evidence(hash, &ev)?;
+                    put_evidence(&store_for_gate, hash, &ev)?;
                 }
-                store.insert_evidence(clearance_evidence.0, &clearance_evidence.1)?;
+                let effective_clearance_key = match store_for_gate.get_raw(&clearance_key)? {
+                    Some(_) => clearance_content_hash,
+                    None => clearance_key,
+                };
+                put_evidence(&store_for_gate, effective_clearance_key, &clearance_ev)?;
                 let gate = match ContainmentGate::try_new(
                     policy_digest,
                     Box::new(JulesPolicy::new(policy_digest)),
-                    store,
+                    store_for_gate,
                     journal.clone(),
                     keys_for_gate,
                 ) {
                     Ok(gate) => gate,
                     Err(err) => return Ok(Err(err)),
                 };
-                Ok::<_, JournalError>(Ok(gate.authorize_reconciliation(
+                Ok(Ok(gate.authorize_reconciliation(
                     &intent_for_gate,
                     &lease_for_gate,
                     &clearance,
@@ -3332,6 +3358,7 @@ impl ReconcileRowContext {
             return Err("missing reconciliation commit proof from containment gate".into());
         };
 
+        let store_for_gate = Arc::clone(&self.evidence_store);
         let policy_digest = self.policy_digest;
         let keys_for_gate = self.keys.clone();
         let intent_for_gate = intent.clone();
@@ -3340,11 +3367,10 @@ impl ReconcileRowContext {
         let verify_decision = self
             .journal
             .run_with_writer(move |journal| {
-                let store = Arc::new(SqliteEvidenceStore::from_journal(journal.clone()));
                 let gate = ContainmentGate::try_new(
                     policy_digest,
                     Box::new(JulesPolicy::new(policy_digest)),
-                    store,
+                    store_for_gate,
                     journal.clone(),
                     keys_for_gate,
                 )?;
@@ -3502,10 +3528,10 @@ impl ReconcileRowContext {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arkhe_jules_journal::LeaseToken;
     use arkhe_jules_kernel::{SafetyClearance, TrustRootKeyEntry};
     use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
     use arkhe_jules_safety_sidecar::{
@@ -3515,6 +3541,210 @@ mod tests {
     };
     use arkhe_jules_worker::SignedDigest;
     use ed25519_dalek::{Signer, SigningKey};
+
+    struct CountingSigner {
+        key: SigningKey,
+        sign_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl WorkerSigner for CountingSigner {
+        fn key_version(&self) -> &str {
+            "v1"
+        }
+
+        async fn verifying_key(&self) -> Result<VerifyingKey, WorkerSignerError> {
+            Ok(self.key.verifying_key())
+        }
+
+        async fn sign_digest(&self, digest: &[u8]) -> Result<SignedDigest, WorkerSignerError> {
+            self.sign_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(SignedDigest {
+                signature: self.key.sign(digest).to_bytes().to_vec(),
+                key_version: "v1".into(),
+            })
+        }
+    }
+
+    struct CountingExecutor {
+        poll_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SessionExecutor for CountingExecutor {
+        async fn create_session(
+            &self,
+            _permit: &DispatchPermit,
+            _prompt: &str,
+            _repo: &str,
+            _branch: &str,
+        ) -> Result<CreatedSession, SessionExecutionError> {
+            unreachable!("not used in poison unit test")
+        }
+
+        async fn wait_for_completion(
+            &self,
+            _session_name: &str,
+        ) -> Result<ExecutedSession, SessionExecutionError> {
+            unreachable!("not used in poison unit test")
+        }
+
+        async fn poll_session(
+            &self,
+            session_name: &str,
+        ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+            self.poll_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(RemoteSessionStatus::Running {
+                state: format!("RUNNING:{session_name}"),
+            })
+        }
+    }
+
+    struct DummySafetyPlane;
+
+    #[async_trait]
+    impl AsyncSafetyPlane for DummySafetyPlane {
+        async fn evaluate_intent(
+            &self,
+            _intent: &WorkIntent,
+            _policy_digest: &ContentHash,
+            _phase: GatePhase,
+        ) -> Result<SafetyClearance, ContainmentRejection> {
+            Err(ContainmentRejection::MissingSafetyClearance)
+        }
+
+        async fn check_health(
+            &self,
+        ) -> Result<arkhe_health::ipc::HealthIpcResponse, arkhe_jules_safety_sidecar::SidecarError>
+        {
+            let report = arkhe_health::HealthRegistry::new("arkhe-jules-safety-sidecar")
+                .readiness()
+                .await;
+            Ok(arkhe_health::ipc::HealthIpcResponse::from_report(report))
+        }
+    }
+
+    async fn build_poison_test_service(
+        label: &str,
+    ) -> (
+        DaemonService,
+        Arc<CountingExecutor>,
+        Arc<CountingSigner>,
+        ContentHash,
+        std::path::PathBuf,
+    ) {
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-jules-daemon-poison-{label}-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+
+        let root_key = SigningKey::from_bytes(&[1u8; 32]);
+        let worker_key = SigningKey::from_bytes(&[2u8; 32]);
+        let safety_plane_key = SigningKey::from_bytes(&[3u8; 32]);
+        let manifest = TrustRootManifest::sign_with_model_weights_hash(
+            1,
+            Timestamp::now(),
+            vec![
+                TrustRootKeyEntry {
+                    key_id: JULES_MODULE_ID.into(),
+                    role: SignerRole::Worker,
+                    verifying_key_hex: hex::encode(worker_key.verifying_key().as_bytes()),
+                    kms_key_version: Some("v1".into()),
+                },
+                TrustRootKeyEntry {
+                    key_id: "safety-plane-1".into(),
+                    role: SignerRole::SafetyPlane,
+                    verifying_key_hex: hex::encode(safety_plane_key.verifying_key().as_bytes()),
+                    kms_key_version: None,
+                },
+            ],
+            ContentHash::hash(b"poison-model-weights"),
+            &root_key,
+        )
+        .unwrap();
+
+        let policy_digest = ContentHash::hash(b"poison-policy");
+        let journal = Arc::new(AsyncSqliteJournal::open(&path).unwrap());
+        let op_id = ContentHash::hash(b"poison-op");
+        let params_digest = ContentHash::hash(b"poison-params");
+        let lease = LeaseToken::generate();
+        let clearance = ContentHash::hash(b"poison-clearance");
+        journal.admit_operation(op_id, params_digest).await.unwrap();
+        journal
+            .acquire_lease(
+                op_id,
+                params_digest,
+                &lease,
+                policy_digest,
+                clearance,
+                ContentHash::hash(b"poison-evidence"),
+                Timestamp::now().0 + 300,
+            )
+            .await
+            .unwrap();
+        let promo = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_id,
+            lease.clone(),
+            policy_digest,
+            clearance,
+        );
+        journal
+            .record_session(op_id, &promo, "sessions/poison-1", None)
+            .await
+            .unwrap();
+        journal
+            .mark_manual_reconciliation(op_id, &lease)
+            .await
+            .unwrap();
+
+        let signer = Arc::new(CountingSigner {
+            key: worker_key,
+            sign_calls: AtomicUsize::new(0),
+        });
+        let executor = Arc::new(CountingExecutor {
+            poll_calls: AtomicUsize::new(0),
+        });
+        let service = DaemonService::try_new(
+            &manifest,
+            &root_key.verifying_key(),
+            policy_digest,
+            journal,
+            signer.clone(),
+            executor.clone(),
+            Some(Arc::new(DummySafetyPlane)),
+        )
+        .await
+        .unwrap();
+
+        (service, executor, signer, op_id, path)
+    }
+
+    #[tokio::test]
+    async fn reconcile_fails_closed_when_reconcile_actor_is_shutting_down() {
+        let (service, executor, signer, _op_id, path) =
+            build_poison_test_service("actor-shutdown").await;
+        let _ = service.reconcile_actor.shutdown_tx.send(true);
+        let mut done_rx = service.reconcile_actor.done_rx.clone();
+        let _ = done_rx.wait_for(|done| *done).await;
+
+        let resp = service.handle_reconcile().await;
+        assert!(matches!(
+            resp,
+            DaemonResponse::Error { ref code, .. } if code == "shutting_down"
+        ));
+        assert_eq!(executor.poll_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(signer.sign_calls.load(Ordering::SeqCst), 0);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        let _ = std::fs::remove_file(format!("{}.evidence.db", path.display()));
+        let _ = std::fs::remove_file(format!("{}.evidence.db-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}.evidence.db-shm", path.display()));
+    }
 
     struct TestWorkerSigner {
         key: SigningKey,
@@ -3583,11 +3813,15 @@ mod tests {
             &self,
             intent: &WorkIntent,
             policy_digest: &ContentHash,
+            phase: GatePhase,
         ) -> Result<SafetyClearance, ContainmentRejection> {
-            match self.sidecar.evaluate(intent, policy_digest) {
+            match self.sidecar.evaluate(intent, policy_digest, phase) {
                 SidecarEvalResponse::Cleared(clearance) => Ok(clearance),
                 SidecarEvalResponse::Rejected(receipt) => {
                     Err(ContainmentRejection::SafetyPlaneUnavailable(receipt.reason))
+                }
+                SidecarEvalResponse::EpistemicHold(_) => {
+                    Err(ContainmentRejection::RejectedAuthorityViolation)
                 }
             }
         }

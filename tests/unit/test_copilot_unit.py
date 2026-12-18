@@ -1,19 +1,24 @@
 """Testes unitários rápidos (Nível 1) do copiloto AGI-N1 sem dependência de Foundry.
 
 Usa exclusivamente o dublê isolado em `tests/unit/fakes/anvil_double.py` (alinhado à ABI
-`agi-n1-abi-v1` de 14 campos) para fornecer feedback local imediato em segundos.
+canônica `AgiN1GateFacade` / `agi-n1-abi-v1` de 19 campos e evento `AgiN1ReceiptSealed`)
+para fornecer feedback local imediato em segundos.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from agi_core.copilot.mock_backend import DEFAULT_MODEL_VERSION, MockCopilotBackend
 from agi_core.copilot.propose import (
     ActionGateCopilotClient,
+    build_default_compliance_context,
+    encode_compute_signing_digest_calldata,
     load_action_gate_abi,
     private_key_to_address,
 )
@@ -30,6 +35,8 @@ from agi_core.copilot.schemas import (
 from tests.unit.fakes.anvil_double import GATE_ADDRESS, serve_local_anvil_double
 
 UNIT_TEST_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+VERIFIER_SCRIPT = REPO_ROOT / "scripts" / "verify_proposal_receipt.py"
 
 
 @pytest.fixture()
@@ -183,6 +190,9 @@ def test_unit_client_fail_closed_routing_and_14_field_receipt(unit_double_rpc: s
             backend.generate_proposal("approved"), attendant_callback=attendant
         )
     assert approved.receipt.approved is True
+    assert approved.receipt.signature_valid is True
+    assert approved.receipt.to_dict()["signature_valid"] is True
+    assert OnChainReceipt.from_dict(approved.receipt.to_dict()).signature_valid is True
     assert approved.receipt.decision_code == REASON_APPROVED
     assert approved.receipt.model_version == DEFAULT_MODEL_VERSION
     assert approved.receipt.pii_commitment != ZERO_BYTES32
@@ -211,6 +221,138 @@ def test_unit_unreachable_rpc_fails_closed_indeterminate() -> None:
     )
     outcome = client.propose_and_deliver(backend.generate_proposal("approved"))
     assert outcome.receipt.approved is False
+    assert outcome.receipt.signature_valid is False
+    assert outcome.receipt.to_dict()["signature_valid"] is False
     assert outcome.receipt.decision_code == REASON_REJECTED_INDETERMINATE
     assert outcome.forwarded_to_attendant is False
     assert outcome.human_decision is None
+
+
+def test_unit_compute_signing_digest_calldata_encodes_proposal_and_compliance() -> None:
+    signer_addr = private_key_to_address(UNIT_TEST_PK)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=33)
+    proposal = backend.generate_proposal("approved")
+    compliance = build_default_compliance_context(proposal)
+    selector = load_action_gate_abi()["selectors"]["computeSigningDigest"]
+
+    calldata_hex = encode_compute_signing_digest_calldata(proposal, compliance, selector, nonce=1)
+    calldata = bytes.fromhex(calldata_hex[2:])
+    assert calldata[:4] == selector
+    body = calldata[4:]
+    # Cabeçalho ABI: 1 offset de Proposal + 7 palavras estáticas de ComplianceContext = 8 * 32 bytes.
+    assert len(body) >= 8 * 32
+    prop_offset = int.from_bytes(body[:32], "big")
+    assert prop_offset == 8 * 32
+    assert "0x" + body[32:64].hex() == compliance.consent_scope
+    assert "0x" + body[64:96].hex() == compliance.pii_commitment
+    assert "0x" + body[96:128].hex() == compliance.regulatory_trail_hash
+    assert (int.from_bytes(body[128:160], "big") != 0) is compliance.pii_exposed
+    assert (int.from_bytes(body[160:192], "big") != 0) is compliance.pii_sanitized
+    assert (int.from_bytes(body[192:224], "big") != 0) is compliance.decree13135_human_oversight
+    assert (int.from_bytes(body[224:256], "big") != 0) is compliance.lgpd_anonymization_opinion
+
+
+def test_unit_anvil_double_rejects_single_tuple_compute_signing_digest_calldata() -> None:
+    from agi_core.copilot.propose import encode_proposal_tuple, encode_tuple
+
+    from tests.unit.fakes.anvil_double import LocalAnvilActionGateNode
+
+    node = LocalAnvilActionGateNode()
+    signer_addr = private_key_to_address(UNIT_TEST_PK)
+    proposal = MockCopilotBackend(signer_address=signer_addr, seed=44).generate_proposal("approved")
+    legacy_single_tuple = (
+        "0x"
+        + (
+            node.compute_digest_selector + encode_tuple([(True, encode_proposal_tuple(proposal))])
+        ).hex()
+    )
+    with pytest.raises(ValueError, match="tupla única rejeitada"):
+        node.handle_rpc("eth_call", [{"to": GATE_ADDRESS, "data": legacy_single_tuple}, "latest"])
+
+
+def test_unit_isolated_verifier_validates_19_field_receipt_and_rejects_tampering(
+    unit_double_rpc: str, tmp_path: Path
+) -> None:
+    """Valida `scripts/verify_proposal_receipt.py` contra evento `AgiN1ReceiptSealed` de 19 campos."""
+    signer_addr = private_key_to_address(UNIT_TEST_PK)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=33)
+    client = ActionGateCopilotClient(
+        rpc_url=unit_double_rpc,
+        gate_address=GATE_ADDRESS,
+        private_key=UNIT_TEST_PK,
+    )
+
+    approved = client.propose_and_deliver(backend.generate_proposal("approved"))
+    veto = client.propose_and_deliver(backend.generate_proposal("rejected_safety_veto"))
+
+    for label, receipt in (("approved", approved.receipt), ("veto", veto.receipt)):
+        receipt_file = tmp_path / f"unit_{label}.json"
+        payload = receipt.to_dict()
+        payload["signature_valid"] = True
+        receipt_file.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFIER_SCRIPT),
+                "--receipt",
+                str(receipt_file),
+                "--rpc-url",
+                unit_double_rpc,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, (
+            f"Verificador falhou para {label}: stdout={proc.stdout}\nstderr={proc.stderr}"
+        )
+        assert "agi_core.copilot_loaded=False" in proc.stdout
+
+    for label, patch in (
+        ("bad_receipt_hash", {"receipt_hash": "0x" + "11" * 32}),
+        ("bad_proposal_hash", {"proposal_hash": "0x" + "22" * 32}),
+        ("bad_model_id", {"model_id": "0x" + "33" * 32}),
+        ("bad_pii_commitment", {"pii_commitment": "0x" + "44" * 32}),
+        ("bad_pinned_model_id", {"pinned_model_id": "0x" + "55" * 32}),
+        ("bad_tx_hash", {"tx_hash": "0x" + "66" * 32}),
+        ("bad_signature_valid", {"signature_valid": False}),
+    ):
+        tampered = approved.receipt.to_dict()
+        tampered["signature_valid"] = True
+        tampered.update(patch)
+        tampered_file = tmp_path / f"unit_tampered_{label}.json"
+        tampered_file.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFIER_SCRIPT),
+                "--receipt",
+                str(tampered_file),
+                "--rpc-url",
+                unit_double_rpc,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, f"Verificador deveria rejeitar adulteração em {label}"
+
+    # Confirma guarda constitucional: pré-carregar agi_core.copilot falha fechado (exit 2).
+    script_dir = str(VERIFIER_SCRIPT.parent)
+    isolation_probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                f"import sys, types; sys.path.insert(0, {script_dir!r}); "
+                "sys.modules['agi_core.copilot'] = types.ModuleType('agi_core.copilot'); "
+                "import verify_proposal_receipt as v; "
+                "raise SystemExit(v.main(['--receipt', 'nao-usado.json', '--rpc-url', 'http://127.0.0.1:1']))"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert isolation_probe.returncode == 2
+    assert "agi_core.copilot" in isolation_probe.stderr

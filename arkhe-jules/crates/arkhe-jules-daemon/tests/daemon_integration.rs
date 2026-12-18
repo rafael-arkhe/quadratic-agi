@@ -351,7 +351,7 @@ fn spawn_safety_plane_server(
                                 signature: vec![],
                             })
                         } else {
-                            sidecar_ref.evaluate(&req.intent, &req.policy_digest)
+                            sidecar_ref.evaluate(&req.intent, &req.policy_digest, req.phase)
                         };
                         if let Ok(resp_line) = encode_json_line(&resp) {
                             let _ = write_half.write_all(&resp_line).await;
@@ -442,6 +442,7 @@ struct TestEnv {
     socket_path: PathBuf,
     safety_plane_dir: PathBuf,
     safety_plane_socket_path: PathBuf,
+    lease_path: PathBuf,
 }
 
 fn write_test_lease(dir: &std::path::Path) -> Arc<SafetyEpochLeaseVerifier> {
@@ -545,6 +546,7 @@ impl TestEnv {
         )
         .unwrap();
 
+        let lease_path = safety_plane_dir.join("safety-epoch-lease.json");
         let safety_plane_socket_path = safety_plane_dir.join("safety-plane.sock");
         let _sidecar_server = spawn_safety_plane_server(
             safety_plane_socket_path.clone(),
@@ -568,6 +570,7 @@ impl TestEnv {
             socket_path: std::env::temp_dir().join(format!("{unique}.sock")),
             safety_plane_dir,
             safety_plane_socket_path,
+            lease_path,
         }
     }
 
@@ -2045,7 +2048,7 @@ fn spawn_concurrent_safety_plane_server(
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
                         }
-                        let resp = sidecar_ref.evaluate(&req.intent, &req.policy_digest);
+                        let resp = sidecar_ref.evaluate(&req.intent, &req.policy_digest, req.phase);
                         if let Ok(resp_line) = encode_json_line(&resp) {
                             let _ = write_half.write_all(&resp_line).await;
                             let _ = write_half.flush().await;
@@ -3874,6 +3877,87 @@ async fn promote_enforces_safety_plane_wer_and_quorum() {
         Some(Status::AwaitingReview)
     );
 
+    // 3b. Clearance válido assinado para GatePhase::PreDispatch deve ser rejeitado em promoção.
+    struct PreDispatchOnlySafetyPlane {
+        key_id: String,
+        signing_key: SigningKey,
+    }
+
+    #[async_trait]
+    impl AsyncSafetyPlane for PreDispatchOnlySafetyPlane {
+        async fn evaluate_intent(
+            &self,
+            intent: &WorkIntent,
+            policy_digest: &ContentHash,
+            _phase: arkhe_jules_core::GatePhase,
+        ) -> Result<SafetyClearance, ContainmentRejection> {
+            let now = Timestamp::now();
+            let mut clearance = SafetyClearance {
+                operation_id: intent.operation_id(),
+                parameters_digest: intent.parameters_digest(),
+                policy_digest: *policy_digest,
+                model_weights_hash: default_model_weights_hash(),
+                phase: arkhe_jules_core::GatePhase::PreDispatch,
+                issued_at: now,
+                expires_at: Timestamp::from_secs(now.0 + 120),
+                signer_key_id: self.key_id.clone(),
+                signature: Vec::new(),
+            };
+            let payload = clearance
+                .signing_payload()
+                .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
+            clearance.signature = self
+                .signing_key
+                .sign(payload.as_bytes())
+                .to_bytes()
+                .to_vec();
+            Ok(clearance)
+        }
+
+        async fn check_health(
+            &self,
+        ) -> Result<arkhe_health::ipc::HealthIpcResponse, arkhe_jules_safety_sidecar::SidecarError>
+        {
+            let report = arkhe_health::HealthRegistry::new("arkhe-jules-safety-sidecar")
+                .readiness()
+                .await;
+            Ok(arkhe_health::ipc::HealthIpcResponse::from_report(report))
+        }
+    }
+
+    let wrong_phase_service = DaemonService::try_new(
+        &manifest_2,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap()),
+        env.worker_kms.clone(),
+        env.executor.clone(),
+        Some(Arc::new(PreDispatchOnlySafetyPlane {
+            key_id: SAFETY_PLANE_ID.into(),
+            signing_key: env.safety_plane_key.clone(),
+        })),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(env.diff_verifier.clone())
+    .with_review_policy(ReviewPolicy::default())
+    .with_promotion_min_signers(2);
+
+    let wrong_phase_resp = wrong_phase_service
+        .handle_promote(PromoteRequest {
+            operation_id: op_id.to_hex(),
+            approvals: vec![sig1.clone(), sig2.clone()],
+        })
+        .await;
+    assert!(
+        matches!(wrong_phase_resp, DaemonResponse::Error { ref code, .. } if code == "promotion_rejected"),
+        "expected promotion_rejected for PreDispatch clearance reused in Promotion, got {wrong_phase_resp:?}"
+    );
+    assert_eq!(
+        sqlite.get_status(&op_id).unwrap(),
+        Some(Status::AwaitingReview)
+    );
+
     // 4. Live safety plane + intact WER + 2 distinct SignerRole::Approver keys -> Completed
     // Aguarda avanço de 1s no relógio Unix para garantir SafetyClearance distinto do pré-despacho.
     tokio::time::sleep(Duration::from_millis(1050)).await;
@@ -4189,7 +4273,7 @@ async fn daemon_health_returns_not_ready_when_sidecar_down_or_unready() {
     }
 
     // 2. Sidecar em execução mas com lease ausente (removido do barramento) -> daemon não pronto.
-    std::fs::remove_file(env.safety_plane_dir.join("safety-epoch-lease.json")).unwrap();
+    std::fs::remove_file(&env.lease_path).unwrap();
     let unready_resp = service.handle_health().await;
     match unready_resp {
         DaemonResponse::Health(ref h) => {
@@ -4841,6 +4925,7 @@ async fn promote_rejects_excessive_ttl_future_issued_at_and_persists_promotion_c
             &self,
             intent: &WorkIntent,
             policy_digest: &ContentHash,
+            phase: arkhe_jules_core::GatePhase,
         ) -> Result<SafetyClearance, ContainmentRejection> {
             let (issued_at, expires_at, model_weights_hash) = *self.spec.lock().unwrap();
             let mut clearance = SafetyClearance {
@@ -4848,6 +4933,7 @@ async fn promote_rejects_excessive_ttl_future_issued_at_and_persists_promotion_c
                 parameters_digest: intent.parameters_digest(),
                 policy_digest: *policy_digest,
                 model_weights_hash,
+                phase,
                 issued_at,
                 expires_at,
                 signer_key_id: self.key_id.clone(),
@@ -5106,10 +5192,21 @@ async fn promote_rejects_pre_dispatch_clearance_replay() {
             &self,
             intent: &WorkIntent,
             policy_digest: &ContentHash,
+            phase: arkhe_jules_core::GatePhase,
         ) -> Result<SafetyClearance, ContainmentRejection> {
-            let clearance = self.inner.evaluate_intent(intent, policy_digest).await?;
+            let clearance = self
+                .inner
+                .evaluate_intent(intent, policy_digest, phase)
+                .await?;
             *self.captured.lock().unwrap() = Some(clearance.clone());
             Ok(clearance)
+        }
+
+        async fn check_health(
+            &self,
+        ) -> Result<arkhe_health::ipc::HealthIpcResponse, arkhe_jules_safety_sidecar::SidecarError>
+        {
+            self.inner.check_health().await
         }
     }
 
@@ -5123,8 +5220,19 @@ async fn promote_rejects_pre_dispatch_clearance_replay() {
             &self,
             _intent: &WorkIntent,
             _policy_digest: &ContentHash,
+            _phase: arkhe_jules_core::GatePhase,
         ) -> Result<SafetyClearance, ContainmentRejection> {
             Ok(self.clearance.lock().unwrap().clone())
+        }
+
+        async fn check_health(
+            &self,
+        ) -> Result<arkhe_health::ipc::HealthIpcResponse, arkhe_jules_safety_sidecar::SidecarError>
+        {
+            let report = arkhe_health::HealthRegistry::new("arkhe-jules-safety-sidecar")
+                .readiness()
+                .await;
+            Ok(arkhe_health::ipc::HealthIpcResponse::from_report(report))
         }
     }
 
@@ -5232,6 +5340,7 @@ async fn promote_rejects_pre_dispatch_clearance_replay() {
     // Substitui por um SafetyClearance de promoção novo (hash distinto) e confirma promoção.
     let now = Timestamp::now().0;
     let mut fresh_clearance = pre_dispatch_clearance;
+    fresh_clearance.phase = arkhe_jules_core::GatePhase::Promotion;
     fresh_clearance.issued_at = Timestamp::from_secs(now);
     fresh_clearance.expires_at = Timestamp::from_secs(now + 123);
     let payload = fresh_clearance.signing_payload().unwrap();

@@ -12,6 +12,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+# Invariante constitucional de isolamento: nunca importar `agi_core.copilot`.
+assert "agi_core.copilot" not in sys.modules
+
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 for _src in (
     _REPO_ROOT / "packages" / "agi-core" / "src",
@@ -57,6 +60,8 @@ def _make_stage0_receipt(
     evidence_coverage: int,
     dependency_unavailable: bool = False,
 ) -> dict[str, Any]:
+    signer_addr = private_key_to_address(_REFERENCE_OPERATOR_PK)
+    signing_digest = _h(f"signing-digest:{seed}")
     model_id = _h("model:arkhe-agi-n1:1.0.0")
     receipt: dict[str, Any] = {
         "chain_id": _REFERENCE_CHAIN_ID,
@@ -72,6 +77,14 @@ def _make_stage0_receipt(
         "evidence_refs_count": 1,
         "risk_score": risk_score,
         "signature_valid": signature_valid,
+        "signing_digest": signing_digest,
+        "signer": signer_addr,
+        "signature_scheme": SCHEME_ECDSA_SECP256K1,
+        "signature": (
+            sign_digest_secp256k1(_REFERENCE_OPERATOR_PK, signing_digest)
+            if signature_valid and not dependency_unavailable
+            else "0x"
+        ),
         "safety_plane_decision": {
             "approved": safety_approved,
             "reason_code": safety_reason_code,
@@ -128,7 +141,7 @@ def _make_signed_human_decision(
 
 
 def build_reference_bundle() -> dict[str, Any]:
-    """Constrói um pacote canônico de recibos cobrindo Estágios 0 a 3 sem importar `agi_core.copilot`."""
+    """Constrói um pacote canônico de recibos (19 campos, Keccak-256, ECDSA e MMR real) sem importar `agi_core.copilot`."""
     assert "agi_core.copilot" not in sys.modules
 
     consent_scope = _h("consent-n1-atendimento-v1")
@@ -196,6 +209,9 @@ def build_reference_bundle() -> dict[str, Any]:
         "stage1_episodes": [
             {
                 "sequence": 1,
+                "chain_id": _REFERENCE_CHAIN_ID,
+                "anchor_address": _REFERENCE_ANCHOR_ADDRESS,
+                "consent_scope": consent_scope,
                 "receipt_hash": r1,
                 "parent_hash": ZERO_BYTES32,
                 "proposal_hash": p1,
@@ -214,6 +230,9 @@ def build_reference_bundle() -> dict[str, Any]:
             },
             {
                 "sequence": 2,
+                "chain_id": _REFERENCE_CHAIN_ID,
+                "anchor_address": _REFERENCE_ANCHOR_ADDRESS,
+                "consent_scope": consent_scope,
                 "receipt_hash": r2,
                 "parent_hash": r1,
                 "proposal_hash": p2,
@@ -314,6 +333,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     return 0
 
+
+assert "agi_core.copilot" not in sys.modules
 
 if __name__ == "__main__":
     raise SystemExit(main())

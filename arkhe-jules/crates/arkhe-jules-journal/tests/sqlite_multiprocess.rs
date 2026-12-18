@@ -100,8 +100,20 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
         reopened.admit_operation(op, params).unwrap(),
         AdmissionResult::AwaitingReview { .. }
     ));
-    let promo_clearance = ContentHash::hash(b"promo-clearance-mp-1");
-    let promo_payload = br#"{"SafetyClearance":{"mp":1}}"#.to_vec();
+    let promo_clearance_obj = arkhe_jules_core::SafetyClearance {
+        operation_id: op,
+        parameters_digest: params,
+        policy_digest: policy,
+        model_weights_hash: ContentHash::hash(b"weights-mp-1"),
+        phase: arkhe_jules_core::GatePhase::Promotion,
+        issued_at: arkhe_jules_core::Timestamp::from_secs(1_700_000_000),
+        expires_at: arkhe_jules_core::Timestamp::from_secs(1_700_000_120),
+        signer_key_id: "safety-plane-mp-1".into(),
+        signature: vec![0x33; 64],
+    };
+    let promo_clearance = promo_clearance_obj.content_hash().unwrap();
+    let promo_payload =
+        serde_json::to_vec(&serde_json::json!({ "SafetyClearance": promo_clearance_obj })).unwrap();
     let promo_approval = ContentHash::hash(b"promo-approval-mp-1");
     let wrong_promo_proof = ReviewPromotionProof::for_test(
         op,
@@ -109,6 +121,14 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
         policy,
         promo_clearance,
         promo_payload.clone(),
+        promo_approval,
+    );
+    let tampered_promo_proof = ReviewPromotionProof::for_test(
+        op,
+        lease_1.clone(),
+        policy,
+        promo_clearance,
+        br#"{"SafetyClearance":{"mp":1}}"#.to_vec(),
         promo_approval,
     );
     let ok_promo_proof = ReviewPromotionProof::for_test(
@@ -122,6 +142,10 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
     assert!(matches!(
         reopened.promote_to_completed(op, &wrong_promo_proof, b"{\"promoted\":true}".to_vec()),
         Err(JournalError::LeaseMismatch { .. })
+    ));
+    assert!(matches!(
+        reopened.promote_to_completed(op, &tampered_promo_proof, b"{\"promoted\":true}".to_vec()),
+        Err(JournalError::SafetyClearanceMismatch { .. })
     ));
     reopened
         .promote_to_completed(op, &ok_promo_proof, b"{\"promoted\":true}".to_vec())

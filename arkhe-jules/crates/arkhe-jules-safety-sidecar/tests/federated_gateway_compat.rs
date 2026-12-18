@@ -152,7 +152,7 @@ async fn jules_4byte_framing_gateway_preserves_pinned_classifier_and_fails_close
                 SidecarEvalResponse::Rejected(receipt)
             } else {
                 invocations.fetch_add(1, Ordering::SeqCst);
-                sidecar_ref.evaluate(&req.intent, &req.policy_digest)
+                sidecar_ref.evaluate(&req.intent, &req.policy_digest, req.phase)
             };
 
             write_json_line(&mut stream, &resp).expect("write canonical JSON line response");
@@ -165,7 +165,11 @@ async fn jules_4byte_framing_gateway_preserves_pinned_classifier_and_fails_close
 
     // 1. Estado nominal: encaminha ao SafetyPlaneSidecar real com PinnedSemanticClassifier.
     let clearance = client
-        .evaluate_intent(&intent, &policy_digest)
+        .evaluate_intent(
+            &intent,
+            &policy_digest,
+            arkhe_jules_core::GatePhase::PreDispatch,
+        )
         .await
         .expect("nominal request must be cleared");
     assert_eq!(clearance.signer_key_id, "sidecar-1");
@@ -175,7 +179,11 @@ async fn jules_4byte_framing_gateway_preserves_pinned_classifier_and_fails_close
     // 2. E-stop ativo no gateway: retorna SafetyRejectionReceipt assinado sem chamar sidecar.
     estop_active.store(true, Ordering::SeqCst);
     let err = client
-        .evaluate_intent(&intent, &policy_digest)
+        .evaluate_intent(
+            &intent,
+            &policy_digest,
+            arkhe_jules_core::GatePhase::PreDispatch,
+        )
         .await
         .expect_err("E-stop must reject intent");
     assert!(
@@ -190,7 +198,11 @@ async fn jules_4byte_framing_gateway_preserves_pinned_classifier_and_fails_close
 
     // 3. Gateway encerrado abruptamente: cliente falha fechado com SafetyPlaneUnavailable.
     let crashed = client
-        .evaluate_intent(&intent, &policy_digest)
+        .evaluate_intent(
+            &intent,
+            &policy_digest,
+            arkhe_jules_core::GatePhase::PreDispatch,
+        )
         .await
         .expect_err("dead gateway must fail closed");
     assert!(

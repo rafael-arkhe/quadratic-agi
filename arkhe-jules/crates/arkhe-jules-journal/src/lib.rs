@@ -1,6 +1,12 @@
+pub mod evidence_store;
 pub mod sqlite;
 pub mod state_machine;
 
+pub use evidence_store::{
+    compute_evidence_chain_hash, compute_evidence_content_hash, ContentAddressedEvidenceStore,
+    EvidenceChainHead, EvidenceReceipt, EvidenceStoreError, EVIDENCE_CHAIN_DOMAIN,
+    EVIDENCE_CONTENT_DOMAIN,
+};
 pub use sqlite::{
     JournalEvent, LegacyImportReport, SqliteEvidenceStore, SqliteJournal, SqliteJournalReader,
 };
@@ -2570,6 +2576,20 @@ mod tests {
             Some(Status::AwaitingReview)
         );
 
+        // Rejects wrong operation_id (LeaseMismatch).
+        let wrong_op_proof = ReviewPromotionProof::for_test(
+            ContentHash::hash(b"other-op"),
+            lease.clone(),
+            test_policy(),
+            promo_clearance,
+            promo_payload.clone(),
+            promo_approval,
+        );
+        assert!(matches!(
+            journal.promote_to_completed(op, &wrong_op_proof, b"bad-op".to_vec()),
+            Err(JournalError::LeaseMismatch { .. })
+        ));
+
         // Rejects wrong lease token (LeaseMismatch).
         let wrong_lease_proof = ReviewPromotionProof::for_test(
             op,
@@ -2596,6 +2616,20 @@ mod tests {
         assert!(matches!(
             journal.promote_to_completed(op, &wrong_policy_proof, b"bad-policy".to_vec()),
             Err(JournalError::PolicyDigestMismatch { .. })
+        ));
+
+        // Rejects zero clearance hash (SafetyClearanceMismatch).
+        let zero_clearance_proof = ReviewPromotionProof::for_test(
+            op,
+            lease.clone(),
+            test_policy(),
+            ContentHash::ZERO,
+            promo_payload.clone(),
+            promo_approval,
+        );
+        assert!(matches!(
+            journal.promote_to_completed(op, &zero_clearance_proof, b"bad-zero".to_vec()),
+            Err(JournalError::SafetyClearanceMismatch { .. })
         ));
 
         // Rejects pre-dispatch clearance replay (SafetyClearanceMismatch).

@@ -1,8 +1,10 @@
-"""Adaptadores de cliente Python S1 (`web3.py`) para os contratos AGIEVM Stage 3."""
+"""Adaptadores de cliente Python puro S1/S3 para os contratos AGIEVM (Stages 0 a 3)."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Any, Protocol
 
 from eth_abi import decode as abi_decode
 from web3 import Web3
@@ -20,11 +22,20 @@ from agievm_client.constants import (
 from agievm_client.crypto import (
     compute_message_hash,
     compute_request_v2_message_hash,
+    compute_signed_veto_digest,
+    compute_signer_key,
     compute_skill_bound_message_hash,
     compute_typed_message_hash,
     sign_message_hash,
 )
 from agievm_client.errors import classify_rpc_exception
+
+_EXECUTE_ACTION_8_SIG = "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
+_EXECUTE_ACTION_SKILL_SIG = (
+    "executeAction(bytes32,bytes32,uint256,bytes,bytes32,bytes32,bytes,bytes,bytes32)"
+)
+_COMPUTE_MSG_HASH_4_SIG = "computeMessageHash(bytes32,bytes32,uint256,bytes)"
+_COMPUTE_MSG_HASH_6_SIG = "computeMessageHash(bytes32,bytes32,uint256,bytes,bytes32,bytes32)"
 
 
 def _to_hex(data: bytes) -> str:
@@ -59,6 +70,10 @@ class SafetyEvaluation:
     def __post_init__(self) -> None:
         if self.reason_name is None and len(self.reason_code) == 32:
             object.__setattr__(self, "reason_name", decode_reason_code(self.reason_code))
+
+    def __iter__(self) -> Iterator[bool | bytes]:
+        yield self.allowed
+        yield self.reason_code
 
 
 @dataclass(frozen=True)
@@ -96,7 +111,7 @@ class SeamS6Evaluation:
 
 @dataclass(frozen=True)
 class SignedActionRequest:
-    """Requisição S1 assinada com ECDSA `low-s` e `v ∈ {27, 28}` (8 campos ou 10 campos com skill)."""
+    """Requisição S1 assinada com ECDSA `low-s` e `v ∈ {27, 28}`."""
 
     proposal_hash: bytes
     model_id: bytes
@@ -106,17 +121,27 @@ class SignedActionRequest:
     signature: bytes
     pubkey: bytes
     signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1
-    skill_id: bytes | None = None
-    skill_hash: bytes | None = None
 
-    @property
-    def is_skill_bound(self) -> bool:
-        return self.skill_id is not None and self.skill_hash is not None
+
+@dataclass(frozen=True)
+class SignedSkillActionRequest:
+    """Requisição Stage 3 vinculada a `(skillId, skillHash)` para `executeAction` (10 campos)."""
+
+    proposal_hash: bytes
+    model_id: bytes
+    nonce: int
+    prompt: bytes
+    skill_id: bytes
+    skill_hash: bytes
+    message_hash: bytes
+    signature: bytes
+    pubkey: bytes
+    signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1
 
 
 @dataclass(frozen=True)
 class SignedTypedActionRequest:
-    """Requisição S1 tipada (`ActionGate.TypedActionRequest`) assinada com ECDSA `low-s`."""
+    """Requisição tipada Stage 3 para `ActionGate.executeTypedAction` (11 campos)."""
 
     proposal_hash: bytes
     model_id: bytes
@@ -129,22 +154,6 @@ class SignedTypedActionRequest:
     signature: bytes
     pubkey: bytes
     signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1
-
-    def as_contract_tuple(
-        self,
-    ) -> tuple[bytes, bytes, int, bytes, bytes, bytes, bytes, int, str, bytes]:
-        return (
-            self.proposal_hash,
-            self.model_id,
-            self.nonce,
-            self.prompt,
-            self.signature,
-            self.pubkey,
-            self.signature_scheme,
-            int(self.action_type),
-            self.dapp_name,
-            self.skill_hash,
-        )
 
 
 @dataclass(frozen=True)
@@ -223,43 +232,94 @@ class TypedGateExecutionResult:
     skill_hash: bytes
 
 
-class ChatModelClient:
-    """Adaptador `web3.py` para a interface canônica `IChatModel` do whitepaper ChatEVM."""
+@dataclass(frozen=True)
+class SignedSafetyVetoRecord:
+    """Espelho de `ISafetyPlane.SignedSafetyVeto`."""
 
-    def __init__(self, w3: Web3, address: str) -> None:
-        self.w3 = w3
-        self.address = Web3.to_checksum_address(address)
-        self.contract: Contract = w3.eth.contract(
-            address=self.address,
-            abi=load_abi("IChatModel"),
-        )
+    active: bool
+    veto_hash: bytes
+    guardian: str
+    reason_code: bytes
+    signature_scheme: bytes
+    signature: bytes
+    recorded_at: int
 
-    def chat(self, prompt: bytes) -> ChatAnswer:
-        read, reply, seed = self.contract.functions.chat(prompt).call()
-        return ChatAnswer(read=bytes(read), reply=bytes(reply), seed=bytes(seed))
 
-    def replay(self, prompt: bytes, seed: bytes) -> ChatAnswer:
-        read, reply, returned_seed = self.contract.functions.replay(prompt, seed).call()
-        return ChatAnswer(
-            read=bytes(read),
-            reply=bytes(reply),
-            seed=bytes(returned_seed),
-        )
+class SafetyPlaneProtocol(Protocol):
+    """Contrato Python da interface canônica `ISafetyPlane` (Stage 3)."""
 
-    def card(self) -> str:
-        return str(self.contract.functions.card().call())
+    def evaluate_action(
+        self,
+        proposal_hash: bytes,
+        model_id: bytes,
+        signer_key: bytes,
+    ) -> SafetyEvaluation | tuple[bool, bytes]: ...
+
+    def is_action_allowed(
+        self,
+        proposal_hash: bytes,
+        model_id: bytes,
+    ) -> tuple[bool, bytes]: ...
+
+    def record_signed_safety_veto(
+        self,
+        *,
+        proposal_hash: bytes,
+        reason_code: bytes,
+        signature: bytes,
+        pubkey: bytes,
+        signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    ) -> bytes: ...
+
+    def get_signed_safety_veto(self, proposal_hash: bytes) -> SignedSafetyVetoRecord: ...
 
 
 class SafetyPlaneClient:
-    """Adaptador `web3.py` S1 para `ISafetyPlane` (`SafetyPlane.sol`, Stage 3)."""
+    """Adaptador `web3.py` para `SafetyPlane.sol` usando a ABI `agievm-abi-v1`."""
 
-    def __init__(self, w3: Web3, address: str) -> None:
+    def __init__(
+        self,
+        w3: Web3,
+        address: str,
+        *,
+        chain_id: int | None = None,
+    ) -> None:
         self.w3 = w3
         self.address = Web3.to_checksum_address(address)
+        self._chain_id = chain_id
         self.contract: Contract = w3.eth.contract(
             address=self.address,
             abi=load_abi("SafetyPlane"),
         )
+
+    @property
+    def chain_id(self) -> int:
+        if self._chain_id is not None:
+            return self._chain_id
+        return int(self.w3.eth.chain_id)
+
+    def compute_signed_veto_digest_local(
+        self,
+        *,
+        proposal_hash: bytes,
+        reason_code: bytes = ReasonCodes.SAFETY_VETO,
+    ) -> bytes:
+        return compute_signed_veto_digest(
+            chain_id=self.chain_id,
+            safety_plane_address=self.address,
+            proposal_hash=proposal_hash,
+            reason_code=reason_code,
+        )
+
+    def is_action_allowed(
+        self,
+        proposal_hash: bytes,
+        model_id: bytes,
+    ) -> tuple[bool, bytes]:
+        allowed, reason_code = self.contract.functions.isActionAllowed(
+            proposal_hash, model_id
+        ).call()
+        return bool(allowed), bytes(reason_code)
 
     def encode_evaluate_action(
         self,
@@ -268,7 +328,7 @@ class SafetyPlaneClient:
         model_id: bytes,
         signer_key: bytes,
     ) -> str:
-        """Codifica calldata para `SafetyPlane.evaluateAction(bytes32,bytes32,bytes32)`."""
+        """Codifica calldata S1 para `SafetyPlane.evaluateAction(bytes32,bytes32,bytes32)`."""
         return str(
             self.contract.encode_abi(
                 "evaluateAction",
@@ -278,10 +338,10 @@ class SafetyPlaneClient:
 
     def evaluate_action(
         self,
-        *,
         proposal_hash: bytes,
         model_id: bytes,
         signer_key: bytes,
+        *,
         raise_on_rpc_error: bool = False,
     ) -> SafetyEvaluation:
         """Executa `SafetyPlane.evaluateAction(bytes32,bytes32,bytes32)` em modo fail-closed.
@@ -313,6 +373,141 @@ class SafetyPlaneClient:
             reason_code=reason_bytes,
             reason_name=decode_reason_code(reason_bytes),
         )
+
+    def record_signed_safety_veto(
+        self,
+        *,
+        proposal_hash: bytes,
+        reason_code: bytes,
+        signature: bytes,
+        pubkey: bytes,
+        signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    ) -> bytes:
+        veto_hash = self.contract.functions.recordSignedSafetyVeto(
+            proposal_hash,
+            reason_code,
+            signature,
+            pubkey,
+            signature_scheme,
+        ).call()
+        return bytes(veto_hash)
+
+    def get_signed_safety_veto(self, proposal_hash: bytes) -> SignedSafetyVetoRecord:
+        active, veto_hash, guardian, reason_code, signature_scheme, signature, recorded_at = (
+            self.contract.functions.getSignedSafetyVeto(proposal_hash).call()
+        )
+        return SignedSafetyVetoRecord(
+            active=bool(active),
+            veto_hash=bytes(veto_hash),
+            guardian=Web3.to_checksum_address(guardian),
+            reason_code=bytes(reason_code),
+            signature_scheme=bytes(signature_scheme),
+            signature=bytes(signature),
+            recorded_at=int(recorded_at),
+        )
+
+
+@dataclass(frozen=True)
+class Stage0Receipt:
+    """Recibo S3 serializável em JSON para auditoria externa via `verify_receipt.py`."""
+
+    chain_id: int
+    gate_address: str
+    model_address: str
+    proposal_hash: bytes
+    model_id: bytes
+    nonce: int
+    prompt: bytes
+    reply: bytes
+    chat_seed: bytes
+    reply_hash: bytes
+    receipt_hash: bytes
+    gate_version: bytes
+    policy_id: bytes
+    signature_scheme: bytes
+    model_name: str | None = None
+    seed_salt: bytes | None = None
+    model_registry_address: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "chain_id": self.chain_id,
+            "gate_address": Web3.to_checksum_address(self.gate_address),
+            "model_address": Web3.to_checksum_address(self.model_address),
+            "proposal_hash": _to_hex(self.proposal_hash),
+            "model_id": _to_hex(self.model_id),
+            "nonce": self.nonce,
+            "prompt": _to_hex(self.prompt),
+            "reply": _to_hex(self.reply),
+            "chat_seed": _to_hex(self.chat_seed),
+            "reply_hash": _to_hex(self.reply_hash),
+            "receipt_hash": _to_hex(self.receipt_hash),
+            "gate_version": _to_hex(self.gate_version),
+            "policy_id": _to_hex(self.policy_id),
+            "signature_scheme": _to_hex(self.signature_scheme),
+        }
+        if self.model_name is not None:
+            payload["model_name"] = self.model_name
+        if self.seed_salt is not None:
+            payload["seed_salt"] = _to_hex(self.seed_salt)
+        if self.model_registry_address is not None:
+            payload["model_registry_address"] = Web3.to_checksum_address(
+                self.model_registry_address
+            )
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Stage0Receipt:
+        return cls(
+            chain_id=int(data["chain_id"]),
+            gate_address=Web3.to_checksum_address(data["gate_address"]),
+            model_address=Web3.to_checksum_address(data["model_address"]),
+            proposal_hash=_from_hex(data["proposal_hash"]),
+            model_id=_from_hex(data["model_id"]),
+            nonce=int(data["nonce"]),
+            prompt=_from_hex(data["prompt"]),
+            reply=_from_hex(data["reply"]),
+            chat_seed=_from_hex(data["chat_seed"]),
+            reply_hash=_from_hex(data["reply_hash"]),
+            receipt_hash=_from_hex(data["receipt_hash"]),
+            gate_version=_from_hex(data["gate_version"]),
+            policy_id=_from_hex(data["policy_id"]),
+            signature_scheme=_from_hex(data["signature_scheme"]),
+            model_name=data.get("model_name"),
+            seed_salt=_from_hex(data["seed_salt"]) if data.get("seed_salt") else None,
+            model_registry_address=(
+                Web3.to_checksum_address(data["model_registry_address"])
+                if data.get("model_registry_address")
+                else None
+            ),
+        )
+
+
+class ChatModelClient:
+    """Adaptador `web3.py` para a interface canônica `IChatModel` do whitepaper ChatEVM."""
+
+    def __init__(self, w3: Web3, address: str) -> None:
+        self.w3 = w3
+        self.address = Web3.to_checksum_address(address)
+        self.contract: Contract = w3.eth.contract(
+            address=self.address,
+            abi=load_abi("IChatModel"),
+        )
+
+    def chat(self, prompt: bytes) -> ChatAnswer:
+        read, reply, seed = self.contract.functions.chat(prompt).call()
+        return ChatAnswer(read=bytes(read), reply=bytes(reply), seed=bytes(seed))
+
+    def replay(self, prompt: bytes, seed: bytes) -> ChatAnswer:
+        read, reply, returned_seed = self.contract.functions.replay(prompt, seed).call()
+        return ChatAnswer(
+            read=bytes(read),
+            reply=bytes(reply),
+            seed=bytes(returned_seed),
+        )
+
+    def card(self) -> str:
+        return str(self.contract.functions.card().call())
 
 
 class SeamS6Client:
@@ -399,18 +594,7 @@ class SeamS6Client:
 
 
 class ActionGateClient:
-    """Cliente S1 (`web3.py`) para `ActionGate.sol` e `SafetyPlane.sol` (Stage 3)."""
-
-    _SIG_COMPUTE_MSG_HASH_8 = "computeMessageHash(bytes32,bytes32,uint256,bytes)"
-    _SIG_COMPUTE_MSG_HASH_10 = "computeMessageHash(bytes32,bytes32,uint256,bytes,bytes32,bytes32)"
-    _SIG_COMPUTE_TYPED_MSG_HASH = (
-        "computeTypedMessageHash(bytes32,bytes32,uint256,bytes,uint8,string,bytes32)"
-    )
-    _SIG_EXECUTE_ACTION_8 = "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
-    _SIG_EXECUTE_ACTION_10 = (
-        "executeAction(bytes32,bytes32,uint256,bytes,bytes32,bytes32,bytes,bytes,bytes32)"
-    )
-    _SIG_EXECUTE_TYPED_ACTION = "executeTypedAction((bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint8,string,bytes32))"
+    """Cliente S1/S3 para `ActionGate.sol` usando ABIs fixadas de `arkhe-chain`."""
 
     def __init__(
         self,
@@ -420,6 +604,7 @@ class ActionGateClient:
         chain_id: int | None = None,
         gate_version: bytes = DEFAULT_GATE_VERSION,
         policy_id: bytes = DEFAULT_POLICY_ID,
+        safety_plane: SafetyPlaneProtocol | None = None,
         safety_plane_address: str | None = None,
         seam_s6_address: str | None = None,
     ) -> None:
@@ -432,11 +617,12 @@ class ActionGateClient:
             address=self.gate_address,
             abi=load_abi("ActionGate"),
         )
-        self.safety_plane: SafetyPlaneClient | None = (
-            SafetyPlaneClient(w3, safety_plane_address)
-            if safety_plane_address is not None
-            else None
-        )
+        if safety_plane is not None:
+            self.safety_plane: SafetyPlaneProtocol | None = safety_plane
+        elif safety_plane_address is not None:
+            self.safety_plane = SafetyPlaneClient(w3, safety_plane_address, chain_id=chain_id)
+        else:
+            self.safety_plane = None
         self.seam_s6: SeamS6Client | None = (
             SeamS6Client(w3, seam_s6_address) if seam_s6_address is not None else None
         )
@@ -447,11 +633,11 @@ class ActionGateClient:
             return self._chain_id
         return int(self.w3.eth.chain_id)
 
-    def resolve_safety_plane(self) -> SafetyPlaneClient:
-        """Retorna o `SafetyPlaneClient` configurado ou resolve `ActionGate.safetyPlane()`."""
+    def resolve_safety_plane(self) -> SafetyPlaneProtocol:
+        """Retorna o `SafetyPlane` configurado ou resolve `ActionGate.safetyPlane()`."""
         if self.safety_plane is None:
             addr = str(self.contract.functions.safetyPlane().call())
-            self.safety_plane = SafetyPlaneClient(self.w3, addr)
+            self.safety_plane = SafetyPlaneClient(self.w3, addr, chain_id=self._chain_id)
         return self.safety_plane
 
     def evaluate_safety_action(
@@ -476,11 +662,34 @@ class ActionGateClient:
                 error_code=classified.error_code,
                 error_detail=classified.detail,
             )
-        return plane.evaluate_action(
-            proposal_hash=proposal_hash,
-            model_id=model_id,
-            signer_key=signer_key,
-            raise_on_rpc_error=raise_on_rpc_error,
+        if isinstance(plane, SafetyPlaneClient):
+            return plane.evaluate_action(
+                proposal_hash=proposal_hash,
+                model_id=model_id,
+                signer_key=signer_key,
+                raise_on_rpc_error=raise_on_rpc_error,
+            )
+        try:
+            result = plane.evaluate_action(proposal_hash, model_id, signer_key)
+        except Exception as exc:
+            classified = classify_rpc_exception(exc, method="SafetyPlane.evaluateAction")
+            if raise_on_rpc_error:
+                raise classified from exc
+            return SafetyEvaluation(
+                allowed=False,
+                reason_code=ReasonCodes.REJECTED_INDETERMINATE,
+                reason_name=decode_reason_code(ReasonCodes.REJECTED_INDETERMINATE),
+                error_code=classified.error_code,
+                error_detail=classified.detail,
+            )
+        if isinstance(result, SafetyEvaluation):
+            return result
+        allowed, reason_code = result
+        reason_bytes = bytes(reason_code)
+        return SafetyEvaluation(
+            allowed=bool(allowed),
+            reason_code=reason_bytes,
+            reason_name=decode_reason_code(reason_bytes),
         )
 
     def resolve_seam_s6(self) -> SeamS6Client:
@@ -526,24 +735,7 @@ class ActionGateClient:
         model_id: bytes,
         nonce: int,
         prompt: bytes,
-        skill_id: bytes | None = None,
-        skill_hash: bytes | None = None,
     ) -> bytes:
-        if (skill_id is None) != (skill_hash is None):
-            raise ValueError("skill_id e skill_hash devem ser fornecidos juntos ou ambos omitidos")
-        if skill_id is not None and skill_hash is not None:
-            return compute_skill_bound_message_hash(
-                chain_id=self.chain_id,
-                gate_address=self.gate_address,
-                gate_version=self.gate_version,
-                policy_id=self.policy_id,
-                proposal_hash=proposal_hash,
-                model_id=model_id,
-                nonce=nonce,
-                prompt=prompt,
-                skill_id=skill_id,
-                skill_hash=skill_hash,
-            )
         return compute_message_hash(
             chain_id=self.chain_id,
             gate_address=self.gate_address,
@@ -555,23 +747,28 @@ class ActionGateClient:
             prompt=prompt,
         )
 
-    def compute_message_hash_onchain(
+    def compute_skill_message_hash_local(
         self,
         *,
         proposal_hash: bytes,
         model_id: bytes,
         nonce: int,
         prompt: bytes,
-        skill_id: bytes | None = None,
-        skill_hash: bytes | None = None,
+        skill_id: bytes,
+        skill_hash: bytes,
     ) -> bytes:
-        if (skill_id is None) != (skill_hash is None):
-            raise ValueError("skill_id e skill_hash devem ser fornecidos juntos ou ambos omitidos")
-        if skill_id is not None and skill_hash is not None:
-            fn = self.contract.get_function_by_signature(self._SIG_COMPUTE_MSG_HASH_10)
-            return bytes(fn(proposal_hash, model_id, nonce, prompt, skill_id, skill_hash).call())
-        fn = self.contract.get_function_by_signature(self._SIG_COMPUTE_MSG_HASH_8)
-        return bytes(fn(proposal_hash, model_id, nonce, prompt).call())
+        return compute_skill_bound_message_hash(
+            chain_id=self.chain_id,
+            gate_address=self.gate_address,
+            gate_version=self.gate_version,
+            policy_id=self.policy_id,
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=nonce,
+            prompt=prompt,
+            skill_id=skill_id,
+            skill_hash=skill_hash,
+        )
 
     def compute_typed_message_hash_local(
         self,
@@ -593,10 +790,34 @@ class ActionGateClient:
             model_id=model_id,
             nonce=nonce,
             prompt=prompt,
-            action_type=action_type,
+            action_type=int(action_type),
             dapp_name=dapp_name,
             skill_hash=skill_hash,
         )
+
+    def compute_message_hash_onchain(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        nonce: int,
+        prompt: bytes,
+    ) -> bytes:
+        fn = self.contract.get_function_by_signature(_COMPUTE_MSG_HASH_4_SIG)
+        return bytes(fn(proposal_hash, model_id, nonce, prompt).call())
+
+    def compute_skill_message_hash_onchain(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        nonce: int,
+        prompt: bytes,
+        skill_id: bytes,
+        skill_hash: bytes,
+    ) -> bytes:
+        fn = self.contract.get_function_by_signature(_COMPUTE_MSG_HASH_6_SIG)
+        return bytes(fn(proposal_hash, model_id, nonce, prompt, skill_id, skill_hash).call())
 
     def compute_typed_message_hash_onchain(
         self,
@@ -609,9 +830,8 @@ class ActionGateClient:
         dapp_name: str,
         skill_hash: bytes,
     ) -> bytes:
-        fn = self.contract.get_function_by_signature(self._SIG_COMPUTE_TYPED_MSG_HASH)
         return bytes(
-            fn(
+            self.contract.functions.computeTypedMessageHash(
                 proposal_hash,
                 model_id,
                 nonce,
@@ -631,17 +851,13 @@ class ActionGateClient:
         nonce: int,
         prompt: bytes,
         signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1,
-        skill_id: bytes | None = None,
-        skill_hash: bytes | None = None,
     ) -> SignedActionRequest:
-        """Assina uma requisição S1 (8 campos ou 10 campos com skill) impondo `low-s` e `v ∈ {27, 28}`."""
+        """Assina uma requisição S1 impondo `low-s` e `v ∈ {27, 28}`."""
         message_hash = self.compute_message_hash_local(
             proposal_hash=proposal_hash,
             model_id=model_id,
             nonce=nonce,
             prompt=prompt,
-            skill_id=skill_id,
-            skill_hash=skill_hash,
         )
         signature, pubkey = sign_message_hash(private_key, message_hash)
         return SignedActionRequest(
@@ -653,8 +869,41 @@ class ActionGateClient:
             signature=signature,
             pubkey=pubkey,
             signature_scheme=signature_scheme,
+        )
+
+    def sign_skill_action(
+        self,
+        *,
+        private_key: str | bytes,
+        proposal_hash: bytes,
+        model_id: bytes,
+        nonce: int,
+        prompt: bytes,
+        skill_id: bytes,
+        skill_hash: bytes,
+        signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    ) -> SignedSkillActionRequest:
+        """Assina uma requisição Stage 3 skill-bound impondo `low-s` e `v ∈ {27, 28}`."""
+        message_hash = self.compute_skill_message_hash_local(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=nonce,
+            prompt=prompt,
             skill_id=skill_id,
             skill_hash=skill_hash,
+        )
+        signature, pubkey = sign_message_hash(private_key, message_hash)
+        return SignedSkillActionRequest(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=nonce,
+            prompt=prompt,
+            skill_id=skill_id,
+            skill_hash=skill_hash,
+            message_hash=message_hash,
+            signature=signature,
+            pubkey=pubkey,
+            signature_scheme=signature_scheme,
         )
 
     def sign_typed_action(
@@ -670,7 +919,7 @@ class ActionGateClient:
         skill_hash: bytes,
         signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1,
     ) -> SignedTypedActionRequest:
-        """Assina uma requisição S1 tipada (`executeTypedAction`, 11 campos) impondo `low-s` e `v ∈ {27, 28}`."""
+        """Assina uma requisição Stage 3 `executeTypedAction` impondo `low-s` e `v ∈ {27, 28}`."""
         message_hash = self.compute_typed_message_hash_local(
             proposal_hash=proposal_hash,
             model_id=model_id,
@@ -695,11 +944,55 @@ class ActionGateClient:
             signature_scheme=signature_scheme,
         )
 
-    def encode_execute_action(self, request: SignedActionRequest) -> str:
-        """Codifica calldata S1 para `ActionGate.executeAction` (8 campos ou 10 campos com skill)."""
-        if request.is_skill_bound:
-            assert request.skill_id is not None and request.skill_hash is not None
-            fn = self.contract.get_function_by_signature(self._SIG_EXECUTE_ACTION_10)
+    def _check_safety_plane(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        signature_scheme: bytes,
+        pubkey: bytes,
+    ) -> tuple[bool, bytes]:
+        """Executa o portão G1 (`SafetyPlane.evaluateAction`) em modo fail-closed."""
+        if self.safety_plane is None:
+            return True, ReasonCodes.APPROVED
+        signer_key = compute_signer_key(signature_scheme, pubkey)
+        try:
+            allowed, reason_code = self.safety_plane.evaluate_action(
+                proposal_hash, model_id, signer_key
+            )
+        except Exception:
+            return False, ReasonCodes.REJECTED_INDETERMINATE
+        return bool(allowed), bytes(reason_code)
+
+    @staticmethod
+    def _rejected_gate_result(reason_code: bytes) -> GateExecutionResult:
+        zero = b"\x00" * 32
+        return GateExecutionResult(
+            approved=False,
+            reason_code=reason_code,
+            receipt_hash=zero,
+            chat_seed=zero,
+            reply_hash=zero,
+            reply=b"",
+        )
+
+    @staticmethod
+    def _rejected_typed_result(reason_code: bytes) -> TypedGateExecutionResult:
+        zero = b"\x00" * 32
+        return TypedGateExecutionResult(
+            approved=False,
+            reason_code=reason_code,
+            receipt_hash=zero,
+            chat_seed=zero,
+            reply_hash=zero,
+            reply=b"",
+            skill_hash=zero,
+        )
+
+    def encode_execute_action(self, request: SignedActionRequest | SignedSkillActionRequest) -> str:
+        """Codifica calldata S1 para `ActionGate.executeAction` (8 ou 10 campos com skill)."""
+        if isinstance(request, SignedSkillActionRequest):
+            fn = self.contract.get_function_by_signature(_EXECUTE_ACTION_SKILL_SIG)
             return str(
                 fn(
                     request.proposal_hash,
@@ -713,7 +1006,7 @@ class ActionGateClient:
                     request.signature_scheme,
                 )._encode_transaction_data()
             )
-        fn = self.contract.get_function_by_signature(self._SIG_EXECUTE_ACTION_8)
+        fn = self.contract.get_function_by_signature(_EXECUTE_ACTION_8_SIG)
         return str(
             fn(
                 request.proposal_hash,
@@ -726,38 +1019,59 @@ class ActionGateClient:
             )._encode_transaction_data()
         )
 
-    def encode_execute_typed_action(self, request: SignedTypedActionRequest) -> str:
-        """Codifica calldata S1 para `ActionGate.executeTypedAction` (11 campos)."""
-        fn = self.contract.get_function_by_signature(self._SIG_EXECUTE_TYPED_ACTION)
-        return str(fn(request.as_contract_tuple())._encode_transaction_data())
-
     def execute_action_call(self, request: SignedActionRequest) -> GateExecutionResult:
-        """Executa `ActionGate.executeAction` (8 ou 10 campos) via `eth_call`."""
-        if request.is_skill_bound:
-            assert request.skill_id is not None and request.skill_hash is not None
-            fn = self.contract.get_function_by_signature(self._SIG_EXECUTE_ACTION_10)
-            approved, reason_code, receipt_hash, chat_seed, reply_hash, reply = fn(
-                request.proposal_hash,
-                request.model_id,
-                request.nonce,
-                request.prompt,
-                request.skill_id,
-                request.skill_hash,
-                request.signature,
-                request.pubkey,
-                request.signature_scheme,
-            ).call()
-        else:
-            fn = self.contract.get_function_by_signature(self._SIG_EXECUTE_ACTION_8)
-            approved, reason_code, receipt_hash, chat_seed, reply_hash, reply = fn(
-                request.proposal_hash,
-                request.model_id,
-                request.nonce,
-                request.prompt,
-                request.signature,
-                request.pubkey,
-                request.signature_scheme,
-            ).call()
+        """Executa `ActionGate.executeAction` (8 campos) via `eth_call` após `SafetyPlane.evaluateAction`."""
+        allowed, safety_reason = self._check_safety_plane(
+            proposal_hash=request.proposal_hash,
+            model_id=request.model_id,
+            signature_scheme=request.signature_scheme,
+            pubkey=request.pubkey,
+        )
+        if not allowed:
+            return self._rejected_gate_result(safety_reason)
+
+        fn = self.contract.get_function_by_signature(_EXECUTE_ACTION_8_SIG)
+        approved, reason_code, receipt_hash, chat_seed, reply_hash, reply = fn(
+            request.proposal_hash,
+            request.model_id,
+            request.nonce,
+            request.prompt,
+            request.signature,
+            request.pubkey,
+            request.signature_scheme,
+        ).call()
+        return GateExecutionResult(
+            approved=bool(approved),
+            reason_code=bytes(reason_code),
+            receipt_hash=bytes(receipt_hash),
+            chat_seed=bytes(chat_seed),
+            reply_hash=bytes(reply_hash),
+            reply=bytes(reply),
+        )
+
+    def execute_skill_action_call(self, request: SignedSkillActionRequest) -> GateExecutionResult:
+        """Executa `ActionGate.executeAction` skill-bound (10 campos) via `eth_call` após `SafetyPlane.evaluateAction`."""
+        allowed, safety_reason = self._check_safety_plane(
+            proposal_hash=request.proposal_hash,
+            model_id=request.model_id,
+            signature_scheme=request.signature_scheme,
+            pubkey=request.pubkey,
+        )
+        if not allowed:
+            return self._rejected_gate_result(safety_reason)
+
+        fn = self.contract.get_function_by_signature(_EXECUTE_ACTION_SKILL_SIG)
+        approved, reason_code, receipt_hash, chat_seed, reply_hash, reply = fn(
+            request.proposal_hash,
+            request.model_id,
+            request.nonce,
+            request.prompt,
+            request.skill_id,
+            request.skill_hash,
+            request.signature,
+            request.pubkey,
+            request.signature_scheme,
+        ).call()
         return GateExecutionResult(
             approved=bool(approved),
             reason_code=bytes(reason_code),
@@ -865,7 +1179,16 @@ class ActionGateClient:
         return str(fn._encode_transaction_data())
 
     def execute_request_v2_call(self, request: SignedActionRequestV2) -> GateExecutionResult:
-        """Executa `ActionGate.executeRequestV2(ActionRequestV2)` via `eth_call`."""
+        """Executa `ActionGate.executeRequestV2(ActionRequestV2)` via `eth_call` após `SafetyPlane.evaluateAction`."""
+        allowed, safety_reason = self._check_safety_plane(
+            proposal_hash=request.proposal_hash,
+            model_id=request.model_id,
+            signature_scheme=request.signature_scheme,
+            pubkey=request.pubkey,
+        )
+        if not allowed:
+            return self._rejected_gate_result(safety_reason)
+
         approved, reason_code, receipt_hash, chat_seed, reply_hash, reply = (
             self.contract.functions.executeRequestV2(request.as_contract_tuple()).call()
         )
@@ -881,11 +1204,31 @@ class ActionGateClient:
     def execute_typed_action_call(
         self, request: SignedTypedActionRequest
     ) -> TypedGateExecutionResult:
-        """Executa `ActionGate.executeTypedAction` (11 campos) via `eth_call`."""
-        fn = self.contract.get_function_by_signature(self._SIG_EXECUTE_TYPED_ACTION)
-        approved, reason_code, receipt_hash, chat_seed, reply_hash, reply, skill_hash = fn(
-            request.as_contract_tuple()
-        ).call()
+        """Executa `ActionGate.executeTypedAction` (11 campos) via `eth_call` após `SafetyPlane.evaluateAction`."""
+        allowed, safety_reason = self._check_safety_plane(
+            proposal_hash=request.proposal_hash,
+            model_id=request.model_id,
+            signature_scheme=request.signature_scheme,
+            pubkey=request.pubkey,
+        )
+        if not allowed:
+            return self._rejected_typed_result(safety_reason)
+
+        req_tuple = (
+            request.proposal_hash,
+            request.model_id,
+            request.nonce,
+            request.prompt,
+            request.signature,
+            request.pubkey,
+            request.signature_scheme,
+            int(request.action_type),
+            request.dapp_name,
+            request.skill_hash,
+        )
+        approved, reason_code, receipt_hash, chat_seed, reply_hash, reply, skill_hash = (
+            self.contract.functions.executeTypedAction(req_tuple).call()
+        )
         return TypedGateExecutionResult(
             approved=bool(approved),
             reason_code=bytes(reason_code),
@@ -894,4 +1237,36 @@ class ActionGateClient:
             reply_hash=bytes(reply_hash),
             reply=bytes(reply),
             skill_hash=bytes(skill_hash),
+        )
+
+    def build_receipt(
+        self,
+        *,
+        request: SignedActionRequest,
+        result: GateExecutionResult,
+        model_address: str,
+        model_name: str | None = None,
+        seed_salt: bytes | None = None,
+        model_registry_address: str | None = None,
+    ) -> Stage0Receipt:
+        if not result.approved:
+            raise ValueError("Não é possível construir recibo S3 a partir de execução rejeitada")
+        return Stage0Receipt(
+            chain_id=self.chain_id,
+            gate_address=self.gate_address,
+            model_address=Web3.to_checksum_address(model_address),
+            proposal_hash=request.proposal_hash,
+            model_id=request.model_id,
+            nonce=request.nonce,
+            prompt=request.prompt,
+            reply=result.reply,
+            chat_seed=result.chat_seed,
+            reply_hash=result.reply_hash,
+            receipt_hash=result.receipt_hash,
+            gate_version=self.gate_version,
+            policy_id=self.policy_id,
+            signature_scheme=request.signature_scheme,
+            model_name=model_name,
+            seed_salt=seed_salt,
+            model_registry_address=model_registry_address,
         )

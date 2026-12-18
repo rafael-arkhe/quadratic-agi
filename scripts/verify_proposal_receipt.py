@@ -20,9 +20,6 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-# Salvaguarda obrigatória de isolamento: este verificador nunca pode importar `agi_core.copilot`.
-assert "agi_core.copilot" not in sys.modules
-
 _ALLOWED_AGI_CORE_MODULES: frozenset[str] = frozenset({"agi_core", "agi_core.receipt_kernel"})
 _FORBIDDEN_MODULE_PREFIXES: tuple[str, ...] = (
     "arkhe_runtime",
@@ -57,7 +54,6 @@ _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 def _assert_isolation() -> None:
     """Garante em tempo de execução que módulos do copiloto não foram importados."""
-    assert "agi_core.copilot" not in sys.modules
     leaked = [
         mod
         for mod in sys.modules
@@ -68,14 +64,21 @@ def _assert_isolation() -> None:
     ]
     if leaked:
         raise AssertionError(f"Violação de isolamento: módulos proibidos carregados: {leaked}")
+    assert "agi_core.copilot" not in sys.modules
 
 
 assert_no_copilot_modules_loaded = _assert_isolation
 
+# Salvaguarda obrigatória no carregamento do módulo: falha fechada (exit 2) se o copiloto estiver carregado.
+try:
+    _assert_isolation()
+except AssertionError as _isolation_exc:
+    print(f"AssertionError: {_isolation_exc}", file=sys.stderr)
+    raise SystemExit(2) from _isolation_exc
+
 
 def _load_receipt_kernel() -> ModuleType:
     """Carrega explicitamente apenas o núcleo puro `agi_core.receipt_kernel` sem o copiloto."""
-    _assert_isolation()
     existing = sys.modules.get("agi_core.receipt_kernel")
     if existing is not None:
         return existing
@@ -95,12 +98,10 @@ def _load_receipt_kernel() -> ModuleType:
         module = importlib.util.module_from_spec(spec)
         sys.modules["agi_core.receipt_kernel"] = module
         spec.loader.exec_module(module)
-        _assert_isolation()
         return module
 
     import agi_core.receipt_kernel as kernel_mod
 
-    _assert_isolation()
     return kernel_mod
 
 
@@ -456,7 +457,11 @@ def verify_receipt(
 
 
 def main(argv: list[str] | None = None) -> int:
-    _assert_isolation()
+    try:
+        _assert_isolation()
+    except AssertionError as exc:
+        print(f"AssertionError: {exc}", file=sys.stderr)
+        return 2
     parser = argparse.ArgumentParser(
         description=(
             "Verifica de forma independente um recibo JSON de 19 campos do "
@@ -503,8 +508,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(verdict, ensure_ascii=False, indent=2, sort_keys=True))
         return 1
 
-    verdict = verify_receipt(receipt_data, rpc_url=args.rpc_url, timeout_secs=args.timeout_secs)
-    _assert_isolation()
+    try:
+        verdict = verify_receipt(receipt_data, rpc_url=args.rpc_url, timeout_secs=args.timeout_secs)
+        _assert_isolation()
+    except AssertionError as exc:
+        print(f"AssertionError: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(verdict, ensure_ascii=False, indent=2, sort_keys=True))
     return 0 if verdict["ok"] else 1
 

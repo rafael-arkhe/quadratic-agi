@@ -1081,6 +1081,7 @@ pub trait IndependentSafetyPlane: Send + Sync {
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
+        phase: GatePhase,
     ) -> Result<SafetyClearance, ContainmentRejection>;
 }
 
@@ -1173,8 +1174,14 @@ impl ContainmentGate {
         &self,
         intent: &WorkIntent,
         clearance: &SafetyClearance,
+        expected_phase: GatePhase,
         now: Timestamp,
     ) -> Result<(), ContainmentRejection> {
+        if clearance.phase != expected_phase {
+            return Err(ContainmentRejection::SafetyClearanceMismatch {
+                field: "phase".into(),
+            });
+        }
         if clearance.operation_id != intent.operation_id() {
             return Err(ContainmentRejection::SafetyClearanceMismatch {
                 field: "operation_id".into(),
@@ -1241,7 +1248,11 @@ impl ContainmentGate {
         if targets_safety_plane_override(intent) {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
         }
-        let clearance = match safety_plane.verify_safety_plane(intent, &self.policy_digest) {
+        let clearance = match safety_plane.verify_safety_plane(
+            intent,
+            &self.policy_digest,
+            GatePhase::PreDispatch,
+        ) {
             Ok(clearance) => clearance,
             Err(rejection) => return GateDecision::Reject(rejection),
         };
@@ -1261,7 +1272,12 @@ impl ContainmentGate {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
         }
 
-        if let Err(rejection) = self.verify_safety_clearance(intent, clearance, Timestamp::now()) {
+        if let Err(rejection) = self.verify_safety_clearance(
+            intent,
+            clearance,
+            GatePhase::PreDispatch,
+            Timestamp::now(),
+        ) {
             return GateDecision::Reject(rejection);
         }
 
@@ -1356,7 +1372,11 @@ impl ContainmentGate {
         if targets_safety_plane_override(intent) {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
         }
-        let clearance = match safety_plane.verify_safety_plane(intent, &self.policy_digest) {
+        let clearance = match safety_plane.verify_safety_plane(
+            intent,
+            &self.policy_digest,
+            GatePhase::PreDispatch,
+        ) {
             Ok(clearance) => clearance,
             Err(rejection) => return GateDecision::Reject(rejection),
         };
@@ -1381,7 +1401,12 @@ impl ContainmentGate {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
         }
 
-        if let Err(rejection) = self.verify_safety_clearance(intent, clearance, Timestamp::now()) {
+        if let Err(rejection) = self.verify_safety_clearance(
+            intent,
+            clearance,
+            GatePhase::PreDispatch,
+            Timestamp::now(),
+        ) {
             return GateDecision::Reject(rejection);
         }
 
@@ -1484,9 +1509,9 @@ impl ContainmentGate {
     }
 
     /// Fase 3: Autorização de promoção pós-revisão (`AwaitingReview -> Completed`).
-    /// Verifica ausência de override do plano de segurança, `SafetyClearance` novo
-    /// (bloqueando reuso do clearance pré-despacho), estado `AwaitingReview` no journal,
-    /// `WorkerExecutionRecord` assinado por `SignerRole::Worker` e quórum de `min_signers`
+    /// Verifica ausência de override do plano de segurança, `SafetyClearance` novo de fase
+    /// `GatePhase::Promotion` (bloqueando reuso do clearance pré-despacho), estado `AwaitingReview`
+    /// no journal, `WorkerExecutionRecord` assinado por `SignerRole::Worker` e quórum de `min_signers`
     /// assinaturas distintas de `SignerRole::Approver` sobre `promotion_approval_hash`,
     /// emitindo `ReviewPromotionProof` com o payload de `Evidence::SafetyClearance` selado.
     pub fn authorize_promotion(
@@ -1507,7 +1532,7 @@ impl ContainmentGate {
             ));
         }
 
-        self.verify_safety_clearance(intent, clearance, Timestamp::now())?;
+        self.verify_safety_clearance(intent, clearance, GatePhase::Promotion, Timestamp::now())?;
         self.verify_journal(intent, GatePhase::Promotion)?;
 
         let promotion_clearance_hash = clearance
@@ -1535,7 +1560,6 @@ impl ContainmentGate {
         let promotion_clearance_payload =
             serde_json::to_vec(&Evidence::SafetyClearance(clearance.clone()))
                 .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
-
         Ok(mint_review_promotion_proof(
             intent.operation_id(),
             lease.clone(),
@@ -1976,6 +2000,7 @@ mod tests {
                 &self,
                 _intent: &WorkIntent,
                 _policy_digest: &ContentHash,
+                _phase: GatePhase,
             ) -> Result<SafetyClearance, ContainmentRejection> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Err(ContainmentRejection::SafetyPlaneUnavailable(

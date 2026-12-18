@@ -32,6 +32,7 @@ DEFAULT_JUNO_LCD_URL = "https://rest.cosmos.directory/juno"
 EXPECTED_ABI_SCHEMA_VERSION = "agievm-abi-v1"
 EXPECTED_AEGIS_POLICY_REGISTRY_CONTRACT = "AegisPolicyRegistry"
 EXPECTED_CONTRACT_NAME = EXPECTED_AEGIS_POLICY_REGISTRY_CONTRACT
+EVM_RPC_BATCH_CHUNK_SIZE = 25
 
 REASON_CODE_NAMES: tuple[str, ...] = (
     "APPROVED",
@@ -72,6 +73,15 @@ class EvmRpcTransport(Protocol):
 
     def eth_call(self, to: str, data: str) -> str:
         """Executa leitura `eth_call` e retorna os bytes de saída em hexadecimal (`0x...`)."""
+        ...
+
+
+@runtime_checkable
+class BatchEvmRpcTransport(EvmRpcTransport, Protocol):
+    """Protocolo opcional de transporte JSON-RPC EVM com suporte a lotes `eth_call`."""
+
+    def eth_call_batch(self, calls: Sequence[tuple[str, str]]) -> list[str]:
+        """Executa leituras `eth_call` em lote e retorna as saídas hexadecimais na mesma ordem."""
         ...
 
 
@@ -471,6 +481,11 @@ class HttpEvmRpcTransport:
             )
             self._owns_client = True
 
+    def _next_req_id(self) -> int:
+        with self._req_id_lock:
+            self._req_id += 1
+            return self._req_id
+
     def close(self) -> None:
         """Fecha o `httpx.Client` interno quando gerenciado pelo transporte."""
         if self._owns_client:
@@ -483,12 +498,9 @@ class HttpEvmRpcTransport:
         self.close()
 
     def eth_call(self, to: str, data: str) -> str:
-        with self._req_id_lock:
-            self._req_id += 1
-            req_id = self._req_id
         envelope = {
             "jsonrpc": "2.0",
-            "id": req_id,
+            "id": self._next_req_id(),
             "method": "eth_call",
             "params": [{"to": to, "data": data}, "latest"],
         }
@@ -518,6 +530,81 @@ class HttpEvmRpcTransport:
         if not isinstance(result, str):
             raise JunoSkillMcpError("Campo `result` inválido na resposta de `eth_call`.")
         return result
+
+    def eth_call_batch(self, calls: Sequence[tuple[str, str]]) -> list[str]:
+        """Executa chamadas `eth_call` em lotes JSON-RPC 2.0 (blocos de 25 chamadas)."""
+        if not calls:
+            return []
+
+        results: list[str] = []
+        for start in range(0, len(calls), EVM_RPC_BATCH_CHUNK_SIZE):
+            chunk = calls[start : start + EVM_RPC_BATCH_CHUNK_SIZE]
+            envelopes: list[dict[str, Any]] = []
+            req_ids: list[int] = []
+            for to, data in chunk:
+                req_id = self._next_req_id()
+                req_ids.append(req_id)
+                envelopes.append(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "eth_call",
+                        "params": [{"to": to, "data": data}, "latest"],
+                    }
+                )
+            body = json.dumps(envelopes, sort_keys=True).encode("utf-8")
+            try:
+                resp = self._client.post(
+                    self.rpc_url,
+                    content=body,
+                    headers={"Content-Type": "application/json"},
+                    timeout=self.timeout_secs,
+                )
+                resp.raise_for_status()
+                raw = resp.text
+            except (httpx.HTTPError, OSError) as exc:
+                raise JunoSkillMcpError(
+                    f"Falha em lote `eth_call` para {self.rpc_url}: {exc}"
+                ) from exc
+
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise JunoSkillMcpError(f"Resposta EVM RPC em lote inválida: {exc}") from exc
+
+            if not isinstance(parsed, list) or len(parsed) != len(chunk):
+                raise JunoSkillMcpError(
+                    "Resposta EVM RPC em lote inválida: array JSON com tamanho compatível esperado."
+                )
+
+            by_id: dict[int, Mapping[str, Any]] = {}
+            for item in parsed:
+                if not isinstance(item, Mapping):
+                    raise JunoSkillMcpError("Item inválido na resposta EVM RPC em lote.")
+                item_id = item.get("id")
+                if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id in by_id:
+                    raise JunoSkillMcpError(
+                        "Identificador inválido ou duplicado na resposta EVM RPC em lote."
+                    )
+                by_id[item_id] = item
+
+            for req_id in req_ids:
+                item = by_id.get(req_id)
+                if item is None:
+                    raise JunoSkillMcpError(
+                        f"Resposta ausente para id {req_id} no lote `eth_call`."
+                    )
+                if "error" in item and item["error"] is not None:
+                    raise JunoSkillMcpError(
+                        f"Erro retornado por `eth_call` em lote: {item['error']}"
+                    )
+                res = item.get("result")
+                if not isinstance(res, str):
+                    raise JunoSkillMcpError(
+                        "Campo `result` inválido na resposta em lote de `eth_call`."
+                    )
+                results.append(res)
+        return results
 
 
 def _validate_evm_address(address: str) -> str:
@@ -720,12 +807,62 @@ class JunoSkillMcpClient:
         records = self.discover_skills(contract_address=contract_address, limit=limit)
         if not records:
             return []
-        if len(records) == 1:
-            return [(records[0], self.verify_discovered_skill(records[0]))]
-        worker_count = min(self.max_workers, len(records))
-        with ThreadPoolExecutor(max_workers=worker_count) as executor:
-            verifications = list(executor.map(self.verify_discovered_skill, records))
-        return list(zip(records, verifications, strict=True))
+        verifications: dict[int, SkillPinVerification] = {}
+        pending: list[tuple[int, JunoSkillRecord]] = []
+        for idx, record in enumerate(records):
+            if record.has_upstream_hash_mismatch:
+                verifications[idx] = SkillPinVerification(
+                    skill_id=record.skill_id,
+                    skill_hash=record.skill_hash,
+                    allowed=False,
+                    reason_code="REJECTED_SKILL_HASH_MISMATCH",
+                    reason_code_hash=REASON_CODE_NAME_TO_HASH["REJECTED_SKILL_HASH_MISMATCH"],
+                    abi_sha256=self.abi.abi_sha256,
+                )
+            else:
+                pending.append((idx, record))
+
+        batch_resolved = False
+        if pending and isinstance(self.evm_transport, BatchEvmRpcTransport):
+            batch_calls = [
+                (
+                    self.registry_address,
+                    self.abi.encode_verify_skill(record.skill_id, record.skill_hash),
+                )
+                for _, record in pending
+            ]
+            try:
+                raw_returns = self.evm_transport.eth_call_batch(batch_calls)
+            except Exception:
+                raw_returns = None
+
+            if raw_returns is not None and len(raw_returns) == len(pending):
+                for (idx, record), raw_return in zip(pending, raw_returns, strict=True):
+                    verifications[idx] = self.abi.decode_verify_skill_result(
+                        raw_return,
+                        skill_id=record.skill_id,
+                        skill_hash=record.skill_hash,
+                    )
+                batch_resolved = True
+
+        if pending and not batch_resolved:
+            if len(pending) == 1:
+                idx, record = pending[0]
+                verifications[idx] = self.verify_skill_pin(record.skill_id, record.skill_hash)
+            else:
+                worker_count = min(self.max_workers, len(pending))
+                with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                    pending_records = [record for _, record in pending]
+                    pending_results = list(
+                        executor.map(
+                            lambda rec: self.verify_skill_pin(rec.skill_id, rec.skill_hash),
+                            pending_records,
+                        )
+                    )
+                for (idx, _), verification in zip(pending, pending_results, strict=True):
+                    verifications[idx] = verification
+
+        return [(record, verifications[idx]) for idx, record in enumerate(records)]
 
     def list_mcp_tools(self) -> list[dict[str, Any]]:
         """Retorna os descritores de ferramentas MCP expostas pelo cliente de descoberta."""

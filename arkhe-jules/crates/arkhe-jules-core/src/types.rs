@@ -1,6 +1,69 @@
+use crate::cbor;
+use crate::error::ArkheError;
 use crate::hash::ContentHash;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+pub const SAFETY_CLEARANCE_DOMAIN: &str = "ARKHE/JULES/SAFETY_CLEARANCE/v2";
+pub const SAFETY_CLEARANCE_HASH_DOMAIN: &str = "ARKHE/JULES/SAFETY_CLEARANCE_HASH/v1";
+pub const MAX_SAFETY_CLEARANCE_TTL_SECS: i64 = 300;
+
+/// Fase do `ContainmentGate` vinculada criptograficamente a cada `SafetyClearance` v2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GatePhase {
+    PreDispatch,
+    PostExecution,
+    Promotion,
+}
+
+/// Token de liberação assinado em Ed25519 e de curta duração emitido pelo sidecar isolado
+/// do plano de segurança semântico para `(operation_id, parameters_digest, policy_digest, phase)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyClearance {
+    pub operation_id: ContentHash,
+    pub parameters_digest: ContentHash,
+    pub policy_digest: ContentHash,
+    pub model_weights_hash: ContentHash,
+    pub phase: GatePhase,
+    pub issued_at: Timestamp,
+    pub expires_at: Timestamp,
+    pub signer_key_id: String,
+    pub signature: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct UnsignedSafetyClearance<'a> {
+    operation_id: &'a ContentHash,
+    parameters_digest: &'a ContentHash,
+    policy_digest: &'a ContentHash,
+    model_weights_hash: &'a ContentHash,
+    phase: GatePhase,
+    issued_at: Timestamp,
+    expires_at: Timestamp,
+    signer_key_id: &'a str,
+}
+
+impl SafetyClearance {
+    pub fn signing_payload(&self) -> Result<ContentHash, ArkheError> {
+        let unsigned = UnsignedSafetyClearance {
+            operation_id: &self.operation_id,
+            parameters_digest: &self.parameters_digest,
+            policy_digest: &self.policy_digest,
+            model_weights_hash: &self.model_weights_hash,
+            phase: self.phase,
+            issued_at: self.issued_at,
+            expires_at: self.expires_at,
+            signer_key_id: &self.signer_key_id,
+        };
+        let bytes = cbor::canonical(&unsigned)?;
+        Ok(ContentHash::domain(SAFETY_CLEARANCE_DOMAIN, &[&bytes]))
+    }
+
+    pub fn content_hash(&self) -> Result<ContentHash, ArkheError> {
+        let bytes = cbor::canonical(self)?;
+        Ok(ContentHash::domain(SAFETY_CLEARANCE_HASH_DOMAIN, &[&bytes]))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Did(pub String);

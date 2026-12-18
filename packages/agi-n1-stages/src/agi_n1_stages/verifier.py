@@ -14,6 +14,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+# Invariante constitucional no carregamento do módulo: `agi_core.copilot` nunca pode estar carregado.
+assert "agi_core.copilot" not in sys.modules, (
+    "Violação constitucional: agi_core.copilot não pode estar em sys.modules no verificador externo"
+)
+
 # Resolve o núcleo puro `agi_core.receipt_kernel` e `agievm_verifier` sem importar `agi_core.copilot`.
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 for _src in (
@@ -26,8 +31,14 @@ for _src in (
 from agi_core.receipt_kernel import (  # noqa: E402
     FORBIDDEN_MODEL_ALIASES,
     SCHEME_ECDSA_SECP256K1,
+    ZERO_ADDRESS,
     ZERO_BYTES32,
+    compute_human_decision_digest,  # noqa: F401
     compute_mmr_root,
+    ecrecover_secp256k1,
+    keccak256,  # noqa: F401
+    keccak256_hex,  # noqa: F401
+    normalize_address,
     normalize_bytes32,
     rederive_receipt_hash,
     verify_human_decision_signature,
@@ -65,6 +76,38 @@ VALID_MODES: frozenset[str] = frozenset(
     }
 )
 
+SCHEME_ECDSA_SECP256K1_LABEL: str = "ECDSA_SECP256K1"
+SCHEME_ECDSA_SECP256K1_HASH: str = SCHEME_ECDSA_SECP256K1
+
+
+def verify_ecdsa_secp256k1(
+    digest_hex: str,
+    signature_hex: str,
+    expected_signer: str,
+    signature_scheme: str | None = None,
+) -> bool:
+    """Verifica assinatura ECDSA secp256k1 low-s delegando ao núcleo puro `receipt_kernel`."""
+    if signature_scheme is not None:
+        scheme_str = str(signature_scheme)
+        if (
+            scheme_str != SCHEME_ECDSA_SECP256K1_LABEL
+            and scheme_str.lower() != SCHEME_ECDSA_SECP256K1_HASH
+        ):
+            return False
+    try:
+        signer = normalize_address(expected_signer, "expected_signer")
+    except ValueError:
+        return False
+    if signer == ZERO_ADDRESS:
+        return False
+    recovered = ecrecover_secp256k1(digest_hex, signature_hex)
+    return recovered is not None and recovered == signer
+
+
+def rederive_stage0_receipt_hash(receipt: dict[str, Any]) -> str:
+    """Alias compatível para `rederive_receipt_hash` do núcleo puro `receipt_kernel`."""
+    return rederive_receipt_hash(receipt)
+
 
 @dataclass(frozen=True)
 class IndependentVerificationReport:
@@ -88,6 +131,22 @@ def assert_copilot_not_loaded() -> None:
     )
 
 
+def _verify_stage0_signature(receipt: dict[str, Any]) -> bool:
+    """Verifica criptograficamente a assinatura ECDSA secp256k1 low-s do recibo do Estágio 0."""
+    signing_digest = receipt.get("signing_digest")
+    signature = receipt.get("signature")
+    signer = receipt.get("signer") or receipt.get("pubkey")
+    scheme = receipt.get("signature_scheme", SCHEME_ECDSA_SECP256K1_LABEL)
+    if not signing_digest or not signature or not signer:
+        return False
+    return verify_ecdsa_secp256k1(
+        str(signing_digest),
+        str(signature),
+        str(signer),
+        signature_scheme=str(scheme),
+    )
+
+
 def derive_stage0_receipt_hash(receipt: dict[str, Any]) -> str:
     """Re-deriva o `receiptHash` canônico de 19 campos conforme `AgiN1GateFacade._finalize`."""
     assert_copilot_not_loaded()
@@ -96,11 +155,17 @@ def derive_stage0_receipt_hash(receipt: dict[str, Any]) -> str:
 
 def _derive_stage0_decision(receipt: dict[str, Any]) -> str:
     """Re-deriva a decisão G1 -> G2 -> G3 -> G4 do Estágio 0 em modo estritamente fail-closed."""
+    if receipt.get("dependency_unavailable") is True:
+        return "REJECTED_INDETERMINATE"
+    if receipt.get("signature_valid") is not True:
+        return "REJECTED_INVALID_SIGNATURE"
+    if not _verify_stage0_signature(receipt):
+        return "REJECTED_INVALID_SIGNATURE"
     return derive_stage0_decision_fail_closed(receipt)
 
 
 def _verify_stage1_mmr(episodes: list[dict[str, Any]]) -> list[str]:
-    """Re-deriva a finalização on-chain, raiz MMR, assinatura `HumanDecision` e `parent_hash` do Estágio 1."""
+    """Re-deriva finalização on-chain, MMR (`_appendMmrLeaf`), assinatura `HumanDecision` e cadeia `parent_hash`."""
     errors: list[str] = []
     if not episodes:
         return ["Estágio 1: lista de episódios vazia"]
@@ -284,6 +349,29 @@ def _verify_stage3_bundle(stage3_bundle: dict[str, Any]) -> list[str]:
     return errors
 
 
+def _is_hex_commitment(value: str) -> bool:
+    if not value.startswith("0x") or len(value) < 42 or len(value) % 2 != 0:
+        return False
+    try:
+        bytes.fromhex(value[2:])
+        return True
+    except ValueError:
+        return False
+
+
+def _contains_receipt_pii(obj: Any) -> bool:
+    """Detecta PII em texto claro em campos textuais do recibo, ignorando hashes/assinaturas hex."""
+    if isinstance(obj, str):
+        if _is_hex_commitment(obj):
+            return False
+        return bool(detect_raw_pii(obj))
+    if isinstance(obj, dict):
+        return any(_contains_receipt_pii(k) or _contains_receipt_pii(v) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_receipt_pii(item) for item in obj)
+    return False
+
+
 def verify_all_stages(
     bundle: dict[str, Any],
     *,
@@ -303,6 +391,25 @@ def verify_all_stages(
         stage0_errors.append("Estágio 0: lista de recibos vazia")
     else:
         for idx, rec in enumerate(stage0_receipts):
+            if not isinstance(rec, dict):
+                stage0_errors.append(f"Estágio 0: recibo #{idx} inválido (esperado dict)")
+                continue
+
+            if _contains_receipt_pii(rec):
+                stage0_errors.append(
+                    f"Estágio 0: recibo #{idx} contém dados pessoais em texto claro (violação LGPD)"
+                )
+
+            if not rec.get("dependency_unavailable"):
+                if not isinstance(rec.get("signature_valid"), bool):
+                    stage0_errors.append(
+                        f"Estágio 0: recibo #{idx} sem campo explícito signature_valid (fail-closed)"
+                    )
+                elif rec.get("signature_valid") is True and not _verify_stage0_signature(rec):
+                    stage0_errors.append(
+                        f"Estágio 0: recibo #{idx} com assinatura criptográfica ausente ou inválida"
+                    )
+
             declared_raw = str(rec.get("decision_code", ""))
             declared = normalize_stage0_decision_label(declared_raw)
             derived = _derive_stage0_decision(rec)
@@ -369,3 +476,6 @@ def compute_bundle_digest(bundle: dict[str, Any]) -> str:
             "utf-8"
         )
     ).hexdigest()
+
+
+assert "agi_core.copilot" not in sys.modules

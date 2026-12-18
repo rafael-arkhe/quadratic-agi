@@ -1,12 +1,6 @@
+pub use arkhe_jules_core::GatePhase;
 use arkhe_jules_core::{ContentHash, WorkIntent};
 use thiserror::Error;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GatePhase {
-    PreDispatch,
-    PostExecution,
-    Promotion,
-}
 
 #[derive(Debug, Clone)]
 pub enum EvidenceKindRequirement {
