@@ -561,3 +561,17 @@ def check_adapter_sunset_gate(
         f"Adaptador dentro da janela de migração até {ADAPTER_REMOVAL_DEADLINE} "
         f"(consumidores pendentes: {', '.join(remaining_legacy)}).",
     )
+
+
+__all__ = [
+    "ADAPTER_REMOVAL_DEADLINE",
+    "LEGACY_CONSUMERS",
+    "FacadeComplianceContext",
+    "translate_n1_proposal_to_facade",
+    "encode_facade_compute_signing_digest_calldata",
+    "encode_facade_evaluate_proposal_calldata",
+    "encode_facade_evaluate_with_compliance_calldata",
+    "decode_facade_decision",
+    "facade_decision_to_onchain_receipt",
+    "check_adapter_sunset_gate",
+]
