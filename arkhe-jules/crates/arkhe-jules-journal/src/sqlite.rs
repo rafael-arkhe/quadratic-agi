@@ -158,6 +158,46 @@ pub struct JournalEvent {
     pub created_at: i64,
 }
 
+/// Versão canônica do formato de exportação encadeada do journal SQLite.
+pub const JOURNAL_EXPORT_FORMAT_VERSION: u32 = 1;
+/// Domínio criptográfico BLAKE3 da seed/digest do schema de `journal_events`.
+pub const JOURNAL_EXPORT_SCHEMA_DOMAIN: &str = "ARKHE/JULES/JOURNAL_EXPORT_SCHEMA/v1";
+/// Domínio criptográfico BLAKE3 de cada elo `prev_event_hash -> event_hash` da trilha.
+pub const JOURNAL_EXPORT_EVENT_DOMAIN: &str = "ARKHE/JULES/JOURNAL_EXPORT_EVENT/v1";
+/// Domínio criptográfico BLAKE3 do digest de cabeçalho do pacote de exportação.
+pub const JOURNAL_EXPORT_BUNDLE_DOMAIN: &str = "ARKHE/JULES/JOURNAL_EXPORT_BUNDLE/v1";
+
+/// Evento de `journal_events` encapsulado com seu encadeamento criptográfico BLAKE3.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainedJournalEvent {
+    pub event: JournalEvent,
+    pub prev_event_hash: ContentHash,
+    pub event_hash: ContentHash,
+}
+
+/// Pacote canônico e verificável da trilha `journal_events` ordenada por `(id, operation_id)`,
+/// encadeada por hashes BLAKE3 (`prev_event_hash -> event_hash`) e ancorada em `schema_digest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainedJournalExportBundle {
+    pub format_version: u32,
+    pub schema_version: u32,
+    pub schema_digest: ContentHash,
+    pub event_count: usize,
+    pub chain_head_hash: ContentHash,
+    pub bundle_digest: ContentHash,
+    pub events: Vec<ChainedJournalEvent>,
+}
+
+/// Contrato de exportação determinística da trilha `journal_events` com encadeamento BLAKE3.
+pub trait DeterministicJournalExport {
+    /// Exporta toda a trilha `journal_events` em ordem canônica `(id, operation_id)` com
+    /// encadeamento BLAKE3 (`prev_event_hash -> event_hash`) ancorado na seed do schema.
+    fn export_chained_journal(&self) -> Result<ChainedJournalExportBundle, JournalError>;
+
+    /// Exporta o pacote canônico serializado em bytes determinísticos verificáveis.
+    fn export_chained_journal_bytes(&self) -> Result<Vec<u8>, JournalError>;
+}
+
 fn now_unix_secs() -> i64 {
     Utc::now().timestamp()
 }
