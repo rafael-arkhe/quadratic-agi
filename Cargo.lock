@@ -372,7 +372,7 @@ dependencies = [
 name = "arkhe-evidence-client"
 version = "0.1.0"
 dependencies = [
- "arkhe-evidence-verify",
+ "arkhe-evidence-verify 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=d6685ce3cceba6e338a74e7529ef708ee28d0a0b)",
  "blake3",
  "ed25519-dalek",
  "fips204",
@@ -388,10 +388,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-evidence-client"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2#59d36f55ace7d59dd1e8b7c7e788449ef437eab2"
+dependencies = [
+ "arkhe-evidence-verify 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2)",
+ "arkhe-pqc-core",
+ "arkhe-safe-core",
+ "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2)",
+ "async-trait",
+ "ed25519-dalek",
+ "hex",
+ "hyper-util",
+ "prost 0.13.5",
+ "protoc-bin-vendored",
+ "rustls",
+ "rustls-pemfile 2.2.0",
+ "rustls-pki-types",
+ "serde",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-rustls",
+ "tonic",
+ "tonic-build",
+ "tower 0.5.3",
+]
+
+[[package]]
 name = "arkhe-evidence-service"
 version = "0.1.0"
 dependencies = [
- "arkhe-evidence-client",
+ "arkhe-evidence-client 0.1.0",
  "arkhe-observability",
  "blake3",
  "ed25519-dalek",
@@ -412,6 +439,53 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "arkhe-evidence-service"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2#59d36f55ace7d59dd1e8b7c7e788449ef437eab2"
+dependencies = [
+ "arkhe-evidence-client 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2)",
+ "arkhe-pqc-core",
+ "arkhe-safe-core",
+ "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2)",
+ "async-trait",
+ "blake3",
+ "ed25519-dalek",
+ "hex",
+ "rand 0.8.8",
+ "rustls",
+ "rustls-pemfile 2.2.0",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tonic",
+ "zeroize",
+]
+
+[[package]]
+name = "arkhe-evidence-verify"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2#59d36f55ace7d59dd1e8b7c7e788449ef437eab2"
+dependencies = [
+ "arkhe-mmr 0.3.0 (git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2)",
+ "arkhe-pqc-core",
+ "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2)",
+ "blake3",
+ "ed25519-dalek",
+ "hex",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "subtle",
+ "thiserror 1.0.69",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]
@@ -751,6 +825,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-mmr"
+version = "0.3.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2#59d36f55ace7d59dd1e8b7c7e788449ef437eab2"
+dependencies = [
+ "blake3",
+ "hex",
+ "serde",
+]
+
+[[package]]
 name = "arkhe-observability"
 version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=9bec1318f54ec7c3583da385bb09c257c3e6e184#9bec1318f54ec7c3583da385bb09c257c3e6e184"
@@ -778,6 +862,23 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "arkhe-safe-core"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2#59d36f55ace7d59dd1e8b7c7e788449ef437eab2"
+dependencies = [
+ "arkhe-pqc-core",
+ "async-trait",
+ "blake3",
+ "chrono",
+ "hex",
+ "serde",
+ "serde_jcs",
+ "subtle",
+ "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]
@@ -896,6 +997,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-tee"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2#59d36f55ace7d59dd1e8b7c7e788449ef437eab2"
+dependencies = [
+ "blake3",
+ "chrono",
+ "dcap-qvl",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sha3",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "arkhe-telemetry"
 version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=7e7bd10cf9052acaa17bca9fcac039c250f9e66f#7e7bd10cf9052acaa17bca9fcac039c250f9e66f"
@@ -928,7 +1047,7 @@ version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe-chain.git?rev=ed9f2a4918998b196b3b2b1ad0be9043c8968412#ed9f2a4918998b196b3b2b1ad0be9043c8968412"
 dependencies = [
  "arkhe-core",
- "arkhe-mmr 0.3.0",
+ "arkhe-mmr 0.3.0 (git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc)",
  "arkhe-spdx-eval",
  "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc)",
  "arkhe-verify-primitives",
@@ -996,7 +1115,7 @@ version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe-chain.git?rev=ed9f2a4918998b196b3b2b1ad0be9043c8968412#ed9f2a4918998b196b3b2b1ad0be9043c8968412"
 dependencies = [
  "arkhe-core",
- "arkhe-mmr 0.3.0",
+ "arkhe-mmr 0.3.0 (git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc)",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
  "arkhe-sql",
@@ -3512,8 +3631,8 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-crypto",
- "arkhe-evidence-client",
- "arkhe-evidence-service",
+ "arkhe-evidence-client 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2)",
+ "arkhe-evidence-service 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2)",
  "arkhe-federation-proto 0.1.0 (git+https://github.com/rafael-arkhe/arkhe-chain?rev=ac3b2182ba3613bba5c52fe0fca338b3b6ec38bf)",
  "arkhe-governance",
  "arkhe-kernel",
@@ -3788,7 +3907,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "479dfd2ad8e4b4ae076b031f72ef2f3791f65e2a0f51e5f3408dbf716c4c2f82"
 dependencies = [
  "lexical",
- "ryu-js",
+ "ryu-js 0.2.2",
  "serde",
  "smallvec",
 ]
@@ -3805,7 +3924,7 @@ dependencies = [
  "json-number",
  "locspan",
  "locspan-derive",
- "ryu-js",
+ "ryu-js 0.2.2",
  "serde",
  "smallstr",
  "smallvec",
@@ -6218,6 +6337,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6518fc26bced4d53678a22d6e423e9d8716377def84545fe328236e3af070e7f"
 
 [[package]]
+name = "ryu-js"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f232fd0249f55adbe7f15bee58bbbd3d40708000b84e6482066d2ba599e08a9"
+
+[[package]]
 name = "salsa20"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6424,6 +6549,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_jcs"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a376ee3ba15fdd56647768ab705b2a92af1dc1802d8f9283840c3e33e1fce27"
+dependencies = [
+ "ryu-js 1.0.4",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
