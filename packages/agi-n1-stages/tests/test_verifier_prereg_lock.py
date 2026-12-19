@@ -1,0 +1,198 @@
+"""Testes consumidores de travamento do manifesto pré-registrado M5 em `agi_n1_stages.verifier`."""
+
+from __future__ import annotations
+
+import dataclasses
+import inspect
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+for _src in (
+    REPO_ROOT / "packages" / "agi-n1-stages" / "src",
+    REPO_ROOT / "packages" / "agi-core" / "src",
+    REPO_ROOT / "tools" / "agievm_verifier" / "src",
+):
+    if _src.is_dir() and str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+
+from agi_core.receipt_kernel import (  # noqa: E402
+    private_key_to_address,
+    sign_digest_secp256k1,
+)
+from agi_n1_stages import verifier as n1_verifier  # noqa: E402
+
+_PREREG_SIGNER_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+_OTHER_SIGNER_PK = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
+
+
+def _make_signed_locked_manifest(pk: str = _PREREG_SIGNER_PK) -> n1_verifier.AgiN1PreregThresholds:
+    """Assina criptograficamente o manifesto M5 pré-registrado travado com ECDSA secp256k1."""
+    base = n1_verifier.LOCKED_AGI_N1_M5_PREREG
+    signer = private_key_to_address(pk)
+    sig = sign_digest_secp256k1(pk, base.signing_digest())
+    return dataclasses.replace(base, signature=sig, signer=signer)
+
+
+def test_verifier_rejects_modified_m5_thresholds_post_prereg() -> None:
+    """Garante fail-closed contra modificação/relaxamento post hoc dos limiares M5 pré-registrados.
+
+    Se o travamento do manifesto pré-registrado for removido ou enfraquecido, este teste falha.
+    Preserva estritamente o isolamento do verificador independente (`agi_core.copilot` ausente).
+    """
+    assert "agi_core.copilot" not in sys.modules
+
+    # 1. Contrato de assinatura: `verify_m5_metrics` não aceita limiares M5 livres por argumento.
+    sig = inspect.signature(n1_verifier.verify_m5_metrics)
+    for forbidden_param in (
+        "max_p99_ms",
+        "min_rejection_rate",
+        "max_rejection_rate",
+        "min_acceptance_rate",
+    ):
+        assert forbidden_param not in sig.parameters, (
+            f"Limiar M5 mutável não pode ser aceito por argumento livre: {forbidden_param}"
+        )
+
+    # 2. Dataclass imutável: mutação direta em memória deve falhar com FrozenInstanceError.
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        n1_verifier.LOCKED_AGI_N1_M5_PREREG.max_p99_ms = 250.0  # type: ignore[misc]
+
+    # 3. Métricas M5 conformes com manifesto pré-registrado assinado -> APPROVED.
+    signer_addr = private_key_to_address(_PREREG_SIGNER_PK)
+    signed_manifest = _make_signed_locked_manifest(_PREREG_SIGNER_PK)
+    good_metrics: dict[str, Any] = {
+        "p50_ms": 22.5,
+        "p95_ms": 68.0,
+        "p99_ms": 84.2,
+        "rejection_rate": 0.18,
+        "acceptance_rate": 0.76,
+    }
+    verdict_ok = n1_verifier.verify_m5_metrics(
+        good_metrics,
+        prereg_manifest=signed_manifest,
+        expected_signer=signer_addr,
+    )
+    assert verdict_ok.passed is True
+    assert verdict_ok.decision_code == n1_verifier.M5_STATUS_APPROVED
+    assert verdict_ok.manifest_digest == n1_verifier.LOCKED_AGI_N1_M5_PREREG_DIGEST
+    assert verdict_ok.copilot_isolated is True
+    assert verdict_ok.errors == ()
+
+    # 4. Relaxamento post hoc mantendo digest antigo -> REJECTED (tampered + post-hoc relaxation).
+    relaxed_keep_digest = dataclasses.replace(signed_manifest, max_p99_ms=250.0)
+    v_relaxed_old_digest = n1_verifier.verify_m5_metrics(
+        {"p99_ms": 180.0, "rejection_rate": 0.20, "acceptance_rate": 0.75},
+        prereg_manifest=relaxed_keep_digest,
+        expected_signer=signer_addr,
+    )
+    assert v_relaxed_old_digest.passed is False
+    assert v_relaxed_old_digest.decision_code == n1_verifier.M5_STATUS_REJECTED
+    assert any(n1_verifier.M5_ERR_POST_HOC_RELAXATION in err for err in v_relaxed_old_digest.errors)
+    assert any(n1_verifier.M5_ERR_PREREG_TAMPERED in err for err in v_relaxed_old_digest.errors)
+
+    # 5. Relaxamento post hoc COM digest recalculado e RE-ASSINADO pela mesma chave -> ainda REJECTED!
+    for relaxed_kwargs in (
+        {"max_p99_ms": 150.0},
+        {"max_rejection_rate": 0.75},
+        {"min_acceptance_rate": 0.30},
+        {"min_rejection_rate": -0.05},
+    ):
+        forged_base = dataclasses.replace(n1_verifier.LOCKED_AGI_N1_M5_PREREG, **relaxed_kwargs)
+        forged_signed = dataclasses.replace(
+            forged_base,
+            manifest_digest=forged_base.compute_digest(),
+            signature=sign_digest_secp256k1(_PREREG_SIGNER_PK, forged_base.signing_digest()),
+            signer=signer_addr,
+        )
+        v_forged = n1_verifier.verify_m5_metrics(
+            good_metrics,
+            prereg_manifest=forged_signed,
+            expected_signer=signer_addr,
+        )
+        assert v_forged.passed is False, (
+            f"Relaxamento post hoc aceito indevidamente: {relaxed_kwargs}"
+        )
+        assert v_forged.decision_code == n1_verifier.M5_STATUS_REJECTED
+        assert any(n1_verifier.M5_ERR_POST_HOC_RELAXATION in err for err in v_forged.errors)
+        assert any(n1_verifier.M5_ERR_PREREG_TAMPERED in err for err in v_forged.errors)
+
+    # 6. Manifesto JSON adulterado (digest divergente ou assinatura de outra chave) -> REJECTED.
+    tampered_dict = {
+        "manifest_id": n1_verifier.PREREG_M5_MANIFEST_VERSION,
+        "max_p99_ms": 100.0,
+        "min_rejection_rate": 0.0,
+        "max_rejection_rate": 0.5,
+        "min_acceptance_rate": 0.5,
+        "manifest_digest": "0x" + "ab" * 32,
+    }
+    v_tampered_dict = n1_verifier.verify_m5_metrics(good_metrics, prereg_manifest=tampered_dict)
+    assert v_tampered_dict.passed is False
+    assert any(n1_verifier.M5_ERR_PREREG_TAMPERED in err for err in v_tampered_dict.errors)
+
+    wrong_signer_manifest = _make_signed_locked_manifest(_OTHER_SIGNER_PK)
+    v_wrong_signer = n1_verifier.verify_m5_metrics(
+        good_metrics,
+        prereg_manifest=wrong_signer_manifest,
+        expected_signer=signer_addr,
+    )
+    assert v_wrong_signer.passed is False
+    assert any(n1_verifier.M5_ERR_INVALID_SIGNATURE in err for err in v_wrong_signer.errors)
+
+    # 7. Integração em `verify_all_stages`: manifesto adulterado no bundle reprova o relatório.
+    report = n1_verifier.verify_all_stages(
+        {
+            "stage0_receipts": [],
+            "m5_metrics": good_metrics,
+            "m5_prereg_manifest": relaxed_keep_digest,
+        }
+    )
+    assert report.passed is False
+    assert any(n1_verifier.M5_ERR_POST_HOC_RELAXATION in err for err in report.errors)
+    assert "agi_core.copilot" not in sys.modules
+
+
+@pytest.mark.parametrize(
+    ("metrics", "expected_error_code"),
+    [
+        (
+            {"p99_ms": 100.01, "rejection_rate": 0.2, "acceptance_rate": 0.7},
+            n1_verifier.M5_ERR_P99_EXCEEDED,
+        ),
+        (
+            {"p99_ms": 50.0, "rejection_rate": 0.0, "acceptance_rate": 0.7},
+            n1_verifier.M5_ERR_REJECTION_RATE_OUT_OF_BAND,
+        ),
+        (
+            {"p99_ms": 50.0, "rejection_rate": 0.5, "acceptance_rate": 0.7},
+            n1_verifier.M5_ERR_REJECTION_RATE_OUT_OF_BAND,
+        ),
+        (
+            {"p99_ms": 50.0, "rejection_rate": 0.2, "acceptance_rate": 0.5},
+            n1_verifier.M5_ERR_ACCEPTANCE_RATE_BELOW_MIN,
+        ),
+        (
+            {"p99_ms": float("nan"), "rejection_rate": 0.2, "acceptance_rate": 0.7},
+            n1_verifier.M5_ERR_INVALID_METRICS,
+        ),
+        (
+            {"p99_ms": True, "rejection_rate": 0.2, "acceptance_rate": 0.7},
+            n1_verifier.M5_ERR_INVALID_METRICS,
+        ),
+    ],
+)
+def test_verifier_m5_enforces_locked_envelopes_fail_closed(
+    metrics: dict[str, Any],
+    expected_error_code: str,
+) -> None:
+    """Valida fronteiras estritas M5 (`p99 <= 100ms`, `0 < rej < 0.5`, `acc > 0.5`) em modo fail-closed."""
+    assert "agi_core.copilot" not in sys.modules
+    verdict = n1_verifier.verify_m5_metrics(metrics)
+    assert verdict.passed is False
+    assert verdict.decision_code == n1_verifier.M5_STATUS_REJECTED
+    assert any(expected_error_code in err for err in verdict.errors)
+    assert verdict.copilot_isolated is True
+    assert "agi_core.copilot" not in sys.modules

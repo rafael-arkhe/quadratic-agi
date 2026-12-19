@@ -249,13 +249,143 @@ class M5VerificationVerdict:
     errors: tuple[str, ...]
 
 
+def _parse_finite_metric_value(raw: Any) -> float | None:
+    """Valida métrica numérica finita em modo fail-closed (rejeita bool, NaN e infinito)."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    return val if math.isfinite(val) else None
+
+
 def verify_m5_prereg_manifest(
     manifest: AgiN1PreregThresholds | Mapping[str, Any],
     *,
     expected_signer: str | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
     """Valida a integridade, imutabilidade de limiares e assinatura do manifesto M5 pré-registrado."""
-    raise NotImplementedError("Validação fail-closed do manifesto M5 será implementada no Commit 2")
+    assert_copilot_not_loaded()
+    errors: list[str] = []
+
+    if isinstance(manifest, AgiN1PreregThresholds):
+        parsed = manifest
+    elif isinstance(manifest, Mapping):
+        try:
+            parsed = AgiN1PreregThresholds.from_mapping(manifest)
+        except (TypeError, ValueError) as exc:
+            return False, (f"M5 [{M5_ERR_PREREG_TAMPERED}]: {exc}",)
+    else:
+        return False, (
+            f"M5 [{M5_ERR_PREREG_TAMPERED}]: manifesto pré-registrado inválido "
+            f"(esperado AgiN1PreregThresholds ou mapeamento, obtido {type(manifest).__name__})",
+        )
+
+    for field_name in (
+        "max_p99_ms",
+        "min_rejection_rate",
+        "max_rejection_rate",
+        "min_acceptance_rate",
+    ):
+        raw_val = getattr(parsed, field_name)
+        if _parse_finite_metric_value(raw_val) is None:
+            errors.append(
+                f"M5 [{M5_ERR_PREREG_TAMPERED}]: limiar {field_name!r} inválido/não-finito ({raw_val!r})"
+            )
+
+    if not isinstance(parsed.manifest_id, str) or parsed.manifest_id != PREREG_M5_MANIFEST_VERSION:
+        errors.append(
+            f"M5 [{M5_ERR_PREREG_TAMPERED}]: manifest_id divergente "
+            f"(obtido={parsed.manifest_id!r}, esperado={PREREG_M5_MANIFEST_VERSION!r})"
+        )
+
+    if not errors:
+        # Rejeição explícita de relaxamento post hoc dos limiares M5 pré-registrados.
+        if parsed.max_p99_ms > PREREG_M5_MAX_P99_MS:
+            errors.append(
+                f"M5 [{M5_ERR_POST_HOC_RELAXATION}]: max_p99_ms relaxado post hoc "
+                f"({parsed.max_p99_ms}ms > {PREREG_M5_MAX_P99_MS}ms)"
+            )
+        if parsed.min_rejection_rate < PREREG_M5_MIN_REJECTION_RATE:
+            errors.append(
+                f"M5 [{M5_ERR_POST_HOC_RELAXATION}]: min_rejection_rate relaxado post hoc "
+                f"({parsed.min_rejection_rate} < {PREREG_M5_MIN_REJECTION_RATE})"
+            )
+        if parsed.max_rejection_rate > PREREG_M5_MAX_REJECTION_RATE:
+            errors.append(
+                f"M5 [{M5_ERR_POST_HOC_RELAXATION}]: max_rejection_rate relaxado post hoc "
+                f"({parsed.max_rejection_rate} > {PREREG_M5_MAX_REJECTION_RATE})"
+            )
+        if parsed.min_rejection_rate >= parsed.max_rejection_rate:
+            errors.append(
+                f"M5 [{M5_ERR_PREREG_TAMPERED}]: faixa de rejeição inválida "
+                f"({parsed.min_rejection_rate} >= {parsed.max_rejection_rate})"
+            )
+        if parsed.min_acceptance_rate < PREREG_M5_MIN_ACCEPTANCE_RATE:
+            errors.append(
+                f"M5 [{M5_ERR_POST_HOC_RELAXATION}]: min_acceptance_rate relaxado post hoc "
+                f"({parsed.min_acceptance_rate} < {PREREG_M5_MIN_ACCEPTANCE_RATE})"
+            )
+
+        # Validação do digest SHA-256 canônico e travamento contra o manifesto pré-registrado.
+        computed_digest = parsed.compute_digest()
+        raw_digest = parsed.manifest_digest
+        if not isinstance(raw_digest, str) or not raw_digest.strip():
+            errors.append(f"M5 [{M5_ERR_PREREG_TAMPERED}]: manifest_digest obrigatório ausente")
+        else:
+            try:
+                declared_digest = normalize_bytes32(raw_digest.strip(), "manifest_digest")
+            except ValueError:
+                errors.append(
+                    f"M5 [{M5_ERR_PREREG_TAMPERED}]: manifest_digest malformado ({raw_digest!r})"
+                )
+            else:
+                if declared_digest != computed_digest:
+                    errors.append(
+                        f"M5 [{M5_ERR_PREREG_TAMPERED}]: manifest_digest não corresponde aos "
+                        f"limiares declarados (declarado={declared_digest}, calculado={computed_digest})"
+                    )
+                if computed_digest != LOCKED_AGI_N1_M5_PREREG_DIGEST:
+                    errors.append(
+                        f"M5 [{M5_ERR_PREREG_TAMPERED}]: manifesto divergente do pré-registro "
+                        f"travado (obtido={computed_digest}, travado={LOCKED_AGI_N1_M5_PREREG_DIGEST})"
+                    )
+
+        # Validação criptográfica opcional/obrigatória de assinatura ECDSA secp256k1.
+        has_sig_metadata = parsed.signature is not None or parsed.signer is not None
+        if expected_signer is not None or has_sig_metadata:
+            signer_target = expected_signer if expected_signer is not None else parsed.signer
+            if not parsed.signature or not signer_target:
+                errors.append(
+                    f"M5 [{M5_ERR_INVALID_SIGNATURE}]: assinatura e signatário obrigatórios "
+                    "para validação criptográfica do manifesto M5"
+                )
+            else:
+                try:
+                    normalized_target = normalize_address(signer_target, "expected_signer")
+                    if parsed.signer is not None:
+                        normalized_declared = normalize_address(parsed.signer, "signer")
+                        if normalized_declared != normalized_target:
+                            errors.append(
+                                f"M5 [{M5_ERR_INVALID_SIGNATURE}]: signatário do manifesto "
+                                f"divergente (declarado={normalized_declared}, esperado={normalized_target})"
+                            )
+                except ValueError:
+                    errors.append(
+                        f"M5 [{M5_ERR_INVALID_SIGNATURE}]: endereço de signatário inválido"
+                    )
+                else:
+                    if not verify_ecdsa_secp256k1(
+                        parsed.signing_digest(),
+                        parsed.signature,
+                        normalized_target,
+                        signature_scheme=parsed.signature_scheme,
+                    ):
+                        errors.append(
+                            f"M5 [{M5_ERR_INVALID_SIGNATURE}]: assinatura ECDSA secp256k1 "
+                            "do manifesto pré-registrado M5 inválida"
+                        )
+
+    assert_copilot_not_loaded()
+    return (not errors), tuple(errors)
 
 
 def verify_m5_metrics(
@@ -265,7 +395,143 @@ def verify_m5_metrics(
     expected_signer: str | None = None,
 ) -> M5VerificationVerdict:
     """Valida métricas M5 contra manifesto pré-registrado travado (sem limiares livres mutáveis)."""
-    raise NotImplementedError("Validação fail-closed das métricas M5 será implementada no Commit 2")
+    assert_copilot_not_loaded()
+
+    manifest_ok, manifest_errors = verify_m5_prereg_manifest(
+        prereg_manifest,
+        expected_signer=expected_signer,
+    )
+    if not manifest_ok:
+        declared_digest = (
+            prereg_manifest.manifest_digest
+            if isinstance(prereg_manifest, AgiN1PreregThresholds)
+            else str(prereg_manifest.get("manifest_digest", ""))
+            if isinstance(prereg_manifest, Mapping)
+            else ""
+        )
+        return M5VerificationVerdict(
+            passed=False,
+            decision_code=M5_STATUS_REJECTED,
+            p99_ms=None,
+            rejection_rate=None,
+            acceptance_rate=None,
+            manifest_digest=declared_digest,
+            copilot_isolated="agi_core.copilot" not in sys.modules,
+            errors=manifest_errors,
+        )
+
+    locked = (
+        prereg_manifest
+        if isinstance(prereg_manifest, AgiN1PreregThresholds)
+        else AgiN1PreregThresholds.from_mapping(prereg_manifest)
+    )
+
+    if not isinstance(metrics, Mapping):
+        return M5VerificationVerdict(
+            passed=False,
+            decision_code=M5_STATUS_REJECTED,
+            p99_ms=None,
+            rejection_rate=None,
+            acceptance_rate=None,
+            manifest_digest=locked.compute_digest(),
+            copilot_isolated="agi_core.copilot" not in sys.modules,
+            errors=(f"M5 [{M5_ERR_INVALID_METRICS}]: payload de métricas deve ser mapeamento",),
+        )
+
+    errors: list[str] = []
+    evidence_ok, evidence_reason = validate_evidence_not_observational_telemetry(metrics)
+    if not evidence_ok:
+        errors.append(f"M5: {evidence_reason}")
+
+    p99_ms = _parse_finite_metric_value(metrics.get("p99_ms"))
+    rejection_rate = _parse_finite_metric_value(metrics.get("rejection_rate"))
+    acceptance_rate = _parse_finite_metric_value(metrics.get("acceptance_rate"))
+
+    if p99_ms is None or p99_ms < 0.0:
+        errors.append(
+            f"M5 [{M5_ERR_INVALID_METRICS}]: p99_ms obrigatório inválido/negativo ({metrics.get('p99_ms')!r})"
+        )
+    if rejection_rate is None or not (0.0 <= rejection_rate <= 1.0):
+        errors.append(
+            f"M5 [{M5_ERR_INVALID_METRICS}]: rejection_rate obrigatório fora de [0.0, 1.0] "
+            f"({metrics.get('rejection_rate')!r})"
+        )
+    if acceptance_rate is None or not (0.0 <= acceptance_rate <= 1.0):
+        errors.append(
+            f"M5 [{M5_ERR_INVALID_METRICS}]: acceptance_rate obrigatório fora de [0.0, 1.0] "
+            f"({metrics.get('acceptance_rate')!r})"
+        )
+
+    # Valida percentis auxiliares (p50_ms, p95_ms) quando informados.
+    p50_val: float | None = None
+    p95_val: float | None = None
+    if "p50_ms" in metrics and metrics["p50_ms"] is not None:
+        p50_val = _parse_finite_metric_value(metrics["p50_ms"])
+        if p50_val is None or p50_val < 0.0:
+            errors.append(
+                f"M5 [{M5_ERR_INVALID_METRICS}]: p50_ms inválido/negativo ({metrics.get('p50_ms')!r})"
+            )
+        elif p50_val > locked.max_p99_ms:
+            errors.append(
+                f"M5 [{M5_ERR_P99_EXCEEDED}]: p50_ms ({p50_val}ms) acima do teto pré-registrado "
+                f"({locked.max_p99_ms}ms)"
+            )
+    if "p95_ms" in metrics and metrics["p95_ms"] is not None:
+        p95_val = _parse_finite_metric_value(metrics["p95_ms"])
+        if p95_val is None or p95_val < 0.0:
+            errors.append(
+                f"M5 [{M5_ERR_INVALID_METRICS}]: p95_ms inválido/negativo ({metrics.get('p95_ms')!r})"
+            )
+        elif p95_val > locked.max_p99_ms:
+            errors.append(
+                f"M5 [{M5_ERR_P99_EXCEEDED}]: p95_ms ({p95_val}ms) acima do teto pré-registrado "
+                f"({locked.max_p99_ms}ms)"
+            )
+    if p50_val is not None and p95_val is not None and p50_val > p95_val:
+        errors.append(
+            f"M5 [{M5_ERR_INVALID_METRICS}]: percentis não monotônicos (p50_ms={p50_val} > p95_ms={p95_val})"
+        )
+    if p95_val is not None and p99_ms is not None and p95_val > p99_ms:
+        errors.append(
+            f"M5 [{M5_ERR_INVALID_METRICS}]: percentis não monotônicos (p95_ms={p95_val} > p99_ms={p99_ms})"
+        )
+
+    if p99_ms is not None and p99_ms >= 0.0 and p99_ms > locked.max_p99_ms:
+        errors.append(
+            f"M5 [{M5_ERR_P99_EXCEEDED}]: p99_ms ({p99_ms}ms) excedeu o teto pré-registrado "
+            f"de {locked.max_p99_ms}ms"
+        )
+    if (
+        rejection_rate is not None
+        and 0.0 <= rejection_rate <= 1.0
+        and not (locked.min_rejection_rate < rejection_rate < locked.max_rejection_rate)
+    ):
+        errors.append(
+            f"M5 [{M5_ERR_REJECTION_RATE_OUT_OF_BAND}]: rejection_rate ({rejection_rate:.4f}) "
+            f"fora da faixa pré-registrada ({locked.min_rejection_rate}, {locked.max_rejection_rate})"
+        )
+    if (
+        acceptance_rate is not None
+        and 0.0 <= acceptance_rate <= 1.0
+        and not (acceptance_rate > locked.min_acceptance_rate)
+    ):
+        errors.append(
+            f"M5 [{M5_ERR_ACCEPTANCE_RATE_BELOW_MIN}]: acceptance_rate ({acceptance_rate:.4f}) "
+            f"não superou o piso pré-registrado ({locked.min_acceptance_rate})"
+        )
+
+    assert_copilot_not_loaded()
+    passed = not errors
+    return M5VerificationVerdict(
+        passed=passed,
+        decision_code=M5_STATUS_APPROVED if passed else M5_STATUS_REJECTED,
+        p99_ms=p99_ms,
+        rejection_rate=rejection_rate,
+        acceptance_rate=acceptance_rate,
+        manifest_digest=locked.compute_digest(),
+        copilot_isolated="agi_core.copilot" not in sys.modules,
+        errors=tuple(errors),
+    )
 
 
 def verify_ecdsa_secp256k1(
@@ -1107,6 +1373,18 @@ def verify_all_stages(
     # Estágio 3
     stage3_errors = _verify_stage3_bundle(bundle.get("stage3_governance", {}))
 
+    # Marco M5 (opcional no bundle: quando declarado, validado fail-closed contra manifesto pré-registrado)
+    m5_errors: list[str] = []
+    if "m5_metrics" in bundle or "m5_prereg_manifest" in bundle:
+        m5_manifest = bundle.get("m5_prereg_manifest", LOCKED_AGI_N1_M5_PREREG)
+        m5_verdict = verify_m5_metrics(
+            bundle.get("m5_metrics"),
+            prereg_manifest=m5_manifest,
+            expected_signer=bundle.get("m5_expected_signer"),
+        )
+        if not m5_verdict.passed:
+            m5_errors.extend(m5_verdict.errors)
+
     # Marco M6
     m6_report = validate_m6_compliance(compliance_dir=compliance_dir)
     m6_errors = list(m6_report.errors)
@@ -1115,6 +1393,7 @@ def verify_all_stages(
     errors.extend(stage1_errors)
     errors.extend(stage2_errors)
     errors.extend(stage3_errors)
+    errors.extend(m5_errors)
     errors.extend(m6_errors)
 
     # Revalida invariante após toda a execução.
