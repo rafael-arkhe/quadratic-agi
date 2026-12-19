@@ -22,4 +22,5 @@ jobs:
     with:
       baseline_path: .github/ptbr-baseline.json
       config_path: .github/ptbr-guard.json
+      glossary_ref: ae5c14f1c56092dd32eb2ad4d5bb98bb14ec49f6
       artifact_name: ptbr-governance-report-quadratic-agi
