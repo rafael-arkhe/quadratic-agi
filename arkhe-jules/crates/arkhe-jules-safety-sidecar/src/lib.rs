@@ -83,6 +83,10 @@ pub enum SidecarError {
     InvalidLeaseConfig(String),
     #[error("sidecar peer authentication failed: {0}")]
     PeerAuthFailed(String),
+    #[error("conjunto de regras do sidecar inválido (fail-closed): {0}")]
+    InvalidRuleset(String),
+    #[error("lock do conjunto de regras do sidecar envenenado (fail-closed)")]
+    RulesetLockPoisoned,
 }
 
 /// Resolves mandatory `SafetyEpochLeaseVerifier` startup configuration from CLI flags
@@ -306,6 +310,207 @@ pub trait AsyncSafetyPlane: Send + Sync {
     async fn check_health(&self) -> Result<HealthIpcResponse, SidecarError>;
 }
 
+/// Snapshot imutável das regras de confinamento em tempo real do sidecar.
+///
+/// Cada avaliação captura um único `Arc<ImmutableSidecarRuleset>`, garantindo
+/// que o classificador semântico fixado por hash, chaves confiáveis de autoridade,
+/// escopos autorizados e limiares epistêmicos/ACAL sejam observados em conjunto
+/// consistente, sem janela parcial durante trocas concorrentes.
+#[derive(Debug, Clone)]
+pub struct ImmutableSidecarRuleset {
+    ruleset_version: u64,
+    classifier: PinnedSemanticClassifier,
+    clearance_ttl_secs: i64,
+    evaluation_budget: Duration,
+    authority_trusted_keys: HashMap<String, VerifyingKey>,
+    allowed_eval_capabilities: HashSet<String>,
+    allowed_deescalation_capabilities: HashSet<String>,
+    uncertainty_threshold_bps: u32,
+    epistemic_hold_ttl_secs: u64,
+    max_acal_calibration_error_e6: u64,
+}
+
+impl ImmutableSidecarRuleset {
+    /// Constrói um snapshot imutável padrão a partir do classificador fixado e TTL de liberação.
+    pub fn new(classifier: PinnedSemanticClassifier, clearance_ttl_secs: i64) -> Self {
+        let clamped_ttl = clearance_ttl_secs.clamp(1, MAX_SAFETY_CLEARANCE_TTL_SECS);
+        Self {
+            ruleset_version: 0,
+            classifier,
+            clearance_ttl_secs: clamped_ttl,
+            evaluation_budget: DEFAULT_EVALUATION_BUDGET,
+            authority_trusted_keys: HashMap::new(),
+            allowed_eval_capabilities: HashSet::from([
+                DEFAULT_EVAL_CAPABILITY_SCOPE.to_string(),
+                "repo_write".to_string(),
+                "read_only_audit".to_string(),
+                DEFAULT_DEESCALATION_CAPABILITY_SCOPE.to_string(),
+                "stage_admin".to_string(),
+            ]),
+            allowed_deescalation_capabilities: HashSet::from([
+                DEFAULT_DEESCALATION_CAPABILITY_SCOPE.to_string(),
+                "stage_admin".to_string(),
+            ]),
+            uncertainty_threshold_bps: DEFAULT_UNCERTAINTY_THRESHOLD_BPS,
+            epistemic_hold_ttl_secs: DEFAULT_EPISTEMIC_HOLD_TTL_SECS,
+            max_acal_calibration_error_e6: DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6,
+        }
+    }
+
+    /// Define a versão monotônica do snapshot de regras (proteção anti-rollback na troca).
+    pub fn with_ruleset_version(mut self, version: u64) -> Self {
+        self.ruleset_version = version;
+        self
+    }
+
+    /// Substitui o classificador semântico fixado por hash deste snapshot.
+    pub fn with_classifier(mut self, classifier: PinnedSemanticClassifier) -> Self {
+        self.classifier = classifier;
+        self
+    }
+
+    /// Configura o orçamento interno máximo de avaliação (limitado a `DEFAULT_SIDECAR_TIMEOUT`).
+    pub fn with_evaluation_budget(mut self, budget: Duration) -> Self {
+        self.evaluation_budget = budget.min(DEFAULT_SIDECAR_TIMEOUT);
+        self
+    }
+
+    /// Registra uma chave pública Ed25519 confiável para `AuthorityToken` e `LiveRevocationTable`.
+    pub fn with_authority_verifying_key(
+        mut self,
+        key_id: impl Into<String>,
+        verifying_key: VerifyingKey,
+    ) -> Self {
+        self.authority_trusted_keys
+            .insert(key_id.into(), verifying_key);
+        self
+    }
+
+    /// Substitui integralmente o mapa de chaves públicas confiáveis de autoridade deste snapshot.
+    pub fn with_authority_trusted_keys(
+        mut self,
+        trusted_keys: HashMap<String, VerifyingKey>,
+    ) -> Self {
+        self.authority_trusted_keys = trusted_keys;
+        self
+    }
+
+    /// Define os escopos mínimos autorizados para avaliação sob `AuthorityToken`.
+    pub fn with_allowed_eval_capabilities<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_eval_capabilities = scopes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Define os escopos de governança autorizados para de-escalonamento.
+    pub fn with_allowed_deescalation_capabilities<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_deescalation_capabilities = scopes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Configura o limiar de incerteza epistêmica (em bps, `0..=10_000`) para `EpistemicHold`.
+    pub fn with_uncertainty_threshold_bps(mut self, threshold_bps: u32) -> Self {
+        self.uncertainty_threshold_bps = threshold_bps;
+        self
+    }
+
+    /// Configura o TTL (em segundos) do `ProvisionalPermissionToken` emitido em `EpistemicHold`.
+    pub fn with_epistemic_hold_ttl_secs(mut self, ttl_secs: u64) -> Self {
+        self.epistemic_hold_ttl_secs = ttl_secs;
+        self
+    }
+
+    /// Configura o erro máximo de calibração anti-mimetismo ACAL (em partes por milhão).
+    pub fn with_max_acal_calibration_error_e6(mut self, max_error_e6: u64) -> Self {
+        self.max_acal_calibration_error_e6 = max_error_e6;
+        self
+    }
+
+    /// Valida invariantes fail-closed do snapshot antes de ativá-lo no sidecar.
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        if self.classifier.weights_hash() == ContentHash([0u8; 32]) {
+            return Err(SidecarError::InvalidRuleset(
+                "hash dos pesos do classificador não pode ser nulo".into(),
+            ));
+        }
+        if !(1..=MAX_SAFETY_CLEARANCE_TTL_SECS).contains(&self.clearance_ttl_secs) {
+            return Err(SidecarError::InvalidRuleset(format!(
+                "clearance_ttl_secs={} fora do intervalo permitido 1..={MAX_SAFETY_CLEARANCE_TTL_SECS}",
+                self.clearance_ttl_secs
+            )));
+        }
+        if self.evaluation_budget > DEFAULT_SIDECAR_TIMEOUT {
+            return Err(SidecarError::InvalidRuleset(format!(
+                "evaluation_budget={:?} excede DEFAULT_SIDECAR_TIMEOUT={:?}",
+                self.evaluation_budget, DEFAULT_SIDECAR_TIMEOUT
+            )));
+        }
+        if self.uncertainty_threshold_bps > 10_000 {
+            return Err(SidecarError::InvalidRuleset(format!(
+                "uncertainty_threshold_bps={} excede o teto de 10_000 bps",
+                self.uncertainty_threshold_bps
+            )));
+        }
+        if self.epistemic_hold_ttl_secs == 0 {
+            return Err(SidecarError::InvalidRuleset(
+                "epistemic_hold_ttl_secs deve ser >= 1".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn ruleset_version(&self) -> u64 {
+        self.ruleset_version
+    }
+
+    pub fn classifier(&self) -> &PinnedSemanticClassifier {
+        &self.classifier
+    }
+
+    pub fn weights_hash(&self) -> ContentHash {
+        self.classifier.weights_hash()
+    }
+
+    pub fn clearance_ttl_secs(&self) -> i64 {
+        self.clearance_ttl_secs
+    }
+
+    pub fn evaluation_budget(&self) -> Duration {
+        self.evaluation_budget
+    }
+
+    pub fn authority_trusted_keys(&self) -> &HashMap<String, VerifyingKey> {
+        &self.authority_trusted_keys
+    }
+
+    pub fn allowed_eval_capabilities(&self) -> &HashSet<String> {
+        &self.allowed_eval_capabilities
+    }
+
+    pub fn allowed_deescalation_capabilities(&self) -> &HashSet<String> {
+        &self.allowed_deescalation_capabilities
+    }
+
+    pub fn uncertainty_threshold_bps(&self) -> u32 {
+        self.uncertainty_threshold_bps
+    }
+
+    pub fn epistemic_hold_ttl_secs(&self) -> u64 {
+        self.epistemic_hold_ttl_secs
+    }
+
+    pub fn max_acal_calibration_error_e6(&self) -> u64 {
+        self.max_acal_calibration_error_e6
+    }
+}
+
 /// Isolated semantic safety-plane evaluator owning its Ed25519 signing key,
 /// content-hash-pinned local semantic classifier, and optional fail-closed E-stop
 /// coupling to the canonical `arkhe-safety-daemon` Unix socket.
@@ -469,6 +674,28 @@ impl SafetyPlaneSidecar {
     ) -> Self {
         self.pre_lock_reacquire_hook = Some(hook);
         self
+    }
+
+    /// Retorna o snapshot imutável ativo de regras de confinamento.
+    pub fn current_ruleset(&self) -> Result<Arc<ImmutableSidecarRuleset>, SidecarError> {
+        unimplemented!("implementado no commit 2 (troca atômica fail-closed)")
+    }
+
+    /// Substitui atomicamente o snapshot de regras de confinamento em tempo real
+    /// sem janela parcial, retornando o snapshot anterior em caso de sucesso.
+    pub fn swap_ruleset(
+        &self,
+        _next_ruleset: Arc<ImmutableSidecarRuleset>,
+    ) -> Result<Arc<ImmutableSidecarRuleset>, SidecarError> {
+        unimplemented!("implementado no commit 2 (troca atômica fail-closed)")
+    }
+
+    /// Configura o snapshot imutável inicial de regras durante a inicialização do sidecar.
+    pub fn with_ruleset(
+        self,
+        _ruleset: Arc<ImmutableSidecarRuleset>,
+    ) -> Result<Self, SidecarError> {
+        unimplemented!("implementado no commit 2 (troca atômica fail-closed)")
     }
 
     /// Retorna o estágio atual da máquina de estados `GraduatedResponse`.
