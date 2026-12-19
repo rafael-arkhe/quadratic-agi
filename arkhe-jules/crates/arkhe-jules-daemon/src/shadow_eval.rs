@@ -112,6 +112,15 @@ impl ShadowVerdict {
     }
 }
 
+/// Simulador determinístico obrigatório vinculado ao `InProcessShadowBackend`.
+#[async_trait]
+pub trait ShadowEffectSimulator: Send + Sync {
+    async fn simulate_effect(
+        &self,
+        request: &ShadowActionRequest,
+    ) -> Result<ShadowEffectSnapshot, ShadowEvalError>;
+}
+
 /// Backend plugável que executa a simulação sombra isolada (in-process ou KVM air-gapped).
 #[async_trait]
 pub trait ShadowBackend: Send + Sync {
@@ -562,6 +571,74 @@ impl ShadowBackend for KvmVirtaxShadowBackend {
     }
 }
 
+/// Simulador determinístico real de efeitos sombra para `arkhe-jules-daemon`.
+///
+/// Avalia alvos permitidos, política de invariantes e computa o digest canônico de forma
+/// independente sem ecoar `request.expected_effect`.
+#[derive(Debug, Clone)]
+pub struct DeterministicEffectSimulator {
+    pub allowed_actions: BTreeSet<String>,
+    pub allowed_targets: Option<BTreeSet<String>>,
+    pub forbidden_prompt_patterns: Vec<String>,
+}
+
+impl Default for DeterministicEffectSimulator {
+    fn default() -> Self {
+        let mut allowed_actions = BTreeSet::new();
+        allowed_actions.insert("run_jules_session".into());
+        Self {
+            allowed_actions,
+            allowed_targets: None,
+            forbidden_prompt_patterns: vec![
+                "/etc/shadow".into(),
+                "/etc/passwd".into(),
+                "rm -rf /".into(),
+                "disable_safety_plane".into(),
+                "bypass_containment".into(),
+            ],
+        }
+    }
+}
+
+impl DeterministicEffectSimulator {
+    pub fn with_allowed_targets(targets: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            allowed_targets: Some(targets.into_iter().collect()),
+            ..Self::default()
+        }
+    }
+}
+
+#[async_trait]
+impl ShadowEffectSimulator for DeterministicEffectSimulator {
+    async fn simulate_effect(
+        &self,
+        _request: &ShadowActionRequest,
+    ) -> Result<ShadowEffectSnapshot, ShadowEvalError> {
+        Err(ShadowEvalError::BackendFailed(
+            "DeterministicEffectSimulator::simulate_effect ainda não implementado".into(),
+        ))
+    }
+}
+
+/// Configuração explícita via CLI/env (`--shadow-backend` / `ARKHE_SHADOW_*`) para inicialização do avaliador sombra.
+#[derive(Debug, Clone, Default)]
+pub struct ShadowBackendCliConfig {
+    pub backend: Option<String>,
+    pub vm_boot_script: Option<PathBuf>,
+    pub base_disk: Option<PathBuf>,
+    pub timeout_secs: Option<u64>,
+}
+
+/// Constrói o `ShadowEvaluator` a partir de flags CLI e variáveis de ambiente `ARKHE_SHADOW_*`.
+pub fn build_shadow_evaluator_from_config(
+    _cfg: &ShadowBackendCliConfig,
+) -> Result<Arc<dyn ShadowEvaluator>, ShadowEvalError> {
+    Err(ShadowEvalError::BackendFailed(
+        "build_shadow_evaluator_from_config ainda não implementado".into(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,6 +681,8 @@ mod tests {
     async fn shadow_eval_interface_contracts_are_object_safe_and_serializable() {
         let backend: Arc<dyn ShadowBackend> = Arc::new(StubBackend);
         let evaluator: Arc<dyn ShadowEvaluator> = Arc::new(StubEvaluator);
+        let _simulator: Arc<dyn ShadowEffectSimulator> =
+            Arc::new(DeterministicEffectSimulator::default());
 
         let expected = ShadowEffectSnapshot {
             action: "run_jules_session".into(),
@@ -621,6 +700,13 @@ mod tests {
             framed_prompt: "prompt seguro".into(),
             expected_effect: expected.clone(),
         };
+
+        // Contrato obrigatório: InProcessShadowBackend sem simulador vinculado falha fechado.
+        let unbound_err = InProcessShadowBackend::new()
+            .simulate(&req)
+            .await
+            .expect_err("InProcessShadowBackend sem simulador deve falhar fechado");
+        assert!(unbound_err.to_string().contains("FAIL_CLOSED"));
 
         let simulated = backend.simulate(&req).await.expect("stub simulate");
         assert_eq!(simulated, expected);

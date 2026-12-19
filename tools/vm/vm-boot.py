@@ -23,6 +23,16 @@ from pathlib import Path
 from typing import Any
 
 SHADOW_RESULT_MARKER = "ARKHE_SHADOW_RESULT:"
+SHADOW_PAYLOAD_DRIVE_SERIAL = "ARKHE_SHADOW_PAYLOAD"
+SHADOW_PAYLOAD_DRIVE_OPTS = (
+    f"format=raw,readonly=on,if=virtio,serial={SHADOW_PAYLOAD_DRIVE_SERIAL}"
+)
+
+
+def write_shadow_payload_seed(action_payload: dict[str, Any], seed_path: Path) -> Path:
+    """Contrato: serializa `action_payload` em disco seed somente-leitura para o guest QEMU."""
+    _ = (action_payload, seed_path)
+    raise NotImplementedError("FAIL_CLOSED: write_shadow_payload_seed ainda não implementado")
 
 
 def run(cmd, **kwargs):
