@@ -237,7 +237,7 @@ jobs:
       - name: Verify deterministic uv.lock
         run: uv lock --check
       - name: Sync locked workspace environment via uv.lock
-        run: uv sync --frozen --all-packages --extra dev
+        run: uv sync --frozen --no-install-project --package agi-core --package agi-n1-stages --extra dev
       - name: Run real Anvil integration tests without silent skips
         run: |
           set -euo pipefail
