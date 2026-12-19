@@ -376,6 +376,14 @@ pub enum JournalError {
         from: Status,
         to: Status,
     },
+    #[error(
+        "rollback em memória rejeitado para operação {operation_id} com reversibilidade {reversibility}: estado {required_status:?} obrigatório"
+    )]
+    IrreversibleRollbackForbidden {
+        operation_id: ContentHash,
+        reversibility: EffectReversibility,
+        required_status: Status,
+    },
     #[error("violação de integridade na exportação determinística do journal: {reason}")]
     ExportIntegrityViolation { reason: String },
 }
@@ -402,6 +410,72 @@ pub enum Status {
     Completed,
     Failed,
     ManualReconciliationRequired,
+}
+
+/// Contrato explícito de reversibilidade de efeitos colaterais de uma operação no journal.
+///
+/// Por padrão conservador (fail-closed), operações sem classificação explícita (incluindo
+/// linhas legadas migradas de schemas anteriores) são classificadas como [`Self::Irreversible`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EffectReversibility {
+    /// Efeito estritamente local/reversível em memória antes de side-effect externo;
+    /// permite rollback para `Status::Admitted` ou encerramento limpo em `Status::Failed`.
+    ReversibleLocal,
+    /// Efeito compensável por ação de compensação explícita; bloqueia rollback silencioso
+    /// em memória para `Status::Admitted` e exige reconciliação/compensação controlada.
+    Compensatable,
+    /// Efeito irreversível (padrão conservador fail-closed): bloqueia qualquer tentativa de
+    /// rollback em memória e exige `Status::ManualReconciliationRequired`.
+    #[default]
+    Irreversible,
+}
+
+impl EffectReversibility {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReversibleLocal => "ReversibleLocal",
+            Self::Compensatable => "Compensatable",
+            Self::Irreversible => "Irreversible",
+        }
+    }
+
+    pub fn from_persisted(raw: &str) -> Result<Self, JournalError> {
+        match raw {
+            "ReversibleLocal" => Ok(Self::ReversibleLocal),
+            "Compensatable" => Ok(Self::Compensatable),
+            "Irreversible" => Ok(Self::Irreversible),
+            other => Err(JournalError::Serialization(format!(
+                "unknown effect reversibility '{other}'"
+            ))),
+        }
+    }
+
+    /// Indica se o efeito admite rollback em memória de volta para `Status::Admitted`.
+    pub const fn allows_in_memory_rollback(self) -> bool {
+        matches!(self, Self::ReversibleLocal)
+    }
+
+    /// Indica se falhas/tentativas de rollback exigem `Status::ManualReconciliationRequired`.
+    pub const fn requires_manual_reconciliation_on_rollback(self) -> bool {
+        !self.allows_in_memory_rollback()
+    }
+}
+
+impl fmt::Display for EffectReversibility {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Modo explícito de recuperação de um lease pré-sessão expirado, substituindo
+/// sinalizações booleanas implícitas de rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PreSessionReclaimMode {
+    /// Tenta reverter o estado de volta para `Status::Admitted` (permitido apenas para
+    /// [`EffectReversibility::ReversibleLocal`]; bloqueado fail-closed para os demais).
+    RollbackToAdmitted,
+    /// Encerra a operação expirada em `Status::Failed`.
+    MarkFailed,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -494,6 +568,8 @@ pub struct JournalEntry {
     pub reconcile_lease_expires_at: Option<i64>,
     #[serde(default)]
     pub fencing_epoch: u64,
+    #[serde(default)]
+    pub effect_reversibility: EffectReversibility,
 }
 
 /// Projeção leve de uma linha reconciliável do journal (sem `request_payload`).
@@ -530,6 +606,8 @@ pub struct ReconcileCandidate {
     pub reconcile_lease_expires_at: Option<i64>,
     #[serde(default)]
     pub fencing_epoch: u64,
+    #[serde(default)]
+    pub effect_reversibility: EffectReversibility,
     pub updated_at: i64,
 }
 
@@ -595,6 +673,8 @@ struct Entry {
     reconcile_lease_expires_at: Option<i64>,
     #[serde(default)]
     fencing_epoch: u64,
+    #[serde(default)]
+    effect_reversibility: EffectReversibility,
 }
 
 impl Entry {
@@ -610,6 +690,7 @@ impl Entry {
             safety_clearance_hash: self.safety_clearance_hash,
             pre_dispatch_evidence_digest: self.pre_dispatch_evidence_digest,
             session_name: self.session_name.as_deref(),
+            effect_reversibility: self.effect_reversibility,
         }
     }
 }
@@ -618,6 +699,7 @@ fn admit_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
     parameters_digest: ContentHash,
+    effect_reversibility: EffectReversibility,
 ) -> (AdmissionResult, bool) {
     match map.get_mut(&operation_id) {
         None => {
@@ -642,6 +724,7 @@ fn admit_in_map(
                     reconcile_owner_id: None,
                     reconcile_lease_expires_at: None,
                     fencing_epoch: 0,
+                    effect_reversibility,
                 },
             );
             (AdmissionResult::New, true)
@@ -1038,7 +1121,28 @@ fn get_entry_in_map(
         reconcile_owner_id: e.reconcile_owner_id.clone(),
         reconcile_lease_expires_at: e.reconcile_lease_expires_at,
         fencing_epoch: e.fencing_epoch,
+        effect_reversibility: e.effect_reversibility,
     })
+}
+
+fn rollback_in_memory_in_map(
+    map: &mut HashMap<ContentHash, Entry>,
+    operation_id: ContentHash,
+    reason: String,
+) -> Result<(), JournalError> {
+    let entry = map
+        .get_mut(&operation_id)
+        .ok_or(JournalError::OperationNotFound { operation_id })?;
+    let mutation = state_machine::validate_in_memory_rollback(entry.as_snapshot(operation_id))?;
+    let now = Utc::now().timestamp();
+    entry.status = mutation.to_status;
+    entry.lease_id = None;
+    entry.lease_expires_at = None;
+    entry.admitted_expires_at = Some(now.saturating_add(DEFAULT_ADMITTED_TTL_SECS));
+    entry.reconcile_owner_id = None;
+    entry.reconcile_lease_expires_at = None;
+    entry.failure_reason = Some(reason);
+    Ok(())
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -1059,9 +1163,48 @@ impl InMemoryJournal {
         operation_id: ContentHash,
         parameters_digest: ContentHash,
     ) -> Result<AdmissionResult, JournalError> {
+        self.admit_operation_with_reversibility(
+            operation_id,
+            parameters_digest,
+            EffectReversibility::Irreversible,
+        )
+    }
+
+    pub fn admit_operation_with_reversibility(
+        &self,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        effect_reversibility: EffectReversibility,
+    ) -> Result<AdmissionResult, JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        let (result, _) = admit_in_map(&mut g, operation_id, parameters_digest);
+        let (result, _) = admit_in_map(
+            &mut g,
+            operation_id,
+            parameters_digest,
+            effect_reversibility,
+        );
         Ok(result)
+    }
+
+    pub fn validate_in_memory_rollback(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<EffectReversibility, JournalError> {
+        let g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let entry = g.get(operation_id).ok_or(JournalError::OperationNotFound {
+            operation_id: *operation_id,
+        })?;
+        state_machine::validate_in_memory_rollback(entry.as_snapshot(*operation_id))?;
+        Ok(entry.effect_reversibility)
+    }
+
+    pub fn rollback_in_memory(
+        &self,
+        operation_id: ContentHash,
+        reason: impl Into<String>,
+    ) -> Result<(), JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        rollback_in_memory_in_map(&mut g, operation_id, reason.into())
     }
 
     pub fn get_entry(
@@ -1599,7 +1742,54 @@ impl FileJournal {
         operation_id: ContentHash,
         parameters_digest: ContentHash,
     ) -> Result<AdmissionResult, JournalError> {
-        self.with_locked_write(|map| Ok(admit_in_map(map, operation_id, parameters_digest)))
+        self.admit_operation_with_reversibility(
+            operation_id,
+            parameters_digest,
+            EffectReversibility::Irreversible,
+        )
+    }
+
+    pub fn admit_operation_with_reversibility(
+        &self,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        effect_reversibility: EffectReversibility,
+    ) -> Result<AdmissionResult, JournalError> {
+        self.with_locked_write(|map| {
+            Ok(admit_in_map(
+                map,
+                operation_id,
+                parameters_digest,
+                effect_reversibility,
+            ))
+        })
+    }
+
+    pub fn validate_in_memory_rollback(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<EffectReversibility, JournalError> {
+        self.with_locked_read(|map| {
+            let entry = map
+                .get(operation_id)
+                .ok_or(JournalError::OperationNotFound {
+                    operation_id: *operation_id,
+                })?;
+            state_machine::validate_in_memory_rollback(entry.as_snapshot(*operation_id))?;
+            Ok(entry.effect_reversibility)
+        })?
+    }
+
+    pub fn rollback_in_memory(
+        &self,
+        operation_id: ContentHash,
+        reason: impl Into<String>,
+    ) -> Result<(), JournalError> {
+        let reason = reason.into();
+        self.with_locked_write(|map| {
+            rollback_in_memory_in_map(map, operation_id, reason)?;
+            Ok(((), true))
+        })
     }
 
     pub fn get_entry(
@@ -1856,6 +2046,7 @@ impl FileJournal {
                     reconcile_owner_id: e.reconcile_owner_id.clone(),
                     reconcile_lease_expires_at: e.reconcile_lease_expires_at,
                     fencing_epoch: e.fencing_epoch,
+                    effect_reversibility: e.effect_reversibility,
                 })
                 .collect();
             entries.sort_by_key(|e| e.operation_id.to_hex());
@@ -3271,6 +3462,7 @@ mod tests {
                     reconcile_owner_id: None,
                     reconcile_lease_expires_at: None,
                     admitted_expires_at: None,
+                    effect_reversibility: EffectReversibility::Irreversible,
                 },
             );
         }
@@ -3344,6 +3536,7 @@ mod tests {
                 reconcile_owner_id: None,
                 reconcile_lease_expires_at: None,
                 fencing_epoch: 0,
+                effect_reversibility: EffectReversibility::Irreversible,
             },
         );
         fs::write(&path, serde_json::to_vec_pretty(&raw_map).unwrap()).unwrap();
