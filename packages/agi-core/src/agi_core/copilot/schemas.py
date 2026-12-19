@@ -19,6 +19,9 @@ from agi_core.receipt_kernel import (
     ZERO_BYTES32,
     keccak256_hex,
 )
+from agi_core.receipt_kernel import (
+    keccak256 as keccak256,
+)
 
 MAX_BPS = 10_000
 

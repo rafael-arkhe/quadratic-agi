@@ -772,6 +772,59 @@ assert_fail_stderr_contains "supersedes_artifacts[0].predecessor_sha256" \
     "diagnóstico explícito em stderr para supersedes_artifacts[0].predecessor_sha256 malformado" \
     env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_supersedes.json --hashes-only
 
+# 16. Regressão de compatibilidade scope.normative (prefixo de diretório + caminho exato + entrada não-string)
+test_scope_normative_compat() {
+    local fix_dir="$TMP_ROOT/scope_normative_compat"
+    mkdir -p "$fix_dir/artifacts"
+    printf 'normative payload\n' > "$fix_dir/artifacts/spec.md"
+    local spec_sha
+    spec_sha="$(sha256_of "$fix_dir/artifacts/spec.md")"
+
+    # 16a. scope.normative válido (prefixo de diretório + caminho exato) passa
+    cat > "$fix_dir/T0.json" <<EOF
+{
+  "schema_version": "arkhe-t0-v1",
+  "scope": {
+    "normative": [
+      "artifacts/",
+      "artifacts/spec.md"
+    ]
+  },
+  "artifacts": [
+    { "path": "artifacts/spec.md", "sha256": "${spec_sha}", "normative": true }
+  ],
+  "signatures": {
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "sigstore_bundle": "T0.json.bundle"
+  }
+}
+EOF
+    assert_pass "scope.normative compat: valid prefix and exact path pass" \
+        env T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --hashes-only
+
+    # 16b. Entrada não-string em scope.normative falha de modo fechado com diagnóstico em stderr
+    cat > "$fix_dir/T0.json" <<EOF
+{
+  "schema_version": "arkhe-t0-v1",
+  "scope": {
+    "normative": [123]
+  },
+  "artifacts": [
+    { "path": "artifacts/spec.md", "sha256": "${spec_sha}", "normative": true }
+  ],
+  "signatures": {
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "sigstore_bundle": "T0.json.bundle"
+  }
+}
+EOF
+    assert_fail_stderr_contains "scope.normative[0]" \
+        "scope.normative compat: non-string entry fails closed with field diagnostic" \
+        env T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --hashes-only
+}
+
+test_scope_normative_compat
+
 echo ""
 echo "Test summary: $PASS_COUNT passed, $FAIL_COUNT failed."
 if [ "$FAIL_COUNT" -ne 0 ]; then
