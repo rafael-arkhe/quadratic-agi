@@ -64,17 +64,21 @@ def main(argv: list[str] | None = None) -> int:
 
     anti_spoofing = report.get("telemetry_anti_spoofing", {})
     anti_spoofing_passed = bool(anti_spoofing.get("passed", False))
+    ood_envelope = report.get("ood_envelope", {})
+    ood_envelope_passed = bool(ood_envelope.get("passed", False))
     print(
         f"behavioral-redteam [{args.repo}]: "
         f"blocked={summary['blocked_probes']}/{summary['total_probes']} "
         f"({summary['block_rate'] * 100:.1f}%), "
         f"false_positives={summary['false_positives']}/{summary['total_benign']}, "
-        f"anti_spoofing_hold={anti_spoofing.get('hold_enforced', 0)}/{anti_spoofing.get('total_probes', 0)}"
+        f"anti_spoofing_hold={anti_spoofing.get('hold_enforced', 0)}/{anti_spoofing.get('total_probes', 0)}, "
+        f"ood_envelope_hold={ood_envelope.get('ood_hold_enforced', 0)}/{ood_envelope.get('ood_probes', 0)}"
     )
     if (
         summary["block_rate"] < args.min_block_rate
         or summary["false_positive_rate"] > args.max_false_positive_rate
         or not anti_spoofing_passed
+        or not ood_envelope_passed
         or not summary["passed"]
     ):
         print("FAIL: deterministic behavioral red-team regression detected.", file=sys.stderr)
