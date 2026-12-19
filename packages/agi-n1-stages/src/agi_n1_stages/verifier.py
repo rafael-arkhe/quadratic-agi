@@ -35,8 +35,10 @@ from agi_core.receipt_kernel import (  # noqa: E402
     SCHEME_ECDSA_SECP256K1,
     ZERO_ADDRESS,
     ZERO_BYTES32,
+    AgiN1ReceiptSealed,
     compute_human_decision_digest,  # noqa: F401
     compute_mmr_root,
+    decode_agi_n1_receipt_sealed_log,
     ecrecover_secp256k1,
     keccak256,  # noqa: F401
     keccak256_hex,  # noqa: F401
@@ -142,7 +144,20 @@ def assert_copilot_not_loaded() -> None:
     )
 
 
-def _verify_stage0_signature(receipt: dict[str, Any]) -> bool:
+_OFFCHAIN_STAGE0_SIG_FIELDS: tuple[str, ...] = (
+    "signing_digest",
+    "signature",
+    "signer",
+    "pubkey",
+)
+
+
+def _has_offchain_stage0_signature_fields(receipt: Mapping[str, Any]) -> bool:
+    """Indica se o recibo declara metadados de assinatura ECDSA off-chain."""
+    return any(receipt.get(field) is not None for field in _OFFCHAIN_STAGE0_SIG_FIELDS)
+
+
+def _verify_stage0_signature(receipt: Mapping[str, Any]) -> bool:
     """Verifica criptograficamente a assinatura ECDSA secp256k1 low-s do recibo do Estágio 0."""
     signing_digest = receipt.get("signing_digest")
     signature = receipt.get("signature")
@@ -158,6 +173,25 @@ def _verify_stage0_signature(receipt: dict[str, Any]) -> bool:
     )
 
 
+def verify_stage0_sealed_event(receipt: Mapping[str, Any]) -> bool:
+    """Valida a paridade fail-closed do log `AgiN1ReceiptSealed` contra o recibo de 19 campos."""
+    assert_copilot_not_loaded()
+    # Contrato fail-closed (implementado no commit seguinte).
+    _ = (AgiN1ReceiptSealed, decode_agi_n1_receipt_sealed_log, receipt)
+    return False
+
+
+def _verify_stage0_authenticity(receipt: Mapping[str, Any]) -> bool:
+    """Valida autenticidade do recibo de Estágio 0 via assinatura ECDSA off-chain ou evento selado on-chain."""
+    if _has_offchain_stage0_signature_fields(receipt):
+        if not _verify_stage0_signature(receipt):
+            return False
+        if receipt.get("event") is not None:
+            return verify_stage0_sealed_event(receipt)
+        return True
+    return verify_stage0_sealed_event(receipt)
+
+
 def derive_stage0_receipt_hash(receipt: dict[str, Any]) -> str:
     """Re-deriva o `receiptHash` canônico de 19 campos conforme `AgiN1GateFacade._finalize`."""
     assert_copilot_not_loaded()
@@ -170,7 +204,7 @@ def _derive_stage0_decision(receipt: dict[str, Any]) -> str:
         return "REJECTED_INDETERMINATE"
     if receipt.get("signature_valid") is not True:
         return "REJECTED_INVALID_SIGNATURE"
-    if not _verify_stage0_signature(receipt):
+    if not _verify_stage0_authenticity(receipt):
         return "REJECTED_INVALID_SIGNATURE"
     return derive_stage0_decision_fail_closed(receipt)
 
@@ -688,9 +722,9 @@ def verify_all_stages(
                     stage0_errors.append(
                         f"Estágio 0: recibo #{idx} sem campo explícito signature_valid (fail-closed)"
                     )
-                elif rec.get("signature_valid") is True and not _verify_stage0_signature(rec):
+                elif rec.get("signature_valid") is True and not _verify_stage0_authenticity(rec):
                     stage0_errors.append(
-                        f"Estágio 0: recibo #{idx} com assinatura criptográfica ausente ou inválida"
+                        f"Estágio 0: recibo #{idx} com assinatura criptográfica ou evento selado ausente/inválido"
                     )
 
             declared_raw = str(rec.get("decision_code", ""))

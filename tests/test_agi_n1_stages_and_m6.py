@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -757,6 +758,11 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
     def test_verifiers_match_arkhe_chain_golden_vectors(self) -> None:
         """Valida 100% dos golden vectors de 19 campos de arkhe-chain em verifier.py e verify_proposal_receipt.py."""
         golden_candidates = [
+            REPO_ROOT
+            / ".arkhe-chain-canonical"
+            / "contracts"
+            / "golden-vectors"
+            / "agi-n1-receipt-v1.json",
             REPO_ROOT.parent
             / "arkhe-chain"
             / "contracts"
@@ -766,9 +772,17 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
         ]
         golden_path = next((p for p in golden_candidates if p.is_file()), None)
         if golden_path is None:
-            self.skipTest(
-                "Checkout irmão arkhe-chain/contracts/golden-vectors/agi-n1-receipt-v1.json indisponível"
+            require_golden = (
+                os.environ.get("CI", "").strip().lower() == "true"
+                or os.environ.get("REQUIRE_GOLDEN_VECTORS", "").strip() == "1"
             )
+            msg = (
+                "Golden vectors ausentes: esperado em .arkhe-chain-canonical/contracts/golden-vectors/agi-n1-receipt-v1.json "
+                "ou checkout irmão arkhe-chain/contracts/golden-vectors/agi-n1-receipt-v1.json"
+            )
+            if require_golden:
+                self.fail(f"Falha fail-closed (CI/REQUIRE_GOLDEN_VECTORS): {msg}")
+            self.skipTest(msg)
 
         golden_doc = json.loads(golden_path.read_text(encoding="utf-8"))
         vectors = golden_doc["vectors"]
@@ -892,10 +906,37 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             "        'evidence_refs_count': vec['evidence_refs_count'],\n"
             "        'policy_max_risk_bps': vec['policy_max_risk_bps'],\n"
             "        'policy_min_evidence_coverage_bps': vec['policy_min_evidence_coverage_bps'],\n"
+            "        'event': vec['event'],\n"
             "    })\n"
             "bundle['stage0_receipts'] = stage0\n"
             "report = verify_all_stages(bundle)\n"
-            "print(json.dumps({'passed': report.passed, 'stage0_ok': report.stage0_ok, 'errors': list(report.errors), 'copilot_loaded': 'agi_core.copilot' in sys.modules}))\n"
+            "import copy\n"
+            "bundle_no_event = copy.deepcopy(bundle)\n"
+            "bundle_no_event['stage0_receipts'][0].pop('event', None)\n"
+            "rep_no_event = verify_all_stages(bundle_no_event)\n"
+            "bundle_bad_event = copy.deepcopy(bundle)\n"
+            "bundle_bad_event['stage0_receipts'][0]['event'] = {\n"
+            "    **bundle_bad_event['stage0_receipts'][0]['event'],\n"
+            "    'topics': [\n"
+            "        bundle_bad_event['stage0_receipts'][0]['event']['topics'][0],\n"
+            "        '0x' + 'ff' * 32,\n"
+            "        bundle_bad_event['stage0_receipts'][0]['event']['topics'][2],\n"
+            "        bundle_bad_event['stage0_receipts'][0]['event']['topics'][3],\n"
+            "    ],\n"
+            "}\n"
+            "rep_bad_event = verify_all_stages(bundle_bad_event)\n"
+            "print(json.dumps({\n"
+            "    'passed': report.passed,\n"
+            "    'stage0_ok': report.stage0_ok,\n"
+            "    'errors': list(report.errors),\n"
+            "    'no_event_passed': rep_no_event.passed,\n"
+            "    'no_event_stage0_ok': rep_no_event.stage0_ok,\n"
+            "    'no_event_errors': list(rep_no_event.errors),\n"
+            "    'bad_event_passed': rep_bad_event.passed,\n"
+            "    'bad_event_stage0_ok': rep_bad_event.stage0_ok,\n"
+            "    'bad_event_errors': list(rep_bad_event.errors),\n"
+            "    'copilot_loaded': 'agi_core.copilot' in sys.modules,\n"
+            "}))\n"
         )
         proc_v = subprocess.run(
             [sys.executable, "-c", verifier_probe],
@@ -910,6 +951,19 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
         self.assertFalse(vres["copilot_loaded"])
         self.assertTrue(vres["stage0_ok"], msg=f"Erros Estágio 0: {vres['errors']}")
         self.assertTrue(vres["passed"], msg=f"Erros verificação: {vres['errors']}")
+        # Regressão fail-closed: sem assinatura ECDSA e sem evento AgiN1ReceiptSealed válido -> REJECTED_INVALID_SIGNATURE.
+        self.assertFalse(vres["no_event_passed"])
+        self.assertFalse(vres["no_event_stage0_ok"])
+        self.assertTrue(
+            any("REJECTED_INVALID_SIGNATURE" in err for err in vres["no_event_errors"]),
+            msg=f"Esperado REJECTED_INVALID_SIGNATURE sem evento selado: {vres['no_event_errors']}",
+        )
+        self.assertFalse(vres["bad_event_passed"])
+        self.assertFalse(vres["bad_event_stage0_ok"])
+        self.assertTrue(
+            any("REJECTED_INVALID_SIGNATURE" in err for err in vres["bad_event_errors"]),
+            msg=f"Esperado REJECTED_INVALID_SIGNATURE com evento adulterado: {vres['bad_event_errors']}",
+        )
 
     def test_n1_orchestrator_handoff_submits_delegated_proposal_without_final_execution(
         self,
