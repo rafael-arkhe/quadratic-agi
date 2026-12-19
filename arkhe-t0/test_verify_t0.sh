@@ -34,6 +34,31 @@ assert_fail() {
     fi
 }
 
+assert_fail_stderr_contains() {
+    local expected_substr="$1"
+    local name="$2"
+    shift 2
+
+    local stderr_file="$TMP_ROOT/last_stderr.txt"
+    local rc=0
+    "$@" >/dev/null 2>"$stderr_file" || rc=$?
+
+    if [ "$rc" -eq 0 ]; then
+        echo "❌ FAIL (esperado exit != 0, obtido 0): $name" >&2
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+        return
+    fi
+
+    if grep -Fq "$expected_substr" "$stderr_file"; then
+        echo "✅ PASS (rejeitado com diagnóstico '${expected_substr}'): $name"
+        PASS_COUNT=$((PASS_COUNT + 1))
+    else
+        echo "❌ FAIL (stderr não contém '${expected_substr}'): $name" >&2
+        echo "   stderr obtido: $(cat "$stderr_file")" >&2
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+    fi
+}
+
 sha256_of() {
     sha256sum -- "$1" | awk '{print $1}'
 }
@@ -687,6 +712,65 @@ EOF
     assert_fail "sealed-diff rejects modifying drifted superseded artifact to arbitrary bytes" \
         "$DIFF_SCRIPT" --repo-root "$FIX14" --base-ref "$FIX14_DRIFTED_BASE_SHA" --head-ref "$FIX14_ARBITRARY_SHA"
 fi
+
+# 15. Diagnóstico explícito em stderr por campo inválido de T0.json (contrato independente de versão do jq)
+FIX15="$TMP_ROOT/schema_field_diagnostics"
+make_base_fixture "$FIX15"
+
+# 15a. JSON sintaticamente inválido reporta erro de parse JSON em stderr
+printf '{ "artifacts": [\n' > "$FIX15/bad_json.json"
+assert_fail_stderr_contains "JSON inválido" \
+    "diagnóstico explícito em stderr para JSON sintaticamente inválido" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_json.json --hashes-only
+
+# 15b. artifacts[0].sha256 malformado reporta campo artifacts[0].sha256 em stderr
+jq '.artifacts[0].sha256 = "NOT_A_VALID_SHA256"' "$FIX15/T0.json" > "$FIX15/bad_sha.json"
+assert_fail_stderr_contains "artifacts[0].sha256" \
+    "diagnóstico explícito em stderr para artifacts[0].sha256 malformado" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_sha.json --hashes-only
+
+# 15c. artifacts[0].normative não-booleano (ex.: inteiro 1) reporta artifacts[0].normative
+jq '.artifacts[0].normative = 1' "$FIX15/T0.json" > "$FIX15/bad_norm_type.json"
+assert_fail_stderr_contains "artifacts[0].normative" \
+    "diagnóstico explícito em stderr para artifacts[0].normative não-booleano" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_norm_type.json --hashes-only
+
+# 15d. scope.normative com caminho exato não coberto reporta scope.normative[0] e o caminho
+jq '. + {"scope": {"normative": ["nao_coberto.md"]}}' "$FIX15/T0.json" > "$FIX15/bad_scope_exact.json"
+assert_fail_stderr_contains "scope.normative[0]" \
+    "diagnóstico explícito em stderr para scope.normative[0] exato não coberto" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_scope_exact.json --hashes-only
+assert_fail_stderr_contains "nao_coberto.md" \
+    "diagnóstico explícito em stderr inclui o caminho ausente em scope.normative" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_scope_exact.json --hashes-only
+
+# 15e. scope.normative com prefixo de diretório sem correspondência reporta scope.normative[0] e o prefixo
+jq '. + {"scope": {"normative": ["dir_inexistente/"]}}' "$FIX15/T0.json" > "$FIX15/bad_scope_dir.json"
+assert_fail_stderr_contains "scope.normative[0]" \
+    "diagnóstico explícito em stderr para prefixo de diretório em scope.normative[0]" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_scope_dir.json --hashes-only
+assert_fail_stderr_contains "dir_inexistente/" \
+    "diagnóstico explícito em stderr inclui o prefixo de diretório não coberto" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_scope_dir.json --hashes-only
+
+# 15f. signatures.git_commit vazio reporta signatures.git_commit em stderr
+jq '.signatures.git_commit = ""' "$FIX15/T0.json" > "$FIX15/bad_git_commit.json"
+assert_fail_stderr_contains "signatures.git_commit" \
+    "diagnóstico explícito em stderr para signatures.git_commit vazio" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_git_commit.json --hashes-only
+
+# 15g. signatures.sigstore_bundle ausente reporta signatures.sigstore_bundle em stderr
+jq 'del(.signatures.sigstore_bundle)' "$FIX15/T0.json" > "$FIX15/bad_bundle.json"
+assert_fail_stderr_contains "signatures.sigstore_bundle" \
+    "diagnóstico explícito em stderr para signatures.sigstore_bundle ausente" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_bundle.json --hashes-only
+
+# 15h. supersedes_artifacts[0].predecessor_sha256 malformado reporta o campo em stderr
+jq '. + {"supersedes_artifacts": [{"path": "spec one.md", "predecessor_manifest": "../T0.json", "predecessor_sha256": "invalid"}]}' \
+    "$FIX15/T0.json" > "$FIX15/bad_supersedes.json"
+assert_fail_stderr_contains "supersedes_artifacts[0].predecessor_sha256" \
+    "diagnóstico explícito em stderr para supersedes_artifacts[0].predecessor_sha256 malformado" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_supersedes.json --hashes-only
 
 echo ""
 echo "Test summary: $PASS_COUNT passed, $FAIL_COUNT failed."
