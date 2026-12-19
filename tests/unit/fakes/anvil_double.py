@@ -41,9 +41,9 @@ from agi_core.copilot.schemas import (
     SCHEME_ECDSA_SECP256K1,
     ZERO_BYTES32,
     compute_model_id_keccak256,
-    keccak256,
     keccak256_hex,
 )
+from agi_core.receipt_kernel import keccak256
 
 GATE_ADDRESS = "0x5fbdb2315678afecb367f032d93f642f64180aa3"
 ANVIL_ACCOUNT0_ADDRESS = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
