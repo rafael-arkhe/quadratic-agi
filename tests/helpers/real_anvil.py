@@ -47,6 +47,8 @@ ANVIL_ACCOUNT0_PRIVATE_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efc
 ANVIL_ACCOUNT0_ADDRESS = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
 ANVIL_ACCOUNT1_PRIVATE_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
 SAFETY_SIGNER_ADDRESS = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"
+WARDEN2_ADDRESS = "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc"
+WARDEN3_ADDRESS = "0x90f79bf6eb2c4f870365e785982e1f101e93b906"
 MODEL_IMPL_ADDRESS = "0x0000000000000000000000000000000000001001"
 EMPTY_CODE_SAFETY_PLANE_ADDRESS = "0x000000000000000000000000000000000000dead"
 FACADE_MODEL_ID = keccak256_hex(f"{DEFAULT_MODEL_NAME}@{DEFAULT_MODEL_VERSION}".encode())
@@ -174,6 +176,7 @@ def ensure_agi_n1_artifacts(arkhe_chain_dir: Path, *, include_anchor: bool = Fal
         ("AegisPolicyRegistry.sol", "AegisPolicyRegistry"),
         ("ModelRegistry.sol", "ModelRegistry"),
         ("SafetyPlane.sol", "SafetyPlane"),
+        ("SafetyPlaneStub.sol", "SeamS7Stub"),
         ("AgiN1GateFacade.sol", "AgiN1GateFacade"),
     ]
     if include_anchor:
@@ -233,7 +236,7 @@ def _send_tx(rpc_url: str, *, to: str | None, data: str) -> dict[str, Any]:
     tx: dict[str, Any] = {
         "from": ANVIL_ACCOUNT0_ADDRESS,
         "data": data,
-        "gas": "0x5b8d80",
+        "gas": "0xe4e1c0",
     }
     if to is not None:
         tx["to"] = to
@@ -344,6 +347,8 @@ def start_real_anvil_environment(
             str(port),
             "--chain-id",
             str(DEFAULT_CHAIN_ID),
+            "--code-size-limit",
+            "65536",
             "--silent",
         ],
         stdout=subprocess.DEVNULL,
@@ -449,9 +454,13 @@ def start_real_anvil_environment(
             to=safety_plane_addr,
             data="0x"
             + (
-                _selector("setGuardian(address,bool)")
+                _selector("configureWardenTriumvirate(address,address,address)")
                 + encode_tuple(
-                    [(False, _enc_address(SAFETY_SIGNER_ADDRESS)), (False, _enc_bool(True))]
+                    [
+                        (False, _enc_address(SAFETY_SIGNER_ADDRESS)),
+                        (False, _enc_address(ANVIL_ACCOUNT0_ADDRESS)),
+                        (False, _enc_address(WARDEN2_ADDRESS)),
+                    ]
                 )
             ).hex(),
         )
@@ -491,6 +500,19 @@ def start_real_anvil_environment(
                     (False, _enc_uint(DEFAULT_MIN_EVIDENCE_REFS)),
                 ]
             ),
+        )
+        seam_s7_addr = _deploy(
+            rpc_url,
+            _load_bytecode(out_dir, "SafetyPlaneStub.sol", "SeamS7Stub"),
+        )
+        _send_tx(
+            rpc_url,
+            to=gate_addr,
+            data="0x"
+            + (
+                _selector("setSeamS7(address)")
+                + encode_tuple([(False, _enc_address(seam_s7_addr))])
+            ).hex(),
         )
         _send_tx(
             rpc_url,
@@ -648,8 +670,12 @@ def start_real_anvil_environment(
             ),
             ("setSignatureVerifier(address)", [(False, _enc_address(facade_verifier))]),
             (
-                "setGuardian(address,bool)",
-                [(False, _enc_address(ANVIL_ACCOUNT0_ADDRESS)), (False, _enc_bool(True))],
+                "configureWardenTriumvirate(address,address,address)",
+                [
+                    (False, _enc_address(ANVIL_ACCOUNT0_ADDRESS)),
+                    (False, _enc_address(WARDEN2_ADDRESS)),
+                    (False, _enc_address(WARDEN3_ADDRESS)),
+                ],
             ),
         ):
             _send_tx(
@@ -701,6 +727,15 @@ def start_real_anvil_environment(
                     (False, _enc_uint(DEFAULT_MIN_EVIDENCE_REFS)),
                 ]
             ),
+        )
+        _send_tx(
+            rpc_url,
+            to=facade_addr,
+            data="0x"
+            + (
+                _selector("setSeamS7(address)")
+                + encode_tuple([(False, _enc_address(seam_s7_addr))])
+            ).hex(),
         )
         _send_tx(
             rpc_url,
