@@ -138,6 +138,7 @@ async fn jules_4byte_framing_gateway_preserves_pinned_classifier_and_fails_close
                     parameters_digest: req.intent.parameters_digest(),
                     policy_digest: req.policy_digest,
                     model_weights_hash: ContentHash::hash(b"gateway-estop"),
+                    workload_id: ContentHash::hash(b"gateway-estop-workload"),
                     reason: "federated_estop_veto: ActiveStop".to_string(),
                     risk_score_bps: 10_000,
                     issued_at: Timestamp::now(),

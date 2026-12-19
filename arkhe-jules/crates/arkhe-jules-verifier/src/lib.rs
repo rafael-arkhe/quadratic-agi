@@ -533,9 +533,21 @@ impl DiffVerifier for SandboxVerificationRunner {
         };
 
         let diff_digest = ContentHash::hash(req.diff.as_bytes());
+        let workload_id = arkhe_jules_core::derive_workload_id(
+            ContentHash::domain(
+                "ARKHE/JULES/VERIFIER_BINARY/v1",
+                &[
+                    env!("CARGO_PKG_NAME").as_bytes(),
+                    env!("CARGO_PKG_VERSION").as_bytes(),
+                ],
+            ),
+            ContentHash::hash(self.config.signer_key_id.as_bytes()),
+        )
+        .map_err(|e| VerifierError::SigningFailed(e.to_string()))?;
         let mut bundle = VerificationBundle {
             operation_id: req.operation_id,
             session_id: req.session_id.clone(),
+            workload_id,
             diff_digest,
             modified_paths,
             disallowed_paths,

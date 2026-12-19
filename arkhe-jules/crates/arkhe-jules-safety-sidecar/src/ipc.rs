@@ -319,6 +319,7 @@ pub async fn run_sidecar_unix_server(
 pub struct UnixSafetyPlaneClient {
     socket_path: PathBuf,
     timeout: Duration,
+    expected_workload_id: Option<ContentHash>,
 }
 
 impl UnixSafetyPlaneClient {
@@ -326,7 +327,50 @@ impl UnixSafetyPlaneClient {
         Self {
             socket_path: socket_path.into(),
             timeout,
+            expected_workload_id: None,
         }
+    }
+
+    /// Fixa o `workload_id` esperado no consumidor IPC, rejeitando fail-closed qualquer recibo
+    /// emitido por workload distinto ou com `ContentHash::ZERO`.
+    pub fn with_expected_workload_id(
+        mut self,
+        workload_id: ContentHash,
+    ) -> Result<Self, SidecarError> {
+        if workload_id == ContentHash::ZERO {
+            return Err(SidecarError::InvalidWorkloadId(
+                "expected_workload_id não pode ser ContentHash::ZERO".into(),
+            ));
+        }
+        self.expected_workload_id = Some(workload_id);
+        Ok(self)
+    }
+
+    fn validate_response_workload_id(
+        &self,
+        resp: &SidecarEvalResponse,
+    ) -> Result<(), SidecarError> {
+        let receipt_workload_id = match resp {
+            SidecarEvalResponse::Cleared(c) => Some(c.workload_id),
+            SidecarEvalResponse::Rejected(r) => Some(r.workload_id),
+            SidecarEvalResponse::EpistemicHold(_) => None,
+        };
+        if let Some(actual) = receipt_workload_id {
+            if actual == ContentHash::ZERO {
+                return Err(SidecarError::WorkloadAttestationFailed(
+                    "recibo do sidecar recebido sem workload_id verificado (ContentHash::ZERO)"
+                        .into(),
+                ));
+            }
+            if let Some(expected) = self.expected_workload_id {
+                if actual != expected {
+                    return Err(SidecarError::WorkloadAttestationFailed(format!(
+                        "recibo do sidecar com workload_id divergente (esperado={expected}, recebido={actual})"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Consulta a prontidão do sidecar via comando IPC `{"command":"health"}` sobre UDS.
@@ -383,6 +427,7 @@ impl UnixSafetyPlaneClient {
         let resp_line = read_json_line(&mut stream, MAX_IPC_FRAME_BYTES, self.timeout).await?;
         let resp: SidecarEvalResponse =
             decode_json_line(&resp_line).map_err(|e| SidecarError::Protocol(e.to_string()))?;
+        self.validate_response_workload_id(&resp)?;
         Ok(resp)
     }
 }

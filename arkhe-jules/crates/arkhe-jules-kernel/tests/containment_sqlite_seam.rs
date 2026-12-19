@@ -118,6 +118,7 @@ fn sign_clearance(
         parameters_digest: intent.parameters_digest(),
         policy_digest,
         model_weights_hash,
+        workload_id: ContentHash::hash(b"containment-seam-workload-v1"),
         phase: GatePhase::PreDispatch,
         issued_at: now,
         expires_at: Timestamp::from_secs(now.0.saturating_add(ttl_secs)),
