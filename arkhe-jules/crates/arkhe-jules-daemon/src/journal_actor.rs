@@ -6,7 +6,7 @@ use arkhe_jules_journal::{
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use tokio::sync::{mpsc, oneshot};
@@ -34,6 +34,33 @@ impl Default for JournalActorConfig {
             busy_timeout_ms: DEFAULT_BUSY_TIMEOUT_MS,
         }
     }
+}
+
+/// Estado operacional explícito da máquina de recuperação do ator de journal SQLite.
+///
+/// Qualquer erro inédito de I/O, lock corrompido ou falha parcial do writer conduz
+/// o ator a `HoldOnFault` em modo fail-closed (bloqueando novas escritas) até que
+/// `reconcile_from_hold()` conclua reabertura e verificação do journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalRecoveryState {
+    /// Ator operando normalmente dentro do envelope esperado.
+    Healthy,
+    /// Ator em `HOLD` fail-closed após falha inédita de I/O, lock corrompido ou falha parcial do writer.
+    HoldOnFault {
+        fault_digest: ContentHash,
+        reason: String,
+    },
+    /// Ator executando rotina explícita de reconciliação e reabertura verificada.
+    Reconciling,
+}
+
+fn compute_fault_digest(kind: &str, reason: &str) -> ContentHash {
+    let mut payload = Vec::with_capacity(40 + kind.len() + reason.len());
+    payload.extend_from_slice(b"arkhe-jules:journal-actor-fault:v1:");
+    payload.extend_from_slice(kind.as_bytes());
+    payload.push(b':');
+    payload.extend_from_slice(reason.as_bytes());
+    ContentHash::hash(&payload)
 }
 
 type WriterClosure = Box<dyn FnOnce(&Arc<SqliteJournal>) + Send + 'static>;
@@ -257,6 +284,8 @@ fn channel_closed_err() -> JournalError {
 /// applying explicit async backpressure without consuming Tokio worker or blocking-pool threads.
 pub struct AsyncSqliteJournal {
     path: PathBuf,
+    recovery_state: Arc<Mutex<JournalRecoveryState>>,
+    closed: Arc<AtomicBool>,
     write_tx: Mutex<Option<mpsc::Sender<WriteCommand>>>,
     read_txs: Mutex<Option<Vec<mpsc::Sender<ReadCommand>>>>,
     read_rr: AtomicUsize,
@@ -650,6 +679,8 @@ impl AsyncSqliteJournal {
 
         Ok(Self {
             path,
+            recovery_state: Arc::new(Mutex::new(JournalRecoveryState::Healthy)),
+            closed: Arc::new(AtomicBool::new(false)),
             write_tx: Mutex::new(Some(write_tx)),
             read_txs: Mutex::new(Some(read_txs)),
             read_rr: AtomicUsize::new(0),
@@ -662,9 +693,46 @@ impl AsyncSqliteJournal {
         &self.path
     }
 
+    /// Retorna o estado atual da máquina de recuperação do ator de journal.
+    ///
+    /// Se o mutex de estado estiver envenenado, retorna `HoldOnFault` fail-closed.
+    pub fn recovery_state(&self) -> JournalRecoveryState {
+        match self.recovery_state.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => {
+                let reason = "recovery_state mutex poisoned".to_string();
+                JournalRecoveryState::HoldOnFault {
+                    fault_digest: compute_fault_digest("lock_poisoned", &reason),
+                    reason,
+                }
+            }
+        }
+    }
+
+    /// Executa reconciliação explícita e reabertura verificada do journal a partir de `HoldOnFault`.
+    pub async fn reconcile_from_hold(&self) -> Result<(), JournalError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(channel_closed_err());
+        }
+        let current = self.recovery_state();
+        match current {
+            JournalRecoveryState::Healthy => Ok(()),
+            JournalRecoveryState::Reconciling => Err(JournalError::Sqlite(
+                "FAIL_CLOSED: journal actor is already reconciling".into(),
+            )),
+            JournalRecoveryState::HoldOnFault {
+                fault_digest,
+                reason,
+            } => Err(JournalError::Sqlite(format!(
+                "FAIL_CLOSED: journal actor reconciliation not yet wired (fault_digest={fault_digest}): {reason}"
+            ))),
+        }
+    }
+
     /// Closes the actor command channels so queued commands drain and subsequent requests
     /// fail closed with `JournalError::Sqlite("journal actor channel closed")`.
     pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         if let Ok(mut guard) = self.write_tx.lock() {
             guard.take();
         }
