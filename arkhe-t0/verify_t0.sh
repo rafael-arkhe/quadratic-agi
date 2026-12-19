@@ -1,40 +1,124 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# ==============================================================================
+# Contrato T0PreregCheck (Interface / Especificação Canônica Fail-Closed)
+# ==============================================================================
+# Define o contrato obrigatório para validação de manifestos pré-registrados
+# antes da execução de experimentos verificados por verify_t0.sh:
+#
+#   Schema canônico esperado: "arkhe-t0-prereg-v1"
+#   Campos obrigatórios do manifesto pré-registrado (JSON):
+#     - schema_version           : string == "arkhe-t0-prereg-v1"
+#     - experiment_id            : string não vazia (^[A-Za-z0-9._:-]+$)
+#     - locked                   : boolean == true
+#     - locked_before_execution  : boolean == true
+#     - locked_at                : timestamp ISO-8601 UTC (YYYY-MM-DDTHH:MM:SSZ)
+#     - execution_started_at     : (opcional) timestamp ISO-8601 UTC >= locked_at
+#     - protocol                 : objeto com:
+#         * hypothesis           : string não vazia
+#         * metrics              : array não vazio de strings não vazias
+#         * seeds                : array não vazio de inteiros
+#         * falsifiers           : array não vazio de strings não vazias
+#     - canonical_sha256         : SHA-256 hex minúsculo (64 chars) do payload
+#                                  canônico `jq -cS 'del(.canonical_sha256, .signature)'`
+#     - signature                : objeto com:
+#         * scheme               : "ssh-ed25519"
+#         * signer               : string não vazia (identidade em allowed_signers)
+#         * signature_file       : caminho relativo seguro para o arquivo .sig
+#         * allowed_signers      : caminho relativo seguro para allowed_signers
+#
+#   Assinatura criptográfica esperada:
+#     ssh-keygen -Y verify -f <allowed_signers> -I <signer> \
+#       -n "arkhe-t0-prereg" -s <signature_file> < <payload_canônico>
+#
+#   Códigos de saída fail-closed (T0PreregCheck):
+#     10 = T0_PREREG_EXIT_MISSING           (manifesto pré-registrado ausente)
+#     11 = T0_PREREG_EXIT_INVALID_SCHEMA    (JSON/schema inválido, não travado ou pós-hoc)
+#     12 = T0_PREREG_EXIT_DIGEST_MISMATCH   (divergência no SHA-256 canônico ou esperado)
+#     13 = T0_PREREG_EXIT_SIGNATURE_INVALID (assinatura ausente, inválida ou chave não autorizada)
+# ==============================================================================
+readonly T0_PREREG_CONTRACT_NAME="T0PreregCheck"
+readonly T0_PREREG_SCHEMA_VERSION="arkhe-t0-prereg-v1"
+readonly T0_PREREG_SIG_SCHEME="ssh-ed25519"
+readonly T0_PREREG_SIG_NAMESPACE="arkhe-t0-prereg"
+readonly T0_PREREG_EXIT_MISSING=10
+readonly T0_PREREG_EXIT_INVALID_SCHEMA=11
+readonly T0_PREREG_EXIT_DIGEST_MISMATCH=12
+readonly T0_PREREG_EXIT_SIGNATURE_INVALID=13
+
+t0_prereg_check_contract() {
+    cat <<EOF
+Contrato: ${T0_PREREG_CONTRACT_NAME}
+Schema: ${T0_PREREG_SCHEMA_VERSION}
+Assinatura: ${T0_PREREG_SIG_SCHEME} (namespace=${T0_PREREG_SIG_NAMESPACE})
+Códigos fail-closed: missing=${T0_PREREG_EXIT_MISSING}, schema=${T0_PREREG_EXIT_INVALID_SCHEMA}, digest=${T0_PREREG_EXIT_DIGEST_MISMATCH}, signature=${T0_PREREG_EXIT_SIGNATURE_INVALID}
+EOF
+}
+
 HASHES_ONLY=0
 MANIFEST_FILE="${MANIFEST_FILE:-T0.json}"
+REQUIRE_PREREG=0
+PREREG_MANIFEST="${ARKHE_PREREG_MANIFEST:-}"
+PREREG_EXPECTED_DIGEST="${ARKHE_PREREG_DIGEST:-}"
+PREREG_ALLOWED_SIGNERS_OVERRIDE="${ARKHE_PREREG_ALLOWED_SIGNERS:-}"
 declare -A REPO_MAP=()
 declare -a SUPERSEDED_BY_MANIFESTS=()
 
+case "${ARKHE_REQUIRE_PREREG:-0}" in
+    1|true|TRUE)
+        REQUIRE_PREREG=1
+        ;;
+    0|false|FALSE|"")
+        ;;
+    *)
+        echo "❌ [T0PreregCheck] Valor inválido para ARKHE_REQUIRE_PREREG: '${ARKHE_REQUIRE_PREREG}' (esperado 0 ou 1)." >&2
+        exit "$T0_PREREG_EXIT_INVALID_SCHEMA"
+        ;;
+esac
+
+if [ -n "$PREREG_MANIFEST" ] || [ -n "$PREREG_EXPECTED_DIGEST" ] || [ -n "$PREREG_ALLOWED_SIGNERS_OVERRIDE" ]; then
+    REQUIRE_PREREG=1
+fi
+
 usage() {
     cat <<'EOF'
-Usage: verify_t0.sh [--manifest <file>] [--repo-map <name>=<dir>]... [--superseded-by <manifest>]... [--hashes-only] [-h|--help]
+Uso: verify_t0.sh [--manifest <arquivo>] [--repo-map <nome>=<dir>]... [--superseded-by <manifesto>]... [--require-prereg] [--prereg <arquivo>] [--prereg-digest <sha256>] [--prereg-allowed-signers <arquivo>] [--hashes-only] [--print-prereg-contract] [-h|--help]
 
-Verifies an Arkhe sealed manifest (default: T0.json; override via --manifest or MANIFEST_FILE):
-  1. Validates manifest JSON schema, non-empty artifacts, >= 1 normative: true entry,
-     and that every scope.normative entry is backed by normative: true artifact(s).
-  2. If --superseded-by (or ARKHE_SUPERSEDED_BY) is supplied, recursively verifies each
-     successor manifest (fail-closed, including Cosign and Git commit signatures unless
-     --hashes-only is set) and redirects SHA-256 verification of superseded artifacts
-     to the historical blob in signatures.git_commit of the predecessor manifest.
-  3. Verifies SHA-256 digests of all listed artifacts (including cross-repo <repo>:<path>
-     references resolved via --repo-map or ARKHE_REPO_MAP, safe for paths with spaces).
-  4. Unless --hashes-only is passed, verifies signatures.sigstore_bundle with
-     cosign verify-blob and signatures.git_commit with git verify-commit.
+Verifica um manifesto selado Arkhe (padrão: T0.json; sobrescreva via --manifest ou MANIFEST_FILE):
+  1. Valida o schema JSON do manifesto, artefatos não vazios, >= 1 entrada normative: true
+     e cobertura completa de scope.normative em artifacts[].
+  2. Executa o portão fail-closed T0PreregCheck quando --require-prereg/--prereg é informado
+     ou quando o manifesto declara metadados de experimento/pré-registro (exige manifesto
+     pré-registrado assinado e travado antes da execução; --hashes-only nunca pula este portão).
+  3. Se --superseded-by (ou ARKHE_SUPERSEDED_BY) for fornecido, verifica recursivamente cada
+     manifesto sucessor (fail-closed) e redireciona a checagem SHA-256 dos artefatos substituídos
+     para o blob histórico em signatures.git_commit do manifesto predecessor.
+  4. Verifica os digests SHA-256 de todos os artefatos listados (incluindo referências
+     cross-repo <repo>:<caminho> via --repo-map ou ARKHE_REPO_MAP).
+  5. Salvo quando --hashes-only for passado, verifica signatures.sigstore_bundle com
+     cosign verify-blob e signatures.git_commit com git verify-commit.
 
-Options:
-  --manifest <file>           Manifest filename inside T0_DIR (default: T0.json).
-  --repo-map <name>=<dir>     Map an external repository prefix (<name>:<relpath>) to a local
-                              directory. Can be repeated; overrides ARKHE_REPO_MAP entries.
-  --superseded-by <manifest>  Path to a signed successor amendment manifest declaring
-                              supersedes_artifacts for this manifest. Can be repeated.
-  --hashes-only               Verify manifest schema and file SHA-256 hashes only (skips
-                              cosign and git commit signature verification with a warning).
-  -h, --help                  Show this help message and exit.
+Opções:
+  --manifest <arquivo>                 Nome do manifesto dentro de T0_DIR (padrão: T0.json).
+  --repo-map <nome>=<dir>              Mapeia prefixo de repositório externo (<nome>:<caminho>) para diretório local.
+  --superseded-by <manifesto>          Caminho para manifesto sucessor assinado com supersedes_artifacts.
+  --require-prereg                     Exige validação fail-closed T0PreregCheck (falha se pré-registro ausente).
+  --prereg <arquivo>                   Caminho para o manifesto pré-registrado (arkhe-t0-prereg-v1).
+  --prereg-digest <sha256>             Digest SHA-256 canônico travado esperado para o pré-registro.
+  --prereg-allowed-signers <arquivo>   Arquivo allowed_signers confiável para verificar a assinatura do pré-registro.
+  --hashes-only                        Verifica schema e hashes SHA-256 dos artefatos T0–T4 (pula Cosign/Git com aviso;
+                                       NÃO pula T0PreregCheck quando pré-registro é exigido).
+  --print-prereg-contract              Exibe o contrato T0PreregCheck e sai com código 0.
+  -h, --help                           Exibe esta mensagem de ajuda e sai.
 
-Environment:
-  ARKHE_REPO_MAP              Comma-separated external repository mappings (<name>=<dir>,...).
-  ARKHE_SUPERSEDED_BY         Comma-separated paths to successor amendment manifests.
+Variáveis de ambiente:
+  ARKHE_REPO_MAP                       Mapeamentos cross-repo separados por vírgula (<nome>=<dir>,...).
+  ARKHE_SUPERSEDED_BY                  Caminhos para manifestos sucessores separados por vírgula.
+  ARKHE_REQUIRE_PREREG                 Define 1 para exigir T0PreregCheck em modo fail-closed.
+  ARKHE_PREREG_MANIFEST                Caminho para o manifesto pré-registrado.
+  ARKHE_PREREG_DIGEST                  Digest SHA-256 canônico travado esperado.
+  ARKHE_PREREG_ALLOWED_SIGNERS         Arquivo allowed_signers confiável para T0PreregCheck.
 EOF
 }
 
@@ -155,6 +239,74 @@ while [ "$#" -gt 0 ]; do
             unset _sup_arg
             shift
             ;;
+        --require-prereg)
+            REQUIRE_PREREG=1
+            shift
+            ;;
+        --prereg)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo "❌ [T0PreregCheck] --prereg exige um caminho de arquivo não vazio." >&2
+                usage >&2
+                exit "$T0_PREREG_EXIT_MISSING"
+            fi
+            PREREG_MANIFEST="$2"
+            REQUIRE_PREREG=1
+            shift 2
+            ;;
+        --prereg=*)
+            PREREG_MANIFEST="${1#*=}"
+            if [ -z "$PREREG_MANIFEST" ]; then
+                echo "❌ [T0PreregCheck] --prereg exige um caminho de arquivo não vazio." >&2
+                usage >&2
+                exit "$T0_PREREG_EXIT_MISSING"
+            fi
+            REQUIRE_PREREG=1
+            shift
+            ;;
+        --prereg-digest)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo "❌ [T0PreregCheck] --prereg-digest exige um SHA-256 hex de 64 caracteres." >&2
+                usage >&2
+                exit "$T0_PREREG_EXIT_DIGEST_MISMATCH"
+            fi
+            PREREG_EXPECTED_DIGEST="$2"
+            REQUIRE_PREREG=1
+            shift 2
+            ;;
+        --prereg-digest=*)
+            PREREG_EXPECTED_DIGEST="${1#*=}"
+            if [ -z "$PREREG_EXPECTED_DIGEST" ]; then
+                echo "❌ [T0PreregCheck] --prereg-digest exige um SHA-256 hex de 64 caracteres." >&2
+                usage >&2
+                exit "$T0_PREREG_EXIT_DIGEST_MISMATCH"
+            fi
+            REQUIRE_PREREG=1
+            shift
+            ;;
+        --prereg-allowed-signers)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo "❌ [T0PreregCheck] --prereg-allowed-signers exige um caminho de arquivo não vazio." >&2
+                usage >&2
+                exit "$T0_PREREG_EXIT_SIGNATURE_INVALID"
+            fi
+            PREREG_ALLOWED_SIGNERS_OVERRIDE="$2"
+            REQUIRE_PREREG=1
+            shift 2
+            ;;
+        --prereg-allowed-signers=*)
+            PREREG_ALLOWED_SIGNERS_OVERRIDE="${1#*=}"
+            if [ -z "$PREREG_ALLOWED_SIGNERS_OVERRIDE" ]; then
+                echo "❌ [T0PreregCheck] --prereg-allowed-signers exige um caminho de arquivo não vazio." >&2
+                usage >&2
+                exit "$T0_PREREG_EXIT_SIGNATURE_INVALID"
+            fi
+            REQUIRE_PREREG=1
+            shift
+            ;;
+        --print-prereg-contract)
+            t0_prereg_check_contract
+            exit 0
+            ;;
         --hashes-only)
             HASHES_ONLY=1
             shift
@@ -164,7 +316,7 @@ while [ "$#" -gt 0 ]; do
             exit 0
             ;;
         *)
-            echo "❌ Unknown argument: $1" >&2
+            echo "❌ Argumento desconhecido ou não permitido: $1" >&2
             usage >&2
             exit 1
             ;;
@@ -249,6 +401,268 @@ if ! jq -e '
     exit 1
 fi
 
+is_safe_relative_path() {
+    local rel="$1"
+    if [ -z "$rel" ] || [[ "$rel" == /* ]] || [[ "$rel" == ".." ]] || [[ "$rel" == ../* ]] || [[ "$rel" == */.. ]] || [[ "$rel" == */../* ]]; then
+        return 1
+    fi
+    return 0
+}
+
+validate_utc_order() {
+    local locked_ts="$1"
+    local started_ts="${2:-}"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$locked_ts" "$started_ts" <<'PY'
+from datetime import datetime
+import sys
+
+locked_raw = sys.argv[1]
+started_raw = sys.argv[2]
+
+def parse_utc(val: str) -> datetime:
+    if not val.endswith("Z"):
+        raise ValueError("timestamp deve terminar com Z (UTC)")
+    return datetime.strptime(val, "%Y-%m-%dT%H:%M:%SZ")
+
+try:
+    locked_dt = parse_utc(locked_raw)
+    if started_raw:
+        started_dt = parse_utc(started_raw)
+        if locked_dt > started_dt:
+            sys.exit(2)
+except ValueError:
+    sys.exit(1)
+PY
+    else
+        if ! date -u -d "$locked_ts" >/dev/null 2>&1; then
+            return 1
+        fi
+        if [ -n "$started_ts" ]; then
+            if ! date -u -d "$started_ts" >/dev/null 2>&1; then
+                return 1
+            fi
+            if [[ "$locked_ts" > "$started_ts" ]]; then
+                return 2
+            fi
+        fi
+    fi
+}
+
+t0_prereg_check() {
+    local prereg_path="$PREREG_MANIFEST"
+    local expected_digest="$PREREG_EXPECTED_DIGEST"
+    local outer_exec_started=""
+    local outer_exp_id=""
+
+    if jq -e 'has("experiment_id")' "$MANIFEST_FILE" >/dev/null 2>&1; then
+        outer_exp_id="$(jq -r '.experiment_id // empty' "$MANIFEST_FILE")"
+    fi
+
+    if jq -e 'has("preregistration")' "$MANIFEST_FILE" >/dev/null 2>&1; then
+        if ! jq -e '.preregistration | type == "object"' "$MANIFEST_FILE" >/dev/null 2>&1; then
+            echo "❌ [T0PreregCheck] Bloco 'preregistration' ausente, nulo ou inválido em $MANIFEST_FILE." >&2
+            exit "$T0_PREREG_EXIT_MISSING"
+        fi
+
+        local manifest_prereg_path manifest_expected_sha
+        manifest_prereg_path="$(jq -r '.preregistration.manifest_path // empty' "$MANIFEST_FILE")"
+        manifest_expected_sha="$(jq -r '.preregistration.expected_sha256 // empty' "$MANIFEST_FILE")"
+        outer_exec_started="$(jq -r '.preregistration.execution_started_at // empty' "$MANIFEST_FILE")"
+
+        if [ -n "$manifest_prereg_path" ]; then
+            if ! is_safe_relative_path "$manifest_prereg_path"; then
+                echo "❌ [T0PreregCheck] Caminho inválido em preregistration.manifest_path (absoluto ou path traversal rejeitado): $manifest_prereg_path" >&2
+                exit "$T0_PREREG_EXIT_INVALID_SCHEMA"
+            fi
+            if [ -n "$prereg_path" ]; then
+                local cli_canon manifest_canon
+                cli_canon="$(canonical_path "$prereg_path")"
+                manifest_canon="$(canonical_path "$manifest_prereg_path")"
+                if [ "$cli_canon" != "$manifest_canon" ]; then
+                    echo "❌ [T0PreregCheck] Divergência entre --prereg ('$prereg_path') e preregistration.manifest_path ('$manifest_prereg_path')." >&2
+                    exit "$T0_PREREG_EXIT_INVALID_SCHEMA"
+                fi
+            else
+                prereg_path="$manifest_prereg_path"
+            fi
+        fi
+
+        if [ -n "$manifest_expected_sha" ]; then
+            if [[ ! "$manifest_expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "❌ [T0PreregCheck] preregistration.expected_sha256 malformado em $MANIFEST_FILE: '$manifest_expected_sha'." >&2
+                exit "$T0_PREREG_EXIT_DIGEST_MISMATCH"
+            fi
+            if [ -n "$expected_digest" ] && [ "$expected_digest" != "$manifest_expected_sha" ]; then
+                echo "❌ [T0PreregCheck] Divergência entre --prereg-digest ('$expected_digest') e preregistration.expected_sha256 ('$manifest_expected_sha')." >&2
+                exit "$T0_PREREG_EXIT_DIGEST_MISMATCH"
+            fi
+            expected_digest="$manifest_expected_sha"
+        fi
+    fi
+
+    if [ -n "$expected_digest" ] && [[ ! "$expected_digest" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "❌ [T0PreregCheck] --prereg-digest malformado (esperado SHA-256 hex minúsculo de 64 caracteres): '$expected_digest'." >&2
+        exit "$T0_PREREG_EXIT_DIGEST_MISMATCH"
+    fi
+
+    if [ -z "$prereg_path" ] || [ ! -f "$prereg_path" ] || [ ! -s "$prereg_path" ]; then
+        echo "❌ [T0PreregCheck] Manifesto pré-registrado ausente ou vazio: '${prereg_path:-<não informado>}'." >&2
+        exit "$T0_PREREG_EXIT_MISSING"
+    fi
+
+    echo "Validando manifesto pré-registrado ($T0_PREREG_CONTRACT_NAME): $prereg_path..."
+
+    if ! jq -e \
+        --arg schema_ver "$T0_PREREG_SCHEMA_VERSION" \
+        --arg sig_scheme "$T0_PREREG_SIG_SCHEME" '
+        type == "object" and
+        (.schema_version == $schema_ver) and
+        (.experiment_id | type == "string" and test("^[A-Za-z0-9._:-]+$")) and
+        (.locked == true) and
+        (.locked_before_execution == true) and
+        (.locked_at | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")) and
+        ((has("execution_started_at") | not) or (.execution_started_at | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))) and
+        (.protocol | type == "object") and
+        (.protocol.hypothesis | type == "string" and (gsub("^\\s+|\\s+$"; "") | length > 0)) and
+        (.protocol.metrics | type == "array" and length > 0 and ([.[] | type == "string" and length > 0] | all)) and
+        (.protocol.seeds | type == "array" and length > 0 and ([.[] | type == "number" and (. == floor)] | all)) and
+        (.protocol.falsifiers | type == "array" and length > 0 and ([.[] | type == "string" and length > 0] | all)) and
+        (.canonical_sha256 | type == "string" and test("^[0-9a-f]{64}$")) and
+        (.signature | type == "object") and
+        (.signature.scheme == $sig_scheme) and
+        (.signature.signer | type == "string" and length > 0) and
+        (.signature.signature_file | type == "string" and length > 0) and
+        (.signature.allowed_signers | type == "string" and length > 0)
+    ' "$prereg_path" >/dev/null 2>&1; then
+        echo "❌ [T0PreregCheck] Manifesto pré-registrado inválido ou não travado ($prereg_path): exige schema '${T0_PREREG_SCHEMA_VERSION}', locked=true, locked_before_execution=true, protocol completo, canonical_sha256 e signature '${T0_PREREG_SIG_SCHEME}'." >&2
+        exit "$T0_PREREG_EXIT_INVALID_SCHEMA"
+    fi
+
+    local prereg_exp_id prereg_locked_at prereg_exec_started
+    prereg_exp_id="$(jq -er '.experiment_id' "$prereg_path")"
+    prereg_locked_at="$(jq -er '.locked_at' "$prereg_path")"
+    prereg_exec_started="$(jq -r '.execution_started_at // empty' "$prereg_path")"
+
+    if [ -n "$outer_exp_id" ] && [ "$outer_exp_id" != "$prereg_exp_id" ]; then
+        echo "❌ [T0PreregCheck] experiment_id divergente entre $MANIFEST_FILE ('$outer_exp_id') e $prereg_path ('$prereg_exp_id')." >&2
+        exit "$T0_PREREG_EXIT_INVALID_SCHEMA"
+    fi
+
+    local effective_exec_started="$prereg_exec_started"
+    if [ -n "$outer_exec_started" ]; then
+        if [[ ! "$outer_exec_started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+            echo "❌ [T0PreregCheck] preregistration.execution_started_at malformado em $MANIFEST_FILE: '$outer_exec_started'." >&2
+            exit "$T0_PREREG_EXIT_INVALID_SCHEMA"
+        fi
+        effective_exec_started="$outer_exec_started"
+    fi
+
+    local ts_rc=0
+    validate_utc_order "$prereg_locked_at" "$effective_exec_started" || ts_rc=$?
+    if [ "$ts_rc" -eq 2 ]; then
+        echo "❌ [T0PreregCheck] Pré-registro pós-hoc rejeitado: locked_at ('$prereg_locked_at') é posterior a execution_started_at ('$effective_exec_started')." >&2
+        exit "$T0_PREREG_EXIT_INVALID_SCHEMA"
+    elif [ "$ts_rc" -ne 0 ]; then
+        echo "❌ [T0PreregCheck] Timestamp UTC inválido no manifesto pré-registrado (locked_at='$prereg_locked_at', execution_started_at='$effective_exec_started')." >&2
+        exit "$T0_PREREG_EXIT_INVALID_SCHEMA"
+    fi
+
+    local payload_tmp
+    payload_tmp="$(mktemp)"
+    if ! jq -cS 'del(.canonical_sha256, .signature)' "$prereg_path" > "$payload_tmp"; then
+        rm -f "$payload_tmp"
+        echo "❌ [T0PreregCheck] Falha ao serializar payload canônico de $prereg_path." >&2
+        exit "$T0_PREREG_EXIT_INVALID_SCHEMA"
+    fi
+
+    local actual_prereg_sha256 declared_prereg_sha256
+    actual_prereg_sha256="$(sha256sum -- "$payload_tmp" | awk '{print $1}')"
+    declared_prereg_sha256="$(jq -er '.canonical_sha256' "$prereg_path")"
+
+    if [ "$actual_prereg_sha256" != "$declared_prereg_sha256" ]; then
+        rm -f "$payload_tmp"
+        echo "❌ [T0PreregCheck] Adulteração detectada em $prereg_path: canonical_sha256 divergente." >&2
+        echo "   Declarado:  $declared_prereg_sha256" >&2
+        echo "   Calculado:  $actual_prereg_sha256" >&2
+        exit "$T0_PREREG_EXIT_DIGEST_MISMATCH"
+    fi
+
+    if [ -n "$expected_digest" ] && [ "$actual_prereg_sha256" != "$expected_digest" ]; then
+        rm -f "$payload_tmp"
+        echo "❌ [T0PreregCheck] Manifesto pré-registrado diverge do digest travado esperado." >&2
+        echo "   Esperado:   $expected_digest" >&2
+        echo "   Calculado:  $actual_prereg_sha256" >&2
+        exit "$T0_PREREG_EXIT_DIGEST_MISMATCH"
+    fi
+
+    if ! command -v ssh-keygen >/dev/null 2>&1; then
+        rm -f "$payload_tmp"
+        echo "❌ [T0PreregCheck] ssh-keygen não encontrado para verificar assinatura '${T0_PREREG_SIG_SCHEME}'." >&2
+        exit "$T0_PREREG_EXIT_SIGNATURE_INVALID"
+    fi
+
+    local prereg_abs prereg_dir prereg_signer prereg_sig_rel prereg_signers_rel sig_file_abs allowed_signers_abs
+    prereg_abs="$(canonical_path "$prereg_path")"
+    prereg_dir="$(dirname "$prereg_abs")"
+    prereg_signer="$(jq -er '.signature.signer' "$prereg_path")"
+    prereg_sig_rel="$(jq -er '.signature.signature_file' "$prereg_path")"
+    prereg_signers_rel="$(jq -er '.signature.allowed_signers' "$prereg_path")"
+
+    if ! is_safe_relative_path "$prereg_sig_rel"; then
+        rm -f "$payload_tmp"
+        echo "❌ [T0PreregCheck] signature.signature_file inválido (absoluto ou path traversal rejeitado): '$prereg_sig_rel'." >&2
+        exit "$T0_PREREG_EXIT_SIGNATURE_INVALID"
+    fi
+
+    sig_file_abs="${prereg_dir}/${prereg_sig_rel}"
+    if [ ! -s "$sig_file_abs" ]; then
+        rm -f "$payload_tmp"
+        echo "❌ [T0PreregCheck] Arquivo de assinatura ausente ou vazio: '$sig_file_abs'." >&2
+        exit "$T0_PREREG_EXIT_SIGNATURE_INVALID"
+    fi
+
+    if [ -n "$PREREG_ALLOWED_SIGNERS_OVERRIDE" ]; then
+        allowed_signers_abs="$(canonical_path "$PREREG_ALLOWED_SIGNERS_OVERRIDE")"
+    else
+        if ! is_safe_relative_path "$prereg_signers_rel"; then
+            rm -f "$payload_tmp"
+            echo "❌ [T0PreregCheck] signature.allowed_signers inválido (absoluto ou path traversal rejeitado): '$prereg_signers_rel'." >&2
+            exit "$T0_PREREG_EXIT_SIGNATURE_INVALID"
+        fi
+        allowed_signers_abs="${prereg_dir}/${prereg_signers_rel}"
+    fi
+
+    if [ ! -s "$allowed_signers_abs" ]; then
+        rm -f "$payload_tmp"
+        echo "❌ [T0PreregCheck] Arquivo allowed_signers ausente ou vazio: '$allowed_signers_abs'." >&2
+        exit "$T0_PREREG_EXIT_SIGNATURE_INVALID"
+    fi
+
+    if ! ssh-keygen -Y verify \
+        -f "$allowed_signers_abs" \
+        -I "$prereg_signer" \
+        -n "$T0_PREREG_SIG_NAMESPACE" \
+        -s "$sig_file_abs" < "$payload_tmp" >/dev/null 2>&1; then
+        rm -f "$payload_tmp"
+        echo "❌ [T0PreregCheck] Assinatura criptográfica inválida ou signatário não autorizado para '$prereg_path' (signatário='$prereg_signer')." >&2
+        exit "$T0_PREREG_EXIT_SIGNATURE_INVALID"
+    fi
+
+    rm -f "$payload_tmp"
+    echo "✅ [T0PreregCheck] Manifesto pré-registrado validado (experimento=${prereg_exp_id}, sha256=${actual_prereg_sha256:0:12}..., signatário=${prereg_signer})."
+}
+
+# Ativação automática fail-closed quando o manifesto declara experimento ou pré-registro.
+if jq -e 'has("preregistration") or has("experiment_id") or ((.schema_version? | type == "string") and (.schema_version | startswith("arkhe-t0-experiment-")))' "$MANIFEST_FILE" >/dev/null 2>&1; then
+    REQUIRE_PREREG=1
+fi
+
+# O portão T0PreregCheck executa obrigatoriamente antes de qualquer retorno antecipado (--hashes-only).
+if [ "$REQUIRE_PREREG" -eq 1 ]; then
+    t0_prereg_check
+fi
+
 declare -A SUPERSEDED_PATHS=()
 declare -A SUPERSEDED_PREDECESSOR_SHA=()
 CURRENT_MANIFEST_CANON="$(canonical_path "$WORK_DIR/$MANIFEST_FILE")"
@@ -271,7 +685,7 @@ if [ "${#SUPERSEDED_BY_MANIFESTS[@]}" -gt 0 ]; then
 
         succ_dir="$(dirname "$succ_abs")"
         succ_file="$(basename "$succ_abs")"
-        succ_cmd=(env -u ARKHE_SUPERSEDED_BY "T0_DIR=${succ_dir}" "MANIFEST_FILE=${succ_file}" "${SCRIPT_DIR}/verify_t0.sh")
+        succ_cmd=(env -u ARKHE_SUPERSEDED_BY -u ARKHE_REQUIRE_PREREG -u ARKHE_PREREG_MANIFEST -u ARKHE_PREREG_DIGEST -u ARKHE_PREREG_ALLOWED_SIGNERS "T0_DIR=${succ_dir}" "MANIFEST_FILE=${succ_file}" "${SCRIPT_DIR}/verify_t0.sh")
         for _rm_key in "${!REPO_MAP[@]}"; do
             succ_cmd+=(--repo-map "${_rm_key}=${REPO_MAP[$_rm_key]}")
         done
@@ -451,7 +865,7 @@ fi
 echo "✅ All $CHECKED file hashes verified successfully."
 
 if [ "$HASHES_ONLY" -eq 1 ]; then
-    echo "⚠️  WARNING: --hashes-only specified; skipping cosign bundle and git commit signature verification." >&2
+    echo "⚠️  WARNING: --hashes-only especificado; pulando verificação de bundle Cosign e assinatura de commit Git (T0PreregCheck permanece obrigatório quando ativo)." >&2
     exit 0
 fi
 
