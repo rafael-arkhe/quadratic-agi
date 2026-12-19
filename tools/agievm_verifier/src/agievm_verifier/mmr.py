@@ -19,6 +19,10 @@ from .abi import (
     hex_to_bytes,
     keccak256,
 )
+from .agi_n1_receipt_canon import (
+    assert_tcb_isolated,
+    validate_evidence_not_observational_telemetry,
+)
 
 ZERO_BYTES32: bytes = b"\x00" * 32
 ZERO_BYTES32_HEX: str = "0x" + ("00" * 32)
@@ -152,8 +156,17 @@ def bag_mmr_peaks(peaks: Sequence[bytes]) -> bytes:
 
 def verify_action_gate_receipt(receipt: Mapping[str, Any]) -> tuple[bool, str]:
     """Valida o `receipt_hash` canônico de um recibo `ActionGate.sol` (8, 10 ou 11 campos)."""
+    assert_tcb_isolated(allow_receipt_kernel=False)
+    evidence_ok, evidence_reason = validate_evidence_not_observational_telemetry(receipt)
+    if not evidence_ok:
+        return False, evidence_reason
     try:
         expected = hex_to_bytes(str(receipt["receipt_hash"]), expected_len=32)
+        if expected == ZERO_BYTES32:
+            return False, "invalid_receipt_fields:zero_receipt_hash"
+        sig_scheme = hex_to_bytes(str(receipt["signature_scheme"]), expected_len=32)
+        if sig_scheme == ZERO_BYTES32:
+            return False, "invalid_receipt_fields:zero_signature_scheme"
         if "action_type" in receipt and "dapp_name" in receipt and "skill_hash" in receipt:
             recomputed = compute_typed_receipt_hash(
                 proposal_hash=str(receipt["proposal_hash"]),
@@ -244,7 +257,11 @@ def verify_mmr_inclusion_proof(
 
 def verify_anchored_receipt_bundle(bundle: Mapping[str, Any]) -> tuple[bool, list[str]]:
     """Verifica recibo individual + prova de inclusão AKG-MMR-v2 contra `onchain_root`."""
+    assert_tcb_isolated(allow_receipt_kernel=False)
     errors: list[str] = []
+    bundle_ok, bundle_reason = validate_evidence_not_observational_telemetry(bundle)
+    if not bundle_ok:
+        errors.append(bundle_reason)
     if "receipt" not in bundle or not isinstance(bundle["receipt"], Mapping):
         errors.append("missing_receipt")
     else:
@@ -259,6 +276,11 @@ def verify_anchored_receipt_bundle(bundle: Mapping[str, Any]) -> tuple[bool, lis
     else:
         proof = bundle["mmr_proof"]
         onchain_root = str(bundle["onchain_root"])
+        try:
+            if hex_to_bytes(onchain_root, expected_len=32) == ZERO_BYTES32:
+                errors.append("invalid_mmr_proof:zero_onchain_root")
+        except ValueError as exc:
+            errors.append(f"invalid_mmr_proof:{exc}")
         ok_mmr, msg_mmr = verify_mmr_inclusion_proof(
             leaf_digest_hex=str(proof["leaf_digest"]),
             siblings=list(proof.get("siblings", [])),

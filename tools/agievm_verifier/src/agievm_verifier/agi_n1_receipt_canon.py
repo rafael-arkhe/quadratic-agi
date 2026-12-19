@@ -716,6 +716,9 @@ def derive_stage0_decision_fail_closed(receipt: dict[str, Any]) -> str:
     """Re-deriva a decisão G1 -> G2 -> G3 -> G4 do Estágio 0 em modo estritamente fail-closed."""
     if receipt.get("dependency_unavailable") is True:
         return "REJECTED_INDETERMINATE"
+    evidence_ok, _ = validate_evidence_not_observational_telemetry(receipt)
+    if not evidence_ok:
+        return "REJECTED_INVALID_SIGNATURE"
     if receipt.get("signature_valid") is not True:
         return "REJECTED_INVALID_SIGNATURE"
 

@@ -956,19 +956,18 @@ def _collect_imported_roots(py_file: Path) -> set[str]:
 
 
 def test_ast_zero_arkhe_and_web3_imports_in_verify_receipt_and_package() -> None:
+    forbidden_roots = {"arkhe", "arkhe_runtime", "agi_core", "agi_n1_copilot", "web3"}
+
+    def _is_forbidden(mod: str) -> bool:
+        return mod in forbidden_roots or mod.startswith("arkhe_")
+
     verify_imports = _collect_imported_roots(VERIFY_RECEIPT_SCRIPT)
-    forbidden = {
-        mod for mod in verify_imports if mod == "arkhe" or mod.startswith("arkhe_") or mod == "web3"
-    }
+    forbidden = {mod for mod in verify_imports if _is_forbidden(mod)}
     assert forbidden == set(), f"Imports proibidos em verify_receipt.py: {forbidden}"
 
     for py_file in sorted(SRC_DIR.rglob("*.py")):
         pkg_imports = _collect_imported_roots(py_file)
-        pkg_forbidden = {
-            mod
-            for mod in pkg_imports
-            if mod == "arkhe" or mod.startswith("arkhe_") or mod == "web3"
-        }
+        pkg_forbidden = {mod for mod in pkg_imports if _is_forbidden(mod)}
         assert pkg_forbidden == set(), f"Imports proibidos em {py_file.name}: {pkg_forbidden}"
 
 
@@ -2617,3 +2616,123 @@ def test_verifier_cli_resolves_rpc_url_from_env_with_flag_precedence(
             srv.shutdown()
             srv.server_close()
             thr.join(timeout=2.0)
+
+
+# ---------------------------------------------------------------------------
+# Onda A.4: Isolamento de TCB (sys.modules) + Separação Telemetria vs Prova
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "forbidden_module",
+    [
+        "arkhe_runtime",
+        "arkhe_runtime.server",
+        "arkhe",
+        "arkhe.agent",
+        "agi_core",
+        "agi_core.copilot",
+        "agi_core.receipt_kernel",
+        "agi_n1_copilot",
+    ],
+)
+def test_agievm_verifier_sys_modules_tcb_guard_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    forbidden_module: str,
+) -> None:
+    """Garante falha fechada se qualquer módulo do runtime produtor estiver em sys.modules."""
+    from types import ModuleType
+
+    from agievm_verifier.agi_n1_receipt_canon import (
+        ERR_TCB_ISOLATION_VIOLATION,
+        assert_tcb_isolated,
+    )
+
+    monkeypatch.setitem(sys.modules, forbidden_module, ModuleType(forbidden_module))
+    with pytest.raises(AssertionError, match=ERR_TCB_ISOLATION_VIOLATION):
+        assert_tcb_isolated(allow_receipt_kernel=False)
+    with pytest.raises(AssertionError, match=ERR_TCB_ISOLATION_VIOLATION):
+        verify_offline_mmr_bundle(
+            {"receipt": {}, "mmr_proof": {}, "onchain_root": "0x" + "11" * 32}
+        )
+
+
+def test_agievm_verifier_rejects_observational_telemetry_as_proof_and_unattested_confirmado() -> (
+    None
+):
+    """Rejeita fail-closed payloads de telemetria observacional tentando se passar por recibo/prova."""
+    from agievm_verifier.agi_n1_receipt_canon import (
+        ERR_TELEMETRY_AS_PROOF_REJECTED,
+        ERR_UNATTESTED_CONFIRMADO_REJECTED,
+        derive_stage0_decision_fail_closed,
+        validate_evidence_not_observational_telemetry,
+    )
+
+    reply_hash = keccak256(DEFAULT_REPLY)
+    receipt_hash = compute_receipt_hash(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        chat_seed=FIXED_SEED,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    )
+    leaf = hash_mmr_leaf(receipt_hash)
+    root = bag_mmr_peaks([leaf])
+
+    valid_bundle: dict[str, Any] = {
+        "receipt": {
+            "proposal_hash": bytes_to_hex(PROPOSAL_HASH),
+            "model_id": bytes_to_hex(MODEL_ID),
+            "nonce": 1,
+            "chat_seed": bytes_to_hex(FIXED_SEED),
+            "reply_hash": bytes_to_hex(reply_hash),
+            "gate_version": bytes_to_hex(GATE_VERSION),
+            "policy_id": bytes_to_hex(POLICY_ID),
+            "signature_scheme": bytes_to_hex(ReasonCodes.SCHEME_ECDSA_SECP256K1),
+            "receipt_hash": bytes_to_hex(receipt_hash),
+        },
+        "mmr_proof": {
+            "leaf_digest": bytes_to_hex(receipt_hash),
+            "siblings": [],
+            "peaks": [bytes_to_hex(leaf)],
+            "peak_index": 0,
+        },
+        "onchain_root": bytes_to_hex(root),
+    }
+
+    # Baseline válido deve passar.
+    assert verify_offline_mmr_bundle(valid_bundle).verified is True
+
+    # 1. Telemetria observacional explícita deve falhar mesmo com hashes consistentes.
+    telemetry_bundle = dict(valid_bundle)
+    telemetry_bundle["evidence_kind"] = "observational_telemetry"
+    with pytest.raises(ReceiptVerificationError, match=ERR_TELEMETRY_AS_PROOF_REJECTED):
+        verify_offline_mmr_bundle(telemetry_bundle)
+
+    telemetry_only_bundle = dict(valid_bundle)
+    telemetry_only_bundle["telemetry_only"] = True
+    with pytest.raises(ReceiptVerificationError, match=ERR_TELEMETRY_AS_PROOF_REJECTED):
+        verify_offline_mmr_bundle(telemetry_only_bundle)
+
+    # 2. Payload não assinado reivindicando CONFIRMADO sem prova criptográfica deve ser rejeitado.
+    unsigned_confirmado = {
+        "epistemic_label": "CONFIRMADO",
+        "signature_valid": True,
+        "model_version": "1.0.0",
+        "safety_plane_decision": {"approved": True},
+        "risk_score": 100,
+        "evidence_coverage": 9500,
+    }
+    ok, reason = validate_evidence_not_observational_telemetry(unsigned_confirmado)
+    assert ok is False
+    assert ERR_UNATTESTED_CONFIRMADO_REJECTED in reason
+    assert derive_stage0_decision_fail_closed(unsigned_confirmado) == "REJECTED_INVALID_SIGNATURE"
+
+    # 3. Recibo com onchain_root ou signature_scheme todo-zero deve ser rejeitado fail-closed.
+    zero_scheme_bundle = json.loads(json.dumps(valid_bundle))
+    zero_scheme_bundle["receipt"]["signature_scheme"] = "0x" + ("00" * 32)
+    with pytest.raises(ReceiptVerificationError, match="zero_signature_scheme"):
+        verify_offline_mmr_bundle(zero_scheme_bundle)
