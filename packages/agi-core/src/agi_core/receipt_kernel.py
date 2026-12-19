@@ -15,12 +15,267 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 ZERO_BYTES32: str = "0x" + ("00" * 32)
 ZERO_ADDRESS: str = "0x" + ("00" * 20)
+
+# ---------------------------------------------------------------------------
+# Contrato canônico cross-language do Effect Ledger (`arkhe.effect-ledger.v1`)
+# Alinhado byte-a-byte com `rafael-arkhe/arkhe-chain:orchestration/arkhe-runtime/src/effect_ledger.rs`
+# ---------------------------------------------------------------------------
+
+EFFECT_LEDGER_SCHEMA_VERSION: str = "arkhe.effect-ledger.v1"
+EFFECT_LEDGER_SCHEMA_DOMAIN: bytes = b"ARKHE:EFFECT_LEDGER:SCHEMA:v1\x00"
+EFFECT_LEDGER_TRANSITION_DOMAIN: bytes = b"ARKHE:EFFECT_LEDGER:TRANSITION:v1\x00"
+
+
+class EffectLedgerError(ValueError):
+    """Erro determinístico fail-closed do contrato canônico do Effect Ledger."""
+
+
+class EffectLedgerState(StrEnum):
+    """Estados canônicos do ciclo de vida do Effect Ledger compartilhados entre Rust e Python."""
+
+    PREPARE = "Prepare"
+    EXECUTE = "Execute"
+    COMMIT = "Commit"
+    COMPENSATE = "Compensate"
+    RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
+
+    @property
+    def is_terminal(self) -> bool:
+        """Indica se o estado é terminal (sem transições de saída permitidas)."""
+        return self in (EffectLedgerState.COMMIT, EffectLedgerState.COMPENSATE)
+
+
+CANONICAL_EFFECT_STATES: tuple[EffectLedgerState, ...] = (
+    EffectLedgerState.PREPARE,
+    EffectLedgerState.EXECUTE,
+    EffectLedgerState.COMMIT,
+    EffectLedgerState.COMPENSATE,
+    EffectLedgerState.RECONCILIATION_REQUIRED,
+)
+
+CANONICAL_EFFECT_TRANSITIONS: tuple[tuple[EffectLedgerState, EffectLedgerState], ...] = (
+    (EffectLedgerState.PREPARE, EffectLedgerState.EXECUTE),
+    (EffectLedgerState.PREPARE, EffectLedgerState.COMPENSATE),
+    (EffectLedgerState.EXECUTE, EffectLedgerState.COMMIT),
+    (EffectLedgerState.EXECUTE, EffectLedgerState.COMPENSATE),
+    (EffectLedgerState.EXECUTE, EffectLedgerState.RECONCILIATION_REQUIRED),
+    (EffectLedgerState.RECONCILIATION_REQUIRED, EffectLedgerState.COMMIT),
+    (EffectLedgerState.RECONCILIATION_REQUIRED, EffectLedgerState.COMPENSATE),
+)
+
+_CANONICAL_EFFECT_TRANSITION_SET: frozenset[tuple[EffectLedgerState, EffectLedgerState]] = (
+    frozenset(CANONICAL_EFFECT_TRANSITIONS)
+)
+
+_EFFECT_STATE_BY_WIRE: dict[str, EffectLedgerState] = {
+    state.value: state for state in CANONICAL_EFFECT_STATES
+}
+
+_EFFECT_TRANSITION_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "fence",
+        "from_state",
+        "operation_id",
+        "reason",
+        "receipt_digest",
+        "schema_version",
+        "to_state",
+    }
+)
+
+
+def _validate_lower_hex_64(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or len(value) != 64:
+        raise EffectLedgerError(
+            f"FAIL_CLOSED: campo {field_name} inválido no Effect Ledger: "
+            "deve conter exatamente 64 caracteres hexadecimais minúsculos"
+        )
+    if any(ch not in "0123456789abcdef" for ch in value):
+        raise EffectLedgerError(
+            f"FAIL_CLOSED: campo {field_name} inválido no Effect Ledger: "
+            "deve conter exatamente 64 caracteres hexadecimais minúsculos"
+        )
+    return value
+
+
+def parse_effect_state(raw: Any) -> EffectLedgerState:
+    """Interpreta um estado canônico do Effect Ledger a partir do rótulo wire exato.
+
+    Rejeita em modo fail-closed variações de capitalização, espaços, apelidos legados
+    ou valores desconhecidos.
+    """
+    if isinstance(raw, EffectLedgerState):
+        return raw
+    if not isinstance(raw, str) or raw not in _EFFECT_STATE_BY_WIRE:
+        raise EffectLedgerError(f"FAIL_CLOSED: estado desconhecido do Effect Ledger: {raw!r}")
+    return _EFFECT_STATE_BY_WIRE[raw]
+
+
+def validate_effect_transition(
+    from_state: EffectLedgerState | str,
+    to_state: EffectLedgerState | str,
+) -> tuple[EffectLedgerState, EffectLedgerState]:
+    """Valida em modo fail-closed se `from_state -> to_state` pertence à matriz canônica."""
+    src = parse_effect_state(from_state)
+    dst = parse_effect_state(to_state)
+    if (src, dst) not in _CANONICAL_EFFECT_TRANSITION_SET:
+        raise EffectLedgerError(
+            f"FAIL_CLOSED: transição inválida do Effect Ledger: {src.value} -> {dst.value}"
+        )
+    return (src, dst)
+
+
+def canonical_effect_ledger_schema_json() -> str:
+    """Serializa o manifesto canônico de estados e transições em JSON determinístico compacto."""
+    manifest = {
+        "schema_version": EFFECT_LEDGER_SCHEMA_VERSION,
+        "states": [state.value for state in CANONICAL_EFFECT_STATES],
+        "transitions": [[src.value, dst.value] for src, dst in CANONICAL_EFFECT_TRANSITIONS],
+    }
+    return json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def canonical_effect_ledger_schema_digest() -> str:
+    """Calcula o digest `SHA-256` canônico do manifesto de schema do Effect Ledger."""
+    payload = canonical_effect_ledger_schema_json().encode("utf-8")
+    return hashlib.sha256(EFFECT_LEDGER_SCHEMA_DOMAIN + payload).hexdigest()
+
+
+@dataclass(frozen=True)
+class EffectLedgerTransitionRecord:
+    """Registro canônico de transição do Effect Ledger com validação fail-closed."""
+
+    fence: int
+    from_state: EffectLedgerState
+    operation_id: str
+    reason: str | None
+    receipt_digest: str | None
+    schema_version: str
+    to_state: EffectLedgerState
+
+    def __post_init__(self) -> None:
+        if self.schema_version != EFFECT_LEDGER_SCHEMA_VERSION:
+            raise EffectLedgerError(
+                "FAIL_CLOSED: schema_version divergente no Effect Ledger: "
+                f"esperado {EFFECT_LEDGER_SCHEMA_VERSION!r}, recebido {self.schema_version!r}"
+            )
+        if isinstance(self.fence, bool) or not isinstance(self.fence, int) or self.fence < 1:
+            raise EffectLedgerError(
+                "FAIL_CLOSED: campo fence inválido no Effect Ledger: fence monotônico deve ser >= 1"
+            )
+        op_id = _validate_lower_hex_64(self.operation_id, "operation_id")
+        src, dst = validate_effect_transition(self.from_state, self.to_state)
+
+        object.__setattr__(self, "operation_id", op_id)
+        object.__setattr__(self, "from_state", src)
+        object.__setattr__(self, "to_state", dst)
+
+        if dst == EffectLedgerState.COMMIT:
+            if self.receipt_digest is None:
+                raise EffectLedgerError(
+                    "FAIL_CLOSED: campo receipt_digest inválido no Effect Ledger: "
+                    "transição para Commit exige receipt_digest de 64 hex minúsculos"
+                )
+            _validate_lower_hex_64(self.receipt_digest, "receipt_digest")
+        elif self.receipt_digest is not None:
+            raise EffectLedgerError(
+                "FAIL_CLOSED: campo receipt_digest inválido no Effect Ledger: "
+                "receipt_digest só é permitido quando to_state == Commit"
+            )
+
+        if dst == EffectLedgerState.RECONCILIATION_REQUIRED:
+            if not isinstance(self.reason, str) or not self.reason.strip():
+                raise EffectLedgerError(
+                    "FAIL_CLOSED: campo reason inválido no Effect Ledger: "
+                    "transição para RECONCILIATION_REQUIRED exige motivo não vazio"
+                )
+        elif self.reason is not None:
+            if not isinstance(self.reason, str) or not self.reason.strip():
+                raise EffectLedgerError(
+                    "FAIL_CLOSED: campo reason inválido no Effect Ledger: "
+                    "motivo opcional não pode ser string vazia ou apenas espaços"
+                )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna a projeção canônica em dicionário compatível com o contrato Rust."""
+        return {
+            "fence": self.fence,
+            "from_state": self.from_state.value,
+            "operation_id": self.operation_id,
+            "reason": self.reason,
+            "receipt_digest": self.receipt_digest,
+            "schema_version": self.schema_version,
+            "to_state": self.to_state.value,
+        }
+
+    def to_canonical_json(self) -> str:
+        """Serializa o registro em JSON compacto com chaves em ordem lexicográfica."""
+        return json.dumps(
+            self.to_canonical_dict(),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+
+    def canonical_digest_sha256(self) -> str:
+        """Calcula o digest `SHA-256` determinístico compartilhado com `arkhe-runtime`."""
+        payload = self.to_canonical_json().encode("utf-8")
+        return hashlib.sha256(EFFECT_LEDGER_TRANSITION_DOMAIN + payload).hexdigest()
+
+
+def serialize_effect_ledger_transition_json(record: EffectLedgerTransitionRecord) -> str:
+    """Serializa um registro canônico de transição para a fronteira Rust ↔ Python."""
+    if not isinstance(record, EffectLedgerTransitionRecord):
+        raise EffectLedgerError("FAIL_CLOSED: registro deve ser EffectLedgerTransitionRecord")
+    return record.to_canonical_json()
+
+
+def parse_effect_ledger_transition_json(raw_json: str) -> EffectLedgerTransitionRecord:
+    """Desserializa e valida um registro JSON da fronteira Rust ↔ Python em modo fail-closed."""
+    if not isinstance(raw_json, str):
+        raise EffectLedgerError("FAIL_CLOSED: payload JSON do Effect Ledger deve ser string")
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise EffectLedgerError(
+            f"FAIL_CLOSED: payload JSON inválido do Effect Ledger: {exc}"
+        ) from exc
+
+    if not isinstance(parsed, dict):
+        raise EffectLedgerError(
+            "FAIL_CLOSED: payload JSON do Effect Ledger deve ser um objeto JSON"
+        )
+
+    keys = frozenset(parsed.keys())
+    unknown = sorted(keys - _EFFECT_TRANSITION_REQUIRED_KEYS)
+    missing = sorted(_EFFECT_TRANSITION_REQUIRED_KEYS - keys)
+    if unknown:
+        raise EffectLedgerError(
+            f"FAIL_CLOSED: campos desconhecidos no payload do Effect Ledger: {unknown}"
+        )
+    if missing:
+        raise EffectLedgerError(
+            f"FAIL_CLOSED: campos obrigatórios ausentes no payload do Effect Ledger: {missing}"
+        )
+
+    return EffectLedgerTransitionRecord(
+        fence=parsed["fence"],
+        from_state=parse_effect_state(parsed["from_state"]),
+        operation_id=parsed["operation_id"],
+        reason=parsed["reason"],
+        receipt_digest=parsed["receipt_digest"],
+        schema_version=str(parsed["schema_version"]),
+        to_state=parse_effect_state(parsed["to_state"]),
+    )
+
 
 # Constantes do Keccak-f[1600] (Ethereum Keccak-256 com padding 0x01).
 _KECCAK_RC: tuple[int, ...] = (
