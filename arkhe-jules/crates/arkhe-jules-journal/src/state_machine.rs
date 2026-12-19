@@ -145,13 +145,16 @@ pub fn validate_record_session(
     })
 }
 
-/// Validates a standard lease-bound state transition (`mark_awaiting_review`, `mark_completed`,
-/// `mark_failed`, `mark_manual_reconciliation`).
+/// Valida uma transição de estado vinculada à prova selada (`mark_awaiting_review`,
+/// `mark_completed`, `mark_failed*`, `mark_manual_reconciliation*`).
 ///
-/// Clears `lease_expires_at` to `None` whenever leaving `Status::Leased`.
+/// Falha de modo fail-closed se `proof.operation_id()`, `lease_id`, `policy_digest` ou
+/// `safety_clearance_hash` não corresponderem, ou se uma prova restrita a abort/quarentena
+/// tentar promover para `Completed` ou `AwaitingReview`.
+/// Limpa `lease_expires_at` para `None` sempre que sai de `Status::Leased`.
 pub fn validate_transition(
     entry: EntrySnapshot<'_>,
-    lease: &LeaseToken,
+    proof: &ReconciliationCommitProof,
     target: Status,
 ) -> Result<TransitionMutation, JournalError> {
     if entry.conflicted {
@@ -173,10 +176,63 @@ pub fn validate_transition(
             to: target,
         });
     }
-    if entry.lease_id != Some(lease.as_str()) {
+    if proof.operation_id() != entry.operation_id {
         return Err(JournalError::LeaseMismatch {
             operation_id: entry.operation_id,
         });
+    }
+    if matches!(target, Status::AwaitingReview | Status::Completed) {
+        if !proof.allows_positive_commit() {
+            return Err(JournalError::InvalidTransition {
+                operation_id: entry.operation_id,
+                from: entry.status,
+                to: target,
+            });
+        }
+        if entry.session_name.is_none() {
+            return Err(JournalError::MissingSessionName {
+                operation_id: entry.operation_id,
+            });
+        }
+    }
+    if entry.lease_id != Some(proof.lease_token().as_str()) {
+        return Err(JournalError::LeaseMismatch {
+            operation_id: entry.operation_id,
+        });
+    }
+    match entry.policy_digest {
+        Some(persisted_policy) if persisted_policy == proof.policy_digest() => {}
+        Some(persisted_policy) => {
+            return Err(JournalError::PolicyDigestMismatch {
+                operation_id: entry.operation_id,
+                expected: persisted_policy,
+                found: proof.policy_digest(),
+            });
+        }
+        None => {
+            return Err(JournalError::PolicyDigestMismatch {
+                operation_id: entry.operation_id,
+                expected: proof.policy_digest(),
+                found: ContentHash::ZERO,
+            });
+        }
+    }
+    match entry.safety_clearance_hash {
+        Some(persisted_clearance) if persisted_clearance == proof.safety_clearance_hash() => {}
+        Some(persisted_clearance) => {
+            return Err(JournalError::SafetyClearanceMismatch {
+                operation_id: entry.operation_id,
+                expected: persisted_clearance,
+                found: proof.safety_clearance_hash(),
+            });
+        }
+        None => {
+            return Err(JournalError::SafetyClearanceMismatch {
+                operation_id: entry.operation_id,
+                expected: proof.safety_clearance_hash(),
+                found: ContentHash::ZERO,
+            });
+        }
     }
 
     Ok(TransitionMutation {
@@ -294,6 +350,15 @@ pub fn validate_reconcile_transition(
         target,
         Status::AwaitingReview | Status::Completed | Status::Failed
     ) {
+        return Err(JournalError::InvalidTransition {
+            operation_id: entry.operation_id,
+            from: entry.status,
+            to: target,
+        });
+    }
+    if matches!(target, Status::AwaitingReview | Status::Completed)
+        && !proof.allows_positive_commit()
+    {
         return Err(JournalError::InvalidTransition {
             operation_id: entry.operation_id,
             from: entry.status,
@@ -580,5 +645,38 @@ mod tests {
         assert_eq!(mutation.from_status, Status::InFlight);
         assert_eq!(mutation.to_status, Status::Completed);
         assert_eq!(mutation.lease_expires_at, None);
+
+        let abort_proof = crate::__containment_internal::mint_abort_commit_proof(
+            op_id(),
+            lease_ok(),
+            policy_digest(),
+            clearance_hash(),
+        );
+        assert!(matches!(
+            validate_transition(inflight, &abort_proof, Status::Completed),
+            Err(JournalError::InvalidTransition {
+                from: Status::InFlight,
+                to: Status::Completed,
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_transition(inflight, &abort_proof, Status::AwaitingReview),
+            Err(JournalError::InvalidTransition {
+                from: Status::InFlight,
+                to: Status::AwaitingReview,
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_reconcile_transition(inflight, &abort_proof, Status::Completed),
+            Err(JournalError::InvalidTransition {
+                from: Status::InFlight,
+                to: Status::Completed,
+                ..
+            })
+        ));
+        let fail_mutation = validate_transition(inflight, &abort_proof, Status::Failed).unwrap();
+        assert_eq!(fail_mutation.to_status, Status::Failed);
     }
 }

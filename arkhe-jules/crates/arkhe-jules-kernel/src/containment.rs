@@ -9,7 +9,8 @@ use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, WorkerExecutionRecord
 use arkhe_jules_journal::InMemoryJournal;
 use arkhe_jules_journal::{
     __containment_internal::{
-        mint_reconciliation_commit_proof, mint_review_promotion_proof, mint_session_promotion_proof,
+        mint_abort_commit_proof, mint_reconciliation_commit_proof, mint_review_promotion_proof,
+        mint_session_promotion_proof,
     },
     FileJournal, JournalEntry, JournalError, LeaseToken, ReconciliationCommitProof,
     ReviewPromotionProof, SessionPromotionProof, SqliteJournal, Status as JournalEntryStatus,
@@ -315,6 +316,16 @@ fn verify_lease_from_entry(
             });
         }
     }
+    if matches!(
+        entry.status,
+        JournalEntryStatus::Leased | JournalEntryStatus::InFlight
+    ) && entry.fencing_epoch != expected_fencing_epoch
+    {
+        return Err(ContainmentRejection::FencingEpochMismatch {
+            expected: entry.fencing_epoch,
+            found: expected_fencing_epoch,
+        });
+    }
     if entry.safety_clearance_hash != Some(*safety_clearance_hash) {
         return Err(ContainmentRejection::SafetyClearanceMismatch {
             field: "safety_clearance_hash".into(),
@@ -338,12 +349,6 @@ fn verify_lease_from_entry(
 
     match entry.status {
         JournalEntryStatus::Leased => {
-            if entry.fencing_epoch != expected_fencing_epoch {
-                return Err(ContainmentRejection::FencingEpochMismatch {
-                    expected: entry.fencing_epoch,
-                    found: expected_fencing_epoch,
-                });
-            }
             if entry
                 .lease_expires_at
                 .is_none_or(|exp| exp <= Timestamp::now().0)
@@ -357,12 +362,6 @@ fn verify_lease_from_entry(
             }
         }
         JournalEntryStatus::InFlight => {
-            if entry.fencing_epoch != expected_fencing_epoch {
-                return Err(ContainmentRejection::FencingEpochMismatch {
-                    expected: entry.fencing_epoch,
-                    found: expected_fencing_epoch,
-                });
-            }
             if entry.lease_id.as_deref() == Some(lease.as_str()) {
                 Ok(())
             } else {
@@ -631,6 +630,7 @@ pub struct DispatchPermit {
     pre_dispatch_evidence_refs: Vec<ContentHash>,
     session_promotion_proof: Option<Box<SessionPromotionProof>>,
     reconciliation_commit_proof: Option<Box<ReconciliationCommitProof>>,
+    abort_commit_proof: Box<ReconciliationCommitProof>,
 }
 
 impl DispatchPermit {
@@ -678,6 +678,14 @@ impl DispatchPermit {
     /// originated from reconciliation authorization.
     pub fn reconciliation_commit_proof(&self) -> Option<&ReconciliationCommitProof> {
         self.reconciliation_commit_proof.as_deref()
+    }
+
+    /// Retorna o `ReconciliationCommitProof` selado de escopo restrito a aborto/quarentena
+    /// (`Failed` ou `ManualReconciliationRequired`), vinculado ao lease, `policy_digest` e
+    /// `safety_clearance_hash` deste permit. Tentativas de usá-lo para `Completed` ou
+    /// `AwaitingReview` falham de forma fail-closed no journal.
+    pub fn abort_commit_proof(&self) -> &ReconciliationCommitProof {
+        &self.abort_commit_proof
     }
 }
 
@@ -1320,6 +1328,12 @@ impl ContainmentGate {
             self.policy_digest,
             safety_clearance_hash,
         );
+        let abort_commit_proof = mint_abort_commit_proof(
+            op_id,
+            lease_token.clone(),
+            self.policy_digest,
+            safety_clearance_hash,
+        );
 
         GateDecision::Permit(DispatchPermit {
             operation_id: op_id,
@@ -1331,6 +1345,7 @@ impl ContainmentGate {
             pre_dispatch_evidence_refs: evidence_refs,
             session_promotion_proof: Some(Box::new(session_promotion_proof)),
             reconciliation_commit_proof: None,
+            abort_commit_proof: Box::new(abort_commit_proof),
         })
     }
 
@@ -1442,6 +1457,12 @@ impl ContainmentGate {
             self.policy_digest,
             safety_clearance_hash,
         );
+        let abort_commit_proof = mint_abort_commit_proof(
+            op_id,
+            lease.clone(),
+            self.policy_digest,
+            safety_clearance_hash,
+        );
 
         GateDecision::Permit(DispatchPermit {
             operation_id: op_id,
@@ -1453,6 +1474,7 @@ impl ContainmentGate {
             pre_dispatch_evidence_refs: evidence_refs,
             session_promotion_proof: None,
             reconciliation_commit_proof: Some(Box::new(reconciliation_commit_proof)),
+            abort_commit_proof: Box::new(abort_commit_proof),
         })
     }
 

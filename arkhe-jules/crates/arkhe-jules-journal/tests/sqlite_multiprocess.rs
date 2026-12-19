@@ -87,14 +87,17 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
 
     // Mismatched lease_id fails closed with LeaseMismatch.
     let wrong_lease = LeaseToken::from_persisted("wrong-lease").unwrap();
+    let wrong_commit =
+        ReconciliationCommitProof::for_test(op, wrong_lease.clone(), policy, clearance);
+    let ok_commit = ReconciliationCommitProof::for_test(op, lease_1.clone(), policy, clearance);
     assert!(matches!(
-        reopened.mark_awaiting_review(op, &wrong_lease, b"{\"diff\":\"ok\"}".to_vec()),
+        reopened.mark_awaiting_review(op, &wrong_commit, 0, b"{\"diff\":\"ok\"}".to_vec()),
         Err(JournalError::LeaseMismatch { .. })
     ));
 
     // AwaitingReview -> Completed promotion lifecycle.
     reopened
-        .mark_awaiting_review(op, &lease_1, b"{\"diff\":\"ok\"}".to_vec())
+        .mark_awaiting_review(op, &ok_commit, 0, b"{\"diff\":\"ok\"}".to_vec())
         .unwrap();
     assert!(matches!(
         reopened.admit_operation(op, params).unwrap(),
@@ -223,8 +226,15 @@ fn multiprocess_worker_entry() {
         journal
             .record_session(op, &proof, &format!("sessions/u-{worker_id}-{j}"), None)
             .unwrap();
+        let commit_proof =
+            ReconciliationCommitProof::for_test(op, lease.clone(), policy, clearance);
         journal
-            .mark_completed(op, &lease, format!("done-{worker_id}-{j}").into_bytes())
+            .mark_completed(
+                op,
+                &commit_proof,
+                0,
+                format!("done-{worker_id}-{j}").into_bytes(),
+            )
             .unwrap();
     }
 }
@@ -343,12 +353,14 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
         journal.set_request_payload(op_abort, b"{\"prompt\":\"overwrite\"}".to_vec()),
         Err(JournalError::RequestPayloadImmutable { .. })
     ));
+    let no_lease_proof =
+        ReconciliationCommitProof::for_test(op_abort, no_lease.clone(), policy, clearance);
     assert!(matches!(
-        journal.mark_completed(op_abort, &no_lease, b"x".to_vec()),
+        journal.mark_completed(op_abort, &no_lease_proof, 0, b"x".to_vec()),
         Err(JournalError::LeaseMismatch { .. })
     ));
     assert!(matches!(
-        journal.mark_awaiting_review(op_abort, &no_lease, b"x".to_vec()),
+        journal.mark_awaiting_review(op_abort, &no_lease_proof, 0, b"x".to_vec()),
         Err(JournalError::LeaseMismatch { .. })
     ));
     journal
@@ -374,8 +386,11 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
         journal.set_request_payload(op_lease, b"late-payload".to_vec()),
         Err(JournalError::RequestPayloadImmutable { .. })
     ));
+    let rec_bad =
+        ReconciliationCommitProof::for_test(op_lease, lease_bad.clone(), policy, clearance);
+    let rec_ok = ReconciliationCommitProof::for_test(op_lease, lease_ok.clone(), policy, clearance);
     assert!(matches!(
-        journal.mark_completed(op_lease, &lease_bad, b"done".to_vec()),
+        journal.mark_completed(op_lease, &rec_bad, 0, b"done".to_vec()),
         Err(JournalError::InvalidTransition {
             from: Status::Leased,
             to: Status::Completed,
@@ -383,26 +398,23 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
         })
     ));
     assert!(matches!(
-        journal.mark_failed(op_lease, &lease_bad),
+        journal.mark_failed(op_lease, &rec_bad, 0),
         Err(JournalError::LeaseMismatch { .. })
     ));
     assert!(matches!(
-        journal.mark_failed_with_reason(op_lease, &lease_bad, "err"),
+        journal.mark_failed_with_reason(op_lease, &rec_bad, 0, "err"),
         Err(JournalError::LeaseMismatch { .. })
     ));
     assert!(matches!(
-        journal.mark_manual_reconciliation(op_lease, &lease_bad),
+        journal.mark_manual_reconciliation(op_lease, &rec_bad, 0),
         Err(JournalError::LeaseMismatch { .. })
     ));
     let promo_ok = SessionPromotionProof::for_test(op_lease, lease_ok.clone(), policy, clearance);
     journal
         .record_session(op_lease, &promo_ok, "sessions/s1", None)
         .unwrap();
-    let rec_bad =
-        ReconciliationCommitProof::for_test(op_lease, lease_bad.clone(), policy, clearance);
-    let rec_ok = ReconciliationCommitProof::for_test(op_lease, lease_ok.clone(), policy, clearance);
     assert!(matches!(
-        journal.mark_completed(op_lease, &lease_bad, b"done".to_vec()),
+        journal.mark_completed(op_lease, &rec_bad, 0, b"done".to_vec()),
         Err(JournalError::LeaseMismatch { .. })
     ));
     assert!(matches!(

@@ -97,8 +97,19 @@ fn multiprocess_worker_entry() {
             None,
         )
         .expect("record extra session");
+    let extra_commit_proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+        extra_op,
+        extra_lease.clone(),
+        policy,
+        clearance,
+    );
     journal
-        .mark_completed(extra_op, &extra_lease, extra_label.as_bytes().to_vec())
+        .mark_completed(
+            extra_op,
+            &extra_commit_proof,
+            0,
+            extra_label.as_bytes().to_vec(),
+        )
         .expect("mark extra operation completed");
     println!("EXTRA=OK");
 }
