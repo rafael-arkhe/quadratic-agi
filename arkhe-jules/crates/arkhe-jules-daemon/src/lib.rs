@@ -28,10 +28,12 @@ pub use safety_plane::{
 };
 pub use service::{
     derive_request_identity, verify_session_attestation, CreatedSession, DaemonInitError,
-    DaemonService, ExecutedSession, JulesSessionExecutor, RemoteSessionStatus,
-    SessionExecutionError, SessionExecutor, CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_ADMITTED_TTL,
-    DEFAULT_RECONCILE_BATCH_LIMIT, DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_RECONCILE_POLL_TIMEOUT,
-    DEFAULT_RECONCILE_QUEUE_CAPACITY, DEFAULT_RECONCILE_SWEEP_INTERVAL,
+    DaemonService, ExecutedSession, JulesSessionExecutor, OodContainmentAction,
+    OodContainmentVerdict, OodExecutionStage, OodFaultClass, OodFaultContainmentPolicy,
+    RemoteSessionStatus, SessionExecutionError, SessionExecutor, CRASH_RECOVERY_QUARANTINE_REASON,
+    DEFAULT_ADMITTED_TTL, DEFAULT_RECONCILE_BATCH_LIMIT, DEFAULT_RECONCILE_CONCURRENCY,
+    DEFAULT_RECONCILE_POLL_TIMEOUT, DEFAULT_RECONCILE_QUEUE_CAPACITY,
+    DEFAULT_RECONCILE_SWEEP_INTERVAL,
 };
 pub use shadow_eval::{
     build_shadow_evaluator_from_config, canonical_effect_digest, detect_shadow_divergence,
