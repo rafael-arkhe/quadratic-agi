@@ -26,4 +26,4 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-agievm_verifier = ["abi/*.json"]
+agievm_verifier = ["abi/*.json", "vectors/*.json"]
