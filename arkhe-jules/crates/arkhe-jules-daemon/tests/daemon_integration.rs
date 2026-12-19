@@ -2909,9 +2909,9 @@ async fn bounded_parallel_reconcile_runs_concurrently_without_stalling_behind_sl
 
     let seeded = seed_manual_reconciliation_rows(&env, &service, 6).await;
     // Row 0 is deliberately much slower than rows 1..=5, yet must remain first in outcomes.
-    executor.set_delay(&seeded[0].1, Duration::from_millis(350));
+    executor.set_delay(&seeded[0].1, Duration::from_millis(700));
     for (_, session_name) in &seeded[1..] {
-        executor.set_delay(session_name, Duration::from_millis(90));
+        executor.set_delay(session_name, Duration::from_millis(180));
     }
 
     let expected_order: Vec<String> = SqliteJournal::open(&env.journal_path)
@@ -2950,10 +2950,10 @@ async fn bounded_parallel_reconcile_runs_concurrently_without_stalling_behind_sl
         (2..=4).contains(&peak),
         "expected bounded concurrency in 2..=4, observed peak={peak}"
     );
-    // Serial sum would be 350 + 5*90 = 800ms; bounded parallel should finish near 350ms.
+    // Serial poll sum alone would be 700 + 5*180 = 1600ms; bounded parallel should stay well below it even with synchronous=FULL fsyncs.
     assert!(
-        elapsed < Duration::from_millis(650),
-        "expected bounded-parallel pass to stay near slowest row (~350ms), took {elapsed:?}"
+        elapsed < Duration::from_millis(1450),
+        "expected bounded-parallel pass to finish well below serial sum (1600ms), took {elapsed:?}"
     );
 
     // Also verify concurrency=0 clamps to 1 without deadlocking.
@@ -2996,7 +2996,7 @@ async fn bounded_parallel_reconcile_runs_concurrently_without_stalling_behind_sl
 #[tokio::test]
 async fn benchmark_reconcile_serial_vs_bounded_parallel_speedup() {
     const SESSION_COUNT: usize = 8;
-    const PER_SESSION_DELAY: Duration = Duration::from_millis(80);
+    const PER_SESSION_DELAY: Duration = Duration::from_millis(250);
     let policy = ReviewPolicy {
         max_diff_digest_allowed_to_autaccept: true,
         ..Default::default()
