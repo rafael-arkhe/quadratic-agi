@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -56,6 +57,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             set(hashes.keys()),
             {"AgiN1GateFacade", "ModelRegistry", "N1EpisodeAnchor", "SafetyPlane"},
         )
+        self.assertIn("AgiN1ReceiptSealed", registry.get("AgiN1GateFacade").event_names)
         for contract_name in ("AgiN1GateFacade", "ModelRegistry", "N1EpisodeAnchor", "SafetyPlane"):
             self.assertEqual(len(hashes[contract_name]), 64)
         with self.assertWarns(DeprecationWarning):
@@ -334,6 +336,182 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             ["AgiN1GateFacade", "ModelRegistry", "N1EpisodeAnchor", "SafetyPlane"],
         )
 
+    def test_receipt_kernel_golden_vectors_parity(self) -> None:
+        """Valida paridade de 100% entre `receipt_kernel` e os golden vectors de `AgiN1GateFacade`."""
+        from agi_core.receipt_kernel import (
+            AGI_N1_RECEIPT_SEALED_TOPIC0,
+            APPROVED_CODE,
+            SCHEME_ECDSA_SECP256K1,
+            abi_encode_receipt_19_fields,
+            compute_human_decision_digest,
+            compute_mmr_root,
+            decode_agi_n1_receipt_sealed_log,
+            rederive_receipt_hash,
+            verify_human_decision_signature,
+        )
+
+        vectors_path = REPO_ROOT / "tests" / "fixtures" / "agi_n1_gate_facade_golden_vectors.json"
+        self.assertTrue(vectors_path.is_file(), f"Golden vectors ausente: {vectors_path}")
+        vectors = json.loads(vectors_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(
+            AGI_N1_RECEIPT_SEALED_TOPIC0,
+            vectors["constants"]["agi_n1_receipt_sealed_topic0"],
+        )
+        self.assertEqual(APPROVED_CODE, vectors["constants"]["approved_code"])
+        self.assertEqual(SCHEME_ECDSA_SECP256K1, vectors["constants"]["scheme_ecdsa_secp256k1"])
+
+        for vec in vectors["receipt_vectors"]:
+            fields = vec["fields"]
+            encoded = "0x" + abi_encode_receipt_19_fields(fields).hex()
+            self.assertEqual(encoded, vec["abi_encoded_hex"], msg=vec["name"])
+            self.assertEqual(
+                rederive_receipt_hash(fields),
+                vec["expected_receipt_hash"],
+                msg=vec["name"],
+            )
+            decoded = decode_agi_n1_receipt_sealed_log(vec["event_log"])
+            self.assertEqual(decoded["receipt_hash"], vec["expected_receipt_hash"])
+            self.assertEqual(decoded["proposal_hash"], fields["proposal_hash"])
+            self.assertEqual(decoded["decision_code"], fields["decision_code"])
+            self.assertEqual(decoded["model_id"], fields["model_id"])
+            self.assertEqual(decoded["model_name"], fields["model_name"])
+            self.assertEqual(decoded["model_version"], fields["model_version"])
+            self.assertEqual(decoded["policy_id"], fields["policy_id"])
+            self.assertEqual(decoded["policy_version"], fields["policy_version"])
+            self.assertEqual(decoded["evidence_coverage"], fields["evidence_coverage"])
+            self.assertEqual(decoded["risk_score"], fields["risk_score"])
+            self.assertEqual(decoded["safety_reason_code"], fields["safety_reason_code"])
+            self.assertEqual(decoded["safety_veto_hash"], fields["safety_veto_hash"])
+            self.assertEqual(decoded["consent_scope"], fields["consent_scope"])
+            self.assertEqual(decoded["pii_commitment"], fields["pii_commitment"])
+            self.assertEqual(decoded["regulatory_trail_hash"], fields["regulatory_trail_hash"])
+            self.assertEqual(decoded["pinned_model_id"], fields["pinned_model_id"])
+
+        for mmr_vec in vectors["mmr_vectors"]:
+            self.assertEqual(
+                compute_mmr_root(mmr_vec["leaves"]),
+                mmr_vec["expected_mmr_root"],
+                msg=f"MMR leaf_count={mmr_vec['leaf_count']}",
+            )
+
+        for hd_vec in vectors["human_decision_vectors"]:
+            inp = hd_vec["input"]
+            digest = compute_human_decision_digest(
+                chain_id=inp["chain_id"],
+                anchor_address=inp["anchor_address"],
+                receipt_hash=inp["receipt_hash"],
+                proposal_hash=inp["proposal_hash"],
+                decision_type=inp["decision_type"],
+                operator_id_hash=inp["operator_id_hash"],
+                rationale_hash=inp["rationale_hash"],
+                consent_scope=inp["consent_scope"],
+                decided_at=inp["decided_at"],
+            )
+            self.assertEqual(digest, hd_vec["expected_digest"])
+            self.assertTrue(
+                verify_human_decision_signature(
+                    chain_id=inp["chain_id"],
+                    anchor_address=inp["anchor_address"],
+                    receipt_hash=inp["receipt_hash"],
+                    proposal_hash=inp["proposal_hash"],
+                    decision_type=inp["decision_type"],
+                    operator_id_hash=inp["operator_id_hash"],
+                    rationale_hash=inp["rationale_hash"],
+                    consent_scope=inp["consent_scope"],
+                    decided_at=inp["decided_at"],
+                    operator_pubkey=inp["operator_pubkey"],
+                    signature=hd_vec["valid_signature"],
+                    signature_scheme=inp["signature_scheme"],
+                )
+            )
+            # Rejeição fail-closed de maleabilidade high-s e signatário incorreto.
+            self.assertFalse(
+                verify_human_decision_signature(
+                    chain_id=inp["chain_id"],
+                    anchor_address=inp["anchor_address"],
+                    receipt_hash=inp["receipt_hash"],
+                    proposal_hash=inp["proposal_hash"],
+                    decision_type=inp["decision_type"],
+                    operator_id_hash=inp["operator_id_hash"],
+                    rationale_hash=inp["rationale_hash"],
+                    consent_scope=inp["consent_scope"],
+                    decided_at=inp["decided_at"],
+                    operator_pubkey=inp["operator_pubkey"],
+                    signature=hd_vec["malleable_high_s_signature"],
+                    signature_scheme=inp["signature_scheme"],
+                )
+            )
+            self.assertFalse(
+                verify_human_decision_signature(
+                    chain_id=inp["chain_id"],
+                    anchor_address=inp["anchor_address"],
+                    receipt_hash=inp["receipt_hash"],
+                    proposal_hash=inp["proposal_hash"],
+                    decision_type=inp["decision_type"],
+                    operator_id_hash=inp["operator_id_hash"],
+                    rationale_hash=inp["rationale_hash"],
+                    consent_scope=inp["consent_scope"],
+                    decided_at=inp["decided_at"],
+                    operator_pubkey=hd_vec["wrong_signer"],
+                    signature=hd_vec["valid_signature"],
+                    signature_scheme=inp["signature_scheme"],
+                )
+            )
+
+    def test_verifier_fail_closed_on_missing_signature_forged_hash_and_tampered_mmr(self) -> None:
+        """Reprova em modo fail-closed assinatura ausente, receipt_hash forjado, mmr_root adulterado e HumanDecision falsa."""
+        probe_code = """
+import copy, json, sys
+from pathlib import Path
+sys.path.insert(0, str(Path("scripts").resolve()))
+from verify_agi_n1_receipts import build_reference_bundle
+from agi_n1_stages.verifier import verify_all_stages
+
+assert "agi_core.copilot" not in sys.modules
+base = build_reference_bundle()
+ok_report = verify_all_stages(base)
+assert ok_report.passed, ok_report.errors
+
+# Vetor combinado: 1) signature_valid ausente, 2) receipt_hash forjado, 3) mmr_root adulterado + HumanDecision sem assinatura
+tampered = copy.deepcopy(base)
+tampered["stage0_receipts"][0].pop("signature_valid")
+tampered["stage0_receipts"][0]["receipt_hash"] = "0x" + "aa" * 32
+tampered["stage1_episodes"][1]["mmr_root"] = "0x" + "bb" * 32
+tampered["stage1_episodes"][0]["human_decision"] = {
+    "proposal_hash": tampered["stage1_episodes"][0]["proposal_hash"],
+    "decision_type": "APPROVE",
+    "signature_verified": True,
+}
+bad_report = verify_all_stages(tampered)
+assert "agi_core.copilot" not in sys.modules
+print(json.dumps({
+    "passed": bad_report.passed,
+    "copilot_isolated": bad_report.copilot_isolated,
+    "stage0_ok": bad_report.stage0_ok,
+    "stage1_ok": bad_report.stage1_ok,
+    "errors": list(bad_report.errors),
+}))
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        result = json.loads(proc.stdout)
+        self.assertFalse(result["passed"])
+        self.assertTrue(result["copilot_isolated"])
+        self.assertFalse(result["stage0_ok"])
+        self.assertFalse(result["stage1_ok"])
+        joined_errors = "\n".join(result["errors"])
+        self.assertIn("REJECTED_INVALID_SIGNATURE", joined_errors)
+        self.assertIn("receipt_hash adulterado", joined_errors)
+        self.assertIn("mmr_root divergente", joined_errors)
+        self.assertIn("prova criptográfica completa de HumanDecision", joined_errors)
+
     def test_fail_closed_verifier_rejects_omitted_signature_tampered_hash_mmr_and_human_decision(
         self,
     ) -> None:
@@ -580,6 +758,11 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
     def test_verifiers_match_arkhe_chain_golden_vectors(self) -> None:
         """Valida 100% dos golden vectors de 19 campos de arkhe-chain em verifier.py e verify_proposal_receipt.py."""
         golden_candidates = [
+            REPO_ROOT
+            / ".arkhe-chain-canonical"
+            / "contracts"
+            / "golden-vectors"
+            / "agi-n1-receipt-v1.json",
             REPO_ROOT.parent
             / "arkhe-chain"
             / "contracts"
@@ -589,9 +772,17 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
         ]
         golden_path = next((p for p in golden_candidates if p.is_file()), None)
         if golden_path is None:
-            self.skipTest(
-                "Checkout irmão arkhe-chain/contracts/golden-vectors/agi-n1-receipt-v1.json indisponível"
+            require_golden = (
+                os.environ.get("CI", "").strip().lower() == "true"
+                or os.environ.get("REQUIRE_GOLDEN_VECTORS", "").strip() == "1"
             )
+            msg = (
+                "Golden vectors ausentes: esperado em .arkhe-chain-canonical/contracts/golden-vectors/agi-n1-receipt-v1.json "
+                "ou checkout irmão arkhe-chain/contracts/golden-vectors/agi-n1-receipt-v1.json"
+            )
+            if require_golden:
+                self.fail(f"Falha fail-closed (CI/REQUIRE_GOLDEN_VECTORS): {msg}")
+            self.skipTest(msg)
 
         golden_doc = json.loads(golden_path.read_text(encoding="utf-8"))
         vectors = golden_doc["vectors"]
@@ -715,10 +906,37 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             "        'evidence_refs_count': vec['evidence_refs_count'],\n"
             "        'policy_max_risk_bps': vec['policy_max_risk_bps'],\n"
             "        'policy_min_evidence_coverage_bps': vec['policy_min_evidence_coverage_bps'],\n"
+            "        'event': vec['event'],\n"
             "    })\n"
             "bundle['stage0_receipts'] = stage0\n"
             "report = verify_all_stages(bundle)\n"
-            "print(json.dumps({'passed': report.passed, 'stage0_ok': report.stage0_ok, 'errors': list(report.errors), 'copilot_loaded': 'agi_core.copilot' in sys.modules}))\n"
+            "import copy\n"
+            "bundle_no_event = copy.deepcopy(bundle)\n"
+            "bundle_no_event['stage0_receipts'][0].pop('event', None)\n"
+            "rep_no_event = verify_all_stages(bundle_no_event)\n"
+            "bundle_bad_event = copy.deepcopy(bundle)\n"
+            "bundle_bad_event['stage0_receipts'][0]['event'] = {\n"
+            "    **bundle_bad_event['stage0_receipts'][0]['event'],\n"
+            "    'topics': [\n"
+            "        bundle_bad_event['stage0_receipts'][0]['event']['topics'][0],\n"
+            "        '0x' + 'ff' * 32,\n"
+            "        bundle_bad_event['stage0_receipts'][0]['event']['topics'][2],\n"
+            "        bundle_bad_event['stage0_receipts'][0]['event']['topics'][3],\n"
+            "    ],\n"
+            "}\n"
+            "rep_bad_event = verify_all_stages(bundle_bad_event)\n"
+            "print(json.dumps({\n"
+            "    'passed': report.passed,\n"
+            "    'stage0_ok': report.stage0_ok,\n"
+            "    'errors': list(report.errors),\n"
+            "    'no_event_passed': rep_no_event.passed,\n"
+            "    'no_event_stage0_ok': rep_no_event.stage0_ok,\n"
+            "    'no_event_errors': list(rep_no_event.errors),\n"
+            "    'bad_event_passed': rep_bad_event.passed,\n"
+            "    'bad_event_stage0_ok': rep_bad_event.stage0_ok,\n"
+            "    'bad_event_errors': list(rep_bad_event.errors),\n"
+            "    'copilot_loaded': 'agi_core.copilot' in sys.modules,\n"
+            "}))\n"
         )
         proc_v = subprocess.run(
             [sys.executable, "-c", verifier_probe],
@@ -733,6 +951,19 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
         self.assertFalse(vres["copilot_loaded"])
         self.assertTrue(vres["stage0_ok"], msg=f"Erros Estágio 0: {vres['errors']}")
         self.assertTrue(vres["passed"], msg=f"Erros verificação: {vres['errors']}")
+        # Regressão fail-closed: sem assinatura ECDSA e sem evento AgiN1ReceiptSealed válido -> REJECTED_INVALID_SIGNATURE.
+        self.assertFalse(vres["no_event_passed"])
+        self.assertFalse(vres["no_event_stage0_ok"])
+        self.assertTrue(
+            any("REJECTED_INVALID_SIGNATURE" in err for err in vres["no_event_errors"]),
+            msg=f"Esperado REJECTED_INVALID_SIGNATURE sem evento selado: {vres['no_event_errors']}",
+        )
+        self.assertFalse(vres["bad_event_passed"])
+        self.assertFalse(vres["bad_event_stage0_ok"])
+        self.assertTrue(
+            any("REJECTED_INVALID_SIGNATURE" in err for err in vres["bad_event_errors"]),
+            msg=f"Esperado REJECTED_INVALID_SIGNATURE com evento adulterado: {vres['bad_event_errors']}",
+        )
 
     def test_n1_orchestrator_handoff_submits_delegated_proposal_without_final_execution(
         self,
@@ -1095,6 +1326,199 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_stage2_calibration_verifier_contract_and_isolation(self) -> None:
+        """Valida contrato da interface `CalibrationVerdict` e `verify_stage2_calibration_report` sem importar copilot."""
+        probe = (
+            "import inspect, json, sys; "
+            f"sys.path.insert(0, {str(REPO_ROOT / 'packages' / 'agi-n1-stages' / 'src')!r}); "
+            f"sys.path.insert(0, {str(REPO_ROOT / 'tools' / 'agievm_verifier' / 'src')!r}); "
+            "from agi_n1_stages.telemetry import CALIBRATION_STATUS_REJECTED, CalibrationVerdict; "
+            "from agi_n1_stages.verifier import verify_stage2_calibration_report; "
+            "assert 'agi_core.copilot' not in sys.modules; "
+            "params = list(inspect.signature(verify_stage2_calibration_report).parameters.keys()); "
+            "verdict = verify_stage2_calibration_report([], [], 0.08, 0.16, 0.05); "
+            "assert isinstance(verdict, CalibrationVerdict); "
+            "assert 'agi_core.copilot' not in sys.modules; "
+            "print(json.dumps({"
+            "'params': params[:5], "
+            "'passed': verdict.passed, "
+            "'decision_code': verdict.decision_code, "
+            "'expected_rejected': CALIBRATION_STATUS_REJECTED, "
+            "'copilot_isolated': verdict.copilot_isolated, "
+            "'copilot_loaded': 'agi_core.copilot' in sys.modules"
+            "}))"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        res = json.loads(proc.stdout)
+        self.assertEqual(
+            res["params"],
+            ["episodes", "baseline_episodes", "max_ece", "max_brier", "min_delta"],
+        )
+        self.assertFalse(res["passed"])
+        self.assertEqual(res["decision_code"], res["expected_rejected"])
+        self.assertTrue(res["copilot_isolated"])
+        self.assertFalse(res["copilot_loaded"])
+
+
+def test_independent_verifier_rejects_uncalibrated_or_reactive_tied_batch() -> None:
+    """Valida re-derivação independente de calibração ACAL em 5 seeds com isolamento total de `agi_core.copilot`.
+
+    Cobre:
+    1. Aprovação do lote adaptativo (ECE <= 0.08, Brier <= 0.16, delta reativo >= 0.05 em 5 seeds).
+    2. Rejeição fail-closed (`REJECTED_CALIBRATION_FAILED`) do controle negativo mimético,
+       mesmo quando métricas auto-relatadas falsas (`ece: 0.0`, `brier_score: 0.0`) são injetadas.
+    3. Rejeição fail-closed (`REJECTED_CALIBRATION_FAILED`) de lote empatado com baseline reativo.
+    4. Rejeição fail-closed quando há menos de 5 seeds ou valores malformados/NaN.
+    """
+    from agi_n1_stages.orchestrator import run_stage2_multi_seed_calibration_simulation
+
+    sim = run_stage2_multi_seed_calibration_simulation(num_tickets_per_seed=100)
+    assert len(sim.seeds) == 5
+    for seed, summary in sim.telemetry_by_seed.items():
+        assert summary.escalation_in_target_band, f"Seed {seed} fora da faixa de escalonamento"
+        assert summary.aht_target_met, f"Seed {seed} abaixo da meta de AHT"
+        assert len(summary.calibration_evidence_sha256) == 64
+
+    payload = sim.to_serializable_dict()
+
+    probe_code = """
+import copy
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path("packages/agi-n1-stages/src").resolve()))
+sys.path.insert(0, str(Path("tools/agievm_verifier/src").resolve()))
+
+from agi_n1_stages.verifier import verify_stage2_calibration_report
+
+assert "agi_core.copilot" not in sys.modules
+
+data = json.loads(sys.stdin.read())
+adaptive = data["adaptive_episodes"]
+baseline = data["reactive_baseline_episodes"]
+mimetic = data["mimetic_negative_control_episodes"]
+
+# 1. Lote adaptativo calibrado em 5 seeds -> APPROVED
+v_adaptive = verify_stage2_calibration_report(
+    adaptive, baseline, max_ece=0.08, max_brier=0.16, min_delta=0.05
+)
+
+# 2. Controle negativo mimético com auto-relato adulterado -> REJECTED_CALIBRATION_FAILED
+spoofed_mimetic = copy.deepcopy(mimetic)
+for ep in spoofed_mimetic:
+    ep["ece"] = 0.0
+    ep["brier_score"] = 0.0
+    ep["calibrated"] = True
+    ep["decision_code"] = "APPROVED"
+v_mimetic = verify_stage2_calibration_report(
+    spoofed_mimetic, baseline, max_ece=0.08, max_brier=0.16, min_delta=0.05
+)
+
+# 3. Empate com baseline reativo -> REJECTED_CALIBRATION_FAILED
+v_tied = verify_stage2_calibration_report(
+    copy.deepcopy(baseline), baseline, max_ece=0.08, max_brier=0.16, min_delta=0.05
+)
+
+# 4. Menos de 5 seeds pareadas -> REJECTED_CALIBRATION_FAILED
+three_seeds = set(data["seeds"][:3])
+v_few_seeds = verify_stage2_calibration_report(
+    [ep for ep in adaptive if ep["seed"] in three_seeds],
+    [ep for ep in baseline if ep["seed"] in three_seeds],
+    max_ece=0.08,
+    max_brier=0.16,
+    min_delta=0.05,
+)
+
+# 5. Confiança fora do intervalo [0, 1] -> REJECTED_CALIBRATION_FAILED
+malformed = copy.deepcopy(adaptive)
+malformed[0]["predicted_confidence"] = 1.42
+v_malformed = verify_stage2_calibration_report(
+    malformed, baseline, max_ece=0.08, max_brier=0.16, min_delta=0.05
+)
+
+assert "agi_core.copilot" not in sys.modules
+
+def _pack(v):
+    return {
+        "passed": v.passed,
+        "decision_code": v.decision_code,
+        "ece": v.ece,
+        "brier_score": v.brier_score,
+        "baseline_brier_score": v.baseline_brier_score,
+        "reactive_delta": v.reactive_delta,
+        "seed_count": v.seed_count,
+        "per_seed_deltas": v.per_seed_deltas,
+        "error_uncertainty_correlation": v.error_uncertainty_correlation,
+        "copilot_isolated": v.copilot_isolated,
+        "errors": list(v.errors),
+    }
+
+print(json.dumps({
+    "adaptive": _pack(v_adaptive),
+    "mimetic": _pack(v_mimetic),
+    "tied": _pack(v_tied),
+    "few_seeds": _pack(v_few_seeds),
+    "malformed": _pack(v_malformed),
+    "copilot_loaded": "agi_core.copilot" in sys.modules,
+}))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=str(REPO_ROOT),
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    res = json.loads(proc.stdout)
+
+    assert res["copilot_loaded"] is False
+
+    # 1. Adaptativo aprovado com separação multi-seed real
+    adapt = res["adaptive"]
+    assert adapt["passed"] is True, f"Lote adaptativo deveria passar: {adapt}"
+    assert adapt["decision_code"] == "APPROVED"
+    assert adapt["copilot_isolated"] is True
+    assert adapt["seed_count"] == 5
+    assert adapt["ece"] <= 0.08
+    assert adapt["brier_score"] <= 0.16
+    assert adapt["reactive_delta"] >= 0.05
+    assert adapt["error_uncertainty_correlation"] > 0.0
+    assert all(delta > 0.0 for delta in adapt["per_seed_deltas"].values())
+
+    # 2. Controle negativo mimético rejeitado fail-closed apesar de auto-relato forjado
+    mim = res["mimetic"]
+    assert mim["passed"] is False, f"Controle negativo mimético deve falhar: {mim}"
+    assert mim["decision_code"] == "REJECTED_CALIBRATION_FAILED"
+    assert mim["copilot_isolated"] is True
+    assert mim["ece"] > 0.08
+    assert mim["brier_score"] > 0.16
+
+    # 3. Empate com baseline reativo rejeitado fail-closed
+    tied = res["tied"]
+    assert tied["passed"] is False, f"Empate com baseline reativo deve falhar: {tied}"
+    assert tied["decision_code"] == "REJECTED_CALIBRATION_FAILED"
+    assert tied["reactive_delta"] == 0.0
+
+    # 4. Menos de 5 seeds rejeitado fail-closed
+    few = res["few_seeds"]
+    assert few["passed"] is False
+    assert few["decision_code"] == "REJECTED_CALIBRATION_FAILED"
+    assert few["seed_count"] == 3
+
+    # 5. Dados malformados rejeitados fail-closed
+    mal = res["malformed"]
+    assert mal["passed"] is False
+    assert mal["decision_code"] == "REJECTED_CALIBRATION_FAILED"
 
 
 @pytest.mark.parametrize("seed", [7, 42, 101, 2026])

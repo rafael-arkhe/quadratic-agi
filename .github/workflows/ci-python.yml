@@ -92,6 +92,8 @@ jobs:
     name: Python (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      ARKHE_CHAIN_PINNED_REV: "b3e91cf5e5d3b0a055f4235c9f2e26f21af0c120"
     strategy:
       fail-fast: false
       matrix:
@@ -112,6 +114,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Checkout pinned arkhe-chain AGI-N1 golden vectors
+        if: matrix.name == 'agi-n1-stages'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe-chain
+          ref: ${{ env.ARKHE_CHAIN_PINNED_REV }}
+          path: .arkhe-chain-canonical
+          sparse-checkout: |
+            contracts/golden-vectors/agi-n1-receipt-v1.json
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
@@ -120,6 +132,9 @@ jobs:
           MATRIX_PACKAGE: ${{ matrix.package }}
         run: |
           python -m pip install --no-cache-dir pytest
+          if [ "${MATRIX_PACKAGE}" = "packages/agi-n1-stages" ]; then
+            python -m pip install --no-cache-dir -e packages/agi-core
+          fi
           python -m pip install --no-cache-dir -e "${MATRIX_PACKAGE}"
       - name: Run pytest
         env:
@@ -207,7 +222,7 @@ jobs:
       - name: Verify deterministic uv.lock
         run: uv lock --check
       - name: Sync locked workspace environment via uv.lock
-        run: uv sync --frozen --all-packages --extra dev
+        run: uv sync --frozen --no-install-project --package agi-core --package agi-n1-stages --extra dev
       - name: Run M3/M5 copilot path and external verifier tests (fast suite)
         run: uv run --frozen --no-sync pytest tests/test_copilot_path.py -m "not anvil_integration" -v
 
