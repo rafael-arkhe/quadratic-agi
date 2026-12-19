@@ -1,6 +1,61 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# ==============================================================================
+# Contrato T0PreregCheck (Interface / Especificação Canônica Fail-Closed)
+# ==============================================================================
+# Define o contrato obrigatório para validação de manifestos pré-registrados
+# antes da execução de experimentos verificados por verify_t0.sh:
+#
+#   Schema canônico esperado: "arkhe-t0-prereg-v1"
+#   Campos obrigatórios do manifesto pré-registrado (JSON):
+#     - schema_version           : string == "arkhe-t0-prereg-v1"
+#     - experiment_id            : string não vazia (^[A-Za-z0-9._:-]+$)
+#     - locked                   : boolean == true
+#     - locked_before_execution  : boolean == true
+#     - locked_at                : timestamp ISO-8601 UTC (YYYY-MM-DDTHH:MM:SSZ)
+#     - execution_started_at     : (opcional) timestamp ISO-8601 UTC >= locked_at
+#     - protocol                 : objeto com:
+#         * hypothesis           : string não vazia
+#         * metrics              : array não vazio de strings não vazias
+#         * seeds                : array não vazio de inteiros
+#         * falsifiers           : array não vazio de strings não vazias
+#     - canonical_sha256         : SHA-256 hex minúsculo (64 chars) do payload
+#                                  canônico `jq -cS 'del(.canonical_sha256, .signature)'`
+#     - signature                : objeto com:
+#         * scheme               : "ssh-ed25519"
+#         * signer               : string não vazia (identidade em allowed_signers)
+#         * signature_file       : caminho relativo seguro para o arquivo .sig
+#         * allowed_signers      : caminho relativo seguro para allowed_signers
+#
+#   Assinatura criptográfica esperada:
+#     ssh-keygen -Y verify -f <allowed_signers> -I <signer> \
+#       -n "arkhe-t0-prereg" -s <signature_file> < <payload_canônico>
+#
+#   Códigos de saída fail-closed (T0PreregCheck):
+#     10 = T0_PREREG_EXIT_MISSING           (manifesto pré-registrado ausente)
+#     11 = T0_PREREG_EXIT_INVALID_SCHEMA    (JSON/schema inválido, não travado ou pós-hoc)
+#     12 = T0_PREREG_EXIT_DIGEST_MISMATCH   (divergência no SHA-256 canônico ou esperado)
+#     13 = T0_PREREG_EXIT_SIGNATURE_INVALID (assinatura ausente, inválida ou chave não autorizada)
+# ==============================================================================
+readonly T0_PREREG_CONTRACT_NAME="T0PreregCheck"
+readonly T0_PREREG_SCHEMA_VERSION="arkhe-t0-prereg-v1"
+readonly T0_PREREG_SIG_SCHEME="ssh-ed25519"
+readonly T0_PREREG_SIG_NAMESPACE="arkhe-t0-prereg"
+readonly T0_PREREG_EXIT_MISSING=10
+readonly T0_PREREG_EXIT_INVALID_SCHEMA=11
+readonly T0_PREREG_EXIT_DIGEST_MISMATCH=12
+readonly T0_PREREG_EXIT_SIGNATURE_INVALID=13
+
+t0_prereg_check_contract() {
+    cat <<EOF
+Contrato: ${T0_PREREG_CONTRACT_NAME}
+Schema: ${T0_PREREG_SCHEMA_VERSION}
+Assinatura: ${T0_PREREG_SIG_SCHEME} (namespace=${T0_PREREG_SIG_NAMESPACE})
+Códigos fail-closed: missing=${T0_PREREG_EXIT_MISSING}, schema=${T0_PREREG_EXIT_INVALID_SCHEMA}, digest=${T0_PREREG_EXIT_DIGEST_MISMATCH}, signature=${T0_PREREG_EXIT_SIGNATURE_INVALID}
+EOF
+}
+
 HASHES_ONLY=0
 MANIFEST_FILE="${MANIFEST_FILE:-T0.json}"
 declare -A REPO_MAP=()
