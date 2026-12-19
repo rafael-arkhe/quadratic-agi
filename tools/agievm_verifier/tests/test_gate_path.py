@@ -1000,7 +1000,7 @@ def test_safety_plane_contract_selectors_fake_and_real(
 ) -> None:
     """Teste de contrato parametrizado (passo 3a) validando seletores fake e real no manifesto."""
     verified = verify_pinned_abis()
-    assert len(verified) == 18
+    assert len(verified) == 20
     assert {
         "ActionGate",
         "AegisPolicyRegistry",
@@ -1011,6 +1011,7 @@ def test_safety_plane_contract_selectors_fake_and_real(
         "IChatModel",
         "IOpenACVerifier",
         "ISeamS6",
+        "ISeamS7",
         "LeanIMTPlus",
         "MetacognitiveGate",
         "ModelRegistry",
@@ -1018,6 +1019,7 @@ def test_safety_plane_contract_selectors_fake_and_real(
         "ProofSchemeRouter",
         "SafetyPlane",
         "SeamS6AxiomaticCore",
+        "SeamS7AuthorityVerifier",
         "Uni7BridgeReceiver",
         "WavsSgxTeeVerifier",
     } == set(verified.keys())
