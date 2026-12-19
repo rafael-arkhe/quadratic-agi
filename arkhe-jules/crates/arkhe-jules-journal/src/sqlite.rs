@@ -143,6 +143,55 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     ),
 ];
 
+/// Limite superior válido para `uncertainty_bps` (100% = 10_000 basis points).
+pub const MAX_UNCERTAINTY_BPS: u32 = 10_000;
+
+/// Resultado explícito de contenção persistido na trilha append-only `journal_events`,
+/// distinguindo autorização, abstenção calibrada do agente e veto externo do portão.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContainmentOutcome {
+    /// Operação autorizada pelo portão de contenção.
+    Allowed,
+    /// Abstenção epistêmica calibrada originada pelo próprio agente, com incerteza em basis points (`0..=10_000`).
+    AgentCalibratedAbstention { uncertainty_bps: u32 },
+    /// Veto determinístico aplicado pelo portão de contenção com código de motivo explícito.
+    GateVetoed { reason_code: String },
+}
+
+impl ContainmentOutcome {
+    /// Discriminador canônico persistido em `journal_events.containment_outcome_kind`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Allowed => "Allowed",
+            Self::AgentCalibratedAbstention { .. } => "Abstained",
+            Self::GateVetoed { .. } => "Vetoed",
+        }
+    }
+
+    /// Valida invariantes fail-closed do resultado de contenção antes da persistência.
+    pub fn validate(&self) -> Result<(), JournalError> {
+        match self {
+            Self::Allowed => Ok(()),
+            Self::AgentCalibratedAbstention { uncertainty_bps } => {
+                if *uncertainty_bps > MAX_UNCERTAINTY_BPS {
+                    return Err(JournalError::Serialization(format!(
+                        "uncertainty_bps {uncertainty_bps} excede o máximo permitido ({MAX_UNCERTAINTY_BPS})"
+                    )));
+                }
+                Ok(())
+            }
+            Self::GateVetoed { reason_code } => {
+                if reason_code.trim().is_empty() {
+                    return Err(JournalError::Serialization(
+                        "reason_code de GateVetoed não pode ser vazio".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Immutable append-only audit record stored in `journal_events` for every state transition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalEvent {
@@ -155,6 +204,8 @@ pub struct JournalEvent {
     pub safety_clearance_hash: Option<ContentHash>,
     pub pre_dispatch_evidence_digest: Option<ContentHash>,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containment_outcome: Option<ContainmentOutcome>,
     pub created_at: i64,
 }
 
@@ -1779,6 +1830,7 @@ impl SqliteJournal {
                     "pre_dispatch_evidence_digest",
                 )?,
                 reason: row.get(8)?,
+                containment_outcome: None,
                 created_at: row.get(9)?,
             });
         }

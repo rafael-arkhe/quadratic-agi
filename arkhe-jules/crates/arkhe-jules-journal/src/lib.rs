@@ -8,7 +8,8 @@ pub use evidence_store::{
     EVIDENCE_CONTENT_DOMAIN,
 };
 pub use sqlite::{
-    JournalEvent, LegacyImportReport, SqliteEvidenceStore, SqliteJournal, SqliteJournalReader,
+    ContainmentOutcome, JournalEvent, LegacyImportReport, SqliteEvidenceStore, SqliteJournal,
+    SqliteJournalReader,
 };
 
 use arkhe_jules_core::ContentHash;
