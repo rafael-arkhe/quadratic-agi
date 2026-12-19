@@ -108,6 +108,7 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
         parameters_digest: params,
         policy_digest: policy,
         model_weights_hash: ContentHash::hash(b"weights-mp-1"),
+        workload_id: ContentHash::hash(b"workload-mp-1"),
         phase: arkhe_jules_core::GatePhase::Promotion,
         issued_at: arkhe_jules_core::Timestamp::from_secs(1_700_000_000),
         expires_at: arkhe_jules_core::Timestamp::from_secs(1_700_000_120),

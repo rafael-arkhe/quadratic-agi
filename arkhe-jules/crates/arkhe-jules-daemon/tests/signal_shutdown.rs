@@ -74,6 +74,7 @@ impl DiffVerifier for MockDiffVerifier {
         let mut bundle = VerificationBundle {
             operation_id: req.operation_id,
             session_id: req.session_id.clone(),
+            workload_id: ContentHash::hash(b"shutdown-verifier-workload-v1"),
             diff_digest: ContentHash::hash(req.diff.as_bytes()),
             modified_paths: vec!["a".into()],
             disallowed_paths: vec![],
@@ -108,6 +109,7 @@ fn signed_attestation(session_name: &str, diff: &str, verifier_key: &SigningKey)
     let mut quote = SessionAttestationQuote {
         session_name: session_name.to_string(),
         provider: "jules-mock-tee".into(),
+        workload_id: ContentHash::hash(b"shutdown-session-workload-v1"),
         quote_digest: ContentHash::hash(format!("quote:{session_name}").as_bytes()),
         diff_digest: ContentHash::hash(diff.as_bytes()),
         issued_at: Timestamp::now(),
