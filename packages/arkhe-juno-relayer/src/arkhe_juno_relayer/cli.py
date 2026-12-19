@@ -20,6 +20,13 @@ from .errors import (
     RelayerRejectionError,
     resolve_exit_code,
 )
+from .messages_ptbr import (
+    CLI_USAGE_ERROR,
+    OPERATOR_MESSAGES_PTBR,
+    REJECTED_UNKNOWN_ERROR,
+    format_operator_message,
+    localize_cli_usage_error,
+)
 from .relayer import JunoAnchorRelayer
 from .transport import (
     DEFAULT_BROADCAST_MODE,
@@ -70,7 +77,7 @@ def build_json_envelope(
         envelope["result"] = dict(result) if result is not None else {}
     else:
         envelope["error"] = {
-            "code": error_code or "REJECTED_UNKNOWN_ERROR",
+            "code": error_code or REJECTED_UNKNOWN_ERROR,
             "message": error_message or "",
         }
     return envelope
@@ -97,8 +104,12 @@ def format_cli_output(
         )
         return json.dumps(envelope, ensure_ascii=False)
     if ok:
-        return text_message or f"OK ({command})"
-    return f"ERRO [{error_code or 'REJECTED_UNKNOWN_ERROR'}]: {error_message or ''}"
+        return text_message or format_operator_message("cli.ok.default", command=command)
+    return format_operator_message(
+        "cli.error.line",
+        error_code=error_code or REJECTED_UNKNOWN_ERROR,
+        error_message=error_message or "",
+    )
 
 
 def _emit_cli_output(
@@ -162,17 +173,14 @@ def _add_json_option(parser: argparse.ArgumentParser) -> None:
         dest="as_json",
         action="store_true",
         default=False,
-        help="Emite exclusivamente envelope JSON válido em stdout (logs vão para stderr).",
+        help=format_operator_message("cli.help.json"),
     )
 
 
 def _build_arg_parser() -> _CliArgumentParser:
     parser = _CliArgumentParser(
         prog="arkhe-anchor-relayer",
-        description=(
-            "Relayer off-chain canônico de recibos EVM ActionGate para Juno ReceiptAnchor "
-            "(x/feepay wallet_limit=100, --fees 0ujuno, padrão uni-7)."
-        ),
+        description=format_operator_message("cli.help.description"),
     )
     _add_json_option(parser)
     subparsers = parser.add_subparsers(dest="command", metavar="{relay,status,verify}")
@@ -180,149 +188,147 @@ def _build_arg_parser() -> _CliArgumentParser:
     # Subcomando `relay`
     relay_parser = subparsers.add_parser(
         "relay",
-        help="Submete um recibo assinado ao contrato ReceiptAnchor na Juno via x/feepay.",
+        help=format_operator_message("cli.help.relay"),
     )
     _add_json_option(relay_parser)
     relay_parser.add_argument(
         "--contract",
         default=os.environ.get("ARKHE_JUNO_CONTRACT"),
-        help="Endereço do contrato ReceiptAnchor na Juno (env: ARKHE_JUNO_CONTRACT).",
+        help=format_operator_message("cli.help.contract"),
     )
     relay_parser.add_argument(
         "--from-key",
         default=os.environ.get("ARKHE_JUNO_FROM_KEY"),
-        help="Nome ou endereço da chave signatária no keyring (env: ARKHE_JUNO_FROM_KEY).",
+        help=format_operator_message("cli.help.from_key"),
     )
     relay_parser.add_argument(
         "--source-chain",
         default=os.environ.get("ARKHE_SOURCE_CHAIN"),
-        help="Identificador da cadeia de origem do recibo (env: ARKHE_SOURCE_CHAIN).",
+        help=format_operator_message("cli.help.source_chain"),
     )
     relay_parser.add_argument(
         "--receipt-hash",
         default=None,
-        help="Hash criptográfico do recibo a ancorar.",
+        help=format_operator_message("cli.help.receipt_hash"),
     )
     relay_parser.add_argument(
         "--timestamp",
         type=int,
         default=None,
-        help="Timestamp Unix (inteiro) do recibo.",
+        help=format_operator_message("cli.help.timestamp"),
     )
     relay_parser.add_argument(
         "--emitter-address",
         default=os.environ.get("ARKHE_EMITTER_ADDRESS"),
-        help="Chave pública secp256k1 em hexadecimal do ActionGate emissor.",
+        help=format_operator_message("cli.help.emitter_address"),
     )
     relay_parser.add_argument(
         "--signature",
         default=None,
-        help=(
-            "Assinatura compacta ECDSA_SECP256K1 de 64 bytes (r || s, low-s) em "
-            "base64 sobre sha256(f'{source_chain}:{receipt_hash}:{timestamp}')."
-        ),
+        help=format_operator_message("cli.help.signature"),
     )
     relay_parser.add_argument(
         "--chain-id",
         default=os.environ.get("ARKHE_JUNO_CHAIN_ID", DEFAULT_CHAIN_ID),
-        help=f"Chain ID da Juno (padrão: {DEFAULT_CHAIN_ID}).",
+        help=format_operator_message("cli.help.chain_id", default=DEFAULT_CHAIN_ID),
     )
     relay_parser.add_argument(
         "--node",
         default=os.environ.get("ARKHE_JUNO_NODE", DEFAULT_NODE),
-        help=f"Endpoint RPC da Juno (padrão: {DEFAULT_NODE}).",
+        help=format_operator_message("cli.help.node", default=DEFAULT_NODE),
     )
     relay_parser.add_argument(
         "--junod-bin",
         default=os.environ.get("ARKHE_JUNOD_BIN", DEFAULT_JUNOD_BIN),
-        help=f"Binário CLI junod (padrão: {DEFAULT_JUNOD_BIN}).",
+        help=format_operator_message("cli.help.junod_bin", default=DEFAULT_JUNOD_BIN),
     )
     relay_parser.add_argument(
         "--gas",
         default=DEFAULT_GAS,
-        help=f"Configuração de gas (padrão: {DEFAULT_GAS}).",
+        help=format_operator_message("cli.help.gas", default=DEFAULT_GAS),
     )
     relay_parser.add_argument(
         "--broadcast-mode",
         default=DEFAULT_BROADCAST_MODE,
-        help=f"Modo de broadcast da transação (padrão: {DEFAULT_BROADCAST_MODE}).",
+        help=format_operator_message("cli.help.broadcast_mode", default=DEFAULT_BROADCAST_MODE),
     )
     relay_parser.add_argument(
         "--keyring-backend",
         default=os.environ.get("ARKHE_JUNO_KEYRING_BACKEND"),
-        help="Backend de keyring opcional do junod.",
+        help=format_operator_message("cli.help.keyring_backend"),
     )
     relay_parser.add_argument(
         "--max-retries",
         type=int,
         default=DEFAULT_MAX_RETRIES,
-        help=f"Número máximo de retries para erros transitórios (padrão: {DEFAULT_MAX_RETRIES}).",
+        help=format_operator_message("cli.help.max_retries", default=DEFAULT_MAX_RETRIES),
     )
     relay_parser.add_argument(
         "--retry-backoff-seconds",
         type=float,
         default=DEFAULT_RETRY_BACKOFF_SECONDS,
-        help=f"Atraso base em segundos entre retries (padrão: {DEFAULT_RETRY_BACKOFF_SECONDS}).",
+        help=format_operator_message(
+            "cli.help.retry_backoff_seconds", default=DEFAULT_RETRY_BACKOFF_SECONDS
+        ),
     )
     relay_parser.add_argument(
         "--timeout-seconds",
         type=float,
         default=DEFAULT_TIMEOUT_SECONDS,
-        help=f"Timeout por tentativa em segundos (padrão: {DEFAULT_TIMEOUT_SECONDS}).",
+        help=format_operator_message("cli.help.timeout_seconds", default=DEFAULT_TIMEOUT_SECONDS),
     )
     relay_parser.add_argument(
         "--strict-low-s",
         action="store_true",
         default=False,
-        help=(
-            "Rejeita assinaturas high-S antes do broadcast em vez de normalizá-las "
-            "automaticamente para low-S."
-        ),
+        help=format_operator_message("cli.help.strict_low_s"),
     )
 
     # Subcomando `status` (alias `health`)
     status_parser = subparsers.add_parser(
         "status",
         aliases=["health"],
-        help="Consulta o estado atual do contrato ReceiptAnchor (e opcionalmente um recibo).",
+        help=format_operator_message("cli.help.status"),
     )
     _add_json_option(status_parser)
     status_parser.add_argument(
         "--contract",
         default=os.environ.get("ARKHE_JUNO_CONTRACT"),
-        help="Endereço do contrato ReceiptAnchor na Juno (env: ARKHE_JUNO_CONTRACT).",
+        help=format_operator_message("cli.help.contract"),
     )
     status_parser.add_argument(
         "--lcd-url",
         default=os.environ.get("ARKHE_JUNO_LCD_URL", DEFAULT_LCD_URL),
-        help=f"Endpoint LCD REST da Juno (padrão: {DEFAULT_LCD_URL}).",
+        help=format_operator_message("cli.help.lcd_url", default=DEFAULT_LCD_URL),
     )
     status_parser.add_argument(
         "--node",
         default=os.environ.get("ARKHE_JUNO_NODE", DEFAULT_NODE),
-        help=f"Endpoint RPC da Juno (padrão: {DEFAULT_NODE}).",
+        help=format_operator_message("cli.help.node", default=DEFAULT_NODE),
     )
     status_parser.add_argument(
         "--chain-id",
         default=os.environ.get("ARKHE_JUNO_CHAIN_ID", DEFAULT_CHAIN_ID),
-        help=f"Chain ID da Juno (padrão: {DEFAULT_CHAIN_ID}).",
+        help=format_operator_message("cli.help.chain_id", default=DEFAULT_CHAIN_ID),
     )
     status_parser.add_argument(
         "--receipt-hash",
         default=None,
-        help="Hash de recibo opcional para consultar via QueryMsg::GetReceipt.",
+        help=format_operator_message("cli.help.status_receipt_hash"),
     )
     status_parser.add_argument(
         "--timeout-seconds",
         type=float,
         default=DEFAULT_TIMEOUT_SECONDS,
-        help=f"Timeout da consulta em segundos (padrão: {DEFAULT_TIMEOUT_SECONDS}).",
+        help=format_operator_message(
+            "cli.help.status_timeout_seconds", default=DEFAULT_TIMEOUT_SECONDS
+        ),
     )
 
     # Subcomando `verify`
     verify_parser = subparsers.add_parser(
         "verify",
-        help="Valida o manifesto JSON da declaração de confiança Axelar GMP.",
+        help=format_operator_message("cli.help.verify"),
     )
     _add_json_option(verify_parser)
     verify_parser.add_argument(
@@ -331,7 +337,7 @@ def _build_arg_parser() -> _CliArgumentParser:
         dest="manifest",
         type=Path,
         default=None,
-        help="Caminho do manifesto JSON da declaração de confiança Axelar (50 validadores, QV, 2/3).",
+        help=format_operator_message("cli.help.manifest"),
     )
 
     return parser
@@ -363,8 +369,8 @@ def _handle_verify(args: argparse.Namespace, *, as_json: bool) -> int:
             command="verify",
             ok=False,
             as_json=as_json,
-            error_code="CLI_USAGE_ERROR",
-            error_message="--manifest é obrigatório para o subcomando verify.",
+            error_code=CLI_USAGE_ERROR,
+            error_message=format_operator_message("cli.verify.missing_manifest"),
         )
         return EXIT_CODE_USAGE
 
@@ -378,7 +384,9 @@ def _handle_verify(args: argparse.Namespace, *, as_json: bool) -> int:
             ok=False,
             as_json=as_json,
             error_code=REJECTED_INVALID_INPUT,
-            error_message=f"Manifesto não encontrado: {exc}",
+            error_message=format_operator_message(
+                "cli.verify.manifest_not_found", path=args.manifest
+            ),
         )
         return resolve_exit_code(exc)
     except json.JSONDecodeError as exc:
@@ -387,7 +395,11 @@ def _handle_verify(args: argparse.Namespace, *, as_json: bool) -> int:
             ok=False,
             as_json=as_json,
             error_code=REJECTED_INVALID_INPUT,
-            error_message=f"Manifesto JSON inválido: {exc}",
+            error_message=format_operator_message(
+                "cli.verify.manifest_invalid_json",
+                lineno=exc.lineno,
+                colno=exc.colno,
+            ),
         )
         return resolve_exit_code(exc)
     except Exception as exc:
@@ -405,10 +417,7 @@ def _handle_verify(args: argparse.Namespace, *, as_json: bool) -> int:
         ok=True,
         as_json=as_json,
         result={"manifest": str(args.manifest), "valid": True},
-        text_message=(
-            f"OK: manifesto Axelar validado ({args.manifest}): "
-            "50 validadores, votação quadrática, limiar 2/3, x/feepay wallet_limit=100."
-        ),
+        text_message=format_operator_message("cli.verify.ok", manifest=args.manifest),
     )
     return EXIT_CODE_OK
 
@@ -426,8 +435,8 @@ def _handle_status(
             command="status",
             ok=False,
             as_json=as_json,
-            error_code="CLI_USAGE_ERROR",
-            error_message="--contract é obrigatório para o subcomando status.",
+            error_code=CLI_USAGE_ERROR,
+            error_message=format_operator_message("cli.status.missing_contract"),
         )
         return EXIT_CODE_USAGE
     if args.timeout_seconds <= 0:
@@ -436,12 +445,12 @@ def _handle_status(
             ok=False,
             as_json=as_json,
             error_code=REJECTED_INVALID_INPUT,
-            error_message="timeout_seconds deve ser > 0.",
+            error_message=format_operator_message("cli.status.invalid_timeout"),
         )
         return resolve_exit_code(REJECTED_INVALID_INPUT)
 
     logger.info(
-        "Consultando estado do contrato ReceiptAnchor (%s) em %s (chain_id=%s).",
+        OPERATOR_MESSAGES_PTBR["cli.status.querying_log"],
         args.contract,
         args.lcd_url,
         args.chain_id,
@@ -465,7 +474,11 @@ def _handle_status(
         if args.receipt_hash:
             result_data["receipt"] = client.query_receipt(args.receipt_hash)
     except RelayerRejectionError as exc:
-        logger.error("Falha ao consultar ReceiptAnchor (%s): %s", exc.reason_code, exc.detail)
+        logger.error(
+            OPERATOR_MESSAGES_PTBR["cli.status.query_failed_log"],
+            exc.reason_code,
+            exc.detail,
+        )
         _emit_cli_output(
             command="status",
             ok=False,
@@ -475,7 +488,7 @@ def _handle_status(
         )
         return resolve_exit_code(exc)
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
-        logger.error("Resposta inválida ao consultar ReceiptAnchor: %s", exc)
+        logger.error(OPERATOR_MESSAGES_PTBR["cli.status.invalid_response_log"], exc)
         _emit_cli_output(
             command="status",
             ok=False,
@@ -485,7 +498,7 @@ def _handle_status(
         )
         return resolve_exit_code(exc)
     except Exception as exc:
-        logger.error("Erro de transporte ao consultar ReceiptAnchor: %s", exc)
+        logger.error(OPERATOR_MESSAGES_PTBR["cli.status.transport_error_log"], exc)
         _emit_cli_output(
             command="status",
             ok=False,
@@ -500,7 +513,9 @@ def _handle_status(
         ok=True,
         as_json=as_json,
         result=result_data,
-        text_message=f"OK: status ReceiptAnchor ({args.contract}): {anchor_state}",
+        text_message=format_operator_message(
+            "cli.status.ok", contract=args.contract, anchor_state=anchor_state
+        ),
     )
     return EXIT_CODE_OK
 
@@ -528,8 +543,10 @@ def _handle_relay(
             command="relay",
             ok=False,
             as_json=as_json,
-            error_code="CLI_USAGE_ERROR",
-            error_message=f"Argumentos obrigatórios ausentes para relay: {', '.join(missing)}.",
+            error_code=CLI_USAGE_ERROR,
+            error_message=format_operator_message(
+                "cli.relay.missing_args", flags=", ".join(missing)
+            ),
         )
         return EXIT_CODE_USAGE
 
@@ -549,7 +566,7 @@ def _handle_relay(
             normalize_signature=not args.strict_low_s,
         )
     except ValueError as exc:
-        logger.error("Configuração inválida para relay: %s", exc)
+        logger.error(OPERATOR_MESSAGES_PTBR["cli.relay.invalid_config_log"], exc)
         _emit_cli_output(
             command="relay",
             ok=False,
@@ -569,7 +586,7 @@ def _handle_relay(
             signature=args.signature,
         )
     except Exception as exc:
-        logger.error("Exceção ao ancorar recibo %s: %s", args.receipt_hash, exc)
+        logger.error(OPERATOR_MESSAGES_PTBR["cli.relay.exception_log"], args.receipt_hash, exc)
         code = (
             exc.reason_code
             if isinstance(exc, RelayerRejectionError)
@@ -602,12 +619,14 @@ def _handle_relay(
             ok=True,
             as_json=as_json,
             result=result_payload,
-            text_message=f"OK: recibo {args.receipt_hash} ancorado na Juno ({args.chain_id}).",
+            text_message=format_operator_message(
+                "cli.relay.ok", receipt_hash=args.receipt_hash, chain_id=args.chain_id
+            ),
         )
         return EXIT_CODE_OK
 
     reason_code = relayer.last_rejection_code or REJECTED_RPC_UNAVAILABLE
-    error_detail = relayer.last_error_detail or "Falha ao ancorar recibo na Juno."
+    error_detail = relayer.last_error_detail or format_operator_message("cli.relay.anchor_failed")
     _emit_cli_output(
         command="relay",
         ok=False,
@@ -636,8 +655,8 @@ def run_cli(
                 command="cli",
                 ok=False,
                 as_json=True,
-                error_code="CLI_USAGE_ERROR",
-                error_message="Subcomando obrigatório: utilize relay, status ou verify.",
+                error_code=CLI_USAGE_ERROR,
+                error_message=format_operator_message("cli.usage.missing_subcommand"),
             )
         else:
             parser.print_help(sys.stderr)
@@ -650,8 +669,8 @@ def run_cli(
             command=detected_command,
             ok=False,
             as_json=as_json,
-            error_code="CLI_USAGE_ERROR",
-            error_message=str(exc),
+            error_code=CLI_USAGE_ERROR,
+            error_message=localize_cli_usage_error(str(exc)),
         )
         return EXIT_CODE_USAGE
     except SystemExit as exc:
@@ -678,6 +697,16 @@ def run_cli(
             logger=logger,
         )
 
+    if as_json:
+        _emit_cli_output(
+            command="cli",
+            ok=False,
+            as_json=True,
+            error_code=CLI_USAGE_ERROR,
+            error_message=format_operator_message("cli.usage.missing_subcommand"),
+        )
+    else:
+        parser.print_help(sys.stderr)
     return EXIT_CODE_USAGE
 
 
