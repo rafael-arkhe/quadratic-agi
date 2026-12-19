@@ -371,25 +371,6 @@ dependencies = [
 [[package]]
 name = "arkhe-evidence-client"
 version = "0.1.0"
-dependencies = [
- "arkhe-evidence-verify",
- "blake3",
- "ed25519-dalek",
- "fips204",
- "hex",
- "rand 0.8.8",
- "rcgen",
- "rustls",
- "rustls-pemfile 2.2.0",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "arkhe-evidence-client"
-version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=eb28094f857796bd02a7e7f311a38f8458cebcee#eb28094f857796bd02a7e7f311a38f8458cebcee"
 dependencies = [
  "arkhe-evidence-verify",
@@ -412,7 +393,7 @@ dependencies = [
 name = "arkhe-evidence-service"
 version = "0.1.0"
 dependencies = [
- "arkhe-evidence-client 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=eb28094f857796bd02a7e7f311a38f8458cebcee)",
+ "arkhe-evidence-client",
  "arkhe-observability",
  "blake3",
  "ed25519-dalek",
@@ -3548,7 +3529,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-crypto",
- "arkhe-evidence-client 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=eb28094f857796bd02a7e7f311a38f8458cebcee)",
+ "arkhe-evidence-client",
  "arkhe-evidence-service",
  "arkhe-federation-proto 0.1.0 (git+https://github.com/rafael-arkhe/arkhe-chain?rev=ac3b2182ba3613bba5c52fe0fca338b3b6ec38bf)",
  "arkhe-governance",
