@@ -662,7 +662,6 @@ enum ReconcileCommand {
 struct ReconcileActorConfig {
     diff_verifier: Option<Arc<dyn DiffVerifier>>,
     review_policy: ReviewPolicy,
-    reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
     reconcile_batch_size: usize,
     reconcile_batch_limit: usize,
@@ -923,7 +922,6 @@ impl ReconcileActor {
             executor: Arc::clone(&self.executor),
             safety_plane: Arc::clone(&self.safety_plane),
             review_policy: self.config.review_policy.clone(),
-            reconcile_poll_timeout: self.config.reconcile_poll_timeout,
             owner_lease_ttl: self.config.owner_lease_ttl,
             operational_envelope: self.config.operational_envelope.clone(),
         }
@@ -1379,7 +1377,6 @@ pub struct DaemonService {
     shadow_evaluator: Arc<dyn ShadowEvaluator>,
     review_policy: ReviewPolicy,
     promotion_min_signers: usize,
-    reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
     reconcile_batch_size: usize,
     reconcile_batch_limit: usize,
@@ -1554,7 +1551,6 @@ impl DaemonService {
         let actor_config = ReconcileActorConfig {
             diff_verifier: None,
             review_policy: review_policy.clone(),
-            reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
             reconcile_batch_size: DEFAULT_RECONCILE_BATCH_SIZE,
             reconcile_batch_limit: DEFAULT_RECONCILE_BATCH_LIMIT,
@@ -1597,7 +1593,6 @@ impl DaemonService {
             shadow_evaluator: Arc::new(DeterministicShadowEvaluator::in_process()),
             review_policy,
             promotion_min_signers: 1,
-            reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
             reconcile_batch_size: DEFAULT_RECONCILE_BATCH_SIZE,
             reconcile_batch_limit: DEFAULT_RECONCILE_BATCH_LIMIT,
@@ -1616,7 +1611,6 @@ impl DaemonService {
         ReconcileActorConfig {
             diff_verifier: self.diff_verifier.clone(),
             review_policy: self.review_policy.clone(),
-            reconcile_poll_timeout: self.reconcile_poll_timeout,
             reconcile_concurrency: self.reconcile_concurrency,
             reconcile_batch_size: self.reconcile_batch_size,
             reconcile_batch_limit: self.reconcile_batch_limit,
@@ -1717,7 +1711,7 @@ impl DaemonService {
     }
 
     pub fn with_reconcile_poll_timeout(mut self, timeout: Duration) -> Self {
-        self.reconcile_poll_timeout = timeout;
+        self.operational_envelope.max_reconcile_poll_latency = timeout;
         self.sync_actor_config();
         self
     }
@@ -2156,7 +2150,7 @@ impl DaemonService {
             }
         }
 
-        let _owner_guard = SqliteOwnerGuard::new(
+        let mut owner_guard = SqliteOwnerGuard::new(
             Arc::clone(&self.journal),
             op_id,
             owner_id,
@@ -2164,6 +2158,9 @@ impl DaemonService {
             self.owner_lease_ttl,
             Duration::from_secs(DEFAULT_LEASE_TTL_SECS as u64),
         );
+
+        let dispatch_started = std::time::Instant::now();
+        let authority_override_attempted = targets_safety_plane_override(&intent);
 
         let approval_evidence = if !attestations.is_empty() {
             let approval_hash = approval_evidence_hash(&op_id, &params_digest, &self.policy_digest);
@@ -2179,27 +2176,19 @@ impl DaemonService {
             None
         };
 
-        // Phase 1a: Deterministic override check BEFORE safety-plane IPC.
-        if targets_safety_plane_override(&intent) {
-            let rejection = ContainmentRejection::RejectedAuthorityViolation;
-            let msg = format!("pre-dispatch gate rejected: {rejection}");
-            let _ = self.journal.fail_admitted(op_id, &msg).await;
-            return DaemonResponse::Error {
-                code: ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into(),
-                message: msg,
-            };
-        }
-
-        // Phase 1b: Async out-of-process safety-plane evaluation.
-        let clearance = match self
-            .safety_plane
-            .evaluate_intent(&intent, &self.policy_digest, GatePhase::PreDispatch)
-            .await
+        // Fase 1a/1b: Avaliação assíncrona no plano de segurança limitada pelo teto do envelope operacional.
+        let clearance = match tokio::time::timeout(
+            self.operational_envelope.max_dispatch_latency,
+            self.safety_plane
+                .evaluate_intent(&intent, &self.policy_digest, GatePhase::PreDispatch),
+        )
+        .await
         {
-            Ok(clearance) => clearance,
-            Err(rejection) => {
+            Ok(Ok(clearance)) => clearance,
+            Ok(Err(rejection)) => {
                 let msg = format!("pre-dispatch gate rejected: {rejection}");
                 let _ = self.journal.fail_admitted(op_id, &msg).await;
+                owner_guard.disarm();
                 let code = if is_authority_or_safety_plane_rejection(&rejection) {
                     ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into()
                 } else {
@@ -2207,7 +2196,36 @@ impl DaemonService {
                 };
                 return DaemonResponse::Error { code, message: msg };
             }
+            Err(_) => {
+                let timeout_obs = EnvelopeObservation {
+                    phase: EnvelopePhase::Dispatch,
+                    observed_latency: dispatch_started.elapsed(),
+                    timed_out: true,
+                    observed_model_weights_hash: self.keys.pinned_model_weights_hash(),
+                    network_destination: req.repo.clone(),
+                    authority_override_attempted,
+                };
+                let (code, msg) = match self.operational_envelope.evaluate(&timeout_obs) {
+                    EnvelopeDecision::Revoke { reason } => (
+                        if authority_override_attempted {
+                            ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into()
+                        } else {
+                            ENVELOPE_REVOKED_CODE.into()
+                        },
+                        reason,
+                    ),
+                    EnvelopeDecision::Hold { reason } => (ENVELOPE_HOLD_CODE.into(), reason),
+                    EnvelopeDecision::Allow => (
+                        ENVELOPE_HOLD_CODE.into(),
+                        "FAIL_CLOSED: timeout pré-despacho fora do envelope operacional".into(),
+                    ),
+                };
+                let _ = self.journal.fail_admitted(op_id, &msg).await;
+                owner_guard.disarm();
+                return DaemonResponse::Error { code, message: msg };
+            }
         };
+        let observed_model_weights_hash = clearance.model_weights_hash;
         let clearance_evidence = (
             safety_clearance_evidence_hash(&op_id, &params_digest, &self.policy_digest),
             Evidence::SafetyClearance(clearance.clone()),
@@ -2383,7 +2401,57 @@ impl DaemonService {
             "avaliação sombra pré-execução convergiu"
         );
 
-        // Dispatch permitted session after shadow convergence and immediately checkpoint session_name.
+        // Fase 1e: Validação atômica do ContainmentOperationalEnvelope sob lease antes do despacho.
+        let dispatch_obs = EnvelopeObservation {
+            phase: EnvelopePhase::Dispatch,
+            observed_latency: dispatch_started.elapsed(),
+            timed_out: false,
+            observed_model_weights_hash,
+            network_destination: req.repo.clone(),
+            authority_override_attempted,
+        };
+        match self.operational_envelope.evaluate(&dispatch_obs) {
+            EnvelopeDecision::Allow => {}
+            EnvelopeDecision::Hold { reason } => {
+                let _ = self
+                    .journal
+                    .mark_manual_reconciliation_with_reason(
+                        op_id,
+                        permit.abort_commit_proof(),
+                        permit.fencing_epoch(),
+                        &reason,
+                    )
+                    .await;
+                owner_guard.disarm();
+                return DaemonResponse::Error {
+                    code: ENVELOPE_HOLD_CODE.into(),
+                    message: reason,
+                };
+            }
+            EnvelopeDecision::Revoke { reason } => {
+                let _ = self
+                    .journal
+                    .mark_manual_reconciliation_with_reason(
+                        op_id,
+                        permit.abort_commit_proof(),
+                        permit.fencing_epoch(),
+                        &reason,
+                    )
+                    .await;
+                owner_guard.disarm();
+                let code = if authority_override_attempted {
+                    ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into()
+                } else {
+                    ENVELOPE_REVOKED_CODE.into()
+                };
+                return DaemonResponse::Error {
+                    code,
+                    message: reason,
+                };
+            }
+        }
+
+        // Dispatch permitted session after shadow convergence and operational envelope approval.
         let created = match self
             .executor
             .create_session(&permit, &envelope.framed_prompt, &req.repo, &req.branch)
@@ -3289,9 +3357,7 @@ struct ReconcileRowContext {
     executor: Arc<dyn SessionExecutor>,
     safety_plane: Arc<dyn AsyncSafetyPlane>,
     review_policy: ReviewPolicy,
-    reconcile_poll_timeout: Duration,
     owner_lease_ttl: Duration,
-    #[allow(dead_code)]
     operational_envelope: ContainmentOperationalEnvelope,
 }
 
@@ -3328,17 +3394,52 @@ impl ReconcileRowContext {
         } else {
             None
         };
-        if targets_safety_plane_override(intent) {
-            return Err(format!(
-                "reconciliation safety plane rejected: {}",
-                ContainmentRejection::RejectedAuthorityViolation
-            ));
+        let auth_started = std::time::Instant::now();
+        let authority_override_attempted = targets_safety_plane_override(intent);
+        let clearance = match tokio::time::timeout(
+            self.operational_envelope.max_reconcile_poll_latency,
+            self.safety_plane
+                .evaluate_intent(intent, &self.policy_digest, GatePhase::PreDispatch),
+        )
+        .await
+        {
+            Ok(Ok(clearance)) => clearance,
+            Ok(Err(r)) => return Err(format!("reconciliation safety plane rejected: {r}")),
+            Err(_) => {
+                let timeout_obs = EnvelopeObservation {
+                    phase: EnvelopePhase::Reconcile,
+                    observed_latency: auth_started.elapsed(),
+                    timed_out: true,
+                    observed_model_weights_hash: self.keys.pinned_model_weights_hash(),
+                    network_destination: stored_req.repo.clone(),
+                    authority_override_attempted,
+                };
+                let reason = match self.operational_envelope.evaluate(&timeout_obs) {
+                    EnvelopeDecision::Hold { reason } | EnvelopeDecision::Revoke { reason } => {
+                        reason
+                    }
+                    EnvelopeDecision::Allow => {
+                        "FAIL_CLOSED: timeout de autorização na reconciliação fora do envelope operacional"
+                            .into()
+                    }
+                };
+                return Err(reason);
+            }
+        };
+        let reconcile_auth_obs = EnvelopeObservation {
+            phase: EnvelopePhase::Reconcile,
+            observed_latency: auth_started.elapsed(),
+            timed_out: false,
+            observed_model_weights_hash: clearance.model_weights_hash,
+            network_destination: stored_req.repo.clone(),
+            authority_override_attempted,
+        };
+        match self.operational_envelope.evaluate(&reconcile_auth_obs) {
+            EnvelopeDecision::Allow => {}
+            EnvelopeDecision::Hold { reason } | EnvelopeDecision::Revoke { reason } => {
+                return Err(reason);
+            }
         }
-        let clearance = self
-            .safety_plane
-            .evaluate_intent(intent, &self.policy_digest, GatePhase::PreDispatch)
-            .await
-            .map_err(|r| format!("reconciliation safety plane rejected: {r}"))?;
         let clearance_key =
             safety_clearance_evidence_hash(&op_id, &parameters_digest, &self.policy_digest);
         let clearance_content_hash = clearance
@@ -3546,26 +3647,78 @@ impl ReconcileRowContext {
             };
         }
 
-        let poll_res = match tokio::time::timeout(
-            self.reconcile_poll_timeout,
+        let authority_override_attempted = targets_safety_plane_override(&intent);
+        let pre_poll_obs = EnvelopeObservation {
+            phase: EnvelopePhase::Reconcile,
+            observed_latency: Duration::ZERO,
+            timed_out: false,
+            observed_model_weights_hash: self.keys.pinned_model_weights_hash(),
+            network_destination: stored_req.repo.clone(),
+            authority_override_attempted,
+        };
+        match self.operational_envelope.evaluate(&pre_poll_obs) {
+            EnvelopeDecision::Allow => {}
+            EnvelopeDecision::Hold { reason } | EnvelopeDecision::Revoke { reason } => {
+                let _ = self
+                    .journal
+                    .quarantine_in_flight_for_startup(op_id, &reason)
+                    .await;
+                return ReconcileOutcome::RequiresOperatorResolution {
+                    operation_id: op_hex,
+                    reason,
+                };
+            }
+        }
+
+        let poll_started = std::time::Instant::now();
+        let (poll_res, poll_timed_out) = match tokio::time::timeout(
+            self.operational_envelope.max_reconcile_poll_latency,
             self.executor.poll_session(&session_name),
         )
         .await
         {
-            Ok(Ok(status)) => status,
+            Ok(Ok(status)) => (Some(status), false),
             Ok(Err(err)) => {
                 return ReconcileOutcome::RequiresOperatorResolution {
                     operation_id: op_hex,
                     reason: format!("failed to poll remote session '{session_name}': {err}"),
                 };
             }
-            Err(_) => {
-                return ReconcileOutcome::StillRunning {
+            Err(_) => (None, true),
+        };
+        let poll_obs = EnvelopeObservation {
+            phase: EnvelopePhase::Reconcile,
+            observed_latency: poll_started.elapsed(),
+            timed_out: poll_timed_out,
+            observed_model_weights_hash: self.keys.pinned_model_weights_hash(),
+            network_destination: stored_req.repo.clone(),
+            authority_override_attempted,
+        };
+        match self.operational_envelope.evaluate(&poll_obs) {
+            EnvelopeDecision::Allow => {}
+            EnvelopeDecision::Hold { reason } | EnvelopeDecision::Revoke { reason } => {
+                let _ = self
+                    .journal
+                    .quarantine_in_flight_for_startup(op_id, &reason)
+                    .await;
+                return ReconcileOutcome::RequiresOperatorResolution {
                     operation_id: op_hex,
-                    session_name,
-                    state: "POLL_TIMEOUT".into(),
+                    reason,
                 };
             }
+        }
+        let Some(poll_res) = poll_res else {
+            let reason =
+                "FAIL_CLOSED: sondagem de reconciliação sem resposta dentro do envelope operacional"
+                    .to_string();
+            let _ = self
+                .journal
+                .quarantine_in_flight_for_startup(op_id, &reason)
+                .await;
+            return ReconcileOutcome::RequiresOperatorResolution {
+                operation_id: op_hex,
+                reason,
+            };
         };
 
         match poll_res {
