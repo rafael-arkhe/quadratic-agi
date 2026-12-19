@@ -48,11 +48,11 @@ from agi_core.copilot.schemas import (
     ProposalOutcome,
     SafetyDecision,
     decode_reason_label,
-    keccak256,
     keccak256_hex,
     normalize_address,
     normalize_bytes32,
 )
+from agi_core.receipt_kernel import keccak256
 
 DEFAULT_ABI_DIR = Path(__file__).resolve().parent.parent / "abi"
 DEFAULT_ABI_PATH = DEFAULT_ABI_DIR / "AgiN1GateFacade.json"
