@@ -1461,7 +1461,7 @@ impl DaemonService {
         let trust_root_ok = self.keys.get(JULES_MODULE_ID).is_some()
             && self.keys.has_role(SignerRole::SafetyPlane)
             && self.keys.pinned_model_weights_hash() != ContentHash::ZERO;
-        let registry = arkhe_health::HealthRegistry::new("arkhe-jules-daemon")
+        let mut registry = arkhe_health::HealthRegistry::new("arkhe-jules-daemon")
             .with_check(arkhe_health::SyncHealthCheck::new(
                 "trust_root",
                 move || trust_root_ok,
@@ -1472,6 +1472,13 @@ impl DaemonService {
                 "daemon_loop",
                 Arc::clone(&self.heartbeat),
             ));
+        if let Some(q) = &self.l10_quarantine {
+            let audit_sink_healthy = q.audit_sink_healthy();
+            registry = registry.with_check(arkhe_health::SyncHealthCheck::new(
+                "l10_audit_sink",
+                move || audit_sink_healthy,
+            ));
+        }
         arkhe_health::ipc::HealthIpcResponse::from_report(registry.readiness().await)
     }
 
@@ -1524,9 +1531,13 @@ impl DaemonService {
         match self.pending_reconciliation_count().await {
             Ok(pending_reconciliation_count) => {
                 let shutting_down = self.is_shutting_down();
+                let l10_audit_sink_healthy = self
+                    .l10_quarantine
+                    .as_ref()
+                    .is_none_or(|q| q.audit_sink_healthy());
                 let health = self.health_response().await;
                 DaemonResponse::Health(HealthStatus {
-                    ready: !shutting_down && health.ready,
+                    ready: !shutting_down && health.ready && l10_audit_sink_healthy,
                     shutting_down,
                     journal_mode: self.journal_mode.clone(),
                     trust_root_digest: self.trust_root_digest,

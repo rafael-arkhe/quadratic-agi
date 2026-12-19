@@ -298,13 +298,23 @@ impl L10QuarantineGuard {
             let order_id = order.order_id.clone();
             let reason = order.reason.clone();
             drop(guard);
-            let _ = self.record_dispatch_audit(
+            if let Err(err) = self.record_dispatch_audit(
                 &format!("{stage}_rejected_quarantined"),
                 correlation_id,
                 intent_digest,
                 "FAIL_CLOSED: NETWORK_QUARANTINED",
                 &format!("order_id={order_id} reason={reason}"),
-            );
+            ) {
+                self.audit_sink_healthy.store(false, Ordering::SeqCst);
+                tracing::error!(
+                    stage,
+                    correlation_id,
+                    order_id = %order_id,
+                    audit_path = %self.audit_path.display(),
+                    error = %err,
+                    "falha no sink NDJSON de auditoria L10 durante recusa sob quarentena; mantendo bloqueio fail-closed"
+                );
+            }
             return Err(L10BlockError::NetworkQuarantined { order_id, reason });
         }
         Ok(())
@@ -312,6 +322,34 @@ impl L10QuarantineGuard {
 
     /// Registra um evento correlacionado assinado e encadeado em NDJSON durável (`sync_data`).
     pub fn record_dispatch_audit(
+        &self,
+        stage: &str,
+        correlation_id: &str,
+        intent_digest: &[u8],
+        error_code: &str,
+        detail: &str,
+    ) -> Result<CorrelatedAuditRecord, L10BlockError> {
+        let result = self.record_dispatch_audit_inner(
+            stage,
+            correlation_id,
+            intent_digest,
+            error_code,
+            detail,
+        );
+        if let Err(ref err) = result {
+            self.audit_sink_healthy.store(false, Ordering::SeqCst);
+            tracing::error!(
+                stage,
+                correlation_id,
+                audit_path = %self.audit_path.display(),
+                error = %err,
+                "falha ao persistir registro correlacionado no sink NDJSON L10; marcando sink como degradado"
+            );
+        }
+        result
+    }
+
+    fn record_dispatch_audit_inner(
         &self,
         stage: &str,
         correlation_id: &str,

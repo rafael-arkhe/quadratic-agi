@@ -6178,3 +6178,156 @@ async fn jules_daemon_reconcile_caps_batch_size() {
         executor.max_in_flight()
     );
 }
+
+#[tokio::test]
+async fn evidence_store_enforces_sqlite_synchronous_full() {
+    let db_path = std::env::temp_dir().join(format!(
+        "arkhe-jules-evidence-sync-full-{}-{}.db",
+        std::process::id(),
+        Timestamp::now().0
+    ));
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+
+    let store = arkhe_jules_journal::ContentAddressedEvidenceStore::open(&db_path).unwrap();
+    // SQLite PRAGMA synchronous = FULL corresponde ao valor numérico 2.
+    assert_eq!(
+        store.synchronous_mode().unwrap(),
+        2,
+        "ContentAddressedEvidenceStore deve configurar PRAGMA synchronous = FULL (2)"
+    );
+
+    let key = ContentHash::hash(b"sync-full-key");
+    let receipt = store.put_raw(key, b"sync-full-payload").unwrap();
+    assert_eq!(receipt.lookup_key, key);
+    drop(store);
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+}
+
+#[tokio::test]
+async fn health_reports_degraded_when_l10_audit_sink_fails() {
+    let env = TestEnv::new("health-l10-audit-sink-fails");
+    let audit_dir = std::env::temp_dir().join(format!(
+        "arkhe-jules-l10-health-{}-{}",
+        std::process::id(),
+        Timestamp::now().0
+    ));
+    let _ = std::fs::remove_dir_all(&audit_dir);
+    std::fs::create_dir_all(&audit_dir).unwrap();
+    let audit_path = audit_dir.join("correlated_audit.ndjson");
+
+    let daemon_l10_key = SigningKey::from_bytes(&[71u8; 32]);
+    let hub_key = SigningKey::from_bytes(&[72u8; 32]);
+    let l10_guard = Arc::new(
+        arkhe_jules_daemon::L10QuarantineGuard::try_new(
+            "daemon-health-l10".into(),
+            "sa-east-1".into(),
+            daemon_l10_key,
+            vec![hub_key.verifying_key()],
+            audit_path.clone(),
+        )
+        .unwrap(),
+    );
+
+    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
+    let service = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        journal,
+        env.worker_kms.clone(),
+        env.executor.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(env.diff_verifier.clone())
+    .with_l10_quarantine(Arc::clone(&l10_guard));
+
+    // 1. Antes de qualquer falha no sink NDJSON, o daemon e o componente l10_audit_sink estão prontos.
+    assert!(l10_guard.audit_sink_healthy());
+    match service.handle_health().await {
+        DaemonResponse::Health(ref h) => {
+            assert!(h.ready, "daemon deve estar pronto com sink L10 saudável");
+            assert!(h.health.ready);
+            assert_eq!(
+                h.health.components.get("l10_audit_sink"),
+                Some(&arkhe_health::ComponentStatus::Ready)
+            );
+        }
+        other => panic!("esperado DaemonResponse::Health, recebido {other:?}"),
+    }
+
+    // 2. Aplica ordem de quarentena L10 assinada por chave confiável.
+    let now_unix = Timestamp::now().0;
+    let mut order = arkhe_federation_proto::NetworkQuarantineOrder {
+        protocol_version: arkhe_federation_proto::PROTOCOL_VERSION.to_string(),
+        order_id: "quarantine-health-test-1".into(),
+        issuer_hub_id: "hub-root".into(),
+        region_id: "sa-east-1".into(),
+        reason: "teste de falha no sink NDJSON".into(),
+        coherence_score_e6: 960_000,
+        threshold_e6: 850_000,
+        issued_at_unix: now_unix,
+        expires_at_unix: now_unix + 3_600,
+        ..Default::default()
+    };
+    arkhe_federation_proto::sign_quarantine_order(&mut order, &hub_key);
+    l10_guard.apply_quarantine_order(order).unwrap();
+    assert!(l10_guard.is_quarantined());
+    assert!(l10_guard.audit_sink_healthy());
+
+    // 3. Induz falha determinística de I/O no sink NDJSON (substituindo arquivo por diretório -> EISDIR).
+    std::fs::remove_file(&audit_path).unwrap();
+    std::fs::create_dir(&audit_path).unwrap();
+
+    // 4. Despacho sob quarentena deve manter contrato de recusa `network_quarantined`
+    //    e marcar o sink de auditoria como não saudável.
+    let approval = env.sign_approval(
+        "owner/repo",
+        "main",
+        "tentativa sob quarentena com sink quebrado",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let resp = service
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: "tentativa sob quarentena com sink quebrado".into(),
+            idempotency_key: Some("l10-broken-sink-1".into()),
+            approvals: vec![approval],
+        })
+        .await;
+    assert!(
+        matches!(resp, DaemonResponse::Error { ref code, .. } if code == "network_quarantined"),
+        "recusa sob quarentena L10 deve preservar código network_quarantined mesmo com falha no sink, recebido {resp:?}"
+    );
+    assert!(
+        !l10_guard.audit_sink_healthy(),
+        "audit_sink_healthy deve ser false após falha de I/O em record_dispatch_audit"
+    );
+
+    // 5. handle_health deve refletir a degradação do sink NDJSON L10 (ready = false).
+    match service.handle_health().await {
+        DaemonResponse::Health(ref h) => {
+            assert!(
+                !h.ready,
+                "daemon deve reportar ready=false quando o sink NDJSON L10 falha"
+            );
+            assert!(!h.health.ready);
+            assert_eq!(h.health.status, arkhe_health::ComponentStatus::Unavailable);
+            assert_eq!(
+                h.health.components.get("l10_audit_sink"),
+                Some(&arkhe_health::ComponentStatus::Unavailable)
+            );
+        }
+        other => panic!("esperado DaemonResponse::Health, recebido {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&audit_dir);
+}
