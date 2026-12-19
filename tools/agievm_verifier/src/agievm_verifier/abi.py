@@ -597,7 +597,7 @@ class ActionReceiptAnchoredEvent:
 
 @dataclass(frozen=True)
 class ActionReceiptV2AnchoredEvent:
-    """Espelho canônico do evento V2 `ActionGate.ActionReceiptV2Anchored` (18 parâmetros)."""
+    """Espelho canônico do evento V2 `ActionGate.ActionReceiptV2Anchored` (21 parâmetros)."""
 
     receipt_hash: bytes
     proposal_hash: bytes
@@ -615,6 +615,9 @@ class ActionReceiptV2AnchoredEvent:
     skill_hash: bytes
     proof_scheme_id: bytes
     proof_digest: bytes
+    plan_id: bytes = b"\x00" * 32
+    step_index: int = 0
+    parent_receipt_hash: bytes = b"\x00" * 32
     constitutional_root: bytes = b"\x00" * 32
     quorum_digest: bytes = b"\x00" * 32
     emitter: str | None = None
@@ -848,10 +851,17 @@ def compute_receipt_hash_v2(
     proof_digest: bytes | str = b"\x00" * 32,
     constitutional_root: bytes | str = b"\x00" * 32,
     quorum_digest: bytes | str = b"\x00" * 32,
+    action_scope: bytes | str = b"\x00" * 32,
+    plan_id: bytes | str = b"\x00" * 32,
+    step_index: int = 0,
+    parent_receipt_hash: bytes | str = b"\x00" * 32,
 ) -> bytes:
-    """Calcula `receiptHash` V2 canônico (15 ou 17 campos com Seam S6) idêntico a `ActionGate._computeReceiptHashV2`."""
+    """Calcula `receiptHash` V2 canônico (com Seam S6 e HTN opcionais) idêntico a `ActionGate._computeReceiptHashV2`."""
     s6_root = encode_bytes32(constitutional_root)
     s6_quorum = encode_bytes32(quorum_digest)
+    scope_b32 = encode_bytes32(action_scope)
+    plan_b32 = encode_bytes32(plan_id)
+    parent_b32 = encode_bytes32(parent_receipt_hash)
     zero32 = b"\x00" * 32
     payload = (
         encode_bytes32(proposal_hash)
@@ -872,6 +882,9 @@ def compute_receipt_hash_v2(
     )
     if s6_root != zero32 or s6_quorum != zero32:
         payload += s6_root + s6_quorum
+    if scope_b32 != zero32 or plan_b32 != zero32 or step_index != 0 or parent_b32 != zero32:
+        htn_digest = keccak256(scope_b32 + plan_b32 + encode_uint256(step_index) + parent_b32)
+        payload += htn_digest
     return keccak256(payload)
 
 
@@ -1121,9 +1134,9 @@ def decode_action_receipt_anchored_log(log: dict[str, Any]) -> ActionReceiptAnch
 def encode_action_receipt_v2_anchored_log(
     event: ActionReceiptV2AnchoredEvent, emitter: str
 ) -> dict[str, Any]:
-    """Constrói um log JSON-RPC canônico correspondente a `ActionReceiptV2Anchored` (18 parâmetros)."""
+    """Constrói um log JSON-RPC canônico correspondente a `ActionReceiptV2Anchored` (21 parâmetros)."""
     dapp_tail = encode_string_tail(event.dapp_name)
-    # 15 palavras no cabeçalho (15 * 32 = 480 bytes); campo 8 (`dappName`) é dinâmico.
+    # 18 palavras no cabeçalho (18 * 32 = 576 bytes); campo 8 (`dappName`) é dinâmico.
     data = (
         encode_uint256(event.nonce)
         + encode_bytes32(event.chat_seed)
@@ -1133,11 +1146,14 @@ def encode_action_receipt_v2_anchored_log(
         + encode_bytes32(event.signature_scheme)
         + encode_uint256(event.capability_flags)
         + encode_uint256(int(event.action_type))
-        + encode_uint256(480)
+        + encode_uint256(576)
         + encode_bytes32(event.skill_id)
         + encode_bytes32(event.skill_hash)
         + encode_bytes32(event.proof_scheme_id)
         + encode_bytes32(event.proof_digest)
+        + encode_bytes32(event.plan_id)
+        + encode_uint256(event.step_index)
+        + encode_bytes32(event.parent_receipt_hash)
         + encode_bytes32(event.constitutional_root)
         + encode_bytes32(event.quorum_digest)
         + dapp_tail
@@ -1155,7 +1171,7 @@ def encode_action_receipt_v2_anchored_log(
 
 
 def decode_action_receipt_v2_anchored_log(log: dict[str, Any]) -> ActionReceiptV2AnchoredEvent:
-    """Decodifica um log JSON-RPC do evento V2 canônico `ActionReceiptV2Anchored` (15 palavras)."""
+    """Decodifica um log JSON-RPC do evento V2 canônico `ActionReceiptV2Anchored` (18 palavras)."""
     topics = log.get("topics")
     if not isinstance(topics, list) or len(topics) != 4:
         raise AbiDecodingError("Log ActionReceiptV2Anchored deve possuir exatamente 4 tópicos")
@@ -1168,9 +1184,9 @@ def decode_action_receipt_v2_anchored_log(log: dict[str, Any]) -> ActionReceiptV
     model_id = hex_to_bytes(topics[3], expected_len=32)
 
     data = hex_to_bytes(log.get("data", "0x"))
-    if len(data) < 480:
+    if len(data) < 576:
         raise AbiDecodingError(
-            f"Dados do evento ActionReceiptV2Anchored truncados: mínimo 480 bytes, obtido {len(data)}"
+            f"Dados do evento ActionReceiptV2Anchored truncados: mínimo 576 bytes, obtido {len(data)}"
         )
 
     nonce = decode_uint256(data, 0)
@@ -1184,17 +1200,20 @@ def decode_action_receipt_v2_anchored_log(log: dict[str, Any]) -> ActionReceiptV
     if action_type >= 256:
         raise AbiDecodingError(f"actionType uint8 fora dos limites: {action_type}")
     dapp_offset = decode_uint256(data, 256)
-    if dapp_offset != 480 or dapp_offset + 32 > len(data):
+    if dapp_offset != 576 or dapp_offset + 32 > len(data):
         raise AbiDecodingError(
             f"Offset ABI inválido para dappName em ActionReceiptV2Anchored: "
-            f"esperado 480 dentro de {len(data)} bytes, obtido {dapp_offset}"
+            f"esperado 576 dentro de {len(data)} bytes, obtido {dapp_offset}"
         )
     skill_id = decode_bytes32(data, 288)
     skill_hash = decode_bytes32(data, 320)
     proof_scheme_id = decode_bytes32(data, 352)
     proof_digest = decode_bytes32(data, 384)
-    constitutional_root = decode_bytes32(data, 416)
-    quorum_digest = decode_bytes32(data, 448)
+    plan_id = decode_bytes32(data, 416)
+    step_index = decode_uint256(data, 448)
+    parent_receipt_hash = decode_bytes32(data, 480)
+    constitutional_root = decode_bytes32(data, 512)
+    quorum_digest = decode_bytes32(data, 544)
     dapp_name = decode_string_at(data, dapp_offset)
 
     emitter = log.get("address")
@@ -1215,6 +1234,9 @@ def decode_action_receipt_v2_anchored_log(log: dict[str, Any]) -> ActionReceiptV
         skill_hash=skill_hash,
         proof_scheme_id=proof_scheme_id,
         proof_digest=proof_digest,
+        plan_id=plan_id,
+        step_index=step_index,
+        parent_receipt_hash=parent_receipt_hash,
         constitutional_root=constitutional_root,
         quorum_digest=quorum_digest,
         emitter=str(emitter).lower() if emitter is not None else None,
