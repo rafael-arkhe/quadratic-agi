@@ -355,7 +355,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-crypto",
- "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
+ "arkhe-mmr 0.2.0",
  "arkhe-verify-primitives",
  "blake3",
  "ed25519-dalek",
@@ -371,28 +371,9 @@ dependencies = [
 [[package]]
 name = "arkhe-evidence-client"
 version = "0.1.0"
-dependencies = [
- "arkhe-evidence-verify 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=d6685ce3cceba6e338a74e7529ef708ee28d0a0b)",
- "blake3",
- "ed25519-dalek",
- "fips204",
- "hex",
- "rand 0.8.8",
- "rcgen",
- "rustls",
- "rustls-pemfile 2.2.0",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "arkhe-evidence-client"
-version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2#59d36f55ace7d59dd1e8b7c7e788449ef437eab2"
 dependencies = [
- "arkhe-evidence-verify 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2)",
+ "arkhe-evidence-verify",
  "arkhe-pqc-core",
  "arkhe-safe-core",
  "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2)",
@@ -417,36 +398,9 @@ dependencies = [
 [[package]]
 name = "arkhe-evidence-service"
 version = "0.1.0"
-dependencies = [
- "arkhe-evidence-client 0.1.0",
- "arkhe-observability",
- "blake3",
- "ed25519-dalek",
- "fips204",
- "hex",
- "metrics",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
- "rcgen",
- "rustls",
- "rustls-pemfile 2.2.0",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 1.0.69",
- "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "arkhe-evidence-service"
-version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2#59d36f55ace7d59dd1e8b7c7e788449ef437eab2"
 dependencies = [
- "arkhe-evidence-client 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2)",
+ "arkhe-evidence-client",
  "arkhe-pqc-core",
  "arkhe-safe-core",
  "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2)",
@@ -477,24 +431,6 @@ dependencies = [
  "arkhe-mmr 0.3.0 (git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2)",
  "arkhe-pqc-core",
  "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2)",
- "blake3",
- "ed25519-dalek",
- "hex",
- "rustls",
- "rustls-pki-types",
- "serde",
- "subtle",
- "thiserror 1.0.69",
- "x509-cert 0.2.5",
-]
-
-[[package]]
-name = "arkhe-evidence-verify"
-version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=d6685ce3cceba6e338a74e7529ef708ee28d0a0b#d6685ce3cceba6e338a74e7529ef708ee28d0a0b"
-dependencies = [
- "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=d6685ce3cceba6e338a74e7529ef708ee28d0a0b)",
- "arkhe-pqc-core",
  "blake3",
  "ed25519-dalek",
  "hex",
@@ -759,7 +695,7 @@ name = "arkhe-jules-wormgraph"
 version = "0.1.0"
 dependencies = [
  "arkhe-jules-core",
- "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
+ "arkhe-mmr 0.2.0",
  "hex",
 ]
 
@@ -806,16 +742,6 @@ dependencies = [
 
 [[package]]
 name = "arkhe-mmr"
-version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=d6685ce3cceba6e338a74e7529ef708ee28d0a0b#d6685ce3cceba6e338a74e7529ef708ee28d0a0b"
-dependencies = [
- "blake3",
- "hex",
- "serde",
-]
-
-[[package]]
-name = "arkhe-mmr"
 version = "0.3.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc#19278761d4f84f319fc48601d936894675e31edc"
 dependencies = [
@@ -832,16 +758,6 @@ dependencies = [
  "blake3",
  "hex",
  "serde",
-]
-
-[[package]]
-name = "arkhe-observability"
-version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=9bec1318f54ec7c3583da385bb09c257c3e6e184#9bec1318f54ec7c3583da385bb09c257c3e6e184"
-dependencies = [
- "metrics",
- "metrics-exporter-prometheus",
- "subtle",
 ]
 
 [[package]]
@@ -2573,17 +2489,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "evmap"
-version = "11.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b8874945f036109c72242964c1174cf99434e30cfa45bf45fedc983f50046f8"
-dependencies = [
- "hashbag",
- "left-right",
- "smallvec",
-]
-
-[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2849,17 +2754,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "generator"
-version = "0.8.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f4c75492d92a9ef4d26223a3d35070a9a652e5ad0c8bec7af0fdea63797c344"
-dependencies = [
- "libc",
- "log",
- "windows-link 0.101.0",
-]
-
-[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3007,12 +2901,6 @@ checksum = "b0c35f58762feb77d74ebe43bdbc3210f09be9fe6742234d573bacc26ed92b67"
 dependencies = [
  "byteorder",
 ]
-
-[[package]]
-name = "hashbag"
-version = "0.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7040a10f52cba493ddb09926e15d10a9d8a28043708a405931fe4c6f19fac064"
 
 [[package]]
 name = "hashbrown"
@@ -3631,13 +3519,13 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-crypto",
- "arkhe-evidence-client 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2)",
- "arkhe-evidence-service 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=59d36f55ace7d59dd1e8b7c7e788449ef437eab2)",
+ "arkhe-evidence-client",
+ "arkhe-evidence-service",
  "arkhe-federation-proto 0.1.0 (git+https://github.com/rafael-arkhe/arkhe-chain?rev=ac3b2182ba3613bba5c52fe0fca338b3b6ec38bf)",
  "arkhe-governance",
  "arkhe-kernel",
  "arkhe-l10n",
- "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
+ "arkhe-mmr 0.2.0",
  "arkhe-rfc0002-attestation",
  "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
  "arkhe-verify",
@@ -3995,17 +3883,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "left-right"
-version = "0.11.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bc015ded5d9b3054dbbdb63332cdd6ee42352ccef19e911e25117490e2f48ee"
-dependencies = [
- "crossbeam-utils",
- "loom",
- "slab",
-]
-
-[[package]]
 name = "lexical"
 version = "7.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4155,19 +4032,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
-name = "loom"
-version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1611ddbf89dc6ae42cfbd51fc207836140130257646eab8d6d2fb16577db2d2"
-dependencies = [
- "cfg-if",
- "generator",
- "scoped-tls",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "lru-slab"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4238,48 +4102,6 @@ dependencies = [
  "log",
  "objc",
  "paste",
-]
-
-[[package]]
-name = "metrics"
-version = "0.24.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2"
-dependencies = [
- "portable-atomic",
- "rapidhash",
-]
-
-[[package]]
-name = "metrics-exporter-prometheus"
-version = "0.18.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1db0d8f1fc9e62caebd0319e11eaec5822b0186c171568f0480b46a0137f9108"
-dependencies = [
- "base64 0.22.1",
- "evmap",
- "indexmap 2.15.0",
- "metrics",
- "metrics-util",
- "quanta",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "metrics-util"
-version = "0.20.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96f8722f8562635f92f8ed992f26df0532266eb03d5202607c20c0d7e9745e13"
-dependencies = [
- "crossbeam-epoch",
- "crossbeam-utils",
- "hashbrown 0.16.1",
- "metrics",
- "quanta",
- "rand 0.9.5",
- "rand_xoshiro",
- "rapidhash",
- "sketches-ddsketch",
 ]
 
 [[package]]
@@ -5457,21 +5279,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "263a3f48f01e7309e857138bd47f785585b4a005e8e56c6d2824ce91195999c3"
 
 [[package]]
-name = "quanta"
-version = "0.12.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3ab5a9d756f0d97bdc89019bd2e4ea098cf9cde50ee7564dde6b81ccc8f06c7"
-dependencies = [
- "crossbeam-utils",
- "libc",
- "once_cell",
- "raw-cpuid",
- "wasi",
- "web-sys",
- "winapi",
-]
-
-[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5647,33 +5454,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "rand_xoshiro"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f703f4665700daf5512dcca5f43afa6af89f09db47fb56be587f80636bda2d41"
-dependencies = [
- "rand_core 0.9.5",
-]
-
-[[package]]
-name = "rapidhash"
-version = "4.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5da7e78a036ce858e8d55b7e7dc8ba3a88b78350fd2155d3591bbd966b58589e"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
-name = "raw-cpuid"
-version = "11.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "498cd0dc59d73224351ee52a95fee0f1a617a2eae0e7d9d720cc622c73a54186"
-dependencies = [
- "bitflags 2.13.2",
 ]
 
 [[package]]
@@ -6416,12 +6196,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scoped-tls"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
-
-[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6865,12 +6639,6 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
-
-[[package]]
-name = "sketches-ddsketch"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45f82fa313d625dd72aaa65ec0c9f8c95407add0510c1bef3c18ea7257ec34ce"
 
 [[package]]
 name = "slab"
@@ -8223,22 +7991,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
-name = "winapi"
-version = "0.3.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419"
-dependencies = [
- "winapi-i686-pc-windows-gnu",
- "winapi-x86_64-pc-windows-gnu",
-]
-
-[[package]]
-name = "winapi-i686-pc-windows-gnu"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
-
-[[package]]
 name = "winapi-util"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8246,12 +7998,6 @@ checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
  "windows-sys 0.48.0",
 ]
-
-[[package]]
-name = "winapi-x86_64-pc-windows-gnu"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "windows-core"
