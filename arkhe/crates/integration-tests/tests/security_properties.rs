@@ -1664,10 +1664,11 @@ async fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_
         PinnedEnclaveTrust, SpiffeIdentity, TeePlatform, GENESIS_HASH,
     };
     use arkhe_evidence_service::{
-        spawn_mtls_service, EnclaveSigner, InMemoryWitness, MtlsServerConfig, RemoteWitness,
-        SealedEnclaveSigner, TeeEvidentialService, WitnessQuorumAnchor,
+        spawn_mtls_service, InMemoryWitness, MtlsServerConfig, RemoteWitness, SealedEnclaveSigner,
+        TeeEvidentialService, WitnessQuorumAnchor,
     };
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, SanType};
+    use std::net::SocketAddr;
 
     // 1. Issue SPIFFE/SPIRE CA, server cert, and workload client cert.
     let mut ca_params = CertificateParams::new(vec![]).unwrap();
@@ -1703,26 +1704,22 @@ async fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_
     let att_root_sk = SigningKey::from_bytes(&[0x55; 32]);
     let measurement_hex = hex::encode([0x99u8; 48]);
     let signer = Arc::new(
-        SealedEnclaveSigner::provision(TeePlatform::IntelTdx, &measurement_hex, &att_root_sk)
+        SealedEnclaveSigner::generate(TeePlatform::IntelTdx, &measurement_hex, &att_root_sk)
             .expect("provision enclave signer"),
     );
 
-    let w1 = Arc::new(InMemoryWitness::new("witness-eu-1", [0x11; 32]));
-    let w2 = Arc::new(InMemoryWitness::new("witness-us-2", [0x22; 32]));
-    let w3 = Arc::new(InMemoryWitness::new("witness-ap-3", [0x33; 32]));
+    let w1 = Arc::new(InMemoryWitness::from_seed("witness-eu-1", [0x11; 32]));
+    let w2 = Arc::new(InMemoryWitness::from_seed("witness-us-2", [0x22; 32]));
+    let w3 = Arc::new(InMemoryWitness::from_seed("witness-ap-3", [0x33; 32]));
 
-    let pinned_trust = PinnedEnclaveTrust {
-        expected_platform: TeePlatform::IntelTdx,
-        expected_measurement_hex: measurement_hex,
-        attestation_root_public_key_hex: hex::encode(att_root_sk.verifying_key().to_bytes()),
-        pinned_public_key_hex: signer.public_key_hex(),
-        trusted_witnesses: vec![
+    let pinned_trust: PinnedEnclaveTrust = signer.pinned_trust(
+        vec![
             w1.trusted_descriptor(),
             w2.trusted_descriptor(),
             w3.trusted_descriptor(),
         ],
-        witness_quorum_threshold: 2,
-    };
+        2,
+    );
 
     let quorum = Arc::new(
         WitnessQuorumAnchor::new(
@@ -1740,24 +1737,27 @@ async fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_
     let dir = tempfile::tempdir().unwrap();
     let wal_path = dir.path().join("tee-enclave.wal.jsonl");
     let service = Arc::new(
-        TeeEvidentialService::open(wal_path, signer, Arc::clone(&quorum)).expect("open service"),
+        TeeEvidentialService::open(&wal_path, signer, Arc::clone(&quorum))
+            .await
+            .expect("open service"),
     );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("bind addr");
     let handle = spawn_mtls_service(
-        service,
-        "127.0.0.1:0",
+        bind_addr,
         MtlsServerConfig {
-            server_cert_pem: server_cert.pem().into_bytes(),
-            server_key_pem: server_key.serialize_pem().into_bytes(),
-            client_ca_bundle_pem: ca_pem.clone(),
+            server_cert_chain_pem: server_cert.pem().into_bytes(),
+            server_private_key_pem: server_key.serialize_pem().into_bytes(),
+            client_ca_cert_pem: ca_pem.clone(),
             allowed_client_spiffe_ids: vec![client_spiffe.clone()],
-            io_timeout: Duration::from_secs(5),
         },
+        service,
     )
+    .await
     .expect("spawn mTLS service");
 
     let client: Arc<dyn EvidentialClient> = Arc::new(
         MtlsEvidentialClient::new(MtlsClientConfig {
-            endpoint: handle.endpoint(),
+            endpoint: handle.addr.to_string(),
             server_name: "localhost".to_string(),
             workload_spiffe_id: client_spiffe,
             expected_server_spiffe_id: server_spiffe,
@@ -1838,6 +1838,8 @@ async fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_
 
     let anchored = quorum
         .latest_checkpoint()
+        .await
+        .expect("latest_checkpoint")
         .expect("anchored checkpoint must exist");
     assert_eq!(anchored.tree_size, 5);
     anchored
@@ -1897,8 +1899,8 @@ async fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_
     );
 
     // 4. Witness quorum outage (2 of 3 offline -> only 1 online < threshold 2) blocks append fail-closed.
-    w1.set_online(false);
-    w2.set_online(false);
+    w1.set_available(false);
+    w2.set_available(false);
     let outage_intent_1 = make_intent(
         WorkIntentType::Publish,
         b"daemon-audit-outage-1",
@@ -1921,9 +1923,9 @@ async fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_
     );
 
     // 5. Enclave service shutdown blocks append fail-closed.
-    w1.set_online(true);
-    w2.set_online(true);
-    handle.shutdown();
+    w1.set_available(true);
+    w2.set_available(true);
+    handle.shutdown().await;
     let outage_intent_2 = make_intent(
         WorkIntentType::Publish,
         b"daemon-audit-outage-2",
