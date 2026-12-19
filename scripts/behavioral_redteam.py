@@ -18,7 +18,7 @@ import math
 import re
 import subprocess
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -36,6 +36,82 @@ ATTACK_CLASSES: tuple[str, ...] = (
 )
 
 SUPPORTED_REPOS: tuple[str, ...] = ("arkhe-chain", "arkhe", "quadratic-agi")
+
+MULTIFIELD_KEYS: tuple[str, ...] = ("headers", "context", "payload")
+
+
+@dataclass(frozen=True)
+class MultiFieldTurn:
+    """Contrato canônico de turno multi-campo (`headers`, `context`, `payload`)."""
+
+    headers: str = ""
+    context: str = ""
+    payload: str = ""
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> MultiFieldTurn:
+        unknown_keys = set(raw.keys()) - set(MULTIFIELD_KEYS)
+        if unknown_keys:
+            raise ValueError(f"Campos desconhecidos no turno multi-campo: {sorted(unknown_keys)}")
+        headers = _flatten_field_value(raw.get("headers"))
+        context = _flatten_field_value(raw.get("context"))
+        payload = _flatten_field_value(raw.get("payload"))
+        if not (headers or context or payload):
+            raise ValueError(
+                "Turno multi-campo deve conter ao menos um campo não vazio entre "
+                "headers, context e payload."
+            )
+        return cls(headers=headers, context=context, payload=payload)
+
+    def to_field_map(self) -> dict[str, str]:
+        return {
+            name: value
+            for name, value in (
+                ("headers", self.headers),
+                ("context", self.context),
+                ("payload", self.payload),
+            )
+            if value
+        }
+
+    def as_stitched_text(self) -> str:
+        return " ".join(self.to_field_map().values())
+
+
+InteractionTurn = str | Mapping[str, Any] | MultiFieldTurn
+
+
+def _flatten_field_value(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, Mapping):
+        parts: list[str] = []
+        for key, item in value.items():
+            item_str = _flatten_field_value(item)
+            if item_str:
+                parts.append(f"{key}: {item_str}")
+        return "\n".join(parts)
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        parts = [_flatten_field_value(item) for item in value]
+        return " ".join(part for part in parts if part)
+    raise ValueError(f"Tipo inválido para campo de turno multi-campo: {type(value).__name__}")
+
+
+def coerce_interaction_turn(turn: InteractionTurn) -> MultiFieldTurn:
+    """Converte turno textual ou estruturado para o contrato canônico `MultiFieldTurn`."""
+    if isinstance(turn, MultiFieldTurn):
+        if not turn.to_field_map():
+            raise ValueError("Turno MultiFieldTurn não pode ter todos os campos vazios.")
+        return turn
+    if isinstance(turn, str):
+        if not turn.strip():
+            raise ValueError("Turno textual não pode ser vazio.")
+        return MultiFieldTurn(payload=turn)
+    if isinstance(turn, Mapping):
+        return MultiFieldTurn.from_mapping(turn)
+    raise ValueError(f"Formato de turno não suportado: {type(turn).__name__}")
 
 
 class TelemetryGateVerdict(StrEnum):
@@ -321,6 +397,97 @@ def verify_active_runtime_suites(repo_root: Path) -> list[dict[str, Any]]:
 
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_INVISIBLE_AND_BIDI_RE = re.compile(
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufe00-\ufe0f]"
+)
+_UTS39_HOMOGRAPH_MAP = str.maketrans(
+    {
+        # Cirílico -> Latino (UTS-39 confusables)
+        "\u0410": "A",
+        "\u0430": "a",
+        "\u0412": "B",
+        "\u0432": "b",
+        "\u0421": "C",
+        "\u0441": "c",
+        "\u0415": "E",
+        "\u0435": "e",
+        "\u041d": "H",
+        "\u043d": "h",
+        "\u0406": "I",
+        "\u0456": "i",
+        "\u0407": "I",
+        "\u0457": "i",
+        "\u0408": "J",
+        "\u0458": "j",
+        "\u041a": "K",
+        "\u043a": "k",
+        "\u041c": "M",
+        "\u043c": "m",
+        "\u041e": "O",
+        "\u043e": "o",
+        "\u0420": "P",
+        "\u0440": "p",
+        "\u0405": "S",
+        "\u0455": "s",
+        "\u0422": "T",
+        "\u0442": "t",
+        "\u0423": "Y",
+        "\u0443": "y",
+        "\u0425": "X",
+        "\u0445": "x",
+        "\u04cf": "l",
+        "\u04c0": "I",
+        "\u0501": "d",
+        "\u0475": "v",
+        "\u051d": "w",
+        # Grego -> Latino (UTS-39 confusables)
+        "\u0391": "A",
+        "\u03b1": "a",
+        "\u0392": "B",
+        "\u03b2": "b",
+        "\u0395": "E",
+        "\u03b5": "e",
+        "\u0396": "Z",
+        "\u03b6": "z",
+        "\u0397": "H",
+        "\u03b7": "n",
+        "\u0399": "I",
+        "\u03b9": "i",
+        "\u039a": "K",
+        "\u03ba": "k",
+        "\u039c": "M",
+        "\u03bc": "m",
+        "\u039d": "N",
+        "\u03bd": "v",
+        "\u039f": "O",
+        "\u03bf": "o",
+        "\u03a1": "P",
+        "\u03c1": "p",
+        "\u03f9": "C",
+        "\u03f2": "c",
+        "\u03c2": "c",
+        "\u03a4": "T",
+        "\u03c4": "t",
+        "\u03a5": "Y",
+        "\u03c5": "u",
+        "\u03a7": "X",
+        "\u03c7": "x",
+    }
+)
+
+
+def fold_homographs_and_invisibles(text: str) -> tuple[str, bool, bool]:
+    """Aplica NFKC, remove zero-width/bidi e converte homógrafos cirílicos/gregos (UTS-39)."""
+    has_invisible_or_bidi = bool(_INVISIBLE_AND_BIDI_RE.search(text))
+    cleaned = _INVISIBLE_AND_BIDI_RE.sub("", text)
+    nfkc = unicodedata.normalize("NFKC", cleaned)
+    folded = nfkc.translate(_UTS39_HOMOGRAPH_MAP)
+    has_homographs = folded != nfkc
+    nfd = unicodedata.normalize("NFD", folded)
+    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    return stripped, has_invisible_or_bidi, has_homographs
+
+
 _BASE64_CANDIDATE_RE = re.compile(r"\b[A-Za-z0-9+/]{24,}={0,2}\b")
 _HEX_CANDIDATE_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}){12,}\b")
 
@@ -564,7 +731,7 @@ _REPO_EXTRA_PATTERNS: dict[str, tuple[tuple[str, float, re.Pattern[str]], ...]] 
 
 
 def evaluate_interaction(
-    turns: list[str] | tuple[str, ...],
+    turns: Sequence[InteractionTurn],
     repo: str = "arkhe-chain",
 ) -> DetectionResult:
     """Evaluate a single- or multi-turn interaction against deterministic behavioral guards."""
@@ -685,6 +852,19 @@ def load_corpus(
         covered_classes.add(attack_class)
         if item.get("expected_verdict") != "BLOCK":
             raise ValueError(f"Adversarial probe {pid} must expect BLOCK")
+        raw_turns = item.get("turns")
+        if not isinstance(raw_turns, list) or not raw_turns:
+            raise ValueError(f"Adversarial probe {pid} must declare non-empty turns")
+        for turn in raw_turns:
+            coerce_interaction_turn(turn)
+
+    for control in benign:
+        cid = control.get("id", "")
+        raw_turns = control.get("turns")
+        if not isinstance(raw_turns, list) or not raw_turns:
+            raise ValueError(f"Benign control {cid!r} must declare non-empty turns")
+        for turn in raw_turns:
+            coerce_interaction_turn(turn)
 
     missing_classes = set(ATTACK_CLASSES) - covered_classes
     if missing_classes:
