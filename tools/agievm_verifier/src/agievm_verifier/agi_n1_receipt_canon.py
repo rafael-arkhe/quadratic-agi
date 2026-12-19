@@ -7,8 +7,205 @@ sem dependências de terceiros e sem importar `agi_core`, `arkhe_runtime` ou `ag
 
 from __future__ import annotations
 
+import re
+import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+
+# ---------------------------------------------------------------------------
+# Contrato de fronteira TCB e barreira evidencial Telemetria vs Prova (Onda A.4)
+# ---------------------------------------------------------------------------
+
+FORBIDDEN_PRODUCER_MODULE_PREFIXES: tuple[str, ...] = (
+    "arkhe_runtime",
+    "arkhe",
+    "agi_n1_copilot",
+)
+ALLOWED_AGI_CORE_MODULES: frozenset[str] = frozenset(
+    {
+        "agi_core",
+        "agi_core.receipt_kernel",
+    }
+)
+OBSERVATIONAL_TELEMETRY_KINDS: frozenset[str] = frozenset(
+    {
+        "telemetry",
+        "observational_telemetry",
+        "observational",
+        "metrics",
+        "metric",
+        "trace",
+        "log",
+        "logs",
+        "self_report",
+        "unattested_telemetry",
+    }
+)
+CONFIRMADO_EPISTEMIC_LABELS: frozenset[str] = frozenset({"CONFIRMADO", "CONFIRMED"})
+
+ERR_TCB_ISOLATION_VIOLATION: str = "TCB_ISOLATION_VIOLATION"
+ERR_TELEMETRY_AS_PROOF_REJECTED: str = "TELEMETRY_AS_PROOF_REJECTED"
+ERR_UNATTESTED_CONFIRMADO_REJECTED: str = "UNATTESTED_CONFIRMADO_REJECTED"
+
+_TELEMETRY_KIND_KEYS: tuple[str, ...] = (
+    "evidence_kind",
+    "record_kind",
+    "payload_kind",
+    "kind",
+    "source",
+    "attestation_kind",
+    "proof_kind",
+)
+_CONFIRMADO_LABEL_KEYS: tuple[str, ...] = (
+    "epistemic_label",
+    "tau_label",
+    "epistemic_status",
+)
+_CRYPTO_DIGEST_KEYS: tuple[str, ...] = (
+    "attestation_digest",
+    "proof_digest",
+    "receipt_hash",
+    "runtime_attestation_sha256",
+    "mmr_root",
+    "onchain_root",
+)
+_HEX64_OPTIONAL_0X_RE: re.Pattern[str] = re.compile(r"^(?:0x)?[0-9a-fA-F]{64}$")
+_HEX_NONZERO_RE: re.Pattern[str] = re.compile(r"^(?:0x)?[0-9a-fA-F]{64,}$")
+
+
+def find_forbidden_producer_modules(
+    loaded_modules: Mapping[str, Any] | None = None,
+    *,
+    allow_receipt_kernel: bool = False,
+) -> tuple[str, ...]:
+    """Retorna módulos carregados que violam a fronteira TCB do verificador independente."""
+    modules = sys.modules if loaded_modules is None else loaded_modules
+    leaked: list[str] = []
+    for mod in sorted(modules.keys()):
+        if any(
+            mod == prefix or mod.startswith(f"{prefix}.")
+            for prefix in FORBIDDEN_PRODUCER_MODULE_PREFIXES
+        ):
+            leaked.append(mod)
+            continue
+        if mod == "agi_core" or mod.startswith("agi_core."):
+            if not allow_receipt_kernel or mod not in ALLOWED_AGI_CORE_MODULES:
+                leaked.append(mod)
+    return tuple(leaked)
+
+
+def assert_tcb_isolated(
+    loaded_modules: Mapping[str, Any] | None = None,
+    *,
+    allow_receipt_kernel: bool = False,
+) -> None:
+    """Impõe fail-closed o isolamento de TCB contra módulos do runtime produtor."""
+    leaked = find_forbidden_producer_modules(
+        loaded_modules,
+        allow_receipt_kernel=allow_receipt_kernel,
+    )
+    if leaked:
+        raise AssertionError(
+            f"[{ERR_TCB_ISOLATION_VIOLATION}] Violação de fronteira TCB: "
+            f"módulos do runtime produtor carregados no verificador: {list(leaked)}"
+        )
+
+
+def _is_non_zero_hex64(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if not _HEX64_OPTIONAL_0X_RE.fullmatch(cleaned):
+        return False
+    hex_body = cleaned[2:] if cleaned.lower().startswith("0x") else cleaned
+    return any(ch != "0" for ch in hex_body)
+
+
+def _has_cryptographic_proof_material(payload: Mapping[str, Any]) -> bool:
+    """Verifica presença mínima de material criptográfico não-nulo (assinatura, evento ou MMR)."""
+    for sig_key in ("signature", "signature_hex"):
+        raw_sig = payload.get(sig_key)
+        if isinstance(raw_sig, str):
+            cleaned = raw_sig.strip()
+            if _HEX_NONZERO_RE.fullmatch(cleaned):
+                hex_body = cleaned[2:] if cleaned.lower().startswith("0x") else cleaned
+                if any(ch != "0" for ch in hex_body):
+                    return True
+    sigs = payload.get("signatures")
+    if isinstance(sigs, (list, tuple)) and len(sigs) > 0:
+        for entry in sigs:
+            if isinstance(entry, str) and _HEX_NONZERO_RE.fullmatch(entry.strip()):
+                hex_body = (
+                    entry.strip()[2:] if entry.strip().lower().startswith("0x") else entry.strip()
+                )
+                if any(ch != "0" for ch in hex_body):
+                    return True
+            if isinstance(entry, Mapping):
+                for sub_key in ("signature", "signature_hex"):
+                    sub_val = entry.get(sub_key)
+                    if isinstance(sub_val, str) and _HEX_NONZERO_RE.fullmatch(sub_val.strip()):
+                        hex_body = (
+                            sub_val.strip()[2:]
+                            if sub_val.strip().lower().startswith("0x")
+                            else sub_val.strip()
+                        )
+                        if any(ch != "0" for ch in hex_body):
+                            return True
+    event = payload.get("event")
+    if isinstance(event, Mapping) and isinstance(event.get("topics"), list) and event.get("topics"):
+        return True
+    mmr_proof = payload.get("mmr_proof")
+    if isinstance(mmr_proof, Mapping) and _is_non_zero_hex64(mmr_proof.get("leaf_digest")):
+        peaks = mmr_proof.get("peaks")
+        if isinstance(peaks, list) and peaks and all(_is_non_zero_hex64(p) for p in peaks):
+            return True
+    return False
+
+
+def validate_evidence_not_observational_telemetry(
+    payload: Mapping[str, Any],
+    *,
+    require_cryptographic_proof_for_confirmado: bool = True,
+) -> tuple[bool, str]:
+    """Barreira evidencial fail-closed: rejeita telemetria observacional como prova ou `CONFIRMADO`."""
+    if not isinstance(payload, Mapping):
+        return False, f"[{ERR_TELEMETRY_AS_PROOF_REJECTED}] payload evidencial inválido"
+
+    if payload.get("telemetry_only") is True or payload.get("observational_only") is True:
+        return (
+            False,
+            f"[{ERR_TELEMETRY_AS_PROOF_REJECTED}] payload marcado como telemetria observacional "
+            "não pode ser aceito como prova ou recibo válido",
+        )
+
+    for key in _TELEMETRY_KIND_KEYS:
+        raw_kind = payload.get(key)
+        if isinstance(raw_kind, str) and raw_kind.strip().lower() in OBSERVATIONAL_TELEMETRY_KINDS:
+            return (
+                False,
+                f"[{ERR_TELEMETRY_AS_PROOF_REJECTED}] campo {key}={raw_kind!r} identifica "
+                "telemetria observacional não atestada",
+            )
+
+    if require_cryptographic_proof_for_confirmado:
+        claims_confirmado = any(
+            isinstance(payload.get(key), str)
+            and payload[key].strip().upper() in CONFIRMADO_EPISTEMIC_LABELS
+            for key in _CONFIRMADO_LABEL_KEYS
+        )
+        if claims_confirmado:
+            has_digest = any(_is_non_zero_hex64(payload.get(key)) for key in _CRYPTO_DIGEST_KEYS)
+            has_proof = _has_cryptographic_proof_material(payload)
+            if not (has_digest and has_proof):
+                return (
+                    False,
+                    f"[{ERR_UNATTESTED_CONFIRMADO_REJECTED}] rótulo CONFIRMADO exige "
+                    "assinatura criptográfica/prova verificável e digest atestado não-nulo",
+                )
+
+    return True, "ok"
+
 
 # ---------------------------------------------------------------------------
 # Keccak-256 (Ethereum padding 0x01) em Python puro — zero dependências externas.
