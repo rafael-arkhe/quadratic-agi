@@ -176,9 +176,44 @@ def _verify_stage0_signature(receipt: Mapping[str, Any]) -> bool:
 def verify_stage0_sealed_event(receipt: Mapping[str, Any]) -> bool:
     """Valida a paridade fail-closed do log `AgiN1ReceiptSealed` contra o recibo de 19 campos."""
     assert_copilot_not_loaded()
-    # Contrato fail-closed (implementado no commit seguinte).
-    _ = (AgiN1ReceiptSealed, decode_agi_n1_receipt_sealed_log, receipt)
-    return False
+    event = receipt.get("event")
+    if not isinstance(event, Mapping):
+        return False
+    try:
+        decoded = decode_agi_n1_receipt_sealed_log(event)
+        sealed = AgiN1ReceiptSealed.from_mapping(receipt)
+        expected_receipt_hash = rederive_receipt_hash(sealed)
+        raw_hash = receipt.get("receipt_hash")
+        if raw_hash is not None:
+            declared_hash = normalize_bytes32(str(raw_hash), "receipt_hash")
+            if declared_hash != expected_receipt_hash:
+                return False
+        event_address = event.get("address")
+        if event_address is not None:
+            if normalize_address(str(event_address), "event.address") != sealed.gate_address:
+                return False
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError):
+        return False
+
+    expected_pairs = (
+        ("receipt_hash", expected_receipt_hash),
+        ("proposal_hash", sealed.proposal_hash),
+        ("decision_code", sealed.decision_code),
+        ("model_id", sealed.model_id),
+        ("model_name", sealed.model_name),
+        ("model_version", sealed.model_version),
+        ("policy_id", sealed.policy_id),
+        ("policy_version", sealed.policy_version),
+        ("evidence_coverage", sealed.evidence_coverage),
+        ("risk_score", sealed.risk_score),
+        ("safety_reason_code", sealed.safety_reason_code),
+        ("safety_veto_hash", sealed.safety_veto_hash),
+        ("consent_scope", sealed.consent_scope),
+        ("pii_commitment", sealed.pii_commitment),
+        ("regulatory_trail_hash", sealed.regulatory_trail_hash),
+        ("pinned_model_id", sealed.pinned_model_id),
+    )
+    return all(decoded.get(field) == expected for field, expected in expected_pairs)
 
 
 def _verify_stage0_authenticity(receipt: Mapping[str, Any]) -> bool:
