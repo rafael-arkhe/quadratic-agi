@@ -32,11 +32,11 @@ ENV LANG=C.UTF-8
 
 # Snapshot imutável (mesmo snapshot de Containerfile; nunca deb.debian.org)
 RUN rm -f /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list && \
-    echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian trixie main" \
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/ trixie main" \
     > /etc/apt/sources.list && \
-    echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian trixie-updates main" \
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/ trixie-updates main" \
     >> /etc/apt/sources.list && \
-    echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian-security trixie-security main" \
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}/ trixie-security main" \
     >> /etc/apt/sources.list
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -96,19 +96,21 @@ ENV LANG=C.UTF-8
 
 # Snapshot imutável (nunca deb.debian.org)
 RUN rm -f /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list && \
-    echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian trixie main" \
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/ trixie main" \
     > /etc/apt/sources.list && \
-    echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian trixie-updates main" \
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/ trixie-updates main" \
     >> /etc/apt/sources.list && \
-    echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian-security trixie-security main" \
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}/ trixie-security main" \
     >> /etc/apt/sources.list
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bash \
         ca-certificates \
         coreutils \
+        debhelper \
         devscripts \
         diffoscope \
+        disorderfs \
         dosfstools \
         dpkg-dev \
         e2fsprogs \

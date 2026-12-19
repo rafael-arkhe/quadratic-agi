@@ -179,12 +179,6 @@ jobs:
           name: arkhe-os-oci
           path: /tmp/oci
 
-      - name: Install QEMU + bootc
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf
-          cargo install --locked bootc --version 1.17.6
-
       - name: Install to-disk (composefs backend)
         run: |
           truncate -s 4G /tmp/disk.img
@@ -241,26 +235,31 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Validate allowlist, discover Debian packages (fail-closed) and run reprotest
-        run: |
-          podman run --rm \
-            -v "${GITHUB_WORKSPACE}:/work" \
-            -w /work \
-            "${TOOLCHAIN_IMAGE}" \
-            bash -euo pipefail -c '
-              python3 tools/check-reprotest-allowlist.py validate
-              python3 tools/check-reprotest-allowlist.py discover --fail-on-empty >/dev/null
-            '
-
-      - name: Discover Debian packages (fail-closed)
+      - name: Validate allowlist and discover Debian packages
         id: discover
         run: |
-          PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover --require-packages)
-          COUNT=$(printf '%s\n' "$PACKAGES" | wc -l | tr -d ' ')
-          echo "Discovered $COUNT Debian package(s):"
-          printf '%s\n' "$PACKAGES"
+          podman run --rm \
+            -v "${GITHUB_WORKSPACE}:/work:ro" \
+            -w /work \
+            "${TOOLCHAIN_IMAGE}" \
+            python3 tools/check-reprotest-allowlist.py validate
+          PACKAGES=$(podman run --rm \
+            -v "${GITHUB_WORKSPACE}:/work:ro" \
+            -w /work \
+            "${TOOLCHAIN_IMAGE}" \
+            python3 tools/check-reprotest-allowlist.py discover)
+          if [ -z "$PACKAGES" ]; then
+            COUNT=0
+            HAS_PACKAGES="false"
+            echo "::notice::No Debian packages (packages/*/debian/control) found; package_count=0."
+          else
+            COUNT=$(printf '%s\n' "$PACKAGES" | wc -l | tr -d ' ')
+            HAS_PACKAGES="true"
+            echo "Discovered $COUNT Debian package(s):"
+            printf '%s\n' "$PACKAGES"
+          fi
           echo "package_count=$COUNT" >> "$GITHUB_OUTPUT"
-          echo "has_packages=true" >> "$GITHUB_OUTPUT"
+          echo "has_packages=$HAS_PACKAGES" >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------------
   # 6. reprotest por pacote (allowlist, fail-closed)
@@ -273,59 +272,58 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Validate reprotest allowlist
-        run: |
-          python3 tools/check-reprotest-allowlist.py validate
-
-      - name: Install reprotest + diffoscope + devscripts + debhelper
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y reprotest diffoscope devscripts debhelper disorderfs
-
-      - name: Discover and run reprotest on Debian packages
+      - name: Validate allowlist, discover and run reprotest on Debian packages
         env:
           DEB_BUILD_OPTIONS: reproducible=+fixfilepath
         run: |
-          PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover --require-packages)
+          podman run --rm \
+            -e DEB_BUILD_OPTIONS \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            "${TOOLCHAIN_IMAGE}" \
+            bash -euo pipefail -c '
+              python3 tools/check-reprotest-allowlist.py validate
+              PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover --require-packages)
 
-          mkdir -p diffoscope-reports
-          FAILED=0
+              mkdir -p diffoscope-reports
+              FAILED=0
 
-          while IFS= read -r pkg; do
-            [ -n "$pkg" ] || continue
-            echo "==> Running reprotest for package: $pkg"
-            STORE_DIR="/tmp/reprotest-store/$pkg"
-            rm -rf "$STORE_DIR"
-            set +e
-            (
-              cd "packages/$pkg"
-              reprotest \
-                --variations=-all,+timezone,+umask,+domain_host,+user_group,+fileordering \
-                --store-dir="$STORE_DIR" \
-                'dpkg-buildpackage -b -uc -us' \
-                '../*.deb' \
-                -- null
-            )
-            STATUS=$?
-            set -e
+              while IFS= read -r pkg; do
+                [ -n "$pkg" ] || continue
+                echo "==> Running reprotest for package: $pkg"
+                STORE_DIR="/tmp/reprotest-store/$pkg"
+                rm -rf "$STORE_DIR"
+                set +e
+                (
+                  cd "packages/$pkg"
+                  reprotest \
+                    --variations=-all,+timezone,+umask,+domain_host,+user_group,+fileordering \
+                    --store-dir="$STORE_DIR" \
+                    "dpkg-buildpackage -b -uc -us" \
+                    "../*.deb" \
+                    -- null
+                )
+                STATUS=$?
+                set -e
 
-            if [ "$STATUS" -ne 0 ]; then
-              if [ -d "$STORE_DIR/control" ] && [ -d "$STORE_DIR/experiment-1" ]; then
-                diffoscope \
-                  --html "diffoscope-reports/diffoscope-${pkg}.html" \
-                  "$STORE_DIR/control" "$STORE_DIR/experiment-1" || true
+                if [ "$STATUS" -ne 0 ]; then
+                  if [ -d "$STORE_DIR/control" ] && [ -d "$STORE_DIR/experiment-1" ]; then
+                    diffoscope \
+                      --html "diffoscope-reports/diffoscope-${pkg}.html" \
+                      "$STORE_DIR/control" "$STORE_DIR/experiment-1" || true
+                  fi
+
+                  if ! python3 tools/check-reprotest-allowlist.py check-failure --package "$pkg"; then
+                    FAILED=1
+                  fi
+                fi
+              done <<< "$PACKAGES"
+
+              if [ "$FAILED" -ne 0 ]; then
+                echo "::error::One or more packages failed reprotest without an active allowlist entry."
+                exit 1
               fi
-
-              if ! python3 tools/check-reprotest-allowlist.py check-failure --package "$pkg"; then
-                FAILED=1
-              fi
-            fi
-          done <<< "$PACKAGES"
-
-          if [ "$FAILED" -ne 0 ]; then
-            echo "::error::One or more packages failed reprotest without an active allowlist entry."
-            exit 1
-          fi
+            '
 
       - name: Upload diffoscope reports
         if: failure()

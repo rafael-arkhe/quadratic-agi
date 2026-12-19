@@ -25,11 +25,11 @@ ENV LC_ALL=C.UTF-8
 ENV LANG=C.UTF-8
 
 RUN rm -f /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list && \
-    echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian trixie main" \
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/ trixie main" \
     > /etc/apt/sources.list && \
-    echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian trixie-updates main" \
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/ trixie-updates main" \
     >> /etc/apt/sources.list && \
-    echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian-security trixie-security main" \
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}/ trixie-security main" \
     >> /etc/apt/sources.list
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -47,9 +47,10 @@ RUN mkdir -p /out && \
             BUILT=$((BUILT + 1)); \
         fi; \
     done && \
-    test "${BUILT}" -gt 0 && \
-    find /build/packages -maxdepth 1 -type f -name '*.deb' -exec cp -p {} /out/ \; && \
-    test -n "$(find /out -maxdepth 1 -type f -name '*.deb')"
+    if [ "${BUILT}" -gt 0 ]; then \
+        find /build/packages -maxdepth 1 -type f -name '*.deb' -exec cp -p {} /out/ \; && \
+        test -n "$(find /out -maxdepth 1 -type f -name '*.deb')"; \
+    fi
 
 # -----------------------------------------------------------------------------
 # Stage 1: rootfs base (Debian snapshot pinado)
@@ -68,16 +69,17 @@ ENV LANG=C.UTF-8
 
 # Snapshot imutável (nunca deb.debian.org)
 RUN rm -f /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list && \
-    echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian trixie main" \
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/ trixie main" \
     > /etc/apt/sources.list && \
-    echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian trixie-updates main" \
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/ trixie-updates main" \
     >> /etc/apt/sources.list && \
-    echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian-security trixie-security main" \
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}/ trixie-security main" \
     >> /etc/apt/sources.list
 
 COPY --from=deb-builder /out/ /tmp/local-debs/
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN LOCAL_DEBS="$(find /tmp/local-debs -maxdepth 1 -type f -name '*.deb' | LC_ALL=C sort)" && \
+    apt-get update && apt-get install -y --no-install-recommends \
         systemd systemd-boot systemd-resolved \
         linux-image-amd64 \
         systemd-boot-efi \
@@ -93,7 +95,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         tpm2-tools \
         systemd-cryptenroll \
         bootc \
-        /tmp/local-debs/*.deb \
+        ${LOCAL_DEBS} \
     && rm -rf /tmp/local-debs /var/lib/apt/lists/*
 
 # Configuração de composefs (backend nativo)

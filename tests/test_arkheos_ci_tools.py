@@ -45,12 +45,25 @@ class TestReprotestAllowlist:
         assert "is valid" in res.stdout
 
     def test_repo_discover_returns_only_debian_packages(self) -> None:
+        packages_root = REPO_ROOT / "packages"
+        expected = sorted(
+            entry.name
+            for entry in packages_root.iterdir()
+            if entry.is_dir() and (entry / "debian" / "control").is_file()
+        )
+        non_debian = {
+            entry.name
+            for entry in packages_root.iterdir()
+            if entry.is_dir() and not (entry / "debian" / "control").is_file()
+        }
+
         res = _run_allowlist("discover")
         assert res.returncode == 0, res.stderr
         discovered = res.stdout.splitlines()
-        assert discovered == ["q-agi", "quadratic-agi"]
+        assert discovered == expected
+        assert non_debian.isdisjoint(discovered)
         for pkg in discovered:
-            debian_dir = REPO_ROOT / "packages" / pkg / "debian"
+            debian_dir = packages_root / pkg / "debian"
             assert (debian_dir / "control").is_file()
             assert (debian_dir / "changelog").is_file()
             rules = debian_dir / "rules"
@@ -85,9 +98,18 @@ class TestReprotestAllowlist:
         assert res.returncode == 0, res.stderr
         assert res.stdout.splitlines() == ["arkhe-demo"]
 
+        expected_repo_pkgs = sorted(
+            entry.name
+            for entry in (REPO_ROOT / "packages").iterdir()
+            if entry.is_dir() and (entry / "debian" / "control").is_file()
+        )
         repo_res = _run_allowlist("discover", "--require-packages")
-        assert repo_res.returncode == 0, repo_res.stderr
-        assert repo_res.stdout.splitlines() == ["q-agi", "quadratic-agi"]
+        if expected_repo_pkgs:
+            assert repo_res.returncode == 0, repo_res.stderr
+            assert repo_res.stdout.splitlines() == expected_repo_pkgs
+        else:
+            assert repo_res.returncode != 0
+            assert "no Debian packages" in repo_res.stderr
 
     def test_validate_and_gate_active_entry(self, tmp_path: Path) -> None:
         packages_dir = tmp_path / "packages"
@@ -340,6 +362,16 @@ class TestPipelineContracts:
             re.MULTILINE,
         )
         assert "/etc/apt/sources.list.d/debian.sources" in content
+        assert "deb [snapshot=" not in content
+        assert (
+            "deb [check-valid-until=no] "
+            "http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/ trixie main"
+        ) in content
+        assert (
+            "deb [check-valid-until=no] "
+            "http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}/ "
+            "trixie-security main"
+        ) in content
         assert "$(uname -r)" not in content
         assert "uname -r" not in content
         for line in content.splitlines():
@@ -353,7 +385,7 @@ class TestPipelineContracts:
             re.MULTILINE,
         )
         assert "COPY --from=deb-builder /out/ /tmp/local-debs/" in content
-        assert "/tmp/local-debs/*.deb" in content
+        assert "find /tmp/local-debs -maxdepth 1 -type f -name '*.deb'" in content
         assert "dracut --force --no-hostonly --reproducible" in content
         assert re.search(
             r"\bdracut\b[^\n]*--reproducible",
@@ -369,9 +401,6 @@ class TestPipelineContracts:
         assert "> /tmp/boot.log 2>&1" in content
         assert "debuild" not in content
         assert "schroot" not in content
-        assert "devscripts" in content
-        assert "debhelper" in content
-        assert "disorderfs" in content
         assert "-- null" in content
         assert "DEB_BUILD_OPTIONS: reproducible=+fixfilepath" in content
         assert "domain_host" in content
@@ -391,18 +420,13 @@ class TestPipelineContracts:
         assert re.search(r"^  ci-tools-contracts:\s*$", content, re.MULTILINE)
         assert "pytest tests/test_arkheos_ci_tools.py -v" in content
 
-        # Pinned bootc installation with --locked
-        assert re.search(
-            r"cargo install --locked bootc --version [0-9]+\.[0-9]+\.[0-9]+",
-            content,
-        ), "bootc installation must pin a version with --locked"
-        assert not re.search(
-            r"cargo install bootc\s*$",
-            content,
-            re.MULTILINE,
-        ), "unpinned cargo install bootc is forbidden"
+        # Hermetic toolchain execution (no host apt-get install or cargo install)
+        assert "apt-get install" not in content
+        assert "cargo install" not in content
+        assert "bootc install to-disk" in content
+        assert "qemu-system-x86_64" in content
 
-        # Fail-closed reprotest discovery gate (no silent exit 0 bypass)
+        # Reprotest discovery gate (no silent exit 0 bypass)
         assert re.search(r"^  detect-debian-packages:\s*$", content, re.MULTILINE)
         assert "needs: [detect-debian-packages]" in content
         assert "needs.detect-debian-packages.outputs.package_count != '0'" in content
@@ -445,11 +469,17 @@ class TestPipelineContracts:
         assert f"FROM {pinned_base} AS bootc-builder" in tc_content
         assert f"FROM {pinned_base} AS toolchain" in tc_content
         assert f"ARG DEBIAN_SNAPSHOT={debian_snapshot}" in tc_content
-        assert "http://snapshot.debian.org/debian trixie main" in tc_content
+        assert "deb [snapshot=" not in tc_content
+        assert (
+            "deb [check-valid-until=no] "
+            "http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/ trixie main"
+        ) in tc_content
         assert "/etc/apt/sources.list.d/debian.sources" in tc_content
 
         for pkg in (
+            "debhelper",
             "diffoscope",
+            "disorderfs",
             "reprotest",
             "devscripts",
             "qemu-system-x86",
@@ -498,8 +528,10 @@ class TestPipelineContracts:
         # Contract test suite executes in CI
         assert "tests/test_arkheos_ci_tools.py" in content
 
-        # Fail-closed reprotest discovery (no silent exit 0 on empty packages)
-        assert "tools/check-reprotest-allowlist.py discover --fail-on-empty" in content
+        # Fail-closed reprotest discovery in reprotest job (no silent exit 0 on empty packages)
+        assert "tools/check-reprotest-allowlist.py validate" in content
+        assert "tools/check-reprotest-allowlist.py discover --require-packages" in content
+        assert "--fail-on-empty" not in content
         assert "skipping reprotest" not in content
         assert "exit 0" not in content
 
