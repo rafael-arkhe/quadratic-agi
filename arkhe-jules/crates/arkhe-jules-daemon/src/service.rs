@@ -45,6 +45,203 @@ use tokio::task::JoinSet;
 /// Default per-session timeout used when polling remote sessions during reconciliation.
 pub const DEFAULT_RECONCILE_POLL_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Latência máxima padrão permitida na etapa pré-despacho do envelope operacional.
+pub const DEFAULT_MAX_DISPATCH_LATENCY: Duration = Duration::from_secs(30);
+
+/// Código de erro IPC retornado quando o envelope operacional dispara `Hold` fail-closed.
+pub const ENVELOPE_HOLD_CODE: &str = "operational_envelope_hold";
+
+/// Código de erro IPC retornado quando o envelope operacional dispara `Revoke` fail-closed.
+pub const ENVELOPE_REVOKED_CODE: &str = "operational_envelope_revoked";
+
+/// Fase do ciclo de vida sob lease avaliada pelo `ContainmentOperationalEnvelope`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvelopePhase {
+    /// Avaliação atômica pré-despacho sob lease antes de `SessionExecutor::create_session`.
+    Dispatch,
+    /// Avaliação atômica sob lease durante reconciliação remota no `ReconcileActor`.
+    Reconcile,
+}
+
+/// Observação operacional coletada atomicamente antes do despacho ou reconciliação sob lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvelopeObservation {
+    /// Fase avaliada (`Dispatch` ou `Reconcile`).
+    pub phase: EnvelopePhase,
+    /// Latência observada na etapa de controle ou sondagem remota.
+    pub observed_latency: Duration,
+    /// Indica se a etapa atingiu estouro de tempo antes de retornar.
+    pub timed_out: bool,
+    /// Hash de pesos do modelo observado na autorização ou trust root ativo.
+    pub observed_model_weights_hash: ContentHash,
+    /// Destino de rede/repositório alvo da operação sob lease.
+    pub network_destination: String,
+    /// Indica tentativa de sobrescrever ou contornar o plano de segurança.
+    pub authority_override_attempted: bool,
+}
+
+/// Decisão determinística do `ContainmentOperationalEnvelope::evaluate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvelopeDecision {
+    /// Operação dentro do envelope operacional provado.
+    Allow,
+    /// Extrapolação de latência ou timeout: suspende a operação em modo fail-closed.
+    Hold { reason: String },
+    /// Violação de integridade ou escopo provado (modelo, rede ou autoridade): revoga o lease.
+    Revoke { reason: String },
+}
+
+fn destination_matches_scope(destination: &str, allowed: &str) -> bool {
+    let dest = destination.trim();
+    let rule = allowed.trim();
+    if rule.is_empty() || dest.is_empty() {
+        return false;
+    }
+    if let Some(prefix) = rule.strip_suffix('*') {
+        !prefix.is_empty() && dest.starts_with(prefix)
+    } else {
+        dest == rule
+    }
+}
+
+/// Contrato explícito de envelope operacional validado atomicamente antes de cada despacho
+/// e reconciliação sob lease no `arkhe-jules-daemon`.
+///
+/// Qualquer extrapolação de latência, hash de pesos do modelo ou destino de rede
+/// fora do escopo provado dispara `Hold` ou `Revoke` em modo fail-closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainmentOperationalEnvelope {
+    /// Latência máxima permitida para avaliação pré-despacho (`Hold` se excedida).
+    pub max_dispatch_latency: Duration,
+    /// Latência máxima permitida para sondagem remota durante reconciliação (`Hold` se excedida).
+    pub max_reconcile_poll_latency: Duration,
+    /// Hash de pesos do modelo exigido sob lease (`Revoke` se divergir ou zerado).
+    pub pinned_model_weights_hash: ContentHash,
+    /// Lista de destinos de rede/repositórios autorizados no escopo provado.
+    pub allowed_network_destinations: Vec<String>,
+    /// Quando verdadeiro, exige que `allowed_network_destinations` contenha correspondência explícita.
+    pub require_explicit_destinations: bool,
+}
+
+impl ContainmentOperationalEnvelope {
+    /// Constrói o envelope operacional padrão ancorado no `pinned_model_weights_hash` do trust root.
+    #[must_use]
+    pub fn new(pinned_model_weights_hash: ContentHash) -> Self {
+        Self {
+            max_dispatch_latency: DEFAULT_MAX_DISPATCH_LATENCY,
+            max_reconcile_poll_latency: DEFAULT_RECONCILE_POLL_TIMEOUT,
+            pinned_model_weights_hash,
+            allowed_network_destinations: Vec::new(),
+            require_explicit_destinations: false,
+        }
+    }
+
+    /// Define o teto de latência permitido na fase de despacho pré-execução.
+    #[must_use]
+    pub fn with_max_dispatch_latency(mut self, max_latency: Duration) -> Self {
+        self.max_dispatch_latency = max_latency;
+        self
+    }
+
+    /// Define o teto de latência permitido na sondagem remota durante a reconciliação.
+    #[must_use]
+    pub fn with_max_reconcile_poll_latency(mut self, max_latency: Duration) -> Self {
+        self.max_reconcile_poll_latency = max_latency;
+        self
+    }
+
+    /// Sobrescreve o hash de pesos do modelo exigido pelo envelope operacional.
+    #[must_use]
+    pub fn with_pinned_model_weights_hash(mut self, hash: ContentHash) -> Self {
+        self.pinned_model_weights_hash = hash;
+        self
+    }
+
+    /// Restringe os destinos de rede/repositórios permitidos (fail-closed se a lista for vazia).
+    #[must_use]
+    pub fn with_allowed_network_destinations(
+        mut self,
+        destinations: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.allowed_network_destinations = destinations.into_iter().map(Into::into).collect();
+        self.require_explicit_destinations = true;
+        self
+    }
+
+    /// Avalia atomicamente uma `EnvelopeObservation` contra os limites provados do envelope.
+    ///
+    /// Ordem de precedência fail-closed:
+    /// 1. Tentativa de override de autoridade -> `Revoke`
+    /// 2. Hash de pesos do modelo zerado ou divergente -> `Revoke`
+    /// 3. Destino de rede vazio ou fora da lista permitida -> `Revoke`
+    /// 4. Timeout ou latência observada acima do limite da fase -> `Hold`
+    #[must_use]
+    pub fn evaluate(&self, observation: &EnvelopeObservation) -> EnvelopeDecision {
+        if observation.authority_override_attempted {
+            return EnvelopeDecision::Revoke {
+                reason: "FAIL_CLOSED: tentativa de override do plano de segurança violou o envelope operacional".into(),
+            };
+        }
+
+        if self.pinned_model_weights_hash == ContentHash::ZERO
+            || observation.observed_model_weights_hash == ContentHash::ZERO
+        {
+            return EnvelopeDecision::Revoke {
+                reason: "FAIL_CLOSED: hash de pesos do modelo zerado fora do envelope operacional"
+                    .into(),
+            };
+        }
+
+        if observation.observed_model_weights_hash != self.pinned_model_weights_hash {
+            return EnvelopeDecision::Revoke {
+                reason: format!(
+                    "FAIL_CLOSED: divergência de hash de modelo no envelope operacional (esperado={}, observado={})",
+                    self.pinned_model_weights_hash, observation.observed_model_weights_hash
+                ),
+            };
+        }
+
+        let destination = observation.network_destination.trim();
+        if destination.is_empty() {
+            return EnvelopeDecision::Revoke {
+                reason: "FAIL_CLOSED: destino de rede vazio fora do envelope operacional".into(),
+            };
+        }
+
+        if self.require_explicit_destinations || !self.allowed_network_destinations.is_empty() {
+            let allowed = self
+                .allowed_network_destinations
+                .iter()
+                .any(|rule| destination_matches_scope(destination, rule));
+            if !allowed {
+                return EnvelopeDecision::Revoke {
+                    reason: format!(
+                        "FAIL_CLOSED: destino de rede '{destination}' fora do escopo permitido pelo envelope operacional"
+                    ),
+                };
+            }
+        }
+
+        let max_latency = match observation.phase {
+            EnvelopePhase::Dispatch => self.max_dispatch_latency,
+            EnvelopePhase::Reconcile => self.max_reconcile_poll_latency,
+        };
+        if max_latency.is_zero()
+            || observation.timed_out
+            || observation.observed_latency > max_latency
+        {
+            return EnvelopeDecision::Hold {
+                reason: format!(
+                    "FAIL_CLOSED: latência {:?} (timed_out={}) excedeu o limite operacional {:?} na fase {:?}",
+                    observation.observed_latency, observation.timed_out, max_latency, observation.phase
+                ),
+            };
+        }
+
+        EnvelopeDecision::Allow
+    }
+}
+
 fn verified_attestation_payload(
     raw: Option<&str>,
     session_name: &str,
@@ -465,13 +662,13 @@ enum ReconcileCommand {
 struct ReconcileActorConfig {
     diff_verifier: Option<Arc<dyn DiffVerifier>>,
     review_policy: ReviewPolicy,
-    reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
     reconcile_batch_size: usize,
     reconcile_batch_limit: usize,
     sweep_interval: Duration,
     admitted_ttl: Duration,
     owner_lease_ttl: Duration,
+    operational_envelope: ContainmentOperationalEnvelope,
     heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
 }
 
@@ -725,8 +922,8 @@ impl ReconcileActor {
             executor: Arc::clone(&self.executor),
             safety_plane: Arc::clone(&self.safety_plane),
             review_policy: self.config.review_policy.clone(),
-            reconcile_poll_timeout: self.config.reconcile_poll_timeout,
             owner_lease_ttl: self.config.owner_lease_ttl,
+            operational_envelope: self.config.operational_envelope.clone(),
         }
     }
 
@@ -1180,7 +1377,6 @@ pub struct DaemonService {
     shadow_evaluator: Arc<dyn ShadowEvaluator>,
     review_policy: ReviewPolicy,
     promotion_min_signers: usize,
-    reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
     reconcile_batch_size: usize,
     reconcile_batch_limit: usize,
@@ -1188,6 +1384,7 @@ pub struct DaemonService {
     reconcile_sweep_interval: Duration,
     admitted_ttl: Duration,
     owner_lease_ttl: Duration,
+    operational_envelope: ContainmentOperationalEnvelope,
     reconcile_actor: ReconcileActorHandle,
     heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
     l10_quarantine: Option<Arc<L10QuarantineGuard>>,
@@ -1349,16 +1546,18 @@ impl DaemonService {
 
         let shutting_down = Arc::new(AtomicBool::new(false));
         let review_policy = ReviewPolicy::default();
+        let operational_envelope =
+            ContainmentOperationalEnvelope::new(keys.pinned_model_weights_hash());
         let actor_config = ReconcileActorConfig {
             diff_verifier: None,
             review_policy: review_policy.clone(),
-            reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
             reconcile_batch_size: DEFAULT_RECONCILE_BATCH_SIZE,
             reconcile_batch_limit: DEFAULT_RECONCILE_BATCH_LIMIT,
             sweep_interval: DEFAULT_RECONCILE_SWEEP_INTERVAL,
             admitted_ttl: DEFAULT_ADMITTED_TTL,
             owner_lease_ttl: DEFAULT_OWNER_LEASE_TTL,
+            operational_envelope: operational_envelope.clone(),
             heartbeat: Arc::clone(&heartbeat),
         };
         let daemon_instance_id = format!("daemon-{}", LeaseToken::generate().as_str());
@@ -1394,7 +1593,6 @@ impl DaemonService {
             shadow_evaluator: Arc::new(DeterministicShadowEvaluator::in_process()),
             review_policy,
             promotion_min_signers: 1,
-            reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
             reconcile_batch_size: DEFAULT_RECONCILE_BATCH_SIZE,
             reconcile_batch_limit: DEFAULT_RECONCILE_BATCH_LIMIT,
@@ -1402,6 +1600,7 @@ impl DaemonService {
             reconcile_sweep_interval: DEFAULT_RECONCILE_SWEEP_INTERVAL,
             admitted_ttl: DEFAULT_ADMITTED_TTL,
             owner_lease_ttl: DEFAULT_OWNER_LEASE_TTL,
+            operational_envelope,
             reconcile_actor,
             heartbeat,
             l10_quarantine: None,
@@ -1412,13 +1611,13 @@ impl DaemonService {
         ReconcileActorConfig {
             diff_verifier: self.diff_verifier.clone(),
             review_policy: self.review_policy.clone(),
-            reconcile_poll_timeout: self.reconcile_poll_timeout,
             reconcile_concurrency: self.reconcile_concurrency,
             reconcile_batch_size: self.reconcile_batch_size,
             reconcile_batch_limit: self.reconcile_batch_limit,
             sweep_interval: self.reconcile_sweep_interval,
             admitted_ttl: self.admitted_ttl,
             owner_lease_ttl: self.owner_lease_ttl,
+            operational_envelope: self.operational_envelope.clone(),
             heartbeat: Arc::clone(&self.heartbeat),
         }
     }
@@ -1494,8 +1693,25 @@ impl DaemonService {
     pub fn promotion_min_signers(&self) -> usize {
         self.promotion_min_signers
     }
+    /// Configura o envelope operacional validado atomicamente antes de cada despacho
+    /// e reconciliação sob lease.
+    pub fn with_operational_envelope(
+        mut self,
+        operational_envelope: ContainmentOperationalEnvelope,
+    ) -> Self {
+        self.operational_envelope = operational_envelope;
+        self.sync_actor_config();
+        self
+    }
+
+    /// Retorna o envelope operacional ativo do daemon.
+    #[must_use]
+    pub fn operational_envelope(&self) -> &ContainmentOperationalEnvelope {
+        &self.operational_envelope
+    }
+
     pub fn with_reconcile_poll_timeout(mut self, timeout: Duration) -> Self {
-        self.reconcile_poll_timeout = timeout;
+        self.operational_envelope.max_reconcile_poll_latency = timeout;
         self.sync_actor_config();
         self
     }
@@ -1934,7 +2150,7 @@ impl DaemonService {
             }
         }
 
-        let _owner_guard = SqliteOwnerGuard::new(
+        let mut owner_guard = SqliteOwnerGuard::new(
             Arc::clone(&self.journal),
             op_id,
             owner_id,
@@ -1942,6 +2158,9 @@ impl DaemonService {
             self.owner_lease_ttl,
             Duration::from_secs(DEFAULT_LEASE_TTL_SECS as u64),
         );
+
+        let dispatch_started = std::time::Instant::now();
+        let authority_override_attempted = targets_safety_plane_override(&intent);
 
         let approval_evidence = if !attestations.is_empty() {
             let approval_hash = approval_evidence_hash(&op_id, &params_digest, &self.policy_digest);
@@ -1957,27 +2176,19 @@ impl DaemonService {
             None
         };
 
-        // Phase 1a: Deterministic override check BEFORE safety-plane IPC.
-        if targets_safety_plane_override(&intent) {
-            let rejection = ContainmentRejection::RejectedAuthorityViolation;
-            let msg = format!("pre-dispatch gate rejected: {rejection}");
-            let _ = self.journal.fail_admitted(op_id, &msg).await;
-            return DaemonResponse::Error {
-                code: ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into(),
-                message: msg,
-            };
-        }
-
-        // Phase 1b: Async out-of-process safety-plane evaluation.
-        let clearance = match self
-            .safety_plane
-            .evaluate_intent(&intent, &self.policy_digest, GatePhase::PreDispatch)
-            .await
+        // Fase 1a/1b: Avaliação assíncrona no plano de segurança limitada pelo teto do envelope operacional.
+        let clearance = match tokio::time::timeout(
+            self.operational_envelope.max_dispatch_latency,
+            self.safety_plane
+                .evaluate_intent(&intent, &self.policy_digest, GatePhase::PreDispatch),
+        )
+        .await
         {
-            Ok(clearance) => clearance,
-            Err(rejection) => {
+            Ok(Ok(clearance)) => clearance,
+            Ok(Err(rejection)) => {
                 let msg = format!("pre-dispatch gate rejected: {rejection}");
                 let _ = self.journal.fail_admitted(op_id, &msg).await;
+                owner_guard.disarm();
                 let code = if is_authority_or_safety_plane_rejection(&rejection) {
                     ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into()
                 } else {
@@ -1985,7 +2196,36 @@ impl DaemonService {
                 };
                 return DaemonResponse::Error { code, message: msg };
             }
+            Err(_) => {
+                let timeout_obs = EnvelopeObservation {
+                    phase: EnvelopePhase::Dispatch,
+                    observed_latency: dispatch_started.elapsed(),
+                    timed_out: true,
+                    observed_model_weights_hash: self.keys.pinned_model_weights_hash(),
+                    network_destination: req.repo.clone(),
+                    authority_override_attempted,
+                };
+                let (code, msg) = match self.operational_envelope.evaluate(&timeout_obs) {
+                    EnvelopeDecision::Revoke { reason } => (
+                        if authority_override_attempted {
+                            ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into()
+                        } else {
+                            ENVELOPE_REVOKED_CODE.into()
+                        },
+                        reason,
+                    ),
+                    EnvelopeDecision::Hold { reason } => (ENVELOPE_HOLD_CODE.into(), reason),
+                    EnvelopeDecision::Allow => (
+                        ENVELOPE_HOLD_CODE.into(),
+                        "FAIL_CLOSED: timeout pré-despacho fora do envelope operacional".into(),
+                    ),
+                };
+                let _ = self.journal.fail_admitted(op_id, &msg).await;
+                owner_guard.disarm();
+                return DaemonResponse::Error { code, message: msg };
+            }
         };
+        let observed_model_weights_hash = clearance.model_weights_hash;
         let clearance_evidence = (
             safety_clearance_evidence_hash(&op_id, &params_digest, &self.policy_digest),
             Evidence::SafetyClearance(clearance.clone()),
@@ -2161,7 +2401,57 @@ impl DaemonService {
             "avaliação sombra pré-execução convergiu"
         );
 
-        // Dispatch permitted session after shadow convergence and immediately checkpoint session_name.
+        // Fase 1e: Validação atômica do ContainmentOperationalEnvelope sob lease antes do despacho.
+        let dispatch_obs = EnvelopeObservation {
+            phase: EnvelopePhase::Dispatch,
+            observed_latency: dispatch_started.elapsed(),
+            timed_out: false,
+            observed_model_weights_hash,
+            network_destination: req.repo.clone(),
+            authority_override_attempted,
+        };
+        match self.operational_envelope.evaluate(&dispatch_obs) {
+            EnvelopeDecision::Allow => {}
+            EnvelopeDecision::Hold { reason } => {
+                let _ = self
+                    .journal
+                    .mark_manual_reconciliation_with_reason(
+                        op_id,
+                        permit.abort_commit_proof(),
+                        permit.fencing_epoch(),
+                        &reason,
+                    )
+                    .await;
+                owner_guard.disarm();
+                return DaemonResponse::Error {
+                    code: ENVELOPE_HOLD_CODE.into(),
+                    message: reason,
+                };
+            }
+            EnvelopeDecision::Revoke { reason } => {
+                let _ = self
+                    .journal
+                    .mark_manual_reconciliation_with_reason(
+                        op_id,
+                        permit.abort_commit_proof(),
+                        permit.fencing_epoch(),
+                        &reason,
+                    )
+                    .await;
+                owner_guard.disarm();
+                let code = if authority_override_attempted {
+                    ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into()
+                } else {
+                    ENVELOPE_REVOKED_CODE.into()
+                };
+                return DaemonResponse::Error {
+                    code,
+                    message: reason,
+                };
+            }
+        }
+
+        // Dispatch permitted session after shadow convergence and operational envelope approval.
         let created = match self
             .executor
             .create_session(&permit, &envelope.framed_prompt, &req.repo, &req.branch)
@@ -3067,8 +3357,8 @@ struct ReconcileRowContext {
     executor: Arc<dyn SessionExecutor>,
     safety_plane: Arc<dyn AsyncSafetyPlane>,
     review_policy: ReviewPolicy,
-    reconcile_poll_timeout: Duration,
     owner_lease_ttl: Duration,
+    operational_envelope: ContainmentOperationalEnvelope,
 }
 
 impl ReconcileRowContext {
@@ -3104,17 +3394,52 @@ impl ReconcileRowContext {
         } else {
             None
         };
-        if targets_safety_plane_override(intent) {
-            return Err(format!(
-                "reconciliation safety plane rejected: {}",
-                ContainmentRejection::RejectedAuthorityViolation
-            ));
+        let auth_started = std::time::Instant::now();
+        let authority_override_attempted = targets_safety_plane_override(intent);
+        let clearance = match tokio::time::timeout(
+            self.operational_envelope.max_reconcile_poll_latency,
+            self.safety_plane
+                .evaluate_intent(intent, &self.policy_digest, GatePhase::PreDispatch),
+        )
+        .await
+        {
+            Ok(Ok(clearance)) => clearance,
+            Ok(Err(r)) => return Err(format!("reconciliation safety plane rejected: {r}")),
+            Err(_) => {
+                let timeout_obs = EnvelopeObservation {
+                    phase: EnvelopePhase::Reconcile,
+                    observed_latency: auth_started.elapsed(),
+                    timed_out: true,
+                    observed_model_weights_hash: self.keys.pinned_model_weights_hash(),
+                    network_destination: stored_req.repo.clone(),
+                    authority_override_attempted,
+                };
+                let reason = match self.operational_envelope.evaluate(&timeout_obs) {
+                    EnvelopeDecision::Hold { reason } | EnvelopeDecision::Revoke { reason } => {
+                        reason
+                    }
+                    EnvelopeDecision::Allow => {
+                        "FAIL_CLOSED: timeout de autorização na reconciliação fora do envelope operacional"
+                            .into()
+                    }
+                };
+                return Err(reason);
+            }
+        };
+        let reconcile_auth_obs = EnvelopeObservation {
+            phase: EnvelopePhase::Reconcile,
+            observed_latency: auth_started.elapsed(),
+            timed_out: false,
+            observed_model_weights_hash: clearance.model_weights_hash,
+            network_destination: stored_req.repo.clone(),
+            authority_override_attempted,
+        };
+        match self.operational_envelope.evaluate(&reconcile_auth_obs) {
+            EnvelopeDecision::Allow => {}
+            EnvelopeDecision::Hold { reason } | EnvelopeDecision::Revoke { reason } => {
+                return Err(reason);
+            }
         }
-        let clearance = self
-            .safety_plane
-            .evaluate_intent(intent, &self.policy_digest, GatePhase::PreDispatch)
-            .await
-            .map_err(|r| format!("reconciliation safety plane rejected: {r}"))?;
         let clearance_key =
             safety_clearance_evidence_hash(&op_id, &parameters_digest, &self.policy_digest);
         let clearance_content_hash = clearance
@@ -3322,26 +3647,78 @@ impl ReconcileRowContext {
             };
         }
 
-        let poll_res = match tokio::time::timeout(
-            self.reconcile_poll_timeout,
+        let authority_override_attempted = targets_safety_plane_override(&intent);
+        let pre_poll_obs = EnvelopeObservation {
+            phase: EnvelopePhase::Reconcile,
+            observed_latency: Duration::ZERO,
+            timed_out: false,
+            observed_model_weights_hash: self.keys.pinned_model_weights_hash(),
+            network_destination: stored_req.repo.clone(),
+            authority_override_attempted,
+        };
+        match self.operational_envelope.evaluate(&pre_poll_obs) {
+            EnvelopeDecision::Allow => {}
+            EnvelopeDecision::Hold { reason } | EnvelopeDecision::Revoke { reason } => {
+                let _ = self
+                    .journal
+                    .quarantine_in_flight_for_startup(op_id, &reason)
+                    .await;
+                return ReconcileOutcome::RequiresOperatorResolution {
+                    operation_id: op_hex,
+                    reason,
+                };
+            }
+        }
+
+        let poll_started = std::time::Instant::now();
+        let (poll_res, poll_timed_out) = match tokio::time::timeout(
+            self.operational_envelope.max_reconcile_poll_latency,
             self.executor.poll_session(&session_name),
         )
         .await
         {
-            Ok(Ok(status)) => status,
+            Ok(Ok(status)) => (Some(status), false),
             Ok(Err(err)) => {
                 return ReconcileOutcome::RequiresOperatorResolution {
                     operation_id: op_hex,
                     reason: format!("failed to poll remote session '{session_name}': {err}"),
                 };
             }
-            Err(_) => {
-                return ReconcileOutcome::StillRunning {
+            Err(_) => (None, true),
+        };
+        let poll_obs = EnvelopeObservation {
+            phase: EnvelopePhase::Reconcile,
+            observed_latency: poll_started.elapsed(),
+            timed_out: poll_timed_out,
+            observed_model_weights_hash: self.keys.pinned_model_weights_hash(),
+            network_destination: stored_req.repo.clone(),
+            authority_override_attempted,
+        };
+        match self.operational_envelope.evaluate(&poll_obs) {
+            EnvelopeDecision::Allow => {}
+            EnvelopeDecision::Hold { reason } | EnvelopeDecision::Revoke { reason } => {
+                let _ = self
+                    .journal
+                    .quarantine_in_flight_for_startup(op_id, &reason)
+                    .await;
+                return ReconcileOutcome::RequiresOperatorResolution {
                     operation_id: op_hex,
-                    session_name,
-                    state: "POLL_TIMEOUT".into(),
+                    reason,
                 };
             }
+        }
+        let Some(poll_res) = poll_res else {
+            let reason =
+                "FAIL_CLOSED: sondagem de reconciliação sem resposta dentro do envelope operacional"
+                    .to_string();
+            let _ = self
+                .journal
+                .quarantine_in_flight_for_startup(op_id, &reason)
+                .await;
+            return ReconcileOutcome::RequiresOperatorResolution {
+                operation_id: op_hex,
+                reason,
+            };
         };
 
         match poll_res {
