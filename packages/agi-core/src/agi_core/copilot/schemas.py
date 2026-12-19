@@ -17,6 +17,7 @@ from agi_core.receipt_kernel import (
     SCHEME_ECDSA_SECP256K1,
     ZERO_ADDRESS,
     ZERO_BYTES32,
+    keccak256,
     keccak256_hex,
 )
 
