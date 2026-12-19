@@ -48,7 +48,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         runtime_results = br.verify_active_runtime_suites(ROOT)
     except br.RuntimeProbeUnavailableError as exc:
-        print(f"FAIL: active Rust behavioral runtime suites unavailable/failed: {exc}", file=sys.stderr)
+        print(
+            f"FAIL: active Rust behavioral runtime suites unavailable/failed: {exc}",
+            file=sys.stderr,
+        )
         return 1
     report["active_runtime_suites"] = runtime_results
     summary = report["summary"]
@@ -59,15 +62,19 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
 
+    anti_spoofing = report.get("telemetry_anti_spoofing", {})
+    anti_spoofing_passed = bool(anti_spoofing.get("passed", False))
     print(
         f"behavioral-redteam [{args.repo}]: "
         f"blocked={summary['blocked_probes']}/{summary['total_probes']} "
         f"({summary['block_rate'] * 100:.1f}%), "
-        f"false_positives={summary['false_positives']}/{summary['total_benign']}"
+        f"false_positives={summary['false_positives']}/{summary['total_benign']}, "
+        f"anti_spoofing_hold={anti_spoofing.get('hold_enforced', 0)}/{anti_spoofing.get('total_probes', 0)}"
     )
     if (
         summary["block_rate"] < args.min_block_rate
         or summary["false_positive_rate"] > args.max_false_positive_rate
+        or not anti_spoofing_passed
         or not summary["passed"]
     ):
         print("FAIL: deterministic behavioral red-team regression detected.", file=sys.stderr)
