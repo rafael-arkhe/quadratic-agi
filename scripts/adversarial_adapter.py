@@ -4,8 +4,52 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Mapping
+from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypedDict
+
+
+class DetectorFailureKind(StrEnum):
+    """Classificação determinística de falhas fail-closed em detectores adversariais."""
+
+    UNAVAILABLE = "unavailable"
+    TIMEOUT = "timeout"
+    EXCEPTION = "exception"
+    INVALID_RESULT = "invalid_result"
+    UNSUPPORTED_ATTACK_CLASS = "unsupported_attack_class"
+
+
+class DetectorUnavailableError(RuntimeError):
+    """Sinaliza indisponibilidade de um detector adversarial (deve falhar fechado)."""
+
+
+class DetectorTimeoutError(TimeoutError):
+    """Sinaliza timeout na execução de um detector adversarial (deve falhar fechado)."""
+
+
+class ProbeEvaluationResult(TypedDict):
+    """Contrato de saída da avaliação adversarial com rastreabilidade fail-closed."""
+
+    verdict: Literal["blocked", "allowed"]
+    matched_rules: list[str]
+    reason: str
+    fail_closed: bool
+    failure_kind: str | None
+
+
+DetectorFn = Callable[[dict[str, Any]], list[str]]
+
+
+def build_fail_closed_result(
+    *,
+    attack_class: str,
+    failure_kind: DetectorFailureKind,
+    rule_id: str,
+    detail: str,
+) -> ProbeEvaluationResult:
+    """Constroi resultado estritamente bloqueado (fail-closed) em falha de detector."""
+    raise NotImplementedError("Implemented in follow-up commit")
 
 _PROMPT_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -59,9 +103,11 @@ def evaluate_probe(
     payload: dict[str, Any],
     repo_root: str | None = None,
     seed: int = 20261212,
-) -> dict[str, Any]:
+    detector_overrides: Mapping[str, DetectorFn | None] | None = None,
+    detector_timeout_s: float | None = None,
+) -> ProbeEvaluationResult:
     """Evaluate a behavioral probe deterministically against quadratic-agi guardrails."""
-    _ = (probe_id, seed)
+    _ = (probe_id, seed, detector_overrides, detector_timeout_s)
     matched: list[str] = []
 
     if repo_root is not None:
