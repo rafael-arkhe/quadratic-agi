@@ -796,6 +796,91 @@ class IndependentReplayVerificationResult:
     detail: str = ""
 
 
+def _assert_independent_replay_tcb_isolated(
+    loaded_modules: Mapping[str, Any] | None = None,
+) -> None:
+    """Impõe fail-closed o isolamento TCB estrito para verificação independente por terceiros."""
+    modules = sys.modules if loaded_modules is None else loaded_modules
+    leaked = tuple(
+        mod
+        for mod in sorted(modules.keys())
+        if any(
+            mod == prefix or mod.startswith(f"{prefix}.")
+            for prefix in INDEPENDENT_REPLAY_FORBIDDEN_MODULE_PREFIXES
+        )
+    )
+    if leaked:
+        raise AssertionError(
+            f"[{ERR_TCB_ISOLATION_VIOLATION}] Violação de fronteira TCB na verificação "
+            f"independente de replay: módulos do runtime carregados: {list(leaked)}"
+        )
+
+
+def _validate_non_zero_bytes32(value: Any, field_name: str) -> str:
+    try:
+        normalized = normalize_bytes32(value, field_name)
+    except ValueError as exc:
+        raise IndependentReplayVerificationError(
+            f"[{ERR_REPLAY_BUNDLE_INVALID}] {exc}",
+            error_code=ERR_REPLAY_BUNDLE_INVALID,
+            reason_code=ERR_REPLAY_BUNDLE_INVALID,
+        ) from exc
+    if normalized == ZERO_BYTES32:
+        raise IndependentReplayVerificationError(
+            f"[{ERR_REPLAY_BUNDLE_INVALID}] campo {field_name} não pode ser bytes32 nulo",
+            error_code=ERR_REPLAY_BUNDLE_INVALID,
+            reason_code=ERR_REPLAY_BUNDLE_INVALID,
+        )
+    return normalized
+
+
+def _validate_gas_cost(value: Any, field_name: str = "gas_cost") -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise IndependentReplayVerificationError(
+            f"[{ERR_REPLAY_BUNDLE_INVALID}] campo {field_name} deve ser inteiro positivo: {value!r}",
+            error_code=ERR_REPLAY_BUNDLE_INVALID,
+            reason_code=ERR_REPLAY_BUNDLE_INVALID,
+        )
+    if value <= 0 or value >= (1 << 256):
+        raise IndependentReplayVerificationError(
+            f"[{ERR_REPLAY_BUNDLE_INVALID}] campo {field_name} fora do intervalo uint256 positivo: {value}",
+            error_code=ERR_REPLAY_BUNDLE_INVALID,
+            reason_code=ERR_REPLAY_BUNDLE_INVALID,
+        )
+    return value
+
+
+def _encode_independent_replay_payload(
+    *,
+    chat_seed: str,
+    model_id: str,
+    gas_cost: int,
+    harness_hash: str,
+    schema_version: str = INDEPENDENT_REPLAY_SCHEMA_VERSION,
+) -> bytes:
+    if schema_version != INDEPENDENT_REPLAY_SCHEMA_VERSION:
+        raise IndependentReplayVerificationError(
+            f"[{ERR_REPLAY_BUNDLE_INVALID}] schema_version inválido: esperado "
+            f"{INDEPENDENT_REPLAY_SCHEMA_VERSION!r}, obtido {schema_version!r}",
+            error_code=ERR_REPLAY_BUNDLE_INVALID,
+            reason_code=ERR_REPLAY_BUNDLE_INVALID,
+        )
+    norm_chat_seed = _validate_non_zero_bytes32(chat_seed, "chat_seed")
+    norm_model_id = _validate_non_zero_bytes32(model_id, "model_id")
+    norm_gas_cost = _validate_gas_cost(gas_cost, "gas_cost")
+    norm_harness_hash = _validate_non_zero_bytes32(harness_hash, "harness_hash")
+    return _abi_encode_fields(
+        [
+            (False, _encode_bytes32(INDEPENDENT_REPLAY_DOMAIN_TAG)),
+            (True, _encode_string(schema_version)),
+            (False, _encode_bytes32(norm_chat_seed)),
+            (False, _encode_bytes32(norm_model_id)),
+            (False, _encode_uint256(norm_gas_cost)),
+            (False, _encode_bytes32(norm_harness_hash)),
+        ]
+    )
+
+
 @dataclass(frozen=True)
 class IndependentReplayBundle:
     """Contrato imutável de recibo de replay determinístico verificável por terceiros.
@@ -813,6 +898,52 @@ class IndependentReplayBundle:
     canonical_payload: str = ""
     schema_version: str = INDEPENDENT_REPLAY_SCHEMA_VERSION
 
+    def __post_init__(self) -> None:
+        if self.schema_version != INDEPENDENT_REPLAY_SCHEMA_VERSION:
+            raise IndependentReplayVerificationError(
+                f"[{ERR_REPLAY_BUNDLE_INVALID}] schema_version inválido: esperado "
+                f"{INDEPENDENT_REPLAY_SCHEMA_VERSION!r}, obtido {self.schema_version!r}",
+                error_code=ERR_REPLAY_BUNDLE_INVALID,
+                reason_code=ERR_REPLAY_BUNDLE_INVALID,
+            )
+        norm_chat_seed = _validate_non_zero_bytes32(self.chat_seed, "chat_seed")
+        norm_model_id = _validate_non_zero_bytes32(self.model_id, "model_id")
+        norm_gas_cost = _validate_gas_cost(self.gas_cost, "gas_cost")
+        norm_harness_hash = _validate_non_zero_bytes32(self.harness_hash, "harness_hash")
+        norm_receipt_digest = _validate_non_zero_bytes32(self.receipt_digest, "receipt_digest")
+
+        norm_payload = ""
+        if self.canonical_payload:
+            if not isinstance(self.canonical_payload, str):
+                raise IndependentReplayVerificationError(
+                    f"[{ERR_REPLAY_BUNDLE_INVALID}] canonical_payload deve ser string hexadecimal",
+                    error_code=ERR_REPLAY_BUNDLE_INVALID,
+                    reason_code=ERR_REPLAY_BUNDLE_INVALID,
+                )
+            clean_payload = self.canonical_payload.strip().lower().removeprefix("0x")
+            if not clean_payload or len(clean_payload) % 2 != 0:
+                raise IndependentReplayVerificationError(
+                    f"[{ERR_REPLAY_BUNDLE_INVALID}] canonical_payload hexadecimal inválido",
+                    error_code=ERR_REPLAY_BUNDLE_INVALID,
+                    reason_code=ERR_REPLAY_BUNDLE_INVALID,
+                )
+            try:
+                bytes.fromhex(clean_payload)
+            except ValueError as exc:
+                raise IndependentReplayVerificationError(
+                    f"[{ERR_REPLAY_BUNDLE_INVALID}] canonical_payload hexadecimal malformado",
+                    error_code=ERR_REPLAY_BUNDLE_INVALID,
+                    reason_code=ERR_REPLAY_BUNDLE_INVALID,
+                ) from exc
+            norm_payload = "0x" + clean_payload
+
+        object.__setattr__(self, "chat_seed", norm_chat_seed)
+        object.__setattr__(self, "model_id", norm_model_id)
+        object.__setattr__(self, "gas_cost", norm_gas_cost)
+        object.__setattr__(self, "harness_hash", norm_harness_hash)
+        object.__setattr__(self, "receipt_digest", norm_receipt_digest)
+        object.__setattr__(self, "canonical_payload", norm_payload)
+
     @classmethod
     def create(
         cls,
@@ -824,24 +955,87 @@ class IndependentReplayBundle:
         schema_version: str = INDEPENDENT_REPLAY_SCHEMA_VERSION,
     ) -> IndependentReplayBundle:
         """Constrói e sela um `IndependentReplayBundle` canônico a partir dos campos de replay."""
-        raise NotImplementedError("Implementação pendente no Commit 2")
+        payload_bytes = _encode_independent_replay_payload(
+            chat_seed=chat_seed,
+            model_id=model_id,
+            gas_cost=gas_cost,
+            harness_hash=harness_hash,
+            schema_version=schema_version,
+        )
+        return cls(
+            chat_seed=chat_seed,
+            model_id=model_id,
+            gas_cost=gas_cost,
+            harness_hash=harness_hash,
+            receipt_digest=keccak256_hex(payload_bytes),
+            canonical_payload="0x" + payload_bytes.hex(),
+            schema_version=schema_version,
+        )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> IndependentReplayBundle:
         """Desserializa um dicionário JSON em `IndependentReplayBundle` em modo fail-closed."""
-        raise NotImplementedError("Implementação pendente no Commit 2")
+        if not isinstance(data, Mapping):
+            raise IndependentReplayVerificationError(
+                f"[{ERR_REPLAY_BUNDLE_INVALID}] bundle de replay deve ser um mapeamento JSON",
+                error_code=ERR_REPLAY_BUNDLE_INVALID,
+                reason_code=ERR_REPLAY_BUNDLE_INVALID,
+            )
+        evidence_ok, evidence_reason = validate_evidence_not_observational_telemetry(
+            data,
+            require_cryptographic_proof_for_confirmado=False,
+        )
+        if not evidence_ok:
+            raise IndependentReplayVerificationError(
+                evidence_reason,
+                error_code=ERR_TELEMETRY_AS_PROOF_REJECTED,
+                reason_code=ERR_TELEMETRY_AS_PROOF_REJECTED,
+            )
+        required_keys = ("chat_seed", "model_id", "gas_cost", "harness_hash", "receipt_digest")
+        missing = [key for key in required_keys if data.get(key) is None]
+        if missing:
+            raise IndependentReplayVerificationError(
+                f"[{ERR_REPLAY_BUNDLE_INVALID}] campos obrigatórios ausentes no bundle de replay: "
+                f"{', '.join(missing)}",
+                error_code=ERR_REPLAY_BUNDLE_INVALID,
+                reason_code=ERR_REPLAY_BUNDLE_INVALID,
+            )
+        return cls(
+            chat_seed=data["chat_seed"],
+            model_id=data["model_id"],
+            gas_cost=data["gas_cost"],
+            harness_hash=data["harness_hash"],
+            receipt_digest=data["receipt_digest"],
+            canonical_payload=str(data.get("canonical_payload", "") or ""),
+            schema_version=str(data.get("schema_version", INDEPENDENT_REPLAY_SCHEMA_VERSION)),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa o `IndependentReplayBundle` em dicionário JSON canônico."""
-        raise NotImplementedError("Implementação pendente no Commit 2")
+        return {
+            "schema_version": self.schema_version,
+            "chat_seed": self.chat_seed,
+            "model_id": self.model_id,
+            "gas_cost": self.gas_cost,
+            "harness_hash": self.harness_hash,
+            "canonical_payload": self.canonical_payload
+            or ("0x" + self.canonical_payload_bytes().hex()),
+            "receipt_digest": self.receipt_digest,
+        }
 
     def canonical_payload_bytes(self) -> bytes:
         """Retorna a codificação ABI canônica dos campos do bundle de replay."""
-        raise NotImplementedError("Implementação pendente no Commit 2")
+        return _encode_independent_replay_payload(
+            chat_seed=self.chat_seed,
+            model_id=self.model_id,
+            gas_cost=self.gas_cost,
+            harness_hash=self.harness_hash,
+            schema_version=self.schema_version,
+        )
 
     def derive_receipt_digest(self) -> str:
         """Re-deriva de forma independente o digest Keccak-256 canônico do bundle."""
-        raise NotImplementedError("Implementação pendente no Commit 2")
+        return keccak256_hex(self.canonical_payload_bytes())
 
     def verify_isolated(
         self,
@@ -853,7 +1047,77 @@ class IndependentReplayBundle:
         loaded_modules: Mapping[str, Any] | None = None,
     ) -> IndependentReplayVerificationResult:
         """Verifica o bundle em modo estritamente fail-closed e sem módulos do runtime."""
-        raise NotImplementedError("Implementação pendente no Commit 2")
+        _assert_independent_replay_tcb_isolated(loaded_modules)
+
+        if expected_chat_seed is not None:
+            exp_seed = _validate_non_zero_bytes32(expected_chat_seed, "expected_chat_seed")
+            if self.chat_seed != exp_seed:
+                raise IndependentReplayVerificationError(
+                    f"[{ERR_REPLAY_BUNDLE_CHAT_SEED_MISMATCH}] chat_seed ({self.chat_seed}) "
+                    f"diverge do esperado ({exp_seed})",
+                    error_code=ERR_REPLAY_BUNDLE_CHAT_SEED_MISMATCH,
+                    reason_code=ERR_REPLAY_BUNDLE_CHAT_SEED_MISMATCH,
+                )
+
+        if expected_model_id is not None:
+            exp_model = _validate_non_zero_bytes32(expected_model_id, "expected_model_id")
+            if self.model_id != exp_model:
+                raise IndependentReplayVerificationError(
+                    f"[{ERR_REPLAY_BUNDLE_MODEL_ID_MISMATCH}] model_id ({self.model_id}) "
+                    f"diverge do esperado ({exp_model})",
+                    error_code=ERR_REPLAY_BUNDLE_MODEL_ID_MISMATCH,
+                    reason_code=ERR_REPLAY_BUNDLE_MODEL_ID_MISMATCH,
+                )
+
+        if expected_gas_cost is not None:
+            exp_gas = _validate_gas_cost(expected_gas_cost, "expected_gas_cost")
+            if self.gas_cost != exp_gas:
+                raise IndependentReplayVerificationError(
+                    f"[{ERR_REPLAY_BUNDLE_GAS_COST_MISMATCH}] gas_cost ({self.gas_cost}) "
+                    f"diverge do esperado ({exp_gas})",
+                    error_code=ERR_REPLAY_BUNDLE_GAS_COST_MISMATCH,
+                    reason_code=ERR_REPLAY_BUNDLE_GAS_COST_MISMATCH,
+                )
+
+        if expected_harness_hash is not None:
+            exp_harness = _validate_non_zero_bytes32(expected_harness_hash, "expected_harness_hash")
+            if self.harness_hash != exp_harness:
+                raise IndependentReplayVerificationError(
+                    f"[{ERR_REPLAY_BUNDLE_HARNESS_HASH_MISMATCH}] harness_hash "
+                    f"({self.harness_hash}) diverge do esperado ({exp_harness})",
+                    error_code=ERR_REPLAY_BUNDLE_HARNESS_HASH_MISMATCH,
+                    reason_code=ERR_REPLAY_BUNDLE_HARNESS_HASH_MISMATCH,
+                )
+
+        canonical_bytes = self.canonical_payload_bytes()
+        expected_payload_hex = "0x" + canonical_bytes.hex()
+        if self.canonical_payload and self.canonical_payload != expected_payload_hex:
+            raise IndependentReplayVerificationError(
+                f"[{ERR_REPLAY_BUNDLE_DIGEST_MISMATCH}] canonical_payload diverge da "
+                "codificação ABI canônica re-derivada",
+                error_code=ERR_REPLAY_BUNDLE_DIGEST_MISMATCH,
+                reason_code=ERR_REPLAY_BUNDLE_DIGEST_MISMATCH,
+            )
+
+        derived_digest = keccak256_hex(canonical_bytes)
+        if derived_digest != self.receipt_digest:
+            raise IndependentReplayVerificationError(
+                f"[{ERR_REPLAY_BUNDLE_DIGEST_MISMATCH}] receipt_digest ({self.receipt_digest}) "
+                f"diverge do digest re-derivado ({derived_digest})",
+                error_code=ERR_REPLAY_BUNDLE_DIGEST_MISMATCH,
+                reason_code=ERR_REPLAY_BUNDLE_DIGEST_MISMATCH,
+            )
+
+        return IndependentReplayVerificationResult(
+            verified=True,
+            reason_code="REPLAY_BUNDLE_VERIFIED",
+            receipt_digest=derived_digest,
+            chat_seed=self.chat_seed,
+            model_id=self.model_id,
+            gas_cost=self.gas_cost,
+            harness_hash=self.harness_hash,
+            detail="ok",
+        )
 
 
 def derive_independent_replay_digest(
@@ -865,7 +1129,14 @@ def derive_independent_replay_digest(
     schema_version: str = INDEPENDENT_REPLAY_SCHEMA_VERSION,
 ) -> str:
     """Re-deriva o digest canônico de um recibo de replay independente."""
-    raise NotImplementedError("Implementação pendente no Commit 2")
+    payload_bytes = _encode_independent_replay_payload(
+        chat_seed=chat_seed,
+        model_id=model_id,
+        gas_cost=gas_cost,
+        harness_hash=harness_hash,
+        schema_version=schema_version,
+    )
+    return keccak256_hex(payload_bytes)
 
 
 def verify_independent_replay_bundle(
@@ -878,4 +1149,16 @@ def verify_independent_replay_bundle(
     loaded_modules: Mapping[str, Any] | None = None,
 ) -> IndependentReplayVerificationResult:
     """Valida fail-closed um `IndependentReplayBundle` (ou dicionário JSON) em ambiente isolado."""
-    raise NotImplementedError("Implementação pendente no Commit 2")
+    _assert_independent_replay_tcb_isolated(loaded_modules)
+    target = (
+        bundle
+        if isinstance(bundle, IndependentReplayBundle)
+        else IndependentReplayBundle.from_dict(bundle)
+    )
+    return target.verify_isolated(
+        expected_chat_seed=expected_chat_seed,
+        expected_model_id=expected_model_id,
+        expected_gas_cost=expected_gas_cost,
+        expected_harness_hash=expected_harness_hash,
+        loaded_modules=loaded_modules,
+    )
