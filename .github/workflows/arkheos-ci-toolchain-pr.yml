@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 env:
-  DEBIAN_SNAPSHOT: "20261031T000000Z"
+  DEBIAN_SNAPSHOT: "20261123T000000Z"
   TOOLCHAIN_IMAGE_REPO: "ghcr.io/arkhe-os/arkhe-ci-toolchain"
 
 jobs:
@@ -53,11 +53,11 @@ jobs:
         run: |
           podman run --rm "${{ env.TOOLCHAIN_IMAGE_REPO }}:sha-${{ github.sha }}" bash -euo pipefail -c '
             diffoscope --version
-            reprotest --version
+            reprotest --help | head -n 1
             dpkg-buildpackage --version | head -n 1
             qemu-system-x86_64 --version | head -n 1
             qemu-img --version | head -n 1
-            test -f /usr/share/OVMF/OVMF_CODE.fd
+            test -f /usr/share/OVMF/OVMF_CODE_4M.fd
             pytest --version
             bootc --version
           '

@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 env:
-  DEBIAN_SNAPSHOT: "20261031T000000Z"
+  DEBIAN_SNAPSHOT: "20261123T000000Z"
   IMAGE_NAME: "ghcr.io/arkhe-os/arkhe"
   # Imagem hermética construída a partir de Containerfile.ci-toolchain (mesmo DEBIAN_SNAPSHOT).
   # Validação em pull requests executa em .github/workflows/arkheos-ci-toolchain-pr.yml (somente leitura).
@@ -208,7 +208,7 @@ jobs:
             qemu-system-x86_64 \
               -m 2048 \
               -drive if=virtio,file=/tmp/disk.img,format=raw \
-              -bios /usr/share/OVMF/OVMF_CODE.fd \
+              -bios /usr/share/OVMF/OVMF_CODE_4M.fd \
               -nographic \
               -serial mon:stdio \
             > /tmp/boot.log 2>&1 || true
@@ -238,16 +238,8 @@ jobs:
       - name: Validate allowlist and discover Debian packages
         id: discover
         run: |
-          podman run --rm \
-            -v "${GITHUB_WORKSPACE}:/work:ro" \
-            -w /work \
-            "${TOOLCHAIN_IMAGE}" \
-            python3 tools/check-reprotest-allowlist.py validate
-          PACKAGES=$(podman run --rm \
-            -v "${GITHUB_WORKSPACE}:/work:ro" \
-            -w /work \
-            "${TOOLCHAIN_IMAGE}" \
-            python3 tools/check-reprotest-allowlist.py discover)
+          python3 tools/check-reprotest-allowlist.py validate
+          PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover)
           if [ -z "$PACKAGES" ]; then
             COUNT=0
             HAS_PACKAGES="false"

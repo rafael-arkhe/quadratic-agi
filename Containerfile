@@ -5,7 +5,7 @@
 # Base: Debian Trixie (snapshot pinado)
 # =============================================================================
 
-ARG DEBIAN_SNAPSHOT=20261031T000000Z
+ARG DEBIAN_SNAPSHOT=20261123T000000Z
 ARG SOURCE_DATE_EPOCH=1787836800
 ARG GIT_REVISION=unknown
 ARG IMAGE_CREATED=2026-08-27T13:20:00Z
