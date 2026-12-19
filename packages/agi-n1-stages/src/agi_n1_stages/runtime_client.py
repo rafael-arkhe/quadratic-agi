@@ -1,8 +1,10 @@
 """Interface canônica e DTOs do cliente HTTP fino para `arkhe-runtime`.
 
-Fornece o contrato fail-closed (`RuntimeHandoffPort`) para:
+Fornece os contratos fail-closed (`RuntimeEvidencePort` e `RuntimeHandoffPort`) para:
 - `POST /v1/cognition/handoff`
 - `GET /v1/evidence/{digest}`
+- `GET /v1/wormgraph/receipts` (consulta episódica N1)
+- Submissão JSON-RPC do copiloto N1 com autenticação delegada e timeout fail-closed
 
 Autenticação exclusivamente via token delegado HMAC-SHA256 (`v1.<b64>.<sig>`),
 preservando `can_execute_final_action = False` na camada cognitiva N1.
@@ -14,9 +16,11 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
@@ -63,6 +67,16 @@ def _b64url_encode(raw: bytes) -> str:
 def _b64url_decode(encoded: str) -> bytes:
     pad = "=" * (-len(encoded) % 4)
     return base64.urlsafe_b64decode(encoded + pad)
+
+
+def _validate_timeout_secs(timeout_secs: float) -> float:
+    try:
+        value = float(timeout_secs)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeClientError("FAIL_CLOSED: timeout_secs inválido.") from exc
+    if not math.isfinite(value) or value <= 0.0:
+        raise RuntimeClientError("FAIL_CLOSED: timeout_secs deve ser finito e positivo.")
+    return value
 
 
 def _normalize_digest_hex(value: str, *, field_name: str) -> str:
@@ -230,8 +244,34 @@ class RuntimeEvidenceEnvelope:
 
 
 @runtime_checkable
-class RuntimeHandoffPort(Protocol):
-    """Porta opcional para handoff cognitivo e consulta de evidência no `arkhe-runtime`."""
+class RuntimeEvidencePort(Protocol):
+    """Porta fail-closed para leitura de evidências e memória episódica no `arkhe-runtime`."""
+
+    def get_evidence(
+        self,
+        digest: str,
+        *,
+        actor: str | None = None,
+    ) -> RuntimeEvidenceEnvelope:
+        """Consulta envelope de evidência em `GET /v1/evidence/{digest}` com HMAC-SHA256 delegado."""
+        ...
+
+    def query_episodic_receipts(
+        self,
+        *,
+        intent_category: str | None = None,
+        consent_scope: str | None = None,
+        limit: int = 16,
+        actor: str | None = None,
+        timeout_secs: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Consulta recibos episódicos finalizados em `GET /v1/wormgraph/receipts` com HMAC-SHA256 delegado."""
+        ...
+
+
+@runtime_checkable
+class RuntimeHandoffPort(RuntimeEvidencePort, Protocol):
+    """Porta canônica para handoff cognitivo, evidência episódica e RPC do copiloto no `arkhe-runtime`."""
 
     def submit_cognition_handoff(
         self,
@@ -246,18 +286,21 @@ class RuntimeHandoffPort(Protocol):
         """
         ...
 
-    def get_evidence(
+    def submit_copilot_rpc(
         self,
-        digest: str,
+        method: str,
+        params: list[Any],
         *,
         actor: str | None = None,
-    ) -> RuntimeEvidenceEnvelope:
-        """Consulta envelope de evidência em `GET /v1/evidence/{digest}` com HMAC-SHA256 delegado."""
+        path: str = "",
+        timeout_secs: float | None = None,
+    ) -> Any:
+        """Executa chamada JSON-RPC 2.0 do copiloto com token delegado HMAC-SHA256 e timeout fail-closed."""
         ...
 
 
 class HttpRuntimeClient:
-    """Cliente HTTP fino e fail-closed para `POST /v1/cognition/handoff` e `GET /v1/evidence/{digest}`."""
+    """Cliente HTTP fino e fail-closed para `arkhe-runtime` (handoff, evidência, episódico e RPC do copiloto)."""
 
     def __init__(
         self,
@@ -293,7 +336,7 @@ class HttpRuntimeClient:
         self.issuer = issuer
         self.scope = scope
         self.ttl_secs = ttl_secs
-        self.timeout_secs = timeout_secs
+        self.timeout_secs = _validate_timeout_secs(timeout_secs)
 
     @classmethod
     def from_env(cls) -> HttpRuntimeClient:
@@ -321,14 +364,18 @@ class HttpRuntimeClient:
             ttl_secs=self.ttl_secs,
         )
 
-    def _request_json(
+    def _request_json_raw(
         self,
         *,
         method: str,
         path: str,
         actor: str | None,
         payload: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        timeout_secs: float | None = None,
+    ) -> Any:
+        effective_timeout = (
+            self.timeout_secs if timeout_secs is None else _validate_timeout_secs(timeout_secs)
+        )
         token = self._mint_bearer(actor)
         url = f"{self.base_url}{path}"
         data = None
@@ -342,7 +389,7 @@ class HttpRuntimeClient:
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_secs) as resp:
+            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
                 raw_body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
@@ -369,17 +416,35 @@ class HttpRuntimeClient:
             raise RuntimeClientError(
                 f"FAIL_CLOSED: arkhe-runtime retornou HTTP {exc.code} em {method} {path}: {detail}",
             ) from exc
-        except urllib.error.URLError as exc:
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
             raise RuntimeClientError(
-                f"FAIL_CLOSED: falha de conexão ao arkhe-runtime em {method} {path}: {exc.reason}"
+                f"FAIL_CLOSED: falha de conexão/timeout ao arkhe-runtime em {method} {path}: {reason}"
             ) from exc
 
         try:
-            parsed = json.loads(raw_body)
+            return json.loads(raw_body)
         except json.JSONDecodeError as exc:
             raise RuntimeClientError(
                 f"FAIL_CLOSED: resposta JSON inválida de {method} {path}: {exc}"
             ) from exc
+
+    def _request_json(
+        self,
+        *,
+        method: str,
+        path: str,
+        actor: str | None,
+        payload: dict[str, Any] | None = None,
+        timeout_secs: float | None = None,
+    ) -> dict[str, Any]:
+        parsed = self._request_json_raw(
+            method=method,
+            path=path,
+            actor=actor,
+            payload=payload,
+            timeout_secs=timeout_secs,
+        )
         if not isinstance(parsed, dict):
             raise RuntimeClientError(
                 f"FAIL_CLOSED: resposta de {method} {path} deve ser objeto JSON."
@@ -479,3 +544,69 @@ class HttpRuntimeClient:
             causal_parents=parents,
             raw=body,
         )
+
+    def query_episodic_receipts(
+        self,
+        *,
+        intent_category: str | None = None,
+        consent_scope: str | None = None,
+        limit: int = 16,
+        actor: str | None = None,
+        timeout_secs: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Consulta recibos episódicos finalizados em `GET /v1/wormgraph/receipts` com HMAC-SHA256 delegado."""
+        params: dict[str, str] = {
+            "require_onchain_finality": "true",
+            "limit": str(max(1, int(limit))),
+        }
+        if intent_category is not None:
+            params["goal"] = intent_category
+        path = f"/v1/wormgraph/receipts?{urllib.parse.urlencode(params)}"
+        data = self._request_json_raw(
+            method="GET",
+            path=path,
+            actor=actor,
+            timeout_secs=timeout_secs,
+        )
+        items = data.get("receipts", data) if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            raise RuntimeClientError("FAIL_CLOSED: payload malformado do WormGraph.")
+        records = [item for item in items if isinstance(item, dict)]
+        if consent_scope is not None:
+            records = [
+                item for item in records if str(item.get("consent_scope", "")) == consent_scope
+            ]
+        return records
+
+    def submit_copilot_rpc(
+        self,
+        method: str,
+        params: list[Any],
+        *,
+        actor: str | None = None,
+        path: str = "",
+        timeout_secs: float | None = None,
+    ) -> Any:
+        """Executa chamada JSON-RPC 2.0 do copiloto com token delegado HMAC-SHA256 e timeout fail-closed."""
+        cleaned_method = method.strip() if isinstance(method, str) else ""
+        if not cleaned_method:
+            raise RuntimeClientError("FAIL_CLOSED: método JSON-RPC vazio.")
+        if not isinstance(params, list):
+            raise RuntimeClientError("FAIL_CLOSED: params JSON-RPC deve ser uma lista.")
+        body = self._request_json(
+            method="POST",
+            path=path,
+            actor=actor,
+            payload={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": cleaned_method,
+                "params": params,
+            },
+            timeout_secs=timeout_secs,
+        )
+        if "error" in body and body["error"] is not None:
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: erro JSON-RPC em {cleaned_method}: {body['error']}"
+            )
+        return body.get("result")
