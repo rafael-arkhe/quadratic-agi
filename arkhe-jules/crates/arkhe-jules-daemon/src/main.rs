@@ -92,6 +92,18 @@ struct DaemonCli {
     /// Chave privada Ed25519 (hex) usada pelo daemon para assinar `QuarantineAck` e `CorrelatedAuditRecord` (`ARKHE_L10_SIGNING_KEY_HEX`).
     #[arg(long)]
     l10_signing_key_hex: Option<String>,
+    /// Backend de avaliação sombra pré-execução (`in_process` ou `kvm`, env `ARKHE_SHADOW_BACKEND`).
+    #[arg(long)]
+    shadow_backend: Option<String>,
+    /// Caminho explícito para o script `vm-boot.py` no modo KVM sombra (`ARKHE_SHADOW_VM_BOOT_SCRIPT`).
+    #[arg(long)]
+    shadow_vm_boot_script: Option<PathBuf>,
+    /// Caminho para o disco base qcow2 somente-leitura no modo KVM sombra (`ARKHE_SHADOW_BASE_DISK`).
+    #[arg(long)]
+    shadow_base_disk: Option<PathBuf>,
+    /// Timeout em segundos para avaliação sombra KVM (`ARKHE_SHADOW_TIMEOUT_SECS`).
+    #[arg(long)]
+    shadow_timeout_secs: Option<u64>,
 }
 
 fn require_arg_or_env(arg: Option<String>, env_var: &str) -> Result<String> {
@@ -607,5 +619,44 @@ mod tests {
         assert!(load_verifier_signing_key(&short_path).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_accepts_shadow_backend_kvm_flags_and_fails_closed_on_missing_paths() {
+        let cli = DaemonCli::try_parse_from([
+            "arkhe-jules-daemon",
+            "--shadow-backend",
+            "kvm",
+            "--shadow-vm-boot-script",
+            "/opt/arkhe/tools/vm/vm-boot.py",
+            "--shadow-base-disk",
+            "/var/lib/arkhe/arkhe-os.qcow2",
+            "--shadow-timeout-secs",
+            "20",
+        ])
+        .unwrap();
+        assert_eq!(cli.shadow_backend.as_deref(), Some("kvm"));
+        assert_eq!(
+            cli.shadow_vm_boot_script,
+            Some(PathBuf::from("/opt/arkhe/tools/vm/vm-boot.py"))
+        );
+        assert_eq!(
+            cli.shadow_base_disk,
+            Some(PathBuf::from("/var/lib/arkhe/arkhe-os.qcow2"))
+        );
+        assert_eq!(cli.shadow_timeout_secs, Some(20));
+
+        // Caminhos inexistentes devem falhar fechado ao construir o ShadowEvaluator.
+        let err = arkhe_jules_daemon::build_shadow_evaluator_from_config(
+            &arkhe_jules_daemon::ShadowBackendCliConfig {
+                backend: cli.shadow_backend,
+                vm_boot_script: cli.shadow_vm_boot_script,
+                base_disk: cli.shadow_base_disk,
+                timeout_secs: cli.shadow_timeout_secs,
+            },
+        )
+        .err()
+        .expect("configuração KVM com caminhos ausentes deve falhar fechado");
+        assert!(err.to_string().contains("FAIL_CLOSED"));
     }
 }

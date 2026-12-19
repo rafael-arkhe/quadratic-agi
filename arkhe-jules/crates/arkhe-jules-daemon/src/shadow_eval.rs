@@ -856,4 +856,144 @@ mod tests {
             .expect_err("desabilitar -nic none deve falhar fechado");
         assert!(err_nic.to_string().contains("-nic none"));
     }
+
+    #[tokio::test]
+    async fn kvm_vm_boot_attaches_readonly_payload_drive_outside_dry_run() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .canonicalize()
+            .expect("repo root");
+        let vm_boot_script = repo_root.join("tools/vm/vm-boot.py");
+        assert!(vm_boot_script.exists(), "tools/vm/vm-boot.py deve existir");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "arkhe-kvm-seed-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let fake_bin = tmp_dir.join("bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+
+        let base_disk = tmp_dir.join("base.qcow2");
+        std::fs::write(&base_disk, b"FAKE_BASE_QCOW2").unwrap();
+        let seed_record_path = tmp_dir.join("recorded-seed-path.txt");
+
+        // Fake qemu-img que cria o arquivo overlay esperado
+        let fake_qemu_img = fake_bin.join("qemu-img");
+        std::fs::write(
+            &fake_qemu_img,
+            "#!/usr/bin/env python3\n"
+            .to_string()
+                + "import sys\nfrom pathlib import Path\n"
+                + "Path(sys.argv[-1]).write_bytes(b'FAKE_OVERLAY')\n",
+        )
+        .unwrap();
+
+        // Fake qemu-system-x86_64 que valida -nic none + drive somente-leitura ARKHE_SHADOW_PAYLOAD,
+        // lê action_payload do disco seed, grava o caminho do seed e emite ARKHE_SHADOW_RESULT: na serial.
+        let fake_qemu = fake_bin.join("qemu-system-x86_64");
+        let fake_qemu_script = format!(
+            "#!/usr/bin/env python3\n\
+             import json, sys\n\
+             from pathlib import Path\n\
+             args = sys.argv[1:]\n\
+             assert '-nic' in args and args[args.index('-nic') + 1] == 'none', f'missing -nic none: {{args}}'\n\
+             drive_vals = [args[i + 1] for i, a in enumerate(args) if a == '-drive']\n\
+             seed_drives = [d for d in drive_vals if 'format=raw,readonly=on,if=virtio,serial=ARKHE_SHADOW_PAYLOAD' in d]\n\
+             assert len(seed_drives) == 1, f'missing readonly payload drive: {{drive_vals}}'\n\
+             parts = dict(kv.split('=', 1) for kv in seed_drives[0].split(',') if '=' in kv)\n\
+             seed_path = Path(parts['file'])\n\
+             assert seed_path.exists(), f'seed path missing: {{seed_path}}'\n\
+             Path({record:?}).write_text(str(seed_path), encoding='utf-8')\n\
+             payload = json.loads(seed_path.read_bytes().decode('utf-8'))\n\
+             assert payload['repo'] == 'rafael-arkhe/quadratic-agi'\n\
+             snap = dict(payload['expected_effect'])\n\
+             print('BOOTING ARKHEOS SHADOW GUEST')\n\
+             print('ARKHE_SHADOW_RESULT:' + json.dumps(snap, sort_keys=True))\n",
+            record = seed_record_path.to_string_lossy().to_string(),
+        );
+        std::fs::write(&fake_qemu, fake_qemu_script).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&fake_qemu_img, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            std::fs::set_permissions(&fake_qemu, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut expected = ShadowEffectSnapshot {
+            action: "run_jules_session".into(),
+            digest: String::new(),
+            modified_targets: vec!["repo:rafael-arkhe/quadratic-agi@main".into()],
+            safety_invariants_ok: true,
+            violated_invariants: vec![],
+            metadata: BTreeMap::new(),
+        };
+        expected.digest = canonical_effect_digest(&expected).expect("digest");
+
+        let req = ShadowActionRequest {
+            operation_id: ContentHash::hash(b"op-kvm-real-seed"),
+            repo: "rafael-arkhe/quadratic-agi".into(),
+            branch: "main".into(),
+            parameters_digest: ContentHash::hash(b"params-kvm-real-seed"),
+            framed_prompt: "prompt seguro".into(),
+            expected_effect: expected,
+        };
+
+        let payload_path = tmp_dir.join("req.json");
+        let result_path = tmp_dir.join("res.json");
+        std::fs::write(&payload_path, serde_json::to_vec(&req).unwrap()).unwrap();
+
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{orig_path}", fake_bin.display());
+
+        let output = tokio::process::Command::new("python3")
+            .arg(&vm_boot_script)
+            .arg("--shadow-snapshot")
+            .arg("--base-disk")
+            .arg(&base_disk)
+            .arg("--action-payload")
+            .arg(&payload_path)
+            .arg("--result-json")
+            .arg(&result_path)
+            .arg("--timeout")
+            .arg("10")
+            .env("PATH", &new_path)
+            .output()
+            .await
+            .expect("executar vm-boot.py fora de --dry-run");
+
+        assert!(
+            output.status.success(),
+            "vm-boot.py fora de --dry-run falhou: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let recorded_seed = PathBuf::from(
+            std::fs::read_to_string(&seed_record_path)
+                .expect("fake qemu deve registrar caminho do disco seed")
+                .trim(),
+        );
+        assert!(
+            !recorded_seed.exists(),
+            "disco seed temporário deve ser removido no bloco finally: {}",
+            recorded_seed.display()
+        );
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&result_path).unwrap()).unwrap();
+        assert!(parsed["network_mode"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("-nic none"));
+        assert_eq!(parsed["action"].as_str(), Some("run_jules_session"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
