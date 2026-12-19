@@ -454,3 +454,125 @@ pub fn read_correlated_audit_log(path: &Path) -> Result<Vec<CorrelatedAuditRecor
     }
     Ok(records)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_federation_proto::{
+        sign_quarantine_order, verify_quarantine_ack, CrossValidationAttestation,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-jules-l10-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn signed_order(hub_key: &SigningKey, order_id: &str, reason: &str) -> NetworkQuarantineOrder {
+        let mut order = NetworkQuarantineOrder {
+            protocol_version: PROTOCOL_VERSION.into(),
+            order_id: order_id.into(),
+            issuer_hub_id: "hub-coord-a".into(),
+            region_id: "us-east-1".into(),
+            reason: reason.into(),
+            coherence_score_e6: 960_000,
+            threshold_e6: 850_000,
+            issued_at_unix: 1_700_000_200,
+            expires_at_unix: 1_700_003_800,
+            attestations: vec![CrossValidationAttestation {
+                protocol_version: PROTOCOL_VERSION.into(),
+                hub_id: "hub-coord-b".into(),
+                region_id: "eu-west-1".into(),
+                subject_digest: vec![0x11; 32],
+                approved: false,
+                verdict_code: 2,
+                attested_at_unix: 1_700_000_190,
+                canonical_digest: vec![0x22; 32],
+                signer_public_key: vec![0x33; 32],
+                signature: vec![0x44; 64],
+            }],
+            ..Default::default()
+        };
+        sign_quarantine_order(&mut order, hub_key);
+        order
+    }
+
+    #[test]
+    fn quarantine_order_survives_daemon_restart_fail_closed() {
+        let dir = unique_test_dir("restart-survives");
+        let audit_path = dir.join("correlated_audit.ndjson");
+        let daemon_key = SigningKey::from_bytes(&[71u8; 32]);
+        let hub_key = SigningKey::from_bytes(&[72u8; 32]);
+
+        let guard = L10QuarantineGuard::try_new(
+            "jules-daemon-restart-test".into(),
+            "us-east-1".into(),
+            daemon_key.clone(),
+            vec![hub_key.verifying_key()],
+            audit_path.clone(),
+        )
+        .unwrap();
+
+        assert!(!guard.is_quarantined());
+        guard
+            .check_dispatch_allowed("run_session", "corr-pre", &[0x01; 32])
+            .unwrap();
+
+        let order = signed_order(&hub_key, "q-restart-001", "fleet_coherence_breach");
+        let ack = guard.apply_quarantine_order(order.clone()).unwrap();
+        assert!(ack.quarantine_active);
+        assert_eq!(ack.order_id, "q-restart-001");
+        verify_quarantine_ack(&ack, &daemon_key.verifying_key()).unwrap();
+        assert!(guard.is_quarantined());
+
+        // Simula restart completo do daemon descartando a instância em memória.
+        drop(guard);
+
+        let restarted = L10QuarantineGuard::try_new(
+            "jules-daemon-restart-test".into(),
+            "us-east-1".into(),
+            daemon_key,
+            vec![hub_key.verifying_key()],
+            audit_path.clone(),
+        )
+        .expect("reabertura com ordem persistida válida deve suceder em modo quarentenado");
+
+        assert!(
+            restarted.is_quarantined(),
+            "ordem de quarentena L10 deve permanecer ativa após restart do daemon"
+        );
+        let restored = restarted
+            .active_order()
+            .expect("active_order deve ser restaurada no boot");
+        assert_eq!(restored.order_id, order.order_id);
+        assert_eq!(restored.reason, order.reason);
+        assert_eq!(restored.canonical_digest, order.canonical_digest);
+        assert_eq!(restored.signature, order.signature);
+        assert_eq!(restored.attestations.len(), 1);
+
+        let err = restarted
+            .check_dispatch_allowed("run_session", "corr-post-restart", &[0x02; 32])
+            .expect_err("despacho deve permanecer bloqueado fail-closed após restart");
+        match err {
+            L10BlockError::NetworkQuarantined { order_id, reason } => {
+                assert_eq!(order_id, "q-restart-001");
+                assert_eq!(reason, "fleet_coherence_breach");
+            }
+            other => panic!("erro inesperado após restart: {other:?}"),
+        }
+
+        let records = read_correlated_audit_log(&audit_path).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].stage, "quarantine_applied");
+        assert_eq!(records[1].stage, "run_session_rejected_quarantined");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

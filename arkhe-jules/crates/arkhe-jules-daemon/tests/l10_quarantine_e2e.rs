@@ -312,7 +312,9 @@ async fn daemon_blocks_dispatch_on_l10_quarantine_and_writes_audit() {
         other => panic!("expected network_quarantined error on promote, got {other:?}"),
     }
 
-    // 5. Re-open L10QuarantineGuard on the same NDJSON file to prove restart prev_hash continuity.
+    // 5. Re-open L10QuarantineGuard on the same NDJSON file to prove restart prev_hash and quarantine continuity.
+    drop(service);
+    drop(l10_guard);
     let reopened = L10QuarantineGuard::try_new(
         "jules-daemon-us-east-1".into(),
         "us-east-1".into(),
@@ -321,6 +323,17 @@ async fn daemon_blocks_dispatch_on_l10_quarantine_and_writes_audit() {
         audit_path.clone(),
     )
     .unwrap();
+    assert!(
+        reopened.is_quarantined(),
+        "reopened L10QuarantineGuard must remain quarantined after restart"
+    );
+    assert_eq!(
+        reopened
+            .active_order()
+            .expect("restored active_order must be present")
+            .order_id,
+        "q-fleet-jules-001"
+    );
     reopened
         .record_dispatch_audit(
             "post_restart_heartbeat",
