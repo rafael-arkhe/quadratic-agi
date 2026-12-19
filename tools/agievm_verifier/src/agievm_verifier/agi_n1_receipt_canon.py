@@ -742,3 +742,140 @@ def derive_stage0_decision_fail_closed(receipt: dict[str, Any]) -> str:
         return "REJECTED_INSUFFICIENT_EVIDENCE"
 
     return "APPROVED"
+
+
+# ---------------------------------------------------------------------------
+# Contrato de replay determinístico independente (terceiros, zero runtime)
+# ---------------------------------------------------------------------------
+
+INDEPENDENT_REPLAY_SCHEMA_VERSION: str = "agievm-independent-replay-bundle-v1"
+INDEPENDENT_REPLAY_DOMAIN_SEPARATOR: str = "ARKHE_AGIEVM_INDEPENDENT_REPLAY_BUNDLE_V1"
+INDEPENDENT_REPLAY_DOMAIN_TAG: str = keccak256_hex(
+    INDEPENDENT_REPLAY_DOMAIN_SEPARATOR.encode("utf-8")
+)
+INDEPENDENT_REPLAY_FORBIDDEN_MODULE_PREFIXES: tuple[str, ...] = (
+    *FORBIDDEN_PRODUCER_MODULE_PREFIXES,
+    "agi_core",
+    "agi_n1_stages",
+)
+
+ERR_REPLAY_BUNDLE_INVALID: str = "REPLAY_BUNDLE_INVALID"
+ERR_REPLAY_BUNDLE_DIGEST_MISMATCH: str = "REPLAY_BUNDLE_DIGEST_MISMATCH"
+ERR_REPLAY_BUNDLE_CHAT_SEED_MISMATCH: str = "REPLAY_BUNDLE_CHAT_SEED_MISMATCH"
+ERR_REPLAY_BUNDLE_MODEL_ID_MISMATCH: str = "REPLAY_BUNDLE_MODEL_ID_MISMATCH"
+ERR_REPLAY_BUNDLE_GAS_COST_MISMATCH: str = "REPLAY_BUNDLE_GAS_COST_MISMATCH"
+ERR_REPLAY_BUNDLE_HARNESS_HASH_MISMATCH: str = "REPLAY_BUNDLE_HARNESS_HASH_MISMATCH"
+
+
+class IndependentReplayVerificationError(ValueError):
+    """Erro fail-closed levantado quando um `IndependentReplayBundle` diverge ou é inválido."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = ERR_REPLAY_BUNDLE_INVALID,
+        reason_code: str = ERR_REPLAY_BUNDLE_INVALID,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.reason_code = reason_code
+
+
+@dataclass(frozen=True)
+class IndependentReplayVerificationResult:
+    """Resultado imutável da verificação isolada de um `IndependentReplayBundle`."""
+
+    verified: bool
+    reason_code: str
+    receipt_digest: str
+    chat_seed: str
+    model_id: str
+    gas_cost: int
+    harness_hash: str
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class IndependentReplayBundle:
+    """Contrato imutável de recibo de replay determinístico verificável por terceiros.
+
+    Encapsula `chat_seed`, `model_id`, `gas_cost`, `harness_hash`, `canonical_payload`
+    e `receipt_digest` para re-derivação e verificação isolada fail-closed sem importar
+    o runtime `arkhe`, `agi_core` ou `agi_n1_stages`.
+    """
+
+    chat_seed: str
+    model_id: str
+    gas_cost: int
+    harness_hash: str
+    receipt_digest: str
+    canonical_payload: str = ""
+    schema_version: str = INDEPENDENT_REPLAY_SCHEMA_VERSION
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        chat_seed: str,
+        model_id: str,
+        gas_cost: int,
+        harness_hash: str,
+        schema_version: str = INDEPENDENT_REPLAY_SCHEMA_VERSION,
+    ) -> IndependentReplayBundle:
+        """Constrói e sela um `IndependentReplayBundle` canônico a partir dos campos de replay."""
+        raise NotImplementedError("Implementação pendente no Commit 2")
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> IndependentReplayBundle:
+        """Desserializa um dicionário JSON em `IndependentReplayBundle` em modo fail-closed."""
+        raise NotImplementedError("Implementação pendente no Commit 2")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o `IndependentReplayBundle` em dicionário JSON canônico."""
+        raise NotImplementedError("Implementação pendente no Commit 2")
+
+    def canonical_payload_bytes(self) -> bytes:
+        """Retorna a codificação ABI canônica dos campos do bundle de replay."""
+        raise NotImplementedError("Implementação pendente no Commit 2")
+
+    def derive_receipt_digest(self) -> str:
+        """Re-deriva de forma independente o digest Keccak-256 canônico do bundle."""
+        raise NotImplementedError("Implementação pendente no Commit 2")
+
+    def verify_isolated(
+        self,
+        *,
+        expected_chat_seed: str | None = None,
+        expected_model_id: str | None = None,
+        expected_gas_cost: int | None = None,
+        expected_harness_hash: str | None = None,
+        loaded_modules: Mapping[str, Any] | None = None,
+    ) -> IndependentReplayVerificationResult:
+        """Verifica o bundle em modo estritamente fail-closed e sem módulos do runtime."""
+        raise NotImplementedError("Implementação pendente no Commit 2")
+
+
+def derive_independent_replay_digest(
+    *,
+    chat_seed: str,
+    model_id: str,
+    gas_cost: int,
+    harness_hash: str,
+    schema_version: str = INDEPENDENT_REPLAY_SCHEMA_VERSION,
+) -> str:
+    """Re-deriva o digest canônico de um recibo de replay independente."""
+    raise NotImplementedError("Implementação pendente no Commit 2")
+
+
+def verify_independent_replay_bundle(
+    bundle: IndependentReplayBundle | Mapping[str, Any],
+    *,
+    expected_chat_seed: str | None = None,
+    expected_model_id: str | None = None,
+    expected_gas_cost: int | None = None,
+    expected_harness_hash: str | None = None,
+    loaded_modules: Mapping[str, Any] | None = None,
+) -> IndependentReplayVerificationResult:
+    """Valida fail-closed um `IndependentReplayBundle` (ou dicionário JSON) em ambiente isolado."""
+    raise NotImplementedError("Implementação pendente no Commit 2")
