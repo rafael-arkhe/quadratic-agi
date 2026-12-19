@@ -1,8 +1,8 @@
 use arkhe_jules_core::ContentHash;
 use arkhe_jules_journal::{
     AdmissionResult, JournalEntry, JournalError, LeaseToken, LegacyImportReport,
-    ReconciliationCommitProof, ReviewPromotionProof, SessionPromotionProof, SqliteJournal,
-    SqliteJournalReader, Status,
+    ReconcileCandidate, ReconciliationCommitProof, ReviewPromotionProof, SessionPromotionProof,
+    SqliteJournal, SqliteJournalReader, Status,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -247,9 +247,14 @@ enum ReadCommand {
         operation_id: ContentHash,
         reply: oneshot::Sender<Result<Option<Vec<u8>>, JournalError>>,
     },
+    GetRequestPayload {
+        operation_id: ContentHash,
+        reply: oneshot::Sender<Result<Option<Vec<u8>>, JournalError>>,
+    },
     ListReconcilable {
         limit: usize,
-        reply: oneshot::Sender<Result<Vec<JournalEntry>, JournalError>>,
+        after_cursor: Option<(i64, String)>,
+        reply: oneshot::Sender<Result<Vec<ReconcileCandidate>, JournalError>>,
     },
     PendingReconciliationCount {
         reply: oneshot::Sender<Result<usize, JournalError>>,
@@ -826,9 +831,29 @@ impl AsyncSqliteJournal {
         .await
     }
 
-    pub async fn list_reconcilable(&self, limit: usize) -> Result<Vec<JournalEntry>, JournalError> {
-        self.send_read(|reply| ReadCommand::ListReconcilable { limit, reply })
-            .await
+    pub async fn get_request_payload(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, JournalError> {
+        let operation_id = *operation_id;
+        self.send_read(|reply| ReadCommand::GetRequestPayload {
+            operation_id,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn list_reconcilable(
+        &self,
+        limit: usize,
+        after_cursor: Option<(i64, String)>,
+    ) -> Result<Vec<ReconcileCandidate>, JournalError> {
+        self.send_read(|reply| ReadCommand::ListReconcilable {
+            limit,
+            after_cursor,
+            reply,
+        })
+        .await
     }
 
     pub async fn pending_reconciliation_count(&self) -> Result<usize, JournalError> {
@@ -1376,8 +1401,18 @@ fn run_reader_loop(reader: SqliteJournalReader, read_rx: &mut mpsc::Receiver<Rea
             } => {
                 let _ = reply.send(reader.get_response(&operation_id));
             }
-            ReadCommand::ListReconcilable { limit, reply } => {
-                let _ = reply.send(reader.list_reconcilable(limit));
+            ReadCommand::GetRequestPayload {
+                operation_id,
+                reply,
+            } => {
+                let _ = reply.send(reader.get_request_payload(&operation_id));
+            }
+            ReadCommand::ListReconcilable {
+                limit,
+                after_cursor,
+                reply,
+            } => {
+                let _ = reply.send(reader.list_reconcilable(limit, after_cursor));
             }
             ReadCommand::PendingReconciliationCount { reply } => {
                 let _ = reply.send(reader.pending_reconciliation_count());

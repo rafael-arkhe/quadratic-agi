@@ -34,6 +34,8 @@ pub enum EvidenceStoreError {
     Mmr(String),
     #[error("serialization error: {0}")]
     Serialization(String),
+    #[error("evidence store connection lock poisoned")]
+    LockPoisoned,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,10 +148,13 @@ impl ContentAddressedEvidenceStore {
         &self.path
     }
 
-    /// Retorna o valor numérico atual de `PRAGMA synchronous` na conexão SQLite
+    /// Retorna o modo numérico `PRAGMA synchronous` configurado na conexão SQLite
     /// (`0` = OFF, `1` = NORMAL, `2` = FULL, `3` = EXTRA).
     pub fn synchronous_mode(&self) -> Result<i64, EvidenceStoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| EvidenceStoreError::LockPoisoned)?;
         let mode: i64 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
         Ok(mode)
     }

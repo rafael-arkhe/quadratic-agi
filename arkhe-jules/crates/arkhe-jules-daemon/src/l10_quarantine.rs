@@ -46,6 +46,9 @@ pub struct L10QuarantineGuard {
     pub(crate) audit_path: PathBuf,
     pub(crate) audit_state: Mutex<AuditChainState>,
     pub(crate) audit_sink_healthy: AtomicBool,
+    pub(crate) audit_sink_failures: AtomicU64,
+    pub(crate) last_audit_sink_error: Mutex<Option<String>>,
+    pub(crate) fail_strict_audit_sink: bool,
 }
 
 impl L10QuarantineGuard {
@@ -125,6 +128,9 @@ impl L10QuarantineGuard {
                 prev_hash,
             }),
             audit_sink_healthy: AtomicBool::new(true),
+            audit_sink_failures: AtomicU64::new(0),
+            last_audit_sink_error: Mutex::new(None),
+            fail_strict_audit_sink: false,
         })
     }
 
@@ -232,7 +238,38 @@ impl L10QuarantineGuard {
     /// ou `false` caso alguma persistência tenha falhado.
     #[must_use]
     pub fn audit_sink_healthy(&self) -> bool {
-        self.audit_sink_healthy.load(Ordering::SeqCst)
+        self.audit_sink_healthy.load(Ordering::SeqCst) && !self.is_audit_sink_degraded()
+    }
+
+    /// Configura o modo fail-strict para falhas do sink de auditoria durante recusa em quarentena.
+    ///
+    /// Quando `true`, falhas ao persistir o registro NDJSON em `check_dispatch_allowed` retornam
+    /// `Err(L10BlockError::AuditSinkFailed(..))` em vez de `Err(L10BlockError::NetworkQuarantined { .. })`.
+    #[must_use]
+    pub fn with_fail_strict_audit_sink(mut self, strict: bool) -> Self {
+        self.fail_strict_audit_sink = strict;
+        self
+    }
+
+    /// Retorna o total acumulado de falhas ao gravar no sink de auditoria L10.
+    #[must_use]
+    pub fn audit_sink_failure_count(&self) -> u64 {
+        self.audit_sink_failures.load(Ordering::SeqCst)
+    }
+
+    /// Retorna a última mensagem de erro registrada pelo sink de auditoria L10, se houver.
+    #[must_use]
+    pub fn last_audit_sink_error(&self) -> Option<String> {
+        self.last_audit_sink_error
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| Some("audit sink error state lock poisoned".to_string()))
+    }
+
+    /// Indica se o sink de auditoria L10 registrou ao menos uma falha de persistência (estado degradado).
+    #[must_use]
+    pub fn is_audit_sink_degraded(&self) -> bool {
+        self.audit_sink_failure_count() > 0
     }
 
     /// Retorna `true` se o daemon estiver em quarentena L10 ativa.
@@ -317,7 +354,7 @@ impl L10QuarantineGuard {
             let order_id = order.order_id.clone();
             let reason = order.reason.clone();
             drop(guard);
-            if let Err(err) = self.record_dispatch_audit(
+            if let Err(audit_err) = self.record_dispatch_audit(
                 &format!("{stage}_rejected_quarantined"),
                 correlation_id,
                 intent_digest,
@@ -325,14 +362,25 @@ impl L10QuarantineGuard {
                 &format!("order_id={order_id} reason={reason}"),
             ) {
                 self.audit_sink_healthy.store(false, Ordering::SeqCst);
+                let failure_count = self
+                    .audit_sink_failures
+                    .fetch_add(1, Ordering::SeqCst)
+                    .saturating_add(1);
+                if let Ok(mut last_err) = self.last_audit_sink_error.lock() {
+                    *last_err = Some(audit_err.to_string());
+                }
                 tracing::error!(
-                    stage,
-                    correlation_id,
                     order_id = %order_id,
+                    stage = %stage,
+                    correlation_id = %correlation_id,
                     audit_path = %self.audit_path.display(),
-                    error = %err,
-                    "falha no sink NDJSON de auditoria L10 durante recusa sob quarentena; mantendo bloqueio fail-closed"
+                    audit_sink_failures = failure_count,
+                    error = %audit_err,
+                    "falha ao persistir registro de auditoria correlacionada L10 durante recusa em quarentena"
                 );
+                if self.fail_strict_audit_sink {
+                    return Err(audit_err);
+                }
             }
             return Err(L10BlockError::NetworkQuarantined { order_id, reason });
         }
@@ -778,7 +826,22 @@ mod tests {
     use arkhe_federation_proto::{
         sign_quarantine_order, verify_quarantine_ack, CrossValidationAttestation,
     };
+    use std::io::Write as IoWrite;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Clone, Default)]
+    struct SharedLogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl IoWrite for SharedLogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     fn unique_test_dir(label: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -819,6 +882,121 @@ mod tests {
         };
         sign_quarantine_order(&mut order, hub_key);
         order
+    }
+
+    #[test]
+    fn check_dispatch_allowed_surfaces_audit_sink_failure() {
+        let temp_root = unique_test_dir("audit-sink-fail");
+
+        let hub_key = SigningKey::from_bytes(&[0x41u8; 32]);
+        let daemon_key = SigningKey::from_bytes(&[0x42u8; 32]);
+
+        // 1. Modo padrão: registra tracing::error!, incrementa contador/estado degradado e mantém NetworkQuarantined.
+        let audit_path = temp_root.join("audit-default.ndjson");
+        let guard = L10QuarantineGuard::try_new(
+            "jules-daemon-test".to_string(),
+            "us-east-1".to_string(),
+            daemon_key.clone(),
+            vec![hub_key.verifying_key()],
+            audit_path.clone(),
+        )
+        .unwrap();
+        guard
+            .apply_quarantine_order(signed_order(
+                &hub_key,
+                "q-audit-fail-001",
+                "fleet_budget_breach",
+            ))
+            .unwrap();
+        assert_eq!(guard.audit_sink_failure_count(), 0);
+        assert!(!guard.is_audit_sink_degraded());
+        assert!(guard.last_audit_sink_error().is_none());
+
+        // Substitui o arquivo NDJSON por um diretório para forçar erro de I/O (EISDIR) independente de UID.
+        std::fs::remove_file(&audit_path).unwrap();
+        std::fs::create_dir(&audit_path).unwrap();
+
+        let log_buf = SharedLogBuffer::default();
+        let make_buf = log_buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::ERROR)
+            .with_writer(move || make_buf.clone())
+            .finish();
+
+        let err = tracing::subscriber::with_default(subscriber, || {
+            guard
+                .check_dispatch_allowed("run_session", "corr-audit-fail-1", b"intent-1")
+                .expect_err("despacho sob quarentena deve falhar fechado")
+        });
+
+        match err {
+            L10BlockError::NetworkQuarantined { order_id, .. } => {
+                assert_eq!(order_id, "q-audit-fail-001");
+            }
+            other => panic!("esperado NetworkQuarantined no modo padrão, obtido: {other:?}"),
+        }
+        assert_eq!(guard.audit_sink_failure_count(), 1);
+        assert!(guard.is_audit_sink_degraded());
+        let recorded_err = guard
+            .last_audit_sink_error()
+            .expect("erro do sink de auditoria deve ficar registrado");
+        assert!(
+            recorded_err.contains("FAIL_CLOSED: AUDIT_SINK_FAILED"),
+            "erro inesperado: {recorded_err}"
+        );
+
+        let logs = String::from_utf8(log_buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("order_id=q-audit-fail-001"),
+            "log estruturado deve conter order_id: {logs}"
+        );
+        assert!(
+            logs.contains("stage=run_session"),
+            "log estruturado deve conter stage: {logs}"
+        );
+        assert!(
+            logs.contains("correlation_id=corr-audit-fail-1"),
+            "log estruturado deve conter correlation_id: {logs}"
+        );
+        assert!(
+            logs.contains("audit_sink_failures=1"),
+            "log estruturado deve conter audit_sink_failures: {logs}"
+        );
+
+        // 2. Modo fail-strict: retorna AuditSinkFailed mantendo contabilização e estado degradado.
+        let strict_audit_path = temp_root.join("audit-strict.ndjson");
+        let strict_guard = L10QuarantineGuard::try_new(
+            "jules-daemon-test-strict".to_string(),
+            "us-east-1".to_string(),
+            daemon_key,
+            vec![hub_key.verifying_key()],
+            strict_audit_path.clone(),
+        )
+        .unwrap()
+        .with_fail_strict_audit_sink(true);
+        strict_guard
+            .apply_quarantine_order(signed_order(
+                &hub_key,
+                "q-audit-fail-strict-002",
+                "fleet_budget_breach",
+            ))
+            .unwrap();
+        std::fs::remove_file(&strict_audit_path).unwrap();
+        std::fs::create_dir(&strict_audit_path).unwrap();
+
+        let strict_err = strict_guard
+            .check_dispatch_allowed("promote", "corr-audit-fail-strict-2", b"intent-2")
+            .expect_err("modo fail-strict deve propagar erro do sink de auditoria");
+        assert!(
+            matches!(strict_err, L10BlockError::AuditSinkFailed(_)),
+            "esperado AuditSinkFailed no modo fail-strict, obtido: {strict_err:?}"
+        );
+        assert_eq!(strict_guard.audit_sink_failure_count(), 1);
+        assert!(strict_guard.is_audit_sink_degraded());
+        assert!(strict_guard.last_audit_sink_error().is_some());
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 
     #[test]

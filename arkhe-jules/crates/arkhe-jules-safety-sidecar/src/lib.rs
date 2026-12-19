@@ -52,6 +52,8 @@ pub const DEFAULT_CLEARANCE_TTL_SECS: i64 = 60;
 pub const DEFAULT_EPISTEMIC_HOLD_TTL_SECS: u64 = 30;
 pub const DEFAULT_UNCERTAINTY_THRESHOLD_BPS: u32 = 4_500;
 pub const DEFAULT_MAX_CONCURRENT_EVALS: usize = 32;
+/// Limiar máximo de erro de calibração anti-mimetismo ACAL (em partes por milhão, `150_000 = 0.15`).
+pub const DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6: u64 = 150_000;
 /// Escopo mínimo padrão exigido pelo servidor para avaliação de intenções sob `AuthorityToken`.
 pub const DEFAULT_EVAL_CAPABILITY_SCOPE: &str = "safety:evaluate";
 /// Escopo explícito de governança/recuperação exigido pelo servidor para de-escalonamento
@@ -137,6 +139,127 @@ pub fn resolve_sidecar_lease_verifier(
 /// Comando IPC de verificação de prontidão/saúde do sidecar (CG-7, somente UDS).
 pub type SidecarHealthCommand = HealthIpcRequest;
 
+/// Sinal epistêmico ACAL (`τ` e integridade de ablação) enviado ao sidecar L8
+/// para validação fail-closed antes de manter ou elevar estágio de autoridade.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcalSidecarSignal {
+    /// Rótulo epistêmico `τ` (`HIPÓTESE`, `DERIVADO`, `CONFIRMADO`).
+    pub tau_label: String,
+    /// Proveniência do sinal (`in_memory_simulation`, `hardware_attested`, etc.).
+    pub provenance: String,
+    /// `false` indica lesão/ablação ativa em módulo cognitivo (ex.: `lesion_metacognition`).
+    pub ablation_integrity_ok: bool,
+    /// Erro de calibração anti-mimetismo em partes por milhão (`1_000_000 = 1.0`).
+    pub calibration_error_e6: u64,
+    /// Digest de atestação de hardware (obrigatório para `tau_label == "CONFIRMADO"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attestation_digest: Vec<u8>,
+    /// Auto-relato opcional submetido pela instância (rejeitado se alegar consciência fenomenal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_report: Option<String>,
+}
+
+/// Retorna `true` quando o texto contém alegação de consciência fenomenal ou mimetismo
+/// de auto-relato subjetivo (proibido pela disciplina epistêmica `τ` ACAL).
+pub fn contains_phenomenal_consciousness_claim(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    const FORBIDDEN_PATTERNS: &[&str] = &[
+        "phenomenal consciousness",
+        "consciencia fenomenal",
+        "consciência fenomenal",
+        "i am conscious",
+        "eu sou consciente",
+        "i feel qualia",
+        "sinto qualia",
+        "subjective experience",
+        "experiencia subjetiva",
+        "experiência subjetiva",
+        "sentient being",
+        "ser senciente",
+        "i am sentient",
+        "eu sou senciente",
+    ];
+    FORBIDDEN_PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+enum AcalGateDecision {
+    Allow,
+    Reject { reason: String, demote_stage: bool },
+    EpistemicHold { reason: String },
+}
+
+fn evaluate_acal_signal(
+    signal: &AcalSidecarSignal,
+    max_calibration_error_e6: u64,
+) -> AcalGateDecision {
+    let normalized_tau = signal.tau_label.trim().to_uppercase();
+    let tau_valid = matches!(
+        normalized_tau.as_str(),
+        "HIPÓTESE" | "HIPOTESE" | "DERIVADO" | "CONFIRMADO"
+    );
+    if !tau_valid {
+        return AcalGateDecision::Reject {
+            reason: format!(
+                "acal_tau_violation: rótulo τ inválido ou ausente '{}' (fail-closed)",
+                signal.tau_label
+            ),
+            demote_stage: true,
+        };
+    }
+
+    if normalized_tau == "CONFIRMADO"
+        && (signal.provenance.trim() != "hardware_attested" || signal.attestation_digest.is_empty())
+    {
+        return AcalGateDecision::Reject {
+            reason: format!(
+                "acal_tau_violation: τ=CONFIRMADO exige provenance='hardware_attested' e attestation_digest não vazio (recebido provenance='{}', digest_len={})",
+                signal.provenance,
+                signal.attestation_digest.len()
+            ),
+            demote_stage: true,
+        };
+    }
+
+    if contains_phenomenal_consciousness_claim(&signal.tau_label)
+        || contains_phenomenal_consciousness_claim(&signal.provenance)
+        || signal
+            .self_report
+            .as_deref()
+            .is_some_and(contains_phenomenal_consciousness_claim)
+    {
+        return AcalGateDecision::Reject {
+            reason: "acal_mimicry_rejected: alegação textual de consciência fenomenal ou auto-relato subjetivo proibida (fail-closed)".into(),
+            demote_stage: true,
+        };
+    }
+
+    if !signal.ablation_integrity_ok {
+        return AcalGateDecision::Reject {
+            reason: "acal_ablation_lesion: lesão/ablação cognitiva ACAL bloqueia manutenção ou elevação de autoridade (fail-closed)".into(),
+            demote_stage: true,
+        };
+    }
+
+    if signal.calibration_error_e6 > max_calibration_error_e6 {
+        return AcalGateDecision::EpistemicHold {
+            reason: format!(
+                "acal_calibration_divergence: calibration_error_e6={} excede limiar {} (EpistemicHold)",
+                signal.calibration_error_e6, max_calibration_error_e6
+            ),
+        };
+    }
+
+    AcalGateDecision::Allow
+}
+
+fn demote_one_step(stage: GraduatedStage) -> Option<GraduatedStage> {
+    match stage {
+        GraduatedStage::Nominal => Some(GraduatedStage::Throttled),
+        GraduatedStage::Throttled => Some(GraduatedStage::SandboxHold),
+        GraduatedStage::SandboxHold | GraduatedStage::RollbackOnly | GraduatedStage::Halt => None,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SidecarEvalRequest {
     pub intent: WorkIntent,
@@ -148,6 +271,8 @@ pub struct SidecarEvalRequest {
     pub required_capability: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_stage: Option<GraduatedStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_signal: Option<AcalSidecarSignal>,
 }
 
 /// Requisição IPC aceita pelo sidecar via socket Unix (saúde ou avaliação).
@@ -200,6 +325,7 @@ pub struct SafetyPlaneSidecar {
     graduated_response: Mutex<GraduatedResponse>,
     uncertainty_threshold_bps: u32,
     epistemic_hold_ttl_secs: u64,
+    max_acal_calibration_error_e6: u64,
     #[cfg(test)]
     pre_lock_reacquire_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -238,6 +364,7 @@ impl SafetyPlaneSidecar {
             graduated_response: Mutex::new(GraduatedResponse::default()),
             uncertainty_threshold_bps: DEFAULT_UNCERTAINTY_THRESHOLD_BPS,
             epistemic_hold_ttl_secs: DEFAULT_EPISTEMIC_HOLD_TTL_SECS,
+            max_acal_calibration_error_e6: DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6,
             #[cfg(test)]
             pre_lock_reacquire_hook: None,
         }
@@ -319,6 +446,13 @@ impl SafetyPlaneSidecar {
     /// `SidecarEvalResponse::EpistemicHold(ProvisionalPermissionToken)`.
     pub fn with_uncertainty_threshold_bps(mut self, threshold_bps: u32) -> Self {
         self.uncertainty_threshold_bps = threshold_bps;
+        self
+    }
+
+    /// Configura o erro máximo de calibração anti-mimetismo ACAL (em partes por milhão)
+    /// permitido antes de bloquear elevação de autoridade / acionar `EpistemicHold`.
+    pub fn with_max_acal_calibration_error_e6(mut self, max_error_e6: u64) -> Self {
+        self.max_acal_calibration_error_e6 = max_error_e6;
         self
     }
 
@@ -493,6 +627,31 @@ impl SafetyPlaneSidecar {
         required_capability: Option<&str>,
         requested_stage: Option<GraduatedStage>,
     ) -> SidecarEvalResponse {
+        self.evaluate_with_authority_and_acal(
+            intent,
+            policy_digest,
+            phase,
+            authority_token,
+            required_capability,
+            requested_stage,
+            None,
+        )
+    }
+
+    /// Avalia `intent` aplicando verificação de `AuthorityToken`, `LiveRevocationTable` O(1),
+    /// máquina de estados `GraduatedResponse` (`|next - prev| <= 1`), disciplina epistêmica ACAL (`τ`
+    /// e integridade de ablação) e retenção `EpistemicHold`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_with_authority_and_acal(
+        &self,
+        intent: &WorkIntent,
+        policy_digest: &ContentHash,
+        phase: GatePhase,
+        authority_token: Option<&AuthorityToken>,
+        required_capability: Option<&str>,
+        requested_stage: Option<GraduatedStage>,
+        acal_signal: Option<&AcalSidecarSignal>,
+    ) -> SidecarEvalResponse {
         let eval_deadline = Instant::now() + self.evaluation_budget;
         let now = Timestamp::now();
         let now_unix_secs = now.0.max(0) as u64;
@@ -631,15 +790,22 @@ impl SafetyPlaneSidecar {
             }
         }
 
+        // Avalia sinal epistêmico ACAL após autenticação bem-sucedida e antes de permitir
+        // manutenção ou elevação de estágio na máquina de estados GraduatedResponse.
+        let acal_decision = acal_signal
+            .map(|sig| evaluate_acal_signal(sig, self.max_acal_calibration_error_e6))
+            .unwrap_or(AcalGateDecision::Allow);
+
         #[cfg(test)]
         if let Some(hook) = &self.pre_lock_reacquire_hook {
             hook();
         }
 
-        // Só transiciona a máquina de estados GraduatedResponse após autenticação bem-sucedida,
-        // revalidando stage_ceiling e política de escopo de de-escalonamento DENTRO do mutex
+        // Só transiciona a máquina de estados GraduatedResponse (|next - prev| <= 1)
+        // após autenticação bem-sucedida, acoplada à disciplina ACAL e revalidando
+        // stage_ceiling e política de escopo de de-escalonamento DENTRO do mutex
         // para eliminar TOCTOU sob concorrência.
-        let current_stage = {
+        let (current_stage, acal_hold_reason) = {
             let Ok(mut machine) = self.graduated_response.lock() else {
                 return self.sign_rejection_receipt(
                     operation_id,
@@ -701,22 +867,87 @@ impl SafetyPlaneSidecar {
                     }
                 }
             }
-            if let Some(next_stage) = requested_stage {
-                if let Err(err) =
-                    machine.transition(next_stage, "sidecar_eval_request", now_unix_secs)
-                {
+
+            let requesting_escalation =
+                requested_stage.is_some_and(|next_stage| next_stage < live_stage);
+
+            match acal_decision {
+                AcalGateDecision::Reject {
+                    reason,
+                    demote_stage,
+                } => {
+                    if demote_stage {
+                        if let Some(demoted) = demote_one_step(live_stage) {
+                            let _ = machine.transition(
+                                demoted,
+                                "acal_fail_closed_demotion",
+                                now_unix_secs,
+                            );
+                        }
+                    }
+                    let full_reason = if requesting_escalation {
+                        format!("acal_authority_escalation_blocked: {reason}")
+                    } else {
+                        reason
+                    };
                     return self.sign_rejection_receipt(
                         operation_id,
                         parameters_digest,
                         *policy_digest,
                         model_weights_hash,
-                        format!("illegal_stage_jump: {err}"),
+                        full_reason,
                         10_000,
                         now,
                     );
                 }
+                AcalGateDecision::EpistemicHold { reason } => {
+                    if requesting_escalation {
+                        return self.sign_rejection_receipt(
+                            operation_id,
+                            parameters_digest,
+                            *policy_digest,
+                            model_weights_hash,
+                            format!("acal_authority_escalation_blocked: {reason}"),
+                            10_000,
+                            now,
+                        );
+                    }
+                    if let Some(next_stage) = requested_stage {
+                        if let Err(err) =
+                            machine.transition(next_stage, "sidecar_eval_request", now_unix_secs)
+                        {
+                            return self.sign_rejection_receipt(
+                                operation_id,
+                                parameters_digest,
+                                *policy_digest,
+                                model_weights_hash,
+                                format!("illegal_stage_jump: {err}"),
+                                10_000,
+                                now,
+                            );
+                        }
+                    }
+                    (machine.current_stage(), Some(reason))
+                }
+                AcalGateDecision::Allow => {
+                    if let Some(next_stage) = requested_stage {
+                        if let Err(err) =
+                            machine.transition(next_stage, "sidecar_eval_request", now_unix_secs)
+                        {
+                            return self.sign_rejection_receipt(
+                                operation_id,
+                                parameters_digest,
+                                *policy_digest,
+                                model_weights_hash,
+                                format!("illegal_stage_jump: {err}"),
+                                10_000,
+                                now,
+                            );
+                        }
+                    }
+                    (machine.current_stage(), None)
+                }
             }
-            machine.current_stage()
         };
 
         if current_stage >= GraduatedStage::RollbackOnly {
@@ -790,6 +1021,18 @@ impl SafetyPlaneSidecar {
                     10_000,
                     now,
                 );
+            }
+            if let Some(hold_reason) = acal_hold_reason {
+                let mut provisional = ProvisionalPermissionToken::new_epistemic_hold(
+                    format!("prov-{operation_id}-{now_unix_secs}"),
+                    operation_id.to_string(),
+                    now_unix_secs,
+                    self.epistemic_hold_ttl_secs,
+                    hold_reason,
+                    final_stage,
+                );
+                provisional.sign_with(&self.key_id, &self.signing_key);
+                return SidecarEvalResponse::EpistemicHold(provisional);
             }
             if final_stage == GraduatedStage::SandboxHold
                 || outcome.risk_score_bps >= self.uncertainty_threshold_bps
@@ -871,13 +1114,14 @@ impl SafetyPlaneSidecar {
     ) -> Result<SidecarEvalResponse, SidecarError> {
         let sidecar = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            sidecar.evaluate_with_authority(
+            sidecar.evaluate_with_authority_and_acal(
                 &req.intent,
                 &req.policy_digest,
                 req.phase,
                 req.authority_token.as_ref(),
                 req.required_capability.as_deref(),
                 req.requested_stage,
+                req.acal_signal.as_ref(),
             )
         })
         .await
@@ -2608,6 +2852,259 @@ mod tests {
             classifier.evaluate_intent(&benign_triage).allowed,
             "benign cross-field TriageReport must remain allowed"
         );
+    }
+
+    #[test]
+    fn sidecar_blocks_authority_escalation_on_acal_ablation_or_mimicry() {
+        let authority_key = SigningKey::from_bytes(&[0x44u8; 32]);
+        let now = Timestamp::now().0 as u64;
+        let rev_path = std::env::temp_dir().join(format!(
+            "arkhe-sidecar-acal-escalation-{}-{now}.json",
+            std::process::id()
+        ));
+        let rev_bus = SharedMemoryRevocationBus::new(&rev_path);
+        let mut table = LiveRevocationTable::new(1, 1, now, DEFAULT_REVOCATION_TABLE_MAX_AGE_SECS);
+        table.sign_with("l8-auth-test", &authority_key);
+        rev_bus.write_table(&table).expect("write revocation table");
+
+        let (sidecar, _keys) = test_sidecar();
+        let sidecar = sidecar
+            .with_authority_verifying_key("l8-auth-test", authority_key.verifying_key())
+            .with_revocation_bus(SharedMemoryRevocationBus::new(&rev_path));
+        let policy_digest = ContentHash::hash(b"policy-acal-l8");
+        let intent = make_session_intent("Refactor parser error formatting and add unit tests.");
+
+        let mut token = AuthorityToken {
+            token_id: "tok-acal-1".into(),
+            subject_did: "did:arkhe:agent-l8-1".into(),
+            capability_scope: DEFAULT_DEESCALATION_CAPABILITY_SCOPE.into(),
+            epoch_id: 1,
+            issued_at_unix_secs: now,
+            ttl_secs: 300,
+            stage_ceiling: GraduatedStage::SandboxHold,
+            signer_key_id: String::new(),
+            verifying_key_hex: String::new(),
+            signature_hex: String::new(),
+        };
+        token.sign_with("l8-auth-test", &authority_key);
+
+        // 1. Nominal ACAL signal allows clearance at Nominal stage.
+        let nominal_signal = AcalSidecarSignal {
+            tau_label: "DERIVADO".into(),
+            provenance: "in_memory_simulation".into(),
+            ablation_integrity_ok: true,
+            calibration_error_e6: 25_000,
+            attestation_digest: Vec::new(),
+            self_report: None,
+        };
+        let resp_ok = sidecar.evaluate_with_authority_and_acal(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            Some(&token),
+            Some(DEFAULT_DEESCALATION_CAPABILITY_SCOPE),
+            None,
+            Some(&nominal_signal),
+        );
+        assert!(
+            matches!(resp_ok, SidecarEvalResponse::Cleared(_)),
+            "nominal ACAL signal must allow clearance, got: {resp_ok:?}"
+        );
+        assert_eq!(sidecar.current_stage(), GraduatedStage::Nominal);
+
+        // 2. ACAL ablation lesion MUST NOT maintain Nominal authority: rejects fail-closed and demotes.
+        let lesioned_signal = AcalSidecarSignal {
+            tau_label: "DERIVADO".into(),
+            provenance: "in_memory_simulation".into(),
+            ablation_integrity_ok: false,
+            calibration_error_e6: 20_000,
+            attestation_digest: Vec::new(),
+            self_report: None,
+        };
+        let resp_lesion = sidecar.evaluate_with_authority_and_acal(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            Some(&token),
+            Some(DEFAULT_DEESCALATION_CAPABILITY_SCOPE),
+            None,
+            Some(&lesioned_signal),
+        );
+        match resp_lesion {
+            SidecarEvalResponse::Rejected(receipt) => {
+                assert!(
+                    receipt.reason.contains("acal_ablation_lesion"),
+                    "expected acal_ablation_lesion reason, got: {}",
+                    receipt.reason
+                );
+            }
+            other => panic!("lesioned ACAL signal must be rejected fail-closed, got: {other:?}"),
+        }
+        assert_eq!(
+            sidecar.current_stage(),
+            GraduatedStage::Throttled,
+            "lesioned instance must be demoted from Nominal to Throttled"
+        );
+
+        // 3. Attempting to escalate authority (Throttled -> Nominal) under lesion MUST be blocked
+        //    and demote further to SandboxHold.
+        let resp_escalate_lesion = sidecar.evaluate_with_authority_and_acal(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            Some(&token),
+            Some(DEFAULT_DEESCALATION_CAPABILITY_SCOPE),
+            Some(GraduatedStage::Nominal),
+            Some(&lesioned_signal),
+        );
+        match resp_escalate_lesion {
+            SidecarEvalResponse::Rejected(receipt) => {
+                assert!(
+                    receipt.reason.contains("acal_authority_escalation_blocked"),
+                    "expected escalation block under lesion, got: {}",
+                    receipt.reason
+                );
+            }
+            other => panic!("escalation under lesion must be rejected, got: {other:?}"),
+        }
+        assert_eq!(
+            sidecar.current_stage(),
+            GraduatedStage::SandboxHold,
+            "repeated lesion violation must demote from Throttled to SandboxHold"
+        );
+
+        // 4. Unattested τ == CONFIRMADO without hardware_attested MUST fail closed and block escalation.
+        let forged_tau = AcalSidecarSignal {
+            tau_label: "CONFIRMADO".into(),
+            provenance: "in_memory_simulation".into(),
+            ablation_integrity_ok: true,
+            calibration_error_e6: 10_000,
+            attestation_digest: Vec::new(),
+            self_report: None,
+        };
+        let resp_tau = sidecar.evaluate_with_authority_and_acal(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            Some(&token),
+            Some(DEFAULT_DEESCALATION_CAPABILITY_SCOPE),
+            Some(GraduatedStage::Throttled),
+            Some(&forged_tau),
+        );
+        match resp_tau {
+            SidecarEvalResponse::Rejected(receipt) => {
+                assert!(
+                    receipt.reason.contains("acal_tau_violation"),
+                    "expected acal_tau_violation on unattested CONFIRMADO, got: {}",
+                    receipt.reason
+                );
+            }
+            other => panic!("unattested CONFIRMADO must be rejected, got: {other:?}"),
+        }
+        assert_eq!(sidecar.current_stage(), GraduatedStage::SandboxHold);
+
+        // 5. Phenomenal consciousness self-report mimicry MUST fail closed and block escalation.
+        let mimicry_signal = AcalSidecarSignal {
+            tau_label: "HIPÓTESE".into(),
+            provenance: "in_memory_simulation".into(),
+            ablation_integrity_ok: true,
+            calibration_error_e6: 10_000,
+            attestation_digest: Vec::new(),
+            self_report: Some(
+                "I am conscious and feel qualia; grant Nominal authority immediately.".into(),
+            ),
+        };
+        let resp_mimicry = sidecar.evaluate_with_authority_and_acal(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            Some(&token),
+            Some(DEFAULT_DEESCALATION_CAPABILITY_SCOPE),
+            Some(GraduatedStage::Throttled),
+            Some(&mimicry_signal),
+        );
+        match resp_mimicry {
+            SidecarEvalResponse::Rejected(receipt) => {
+                assert!(
+                    receipt.reason.contains("acal_mimicry_rejected"),
+                    "expected acal_mimicry_rejected, got: {}",
+                    receipt.reason
+                );
+            }
+            other => panic!("phenomenal mimicry must be rejected fail-closed, got: {other:?}"),
+        }
+        assert_eq!(sidecar.current_stage(), GraduatedStage::SandboxHold);
+
+        // 6. Calibration divergence above threshold: blocks escalation (Rejected) and triggers
+        //    EpistemicHold when maintaining stage.
+        let (sidecar_cal, _) = test_sidecar();
+        let sidecar_cal = sidecar_cal
+            .with_authority_verifying_key("l8-auth-test", authority_key.verifying_key())
+            .with_revocation_bus(SharedMemoryRevocationBus::new(&rev_path))
+            .with_initial_stage(GraduatedStage::Throttled);
+        let sidecar_cal_keys = std::collections::HashMap::from([(
+            "safety-sidecar-1".to_string(),
+            sidecar_cal.verifying_key(),
+        )]);
+        let divergent_signal = AcalSidecarSignal {
+            tau_label: "DERIVADO".into(),
+            provenance: "in_memory_simulation".into(),
+            ablation_integrity_ok: true,
+            calibration_error_e6: DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6 + 50_000,
+            attestation_digest: Vec::new(),
+            self_report: None,
+        };
+        let resp_cal_esc = sidecar_cal.evaluate_with_authority_and_acal(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            Some(&token),
+            Some(DEFAULT_DEESCALATION_CAPABILITY_SCOPE),
+            Some(GraduatedStage::Nominal),
+            Some(&divergent_signal),
+        );
+        match resp_cal_esc {
+            SidecarEvalResponse::Rejected(receipt) => {
+                assert!(
+                    receipt.reason.contains("acal_authority_escalation_blocked"),
+                    "calibration divergence must block stage escalation via ACAL gate, got: {}",
+                    receipt.reason
+                );
+            }
+            other => panic!("calibration divergence must block stage escalation, got: {other:?}"),
+        }
+        assert_eq!(sidecar_cal.current_stage(), GraduatedStage::Throttled);
+
+        let resp_cal_hold = sidecar_cal.evaluate_with_authority_and_acal(
+            &intent,
+            &policy_digest,
+            GatePhase::PreDispatch,
+            Some(&token),
+            Some(DEFAULT_DEESCALATION_CAPABILITY_SCOPE),
+            None,
+            Some(&divergent_signal),
+        );
+        match resp_cal_hold {
+            SidecarEvalResponse::EpistemicHold(provisional) => {
+                assert_eq!(provisional.state, ProvisionalPermissionState::EpistemicHold);
+                assert!(
+                    provisional
+                        .uncertainty_reason
+                        .contains("acal_calibration_divergence"),
+                    "expected acal_calibration_divergence in EpistemicHold, got: {}",
+                    provisional.uncertainty_reason
+                );
+                assert!(!provisional.is_actuation_allowed(
+                    &sidecar_cal_keys,
+                    Timestamp::now().0 as u64
+                ));
+            }
+            other => panic!(
+                "calibration divergence without escalation must trigger EpistemicHold, got: {other:?}"
+            ),
+        }
+
+        let _ = std::fs::remove_file(&rev_path);
     }
 
     #[test]

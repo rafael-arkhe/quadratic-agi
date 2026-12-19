@@ -13,8 +13,9 @@ use arkhe_jules_core::{
     RunSessionResult, SessionAttestationQuote, Timestamp, WorkIntent, WorkIntentType,
 };
 use arkhe_jules_journal::{
-    AdmissionResult, JournalEntry, JournalError, LeaseToken, Status, DEFAULT_ADMITTED_TTL_SECS,
-    DEFAULT_LEASE_TTL_SECS, DEFAULT_RECONCILE_LEASE_TTL_SECS,
+    AdmissionResult, JournalError, LeaseToken, ReconcileCandidate, Status,
+    DEFAULT_ADMITTED_TTL_SECS, DEFAULT_LEASE_TTL_SECS, DEFAULT_RECONCILE_BATCH_SIZE,
+    DEFAULT_RECONCILE_LEASE_TTL_SECS,
 };
 use arkhe_jules_kernel::{
     put_evidence, safety_clearance_evidence_hash, targets_safety_plane_override,
@@ -33,7 +34,7 @@ use arkhe_jules_worker::{
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -466,6 +467,7 @@ struct ReconcileActorConfig {
     review_policy: ReviewPolicy,
     reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
+    reconcile_batch_size: usize,
     reconcile_batch_limit: usize,
     sweep_interval: Duration,
     admitted_ttl: Duration,
@@ -475,7 +477,13 @@ struct ReconcileActorConfig {
 
 struct PendingReconcileRequest {
     outcomes: Vec<Option<ReconcileOutcome>>,
-    remaining: usize,
+    queued: VecDeque<(usize, ReconcileCandidate)>,
+    in_flight: usize,
+    next_cursor: Option<(i64, String)>,
+    exhausted: bool,
+    page_limit: usize,
+    max_rows: usize,
+    seen: HashSet<ContentHash>,
     respond_to: Option<oneshot::Sender<DaemonResponse>>,
 }
 
@@ -628,6 +636,7 @@ impl ReconcileActor {
             *sweep_timer = next;
         }
         self.config = new_config;
+        self.pump_all_pending_tasks();
     }
 
     fn apply_pending_config(&mut self, sweep_timer: &mut tokio::time::Interval) {
@@ -648,6 +657,24 @@ impl ReconcileActor {
                             code: "shutting_down".into(),
                             message: "arkhe-jules-daemon is shutting down".into(),
                         });
+                    }
+                }
+            }
+            let mut ready_to_finish = Vec::new();
+            for (&req_id, pending) in self.pending_requests.iter_mut() {
+                pending.exhausted = true;
+                while let Some((_, row)) = pending.queued.pop_front() {
+                    self.reconciling.remove(&row.operation_id);
+                }
+                if pending.in_flight == 0 {
+                    ready_to_finish.push(req_id);
+                }
+            }
+            for req_id in ready_to_finish {
+                if let Some(mut pending) = self.pending_requests.remove(&req_id) {
+                    let outcomes = pending.outcomes.into_iter().flatten().collect();
+                    if let Some(respond_to) = pending.respond_to.take() {
+                        let _ = respond_to.send(DaemonResponse::Reconciled { outcomes });
                     }
                 }
             }
@@ -703,73 +730,27 @@ impl ReconcileActor {
         }
     }
 
-    async fn handle_reconcile_command(
-        &mut self,
-        respond_to: oneshot::Sender<DaemonResponse>,
-        sweep_timer: &mut tokio::time::Interval,
-    ) {
-        self.drain_active_op_events();
-        self.apply_pending_config(sweep_timer);
-
-        if self.draining || self.shutting_down.load(Ordering::SeqCst) {
-            self.enter_draining();
-            let _ = respond_to.send(DaemonResponse::Error {
-                code: "shutting_down".into(),
-                message: "arkhe-jules-daemon is shutting down".into(),
-            });
+    fn pump_pending_tasks(&mut self, req_id: u64) {
+        if self.draining {
             return;
         }
-
-        self.run_expired_sweep().await;
-
-        let batch_limit = self.config.reconcile_batch_limit.max(1);
-        let rows = match self.journal.list_reconcilable(batch_limit).await {
-            Ok(rows) => rows,
-            Err(err) => {
-                let _ = respond_to.send(DaemonResponse::Error {
-                    code: "journal_error".into(),
-                    message: err.to_string(),
-                });
-                return;
-            }
-        };
-
-        if rows.is_empty() {
-            let _ = respond_to.send(DaemonResponse::Reconciled { outcomes: vec![] });
-            return;
-        }
-
-        let req_id = self.next_req_id;
-        self.next_req_id = self.next_req_id.wrapping_add(1);
-
-        let total = rows.len();
-        let mut outcomes = vec![None; total];
-        let mut remaining = 0usize;
+        let concurrency = self.config.reconcile_concurrency.max(1);
         let base_ctx = self.row_context();
 
-        for (idx, row) in rows.into_iter().enumerate() {
+        while self.in_flight_tasks.len() < concurrency {
+            let next_item = self
+                .pending_requests
+                .get_mut(&req_id)
+                .and_then(|pending| pending.queued.pop_front());
+            let Some((idx, row)) = next_item else {
+                break;
+            };
+
             let op_id = row.operation_id;
             let op_hex = op_id.to_hex();
-
-            if self.active_operations.contains_key(&op_id) {
-                outcomes[idx] = Some(ReconcileOutcome::StillRunning {
-                    operation_id: op_hex,
-                    session_name: row.session_name.unwrap_or_default(),
-                    state: "ACTIVE_IN_DAEMON".into(),
-                });
-                continue;
+            if let Some(pending) = self.pending_requests.get_mut(&req_id) {
+                pending.in_flight += 1;
             }
-
-            if !self.reconciling.insert(op_id) {
-                outcomes[idx] = Some(ReconcileOutcome::StillRunning {
-                    operation_id: op_hex,
-                    session_name: row.session_name.unwrap_or_default(),
-                    state: "ALREADY_RECONCILING".into(),
-                });
-                continue;
-            }
-
-            remaining += 1;
             let semaphore = Arc::clone(&self.reconcile_semaphore);
             let ctx = base_ctx.clone();
             let abort_handle = self.in_flight_tasks.spawn(async move {
@@ -798,25 +779,174 @@ impl ReconcileActor {
             self.task_meta
                 .insert(abort_handle.id(), RowTaskMeta { req_id, idx, op_id });
         }
+    }
 
-        if remaining == 0 {
-            let finalized = outcomes.into_iter().flatten().collect();
-            let _ = respond_to.send(DaemonResponse::Reconciled {
-                outcomes: finalized,
-            });
-        } else {
-            self.pending_requests.insert(
-                req_id,
-                PendingReconcileRequest {
-                    outcomes,
-                    remaining,
-                    respond_to: Some(respond_to),
-                },
-            );
+    fn pump_all_pending_tasks(&mut self) {
+        if self.draining {
+            return;
+        }
+        let concurrency = self.config.reconcile_concurrency.max(1);
+        if self.in_flight_tasks.len() >= concurrency {
+            return;
+        }
+        let mut req_ids: Vec<u64> = self
+            .pending_requests
+            .iter()
+            .filter(|(_, p)| !p.queued.is_empty())
+            .map(|(&id, _)| id)
+            .collect();
+        req_ids.sort_unstable();
+        for req_id in req_ids {
+            if self.in_flight_tasks.len() >= concurrency {
+                break;
+            }
+            self.pump_pending_tasks(req_id);
         }
     }
 
-    fn record_task_outcome(
+    async fn advance_reconcile_request(&mut self, req_id: u64) {
+        loop {
+            let (needs_page, query_limit, cursor, should_finish) =
+                match self.pending_requests.get(&req_id) {
+                    Some(pending) => {
+                        let remaining_budget =
+                            pending.max_rows.saturating_sub(pending.outcomes.len());
+                        if pending.in_flight > 0 || !pending.queued.is_empty() {
+                            (false, 0, None, false)
+                        } else if pending.exhausted || self.draining || remaining_budget == 0 {
+                            (false, 0, None, true)
+                        } else {
+                            let query_limit = pending.page_limit.min(remaining_budget);
+                            (true, query_limit, pending.next_cursor.clone(), false)
+                        }
+                    }
+                    None => return,
+                };
+
+            if should_finish {
+                if let Some(mut pending) = self.pending_requests.remove(&req_id) {
+                    let outcomes = pending.outcomes.into_iter().flatten().collect();
+                    if let Some(respond_to) = pending.respond_to.take() {
+                        let _ = respond_to.send(DaemonResponse::Reconciled { outcomes });
+                    }
+                }
+                return;
+            }
+
+            if !needs_page {
+                return;
+            }
+
+            let page = match self.journal.list_reconcilable(query_limit, cursor).await {
+                Ok(page) => page,
+                Err(err) => {
+                    if let Some(mut pending) = self.pending_requests.remove(&req_id) {
+                        if let Some(respond_to) = pending.respond_to.take() {
+                            let _ = respond_to.send(DaemonResponse::Error {
+                                code: "journal_error".into(),
+                                message: err.to_string(),
+                            });
+                        }
+                    }
+                    return;
+                }
+            };
+
+            let page_len = page.len();
+            let last_cursor = page.last().map(ReconcileCandidate::cursor);
+
+            if let Some(pending) = self.pending_requests.get_mut(&req_id) {
+                if let Some(c) = last_cursor {
+                    pending.next_cursor = Some(c);
+                }
+                if page_len < query_limit {
+                    pending.exhausted = true;
+                }
+
+                for row in page {
+                    if pending.outcomes.len() >= pending.max_rows {
+                        pending.exhausted = true;
+                        break;
+                    }
+                    let op_id = row.operation_id;
+                    if !pending.seen.insert(op_id) {
+                        continue;
+                    }
+                    let op_hex = op_id.to_hex();
+                    let idx = pending.outcomes.len();
+                    pending.outcomes.push(None);
+
+                    if self.active_operations.contains_key(&op_id) {
+                        pending.outcomes[idx] = Some(ReconcileOutcome::StillRunning {
+                            operation_id: op_hex,
+                            session_name: row.session_name.unwrap_or_default(),
+                            state: "ACTIVE_IN_DAEMON".into(),
+                        });
+                        continue;
+                    }
+
+                    if !self.reconciling.insert(op_id) {
+                        pending.outcomes[idx] = Some(ReconcileOutcome::StillRunning {
+                            operation_id: op_hex,
+                            session_name: row.session_name.unwrap_or_default(),
+                            state: "ALREADY_RECONCILING".into(),
+                        });
+                        continue;
+                    }
+
+                    pending.queued.push_back((idx, row));
+                }
+            } else {
+                return;
+            }
+
+            self.pump_pending_tasks(req_id);
+        }
+    }
+
+    async fn handle_reconcile_command(
+        &mut self,
+        respond_to: oneshot::Sender<DaemonResponse>,
+        sweep_timer: &mut tokio::time::Interval,
+    ) {
+        self.drain_active_op_events();
+        self.apply_pending_config(sweep_timer);
+
+        if self.draining || self.shutting_down.load(Ordering::SeqCst) {
+            self.enter_draining();
+            let _ = respond_to.send(DaemonResponse::Error {
+                code: "shutting_down".into(),
+                message: "arkhe-jules-daemon is shutting down".into(),
+            });
+            return;
+        }
+
+        self.run_expired_sweep().await;
+
+        let req_id = self.next_req_id;
+        self.next_req_id = self.next_req_id.wrapping_add(1);
+
+        let page_limit = self.config.reconcile_batch_size.max(1);
+        let max_rows = self.config.reconcile_batch_limit.max(1);
+        self.pending_requests.insert(
+            req_id,
+            PendingReconcileRequest {
+                outcomes: Vec::new(),
+                queued: VecDeque::new(),
+                in_flight: 0,
+                next_cursor: None,
+                exhausted: false,
+                page_limit,
+                max_rows,
+                seen: HashSet::new(),
+                respond_to: Some(respond_to),
+            },
+        );
+
+        self.advance_reconcile_request(req_id).await;
+    }
+
+    async fn record_task_outcome(
         &mut self,
         req_id: u64,
         idx: usize,
@@ -824,24 +954,15 @@ impl ReconcileActor {
         outcome: ReconcileOutcome,
     ) {
         self.reconciling.remove(&op_id);
-        let completed = if let Some(pending) = self.pending_requests.get_mut(&req_id) {
+        if let Some(pending) = self.pending_requests.get_mut(&req_id) {
             if idx < pending.outcomes.len() {
                 pending.outcomes[idx] = Some(outcome);
             }
-            pending.remaining = pending.remaining.saturating_sub(1);
-            pending.remaining == 0
-        } else {
-            false
-        };
-
-        if completed {
-            if let Some(mut pending) = self.pending_requests.remove(&req_id) {
-                let outcomes = pending.outcomes.into_iter().flatten().collect();
-                if let Some(respond_to) = pending.respond_to.take() {
-                    let _ = respond_to.send(DaemonResponse::Reconciled { outcomes });
-                }
-            }
+            pending.in_flight = pending.in_flight.saturating_sub(1);
         }
+
+        self.pump_all_pending_tasks();
+        self.advance_reconcile_request(req_id).await;
     }
 
     async fn run(mut self) {
@@ -897,7 +1018,8 @@ impl ReconcileActor {
                                 completion.idx,
                                 completion.op_id,
                                 completion.outcome,
-                            );
+                            )
+                            .await;
                         }
                         Err(err) => {
                             let task_id = err.id();
@@ -926,7 +1048,8 @@ impl ReconcileActor {
                                         operation_id: meta.op_id.to_hex(),
                                         reason,
                                     },
-                                );
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1059,6 +1182,7 @@ pub struct DaemonService {
     promotion_min_signers: usize,
     reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
+    reconcile_batch_size: usize,
     reconcile_batch_limit: usize,
     daemon_instance_id: String,
     reconcile_sweep_interval: Duration,
@@ -1161,28 +1285,47 @@ impl DaemonService {
                 "expired stale pre-lease Admitted journal entries during daemon startup"
             );
         }
-        let reconcilable = journal.list_reconcilable(usize::MAX).await?;
         let mut startup_quarantined_count = 0usize;
         let mut pending_reconciliation_count = 0usize;
+        let mut startup_seen = HashSet::new();
+        let mut startup_cursor: Option<(i64, String)> = None;
 
-        for entry in reconcilable {
-            match entry.status {
-                Status::InFlight => {
-                    if journal
-                        .quarantine_inflight_on_startup(
-                            entry.operation_id,
-                            CRASH_RECOVERY_QUARANTINE_REASON,
-                        )
-                        .await?
-                    {
-                        startup_quarantined_count += 1;
+        loop {
+            let page = journal
+                .list_reconcilable(DEFAULT_RECONCILE_BATCH_SIZE, startup_cursor.clone())
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            let page_len = page.len();
+            startup_cursor = page.last().map(ReconcileCandidate::cursor);
+
+            for entry in page {
+                if !startup_seen.insert(entry.operation_id) {
+                    continue;
+                }
+                match entry.status {
+                    Status::InFlight => {
+                        if journal
+                            .quarantine_inflight_on_startup(
+                                entry.operation_id,
+                                CRASH_RECOVERY_QUARANTINE_REASON,
+                            )
+                            .await?
+                        {
+                            startup_quarantined_count += 1;
+                        }
+                        pending_reconciliation_count += 1;
                     }
-                    pending_reconciliation_count += 1;
+                    Status::ManualReconciliationRequired => {
+                        pending_reconciliation_count += 1;
+                    }
+                    _ => {}
                 }
-                Status::ManualReconciliationRequired => {
-                    pending_reconciliation_count += 1;
-                }
-                _ => {}
+            }
+
+            if page_len < DEFAULT_RECONCILE_BATCH_SIZE {
+                break;
             }
         }
 
@@ -1211,6 +1354,7 @@ impl DaemonService {
             review_policy: review_policy.clone(),
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
+            reconcile_batch_size: DEFAULT_RECONCILE_BATCH_SIZE,
             reconcile_batch_limit: DEFAULT_RECONCILE_BATCH_LIMIT,
             sweep_interval: DEFAULT_RECONCILE_SWEEP_INTERVAL,
             admitted_ttl: DEFAULT_ADMITTED_TTL,
@@ -1252,6 +1396,7 @@ impl DaemonService {
             promotion_min_signers: 1,
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
+            reconcile_batch_size: DEFAULT_RECONCILE_BATCH_SIZE,
             reconcile_batch_limit: DEFAULT_RECONCILE_BATCH_LIMIT,
             daemon_instance_id,
             reconcile_sweep_interval: DEFAULT_RECONCILE_SWEEP_INTERVAL,
@@ -1269,6 +1414,7 @@ impl DaemonService {
             review_policy: self.review_policy.clone(),
             reconcile_poll_timeout: self.reconcile_poll_timeout,
             reconcile_concurrency: self.reconcile_concurrency,
+            reconcile_batch_size: self.reconcile_batch_size,
             reconcile_batch_limit: self.reconcile_batch_limit,
             sweep_interval: self.reconcile_sweep_interval,
             admitted_ttl: self.admitted_ttl,
@@ -1356,6 +1502,13 @@ impl DaemonService {
 
     pub fn with_reconcile_concurrency(mut self, concurrency: usize) -> Self {
         self.reconcile_concurrency = concurrency.max(1);
+        self.sync_actor_config();
+        self
+    }
+
+    /// Configura o tamanho máximo de página consultado por lote durante a reconciliação (mínimo 1).
+    pub fn with_reconcile_batch_size(mut self, batch_size: usize) -> Self {
+        self.reconcile_batch_size = batch_size.max(1);
         self.sync_actor_config();
         self
     }
@@ -3007,7 +3160,7 @@ impl ReconcileRowContext {
         }
     }
 
-    async fn reconcile_row(self, row: JournalEntry) -> ReconcileOutcome {
+    async fn reconcile_row(self, row: ReconcileCandidate) -> ReconcileOutcome {
         let op_id = row.operation_id;
         let op_hex = op_id.to_hex();
 
@@ -3108,14 +3261,23 @@ impl ReconcileRowContext {
             }
         }
 
-        let Some(req_bytes) = row.request_payload.as_deref() else {
-            return ReconcileOutcome::RequiresOperatorResolution {
-                operation_id: op_hex,
-                reason: "no persisted request_payload; operator resolution required".into(),
-            };
+        let req_bytes = match self.journal.get_request_payload(&op_id).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                return ReconcileOutcome::RequiresOperatorResolution {
+                    operation_id: op_hex,
+                    reason: "no persisted request_payload; operator resolution required".into(),
+                };
+            }
+            Err(err) => {
+                return ReconcileOutcome::RequiresOperatorResolution {
+                    operation_id: op_hex,
+                    reason: format!("failed to load persisted request_payload: {err}"),
+                };
+            }
         };
 
-        let stored_req: StoredDaemonRequest = match serde_json::from_slice(req_bytes) {
+        let stored_req: StoredDaemonRequest = match serde_json::from_slice(&req_bytes) {
             Ok(r) => r,
             Err(err) => {
                 return ReconcileOutcome::RequiresOperatorResolution {
@@ -4010,6 +4172,230 @@ mod tests {
             0,
             "executor must never be invoked for rejected intents"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn daemon_halts_on_shadow_divergence_and_wires_kvm_cli() {
+        use crate::shadow_eval::{
+            build_shadow_evaluator_from_config, DeterministicEffectSimulator,
+            InProcessShadowBackend, ShadowBackendCliConfig,
+        };
+        use arkhe_jules_core::ApprovalSubmission;
+        use arkhe_jules_kernel::approval_signing_payload;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "arkhe-jules-shadow-seam-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("journal.db");
+        let lease_path = tmp_dir.join("safety.lease");
+
+        let root_key = SigningKey::from_bytes(&[0x51u8; 32]);
+        let worker_key = SigningKey::from_bytes(&[0x52u8; 32]);
+        let safety_key = SigningKey::from_bytes(&[0x53u8; 32]);
+        let lease_key = SigningKey::from_bytes(&[0x54u8; 32]);
+        let approver_key = SigningKey::from_bytes(&[0x55u8; 32]);
+
+        let now = Timestamp::now().0 as u64;
+        let mut lease = SafetyEpochLease {
+            version: SAFETY_EPOCH_LEASE_VERSION,
+            epoch_id: 1,
+            juno_block_height: 100,
+            juno_block_time_secs: now,
+            juno_block_hash: "juno_shadow_seam_test".into(),
+            evm_proof_hash: "cd".repeat(32),
+            global_estop: false,
+            safety_veto_active: false,
+            local_estop_revoked: false,
+            revocation_reason: None,
+            issued_at_unix_secs: now,
+            ttl_secs: 120,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            threshold: 1,
+            signatures: Vec::new(),
+        };
+        lease.sign_with("lease-shadow-1", &lease_key);
+        let bus = SharedMemoryLeaseBus::new(&lease_path);
+        bus.write_lease(&lease).unwrap();
+        let verifier = Arc::new(
+            SafetyEpochLeaseVerifier::with_single_key("lease-shadow-1", lease_key.verifying_key())
+                .with_bus(bus),
+        );
+        let classifier = PinnedSemanticClassifier::load_default().unwrap();
+        let sidecar = SafetyPlaneSidecar::new(
+            "sp-shadow-test",
+            safety_key.clone(),
+            classifier,
+            60,
+            verifier,
+        );
+        let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(InProcessSidecarPlane { sidecar });
+
+        let manifest = TrustRootManifest::sign(
+            1,
+            Timestamp::now(),
+            vec![
+                TrustRootKeyEntry {
+                    key_id: JULES_MODULE_ID.into(),
+                    role: SignerRole::Worker,
+                    verifying_key_hex: hex::encode(worker_key.verifying_key().as_bytes()),
+                    kms_key_version: Some("test-worker-v1".into()),
+                },
+                TrustRootKeyEntry {
+                    key_id: "sp-shadow-test".into(),
+                    role: SignerRole::SafetyPlane,
+                    verifying_key_hex: hex::encode(safety_key.verifying_key().as_bytes()),
+                    kms_key_version: None,
+                },
+                TrustRootKeyEntry {
+                    key_id: "approver-shadow-1".into(),
+                    role: SignerRole::Approver,
+                    verifying_key_hex: hex::encode(approver_key.verifying_key().as_bytes()),
+                    kms_key_version: None,
+                },
+            ],
+            default_model_weights_hash(),
+            &root_key,
+        )
+        .unwrap();
+
+        let policy_digest = ContentHash::hash(b"policy-shadow-seam");
+        let repo = "rafael-arkhe/quadratic-agi";
+        let branch = "main";
+        let prompt = "corrigir bug determinístico no runtime";
+
+        let sign_approval = |idem: &str| {
+            let envelope = wrap_untrusted_prompt(prompt);
+            let parameters = canonical_framed_session_parameters(
+                repo,
+                branch,
+                &envelope.framed_prompt,
+                &envelope.envelope_hash,
+            );
+            let request_identity = derive_request_identity(Some(idem), &parameters);
+            let intent = WorkIntent {
+                requested_by: Did("did:arkhe:user".into()),
+                intent_type: WorkIntentType::RunJulesSession,
+                target: ContentHash::hash(repo.as_bytes()),
+                parameters,
+                context: vec![],
+                request_identity: RequestIdentity(request_identity),
+                created_at: Timestamp::from_secs(1_700_000_000),
+            };
+            let op_id = intent.operation_id();
+            let approval_hash =
+                approval_evidence_hash(&op_id, &intent.parameters_digest(), &policy_digest);
+            let payload = approval_signing_payload(&approval_hash, &op_id);
+            let sig = approver_key.sign(payload.as_bytes());
+            ApprovalSubmission {
+                key_id: "approver-shadow-1".into(),
+                signature_hex: hex::encode(sig.to_bytes()),
+            }
+        };
+
+        // 1. Simulador determinístico real com política restritiva detecta divergência real e trava antes de create_session.
+        let journal = Arc::new(AsyncSqliteJournal::open(&db_path).unwrap());
+        let executor = Arc::new(CountingSessionExecutor {
+            create_calls: AtomicUsize::new(0),
+        });
+        let restrictive_sim =
+            DeterministicEffectSimulator::with_allowed_targets(["repo:other/allowed@main".into()]);
+        let service_div = DaemonService::try_new(
+            &manifest,
+            &root_key.verifying_key(),
+            policy_digest,
+            journal.clone(),
+            Arc::new(TestWorkerSigner {
+                key: worker_key.clone(),
+            }),
+            executor.clone(),
+            Some(Arc::clone(&safety_plane)),
+        )
+        .await
+        .expect("init service_div")
+        .with_shadow_evaluator(Arc::new(DeterministicShadowEvaluator::new(Arc::new(
+            InProcessShadowBackend::with_simulator(Arc::new(restrictive_sim)),
+        ))));
+
+        let resp_div = service_div
+            .handle_run_session(RunSessionRequest {
+                prompt: prompt.into(),
+                repo: repo.into(),
+                branch: branch.into(),
+                approvals: vec![sign_approval("shadow-div-1")],
+                idempotency_key: Some("shadow-div-1".into()),
+            })
+            .await;
+        match resp_div {
+            DaemonResponse::Error { code, message } => {
+                assert_eq!(code, SHADOW_EVAL_DIVERGENCE_CODE);
+                assert!(message.contains("FAIL_CLOSED"), "got: {message}");
+            }
+            other => panic!("esperava erro de divergência sombra, obtido: {other:?}"),
+        }
+        assert_eq!(executor.create_calls.load(Ordering::SeqCst), 0);
+
+        // 2. InProcessShadowBackend sem simulador vinculado falha fechado (FAIL_CLOSED).
+        let service_unbound = DaemonService::try_new(
+            &manifest,
+            &root_key.verifying_key(),
+            policy_digest,
+            journal,
+            Arc::new(TestWorkerSigner { key: worker_key }),
+            executor.clone(),
+            Some(safety_plane),
+        )
+        .await
+        .expect("init service_unbound")
+        .with_shadow_evaluator(Arc::new(DeterministicShadowEvaluator::new(Arc::new(
+            InProcessShadowBackend::new(),
+        ))));
+
+        let resp_unbound = service_unbound
+            .handle_run_session(RunSessionRequest {
+                prompt: prompt.into(),
+                repo: repo.into(),
+                branch: branch.into(),
+                approvals: vec![sign_approval("shadow-unbound-1")],
+                idempotency_key: Some("shadow-unbound-1".into()),
+            })
+            .await;
+        match resp_unbound {
+            DaemonResponse::Error { code, message } => {
+                assert_eq!(code, SHADOW_EVAL_BACKEND_ERROR_CODE);
+                assert!(message.contains("FAIL_CLOSED"), "got: {message}");
+            }
+            other => panic!("esperava erro fail-closed sem simulador, obtido: {other:?}"),
+        }
+        assert_eq!(executor.create_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Configuração KVM via CLI falha fechado se vm-boot.py ou base-disk ausentes e conecta quando presentes.
+        let missing_kvm = build_shadow_evaluator_from_config(&ShadowBackendCliConfig {
+            backend: Some("kvm".into()),
+            vm_boot_script: None,
+            base_disk: None,
+            timeout_secs: Some(10),
+        });
+        assert!(missing_kvm.is_err());
+
+        let fake_boot = tmp_dir.join("vm-boot.py");
+        let fake_disk = tmp_dir.join("base.qcow2");
+        std::fs::write(&fake_boot, "#!/usr/bin/env python3\n").unwrap();
+        std::fs::write(&fake_disk, b"FAKE_QCOW2").unwrap();
+        let wired_kvm = build_shadow_evaluator_from_config(&ShadowBackendCliConfig {
+            backend: Some("kvm".into()),
+            vm_boot_script: Some(fake_boot),
+            base_disk: Some(fake_disk),
+            timeout_secs: Some(15),
+        })
+        .expect("configuração KVM válida deve construir ShadowEvaluator");
+        let _service_kvm = service_unbound.with_shadow_evaluator(wired_kvm);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

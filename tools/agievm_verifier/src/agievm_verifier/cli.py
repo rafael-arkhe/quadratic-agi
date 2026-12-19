@@ -22,6 +22,8 @@ from agievm_verifier.abi import (
     ActionReceiptAnchoredEvent,
     ActionReceiptV2AnchoredEvent,
     bytes_to_hex,
+    decode_answer,
+    encode_replay,
     hex_to_bytes,
 )
 from agievm_verifier.client import (
@@ -30,6 +32,11 @@ from agievm_verifier.client import (
     verify_stage0_receipt,
     verify_stage1_receipts,
     verify_stage3_receipt,
+)
+from agievm_verifier.replay_oracle import (
+    ReplayOracleError,
+    load_canonical_replay_suite,
+    verify_canonical_replay_vector,
 )
 from agievm_verifier.rpc import JsonRpcClient, JsonRpcError, resolve_rpc_url
 
@@ -52,6 +59,7 @@ class VerifierErrorCode(StrEnum):
     RECEIPT_NOT_FOUND = "RECEIPT_NOT_FOUND"
     TX_REVERTED = "TX_REVERTED"
     MMR_PROOF_INVALID = "MMR_PROOF_INVALID"
+    REPLAY_TRANSCRIPT_MISMATCH = "REPLAY_TRANSCRIPT_MISMATCH"
     RPC_TRANSPORT_ERROR = "RPC_TRANSPORT_ERROR"
     RPC_PROTOCOL_ERROR = "RPC_PROTOCOL_ERROR"
 
@@ -65,6 +73,7 @@ class ErrorCodes:
     RECEIPT_NOT_FOUND: str = VerifierErrorCode.RECEIPT_NOT_FOUND.value
     TX_REVERTED: str = VerifierErrorCode.TX_REVERTED.value
     MMR_PROOF_INVALID: str = VerifierErrorCode.MMR_PROOF_INVALID.value
+    REPLAY_TRANSCRIPT_MISMATCH: str = VerifierErrorCode.REPLAY_TRANSCRIPT_MISMATCH.value
     RPC_TRANSPORT_ERROR: str = VerifierErrorCode.RPC_TRANSPORT_ERROR.value
     RPC_PROTOCOL_ERROR: str = VerifierErrorCode.RPC_PROTOCOL_ERROR.value
 
@@ -79,10 +88,11 @@ EXIT_RPC_ERROR: int = ExitCodes.RPC_ERROR
 ERROR_CLI_USAGE: str = ErrorCodes.CLI_USAGE_ERROR
 ERROR_INVALID_RECEIPT_JSON: str = ErrorCodes.INVALID_RECEIPT_JSON
 ERROR_VERIFICATION_MISMATCH: str = ErrorCodes.VERIFICATION_MISMATCH
+ERROR_REPLAY_TRANSCRIPT_MISMATCH: str = ErrorCodes.REPLAY_TRANSCRIPT_MISMATCH
 ERROR_RPC_TRANSPORT: str = ErrorCodes.RPC_TRANSPORT_ERROR
 ERROR_RPC_PROTOCOL: str = ErrorCodes.RPC_PROTOCOL_ERROR
 
-_VALID_MODES: tuple[str, ...] = ("stage0", "stage1", "stage3", "offline-mmr")
+_VALID_MODES: tuple[str, ...] = ("stage0", "stage1", "stage3", "offline-mmr", "replay-oracle")
 
 
 class VerificationError(RuntimeError):
@@ -236,6 +246,11 @@ def verify_receipt(
         "policy_id": bytes_to_hex(res.event.policy_id),
         "signature_scheme": bytes_to_hex(res.event.signature_scheme),
         "replay_reply_hex": bytes_to_hex(res.replay_answer.reply),
+        "replay_transcript_hash": (
+            bytes_to_hex(res.replay_transcript_hash)
+            if res.replay_transcript_hash is not None
+            else None
+        ),
         "receipt_hash_rederived": res.computed_receipt_hash is not None,
     }
 
@@ -370,6 +385,11 @@ def _run_stage1(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
         "replay_reply_hash": (
             bytes_to_hex(res.computed_reply_hash) if res.computed_reply_hash is not None else None
         ),
+        "replay_transcript_hash": (
+            bytes_to_hex(res.replay_transcript_hash)
+            if res.replay_transcript_hash is not None
+            else None
+        ),
     }
 
 
@@ -448,6 +468,11 @@ def _run_stage3(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
         "policy_id": bytes_to_hex(res.event.policy_id),
         "signature_scheme": bytes_to_hex(res.event.signature_scheme),
         "replay_reply_hex": bytes_to_hex(res.replay_answer.reply),
+        "replay_transcript_hash": (
+            bytes_to_hex(res.replay_transcript_hash)
+            if res.replay_transcript_hash is not None
+            else None
+        ),
         "receipt_hash_rederived": res.computed_receipt_hash is not None,
     }
     if isinstance(res.event, ActionReceiptV2AnchoredEvent):
@@ -499,6 +524,112 @@ def _run_offline_mmr(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _run_replay_oracle(args: argparse.Namespace) -> dict[str, Any]:
+    vector_path = args.vector
+    if vector_path is not None and not vector_path.is_file():
+        raise VerificationError(
+            f"Arquivo de vetor canônico não encontrado: {vector_path}",
+            error_code=VerifierErrorCode.CLI_USAGE_ERROR,
+            exit_code=EXIT_CLI_USAGE,
+        )
+
+    try:
+        suite = load_canonical_replay_suite(vector_path)
+    except OSError as exc:
+        raise VerificationError(
+            f"Não foi possível ler --vector ({vector_path}): {exc}",
+            error_code=VerifierErrorCode.CLI_USAGE_ERROR,
+            exit_code=EXIT_CLI_USAGE,
+        ) from exc
+    except ReplayOracleError as exc:
+        raise VerificationError(
+            str(exc),
+            error_code=VerifierErrorCode.REPLAY_TRANSCRIPT_MISMATCH,
+            exit_code=EXIT_VERIFICATION_FAILED,
+        ) from exc
+
+    try:
+        selected_vectors = (
+            (suite.get_case(args.case_id),) if args.case_id is not None else suite.vectors
+        )
+    except ReplayOracleError as exc:
+        raise VerificationError(
+            str(exc),
+            error_code=VerifierErrorCode.REPLAY_TRANSCRIPT_MISMATCH,
+            exit_code=EXIT_VERIFICATION_FAILED,
+        ) from exc
+
+    rpc_url = resolve_rpc_url(args.rpc_url) if args.model_address is not None else args.rpc_url
+    rpc_client: JsonRpcClient | None = None
+    if args.model_address is not None:
+        if not rpc_url:
+            raise VerificationError(
+                "--rpc-url é obrigatório quando --model-address é informado no modo replay-oracle",
+                error_code=VerifierErrorCode.CLI_USAGE_ERROR,
+                exit_code=EXIT_CLI_USAGE,
+            )
+        try:
+            rpc_client = JsonRpcClient(rpc_url, timeout=args.timeout)
+        except ValueError as exc:
+            raise VerificationError(
+                str(exc),
+                error_code=VerifierErrorCode.CLI_USAGE_ERROR,
+                exit_code=EXIT_CLI_USAGE,
+            ) from exc
+
+    verified_cases: list[dict[str, Any]] = []
+    call_block = args.block or "latest"
+    for vector in selected_vectors:
+        actual_answer = None
+        if rpc_client is not None and args.model_address is not None:
+            try:
+                raw_answer = rpc_client.eth_call(
+                    args.model_address.lower(),
+                    encode_replay(vector.prompt, vector.seed),
+                    block=call_block,
+                )
+                actual_answer = decode_answer(raw_answer)
+            except JsonRpcError as exc:
+                raise _classify_rpc_error(exc) from exc
+            except ValueError as exc:
+                raise VerificationError(
+                    str(exc),
+                    error_code=VerifierErrorCode.REPLAY_TRANSCRIPT_MISMATCH,
+                    exit_code=EXIT_VERIFICATION_FAILED,
+                ) from exc
+
+        try:
+            verdict = verify_canonical_replay_vector(vector, actual_answer=actual_answer)
+        except ReplayOracleError as exc:
+            raise VerificationError(
+                str(exc),
+                error_code=VerifierErrorCode.REPLAY_TRANSCRIPT_MISMATCH,
+                exit_code=EXIT_VERIFICATION_FAILED,
+            ) from exc
+
+        verified_cases.append(
+            {
+                "case_id": vector.case_id,
+                "valid": verdict.valid,
+                "reason_code": verdict.reason_code,
+                "transcript_hash": bytes_to_hex(verdict.transcript_hash),
+                "reply_hash": bytes_to_hex(verdict.reply_hash),
+            }
+        )
+
+    return {
+        "ok": True,
+        "command": "verify",
+        "verified": True,
+        "mode": "replay-oracle",
+        "schema_version": suite.schema_version,
+        "domain_tag": bytes_to_hex(suite.domain_tag),
+        "model_address": args.model_address.lower() if args.model_address else None,
+        "verified_count": len(verified_cases),
+        "cases": verified_cases,
+    }
+
+
 def build_parser(*, prog: str | None = "agievm-verify") -> _JsonArgumentParser:
     """Constrói o parser CLI para o verificador S3 `agievm-verify` / `agievm verify`."""
     parser = _JsonArgumentParser(
@@ -533,6 +664,17 @@ def build_parser(*, prog: str | None = "agievm-verify") -> _JsonArgumentParser:
         type=Path,
         default=None,
         help="Caminho para arquivo JSON do bundle offline-mmr",
+    )
+    parser.add_argument(
+        "--vector",
+        type=Path,
+        default=None,
+        help="Caminho opcional para vetor canônico JSON no modo replay-oracle",
+    )
+    parser.add_argument(
+        "--case-id",
+        default=None,
+        help="Identificador opcional de caso no modo replay-oracle",
     )
     parser.add_argument("--tx-hash", default=None, help="Hash da transação de executeAction")
     parser.add_argument("--prompt", default=None, help="Prompt UTF-8 original")
@@ -605,6 +747,8 @@ def main(argv: list[str] | None = None) -> int:
             result = _run_stage1(args, receipt_data)
         elif args.mode == "stage3":
             result = _run_stage3(args, receipt_data)
+        elif args.mode == "replay-oracle":
+            result = _run_replay_oracle(args)
         else:
             result = _run_offline_mmr(args)
     except VerificationError as exc:

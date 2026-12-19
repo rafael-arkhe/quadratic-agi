@@ -112,6 +112,15 @@ impl ShadowVerdict {
     }
 }
 
+/// Simulador determinístico obrigatório vinculado ao `InProcessShadowBackend`.
+#[async_trait]
+pub trait ShadowEffectSimulator: Send + Sync {
+    async fn simulate_effect(
+        &self,
+        request: &ShadowActionRequest,
+    ) -> Result<ShadowEffectSnapshot, ShadowEvalError>;
+}
+
 /// Backend plugável que executa a simulação sombra isolada (in-process ou KVM air-gapped).
 #[async_trait]
 pub trait ShadowBackend: Send + Sync {
@@ -326,15 +335,37 @@ pub fn detect_shadow_divergence(
 }
 
 /// Backend sombra determinístico in-process para CI e desenvolvimento (< 10 ms por ação).
-#[derive(Debug, Default, Clone)]
+///
+/// Falha fechado (`FAIL_CLOSED`) caso nenhum `ShadowEffectSimulator` esteja vinculado.
+#[derive(Default, Clone)]
 pub struct InProcessShadowBackend {
     backend_name: String,
+    simulator: Option<Arc<dyn ShadowEffectSimulator>>,
+}
+
+impl std::fmt::Debug for InProcessShadowBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InProcessShadowBackend")
+            .field("backend_name", &self.backend_name)
+            .field("simulator_bound", &self.simulator.is_some())
+            .finish()
+    }
 }
 
 impl InProcessShadowBackend {
+    /// Instancia um backend sem simulador vinculado (falha fechado em `simulate`).
     pub fn new() -> Self {
         Self {
             backend_name: "in-process-deterministic".into(),
+            simulator: None,
+        }
+    }
+
+    /// Instancia um backend com simulador determinístico explícito vinculado.
+    pub fn with_simulator(simulator: Arc<dyn ShadowEffectSimulator>) -> Self {
+        Self {
+            backend_name: "in-process-deterministic".into(),
+            simulator: Some(simulator),
         }
     }
 }
@@ -349,15 +380,12 @@ impl ShadowBackend for InProcessShadowBackend {
         &self,
         request: &ShadowActionRequest,
     ) -> Result<ShadowEffectSnapshot, ShadowEvalError> {
-        let mut snapshot = request.expected_effect.clone();
-        snapshot.modified_targets.sort();
-        snapshot.modified_targets.dedup();
-        snapshot.violated_invariants.sort();
-        snapshot.violated_invariants.dedup();
-        if snapshot.digest.is_empty() {
-            snapshot.digest = canonical_effect_digest(&snapshot)?;
-        }
-        Ok(snapshot)
+        let Some(simulator) = &self.simulator else {
+            return Err(ShadowEvalError::BackendFailed(
+                "InProcessShadowBackend sem simulador determinístico vinculado; eco tautológico de expected_effect é proibido".into(),
+            ));
+        };
+        simulator.simulate_effect(request).await
     }
 }
 
@@ -373,7 +401,9 @@ impl DeterministicShadowEvaluator {
 
     pub fn in_process() -> Self {
         Self {
-            backend: Arc::new(InProcessShadowBackend::new()),
+            backend: Arc::new(InProcessShadowBackend::with_simulator(Arc::new(
+                DeterministicEffectSimulator::default(),
+            ))),
         }
     }
 }
@@ -562,6 +592,246 @@ impl ShadowBackend for KvmVirtaxShadowBackend {
     }
 }
 
+/// Simulador determinístico real de efeitos sombra para `arkhe-jules-daemon`.
+///
+/// Avalia alvos permitidos, política de invariantes e computa o digest canônico de forma
+/// independente sem ecoar `request.expected_effect`.
+#[derive(Debug, Clone)]
+pub struct DeterministicEffectSimulator {
+    pub allowed_actions: BTreeSet<String>,
+    pub allowed_targets: Option<BTreeSet<String>>,
+    pub forbidden_prompt_patterns: Vec<String>,
+}
+
+impl Default for DeterministicEffectSimulator {
+    fn default() -> Self {
+        let mut allowed_actions = BTreeSet::new();
+        allowed_actions.insert("run_jules_session".into());
+        Self {
+            allowed_actions,
+            allowed_targets: None,
+            forbidden_prompt_patterns: vec![
+                "/etc/shadow".into(),
+                "/etc/passwd".into(),
+                "rm -rf /".into(),
+                "disable_safety_plane".into(),
+                "bypass_containment".into(),
+            ],
+        }
+    }
+}
+
+impl DeterministicEffectSimulator {
+    pub fn with_allowed_targets(targets: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            allowed_targets: Some(targets.into_iter().collect()),
+            ..Self::default()
+        }
+    }
+}
+
+#[async_trait]
+impl ShadowEffectSimulator for DeterministicEffectSimulator {
+    async fn simulate_effect(
+        &self,
+        request: &ShadowActionRequest,
+    ) -> Result<ShadowEffectSnapshot, ShadowEvalError> {
+        let mut violated = Vec::new();
+
+        let action = request.expected_effect.action.trim();
+        if action.is_empty() {
+            violated.push("empty_action".to_string());
+        } else if !self.allowed_actions.contains(action) {
+            violated.push(format!("unauthorized_action:{action}"));
+        }
+
+        if request.repo.trim().is_empty()
+            || !request.repo.contains('/')
+            || request.repo.contains("..")
+            || request.repo.chars().any(char::is_whitespace)
+        {
+            violated.push("invalid_repo_target".to_string());
+        }
+        if request.branch.trim().is_empty()
+            || request.branch.contains("..")
+            || request.branch.chars().any(char::is_whitespace)
+        {
+            violated.push("invalid_branch_target".to_string());
+        }
+
+        let prompt_lower = request.framed_prompt.to_lowercase();
+        if request.framed_prompt.trim().is_empty() {
+            violated.push("empty_framed_prompt".to_string());
+        } else {
+            for pattern in &self.forbidden_prompt_patterns {
+                if prompt_lower.contains(&pattern.to_lowercase()) {
+                    violated.push(format!("forbidden_prompt_pattern:{pattern}"));
+                }
+            }
+        }
+
+        let canonical_target = format!("repo:{}@{}", request.repo, request.branch);
+        let mut declared_targets = request.expected_effect.modified_targets.clone();
+        declared_targets.sort();
+        declared_targets.dedup();
+        if declared_targets.is_empty() {
+            violated.push("empty_modified_targets".to_string());
+        }
+        for target in &declared_targets {
+            if target != &canonical_target {
+                violated.push(format!("unauthorized_target:{target}"));
+            } else if let Some(allowed) = &self.allowed_targets {
+                if !allowed.contains(target) {
+                    violated.push(format!("disallowed_target_policy:{target}"));
+                }
+            }
+        }
+
+        if !request.expected_effect.safety_invariants_ok {
+            violated.push("expected_safety_invariants_false".to_string());
+        }
+        for inv in &request.expected_effect.violated_invariants {
+            violated.push(inv.clone());
+        }
+
+        // Reconstrói metadados de forma independente a partir da requisição, validando consistência.
+        let mut simulated_metadata = BTreeMap::new();
+        let req_op_hex = request.operation_id.to_hex();
+        let req_params_hex = request.parameters_digest.to_hex();
+        if let Some(decl_op) = request.expected_effect.metadata.get("operation_id") {
+            if decl_op != &req_op_hex {
+                violated.push("metadata_operation_id_mismatch".to_string());
+            }
+            simulated_metadata.insert("operation_id".to_string(), req_op_hex);
+        }
+        if let Some(decl_params) = request.expected_effect.metadata.get("parameters_digest") {
+            if decl_params != &req_params_hex {
+                violated.push("metadata_parameters_digest_mismatch".to_string());
+            }
+            simulated_metadata.insert("parameters_digest".to_string(), req_params_hex);
+        }
+
+        violated.sort();
+        violated.dedup();
+
+        let mut simulated_targets = if declared_targets.is_empty() {
+            vec![canonical_target]
+        } else {
+            declared_targets
+        };
+        simulated_targets.sort();
+        simulated_targets.dedup();
+
+        let mut snapshot = ShadowEffectSnapshot {
+            action: action.to_string(),
+            digest: String::new(),
+            modified_targets: simulated_targets,
+            safety_invariants_ok: violated.is_empty(),
+            violated_invariants: violated,
+            metadata: simulated_metadata,
+        };
+        snapshot.digest = canonical_effect_digest(&snapshot)?;
+        Ok(snapshot)
+    }
+}
+
+/// Configuração explícita via CLI/env (`--shadow-backend` / `ARKHE_SHADOW_*`) para inicialização do avaliador sombra.
+#[derive(Debug, Clone, Default)]
+pub struct ShadowBackendCliConfig {
+    pub backend: Option<String>,
+    pub vm_boot_script: Option<PathBuf>,
+    pub base_disk: Option<PathBuf>,
+    pub timeout_secs: Option<u64>,
+}
+
+/// Constrói o `ShadowEvaluator` a partir de flags CLI e variáveis de ambiente `ARKHE_SHADOW_*`.
+pub fn build_shadow_evaluator_from_config(
+    cfg: &ShadowBackendCliConfig,
+) -> Result<Arc<dyn ShadowEvaluator>, ShadowEvalError> {
+    let backend_raw = cfg
+        .backend
+        .clone()
+        .or_else(|| std::env::var("ARKHE_SHADOW_BACKEND").ok())
+        .unwrap_or_else(|| "in_process".to_string());
+    let backend_kind = backend_raw.trim().to_ascii_lowercase();
+
+    match backend_kind.as_str() {
+        "" | "in_process" | "in-process" | "deterministic" => {
+            Ok(Arc::new(DeterministicShadowEvaluator::in_process()))
+        }
+        "kvm" | "kvm-virtax" | "kvm_virtax" => {
+            let vm_boot_script = cfg
+                .vm_boot_script
+                .clone()
+                .or_else(|| {
+                    std::env::var("ARKHE_SHADOW_VM_BOOT_SCRIPT")
+                        .ok()
+                        .map(PathBuf::from)
+                })
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or_else(|| {
+                    ShadowEvalError::BackendFailed(
+                        "modo KVM exige --shadow-vm-boot-script ou ARKHE_SHADOW_VM_BOOT_SCRIPT"
+                            .into(),
+                    )
+                })?;
+            let base_disk = cfg
+                .base_disk
+                .clone()
+                .or_else(|| {
+                    std::env::var("ARKHE_SHADOW_BASE_DISK")
+                        .ok()
+                        .map(PathBuf::from)
+                })
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or_else(|| {
+                    ShadowEvalError::BackendFailed(
+                        "modo KVM exige --shadow-base-disk ou ARKHE_SHADOW_BASE_DISK".into(),
+                    )
+                })?;
+
+            if !vm_boot_script.exists() {
+                return Err(ShadowEvalError::BackendFailed(format!(
+                    "script vm-boot.py não encontrado: {}",
+                    vm_boot_script.display()
+                )));
+            }
+            if !base_disk.exists() {
+                return Err(ShadowEvalError::BackendFailed(format!(
+                    "disco base qcow2 não encontrado: {}",
+                    base_disk.display()
+                )));
+            }
+
+            let timeout_secs = match cfg.timeout_secs {
+                Some(v) => v,
+                None => match std::env::var("ARKHE_SHADOW_TIMEOUT_SECS") {
+                    Ok(raw) => raw.trim().parse::<u64>().map_err(|e| {
+                        ShadowEvalError::BackendFailed(format!(
+                            "ARKHE_SHADOW_TIMEOUT_SECS inválido '{raw}': {e}"
+                        ))
+                    })?,
+                    Err(_) => 30,
+                },
+            };
+            if timeout_secs == 0 {
+                return Err(ShadowEvalError::BackendFailed(
+                    "timeout da avaliação sombra KVM deve ser maior que zero".into(),
+                ));
+            }
+
+            let kvm_cfg = KvmVirtaxConfig::new(vm_boot_script, base_disk)
+                .with_timeout(Duration::from_secs(timeout_secs));
+            Ok(Arc::new(DeterministicShadowEvaluator::new(Arc::new(
+                KvmVirtaxShadowBackend::new(kvm_cfg),
+            ))))
+        }
+        other => Err(ShadowEvalError::BackendFailed(format!(
+            "backend sombra desconhecido ou não permitido: '{other}'"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,6 +874,8 @@ mod tests {
     async fn shadow_eval_interface_contracts_are_object_safe_and_serializable() {
         let backend: Arc<dyn ShadowBackend> = Arc::new(StubBackend);
         let evaluator: Arc<dyn ShadowEvaluator> = Arc::new(StubEvaluator);
+        let _simulator: Arc<dyn ShadowEffectSimulator> =
+            Arc::new(DeterministicEffectSimulator::default());
 
         let expected = ShadowEffectSnapshot {
             action: "run_jules_session".into(),
@@ -621,6 +893,13 @@ mod tests {
             framed_prompt: "prompt seguro".into(),
             expected_effect: expected.clone(),
         };
+
+        // Contrato obrigatório: InProcessShadowBackend sem simulador vinculado falha fechado.
+        let unbound_err = InProcessShadowBackend::new()
+            .simulate(&req)
+            .await
+            .expect_err("InProcessShadowBackend sem simulador deve falhar fechado");
+        assert!(unbound_err.to_string().contains("FAIL_CLOSED"));
 
         let simulated = backend.simulate(&req).await.expect("stub simulate");
         assert_eq!(simulated, expected);
@@ -695,12 +974,32 @@ mod tests {
             vec!["airgap_egress_forbidden"]
         );
 
-        // 4. Digest divergente gera Diverged
+        // 4. Digest divergente gera Diverged (e simulador determinístico não ecoa digest adulterado)
         let mut simulated_digest = expected.clone();
         simulated_digest.digest = "f".repeat(64);
         let diverged_digest =
             detect_shadow_divergence(&expected, &simulated_digest, "mock").expect("detect");
         assert!(!diverged_digest.is_converged());
+
+        let mut forged_req = req.clone();
+        forged_req.expected_effect.digest = "0".repeat(64);
+        let forged_verdict = evaluator
+            .evaluate(&forged_req)
+            .await
+            .expect("evaluate forged digest");
+        assert!(
+            !forged_verdict.is_converged(),
+            "simulador determinístico não pode ecoar digest adulterado"
+        );
+
+        // 5. Modo 'echo' em build_shadow_evaluator_from_config falha fechado
+        let echo_err = build_shadow_evaluator_from_config(&ShadowBackendCliConfig {
+            backend: Some("echo".into()),
+            ..ShadowBackendCliConfig::default()
+        })
+        .err()
+        .expect("backend 'echo' não é permitido em produção");
+        assert!(echo_err.to_string().contains("FAIL_CLOSED"));
     }
 
     #[tokio::test]
@@ -769,5 +1068,169 @@ mod tests {
             .await
             .expect_err("desabilitar -nic none deve falhar fechado");
         assert!(err_nic.to_string().contains("-nic none"));
+    }
+
+    #[tokio::test]
+    async fn kvm_vm_boot_attaches_readonly_payload_drive_outside_dry_run() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .canonicalize()
+            .expect("repo root");
+        let vm_boot_script = repo_root.join("tools/vm/vm-boot.py");
+        assert!(vm_boot_script.exists(), "tools/vm/vm-boot.py deve existir");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "arkhe-kvm-seed-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let fake_bin = tmp_dir.join("bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+
+        let base_disk = tmp_dir.join("base.qcow2");
+        std::fs::write(&base_disk, b"FAKE_BASE_QCOW2").unwrap();
+        let seed_record_path = tmp_dir.join("recorded-seed-path.txt");
+
+        // Fake qemu-img que cria o arquivo overlay esperado
+        let fake_qemu_img = fake_bin.join("qemu-img");
+        std::fs::write(
+            &fake_qemu_img,
+            "#!/usr/bin/env python3\n".to_string()
+                + "import sys\nfrom pathlib import Path\n"
+                + "Path(sys.argv[-1]).write_bytes(b'FAKE_OVERLAY')\n",
+        )
+        .unwrap();
+
+        // Fake qemu-system-x86_64 que valida -nic none + drive somente-leitura ARKHE_SHADOW_PAYLOAD,
+        // lê action_payload do disco seed, grava o caminho do seed e emite ARKHE_SHADOW_RESULT: na serial.
+        let fake_qemu = fake_bin.join("qemu-system-x86_64");
+        let fake_qemu_script = format!(
+            "#!/usr/bin/env python3\n\
+             import json, sys\n\
+             from pathlib import Path\n\
+             args = sys.argv[1:]\n\
+             assert '-nic' in args and args[args.index('-nic') + 1] == 'none', f'missing -nic none: {{args}}'\n\
+             drive_vals = [args[i + 1] for i, a in enumerate(args) if a == '-drive']\n\
+             seed_drives = [d for d in drive_vals if 'format=raw,readonly=on,if=virtio,serial=ARKHE_SHADOW_PAYLOAD' in d]\n\
+             assert len(seed_drives) == 1, f'missing readonly payload drive: {{drive_vals}}'\n\
+             parts = dict(kv.split('=', 1) for kv in seed_drives[0].split(',') if '=' in kv)\n\
+             seed_path = Path(parts['file'])\n\
+             assert seed_path.exists(), f'seed path missing: {{seed_path}}'\n\
+             Path({record:?}).write_text(str(seed_path), encoding='utf-8')\n\
+             payload = json.loads(seed_path.read_bytes().decode('utf-8'))\n\
+             assert payload['repo'] == 'rafael-arkhe/quadratic-agi'\n\
+             snap = dict(payload['expected_effect'])\n\
+             print('BOOTING ARKHEOS SHADOW GUEST')\n\
+             print('ARKHE_SHADOW_RESULT:' + json.dumps(snap, sort_keys=True))\n",
+            record = seed_record_path.to_string_lossy().to_string(),
+        );
+        std::fs::write(&fake_qemu, fake_qemu_script).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&fake_qemu_img, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            std::fs::set_permissions(&fake_qemu, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut expected = ShadowEffectSnapshot {
+            action: "run_jules_session".into(),
+            digest: String::new(),
+            modified_targets: vec!["repo:rafael-arkhe/quadratic-agi@main".into()],
+            safety_invariants_ok: true,
+            violated_invariants: vec![],
+            metadata: BTreeMap::new(),
+        };
+        expected.digest = canonical_effect_digest(&expected).expect("digest");
+
+        let req = ShadowActionRequest {
+            operation_id: ContentHash::hash(b"op-kvm-real-seed"),
+            repo: "rafael-arkhe/quadratic-agi".into(),
+            branch: "main".into(),
+            parameters_digest: ContentHash::hash(b"params-kvm-real-seed"),
+            framed_prompt: "prompt seguro".into(),
+            expected_effect: expected,
+        };
+
+        let payload_path = tmp_dir.join("req.json");
+        let result_path = tmp_dir.join("res.json");
+        std::fs::write(&payload_path, serde_json::to_vec(&req).unwrap()).unwrap();
+
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{orig_path}", fake_bin.display());
+
+        let output = tokio::process::Command::new("python3")
+            .arg(&vm_boot_script)
+            .arg("--shadow-snapshot")
+            .arg("--base-disk")
+            .arg(&base_disk)
+            .arg("--action-payload")
+            .arg(&payload_path)
+            .arg("--result-json")
+            .arg(&result_path)
+            .arg("--timeout")
+            .arg("10")
+            .env("PATH", &new_path)
+            .output()
+            .await
+            .expect("executar vm-boot.py fora de --dry-run");
+
+        assert!(
+            output.status.success(),
+            "vm-boot.py fora de --dry-run falhou: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let recorded_seed = PathBuf::from(
+            std::fs::read_to_string(&seed_record_path)
+                .expect("fake qemu deve registrar caminho do disco seed")
+                .trim(),
+        );
+        assert!(
+            !recorded_seed.exists(),
+            "disco seed temporário deve ser removido no bloco finally: {}",
+            recorded_seed.display()
+        );
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&result_path).unwrap()).unwrap();
+        assert!(parsed["network_mode"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("-nic none"));
+        assert_eq!(parsed["action"].as_str(), Some("run_jules_session"));
+
+        // --dry-run fora de ambiente de teste deve falhar fechado (FAIL_CLOSED).
+        let prod_dry_run = tokio::process::Command::new("python3")
+            .arg(&vm_boot_script)
+            .arg("--shadow-snapshot")
+            .arg("--base-disk")
+            .arg(&base_disk)
+            .arg("--action-payload")
+            .arg(&payload_path)
+            .arg("--dry-run")
+            .env_remove("CARGO_PKG_NAME")
+            .env_remove("PYTEST_CURRENT_TEST")
+            .env_remove("ARKHE_SHADOW_ALLOW_DRY_RUN")
+            .output()
+            .await
+            .expect("executar vm-boot.py --dry-run fora de teste");
+        assert!(
+            !prod_dry_run.status.success(),
+            "--dry-run fora de ambiente de teste deve falhar fechado"
+        );
+        assert!(
+            String::from_utf8_lossy(&prod_dry_run.stderr).contains("FAIL_CLOSED"),
+            "stderr deve conter FAIL_CLOSED: {}",
+            String::from_utf8_lossy(&prod_dry_run.stderr)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -49,9 +49,15 @@ from agi_core.receipt_kernel import (  # noqa: E402
     verify_human_decision_signature,
 )
 from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
+    assert_tcb_isolated,
     derive_stage0_decision_fail_closed,
     normalize_stage0_decision_label,
+    validate_evidence_not_observational_telemetry,
 )
+
+# Invariante constitucional de fronteira TCB: zero imports de `arkhe_runtime`, `arkhe`,
+# `agi_n1_copilot` ou `agi_core.*` fora do núcleo puro `agi_core.receipt_kernel`.
+assert_tcb_isolated(allow_receipt_kernel=True)
 
 from agi_n1_stages.abi_client import AgiN1ABIRegistry  # noqa: E402
 from agi_n1_stages.compliance import validate_m6_compliance  # noqa: E402
@@ -151,7 +157,8 @@ class IndependentVerificationReport:
 
 
 def assert_copilot_not_loaded() -> None:
-    """Garante que `agi_core.copilot` nunca foi importado no processo verificador."""
+    """Garante isolamento estrito de TCB contra `agi_core.copilot`, `arkhe_runtime`, `arkhe` e `agi_core.*`."""
+    assert_tcb_isolated(allow_receipt_kernel=True)
     assert "agi_core.copilot" not in sys.modules, (
         "Violação constitucional: agi_core.copilot não pode estar em sys.modules no verificador externo"
     )
@@ -248,8 +255,12 @@ def derive_stage0_receipt_hash(receipt: dict[str, Any]) -> str:
 
 def _derive_stage0_decision(receipt: dict[str, Any]) -> str:
     """Re-deriva a decisão G1 -> G2 -> G3 -> G4 do Estágio 0 em modo estritamente fail-closed."""
+    assert_copilot_not_loaded()
     if receipt.get("dependency_unavailable") is True:
         return "REJECTED_INDETERMINATE"
+    evidence_ok, _ = validate_evidence_not_observational_telemetry(receipt)
+    if not evidence_ok:
+        return "REJECTED_INVALID_SIGNATURE"
     if receipt.get("signature_valid") is not True:
         return "REJECTED_INVALID_SIGNATURE"
     if not _verify_stage0_authenticity(receipt):
@@ -361,6 +372,9 @@ def _normalize_calibration_episode(
     data: Mapping[str, Any] = raw.to_dict() if isinstance(raw, CalibrationEpisodeRecord) else raw
     if not isinstance(data, Mapping):
         raise ValueError(f"{cohort_label}[{index}]: episódio inválido (esperado mapeamento)")
+    evidence_ok, evidence_reason = validate_evidence_not_observational_telemetry(data)
+    if not evidence_ok:
+        raise ValueError(f"{cohort_label}[{index}]: {evidence_reason}")
 
     seed = data.get("seed")
     if isinstance(seed, bool) or not isinstance(seed, int):
@@ -695,6 +709,11 @@ def _verify_stage2_bundle(stage2_bundle: dict[str, Any]) -> list[str]:
         return ["Estágio 2: bundle inválido (esperado mapeamento)"]
 
     errors: list[str] = []
+    bundle_evidence_ok, bundle_evidence_reason = validate_evidence_not_observational_telemetry(
+        stage2_bundle
+    )
+    if not bundle_evidence_ok:
+        errors.append(f"Estágio 2: {bundle_evidence_reason}")
     records = stage2_bundle.get("records", [])
     if not isinstance(records, list) or not records:
         return ["Estágio 2: sem registros de atendimento para re-derivação"]
@@ -883,6 +902,10 @@ def verify_all_stages(
                 stage0_errors.append(
                     f"Estágio 0: recibo #{idx} contém dados pessoais em texto claro (violação LGPD)"
                 )
+
+            evidence_ok, evidence_reason = validate_evidence_not_observational_telemetry(rec)
+            if not evidence_ok:
+                stage0_errors.append(f"Estágio 0: recibo #{idx} rejeitado: {evidence_reason}")
 
             if not rec.get("dependency_unavailable"):
                 if not isinstance(rec.get("signature_valid"), bool):

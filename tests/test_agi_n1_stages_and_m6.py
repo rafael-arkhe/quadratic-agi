@@ -773,7 +773,7 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
         golden_path = next((p for p in golden_candidates if p.is_file()), None)
         if golden_path is None:
             require_golden = (
-                os.environ.get("CI", "").strip().lower() == "true"
+                os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}
                 or os.environ.get("REQUIRE_GOLDEN_VECTORS", "").strip() == "1"
             )
             msg = (
@@ -781,7 +781,7 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                 "ou checkout irmão arkhe-chain/contracts/golden-vectors/agi-n1-receipt-v1.json"
             )
             if require_golden:
-                self.fail(f"Falha fail-closed (CI/REQUIRE_GOLDEN_VECTORS): {msg}")
+                self.fail(f"FAIL_CLOSED (CI/REQUIRE_GOLDEN_VECTORS): {msg}")
             self.skipTest(msg)
 
         golden_doc = json.loads(golden_path.read_text(encoding="utf-8"))
@@ -902,6 +902,10 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             "        'pinned_model_id': f['pinned_model_id'],\n"
             "        'receipt_hash': vec['expected_receipt_hash'],\n"
             "        'signature_valid': vec['signature_valid'],\n"
+            "        'signing_digest': vec.get('signing_digest'),\n"
+            "        'signature': vec.get('signature'),\n"
+            "        'signer': vec.get('signer'),\n"
+            "        'signature_scheme': vec.get('signature_scheme'),\n"
             "        'dependency_unavailable': vec['dependency_unavailable'],\n"
             "        'evidence_refs_count': vec['evidence_refs_count'],\n"
             "        'policy_max_risk_bps': vec['policy_max_risk_bps'],\n"
@@ -912,7 +916,8 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             "report = verify_all_stages(bundle)\n"
             "import copy\n"
             "bundle_no_event = copy.deepcopy(bundle)\n"
-            "bundle_no_event['stage0_receipts'][0].pop('event', None)\n"
+            "for _k in ('event', 'signing_digest', 'signature', 'signer', 'signature_scheme'):\n"
+            "    bundle_no_event['stage0_receipts'][0].pop(_k, None)\n"
             "rep_no_event = verify_all_stages(bundle_no_event)\n"
             "bundle_bad_event = copy.deepcopy(bundle)\n"
             "bundle_bad_event['stage0_receipts'][0]['event'] = {\n"

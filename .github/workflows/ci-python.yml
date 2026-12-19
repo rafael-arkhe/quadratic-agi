@@ -93,7 +93,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      ARKHE_CHAIN_PINNED_REV: "b3e91cf5e5d3b0a055f4235c9f2e26f21af0c120"
+      ARKHE_CHAIN_PINNED_REV: "d2f0f31b39cbbfa521be724781b94d86e654b9ef"
     strategy:
       fail-fast: false
       matrix:
@@ -123,6 +123,7 @@ jobs:
           path: .arkhe-chain-canonical
           sparse-checkout: |
             contracts/golden-vectors/agi-n1-receipt-v1.json
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:

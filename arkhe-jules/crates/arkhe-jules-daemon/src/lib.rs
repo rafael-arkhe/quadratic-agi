@@ -34,8 +34,10 @@ pub use service::{
     DEFAULT_RECONCILE_QUEUE_CAPACITY, DEFAULT_RECONCILE_SWEEP_INTERVAL,
 };
 pub use shadow_eval::{
-    canonical_effect_digest, detect_shadow_divergence, DeterministicShadowEvaluator,
-    InProcessShadowBackend, KvmVirtaxConfig, KvmVirtaxShadowBackend, ShadowActionRequest,
-    ShadowBackend, ShadowDivergenceReason, ShadowEffectSnapshot, ShadowEvalError, ShadowEvaluator,
-    ShadowVerdict, SHADOW_EVAL_BACKEND_ERROR_CODE, SHADOW_EVAL_DIVERGENCE_CODE,
+    build_shadow_evaluator_from_config, canonical_effect_digest, detect_shadow_divergence,
+    DeterministicEffectSimulator, DeterministicShadowEvaluator, InProcessShadowBackend,
+    KvmVirtaxConfig, KvmVirtaxShadowBackend, ShadowActionRequest, ShadowBackend,
+    ShadowBackendCliConfig, ShadowDivergenceReason, ShadowEffectSimulator, ShadowEffectSnapshot,
+    ShadowEvalError, ShadowEvaluator, ShadowVerdict, SHADOW_EVAL_BACKEND_ERROR_CODE,
+    SHADOW_EVAL_DIVERGENCE_CODE,
 };
