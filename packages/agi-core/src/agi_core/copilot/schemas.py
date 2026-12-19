@@ -19,7 +19,7 @@ from agi_core.receipt_kernel import (
     ZERO_BYTES32,
     abi_encode_string,
     encode_uint256,
-    keccak256,  # noqa: F401
+    keccak256,
     keccak256_hex,
 )
 
@@ -563,3 +563,41 @@ class ProposalOutcome:
             raise ValueError(
                 "Violação de invariante: HumanDecision não pode existir sem encaminhamento ao atendente"
             )
+
+
+__all__ = [
+    "ComplianceContext",
+    "FORBIDDEN_MODEL_ALIASES",
+    "HumanDecision",
+    "MAX_BPS",
+    "N1Proposal",
+    "OnChainReceipt",
+    "ProposalOutcome",
+    "REASON_APPROVED",
+    "REASON_CODE_LABELS",
+    "REASON_REJECTED_COMPLIANCE_VIOLATION",
+    "REASON_REJECTED_INDETERMINATE",
+    "REASON_REJECTED_INSUFFICIENT_EVIDENCE",
+    "REASON_REJECTED_INVALID_SIGNATURE",
+    "REASON_REJECTED_MODEL_NOT_PINNED",
+    "REASON_REJECTED_POLICY_VIOLATION",
+    "REASON_REJECTED_REPLAY_NONCE",
+    "REASON_REJECTED_SAFETY_PLANE",
+    "REASON_REJECTED_SAFETY_VETO",
+    "REASON_REJECTED_UNAUTHORIZED_SIGNER",
+    "REASON_REJECTED_UNKNOWN_MODEL",
+    "REASON_REJECTED_UNSUPPORTED_SIGNATURE_SCHEME",
+    "REASON_SAFETY_VETO",
+    "SCHEME_ECDSA_SECP256K1",
+    "SafetyDecision",
+    "ZERO_ADDRESS",
+    "ZERO_BYTES32",
+    "compute_model_id_keccak256",
+    "contains_plaintext_pii",
+    "decode_reason_label",
+    "keccak256",
+    "keccak256_hex",
+    "normalize_address",
+    "normalize_bytes32",
+    "normalize_hex_bytes",
+]

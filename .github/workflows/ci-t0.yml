@@ -84,3 +84,6 @@ jobs:
 
       - name: Run T0/T1/T2/T3/T4 verification regression tests
         run: ./arkhe-t0/test_verify_t0.sh
+
+      - name: Run T0 preregistration gate tests
+        run: bash arkhe-t0/tests/test_t0_prereg_gate.sh
