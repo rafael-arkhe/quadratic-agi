@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -757,6 +758,11 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
     def test_verifiers_match_arkhe_chain_golden_vectors(self) -> None:
         """Valida 100% dos golden vectors de 19 campos de arkhe-chain em verifier.py e verify_proposal_receipt.py."""
         golden_candidates = [
+            REPO_ROOT
+            / ".arkhe-chain-canonical"
+            / "contracts"
+            / "golden-vectors"
+            / "agi-n1-receipt-v1.json",
             REPO_ROOT.parent
             / "arkhe-chain"
             / "contracts"
@@ -766,6 +772,11 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
         ]
         golden_path = next((p for p in golden_candidates if p.is_file()), None)
         if golden_path is None:
+            if os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}:
+                self.fail(
+                    "FAIL_CLOSED: golden vectors arkhe-chain/contracts/golden-vectors/agi-n1-receipt-v1.json "
+                    "ausentes sob CI=true (verifique o sparse-checkout em .arkhe-chain-canonical)"
+                )
             self.skipTest(
                 "Checkout irmão arkhe-chain/contracts/golden-vectors/agi-n1-receipt-v1.json indisponível"
             )
@@ -888,6 +899,10 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             "        'pinned_model_id': f['pinned_model_id'],\n"
             "        'receipt_hash': vec['expected_receipt_hash'],\n"
             "        'signature_valid': vec['signature_valid'],\n"
+            "        'signing_digest': vec.get('signing_digest'),\n"
+            "        'signature': vec.get('signature'),\n"
+            "        'signer': vec.get('signer'),\n"
+            "        'signature_scheme': vec.get('signature_scheme'),\n"
             "        'dependency_unavailable': vec['dependency_unavailable'],\n"
             "        'evidence_refs_count': vec['evidence_refs_count'],\n"
             "        'policy_max_risk_bps': vec['policy_max_risk_bps'],\n"
