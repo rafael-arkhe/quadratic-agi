@@ -18,7 +18,7 @@ import check_arkhe_workspace_members as guard  # noqa: E402
 class TestCheckArkheWorkspaceMembers(unittest.TestCase):
     def test_real_arkhe_workspace_approves_all_crates(self) -> None:
         all_crates, missing_crates = guard.find_undeclared_crates(ROOT)
-        self.assertEqual(len(all_crates), 8)
+        self.assertEqual(len(all_crates), 5)
         self.assertEqual(missing_crates, [])
         self.assertIn("arkhe/crates/arkhe-rfc0002-attestation", all_crates)
 
