@@ -191,7 +191,7 @@ jobs:
       - name: Install arkhe-juno-relayer and pytest
         run: |
           python -m pip install --no-cache-dir pytest pyyaml
-          python -m pip install --no-cache-dir -e packages/arkhe-juno-relayer -e packages/agi-core
+          python -m pip install --no-cache-dir -e packages/arkhe-juno-relayer -e packages/agi-core -e packages/agi-n1-stages
 
       - name: Verify pytest test collection across tests/
         run: PYTHONPATH=. pytest --collect-only tests/
@@ -244,7 +244,7 @@ jobs:
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.10"
           enable-cache: true

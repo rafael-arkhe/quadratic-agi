@@ -31,6 +31,7 @@ from .crypto import (
 )
 from .errors import (
     REJECTED_HIGH_S_SIGNATURE,
+    REJECTED_INVALID_INPUT,
     REJECTED_INVALID_SIGNATURE,
     REJECTED_RPC_UNAVAILABLE,
     REJECTED_SPONSOR_EXHAUSTED,
@@ -498,14 +499,23 @@ class JunoAnchorRelayer:
         self._runner = runner or default_command_runner
         self._sleep = sleep_fn
         self._logger = logger or LOGGER
+        self.last_rejection_code: str | None = None
+        self.last_error_detail: str = ""
+        self.last_tx_hash: str | None = None
 
     def submit_receipt(self, payload: AnchorReceiptPayload) -> bool:
         """Submete `AnchorReceiptPayload` ao `ReceiptAnchor` na Juno em modo fail-closed."""
+        self.last_rejection_code = None
+        self.last_error_detail = ""
+        self.last_tx_hash = None
+
         missing = _missing_emitter_fields(
             emitter_address=getattr(payload, "emitter_address", None),
             signature=getattr(payload, "signature", None),
         )
         if missing:
+            self.last_rejection_code = REJECTED_INVALID_INPUT
+            self.last_error_detail = f"campos obrigatórios ausentes ou vazios: {', '.join(missing)}"
             self._logger.error(
                 "Falha fechada antes do broadcast ao ancorar recibo %s "
                 "(source_chain=%s): campos obrigatórios ausentes ou vazios: %s",
@@ -521,6 +531,13 @@ class JunoAnchorRelayer:
                 normalize=self.config.normalize_signature,
             )
         except ValueError as exc:
+            detail = str(exc)
+            self.last_rejection_code = (
+                REJECTED_HIGH_S_SIGNATURE
+                if REJECTED_HIGH_S_SIGNATURE in detail
+                else REJECTED_INVALID_SIGNATURE
+            )
+            self.last_error_detail = detail
             self._logger.error(
                 "Falha fechada antes do broadcast ao ancorar recibo %s "
                 "(source_chain=%s): assinatura inválida: %s",
@@ -546,6 +563,7 @@ class JunoAnchorRelayer:
         msg = effective_payload.to_execute_msg()
         cmd = build_junod_execute_cmd(self.config, msg)
         total_attempts = 1 + self.config.max_retries
+        last_transient_detail = ""
 
         for attempt in range(1, total_attempts + 1):
             try:
@@ -554,6 +572,8 @@ class JunoAnchorRelayer:
                 detail = _extract_exception_text(exc)
                 rejection = classify_fail_closed_rejection(detail)
                 if rejection is not None:
+                    self.last_rejection_code = rejection
+                    self.last_error_detail = detail
                     self._logger.error(
                         "%s: falha fechada ao ancorar recibo %s (source_chain=%s): %s",
                         rejection,
@@ -563,6 +583,7 @@ class JunoAnchorRelayer:
                     )
                     return False
 
+                last_transient_detail = detail
                 self._logger.warning(
                     "Erro transitório na tentativa %d/%d ao ancorar recibo %s: %s",
                     attempt,
@@ -573,6 +594,11 @@ class JunoAnchorRelayer:
             else:
                 outcome, detail = self._evaluate_result(result)
                 if outcome == "ok":
+                    parsed = _parse_json_object(detail)
+                    if parsed is not None:
+                        tx_hash = parsed.get("txhash") or parsed.get("tx_hash")
+                        if isinstance(tx_hash, str) and tx_hash.strip():
+                            self.last_tx_hash = tx_hash.strip()
                     self._logger.info(
                         "Recibo %s ancorado com sucesso na Juno (source_chain=%s, tentativa=%d/%d).",
                         payload.receipt_hash,
@@ -583,6 +609,8 @@ class JunoAnchorRelayer:
                     return True
 
                 if outcome != "transient":
+                    self.last_rejection_code = outcome
+                    self.last_error_detail = detail
                     self._logger.error(
                         "%s: falha fechada ao ancorar recibo %s (source_chain=%s): %s",
                         outcome,
@@ -592,6 +620,7 @@ class JunoAnchorRelayer:
                     )
                     return False
 
+                last_transient_detail = detail
                 self._logger.warning(
                     "Falha transitória na tentativa %d/%d ao ancorar recibo %s: %s",
                     attempt,
@@ -604,6 +633,10 @@ class JunoAnchorRelayer:
                 backoff = self.config.retry_backoff_seconds * (2 ** (attempt - 1))
                 self._sleep(backoff)
 
+        self.last_rejection_code = REJECTED_RPC_UNAVAILABLE
+        self.last_error_detail = (
+            last_transient_detail or f"tentativas esgotadas ({total_attempts}/{total_attempts})"
+        )
         self._logger.error(
             "Tentativas esgotadas (%d/%d) ao ancorar recibo %s (source_chain=%s).",
             total_attempts,
@@ -623,11 +656,17 @@ class JunoAnchorRelayer:
         signature: str | None = None,
     ) -> bool:
         """Valida campos obrigatórios e submete `anchor_receipt` ao `ReceiptAnchor`."""
+        self.last_rejection_code = None
+        self.last_error_detail = ""
+        self.last_tx_hash = None
+
         missing = _missing_emitter_fields(
             emitter_address=emitter_address,
             signature=signature,
         )
         if missing:
+            self.last_rejection_code = REJECTED_INVALID_INPUT
+            self.last_error_detail = f"campos obrigatórios ausentes ou vazios: {', '.join(missing)}"
             self._logger.error(
                 "Falha fechada antes do broadcast ao ancorar recibo %s "
                 "(source_chain=%s): campos obrigatórios ausentes ou vazios: %s",
