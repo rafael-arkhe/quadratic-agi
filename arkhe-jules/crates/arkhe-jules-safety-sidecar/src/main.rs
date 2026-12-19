@@ -75,6 +75,26 @@ fn decode_32_hex(input: &str, label: &str) -> Result<[u8; 32]> {
         .map_err(|v: Vec<u8>| anyhow::anyhow!("{label} deve ter 32 bytes (recebido {})", v.len()))
 }
 
+fn resolve_authority_config(
+    revocation_path: Option<PathBuf>,
+    authority_vk_hex: Option<String>,
+    authority_key_id: Option<String>,
+) -> Result<(Option<PathBuf>, Option<(String, VerifyingKey)>)> {
+    let authority = match authority_vk_hex.filter(|s| !s.trim().is_empty()) {
+        Some(auth_vk_hex) => {
+            let auth_key_id = authority_key_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "authority-signer-v1".to_string());
+            let auth_vk_bytes = decode_32_hex(&auth_vk_hex, "authority_verifying_key_hex")?;
+            let auth_vk = VerifyingKey::from_bytes(&auth_vk_bytes)
+                .map_err(|e| anyhow::anyhow!("chave pública Ed25519 de autoridade inválida: {e}"))?;
+            Some((auth_key_id, auth_vk))
+        }
+        None => None,
+    };
+    Ok((revocation_path, authority))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -144,22 +164,20 @@ async fn main() -> Result<()> {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
     });
-    if let Some(rev_path) = revocation_path {
-        sidecar = sidecar.with_revocation_bus(SharedMemoryRevocationBus::new(rev_path));
-    }
     let authority_vk_hex = cli
         .authority_verifying_key_hex
         .or_else(|| std::env::var("ARKHE_AUTHORITY_VERIFYING_KEY_HEX").ok())
         .filter(|s| !s.trim().is_empty());
-    if let Some(auth_vk_hex) = authority_vk_hex {
-        let auth_key_id = cli
-            .authority_key_id
-            .or_else(|| std::env::var("ARKHE_AUTHORITY_KEY_ID").ok())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "authority-signer-v1".to_string());
-        let auth_vk_bytes = decode_32_hex(&auth_vk_hex, "authority_verifying_key_hex")?;
-        let auth_vk = VerifyingKey::from_bytes(&auth_vk_bytes)
-            .map_err(|e| anyhow::anyhow!("chave pública Ed25519 de autoridade inválida: {e}"))?;
+    let authority_key_id = cli
+        .authority_key_id
+        .or_else(|| std::env::var("ARKHE_AUTHORITY_KEY_ID").ok())
+        .filter(|s| !s.trim().is_empty());
+    let (resolved_rev_path, resolved_authority) =
+        resolve_authority_config(revocation_path, authority_vk_hex, authority_key_id)?;
+    if let Some(rev_path) = resolved_rev_path {
+        sidecar = sidecar.with_revocation_bus(SharedMemoryRevocationBus::new(rev_path));
+    }
+    if let Some((auth_key_id, auth_vk)) = resolved_authority {
         sidecar = sidecar.with_authority_verifying_key(auth_key_id, auth_vk);
     }
     if let Some(threshold_bps) = cli.uncertainty_threshold_bps {
@@ -197,4 +215,24 @@ async fn main() -> Result<()> {
         "arkhe-jules-safety-sidecar encerrado graciosamente"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_revocation_table_path_without_authority_verifying_key() {
+        let err = resolve_authority_config(
+            Some(PathBuf::from("/dev/shm/arkhe-live-revocation-table.json")),
+            None,
+            None,
+        )
+        .expect_err("configurar --revocation-table-path sem --authority-verifying-key-hex deve falhar fechado no startup");
+        assert!(
+            err.to_string().contains("authority-verifying-key-hex")
+                || err.to_string().contains("ARKHE_AUTHORITY_VERIFYING_KEY_HEX"),
+            "mensagem de erro inesperada: {err}"
+        );
+    }
 }
