@@ -30,6 +30,7 @@ pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_LEASE_TTL_SECS: i64 = 300;
 pub const DEFAULT_ADMITTED_TTL_SECS: i64 = 300;
 pub const DEFAULT_RECONCILE_LEASE_TTL_SECS: i64 = 120;
+pub const DEFAULT_RECONCILE_BATCH_SIZE: usize = 100;
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Typed capability token proving exclusive ownership of an active journal dispatch lease.
@@ -488,6 +489,50 @@ pub struct JournalEntry {
     pub reconcile_lease_expires_at: Option<i64>,
     #[serde(default)]
     pub fencing_epoch: u64,
+}
+
+/// Projeção leve de uma linha reconciliável do journal (sem `request_payload`).
+///
+/// Utilizada em listagens paginadas por cursor `(updated_at, operation_id)` para evitar
+/// leitura de blobs `request_payload` durante varreduras de reconciliação.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileCandidate {
+    pub operation_id: ContentHash,
+    pub parameters_digest: ContentHash,
+    pub status: Status,
+    pub conflicted: bool,
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    #[serde(default)]
+    pub lease_expires_at: Option<i64>,
+    #[serde(default)]
+    pub policy_digest: Option<ContentHash>,
+    #[serde(default)]
+    pub safety_clearance_hash: Option<ContentHash>,
+    #[serde(default)]
+    pub pre_dispatch_evidence_digest: Option<ContentHash>,
+    #[serde(default)]
+    pub session_name: Option<String>,
+    #[serde(default)]
+    pub session_url: Option<String>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+    #[serde(default)]
+    pub admitted_expires_at: Option<i64>,
+    #[serde(default)]
+    pub reconcile_owner_id: Option<String>,
+    #[serde(default)]
+    pub reconcile_lease_expires_at: Option<i64>,
+    #[serde(default)]
+    pub fencing_epoch: u64,
+    pub updated_at: i64,
+}
+
+impl ReconcileCandidate {
+    /// Retorna o cursor determinístico de paginação keyset `(updated_at, operation_id_hex)`.
+    pub fn cursor(&self) -> (i64, String) {
+        (self.updated_at, self.operation_id.to_hex())
+    }
 }
 
 impl JournalEntry {

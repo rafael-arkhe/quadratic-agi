@@ -365,6 +365,7 @@ impl UnixSafetyPlaneClient {
             authority_token: None,
             required_capability: None,
             requested_stage: None,
+            acal_signal: None,
         };
         self.evaluate_raw_request(&req).await
     }
