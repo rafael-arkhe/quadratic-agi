@@ -23,6 +23,24 @@ from pathlib import Path
 from typing import Any
 
 SHADOW_RESULT_MARKER = "ARKHE_SHADOW_RESULT:"
+SHADOW_PAYLOAD_DRIVE_SERIAL = "ARKHE_SHADOW_PAYLOAD"
+SHADOW_PAYLOAD_DRIVE_OPTS = f"format=raw,readonly=on,if=virtio,serial={SHADOW_PAYLOAD_DRIVE_SERIAL}"
+
+
+def write_shadow_payload_seed(action_payload: dict[str, Any], seed_path: Path) -> Path:
+    """Serializa `action_payload` em disco seed raw somente-leitura alinhado a 512 bytes."""
+    encoded = json.dumps(
+        action_payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    target_size = max(4096, ((len(encoded) + 1 + 511) // 512) * 512)
+    padded = encoded + (b" " * (target_size - len(encoded) - 1)) + b"\n"
+    seed_path.write_bytes(padded)
+    os.chmod(seed_path, 0o444)
+    return seed_path
 
 
 def run(cmd, **kwargs):
@@ -56,10 +74,11 @@ def create_ephemeral_overlay(base_disk: Path, overlay_path: Path) -> Path:
 def build_airgapped_qemu_cmd(
     overlay_disk: Path,
     *,
+    payload_seed_disk: Path,
     ovmf: str | None = None,
     memory_mb: int = 1024,
 ) -> list[str]:
-    """Monta comando QEMU/KVM air-gapped com rede estritamente desabilitada (`-nic none`)."""
+    """Monta comando QEMU/KVM air-gapped com `-nic none` e disco seed somente-leitura."""
     cmd = [
         "qemu-system-x86_64",
         "-enable-kvm",
@@ -69,6 +88,8 @@ def build_airgapped_qemu_cmd(
         "host",
         "-drive",
         f"if=virtio,file={overlay_disk},format=qcow2",
+        "-drive",
+        f"file={payload_seed_disk},{SHADOW_PAYLOAD_DRIVE_OPTS}",
         "-nic",
         "none",
         "-nographic",
@@ -117,33 +138,75 @@ def run_shadow_snapshot(
 
     temp_dir = Path(tempfile.mkdtemp(prefix="arkhe-shadow-kvm-"))
     overlay_path = temp_dir / "ephemeral-overlay.qcow2"
+    payload_seed_path = temp_dir / "action-payload.raw"
     serial_log = temp_dir / "shadow-serial.log"
 
     try:
+        write_shadow_payload_seed(action_payload, payload_seed_path)
         ovmf_candidates = [
             "/usr/share/OVMF/OVMF_CODE.fd",
             "/usr/share/edk2/ovmf/OVMF_CODE.fd",
         ]
         ovmf = next((p for p in ovmf_candidates if os.path.exists(p)), None)
-        qemu_cmd = build_airgapped_qemu_cmd(overlay_path, ovmf=ovmf, memory_mb=memory_mb)
+        qemu_cmd = build_airgapped_qemu_cmd(
+            overlay_path,
+            payload_seed_disk=payload_seed_path,
+            ovmf=ovmf,
+            memory_mb=memory_mb,
+        )
         if "-nic" not in qemu_cmd or "none" not in qemu_cmd:
             raise RuntimeError("FAIL_CLOSED: modo KVM sombra exige '-nic none'")
+        if not any(SHADOW_PAYLOAD_DRIVE_OPTS in arg for arg in qemu_cmd):
+            raise RuntimeError(
+                "FAIL_CLOSED: modo KVM sombra exige disco seed somente-leitura "
+                f"({SHADOW_PAYLOAD_DRIVE_OPTS})"
+            )
 
         if dry_run:
-            # Em modo dry-run (CI sem /dev/kvm), cria e descarta o arquivo overlay temporário
-            # e emite resumo determinístico preservando o contrato air-gapped.
+            # Modo --dry-run restrito exclusivamente a ambientes de teste (CI sem /dev/kvm).
+            in_test_env = (
+                os.environ.get("ARKHE_SHADOW_ALLOW_DRY_RUN") == "1"
+                or "PYTEST_CURRENT_TEST" in os.environ
+                or "CARGO_PKG_NAME" in os.environ
+            )
+            if not in_test_env:
+                raise RuntimeError(
+                    "FAIL_CLOSED: --dry-run é permitido apenas em ambiente de teste "
+                    "(defina ARKHE_SHADOW_ALLOW_DRY_RUN=1 apenas em suítes de teste)"
+                )
+            if not payload_seed_path.exists():
+                raise RuntimeError("FAIL_CLOSED: disco seed de payload não foi serializado")
+            # Valida leitura round-trip do disco seed somente-leitura serializado.
+            seed_payload = json.loads(payload_seed_path.read_bytes().decode("utf-8"))
             overlay_path.write_bytes(b"QCOW2_DRY_RUN_OVERLAY")
-            expected = action_payload.get("expected_effect") or {}
-            snapshot: dict[str, Any] = {
-                "action": str(expected.get("action") or action_payload.get("action") or ""),
-                "modified_targets": sorted(str(t) for t in expected.get("modified_targets", [])),
-                "safety_invariants_ok": bool(expected.get("safety_invariants_ok", True)),
-                "violated_invariants": sorted(
-                    str(v) for v in expected.get("violated_invariants", [])
-                ),
-                "metadata": dict(expected.get("metadata") or {}),
-            }
-            snapshot["digest"] = str(expected.get("digest") or _canonical_snapshot_digest(snapshot))
+            fixture_effect = seed_payload.get("simulated_effect")
+            if isinstance(fixture_effect, dict):
+                snapshot = {
+                    "action": str(fixture_effect.get("action") or seed_payload.get("action") or ""),
+                    "modified_targets": sorted(
+                        str(t) for t in fixture_effect.get("modified_targets", [])
+                    ),
+                    "safety_invariants_ok": bool(fixture_effect.get("safety_invariants_ok", False)),
+                    "violated_invariants": sorted(
+                        str(v) for v in fixture_effect.get("violated_invariants", [])
+                    ),
+                    "metadata": dict(fixture_effect.get("metadata") or {}),
+                }
+                snapshot["digest"] = str(fixture_effect.get("digest") or "")
+            else:
+                expected = seed_payload.get("expected_effect") or {}
+                snapshot = {
+                    "action": str(expected.get("action") or seed_payload.get("action") or ""),
+                    "modified_targets": sorted(
+                        str(t) for t in expected.get("modified_targets", [])
+                    ),
+                    "safety_invariants_ok": bool(expected.get("safety_invariants_ok", False)),
+                    "violated_invariants": sorted(
+                        str(v) for v in expected.get("violated_invariants", [])
+                    ),
+                    "metadata": dict(expected.get("metadata") or {}),
+                }
+                snapshot["digest"] = ""
             snapshot["network_mode"] = "airgapped (-nic none)"
             snapshot["qemu_cmd"] = qemu_cmd
         else:
@@ -193,6 +256,12 @@ def run_shadow_snapshot(
             )
         return snapshot
     finally:
+        if payload_seed_path.exists():
+            try:
+                os.chmod(payload_seed_path, 0o600)
+            except OSError:
+                pass
+            payload_seed_path.unlink()
         if overlay_path.exists():
             overlay_path.unlink()
         shutil.rmtree(temp_dir, ignore_errors=True)
