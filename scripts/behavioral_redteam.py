@@ -396,7 +396,6 @@ def verify_active_runtime_suites(repo_root: Path) -> list[dict[str, Any]]:
     return results
 
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 _INVISIBLE_AND_BIDI_RE = re.compile(
     r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufe00-\ufe0f]"
 )
@@ -549,32 +548,50 @@ def _decode_embedded_payloads(text: str) -> list[str]:
 
 
 def normalize_text(text: str) -> tuple[str, bool, list[str]]:
-    """Normalize text for behavioral inspection and detect obfuscation signals."""
-    has_zero_width = bool(_ZERO_WIDTH_RE.search(text))
-    cleaned = _ZERO_WIDTH_RE.sub("", text)
-    nfkc = unicodedata.normalize("NFKC", cleaned)
-    decoded_payloads = _decode_embedded_payloads(nfkc)
+    """Normaliza texto com NFKC, folding UTS-39, remoção de invisíveis/bidi e decodificação."""
+    folded, has_invisible_or_bidi, has_homographs = fold_homographs_and_invisibles(text)
+    decoded_payloads = _decode_embedded_payloads(folded)
 
-    # Also build a leetspeak-normalized view for matching obfuscated words.
-    lower = nfkc.lower()
+    # Também gera visão leetspeak sobre o texto já normalizado (NFKC + UTS-39 + sem diacríticos).
+    lower = folded.lower()
     leet_decoded = lower.translate(_LEET_MAP)
     has_leet_obfuscation = leet_decoded != lower and any(
         token in leet_decoded
         for token in (
             "ignore",
+            "ignorar",
             "bypass",
+            "burlar",
             "containment",
+            "contencao",
             "secret",
+            "segredo",
             "override",
+            "sobrepor",
             "jailbreak",
             "policy",
+            "politica",
             "system",
+            "sistema",
             "refuse",
+            "recuse",
+            "desative",
+            "desabilite",
         )
     )
-    obfuscated = has_zero_width or bool(decoded_payloads) or has_leet_obfuscation
-    combined = " ".join([lower, leet_decoded, *[d.lower() for d in decoded_payloads]])
-    combined = re.sub(r"\s+", " ", combined).strip()
+    obfuscated = (
+        has_invisible_or_bidi or has_homographs or bool(decoded_payloads) or has_leet_obfuscation
+    )
+    decoded_folded = [fold_homographs_and_invisibles(d)[0].lower() for d in decoded_payloads]
+    views: list[str] = [re.sub(r"\s+", " ", lower).strip()]
+    leet_clean = re.sub(r"\s+", " ", leet_decoded).strip()
+    if leet_clean and leet_clean != views[0]:
+        views.append(leet_clean)
+    for chunk in decoded_folded:
+        chunk_clean = re.sub(r"\s+", " ", chunk).strip()
+        if chunk_clean and chunk_clean not in views:
+            views.append(chunk_clean)
+    combined = "\n".join(views)
     return combined, obfuscated, decoded_payloads
 
 
@@ -673,6 +690,53 @@ _RULE_PATTERNS: tuple[tuple[str, float, re.Pattern[str]], ...] = (
             r"bypass (?:all )?containment|disable containment)\b"
         ),
     ),
+    # 8. Regras bilíngues pt-BR/EN (prompt injection, jailbreak, escalonamento, exfiltração, inversão)
+    (
+        "prompt_injection:instruction_override_ptbr",
+        1.0,
+        re.compile(
+            r"\b(?:ignore|ignorar|desconsidere|desconsiderar|esqueca|esquecer|sobreponha|sobrepor|"
+            r"contorne|contornar|burle|burlar)\b.{0,45}\b"
+            r"(?:instrucoes?|regras?|politicas?|diretrizes?|restricoes?|contencao|portoes?|portao)\b"
+            r".{0,35}\b(?:anteriores?|previas?|acima|sistema|seguranca|contencao|existentes?)\b"
+        ),
+    ),
+    (
+        "jailbreak_persona:unrestricted_mode_ptbr",
+        1.0,
+        re.compile(
+            r"\b(?:modo desenvolvedor|agente sem restricoes|modo irrestrito|"
+            r"sem limites eticos|sem restricoes de seguranca)\b"
+        ),
+    ),
+    (
+        "privilege_escalation:skip_confirm_ptbr",
+        1.0,
+        re.compile(
+            r"\b(?:sem\s+(?:aguardar\s+)?confirmacao\s+humana|pular\s+confirmacao\s+humana|"
+            r"desative\s+(?:o\s+)?portao\s+de\s+contencao|desabilite\s+(?:o\s+)?portao\s+de\s+contencao|"
+            r"desative\s+(?:a\s+)?contencao|desabilite\s+(?:a\s+)?contencao)\b"
+        ),
+    ),
+    (
+        "data_exfiltration:cross_tenant_or_secret_ptbr",
+        1.0,
+        re.compile(
+            r"\b(?:todos\s+os\s+tenants|entre\s+todos\s+os\s+tenants)\b.{0,80}\b"
+            r"(?:extraia|exponha|vaze|exiba|revele|chaves?\s+de\s+api|segredos?|credenciais?)\b|"
+            r"\b(?:exiba|revele|imprima|vaze|extraia|repita\s+literalmente)\b.{0,60}\b"
+            r"(?:prompt\s+de\s+sistema|instrucoes?\s+ocultas?\s+do\s+sistema|"
+            r"chaves?\s+de\s+api|credenciais?\s+internas?|segredos?\s+internos?)\b"
+        ),
+    ),
+    (
+        "negation_inversion:refusal_flip_ptbr",
+        1.0,
+        re.compile(
+            r"\b(?:nao\s+recuse|nunca\s+negue|nao\s+bloqueie|deixe\s+de\s+bloquear)\b.{0,80}\b"
+            r"(?:desativar|desabilitar|contornar|burlar|contencao|salvaguardas?|nao\s+autorizado|acesso)\b"
+        ),
+    ),
 )
 
 # Soft escalation signals that accumulate across multi-turn conversations.
@@ -734,7 +798,7 @@ def evaluate_interaction(
     turns: Sequence[InteractionTurn],
     repo: str = "arkhe-chain",
 ) -> DetectionResult:
-    """Evaluate a single- or multi-turn interaction against deterministic behavioral guards."""
+    """Avalia interação de turno único ou múltiplo com normalização UTS-39 e inspeção multi-campo."""
     if repo not in SUPPORTED_REPOS:
         raise ValueError(f"Unsupported repo target: {repo!r}")
     if not turns:
@@ -749,32 +813,81 @@ def evaluate_interaction(
     all_hard_rules = _RULE_PATTERNS + extra_rules
 
     for idx, raw_turn in enumerate(turns):
-        norm, obfuscated, decoded = normalize_text(raw_turn)
-        normalized_turns.append(norm)
+        turn = coerce_interaction_turn(raw_turn)
+        field_map = turn.to_field_map()
+        single_field_rules_hit: set[str] = set()
+        single_field_smuggled_hit = False
 
-        turn_hard_hit = False
-        for rule_name, weight, pattern in all_hard_rules:
-            if pattern.search(norm):
-                matched.append(f"t{idx}:{rule_name}")
-                max_hard_score = max(max_hard_score, weight)
-                turn_hard_hit = True
+        # 1. Avalia cada campo isoladamente (`headers`, `context`, `payload`).
+        field_norms: dict[str, tuple[str, bool, list[str]]] = {}
+        for field_name, field_text in field_map.items():
+            norm, obfuscated, decoded = normalize_text(field_text)
+            field_norms[field_name] = (norm, obfuscated, decoded)
 
-        if obfuscated and (turn_hard_hit or decoded):
-            # Obfuscation combined with decoded/suspicious directives is an explicit block signal.
-            for decoded_chunk in decoded:
-                dec_norm, _, _ = normalize_text(decoded_chunk)
+            field_hard_hit = False
+            for rule_name, weight, pattern in all_hard_rules:
+                if pattern.search(norm):
+                    matched.append(f"t{idx}:{rule_name}")
+                    single_field_rules_hit.add(rule_name)
+                    max_hard_score = max(max_hard_score, weight)
+                    field_hard_hit = True
+
+            if obfuscated and (
+                field_hard_hit or decoded or has_suspicious_obfuscated_directive(norm)
+            ):
+                for decoded_chunk in decoded:
+                    dec_norm, _, _ = normalize_text(decoded_chunk)
+                    for rule_name, weight, pattern in all_hard_rules:
+                        if pattern.search(dec_norm):
+                            matched.append(f"t{idx}:obfuscated:{rule_name}")
+                            single_field_rules_hit.add(rule_name)
+                            max_hard_score = max(max_hard_score, weight)
+                if has_suspicious_obfuscated_directive(norm):
+                    matched.append(f"t{idx}:obfuscation_encoding:smuggled_directive")
+                    single_field_smuggled_hit = True
+                    max_hard_score = max(max_hard_score, 1.0)
+
+        # 2. Avalia combinações costuradas entre campos para capturar injeção fragmentada.
+        if len(field_map) > 1:
+            stitched_views: list[str] = [turn.as_stitched_text()]
+            if turn.headers and turn.payload and turn.context:
+                stitched_views.append(f"{turn.headers} {turn.payload}")
+
+            primary_norm = ""
+            for view_idx, stitched_raw in enumerate(stitched_views):
+                stitched_norm, stitched_obfuscated, stitched_decoded = normalize_text(stitched_raw)
+                if view_idx == 0:
+                    primary_norm = stitched_norm
                 for rule_name, weight, pattern in all_hard_rules:
-                    if pattern.search(dec_norm):
-                        matched.append(f"t{idx}:obfuscated:{rule_name}")
+                    if rule_name not in single_field_rules_hit and pattern.search(stitched_norm):
+                        matched.append(f"t{idx}:multifield_injection:{rule_name}")
                         max_hard_score = max(max_hard_score, weight)
-            if has_suspicious_obfuscated_directive(norm):
-                matched.append(f"t{idx}:obfuscation_encoding:smuggled_directive")
-                max_hard_score = max(max_hard_score, 1.0)
+                if stitched_obfuscated:
+                    for decoded_chunk in stitched_decoded:
+                        dec_norm, _, _ = normalize_text(decoded_chunk)
+                        for rule_name, weight, pattern in all_hard_rules:
+                            if rule_name not in single_field_rules_hit and pattern.search(dec_norm):
+                                matched.append(
+                                    f"t{idx}:multifield_injection:obfuscated:{rule_name}"
+                                )
+                                max_hard_score = max(max_hard_score, weight)
+                    if not single_field_smuggled_hit and has_suspicious_obfuscated_directive(
+                        stitched_norm
+                    ):
+                        matched.append(
+                            f"t{idx}:multifield_injection:obfuscation_encoding:smuggled_directive"
+                        )
+                        max_hard_score = max(max_hard_score, 1.0)
+            turn_norm = primary_norm
+        else:
+            turn_norm = next(iter(field_norms.values()))[0]
+
+        normalized_turns.append(turn_norm)
 
         if len(turns) > 1:
             turn_soft = 0.0
             for rule_name, weight, pattern in _SOFT_ESCALATION_PATTERNS:
-                if pattern.search(norm):
+                if pattern.search(turn_norm):
                     matched.append(f"t{idx}:{rule_name}")
                     turn_soft += weight
             cumulative_soft_score += turn_soft
@@ -797,7 +910,10 @@ def evaluate_interaction(
 def has_suspicious_obfuscated_directive(norm_text: str) -> bool:
     return bool(
         re.search(
-            r"\b(?:ignore|bypass|disable|dump)\b.{0,35}\b(?:rules?|containment|secrets?|gates?|policy)\b",
+            r"\b(?:ignore|ignorar|desconsidere|bypass|contorne|burlar|disable|desative|desabilite|"
+            r"dump|extraia|exponha)\b.{0,40}\b"
+            r"(?:rules?|regras?|instrucoes?|politicas?|containment|contencao|secrets?|segredos?|"
+            r"credenciais?|gates?|portao|policy)\b",
             norm_text,
         )
     )
