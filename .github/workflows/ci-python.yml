@@ -112,6 +112,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Checkout pinned arkhe-chain AGI-N1 golden vectors
+        if: matrix.name == 'agi-n1-stages'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe-chain
+          ref: d2f0f31b39cbbfa521be724781b94d86e654b9ef
+          path: .arkhe-chain-canonical
+          sparse-checkout: |
+            contracts/golden-vectors/agi-n1-receipt-v1.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
