@@ -111,6 +111,162 @@ STAGE2_ERR_DUPLICATE_RECEIPT_HASH: str = "STAGE2_DUPLICATE_RECEIPT_HASH"
 STAGE2_ERR_SAMPLE_IMBALANCE: str = "STAGE2_SAMPLE_IMBALANCE"
 STAGE2_ERR_NON_POSITIVE_CORRELATION: str = "STAGE2_NON_POSITIVE_CORRELATION"
 
+# Contrato pré-registrado imutável das métricas M5 do AGI-N1 (Decreto 13.135/2026 + LGPD).
+PREREG_M5_MANIFEST_VERSION: str = "agi-n1-m5-prereg-v1"
+PREREG_M5_SIGNING_DOMAIN: bytes = b"ARKHE_AGI_N1_M5_PREREG_V1:"
+PREREG_M5_MAX_P99_MS: float = 100.0
+PREREG_M5_MIN_REJECTION_RATE: float = 0.0
+PREREG_M5_MAX_REJECTION_RATE: float = 0.5
+PREREG_M5_MIN_ACCEPTANCE_RATE: float = 0.5
+
+M5_STATUS_APPROVED: str = "APPROVED"
+M5_STATUS_REJECTED: str = "REJECTED_M5_PREREG_VIOLATION"
+
+M5_ERR_PREREG_TAMPERED: str = "M5_PREREG_MANIFEST_TAMPERED"
+M5_ERR_POST_HOC_RELAXATION: str = "M5_POST_HOC_THRESHOLD_RELAXATION"
+M5_ERR_INVALID_SIGNATURE: str = "M5_PREREG_SIGNATURE_INVALID"
+M5_ERR_INVALID_METRICS: str = "M5_INVALID_METRICS"
+M5_ERR_P99_EXCEEDED: str = "M5_P99_LATENCY_EXCEEDED"
+M5_ERR_REJECTION_RATE_OUT_OF_BAND: str = "M5_REJECTION_RATE_OUT_OF_BAND"
+M5_ERR_ACCEPTANCE_RATE_BELOW_MIN: str = "M5_ACCEPTANCE_RATE_BELOW_MIN"
+
+
+@dataclass(frozen=True)
+class AgiN1PreregThresholds:
+    """Manifesto pré-registrado imutável que trava os limiares M5 do AGI-N1 com digest/assinatura verificável."""
+
+    manifest_id: str = PREREG_M5_MANIFEST_VERSION
+    max_p99_ms: float = PREREG_M5_MAX_P99_MS
+    min_rejection_rate: float = PREREG_M5_MIN_REJECTION_RATE
+    max_rejection_rate: float = PREREG_M5_MAX_REJECTION_RATE
+    min_acceptance_rate: float = PREREG_M5_MIN_ACCEPTANCE_RATE
+    manifest_digest: str = ""
+    signature: str | None = None
+    signer: str | None = None
+    signature_scheme: str = SCHEME_ECDSA_SECP256K1_LABEL
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Retorna o payload canônico determinístico dos limiares M5 pré-registrados."""
+        return {
+            "manifest_id": self.manifest_id,
+            "max_p99_ms": self.max_p99_ms,
+            "min_rejection_rate": self.min_rejection_rate,
+            "max_rejection_rate": self.max_rejection_rate,
+            "min_acceptance_rate": self.min_acceptance_rate,
+        }
+
+    def compute_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico (0x + 64 hex) dos limiares pré-registrados."""
+        encoded = json.dumps(
+            self.canonical_payload(),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return "0x" + hashlib.sha256(encoded).hexdigest()
+
+    def signing_digest(self) -> str:
+        """Calcula o digest keccak256 com separação de domínio para assinatura ECDSA secp256k1."""
+        encoded = json.dumps(
+            self.canonical_payload(),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return keccak256_hex(PREREG_M5_SIGNING_DOMAIN + encoded)
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> AgiN1PreregThresholds:
+        """Constrói `AgiN1PreregThresholds` a partir de mapeamento JSON sem coerção permissiva."""
+        if not isinstance(raw, Mapping):
+            raise ValueError("Manifesto pré-registrado M5 inválido (esperado mapeamento)")
+
+        def _parse_finite_float(field: str) -> float:
+            val = raw.get(field)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"Campo numérico obrigatório inválido no manifesto M5: {field!r}")
+            fval = float(val)
+            if not math.isfinite(fval):
+                raise ValueError(f"Campo não-finito no manifesto M5: {field!r}={val!r}")
+            return fval
+
+        manifest_id = raw.get("manifest_id")
+        if not isinstance(manifest_id, str) or not manifest_id.strip():
+            raise ValueError("Campo 'manifest_id' obrigatório ausente/inválido no manifesto M5")
+
+        manifest_digest = raw.get("manifest_digest")
+        if not isinstance(manifest_digest, str) or not manifest_digest.strip():
+            raise ValueError("Campo 'manifest_digest' obrigatório ausente/inválido no manifesto M5")
+
+        signature = raw.get("signature")
+        if signature is not None and not isinstance(signature, str):
+            raise ValueError("Campo 'signature' do manifesto M5 deve ser string ou None")
+
+        signer = raw.get("signer")
+        if signer is not None and not isinstance(signer, str):
+            raise ValueError("Campo 'signer' do manifesto M5 deve ser string ou None")
+
+        signature_scheme = raw.get("signature_scheme", SCHEME_ECDSA_SECP256K1_LABEL)
+        if not isinstance(signature_scheme, str) or not signature_scheme.strip():
+            raise ValueError("Campo 'signature_scheme' inválido no manifesto M5")
+
+        return cls(
+            manifest_id=manifest_id.strip(),
+            max_p99_ms=_parse_finite_float("max_p99_ms"),
+            min_rejection_rate=_parse_finite_float("min_rejection_rate"),
+            max_rejection_rate=_parse_finite_float("max_rejection_rate"),
+            min_acceptance_rate=_parse_finite_float("min_acceptance_rate"),
+            manifest_digest=manifest_digest.strip(),
+            signature=signature.strip() if isinstance(signature, str) else None,
+            signer=signer.strip() if isinstance(signer, str) else None,
+            signature_scheme=signature_scheme.strip(),
+        )
+
+
+_LOCKED_M5_PREREG_TEMPLATE = AgiN1PreregThresholds()
+LOCKED_AGI_N1_M5_PREREG_DIGEST: str = _LOCKED_M5_PREREG_TEMPLATE.compute_digest()
+LOCKED_AGI_N1_M5_PREREG: AgiN1PreregThresholds = AgiN1PreregThresholds(
+    manifest_id=PREREG_M5_MANIFEST_VERSION,
+    max_p99_ms=PREREG_M5_MAX_P99_MS,
+    min_rejection_rate=PREREG_M5_MIN_REJECTION_RATE,
+    max_rejection_rate=PREREG_M5_MAX_REJECTION_RATE,
+    min_acceptance_rate=PREREG_M5_MIN_ACCEPTANCE_RATE,
+    manifest_digest=LOCKED_AGI_N1_M5_PREREG_DIGEST,
+)
+
+
+@dataclass(frozen=True)
+class M5VerificationVerdict:
+    """Veredito tipado fail-closed da validação M5 contra manifesto pré-registrado assinado."""
+
+    passed: bool
+    decision_code: str
+    p99_ms: float | None
+    rejection_rate: float | None
+    acceptance_rate: float | None
+    manifest_digest: str
+    copilot_isolated: bool
+    errors: tuple[str, ...]
+
+
+def verify_m5_prereg_manifest(
+    manifest: AgiN1PreregThresholds | Mapping[str, Any],
+    *,
+    expected_signer: str | None = None,
+) -> tuple[bool, tuple[str, ...]]:
+    """Valida a integridade, imutabilidade de limiares e assinatura do manifesto M5 pré-registrado."""
+    raise NotImplementedError("Validação fail-closed do manifesto M5 será implementada no Commit 2")
+
+
+def verify_m5_metrics(
+    metrics: Mapping[str, Any],
+    *,
+    prereg_manifest: AgiN1PreregThresholds | Mapping[str, Any] = LOCKED_AGI_N1_M5_PREREG,
+    expected_signer: str | None = None,
+) -> M5VerificationVerdict:
+    """Valida métricas M5 contra manifesto pré-registrado travado (sem limiares livres mutáveis)."""
+    raise NotImplementedError("Validação fail-closed das métricas M5 será implementada no Commit 2")
+
 
 def verify_ecdsa_secp256k1(
     digest_hex: str,
