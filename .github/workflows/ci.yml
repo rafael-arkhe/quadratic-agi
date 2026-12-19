@@ -334,6 +334,7 @@ jobs:
       attestations: write
     uses: rafael-arkhe/arkhe/.github/workflows/reusable-adversarial-harness.yml@ae5c14f1c56092dd32eb2ad4d5bb98bb14ec49f6 # adversarial-harness-v2.0.0-rust-stdin
     with:
+      harness_ref: ae5c14f1c56092dd32eb2ad4d5bb98bb14ec49f6
       target_repo: quadratic-agi
       artifact_name: adversarial-verdict-quadratic-agi-${{ github.run_attempt }}
       enable_attestation: false
