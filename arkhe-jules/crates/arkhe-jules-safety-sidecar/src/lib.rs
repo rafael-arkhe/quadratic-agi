@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use classifier::{ClassifierError, PinnedSemanticClassifier};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
@@ -62,6 +62,18 @@ pub const DEFAULT_DEESCALATION_CAPABILITY_SCOPE: &str = "governance:deescalate";
 /// Orçamento interno de avaliação do sidecar (75% de `DEFAULT_SIDECAR_TIMEOUT`) para falhar
 /// de forma fechada com `SafetyRejectionReceipt` assinado antes de estourar o timeout UDS.
 pub const DEFAULT_EVALUATION_BUDGET: Duration = Duration::from_millis(1_500);
+/// Versão canônica do esquema de `SidecarReplicationArtifact`.
+pub const SIDECAR_REPLICATION_ARTIFACT_VERSION: u16 = 1;
+/// Separador de domínio BLAKE3 para o resumo canônico de `SidecarReplicationArtifact`.
+pub const SIDECAR_REPLICATION_ARTIFACT_DOMAIN: &str =
+    "arkhe.jules.safety_sidecar.replication_artifact.v1";
+/// Separador de domínio BLAKE3 para `harness_digest` do conjunto de regras do sidecar.
+pub const SIDECAR_HARNESS_DIGEST_DOMAIN: &str = "arkhe.jules.safety_sidecar.harness.v1";
+/// Separador de domínio BLAKE3 para derivação de `deterministic_seed`.
+pub const SIDECAR_DETERMINISTIC_SEED_DOMAIN: &str =
+    "arkhe.jules.safety_sidecar.deterministic_seed.v1";
+/// Capacidade máxima padrão do buffer circular de artefatos de replicação emitidos pelo sidecar.
+pub const DEFAULT_MAX_REPLICATION_ARTIFACTS: usize = 256;
 
 #[derive(Debug, Error)]
 pub enum SidecarError {
@@ -87,6 +99,8 @@ pub enum SidecarError {
     InvalidRuleset(String),
     #[error("lock do conjunto de regras do sidecar envenenado (fail-closed)")]
     RulesetLockPoisoned,
+    #[error("artefato de replicação do sidecar inválido (fail-closed): {0}")]
+    InvalidReplicationArtifact(String),
 }
 
 /// Resolves mandatory `SafetyEpochLeaseVerifier` startup configuration from CLI flags
@@ -294,6 +308,214 @@ pub enum SidecarEvalResponse {
     Cleared(SafetyClearance),
     Rejected(SafetyRejectionReceipt),
     EpistemicHold(ProvisionalPermissionToken),
+}
+
+/// Decisão não-liberada registrada em `SidecarReplicationArtifact`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidecarReplicationDecision {
+    Veto,
+    EpistemicHold,
+}
+
+impl SidecarReplicationDecision {
+    fn domain_tag(self) -> &'static [u8] {
+        match self {
+            Self::Veto => b"veto",
+            Self::EpistemicHold => b"epistemic_hold",
+        }
+    }
+}
+
+fn gate_phase_domain_tag(phase: GatePhase) -> &'static [u8] {
+    match phase {
+        GatePhase::PreDispatch => b"pre_dispatch",
+        GatePhase::PostExecution => b"post_execution",
+        GatePhase::Promotion => b"promotion",
+    }
+}
+
+/// Calcula o `harness_digest` determinístico para o caso fail-closed em que o snapshot
+/// de regras está indisponível (lock envenenado).
+pub fn unavailable_ruleset_harness_digest() -> ContentHash {
+    ContentHash::domain(
+        SIDECAR_HARNESS_DIGEST_DOMAIN,
+        &[
+            env!("CARGO_PKG_NAME").as_bytes(),
+            env!("CARGO_PKG_VERSION").as_bytes(),
+            b"ruleset_unavailable",
+        ],
+    )
+}
+
+/// Artefato determinístico e auditável emitido em caminhos de veto e retenção epistêmica
+/// (`EpistemicHold`), contendo todos os digests e a semente determinística necessários
+/// para replicação independente por terceiros sem dependência de logs textuais parciais.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarReplicationArtifact {
+    /// Versão canônica do esquema do artefato de replicação.
+    pub schema_version: u16,
+    /// Tipo de decisão bloqueada/retida (`veto` ou `epistemic_hold`).
+    pub decision: SidecarReplicationDecision,
+    /// Identificador determinístico da operação avaliada.
+    pub operation_id: ContentHash,
+    /// Resumo canônico dos parâmetros da intenção avaliada.
+    pub parameters_digest: ContentHash,
+    /// Fase do portão em que a avaliação ocorreu.
+    pub phase: GatePhase,
+    /// Digest BLAKE3 da política governante aplicada na avaliação.
+    pub policy_digest: ContentHash,
+    /// Hash BLAKE3 dos pesos fixados do classificador semântico ativo.
+    pub model_weights_hash: ContentHash,
+    /// Versão monotônica do `ImmutableSidecarRuleset` ativo durante a avaliação.
+    pub ruleset_version: u64,
+    /// Digest BLAKE3 determinístico da configuração do harness de avaliação.
+    pub harness_digest: ContentHash,
+    /// Semente determinística de 64 bits derivada das entradas canônicas da avaliação.
+    pub deterministic_seed: u64,
+    /// Escore de risco atribuído à avaliação (em bps, `0..=10_000`).
+    pub risk_score_bps: u32,
+    /// Motivo canônico da decisão de veto ou retenção epistêmica.
+    pub reason: String,
+}
+
+impl SidecarReplicationArtifact {
+    /// Deriva deterministicamente a `deterministic_seed` de 64 bits a partir dos digests
+    /// e metadados canônicos da avaliação, garantindo replicação idêntica por terceiros.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_seed(
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        policy_digest: ContentHash,
+        model_weights_hash: ContentHash,
+        ruleset_version: u64,
+        harness_digest: ContentHash,
+        phase: GatePhase,
+    ) -> u64 {
+        let digest = ContentHash::domain(
+            SIDECAR_DETERMINISTIC_SEED_DOMAIN,
+            &[
+                operation_id.as_bytes(),
+                parameters_digest.as_bytes(),
+                policy_digest.as_bytes(),
+                model_weights_hash.as_bytes(),
+                &ruleset_version.to_be_bytes(),
+                harness_digest.as_bytes(),
+                gate_phase_domain_tag(phase),
+            ],
+        );
+        let mut seed_bytes = [0u8; 8];
+        seed_bytes.copy_from_slice(&digest.as_bytes()[..8]);
+        u64::from_be_bytes(seed_bytes)
+    }
+
+    /// Constrói um `SidecarReplicationArtifact` canônico com `deterministic_seed`
+    /// derivada deterministicamente.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        decision: SidecarReplicationDecision,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        phase: GatePhase,
+        policy_digest: ContentHash,
+        model_weights_hash: ContentHash,
+        ruleset_version: u64,
+        harness_digest: ContentHash,
+        risk_score_bps: u32,
+        reason: impl Into<String>,
+    ) -> Self {
+        let deterministic_seed = Self::derive_seed(
+            operation_id,
+            parameters_digest,
+            policy_digest,
+            model_weights_hash,
+            ruleset_version,
+            harness_digest,
+            phase,
+        );
+        Self {
+            schema_version: SIDECAR_REPLICATION_ARTIFACT_VERSION,
+            decision,
+            operation_id,
+            parameters_digest,
+            phase,
+            policy_digest,
+            model_weights_hash,
+            ruleset_version,
+            harness_digest,
+            deterministic_seed,
+            risk_score_bps,
+            reason: reason.into(),
+        }
+    }
+
+    /// Calcula o digest BLAKE3 determinístico de todo o artefato de replicação
+    /// (independente de relógio de parede para auditoria por terceiros).
+    pub fn artifact_digest(&self) -> ContentHash {
+        ContentHash::domain(
+            SIDECAR_REPLICATION_ARTIFACT_DOMAIN,
+            &[
+                &self.schema_version.to_be_bytes(),
+                self.decision.domain_tag(),
+                self.operation_id.as_bytes(),
+                self.parameters_digest.as_bytes(),
+                gate_phase_domain_tag(self.phase),
+                self.policy_digest.as_bytes(),
+                self.model_weights_hash.as_bytes(),
+                &self.ruleset_version.to_be_bytes(),
+                self.harness_digest.as_bytes(),
+                &self.deterministic_seed.to_be_bytes(),
+                &self.risk_score_bps.to_be_bytes(),
+                self.reason.as_bytes(),
+            ],
+        )
+    }
+
+    /// Valida invariantes fail-closed do artefato de replicação para auditoria independente.
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        if self.schema_version != SIDECAR_REPLICATION_ARTIFACT_VERSION {
+            return Err(SidecarError::InvalidReplicationArtifact(format!(
+                "schema_version={} incompatível com versão esperada {}",
+                self.schema_version, SIDECAR_REPLICATION_ARTIFACT_VERSION
+            )));
+        }
+        if self.policy_digest == ContentHash::ZERO {
+            return Err(SidecarError::InvalidReplicationArtifact(
+                "policy_digest não pode ser nulo".into(),
+            ));
+        }
+        if self.model_weights_hash == ContentHash::ZERO {
+            return Err(SidecarError::InvalidReplicationArtifact(
+                "model_weights_hash não pode ser nulo".into(),
+            ));
+        }
+        if self.harness_digest == ContentHash::ZERO {
+            return Err(SidecarError::InvalidReplicationArtifact(
+                "harness_digest não pode ser nulo".into(),
+            ));
+        }
+        if self.reason.trim().is_empty() {
+            return Err(SidecarError::InvalidReplicationArtifact(
+                "reason não pode estar vazio".into(),
+            ));
+        }
+        let expected_seed = Self::derive_seed(
+            self.operation_id,
+            self.parameters_digest,
+            self.policy_digest,
+            self.model_weights_hash,
+            self.ruleset_version,
+            self.harness_digest,
+            self.phase,
+        );
+        if self.deterministic_seed != expected_seed {
+            return Err(SidecarError::InvalidReplicationArtifact(format!(
+                "deterministic_seed={} diverge do valor determinístico esperado {}",
+                self.deterministic_seed, expected_seed
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Async safety-plane interface used by `DaemonService` to obtain signed clearances
@@ -509,6 +731,52 @@ impl ImmutableSidecarRuleset {
     pub fn max_acal_calibration_error_e6(&self) -> u64 {
         self.max_acal_calibration_error_e6
     }
+
+    /// Calcula o `harness_digest` BLAKE3 determinístico deste snapshot de regras,
+    /// cobrindo versão, pesos do classificador, limiares, capacidades permitidas
+    /// e chaves confiáveis ordenadas canonicamente.
+    pub fn harness_digest(&self) -> ContentHash {
+        let eval_caps: BTreeSet<&str> = self
+            .allowed_eval_capabilities
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let deesc_caps: BTreeSet<&str> = self
+            .allowed_deescalation_capabilities
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let trusted_keys: BTreeMap<&str, [u8; 32]> = self
+            .authority_trusted_keys
+            .iter()
+            .map(|(k, vk)| (k.as_str(), vk.to_bytes()))
+            .collect();
+
+        let eval_caps_bytes =
+            serde_json::to_vec(&eval_caps).expect("serialização canônica de eval_caps");
+        let deesc_caps_bytes =
+            serde_json::to_vec(&deesc_caps).expect("serialização canônica de deesc_caps");
+        let trusted_keys_bytes =
+            serde_json::to_vec(&trusted_keys).expect("serialização canônica de trusted_keys");
+
+        ContentHash::domain(
+            SIDECAR_HARNESS_DIGEST_DOMAIN,
+            &[
+                env!("CARGO_PKG_NAME").as_bytes(),
+                env!("CARGO_PKG_VERSION").as_bytes(),
+                &self.ruleset_version.to_be_bytes(),
+                self.classifier.weights_hash().as_bytes(),
+                &self.clearance_ttl_secs.to_be_bytes(),
+                &(self.evaluation_budget.as_millis() as u64).to_be_bytes(),
+                &self.uncertainty_threshold_bps.to_be_bytes(),
+                &self.epistemic_hold_ttl_secs.to_be_bytes(),
+                &self.max_acal_calibration_error_e6.to_be_bytes(),
+                &eval_caps_bytes,
+                &deesc_caps_bytes,
+                &trusted_keys_bytes,
+            ],
+        )
+    }
 }
 
 /// Isolated semantic safety-plane evaluator owning its Ed25519 signing key,
@@ -523,6 +791,7 @@ pub struct SafetyPlaneSidecar {
     lease_verifier: Arc<SafetyEpochLeaseVerifier>,
     revocation_bus: Option<SharedMemoryRevocationBus>,
     graduated_response: Mutex<GraduatedResponse>,
+    replication_artifacts: Mutex<VecDeque<SidecarReplicationArtifact>>,
     #[cfg(test)]
     pre_lock_reacquire_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -546,6 +815,7 @@ impl SafetyPlaneSidecar {
             lease_verifier,
             revocation_bus: None,
             graduated_response: Mutex::new(GraduatedResponse::default()),
+            replication_artifacts: Mutex::new(VecDeque::new()),
             #[cfg(test)]
             pre_lock_reacquire_hook: None,
         }
@@ -797,6 +1067,61 @@ impl SafetyPlaneSidecar {
     /// Retorna `true` quando o `SafetyEpochLease` local está válido, nominal e não revogado.
     pub fn is_lease_ready(&self) -> bool {
         self.verify_safety_epoch_lease().is_ok()
+    }
+
+    /// Emite um `SidecarReplicationArtifact` canônico via telemetria estruturada e o
+    /// registra no buffer circular auditável do sidecar, retornando seu `artifact_digest`.
+    pub fn emit_replication_artifact(&self, artifact: SidecarReplicationArtifact) -> ContentHash {
+        let artifact_digest = artifact.artifact_digest();
+        let artifact_json = serde_json::to_string(&artifact)
+            .unwrap_or_else(|_| "{\"error\":\"falha_serializacao_artefato\"}".to_string());
+        tracing::warn!(
+            target: "arkhe_jules_safety_sidecar::replication",
+            schema_version = artifact.schema_version,
+            decision = ?artifact.decision,
+            operation_id = %artifact.operation_id,
+            parameters_digest = %artifact.parameters_digest,
+            policy_digest = %artifact.policy_digest,
+            model_weights_hash = %artifact.model_weights_hash,
+            ruleset_version = artifact.ruleset_version,
+            harness_digest = %artifact.harness_digest,
+            deterministic_seed = artifact.deterministic_seed,
+            artifact_digest = %artifact_digest,
+            risk_score_bps = artifact.risk_score_bps,
+            artifact_json = %artifact_json,
+            "artefato determinístico de replicação do sidecar emitido"
+        );
+        if let Ok(mut guard) = self.replication_artifacts.lock() {
+            if guard.len() >= DEFAULT_MAX_REPLICATION_ARTIFACTS {
+                guard.pop_front();
+            }
+            guard.push_back(artifact);
+        }
+        artifact_digest
+    }
+
+    /// Retorna todos os `SidecarReplicationArtifact` emitidos atualmente retidos no buffer.
+    pub fn replication_artifacts(&self) -> Vec<SidecarReplicationArtifact> {
+        self.replication_artifacts
+            .lock()
+            .map(|guard| guard.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Retorna o último `SidecarReplicationArtifact` emitido pelo sidecar, se houver.
+    pub fn last_replication_artifact(&self) -> Option<SidecarReplicationArtifact> {
+        self.replication_artifacts
+            .lock()
+            .ok()
+            .and_then(|guard| guard.back().cloned())
+    }
+
+    /// Drena e retorna os `SidecarReplicationArtifact` emitidos para consumo por auditores.
+    pub fn drain_replication_artifacts(&self) -> Vec<SidecarReplicationArtifact> {
+        self.replication_artifacts
+            .lock()
+            .map(|mut guard| guard.drain(..).collect())
+            .unwrap_or_default()
     }
 
     #[allow(clippy::too_many_arguments)]
