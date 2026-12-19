@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+import urllib.error
+
 # Todos os 17 códigos `REJECTED_*` do enum `ContractError` em
 # `rafael-arkhe/arkhe-chain:contracts/cosmwasm/receipt-anchor/src/error.rs`.
 REJECTED_UNAUTHORIZED_RELAYER = "REJECTED_UNAUTHORIZED_RELAYER"
@@ -115,3 +119,79 @@ def extract_rejection_reason_code(
     if any(marker in lowered for marker in (*SPONSOR_EXHAUSTED_MARKERS, "feepay", "sponsor")):
         return REJECTED_SPONSOR_EXHAUSTED
     return default
+
+
+# Códigos de saída semânticos e determinísticos para automação da CLI.
+EXIT_CODE_OK = 0
+EXIT_CODE_ERROR = 1
+EXIT_CODE_USAGE = 2
+EXIT_CODE_TRANSPORT = 3
+EXIT_CODE_VALIDATION = 4
+EXIT_CODE_ANCHOR = 5
+
+EXIT_CODES: dict[str, int] = {
+    "ok": EXIT_CODE_OK,
+    "error": EXIT_CODE_ERROR,
+    "usage": EXIT_CODE_USAGE,
+    "transport": EXIT_CODE_TRANSPORT,
+    "validation": EXIT_CODE_VALIDATION,
+    "anchor": EXIT_CODE_ANCHOR,
+    # Erros de transporte / rede / RPC.
+    REJECTED_RPC_UNAVAILABLE: EXIT_CODE_TRANSPORT,
+    # Erros de validação / entrada / manifesto.
+    REJECTED_INVALID_INPUT: EXIT_CODE_VALIDATION,
+    REJECTED_INVALID_TRUST_DECLARATION: EXIT_CODE_VALIDATION,
+    REJECTED_INVALID_AXELAR_PAYLOAD: EXIT_CODE_VALIDATION,
+    REJECTED_INVALID_EMITTER_PUBKEY: EXIT_CODE_VALIDATION,
+    REJECTED_INVALID_RATE_LIMIT: EXIT_CODE_VALIDATION,
+    REJECTED_EMPTY_ALLOWLIST: EXIT_CODE_VALIDATION,
+    REJECTED_EMPTY_EMITTER_ALLOWLIST: EXIT_CODE_VALIDATION,
+    # Erros de assinatura / âncora / rejeição contratual.
+    REJECTED_INVALID_SIGNATURE: EXIT_CODE_ANCHOR,
+    REJECTED_HIGH_S_SIGNATURE: EXIT_CODE_ANCHOR,
+    REJECTED_UNAUTHORIZED_RELAYER: EXIT_CODE_ANCHOR,
+    REJECTED_UNAUTHORIZED_ADMIN: EXIT_CODE_ANCHOR,
+    REJECTED_UNKNOWN_EMITTER: EXIT_CODE_ANCHOR,
+    REJECTED_RATE_LIMIT_EXCEEDED: EXIT_CODE_ANCHOR,
+    REJECTED_AXELAR_NOT_CONFIGURED: EXIT_CODE_ANCHOR,
+    REJECTED_UNAUTHORIZED_AXELAR_SOURCE: EXIT_CODE_ANCHOR,
+    REJECTED_DUPLICATE_RECEIPT: EXIT_CODE_ANCHOR,
+    REJECTED_UNEXPECTED_FUNDS: EXIT_CODE_ANCHOR,
+    REJECTED_SPONSOR_EXHAUSTED: EXIT_CODE_ANCHOR,
+}
+
+
+def resolve_exit_code(error: BaseException | str | None) -> int:
+    """Mapeia determinísticamente um código de rejeição ou exceção para o exit code da CLI."""
+    if error is None:
+        return EXIT_CODE_OK
+    if isinstance(error, str):
+        if error in EXIT_CODES:
+            return EXIT_CODES[error]
+        extracted = extract_rejection_reason_code(error, default="")
+        if extracted and extracted in EXIT_CODES:
+            return EXIT_CODES[extracted]
+        return EXIT_CODE_ERROR
+    if isinstance(error, RelayerRejectionError):
+        return EXIT_CODES.get(error.reason_code, EXIT_CODE_ERROR)
+    if isinstance(
+        error,
+        (
+            ConnectionError,
+            TimeoutError,
+            subprocess.TimeoutExpired,
+            urllib.error.URLError,
+        ),
+    ):
+        return EXIT_CODE_TRANSPORT
+    if isinstance(error, (ValueError, TypeError, json.JSONDecodeError, FileNotFoundError)):
+        extracted = extract_rejection_reason_code(str(error), default="")
+        if extracted and extracted in EXIT_CODES:
+            return EXIT_CODES[extracted]
+        return EXIT_CODE_VALIDATION
+    if isinstance(error, OSError):
+        return EXIT_CODE_TRANSPORT
+    extracted = extract_rejection_reason_code(str(error), default="")
+    if extracted and extracted in EXIT_CODES:
+        return EXIT_CODES[extracted]
+    return EXIT_CODE_ERROR
