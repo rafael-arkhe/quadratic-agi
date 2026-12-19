@@ -143,6 +143,7 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
         authority_token: None,
         required_capability: None,
         requested_stage: None,
+        acal_signal: None,
     };
     let payload = encode_json_line(&req).unwrap();
     inflight.write_all(&payload).await.unwrap();
