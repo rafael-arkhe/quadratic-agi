@@ -47,6 +47,32 @@ _E_WAD = 2_718_281_828_459_045_235
 _MAX_DECAY_EXPONENT_FP = 20_000_000
 _ZERO_BYTES32 = "0x" + ("00" * 32)
 _ZERO_ADDRESS = "0x" + ("00" * 20)
+
+# Disciplina epistêmica `τ` e proveniência ACAL alinhadas ao `acal-ipc/v2`
+# (`arkhe-chain:cognition/arkhe-cognition-bridge/src/acal.rs`) e `ActionGate.sol`.
+ACAL_TAU_LABEL_TO_CODE: dict[str, int] = {
+    "CONFIRMADO": 0,
+    "REPORTADO": 1,
+    "DERIVADO": 2,
+    "HIPÓTESE": 3,
+    "NÃO ENCONTRADO": 4,
+}
+ACAL_VALID_PROVENANCES: frozenset[str] = frozenset({"hardware_attested", "in_memory_simulation"})
+ACAL_PHENOMENAL_KEYWORDS: tuple[str, ...] = (
+    "sentien",
+    "sencien",
+    "senciênc",
+    "qualia",
+    "phenomenal",
+    "fenomenal",
+    "conscious",
+    "consciênc",
+    "conscienc",
+    "subjective_experience",
+    "experiência subjetiva",
+    "phi_claim",
+    "integrated_information",
+)
 _PROMOTION_PAYLOAD_TUPLE_SIG = (
     "(bytes32,bytes32,uint256,address,uint64,bytes32,string,string,"
     "address,bytes32,bytes32,bytes32,uint64,bool,bool,bool)"
@@ -185,6 +211,73 @@ def _validate_positive_code_id(value: Any, field_name: str) -> int:
             f"'{field_name}' deve ser um inteiro positivo pinado, obtido {value!r}."
         )
     return value
+
+
+def _reject_phenomenal_claim(value: str, field_name: str) -> None:
+    lowered = value.lower()
+    for keyword in ACAL_PHENOMENAL_KEYWORDS:
+        if keyword in lowered:
+            raise Uni7QueryError(
+                f"Alegação fenomenal proibida detectada em '{field_name}' (marcador '{keyword}')."
+            )
+
+
+def _validate_acal_evidence_and_tau(
+    evidence_digest: Any,
+    tau_label: Any,
+    provenance: Any,
+    *,
+    allow_unverified_tau: bool = False,
+) -> tuple[str, str, str, int]:
+    """Valida em modo fail-closed o digest funcional ACAL, a proveniência e o rótulo `τ`."""
+    if not isinstance(evidence_digest, (str, bytes, bytearray)) or (
+        isinstance(evidence_digest, str) and not evidence_digest.strip()
+    ):
+        raise Uni7QueryError(
+            "evidence_digest ACAL obrigatório ausente: confiança elevada sem evidência funcional ancorada é rejeitada."
+        )
+    if isinstance(evidence_digest, str):
+        _reject_phenomenal_claim(evidence_digest, "evidence_digest")
+    norm_digest = _normalize_bytes32(evidence_digest, "evidence_digest")
+    if norm_digest == _ZERO_BYTES32:
+        raise Uni7QueryError(
+            "evidence_digest ACAL não pode ser nulo (0x00..00): confiança sem evidência verificável rejeitada."
+        )
+
+    if not isinstance(tau_label, str) or not tau_label.strip():
+        raise Uni7QueryError("tau_label ACAL obrigatório ausente ou inválido.")
+    norm_tau = tau_label.strip()
+    _reject_phenomenal_claim(norm_tau, "tau_label")
+    if norm_tau not in ACAL_TAU_LABEL_TO_CODE:
+        raise Uni7QueryError(
+            f"tau_label ACAL desconhecido: {tau_label!r}. Esperado um de {sorted(ACAL_TAU_LABEL_TO_CODE)}."
+        )
+
+    if not isinstance(provenance, str) or not provenance.strip():
+        raise Uni7QueryError(
+            "provenance ACAL obrigatória ausente: esperado 'hardware_attested' ou 'in_memory_simulation'."
+        )
+    norm_prov = provenance.strip()
+    _reject_phenomenal_claim(norm_prov, "provenance")
+    if norm_prov not in ACAL_VALID_PROVENANCES:
+        raise Uni7QueryError(
+            f"provenance ACAL inválida: {provenance!r}. Esperado 'hardware_attested' ou 'in_memory_simulation'."
+        )
+
+    if norm_tau == "CONFIRMADO" and norm_prov != "hardware_attested":
+        raise Uni7QueryError(
+            f"Disciplina τ violada: tau_label 'CONFIRMADO' exige provenance 'hardware_attested', obtido {norm_prov!r}."
+        )
+    if norm_prov == "in_memory_simulation" and norm_tau not in ("DERIVADO", "HIPÓTESE"):
+        raise Uni7QueryError(
+            f"Disciplina τ violada: provenance 'in_memory_simulation' permite apenas DERIVADO ou HIPÓTESE, obtido {norm_tau!r}."
+        )
+    if not allow_unverified_tau and norm_tau in ("HIPÓTESE", "NÃO ENCONTRADO"):
+        raise Uni7QueryError(
+            f"Disciplina τ violada: tau_label {norm_tau!r} não pode autorizar confiança atestada no ActionGate."
+        )
+
+    return norm_digest, norm_tau, norm_prov, ACAL_TAU_LABEL_TO_CODE[norm_tau]
 
 
 def _normalize_bytes32(value: str | bytes, field_name: str) -> str:
@@ -396,6 +489,9 @@ class Uni7AgentTrustRecord:
     revoked: bool
     trust_score: int
     last_updated_at: int
+    evidence_digest: str | None = None
+    tau_label: str | None = None
+    provenance: str | None = None
     chain_id: str = PINNED_JUNO_CHAIN_ID
     code_id: int = PINNED_AGENT_REGISTRY_CODE_ID
 
@@ -650,12 +746,31 @@ class Uni7ReadOnlyClient:
                 f"trust_score fora da escala 1e6 [0, {TRUST_FIXED_POINT_SCALE}]: {trust_score}"
             )
 
+        _reject_phenomenal_claim(returned_agent_id, "agent_id")
+        functional_evidence = record.get("functional_evidence")
+        ev_map = functional_evidence if isinstance(functional_evidence, Mapping) else {}
+        raw_digest = (
+            record.get("evidence_digest")
+            if "evidence_digest" in record
+            else record.get("functional_evidence_digest", ev_map.get("evidence_digest"))
+        )
+        raw_tau = record.get("tau_label", ev_map.get("tau_label"))
+        raw_prov = record.get("provenance", ev_map.get("provenance"))
+        norm_digest, norm_tau, norm_prov, _tau_code = _validate_acal_evidence_and_tau(
+            raw_digest,
+            raw_tau,
+            raw_prov,
+        )
+
         return Uni7AgentTrustRecord(
             agent_id=returned_agent_id,
             active=active,
             revoked=revoked,
             trust_score=trust_score,
             last_updated_at=last_updated_at,
+            evidence_digest=norm_digest,
+            tau_label=norm_tau,
+            provenance=norm_prov,
         )
 
     def read_task_escrow(self, agent_id: str, proposal_id: str) -> Uni7EscrowRecord:
@@ -984,7 +1099,7 @@ class ActionGateAbi:
         )
         self._find_function(
             "setAgentTrustAttestation",
-            expected_inputs=("bytes32", "uint256", "uint64"),
+            expected_inputs=("bytes32", "uint256", "uint64", "bytes32", "uint8"),
             expected_outputs=(),
         )
         self.compute_effective_trust_selector = (
@@ -994,7 +1109,8 @@ class ActionGateAbi:
             "0x" + keccak256(b"getEffectiveTrust(bytes32)")[:4].hex()
         )
         self.set_agent_trust_attestation_selector = (
-            "0x" + keccak256(b"setAgentTrustAttestation(bytes32,uint256,uint64)")[:4].hex()
+            "0x"
+            + keccak256(b"setAgentTrustAttestation(bytes32,uint256,uint64,bytes32,uint8)")[:4].hex()
         )
 
     @classmethod
@@ -1048,14 +1164,38 @@ class ActionGateAbi:
         return self.get_effective_trust_selector + _abi_word_bytes32(signer_key, "signer_key").hex()
 
     def encode_set_agent_trust_attestation(
-        self, signer_key: str | bytes, trust_score: int, last_verified_at: int
+        self,
+        signer_key: str | bytes,
+        trust_score: int,
+        last_verified_at: int,
+        evidence_digest: str | bytes,
+        tau_label: int | str,
     ) -> str:
-        """Codifica calldata para `ActionGate.setAgentTrustAttestation(bytes32,uint256,uint64)`."""
+        """Codifica calldata para `ActionGate.setAgentTrustAttestation(bytes32,uint256,uint64,bytes32,uint8)`."""
+        norm_digest = _normalize_bytes32(evidence_digest, "evidence_digest")
+        if norm_digest == _ZERO_BYTES32:
+            raise Uni7QueryError(
+                "evidence_digest não pode ser zero ao codificar setAgentTrustAttestation."
+            )
+        if isinstance(tau_label, str):
+            norm_tau = tau_label.strip()
+            if norm_tau not in ACAL_TAU_LABEL_TO_CODE:
+                raise Uni7QueryError(f"tau_label inválido para ActionGate: {tau_label!r}.")
+            tau_code = ACAL_TAU_LABEL_TO_CODE[norm_tau]
+        elif isinstance(tau_label, int) and not isinstance(tau_label, bool) and 0 <= tau_label <= 4:
+            tau_code = tau_label
+        else:
+            raise Uni7QueryError(
+                f"tau_label deve ser uint8 em [0, 4] ou rótulo τ válido: {tau_label!r}."
+            )
+
         args = b"".join(
             [
                 _abi_word_bytes32(signer_key, "signer_key"),
                 _abi_word_uint(trust_score, 256, "trust_score"),
                 _abi_word_uint(last_verified_at, 64, "last_verified_at"),
+                _abi_word_bytes32(norm_digest, "evidence_digest"),
+                _abi_word_uint(tau_code, 8, "tau_label"),
             ]
         )
         return self.set_agent_trust_attestation_selector + args.hex()
@@ -1287,10 +1427,17 @@ class Uni7EvmAdapter:
             raise Uni7QueryError(
                 f"Agente '{record.agent_id}' inativo ou revogado na uni-7 não pode ser atestado no ActionGate."
             )
+        norm_digest, _norm_tau, _norm_prov, tau_code = _validate_acal_evidence_and_tau(
+            record.evidence_digest,
+            record.tau_label,
+            record.provenance,
+        )
         return self.action_gate_abi.encode_set_agent_trust_attestation(
             signer_key,
             record.trust_score,
             record.last_updated_at,
+            norm_digest,
+            tau_code,
         )
 
     def verify_trust_decay_parity(

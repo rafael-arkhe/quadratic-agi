@@ -85,6 +85,71 @@
     },
     {
       "inputs": [],
+      "name": "TAU_CONFIRMADO",
+      "outputs": [
+        {
+          "internalType": "uint8",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "TAU_DERIVADO",
+      "outputs": [
+        {
+          "internalType": "uint8",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "TAU_HIPOTESE",
+      "outputs": [
+        {
+          "internalType": "uint8",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "TAU_NAO_ENCONTRADO",
+      "outputs": [
+        {
+          "internalType": "uint8",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "TAU_REPORTADO",
+      "outputs": [
+        {
+          "internalType": "uint8",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "TRUST_DECAY_SCALE",
       "outputs": [
         {
@@ -120,6 +185,16 @@
           "internalType": "bool",
           "name": "attested",
           "type": "bool"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "evidenceDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint8",
+          "name": "tauLabel",
+          "type": "uint8"
         }
       ],
       "stateMutability": "view",
@@ -342,6 +417,16 @@
           "internalType": "uint64",
           "name": "expiresAt",
           "type": "uint64"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "evidenceDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint8",
+          "name": "tauLabel",
+          "type": "uint8"
         }
       ],
       "name": "computeTrustAttestationDigest",
@@ -1374,6 +1459,16 @@
           "internalType": "uint64",
           "name": "lastVerifiedAt",
           "type": "uint64"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "evidenceDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint8",
+          "name": "tauLabel",
+          "type": "uint8"
         }
       ],
       "name": "setAgentTrustAttestation",
@@ -1867,6 +1962,18 @@
           "internalType": "uint64",
           "name": "lastVerifiedAt",
           "type": "uint64"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "evidenceDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint8",
+          "name": "tauLabel",
+          "type": "uint8"
         }
       ],
       "name": "AgentTrustAttested",
@@ -2392,7 +2499,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "92e25e7cd1f0506663477f9cc5750203613a2c860239d1620a76b572f1ff5759",
+  "abi_sha256": "aadc9937a17b066bad06901e754ba675e4a0e28bf05b7ddbe507f798233089a3",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

@@ -194,8 +194,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
     verified = verify_pinned_abis()
     expected_hashes: dict[str, tuple[str, str]] = {
         "ActionGate": (
-            "92e25e7cd1f0506663477f9cc5750203613a2c860239d1620a76b572f1ff5759",
-            "4e40b0bd6d815dfa77c728f98d2e5151b63feda695a502db71cfe18233060dcf",
+            "aadc9937a17b066bad06901e754ba675e4a0e28bf05b7ddbe507f798233089a3",
+            "60800a1af5e58997d18c5ea6478047618ecd57683358987f402ae575fdb971a5",
         ),
         "AegisPolicyRegistry": (
             "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
