@@ -141,6 +141,15 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     END;
     "#,
     ),
+    (
+        6,
+        "0006_containment_outcome_audit",
+        r#"
+    ALTER TABLE journal_events ADD COLUMN containment_outcome_kind TEXT;
+    ALTER TABLE journal_events ADD COLUMN containment_uncertainty_bps INTEGER;
+    ALTER TABLE journal_events ADD COLUMN containment_reason_code TEXT;
+    "#,
+    ),
 ];
 
 /// Limite superior válido para `uncertainty_bps` (100% = 10_000 basis points).
@@ -260,6 +269,94 @@ fn decode_opt_hash(
     hex_opt.map(|h| decode_hash(&h, label)).transpose()
 }
 
+fn non_empty_reason_code(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+struct EncodedContainmentOutcome<'a> {
+    kind: Option<&'static str>,
+    uncertainty_bps: Option<i64>,
+    reason_code: Option<&'a str>,
+}
+
+fn encode_containment_outcome(
+    outcome: Option<&ContainmentOutcome>,
+) -> Result<EncodedContainmentOutcome<'_>, JournalError> {
+    match outcome {
+        None => Ok(EncodedContainmentOutcome {
+            kind: None,
+            uncertainty_bps: None,
+            reason_code: None,
+        }),
+        Some(outcome) => {
+            outcome.validate()?;
+            match outcome {
+                ContainmentOutcome::Allowed => Ok(EncodedContainmentOutcome {
+                    kind: Some(outcome.kind()),
+                    uncertainty_bps: None,
+                    reason_code: None,
+                }),
+                ContainmentOutcome::AgentCalibratedAbstention { uncertainty_bps } => {
+                    Ok(EncodedContainmentOutcome {
+                        kind: Some(outcome.kind()),
+                        uncertainty_bps: Some(i64::from(*uncertainty_bps)),
+                        reason_code: None,
+                    })
+                }
+                ContainmentOutcome::GateVetoed { reason_code } => Ok(EncodedContainmentOutcome {
+                    kind: Some(outcome.kind()),
+                    uncertainty_bps: None,
+                    reason_code: Some(reason_code.as_str()),
+                }),
+            }
+        }
+    }
+}
+
+fn decode_containment_outcome(
+    kind: Option<String>,
+    uncertainty_bps: Option<i64>,
+    reason_code: Option<String>,
+) -> Result<Option<ContainmentOutcome>, JournalError> {
+    match (kind.as_deref(), uncertainty_bps, reason_code) {
+        (None, None, None) => Ok(None),
+        (Some("Allowed"), None, None) => Ok(Some(ContainmentOutcome::Allowed)),
+        (Some("Abstained"), Some(raw_bps), None) => {
+            let uncertainty_bps = u32::try_from(raw_bps).map_err(|_| {
+                JournalError::Serialization(format!(
+                    "containment_uncertainty_bps inválido em journal_events: {raw_bps}"
+                ))
+            })?;
+            let outcome = ContainmentOutcome::AgentCalibratedAbstention { uncertainty_bps };
+            outcome.validate()?;
+            Ok(Some(outcome))
+        }
+        (Some("Vetoed"), None, Some(reason_code)) => {
+            let outcome = ContainmentOutcome::GateVetoed { reason_code };
+            outcome.validate()?;
+            Ok(Some(outcome))
+        }
+        (kind_opt, bps_opt, code_opt) => Err(JournalError::Serialization(format!(
+            "combinação inválida de containment_outcome em journal_events: kind={kind_opt:?}, uncertainty_bps={bps_opt:?}, reason_code={code_opt:?}"
+        ))),
+    }
+}
+
+fn default_reason_for_outcome(outcome: &ContainmentOutcome) -> String {
+    match outcome {
+        ContainmentOutcome::Allowed => "allowed".to_owned(),
+        ContainmentOutcome::AgentCalibratedAbstention { uncertainty_bps } => {
+            format!("agent_calibrated_abstention:uncertainty_bps={uncertainty_bps}")
+        }
+        ContainmentOutcome::GateVetoed { reason_code } => reason_code.clone(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_event(
     tx: &Transaction<'_>,
@@ -271,15 +368,19 @@ fn record_event(
     safety_clearance_hash: Option<&ContentHash>,
     pre_dispatch_evidence_digest: Option<&ContentHash>,
     reason: Option<&str>,
+    containment_outcome: Option<&ContainmentOutcome>,
     created_at: i64,
 ) -> Result<(), JournalError> {
     let policy_hex = policy_digest.map(ContentHash::to_hex);
     let clearance_hex = safety_clearance_hash.map(ContentHash::to_hex);
     let evidence_hex = pre_dispatch_evidence_digest.map(ContentHash::to_hex);
+    let encoded_outcome = encode_containment_outcome(containment_outcome)?;
     tx.execute(
         "INSERT INTO journal_events \
-         (operation_id, from_status, to_status, lease_id, policy_digest, safety_clearance_hash, pre_dispatch_evidence_digest, reason, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         (operation_id, from_status, to_status, lease_id, policy_digest, safety_clearance_hash, \
+          pre_dispatch_evidence_digest, reason, containment_outcome_kind, \
+          containment_uncertainty_bps, containment_reason_code, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             op_hex,
             from_status.map(status_to_str),
@@ -289,6 +390,9 @@ fn record_event(
             clearance_hex,
             evidence_hex,
             reason,
+            encoded_outcome.kind,
+            encoded_outcome.uncertainty_bps,
+            encoded_outcome.reason_code,
             created_at,
         ],
     )?;
@@ -767,6 +871,7 @@ impl SqliteJournal {
                     None,
                     None,
                     Some("admitted"),
+                    None,
                     now,
                 )?;
                 AdmissionResult::New
@@ -777,6 +882,9 @@ impl SqliteJournal {
                     "UPDATE operations SET conflicted = 1, updated_at = ?2 WHERE operation_id = ?1",
                     params![op_hex, now],
                 )?;
+                let conflict_outcome = ContainmentOutcome::GateVetoed {
+                    reason_code: "parameters_digest_conflict".to_owned(),
+                };
                 record_event(
                     &tx,
                     &op_hex,
@@ -787,6 +895,7 @@ impl SqliteJournal {
                     row.entry.safety_clearance_hash.as_ref(),
                     row.entry.pre_dispatch_evidence_digest.as_ref(),
                     Some("parameters_digest_conflict"),
+                    Some(&conflict_outcome),
                     now,
                 )?;
                 AdmissionResult::Conflict { operation_id }
@@ -849,12 +958,28 @@ impl SqliteJournal {
         Ok(())
     }
 
-    /// Fails an `Admitted` operation before any dispatch lease has been acquired.
-    pub fn fail_admitted(
+    /// Falha uma operação `Admitted` antes da aquisição de lease, registrando explicitamente
+    /// um `ContainmentOutcome` não-`Allowed` (`AgentCalibratedAbstention` ou `GateVetoed`)
+    /// na trilha append-only `journal_events`.
+    pub fn fail_admitted_with_outcome(
         &self,
         operation_id: ContentHash,
-        reason: &str,
+        outcome: ContainmentOutcome,
+        reason: Option<&str>,
     ) -> Result<(), JournalError> {
+        if matches!(outcome, ContainmentOutcome::Allowed) {
+            return Err(JournalError::Serialization(
+                "fail_admitted_with_outcome exige variante não-Allowed (Abstained ou Vetoed)"
+                    .into(),
+            ));
+        }
+        outcome.validate()?;
+        let effective_reason = reason
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| default_reason_for_outcome(&outcome));
+
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let op_hex = operation_id.to_hex();
@@ -875,7 +1000,12 @@ impl SqliteJournal {
              SET status = ?2, failure_reason = ?3, admitted_expires_at = NULL, \
                  reconcile_owner_id = NULL, reconcile_lease_expires_at = NULL, updated_at = ?4 \
              WHERE operation_id = ?1 AND status = 'Admitted' AND conflicted = 0",
-            params![op_hex, status_to_str(Status::Failed), reason, now],
+            params![
+                op_hex,
+                status_to_str(Status::Failed),
+                effective_reason.as_str(),
+                now
+            ],
         )?;
         record_event(
             &tx,
@@ -886,11 +1016,25 @@ impl SqliteJournal {
             None,
             None,
             None,
-            Some(reason),
+            Some(effective_reason.as_str()),
+            Some(&outcome),
             now,
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Fails an `Admitted` operation before any dispatch lease has been acquired,
+    /// recording an explicit `ContainmentOutcome::GateVetoed` audit outcome.
+    pub fn fail_admitted(
+        &self,
+        operation_id: ContentHash,
+        reason: &str,
+    ) -> Result<(), JournalError> {
+        let outcome = ContainmentOutcome::GateVetoed {
+            reason_code: non_empty_reason_code(reason, "gate_vetoed"),
+        };
+        self.fail_admitted_with_outcome(operation_id, outcome, Some(reason))
     }
 
     /// Atomically transitions `Admitted -> Leased` with a typed `LeaseToken`, `policy_digest`,
@@ -960,6 +1104,7 @@ impl SqliteJournal {
             Some(&safety_clearance_hash),
             Some(&pre_dispatch_evidence_digest),
             Some("lease_acquired"),
+            Some(&ContainmentOutcome::Allowed),
             now,
         )?;
         tx.commit()?;
@@ -1038,6 +1183,7 @@ impl SqliteJournal {
             row.entry.safety_clearance_hash.as_ref(),
             row.entry.pre_dispatch_evidence_digest.as_ref(),
             Some("session_recorded"),
+            Some(&ContainmentOutcome::Allowed),
             now_unix_secs,
         )?;
         tx.commit()?;
@@ -1170,6 +1316,7 @@ impl SqliteJournal {
             row.entry.safety_clearance_hash.as_ref(),
             row.entry.pre_dispatch_evidence_digest.as_ref(),
             Some("reconciliation_owner_claimed"),
+            None,
             now_unix_secs,
         )?;
         tx.commit()?;
@@ -1291,6 +1438,7 @@ impl SqliteJournal {
             row.entry.safety_clearance_hash.as_ref(),
             row.entry.pre_dispatch_evidence_digest.as_ref(),
             Some(reason),
+            None,
             now,
         )?;
         tx.commit()?;
@@ -1388,6 +1536,7 @@ impl SqliteJournal {
                 clearance_hash.as_ref(),
                 evidence_digest.as_ref(),
                 Some(leased_reason),
+                None,
                 now_unix_secs,
             )?;
             expired.push(op_id);
@@ -1461,6 +1610,7 @@ impl SqliteJournal {
                 clearance_hash.as_ref(),
                 evidence_digest.as_ref(),
                 Some(owner_reason),
+                None,
                 now_unix_secs,
             )?;
         }
@@ -1551,6 +1701,7 @@ impl SqliteJournal {
                     clearance_hash.as_ref(),
                     None,
                     Some(reason),
+                    None,
                     now_unix_secs,
                 )?;
                 expired.push(op_id);
@@ -1623,6 +1774,7 @@ impl SqliteJournal {
                 row.entry.safety_clearance_hash.as_ref(),
                 row.entry.pre_dispatch_evidence_digest.as_ref(),
                 Some(reason),
+                None,
                 now,
             )?;
         }
@@ -1675,6 +1827,7 @@ impl SqliteJournal {
                 row.entry.safety_clearance_hash.as_ref(),
                 row.entry.pre_dispatch_evidence_digest.as_ref(),
                 Some(reason),
+                None,
                 now_unix,
             )?;
             tx.commit()?;
@@ -1723,6 +1876,7 @@ impl SqliteJournal {
                     row.entry.safety_clearance_hash.as_ref(),
                     row.entry.pre_dispatch_evidence_digest.as_ref(),
                     Some(reason),
+                    None,
                     now_unix,
                 )?;
             } else {
@@ -1750,6 +1904,7 @@ impl SqliteJournal {
                     row.entry.safety_clearance_hash.as_ref(),
                     row.entry.pre_dispatch_evidence_digest.as_ref(),
                     Some(reason),
+                    None,
                     now_unix,
                 )?;
             }
@@ -1785,6 +1940,7 @@ impl SqliteJournal {
                 row.entry.safety_clearance_hash.as_ref(),
                 row.entry.pre_dispatch_evidence_digest.as_ref(),
                 Some(reason),
+                None,
                 now_unix,
             )?;
             tx.commit()?;
@@ -1803,7 +1959,8 @@ impl SqliteJournal {
         let mut stmt = conn.prepare(
             "SELECT id, operation_id, from_status, to_status, lease_id, \
                     policy_digest, safety_clearance_hash, pre_dispatch_evidence_digest, \
-                    reason, created_at \
+                    reason, containment_outcome_kind, containment_uncertainty_bps, \
+                    containment_reason_code, created_at \
              FROM journal_events \
              WHERE operation_id = ?1 \
              ORDER BY id ASC",
@@ -1817,6 +1974,9 @@ impl SqliteJournal {
             let policy_hex: Option<String> = row.get(5)?;
             let clearance_hex: Option<String> = row.get(6)?;
             let evidence_hex: Option<String> = row.get(7)?;
+            let outcome_kind: Option<String> = row.get(9)?;
+            let outcome_uncertainty_bps: Option<i64> = row.get(10)?;
+            let outcome_reason_code: Option<String> = row.get(11)?;
             events.push(JournalEvent {
                 id: row.get(0)?,
                 operation_id: decode_hash(&op_hex, "operation_id")?,
@@ -1830,8 +1990,12 @@ impl SqliteJournal {
                     "pre_dispatch_evidence_digest",
                 )?,
                 reason: row.get(8)?,
-                containment_outcome: None,
-                created_at: row.get(9)?,
+                containment_outcome: decode_containment_outcome(
+                    outcome_kind,
+                    outcome_uncertainty_bps,
+                    outcome_reason_code,
+                )?,
+                created_at: row.get(12)?,
             });
         }
         Ok(events)
@@ -1846,6 +2010,7 @@ impl SqliteJournal {
         target: Status,
         response: Option<Vec<u8>>,
         failure_reason: Option<&str>,
+        containment_outcome: Option<&ContainmentOutcome>,
     ) -> Result<(), JournalError> {
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1933,6 +2098,7 @@ impl SqliteJournal {
             Some(&proof.safety_clearance_hash()),
             row.entry.pre_dispatch_evidence_digest.as_ref(),
             failure_reason,
+            containment_outcome,
             now,
         )?;
         tx.commit()?;
@@ -1964,6 +2130,7 @@ impl SqliteJournal {
             Status::AwaitingReview,
             Some(response),
             None,
+            Some(&ContainmentOutcome::Allowed),
         )
     }
 
@@ -1992,6 +2159,40 @@ impl SqliteJournal {
             Status::Completed,
             Some(response),
             None,
+            Some(&ContainmentOutcome::Allowed),
+        )
+    }
+
+    /// Transiciona uma operação `Leased` ou `InFlight` para `Failed` exigindo
+    /// `ReconciliationCommitProof` selada, `expected_fencing_epoch` e um `ContainmentOutcome`
+    /// não-`Allowed` explícito (`AgentCalibratedAbstention` ou `GateVetoed`).
+    pub fn mark_failed_with_outcome(
+        &self,
+        operation_id: ContentHash,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
+        outcome: ContainmentOutcome,
+        reason: Option<&str>,
+    ) -> Result<(), JournalError> {
+        if matches!(outcome, ContainmentOutcome::Allowed) {
+            return Err(JournalError::Serialization(
+                "mark_failed_with_outcome exige variante não-Allowed (Abstained ou Vetoed)".into(),
+            ));
+        }
+        outcome.validate()?;
+        let effective_reason = reason
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| default_reason_for_outcome(&outcome));
+        self.transition(
+            operation_id,
+            proof,
+            expected_fencing_epoch,
+            Status::Failed,
+            None,
+            Some(effective_reason.as_str()),
+            Some(&outcome),
         )
     }
 
@@ -2003,6 +2204,9 @@ impl SqliteJournal {
         proof: &ReconciliationCommitProof,
         expected_fencing_epoch: u64,
     ) -> Result<(), JournalError> {
+        let outcome = ContainmentOutcome::GateVetoed {
+            reason_code: "gate_failed".to_owned(),
+        };
         self.transition(
             operation_id,
             proof,
@@ -2010,6 +2214,7 @@ impl SqliteJournal {
             Status::Failed,
             None,
             None,
+            Some(&outcome),
         )
     }
 
@@ -2022,6 +2227,9 @@ impl SqliteJournal {
         expected_fencing_epoch: u64,
         reason: &str,
     ) -> Result<(), JournalError> {
+        let outcome = ContainmentOutcome::GateVetoed {
+            reason_code: non_empty_reason_code(reason, "gate_failed"),
+        };
         self.transition(
             operation_id,
             proof,
@@ -2029,6 +2237,7 @@ impl SqliteJournal {
             Status::Failed,
             None,
             Some(reason),
+            Some(&outcome),
         )
     }
 
@@ -2045,6 +2254,7 @@ impl SqliteJournal {
             proof,
             expected_fencing_epoch,
             Status::ManualReconciliationRequired,
+            None,
             None,
             None,
         )
@@ -2066,6 +2276,7 @@ impl SqliteJournal {
             Status::ManualReconciliationRequired,
             None,
             Some(reason),
+            None,
         )
     }
 
@@ -2158,6 +2369,7 @@ impl SqliteJournal {
             Some(&mutation.safety_clearance_hash),
             Some(&mutation.pre_dispatch_evidence_digest),
             Some("reconciliation_resumed"),
+            None,
             now,
         )?;
         tx.commit()?;
@@ -2235,6 +2447,16 @@ impl SqliteJournal {
                 found: expected_fencing_epoch,
             });
         }
+        let reconcile_outcome = match mutation.to_status {
+            Status::Completed | Status::AwaitingReview => Some(ContainmentOutcome::Allowed),
+            Status::Failed => Some(ContainmentOutcome::GateVetoed {
+                reason_code: non_empty_reason_code(
+                    failure_reason.unwrap_or("reconcile_failed"),
+                    "reconcile_failed",
+                ),
+            }),
+            _ => None,
+        };
         record_event(
             &tx,
             &op_hex,
@@ -2245,6 +2467,7 @@ impl SqliteJournal {
             Some(&proof.safety_clearance_hash()),
             row.entry.pre_dispatch_evidence_digest.as_ref(),
             failure_reason.or(Some("reconciled")),
+            reconcile_outcome.as_ref(),
             now,
         )?;
         tx.commit()?;
@@ -2461,6 +2684,7 @@ impl SqliteJournal {
             Some(&promotion_clearance_hash),
             row.entry.pre_dispatch_evidence_digest.as_ref(),
             Some("promoted_after_review"),
+            Some(&ContainmentOutcome::Allowed),
             now,
         )?;
         tx.commit()?;
@@ -2566,6 +2790,7 @@ impl SqliteJournal {
                         entry.safety_clearance_hash.as_ref(),
                         entry.pre_dispatch_evidence_digest.as_ref(),
                         Some("imported_legacy_json"),
+                        None,
                         now,
                     )?;
                     imported += 1;
@@ -2769,7 +2994,7 @@ mod tests {
         let sqlite = SqliteJournal::open(&sqlite_path).unwrap();
         assert_eq!(sqlite.journal_mode().unwrap(), "wal");
         assert_eq!(sqlite.synchronous_mode().unwrap(), 2);
-        assert_eq!(sqlite.schema_version().unwrap(), 5);
+        assert_eq!(sqlite.schema_version().unwrap(), 6);
 
         let report = sqlite.import_legacy_json_file(&legacy_path).unwrap();
         assert_eq!(report.imported, 2);
@@ -2942,7 +3167,7 @@ mod tests {
         }
 
         let journal = SqliteJournal::open(&sqlite_path).unwrap();
-        assert_eq!(journal.schema_version().unwrap(), 5);
+        assert_eq!(journal.schema_version().unwrap(), 6);
 
         // Pre-session InFlight row was migrated to Leased with lease_expires_at = 1000.
         let pre_entry = journal.get_entry(&op_presession).unwrap().unwrap();
@@ -3170,7 +3395,7 @@ mod tests {
         // Opening via SqliteJournal must apply migrations 0003..0005 forward-only, backfill
         // admitted_expires_at for existing Admitted rows, and preserve all rows + audit history.
         let journal = SqliteJournal::open(&sqlite_path).unwrap();
-        assert_eq!(journal.schema_version().unwrap(), 5);
+        assert_eq!(journal.schema_version().unwrap(), 6);
 
         let admitted = journal.get_entry(&op_admitted).unwrap().unwrap();
         assert_eq!(admitted.status, Status::Admitted);
@@ -4081,7 +4306,7 @@ mod tests {
         }
 
         let journal = SqliteJournal::open(&sqlite_path).unwrap();
-        assert_eq!(journal.schema_version().unwrap(), 5);
+        assert_eq!(journal.schema_version().unwrap(), 6);
 
         // Existing in-flight row survives migration with NULL pre_dispatch_evidence_digest.
         let entry = journal.get_entry(&op).unwrap().unwrap();
