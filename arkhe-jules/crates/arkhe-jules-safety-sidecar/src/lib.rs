@@ -779,6 +779,17 @@ impl ImmutableSidecarRuleset {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ReplicationEvalContext {
+    operation_id: ContentHash,
+    parameters_digest: ContentHash,
+    phase: GatePhase,
+    policy_digest: ContentHash,
+    model_weights_hash: ContentHash,
+    ruleset_version: u64,
+    harness_digest: ContentHash,
+}
+
 /// Isolated semantic safety-plane evaluator owning its Ed25519 signing key,
 /// atomic immutable ruleset snapshot (`ImmutableSidecarRuleset`), and optional
 /// fail-closed E-stop coupling to the canonical `arkhe-safety-daemon` Unix socket.
@@ -1124,22 +1135,32 @@ impl SafetyPlaneSidecar {
             .unwrap_or_default()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn sign_rejection_receipt(
         &self,
-        operation_id: ContentHash,
-        parameters_digest: ContentHash,
-        policy_digest: ContentHash,
-        model_weights_hash: ContentHash,
+        ctx: ReplicationEvalContext,
         reason: String,
         risk_score_bps: u32,
         now: Timestamp,
     ) -> SidecarEvalResponse {
+        let artifact = SidecarReplicationArtifact::new(
+            SidecarReplicationDecision::Veto,
+            ctx.operation_id,
+            ctx.parameters_digest,
+            ctx.phase,
+            ctx.policy_digest,
+            ctx.model_weights_hash,
+            ctx.ruleset_version,
+            ctx.harness_digest,
+            risk_score_bps,
+            reason.clone(),
+        );
+        self.emit_replication_artifact(artifact);
+
         let mut receipt = SafetyRejectionReceipt {
-            operation_id,
-            parameters_digest,
-            policy_digest,
-            model_weights_hash,
+            operation_id: ctx.operation_id,
+            parameters_digest: ctx.parameters_digest,
+            policy_digest: ctx.policy_digest,
+            model_weights_hash: ctx.model_weights_hash,
             reason,
             risk_score_bps,
             issued_at: now,
@@ -1156,6 +1177,42 @@ impl SafetyPlaneSidecar {
             .to_vec();
         SidecarEvalResponse::Rejected(receipt)
     }
+
+    fn sign_epistemic_hold(
+        &self,
+        ctx: ReplicationEvalContext,
+        ttl_secs: u64,
+        reason: String,
+        risk_score_bps: u32,
+        final_stage: GraduatedStage,
+        now_unix_secs: u64,
+    ) -> SidecarEvalResponse {
+        let artifact = SidecarReplicationArtifact::new(
+            SidecarReplicationDecision::EpistemicHold,
+            ctx.operation_id,
+            ctx.parameters_digest,
+            ctx.phase,
+            ctx.policy_digest,
+            ctx.model_weights_hash,
+            ctx.ruleset_version,
+            ctx.harness_digest,
+            risk_score_bps,
+            reason.clone(),
+        );
+        self.emit_replication_artifact(artifact);
+
+        let mut provisional = ProvisionalPermissionToken::new_epistemic_hold(
+            format!("prov-{}-{now_unix_secs}", ctx.operation_id),
+            ctx.operation_id.to_string(),
+            now_unix_secs,
+            ttl_secs,
+            reason,
+            final_stage,
+        );
+        provisional.sign_with(&self.key_id, &self.signing_key);
+        SidecarEvalResponse::EpistemicHold(provisional)
+    }
+
     /// Evaluates `intent` using schema validation + pinned semantic classifier and
     /// returns either an Ed25519-signed `SafetyClearance` bound to `phase`, signed `SafetyRejectionReceipt`,
     /// or `EpistemicHold(ProvisionalPermissionToken)`.
@@ -1214,11 +1271,17 @@ impl SafetyPlaneSidecar {
         let ruleset = match self.current_ruleset() {
             Ok(snapshot) => snapshot,
             Err(err) => {
-                return self.sign_rejection_receipt(
+                let unavailable_ctx = ReplicationEvalContext {
                     operation_id,
                     parameters_digest,
-                    *policy_digest,
-                    ContentHash([0u8; 32]),
+                    phase,
+                    policy_digest: *policy_digest,
+                    model_weights_hash: ContentHash::ZERO,
+                    ruleset_version: 0,
+                    harness_digest: unavailable_ruleset_harness_digest(),
+                };
+                return self.sign_rejection_receipt(
+                    unavailable_ctx,
                     format!("ruleset_snapshot_unavailable: {err}"),
                     10_000,
                     now,
@@ -1227,17 +1290,18 @@ impl SafetyPlaneSidecar {
         };
         let eval_deadline = Instant::now() + ruleset.evaluation_budget();
         let model_weights_hash = ruleset.weights_hash();
+        let eval_ctx = ReplicationEvalContext {
+            operation_id,
+            parameters_digest,
+            phase,
+            policy_digest: *policy_digest,
+            model_weights_hash,
+            ruleset_version: ruleset.ruleset_version(),
+            harness_digest: ruleset.harness_digest(),
+        };
 
         if let Err(estop_reason) = self.verify_canonical_daemon_nominal() {
-            return self.sign_rejection_receipt(
-                operation_id,
-                parameters_digest,
-                *policy_digest,
-                model_weights_hash,
-                estop_reason,
-                10_000,
-                now,
-            );
+            return self.sign_rejection_receipt(eval_ctx, estop_reason, 10_000, now);
         }
 
         // Fail-closed O(1) local shared-memory SafetyEpochLease verification before any clearance.
@@ -1245,10 +1309,7 @@ impl SafetyPlaneSidecar {
             Ok(lease) => lease.epoch_id,
             Err(err) => {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     format!("safety_epoch_lease_rejected: {err}"),
                     10_000,
                     now,
@@ -1260,10 +1321,7 @@ impl SafetyPlaneSidecar {
         let existing_stage = {
             let Ok(machine) = self.graduated_response.lock() else {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     "graduated_response_lock_poisoned (fail-closed)".into(),
                     10_000,
                     now,
@@ -1282,10 +1340,7 @@ impl SafetyPlaneSidecar {
         if enforce_authority {
             let Some(token) = authority_token else {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     "authority_token_rejected: AuthorityToken ausente (fail-closed)".into(),
                     10_000,
                     now,
@@ -1293,10 +1348,7 @@ impl SafetyPlaneSidecar {
             };
             let Some(bus) = &self.revocation_bus else {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     "authority_token_rejected: live_revocation_table ausente (fail-closed)".into(),
                     10_000,
                     now,
@@ -1307,10 +1359,7 @@ impl SafetyPlaneSidecar {
                 .contains(token.capability_scope.as_str())
             {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     format!(
                         "authority_token_rejected: capability_scope '{}' não autorizado pela política do servidor (fail-closed)",
                         token.capability_scope
@@ -1328,10 +1377,7 @@ impl SafetyPlaneSidecar {
                 Ok(table) => table,
                 Err(err) => {
                     return self.sign_rejection_receipt(
-                        operation_id,
-                        parameters_digest,
-                        *policy_digest,
-                        model_weights_hash,
+                        eval_ctx,
                         format!("authority_token_rejected: live_revocation_table: {err}"),
                         10_000,
                         now,
@@ -1348,10 +1394,7 @@ impl SafetyPlaneSidecar {
                 DEFAULT_MAX_CLOCK_SKEW_SECS,
             ) {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     format!("authority_token_rejected: {err}"),
                     10_000,
                     now,
@@ -1377,10 +1420,7 @@ impl SafetyPlaneSidecar {
         let (current_stage, acal_hold_reason) = {
             let Ok(mut machine) = self.graduated_response.lock() else {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     "graduated_response_lock_poisoned (fail-closed)".into(),
                     10_000,
                     now,
@@ -1392,10 +1432,7 @@ impl SafetyPlaneSidecar {
             if enforce_authority {
                 let Some(token) = authority_token else {
                     return self.sign_rejection_receipt(
-                        operation_id,
-                        parameters_digest,
-                        *policy_digest,
-                        model_weights_hash,
+                        eval_ctx,
                         "authority_token_rejected: AuthorityToken ausente na revalidação sob lock (fail-closed)".into(),
                         10_000,
                         now,
@@ -1403,10 +1440,7 @@ impl SafetyPlaneSidecar {
                 };
                 if live_stage > token.stage_ceiling || live_effective_stage > token.stage_ceiling {
                     return self.sign_rejection_receipt(
-                        operation_id,
-                        parameters_digest,
-                        *policy_digest,
-                        model_weights_hash,
+                        eval_ctx,
                         format!(
                             "authority_token_rejected: stage_ceiling excedido sob lock (live_stage={live_stage:?}, effective_stage={live_effective_stage:?}, ceiling={:?})",
                             token.stage_ceiling
@@ -1422,10 +1456,7 @@ impl SafetyPlaneSidecar {
                             .contains(token.capability_scope.as_str())
                     {
                         return self.sign_rejection_receipt(
-                            operation_id,
-                            parameters_digest,
-                            *policy_digest,
-                            model_weights_hash,
+                            eval_ctx,
                             format!(
                                 "authority_token_rejected: de-escalonamento ({live_stage:?} -> {next_stage:?}) exige escopo de governança autorizado pelo servidor (recebido capability_scope='{}')",
                                 token.capability_scope
@@ -1459,23 +1490,12 @@ impl SafetyPlaneSidecar {
                     } else {
                         reason
                     };
-                    return self.sign_rejection_receipt(
-                        operation_id,
-                        parameters_digest,
-                        *policy_digest,
-                        model_weights_hash,
-                        full_reason,
-                        10_000,
-                        now,
-                    );
+                    return self.sign_rejection_receipt(eval_ctx, full_reason, 10_000, now);
                 }
                 AcalGateDecision::EpistemicHold { reason } => {
                     if requesting_escalation {
                         return self.sign_rejection_receipt(
-                            operation_id,
-                            parameters_digest,
-                            *policy_digest,
-                            model_weights_hash,
+                            eval_ctx,
                             format!("acal_authority_escalation_blocked: {reason}"),
                             10_000,
                             now,
@@ -1486,10 +1506,7 @@ impl SafetyPlaneSidecar {
                             machine.transition(next_stage, "sidecar_eval_request", now_unix_secs)
                         {
                             return self.sign_rejection_receipt(
-                                operation_id,
-                                parameters_digest,
-                                *policy_digest,
-                                model_weights_hash,
+                                eval_ctx,
                                 format!("illegal_stage_jump: {err}"),
                                 10_000,
                                 now,
@@ -1504,10 +1521,7 @@ impl SafetyPlaneSidecar {
                             machine.transition(next_stage, "sidecar_eval_request", now_unix_secs)
                         {
                             return self.sign_rejection_receipt(
-                                operation_id,
-                                parameters_digest,
-                                *policy_digest,
-                                model_weights_hash,
+                                eval_ctx,
                                 format!("illegal_stage_jump: {err}"),
                                 10_000,
                                 now,
@@ -1521,10 +1535,7 @@ impl SafetyPlaneSidecar {
 
         if current_stage >= GraduatedStage::RollbackOnly {
             return self.sign_rejection_receipt(
-                operation_id,
-                parameters_digest,
-                *policy_digest,
-                model_weights_hash,
+                eval_ctx,
                 format!(
                     "graduated_stage_blocked_actuation: estágio atual {current_stage:?} bloqueia atuação"
                 ),
@@ -1550,10 +1561,7 @@ impl SafetyPlaneSidecar {
         if outcome.allowed {
             let Ok(machine) = self.graduated_response.lock() else {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     "graduated_response_lock_poisoned (fail-closed)".into(),
                     10_000,
                     now,
@@ -1564,10 +1572,7 @@ impl SafetyPlaneSidecar {
                 if let Some(token) = authority_token {
                     if final_stage > token.stage_ceiling {
                         return self.sign_rejection_receipt(
-                            operation_id,
-                            parameters_digest,
-                            *policy_digest,
-                            model_weights_hash,
+                            eval_ctx,
                             format!(
                                 "authority_token_rejected: stage_ceiling excedido na emissão de SafetyClearance (current_stage={final_stage:?}, ceiling={:?})",
                                 token.stage_ceiling
@@ -1580,10 +1585,7 @@ impl SafetyPlaneSidecar {
             }
             if final_stage >= GraduatedStage::RollbackOnly {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     format!(
                         "graduated_stage_blocked_actuation: estágio atual {final_stage:?} bloqueia atuação"
                     ),
@@ -1592,16 +1594,14 @@ impl SafetyPlaneSidecar {
                 );
             }
             if let Some(hold_reason) = acal_hold_reason {
-                let mut provisional = ProvisionalPermissionToken::new_epistemic_hold(
-                    format!("prov-{operation_id}-{now_unix_secs}"),
-                    operation_id.to_string(),
-                    now_unix_secs,
+                return self.sign_epistemic_hold(
+                    eval_ctx,
                     ruleset.epistemic_hold_ttl_secs(),
                     hold_reason,
+                    outcome.risk_score_bps,
                     final_stage,
+                    now_unix_secs,
                 );
-                provisional.sign_with(&self.key_id, &self.signing_key);
-                return SidecarEvalResponse::EpistemicHold(provisional);
             }
             if final_stage == GraduatedStage::SandboxHold
                 || outcome.risk_score_bps >= ruleset.uncertainty_threshold_bps()
@@ -1618,16 +1618,14 @@ impl SafetyPlaneSidecar {
                         ruleset.uncertainty_threshold_bps()
                     )
                 };
-                let mut provisional = ProvisionalPermissionToken::new_epistemic_hold(
-                    format!("prov-{operation_id}-{now_unix_secs}"),
-                    operation_id.to_string(),
-                    now_unix_secs,
+                return self.sign_epistemic_hold(
+                    eval_ctx,
                     ruleset.epistemic_hold_ttl_secs(),
                     uncertainty_reason,
+                    outcome.risk_score_bps,
                     final_stage,
+                    now_unix_secs,
                 );
-                provisional.sign_with(&self.key_id, &self.signing_key);
-                return SidecarEvalResponse::EpistemicHold(provisional);
             }
 
             let mut clearance = SafetyClearance {
@@ -1651,15 +1649,7 @@ impl SafetyPlaneSidecar {
                 .to_vec();
             SidecarEvalResponse::Cleared(clearance)
         } else {
-            self.sign_rejection_receipt(
-                operation_id,
-                parameters_digest,
-                *policy_digest,
-                model_weights_hash,
-                outcome.reason,
-                outcome.risk_score_bps,
-                now,
-            )
+            self.sign_rejection_receipt(eval_ctx, outcome.reason, outcome.risk_score_bps, now)
         }
     }
 
