@@ -3,15 +3,17 @@
 
 use arkhe_federation_proto::{
     ensure_protocol_version, sign_correlated_audit_record, sign_quarantine_ack,
-    verify_quarantine_order_any_trusted, CorrelatedAuditRecord, NetworkQuarantineOrder,
-    QuarantineAck, PROTOCOL_VERSION,
+    verify_quarantine_order_any_trusted, CorrelatedAuditRecord, CrossValidationAttestation,
+    NetworkQuarantineOrder, QuarantineAck, PROTOCOL_VERSION,
 };
 use chrono::Utc;
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use thiserror::Error;
 
@@ -85,12 +87,28 @@ impl L10QuarantineGuard {
         let existing = read_correlated_audit_log(&audit_path)?;
         let mut logical_clock = 0u64;
         let mut prev_hash = vec![0u8; 32];
+        let mut last_quarantine_applied: Option<String> = None;
         for rec in existing {
             if rec.instance_id == instance_id {
                 logical_clock = logical_clock.max(rec.logical_clock);
                 if rec.canonical_digest.len() == 32 {
                     prev_hash = rec.canonical_digest;
                 }
+                if rec.stage == "quarantine_applied" {
+                    last_quarantine_applied = Some(rec.correlation_id);
+                }
+            }
+        }
+
+        let state_path = quarantine_state_path(&audit_path);
+        let restored_order =
+            load_and_verify_persisted_order(&state_path, &trusted_quarantine_keys)?;
+        if restored_order.is_none() {
+            if let Some(order_id) = last_quarantine_applied {
+                return Err(format!(
+                    "FAIL_CLOSED: correlated audit log records quarantine_applied (order_id={order_id}) without persisted quarantine state '{}' or signed release",
+                    state_path.display()
+                ));
             }
         }
 
@@ -99,7 +117,7 @@ impl L10QuarantineGuard {
             region_id,
             signing_key,
             trusted_quarantine_keys,
-            active_order: RwLock::new(None),
+            active_order: RwLock::new(restored_order),
             audit_path,
             audit_state: Mutex::new(AuditChainState {
                 logical_clock,
@@ -241,11 +259,13 @@ impl L10QuarantineGuard {
 
         let order_id = order.order_id.clone();
         let reason = order.reason.clone();
+        let state_path = quarantine_state_path(&self.audit_path);
         {
             let mut guard = self
                 .active_order
                 .write()
                 .map_err(|_| "FAIL_CLOSED: quarantine state lock poisoned".to_string())?;
+            persist_quarantine_order_atomic(&state_path, &order)?;
             *guard = Some(order);
         }
 
@@ -453,4 +473,516 @@ pub fn read_correlated_audit_log(path: &Path) -> Result<Vec<CorrelatedAuditRecor
         });
     }
     Ok(records)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedCrossValidationAttestation {
+    protocol_version: String,
+    hub_id: String,
+    region_id: String,
+    subject_digest_hex: String,
+    approved: bool,
+    verdict_code: i32,
+    attested_at_unix: i64,
+    canonical_digest_hex: String,
+    signer_public_key_hex: String,
+    signature_hex: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedQuarantineOrder {
+    protocol_version: String,
+    order_id: String,
+    issuer_hub_id: String,
+    region_id: String,
+    reason: String,
+    coherence_score_e6: u64,
+    threshold_e6: u64,
+    issued_at_unix: i64,
+    expires_at_unix: i64,
+    attestations: Vec<PersistedCrossValidationAttestation>,
+    canonical_digest_hex: String,
+    signer_public_key_hex: String,
+    signature_hex: String,
+}
+
+impl From<&CrossValidationAttestation> for PersistedCrossValidationAttestation {
+    fn from(att: &CrossValidationAttestation) -> Self {
+        Self {
+            protocol_version: att.protocol_version.clone(),
+            hub_id: att.hub_id.clone(),
+            region_id: att.region_id.clone(),
+            subject_digest_hex: hex::encode(&att.subject_digest),
+            approved: att.approved,
+            verdict_code: att.verdict_code,
+            attested_at_unix: att.attested_at_unix,
+            canonical_digest_hex: hex::encode(&att.canonical_digest),
+            signer_public_key_hex: hex::encode(&att.signer_public_key),
+            signature_hex: hex::encode(&att.signature),
+        }
+    }
+}
+
+impl TryFrom<PersistedCrossValidationAttestation> for CrossValidationAttestation {
+    type Error = String;
+
+    fn try_from(att: PersistedCrossValidationAttestation) -> Result<Self, Self::Error> {
+        let decode = |field: &str, raw: &str| {
+            hex::decode(raw).map_err(|e| {
+                format!("FAIL_CLOSED: invalid hex field '{field}' in persisted attestation: {e}")
+            })
+        };
+        Ok(Self {
+            protocol_version: att.protocol_version,
+            hub_id: att.hub_id,
+            region_id: att.region_id,
+            subject_digest: decode("subject_digest_hex", &att.subject_digest_hex)?,
+            approved: att.approved,
+            verdict_code: att.verdict_code,
+            attested_at_unix: att.attested_at_unix,
+            canonical_digest: decode("canonical_digest_hex", &att.canonical_digest_hex)?,
+            signer_public_key: decode("signer_public_key_hex", &att.signer_public_key_hex)?,
+            signature: decode("signature_hex", &att.signature_hex)?,
+        })
+    }
+}
+
+impl From<&NetworkQuarantineOrder> for PersistedQuarantineOrder {
+    fn from(order: &NetworkQuarantineOrder) -> Self {
+        Self {
+            protocol_version: order.protocol_version.clone(),
+            order_id: order.order_id.clone(),
+            issuer_hub_id: order.issuer_hub_id.clone(),
+            region_id: order.region_id.clone(),
+            reason: order.reason.clone(),
+            coherence_score_e6: order.coherence_score_e6,
+            threshold_e6: order.threshold_e6,
+            issued_at_unix: order.issued_at_unix,
+            expires_at_unix: order.expires_at_unix,
+            attestations: order
+                .attestations
+                .iter()
+                .map(PersistedCrossValidationAttestation::from)
+                .collect(),
+            canonical_digest_hex: hex::encode(&order.canonical_digest),
+            signer_public_key_hex: hex::encode(&order.signer_public_key),
+            signature_hex: hex::encode(&order.signature),
+        }
+    }
+}
+
+impl TryFrom<PersistedQuarantineOrder> for NetworkQuarantineOrder {
+    type Error = String;
+
+    fn try_from(persisted: PersistedQuarantineOrder) -> Result<Self, Self::Error> {
+        let decode = |field: &str, raw: &str| {
+            hex::decode(raw).map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: invalid hex field '{field}' in persisted quarantine order: {e}"
+                )
+            })
+        };
+        let mut attestations = Vec::with_capacity(persisted.attestations.len());
+        for att in persisted.attestations {
+            attestations.push(CrossValidationAttestation::try_from(att)?);
+        }
+        Ok(Self {
+            protocol_version: persisted.protocol_version,
+            order_id: persisted.order_id,
+            issuer_hub_id: persisted.issuer_hub_id,
+            region_id: persisted.region_id,
+            reason: persisted.reason,
+            coherence_score_e6: persisted.coherence_score_e6,
+            threshold_e6: persisted.threshold_e6,
+            issued_at_unix: persisted.issued_at_unix,
+            expires_at_unix: persisted.expires_at_unix,
+            attestations,
+            canonical_digest: decode("canonical_digest_hex", &persisted.canonical_digest_hex)?,
+            signer_public_key: decode("signer_public_key_hex", &persisted.signer_public_key_hex)?,
+            signature: decode("signature_hex", &persisted.signature_hex)?,
+        })
+    }
+}
+
+/// Deriva o caminho do arquivo de estado durável adjacente ao `audit_path`.
+#[must_use]
+pub(crate) fn quarantine_state_path(audit_path: &Path) -> PathBuf {
+    let mut os = audit_path.as_os_str().to_os_string();
+    os.push(".quarantine.json");
+    PathBuf::from(os)
+}
+
+/// Persiste atomicamente a [`NetworkQuarantineOrder`] assinada em disco (write + `sync_all` + rename).
+fn persist_quarantine_order_atomic(
+    state_path: &Path,
+    order: &NetworkQuarantineOrder,
+) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+
+    let persisted = PersistedQuarantineOrder::from(order);
+    let bytes = serde_json::to_vec(&persisted).map_err(|e| {
+        format!("FAIL_CLOSED: failed to serialize NetworkQuarantineOrder for persistence: {e}")
+    })?;
+
+    let tmp_path = {
+        let mut os = state_path.as_os_str().to_os_string();
+        os.push(format!(".tmp.{}.{seq}", std::process::id()));
+        PathBuf::from(os)
+    };
+
+    let write_result = (|| -> Result<(), String> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: failed to create temp quarantine state '{}': {e}",
+                    tmp_path.display()
+                )
+            })?;
+        file.write_all(&bytes).map_err(|e| {
+            format!(
+                "FAIL_CLOSED: failed to write temp quarantine state '{}': {e}",
+                tmp_path.display()
+            )
+        })?;
+        file.sync_all().map_err(|e| {
+            format!(
+                "FAIL_CLOSED: failed to fsync temp quarantine state '{}': {e}",
+                tmp_path.display()
+            )
+        })?;
+        drop(file);
+
+        std::fs::rename(&tmp_path, state_path).map_err(|e| {
+            format!(
+                "FAIL_CLOSED: failed to atomically rename '{}' to '{}': {e}",
+                tmp_path.display(),
+                state_path.display()
+            )
+        })?;
+
+        let parent_dir = state_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Ok(dir) = File::open(parent_dir) {
+            dir.sync_all().map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: failed to fsync quarantine state dir '{}': {e}",
+                    parent_dir.display()
+                )
+            })?;
+        }
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_result
+}
+
+/// Carrega e revalida a assinatura Ed25519 da ordem de quarentena persistida em disco.
+fn load_and_verify_persisted_order(
+    state_path: &Path,
+    trusted_keys: &[VerifyingKey],
+) -> Result<Option<NetworkQuarantineOrder>, String> {
+    let exists = state_path.try_exists().map_err(|e| {
+        format!(
+            "FAIL_CLOSED: failed to inspect quarantine state file '{}': {e}",
+            state_path.display()
+        )
+    })?;
+    if !exists {
+        return Ok(None);
+    }
+
+    let raw = std::fs::read_to_string(state_path).map_err(|e| {
+        format!(
+            "FAIL_CLOSED: failed to read persisted quarantine state '{}': {e}",
+            state_path.display()
+        )
+    })?;
+    let persisted: PersistedQuarantineOrder = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "FAIL_CLOSED: corrupted persisted quarantine state '{}': {e}",
+            state_path.display()
+        )
+    })?;
+    let order = NetworkQuarantineOrder::try_from(persisted)?;
+
+    ensure_protocol_version(&order.protocol_version).map_err(|err| {
+        format!("FAIL_CLOSED: persisted quarantine order protocol invalid: {err}")
+    })?;
+    verify_quarantine_order_any_trusted(&order, trusted_keys).map_err(|err| {
+        format!("FAIL_CLOSED: persisted quarantine order signature invalid: {err}")
+    })?;
+    Ok(Some(order))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_federation_proto::{
+        sign_quarantine_order, verify_quarantine_ack, CrossValidationAttestation,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-jules-l10-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn signed_order(hub_key: &SigningKey, order_id: &str, reason: &str) -> NetworkQuarantineOrder {
+        let mut order = NetworkQuarantineOrder {
+            protocol_version: PROTOCOL_VERSION.into(),
+            order_id: order_id.into(),
+            issuer_hub_id: "hub-coord-a".into(),
+            region_id: "us-east-1".into(),
+            reason: reason.into(),
+            coherence_score_e6: 960_000,
+            threshold_e6: 850_000,
+            issued_at_unix: 1_700_000_200,
+            expires_at_unix: 1_700_003_800,
+            attestations: vec![CrossValidationAttestation {
+                protocol_version: PROTOCOL_VERSION.into(),
+                hub_id: "hub-coord-b".into(),
+                region_id: "eu-west-1".into(),
+                subject_digest: vec![0x11; 32],
+                approved: false,
+                verdict_code: 2,
+                attested_at_unix: 1_700_000_190,
+                canonical_digest: vec![0x22; 32],
+                signer_public_key: vec![0x33; 32],
+                signature: vec![0x44; 64],
+            }],
+            ..Default::default()
+        };
+        sign_quarantine_order(&mut order, hub_key);
+        order
+    }
+
+    #[test]
+    fn quarantine_order_survives_daemon_restart_fail_closed() {
+        let dir = unique_test_dir("restart-survives");
+        let audit_path = dir.join("correlated_audit.ndjson");
+        let daemon_key = SigningKey::from_bytes(&[71u8; 32]);
+        let hub_key = SigningKey::from_bytes(&[72u8; 32]);
+
+        let guard = L10QuarantineGuard::try_new(
+            "jules-daemon-restart-test".into(),
+            "us-east-1".into(),
+            daemon_key.clone(),
+            vec![hub_key.verifying_key()],
+            audit_path.clone(),
+        )
+        .unwrap();
+
+        assert!(!guard.is_quarantined());
+        guard
+            .check_dispatch_allowed("run_session", "corr-pre", &[0x01; 32])
+            .unwrap();
+
+        let order = signed_order(&hub_key, "q-restart-001", "fleet_coherence_breach");
+        let ack = guard.apply_quarantine_order(order.clone()).unwrap();
+        assert!(ack.quarantine_active);
+        assert_eq!(ack.order_id, "q-restart-001");
+        verify_quarantine_ack(&ack, &daemon_key.verifying_key()).unwrap();
+        assert!(guard.is_quarantined());
+
+        // Simula restart completo do daemon descartando a instância em memória.
+        drop(guard);
+
+        let restarted = L10QuarantineGuard::try_new(
+            "jules-daemon-restart-test".into(),
+            "us-east-1".into(),
+            daemon_key,
+            vec![hub_key.verifying_key()],
+            audit_path.clone(),
+        )
+        .expect("reabertura com ordem persistida válida deve suceder em modo quarentenado");
+
+        assert!(
+            restarted.is_quarantined(),
+            "ordem de quarentena L10 deve permanecer ativa após restart do daemon"
+        );
+        let restored = restarted
+            .active_order()
+            .expect("active_order deve ser restaurada no boot");
+        assert_eq!(restored.order_id, order.order_id);
+        assert_eq!(restored.reason, order.reason);
+        assert_eq!(restored.canonical_digest, order.canonical_digest);
+        assert_eq!(restored.signature, order.signature);
+        assert_eq!(restored.attestations.len(), 1);
+
+        let err = restarted
+            .check_dispatch_allowed("run_session", "corr-post-restart", &[0x02; 32])
+            .expect_err("despacho deve permanecer bloqueado fail-closed após restart");
+        match err {
+            L10BlockError::NetworkQuarantined { order_id, reason } => {
+                assert_eq!(order_id, "q-restart-001");
+                assert_eq!(reason, "fleet_coherence_breach");
+            }
+            other => panic!("erro inesperado após restart: {other:?}"),
+        }
+
+        let records = read_correlated_audit_log(&audit_path).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].stage, "quarantine_applied");
+        assert_eq!(records[1].stage, "run_session_rejected_quarantined");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_new_fails_closed_on_corrupted_quarantine_state_file() {
+        let dir = unique_test_dir("corrupted-state");
+        let audit_path = dir.join("correlated_audit.ndjson");
+        let daemon_key = SigningKey::from_bytes(&[73u8; 32]);
+        let hub_key = SigningKey::from_bytes(&[74u8; 32]);
+
+        let guard = L10QuarantineGuard::try_new(
+            "jules-daemon-corrupt".into(),
+            "us-east-1".into(),
+            daemon_key.clone(),
+            vec![hub_key.verifying_key()],
+            audit_path.clone(),
+        )
+        .unwrap();
+        let order = signed_order(&hub_key, "q-corrupt-001", "budget_breach");
+        guard.apply_quarantine_order(order).unwrap();
+        drop(guard);
+
+        let state_path = quarantine_state_path(&audit_path);
+        std::fs::write(&state_path, b"{corrupted-json").unwrap();
+
+        let err = L10QuarantineGuard::try_new(
+            "jules-daemon-corrupt".into(),
+            "us-east-1".into(),
+            daemon_key,
+            vec![hub_key.verifying_key()],
+            audit_path,
+        )
+        .expect_err("arquivo de estado corrompido deve falhar fechado no boot");
+        assert!(
+            err.contains("FAIL_CLOSED"),
+            "erro esperado com FAIL_CLOSED, obtido: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_new_fails_closed_when_persisted_order_untrusted_or_tampered() {
+        let dir = unique_test_dir("untrusted-state");
+        let audit_path = dir.join("correlated_audit.ndjson");
+        let daemon_key = SigningKey::from_bytes(&[75u8; 32]);
+        let hub_key = SigningKey::from_bytes(&[76u8; 32]);
+        let other_hub_key = SigningKey::from_bytes(&[77u8; 32]);
+
+        let guard = L10QuarantineGuard::try_new(
+            "jules-daemon-untrusted".into(),
+            "us-east-1".into(),
+            daemon_key.clone(),
+            vec![hub_key.verifying_key()],
+            audit_path.clone(),
+        )
+        .unwrap();
+        let order = signed_order(&hub_key, "q-trust-001", "budget_breach");
+        guard.apply_quarantine_order(order).unwrap();
+        drop(guard);
+
+        // Chave confiável diferente no boot deve rejeitar a ordem persistida fail-closed.
+        let untrusted_err = L10QuarantineGuard::try_new(
+            "jules-daemon-untrusted".into(),
+            "us-east-1".into(),
+            daemon_key.clone(),
+            vec![other_hub_key.verifying_key()],
+            audit_path.clone(),
+        )
+        .expect_err(
+            "ordem assinada por chave não presente em trusted_quarantine_keys deve falhar fechado",
+        );
+        assert!(
+            untrusted_err.contains("FAIL_CLOSED"),
+            "erro esperado com FAIL_CLOSED, obtido: {untrusted_err}"
+        );
+
+        // Adulteração do campo reason no arquivo persistido deve invalidar digest/assinatura.
+        let state_path = quarantine_state_path(&audit_path);
+        let raw = std::fs::read_to_string(&state_path).unwrap();
+        let tampered = raw.replace("budget_breach", "tampered_reason");
+        std::fs::write(&state_path, tampered).unwrap();
+
+        let tampered_err = L10QuarantineGuard::try_new(
+            "jules-daemon-untrusted".into(),
+            "us-east-1".into(),
+            daemon_key,
+            vec![hub_key.verifying_key()],
+            audit_path,
+        )
+        .expect_err("ordem adulterada em disco deve falhar fechado no boot");
+        assert!(
+            tampered_err.contains("FAIL_CLOSED"),
+            "erro esperado com FAIL_CLOSED, obtido: {tampered_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_new_fails_closed_when_audit_log_has_quarantine_applied_without_state_file() {
+        let dir = unique_test_dir("missing-state");
+        let audit_path = dir.join("correlated_audit.ndjson");
+        let daemon_key = SigningKey::from_bytes(&[78u8; 32]);
+        let hub_key = SigningKey::from_bytes(&[79u8; 32]);
+
+        let guard = L10QuarantineGuard::try_new(
+            "jules-daemon-missing".into(),
+            "us-east-1".into(),
+            daemon_key.clone(),
+            vec![hub_key.verifying_key()],
+            audit_path.clone(),
+        )
+        .unwrap();
+        let order = signed_order(&hub_key, "q-missing-001", "budget_breach");
+        guard.apply_quarantine_order(order).unwrap();
+        drop(guard);
+
+        // Remove manualmente o arquivo de estado para simular tentativa de bypass de quarentena.
+        let state_path = quarantine_state_path(&audit_path);
+        assert!(state_path.exists());
+        std::fs::remove_file(&state_path).unwrap();
+
+        let err = L10QuarantineGuard::try_new(
+            "jules-daemon-missing".into(),
+            "us-east-1".into(),
+            daemon_key,
+            vec![hub_key.verifying_key()],
+            audit_path,
+        )
+        .expect_err("log com quarantine_applied sem estado persistido deve falhar fechado");
+        assert!(
+            err.contains("FAIL_CLOSED"),
+            "erro esperado com FAIL_CLOSED, obtido: {err}"
+        );
+        assert!(
+            err.contains("quarantine_applied"),
+            "mensagem deve mencionar quarantine_applied, obtido: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

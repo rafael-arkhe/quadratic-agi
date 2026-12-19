@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -757,6 +758,11 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
     def test_verifiers_match_arkhe_chain_golden_vectors(self) -> None:
         """Valida 100% dos golden vectors de 19 campos de arkhe-chain em verifier.py e verify_proposal_receipt.py."""
         golden_candidates = [
+            REPO_ROOT
+            / ".arkhe-chain-canonical"
+            / "contracts"
+            / "golden-vectors"
+            / "agi-n1-receipt-v1.json",
             REPO_ROOT.parent
             / "arkhe-chain"
             / "contracts"
@@ -766,9 +772,17 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
         ]
         golden_path = next((p for p in golden_candidates if p.is_file()), None)
         if golden_path is None:
-            self.skipTest(
-                "Checkout irmão arkhe-chain/contracts/golden-vectors/agi-n1-receipt-v1.json indisponível"
+            require_golden = (
+                os.environ.get("CI", "").strip().lower() == "true"
+                or os.environ.get("REQUIRE_GOLDEN_VECTORS", "").strip() == "1"
             )
+            msg = (
+                "Golden vectors ausentes: esperado em .arkhe-chain-canonical/contracts/golden-vectors/agi-n1-receipt-v1.json "
+                "ou checkout irmão arkhe-chain/contracts/golden-vectors/agi-n1-receipt-v1.json"
+            )
+            if require_golden:
+                self.fail(f"Falha fail-closed (CI/REQUIRE_GOLDEN_VECTORS): {msg}")
+            self.skipTest(msg)
 
         golden_doc = json.loads(golden_path.read_text(encoding="utf-8"))
         vectors = golden_doc["vectors"]
@@ -892,10 +906,37 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             "        'evidence_refs_count': vec['evidence_refs_count'],\n"
             "        'policy_max_risk_bps': vec['policy_max_risk_bps'],\n"
             "        'policy_min_evidence_coverage_bps': vec['policy_min_evidence_coverage_bps'],\n"
+            "        'event': vec['event'],\n"
             "    })\n"
             "bundle['stage0_receipts'] = stage0\n"
             "report = verify_all_stages(bundle)\n"
-            "print(json.dumps({'passed': report.passed, 'stage0_ok': report.stage0_ok, 'errors': list(report.errors), 'copilot_loaded': 'agi_core.copilot' in sys.modules}))\n"
+            "import copy\n"
+            "bundle_no_event = copy.deepcopy(bundle)\n"
+            "bundle_no_event['stage0_receipts'][0].pop('event', None)\n"
+            "rep_no_event = verify_all_stages(bundle_no_event)\n"
+            "bundle_bad_event = copy.deepcopy(bundle)\n"
+            "bundle_bad_event['stage0_receipts'][0]['event'] = {\n"
+            "    **bundle_bad_event['stage0_receipts'][0]['event'],\n"
+            "    'topics': [\n"
+            "        bundle_bad_event['stage0_receipts'][0]['event']['topics'][0],\n"
+            "        '0x' + 'ff' * 32,\n"
+            "        bundle_bad_event['stage0_receipts'][0]['event']['topics'][2],\n"
+            "        bundle_bad_event['stage0_receipts'][0]['event']['topics'][3],\n"
+            "    ],\n"
+            "}\n"
+            "rep_bad_event = verify_all_stages(bundle_bad_event)\n"
+            "print(json.dumps({\n"
+            "    'passed': report.passed,\n"
+            "    'stage0_ok': report.stage0_ok,\n"
+            "    'errors': list(report.errors),\n"
+            "    'no_event_passed': rep_no_event.passed,\n"
+            "    'no_event_stage0_ok': rep_no_event.stage0_ok,\n"
+            "    'no_event_errors': list(rep_no_event.errors),\n"
+            "    'bad_event_passed': rep_bad_event.passed,\n"
+            "    'bad_event_stage0_ok': rep_bad_event.stage0_ok,\n"
+            "    'bad_event_errors': list(rep_bad_event.errors),\n"
+            "    'copilot_loaded': 'agi_core.copilot' in sys.modules,\n"
+            "}))\n"
         )
         proc_v = subprocess.run(
             [sys.executable, "-c", verifier_probe],
@@ -910,6 +951,19 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
         self.assertFalse(vres["copilot_loaded"])
         self.assertTrue(vres["stage0_ok"], msg=f"Erros Estágio 0: {vres['errors']}")
         self.assertTrue(vres["passed"], msg=f"Erros verificação: {vres['errors']}")
+        # Regressão fail-closed: sem assinatura ECDSA e sem evento AgiN1ReceiptSealed válido -> REJECTED_INVALID_SIGNATURE.
+        self.assertFalse(vres["no_event_passed"])
+        self.assertFalse(vres["no_event_stage0_ok"])
+        self.assertTrue(
+            any("REJECTED_INVALID_SIGNATURE" in err for err in vres["no_event_errors"]),
+            msg=f"Esperado REJECTED_INVALID_SIGNATURE sem evento selado: {vres['no_event_errors']}",
+        )
+        self.assertFalse(vres["bad_event_passed"])
+        self.assertFalse(vres["bad_event_stage0_ok"])
+        self.assertTrue(
+            any("REJECTED_INVALID_SIGNATURE" in err for err in vres["bad_event_errors"]),
+            msg=f"Esperado REJECTED_INVALID_SIGNATURE com evento adulterado: {vres['bad_event_errors']}",
+        )
 
     def test_n1_orchestrator_handoff_submits_delegated_proposal_without_final_execution(
         self,
@@ -1564,6 +1618,241 @@ def test_compute_calibration_metrics_contract_and_fail_closed() -> None:
         compute_calibration_metrics([1.2], [True])
     with pytest.raises(ValueError):
         compute_calibration_metrics([0.8], [True], n_bins=0)
+
+
+def test_stage2_rejects_nan_negative_aht_and_omitted_acal() -> None:
+    """Teste consumidor fail-closed: rejeita AHT NaN/inf/negativo/bool e omissão de episódios ACAL em verify_stage2_bundle."""
+    probe_code = """
+import copy
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path("packages/agi-n1-stages/src").resolve()))
+sys.path.insert(0, str(Path("tools/agievm_verifier/src").resolve()))
+sys.path.insert(0, str(Path("scripts").resolve()))
+
+from agi_n1_stages.verifier import (
+    STAGE2_ERR_INVALID_AHT,
+    STAGE2_ERR_MISSING_ACAL_EPISODES,
+    verify_stage2_bundle,
+)
+from verify_agi_n1_receipts import build_reference_bundle
+
+assert "agi_core.copilot" not in sys.modules
+
+base_stage2 = build_reference_bundle()["stage2_telemetry"]
+ok_errors = verify_stage2_bundle(base_stage2)
+
+cases = {}
+
+# 1. baseline_aht_seconds = NaN
+b_nan_base = copy.deepcopy(base_stage2)
+b_nan_base["records"][0]["baseline_aht_seconds"] = float("nan")
+cases["nan_baseline"] = verify_stage2_bundle(b_nan_base)
+
+# 2. assisted_aht_seconds = NaN
+b_nan_assist = copy.deepcopy(base_stage2)
+b_nan_assist["records"][0]["assisted_aht_seconds"] = float("nan")
+cases["nan_assisted"] = verify_stage2_bundle(b_nan_assist)
+
+# 3. baseline_aht_seconds = +inf
+b_inf_base = copy.deepcopy(base_stage2)
+b_inf_base["records"][0]["baseline_aht_seconds"] = float("inf")
+cases["inf_baseline"] = verify_stage2_bundle(b_inf_base)
+
+# 4. assisted_aht_seconds negativo (inflaria redução de AHT)
+b_neg_assist = copy.deepcopy(base_stage2)
+b_neg_assist["records"][0]["assisted_aht_seconds"] = -120.0
+cases["neg_assisted"] = verify_stage2_bundle(b_neg_assist)
+
+# 5. baseline_aht_seconds <= 0 e booleano
+b_zero_base = copy.deepcopy(base_stage2)
+b_zero_base["records"][0]["baseline_aht_seconds"] = 0.0
+cases["zero_baseline"] = verify_stage2_bundle(b_zero_base)
+
+b_bool_base = copy.deepcopy(base_stage2)
+b_bool_base["records"][0]["baseline_aht_seconds"] = True
+cases["bool_baseline"] = verify_stage2_bundle(b_bool_base)
+
+# 6. Omissão total de calibration_episodes e baseline_episodes (era opt-in)
+b_omitted = copy.deepcopy(base_stage2)
+b_omitted.pop("calibration_episodes", None)
+b_omitted.pop("baseline_episodes", None)
+cases["omitted_acal"] = verify_stage2_bundle(b_omitted)
+
+# 7. Listas vazias de episódios ACAL
+b_empty_acal = copy.deepcopy(base_stage2)
+b_empty_acal["calibration_episodes"] = []
+cases["empty_acal"] = verify_stage2_bundle(b_empty_acal)
+
+assert "agi_core.copilot" not in sys.modules
+print(json.dumps({
+    "ok_errors": ok_errors,
+    "cases": cases,
+    "err_invalid_aht": STAGE2_ERR_INVALID_AHT,
+    "err_missing_acal": STAGE2_ERR_MISSING_ACAL_EPISODES,
+    "copilot_loaded": "agi_core.copilot" in sys.modules,
+}))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    res = json.loads(proc.stdout)
+    assert res["copilot_loaded"] is False
+    assert res["ok_errors"] == [], (
+        f"Bundle de referência Stage 2 deveria passar: {res['ok_errors']}"
+    )
+
+    err_aht = res["err_invalid_aht"]
+    err_acal = res["err_missing_acal"]
+    for key in (
+        "nan_baseline",
+        "nan_assisted",
+        "inf_baseline",
+        "neg_assisted",
+        "zero_baseline",
+        "bool_baseline",
+    ):
+        errs = res["cases"][key]
+        assert errs, f"Caso {key} deveria falhar em modo fail-closed"
+        assert any(err_aht in e for e in errs), f"Caso {key} sem {err_aht}: {errs}"
+
+    for key in ("omitted_acal", "empty_acal"):
+        errs = res["cases"][key]
+        assert errs, f"Caso {key} deveria falhar sem episódios ACAL obrigatórios"
+        assert any(err_acal in e for e in errs), f"Caso {key} sem {err_acal}: {errs}"
+
+
+def test_stage2_calibration_rejects_duplicate_dummy_receipts_and_zero_correlation() -> None:
+    """Teste consumidor fail-closed: rejeita receipt_hash dummy/zero/duplicado, desbalanceamento e correlação nula."""
+    probe_code = """
+import copy
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path("packages/agi-n1-stages/src").resolve()))
+sys.path.insert(0, str(Path("tools/agievm_verifier/src").resolve()))
+sys.path.insert(0, str(Path("scripts").resolve()))
+
+from agi_n1_stages.verifier import (
+    STAGE2_ERR_DUPLICATE_RECEIPT_HASH,
+    STAGE2_ERR_INVALID_RECEIPT_HASH,
+    STAGE2_ERR_NON_POSITIVE_CORRELATION,
+    STAGE2_ERR_SAMPLE_IMBALANCE,
+    verify_stage2_bundle,
+    verify_stage2_calibration_report,
+)
+from verify_agi_n1_receipts import build_reference_bundle
+
+assert "agi_core.copilot" not in sys.modules
+
+base_stage2 = build_reference_bundle()["stage2_telemetry"]
+
+# 1. receipt_hash="dummy" rejeitado
+b_dummy = copy.deepcopy(base_stage2)
+b_dummy["calibration_episodes"][0]["receipt_hash"] = "dummy"
+dummy_errors = verify_stage2_bundle(b_dummy)
+
+# 2. receipt_hash todo-zero rejeitado
+b_zero = copy.deepcopy(base_stage2)
+b_zero["calibration_episodes"][0]["receipt_hash"] = "0x" + "00" * 32
+zero_errors = verify_stage2_bundle(b_zero)
+
+# 3. receipt_hash duplicado (inclusive variando prefixo 0x e maiúsculas)
+b_dup = copy.deepcopy(base_stage2)
+orig_hash = b_dup["calibration_episodes"][0]["receipt_hash"]
+b_dup["calibration_episodes"][1]["receipt_hash"] = orig_hash[2:].upper()
+dup_errors = verify_stage2_bundle(b_dup)
+
+# 4. Desbalanceamento de amostras entre adaptativo e baseline (40 vs 10 -> razão 4.0 > 2.0)
+b_imbal = copy.deepcopy(base_stage2)
+first_seed = b_imbal["baseline_episodes"][0]["seed"]
+kept_base = []
+seed_kept = 0
+for ep in b_imbal["baseline_episodes"]:
+    if ep["seed"] == first_seed:
+        if seed_kept < 10:
+            kept_base.append(ep)
+            seed_kept += 1
+    else:
+        kept_base.append(ep)
+b_imbal["baseline_episodes"] = kept_base
+imbal_errors = verify_stage2_bundle(b_imbal)
+
+# 5. Correlação erro-incerteza == 0.0 (confiança constante 0.90 com 90% de acerto -> ECE=0, Brier=0.09)
+const_adapt = []
+const_base = []
+for seed in (101, 202, 303, 404, 505):
+    for i in range(20):
+        h_a = "0x" + hashlib.sha256(f"const-adapt-{seed}-{i}".encode()).hexdigest()
+        h_b = "0x" + hashlib.sha256(f"const-base-{seed}-{i}".encode()).hexdigest()
+        const_adapt.append({
+            "seed": seed,
+            "predicted_confidence": 0.90,
+            "observed_correct": i < 18,
+            "receipt_hash": h_a,
+        })
+        const_base.append({
+            "seed": seed,
+            "predicted_confidence": 0.90,
+            "observed_correct": i < 10,
+            "receipt_hash": h_b,
+        })
+verdict_zero_corr = verify_stage2_calibration_report(const_adapt, const_base)
+b_zero_corr = copy.deepcopy(base_stage2)
+b_zero_corr["calibration_episodes"] = const_adapt
+b_zero_corr["baseline_episodes"] = const_base
+zero_corr_bundle_errors = verify_stage2_bundle(b_zero_corr)
+
+assert "agi_core.copilot" not in sys.modules
+print(json.dumps({
+    "dummy_errors": dummy_errors,
+    "zero_errors": zero_errors,
+    "dup_errors": dup_errors,
+    "imbal_errors": imbal_errors,
+    "zero_corr_passed": verdict_zero_corr.passed,
+    "zero_corr_value": verdict_zero_corr.error_uncertainty_correlation,
+    "zero_corr_errors": list(verdict_zero_corr.errors),
+    "zero_corr_bundle_errors": zero_corr_bundle_errors,
+    "codes": {
+        "invalid_rh": STAGE2_ERR_INVALID_RECEIPT_HASH,
+        "dup_rh": STAGE2_ERR_DUPLICATE_RECEIPT_HASH,
+        "imbal": STAGE2_ERR_SAMPLE_IMBALANCE,
+        "non_pos_corr": STAGE2_ERR_NON_POSITIVE_CORRELATION,
+    },
+    "copilot_loaded": "agi_core.copilot" in sys.modules,
+}))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    res = json.loads(proc.stdout)
+    assert res["copilot_loaded"] is False
+    codes = res["codes"]
+
+    assert any(codes["invalid_rh"] in e for e in res["dummy_errors"]), res["dummy_errors"]
+    assert any(codes["invalid_rh"] in e for e in res["zero_errors"]), res["zero_errors"]
+    assert any(codes["dup_rh"] in e for e in res["dup_errors"]), res["dup_errors"]
+    assert any(codes["imbal"] in e for e in res["imbal_errors"]), res["imbal_errors"]
+    assert res["zero_corr_passed"] is False
+    assert res["zero_corr_value"] == 0.0
+    assert any(codes["non_pos_corr"] in e for e in res["zero_corr_errors"]), res["zero_corr_errors"]
+    assert any(codes["non_pos_corr"] in e for e in res["zero_corr_bundle_errors"]), res[
+        "zero_corr_bundle_errors"
+    ]
 
 
 if __name__ == "__main__":

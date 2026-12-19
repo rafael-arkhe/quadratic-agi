@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      ARKHE_CHAIN_PINNED_REV: "b3e91cf5e5d3b0a055f4235c9f2e26f21af0c120"
+      ARKHE_CHAIN_PINNED_REV: "77f08883b27189381ad7696180af407afbfd83e8"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,6 +92,8 @@ jobs:
     name: Python (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      ARKHE_CHAIN_PINNED_REV: "b3e91cf5e5d3b0a055f4235c9f2e26f21af0c120"
     strategy:
       fail-fast: false
       matrix:
@@ -111,6 +113,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - name: Checkout pinned arkhe-chain AGI-N1 golden vectors
+        if: matrix.name == 'agi-n1-stages'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe-chain
+          ref: ${{ env.ARKHE_CHAIN_PINNED_REV }}
+          path: .arkhe-chain-canonical
+          sparse-checkout: |
+            contracts/golden-vectors/agi-n1-receipt-v1.json
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -179,7 +191,7 @@ jobs:
       - name: Install arkhe-juno-relayer and pytest
         run: |
           python -m pip install --no-cache-dir pytest pyyaml
-          python -m pip install --no-cache-dir -e packages/arkhe-juno-relayer -e packages/agi-core
+          python -m pip install --no-cache-dir -e packages/arkhe-juno-relayer -e packages/agi-core -e packages/agi-n1-stages
 
       - name: Verify pytest test collection across tests/
         run: PYTHONPATH=. pytest --collect-only tests/
@@ -195,7 +207,7 @@ jobs:
     permissions:
       contents: read
     env:
-      ARKHE_CHAIN_CONTRACTS_REV: "b3e91cf5e5d3b0a055f4235c9f2e26f21af0c120"
+      ARKHE_CHAIN_CONTRACTS_REV: "77f08883b27189381ad7696180af407afbfd83e8"
       FOUNDRY_VERSION: "v1.10.1"
       FOUNDRY_SHA256: "577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc"
       ARKHE_CHAIN_DIR: "${{ github.workspace }}/.arkhe-chain-contracts"
@@ -229,7 +241,10 @@ jobs:
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.10"
           enable-cache: true
@@ -237,7 +252,7 @@ jobs:
       - name: Verify deterministic uv.lock
         run: uv lock --check
       - name: Sync locked workspace environment via uv.lock
-        run: uv sync --frozen --all-packages --extra dev
+        run: uv sync --frozen --no-install-project --package agi-core --package agi-n1-stages --extra dev
       - name: Run real Anvil integration tests without silent skips
         run: |
           set -euo pipefail

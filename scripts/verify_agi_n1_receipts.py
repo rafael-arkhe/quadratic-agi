@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
 from pathlib import Path
 from typing import Any
@@ -140,6 +141,61 @@ def _make_signed_human_decision(
     }
 
 
+def _build_reference_stage2_acal_episodes() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Constrói episódios ACAL determinísticos de 5 seeds (adaptativo vs baseline) sem importar copilot."""
+    seeds = (101, 202, 303, 404, 505)
+    bucket_specs = (
+        ("ASSISTED_FAST_TRACK", False, 126.0, 0.05),
+        ("GUIDED_DRAFT", False, 168.0, 0.14),
+        ("VERIFICATION_REQUIRED", False, 204.0, 0.28),
+        ("HUMAN_ESCALATION", True, 270.0, 0.48),
+    )
+    calibration_episodes: list[dict[str, Any]] = []
+    baseline_episodes: list[dict[str, Any]] = []
+
+    for seed in seeds:
+        rng_adapt = random.Random(seed)
+        rng_base = random.Random(seed + 10_000)
+        for idx in range(40):
+            mode, escalated, assisted_aht, true_err = bucket_specs[idx % len(bucket_specs)]
+            adapt_conf = round(1.0 - true_err, 4)
+            adapt_ok = rng_adapt.random() >= true_err
+            calibration_episodes.append(
+                {
+                    "seed": seed,
+                    "ticket_id": f"REF-S{seed}-{idx + 1:03d}",
+                    "cohort": "adaptive",
+                    "mode": mode,
+                    "predicted_confidence": adapt_conf,
+                    "observed_correct": adapt_ok,
+                    "escalated": escalated,
+                    "baseline_aht_seconds": 300.0,
+                    "assisted_aht_seconds": assisted_aht,
+                    "receipt_hash": _h(f"stage2-cal-adapt-{seed}-{idx}"),
+                }
+            )
+
+            base_err = min(0.85, true_err + 0.22)
+            base_conf = 0.62 if escalated else 0.86
+            base_ok = rng_base.random() >= base_err
+            baseline_episodes.append(
+                {
+                    "seed": seed,
+                    "ticket_id": f"REF-S{seed}-{idx + 1:03d}",
+                    "cohort": "reactive_baseline",
+                    "mode": "HUMAN_ESCALATION" if escalated else "GUIDED_DRAFT",
+                    "predicted_confidence": base_conf,
+                    "observed_correct": base_ok,
+                    "escalated": escalated,
+                    "baseline_aht_seconds": 300.0,
+                    "assisted_aht_seconds": 270.0 if escalated else 210.0,
+                    "receipt_hash": _h(f"stage2-cal-base-{seed}-{idx}"),
+                }
+            )
+
+    return calibration_episodes, baseline_episodes
+
+
 def build_reference_bundle() -> dict[str, Any]:
     """Constrói um pacote canônico de recibos (19 campos, Keccak-256, ECDSA e MMR real) sem importar `agi_core.copilot`."""
     assert "agi_core.copilot" not in sys.modules
@@ -171,6 +227,8 @@ def build_reference_bundle() -> dict[str, Any]:
                 "receipt_hash": _h(f"stage2-rec-{idx}"),
             }
         )
+
+    calibration_episodes, baseline_episodes = _build_reference_stage2_acal_episodes()
 
     return {
         "stage0_receipts": [
@@ -250,7 +308,11 @@ def build_reference_bundle() -> dict[str, Any]:
                 ),
             },
         ],
-        "stage2_telemetry": {"records": stage2_records},
+        "stage2_telemetry": {
+            "records": stage2_records,
+            "calibration_episodes": calibration_episodes,
+            "baseline_episodes": baseline_episodes,
+        },
         "stage3_governance": {
             "safety_cases": [
                 {

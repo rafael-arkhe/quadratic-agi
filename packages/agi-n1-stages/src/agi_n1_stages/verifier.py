@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -35,8 +36,10 @@ from agi_core.receipt_kernel import (  # noqa: E402
     SCHEME_ECDSA_SECP256K1,
     ZERO_ADDRESS,
     ZERO_BYTES32,
+    AgiN1ReceiptSealed,
     compute_human_decision_digest,  # noqa: F401
     compute_mmr_root,
+    decode_agi_n1_receipt_sealed_log,
     ecrecover_secp256k1,
     keccak256,  # noqa: F401
     keccak256_hex,  # noqa: F401
@@ -90,6 +93,18 @@ VALID_MODES: frozenset[str] = frozenset(
 SCHEME_ECDSA_SECP256K1_LABEL: str = "ECDSA_SECP256K1"
 SCHEME_ECDSA_SECP256K1_HASH: str = SCHEME_ECDSA_SECP256K1
 
+# Contrato de limiares e códigos de erro fail-closed do Estágio 2 e auditoria ACAL.
+MIN_ERROR_UNCERTAINTY_CORRELATION: float = 0.0
+MAX_SAMPLE_RATIO_IMBALANCE: float = 2.0
+RECEIPT_HASH_HEX64_RE: re.Pattern[str] = re.compile(r"^(?:0x)?[0-9a-fA-F]{64}$")
+
+STAGE2_ERR_INVALID_AHT: str = "STAGE2_INVALID_AHT"
+STAGE2_ERR_MISSING_ACAL_EPISODES: str = "STAGE2_MISSING_ACAL_EPISODES"
+STAGE2_ERR_INVALID_RECEIPT_HASH: str = "STAGE2_INVALID_RECEIPT_HASH"
+STAGE2_ERR_DUPLICATE_RECEIPT_HASH: str = "STAGE2_DUPLICATE_RECEIPT_HASH"
+STAGE2_ERR_SAMPLE_IMBALANCE: str = "STAGE2_SAMPLE_IMBALANCE"
+STAGE2_ERR_NON_POSITIVE_CORRELATION: str = "STAGE2_NON_POSITIVE_CORRELATION"
+
 
 def verify_ecdsa_secp256k1(
     digest_hex: str,
@@ -142,7 +157,20 @@ def assert_copilot_not_loaded() -> None:
     )
 
 
-def _verify_stage0_signature(receipt: dict[str, Any]) -> bool:
+_OFFCHAIN_STAGE0_SIG_FIELDS: tuple[str, ...] = (
+    "signing_digest",
+    "signature",
+    "signer",
+    "pubkey",
+)
+
+
+def _has_offchain_stage0_signature_fields(receipt: Mapping[str, Any]) -> bool:
+    """Indica se o recibo declara metadados de assinatura ECDSA off-chain."""
+    return any(receipt.get(field) is not None for field in _OFFCHAIN_STAGE0_SIG_FIELDS)
+
+
+def _verify_stage0_signature(receipt: Mapping[str, Any]) -> bool:
     """Verifica criptograficamente a assinatura ECDSA secp256k1 low-s do recibo do Estágio 0."""
     signing_digest = receipt.get("signing_digest")
     signature = receipt.get("signature")
@@ -158,6 +186,60 @@ def _verify_stage0_signature(receipt: dict[str, Any]) -> bool:
     )
 
 
+def verify_stage0_sealed_event(receipt: Mapping[str, Any]) -> bool:
+    """Valida a paridade fail-closed do log `AgiN1ReceiptSealed` contra o recibo de 19 campos."""
+    assert_copilot_not_loaded()
+    event = receipt.get("event")
+    if not isinstance(event, Mapping):
+        return False
+    try:
+        decoded = decode_agi_n1_receipt_sealed_log(event)
+        sealed = AgiN1ReceiptSealed.from_mapping(receipt)
+        expected_receipt_hash = rederive_receipt_hash(sealed)
+        raw_hash = receipt.get("receipt_hash")
+        if raw_hash is not None:
+            declared_hash = normalize_bytes32(str(raw_hash), "receipt_hash")
+            if declared_hash != expected_receipt_hash:
+                return False
+        event_address = event.get("address")
+        if event_address is not None:
+            if normalize_address(str(event_address), "event.address") != sealed.gate_address:
+                return False
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError):
+        return False
+
+    expected_pairs = (
+        ("receipt_hash", expected_receipt_hash),
+        ("proposal_hash", sealed.proposal_hash),
+        ("decision_code", sealed.decision_code),
+        ("model_id", sealed.model_id),
+        ("model_name", sealed.model_name),
+        ("model_version", sealed.model_version),
+        ("policy_id", sealed.policy_id),
+        ("policy_version", sealed.policy_version),
+        ("evidence_coverage", sealed.evidence_coverage),
+        ("risk_score", sealed.risk_score),
+        ("safety_reason_code", sealed.safety_reason_code),
+        ("safety_veto_hash", sealed.safety_veto_hash),
+        ("consent_scope", sealed.consent_scope),
+        ("pii_commitment", sealed.pii_commitment),
+        ("regulatory_trail_hash", sealed.regulatory_trail_hash),
+        ("pinned_model_id", sealed.pinned_model_id),
+    )
+    return all(decoded.get(field) == expected for field, expected in expected_pairs)
+
+
+def _verify_stage0_authenticity(receipt: Mapping[str, Any]) -> bool:
+    """Valida autenticidade do recibo de Estágio 0 via assinatura ECDSA off-chain ou evento selado on-chain."""
+    if _has_offchain_stage0_signature_fields(receipt):
+        if not _verify_stage0_signature(receipt):
+            return False
+        if receipt.get("event") is not None:
+            return verify_stage0_sealed_event(receipt)
+        return True
+    return verify_stage0_sealed_event(receipt)
+
+
 def derive_stage0_receipt_hash(receipt: dict[str, Any]) -> str:
     """Re-deriva o `receiptHash` canônico de 19 campos conforme `AgiN1GateFacade._finalize`."""
     assert_copilot_not_loaded()
@@ -170,7 +252,7 @@ def _derive_stage0_decision(receipt: dict[str, Any]) -> str:
         return "REJECTED_INDETERMINATE"
     if receipt.get("signature_valid") is not True:
         return "REJECTED_INVALID_SIGNATURE"
-    if not _verify_stage0_signature(receipt):
+    if not _verify_stage0_authenticity(receipt):
         return "REJECTED_INVALID_SIGNATURE"
     return derive_stage0_decision_fail_closed(receipt)
 
@@ -274,8 +356,8 @@ def _normalize_calibration_episode(
     *,
     cohort_label: str,
     index: int,
-) -> tuple[int, float, float]:
-    """Extrai e valida `(seed, predicted_confidence, observed_y)` em modo estritamente fail-closed."""
+) -> tuple[int, float, float, str]:
+    """Extrai e valida `(seed, predicted_confidence, observed_y, receipt_hash)` em modo estritamente fail-closed."""
     data: Mapping[str, Any] = raw.to_dict() if isinstance(raw, CalibrationEpisodeRecord) else raw
     if not isinstance(data, Mapping):
         raise ValueError(f"{cohort_label}[{index}]: episódio inválido (esperado mapeamento)")
@@ -305,9 +387,24 @@ def _normalize_calibration_episode(
 
     receipt_hash = data.get("receipt_hash")
     if not isinstance(receipt_hash, str) or not receipt_hash.strip():
-        raise ValueError(f"{cohort_label}[{index}]: campo 'receipt_hash' obrigatório ausente")
+        raise ValueError(
+            f"[{STAGE2_ERR_INVALID_RECEIPT_HASH}] {cohort_label}[{index}]: "
+            "campo 'receipt_hash' obrigatório ausente"
+        )
+    raw_rh = receipt_hash.strip()
+    if not RECEIPT_HASH_HEX64_RE.fullmatch(raw_rh):
+        raise ValueError(
+            f"[{STAGE2_ERR_INVALID_RECEIPT_HASH}] {cohort_label}[{index}]: "
+            f"receipt_hash fora do formato SHA-256 (64 hex): {raw_rh!r}"
+        )
+    canonical_rh = raw_rh[2:].lower() if raw_rh.lower().startswith("0x") else raw_rh.lower()
+    if canonical_rh == "0" * 64:
+        raise ValueError(
+            f"[{STAGE2_ERR_INVALID_RECEIPT_HASH}] {cohort_label}[{index}]: "
+            "receipt_hash todo-zero é inválido"
+        )
 
-    return seed, conf_f, 1.0 if observed else 0.0
+    return seed, conf_f, 1.0 if observed else 0.0, canonical_rh
 
 
 def _compute_ece_and_brier(
@@ -427,21 +524,39 @@ def verify_stage2_calibration_report(
 
     adaptive_by_seed: dict[int, list[tuple[float, float]]] = {}
     baseline_by_seed: dict[int, list[tuple[float, float]]] = {}
+    seen_adaptive_hashes: set[str] = set()
+    seen_baseline_hashes: set[str] = set()
     parse_errors: list[str] = []
 
     for idx, ep in enumerate(episodes):
         try:
-            seed, conf, y = _normalize_calibration_episode(ep, cohort_label="episodes", index=idx)
-            adaptive_by_seed.setdefault(seed, []).append((conf, y))
+            seed, conf, y, receipt_hash = _normalize_calibration_episode(
+                ep, cohort_label="episodes", index=idx
+            )
+            if receipt_hash in seen_adaptive_hashes:
+                parse_errors.append(
+                    f"Estágio 2 (ACAL) [{STAGE2_ERR_DUPLICATE_RECEIPT_HASH}]: "
+                    f"episodes[{idx}] reutilizou receipt_hash duplicado (0x{receipt_hash})"
+                )
+            else:
+                seen_adaptive_hashes.add(receipt_hash)
+                adaptive_by_seed.setdefault(seed, []).append((conf, y))
         except ValueError as exc:
             parse_errors.append(f"Estágio 2 (ACAL): {exc}")
 
     for idx, ep in enumerate(baseline_episodes):
         try:
-            seed, conf, y = _normalize_calibration_episode(
+            seed, conf, y, receipt_hash = _normalize_calibration_episode(
                 ep, cohort_label="baseline_episodes", index=idx
             )
-            baseline_by_seed.setdefault(seed, []).append((conf, y))
+            if receipt_hash in seen_baseline_hashes:
+                parse_errors.append(
+                    f"Estágio 2 (ACAL) [{STAGE2_ERR_DUPLICATE_RECEIPT_HASH}]: "
+                    f"baseline_episodes[{idx}] reutilizou receipt_hash duplicado (0x{receipt_hash})"
+                )
+            else:
+                seen_baseline_hashes.add(receipt_hash)
+                baseline_by_seed.setdefault(seed, []).append((conf, y))
         except ValueError as exc:
             parse_errors.append(f"Estágio 2 (ACAL): {exc}")
 
@@ -461,22 +576,41 @@ def verify_stage2_calibration_report(
     matched_adaptive: list[tuple[float, float]] = []
     matched_baseline: list[tuple[float, float]] = []
     per_seed_deltas: dict[int, float] = {}
+    errors: list[str] = []
 
     for seed in matched_seeds:
         adapt_samples = adaptive_by_seed[seed]
         base_samples = baseline_by_seed[seed]
+        seed_ratio = max(len(adapt_samples), len(base_samples)) / min(
+            len(adapt_samples), len(base_samples)
+        )
+        if seed_ratio > MAX_SAMPLE_RATIO_IMBALANCE:
+            errors.append(
+                f"Estágio 2 (ACAL) [{STAGE2_ERR_SAMPLE_IMBALANCE}]: desbalanceamento de amostras "
+                f"na seed {seed} (adaptativo={len(adapt_samples)}, baseline={len(base_samples)}, "
+                f"razão={seed_ratio:.2f} > {MAX_SAMPLE_RATIO_IMBALANCE:.2f})"
+            )
         matched_adaptive.extend(adapt_samples)
         matched_baseline.extend(base_samples)
         _, adapt_brier_s = _compute_ece_and_brier(adapt_samples, num_bins)
         _, base_brier_s = _compute_ece_and_brier(base_samples, num_bins)
         per_seed_deltas[seed] = round(base_brier_s - adapt_brier_s, 6)
 
+    total_ratio = max(len(matched_adaptive), len(matched_baseline)) / min(
+        len(matched_adaptive), len(matched_baseline)
+    )
+    if total_ratio > MAX_SAMPLE_RATIO_IMBALANCE:
+        errors.append(
+            f"Estágio 2 (ACAL) [{STAGE2_ERR_SAMPLE_IMBALANCE}]: desbalanceamento agregado de "
+            f"amostras (adaptativo={len(matched_adaptive)}, baseline={len(matched_baseline)}, "
+            f"razão={total_ratio:.2f} > {MAX_SAMPLE_RATIO_IMBALANCE:.2f})"
+        )
+
     ece, brier_score = _compute_ece_and_brier(matched_adaptive, num_bins)
     baseline_ece, baseline_brier_score = _compute_ece_and_brier(matched_baseline, num_bins)
     reactive_delta = round(baseline_brier_score - brier_score, 6)
     err_unc_corr = _compute_error_uncertainty_correlation(matched_adaptive)
 
-    errors: list[str] = []
     if ece > max_ece:
         errors.append(
             f"Estágio 2 (ACAL): ECE re-derivado acima do teto "
@@ -491,6 +625,12 @@ def verify_stage2_calibration_report(
         errors.append(
             f"Estágio 2 (ACAL): ganho contra baseline reativo insuficiente "
             f"(reactive_delta={reactive_delta:.6f} < min_delta={min_delta:.6f})"
+        )
+    if not math.isfinite(err_unc_corr) or err_unc_corr <= MIN_ERROR_UNCERTAINTY_CORRELATION:
+        errors.append(
+            f"Estágio 2 (ACAL) [{STAGE2_ERR_NON_POSITIVE_CORRELATION}]: correlação erro-incerteza "
+            f"deve ser estritamente positiva "
+            f"(obtida={err_unc_corr:.6f} <= {MIN_ERROR_UNCERTAINTY_CORRELATION:.6f})"
         )
 
     non_positive_seeds = [s for s, d in per_seed_deltas.items() if d <= 0.0]
@@ -529,8 +669,31 @@ def verify_stage2_calibration_report(
     )
 
 
+def _validate_stage2_aht(raw: Any, *, allow_zero: bool) -> float | None:
+    """Valida AHT numérico finito em modo fail-closed (rejeita bool, NaN, inf e negativos)."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    if not math.isfinite(val):
+        return None
+    if allow_zero:
+        return val if val >= 0.0 else None
+    return val if val > 0.0 else None
+
+
+def verify_stage2_bundle(stage2_bundle: Mapping[str, Any]) -> list[str]:
+    """Re-deriva modos adaptativos, taxa de escalonamento (15%–30%), redução de AHT (>= 30%) e calibração ACAL."""
+    assert_copilot_not_loaded()
+    if not isinstance(stage2_bundle, Mapping):
+        return ["Estágio 2: bundle inválido (esperado mapeamento)"]
+    return _verify_stage2_bundle(dict(stage2_bundle))
+
+
 def _verify_stage2_bundle(stage2_bundle: dict[str, Any]) -> list[str]:
-    """Re-deriva modos adaptativos, taxa de escalonamento (15%–30%) e redução de AHT (>= 30%)."""
+    """Re-deriva modos adaptativos, taxa de escalonamento (15%–30%), redução de AHT (>= 30%) e ACAL obrigatório."""
+    if not isinstance(stage2_bundle, Mapping):
+        return ["Estágio 2: bundle inválido (esperado mapeamento)"]
+
     errors: list[str] = []
     records = stage2_bundle.get("records", [])
     if not isinstance(records, list) or not records:
@@ -540,8 +703,13 @@ def _verify_stage2_bundle(stage2_bundle: dict[str, Any]) -> list[str]:
     escalated = 0
     total_baseline = 0.0
     total_assisted = 0.0
+    aht_valid = True
 
     for idx, rec in enumerate(records):
+        if not isinstance(rec, Mapping):
+            errors.append(f"Estágio 2: registro #{idx} inválido (esperado mapeamento)")
+            aht_valid = False
+            continue
         mode = str(rec.get("mode", ""))
         if mode not in VALID_MODES:
             errors.append(f"Estágio 2: registro #{idx} com modo desconhecido {mode!r}")
@@ -552,8 +720,28 @@ def _verify_stage2_bundle(stage2_bundle: dict[str, Any]) -> list[str]:
             )
         if rec.get("escalated"):
             escalated += 1
-        total_baseline += float(rec.get("baseline_aht_seconds", 0.0))
-        total_assisted += float(rec.get("assisted_aht_seconds", 0.0))
+
+        raw_baseline = rec.get("baseline_aht_seconds")
+        baseline_val = _validate_stage2_aht(raw_baseline, allow_zero=False)
+        if baseline_val is None:
+            errors.append(
+                f"Estágio 2 [{STAGE2_ERR_INVALID_AHT}]: registro #{idx} com "
+                f"baseline_aht_seconds inválido/não-finito/não-positivo ({raw_baseline!r})"
+            )
+            aht_valid = False
+        else:
+            total_baseline += baseline_val
+
+        raw_assisted = rec.get("assisted_aht_seconds")
+        assisted_val = _validate_stage2_aht(raw_assisted, allow_zero=True)
+        if assisted_val is None:
+            errors.append(
+                f"Estágio 2 [{STAGE2_ERR_INVALID_AHT}]: registro #{idx} com "
+                f"assisted_aht_seconds inválido/não-finito/negativo ({raw_assisted!r})"
+            )
+            aht_valid = False
+        else:
+            total_assisted += assisted_val
 
     if seen_modes != VALID_MODES:
         errors.append(
@@ -564,24 +752,37 @@ def _verify_stage2_bundle(stage2_bundle: dict[str, Any]) -> list[str]:
     if not (MIN_ESCALATION_RATE_PCT <= esc_pct <= MAX_ESCALATION_RATE_PCT):
         errors.append(f"Estágio 2: taxa de escalonamento fora da faixa 15%-30%: {esc_pct}%")
 
-    if total_baseline <= 0:
-        errors.append("Estágio 2: baseline AHT inválido")
-    else:
-        aht_red = round(((total_baseline - total_assisted) / total_baseline) * 100.0, 2)
-        if aht_red < MIN_AHT_REDUCTION_PCT:
-            errors.append(f"Estágio 2: redução de AHT abaixo de 30%: {aht_red}%")
-
-    if "calibration_episodes" in stage2_bundle or "baseline_episodes" in stage2_bundle:
-        cal_eps = stage2_bundle.get("calibration_episodes")
-        base_eps = stage2_bundle.get("baseline_episodes")
-        if not isinstance(cal_eps, list) or not isinstance(base_eps, list):
+    if aht_valid:
+        if (
+            not math.isfinite(total_baseline)
+            or total_baseline <= 0.0
+            or not math.isfinite(total_assisted)
+            or total_assisted < 0.0
+        ):
             errors.append(
-                "Estágio 2 (ACAL): calibration_episodes e baseline_episodes devem ser listas"
+                f"Estágio 2 [{STAGE2_ERR_INVALID_AHT}]: totais de AHT não-finitos ou inválidos"
             )
         else:
-            verdict = verify_stage2_calibration_report(cal_eps, base_eps)
-            if not verdict.passed:
-                errors.extend(verdict.errors)
+            aht_red = round(((total_baseline - total_assisted) / total_baseline) * 100.0, 2)
+            if not math.isfinite(aht_red) or aht_red < MIN_AHT_REDUCTION_PCT:
+                errors.append(f"Estágio 2: redução de AHT abaixo de 30%: {aht_red}%")
+
+    cal_eps = stage2_bundle.get("calibration_episodes")
+    base_eps = stage2_bundle.get("baseline_episodes")
+    if (
+        not isinstance(cal_eps, list)
+        or not isinstance(base_eps, list)
+        or not cal_eps
+        or not base_eps
+    ):
+        errors.append(
+            f"Estágio 2 (ACAL) [{STAGE2_ERR_MISSING_ACAL_EPISODES}]: "
+            "calibration_episodes e baseline_episodes são obrigatórios e devem ser listas não vazias"
+        )
+    else:
+        verdict = verify_stage2_calibration_report(cal_eps, base_eps)
+        if not verdict.passed:
+            errors.extend(verdict.errors)
 
     return errors
 
@@ -688,9 +889,9 @@ def verify_all_stages(
                     stage0_errors.append(
                         f"Estágio 0: recibo #{idx} sem campo explícito signature_valid (fail-closed)"
                     )
-                elif rec.get("signature_valid") is True and not _verify_stage0_signature(rec):
+                elif rec.get("signature_valid") is True and not _verify_stage0_authenticity(rec):
                     stage0_errors.append(
-                        f"Estágio 0: recibo #{idx} com assinatura criptográfica ausente ou inválida"
+                        f"Estágio 0: recibo #{idx} com assinatura criptográfica ou evento selado ausente/inválido"
                     )
 
             declared_raw = str(rec.get("decision_code", ""))
@@ -722,7 +923,7 @@ def verify_all_stages(
     stage1_errors = _verify_stage1_mmr(bundle.get("stage1_episodes", []))
 
     # Estágio 2
-    stage2_errors = _verify_stage2_bundle(bundle.get("stage2_telemetry", {}))
+    stage2_errors = verify_stage2_bundle(bundle.get("stage2_telemetry", {}))
 
     # Estágio 3
     stage3_errors = _verify_stage3_bundle(bundle.get("stage3_governance", {}))
