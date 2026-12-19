@@ -4009,18 +4009,8 @@ mod tests {
             build_shadow_evaluator_from_config, DeterministicEffectSimulator,
             InProcessShadowBackend, ShadowBackendCliConfig,
         };
-        use arkhe_jules_core::{
-            approval_signing_payload, ApprovalSubmission, OperationIntent, RiskTier,
-        };
-        use arkhe_jules_kernel::{
-            default_model_weights_hash, SignerRole, TrustRootKeyEntry, TrustRootManifest,
-        };
-        use arkhe_jules_safety_sidecar::{
-            PinnedSemanticClassifier, SafetyEpochLease, SafetyEpochLeaseVerifier,
-            SafetyPlaneSidecar, SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS,
-            SAFETY_EPOCH_LEASE_VERSION,
-        };
-        use ed25519_dalek::{Signer, SigningKey};
+        use arkhe_jules_core::ApprovalSubmission;
+        use arkhe_jules_kernel::approval_signing_payload;
 
         let tmp_dir = std::env::temp_dir().join(format!(
             "arkhe-jules-shadow-seam-{}",
@@ -4072,6 +4062,7 @@ mod tests {
             60,
             verifier,
         );
+        let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(InProcessSidecarPlane { sidecar });
 
         let manifest = TrustRootManifest::sign(
             1,
@@ -4107,20 +4098,22 @@ mod tests {
         let prompt = "corrigir bug determinístico no runtime";
 
         let sign_approval = |idem: &str| {
-            let mut params = std::collections::BTreeMap::new();
-            params.insert("repo".into(), serde_json::Value::String(repo.into()));
-            params.insert("branch".into(), serde_json::Value::String(branch.into()));
-            params.insert("prompt".into(), serde_json::Value::String(prompt.into()));
-            params.insert(
-                "idempotency_key".into(),
-                serde_json::Value::String(idem.into()),
+            let envelope = wrap_untrusted_prompt(prompt);
+            let parameters = canonical_framed_session_parameters(
+                repo,
+                branch,
+                &envelope.framed_prompt,
+                &envelope.envelope_hash,
             );
-            let intent = OperationIntent {
-                action: "run_jules_session".into(),
-                module_id: JULES_MODULE_ID.into(),
-                risk_tier: RiskTier::Tier2,
-                parameters: params,
-                idempotency_key: Some(idem.into()),
+            let request_identity = derive_request_identity(Some(idem), &parameters);
+            let intent = WorkIntent {
+                requested_by: Did("did:arkhe:user".into()),
+                intent_type: WorkIntentType::RunJulesSession,
+                target: ContentHash::hash(repo.as_bytes()),
+                parameters,
+                context: vec![],
+                request_identity: RequestIdentity(request_identity),
+                created_at: Timestamp::from_secs(1_700_000_000),
             };
             let op_id = intent.operation_id();
             let approval_hash =
@@ -4149,9 +4142,7 @@ mod tests {
                 key: worker_key.clone(),
             }),
             executor.clone(),
-            Some(Arc::new(InProcessSidecarPlane {
-                sidecar: sidecar.clone(),
-            })),
+            Some(Arc::clone(&safety_plane)),
         )
         .await
         .expect("init service_div")
@@ -4185,7 +4176,7 @@ mod tests {
             journal,
             Arc::new(TestWorkerSigner { key: worker_key }),
             executor.clone(),
-            Some(Arc::new(InProcessSidecarPlane { sidecar })),
+            Some(safety_plane),
         )
         .await
         .expect("init service_unbound")

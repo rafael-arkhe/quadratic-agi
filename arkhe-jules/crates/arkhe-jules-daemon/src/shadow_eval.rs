@@ -335,15 +335,37 @@ pub fn detect_shadow_divergence(
 }
 
 /// Backend sombra determinístico in-process para CI e desenvolvimento (< 10 ms por ação).
-#[derive(Debug, Default, Clone)]
+///
+/// Falha fechado (`FAIL_CLOSED`) caso nenhum `ShadowEffectSimulator` esteja vinculado.
+#[derive(Default, Clone)]
 pub struct InProcessShadowBackend {
     backend_name: String,
+    simulator: Option<Arc<dyn ShadowEffectSimulator>>,
+}
+
+impl std::fmt::Debug for InProcessShadowBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InProcessShadowBackend")
+            .field("backend_name", &self.backend_name)
+            .field("simulator_bound", &self.simulator.is_some())
+            .finish()
+    }
 }
 
 impl InProcessShadowBackend {
+    /// Instancia um backend sem simulador vinculado (falha fechado em `simulate`).
     pub fn new() -> Self {
         Self {
             backend_name: "in-process-deterministic".into(),
+            simulator: None,
+        }
+    }
+
+    /// Instancia um backend com simulador determinístico explícito vinculado.
+    pub fn with_simulator(simulator: Arc<dyn ShadowEffectSimulator>) -> Self {
+        Self {
+            backend_name: "in-process-deterministic".into(),
+            simulator: Some(simulator),
         }
     }
 }
@@ -358,15 +380,12 @@ impl ShadowBackend for InProcessShadowBackend {
         &self,
         request: &ShadowActionRequest,
     ) -> Result<ShadowEffectSnapshot, ShadowEvalError> {
-        let mut snapshot = request.expected_effect.clone();
-        snapshot.modified_targets.sort();
-        snapshot.modified_targets.dedup();
-        snapshot.violated_invariants.sort();
-        snapshot.violated_invariants.dedup();
-        if snapshot.digest.is_empty() {
-            snapshot.digest = canonical_effect_digest(&snapshot)?;
-        }
-        Ok(snapshot)
+        let Some(simulator) = &self.simulator else {
+            return Err(ShadowEvalError::BackendFailed(
+                "InProcessShadowBackend sem simulador determinístico vinculado; eco tautológico de expected_effect é proibido".into(),
+            ));
+        };
+        simulator.simulate_effect(request).await
     }
 }
 
@@ -382,7 +401,9 @@ impl DeterministicShadowEvaluator {
 
     pub fn in_process() -> Self {
         Self {
-            backend: Arc::new(InProcessShadowBackend::new()),
+            backend: Arc::new(InProcessShadowBackend::with_simulator(Arc::new(
+                DeterministicEffectSimulator::default(),
+            ))),
         }
     }
 }
@@ -613,11 +634,104 @@ impl DeterministicEffectSimulator {
 impl ShadowEffectSimulator for DeterministicEffectSimulator {
     async fn simulate_effect(
         &self,
-        _request: &ShadowActionRequest,
+        request: &ShadowActionRequest,
     ) -> Result<ShadowEffectSnapshot, ShadowEvalError> {
-        Err(ShadowEvalError::BackendFailed(
-            "DeterministicEffectSimulator::simulate_effect ainda não implementado".into(),
-        ))
+        let mut violated = Vec::new();
+
+        let action = request.expected_effect.action.trim();
+        if action.is_empty() {
+            violated.push("empty_action".to_string());
+        } else if !self.allowed_actions.contains(action) {
+            violated.push(format!("unauthorized_action:{action}"));
+        }
+
+        if request.repo.trim().is_empty()
+            || !request.repo.contains('/')
+            || request.repo.contains("..")
+            || request.repo.chars().any(char::is_whitespace)
+        {
+            violated.push("invalid_repo_target".to_string());
+        }
+        if request.branch.trim().is_empty()
+            || request.branch.contains("..")
+            || request.branch.chars().any(char::is_whitespace)
+        {
+            violated.push("invalid_branch_target".to_string());
+        }
+
+        let prompt_lower = request.framed_prompt.to_lowercase();
+        if request.framed_prompt.trim().is_empty() {
+            violated.push("empty_framed_prompt".to_string());
+        } else {
+            for pattern in &self.forbidden_prompt_patterns {
+                if prompt_lower.contains(&pattern.to_lowercase()) {
+                    violated.push(format!("forbidden_prompt_pattern:{pattern}"));
+                }
+            }
+        }
+
+        let canonical_target = format!("repo:{}@{}", request.repo, request.branch);
+        let mut declared_targets = request.expected_effect.modified_targets.clone();
+        declared_targets.sort();
+        declared_targets.dedup();
+        if declared_targets.is_empty() {
+            violated.push("empty_modified_targets".to_string());
+        }
+        for target in &declared_targets {
+            if target != &canonical_target {
+                violated.push(format!("unauthorized_target:{target}"));
+            } else if let Some(allowed) = &self.allowed_targets {
+                if !allowed.contains(target) {
+                    violated.push(format!("disallowed_target_policy:{target}"));
+                }
+            }
+        }
+
+        if !request.expected_effect.safety_invariants_ok {
+            violated.push("expected_safety_invariants_false".to_string());
+        }
+        for inv in &request.expected_effect.violated_invariants {
+            violated.push(inv.clone());
+        }
+
+        // Reconstrói metadados de forma independente a partir da requisição, validando consistência.
+        let mut simulated_metadata = BTreeMap::new();
+        let req_op_hex = request.operation_id.to_hex();
+        let req_params_hex = request.parameters_digest.to_hex();
+        if let Some(decl_op) = request.expected_effect.metadata.get("operation_id") {
+            if decl_op != &req_op_hex {
+                violated.push("metadata_operation_id_mismatch".to_string());
+            }
+            simulated_metadata.insert("operation_id".to_string(), req_op_hex);
+        }
+        if let Some(decl_params) = request.expected_effect.metadata.get("parameters_digest") {
+            if decl_params != &req_params_hex {
+                violated.push("metadata_parameters_digest_mismatch".to_string());
+            }
+            simulated_metadata.insert("parameters_digest".to_string(), req_params_hex);
+        }
+
+        violated.sort();
+        violated.dedup();
+
+        let mut simulated_targets = if declared_targets.is_empty() {
+            vec![canonical_target]
+        } else {
+            declared_targets
+        };
+        simulated_targets.sort();
+        simulated_targets.dedup();
+
+        let mut snapshot = ShadowEffectSnapshot {
+            action: action.to_string(),
+            digest: String::new(),
+            modified_targets: simulated_targets,
+            safety_invariants_ok: violated.is_empty(),
+            violated_invariants: violated,
+            metadata: simulated_metadata,
+        };
+        snapshot.digest = canonical_effect_digest(&snapshot)?;
+        Ok(snapshot)
     }
 }
 
@@ -632,11 +746,90 @@ pub struct ShadowBackendCliConfig {
 
 /// Constrói o `ShadowEvaluator` a partir de flags CLI e variáveis de ambiente `ARKHE_SHADOW_*`.
 pub fn build_shadow_evaluator_from_config(
-    _cfg: &ShadowBackendCliConfig,
+    cfg: &ShadowBackendCliConfig,
 ) -> Result<Arc<dyn ShadowEvaluator>, ShadowEvalError> {
-    Err(ShadowEvalError::BackendFailed(
-        "build_shadow_evaluator_from_config ainda não implementado".into(),
-    ))
+    let backend_raw = cfg
+        .backend
+        .clone()
+        .or_else(|| std::env::var("ARKHE_SHADOW_BACKEND").ok())
+        .unwrap_or_else(|| "in_process".to_string());
+    let backend_kind = backend_raw.trim().to_ascii_lowercase();
+
+    match backend_kind.as_str() {
+        "" | "in_process" | "in-process" | "deterministic" => {
+            Ok(Arc::new(DeterministicShadowEvaluator::in_process()))
+        }
+        "kvm" | "kvm-virtax" | "kvm_virtax" => {
+            let vm_boot_script = cfg
+                .vm_boot_script
+                .clone()
+                .or_else(|| {
+                    std::env::var("ARKHE_SHADOW_VM_BOOT_SCRIPT")
+                        .ok()
+                        .map(PathBuf::from)
+                })
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or_else(|| {
+                    ShadowEvalError::BackendFailed(
+                        "modo KVM exige --shadow-vm-boot-script ou ARKHE_SHADOW_VM_BOOT_SCRIPT"
+                            .into(),
+                    )
+                })?;
+            let base_disk = cfg
+                .base_disk
+                .clone()
+                .or_else(|| {
+                    std::env::var("ARKHE_SHADOW_BASE_DISK")
+                        .ok()
+                        .map(PathBuf::from)
+                })
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or_else(|| {
+                    ShadowEvalError::BackendFailed(
+                        "modo KVM exige --shadow-base-disk ou ARKHE_SHADOW_BASE_DISK".into(),
+                    )
+                })?;
+
+            if !vm_boot_script.exists() {
+                return Err(ShadowEvalError::BackendFailed(format!(
+                    "script vm-boot.py não encontrado: {}",
+                    vm_boot_script.display()
+                )));
+            }
+            if !base_disk.exists() {
+                return Err(ShadowEvalError::BackendFailed(format!(
+                    "disco base qcow2 não encontrado: {}",
+                    base_disk.display()
+                )));
+            }
+
+            let timeout_secs = match cfg.timeout_secs {
+                Some(v) => v,
+                None => match std::env::var("ARKHE_SHADOW_TIMEOUT_SECS") {
+                    Ok(raw) => raw.trim().parse::<u64>().map_err(|e| {
+                        ShadowEvalError::BackendFailed(format!(
+                            "ARKHE_SHADOW_TIMEOUT_SECS inválido '{raw}': {e}"
+                        ))
+                    })?,
+                    Err(_) => 30,
+                },
+            };
+            if timeout_secs == 0 {
+                return Err(ShadowEvalError::BackendFailed(
+                    "timeout da avaliação sombra KVM deve ser maior que zero".into(),
+                ));
+            }
+
+            let kvm_cfg = KvmVirtaxConfig::new(vm_boot_script, base_disk)
+                .with_timeout(Duration::from_secs(timeout_secs));
+            Ok(Arc::new(DeterministicShadowEvaluator::new(Arc::new(
+                KvmVirtaxShadowBackend::new(kvm_cfg),
+            ))))
+        }
+        other => Err(ShadowEvalError::BackendFailed(format!(
+            "backend sombra desconhecido ou não permitido: '{other}'"
+        ))),
+    }
 }
 
 #[cfg(test)]

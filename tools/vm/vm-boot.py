@@ -30,9 +30,19 @@ SHADOW_PAYLOAD_DRIVE_OPTS = (
 
 
 def write_shadow_payload_seed(action_payload: dict[str, Any], seed_path: Path) -> Path:
-    """Contrato: serializa `action_payload` em disco seed somente-leitura para o guest QEMU."""
-    _ = (action_payload, seed_path)
-    raise NotImplementedError("FAIL_CLOSED: write_shadow_payload_seed ainda não implementado")
+    """Serializa `action_payload` em disco seed raw somente-leitura alinhado a 512 bytes."""
+    encoded = json.dumps(
+        action_payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    target_size = max(4096, ((len(encoded) + 1 + 511) // 512) * 512)
+    padded = encoded + (b" " * (target_size - len(encoded) - 1)) + b"\n"
+    seed_path.write_bytes(padded)
+    os.chmod(seed_path, 0o444)
+    return seed_path
 
 
 def run(cmd, **kwargs):
@@ -66,10 +76,11 @@ def create_ephemeral_overlay(base_disk: Path, overlay_path: Path) -> Path:
 def build_airgapped_qemu_cmd(
     overlay_disk: Path,
     *,
+    payload_seed_disk: Path,
     ovmf: str | None = None,
     memory_mb: int = 1024,
 ) -> list[str]:
-    """Monta comando QEMU/KVM air-gapped com rede estritamente desabilitada (`-nic none`)."""
+    """Monta comando QEMU/KVM air-gapped com `-nic none` e disco seed somente-leitura."""
     cmd = [
         "qemu-system-x86_64",
         "-enable-kvm",
@@ -79,6 +90,8 @@ def build_airgapped_qemu_cmd(
         "host",
         "-drive",
         f"if=virtio,file={overlay_disk},format=qcow2",
+        "-drive",
+        f"file={payload_seed_disk},{SHADOW_PAYLOAD_DRIVE_OPTS}",
         "-nic",
         "none",
         "-nographic",
@@ -127,17 +140,29 @@ def run_shadow_snapshot(
 
     temp_dir = Path(tempfile.mkdtemp(prefix="arkhe-shadow-kvm-"))
     overlay_path = temp_dir / "ephemeral-overlay.qcow2"
+    payload_seed_path = temp_dir / "action-payload.raw"
     serial_log = temp_dir / "shadow-serial.log"
 
     try:
+        write_shadow_payload_seed(action_payload, payload_seed_path)
         ovmf_candidates = [
             "/usr/share/OVMF/OVMF_CODE.fd",
             "/usr/share/edk2/ovmf/OVMF_CODE.fd",
         ]
         ovmf = next((p for p in ovmf_candidates if os.path.exists(p)), None)
-        qemu_cmd = build_airgapped_qemu_cmd(overlay_path, ovmf=ovmf, memory_mb=memory_mb)
+        qemu_cmd = build_airgapped_qemu_cmd(
+            overlay_path,
+            payload_seed_disk=payload_seed_path,
+            ovmf=ovmf,
+            memory_mb=memory_mb,
+        )
         if "-nic" not in qemu_cmd or "none" not in qemu_cmd:
             raise RuntimeError("FAIL_CLOSED: modo KVM sombra exige '-nic none'")
+        if not any(SHADOW_PAYLOAD_DRIVE_OPTS in arg for arg in qemu_cmd):
+            raise RuntimeError(
+                "FAIL_CLOSED: modo KVM sombra exige disco seed somente-leitura "
+                f"({SHADOW_PAYLOAD_DRIVE_OPTS})"
+            )
 
         if dry_run:
             # Em modo dry-run (CI sem /dev/kvm), cria e descarta o arquivo overlay temporário
@@ -203,6 +228,12 @@ def run_shadow_snapshot(
             )
         return snapshot
     finally:
+        if payload_seed_path.exists():
+            try:
+                os.chmod(payload_seed_path, 0o600)
+            except OSError:
+                pass
+            payload_seed_path.unlink()
         if overlay_path.exists():
             overlay_path.unlink()
         shutil.rmtree(temp_dir, ignore_errors=True)

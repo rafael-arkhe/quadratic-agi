@@ -3,10 +3,11 @@
 use anyhow::{Context, Result};
 use arkhe_jules_core::{ContentHash, DaemonResponse, DEFAULT_DAEMON_SOCKET_PATH};
 use arkhe_jules_daemon::{
-    bind_restricted_unix_listener, check_daemon_health, run_unix_server_with_shutdown,
-    shutdown_signal, AsyncSqliteJournal, DaemonService, HttpKmsSigner, JulesSessionExecutor,
-    KmsTlsConfig, L10QuarantineGuard, PeerAuthPolicy, UnixSafetyPlaneClient,
-    DEFAULT_SAFETY_PLANE_TIMEOUT, DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+    bind_restricted_unix_listener, build_shadow_evaluator_from_config, check_daemon_health,
+    run_unix_server_with_shutdown, shutdown_signal, AsyncSqliteJournal, DaemonService,
+    HttpKmsSigner, JulesSessionExecutor, KmsTlsConfig, L10QuarantineGuard, PeerAuthPolicy,
+    ShadowBackendCliConfig, UnixSafetyPlaneClient, DEFAULT_SAFETY_PLANE_TIMEOUT,
+    DEFAULT_SHUTDOWN_TIMEOUT_SECS,
 };
 use arkhe_jules_kernel::TrustRootManifest;
 use arkhe_jules_router::ReviewPolicy;
@@ -405,6 +406,14 @@ async fn main() -> Result<()> {
         safety_plane_timeout,
     ));
 
+    let shadow_evaluator = build_shadow_evaluator_from_config(&ShadowBackendCliConfig {
+        backend: cli.shadow_backend,
+        vm_boot_script: cli.shadow_vm_boot_script,
+        base_disk: cli.shadow_base_disk,
+        timeout_secs: cli.shadow_timeout_secs,
+    })
+    .context("inicialização fail-closed do backend sombra L8 falhou")?;
+
     let policy_digest = ContentHash::hash(b"v1");
     let mut service = DaemonService::try_new(
         &manifest,
@@ -417,6 +426,7 @@ async fn main() -> Result<()> {
     )
     .await
     .context("inicialização fail-closed do arkhe-jules-daemon falhou")?;
+    service = service.with_shadow_evaluator(shadow_evaluator);
 
     service
         .validate_verifier_key(
