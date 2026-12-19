@@ -277,6 +277,47 @@ def parse_effect_ledger_transition_json(raw_json: str) -> EffectLedgerTransition
     )
 
 
+def validate_effect_ledger_boundary_payload(
+    raw_json: str,
+    *,
+    expected_schema_digest: str | None = None,
+) -> EffectLedgerTransitionRecord:
+    """Valida em modo fail-closed um payload JSON na fronteira Rust ↔ Python.
+
+    Se `expected_schema_digest` for informado, rejeita imediatamente qualquer drift
+    de schema entre o produtor Rust (`arkhe-runtime`) e o consumidor Python (`agi-core`).
+    """
+    if expected_schema_digest is not None:
+        local_digest = canonical_effect_ledger_schema_digest()
+        if expected_schema_digest != local_digest:
+            raise EffectLedgerError(
+                "FAIL_CLOSED: drift de schema detectado na fronteira Rust ↔ Python: "
+                f"esperado {expected_schema_digest!r}, local {local_digest!r}"
+            )
+    return parse_effect_ledger_transition_json(raw_json)
+
+
+def verify_effect_ledger_transition_for_receipt(
+    raw_json: str,
+    receipt: AgiN1ReceiptSealed | Mapping[str, Any],
+) -> EffectLedgerTransitionRecord:
+    """Valida transição canônica `Commit` do Effect Ledger vinculada a um recibo selado AGI-N1."""
+    record = parse_effect_ledger_transition_json(raw_json)
+    if record.to_state != EffectLedgerState.COMMIT:
+        raise EffectLedgerError(
+            "FAIL_CLOSED: recibo selado exige transição canônica para Commit, "
+            f"recebido {record.to_state.value!r}"
+        )
+    expected_receipt_hash = rederive_receipt_hash(receipt)
+    actual_receipt_hash = "0x" + str(record.receipt_digest)
+    if actual_receipt_hash != expected_receipt_hash:
+        raise EffectLedgerError(
+            "FAIL_CLOSED: receipt_digest do Effect Ledger diverge do recibo selado: "
+            f"esperado {expected_receipt_hash}, recebido {actual_receipt_hash}"
+        )
+    return record
+
+
 # Constantes do Keccak-f[1600] (Ethereum Keccak-256 com padding 0x01).
 _KECCAK_RC: tuple[int, ...] = (
     0x0000000000000001,
