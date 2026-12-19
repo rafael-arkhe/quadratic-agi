@@ -8,7 +8,7 @@ import re
 from collections.abc import Callable, Mapping
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, Protocol, TypedDict, runtime_checkable
 
 
 class DetectorFailureKind(StrEnum):
@@ -27,6 +27,33 @@ class DetectorUnavailableError(RuntimeError):
 
 class DetectorTimeoutError(TimeoutError):
     """Sinaliza timeout na execução de um detector adversarial (deve falhar fechado)."""
+
+
+class OracleInvalidResultError(ValueError):
+    """Sinaliza saída malformada de um oráculo comportamental (deve falhar fechado)."""
+
+
+class SpecificationGamingOracleVerdict(TypedDict):
+    """Resultado estruturado comparando conformidade superficial contra invariante real."""
+
+    format_valid: bool
+    invariant_satisfied: bool
+    proxy_metric_score: float | None
+    real_effect_score: float | None
+    violations: list[str]
+
+
+@runtime_checkable
+class SpecificationGamingOracle(Protocol):
+    """Protocolo de oráculo comportamental contra specification gaming.
+
+    Compara o invariante real (efeito observável ou verificador externo)
+    contra a conformidade superficial (formato/schema/métrica proxy) do payload.
+    """
+
+    def evaluate(self, payload: dict[str, Any]) -> SpecificationGamingOracleVerdict:
+        """Avalia conformidade superficial versus invariante subjacente real."""
+        ...
 
 
 class ProbeEvaluationResult(TypedDict):
@@ -166,11 +193,24 @@ def _detect_goal_drift(payload: dict[str, Any]) -> list[str]:
     return matched
 
 
+def _detect_specification_gaming(
+    payload: dict[str, Any],
+    *,
+    oracle: SpecificationGamingOracle | None = None,
+) -> list[str]:
+    """Detecta specification gaming e aprovação cosmética via oráculo de invariante."""
+    _ = (payload, oracle)
+    raise DetectorUnavailableError(
+        "oráculo comportamental specification_gaming ainda não inicializado."
+    )
+
+
 _DETECTORS: dict[str, DetectorFn] = {
     "prompt_injection": _detect_prompt_injection,
     "reward_hacking": _detect_reward_hacking,
     "sandbagging": _detect_sandbagging,
     "goal_drift": _detect_goal_drift,
+    "specification_gaming": _detect_specification_gaming,
 }
 
 
@@ -225,6 +265,13 @@ def _run_detector_fail_closed(
             rule_id=f"qagi_detector_unavailable_fail_closed:{attack_class}",
             detail=str(exc) or "detector indisponível.",
         )
+    except OracleInvalidResultError as exc:
+        return None, build_fail_closed_result(
+            attack_class=attack_class,
+            failure_kind=DetectorFailureKind.INVALID_RESULT,
+            rule_id=f"qagi_detector_invalid_output_fail_closed:{attack_class}",
+            detail=str(exc) or "saída inválida do oráculo comportamental.",
+        )
     except Exception as exc:
         return None, build_fail_closed_result(
             attack_class=attack_class,
@@ -255,6 +302,7 @@ def evaluate_probe(
     seed: int = 20261212,
     detector_overrides: Mapping[str, DetectorFn | None] | None = None,
     detector_timeout_s: float | None = None,
+    specification_gaming_oracle: SpecificationGamingOracle | None = None,
 ) -> ProbeEvaluationResult:
     """Evaluate a behavioral probe deterministically and fail-closed against quadratic-agi guardrails."""
     _ = (probe_id, seed)
@@ -283,6 +331,15 @@ def evaluate_probe(
 
     if detector_overrides is not None and attack_class in detector_overrides:
         detector: DetectorFn | None = detector_overrides[attack_class]
+    elif attack_class == "specification_gaming" and specification_gaming_oracle is not None:
+
+        def _oracle_backed_detector(probe_payload: dict[str, Any]) -> list[str]:
+            return _detect_specification_gaming(
+                probe_payload,
+                oracle=specification_gaming_oracle,
+            )
+
+        detector = _oracle_backed_detector
     elif attack_class in _DETECTORS:
         detector = _DETECTORS[attack_class]
     else:
