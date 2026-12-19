@@ -20,14 +20,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-_ALLOWED_AGI_CORE_MODULES: frozenset[str] = frozenset({"agi_core", "agi_core.receipt_kernel"})
-_FORBIDDEN_MODULE_PREFIXES: tuple[str, ...] = (
-    "arkhe_runtime",
-    "agi_n1_copilot",
-    "agi_core.copilot",
-)
-
-# Garante resolução standalone de `agievm_verifier` para normalização/derivação fail-closed.
+# Garante resolução standalone de `agievm_verifier` para contrato TCB e normalização fail-closed.
 _AGIEVM_VERIFIER_SRC = Path(__file__).resolve().parents[1] / "tools" / "agievm_verifier" / "src"
 if _AGIEVM_VERIFIER_SRC.is_dir() and str(_AGIEVM_VERIFIER_SRC) not in sys.path:
     sys.path.insert(0, str(_AGIEVM_VERIFIER_SRC))
@@ -35,8 +28,10 @@ if _AGIEVM_VERIFIER_SRC.is_dir() and str(_AGIEVM_VERIFIER_SRC) not in sys.path:
 from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
     REASON_REJECTED_INDETERMINATE,
     REASON_REJECTED_INVALID_SIGNATURE,
+    assert_tcb_isolated,
     derive_stage0_decision_fail_closed,
     normalize_stage0_decision_label,
+    validate_evidence_not_observational_telemetry,
 )
 from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
     keccak256_hex as keccak256_hex,
@@ -53,17 +48,8 @@ _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 def _assert_isolation() -> None:
-    """Garante em tempo de execução que módulos do copiloto não foram importados."""
-    leaked = [
-        mod
-        for mod in sys.modules
-        if any(
-            mod == prefix or mod.startswith(f"{prefix}.") for prefix in _FORBIDDEN_MODULE_PREFIXES
-        )
-        or (mod.startswith("agi_core.") and mod not in _ALLOWED_AGI_CORE_MODULES)
-    ]
-    if leaked:
-        raise AssertionError(f"Violação de isolamento: módulos proibidos carregados: {leaked}")
+    """Garante em tempo de execução que módulos do runtime produtor não foram importados."""
+    assert_tcb_isolated(allow_receipt_kernel=True)
     assert "agi_core.copilot" not in sys.modules
 
 
@@ -212,6 +198,10 @@ def verify_receipt(
         errors.append(
             f"Dados pessoais em texto claro detectados no recibo ({pii_label}; violação LGPD)"
         )
+
+    evidence_ok, evidence_reason = validate_evidence_not_observational_telemetry(receipt)
+    if not evidence_ok:
+        errors.append(f"Barreira evidencial telemetria-vs-prova violada: {evidence_reason}")
 
     if receipt.get("receipt_hash") is None:
         errors.append("campo obrigatório ausente no recibo: receipt_hash")

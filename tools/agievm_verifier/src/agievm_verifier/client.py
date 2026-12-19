@@ -31,6 +31,7 @@ from .abi import (
     hex_to_bytes,
     keccak256,
 )
+from .agi_n1_receipt_canon import assert_tcb_isolated
 from .mmr import verify_anchored_receipt_bundle, verify_wormgraph_receipt_chain
 from .rpc import JsonRpcClient
 
@@ -102,6 +103,7 @@ def verify_stage0_receipt(
     block: str | None = None,
 ) -> ReceiptVerificationResult:
     """Executa a verificação S3 completa: rederiva `chat_seed` e `model_id` e valida `replay()`."""
+    assert_tcb_isolated(allow_receipt_kernel=False)
     tx_receipt = rpc_client.eth_get_transaction_receipt(tx_hash)
     if tx_receipt is None:
         raise ReceiptVerificationError(
@@ -329,6 +331,7 @@ def verify_stage1_receipts(
     block: str | None = None,
 ) -> Stage1VerificationResult:
     """Verifica cadeia Stage 1 (`WormGraphReceiptAnchor`) via `eth_getLogs` + MMR Keccak-256 + `replay()`."""
+    assert_tcb_isolated(allow_receipt_kernel=False)
     logs = rpc_client.eth_get_logs(
         {
             "address": anchor_address.lower(),
@@ -410,6 +413,7 @@ def verify_stage3_receipt(
     allow_legacy: bool = True,
 ) -> Stage3VerificationResult:
     """Verifica recibo Stage 3 / V2 (com validação fail-closed do Seam S6) + `IChatModel.replay()`."""
+    assert_tcb_isolated(allow_receipt_kernel=False)
     if reason_code is not None:
         rc = hex_to_bytes(reason_code, expected_len=32)
         if rc == ReasonCodes.WARDEN_HOLD:
@@ -794,6 +798,7 @@ def verify_tx_receipt_auto(
 
 def verify_offline_mmr_bundle(bundle: dict[str, Any]) -> OfflineMmrVerificationResult:
     """Verifica offline um bundle de recibo `ActionGate` + prova de inclusão AKG-MMR-v2."""
+    assert_tcb_isolated(allow_receipt_kernel=False)
     ok, errors = verify_anchored_receipt_bundle(bundle)
     if not ok:
         raise ReceiptVerificationError(
