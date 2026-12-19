@@ -95,6 +95,21 @@ from agievm_verifier.mmr import (
     hash_mmr_leaf,
     hash_mmr_node,
 )
+from agievm_verifier.replay_oracle import (
+    ERR_REPLAY_READ_MISMATCH,
+    ERR_REPLAY_REPLY_HASH_MISMATCH,
+    ERR_REPLAY_SEED_MISMATCH,
+    ERR_REPLAY_TRANSCRIPT_MISMATCH,
+    REPLAY_ORACLE_DOMAIN_TAG,
+    REPLAY_ORACLE_SCHEMA_VERSION,
+    CanonicalReplayDifferentialOracle,
+    ReplayDifferentialOracle,
+    ReplayOracleError,
+    compute_replay_transcript_hash,
+    load_canonical_replay_suite,
+    verify_canonical_replay_vector,
+    verify_replay_answer,
+)
 from agievm_verifier.rpc import JsonRpcClient
 from agievm_verifier.signing import (
     SECP256K1_HALF_N,
@@ -182,6 +197,11 @@ PROPOSAL_HASH = keccak256(b"proposal-001")
 PROMPT = b"verificar acao stage0"
 DEFAULT_REPLY = b"resposta-stage0-ok"
 FIXED_SEED = keccak256(b"seed-stage0-deterministica")
+
+
+def _default_replay_handler(prompt: bytes, seed: bytes) -> Answer:
+    """Handler determinístico único de replay para testes de recibo (sem fixtures inline duplicados)."""
+    return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
 
 
 # ---------------------------------------------------------------------------
@@ -795,13 +815,10 @@ def test_s3_receipt_rederivation_and_standalone_verify_receipt_cli(tmp_path: Pat
         "logs": gate.emitted_logs,
     }
 
-    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
-        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
-
     with MockJsonRpcServer(
         tx_receipts={tx_hash: tx_receipt},
         models={MODEL_ID: MOCK_MODEL_ADDR},
-        replay_handler=replay_ok,
+        replay_handler=_default_replay_handler,
     ) as rpc_server:
         # 4a. Validação via cliente da biblioteca (JsonRpcClient + verify_stage0_receipt)
         client = JsonRpcClient(rpc_server.url)
@@ -1124,13 +1141,10 @@ def test_s3_mode_stage1_wormgraph_chain_mmr_and_cli(tmp_path: Path) -> None:
     encoded_logs = [encode_wormgraph_receipt_log(ev, anchor_addr) for ev in events]
     assert decode_wormgraph_receipt_log(encoded_logs[-1]).mmr_root == mmr_3
 
-    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
-        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
-
     with MockJsonRpcServer(
         tx_receipts={},
         models={MODEL_ID: MOCK_MODEL_ADDR},
-        replay_handler=replay_ok,
+        replay_handler=_default_replay_handler,
         logs=encoded_logs,
     ) as rpc_server:
         client = JsonRpcClient(rpc_server.url)
@@ -1185,7 +1199,7 @@ def test_s3_mode_stage1_wormgraph_chain_mmr_and_cli(tmp_path: Path) -> None:
     with MockJsonRpcServer(
         tx_receipts={},
         models={},
-        replay_handler=replay_ok,
+        replay_handler=_default_replay_handler,
         logs=tampered_logs,
     ) as bad_rpc:
         with pytest.raises(ReceiptVerificationError, match="mmrRoot inválido"):
@@ -1259,9 +1273,6 @@ def test_s3_mode_stage3_skill_bound_and_typed_actions_and_cli(tmp_path: Path) ->
     assert decoded_typed.skill_hash == skill_hash
     tx_typed = bytes_to_hex(keccak256(b"tx-stage3-typed"))
 
-    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
-        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
-
     with MockJsonRpcServer(
         tx_receipts={
             tx_sb: {
@@ -1278,7 +1289,7 @@ def test_s3_mode_stage3_skill_bound_and_typed_actions_and_cli(tmp_path: Path) ->
             },
         },
         models={MODEL_ID: MOCK_MODEL_ADDR},
-        replay_handler=replay_ok,
+        replay_handler=_default_replay_handler,
     ) as rpc_server:
         client = JsonRpcClient(rpc_server.url)
 
@@ -1414,9 +1425,6 @@ def test_s3_mode_stage3_v2_receipt_and_tamper_rejection(tmp_path: Path) -> None:
     tx_v2 = bytes_to_hex(keccak256(b"tx-stage3-v2"))
     tx_v2_bad = bytes_to_hex(keccak256(b"tx-stage3-v2-bad"))
 
-    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
-        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
-
     with MockJsonRpcServer(
         tx_receipts={
             tx_v2: {
@@ -1433,7 +1441,7 @@ def test_s3_mode_stage3_v2_receipt_and_tamper_rejection(tmp_path: Path) -> None:
             },
         },
         models={MODEL_ID: MOCK_MODEL_ADDR},
-        replay_handler=replay_ok,
+        replay_handler=_default_replay_handler,
     ) as rpc_server:
         client = JsonRpcClient(rpc_server.url)
         res_v2 = verify_stage3_receipt(client, tx_hash=tx_v2, prompt=PROMPT)
@@ -1651,9 +1659,6 @@ def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
     tx_full = bytes_to_hex(keccak256(b"tx-golden-v2-full"))
     tx_empty = bytes_to_hex(keccak256(b"tx-golden-v2-empty-dapp"))
 
-    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
-        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
-
     with MockJsonRpcServer(
         tx_receipts={
             tx_full: {
@@ -1670,7 +1675,7 @@ def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
             },
         },
         models={MODEL_ID: MOCK_MODEL_ADDR},
-        replay_handler=replay_ok,
+        replay_handler=_default_replay_handler,
     ) as rpc_server:
         client = JsonRpcClient(rpc_server.url)
 
@@ -1790,9 +1795,6 @@ def test_verify_receipt_s6_rejects_hold_or_root_mismatch(tmp_path: Path) -> None
     tx_valid = bytes_to_hex(keccak256(b"tx-s6-valid"))
     tx_zero = bytes_to_hex(keccak256(b"tx-s6-zero"))
 
-    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
-        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
-
     with MockJsonRpcServer(
         tx_receipts={
             tx_valid: {
@@ -1809,7 +1811,7 @@ def test_verify_receipt_s6_rejects_hold_or_root_mismatch(tmp_path: Path) -> None
             },
         },
         models={MODEL_ID: MOCK_MODEL_ADDR},
-        replay_handler=replay_ok,
+        replay_handler=_default_replay_handler,
     ) as rpc_server:
         client = JsonRpcClient(rpc_server.url)
 
@@ -2049,7 +2051,7 @@ def test_agievm_verify_cli_entrypoint_and_structured_exit_codes(tmp_path: Path) 
             }
         },
         models={MODEL_ID: MOCK_MODEL_ADDR},
-        replay_handler=lambda prompt, seed: Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed),
+        replay_handler=_default_replay_handler,
     ) as rpc_server:
         reverted_proc = subprocess.run(
             [
@@ -2423,9 +2425,6 @@ def test_cli_verifies_v2_action_receipt_and_replay(tmp_path: Path) -> None:
     v2_log = encode_action_receipt_v2_anchored_log(v2_event, GATE_ADDR)
     tx_v2 = bytes_to_hex(keccak256(b"tx-cli-v2-auto"))
 
-    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
-        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
-
     with MockJsonRpcServer(
         tx_receipts={
             tx_v2: {
@@ -2436,7 +2435,7 @@ def test_cli_verifies_v2_action_receipt_and_replay(tmp_path: Path) -> None:
             }
         },
         models={MODEL_ID: MOCK_MODEL_ADDR},
-        replay_handler=replay_ok,
+        replay_handler=_default_replay_handler,
     ) as rpc_server:
         client = JsonRpcClient(rpc_server.url)
         auto_res = verify_tx_receipt_auto(
@@ -2736,3 +2735,281 @@ def test_agievm_verifier_rejects_observational_telemetry_as_proof_and_unattested
     zero_scheme_bundle["receipt"]["signature_scheme"] = "0x" + ("00" * 32)
     with pytest.raises(ReceiptVerificationError, match="zero_signature_scheme"):
         verify_offline_mmr_bundle(zero_scheme_bundle)
+
+
+# ---------------------------------------------------------------------------
+# 7. Oráculo Diferencial Canônico de `IChatModel.replay()` (Solidity <-> Python)
+# ---------------------------------------------------------------------------
+
+
+def test_replay_differential_oracle_canonical_vectors_and_cross_repo_parity() -> None:
+    """Valida o vetor canônico compartilhado `agievm-replay-oracle-v1.json` e rejeição fail-closed."""
+    oracle = CanonicalReplayDifferentialOracle()
+    assert isinstance(oracle, ReplayDifferentialOracle)
+
+    suite = load_canonical_replay_suite()
+    assert suite.schema_version == REPLAY_ORACLE_SCHEMA_VERSION
+    assert suite.domain_tag == REPLAY_ORACLE_DOMAIN_TAG
+    assert suite.replay_selector == SELECTOR_REPLAY
+    assert len(suite.vectors) == 3
+
+    # Paridade byte-a-byte contra o checkout irmão de rafael-arkhe/arkhe-chain quando disponível
+    sibling_canonical = Path(
+        "/app/arkhe-chain/contracts/golden-vectors/agievm-replay-oracle-v1.json"
+    )
+    packaged_canonical = SRC_DIR / "vectors" / "agievm-replay-oracle-v1.json"
+    if sibling_canonical.is_file():
+        assert packaged_canonical.read_bytes() == sibling_canonical.read_bytes(), (
+            "Drift detectado entre agievm-replay-oracle-v1.json em quadratic-agi e arkhe-chain"
+        )
+
+    for vector in suite.vectors:
+        verdict = oracle.verify_vector(vector)
+        assert verdict.valid is True
+        assert verdict.reason_code == "REPLAY_OK"
+        assert verdict.transcript_hash == vector.transcript_hash
+        assert verdict.reply_hash == vector.expected_reply_hash
+
+        # 1. Divergência de 1 byte na resposta falha fechado
+        with pytest.raises(ReplayOracleError) as exc_reply:
+            verify_canonical_replay_vector(
+                vector,
+                actual_answer=Answer(
+                    read=vector.prompt,
+                    reply=vector.expected_reply + b"\x01",
+                    seed=vector.seed,
+                ),
+            )
+        assert exc_reply.value.error_code == ERR_REPLAY_TRANSCRIPT_MISMATCH
+        assert exc_reply.value.reason_code == ERR_REPLAY_REPLY_HASH_MISMATCH
+
+        # 2. Divergência de seed falha fechado
+        tampered_seed = bytes([vector.seed[0] ^ 0x01]) + vector.seed[1:]
+        with pytest.raises(ReplayOracleError) as exc_seed:
+            verify_canonical_replay_vector(
+                vector,
+                actual_answer=Answer(
+                    read=vector.prompt,
+                    reply=vector.expected_reply,
+                    seed=tampered_seed,
+                ),
+            )
+        assert exc_seed.value.error_code == ERR_REPLAY_TRANSCRIPT_MISMATCH
+        assert exc_seed.value.reason_code == ERR_REPLAY_SEED_MISMATCH
+
+        # 3. Divergência em read falha fechado
+        with pytest.raises(ReplayOracleError) as exc_read:
+            verify_canonical_replay_vector(
+                vector,
+                actual_answer=Answer(
+                    read=vector.prompt + b"!",
+                    reply=vector.expected_reply,
+                    seed=vector.seed,
+                ),
+            )
+        assert exc_read.value.error_code == ERR_REPLAY_TRANSCRIPT_MISMATCH
+        assert exc_read.value.reason_code == ERR_REPLAY_READ_MISMATCH
+
+        # 4. Divergência explícita em expected_transcript_hash falha fechado
+        tampered_transcript = bytes([vector.transcript_hash[0] ^ 0x01]) + vector.transcript_hash[1:]
+        with pytest.raises(ReplayOracleError) as exc_transcript:
+            verify_replay_answer(
+                prompt=vector.prompt,
+                expected_seed=vector.seed,
+                answer=Answer(
+                    read=vector.prompt,
+                    reply=vector.expected_reply,
+                    seed=vector.seed,
+                ),
+                expected_reply_hash=vector.expected_reply_hash,
+                expected_transcript_hash=tampered_transcript,
+            )
+        assert exc_transcript.value.error_code == ERR_REPLAY_TRANSCRIPT_MISMATCH
+
+
+def test_replay_differential_oracle_cli_fails_closed_on_transcript_divergence(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Teste consumidor/CLI: `--mode replay-oracle` aprova o vetor canônico e falha fechado (exit 3) em divergência."""
+    from agievm_verifier import cli as verifier_cli
+
+    suite = load_canonical_replay_suite()
+
+    # 1. Execução offline sobre o vetor canônico embutido -> exit 0
+    rc_ok = verifier_cli.main(["--mode", "replay-oracle"])
+    captured = capsys.readouterr()
+    assert rc_ok == 0, captured.err
+    payload_ok = json.loads(captured.out)
+    assert payload_ok["ok"] is True
+    assert payload_ok["verified"] is True
+    assert payload_ok["mode"] == "replay-oracle"
+    assert payload_ok["schema_version"] == REPLAY_ORACLE_SCHEMA_VERSION
+    assert payload_ok["verified_count"] == 3
+    assert payload_ok["cases"][0]["transcript_hash"] == bytes_to_hex(
+        suite.vectors[0].transcript_hash
+    )
+
+    # 2. Execução via JSON-RPC contra modelo canônico -> exit 0
+    def canonical_model_replay(prompt: bytes, seed: bytes) -> Answer:
+        return Answer(read=prompt, reply=suite.default_reply, seed=seed)
+
+    with MockJsonRpcServer(
+        tx_receipts={},
+        models={MODEL_ID: MOCK_MODEL_ADDR},
+        replay_handler=canonical_model_replay,
+    ) as ok_rpc:
+        rc_rpc_ok = verifier_cli.main(
+            [
+                "--mode",
+                "replay-oracle",
+                "--rpc-url",
+                ok_rpc.url,
+                "--model-address",
+                MOCK_MODEL_ADDR,
+            ]
+        )
+        captured = capsys.readouterr()
+        assert rc_rpc_ok == 0, captured.err
+        assert json.loads(captured.out)["verified_count"] == 3
+
+    # 3. Modelo remoto que diverge na resposta de replay() -> exit 3 + REPLAY_TRANSCRIPT_MISMATCH
+    def divergent_model_replay(prompt: bytes, seed: bytes) -> Answer:
+        return Answer(read=prompt, reply=b"resposta-adulterada-no-replay", seed=seed)
+
+    with MockJsonRpcServer(
+        tx_receipts={},
+        models={MODEL_ID: MOCK_MODEL_ADDR},
+        replay_handler=divergent_model_replay,
+    ) as bad_rpc:
+        rc_rpc_bad = verifier_cli.main(
+            [
+                "--mode",
+                "replay-oracle",
+                "--rpc-url",
+                bad_rpc.url,
+                "--model-address",
+                MOCK_MODEL_ADDR,
+                "--case-id",
+                "canonical_utf8_prompt",
+            ]
+        )
+        captured = capsys.readouterr()
+        assert rc_rpc_bad == verifier_cli.EXIT_VERIFICATION_FAILED
+        err_rpc = json.loads(captured.err)
+        assert err_rpc["ok"] is False
+        assert err_rpc["verified"] is False
+        assert err_rpc["error_code"] == "REPLAY_TRANSCRIPT_MISMATCH"
+
+    # 4. Arquivo de vetor com transcript_hash adulterado -> exit 3 + REPLAY_TRANSCRIPT_MISMATCH
+    raw_doc = json.loads(
+        (SRC_DIR / "vectors" / "agievm-replay-oracle-v1.json").read_text(encoding="utf-8")
+    )
+    raw_doc["vectors"][0]["transcript_hash"] = bytes_to_hex(keccak256(b"transcript-adulterado"))
+    tampered_vector_file = tmp_path / "tampered_replay_vector.json"
+    tampered_vector_file.write_text(json.dumps(raw_doc), encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(VERIFY_RECEIPT_SCRIPT),
+            "--mode",
+            "replay-oracle",
+            "--vector",
+            str(tampered_vector_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 3
+    err_tampered = json.loads(proc.stderr)
+    assert err_tampered["ok"] is False
+    assert err_tampered["verified"] is False
+    assert err_tampered["error_code"] == "REPLAY_TRANSCRIPT_MISMATCH"
+
+
+def test_stage0_stage1_stage3_replay_divergence_returns_replay_transcript_mismatch_exit3(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Teste de integração: divergência de replay em stage0/stage1/stage3 falha fechado com exit 3 e REPLAY_TRANSCRIPT_MISMATCH."""
+    from agievm_verifier import cli as verifier_cli
+
+    gate = Stage0GateSimulator()
+    req = build_signed_action_request(
+        chain_id=CHAIN_ID,
+        gate_address=GATE_ADDR,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        prompt=PROMPT,
+        private_key=SIGNER_PK,
+    )
+    res = gate.execute_action_calldata(req.calldata)
+    assert res.approved is True
+
+    tx_hash = bytes_to_hex(keccak256(b"tx-oracle-divergence"))
+    tx_receipt = {
+        "transactionHash": tx_hash,
+        "blockNumber": "0x30",
+        "status": "0x1",
+        "logs": gate.emitted_logs,
+    }
+
+    # 1. Caminho válido emite replay_transcript_hash idêntico ao oráculo canônico
+    with MockJsonRpcServer(
+        tx_receipts={tx_hash: tx_receipt},
+        models={MODEL_ID: MOCK_MODEL_ADDR},
+        replay_handler=_default_replay_handler,
+    ) as ok_rpc:
+        rc_ok = verifier_cli.main(
+            [
+                "--mode",
+                "stage0",
+                "--rpc-url",
+                ok_rpc.url,
+                "--tx-hash",
+                tx_hash,
+                "--prompt",
+                PROMPT.decode("utf-8"),
+                "--nonce",
+                "1",
+            ]
+        )
+        captured = capsys.readouterr()
+        assert rc_ok == 0, captured.err
+        out_ok = json.loads(captured.out)
+        expected_th = compute_replay_transcript_hash(
+            prompt=PROMPT,
+            seed=FIXED_SEED,
+            answer=Answer(read=PROMPT, reply=DEFAULT_REPLY, seed=FIXED_SEED),
+        )
+        assert out_ok["replay_transcript_hash"] == bytes_to_hex(expected_th)
+
+    # 2. Divergência de replay em stage0 retorna exit 3 + REPLAY_TRANSCRIPT_MISMATCH
+    with MockJsonRpcServer(
+        tx_receipts={tx_hash: tx_receipt},
+        models={MODEL_ID: MOCK_MODEL_ADDR},
+        replay_handler=lambda prompt, seed: Answer(read=prompt, reply=b"replay-forjado", seed=seed),
+    ) as bad_rpc:
+        rc_bad = verifier_cli.main(
+            [
+                "--mode",
+                "stage0",
+                "--rpc-url",
+                bad_rpc.url,
+                "--tx-hash",
+                tx_hash,
+                "--prompt",
+                PROMPT.decode("utf-8"),
+                "--nonce",
+                "1",
+            ]
+        )
+        captured = capsys.readouterr()
+        assert rc_bad == 3
+        err_bad = json.loads(captured.err)
+        assert err_bad["verified"] is False
+        assert err_bad["error_code"] == "REPLAY_TRANSCRIPT_MISMATCH"

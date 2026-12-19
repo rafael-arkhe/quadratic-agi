@@ -29,10 +29,14 @@ from .abi import (
     encode_replay,
     encode_resolve,
     hex_to_bytes,
-    keccak256,
 )
 from .agi_n1_receipt_canon import assert_tcb_isolated
 from .mmr import verify_anchored_receipt_bundle, verify_wormgraph_receipt_chain
+from .replay_oracle import (
+    ERR_REPLAY_TRANSCRIPT_MISMATCH,
+    ReplayOracleError,
+    verify_replay_answer,
+)
 from .rpc import JsonRpcClient
 
 
@@ -55,6 +59,30 @@ class ReceiptVerificationResult:
     replay_answer: Answer
     computed_reply_hash: bytes
     computed_receipt_hash: bytes | None
+    replay_transcript_hash: bytes | None = None
+
+
+def _verify_replay_via_oracle(
+    *,
+    prompt: bytes,
+    expected_seed: bytes,
+    replay_answer: Answer,
+    expected_reply_hash: bytes | None,
+) -> tuple[bytes, bytes]:
+    """Valida `IChatModel.replay()` via contrato diferencial canônico (fail-closed)."""
+    try:
+        verdict = verify_replay_answer(
+            prompt=prompt,
+            expected_seed=expected_seed,
+            answer=replay_answer,
+            expected_reply_hash=expected_reply_hash,
+        )
+    except ReplayOracleError as exc:
+        raise ReceiptVerificationError(
+            str(exc),
+            error_code=exc.error_code or ERR_REPLAY_TRANSCRIPT_MISMATCH,
+        ) from exc
+    return verdict.reply_hash, verdict.transcript_hash
 
 
 def extract_receipt_anchored_event(
@@ -182,21 +210,12 @@ def verify_stage0_receipt(
     raw_answer = rpc_client.eth_call(resolved_model, replay_calldata, block=call_block)
     replay_answer = decode_answer(raw_answer)
 
-    if replay_answer.seed != event.chat_seed:
-        raise ReceiptVerificationError(
-            f"replay().seed ({bytes_to_hex(replay_answer.seed)}) "
-            f"diverge de chat_seed ({bytes_to_hex(event.chat_seed)})"
-        )
-
-    computed_reply_hash = keccak256(replay_answer.reply)
-    if computed_reply_hash != event.reply_hash:
-        raise ReceiptVerificationError(
-            f"keccak256(replay().reply) ({bytes_to_hex(computed_reply_hash)}) "
-            f"diverge de replyHash ({bytes_to_hex(event.reply_hash)})"
-        )
-
-    if replay_answer.read != prompt:
-        raise ReceiptVerificationError("replay().read diverge do prompt original")
+    computed_reply_hash, replay_transcript_hash = _verify_replay_via_oracle(
+        prompt=prompt,
+        expected_seed=event.chat_seed,
+        replay_answer=replay_answer,
+        expected_reply_hash=event.reply_hash,
+    )
 
     return ReceiptVerificationResult(
         tx_hash=tx_hash,
@@ -206,6 +225,7 @@ def verify_stage0_receipt(
         replay_answer=replay_answer,
         computed_reply_hash=computed_reply_hash,
         computed_receipt_hash=computed_receipt,
+        replay_transcript_hash=replay_transcript_hash,
     )
 
 
@@ -218,6 +238,7 @@ class Stage1VerificationResult:
     latest_mmr_root: bytes
     replay_answer: Answer | None = None
     computed_reply_hash: bytes | None = None
+    replay_transcript_hash: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -232,6 +253,7 @@ class Stage3VerificationResult:
     replay_answer: Answer
     computed_reply_hash: bytes
     computed_receipt_hash: bytes | None
+    replay_transcript_hash: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -357,6 +379,7 @@ def verify_stage1_receipts(
     latest = events[-1]
     replay_answer: Answer | None = None
     computed_reply_hash: bytes | None = None
+    replay_transcript_hash: bytes | None = None
     if model_address is not None and prompt is not None:
         call_block = block or (
             hex(latest.block_number) if latest.block_number is not None else "latest"
@@ -367,21 +390,17 @@ def verify_stage1_receipts(
             block=call_block,
         )
         replay_answer = decode_answer(raw_answer)
-        if replay_answer.seed != latest.chat_seed:
-            raise ReceiptVerificationError(
-                f"replay().seed ({bytes_to_hex(replay_answer.seed)}) "
-                f"diverge de chat_seed ({bytes_to_hex(latest.chat_seed)})"
-            )
-        if replay_answer.read != prompt:
-            raise ReceiptVerificationError("replay().read diverge do prompt original")
-        computed_reply_hash = keccak256(replay_answer.reply)
-        if expected_reply_hash is not None:
-            exp_reply = hex_to_bytes(expected_reply_hash, expected_len=32)
-            if computed_reply_hash != exp_reply:
-                raise ReceiptVerificationError(
-                    f"keccak256(replay().reply) ({bytes_to_hex(computed_reply_hash)}) "
-                    f"diverge de replyHash esperado ({bytes_to_hex(exp_reply)})"
-                )
+        exp_reply = (
+            hex_to_bytes(expected_reply_hash, expected_len=32)
+            if expected_reply_hash is not None
+            else None
+        )
+        computed_reply_hash, replay_transcript_hash = _verify_replay_via_oracle(
+            prompt=prompt,
+            expected_seed=latest.chat_seed,
+            replay_answer=replay_answer,
+            expected_reply_hash=exp_reply,
+        )
 
     return Stage1VerificationResult(
         anchor_address=anchor_address.lower(),
@@ -389,6 +408,7 @@ def verify_stage1_receipts(
         latest_mmr_root=latest.mmr_root,
         replay_answer=replay_answer,
         computed_reply_hash=computed_reply_hash,
+        replay_transcript_hash=replay_transcript_hash,
     )
 
 
@@ -613,21 +633,12 @@ def verify_stage3_receipt(
     )
     replay_answer = decode_answer(raw_answer)
 
-    if replay_answer.seed != event.chat_seed:
-        raise ReceiptVerificationError(
-            f"replay().seed ({bytes_to_hex(replay_answer.seed)}) "
-            f"diverge de chat_seed ({bytes_to_hex(event.chat_seed)})"
-        )
-
-    computed_reply_hash = keccak256(replay_answer.reply)
-    if computed_reply_hash != event.reply_hash:
-        raise ReceiptVerificationError(
-            f"keccak256(replay().reply) ({bytes_to_hex(computed_reply_hash)}) "
-            f"diverge de replyHash ({bytes_to_hex(event.reply_hash)})"
-        )
-
-    if replay_answer.read != prompt:
-        raise ReceiptVerificationError("replay().read diverge do prompt original")
+    computed_reply_hash, replay_transcript_hash = _verify_replay_via_oracle(
+        prompt=prompt,
+        expected_seed=event.chat_seed,
+        replay_answer=replay_answer,
+        expected_reply_hash=event.reply_hash,
+    )
 
     return Stage3VerificationResult(
         tx_hash=tx_hash,
@@ -638,6 +649,7 @@ def verify_stage3_receipt(
         replay_answer=replay_answer,
         computed_reply_hash=computed_reply_hash,
         computed_receipt_hash=computed_receipt,
+        replay_transcript_hash=replay_transcript_hash,
     )
 
 
