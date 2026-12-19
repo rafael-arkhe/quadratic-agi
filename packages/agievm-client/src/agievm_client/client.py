@@ -110,6 +110,30 @@ class SeamS6Evaluation:
 
 
 @dataclass(frozen=True)
+class SeamS7Verification:
+    """Resultado de verificação do `ISeamS7` (`(bool approved, bytes32 reasonCode, bytes32 seamDigest)`)."""
+
+    approved: bool
+    reason_code: bytes
+    seam_digest: bytes = b"\x00" * 32
+    reason_name: str | None = None
+    error_code: str | None = None
+    error_detail: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.reason_name is None and len(self.reason_code) == 32:
+            object.__setattr__(self, "reason_name", decode_reason_code(self.reason_code))
+
+    @property
+    def is_approved(self) -> bool:
+        return self.approved
+
+    @property
+    def is_revoked(self) -> bool:
+        return not self.approved and self.reason_code == ReasonCodes.REJECTED_SEAM_S7_REVOKED
+
+
+@dataclass(frozen=True)
 class SignedActionRequest:
     """Requisição S1 assinada com ECDSA `low-s` e `v ∈ {27, 28}`."""
 
@@ -593,6 +617,147 @@ class SeamS6Client:
         return bytes(self.contract.functions.constitutionalRoot().call())
 
 
+class SeamS7Client:
+    """Adaptador `web3.py` S1 para `ISeamS7` / `SeamS7AuthorityVerifier` (AuthorityToken L9)."""
+
+    def __init__(self, w3: Web3, address: str) -> None:
+        self.w3 = w3
+        self.address = Web3.to_checksum_address(address)
+        self.contract: Contract = w3.eth.contract(
+            address=self.address,
+            abi=load_abi("SeamS7AuthorityVerifier"),
+        )
+
+    def encode_verify_seam_s7(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        message_hash: bytes,
+        signer_key: bytes,
+    ) -> str:
+        """Codifica calldata para `ISeamS7.verifySeamS7(bytes32,bytes32,bytes32,bytes32)`."""
+        return str(
+            self.contract.encode_abi(
+                "verifySeamS7",
+                args=[proposal_hash, model_id, message_hash, signer_key],
+            )
+        )
+
+    def encode_register_authority_token(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        message_hash: bytes,
+        signer_key: bytes,
+        commit_certificate_digest: bytes,
+        expires_at: int,
+    ) -> str:
+        """Codifica calldata para `SeamS7AuthorityVerifier.registerAuthorityToken(...)`."""
+        return str(
+            self.contract.encode_abi(
+                "registerAuthorityToken",
+                args=[
+                    proposal_hash,
+                    model_id,
+                    message_hash,
+                    signer_key,
+                    commit_certificate_digest,
+                    expires_at,
+                ],
+            )
+        )
+
+    def encode_revoke_authority_token(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        message_hash: bytes,
+        signer_key: bytes,
+    ) -> str:
+        """Codifica calldata para `SeamS7AuthorityVerifier.revokeAuthorityToken(...)`."""
+        return str(
+            self.contract.encode_abi(
+                "revokeAuthorityToken",
+                args=[proposal_hash, model_id, message_hash, signer_key],
+            )
+        )
+
+    @staticmethod
+    def decode_seam_s7_verification(raw: bytes | str) -> SeamS7Verification:
+        """Decodifica retorno ABI `(bool approved, bytes32 reasonCode, bytes32 seamDigest)`."""
+        data = _from_hex(raw)
+        approved, reason_code, seam_digest = abi_decode(
+            ["bool", "bytes32", "bytes32"],
+            data,
+        )
+        return SeamS7Verification(
+            approved=bool(approved),
+            reason_code=bytes(reason_code),
+            seam_digest=bytes(seam_digest),
+        )
+
+    def verify_seam_s7(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        message_hash: bytes,
+        signer_key: bytes,
+        raise_on_rpc_error: bool = False,
+    ) -> SeamS7Verification:
+        """Invoca `ISeamS7.verifySeamS7` em modo fail-closed (`REJECTED_SEAM_S7_FAILED` em falha RPC)."""
+        try:
+            approved, reason_code, seam_digest = self.contract.functions.verifySeamS7(
+                proposal_hash,
+                model_id,
+                message_hash,
+                signer_key,
+            ).call()
+        except Exception as exc:
+            classified = classify_rpc_exception(exc, method="ISeamS7.verifySeamS7")
+            if raise_on_rpc_error:
+                raise classified from exc
+            return SeamS7Verification(
+                approved=False,
+                reason_code=ReasonCodes.REJECTED_SEAM_S7_FAILED,
+                reason_name=decode_reason_code(ReasonCodes.REJECTED_SEAM_S7_FAILED),
+                error_code=classified.error_code,
+                error_detail=classified.detail,
+            )
+        reason_bytes = bytes(reason_code)
+        return SeamS7Verification(
+            approved=bool(approved),
+            reason_code=reason_bytes,
+            seam_digest=bytes(seam_digest),
+            reason_name=decode_reason_code(reason_bytes),
+        )
+
+    def compute_authority_digest(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        message_hash: bytes,
+        signer_key: bytes,
+        commit_certificate_digest: bytes,
+        expires_at: int,
+    ) -> bytes:
+        """Invoca `SeamS7AuthorityVerifier.computeAuthorityDigest(...)` on-chain."""
+        return bytes(
+            self.contract.functions.computeAuthorityDigest(
+                proposal_hash,
+                model_id,
+                message_hash,
+                signer_key,
+                commit_certificate_digest,
+                expires_at,
+            ).call()
+        )
+
+
 class ActionGateClient:
     """Cliente S1/S3 para `ActionGate.sol` usando ABIs fixadas de `arkhe-chain`."""
 
@@ -607,6 +772,7 @@ class ActionGateClient:
         safety_plane: SafetyPlaneProtocol | None = None,
         safety_plane_address: str | None = None,
         seam_s6_address: str | None = None,
+        seam_s7_address: str | None = None,
     ) -> None:
         self.w3 = w3
         self.gate_address = Web3.to_checksum_address(gate_address)
@@ -625,6 +791,9 @@ class ActionGateClient:
             self.safety_plane = None
         self.seam_s6: SeamS6Client | None = (
             SeamS6Client(w3, seam_s6_address) if seam_s6_address is not None else None
+        )
+        self.seam_s7: SeamS7Client | None = (
+            SeamS7Client(w3, seam_s7_address) if seam_s7_address is not None else None
         )
 
     @property
@@ -727,6 +896,79 @@ class ActionGateClient:
             signer_key=signer_key,
             raise_on_rpc_error=raise_on_rpc_error,
         )
+
+    def resolve_seam_s7(self) -> SeamS7Client:
+        """Retorna o `SeamS7Client` configurado ou resolve `ActionGate.seamS7()`."""
+        if self.seam_s7 is None:
+            addr = str(self.contract.functions.seamS7().call())
+            self.seam_s7 = SeamS7Client(self.w3, addr)
+        return self.seam_s7
+
+    def verify_seam_s7(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        message_hash: bytes,
+        signer_key: bytes,
+        raise_on_rpc_error: bool = False,
+    ) -> SeamS7Verification:
+        """Invoca `ISeamS7.verifySeamS7` em modo fail-closed (`REJECTED_SEAM_S7_MISSING`/`FAILED`)."""
+        try:
+            s7 = self.resolve_seam_s7()
+        except Exception as exc:
+            classified = classify_rpc_exception(exc, method="ActionGate.seamS7")
+            if raise_on_rpc_error:
+                raise classified from exc
+            return SeamS7Verification(
+                approved=False,
+                reason_code=ReasonCodes.REJECTED_SEAM_S7_FAILED,
+                reason_name=decode_reason_code(ReasonCodes.REJECTED_SEAM_S7_FAILED),
+                error_code=classified.error_code,
+                error_detail=classified.detail,
+            )
+        if s7.address == "0x0000000000000000000000000000000000000000":
+            return SeamS7Verification(
+                approved=False,
+                reason_code=ReasonCodes.REJECTED_SEAM_S7_MISSING,
+                reason_name=decode_reason_code(ReasonCodes.REJECTED_SEAM_S7_MISSING),
+            )
+        return s7.verify_seam_s7(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            message_hash=message_hash,
+            signer_key=signer_key,
+            raise_on_rpc_error=raise_on_rpc_error,
+        )
+
+    def receipt_seam_s7_digest(self, receipt_hash: bytes) -> bytes:
+        """Lê `ActionGate.receiptSeamS7Digest(bytes32)` para o recibo ancorado."""
+        return bytes(self.contract.functions.receiptSeamS7Digest(receipt_hash).call())
+
+    def last_terminal_state(self) -> bytes:
+        """Lê `ActionGate.lastTerminalState()` (`APPROVED` ou `G_FAIL`)."""
+        return bytes(self.contract.functions.lastTerminalState().call())
+
+    def last_failure_cause(self) -> bytes:
+        """Lê `ActionGate.lastFailureCause()` para a última falha em curto-circuito `G_FAIL`."""
+        return bytes(self.contract.functions.lastFailureCause().call())
+
+    def proposal_terminal_state(self, proposal_hash: bytes) -> bytes:
+        """Lê `ActionGate.proposalTerminalState(bytes32)` para uma proposta específica."""
+        return bytes(self.contract.functions.proposalTerminalState(proposal_hash).call())
+
+    def proposal_failure_cause(self, proposal_hash: bytes) -> bytes:
+        """Lê `ActionGate.proposalFailureCause(bytes32)` para uma proposta específica."""
+        return bytes(self.contract.functions.proposalFailureCause(proposal_hash).call())
+
+    def is_g_fail(self, proposal_hash: bytes | None = None) -> bool:
+        """Retorna `True` quando o estado terminal (`lastTerminalState` ou da proposta) é `G_FAIL`."""
+        state = (
+            self.proposal_terminal_state(proposal_hash)
+            if proposal_hash is not None
+            else self.last_terminal_state()
+        )
+        return state == ReasonCodes.G_FAIL
 
     def compute_message_hash_local(
         self,

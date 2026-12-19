@@ -45,6 +45,11 @@
       "file": "ISeamS6.json",
       "file_sha256": "e8362f6622f912f5733fad228b6a2fdc49ada0bf830a86ef6fcab02973f7ce2f"
     },
+    "ISeamS7": {
+      "abi_sha256": "442f32f0593fb4a05a412801c9af60af6a9a53b6764edda849555f2ed5d39559",
+      "file": "ISeamS7.json",
+      "file_sha256": "7e9e2e1ed1b328aa819bc9228a18e87b2b5369ea68c0c9d147919c2681a4fb74"
+    },
     "LeanIMTPlus": {
       "abi_sha256": "624f82fd3368bd46d685b9710bc9f4ef75fd1c7d6d6be6c7dea973b0139544ad",
       "file": "LeanIMTPlus.json",
@@ -79,6 +84,11 @@
       "abi_sha256": "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
       "file": "SeamS6AxiomaticCore.json",
       "file_sha256": "7dadcd4eb0186d342836704bd125160fe50977c78dfda10e458e73dcde492120"
+    },
+    "SeamS7AuthorityVerifier": {
+      "abi_sha256": "5133bbf4cbbb32c4da720434718e208cae149a6e79d4cf7efe6813df2970e1f6",
+      "file": "SeamS7AuthorityVerifier.json",
+      "file_sha256": "e3d362d15da89bd7e590f26027e7355e9021c8aecdbac896da19a9eef1f9e062"
     },
     "Uni7BridgeReceiver": {
       "abi_sha256": "a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce",
