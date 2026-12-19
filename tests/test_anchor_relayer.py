@@ -622,7 +622,7 @@ def test_cli_main_fails_closed_when_signature_is_empty() -> None:
             ]
         )
 
-    assert exit_code == 1
+    assert exit_code == 4
     run_mock.assert_not_called()
 
 
@@ -912,7 +912,7 @@ def test_cli_main_strict_low_s_rejects_high_s_before_subprocess() -> None:
             ]
         )
 
-    assert exit_code == 1
+    assert exit_code == 5
     run_mock.assert_not_called()
 
 

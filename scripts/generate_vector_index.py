@@ -30,6 +30,7 @@ DOMAIN_MANIFESTS = [
     ("afir_mldsa65", "tests/vectors/afir_mldsa65_v1.json"),
     ("tee_collateral", "tests/vectors/tee_collateral_v1.json"),
     ("rfc0002_conformance", "tests/vectors/rfc0002_conformance_v1.json"),
+    ("acal_conformance", "tests/vectors/acal_conformance_v1.json"),
 ]
 
 

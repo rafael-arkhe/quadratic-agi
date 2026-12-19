@@ -31,6 +31,7 @@ from .abi import (
     hex_to_bytes,
     keccak256,
 )
+from .agi_n1_receipt_canon import assert_tcb_isolated
 from .mmr import verify_anchored_receipt_bundle, verify_wormgraph_receipt_chain
 from .rpc import JsonRpcClient
 
@@ -102,6 +103,7 @@ def verify_stage0_receipt(
     block: str | None = None,
 ) -> ReceiptVerificationResult:
     """Executa a verificação S3 completa: rederiva `chat_seed` e `model_id` e valida `replay()`."""
+    assert_tcb_isolated(allow_receipt_kernel=False)
     tx_receipt = rpc_client.eth_get_transaction_receipt(tx_hash)
     if tx_receipt is None:
         raise ReceiptVerificationError(
@@ -242,11 +244,29 @@ class OfflineMmrVerificationResult:
     receipt_hash: str
 
 
+@dataclass(frozen=True)
+class AutoReceiptVerificationResult:
+    """Resultado estruturado unificado da verificação S3 (`stage0`, `stage1` ou `stage3`)."""
+
+    mode: str
+    verified: bool
+    variant: str
+    tx_hash: str | None = None
+    gate_address: str | None = None
+    anchor_address: str | None = None
+    model_address: str | None = None
+    stage0: ReceiptVerificationResult | None = None
+    stage1: Stage1VerificationResult | None = None
+    stage3: Stage3VerificationResult | None = None
+
+
 def extract_stage3_event(
     tx_receipt: dict[str, Any],
     gate_address: str | None = None,
+    *,
+    allow_legacy: bool = True,
 ) -> tuple[str, ReceiptAnchoredEvent | ActionReceiptAnchoredEvent | ActionReceiptV2AnchoredEvent]:
-    """Extrai `ActionReceiptV2Anchored` (V2, 15 campos), `ActionReceiptAnchored` (tipado, 11 campos) ou `ReceiptAnchored` (skill-bound, 10 campos)."""
+    """Extrai `ActionReceiptV2Anchored` (canônico V2) e, se `allow_legacy=True`, eventos legados."""
     status = tx_receipt.get("status")
     if status is not None and int(status, 16) != 1:
         raise ReceiptVerificationError(
@@ -271,6 +291,8 @@ def extract_stage3_event(
             return "v2-15", decode_action_receipt_v2_anchored_log(log)
         except Exception:
             pass
+        if not allow_legacy:
+            continue
         if fallback_typed is None:
             try:
                 fallback_typed = decode_action_receipt_anchored_log(log)
@@ -288,6 +310,10 @@ def extract_stage3_event(
     if fallback_receipt is not None:
         return "skill-bound-10", fallback_receipt
 
+    if not allow_legacy:
+        raise ReceiptVerificationError(
+            "Evento canônico ActionReceiptV2Anchored não encontrado nos logs da transação"
+        )
     raise ReceiptVerificationError(
         "Evento ActionReceiptV2Anchored, ActionReceiptAnchored ou ReceiptAnchored não encontrado nos logs da transação"
     )
@@ -305,6 +331,7 @@ def verify_stage1_receipts(
     block: str | None = None,
 ) -> Stage1VerificationResult:
     """Verifica cadeia Stage 1 (`WormGraphReceiptAnchor`) via `eth_getLogs` + MMR Keccak-256 + `replay()`."""
+    assert_tcb_isolated(allow_receipt_kernel=False)
     logs = rpc_client.eth_get_logs(
         {
             "address": anchor_address.lower(),
@@ -383,8 +410,10 @@ def verify_stage3_receipt(
     require_seam_s6: bool = False,
     reason_code: bytes | str | None = None,
     block: str | None = None,
+    allow_legacy: bool = True,
 ) -> Stage3VerificationResult:
     """Verifica recibo Stage 3 / V2 (com validação fail-closed do Seam S6) + `IChatModel.replay()`."""
+    assert_tcb_isolated(allow_receipt_kernel=False)
     if reason_code is not None:
         rc = hex_to_bytes(reason_code, expected_len=32)
         if rc == ReasonCodes.WARDEN_HOLD:
@@ -407,7 +436,11 @@ def verify_stage3_receipt(
             error_code="RECEIPT_NOT_FOUND",
         )
 
-    variant, event = extract_stage3_event(tx_receipt, gate_address=gate_address)
+    variant, event = extract_stage3_event(
+        tx_receipt,
+        gate_address=gate_address,
+        allow_legacy=allow_legacy,
+    )
     resolved_gate = (gate_address or event.emitter or "").lower()
     if not resolved_gate:
         raise ReceiptVerificationError("Endereço do ActionGate não encontrado no recibo")
@@ -608,8 +641,164 @@ def verify_stage3_receipt(
     )
 
 
+def verify_tx_receipt_auto(
+    rpc_client: JsonRpcClient,
+    *,
+    mode: str = "auto",
+    tx_hash: str | None = None,
+    prompt: bytes | None = None,
+    gate_address: str | None = None,
+    anchor_address: str | None = None,
+    from_block: str = "0x0",
+    to_block: str = "latest",
+    model_registry_address: str | None = None,
+    model_address: str | None = None,
+    nonce: int | None = None,
+    skill_id: bytes | str | None = None,
+    skill_hash: bytes | str | None = None,
+    expected_chat_seed: bytes | str | None = None,
+    expected_model_id: bytes | str | None = None,
+    expected_receipt_hash: bytes | str | None = None,
+    expected_reply_hash: bytes | str | None = None,
+    expected_constitutional_root: bytes | str | None = None,
+    require_seam_s6: bool = False,
+    reason_code: bytes | str | None = None,
+    block: str | None = None,
+    allow_legacy_stage3: bool = False,
+) -> AutoReceiptVerificationResult:
+    """Ponto de entrada unificado S3 para `stage0`, `stage1`, `stage3` ou detecção `auto`.
+
+    No modo `stage3` (ou `auto`), aceita o evento canônico `ActionReceiptV2Anchored` por padrão
+    e só habilita fallback para eventos legados (`ActionReceiptAnchored` 11 campos ou
+    `ReceiptAnchored` skill-bound 10 campos) quando `allow_legacy_stage3=True` é solicitado.
+    """
+    resolved_mode = mode.strip().lower()
+    if resolved_mode not in {"auto", "stage0", "stage1", "stage3"}:
+        raise ReceiptVerificationError(
+            f"Modo de verificação inválido: {mode!r} (esperado: auto, stage0, stage1 ou stage3)"
+        )
+
+    if resolved_mode == "stage1" or (
+        resolved_mode == "auto" and anchor_address is not None and tx_hash is None
+    ):
+        if not anchor_address:
+            raise ReceiptVerificationError("anchor_address é obrigatório no modo stage1")
+        stage1_res = verify_stage1_receipts(
+            rpc_client,
+            anchor_address=anchor_address,
+            from_block=from_block,
+            to_block=to_block,
+            model_address=model_address,
+            prompt=prompt,
+            expected_reply_hash=expected_reply_hash,
+            block=block,
+        )
+        return AutoReceiptVerificationResult(
+            mode="stage1",
+            verified=True,
+            variant="wormgraph-6",
+            anchor_address=stage1_res.anchor_address,
+            model_address=model_address.lower() if model_address else None,
+            stage1=stage1_res,
+        )
+
+    if not tx_hash:
+        raise ReceiptVerificationError(f"tx_hash é obrigatório no modo {resolved_mode}")
+    if prompt is None:
+        raise ReceiptVerificationError(f"prompt é obrigatório no modo {resolved_mode}")
+
+    if resolved_mode == "auto":
+        tx_receipt = rpc_client.eth_get_transaction_receipt(tx_hash)
+        if tx_receipt is None:
+            raise ReceiptVerificationError(
+                f"Recibo de transação não encontrado para {tx_hash}",
+                error_code="RECEIPT_NOT_FOUND",
+            )
+        try:
+            extract_stage3_event(
+                tx_receipt,
+                gate_address=gate_address,
+                allow_legacy=False,
+            )
+            resolved_mode = "stage3"
+        except ReceiptVerificationError:
+            if allow_legacy_stage3:
+                try:
+                    variant, _ = extract_stage3_event(
+                        tx_receipt,
+                        gate_address=gate_address,
+                        allow_legacy=True,
+                    )
+                    if variant == "typed-11" or (
+                        variant == "skill-bound-10"
+                        and skill_id is not None
+                        and skill_hash is not None
+                    ):
+                        resolved_mode = "stage3"
+                    else:
+                        resolved_mode = "stage0"
+                except ReceiptVerificationError:
+                    resolved_mode = "stage0"
+            else:
+                resolved_mode = "stage0"
+
+    if resolved_mode == "stage0":
+        stage0_res = verify_stage0_receipt(
+            rpc_client,
+            tx_hash=tx_hash,
+            prompt=prompt,
+            gate_address=gate_address,
+            model_registry_address=model_registry_address,
+            model_address=model_address,
+            nonce=nonce,
+            expected_chat_seed=expected_chat_seed,
+            expected_model_id=expected_model_id,
+            expected_receipt_hash=expected_receipt_hash,
+            block=block,
+        )
+        return AutoReceiptVerificationResult(
+            mode="stage0",
+            verified=True,
+            variant="stage0-8",
+            tx_hash=stage0_res.tx_hash,
+            gate_address=stage0_res.gate_address,
+            model_address=stage0_res.model_address,
+            stage0=stage0_res,
+        )
+
+    stage3_res = verify_stage3_receipt(
+        rpc_client,
+        tx_hash=tx_hash,
+        prompt=prompt,
+        gate_address=gate_address,
+        model_registry_address=model_registry_address,
+        model_address=model_address,
+        nonce=nonce,
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        expected_chat_seed=expected_chat_seed,
+        expected_model_id=expected_model_id,
+        expected_receipt_hash=expected_receipt_hash,
+        expected_constitutional_root=expected_constitutional_root,
+        require_seam_s6=require_seam_s6,
+        reason_code=reason_code,
+        block=block,
+        allow_legacy=allow_legacy_stage3,
+    )
+    return AutoReceiptVerificationResult(
+        mode="stage3",
+        verified=True,
+        variant=stage3_res.variant,
+        tx_hash=stage3_res.tx_hash,
+        gate_address=stage3_res.gate_address,
+        model_address=stage3_res.model_address,
+        stage3=stage3_res,
+    )
+
+
 def verify_offline_mmr_bundle(bundle: dict[str, Any]) -> OfflineMmrVerificationResult:
     """Verifica offline um bundle de recibo `ActionGate` + prova de inclusão AKG-MMR-v2."""
+    assert_tcb_isolated(allow_receipt_kernel=False)
     ok, errors = verify_anchored_receipt_bundle(bundle)
     if not ok:
         raise ReceiptVerificationError(
