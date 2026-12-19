@@ -8,7 +8,10 @@ pub use evidence_store::{
     EVIDENCE_CONTENT_DOMAIN,
 };
 pub use sqlite::{
-    JournalEvent, LegacyImportReport, SqliteEvidenceStore, SqliteJournal, SqliteJournalReader,
+    compute_chained_event_hash, compute_journal_schema_digest, ChainedJournalEvent,
+    ChainedJournalExportBundle, DeterministicJournalExport, JournalEvent, LegacyImportReport,
+    SqliteEvidenceStore, SqliteJournal, SqliteJournalReader, JOURNAL_EXPORT_BUNDLE_DOMAIN,
+    JOURNAL_EXPORT_EVENT_DOMAIN, JOURNAL_EXPORT_FORMAT_VERSION, JOURNAL_EXPORT_SCHEMA_DOMAIN,
 };
 
 use arkhe_jules_core::ContentHash;
@@ -373,6 +376,8 @@ pub enum JournalError {
         from: Status,
         to: Status,
     },
+    #[error("violação de integridade na exportação determinística do journal: {reason}")]
+    ExportIntegrityViolation { reason: String },
 }
 
 impl From<serde_json::Error> for JournalError {
