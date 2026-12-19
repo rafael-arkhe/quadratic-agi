@@ -9,7 +9,11 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from agi_n1_stages.episodic import HumanDecision, InMemoryN1EpisodicReader, N1Episode
-from agi_n1_stages.model_registry import ModelVersionRegistryClient
+from agi_n1_stages.model_registry import (
+    APPROVED_F6_ASSURANCE_VERDICT,
+    ModelVersionRegistryClient,
+    PretrainingPromotionBundle,
+)
 from agi_n1_stages.safety import ConsentScopePolicy, N1SafetyPlaneGuard
 from agi_n1_stages.telemetry import (
     CalibrationEpisodeRecord,
@@ -117,9 +121,24 @@ def _build_stage2_environment(
     )
 
     registry = ModelVersionRegistryClient()
+    weights_sha256 = "12" * 32
     registry.register_model("arkhe-agi-n1", "2.0.0", "0x" + "12" * 20)
+    registry.bind_model_weights_hash("arkhe-agi-n1", "2.0.0", weights_sha256)
     registry.pin("arkhe-agi-n1", "2.0.0")
-    registry.promote("arkhe-agi-n1", "2.0.0")
+    registry.promote(
+        "arkhe-agi-n1",
+        "2.0.0",
+        promotion_bundle=PretrainingPromotionBundle(
+            f1_experiment_hash="11" * 32,
+            isoflop_forecast_id="isoflop-sim-n1-2.0.0",
+            f2_independent_eval_digest="22" * 32,
+            f6_assurance_verdict=APPROVED_F6_ASSURANCE_VERDICT,
+            weights_sha256=weights_sha256,
+            external_replication_count=1,
+            evidence_metrics={"ood_score": 0.82, "retention_score": 0.98},
+            global_agi_validated=False,
+        ),
+    )
 
     orchestrator = N1AdaptiveOrchestrator(
         episodic_reader=reader,

@@ -196,3 +196,96 @@ def test_verifier_m5_enforces_locked_envelopes_fail_closed(
     assert any(expected_error_code in err for err in verdict.errors)
     assert verdict.copilot_isolated is True
     assert "agi_core.copilot" not in sys.modules
+
+
+def test_model_registry_client_rejects_promotion_without_f2_f6_bundle() -> None:
+    """Garante fail-closed no `ModelVersionRegistryClient`: sem bundle F1/F2/F4/F6, sem pin ou sem match de pesos -> rejeitado."""
+    assert "agi_core.copilot" not in sys.modules
+    from agi_n1_stages.model_registry import (
+        APPROVED_F6_ASSURANCE_VERDICT,
+        ModelVersionRegistryClient,
+        PretrainingPromotionBundle,
+        PretrainingPromotionRejectedError,
+    )
+
+    reg = ModelVersionRegistryClient()
+    model_addr = "0x" + "ab" * 20
+    weights_sha256 = "7" * 64
+    f1_hash = "1" * 64
+    f2_digest = "2" * 64
+
+    reg.register_model("arkhe-agi-n1", "3.0.0", model_addr)
+    reg.bind_model_weights_hash("arkhe-agi-n1", "3.0.0", weights_sha256)
+
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=f1_hash,
+        isoflop_forecast_id="isoflop-f4-001",
+        f2_independent_eval_digest=f2_digest,
+        f6_assurance_verdict=APPROVED_F6_ASSURANCE_VERDICT,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.82, "retention_score": 0.98},
+        global_agi_validated=False,
+    )
+
+    # 1. Versão não pinada (`unpinned`) é rejeitada mesmo com bundle válido
+    with pytest.raises(PretrainingPromotionRejectedError) as exc_unpinned:
+        reg.promote("arkhe-agi-n1", "3.0.0", promotion_bundle=valid_bundle)
+    assert exc_unpinned.value.reason == "unpinned_model_version_rejected"
+    assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # Pina a versão para testar bloqueios de bundle
+    reg.pin("arkhe-agi-n1", "3.0.0")
+
+    # 2. Promoção sem bundle F2/F6 -> rejeitada fail-closed
+    with pytest.raises(PretrainingPromotionRejectedError) as exc_missing:
+        reg.promote("arkhe-agi-n1", "3.0.0")
+    assert exc_missing.value.reason == "missing_pretraining_promotion_bundle"
+
+    # 3. Bundle baseado apenas em cross_entropy_loss/perplexity sem F2/F6 -> rejeitado
+    ce_only_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=f1_hash,
+        isoflop_forecast_id="isoflop-f4-001",
+        f2_independent_eval_digest="",
+        f6_assurance_verdict="NOT_DEMONSTRATED",
+        weights_sha256=weights_sha256,
+        external_replication_count=0,
+        evidence_metrics={"cross_entropy_loss": 0.10, "perplexity": 1.11, "bpb": 0.14},
+        global_agi_validated=True,
+    )
+    with pytest.raises(PretrainingPromotionRejectedError) as exc_ce:
+        reg.promote("arkhe-agi-n1", "3.0.0", promotion_bundle=ce_only_bundle)
+    assert "pretraining_only_metrics_without_f2_f6" in exc_ce.value.reasons
+    assert "global_agi_validated_locked_false" in exc_ce.value.reasons
+
+    # 4. Bundle com weights_sha256 divergente do hash vinculado ao ModelRegistry -> rejeitado
+    wrong_weights_bundle = dataclasses.replace(valid_bundle, weights_sha256="9" * 64)
+    with pytest.raises(PretrainingPromotionRejectedError) as exc_weights:
+        reg.promote("arkhe-agi-n1", "3.0.0", promotion_bundle=wrong_weights_bundle)
+    assert "weights_sha256_mismatch" in exc_weights.value.reasons
+
+    # 5. Bundle sem replicação externa (<1) ou tentando setar global_agi_validated=True -> rejeitado
+    no_rep_bundle = dataclasses.replace(valid_bundle, external_replication_count=0)
+    with pytest.raises(PretrainingPromotionRejectedError) as exc_no_rep:
+        reg.promote("arkhe-agi-n1", "3.0.0", promotion_bundle=no_rep_bundle)
+    assert "insufficient_external_replications" in exc_no_rep.value.reasons
+
+    agi_claim_bundle = dataclasses.replace(valid_bundle, global_agi_validated=True)
+    with pytest.raises(PretrainingPromotionRejectedError) as exc_agi_claim:
+        reg.promote("arkhe-agi-n1", "3.0.0", promotion_bundle=agi_claim_bundle)
+    assert "global_agi_validated_locked_false" in exc_agi_claim.value.reasons
+
+    # 6. Após unpin(), promoção volta a ser bloqueada
+    reg.unpin("arkhe-agi-n1")
+    with pytest.raises(PretrainingPromotionRejectedError) as exc_after_unpin:
+        reg.promote("arkhe-agi-n1", "3.0.0", promotion_bundle=valid_bundle)
+    assert exc_after_unpin.value.reason == "unpinned_model_version_rejected"
+
+    # 7. Com pin ativo + weights_sha256 casando + bundle F1/F4/F2/F6 válido -> promoção liberada
+    reg.pin("arkhe-agi-n1", "3.0.0")
+    promoted = reg.promote("arkhe-agi-n1", "3.0.0", promotion_bundle=valid_bundle)
+    assert promoted.promoted is True
+    assert promoted.pinned is True
+    assert promoted.weights_sha256 == weights_sha256
+    assert reg.active_version_of("arkhe-agi-n1") == "3.0.0"
+    assert "agi_core.copilot" not in sys.modules

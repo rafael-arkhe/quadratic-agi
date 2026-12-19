@@ -23,7 +23,11 @@ from agi_n1_stages.episodic import (
     InMemoryN1EpisodicReader,
     N1Episode,
 )
-from agi_n1_stages.model_registry import ModelVersionRegistryClient
+from agi_n1_stages.model_registry import (
+    APPROVED_F6_ASSURANCE_VERDICT,
+    ModelVersionRegistryClient,
+    PretrainingPromotionBundle,
+)
 from agi_n1_stages.safety import (
     REASON_APPROVED,
     REASON_SAFETY_VETO,
@@ -290,16 +294,33 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         addr_v11 = "0x" + "11" * 20
         addr_v2 = "0x" + "20" * 20
 
+        def _bundle(tag: str, weights_hex: str) -> PretrainingPromotionBundle:
+            return PretrainingPromotionBundle(
+                f1_experiment_hash="1" * 64,
+                isoflop_forecast_id=f"isoflop-{tag}",
+                f2_independent_eval_digest="2" * 64,
+                f6_assurance_verdict=APPROVED_F6_ASSURANCE_VERDICT,
+                weights_sha256=weights_hex,
+                external_replication_count=1,
+                evidence_metrics={"ood_score": 0.80, "retention_score": 0.97},
+                global_agi_validated=False,
+            )
+
         reg.register_model("arkhe-agi-n1", "1.0.0", addr_v1)
+        reg.bind_model_weights_hash("arkhe-agi-n1", "1.0.0", "a" * 64)
         reg.pin("arkhe-agi-n1", "1.0.0")
-        reg.promote("arkhe-agi-n1", "1.0.0")
+        reg.promote("arkhe-agi-n1", "1.0.0", promotion_bundle=_bundle("1.0.0", "a" * 64))
 
         reg.register_model("arkhe-agi-n1", "1.1.0", addr_v11)
-        reg.promote("arkhe-agi-n1", "1.1.0")
+        reg.bind_model_weights_hash("arkhe-agi-n1", "1.1.0", "b" * 64)
+        reg.pin("arkhe-agi-n1", "1.1.0")
+        reg.promote("arkhe-agi-n1", "1.1.0", promotion_bundle=_bundle("1.1.0", "b" * 64))
 
         reg.register_model("arkhe-agi-n1", "2.0.0", addr_v2)
+        reg.bind_model_weights_hash("arkhe-agi-n1", "2.0.0", "c" * 64)
+        reg.pin("arkhe-agi-n1", "2.0.0")
+        reg.promote("arkhe-agi-n1", "2.0.0", promotion_bundle=_bundle("2.0.0", "c" * 64))
         reg.pin("arkhe-agi-n1", "1.1.0")
-        reg.promote("arkhe-agi-n1", "2.0.0")
 
         self.assertEqual(reg.pinned_version_of("arkhe-agi-n1"), "1.1.0")
         self.assertEqual(reg.active_version_of("arkhe-agi-n1"), "2.0.0")
@@ -1135,7 +1156,22 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             )
             registry = ModelVersionRegistryClient()
             registry.register_model("arkhe-agi-n1", "1.0.0", "0x" + "11" * 20)
-            registry.promote("arkhe-agi-n1", "1.0.0")
+            registry.bind_model_weights_hash("arkhe-agi-n1", "1.0.0", "d" * 64)
+            registry.pin("arkhe-agi-n1", "1.0.0")
+            registry.promote(
+                "arkhe-agi-n1",
+                "1.0.0",
+                promotion_bundle=PretrainingPromotionBundle(
+                    f1_experiment_hash="1" * 64,
+                    isoflop_forecast_id="isoflop-handoff-1.0.0",
+                    f2_independent_eval_digest="2" * 64,
+                    f6_assurance_verdict=APPROVED_F6_ASSURANCE_VERDICT,
+                    weights_sha256="d" * 64,
+                    external_replication_count=1,
+                    evidence_metrics={"ood_score": 0.80, "retention_score": 0.97},
+                    global_agi_validated=False,
+                ),
+            )
 
             runtime_client = HttpRuntimeClient(
                 base_url=f"http://127.0.0.1:{port}",
