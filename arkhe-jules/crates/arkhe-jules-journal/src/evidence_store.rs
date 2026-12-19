@@ -34,6 +34,8 @@ pub enum EvidenceStoreError {
     Mmr(String),
     #[error("serialization error: {0}")]
     Serialization(String),
+    #[error("evidence store connection lock poisoned")]
+    LockPoisoned,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +146,17 @@ impl ContentAddressedEvidenceStore {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Retorna o modo numérico `PRAGMA synchronous` configurado na conexão SQLite
+    /// (por exemplo, `2` para `FULL`).
+    pub fn synchronous_mode(&self) -> Result<i64, EvidenceStoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| EvidenceStoreError::LockPoisoned)?;
+        let mode: i64 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        Ok(mode)
     }
 
     /// Recomputes and verifies content hashes, hash-chain links, and `arkhe-jules-wormgraph::Mmr`

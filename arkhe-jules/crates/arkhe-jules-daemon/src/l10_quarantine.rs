@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use thiserror::Error;
 
@@ -43,6 +44,9 @@ pub struct L10QuarantineGuard {
     pub(crate) active_order: RwLock<Option<NetworkQuarantineOrder>>,
     pub(crate) audit_path: PathBuf,
     pub(crate) audit_state: Mutex<AuditChainState>,
+    pub(crate) audit_sink_failures: AtomicU64,
+    pub(crate) last_audit_sink_error: Mutex<Option<String>>,
+    pub(crate) fail_strict_audit_sink: bool,
 }
 
 impl L10QuarantineGuard {
@@ -105,6 +109,9 @@ impl L10QuarantineGuard {
                 logical_clock,
                 prev_hash,
             }),
+            audit_sink_failures: AtomicU64::new(0),
+            last_audit_sink_error: Mutex::new(None),
+            fail_strict_audit_sink: false,
         })
     }
 
@@ -206,6 +213,37 @@ impl L10QuarantineGuard {
     #[must_use]
     pub fn audit_path(&self) -> &Path {
         &self.audit_path
+    }
+
+    /// Configura o modo fail-strict para falhas do sink de auditoria durante recusa em quarentena.
+    ///
+    /// Quando `true`, falhas ao persistir o registro NDJSON em `check_dispatch_allowed` retornam
+    /// `Err(L10BlockError::AuditSinkFailed(..))` em vez de `Err(L10BlockError::NetworkQuarantined { .. })`.
+    #[must_use]
+    pub fn with_fail_strict_audit_sink(mut self, strict: bool) -> Self {
+        self.fail_strict_audit_sink = strict;
+        self
+    }
+
+    /// Retorna o total acumulado de falhas ao gravar no sink de auditoria L10.
+    #[must_use]
+    pub fn audit_sink_failure_count(&self) -> u64 {
+        self.audit_sink_failures.load(Ordering::SeqCst)
+    }
+
+    /// Retorna a última mensagem de erro registrada pelo sink de auditoria L10, se houver.
+    #[must_use]
+    pub fn last_audit_sink_error(&self) -> Option<String> {
+        self.last_audit_sink_error
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| Some("audit sink error state lock poisoned".to_string()))
+    }
+
+    /// Indica se o sink de auditoria L10 registrou ao menos uma falha de persistência (estado degradado).
+    #[must_use]
+    pub fn is_audit_sink_degraded(&self) -> bool {
+        self.audit_sink_failure_count() > 0
     }
 
     /// Retorna `true` se o daemon estiver em quarentena L10 ativa.
