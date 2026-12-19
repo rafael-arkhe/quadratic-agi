@@ -342,8 +342,25 @@ def compute_request_v2_message_hash(
     action_type: int = 0,
     dapp_name: str = "",
     proof_scheme_id: bytes | str = b"\x00" * 32,
+    action_scope: bytes | str = b"\x00" * 32,
+    plan_id: bytes | str = b"\x00" * 32,
+    step_index: int = 0,
+    parent_receipt_hash: bytes | str = b"\x00" * 32,
 ) -> bytes:
     """Calcula o digest V2 idêntico a `ActionGate.computeRequestV2MessageHash`."""
+    htn_digest = bytes(
+        Web3.keccak(
+            abi_encode(
+                ["bytes32", "bytes32", "uint256", "bytes32"],
+                [
+                    _as_bytes32(action_scope, "action_scope"),
+                    _as_bytes32(plan_id, "plan_id"),
+                    step_index,
+                    _as_bytes32(parent_receipt_hash, "parent_receipt_hash"),
+                ],
+            )
+        )
+    )
     encoded = abi_encode(
         [
             "uint256",
@@ -358,6 +375,7 @@ def compute_request_v2_message_hash(
             "bytes32",
             "bytes32",
             "uint8",
+            "bytes32",
             "bytes32",
             "bytes32",
         ],
@@ -376,6 +394,7 @@ def compute_request_v2_message_hash(
             int(action_type),
             bytes(Web3.keccak(dapp_name.encode("utf-8"))),
             _as_bytes32(proof_scheme_id, "proof_scheme_id"),
+            htn_digest,
         ],
     )
     return bytes(Web3.keccak(encoded))

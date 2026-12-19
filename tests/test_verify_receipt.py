@@ -7,6 +7,7 @@ import http.server
 import json
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -18,6 +19,7 @@ VERIFY_SCRIPT = SCRIPTS_DIR / "verify_receipt.py"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import check_agievm_abi_drift  # noqa: E402
 import verify_receipt  # noqa: E402
 
 
@@ -94,6 +96,9 @@ def _make_stage3_v2_log(
     skill_hash: str,
     proof_scheme_id: str,
     proof_digest: str,
+    plan_id: str = verify_receipt.ZERO_BYTES32_HEX,
+    step_index: int = 0,
+    parent_receipt_hash: str = verify_receipt.ZERO_BYTES32_HEX,
     constitutional_root: str = verify_receipt.ZERO_BYTES32_HEX,
     quorum_digest: str = verify_receipt.ZERO_BYTES32_HEX,
 ) -> dict[str, Any]:
@@ -109,11 +114,14 @@ def _make_stage3_v2_log(
         + bytes.fromhex(signature_scheme[2:])
         + capability_flags.to_bytes(32, "big")
         + action_type.to_bytes(32, "big")
-        + (480).to_bytes(32, "big")
+        + (576).to_bytes(32, "big")
         + bytes.fromhex(skill_id[2:])
         + bytes.fromhex(skill_hash[2:])
         + bytes.fromhex(proof_scheme_id[2:])
         + bytes.fromhex(proof_digest[2:])
+        + bytes.fromhex(plan_id[2:])
+        + step_index.to_bytes(32, "big")
+        + bytes.fromhex(parent_receipt_hash[2:])
         + bytes.fromhex(constitutional_root[2:])
         + bytes.fromhex(quorum_digest[2:])
         + dapp_tail
@@ -463,7 +471,7 @@ class VerifyReceiptTests(unittest.TestCase):
             + ",".join(inp["type"] for inp in v2_event_abi["inputs"])
             + ")"
         )
-        self.assertEqual(len(v2_event_abi["inputs"]), 18)
+        self.assertEqual(len(v2_event_abi["inputs"]), 21)
         self.assertEqual(sum(1 for inp in v2_event_abi["inputs"] if inp.get("indexed")), 3)
         self.assertEqual(verify_receipt.ACTION_RECEIPT_V2_ANCHORED_SIGNATURE, canonical_sig)
         self.assertEqual(
@@ -1041,6 +1049,82 @@ class VerifyReceiptTests(unittest.TestCase):
         ok_bad, bad_errors = verify_receipt.verify_anchored_receipt_bundle(tampered)
         self.assertFalse(ok_bad)
         self.assertTrue(any("mmr_root_mismatch" in err for err in bad_errors))
+
+
+class TestArkheChainPinnedRevUniqueness(unittest.TestCase):
+    """Testes unitários da guarda fail-closed de unicidade de ARKHE_CHAIN_PINNED_REV."""
+
+    SHA_A = "7402f315e592dc93870cb77a24d0f3a9c606aea4"
+    SHA_B = "d2f0f31b39cbbfa521be724781b94d86e654b9ef"
+
+    def _write_workflows(self, root: Path, contents: dict[str, str]) -> Path:
+        for name, body in contents.items():
+            (root / name).write_text(body, encoding="utf-8")
+        return root
+
+    def test_repository_workflows_share_single_pinned_rev(self) -> None:
+        pinned_rev, errors = check_agievm_abi_drift.validate_workflow_pinned_revs()
+        self.assertEqual(errors, [])
+        self.assertEqual(pinned_rev, self.SHA_A)
+
+    def test_divergent_pins_across_workflows_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wf_dir = self._write_workflows(
+                Path(tmpdir),
+                {
+                    "ci-python.yml": f'env:\n  ARKHE_CHAIN_PINNED_REV: "{self.SHA_A}"\n',
+                    "ci.yml": f'env:\n  ARKHE_CHAIN_PINNED_REV: "{self.SHA_B}"\n',
+                    "agi-core-release.yml": f'env:\n  ARKHE_CHAIN_PINNED_REV: "{self.SHA_A}"\n',
+                },
+            )
+            pinned_rev, errors = check_agievm_abi_drift.validate_workflow_pinned_revs(wf_dir)
+            self.assertIsNone(pinned_rev)
+            self.assertTrue(any("divergentes" in err for err in errors), errors)
+
+    def test_divergent_pins_within_same_workflow_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wf_dir = self._write_workflows(
+                Path(tmpdir),
+                {
+                    "ci-python.yml": (
+                        f'jobs:\n  a:\n    env:\n      ARKHE_CHAIN_PINNED_REV: "{self.SHA_A}"\n'
+                        f'  b:\n    env:\n      ARKHE_CHAIN_PINNED_REV: "{self.SHA_B}"\n'
+                    ),
+                    "ci.yml": f'env:\n  ARKHE_CHAIN_PINNED_REV: "{self.SHA_A}"\n',
+                    "agi-core-release.yml": f'env:\n  ARKHE_CHAIN_PINNED_REV: "{self.SHA_A}"\n',
+                },
+            )
+            pinned_rev, errors = check_agievm_abi_drift.validate_workflow_pinned_revs(wf_dir)
+            self.assertIsNone(pinned_rev)
+            self.assertTrue(any("divergentes" in err for err in errors), errors)
+
+    def test_missing_required_workflow_or_pin_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wf_dir = self._write_workflows(
+                Path(tmpdir),
+                {
+                    "ci-python.yml": f'env:\n  ARKHE_CHAIN_PINNED_REV: "{self.SHA_A}"\n',
+                    "ci.yml": "name: ci\njobs: {}\n",
+                },
+            )
+            pinned_rev, errors = check_agievm_abi_drift.validate_workflow_pinned_revs(wf_dir)
+            self.assertIsNone(pinned_rev)
+            self.assertTrue(any("agi-core-release.yml" in err for err in errors), errors)
+            self.assertTrue(any("ci.yml" in err for err in errors), errors)
+
+    def test_non_sha_pinned_rev_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wf_dir = self._write_workflows(
+                Path(tmpdir),
+                {
+                    "ci-python.yml": 'env:\n  ARKHE_CHAIN_PINNED_REV: "main"\n',
+                    "ci.yml": f'env:\n  ARKHE_CHAIN_PINNED_REV: "{self.SHA_A}"\n',
+                    "agi-core-release.yml": f'env:\n  ARKHE_CHAIN_PINNED_REV: "{self.SHA_A}"\n',
+                },
+            )
+            pinned_rev, errors = check_agievm_abi_drift.validate_workflow_pinned_revs(wf_dir)
+            self.assertIsNone(pinned_rev)
+            self.assertTrue(any("inválido" in err for err in errors), errors)
 
 
 if __name__ == "__main__":

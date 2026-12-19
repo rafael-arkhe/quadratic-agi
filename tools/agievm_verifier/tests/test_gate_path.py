@@ -1078,7 +1078,7 @@ def test_seam_agievm_verifier_stage3_manifest_selectors() -> None:
         == SELECTOR_COMPUTE_REQUEST_V2_MESSAGE_HASH
     )
     assert ACTION_RECEIPT_V2_ANCHORED_TOPIC == keccak256(
-        b"ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
+        b"ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32)"
     )
     for contract_name in (
         "Uni7BridgeReceiver",
@@ -1570,13 +1570,12 @@ def test_s3_mode_offline_mmr_blake3_vectors_and_cli(tmp_path: Path) -> None:
 
 
 def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
-    """Valida verificação S3 contra vetores golden reais de `ActionGate.sol` (`9c5f2dd6e`, 18 parâmetros / 15 palavras)."""
+    """Valida verificação S3 contra vetores golden reais de `ActionGate.sol` (`7402f315e`, 21 parâmetros / 18 palavras)."""
     from agievm_verifier.abi import CANONICAL_CONSTITUTIONAL_ROOT
 
-    # Vetor golden 1 (544 bytes): emitido por ActionGate.sol (9c5f2dd6e) com dappName="juno.swap.v1",
-    # Seam S6 ativo (hash de 17 campos) e dapp_offset=0x1e0 (480), validado externamente via
-    # eth_abi + web3.py contra ActionGate.json canônico.
-    golden_topic0 = "0xe9c2d1fa8be70056873489a2633eb2de32c95a7dedae0aa7ff7c69996e72b3d9"
+    # Vetor golden 1 (640 bytes): emitido por ActionGate.sol (7402f315e) com dappName="juno.swap.v1",
+    # Seam S6 ativo (hash de 17 campos), campos HTN zerados e dapp_offset=0x240 (576).
+    golden_topic0 = bytes_to_hex(ACTION_RECEIPT_V2_ANCHORED_TOPIC)
     golden_receipt_hash = "0x35790ae7c6cccf1806fffe9fde10b05462b1e6e0d82b9a19fa10ab336bcab841"
     golden_proposal_hash = "0x06f0addc1dc132b0f0ca300f76ff7a6c098454288d6d30baff3b92762af79e4f"
     golden_model_id = "0xf7b70dcaed300726ed226ff429469b6a086f3382b4f875e793df9730cf1d9e45"
@@ -1590,11 +1589,14 @@ def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
         "96eac0935664d19b611cbe212cd7f5eddedcaa2eba334832172d3b2e06dcf8c5"
         "000000000000000000000000000000000000000000000000000000000000000b"
         "0000000000000000000000000000000000000000000000000000000000000001"
-        "00000000000000000000000000000000000000000000000000000000000001e0"
+        "0000000000000000000000000000000000000000000000000000000000000240"
         "7ca3ac44f20ee824b45fec93f99719f01c0221ae338b627213de198a6751ebec"
         "897f72e3f475c8190c70885b178c9217c1dfb1f22462b703eef7c061ac084846"
         "15871e53162fb5e77cda3132b8566f1eab17eb02cbb028bfb25027e1c5b11c4c"
         "1b1d7a4c58eecded29e9635f6729fd7859de374e5ba24eab5f0cbe4de046a494"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
         "c5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e"
         "80020bf5fcb49d02c4c5d6d6084ecb16a618b4d903176062e5d798dd9cab7830"
         "000000000000000000000000000000000000000000000000000000000000000c"
@@ -1610,10 +1612,10 @@ def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
         ],
         "data": golden_data,
     }
-    assert len(hex_to_bytes(golden_data)) == 544
+    assert len(hex_to_bytes(golden_data)) == 640
 
-    # Vetor golden 2 (512 bytes): caso de borda dappName="" e Seam S6 zerado (hash de 15 campos;
-    # 15 palavras = 480 + length 0 = 32)
+    # Vetor golden 2 (608 bytes): caso de borda dappName="" e Seam S6 zerado (hash de 15 campos;
+    # 18 palavras = 576 + length 0 = 32)
     empty_dapp_receipt_hash = "0x6ca7dd631f13dbe70ba838a6d77ecf85525ed234602a9a1798cceeba29aefa03"
     empty_dapp_data = (
         "0x"
@@ -1625,7 +1627,10 @@ def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
         "96eac0935664d19b611cbe212cd7f5eddedcaa2eba334832172d3b2e06dcf8c5"
         "0000000000000000000000000000000000000000000000000000000000000000"
         "0000000000000000000000000000000000000000000000000000000000000000"
-        "00000000000000000000000000000000000000000000000000000000000001e0"
+        "0000000000000000000000000000000000000000000000000000000000000240"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
         "0000000000000000000000000000000000000000000000000000000000000000"
         "0000000000000000000000000000000000000000000000000000000000000000"
         "0000000000000000000000000000000000000000000000000000000000000000"
@@ -1644,10 +1649,10 @@ def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
         ],
         "data": empty_dapp_data,
     }
-    assert len(hex_to_bytes(empty_dapp_data)) == 512
+    assert len(hex_to_bytes(empty_dapp_data)) == 608
 
-    # Rejeição fail-closed de dapp_offset != 480 (ex.: layout legado HTN de 576 bytes ou 416 bytes)
-    for invalid_offset in (416, 576):
+    # Rejeição fail-closed de dapp_offset != 576 (ex.: layout legado de 480 bytes ou 640 bytes)
+    for invalid_offset in (480, 640):
         bad_offset_bytes = bytearray(hex_to_bytes(golden_data))
         bad_offset_bytes[256:288] = encode_uint256(invalid_offset)
         bad_offset_log = {

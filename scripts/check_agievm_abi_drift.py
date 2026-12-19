@@ -20,6 +20,9 @@ cumprem todas as invariantes canônicas:
 6. Opcionalmente (`--canonical-manifest`), paridade exata contra o manifesto canônico de
    `rafael-arkhe/arkhe-chain/contracts/agievm/abi/manifest.json` (e, quando presente no
    mesmo clone, `contracts/agi-n1/abi/manifest.json`).
+7. Unicidade fail-closed de `ARKHE_CHAIN_PINNED_REV` (SHA-1 de 40 caracteres hexadecimais)
+   em todos os workflows de `.github/workflows/`, exigindo presença explícita em
+   `ci-python.yml`, `ci.yml` e `agi-core-release.yml`.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -81,6 +85,14 @@ VERIFIER_ABI_DIR = REPO_ROOT / "tools" / "agievm_verifier" / "src" / "agievm_ver
 AGI_N1_STAGES_ABI_DIR = REPO_ROOT / "packages" / "agi-n1-stages" / "src" / "agi_n1_stages" / "abi"
 AGI_CORE_ABI_DIR = REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "abi"
 AGI_CORE_STAGE0_FILES = ("AgiN1GateFacade.json", "manifest.json")
+WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
+REQUIRED_PINNED_WORKFLOWS = (
+    "agi-core-release.yml",
+    "ci-python.yml",
+    "ci.yml",
+)
+_PINNED_REV_LINE_RE = re.compile(r"^\s*ARKHE_CHAIN_PINNED_REV\s*:(.*)$")
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def _canonical_abi_sha256(abi: list[dict[str, Any]]) -> str:
@@ -223,6 +235,78 @@ def validate_agi_core_stage0_abi_dir(
     return errors
 
 
+def validate_workflow_pinned_revs(
+    workflows_dir: Path = WORKFLOWS_DIR,
+    *,
+    required_workflows: tuple[str, ...] = REQUIRED_PINNED_WORKFLOWS,
+) -> tuple[str | None, list[str]]:
+    """Valida unicidade fail-closed de `ARKHE_CHAIN_PINNED_REV` nos workflows de CI."""
+    errors: list[str] = []
+    if not workflows_dir.is_dir():
+        return None, [f"[workflow-pin] diretório de workflows ausente: {workflows_dir}"]
+
+    workflow_files = sorted(
+        path
+        for path in workflows_dir.iterdir()
+        if path.is_file() and path.suffix in {".yml", ".yaml"}
+    )
+    workflow_names = {path.name for path in workflow_files}
+    for required in required_workflows:
+        if required not in workflow_names:
+            errors.append(
+                f"[workflow-pin] workflow obrigatório ausente para verificação de "
+                f"ARKHE_CHAIN_PINNED_REV: {required}"
+            )
+
+    pins_by_sha: dict[str, list[str]] = {}
+    counts_by_file: dict[str, int] = {}
+
+    for wf_path in workflow_files:
+        for line_no, raw_line in enumerate(
+            wf_path.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            match = _PINNED_REV_LINE_RE.match(raw_line)
+            if match is None:
+                continue
+            counts_by_file[wf_path.name] = counts_by_file.get(wf_path.name, 0) + 1
+            raw_value = match.group(1).split("#", 1)[0].strip()
+            if len(raw_value) >= 2 and raw_value[0] == raw_value[-1] and raw_value[0] in {'"', "'"}:
+                value = raw_value[1:-1].strip()
+            else:
+                value = raw_value
+            location = f"{wf_path.name}:{line_no}"
+            if not _HEX40_RE.fullmatch(value):
+                errors.append(
+                    f"[workflow-pin] ARKHE_CHAIN_PINNED_REV inválido em {location}: "
+                    f"esperado SHA de 40 caracteres hexadecimais minúsculos, obtido {value!r}"
+                )
+                continue
+            pins_by_sha.setdefault(value, []).append(location)
+
+    for required in required_workflows:
+        if required in workflow_names and counts_by_file.get(required, 0) == 0:
+            errors.append(
+                f"[workflow-pin] workflow obrigatório {required} não define ARKHE_CHAIN_PINNED_REV"
+            )
+
+    if len(pins_by_sha) > 1:
+        details = "; ".join(
+            f"{sha} ({', '.join(locations)})" for sha, locations in sorted(pins_by_sha.items())
+        )
+        errors.append(
+            f"[workflow-pin] pins ARKHE_CHAIN_PINNED_REV divergentes entre workflows: {details}"
+        )
+    elif not pins_by_sha and not errors:
+        errors.append(
+            f"[workflow-pin] nenhuma definição de ARKHE_CHAIN_PINNED_REV encontrada em {workflows_dir}"
+        )
+
+    if errors or len(pins_by_sha) != 1:
+        return None, errors
+
+    return next(iter(pins_by_sha.keys())), []
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Verifica integridade e ausência de drift nos artefatos agievm-abi-v1 e agi-n1-abi-v1."
@@ -312,6 +396,9 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 )
 
+    pinned_rev, pin_errors = validate_workflow_pinned_revs()
+    all_errors.extend(pin_errors)
+
     if all_errors:
         for err in all_errors:
             print(f"ERRO: {err}", file=sys.stderr)
@@ -320,7 +407,8 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"OK: {len(EXPECTED_CONTRACTS)} contratos {EXPECTED_SCHEMA_VERSION} "
         f"e {len(EXPECTED_AGI_CORE_CONTRACTS)} contratos {EXPECTED_AGI_CORE_SCHEMA_VERSION} "
-        f"validados sem drift (agievm-client == agievm-verifier; agi-n1-stages e agi-core alinhados)."
+        f"validados sem drift (agievm-client == agievm-verifier; agi-n1-stages e agi-core alinhados; "
+        f"ARKHE_CHAIN_PINNED_REV único={pinned_rev})."
     )
     return 0
 

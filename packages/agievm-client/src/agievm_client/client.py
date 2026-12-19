@@ -208,6 +208,10 @@ class SignedActionRequestV2:
         tuple[int, int],
         bytes,
     ] = ((0, 0), ((0, 0), (0, 0)), (0, 0), (0, 0), b"")
+    action_scope: bytes = b"\x00" * 32
+    plan_id: bytes = b"\x00" * 32
+    step_index: int = 0
+    parent_receipt_hash: bytes = b"\x00" * 32
 
     def as_contract_tuple(self) -> tuple[object, ...]:
         return (
@@ -228,6 +232,10 @@ class SignedActionRequestV2:
             list(self.proof_public_inputs),
             self.tee_attestation,
             self.dual_factor,
+            self.action_scope,
+            self.plan_id,
+            self.step_index,
+            self.parent_receipt_hash,
         )
 
 
