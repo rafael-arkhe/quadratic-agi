@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -191,6 +193,67 @@ jobs:
             [],
             msg="\n".join(v.format() for v in violations),
         )
+
+    def test_agi_n1_copilot_verifier_scopes_uv_sync_without_all_packages(self) -> None:
+        workflow_path = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
+        workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+        jobs = workflow.get("jobs", {})
+        self.assertIn("agi-n1-copilot-verifier", jobs)
+        steps = jobs["agi-n1-copilot-verifier"].get("steps", [])
+
+        lock_steps = [
+            step.get("run", "") for step in steps if "uv lock --check" in str(step.get("run", ""))
+        ]
+        self.assertTrue(
+            lock_steps,
+            msg="Job agi-n1-copilot-verifier deve manter 'uv lock --check'.",
+        )
+
+        sync_steps = [
+            str(step.get("run", "")) for step in steps if "uv sync" in str(step.get("run", ""))
+        ]
+        self.assertEqual(
+            len(sync_steps),
+            1,
+            msg="Job agi-n1-copilot-verifier deve possuir exatamente um passo 'uv sync'.",
+        )
+        sync_cmd = sync_steps[0]
+        self.assertNotIn(
+            "--all-packages",
+            sync_cmd,
+            msg="Job agi-n1-copilot-verifier não pode usar '--all-packages' em 'uv sync'.",
+        )
+        for required_flag in (
+            "--frozen",
+            "--no-install-project",
+            "--package agi-core",
+            "--package agi-n1-stages",
+            "--extra dev",
+        ):
+            self.assertIn(
+                required_flag,
+                sync_cmd,
+                msg=f"Passo 'uv sync' deve incluir '{required_flag}': {sync_cmd!r}",
+            )
+
+        uv_run_steps = [
+            str(step.get("run", "")) for step in steps if "uv run" in str(step.get("run", ""))
+        ]
+        self.assertTrue(
+            uv_run_steps,
+            msg="Job agi-n1-copilot-verifier deve executar testes via 'uv run'.",
+        )
+        for run_cmd in uv_run_steps:
+            self.assertIn(
+                "--frozen",
+                run_cmd,
+                msg=f"Passo 'uv run' deve manter '--frozen': {run_cmd!r}",
+            )
+            self.assertIn(
+                "--no-sync",
+                run_cmd,
+                msg=f"Passo 'uv run' deve manter '--no-sync': {run_cmd!r}",
+            )
 
 
 if __name__ == "__main__":

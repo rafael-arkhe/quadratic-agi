@@ -38,6 +38,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    env:
+      ARKHE_CHAIN_PINNED_REV: "d2f0f31b39cbbfa521be724781b94d86e654b9ef"
     outputs:
       package_version: ${{ steps.meta.outputs.package_version }}
       wheel_filename: ${{ steps.build.outputs.wheel_filename }}
@@ -53,7 +55,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rafael-arkhe/arkhe-chain
-          ref: d2f0f31b39cbbfa521be724781b94d86e654b9ef
+          ref: ${{ env.ARKHE_CHAIN_PINNED_REV }}
           path: .arkhe-chain-canonical
           sparse-checkout: |
             contracts/golden-vectors/agi-n1-receipt-v1.json
