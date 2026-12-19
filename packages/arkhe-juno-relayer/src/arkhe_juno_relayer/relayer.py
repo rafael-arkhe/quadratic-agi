@@ -22,6 +22,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Literal
 
 from .crypto import (
@@ -38,6 +39,13 @@ from .errors import (
     RelayerRejectionError,
     classify_fail_closed_rejection,
     extract_rejection_reason_code,
+)
+from .ledger import (
+    AnchorEffectState,
+    EffectLedger,
+    EffectRecord,
+    SqliteEffectLedger,
+    compute_idempotency_key,
 )
 from .transport import (
     DEFAULT_BROADCAST_MODE,
@@ -181,10 +189,23 @@ class AnchorRelayerConfig:
     auto_normalize_low_s: bool = True
     require_zero_fee_feepay: bool = True
     transport_mode: Literal["axelar_gmp", "direct"] = "axelar_gmp"
+    ledger_path: str | Path | None = None
+
+
+def _extract_onchain_receipt(response: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    """Extrai o payload do recibo retornado por `QueryMsg::GetReceipt`, se presente."""
+    if not isinstance(response, Mapping):
+        return None
+    if "receipt" in response:
+        inner = response.get("receipt")
+        return inner if isinstance(inner, Mapping) and inner else None
+    if "receipt_hash" in response:
+        return response
+    return None
 
 
 class AnchorRelayer:
-    """Relayer off-chain unificado (direto e Axelar GMP) com low-`s`, `x/feepay` e telemetria."""
+    """Relayer off-chain unificado (direto e Axelar GMP) com ledger idempotente e reconciliação."""
 
     def __init__(
         self,
@@ -192,6 +213,7 @@ class AnchorRelayer:
         config: AnchorRelayerConfig,
         transport: JunoAxelarTransport | JunoReceiptTransport,
         telemetry: RelayerTelemetry | None = None,
+        ledger: EffectLedger | None = None,
     ) -> None:
         validation = validate_trust_declaration(config.trust_declaration)
         if not validation.valid:
@@ -206,8 +228,86 @@ class AnchorRelayer:
         self.transport = transport
         self.telemetry = telemetry or RelayerTelemetry()
         self.feepay_tx_count: int = 0
-        self.pending_queue: list[tuple[EvmReceiptEvent, str, bytes]] = []
-        self.tracked_receipts: dict[str, RelaySubmissionResult] = {}
+        if ledger is not None:
+            self.ledger: EffectLedger = ledger
+        elif config.ledger_path is not None:
+            self.ledger = SqliteEffectLedger(config.ledger_path)
+        else:
+            self.ledger = SqliteEffectLedger(":memory:")
+
+        # Em reinício após crash entre PREPARED e confirmação on-chain, promover
+        # efeitos incompletos para RECONCILIATION_REQUIRED antes de qualquer envio.
+        if isinstance(self.ledger, SqliteEffectLedger):
+            self.ledger.mark_incomplete_for_reconciliation(
+                chain_id=self.config.juno_chain_id,
+                contract_addr=self.config.juno_contract_address,
+            )
+
+    def compute_event_idempotency_key(self, event: EvmReceiptEvent) -> str:
+        """Deriva `sha256(receipt_digest || chain_id || contract_addr)` para o evento."""
+        receipt_digest = canonical_receipt_digest(
+            event.source_chain,
+            event.receipt_hash,
+            event.timestamp,
+        )
+        return compute_idempotency_key(
+            receipt_digest=receipt_digest,
+            chain_id=self.config.juno_chain_id,
+            contract_addr=self.config.juno_contract_address,
+        )
+
+    def _reconcile_record_on_chain(
+        self,
+        record: EffectRecord,
+    ) -> tuple[EffectRecord, bool, str | None]:
+        """Consulta `ReceiptAnchor` on-chain antes de qualquer reenvio.
+
+        Retorna `(registro_atualizado, confirmado_on_chain, erro_rpc)`.
+        """
+        try:
+            resp = self.transport.query_receipt(
+                contract_address=self.config.juno_contract_address,
+                receipt_hash=record.receipt_hash,
+            )
+        except Exception as exc:
+            err_msg = str(exc)
+            reason_code = extract_rejection_reason_code(err_msg, default=REJECTED_RPC_UNAVAILABLE)
+            updated = self.ledger.mark_reconciliation_required(
+                record.idempotency_key,
+                reason_code=reason_code,
+                details=f"falha ao consultar ReceiptAnchor na reconciliação: {err_msg}",
+            )
+            return updated, False, err_msg
+
+        onchain = _extract_onchain_receipt(resp)
+        if onchain is not None:
+            seq_val = onchain.get("sequence")
+            juno_seq = int(seq_val) if seq_val is not None else record.juno_sequence
+            mmr_val = onchain.get("mmr_root")
+            juno_mmr = str(mmr_val) if mmr_val is not None else record.juno_mmr_root
+            confirmed = self.ledger.mark_confirmed(
+                record.idempotency_key,
+                tx_hash=record.tx_hash,
+                juno_sequence=juno_seq,
+                juno_mmr_root=juno_mmr,
+                details="confirmado on-chain via GetReceipt durante reconciliação",
+            )
+            return confirmed, True, None
+
+        return record, False, None
+
+    def reconcile_pending(self) -> list[EffectRecord]:
+        """Reconcilia efeitos em `RECONCILIATION_REQUIRED` consultando `ReceiptAnchor` on-chain."""
+        results: list[EffectRecord] = []
+        for record in self.ledger.list_pending_reconciliation():
+            if (
+                record.chain_id != self.config.juno_chain_id
+                or record.contract_addr != self.config.juno_contract_address
+            ):
+                continue
+            updated, _, _ = self._reconcile_record_on_chain(record)
+            results.append(updated)
+        return results
 
     def build_anchor_receipt_execute_msg(
         self,
@@ -253,8 +353,8 @@ class AnchorRelayer:
         emitter_pubkey_hex: str,
         signature: bytes,
     ) -> RelaySubmissionResult:
-        """Valida/normaliza low-`s`, aplica `wallet_limit` do `x/feepay` e submete à Juno."""
-        # 1. Verificação/normalização low-s antes de submeter.
+        """Valida low-`s`, reserva no ledger idempotente, reconcilia se necessário e submete."""
+        # 1. Verificação/normalização low-s antes de reservar ou submeter.
         raw_sig: Any = (
             signature[:64]
             if isinstance(signature, (bytes, bytearray)) and len(signature) == 65
@@ -280,25 +380,84 @@ class AnchorRelayer:
                 relayer_address=self.config.relayer_address,
                 details=err_detail,
             )
-            res = RelaySubmissionResult(
+            return RelaySubmissionResult(
                 status="REJECTED",
                 receipt_hash=event.receipt_hash,
                 reason_code=reason_code,
                 details=err_detail,
             )
-            self.tracked_receipts[event.receipt_hash] = res
-            return res
 
-        # 2. Proteção local contra esgotamento de `wallet_limit` do `x/feepay` (fail-closed).
+        # 2. Reserva atômica no ledger de efeitos idempotente por `idempotency_key`.
+        idempotency_key = self.compute_event_idempotency_key(event)
+        record, created = self.ledger.reserve(
+            idempotency_key=idempotency_key,
+            receipt_hash=event.receipt_hash,
+            source_chain=event.source_chain,
+            chain_id=self.config.juno_chain_id,
+            contract_addr=self.config.juno_contract_address,
+        )
+
+        # 2a. Efeito já confirmado no ledger: bloquear reenvio duplicado imediatamente.
+        if not created and record.state == AnchorEffectState.CONFIRMED:
+            return RelaySubmissionResult(
+                status="ANCHORED",
+                receipt_hash=event.receipt_hash,
+                juno_tx_hash=record.tx_hash,
+                juno_sequence=record.juno_sequence,
+                juno_mmr_root=record.juno_mmr_root,
+                details="efeito já confirmado no ledger idempotente; reenvio duplicado bloqueado",
+                fee_paid=DEFAULT_FEEPAY_ZERO_FEE,
+            )
+
+        # 2b. Efeito pré-existente não confirmado (PREPARED/BROADCASTED/RECONCILIATION_REQUIRED):
+        #     marcar RECONCILIATION_REQUIRED e consultar ReceiptAnchor on-chain antes de reenviar.
+        if not created:
+            if record.state in (AnchorEffectState.PREPARED, AnchorEffectState.BROADCASTED):
+                record = self.ledger.mark_reconciliation_required(
+                    idempotency_key,
+                    details="estado incompleto detectado antes do reenvio; reconciliação on-chain obrigatória",
+                )
+            reconciled, confirmed_on_chain, rpc_error = self._reconcile_record_on_chain(record)
+            if confirmed_on_chain:
+                return RelaySubmissionResult(
+                    status="ANCHORED",
+                    receipt_hash=event.receipt_hash,
+                    juno_tx_hash=reconciled.tx_hash,
+                    juno_sequence=reconciled.juno_sequence,
+                    juno_mmr_root=reconciled.juno_mmr_root,
+                    details="reconciliado on-chain via GetReceipt; reenvio duplicado bloqueado",
+                    fee_paid=DEFAULT_FEEPAY_ZERO_FEE,
+                )
+            if rpc_error is not None:
+                reason_code = reconciled.reason_code or REJECTED_RPC_UNAVAILABLE
+                self.telemetry.record_rejection(
+                    reason_code=reason_code,
+                    receipt_hash=event.receipt_hash,
+                    source_chain=event.source_chain,
+                    relayer_address=self.config.relayer_address,
+                    details=rpc_error,
+                )
+                return RelaySubmissionResult(
+                    status="REJECTED",
+                    receipt_hash=event.receipt_hash,
+                    reason_code=reason_code,
+                    details=rpc_error,
+                )
+
+        # 3. Proteção local contra esgotamento de `wallet_limit` do `x/feepay` (fail-closed).
         if (
             self.config.require_zero_fee_feepay
             and self.feepay_tx_count >= self.config.feepay_wallet_limit
         ):
             details = (
                 f"limite x/feepay atingido ({self.feepay_tx_count}/{self.config.feepay_wallet_limit}); "
-                "recibo preservado na fila pendente em modo fail-closed"
+                "efeito preservado no ledger em RECONCILIATION_REQUIRED em modo fail-closed"
             )
-            self.pending_queue.append((event, emitter_pubkey_hex, raw_sig))
+            self.ledger.mark_reconciliation_required(
+                idempotency_key,
+                reason_code=REJECTED_SPONSOR_EXHAUSTED,
+                details=details,
+            )
             self.telemetry.record_rejection(
                 reason_code=REJECTED_SPONSOR_EXHAUSTED,
                 receipt_hash=event.receipt_hash,
@@ -306,16 +465,14 @@ class AnchorRelayer:
                 relayer_address=self.config.relayer_address,
                 details=details,
             )
-            res = RelaySubmissionResult(
+            return RelaySubmissionResult(
                 status="PENDING_SPONSOR",
                 receipt_hash=event.receipt_hash,
                 reason_code=REJECTED_SPONSOR_EXHAUSTED,
                 details=details,
             )
-            self.tracked_receipts[event.receipt_hash] = res
-            return res
 
-        # 3. Submeter via modo direto (`AnchorReceipt`) ou Axelar GMP (`ExecuteAxelarGmp`).
+        # 4. Submeter via modo direto (`AnchorReceipt`) ou Axelar GMP (`ExecuteAxelarGmp`).
         try:
             if self.config.transport_mode == "direct":
                 execute_msg = self.build_anchor_receipt_execute_msg(
@@ -344,6 +501,11 @@ class AnchorRelayer:
         except Exception as exc:
             err_msg = str(exc)
             reason_code = extract_rejection_reason_code(err_msg, default=REJECTED_RPC_UNAVAILABLE)
+            self.ledger.mark_reconciliation_required(
+                idempotency_key,
+                reason_code=reason_code,
+                details=err_msg,
+            )
             self.telemetry.record_rejection(
                 reason_code=reason_code,
                 receipt_hash=event.receipt_hash,
@@ -351,36 +513,64 @@ class AnchorRelayer:
                 relayer_address=self.config.relayer_address,
                 details=err_msg,
             )
-            if reason_code == REJECTED_SPONSOR_EXHAUSTED:
-                self.pending_queue.append((event, emitter_pubkey_hex, raw_sig))
-                status = "PENDING_SPONSOR"
-            else:
-                status = "REJECTED"
-            res = RelaySubmissionResult(
+            status = "PENDING_SPONSOR" if reason_code == REJECTED_SPONSOR_EXHAUSTED else "REJECTED"
+            return RelaySubmissionResult(
                 status=status,
                 receipt_hash=event.receipt_hash,
                 reason_code=reason_code,
                 details=err_msg,
             )
-            self.tracked_receipts[event.receipt_hash] = res
-            return res
 
+        tx_hash = str(tx_resp.get("tx_hash", ""))
+        self.ledger.mark_broadcasted(idempotency_key, tx_hash=tx_hash or None)
         self.feepay_tx_count += 1
+
+        try:
+            state = self.transport.query_anchor_state(
+                contract_address=self.config.juno_contract_address
+            )
+        except (TimeoutError, ConnectionError, OSError) as exc:
+            err_msg = str(exc)
+            reason_code = extract_rejection_reason_code(err_msg, default=REJECTED_RPC_UNAVAILABLE)
+            self.ledger.mark_reconciliation_required(
+                idempotency_key,
+                reason_code=reason_code,
+                details=err_msg,
+                tx_hash=tx_hash or None,
+            )
+            self.telemetry.record_rejection(
+                reason_code=reason_code,
+                receipt_hash=event.receipt_hash,
+                source_chain=event.source_chain,
+                relayer_address=self.config.relayer_address,
+                details=err_msg,
+            )
+            return RelaySubmissionResult(
+                status="REJECTED",
+                receipt_hash=event.receipt_hash,
+                juno_tx_hash=tx_hash or None,
+                reason_code=reason_code,
+                details=err_msg,
+            )
+
+        juno_sequence = int(state.get("sequence", 0))
+        juno_mmr_root = str(state.get("mmr_root", ""))
+        self.ledger.mark_confirmed(
+            idempotency_key,
+            tx_hash=tx_hash or None,
+            juno_sequence=juno_sequence,
+            juno_mmr_root=juno_mmr_root,
+        )
         self.telemetry.record_anchored()
 
-        state = self.transport.query_anchor_state(
-            contract_address=self.config.juno_contract_address
-        )
-        res = RelaySubmissionResult(
+        return RelaySubmissionResult(
             status="ANCHORED",
             receipt_hash=event.receipt_hash,
-            juno_tx_hash=str(tx_resp.get("tx_hash", "")),
-            juno_sequence=int(state.get("sequence", 0)),
-            juno_mmr_root=str(state.get("mmr_root", "")),
+            juno_tx_hash=tx_hash,
+            juno_sequence=juno_sequence,
+            juno_mmr_root=juno_mmr_root,
             fee_paid=DEFAULT_FEEPAY_ZERO_FEE,
         )
-        self.tracked_receipts[event.receipt_hash] = res
-        return res
 
 
 # ---------------------------------------------------------------------------
