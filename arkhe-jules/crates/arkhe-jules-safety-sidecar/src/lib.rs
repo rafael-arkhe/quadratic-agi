@@ -465,6 +465,8 @@ impl ImmutableSidecarRuleset {
                 "epistemic_hold_ttl_secs deve ser >= 1".into(),
             ));
         }
+        RecoveryNeverRelaxesSafety::validate_ruleset(self)
+            .map_err(|err| SidecarError::InvalidRuleset(err.to_string()))?;
         Ok(())
     }
 
@@ -1265,6 +1267,30 @@ impl SafetyPlaneSidecar {
             }
         };
 
+        // Invariante RecoveryNeverRelaxesSafety: bloqueia escopos reservados de bypass OOD,
+        // exige AuthorityToken válido para qualquer contexto de recuperação autônoma e rejeita
+        // tentativas de elevação de privilégios ou relaxamento de políticas disfarçadas de OOD.
+        let recovery_ctx = match RecoveryNeverRelaxesSafety::enforce_pre_evaluation(
+            intent,
+            required_capability,
+            authority_token,
+            &ruleset,
+            self.revocation_bus.is_some(),
+        ) {
+            Ok(ctx) => ctx,
+            Err(violation) => {
+                return self.sign_rejection_receipt(
+                    operation_id,
+                    parameters_digest,
+                    *policy_digest,
+                    model_weights_hash,
+                    violation.to_string(),
+                    10_000,
+                    now,
+                );
+            }
+        };
+
         // Lê estágio atual sem mutar GraduatedResponse antes de autenticar a requisição.
         let existing_stage = {
             let Ok(machine) = self.graduated_response.lock() else {
@@ -1284,8 +1310,13 @@ impl SafetyPlaneSidecar {
             requested_stage.map_or(existing_stage, |next| existing_stage.max(next));
 
         // Valida AuthorityToken e LiveRevocationTable O(1) em /dev/shm ANTES de qualquer transição.
+        // Nenhuma justificativa de recuperação OOD ou required_capability pode pular esta etapa.
         let enforce_authority = authority_token.is_some()
             || requested_stage.is_some()
+            || RecoveryNeverRelaxesSafety::requires_authority_enforcement(
+                &recovery_ctx,
+                required_capability,
+            )
             || !ruleset.authority_trusted_keys().is_empty()
             || self.revocation_bus.is_some();
         if enforce_authority {
