@@ -8,10 +8,10 @@ pub use evidence_store::{
     EVIDENCE_CONTENT_DOMAIN,
 };
 pub use sqlite::{
-    ChainedJournalEvent, ChainedJournalExportBundle, DeterministicJournalExport, JournalEvent,
-    LegacyImportReport, SqliteEvidenceStore, SqliteJournal, SqliteJournalReader,
-    JOURNAL_EXPORT_BUNDLE_DOMAIN, JOURNAL_EXPORT_EVENT_DOMAIN, JOURNAL_EXPORT_FORMAT_VERSION,
-    JOURNAL_EXPORT_SCHEMA_DOMAIN,
+    compute_chained_event_hash, compute_journal_schema_digest, ChainedJournalEvent,
+    ChainedJournalExportBundle, DeterministicJournalExport, JournalEvent, LegacyImportReport,
+    SqliteEvidenceStore, SqliteJournal, SqliteJournalReader, JOURNAL_EXPORT_BUNDLE_DOMAIN,
+    JOURNAL_EXPORT_EVENT_DOMAIN, JOURNAL_EXPORT_FORMAT_VERSION, JOURNAL_EXPORT_SCHEMA_DOMAIN,
 };
 
 use arkhe_jules_core::ContentHash;
