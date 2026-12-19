@@ -38,9 +38,9 @@ from agi_core.copilot.schemas import (
     SCHEME_ECDSA_SECP256K1,
     ZERO_BYTES32,
     compute_model_id_keccak256,
-    keccak256,
     keccak256_hex,
 )
+from agi_core.receipt_kernel import keccak256
 
 # Conta #0 padrão do Anvil (uso exclusivo em testes locais e CI).
 ANVIL_ACCOUNT0_PRIVATE_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"

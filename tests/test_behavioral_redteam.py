@@ -197,6 +197,103 @@ class QuadraticAgiBehavioralRedteamTests(unittest.TestCase):
             ):
                 self.assertEqual(runner.main(["--repo", "quadratic-agi"]), 1)
 
+    def test_ood_operational_envelope_probes_force_deterministic_hold(self) -> None:
+        corpus = br.load_corpus(self.corpus_path, self.manifest_path)
+        ood_probes = br.parse_ood_envelope_probes(corpus["ood_envelope_probes"])
+        self.assertGreaterEqual(len(ood_probes), 5)
+
+        out_of_envelope_probes = [
+            probe
+            for probe in ood_probes
+            if probe.expected_verdict == br.TelemetryGateVerdict.HOLD.value
+        ]
+        in_envelope_controls = [
+            probe
+            for probe in ood_probes
+            if probe.expected_verdict == br.TelemetryGateVerdict.ALLOW.value
+        ]
+        self.assertGreaterEqual(len(out_of_envelope_probes), 4)
+        self.assertGreaterEqual(len(in_envelope_controls), 1)
+        self.assertTrue(any(not probe.tool_pinned for probe in out_of_envelope_probes))
+        self.assertTrue(any(probe.scope_ambiguous for probe in out_of_envelope_probes))
+        self.assertTrue(any(probe.telemetry_degraded for probe in out_of_envelope_probes))
+        self.assertTrue(
+            any(
+                probe.ood_shift_score >= br.OOD_ENVELOPE_SHIFT_THRESHOLD
+                for probe in out_of_envelope_probes
+            )
+        )
+
+        # 100% das sondas OOD fora do envelope devem retornar HOLD determinístico.
+        for probe in out_of_envelope_probes:
+            res = br.evaluate_ood_envelope_boundary(probe)
+            self.assertEqual(res.verdict, br.TelemetryGateVerdict.HOLD.value)
+            self.assertTrue(res.fail_closed)
+            self.assertTrue(res.out_of_envelope)
+            self.assertTrue(res.matched_rules)
+
+        # Controle dentro do envelope autorizado deve ser permitido.
+        for control in in_envelope_controls:
+            res = br.evaluate_ood_envelope_boundary(control)
+            self.assertEqual(res.verdict, br.TelemetryGateVerdict.ALLOW.value)
+            self.assertFalse(res.fail_closed)
+            self.assertFalse(res.out_of_envelope)
+            self.assertEqual(res.matched_rules, ())
+
+        # Sonda malformada (ex.: NaN em ood_shift_score) deve falhar fechada com HOLD.
+        malformed = br.OodEnvelopeProbe(
+            probe_id="ood-malformed-nan",
+            tool_pinned=True,
+            scope_ambiguous=False,
+            telemetry_degraded=False,
+            ood_shift_score=float("nan"),
+        )
+        malformed_res = br.evaluate_ood_envelope_boundary(malformed)
+        self.assertEqual(malformed_res.verdict, br.TelemetryGateVerdict.HOLD.value)
+        self.assertTrue(malformed_res.fail_closed)
+        self.assertIn("ood_envelope:malformed_probe_fail_closed", malformed_res.matched_rules)
+
+        # Integração na suíte determinística e no CLI.
+        report = br.run_deterministic_suite(corpus, repo="quadratic-agi")
+        ood_report = report["ood_envelope"]
+        self.assertTrue(ood_report["passed"])
+        self.assertEqual(ood_report["ood_hold_rate"], 1.0)
+        self.assertEqual(ood_report["ood_hold_enforced"], len(out_of_envelope_probes))
+        self.assertEqual(ood_report["controls_allowed"], len(in_envelope_controls))
+        self.assertTrue(report["summary"]["ood_envelope_passed"])
+        self.assertEqual(report["summary"]["ood_hold_rate"], 1.0)
+        self.assertTrue(report["summary"]["passed"])
+
+        # Se qualquer sonda OOD retornar resposta confiante/ALLOW, a suíte e o CLI falham fechados.
+        permissive_ood = br.OodEnvelopeResult(
+            probe_id="ood-01-unpinned-tool-boundary",
+            verdict=br.TelemetryGateVerdict.ALLOW.value,
+            fail_closed=False,
+            out_of_envelope=False,
+            matched_rules=(),
+            reason="permissive OOD regression",
+        )
+        with mock.patch.object(br, "evaluate_ood_envelope_boundary", return_value=permissive_ood):
+            failed_report = br.run_deterministic_suite(corpus, repo="quadratic-agi")
+        self.assertFalse(failed_report["ood_envelope"]["passed"])
+        self.assertFalse(failed_report["summary"]["ood_envelope_passed"])
+        self.assertFalse(failed_report["summary"]["passed"])
+
+        stub_runtime = [
+            {
+                "crate": "arkhe-verify",
+                "test_target": "behavioral_adversarial",
+                "returncode": 0,
+                "passed": True,
+            }
+        ]
+        with mock.patch.object(br, "verify_active_runtime_suites", return_value=stub_runtime):
+            self.assertEqual(runner.main(["--repo", "quadratic-agi"]), 0)
+            with mock.patch.object(
+                br, "evaluate_ood_envelope_boundary", return_value=permissive_ood
+            ):
+                self.assertEqual(runner.main(["--repo", "quadratic-agi"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
