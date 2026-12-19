@@ -7,7 +7,9 @@ append-only imutável e rejeição estrita de aliases mutáveis, alinhado ao ABI
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any
 
 _KECCAK_RC = (
     0x0000000000000001,
@@ -119,6 +121,56 @@ FORBIDDEN_ALIASES: frozenset[str] = frozenset(
     }
 )
 
+PRETRAINING_ONLY_METRIC_KEYS: frozenset[str] = frozenset(
+    {
+        "cross_entropy_loss",
+        "validation_loss",
+        "perplexity",
+        "bpb",
+    }
+)
+
+APPROVED_F6_ASSURANCE_VERDICT = "VERIFIED_IN_PROTOCOL_SCOPE"
+
+
+class PretrainingPromotionRejectedError(ValueError):
+    """Rejeição fail-closed de promoção sem `PretrainingPromotionBundle` F1/F2/F4/F6 válido."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "pretraining_promotion_rejected",
+        reasons: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.reasons = reasons or (reason,)
+
+
+@dataclass(frozen=True)
+class PretrainingPromotionBundle:
+    """Contrato imutável F1/F2/F4/F6 exigido antes de promover versão no `ModelRegistry`."""
+
+    f1_experiment_hash: str
+    isoflop_forecast_id: str
+    f2_independent_eval_digest: str
+    f6_assurance_verdict: str
+    weights_sha256: str
+    external_replication_count: int
+    evidence_metrics: Mapping[str, float] = field(default_factory=dict)
+    global_agi_validated: bool = False
+
+
+def verify_pretraining_promotion_bundle(
+    bundle: PretrainingPromotionBundle | Mapping[str, Any] | None,
+    *,
+    expected_weights_sha256: str | None = None,
+    requested_global_agi_claim: bool = False,
+) -> PretrainingPromotionBundle:
+    """Assinatura fail-closed do guard de promoção F1/F2/F4/F6 em `model_registry.py`."""
+    raise NotImplementedError("Implementação fail-closed fornecida no Commit 2.")
+
 
 def is_mutable_alias(version: str) -> bool:
     return not version or version in FORBIDDEN_ALIASES
@@ -134,6 +186,7 @@ class ModelVersionRecord:
     model_address: str
     promoted: bool = False
     pinned: bool = False
+    weights_sha256: str | None = None
 
 
 class ModelVersionRegistryClient:
@@ -144,6 +197,7 @@ class ModelVersionRegistryClient:
         self._history: dict[str, list[str]] = {}
         self._active: dict[str, str] = {}
         self._pinned: dict[str, str] = {}
+        self._weights_hashes: dict[str, str] = {}
 
     @staticmethod
     def compute_model_id(model_name: str, model_version: str) -> str:
@@ -196,13 +250,39 @@ class ModelVersionRegistryClient:
         self._pinned[model_name] = model_version
         return updated
 
-    def promote(self, model_name: str, model_version: str) -> ModelVersionRecord:
+    def bind_model_weights_hash(
+        self, model_name: str, model_version: str, weights_sha256: str
+    ) -> ModelVersionRecord:
+        """Vincula imutavelmente `weights_sha256` ao `model_id` (espelha `ModelRegistry.sol::bindModelWeightsHash`)."""
+        raise NotImplementedError("Implementação fail-closed fornecida no Commit 2.")
+
+    def model_weights_hash(self, model_name: str, model_version: str) -> str | None:
+        """Retorna o `weights_sha256` vinculado ao modelo (espelha `ModelRegistry.sol::modelWeightsHash`)."""
+        record = self.resolve(model_name, model_version)
+        if record is None:
+            return None
+        return self._weights_hashes.get(record.model_id)
+
+    def unpin(self, model_name: str) -> None:
+        """Remove o pin vigente de `model_name` (espelha `ModelRegistry.sol::unpin`)."""
+        raise NotImplementedError("Implementação fail-closed fornecida no Commit 2.")
+
+    def promote(
+        self,
+        model_name: str,
+        model_version: str,
+        *,
+        promotion_bundle: PretrainingPromotionBundle | Mapping[str, Any] | None = None,
+        weights_sha256: str | None = None,
+    ) -> ModelVersionRecord:
         if is_mutable_alias(model_version):
             raise ValueError(f"Alias mutável proibido em promote(): {model_version!r}")
         key = (model_name, model_version)
         existing = self._records.get(key)
         if existing is None:
             raise KeyError(f"Versão não registrada para promote(): {model_name}@{model_version}")
+        if promotion_bundle is not None or weights_sha256 is not None:
+            raise NotImplementedError("Guard fail-closed de promoção fornecido no Commit 2.")
 
         updated = ModelVersionRecord(
             model_id=existing.model_id,
@@ -211,6 +291,7 @@ class ModelVersionRegistryClient:
             model_address=existing.model_address,
             promoted=True,
             pinned=existing.pinned,
+            weights_sha256=existing.weights_sha256,
         )
         self._records[key] = updated
         self._active[model_name] = model_version
