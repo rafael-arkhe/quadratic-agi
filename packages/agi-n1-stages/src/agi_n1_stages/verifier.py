@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -91,6 +92,18 @@ VALID_MODES: frozenset[str] = frozenset(
 
 SCHEME_ECDSA_SECP256K1_LABEL: str = "ECDSA_SECP256K1"
 SCHEME_ECDSA_SECP256K1_HASH: str = SCHEME_ECDSA_SECP256K1
+
+# Contrato de limiares e códigos de erro fail-closed do Estágio 2 e auditoria ACAL.
+MIN_ERROR_UNCERTAINTY_CORRELATION: float = 0.0
+MAX_SAMPLE_RATIO_IMBALANCE: float = 2.0
+RECEIPT_HASH_HEX64_RE: re.Pattern[str] = re.compile(r"^(?:0x)?[0-9a-fA-F]{64}$")
+
+STAGE2_ERR_INVALID_AHT: str = "STAGE2_INVALID_AHT"
+STAGE2_ERR_MISSING_ACAL_EPISODES: str = "STAGE2_MISSING_ACAL_EPISODES"
+STAGE2_ERR_INVALID_RECEIPT_HASH: str = "STAGE2_INVALID_RECEIPT_HASH"
+STAGE2_ERR_DUPLICATE_RECEIPT_HASH: str = "STAGE2_DUPLICATE_RECEIPT_HASH"
+STAGE2_ERR_SAMPLE_IMBALANCE: str = "STAGE2_SAMPLE_IMBALANCE"
+STAGE2_ERR_NON_POSITIVE_CORRELATION: str = "STAGE2_NON_POSITIVE_CORRELATION"
 
 
 def verify_ecdsa_secp256k1(
@@ -596,6 +609,12 @@ def verify_stage2_calibration_report(
         copilot_isolated="agi_core.copilot" not in sys.modules,
         errors=tuple(errors),
     )
+
+
+def verify_stage2_bundle(stage2_bundle: Mapping[str, Any]) -> list[str]:
+    """Re-deriva modos adaptativos, taxa de escalonamento (15%–30%), redução de AHT (>= 30%) e calibração ACAL."""
+    assert_copilot_not_loaded()
+    return _verify_stage2_bundle(dict(stage2_bundle) if isinstance(stage2_bundle, Mapping) else {})
 
 
 def _verify_stage2_bundle(stage2_bundle: dict[str, Any]) -> list[str]:
