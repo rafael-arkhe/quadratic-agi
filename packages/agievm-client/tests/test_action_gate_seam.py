@@ -67,7 +67,8 @@ class _MockStage3ActionGateRPC:
     _REQ_V2_TUPLE_TYPE = (
         "(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint256,bytes32,bytes32,"
         "uint8,string,bytes32,bytes,bytes32[],bytes,"
-        "(uint256[2],uint256[2][2],uint256[2],uint256[2],bytes))"
+        "(uint256[2],uint256[2][2],uint256[2],uint256[2],bytes),"
+        "bytes32,bytes32,uint256,bytes32)"
     )
     SEL_EXEC_8 = bytes(
         Web3.keccak(text="executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)")
@@ -128,6 +129,10 @@ class _MockStage3ActionGateRPC:
                 _proof_public_inputs,
                 _tee_attestation,
                 _dual_factor,
+                _action_scope,
+                _plan_id,
+                _step_index,
+                _parent_receipt_hash,
             ) = req
             receipt_hash = compute_receipt_hash_v2(
                 proposal_hash=bytes(proposal_hash),

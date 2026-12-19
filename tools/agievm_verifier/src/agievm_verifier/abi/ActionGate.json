@@ -46,6 +46,19 @@
     },
     {
       "inputs": [],
+      "name": "CAP_HTN_STEP",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "CAP_PROOF_ENVELOPE",
       "outputs": [
         {
@@ -201,6 +214,19 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "bitLlmReceiptValidator",
+      "outputs": [
+        {
+          "internalType": "contract IBitLlmReceiptValidator",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "uint256",
@@ -224,6 +250,35 @@
           "internalType": "uint256",
           "name": "",
           "type": "uint256"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proofSchemeId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "messageHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "computeExpectedProofPublicInputs",
+      "outputs": [
+        {
+          "internalType": "bytes32[]",
+          "name": "expectedInputs",
+          "type": "bytes32[]"
         }
       ],
       "stateMutability": "pure",
@@ -378,6 +433,26 @@
               "internalType": "struct ActionGate.DualFactorProof",
               "name": "dualFactor",
               "type": "tuple"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "actionScope",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "planId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "stepIndex",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "parentReceiptHash",
+              "type": "bytes32"
             }
           ],
           "internalType": "struct ActionGate.ActionRequestV2",
@@ -442,6 +517,19 @@
     },
     {
       "inputs": [],
+      "name": "defaultActionScope",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "deployer",
       "outputs": [
         {
@@ -492,6 +580,144 @@
         }
       ],
       "name": "executeAction",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bool",
+              "name": "approved",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "reasonCode",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "receiptHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "chatSeed",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "replyHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes",
+              "name": "reply",
+              "type": "bytes"
+            }
+          ],
+          "internalType": "struct ActionGate.GateResult",
+          "name": "result",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "nonce",
+          "type": "uint256"
+        },
+        {
+          "internalType": "bytes",
+          "name": "prompt",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "signature",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "pubkey",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "signatureScheme",
+          "type": "bytes32"
+        },
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "weights",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes",
+              "name": "responseBytes",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "responseSha256",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "promptTokens",
+              "type": "uint64"
+            },
+            {
+              "internalType": "uint64",
+              "name": "completionTokens",
+              "type": "uint64"
+            },
+            {
+              "internalType": "uint64",
+              "name": "accountedTokens",
+              "type": "uint64"
+            },
+            {
+              "internalType": "address",
+              "name": "clientSigner",
+              "type": "address"
+            },
+            {
+              "internalType": "address",
+              "name": "serverSigner",
+              "type": "address"
+            },
+            {
+              "internalType": "bytes",
+              "name": "clientSig",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "serverSig",
+              "type": "bytes"
+            }
+          ],
+          "internalType": "struct IBitLlmReceiptValidator.BitLlmInferenceReceipt",
+          "name": "bitLlmReceipt",
+          "type": "tuple"
+        }
+      ],
+      "name": "executeActionWithBitLlmReceipt",
       "outputs": [
         {
           "components": [
@@ -792,6 +1018,26 @@
               "internalType": "struct ActionGate.DualFactorProof",
               "name": "dualFactor",
               "type": "tuple"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "actionScope",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "planId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "stepIndex",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "parentReceiptHash",
+              "type": "bytes32"
             }
           ],
           "internalType": "struct ActionGate.ActionRequestV2",
@@ -957,6 +1203,26 @@
               "internalType": "struct ActionGate.DualFactorProof",
               "name": "dualFactor",
               "type": "tuple"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "actionScope",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "planId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "stepIndex",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "parentReceiptHash",
+              "type": "bytes32"
             }
           ],
           "internalType": "struct ActionGate.ActionRequestV2",
@@ -1139,6 +1405,19 @@
       "outputs": [
         {
           "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "htnStepVerifier",
+      "outputs": [
+        {
+          "internalType": "contract IHTNStepVerifier",
           "name": "",
           "type": "address"
         }
@@ -1479,6 +1758,32 @@
     {
       "inputs": [
         {
+          "internalType": "contract IBitLlmReceiptValidator",
+          "name": "validator_",
+          "type": "address"
+        }
+      ],
+      "name": "setBitLlmReceiptValidator",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "scope",
+          "type": "bytes32"
+        }
+      ],
+      "name": "setDefaultActionScope",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "address",
           "name": "zkVerifier_",
           "type": "address"
@@ -1516,6 +1821,19 @@
         }
       ],
       "name": "setGovernance",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "contract IHTNStepVerifier",
+          "name": "verifier_",
+          "type": "address"
+        }
+      ],
+      "name": "setHtnStepVerifier",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1929,6 +2247,24 @@
         {
           "indexed": false,
           "internalType": "bytes32",
+          "name": "planId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "stepIndex",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "parentReceiptHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
           "name": "constitutionalRoot",
           "type": "bytes32"
         },
@@ -1977,6 +2313,87 @@
         }
       ],
       "name": "AgentTrustAttested",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "receiptHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "bitLlmReceiptDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "weightsClaim",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "accountedTokens",
+          "type": "uint64"
+        }
+      ],
+      "name": "BitLlmReceiptAnchored",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousValidator",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newValidator",
+          "type": "address"
+        }
+      ],
+      "name": "BitLlmReceiptValidatorUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "previousScope",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "newScope",
+          "type": "bytes32"
+        }
+      ],
+      "name": "DefaultActionScopeUpdated",
       "type": "event"
     },
     {
@@ -2096,6 +2513,25 @@
         }
       ],
       "name": "HighValueActionVerified",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousVerifier",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newVerifier",
+          "type": "address"
+        }
+      ],
+      "name": "HtnStepVerifierUpdated",
       "type": "event"
     },
     {
@@ -2499,7 +2935,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "aadc9937a17b066bad06901e754ba675e4a0e28bf05b7ddbe507f798233089a3",
+  "abi_sha256": "fb9512e7953c7f60cc8c0902b1e69f1c2b3dbc36f0c20d4c195941e84a3f9aae",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
