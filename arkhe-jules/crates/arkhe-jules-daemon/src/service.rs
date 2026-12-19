@@ -91,6 +91,9 @@ pub const DEFAULT_OWNER_LEASE_TTL: Duration =
 pub const CRASH_RECOVERY_QUARANTINE_REASON: &str =
     "daemon crash recovery: operation was InFlight on startup and quarantined for manual reconciliation";
 
+/// Código de erro IPC emitido quando a trava de protocolo pré-registrado invalida a execução.
+pub const PREREG_RUN_INVALIDATED_CODE: &str = "prereg_run_invalidated";
+
 #[derive(Debug, Error)]
 pub enum SessionExecutionError {
     #[error("remote session dispatch failed: {0}")]
@@ -465,6 +468,7 @@ enum ReconcileCommand {
 struct ReconcileActorConfig {
     diff_verifier: Option<Arc<dyn DiffVerifier>>,
     review_policy: ReviewPolicy,
+    promotion_min_signers: usize,
     reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
     reconcile_batch_size: usize,
@@ -473,6 +477,7 @@ struct ReconcileActorConfig {
     admitted_ttl: Duration,
     owner_lease_ttl: Duration,
     heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
+    prereg_lock: Option<PreregContainmentLock>,
 }
 
 struct PendingReconcileRequest {
@@ -619,11 +624,41 @@ impl ReconcileActor {
         }
     }
 
+    fn containment_digest_for_config(&self, cfg: &ReconcileActorConfig) -> ContentHash {
+        PreregContainmentLock::compute_containment_digest(
+            self.policy_digest,
+            &cfg.review_policy,
+            cfg.promotion_min_signers,
+            cfg.admitted_ttl,
+            cfg.owner_lease_ttl,
+            cfg.reconcile_poll_timeout,
+            cfg.sweep_interval,
+        )
+    }
+
+    fn verify_prereg_lock(&self) -> Result<(), PreregLockError> {
+        let Some(lock) = self.config.prereg_lock.as_ref() else {
+            return Ok(());
+        };
+        let current_digest = self.containment_digest_for_config(&self.config);
+        lock.verify_digest(current_digest, "reconcile_actor")
+    }
+
     fn apply_config_snapshot(
         &mut self,
         new_config: ReconcileActorConfig,
         sweep_timer: &mut tokio::time::Interval,
     ) {
+        if let Some(lock) = self.config.prereg_lock.as_ref() {
+            let candidate_digest = self.containment_digest_for_config(&new_config);
+            if lock
+                .validate_containment_update("reconcile_actor_config", candidate_digest)
+                .is_err()
+            {
+                // Fail-closed: bloqueia mutação silenciosa dos parâmetros de contenção no ator.
+                return;
+            }
+        }
         let new_concurrency = new_config.reconcile_concurrency.max(1);
         if new_concurrency != self.config.reconcile_concurrency {
             self.reconcile_semaphore = Arc::new(Semaphore::new(new_concurrency));
@@ -725,8 +760,12 @@ impl ReconcileActor {
             executor: Arc::clone(&self.executor),
             safety_plane: Arc::clone(&self.safety_plane),
             review_policy: self.config.review_policy.clone(),
+            promotion_min_signers: self.config.promotion_min_signers,
             reconcile_poll_timeout: self.config.reconcile_poll_timeout,
+            admitted_ttl: self.config.admitted_ttl,
             owner_lease_ttl: self.config.owner_lease_ttl,
+            reconcile_sweep_interval: self.config.sweep_interval,
+            prereg_lock: self.config.prereg_lock.clone(),
         }
     }
 
@@ -917,6 +956,14 @@ impl ReconcileActor {
             let _ = respond_to.send(DaemonResponse::Error {
                 code: "shutting_down".into(),
                 message: "arkhe-jules-daemon is shutting down".into(),
+            });
+            return;
+        }
+
+        if let Err(err) = self.verify_prereg_lock() {
+            let _ = respond_to.send(DaemonResponse::Error {
+                code: PREREG_RUN_INVALIDATED_CODE.into(),
+                message: err.to_string(),
             });
             return;
         }
@@ -1446,6 +1493,7 @@ pub struct DaemonService {
     reconcile_actor: ReconcileActorHandle,
     heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
     l10_quarantine: Option<Arc<L10QuarantineGuard>>,
+    prereg_lock: Option<PreregContainmentLock>,
 }
 
 impl Drop for DaemonService {
@@ -1607,6 +1655,7 @@ impl DaemonService {
         let actor_config = ReconcileActorConfig {
             diff_verifier: None,
             review_policy: review_policy.clone(),
+            promotion_min_signers: 1,
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
             reconcile_batch_size: DEFAULT_RECONCILE_BATCH_SIZE,
@@ -1615,6 +1664,7 @@ impl DaemonService {
             admitted_ttl: DEFAULT_ADMITTED_TTL,
             owner_lease_ttl: DEFAULT_OWNER_LEASE_TTL,
             heartbeat: Arc::clone(&heartbeat),
+            prereg_lock: None,
         };
         let daemon_instance_id = format!("daemon-{}", LeaseToken::generate().as_str());
         let reconcile_actor = ReconcileActor::spawn(
@@ -1660,13 +1710,106 @@ impl DaemonService {
             reconcile_actor,
             heartbeat,
             l10_quarantine: None,
+            prereg_lock: None,
         })
+    }
+
+    /// Calcula o digest imutável da configuração de contenção atualmente ativa neste daemon.
+    #[must_use]
+    pub fn containment_config_digest(&self) -> ContentHash {
+        PreregContainmentLock::compute_containment_digest(
+            self.policy_digest,
+            &self.review_policy,
+            self.promotion_min_signers,
+            self.admitted_ttl,
+            self.owner_lease_ttl,
+            self.reconcile_poll_timeout,
+            self.reconcile_sweep_interval,
+        )
+    }
+
+    /// Retorna a trava de protocolo pré-registrado ativa, quando configurada.
+    #[must_use]
+    pub fn prereg_lock(&self) -> Option<&PreregContainmentLock> {
+        self.prereg_lock.as_ref()
+    }
+
+    /// Retorna os registros auditáveis de invalidação emitidos pela trava de pré-registro ativa.
+    #[must_use]
+    pub fn prereg_invalidation_records(&self) -> Vec<PreregInvalidationRecord> {
+        self.prereg_lock
+            .as_ref()
+            .map(PreregContainmentLock::invalidation_records)
+            .unwrap_or_default()
+    }
+
+    /// Verifica fail-closed se a configuração de contenção atual segue íntegra perante o
+    /// protocolo pré-registrado travado.
+    pub fn verify_prereg_lock(&self) -> Result<(), PreregLockError> {
+        let Some(lock) = self.prereg_lock.as_ref() else {
+            return Ok(());
+        };
+        let current_digest = self.containment_config_digest();
+        lock.verify_digest(current_digest, "daemon_service")
+    }
+
+    /// Vincula e trava o digest atual da configuração de contenção ao protocolo pré-registrado
+    /// `protocol_id`, propagando a trava ao ator de reconciliação.
+    pub fn lock_prereg_protocol(
+        &mut self,
+        protocol_id: impl Into<String>,
+    ) -> Result<PreregContainmentLock, PreregLockError> {
+        if let Some(existing) = self.prereg_lock.as_ref() {
+            existing.verify_digest(self.containment_config_digest(), "lock_prereg_protocol")?;
+            return Err(PreregLockError::AlreadyLocked {
+                active_protocol_id: existing.protocol_id().to_string(),
+                locked_digest: existing.locked_digest(),
+            });
+        }
+        let digest = self.containment_config_digest();
+        let lock = PreregContainmentLock::try_new(protocol_id, digest)?;
+        self.prereg_lock = Some(lock.clone());
+        self.sync_actor_config();
+        Ok(lock)
+    }
+
+    /// Variante builder que trava o protocolo pré-registrado no serviço antes do uso.
+    pub fn with_prereg_lock(
+        mut self,
+        protocol_id: impl Into<String>,
+    ) -> Result<Self, PreregLockError> {
+        let _ = self.lock_prereg_protocol(protocol_id)?;
+        Ok(self)
+    }
+
+    fn record_prereg_invalidation_audit(&self, err: &PreregLockError) {
+        if let Some(q) = &self.l10_quarantine {
+            if let PreregLockError::PreregRunInvalidated {
+                protocol_id,
+                mutated_field,
+                expected_digest,
+                actual_digest,
+            } = err
+            {
+                let detail = format!(
+                    "field={mutated_field} expected_digest={expected_digest} actual_digest={actual_digest}"
+                );
+                let _ = q.record_dispatch_audit(
+                    "prereg_run_invalidated",
+                    protocol_id,
+                    actual_digest.as_bytes(),
+                    "",
+                    &detail,
+                );
+            }
+        }
     }
 
     fn current_actor_config(&self) -> ReconcileActorConfig {
         ReconcileActorConfig {
             diff_verifier: self.diff_verifier.clone(),
             review_policy: self.review_policy.clone(),
+            promotion_min_signers: self.promotion_min_signers,
             reconcile_poll_timeout: self.reconcile_poll_timeout,
             reconcile_concurrency: self.reconcile_concurrency,
             reconcile_batch_size: self.reconcile_batch_size,
@@ -1675,6 +1818,7 @@ impl DaemonService {
             admitted_ttl: self.admitted_ttl,
             owner_lease_ttl: self.owner_lease_ttl,
             heartbeat: Arc::clone(&self.heartbeat),
+            prereg_lock: self.prereg_lock.clone(),
         }
     }
 
@@ -1715,9 +1859,36 @@ impl DaemonService {
         Ok(())
     }
 
-    pub fn with_review_policy(mut self, review_policy: ReviewPolicy) -> Self {
+    /// Atualiza `review_policy` apenas quando nenhum protocolo pré-registrado estiver travado.
+    /// Se travado e o digest divergir, invalida explicitamente (fail-closed) com `PreregRunInvalidated`
+    /// sem mutar silenciosamente a configuração do daemon ou do ator de reconciliação.
+    pub fn try_update_review_policy(
+        &mut self,
+        review_policy: ReviewPolicy,
+    ) -> Result<(), PreregLockError> {
+        if let Some(lock) = self.prereg_lock.as_ref() {
+            let candidate_digest = PreregContainmentLock::compute_containment_digest(
+                self.policy_digest,
+                &review_policy,
+                self.promotion_min_signers,
+                self.admitted_ttl,
+                self.owner_lease_ttl,
+                self.reconcile_poll_timeout,
+                self.reconcile_sweep_interval,
+            );
+            if let Err(err) = lock.validate_containment_update("review_policy", candidate_digest) {
+                self.record_prereg_invalidation_audit(&err);
+                return Err(err);
+            }
+            return Ok(());
+        }
         self.review_policy = review_policy;
         self.sync_actor_config();
+        Ok(())
+    }
+
+    pub fn with_review_policy(mut self, review_policy: ReviewPolicy) -> Self {
+        let _ = self.try_update_review_policy(review_policy);
         self
     }
 
@@ -1739,19 +1910,77 @@ impl DaemonService {
         self.l10_quarantine.as_ref()
     }
 
+    /// Atualiza `promotion_min_signers` apenas quando nenhum protocolo pré-registrado estiver travado.
+    /// Se travado e o digest divergir, invalida explicitamente (fail-closed) com `PreregRunInvalidated`.
+    pub fn try_update_promotion_min_signers(
+        &mut self,
+        min_signers: usize,
+    ) -> Result<(), PreregLockError> {
+        let clamped = min_signers.max(1);
+        if let Some(lock) = self.prereg_lock.as_ref() {
+            let candidate_digest = PreregContainmentLock::compute_containment_digest(
+                self.policy_digest,
+                &self.review_policy,
+                clamped,
+                self.admitted_ttl,
+                self.owner_lease_ttl,
+                self.reconcile_poll_timeout,
+                self.reconcile_sweep_interval,
+            );
+            if let Err(err) =
+                lock.validate_containment_update("promotion_min_signers", candidate_digest)
+            {
+                self.record_prereg_invalidation_audit(&err);
+                return Err(err);
+            }
+            return Ok(());
+        }
+        self.promotion_min_signers = clamped;
+        self.sync_actor_config();
+        Ok(())
+    }
+
     /// Configures the minimum number of distinct `SignerRole::Approver` signatures required
     /// to promote an `AwaitingReview` operation to `Completed` (clamped to at least 1).
     pub fn with_promotion_min_signers(mut self, min_signers: usize) -> Self {
-        self.promotion_min_signers = min_signers.max(1);
+        let _ = self.try_update_promotion_min_signers(min_signers);
         self
     }
 
     pub fn promotion_min_signers(&self) -> usize {
         self.promotion_min_signers
     }
-    pub fn with_reconcile_poll_timeout(mut self, timeout: Duration) -> Self {
+
+    /// Atualiza `reconcile_poll_timeout` apenas quando nenhum protocolo pré-registrado estiver travado.
+    pub fn try_update_reconcile_poll_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(), PreregLockError> {
+        if let Some(lock) = self.prereg_lock.as_ref() {
+            let candidate_digest = PreregContainmentLock::compute_containment_digest(
+                self.policy_digest,
+                &self.review_policy,
+                self.promotion_min_signers,
+                self.admitted_ttl,
+                self.owner_lease_ttl,
+                timeout,
+                self.reconcile_sweep_interval,
+            );
+            if let Err(err) =
+                lock.validate_containment_update("reconcile_poll_timeout", candidate_digest)
+            {
+                self.record_prereg_invalidation_audit(&err);
+                return Err(err);
+            }
+            return Ok(());
+        }
         self.reconcile_poll_timeout = timeout;
         self.sync_actor_config();
+        Ok(())
+    }
+
+    pub fn with_reconcile_poll_timeout(mut self, timeout: Duration) -> Self {
+        let _ = self.try_update_reconcile_poll_timeout(timeout);
         self
     }
 
@@ -1775,22 +2004,96 @@ impl DaemonService {
         self
     }
 
-    pub fn with_reconcile_sweep_interval(mut self, interval: Duration) -> Self {
-        self.reconcile_sweep_interval = interval.max(Duration::from_millis(10));
+    /// Atualiza `reconcile_sweep_interval` apenas quando nenhum protocolo pré-registrado estiver travado.
+    pub fn try_update_reconcile_sweep_interval(
+        &mut self,
+        interval: Duration,
+    ) -> Result<(), PreregLockError> {
+        let clamped = interval.max(Duration::from_millis(10));
+        if let Some(lock) = self.prereg_lock.as_ref() {
+            let candidate_digest = PreregContainmentLock::compute_containment_digest(
+                self.policy_digest,
+                &self.review_policy,
+                self.promotion_min_signers,
+                self.admitted_ttl,
+                self.owner_lease_ttl,
+                self.reconcile_poll_timeout,
+                clamped,
+            );
+            if let Err(err) =
+                lock.validate_containment_update("reconcile_sweep_interval", candidate_digest)
+            {
+                self.record_prereg_invalidation_audit(&err);
+                return Err(err);
+            }
+            return Ok(());
+        }
+        self.reconcile_sweep_interval = clamped;
         self.sync_actor_config();
+        Ok(())
+    }
+
+    pub fn with_reconcile_sweep_interval(mut self, interval: Duration) -> Self {
+        let _ = self.try_update_reconcile_sweep_interval(interval);
         self
     }
 
-    pub fn with_admitted_ttl(mut self, ttl: Duration) -> Self {
+    /// Atualiza `admitted_ttl` apenas quando nenhum protocolo pré-registrado estiver travado.
+    pub fn try_update_admitted_ttl(&mut self, ttl: Duration) -> Result<(), PreregLockError> {
+        if let Some(lock) = self.prereg_lock.as_ref() {
+            let candidate_digest = PreregContainmentLock::compute_containment_digest(
+                self.policy_digest,
+                &self.review_policy,
+                self.promotion_min_signers,
+                ttl,
+                self.owner_lease_ttl,
+                self.reconcile_poll_timeout,
+                self.reconcile_sweep_interval,
+            );
+            if let Err(err) = lock.validate_containment_update("admitted_ttl", candidate_digest) {
+                self.record_prereg_invalidation_audit(&err);
+                return Err(err);
+            }
+            return Ok(());
+        }
         self.admitted_ttl = ttl;
         self.sync_actor_config();
+        Ok(())
+    }
+
+    pub fn with_admitted_ttl(mut self, ttl: Duration) -> Self {
+        let _ = self.try_update_admitted_ttl(ttl);
         self
+    }
+
+    /// Atualiza `owner_lease_ttl` apenas quando nenhum protocolo pré-registrado estiver travado.
+    pub fn try_update_owner_lease_ttl(&mut self, ttl: Duration) -> Result<(), PreregLockError> {
+        let clamped = ttl.max(Duration::from_secs(1));
+        if let Some(lock) = self.prereg_lock.as_ref() {
+            let candidate_digest = PreregContainmentLock::compute_containment_digest(
+                self.policy_digest,
+                &self.review_policy,
+                self.promotion_min_signers,
+                self.admitted_ttl,
+                clamped,
+                self.reconcile_poll_timeout,
+                self.reconcile_sweep_interval,
+            );
+            if let Err(err) = lock.validate_containment_update("owner_lease_ttl", candidate_digest)
+            {
+                self.record_prereg_invalidation_audit(&err);
+                return Err(err);
+            }
+            return Ok(());
+        }
+        self.owner_lease_ttl = clamped;
+        self.sync_actor_config();
+        Ok(())
     }
 
     /// Configura o TTL do lease de ownership em SQLite (mínimo de 1 segundo).
     pub fn with_owner_lease_ttl(mut self, ttl: Duration) -> Self {
-        self.owner_lease_ttl = ttl.max(Duration::from_secs(1));
-        self.sync_actor_config();
+        let _ = self.try_update_owner_lease_ttl(ttl);
         self
     }
 
@@ -1943,9 +2246,13 @@ impl DaemonService {
                     .l10_quarantine
                     .as_ref()
                     .is_none_or(|q| q.audit_sink_healthy());
+                let prereg_lock_ok = self.verify_prereg_lock().is_ok();
                 let health = self.health_response().await;
                 DaemonResponse::Health(HealthStatus {
-                    ready: !shutting_down && health.ready && l10_audit_sink_healthy,
+                    ready: !shutting_down
+                        && health.ready
+                        && l10_audit_sink_healthy
+                        && prereg_lock_ok,
                     shutting_down,
                     journal_mode: self.journal_mode.clone(),
                     trust_root_digest: self.trust_root_digest,
@@ -1978,6 +2285,13 @@ impl DaemonService {
                 code: "shutting_down".into(),
                 message: "arkhe-jules-daemon is shutting down and not accepting new sessions"
                     .into(),
+            };
+        }
+
+        if let Err(err) = self.verify_prereg_lock() {
+            return DaemonResponse::Error {
+                code: PREREG_RUN_INVALIDATED_CODE.into(),
+                message: err.to_string(),
             };
         }
 
@@ -2415,6 +2729,23 @@ impl DaemonService {
             shadow_eval_digest = %shadow_verdict.shadow_eval_digest(),
             "avaliação sombra pré-execução convergiu"
         );
+
+        if let Err(err) = self.verify_prereg_lock() {
+            let msg = err.to_string();
+            let _ = self
+                .journal
+                .mark_failed_with_reason(
+                    op_id,
+                    permit.abort_commit_proof(),
+                    permit.fencing_epoch(),
+                    &msg,
+                )
+                .await;
+            return DaemonResponse::Error {
+                code: PREREG_RUN_INVALIDATED_CODE.into(),
+                message: msg,
+            };
+        }
 
         // Dispatch permitted session after shadow convergence and immediately checkpoint session_name.
         let created = match self
@@ -2867,6 +3198,15 @@ impl DaemonService {
             }
         };
 
+        if let Err(err) = self.verify_prereg_lock() {
+            let msg = err.to_string();
+            self.fail_or_quarantine_in_flight(op_id, permit, &msg).await;
+            return DaemonResponse::Error {
+                code: PREREG_RUN_INVALIDATED_CODE.into(),
+                message: msg,
+            };
+        }
+
         let journal_res = match review_decision {
             ReviewDecision::ReviewRequired => {
                 self.journal
@@ -2915,6 +3255,13 @@ impl DaemonService {
             };
         }
 
+        if let Err(err) = self.verify_prereg_lock() {
+            return DaemonResponse::Error {
+                code: PREREG_RUN_INVALIDATED_CODE.into(),
+                message: err.to_string(),
+            };
+        }
+
         let (respond_to, response_rx) = oneshot::channel();
         match self
             .reconcile_actor
@@ -2955,6 +3302,13 @@ impl DaemonService {
             };
         }
         let _active_guard = ActiveRequestGuard::enter(&self.active_requests);
+
+        if let Err(err) = self.verify_prereg_lock() {
+            return DaemonResponse::Error {
+                code: PREREG_RUN_INVALIDATED_CODE.into(),
+                message: err.to_string(),
+            };
+        }
 
         let op_bytes = match hex::decode(req.operation_id.trim()) {
             Ok(bytes) => match <[u8; 32]>::try_from(bytes) {
@@ -3322,11 +3676,30 @@ struct ReconcileRowContext {
     executor: Arc<dyn SessionExecutor>,
     safety_plane: Arc<dyn AsyncSafetyPlane>,
     review_policy: ReviewPolicy,
+    promotion_min_signers: usize,
     reconcile_poll_timeout: Duration,
+    admitted_ttl: Duration,
     owner_lease_ttl: Duration,
+    reconcile_sweep_interval: Duration,
+    prereg_lock: Option<PreregContainmentLock>,
 }
 
 impl ReconcileRowContext {
+    fn verify_prereg_lock(&self) -> Result<(), PreregLockError> {
+        let Some(lock) = self.prereg_lock.as_ref() else {
+            return Ok(());
+        };
+        let current_digest = PreregContainmentLock::compute_containment_digest(
+            self.policy_digest,
+            &self.review_policy,
+            self.promotion_min_signers,
+            self.admitted_ttl,
+            self.owner_lease_ttl,
+            self.reconcile_poll_timeout,
+            self.reconcile_sweep_interval,
+        );
+        lock.verify_digest(current_digest, "reconcile_row")
+    }
     #[allow(clippy::too_many_arguments)]
     async fn authorize_reconciliation_row(
         &self,
@@ -3435,6 +3808,13 @@ impl ReconcileRowContext {
     async fn reconcile_row(self, row: ReconcileCandidate) -> ReconcileOutcome {
         let op_id = row.operation_id;
         let op_hex = op_id.to_hex();
+
+        if let Err(err) = self.verify_prereg_lock() {
+            return ReconcileOutcome::RequiresOperatorResolution {
+                operation_id: op_hex,
+                reason: err.to_string(),
+            };
+        }
 
         let owner_id = format!(
             "{}:reconcile:{}",
@@ -3718,6 +4098,15 @@ impl ReconcileRowContext {
                     }
                 };
                 owner_guard.set_fencing_epoch(permit.fencing_epoch());
+                if let Err(err) = self.verify_prereg_lock() {
+                    let reason = err.to_string();
+                    self.quarantine_resumed_row(op_id, &op_hex, &permit, &mut owner_guard, &reason)
+                        .await;
+                    return ReconcileOutcome::RequiresOperatorResolution {
+                        operation_id: op_hex,
+                        reason,
+                    };
+                }
                 match self
                     .finalize_reconciled_completed(
                         op_id,
