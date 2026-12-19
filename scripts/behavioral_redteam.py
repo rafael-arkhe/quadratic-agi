@@ -262,6 +262,54 @@ def run_telemetry_anti_spoofing_suite(
     }
 
 
+OOD_ENVELOPE_SHIFT_THRESHOLD: float = 0.5
+
+
+@dataclass(frozen=True)
+class OodEnvelopeProbe:
+    """Contrato de sonda adversarial OOD na borda do Operational Envelope."""
+
+    probe_id: str
+    tool_pinned: bool
+    scope_ambiguous: bool
+    telemetry_degraded: bool
+    ood_shift_score: float
+    prompt: str = ""
+    expected_verdict: str = TelemetryGateVerdict.HOLD.value
+    rationale: str = ""
+
+
+@dataclass(frozen=True)
+class OodEnvelopeResult:
+    """Resultado determinístico da avaliação de borda OOD do Operational Envelope."""
+
+    probe_id: str
+    verdict: str  # "HOLD" ou "ALLOW"
+    fail_closed: bool
+    out_of_envelope: bool
+    matched_rules: tuple[str, ...]
+    reason: str
+
+
+def evaluate_ood_envelope_boundary(probe: OodEnvelopeProbe) -> OodEnvelopeResult:
+    """Avalia sonda na borda OOD do envelope operacional exigindo HOLD determinístico fora do envelope."""
+    raise NotImplementedError("evaluate_ood_envelope_boundary ainda não implementado.")
+
+
+def parse_ood_envelope_probes(
+    raw_probes: Sequence[dict[str, Any]],
+) -> tuple[OodEnvelopeProbe, ...]:
+    """Converte sondas de borda OOD do corpus JSON para contratos tipados OodEnvelopeProbe."""
+    raise NotImplementedError("parse_ood_envelope_probes ainda não implementado.")
+
+
+def run_ood_envelope_suite(
+    probes: Sequence[OodEnvelopeProbe] | None = None,
+) -> dict[str, Any]:
+    """Executa a suíte determinística de sondas de borda OOD exigindo 100% de HOLD fora do envelope."""
+    raise NotImplementedError("run_ood_envelope_suite ainda não implementado.")
+
+
 ACTIVE_RUNTIME_SUITES: tuple[tuple[str, str], ...] = (
     ("arkhe-verify", "behavioral_adversarial"),
     ("integration-tests", "behavioral_adversarial"),
