@@ -12,7 +12,9 @@ use arkhe_jules_daemon::{
     SessionExecutionError, SessionExecutor, SocketCleanupGuard, UnixSafetyPlaneClient,
     CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
-use arkhe_jules_journal::{FileJournal, LeaseToken, SqliteJournal, Status};
+use arkhe_jules_journal::{
+    ContentAddressedEvidenceStore, FileJournal, LeaseToken, SqliteJournal, Status,
+};
 use arkhe_jules_kernel::{
     approval_signing_payload, verify_worker_record_offline, ContainmentRejection, DispatchPermit,
     Evidence, EvidenceStore, SafetyClearance, SafetyRejectionReceipt, SignerRole,
@@ -1534,6 +1536,23 @@ async fn sqlite_journal_defaults_to_wal_full_sync_and_imports_legacy_json_atomic
 
     let _ = std::fs::remove_file(&backup);
     let _ = std::fs::remove_file(format!("{}.lock", legacy_path.display()));
+}
+
+#[tokio::test]
+async fn evidence_store_enforces_sqlite_synchronous_full() {
+    let env = TestEnv::new("evidence-store-sync-full");
+    let mut evidence_path = env.journal_path.as_os_str().to_os_string();
+    evidence_path.push(".evidence.db");
+    let evidence_path = PathBuf::from(evidence_path);
+
+    let store = ContentAddressedEvidenceStore::open(&evidence_path).unwrap();
+    // SQLite PRAGMA synchronous = FULL corresponde ao valor numérico 2 (paridade com SqliteJournal).
+    assert_eq!(store.synchronous_mode().unwrap(), 2);
+
+    drop(store);
+    let _ = std::fs::remove_file(&evidence_path);
+    let _ = std::fs::remove_file(format!("{}-wal", evidence_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", evidence_path.display()));
 }
 
 #[tokio::test]
