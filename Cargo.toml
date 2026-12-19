@@ -58,7 +58,8 @@ arkhe-safety-protocol = { git = "https://github.com/rafael-arkhe/arkhe-chain", r
 arkhe-supervisor = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "2c7c96cb364e222a035395651a3e5b111caa56fd", features = ["unix-ipc"] }
 arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7e7bd10cf9052acaa17bca9fcac039c250f9e66f" }
 arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "934f8e423171fa5f884268a0bfdeed3be430bcae", features = ["ml-dsa-65"] }
-arkhe-evidence-verify = { git = "https://github.com/rafael-arkhe/arkhe", rev = "d6685ce3cceba6e338a74e7529ef708ee28d0a0b" }
+arkhe-evidence-client = { git = "https://github.com/rafael-arkhe/arkhe", rev = "eb28094f857796bd02a7e7f311a38f8458cebcee" }
+arkhe-evidence-verify = { git = "https://github.com/rafael-arkhe/arkhe", rev = "eb28094f857796bd02a7e7f311a38f8458cebcee" }
 arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", default-features = false }
 arkhe-safety-lease-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "b045f0b578a99c81bc2a41c76fe783a1ddc5bc76" }
 

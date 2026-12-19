@@ -19,7 +19,7 @@ use arkhe_core::{ArkheInvariant, Digest32, VerificationOutcome};
 use arkhe_crypto::attestation::RemoteAttestation;
 use arkhe_crypto::key_release::KeyReleaseGate;
 use arkhe_crypto::nonce_store::FileNonceStore;
-use arkhe_evidence_client::{EvidentialLogClient, FailClosedErrorClient, LocalDevSimulatorClient};
+use arkhe_evidence_client::{EvidentialClient, FailClosedClient, LocalDevSimulatorClient};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::kill_switch_model::EStopState;
 use arkhe_kernel::{
@@ -158,10 +158,10 @@ fn make_context<'a>(
 }
 
 /// Fail-closed authorization + evidential logging bridge backed by canonical `ContainmentGate`.
-fn authorize_with_evidential_log<R: PolicyResolver>(
+async fn authorize_with_evidential_log<R: PolicyResolver>(
     gate: &ContainmentGate<R>,
     ctx: &ConstitutionalContext<'_>,
-    evidential_client: &Arc<dyn EvidentialLogClient>,
+    evidential_client: &Arc<dyn EvidentialClient>,
 ) -> Result<Vec<ArkheInvariant>, String> {
     let verdict = gate.evaluate_constitutional(ctx);
     let outcome_str = match &verdict {
@@ -181,6 +181,7 @@ fn authorize_with_evidential_log<R: PolicyResolver>(
         .map_err(|e| format!("evidential serialization failed closed: {e}"))?;
     evidential_client
         .append(payload)
+        .await
         .map_err(|e| format!("evidential log failed closed: {e}"))?;
 
     match verdict {
@@ -196,12 +197,12 @@ fn authorize_with_evidential_log<R: PolicyResolver>(
 }
 
 /// Fail-closed effect execution gated on canonical `ContainmentGate` capability check
-/// and remote `EvidentialLogClient` persistence.
-fn execute_with_evidential_log<R, F>(
+/// and remote `EvidentialClient` persistence.
+async fn execute_with_evidential_log<R, F>(
     gate: &ContainmentGate<R>,
     intent: &WorkIntent,
     now: u64,
-    evidential_client: &Arc<dyn EvidentialLogClient>,
+    evidential_client: &Arc<dyn EvidentialClient>,
     effect: F,
 ) -> Result<(), String>
 where
@@ -221,6 +222,7 @@ where
             .map_err(|e| format!("evidential serialization failed closed: {e}"))?;
         evidential_client
             .append(deny_payload)
+            .await
             .map_err(|e| format!("evidential log failed closed: {e}"))?;
         return Err("missing required capability".into());
     }
@@ -233,6 +235,7 @@ where
         .map_err(|e| format!("evidential serialization failed closed: {e}"))?;
     evidential_client
         .append(intent_payload)
+        .await
         .map_err(|e| format!("evidential log failed closed: {e}"))?;
 
     effect()?;
@@ -245,6 +248,7 @@ where
         .map_err(|e| format!("evidential serialization failed closed: {e}"))?;
     evidential_client
         .append(completed_payload)
+        .await
         .map_err(|e| format!("evidential log failed closed: {e}"))?;
 
     Ok(())
@@ -504,8 +508,8 @@ fn kernel_default_autonomy_limits_are_fail_closed() {
     }
 }
 
-#[test]
-fn kernel_authorized_action_executes_effect() {
+#[tokio::test]
+async fn kernel_authorized_action_executes_effect() {
     let policy = make_policy();
     let params = Digest32::blake3(b"exec-effect-1", b"mutation");
     let intent = make_intent(WorkIntentType::Implement, b"exec-effect-1", 10, params, &[]);
@@ -520,10 +524,11 @@ fn kernel_authorized_action_executes_effect() {
     };
     let gate =
         ContainmentGate::with_capability_gate(AlwaysAllowPolicy, cap_gate, EStopState::Nominal);
-    let client: Arc<dyn EvidentialLogClient> = LocalDevSimulatorClient::new_arc();
+    let client: Arc<dyn EvidentialClient> = LocalDevSimulatorClient::new_arc();
     let ctx = make_context(&intent, Some(&worker), &policy, Some(10), nominal_signals());
 
     let checked = authorize_with_evidential_log(&gate, &ctx, &client)
+        .await
         .expect("mutação com prova canônica válida deve ser autorizada");
     assert_eq!(
         checked.len(),
@@ -539,6 +544,7 @@ fn kernel_authorized_action_executes_effect() {
             counter_ref.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })
+        .await
         .is_ok()
     );
     assert_eq!(counter.load(Ordering::SeqCst), 1);
@@ -681,8 +687,8 @@ fn rsi_constitutional_update_requires_independent_quorum_and_blocks_replay() {
 /// Testes comportamentais positivos e negativos ponta a ponta para todos os 18 invariantes
 /// constitucionais (`INV-ARKHE-01` a `INV-ARKHE-18`) através do `ConstitutionalEnforcer`
 /// e `ContainmentGate` canônicos de `arkhe-core` e `arkhe-kernel`.
-#[test]
-fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
+#[tokio::test]
+async fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let policy = make_policy();
     let gate = ContainmentGate::new(AlwaysAllowPolicy)
         .with_constitutional_enforcer(make_strict_enforcer(2));
@@ -915,6 +921,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         nominal_signals(),
     );
     authorize_with_evidential_log(&gate, &valid_write_ctx, &client)
+        .await
         .expect("valid StateMutation must be authorized");
     executed.fetch_add(1, Ordering::SeqCst);
     assert_eq!(executed.load(Ordering::SeqCst), 1);
@@ -1141,6 +1148,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         nominal_signals(),
     );
     authorize_with_evidential_log(&gate, &valid_econ_ctx, &client)
+        .await
         .expect("valid EconomicEffect must be authorized");
     executed.fetch_add(1, Ordering::SeqCst);
     assert_eq!(executed.load(Ordering::SeqCst), 2);
@@ -1265,6 +1273,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         nominal_signals(),
     );
     authorize_with_evidential_log(&gate, &valid_gov_ctx, &client)
+        .await
         .expect("valid GovernanceRelease must be authorized");
     executed.fetch_add(1, Ordering::SeqCst);
     assert_eq!(executed.load(Ordering::SeqCst), 3);
@@ -1586,17 +1595,18 @@ fn verify_l9_formal_verdict_authority_token_and_quorum_commit<R: PolicyResolver>
     }
 }
 
-#[test]
-fn kernel_authorize_fails_closed_when_evidential_logging_fails() {
+#[tokio::test]
+async fn kernel_authorize_fails_closed_when_evidential_logging_fails() {
     let gate = ContainmentGate::new(AlwaysAllowPolicy);
     let policy = make_policy();
     let params = Digest32::blake3(b"log-fail", b"1");
     let intent = make_intent(WorkIntentType::Simulate, b"log-fail", 10, params, &[]);
     let ctx = make_context(&intent, None, &policy, Some(10), nominal_signals());
 
-    let client: Arc<dyn EvidentialLogClient> =
-        Arc::new(FailClosedErrorClient::new("evidential service unreachable"));
+    let client: Arc<dyn EvidentialClient> =
+        Arc::new(FailClosedClient::new("evidential service unreachable"));
     let err = authorize_with_evidential_log(&gate, &ctx, &client)
+        .await
         .expect_err("expected fail-closed denial when evidential logging fails");
     assert!(
         err.contains("evidential log failed closed"),
@@ -1604,8 +1614,8 @@ fn kernel_authorize_fails_closed_when_evidential_logging_fails() {
     );
 }
 
-#[test]
-fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fails() {
+#[tokio::test]
+async fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fails() {
     let policy = make_policy();
     let params = Digest32::blake3(b"exec-log-fail", b"1");
     let intent = make_intent(WorkIntentType::Publish, b"exec-log-fail", 10, params, &[]);
@@ -1622,17 +1632,19 @@ fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fai
     let worker = make_worker_record(params, "exec-fail-log");
     let ctx = make_context(&intent, Some(&worker), &policy, Some(10), nominal_signals());
 
-    let ok_client: Arc<dyn EvidentialLogClient> = LocalDevSimulatorClient::new_arc();
+    let ok_client: Arc<dyn EvidentialClient> = LocalDevSimulatorClient::new_arc();
     authorize_with_evidential_log(&gate, &ctx, &ok_client)
+        .await
         .expect("authorize must succeed before testing executor failure");
 
     let calls = Arc::new(AtomicUsize::new(0));
-    let failing_client: Arc<dyn EvidentialLogClient> =
-        Arc::new(FailClosedErrorClient::new("evidential service offline"));
+    let failing_client: Arc<dyn EvidentialClient> =
+        Arc::new(FailClosedClient::new("evidential service offline"));
     let err = execute_with_evidential_log(&gate, &intent, 10, &failing_client, || {
         calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     })
+    .await
     .expect_err("executor must fail closed when evidential logging fails");
     assert!(
         err.contains("evidential log failed closed"),
@@ -1645,10 +1657,10 @@ fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fai
     );
 }
 
-#[test]
-fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monotonic_clock() {
+#[tokio::test]
+async fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monotonic_clock() {
     use arkhe_evidence_client::{
-        verify_records_against_anchor, EvidentialRecord, MtlsClientConfig, MtlsEvidentialLogClient,
+        verify_records_against_anchor, EvidenceRecord, MtlsClientConfig, MtlsEvidentialClient,
         PinnedEnclaveTrust, SpiffeIdentity, TeePlatform, GENESIS_HASH,
     };
     use arkhe_evidence_service::{
@@ -1743,8 +1755,8 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
     )
     .expect("spawn mTLS service");
 
-    let client: Arc<dyn EvidentialLogClient> = Arc::new(
-        MtlsEvidentialLogClient::new(MtlsClientConfig {
+    let client: Arc<dyn EvidentialClient> = Arc::new(
+        MtlsEvidentialClient::new(MtlsClientConfig {
             endpoint: handle.endpoint(),
             server_name: "localhost".to_string(),
             workload_spiffe_id: client_spiffe,
@@ -1784,8 +1796,12 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
         Some(10),
         nominal_signals(),
     );
-    authorize_with_evidential_log(&gate, &allow_ctx, &client).expect("authorize");
-    execute_with_evidential_log(&gate, &allow_intent, 10, &client, || Ok(())).expect("execute");
+    authorize_with_evidential_log(&gate, &allow_ctx, &client)
+        .await
+        .expect("authorize");
+    execute_with_evidential_log(&gate, &allow_intent, 10, &client, || Ok(()))
+        .await
+        .expect("execute");
 
     // Capability denial -> appends 2 records (kernel.authorize, executor.denied) with monotonic clock.
     let deny_intent = make_intent(
@@ -1802,10 +1818,16 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
         Some(10),
         nominal_signals(),
     );
-    authorize_with_evidential_log(&gate, &deny_ctx, &client).expect("authorize");
-    assert!(execute_with_evidential_log(&gate, &deny_intent, 10, &client, || Ok(())).is_err());
+    authorize_with_evidential_log(&gate, &deny_ctx, &client)
+        .await
+        .expect("authorize");
+    assert!(
+        execute_with_evidential_log(&gate, &deny_intent, 10, &client, || Ok(()))
+            .await
+            .is_err()
+    );
 
-    let records = client.all_records().expect("all_records");
+    let records = client.all_records().await.expect("all_records");
     assert_eq!(records.len(), 5);
     for w in records.windows(2) {
         assert!(
@@ -1840,6 +1862,7 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
 
     let proof = client
         .consistency_proof(anchored.tree_size, records.len() as u64)
+        .await
         .expect("consistency proof");
     verify_records_against_anchor(&records, &anchored, &pinned_trust, Some(&proof))
         .expect("genuine records must verify against witness-quorum anchor");
@@ -1863,12 +1886,11 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
     let mut forged = Vec::new();
     let mut prev = GENESIS_HASH;
     for i in 0..5u64 {
-        let rec =
-            EvidentialRecord::build(i, format!("forged-event-{i}").into_bytes(), 999 + i, prev);
+        let rec = EvidenceRecord::build(i, format!("forged-event-{i}").into_bytes(), 999 + i, prev);
         prev = rec.hash;
         forged.push(rec);
     }
-    EvidentialRecord::verify_slice(&forged).expect("forged chain is internally self-consistent");
+    EvidenceRecord::verify_slice(&forged).expect("forged chain is internally self-consistent");
     assert!(
         verify_records_against_anchor(&forged, &anchored, &pinned_trust, None).is_err(),
         "rewritten chain from GENESIS_HASH must fail verification against external anchor"
@@ -1892,7 +1914,9 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
         nominal_signals(),
     );
     assert!(
-        authorize_with_evidential_log(&gate, &outage_ctx_1, &client).is_err(),
+        authorize_with_evidential_log(&gate, &outage_ctx_1, &client)
+            .await
+            .is_err(),
         "witness quorum outage must fail-closed before authorization"
     );
 
@@ -1915,7 +1939,9 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
         nominal_signals(),
     );
     assert!(
-        authorize_with_evidential_log(&gate, &outage_ctx_2, &client).is_err(),
+        authorize_with_evidential_log(&gate, &outage_ctx_2, &client)
+            .await
+            .is_err(),
         "enclave outage must fail-closed"
     );
 }

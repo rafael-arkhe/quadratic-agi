@@ -8,7 +8,8 @@ use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer as MlDsaSigner};
 
 use arkhe_evidence_client::{
-    derive_enclave_report_data, EvidentialError, TeeAttestationEvidence, TeePlatform, ML_DSA_65_CTX,
+    derive_enclave_report_data, EvidenceClientError, TeeAttestationEvidence, TeePlatform,
+    ML_DSA_65_CTX,
 };
 
 /// Non-exportable hardware-backed `ML-DSA-65` signer running inside a TEE
@@ -20,7 +21,10 @@ pub trait EnclaveSigner: Send + Sync {
     fn platform(&self) -> TeePlatform;
     fn public_key_hex(&self) -> String;
     fn attestation(&self) -> TeeAttestationEvidence;
-    fn sign_checkpoint(&self, message: &[u8]) -> Result<[u8; ml_dsa_65::SIG_LEN], EvidentialError>;
+    fn sign_checkpoint(
+        &self,
+        message: &[u8],
+    ) -> Result<[u8; ml_dsa_65::SIG_LEN], EvidenceClientError>;
 }
 
 /// Enclave-sealed `ML-DSA-65` signer whose private key remains strictly private
@@ -42,9 +46,9 @@ impl SealedEnclaveSigner {
         platform: TeePlatform,
         enclave_measurement_hex: impl Into<String>,
         attestation_root_sk: &Ed25519SigningKey,
-    ) -> Result<Self, EvidentialError> {
+    ) -> Result<Self, EvidenceClientError> {
         let (pk, sk) = ml_dsa_65::try_keygen()
-            .map_err(|e| EvidentialError::Crypto(format!("ML-DSA-65 keygen failed: {e}")))?;
+            .map_err(|e| EvidenceClientError::Crypto(format!("ML-DSA-65 keygen failed: {e}")))?;
         let pk_bytes = pk.into_bytes();
         let public_key_hex = hex::encode(pk_bytes);
         let measurement_hex = enclave_measurement_hex.into();
@@ -82,10 +86,13 @@ impl EnclaveSigner for SealedEnclaveSigner {
         self.attestation.clone()
     }
 
-    fn sign_checkpoint(&self, message: &[u8]) -> Result<[u8; ml_dsa_65::SIG_LEN], EvidentialError> {
+    fn sign_checkpoint(
+        &self,
+        message: &[u8],
+    ) -> Result<[u8; ml_dsa_65::SIG_LEN], EvidenceClientError> {
         self.private_key
             .try_sign(message, ML_DSA_65_CTX)
-            .map_err(|e| EvidentialError::Crypto(format!("ML-DSA-65 enclave sign failed: {e}")))
+            .map_err(|e| EvidenceClientError::Crypto(format!("ML-DSA-65 enclave sign failed: {e}")))
     }
 }
 

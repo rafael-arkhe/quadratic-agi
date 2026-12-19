@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use arkhe_evidence_client::{
-    PinnedEnclaveTrust, RpcRequest, RpcResponse, SignedCheckpoint, TeePlatform,
+    DaemonRequest, DaemonResponse, PinnedEnclaveTrust, SignedCheckpoint, TeePlatform,
 };
 use arkhe_evidence_service::enclave::{EnclaveSigner, SealedEnclaveSigner};
 use arkhe_evidence_service::service::TeeEvidentialService;
@@ -65,11 +65,11 @@ fn unwritable_wal_path_preserves_witness_state_and_allows_clean_recovery() {
     .expect("open service");
     std::fs::create_dir(&wal_path).expect("replace wal path with directory");
 
-    let resp = svc.handle_request(RpcRequest::Append {
+    let resp = svc.handle_request(DaemonRequest::Append {
         payload: b"falha-disco-real".to_vec(),
     });
     assert!(
-        matches!(resp, RpcResponse::Err(ref msg) if msg.contains("wal write failed")),
+        matches!(resp, DaemonResponse::Err(ref msg) if msg.contains("wal write failed")),
         "esperado erro de WAL ao escrever sobre diretório: {resp:?}"
     );
     assert_eq!(w1.last_seen(), None);
@@ -78,11 +78,11 @@ fn unwritable_wal_path_preserves_witness_state_and_allows_clean_recovery() {
 
     // Remove o diretório para restaurar o caminho WAL e confirma recuperação limpa.
     std::fs::remove_dir(&wal_path).expect("remove blocking directory");
-    let recovered = svc.handle_request(RpcRequest::Append {
+    let recovered = svc.handle_request(DaemonRequest::Append {
         payload: b"recuperado-apos-falha-disco".to_vec(),
     });
     let receipt = match recovered {
-        RpcResponse::Receipt(r) => r,
+        DaemonResponse::Receipt(r) => r,
         other => panic!("esperado Receipt após recuperação: {other:?}"),
     };
     assert_eq!(receipt.tree_size, 1);

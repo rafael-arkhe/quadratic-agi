@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use ed25519_dalek::{Signer as Ed25519Signer, SigningKey};
 
 use arkhe_evidence_client::{
-    EvidentialError, PinnedEnclaveTrust, SignedCheckpoint, TrustedWitness, WitnessCosignature,
+    EvidenceClientError, PinnedEnclaveTrust, SignedCheckpoint, TrustedWitness, WitnessCosignature,
 };
 
 /// Interface to an independent external witness that verifies enclave-signed
@@ -19,7 +19,7 @@ pub trait RemoteWitness: Send + Sync {
         &self,
         checkpoint: &SignedCheckpoint,
         trust: &PinnedEnclaveTrust,
-    ) -> Result<WitnessCosignature, EvidentialError>;
+    ) -> Result<WitnessCosignature, EvidenceClientError>;
 }
 
 /// Independent witness node (for integration tests and in-process witness
@@ -73,9 +73,9 @@ impl RemoteWitness for InMemoryWitness {
         &self,
         checkpoint: &SignedCheckpoint,
         trust: &PinnedEnclaveTrust,
-    ) -> Result<WitnessCosignature, EvidentialError> {
+    ) -> Result<WitnessCosignature, EvidenceClientError> {
         if !self.online.load(Ordering::SeqCst) {
-            return Err(EvidentialError::Unavailable(format!(
+            return Err(EvidenceClientError::Unavailable(format!(
                 "witness `{}` is offline",
                 self.witness_id
             )));
@@ -86,13 +86,13 @@ impl RemoteWitness for InMemoryWitness {
         let mut last = self.last_seen.lock().unwrap();
         if let Some((prev_size, ref prev_root)) = *last {
             if checkpoint.tree_size < prev_size {
-                return Err(EvidentialError::AnchorMismatch(format!(
+                return Err(EvidenceClientError::AnchorMismatch(format!(
                     "witness `{}` detected tree_size regression ({} < {})",
                     self.witness_id, checkpoint.tree_size, prev_size
                 )));
             }
             if checkpoint.tree_size == prev_size && checkpoint.mmr_root_hex != *prev_root {
-                return Err(EvidentialError::AnchorMismatch(format!(
+                return Err(EvidenceClientError::AnchorMismatch(format!(
                     "witness `{}` detected equivocation at tree_size {}",
                     self.witness_id, checkpoint.tree_size
                 )));
@@ -126,9 +126,9 @@ impl WitnessQuorumAnchor {
         witnesses: Vec<Arc<dyn RemoteWitness>>,
         quorum_threshold: usize,
         trust: PinnedEnclaveTrust,
-    ) -> Result<Self, EvidentialError> {
+    ) -> Result<Self, EvidenceClientError> {
         if quorum_threshold == 0 || quorum_threshold > witnesses.len() {
-            return Err(EvidentialError::WitnessQuorumFailed(format!(
+            return Err(EvidenceClientError::WitnessQuorumFailed(format!(
                 "invalid witness quorum threshold {} for {} witnesses",
                 quorum_threshold,
                 witnesses.len()
@@ -147,7 +147,7 @@ impl WitnessQuorumAnchor {
     pub fn anchor_and_cosign(
         &self,
         mut checkpoint: SignedCheckpoint,
-    ) -> Result<SignedCheckpoint, EvidentialError> {
+    ) -> Result<SignedCheckpoint, EvidenceClientError> {
         let mut cosigs = Vec::new();
         let mut seen = HashSet::new();
         let mut errors = Vec::new();
@@ -164,7 +164,7 @@ impl WitnessQuorumAnchor {
         }
 
         if cosigs.len() < self.quorum_threshold {
-            return Err(EvidentialError::WitnessQuorumFailed(format!(
+            return Err(EvidenceClientError::WitnessQuorumFailed(format!(
                 "remote witness quorum not reached ({} < {}); errors: [{}]",
                 cosigs.len(),
                 self.quorum_threshold,
@@ -178,7 +178,7 @@ impl WitnessQuorumAnchor {
         let mut guard = self.anchored.lock().unwrap();
         if let Some(prev) = guard.last() {
             if checkpoint.tree_size < prev.tree_size {
-                return Err(EvidentialError::AnchorMismatch(format!(
+                return Err(EvidenceClientError::AnchorMismatch(format!(
                     "checkpoint tree_size regressed ({} < {})",
                     checkpoint.tree_size, prev.tree_size
                 )));
@@ -186,7 +186,7 @@ impl WitnessQuorumAnchor {
             if checkpoint.tree_size == prev.tree_size
                 && checkpoint.mmr_root_hex != prev.mmr_root_hex
             {
-                return Err(EvidentialError::AnchorMismatch(
+                return Err(EvidenceClientError::AnchorMismatch(
                     "equivocation detected".to_string(),
                 ));
             }

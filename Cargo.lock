@@ -388,10 +388,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-evidence-client"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=eb28094f857796bd02a7e7f311a38f8458cebcee#eb28094f857796bd02a7e7f311a38f8458cebcee"
+dependencies = [
+ "arkhe-evidence-verify",
+ "arkhe-pqc-core",
+ "arkhe-safe-core",
+ "async-trait",
+ "ed25519-dalek",
+ "hex",
+ "rustls",
+ "rustls-pemfile 2.2.0",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "arkhe-evidence-service"
 version = "0.1.0"
 dependencies = [
- "arkhe-evidence-client",
+ "arkhe-evidence-client 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=eb28094f857796bd02a7e7f311a38f8458cebcee)",
  "arkhe-observability",
  "blake3",
  "ed25519-dalek",
@@ -409,6 +430,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
+ "tokio",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
@@ -417,9 +439,9 @@ dependencies = [
 [[package]]
 name = "arkhe-evidence-verify"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=d6685ce3cceba6e338a74e7529ef708ee28d0a0b#d6685ce3cceba6e338a74e7529ef708ee28d0a0b"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=eb28094f857796bd02a7e7f311a38f8458cebcee#eb28094f857796bd02a7e7f311a38f8458cebcee"
 dependencies = [
- "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=d6685ce3cceba6e338a74e7529ef708ee28d0a0b)",
+ "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=eb28094f857796bd02a7e7f311a38f8458cebcee)",
  "arkhe-pqc-core",
  "blake3",
  "ed25519-dalek",
@@ -733,7 +755,7 @@ dependencies = [
 [[package]]
 name = "arkhe-mmr"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=d6685ce3cceba6e338a74e7529ef708ee28d0a0b#d6685ce3cceba6e338a74e7529ef708ee28d0a0b"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=eb28094f857796bd02a7e7f311a38f8458cebcee#eb28094f857796bd02a7e7f311a38f8458cebcee"
 dependencies = [
  "blake3",
  "hex",
@@ -778,6 +800,20 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "arkhe-safe-core"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=eb28094f857796bd02a7e7f311a38f8458cebcee#eb28094f857796bd02a7e7f311a38f8458cebcee"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "chrono",
+ "hex",
+ "serde",
+ "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]
@@ -3512,7 +3548,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-crypto",
- "arkhe-evidence-client",
+ "arkhe-evidence-client 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=eb28094f857796bd02a7e7f311a38f8458cebcee)",
  "arkhe-evidence-service",
  "arkhe-federation-proto 0.1.0 (git+https://github.com/rafael-arkhe/arkhe-chain?rev=ac3b2182ba3613bba5c52fe0fca338b3b6ec38bf)",
  "arkhe-governance",

@@ -13,8 +13,8 @@ use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
 use arkhe_evidence_client::{
-    extract_spiffe_id_from_cert_der, record_leaf_digest, Blake3Mmr, EvidentialError,
-    EvidentialReceipt, EvidentialRecord, RpcRequest, RpcResponse, SignedCheckpoint,
+    extract_spiffe_id_from_cert_der, record_leaf_digest, Blake3Mmr, DaemonRequest, DaemonResponse,
+    EvidenceClientError, EvidenceRecord, EvidentialReceipt, SignedCheckpoint,
     SpiffeClientCertVerifier, SpiffeIdentity, GENESIS_HASH, PROFILE_ID,
 };
 
@@ -33,7 +33,7 @@ pub struct MtlsServerConfig {
 
 struct ServiceState {
     wal_path: PathBuf,
-    records: Vec<EvidentialRecord>,
+    records: Vec<EvidenceRecord>,
     mmr: Blake3Mmr,
     latest_checkpoint: Option<SignedCheckpoint>,
 }
@@ -56,24 +56,24 @@ impl TeeEvidentialService {
         wal_path: impl Into<PathBuf>,
         signer: Arc<dyn EnclaveSigner>,
         quorum: Arc<WitnessQuorumAnchor>,
-    ) -> Result<Self, EvidentialError> {
+    ) -> Result<Self, EvidenceClientError> {
         let wal_path = wal_path.into();
         let mut records = Vec::new();
         let mut mmr = Blake3Mmr::new();
 
         if wal_path.exists() {
-            let file = File::open(&wal_path).map_err(|e| EvidentialError::Io(e.to_string()))?;
+            let file = File::open(&wal_path).map_err(|e| EvidenceClientError::Io(e.to_string()))?;
             for line in BufReader::new(file).lines() {
-                let line = line.map_err(|e| EvidentialError::Io(e.to_string()))?;
+                let line = line.map_err(|e| EvidenceClientError::Io(e.to_string()))?;
                 if line.trim().is_empty() {
                     continue;
                 }
-                let rec: EvidentialRecord = serde_json::from_str(&line)
-                    .map_err(|e| EvidentialError::Serialization(e.to_string()))?;
+                let rec: EvidenceRecord = serde_json::from_str(&line)
+                    .map_err(|e| EvidenceClientError::Serialization(e.to_string()))?;
                 mmr.push(&rec.mmr_leaf_bytes());
                 records.push(rec);
             }
-            EvidentialRecord::verify_slice(&records)?;
+            EvidenceRecord::verify_slice(&records)?;
         }
 
         let floor = records.last().map(|r| r.timestamp).unwrap_or(0);
@@ -102,14 +102,14 @@ impl TeeEvidentialService {
         self.fail_next_wal_write.store(true, Ordering::SeqCst);
     }
 
-    pub fn handle_request(&self, req: RpcRequest) -> RpcResponse {
+    pub fn handle_request(&self, req: DaemonRequest) -> DaemonResponse {
         match req {
-            RpcRequest::Append { payload } => {
+            DaemonRequest::Append { payload } => {
                 let mut state = self.state.lock().unwrap();
                 let index = state.records.len() as u64;
                 let prev_hash = state.records.last().map(|r| r.hash).unwrap_or(GENESIS_HASH);
                 let timestamp = self.clock.next_timestamp();
-                let record = EvidentialRecord::build(index, payload, timestamp, prev_hash);
+                let record = EvidenceRecord::build(index, payload, timestamp, prev_hash);
 
                 // Compute speculative next MMR root & inclusion proof without committing yet.
                 let mut next_mmr = state.mmr.clone();
@@ -118,7 +118,7 @@ impl TeeEvidentialService {
                 let mmr_root = next_mmr.root();
                 let inclusion_proof = match next_mmr.inclusion_proof(index) {
                     Ok(p) => p,
-                    Err(e) => return RpcResponse::Err(format!("inclusion proof error: {e}")),
+                    Err(e) => return DaemonResponse::Err(format!("inclusion proof error: {e}")),
                 };
 
                 let msg =
@@ -126,7 +126,7 @@ impl TeeEvidentialService {
                 let sig = match self.signer.sign_checkpoint(&msg) {
                     Ok(s) => s,
                     Err(e) => {
-                        return RpcResponse::Err(format!("ML-DSA-65 enclave sign failed: {e}"))
+                        return DaemonResponse::Err(format!("ML-DSA-65 enclave sign failed: {e}"))
                     }
                 };
 
@@ -143,16 +143,16 @@ impl TeeEvidentialService {
 
                 let line = match serde_json::to_string(&record) {
                     Ok(l) => l,
-                    Err(e) => return RpcResponse::Err(format!("serialize error: {e}")),
+                    Err(e) => return DaemonResponse::Err(format!("serialize error: {e}")),
                 };
 
                 #[cfg(test)]
                 if self.fail_next_wal_write.swap(false, Ordering::SeqCst) {
-                    return RpcResponse::Err("wal write failed: injected fault".to_string());
+                    return DaemonResponse::Err("wal write failed: injected fault".to_string());
                 }
                 let pre_wal_len = match append_wal_line(&state.wal_path, &line) {
                     Ok(prev_len) => prev_len,
-                    Err(e) => return RpcResponse::Err(format!("wal write failed: {e}")),
+                    Err(e) => return DaemonResponse::Err(format!("wal write failed: {e}")),
                 };
 
                 // Obtain remote witness quorum co-signatures; on quorum failure, roll back
@@ -161,7 +161,7 @@ impl TeeEvidentialService {
                     Ok(cp) => cp,
                     Err(e) => {
                         let _ = rollback_wal(&state.wal_path, pre_wal_len);
-                        return RpcResponse::Err(format!("witness quorum failed: {e}"));
+                        return DaemonResponse::Err(format!("witness quorum failed: {e}"));
                     }
                 };
 
@@ -170,7 +170,7 @@ impl TeeEvidentialService {
                 state.latest_checkpoint = Some(cosigned_checkpoint.clone());
 
                 let leaf_digest_hex = hex::encode(record_leaf_digest(&record.mmr_leaf_bytes()));
-                RpcResponse::Receipt(EvidentialReceipt {
+                DaemonResponse::Receipt(Box::new(EvidentialReceipt {
                     mmr_profile: PROFILE_ID.to_string(),
                     leaf_digest_hex,
                     record,
@@ -178,28 +178,49 @@ impl TeeEvidentialService {
                     mmr_root_hex: hex::encode(mmr_root),
                     inclusion_proof,
                     checkpoint: cosigned_checkpoint,
-                })
+                }))
             }
-            RpcRequest::Len => RpcResponse::Len(self.state.lock().unwrap().records.len()),
-            RpcRequest::AllRecords => {
-                RpcResponse::Records(self.state.lock().unwrap().records.clone())
+            DaemonRequest::Len => DaemonResponse::Len(self.state.lock().unwrap().records.len()),
+            DaemonRequest::RecordAt { index } => DaemonResponse::Record(
+                self.state
+                    .lock()
+                    .unwrap()
+                    .records
+                    .get(index as usize)
+                    .cloned(),
+            ),
+            DaemonRequest::AllRecords => {
+                DaemonResponse::Records(self.state.lock().unwrap().records.clone())
             }
-            RpcRequest::LatestCheckpoint => {
-                RpcResponse::Checkpoint(self.state.lock().unwrap().latest_checkpoint.clone())
+            DaemonRequest::LatestHash => {
+                let hash = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .records
+                    .last()
+                    .map(|r| r.hash)
+                    .unwrap_or(GENESIS_HASH);
+                DaemonResponse::Hash(hex::encode(hash))
             }
-            RpcRequest::ConsistencyProof {
+            DaemonRequest::LatestCheckpoint => {
+                DaemonResponse::Checkpoint(self.state.lock().unwrap().latest_checkpoint.clone())
+            }
+            DaemonRequest::ConsistencyProof {
                 first_size,
                 second_size,
             } => {
                 let state = self.state.lock().unwrap();
                 match state.mmr.consistency_proof(first_size, second_size) {
-                    Ok(p) => RpcResponse::ConsistencyProof(p),
-                    Err(e) => RpcResponse::Err(format!(
+                    Ok(p) => DaemonResponse::ConsistencyProof(p),
+                    Err(e) => DaemonResponse::Err(format!(
                         "cannot prove consistency {first_size} -> {second_size}: {e}"
                     )),
                 }
             }
-            RpcRequest::PublicKeyHex => RpcResponse::PublicKeyHex(self.signer.public_key_hex()),
+            DaemonRequest::PublicKeyHex => {
+                DaemonResponse::PublicKeyHex(self.signer.public_key_hex())
+            }
         }
     }
 }
@@ -277,14 +298,16 @@ impl Drop for MtlsServerHandle {
     }
 }
 
-fn rpc_method_label(req: &RpcRequest) -> &'static str {
+fn rpc_method_label(req: &DaemonRequest) -> &'static str {
     match req {
-        RpcRequest::Append { .. } => "append",
-        RpcRequest::Len => "len",
-        RpcRequest::AllRecords => "all_records",
-        RpcRequest::LatestCheckpoint => "latest_checkpoint",
-        RpcRequest::ConsistencyProof { .. } => "consistency_proof",
-        RpcRequest::PublicKeyHex => "public_key_hex",
+        DaemonRequest::Append { .. } => "append",
+        DaemonRequest::Len => "len",
+        DaemonRequest::RecordAt { .. } => "record_at",
+        DaemonRequest::AllRecords => "all_records",
+        DaemonRequest::LatestHash => "latest_hash",
+        DaemonRequest::LatestCheckpoint => "latest_checkpoint",
+        DaemonRequest::ConsistencyProof { .. } => "consistency_proof",
+        DaemonRequest::PublicKeyHex => "public_key_hex",
     }
 }
 
@@ -294,7 +317,7 @@ pub fn spawn_mtls_service(
     service: Arc<TeeEvidentialService>,
     bind_addr: &str,
     mtls: MtlsServerConfig,
-) -> Result<MtlsServerHandle, EvidentialError> {
+) -> Result<MtlsServerHandle, EvidenceClientError> {
     let metrics_bind = std::env::var("ARKHE_EVIDENCE_METRICS_ADDR")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -309,43 +332,45 @@ pub fn spawn_mtls_service_with_metrics(
     bind_addr: &str,
     metrics_bind_addr: &str,
     mtls: MtlsServerConfig,
-) -> Result<MtlsServerHandle, EvidentialError> {
+) -> Result<MtlsServerHandle, EvidenceClientError> {
     let _ = arkhe_observability::prometheus_handle();
     let metrics_handle =
         arkhe_observability::spawn_sync_metrics_server(metrics_bind_addr, "arkhe-evidence-service")
-            .map_err(|e| EvidentialError::Io(format!("bind metrics {metrics_bind_addr}: {e}")))?;
+            .map_err(|e| {
+                EvidenceClientError::Io(format!("bind metrics {metrics_bind_addr}: {e}"))
+            })?;
 
     let mut client_roots = RootCertStore::empty();
     let mut ca_cursor = Cursor::new(&mtls.client_ca_bundle_pem);
     let ca_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut ca_cursor)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| EvidentialError::Crypto(format!("invalid client CA bundle: {e}")))?;
+        .map_err(|e| EvidenceClientError::Crypto(format!("invalid client CA bundle: {e}")))?;
     if ca_certs.is_empty() {
-        return Err(EvidentialError::Crypto(
+        return Err(EvidenceClientError::Crypto(
             "client CA bundle contains no certificates".to_string(),
         ));
     }
     for cert in ca_certs {
-        client_roots
-            .add(cert)
-            .map_err(|e| EvidentialError::Crypto(format!("failed to add client CA cert: {e}")))?;
+        client_roots.add(cert).map_err(|e| {
+            EvidenceClientError::Crypto(format!("failed to add client CA cert: {e}"))
+        })?;
     }
 
     let mut cert_cursor = Cursor::new(&mtls.server_cert_pem);
     let server_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_cursor)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| EvidentialError::Crypto(format!("invalid server cert PEM: {e}")))?;
+        .map_err(|e| EvidenceClientError::Crypto(format!("invalid server cert PEM: {e}")))?;
     if server_certs.is_empty() {
-        return Err(EvidentialError::Crypto(
+        return Err(EvidenceClientError::Crypto(
             "server cert PEM contains no certificates".to_string(),
         ));
     }
 
     let mut key_cursor = Cursor::new(&mtls.server_key_pem);
     let server_key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_cursor)
-        .map_err(|e| EvidentialError::Crypto(format!("invalid server key PEM: {e}")))?
+        .map_err(|e| EvidenceClientError::Crypto(format!("invalid server key PEM: {e}")))?
         .ok_or_else(|| {
-            EvidentialError::Crypto("server key PEM contains no private key".to_string())
+            EvidenceClientError::Crypto("server key PEM contains no private key".to_string())
         })?;
 
     #[allow(deprecated)]
@@ -353,7 +378,7 @@ pub fn spawn_mtls_service_with_metrics(
     let base_client_verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), Arc::clone(&provider))
             .build()
-            .map_err(|e| EvidentialError::Crypto(format!("client verifier error: {e}")))?;
+            .map_err(|e| EvidenceClientError::Crypto(format!("client verifier error: {e}")))?;
     let client_verifier = Arc::new(SpiffeClientCertVerifier::new(
         base_client_verifier,
         mtls.allowed_client_spiffe_ids.clone(),
@@ -361,20 +386,20 @@ pub fn spawn_mtls_service_with_metrics(
 
     let server_cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| EvidentialError::Crypto(format!("TLS protocol error: {e}")))?
+        .map_err(|e| EvidenceClientError::Crypto(format!("TLS protocol error: {e}")))?
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(server_certs, server_key)
-        .map_err(|e| EvidentialError::Crypto(format!("server TLS cert error: {e}")))?;
+        .map_err(|e| EvidenceClientError::Crypto(format!("server TLS cert error: {e}")))?;
     let server_cfg = Arc::new(server_cfg);
 
     let listener = TcpListener::bind(bind_addr)
-        .map_err(|e| EvidentialError::Io(format!("bind {bind_addr}: {e}")))?;
+        .map_err(|e| EvidenceClientError::Io(format!("bind {bind_addr}: {e}")))?;
     let local_addr = listener
         .local_addr()
-        .map_err(|e| EvidentialError::Io(e.to_string()))?;
+        .map_err(|e| EvidenceClientError::Io(e.to_string()))?;
     listener
         .set_nonblocking(true)
-        .map_err(|e| EvidentialError::Io(e.to_string()))?;
+        .map_err(|e| EvidenceClientError::Io(e.to_string()))?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
@@ -454,14 +479,15 @@ pub fn spawn_mtls_service_with_metrics(
                             }
                         }
                         let (method_label, resp) =
-                            match serde_json::from_str::<RpcRequest>(line.trim()) {
+                            match serde_json::from_str::<DaemonRequest>(line.trim()) {
                                 Ok(req) => (rpc_method_label(&req), service.handle_request(req)),
-                                Err(e) => {
-                                    ("invalid", RpcResponse::Err(format!("invalid request: {e}")))
-                                }
+                                Err(e) => (
+                                    "invalid",
+                                    DaemonResponse::Err(format!("invalid request: {e}")),
+                                ),
                             };
                         let status_label = match &resp {
-                            RpcResponse::Err(_) => "error",
+                            DaemonResponse::Err(_) => "error",
                             _ => "ok",
                         };
                         metrics::histogram!(
@@ -484,7 +510,7 @@ pub fn spawn_mtls_service_with_metrics(
                 }
             }
         })
-        .map_err(|e| EvidentialError::Io(format!("spawn service thread: {e}")))?;
+        .map_err(|e| EvidenceClientError::Io(format!("spawn service thread: {e}")))?;
 
     Ok(MtlsServerHandle {
         local_addr,
@@ -592,10 +618,10 @@ mod tests {
         (cert.pem().into_bytes(), key.serialize_pem().into_bytes())
     }
 
-    #[test]
-    fn mtls_spiffe_verified_receipt_concurrency_and_rogue_rejection() {
+    #[tokio::test]
+    async fn mtls_spiffe_verified_receipt_concurrency_and_rogue_rejection() {
         use arkhe_evidence_client::{
-            EvidentialLogClient, MtlsClientConfig, MtlsEvidentialLogClient, TrustedWitness,
+            EvidentialClient, MtlsClientConfig, MtlsEvidentialClient, TrustedWitness,
         };
 
         let mut ca_params = rcgen::CertificateParams::default();
@@ -660,7 +686,7 @@ mod tests {
             spawn_mtls_service_with_metrics(svc, "127.0.0.1:0", "127.0.0.1:0", mtls).unwrap();
 
         let client = Arc::new(
-            MtlsEvidentialLogClient::new(MtlsClientConfig {
+            MtlsEvidentialClient::new(MtlsClientConfig {
                 endpoint: handle.endpoint(),
                 server_name: "localhost".to_string(),
                 workload_spiffe_id: SpiffeIdentity::parse(client_id).unwrap(),
@@ -673,34 +699,36 @@ mod tests {
                 rpc_timeout: Duration::from_secs(5),
             })
             .unwrap()
-            .with_consistency_proof_verification(true),
+            .with_consistency_verification(true),
         );
 
-        let r1 = client.append(b"payload-1".to_vec()).unwrap();
+        let r1 = client.append(b"payload-1".to_vec()).await.unwrap();
         assert_eq!(r1.mmr_profile, PROFILE_ID);
         assert_eq!(r1.leaf_digest_hex.len(), 64);
         assert_eq!(r1.tree_size, 1);
 
-        let r2 = client.append(b"payload-2".to_vec()).unwrap();
+        let r2 = client.append(b"payload-2".to_vec()).await.unwrap();
         assert_eq!(r2.tree_size, 2);
-        assert_eq!(client.anchor_snapshot().tree_size, 2);
+        assert_eq!(client.anchor_state().snapshot().tree_size, 2);
 
         // Anexações concorrentes devem suceder sem falsos rollbacks.
-        let mut threads = Vec::new();
+        let mut tasks = Vec::new();
         for i in 0..8usize {
             let c = Arc::clone(&client);
-            threads.push(std::thread::spawn(move || {
-                c.append(format!("concurrent-{i}").into_bytes()).unwrap()
+            tasks.push(tokio::spawn(async move {
+                c.append(format!("concurrent-{i}").into_bytes())
+                    .await
+                    .unwrap()
             }));
         }
-        for t in threads {
-            let rec = t.join().unwrap();
+        for t in tasks {
+            let rec = t.await.unwrap();
             assert_eq!(rec.mmr_profile, PROFILE_ID);
         }
-        assert_eq!(client.anchor_snapshot().tree_size, 10);
+        assert_eq!(client.anchor_state().snapshot().tree_size, 10);
 
         // Cliente com SPIFFE ID não autorizado deve falhar no handshake TLS antes de RPC.
-        let rogue_client = MtlsEvidentialLogClient::new(MtlsClientConfig {
+        let rogue_client = MtlsEvidentialClient::new(MtlsClientConfig {
             endpoint: handle.endpoint(),
             server_name: "localhost".to_string(),
             workload_spiffe_id: SpiffeIdentity::parse(rogue_id).unwrap(),
@@ -715,11 +743,13 @@ mod tests {
         .unwrap();
         let err = rogue_client
             .append(b"rogue-write".to_vec())
+            .await
             .expect_err("rogue SPIFFE client must be rejected during TLS handshake");
         assert!(
             matches!(
                 err,
-                EvidentialError::Unavailable(_) | EvidentialError::SpiffeIdentityMismatch(_)
+                EvidenceClientError::Unavailable(_)
+                    | EvidenceClientError::SpiffeIdentityMismatch(_)
             ),
             "expected TLS handshake rejection, got: {err:?}"
         );
@@ -775,11 +805,11 @@ mod tests {
         let (svc, _signer, witnesses, trust) = build_quorum_test_service(wal_path.clone());
 
         // Primeiro append válido para estabelecer estado inicial.
-        let first = svc.handle_request(RpcRequest::Append {
+        let first = svc.handle_request(DaemonRequest::Append {
             payload: b"evento-1".to_vec(),
         });
         let first_receipt = match first {
-            RpcResponse::Receipt(r) => r,
+            DaemonResponse::Receipt(r) => r,
             other => panic!("esperado Receipt no primeiro append, obtido {other:?}"),
         };
         assert_eq!(first_receipt.tree_size, 1);
@@ -797,11 +827,11 @@ mod tests {
 
         // Injeta falha de escrita no WAL no próximo append.
         svc.inject_next_wal_write_failure();
-        let failed = svc.handle_request(RpcRequest::Append {
+        let failed = svc.handle_request(DaemonRequest::Append {
             payload: b"evento-falha-wal".to_vec(),
         });
         assert!(
-            matches!(failed, RpcResponse::Err(ref msg) if msg.contains("wal write failed")),
+            matches!(failed, DaemonResponse::Err(ref msg) if msg.contains("wal write failed")),
             "falha injetada de WAL deve retornar erro: {failed:?}"
         );
 
@@ -814,16 +844,16 @@ mod tests {
             );
         }
         assert!(matches!(
-            svc.handle_request(RpcRequest::Len),
-            RpcResponse::Len(1)
+            svc.handle_request(DaemonRequest::Len),
+            DaemonResponse::Len(1)
         ));
 
         // O append seguinte deve ter sucesso sem falsos positivos de equivocação.
-        let second = svc.handle_request(RpcRequest::Append {
+        let second = svc.handle_request(DaemonRequest::Append {
             payload: b"evento-2-recuperado".to_vec(),
         });
         let second_receipt = match second {
-            RpcResponse::Receipt(r) => r,
+            DaemonResponse::Receipt(r) => r,
             other => panic!("esperado Receipt após recuperação de WAL, obtido {other:?}"),
         };
         assert_eq!(second_receipt.tree_size, 2);
@@ -846,10 +876,10 @@ mod tests {
         let (svc, _signer, witnesses, trust) = build_quorum_test_service(wal_path.clone());
 
         // Primeiro append bem-sucedido.
-        let r1 = svc.handle_request(RpcRequest::Append {
+        let r1 = svc.handle_request(DaemonRequest::Append {
             payload: b"ok-1".to_vec(),
         });
-        assert!(matches!(r1, RpcResponse::Receipt(_)));
+        assert!(matches!(r1, DaemonResponse::Receipt(_)));
         let wal_len_after_first = std::fs::metadata(&wal_path).expect("wal metadata").len();
         assert!(wal_len_after_first > 0);
 
@@ -857,11 +887,11 @@ mod tests {
         witnesses[0].set_online(false);
         witnesses[1].set_online(false);
 
-        let failed = svc.handle_request(RpcRequest::Append {
+        let failed = svc.handle_request(DaemonRequest::Append {
             payload: b"sem-quorum".to_vec(),
         });
         assert!(
-            matches!(failed, RpcResponse::Err(ref msg) if msg.contains("witness quorum failed")),
+            matches!(failed, DaemonResponse::Err(ref msg) if msg.contains("witness quorum failed")),
             "append sem quórum deve falhar fechado: {failed:?}"
         );
 
@@ -872,18 +902,18 @@ mod tests {
             "WAL deve sofrer rollback exato quando o quórum falha"
         );
         assert!(matches!(
-            svc.handle_request(RpcRequest::Len),
-            RpcResponse::Len(1)
+            svc.handle_request(DaemonRequest::Len),
+            DaemonResponse::Len(1)
         ));
 
         // Restaura testemunhas e confirma que o próximo append funciona normalmente.
         witnesses[0].set_online(true);
         witnesses[1].set_online(true);
-        let r2 = svc.handle_request(RpcRequest::Append {
+        let r2 = svc.handle_request(DaemonRequest::Append {
             payload: b"ok-2".to_vec(),
         });
         let receipt2 = match r2 {
-            RpcResponse::Receipt(r) => r,
+            DaemonResponse::Receipt(r) => r,
             other => panic!("esperado Receipt após restauração do quórum, obtido {other:?}"),
         };
         assert_eq!(receipt2.tree_size, 2);
