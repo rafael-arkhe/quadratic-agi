@@ -430,14 +430,49 @@ def encode_compliance_context_fields(compliance: ComplianceContext) -> list[tupl
     ]
 
 
+class AbiArityMismatchError(ValueError):
+    """Erro disparado quando a aridade codificada diverge da ABI JSON carregada."""
+
+
+def validate_abi_function_arity(
+    abi_bundle: dict[str, Any],
+    function_name: str,
+    encoded_arg_count: int,
+) -> None:
+    """Valida que a função existe na ABI carregada e possui exatamente `encoded_arg_count` entradas."""
+    abi_entries = abi_bundle.get("abi")
+    if not isinstance(abi_entries, list):
+        raise AbiArityMismatchError(
+            f"ABI carregada inválida ao validar {function_name}: campo 'abi' ausente"
+        )
+    matching = [
+        entry
+        for entry in abi_entries
+        if isinstance(entry, dict)
+        and entry.get("type") == "function"
+        and entry.get("name") == function_name
+    ]
+    if not matching:
+        raise AbiArityMismatchError(f"Função {function_name!r} ausente na ABI carregada")
+    declared_arities = [len(entry.get("inputs", [])) for entry in matching]
+    if encoded_arg_count not in declared_arities:
+        raise AbiArityMismatchError(
+            f"Divergência de aridade ABI em {function_name}: "
+            f"ABI declara {declared_arities} argumento(s), encoder forneceu {encoded_arg_count}"
+        )
+
+
 def encode_compute_signing_digest_calldata(
     proposal: N1Proposal,
     compliance: ComplianceContext,
     selector: bytes,
     *,
     nonce: int | None = None,
+    abi_bundle: dict[str, Any] | None = None,
 ) -> str:
     """Codifica calldata de `computeSigningDigest(Proposal,ComplianceContext)`."""
+    if abi_bundle is not None:
+        validate_abi_function_arity(abi_bundle, "computeSigningDigest", 2)
     body = encode_tuple(
         [
             (True, encode_proposal_tuple(proposal, nonce=nonce)),
@@ -453,8 +488,11 @@ def encode_evaluate_proposal_calldata(
     selector: bytes,
     *,
     nonce: int | None = None,
+    abi_bundle: dict[str, Any] | None = None,
 ) -> str:
     """Codifica calldata de `evaluateProposal(Proposal,bytes)`."""
+    if abi_bundle is not None:
+        validate_abi_function_arity(abi_bundle, "evaluateProposal", 2)
     body = encode_tuple(
         [
             (True, encode_proposal_tuple(proposal, nonce=nonce)),
@@ -471,8 +509,11 @@ def encode_evaluate_proposal_with_compliance_calldata(
     selector: bytes,
     *,
     nonce: int | None = None,
+    abi_bundle: dict[str, Any] | None = None,
 ) -> str:
     """Codifica calldata de `evaluateProposalWithCompliance(Proposal,ComplianceContext,bytes)`."""
+    if abi_bundle is not None:
+        validate_abi_function_arity(abi_bundle, "evaluateProposalWithCompliance", 3)
     body = encode_tuple(
         [
             (True, encode_proposal_tuple(proposal, nonce=nonce)),
@@ -483,8 +524,15 @@ def encode_evaluate_proposal_with_compliance_calldata(
     return "0x" + (selector + body).hex()
 
 
-def encode_last_nonce_calldata(signer_key: str, selector: bytes) -> str:
+def encode_last_nonce_calldata(
+    signer_key: str,
+    selector: bytes,
+    *,
+    abi_bundle: dict[str, Any] | None = None,
+) -> str:
     """Codifica calldata de `lastNonce(bytes32)`."""
+    if abi_bundle is not None:
+        validate_abi_function_arity(abi_bundle, "lastNonce", 1)
     return "0x" + (selector + _enc_bytes32(signer_key)).hex()
 
 
@@ -737,7 +785,9 @@ class ActionGateCopilotClient:
         if self._last_nonce_selector is None:
             return 1
         signer_key = compute_signer_key(proposal.signature_scheme, proposal.pubkey)
-        calldata = encode_last_nonce_calldata(signer_key, self._last_nonce_selector)
+        calldata = encode_last_nonce_calldata(
+            signer_key, self._last_nonce_selector, abi_bundle=self.abi_bundle
+        )
         raw = _json_rpc(
             self.rpc_url,
             "eth_call",
@@ -757,6 +807,20 @@ class ActionGateCopilotClient:
         use_compliance_endpoint: bool = True,
     ) -> OnChainReceipt:
         """Assina e submete uma `N1Proposal` ao `AgiN1GateFacade` via JSON-RPC em Anvil."""
+        # Valida aridade contra a ABI carregada antes de qualquer chamada RPC (`eth_call`).
+        validate_abi_function_arity(self.abi_bundle, "computeSigningDigest", 2)
+        should_use_compliance = (
+            enforce_compliance
+            if enforce_compliance is not None
+            else (use_compliance_endpoint or compliance is not None)
+        )
+        if should_use_compliance or self._evaluate_proposal_selector is None:
+            validate_abi_function_arity(self.abi_bundle, "evaluateProposalWithCompliance", 3)
+        else:
+            validate_abi_function_arity(self.abi_bundle, "evaluateProposal", 2)
+        if proposal.nonce <= 0 and self._last_nonce_selector is not None:
+            validate_abi_function_arity(self.abi_bundle, "lastNonce", 1)
+
         chain_id = 0
         try:
             chain_id_hex = _json_rpc(
@@ -789,7 +853,7 @@ class ActionGateCopilotClient:
             digest_calldata = encode_facade_compute_signing_digest_calldata(
                 facade_proposal,
                 self._compute_digest_selector,
-                compliance=effective_compliance if self._compute_digest_takes_compliance else None,
+                compliance=effective_compliance,
             )
             digest_hex = _json_rpc(
                 self.rpc_url,
@@ -805,11 +869,6 @@ class ActionGateCopilotClient:
             )
             signature_hex = "0x" + signature.hex()
 
-            should_use_compliance = (
-                enforce_compliance
-                if enforce_compliance is not None
-                else (use_compliance_endpoint or compliance is not None)
-            )
             if should_use_compliance or self._evaluate_proposal_selector is None:
                 eval_calldata = encode_facade_evaluate_with_compliance_calldata(
                     facade_proposal,
@@ -948,6 +1007,8 @@ class ActionGateCopilotClient:
                 model_id=decoded["model_id"],
                 signature_valid=signature_valid,
             )
+        except AbiArityMismatchError:
+            raise
         except Exception:
             return self._fail_closed_indeterminate_receipt(proposal, chain_id=chain_id)
 
