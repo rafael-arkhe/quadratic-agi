@@ -14,13 +14,13 @@ from typing import Any
 from .errors import (
     EXIT_CODE_OK,
     EXIT_CODE_USAGE,
-    EXIT_CODES,
     REJECTED_INVALID_INPUT,
     REJECTED_INVALID_TRUST_DECLARATION,
     REJECTED_RPC_UNAVAILABLE,
+    RelayerRejectionError,
     resolve_exit_code,
 )
-from .relayer import anchor_receipt
+from .relayer import JunoAnchorRelayer
 from .transport import (
     DEFAULT_BROADCAST_MODE,
     DEFAULT_CHAIN_ID,
@@ -32,6 +32,7 @@ from .transport import (
     DEFAULT_TIMEOUT_SECONDS,
     CommandRunner,
     JunoReceiptAnchorClient,
+    JunoRelayerConfig,
 )
 from .trust import validate_axelar_trust_declaration
 
@@ -336,6 +337,287 @@ def _build_arg_parser() -> _CliArgumentParser:
     return parser
 
 
+class _StderrHandler(logging.StreamHandler[Any]):
+    """Handler de log vinculado dinamicamente ao `sys.stderr` ativo (nunca polui `stdout`)."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.stream = sys.stderr
+        super().emit(record)
+
+
+def _configure_cli_logger() -> logging.Logger:
+    """Garante que logs operacionais do relayer sejam emitidos exclusivamente em `stderr`."""
+    logger = logging.getLogger("arkhe.juno_relayer")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    if not any(isinstance(h, _StderrHandler) for h in logger.handlers):
+        handler = _StderrHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+        logger.addHandler(handler)
+    return logger
+
+
+def _handle_verify(args: argparse.Namespace, *, as_json: bool) -> int:
+    if args.manifest is None:
+        _emit_cli_output(
+            command="verify",
+            ok=False,
+            as_json=as_json,
+            error_code="CLI_USAGE_ERROR",
+            error_message="--manifest é obrigatório para o subcomando verify.",
+        )
+        return EXIT_CODE_USAGE
+
+    try:
+        raw_text = args.manifest.read_text(encoding="utf-8")
+        manifest = json.loads(raw_text)
+        validate_axelar_trust_declaration(manifest)
+    except FileNotFoundError as exc:
+        _emit_cli_output(
+            command="verify",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message=f"Manifesto não encontrado: {exc}",
+        )
+        return resolve_exit_code(exc)
+    except json.JSONDecodeError as exc:
+        _emit_cli_output(
+            command="verify",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message=f"Manifesto JSON inválido: {exc}",
+        )
+        return resolve_exit_code(exc)
+    except Exception as exc:
+        _emit_cli_output(
+            command="verify",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_TRUST_DECLARATION,
+            error_message=str(exc),
+        )
+        return resolve_exit_code(exc)
+
+    _emit_cli_output(
+        command="verify",
+        ok=True,
+        as_json=as_json,
+        result={"manifest": str(args.manifest), "valid": True},
+        text_message=(
+            f"OK: manifesto Axelar validado ({args.manifest}): "
+            "50 validadores, votação quadrática, limiar 2/3, x/feepay wallet_limit=100."
+        ),
+    )
+    return EXIT_CODE_OK
+
+
+def _handle_status(
+    args: argparse.Namespace,
+    *,
+    as_json: bool,
+    runner: CommandRunner | None,
+    http_get: HttpGetFn | None,
+    logger: logging.Logger,
+) -> int:
+    if not args.contract or not str(args.contract).strip():
+        _emit_cli_output(
+            command="status",
+            ok=False,
+            as_json=as_json,
+            error_code="CLI_USAGE_ERROR",
+            error_message="--contract é obrigatório para o subcomando status.",
+        )
+        return EXIT_CODE_USAGE
+    if args.timeout_seconds <= 0:
+        _emit_cli_output(
+            command="status",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message="timeout_seconds deve ser > 0.",
+        )
+        return resolve_exit_code(REJECTED_INVALID_INPUT)
+
+    logger.info(
+        "Consultando estado do contrato ReceiptAnchor (%s) em %s (chain_id=%s).",
+        args.contract,
+        args.lcd_url,
+        args.chain_id,
+    )
+    client = JunoReceiptAnchorClient(
+        lcd_url=args.lcd_url,
+        rpc_url=args.node,
+        contract_address=args.contract,
+        chain_id=args.chain_id,
+        timeout_secs=args.timeout_seconds,
+        http_get=http_get,
+        runner=runner,
+    )
+    try:
+        anchor_state = client.query_anchor_state()
+        result_data: dict[str, Any] = {
+            "contract": args.contract,
+            "chain_id": args.chain_id,
+            "anchor_state": anchor_state,
+        }
+        if args.receipt_hash:
+            result_data["receipt"] = client.query_receipt(args.receipt_hash)
+    except RelayerRejectionError as exc:
+        logger.error("Falha ao consultar ReceiptAnchor (%s): %s", exc.reason_code, exc.detail)
+        _emit_cli_output(
+            command="status",
+            ok=False,
+            as_json=as_json,
+            error_code=exc.reason_code,
+            error_message=exc.detail,
+        )
+        return resolve_exit_code(exc)
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        logger.error("Resposta inválida ao consultar ReceiptAnchor: %s", exc)
+        _emit_cli_output(
+            command="status",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message=str(exc),
+        )
+        return resolve_exit_code(exc)
+    except Exception as exc:
+        logger.error("Erro de transporte ao consultar ReceiptAnchor: %s", exc)
+        _emit_cli_output(
+            command="status",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_RPC_UNAVAILABLE,
+            error_message=str(exc),
+        )
+        return resolve_exit_code(exc)
+
+    _emit_cli_output(
+        command="status",
+        ok=True,
+        as_json=as_json,
+        result=result_data,
+        text_message=f"OK: status ReceiptAnchor ({args.contract}): {anchor_state}",
+    )
+    return EXIT_CODE_OK
+
+
+def _handle_relay(
+    args: argparse.Namespace,
+    *,
+    as_json: bool,
+    runner: CommandRunner | None,
+    logger: logging.Logger,
+) -> int:
+    missing = [
+        flag
+        for flag, value in (
+            ("--contract", args.contract),
+            ("--from-key", args.from_key),
+            ("--source-chain", args.source_chain),
+            ("--receipt-hash", args.receipt_hash),
+            ("--timestamp", args.timestamp),
+        )
+        if value is None or (isinstance(value, str) and not value.strip())
+    ]
+    if missing:
+        _emit_cli_output(
+            command="relay",
+            ok=False,
+            as_json=as_json,
+            error_code="CLI_USAGE_ERROR",
+            error_message=f"Argumentos obrigatórios ausentes para relay: {', '.join(missing)}.",
+        )
+        return EXIT_CODE_USAGE
+
+    try:
+        config = JunoRelayerConfig(
+            contract_address=args.contract,
+            from_key=args.from_key,
+            chain_id=args.chain_id,
+            node=args.node,
+            junod_bin=args.junod_bin,
+            gas=args.gas,
+            broadcast_mode=args.broadcast_mode,
+            keyring_backend=args.keyring_backend,
+            max_retries=args.max_retries,
+            retry_backoff_seconds=args.retry_backoff_seconds,
+            timeout_seconds=args.timeout_seconds,
+            normalize_signature=not args.strict_low_s,
+        )
+    except ValueError as exc:
+        logger.error("Configuração inválida para relay: %s", exc)
+        _emit_cli_output(
+            command="relay",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message=str(exc),
+        )
+        return resolve_exit_code(exc)
+
+    relayer = JunoAnchorRelayer(config, runner=runner, logger=logger)
+    try:
+        ok = relayer.anchor_receipt(
+            source_chain=args.source_chain,
+            receipt_hash=args.receipt_hash,
+            timestamp=args.timestamp,
+            emitter_address=args.emitter_address,
+            signature=args.signature,
+        )
+    except Exception as exc:
+        logger.error("Exceção ao ancorar recibo %s: %s", args.receipt_hash, exc)
+        code = (
+            exc.reason_code
+            if isinstance(exc, RelayerRejectionError)
+            else REJECTED_INVALID_INPUT
+            if isinstance(exc, (ValueError, TypeError))
+            else REJECTED_RPC_UNAVAILABLE
+        )
+        _emit_cli_output(
+            command="relay",
+            ok=False,
+            as_json=as_json,
+            error_code=code,
+            error_message=str(exc),
+        )
+        return resolve_exit_code(exc)
+
+    if ok:
+        result_payload: dict[str, Any] = {
+            "status": "ANCHORED",
+            "contract": args.contract,
+            "source_chain": args.source_chain,
+            "receipt_hash": args.receipt_hash,
+            "timestamp": args.timestamp,
+            "chain_id": args.chain_id,
+        }
+        if relayer.last_tx_hash:
+            result_payload["tx_hash"] = relayer.last_tx_hash
+        _emit_cli_output(
+            command="relay",
+            ok=True,
+            as_json=as_json,
+            result=result_payload,
+            text_message=f"OK: recibo {args.receipt_hash} ancorado na Juno ({args.chain_id}).",
+        )
+        return EXIT_CODE_OK
+
+    reason_code = relayer.last_rejection_code or REJECTED_RPC_UNAVAILABLE
+    error_detail = relayer.last_error_detail or "Falha ao ancorar recibo na Juno."
+    _emit_cli_output(
+        command="relay",
+        ok=False,
+        as_json=as_json,
+        error_code=reason_code,
+        error_message=error_detail,
+    )
+    return resolve_exit_code(reason_code)
+
+
 def run_cli(
     argv: Sequence[str] | None = None,
     *,
@@ -343,11 +625,7 @@ def run_cli(
     http_get: HttpGetFn | None = None,
 ) -> int:
     """Executa a CLI unificada `arkhe-anchor-relayer`."""
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(levelname)s %(name)s: %(message)s",
-        stream=sys.stderr,
-    )
+    logger = _configure_cli_logger()
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
     normalized_argv, detected_command, as_json = _normalize_argv(raw_argv)
     parser = _build_arg_parser()
@@ -377,157 +655,28 @@ def run_cli(
         )
         return EXIT_CODE_USAGE
     except SystemExit as exc:
-        code = exc.code if isinstance(exc.code, int) else EXIT_CODE_OK
-        return code
+        return exc.code if isinstance(exc.code, int) else EXIT_CODE_OK
 
     as_json = bool(getattr(args, "as_json", as_json))
     command = "status" if args.command in ("status", "health") else str(args.command or "cli")
 
     if command == "verify":
-        if args.manifest is None:
-            _emit_cli_output(
-                command="verify",
-                ok=False,
-                as_json=as_json,
-                error_code="CLI_USAGE_ERROR",
-                error_message="--manifest é obrigatório para o subcomando verify.",
-            )
-            return EXIT_CODE_USAGE
-        try:
-            manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
-            validate_axelar_trust_declaration(manifest)
-        except Exception as exc:
-            _emit_cli_output(
-                command="verify",
-                ok=False,
-                as_json=as_json,
-                error_code=REJECTED_INVALID_TRUST_DECLARATION,
-                error_message=str(exc),
-            )
-            return resolve_exit_code(exc)
-        _emit_cli_output(
-            command="verify",
-            ok=True,
-            as_json=as_json,
-            result={"manifest": str(args.manifest), "valid": True},
-            text_message=(
-                f"OK: manifesto Axelar validado ({args.manifest}): "
-                "50 validadores, votação quadrática, limiar 2/3, x/feepay wallet_limit=100."
-            ),
-        )
-        return EXIT_CODE_OK
-
+        return _handle_verify(args, as_json=as_json)
     if command == "status":
-        if not args.contract:
-            _emit_cli_output(
-                command="status",
-                ok=False,
-                as_json=as_json,
-                error_code="CLI_USAGE_ERROR",
-                error_message="--contract é obrigatório para o subcomando status.",
-            )
-            return EXIT_CODE_USAGE
-        client = JunoReceiptAnchorClient(
-            lcd_url=args.lcd_url,
-            rpc_url=args.node,
-            contract_address=args.contract,
-            chain_id=args.chain_id,
-            timeout_secs=args.timeout_seconds,
+        return _handle_status(
+            args,
+            as_json=as_json,
+            runner=runner,
             http_get=http_get,
-            runner=runner,
+            logger=logger,
         )
-        try:
-            anchor_state = client.query_anchor_state()
-            result_data: dict[str, Any] = {
-                "contract": args.contract,
-                "chain_id": args.chain_id,
-                "anchor_state": anchor_state,
-            }
-            if args.receipt_hash:
-                result_data["receipt"] = client.query_receipt(args.receipt_hash)
-        except Exception as exc:
-            _emit_cli_output(
-                command="status",
-                ok=False,
-                as_json=as_json,
-                error_code=REJECTED_RPC_UNAVAILABLE,
-                error_message=str(exc),
-            )
-            return resolve_exit_code(exc)
-        _emit_cli_output(
-            command="status",
-            ok=True,
-            as_json=as_json,
-            result=result_data,
-            text_message=f"OK: status ReceiptAnchor ({args.contract}): {anchor_state}",
-        )
-        return EXIT_CODE_OK
-
     if command == "relay":
-        missing = [
-            flag
-            for flag, value in (
-                ("--contract", args.contract),
-                ("--from-key", args.from_key),
-                ("--source-chain", args.source_chain),
-                ("--receipt-hash", args.receipt_hash),
-                ("--timestamp", args.timestamp),
-            )
-            if value is None or (isinstance(value, str) and not value.strip())
-        ]
-        if missing:
-            _emit_cli_output(
-                command="relay",
-                ok=False,
-                as_json=as_json,
-                error_code="CLI_USAGE_ERROR",
-                error_message=f"Argumentos obrigatórios ausentes para relay: {', '.join(missing)}.",
-            )
-            return EXIT_CODE_USAGE
-        ok = anchor_receipt(
-            contract_address=args.contract,
-            from_key=args.from_key,
-            source_chain=args.source_chain,
-            receipt_hash=args.receipt_hash,
-            timestamp=args.timestamp,
-            emitter_address=args.emitter_address,
-            signature=args.signature,
-            chain_id=args.chain_id,
-            node=args.node,
-            junod_bin=args.junod_bin,
-            gas=args.gas,
-            broadcast_mode=args.broadcast_mode,
-            keyring_backend=args.keyring_backend,
-            max_retries=args.max_retries,
-            retry_backoff_seconds=args.retry_backoff_seconds,
-            timeout_seconds=args.timeout_seconds,
-            normalize_signature=not args.strict_low_s,
-            runner=runner,
-        )
-        if ok:
-            _emit_cli_output(
-                command="relay",
-                ok=True,
-                as_json=as_json,
-                result={
-                    "status": "ANCHORED",
-                    "contract": args.contract,
-                    "source_chain": args.source_chain,
-                    "receipt_hash": args.receipt_hash,
-                    "timestamp": args.timestamp,
-                    "chain_id": args.chain_id,
-                },
-                text_message=f"OK: recibo {args.receipt_hash} ancorado na Juno ({args.chain_id}).",
-            )
-            return EXIT_CODE_OK
-        _emit_cli_output(
-            command="relay",
-            ok=False,
+        return _handle_relay(
+            args,
             as_json=as_json,
-            error_code=REJECTED_INVALID_INPUT,
-            error_message="Falha ao ancorar recibo na Juno.",
+            runner=runner,
+            logger=logger,
         )
-        return EXIT_CODES["error"]
 
     return EXIT_CODE_USAGE
 
