@@ -974,12 +974,32 @@ mod tests {
             vec!["airgap_egress_forbidden"]
         );
 
-        // 4. Digest divergente gera Diverged
+        // 4. Digest divergente gera Diverged (e simulador determinístico não ecoa digest adulterado)
         let mut simulated_digest = expected.clone();
         simulated_digest.digest = "f".repeat(64);
         let diverged_digest =
             detect_shadow_divergence(&expected, &simulated_digest, "mock").expect("detect");
         assert!(!diverged_digest.is_converged());
+
+        let mut forged_req = req.clone();
+        forged_req.expected_effect.digest = "0".repeat(64);
+        let forged_verdict = evaluator
+            .evaluate(&forged_req)
+            .await
+            .expect("evaluate forged digest");
+        assert!(
+            !forged_verdict.is_converged(),
+            "simulador determinístico não pode ecoar digest adulterado"
+        );
+
+        // 5. Modo 'echo' em build_shadow_evaluator_from_config falha fechado
+        let echo_err = build_shadow_evaluator_from_config(&ShadowBackendCliConfig {
+            backend: Some("echo".into()),
+            ..ShadowBackendCliConfig::default()
+        })
+        .err()
+        .expect("backend 'echo' não é permitido em produção");
+        assert!(echo_err.to_string().contains("FAIL_CLOSED"));
     }
 
     #[tokio::test]
@@ -1081,8 +1101,7 @@ mod tests {
         let fake_qemu_img = fake_bin.join("qemu-img");
         std::fs::write(
             &fake_qemu_img,
-            "#!/usr/bin/env python3\n"
-            .to_string()
+            "#!/usr/bin/env python3\n".to_string()
                 + "import sys\nfrom pathlib import Path\n"
                 + "Path(sys.argv[-1]).write_bytes(b'FAKE_OVERLAY')\n",
         )
@@ -1186,6 +1205,31 @@ mod tests {
             .unwrap_or_default()
             .contains("-nic none"));
         assert_eq!(parsed["action"].as_str(), Some("run_jules_session"));
+
+        // --dry-run fora de ambiente de teste deve falhar fechado (FAIL_CLOSED).
+        let prod_dry_run = tokio::process::Command::new("python3")
+            .arg(&vm_boot_script)
+            .arg("--shadow-snapshot")
+            .arg("--base-disk")
+            .arg(&base_disk)
+            .arg("--action-payload")
+            .arg(&payload_path)
+            .arg("--dry-run")
+            .env_remove("CARGO_PKG_NAME")
+            .env_remove("PYTEST_CURRENT_TEST")
+            .env_remove("ARKHE_SHADOW_ALLOW_DRY_RUN")
+            .output()
+            .await
+            .expect("executar vm-boot.py --dry-run fora de teste");
+        assert!(
+            !prod_dry_run.status.success(),
+            "--dry-run fora de ambiente de teste deve falhar fechado"
+        );
+        assert!(
+            String::from_utf8_lossy(&prod_dry_run.stderr).contains("FAIL_CLOSED"),
+            "stderr deve conter FAIL_CLOSED: {}",
+            String::from_utf8_lossy(&prod_dry_run.stderr)
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

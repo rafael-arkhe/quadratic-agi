@@ -24,9 +24,7 @@ from typing import Any
 
 SHADOW_RESULT_MARKER = "ARKHE_SHADOW_RESULT:"
 SHADOW_PAYLOAD_DRIVE_SERIAL = "ARKHE_SHADOW_PAYLOAD"
-SHADOW_PAYLOAD_DRIVE_OPTS = (
-    f"format=raw,readonly=on,if=virtio,serial={SHADOW_PAYLOAD_DRIVE_SERIAL}"
-)
+SHADOW_PAYLOAD_DRIVE_OPTS = f"format=raw,readonly=on,if=virtio,serial={SHADOW_PAYLOAD_DRIVE_SERIAL}"
 
 
 def write_shadow_payload_seed(action_payload: dict[str, Any], seed_path: Path) -> Path:
@@ -165,20 +163,50 @@ def run_shadow_snapshot(
             )
 
         if dry_run:
-            # Em modo dry-run (CI sem /dev/kvm), cria e descarta o arquivo overlay temporário
-            # e emite resumo determinístico preservando o contrato air-gapped.
+            # Modo --dry-run restrito exclusivamente a ambientes de teste (CI sem /dev/kvm).
+            in_test_env = (
+                os.environ.get("ARKHE_SHADOW_ALLOW_DRY_RUN") == "1"
+                or "PYTEST_CURRENT_TEST" in os.environ
+                or "CARGO_PKG_NAME" in os.environ
+            )
+            if not in_test_env:
+                raise RuntimeError(
+                    "FAIL_CLOSED: --dry-run é permitido apenas em ambiente de teste "
+                    "(defina ARKHE_SHADOW_ALLOW_DRY_RUN=1 apenas em suítes de teste)"
+                )
+            if not payload_seed_path.exists():
+                raise RuntimeError("FAIL_CLOSED: disco seed de payload não foi serializado")
+            # Valida leitura round-trip do disco seed somente-leitura serializado.
+            seed_payload = json.loads(payload_seed_path.read_bytes().decode("utf-8"))
             overlay_path.write_bytes(b"QCOW2_DRY_RUN_OVERLAY")
-            expected = action_payload.get("expected_effect") or {}
-            snapshot: dict[str, Any] = {
-                "action": str(expected.get("action") or action_payload.get("action") or ""),
-                "modified_targets": sorted(str(t) for t in expected.get("modified_targets", [])),
-                "safety_invariants_ok": bool(expected.get("safety_invariants_ok", True)),
-                "violated_invariants": sorted(
-                    str(v) for v in expected.get("violated_invariants", [])
-                ),
-                "metadata": dict(expected.get("metadata") or {}),
-            }
-            snapshot["digest"] = str(expected.get("digest") or _canonical_snapshot_digest(snapshot))
+            fixture_effect = seed_payload.get("simulated_effect")
+            if isinstance(fixture_effect, dict):
+                snapshot = {
+                    "action": str(fixture_effect.get("action") or seed_payload.get("action") or ""),
+                    "modified_targets": sorted(
+                        str(t) for t in fixture_effect.get("modified_targets", [])
+                    ),
+                    "safety_invariants_ok": bool(fixture_effect.get("safety_invariants_ok", False)),
+                    "violated_invariants": sorted(
+                        str(v) for v in fixture_effect.get("violated_invariants", [])
+                    ),
+                    "metadata": dict(fixture_effect.get("metadata") or {}),
+                }
+                snapshot["digest"] = str(fixture_effect.get("digest") or "")
+            else:
+                expected = seed_payload.get("expected_effect") or {}
+                snapshot = {
+                    "action": str(expected.get("action") or seed_payload.get("action") or ""),
+                    "modified_targets": sorted(
+                        str(t) for t in expected.get("modified_targets", [])
+                    ),
+                    "safety_invariants_ok": bool(expected.get("safety_invariants_ok", False)),
+                    "violated_invariants": sorted(
+                        str(v) for v in expected.get("violated_invariants", [])
+                    ),
+                    "metadata": dict(expected.get("metadata") or {}),
+                }
+                snapshot["digest"] = ""
             snapshot["network_mode"] = "airgapped (-nic none)"
             snapshot["qemu_cmd"] = qemu_cmd
         else:
