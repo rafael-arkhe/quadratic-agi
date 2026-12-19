@@ -135,6 +135,8 @@ def real_anvil_env() -> Iterator[RealAnvilEnvironment]:
         with start_real_anvil_environment() as env:
             yield env
     except FileNotFoundError as exc:
+        if os.environ.get("CI") == "true" or os.environ.get("REQUIRE_ANVIL") == "1":
+            raise
         pytest.skip(f"Ambiente Anvil/Foundry ou arkhe-chain indisponível: {exc}")
 
 
@@ -562,6 +564,8 @@ def test_m3_approved_proposal_reaches_attendant_and_records_human_decision(
     outcome = client.propose_and_deliver(proposal, attendant_callback=attendant)
 
     assert outcome.receipt.approved is True
+    assert outcome.receipt.signature_valid is True
+    assert outcome.receipt.to_dict()["signature_valid"] is True
     assert outcome.receipt.decision_code == REASON_APPROVED
     assert outcome.receipt.decision_label == "APPROVED"
     assert outcome.receipt.model_version == DEFAULT_MODEL_VERSION
@@ -694,12 +698,13 @@ def test_isolated_verifier_validates_and_rejects_tampering(
         gate_address=real_anvil_env.gate_address,
         private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
     )
-
     approved_outcome = client.propose_and_deliver(backend.generate_proposal("approved"))
     veto_outcome = client.propose_and_deliver(backend.generate_proposal("rejected_safety_veto"))
+
     assert approved_outcome.receipt.approved is True
     assert approved_outcome.receipt.signature_valid is True
     assert veto_outcome.receipt.approved is False
+    assert veto_outcome.receipt.signature_valid is True
     assert veto_outcome.receipt.decision_code == REASON_REJECTED_COMPLIANCE_VIOLATION
 
     approved_receipt = approved_outcome.receipt.to_dict()
