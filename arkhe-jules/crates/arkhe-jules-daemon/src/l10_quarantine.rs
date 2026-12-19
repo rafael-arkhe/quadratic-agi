@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use thiserror::Error;
 
@@ -43,6 +44,7 @@ pub struct L10QuarantineGuard {
     pub(crate) active_order: RwLock<Option<NetworkQuarantineOrder>>,
     pub(crate) audit_path: PathBuf,
     pub(crate) audit_state: Mutex<AuditChainState>,
+    pub(crate) audit_sink_healthy: AtomicBool,
 }
 
 impl L10QuarantineGuard {
@@ -105,6 +107,7 @@ impl L10QuarantineGuard {
                 logical_clock,
                 prev_hash,
             }),
+            audit_sink_healthy: AtomicBool::new(true),
         })
     }
 
@@ -206,6 +209,13 @@ impl L10QuarantineGuard {
     #[must_use]
     pub fn audit_path(&self) -> &Path {
         &self.audit_path
+    }
+
+    /// Retorna `true` se o sink NDJSON de auditoria correlacionada estiver saudável,
+    /// ou `false` caso alguma persistência tenha falhado.
+    #[must_use]
+    pub fn audit_sink_healthy(&self) -> bool {
+        self.audit_sink_healthy.load(Ordering::SeqCst)
     }
 
     /// Retorna `true` se o daemon estiver em quarentena L10 ativa.

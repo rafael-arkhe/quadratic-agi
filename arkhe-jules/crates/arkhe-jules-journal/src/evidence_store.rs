@@ -146,6 +146,14 @@ impl ContentAddressedEvidenceStore {
         &self.path
     }
 
+    /// Retorna o valor numérico atual de `PRAGMA synchronous` na conexão SQLite
+    /// (`0` = OFF, `1` = NORMAL, `2` = FULL, `3` = EXTRA).
+    pub fn synchronous_mode(&self) -> Result<i64, EvidenceStoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mode: i64 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        Ok(mode)
+    }
+
     /// Recomputes and verifies content hashes, hash-chain links, and `arkhe-jules-wormgraph::Mmr`
     /// roots across all persisted records. Fails closed on any mismatch.
     pub fn verify_integrity(&self) -> Result<EvidenceChainHead, EvidenceStoreError> {
