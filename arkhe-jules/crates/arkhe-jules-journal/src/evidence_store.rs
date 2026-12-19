@@ -149,7 +149,7 @@ impl ContentAddressedEvidenceStore {
     }
 
     /// Retorna o modo numérico `PRAGMA synchronous` configurado na conexão SQLite
-    /// (por exemplo, `2` para `FULL`).
+    /// (`0` = OFF, `1` = NORMAL, `2` = FULL, `3` = EXTRA).
     pub fn synchronous_mode(&self) -> Result<i64, EvidenceStoreError> {
         let conn = self
             .conn

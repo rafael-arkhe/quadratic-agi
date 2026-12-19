@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use thiserror::Error;
 
@@ -45,6 +45,7 @@ pub struct L10QuarantineGuard {
     pub(crate) active_order: RwLock<Option<NetworkQuarantineOrder>>,
     pub(crate) audit_path: PathBuf,
     pub(crate) audit_state: Mutex<AuditChainState>,
+    pub(crate) audit_sink_healthy: AtomicBool,
     pub(crate) audit_sink_failures: AtomicU64,
     pub(crate) last_audit_sink_error: Mutex<Option<String>>,
     pub(crate) fail_strict_audit_sink: bool,
@@ -126,6 +127,7 @@ impl L10QuarantineGuard {
                 logical_clock,
                 prev_hash,
             }),
+            audit_sink_healthy: AtomicBool::new(true),
             audit_sink_failures: AtomicU64::new(0),
             last_audit_sink_error: Mutex::new(None),
             fail_strict_audit_sink: false,
@@ -230,6 +232,13 @@ impl L10QuarantineGuard {
     #[must_use]
     pub fn audit_path(&self) -> &Path {
         &self.audit_path
+    }
+
+    /// Retorna `true` se o sink NDJSON de auditoria correlacionada estiver saudável,
+    /// ou `false` caso alguma persistência tenha falhado.
+    #[must_use]
+    pub fn audit_sink_healthy(&self) -> bool {
+        self.audit_sink_healthy.load(Ordering::SeqCst) && !self.is_audit_sink_degraded()
     }
 
     /// Configura o modo fail-strict para falhas do sink de auditoria durante recusa em quarentena.
@@ -352,6 +361,7 @@ impl L10QuarantineGuard {
                 "FAIL_CLOSED: NETWORK_QUARANTINED",
                 &format!("order_id={order_id} reason={reason}"),
             ) {
+                self.audit_sink_healthy.store(false, Ordering::SeqCst);
                 let failure_count = self
                     .audit_sink_failures
                     .fetch_add(1, Ordering::SeqCst)
@@ -363,6 +373,7 @@ impl L10QuarantineGuard {
                     order_id = %order_id,
                     stage = %stage,
                     correlation_id = %correlation_id,
+                    audit_path = %self.audit_path.display(),
                     audit_sink_failures = failure_count,
                     error = %audit_err,
                     "falha ao persistir registro de auditoria correlacionada L10 durante recusa em quarentena"
@@ -378,6 +389,34 @@ impl L10QuarantineGuard {
 
     /// Registra um evento correlacionado assinado e encadeado em NDJSON durável (`sync_data`).
     pub fn record_dispatch_audit(
+        &self,
+        stage: &str,
+        correlation_id: &str,
+        intent_digest: &[u8],
+        error_code: &str,
+        detail: &str,
+    ) -> Result<CorrelatedAuditRecord, L10BlockError> {
+        let result = self.record_dispatch_audit_inner(
+            stage,
+            correlation_id,
+            intent_digest,
+            error_code,
+            detail,
+        );
+        if let Err(ref err) = result {
+            self.audit_sink_healthy.store(false, Ordering::SeqCst);
+            tracing::error!(
+                stage,
+                correlation_id,
+                audit_path = %self.audit_path.display(),
+                error = %err,
+                "falha ao persistir registro correlacionado no sink NDJSON L10; marcando sink como degradado"
+            );
+        }
+        result
+    }
+
+    fn record_dispatch_audit_inner(
         &self,
         stage: &str,
         correlation_id: &str,
