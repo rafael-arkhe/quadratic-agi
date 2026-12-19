@@ -17,11 +17,10 @@ from agi_core.receipt_kernel import (
     SCHEME_ECDSA_SECP256K1,
     ZERO_ADDRESS,
     ZERO_BYTES32,
+    abi_encode_string,
+    encode_uint256,
     keccak256,
     keccak256_hex,
-)
-from agi_core.receipt_kernel import (
-    keccak256 as keccak256,
 )
 
 MAX_BPS = 10_000
@@ -29,18 +28,11 @@ MAX_BPS = 10_000
 
 def compute_model_id_keccak256(model_name: str, model_version: str) -> str:
     """Deriva `modelId = keccak256(abi.encode(modelName, modelVersion))` alinhado a `ModelRegistry.sol`."""
-    name_bytes = model_name.encode("utf-8")
-    ver_bytes = model_version.encode("utf-8")
-
-    def _pad32(raw: bytes) -> bytes:
-        rem = len(raw) % 32
-        return raw if rem == 0 else raw + (b"\x00" * (32 - rem))
-
-    enc_name = len(name_bytes).to_bytes(32, "big") + _pad32(name_bytes)
-    enc_ver = len(ver_bytes).to_bytes(32, "big") + _pad32(ver_bytes)
-    offset_name = (64).to_bytes(32, "big")
-    offset_ver = (64 + len(enc_name)).to_bytes(32, "big")
-    return keccak256_hex(offset_name + offset_ver + enc_name + enc_ver)
+    enc_name = abi_encode_string(model_name)
+    enc_ver = abi_encode_string(model_version)
+    return keccak256_hex(
+        encode_uint256(64) + encode_uint256(64 + len(enc_name)) + enc_name + enc_ver
+    )
 
 
 # Códigos canônicos de decisão alinhados a `ReasonCodes.sol` e `AgiN1GateFacade.sol` em `arkhe-chain`.
