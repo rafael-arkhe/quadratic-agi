@@ -88,6 +88,108 @@ pub fn default_sidecar_workload_id(
         .map_err(|err| SidecarError::InvalidWorkloadId(err.to_string()))
 }
 
+/// Verifica fail-closed um `SafetyClearance` recebido do sidecar exigindo `workload_id`
+/// não-nulo, correspondente ao `expected_workload_id` e coberto por assinatura Ed25519
+/// válida de um assinante `SignerRole::SafetyPlane` confiável.
+pub fn verify_sidecar_clearance(
+    clearance: &SafetyClearance,
+    expected_workload_id: ContentHash,
+    keys: &arkhe_jules_kernel::TrustedKeyRegistry,
+) -> Result<(), SidecarError> {
+    if expected_workload_id == ContentHash::ZERO {
+        return Err(SidecarError::WorkloadAttestationFailed(
+            "expected_workload_id não pode ser ContentHash::ZERO".into(),
+        ));
+    }
+    if clearance.workload_id == ContentHash::ZERO {
+        return Err(SidecarError::WorkloadAttestationFailed(
+            "SafetyClearance sem workload_id verificado (ContentHash::ZERO)".into(),
+        ));
+    }
+    if clearance.workload_id != expected_workload_id {
+        return Err(SidecarError::WorkloadAttestationFailed(format!(
+            "SafetyClearance workload_id divergente (esperado={}, recebido={})",
+            expected_workload_id, clearance.workload_id
+        )));
+    }
+    let payload = clearance.signing_payload().map_err(|err| {
+        SidecarError::WorkloadAttestationFailed(format!(
+            "falha ao computar payload CBOR canônico do SafetyClearance: {err}"
+        ))
+    })?;
+    keys.verify_strict(
+        &clearance.signer_key_id,
+        arkhe_jules_kernel::SignerRole::SafetyPlane,
+        payload.as_bytes(),
+        &clearance.signature,
+    )
+    .map_err(|err| {
+        SidecarError::WorkloadAttestationFailed(format!(
+            "assinatura Ed25519 inválida no SafetyClearance: {err:?}"
+        ))
+    })
+}
+
+/// Verifica fail-closed um `SafetyRejectionReceipt` recebido do sidecar exigindo `workload_id`
+/// não-nulo, correspondente ao `expected_workload_id` e coberto por assinatura Ed25519
+/// válida de um assinante `SignerRole::SafetyPlane` confiável.
+pub fn verify_sidecar_rejection_receipt(
+    receipt: &SafetyRejectionReceipt,
+    expected_workload_id: ContentHash,
+    keys: &arkhe_jules_kernel::TrustedKeyRegistry,
+) -> Result<(), SidecarError> {
+    if expected_workload_id == ContentHash::ZERO {
+        return Err(SidecarError::WorkloadAttestationFailed(
+            "expected_workload_id não pode ser ContentHash::ZERO".into(),
+        ));
+    }
+    if receipt.workload_id == ContentHash::ZERO {
+        return Err(SidecarError::WorkloadAttestationFailed(
+            "SafetyRejectionReceipt sem workload_id verificado (ContentHash::ZERO)".into(),
+        ));
+    }
+    if receipt.workload_id != expected_workload_id {
+        return Err(SidecarError::WorkloadAttestationFailed(format!(
+            "SafetyRejectionReceipt workload_id divergente (esperado={}, recebido={})",
+            expected_workload_id, receipt.workload_id
+        )));
+    }
+    let payload = receipt.signing_payload().map_err(|err| {
+        SidecarError::WorkloadAttestationFailed(format!(
+            "falha ao computar payload CBOR canônico do SafetyRejectionReceipt: {err}"
+        ))
+    })?;
+    keys.verify_strict(
+        &receipt.signer_key_id,
+        arkhe_jules_kernel::SignerRole::SafetyPlane,
+        payload.as_bytes(),
+        &receipt.signature,
+    )
+    .map_err(|err| {
+        SidecarError::WorkloadAttestationFailed(format!(
+            "assinatura Ed25519 inválida no SafetyRejectionReceipt: {err:?}"
+        ))
+    })
+}
+
+/// Verifica fail-closed a vinculação de `workload_id` e assinatura Ed25519 em qualquer
+/// recibo emitido em `SidecarEvalResponse`.
+pub fn verify_sidecar_response_workload_id(
+    response: &SidecarEvalResponse,
+    expected_workload_id: ContentHash,
+    keys: &arkhe_jules_kernel::TrustedKeyRegistry,
+) -> Result<(), SidecarError> {
+    match response {
+        SidecarEvalResponse::Cleared(clearance) => {
+            verify_sidecar_clearance(clearance, expected_workload_id, keys)
+        }
+        SidecarEvalResponse::Rejected(receipt) => {
+            verify_sidecar_rejection_receipt(receipt, expected_workload_id, keys)
+        }
+        SidecarEvalResponse::EpistemicHold(_) => Ok(()),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum SidecarError {
     #[error("classifier error: {0}")]
