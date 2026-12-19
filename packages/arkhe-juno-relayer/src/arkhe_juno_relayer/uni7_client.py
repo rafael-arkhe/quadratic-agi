@@ -1515,10 +1515,17 @@ class Uni7EvmAdapter:
             )
         return onchain_value
 
-    def encode_promotion_message_hash(self, payload: Uni7PromotionPayload) -> str:
-        """Codifica calldata `Uni7BridgeReceiver.computeMessageHash(PromotionPayload)`."""
+    def encode_promotion_message_hash(
+        self,
+        payload: Uni7PromotionPayload,
+        *,
+        now_secs: int | None = None,
+    ) -> str:
+        """Codifica calldata `Uni7BridgeReceiver.computeMessageHash(PromotionPayload)` após validar mandato."""
         if self.bridge_receiver_abi is None:
             raise Uni7QueryError("Uni7BridgeReceiverAbi não configurado no Uni7EvmAdapter.")
+        current_ts = int(time.time()) if now_secs is None else now_secs
+        payload.validate_mandate(current_ts)
         return self.bridge_receiver_abi.encode_compute_message_hash(payload)
 
     def encode_relay_promotion(
@@ -1527,10 +1534,14 @@ class Uni7EvmAdapter:
         signature: bytes | bytearray | str,
         pubkey: bytes | bytearray | str,
         signature_scheme: str | bytes,
+        *,
+        now_secs: int | None = None,
     ) -> str:
-        """Codifica calldata `Uni7BridgeReceiver.relayPromotion(PromotionPayload,bytes,bytes,bytes32)`."""
+        """Codifica calldata `Uni7BridgeReceiver.relayPromotion(PromotionPayload,bytes,bytes,bytes32)` após validar mandato."""
         if self.bridge_receiver_abi is None:
             raise Uni7QueryError("Uni7BridgeReceiverAbi não configurado no Uni7EvmAdapter.")
+        current_ts = int(time.time()) if now_secs is None else now_secs
+        payload.validate_mandate(current_ts)
         return self.bridge_receiver_abi.encode_relay_promotion(
             payload, signature, pubkey, signature_scheme
         )
