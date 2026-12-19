@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use classifier::{ClassifierError, PinnedSemanticClassifier};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
@@ -52,6 +52,11 @@ pub const DEFAULT_CLEARANCE_TTL_SECS: i64 = 60;
 pub const DEFAULT_EPISTEMIC_HOLD_TTL_SECS: u64 = 30;
 pub const DEFAULT_UNCERTAINTY_THRESHOLD_BPS: u32 = 4_500;
 pub const DEFAULT_MAX_CONCURRENT_EVALS: usize = 32;
+/// Escopo mínimo padrão exigido pelo servidor para avaliação de intenções sob `AuthorityToken`.
+pub const DEFAULT_EVAL_CAPABILITY_SCOPE: &str = "safety:evaluate";
+/// Escopo explícito de governança/recuperação exigido pelo servidor para de-escalonamento
+/// (`requested_stage < current_stage`).
+pub const DEFAULT_DEESCALATION_CAPABILITY_SCOPE: &str = "governance:deescalate";
 /// Orçamento interno de avaliação do sidecar (75% de `DEFAULT_SIDECAR_TIMEOUT`) para falhar
 /// de forma fechada com `SafetyRejectionReceipt` assinado antes de estourar o timeout UDS.
 pub const DEFAULT_EVALUATION_BUDGET: Duration = Duration::from_millis(1_500);
@@ -190,6 +195,8 @@ pub struct SafetyPlaneSidecar {
     lease_verifier: Arc<SafetyEpochLeaseVerifier>,
     revocation_bus: Option<SharedMemoryRevocationBus>,
     authority_trusted_keys: HashMap<String, VerifyingKey>,
+    allowed_eval_capabilities: HashSet<String>,
+    allowed_deescalation_capabilities: HashSet<String>,
     graduated_response: Mutex<GraduatedResponse>,
     uncertainty_threshold_bps: u32,
     epistemic_hold_ttl_secs: u64,
@@ -217,6 +224,17 @@ impl SafetyPlaneSidecar {
             lease_verifier,
             revocation_bus: None,
             authority_trusted_keys: HashMap::new(),
+            allowed_eval_capabilities: HashSet::from([
+                DEFAULT_EVAL_CAPABILITY_SCOPE.to_string(),
+                "repo_write".to_string(),
+                "read_only_audit".to_string(),
+                DEFAULT_DEESCALATION_CAPABILITY_SCOPE.to_string(),
+                "stage_admin".to_string(),
+            ]),
+            allowed_deescalation_capabilities: HashSet::from([
+                DEFAULT_DEESCALATION_CAPABILITY_SCOPE.to_string(),
+                "stage_admin".to_string(),
+            ]),
             graduated_response: Mutex::new(GraduatedResponse::default()),
             uncertainty_threshold_bps: DEFAULT_UNCERTAINTY_THRESHOLD_BPS,
             epistemic_hold_ttl_secs: DEFAULT_EPISTEMIC_HOLD_TTL_SECS,
@@ -272,6 +290,28 @@ impl SafetyPlaneSidecar {
     ) -> Self {
         self.authority_trusted_keys
             .insert(key_id.into(), verifying_key);
+        self
+    }
+
+    /// Define a política de escopos mínimos autorizados pelo servidor para avaliação padrão
+    /// sob `AuthorityToken` (não opt-in pelo cliente).
+    pub fn with_allowed_eval_capabilities<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_eval_capabilities = scopes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Define a política de escopos explícitos de governança/recuperação exigidos pelo servidor
+    /// sempre que `requested_stage < current_stage`.
+    pub fn with_allowed_deescalation_capabilities<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_deescalation_capabilities = scopes.into_iter().map(Into::into).collect();
         self
     }
 
@@ -509,7 +549,8 @@ impl SafetyPlaneSidecar {
         // Valida AuthorityToken e LiveRevocationTable O(1) em /dev/shm ANTES de qualquer transição.
         let enforce_authority = authority_token.is_some()
             || requested_stage.is_some()
-            || !self.authority_trusted_keys.is_empty();
+            || !self.authority_trusted_keys.is_empty()
+            || self.revocation_bus.is_some();
         if enforce_authority {
             let Some(token) = authority_token else {
                 return self.sign_rejection_receipt(
@@ -533,6 +574,23 @@ impl SafetyPlaneSidecar {
                     now,
                 );
             };
+            if !self
+                .allowed_eval_capabilities
+                .contains(token.capability_scope.as_str())
+            {
+                return self.sign_rejection_receipt(
+                    operation_id,
+                    parameters_digest,
+                    *policy_digest,
+                    model_weights_hash,
+                    format!(
+                        "authority_token_rejected: capability_scope '{}' não autorizado pela política do servidor (fail-closed)",
+                        token.capability_scope
+                    ),
+                    10_000,
+                    now,
+                );
+            }
             let revocation_table = match bus.read_verified_table(
                 &self.authority_trusted_keys,
                 Some(current_epoch_id),
@@ -578,7 +636,9 @@ impl SafetyPlaneSidecar {
             hook();
         }
 
-        // Só transiciona a máquina de estados GraduatedResponse após autenticação bem-sucedida.
+        // Só transiciona a máquina de estados GraduatedResponse após autenticação bem-sucedida,
+        // revalidando stage_ceiling e política de escopo de de-escalonamento DENTRO do mutex
+        // para eliminar TOCTOU sob concorrência.
         let current_stage = {
             let Ok(mut machine) = self.graduated_response.lock() else {
                 return self.sign_rejection_receipt(
@@ -591,6 +651,56 @@ impl SafetyPlaneSidecar {
                     now,
                 );
             };
+            let live_stage = machine.current_stage();
+            let live_effective_stage =
+                requested_stage.map_or(live_stage, |next| live_stage.max(next));
+            if enforce_authority {
+                let Some(token) = authority_token else {
+                    return self.sign_rejection_receipt(
+                        operation_id,
+                        parameters_digest,
+                        *policy_digest,
+                        model_weights_hash,
+                        "authority_token_rejected: AuthorityToken ausente na revalidação sob lock (fail-closed)".into(),
+                        10_000,
+                        now,
+                    );
+                };
+                if live_stage > token.stage_ceiling || live_effective_stage > token.stage_ceiling {
+                    return self.sign_rejection_receipt(
+                        operation_id,
+                        parameters_digest,
+                        *policy_digest,
+                        model_weights_hash,
+                        format!(
+                            "authority_token_rejected: stage_ceiling excedido sob lock (live_stage={live_stage:?}, effective_stage={live_effective_stage:?}, ceiling={:?})",
+                            token.stage_ceiling
+                        ),
+                        10_000,
+                        now,
+                    );
+                }
+                if let Some(next_stage) = requested_stage {
+                    if next_stage < live_stage
+                        && !self
+                            .allowed_deescalation_capabilities
+                            .contains(token.capability_scope.as_str())
+                    {
+                        return self.sign_rejection_receipt(
+                            operation_id,
+                            parameters_digest,
+                            *policy_digest,
+                            model_weights_hash,
+                            format!(
+                                "authority_token_rejected: de-escalonamento ({live_stage:?} -> {next_stage:?}) exige escopo de governança autorizado pelo servidor (recebido capability_scope='{}')",
+                                token.capability_scope
+                            ),
+                            10_000,
+                            now,
+                        );
+                    }
+                }
+            }
             if let Some(next_stage) = requested_stage {
                 if let Err(err) =
                     machine.transition(next_stage, "sidecar_eval_request", now_unix_secs)
@@ -638,10 +748,53 @@ impl SafetyPlaneSidecar {
         };
 
         if outcome.allowed {
-            if current_stage == GraduatedStage::SandboxHold
+            let Ok(machine) = self.graduated_response.lock() else {
+                return self.sign_rejection_receipt(
+                    operation_id,
+                    parameters_digest,
+                    *policy_digest,
+                    model_weights_hash,
+                    "graduated_response_lock_poisoned (fail-closed)".into(),
+                    10_000,
+                    now,
+                );
+            };
+            let final_stage = machine.current_stage();
+            if enforce_authority {
+                if let Some(token) = authority_token {
+                    if final_stage > token.stage_ceiling {
+                        return self.sign_rejection_receipt(
+                            operation_id,
+                            parameters_digest,
+                            *policy_digest,
+                            model_weights_hash,
+                            format!(
+                                "authority_token_rejected: stage_ceiling excedido na emissão de SafetyClearance (current_stage={final_stage:?}, ceiling={:?})",
+                                token.stage_ceiling
+                            ),
+                            10_000,
+                            now,
+                        );
+                    }
+                }
+            }
+            if final_stage >= GraduatedStage::RollbackOnly {
+                return self.sign_rejection_receipt(
+                    operation_id,
+                    parameters_digest,
+                    *policy_digest,
+                    model_weights_hash,
+                    format!(
+                        "graduated_stage_blocked_actuation: estágio atual {final_stage:?} bloqueia atuação"
+                    ),
+                    10_000,
+                    now,
+                );
+            }
+            if final_stage == GraduatedStage::SandboxHold
                 || outcome.risk_score_bps >= self.uncertainty_threshold_bps
             {
-                let uncertainty_reason = if current_stage == GraduatedStage::SandboxHold {
+                let uncertainty_reason = if final_stage == GraduatedStage::SandboxHold {
                     format!(
                         "epistemic_hold: estágio SandboxHold ativo (risk_score_bps={})",
                         outcome.risk_score_bps
@@ -658,7 +811,7 @@ impl SafetyPlaneSidecar {
                     now_unix_secs,
                     self.epistemic_hold_ttl_secs,
                     uncertainty_reason,
-                    current_stage,
+                    final_stage,
                 );
                 provisional.sign_with(&self.key_id, &self.signing_key);
                 return SidecarEvalResponse::EpistemicHold(provisional);
