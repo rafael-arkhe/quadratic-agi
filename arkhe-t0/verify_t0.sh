@@ -348,7 +348,8 @@ echo "Validating $MANIFEST_FILE manifest schema..."
 # Fail closed on invalid JSON, empty artifacts, invalid artifact entries,
 # zero normative: true entries, uncovered scope.normative entries, or missing
 # signatures metadata.
-if ! jq -e '
+jq_err=""
+if ! jq_err="$(jq -e '
     type == "object" and
     (.artifacts | type == "array" and length > 0) and
     ([.artifacts[] | (
@@ -367,8 +368,8 @@ if ! jq -e '
                 . as $root |
                 [
                     .scope.normative[] |
-                    (type == "string" and length > 0) and
                     . as $norm_path |
+                    (type == "string" and length > 0) and
                     (
                         if ($norm_path | endswith("/")) then
                             any($root.artifacts[]; .normative == true and (.path | startswith($norm_path)))
@@ -396,7 +397,10 @@ if ! jq -e '
             )] | all)
         )
     )
-' "$MANIFEST_FILE" >/dev/null 2>&1; then
+' "$MANIFEST_FILE" 2>&1 >/dev/null)"; then
+    if [ -n "$jq_err" ]; then
+        echo "$jq_err" >&2
+    fi
     echo "❌ Invalid $MANIFEST_FILE manifest: must be valid JSON with non-empty artifacts (valid path/sha256/normative), at least one normative: true entry, complete scope.normative coverage in artifacts, and signatures metadata." >&2
     exit 1
 fi
