@@ -2078,7 +2078,12 @@ impl DaemonService {
                     let msg = format!("FAIL_CLOSED: falha ao computar digest sombra: {err}");
                     let _ = self
                         .journal
-                        .mark_failed_with_reason(op_id, permit.lease_token(), &msg)
+                        .mark_failed_with_reason(
+                            op_id,
+                            permit.abort_commit_proof(),
+                            permit.fencing_epoch(),
+                            &msg,
+                        )
                         .await;
                     return DaemonResponse::Error {
                         code: SHADOW_EVAL_BACKEND_ERROR_CODE.into(),
@@ -2102,7 +2107,12 @@ impl DaemonService {
                     format!("FAIL_CLOSED: avaliação sombra falhou antes de create_session: {err}");
                 let _ = self
                     .journal
-                    .mark_failed_with_reason(op_id, permit.lease_token(), &msg)
+                    .mark_failed_with_reason(
+                        op_id,
+                        permit.abort_commit_proof(),
+                        permit.fencing_epoch(),
+                        &msg,
+                    )
                     .await;
                 return DaemonResponse::Error {
                     code: SHADOW_EVAL_BACKEND_ERROR_CODE.into(),
@@ -2122,7 +2132,12 @@ impl DaemonService {
             );
             let _ = self
                 .journal
-                .mark_failed_with_reason(op_id, permit.lease_token(), &msg)
+                .mark_failed_with_reason(
+                    op_id,
+                    permit.abort_commit_proof(),
+                    permit.fencing_epoch(),
+                    &msg,
+                )
                 .await;
             return DaemonResponse::Error {
                 code: SHADOW_EVAL_DIVERGENCE_CODE.into(),
@@ -2145,7 +2160,12 @@ impl DaemonService {
             Err(SessionExecutionError::DispatchFailed(msg)) => {
                 let _ = self
                     .journal
-                    .mark_failed_with_reason(op_id, permit.lease_token(), &msg)
+                    .mark_failed_with_reason(
+                        op_id,
+                        permit.abort_commit_proof(),
+                        permit.fencing_epoch(),
+                        &msg,
+                    )
                     .await;
                 return DaemonResponse::Error {
                     code: "dispatch_failed".into(),
@@ -2155,7 +2175,12 @@ impl DaemonService {
             Err(SessionExecutionError::AmbiguousDispatchFailed(msg)) => {
                 let _ = self
                     .journal
-                    .mark_manual_reconciliation_with_reason(op_id, permit.lease_token(), &msg)
+                    .mark_manual_reconciliation_with_reason(
+                        op_id,
+                        permit.abort_commit_proof(),
+                        permit.fencing_epoch(),
+                        &msg,
+                    )
                     .await;
                 return DaemonResponse::Error {
                     code: "dispatch_ambiguous".into(),
@@ -2165,7 +2190,12 @@ impl DaemonService {
             Err(SessionExecutionError::PostDispatchFailed(msg)) => {
                 let _ = self
                     .journal
-                    .mark_manual_reconciliation_with_reason(op_id, permit.lease_token(), &msg)
+                    .mark_manual_reconciliation_with_reason(
+                        op_id,
+                        permit.abort_commit_proof(),
+                        permit.fencing_epoch(),
+                        &msg,
+                    )
                     .await;
                 return DaemonResponse::Error {
                     code: "post_dispatch_failed".into(),
@@ -2178,7 +2208,12 @@ impl DaemonService {
             let reason = "dispatch permit missing sealed SessionPromotionProof".to_string();
             let _ = self
                 .journal
-                .mark_manual_reconciliation_with_reason(op_id, permit.lease_token(), &reason)
+                .mark_manual_reconciliation_with_reason(
+                    op_id,
+                    permit.abort_commit_proof(),
+                    permit.fencing_epoch(),
+                    &reason,
+                )
                 .await;
             return DaemonResponse::Error {
                 code: "journal_error".into(),
@@ -2208,7 +2243,12 @@ impl DaemonService {
             );
             if let Err(quarantine_err) = self
                 .journal
-                .mark_manual_reconciliation_with_reason(op_id, permit.lease_token(), &reason)
+                .mark_manual_reconciliation_with_reason(
+                    op_id,
+                    permit.abort_commit_proof(),
+                    permit.fencing_epoch(),
+                    &reason,
+                )
                 .await
             {
                 tracing::error!(
@@ -2233,7 +2273,12 @@ impl DaemonService {
             Err(SessionExecutionError::DispatchFailed(msg)) => {
                 let _ = self
                     .journal
-                    .mark_failed_with_reason(op_id, permit.lease_token(), &msg)
+                    .mark_failed_with_reason(
+                        op_id,
+                        permit.abort_commit_proof(),
+                        permit.fencing_epoch(),
+                        &msg,
+                    )
                     .await;
                 return DaemonResponse::Error {
                     code: "dispatch_failed".into(),
@@ -2246,7 +2291,12 @@ impl DaemonService {
             ) => {
                 let _ = self
                     .journal
-                    .mark_manual_reconciliation_with_reason(op_id, permit.lease_token(), &msg)
+                    .mark_manual_reconciliation_with_reason(
+                        op_id,
+                        permit.abort_commit_proof(),
+                        permit.fencing_epoch(),
+                        &msg,
+                    )
                     .await;
                 return DaemonResponse::Error {
                     code: "post_dispatch_failed".into(),
@@ -2270,12 +2320,17 @@ impl DaemonService {
     async fn quarantine_in_flight_to_manual_reconciliation(
         &self,
         op_id: ContentHash,
-        lease: &LeaseToken,
+        permit: &DispatchPermit,
         reason: &str,
     ) {
         if let Err(err) = self
             .journal
-            .mark_manual_reconciliation_with_reason(op_id, lease, reason)
+            .mark_manual_reconciliation_with_reason(
+                op_id,
+                permit.abort_commit_proof(),
+                permit.fencing_epoch(),
+                reason,
+            )
             .await
         {
             tracing::error!(
@@ -2290,16 +2345,14 @@ impl DaemonService {
         &self,
         op_id: ContentHash,
         permit: &DispatchPermit,
-        policy_digest: ContentHash,
         reason: &str,
     ) {
         if let Err(fail_err) = self
             .journal
-            .mark_failed_with_reason_fenced(
+            .mark_failed_with_reason(
                 op_id,
-                permit.lease_token(),
+                permit.abort_commit_proof(),
                 permit.fencing_epoch(),
-                policy_digest,
                 reason,
             )
             .await
@@ -2311,12 +2364,8 @@ impl DaemonService {
             );
             let quarantine_reason =
                 format!("{reason} (mark_failed fallback after journal error: {fail_err})");
-            self.quarantine_in_flight_to_manual_reconciliation(
-                op_id,
-                permit.lease_token(),
-                &quarantine_reason,
-            )
-            .await;
+            self.quarantine_in_flight_to_manual_reconciliation(op_id, permit, &quarantine_reason)
+                .await;
         }
     }
 
@@ -2352,8 +2401,7 @@ impl DaemonService {
             Ok(r) => r,
             Err(err) => {
                 let msg = err.to_string();
-                self.fail_or_quarantine_in_flight(op_id, permit, policy_digest, &msg)
-                    .await;
+                self.fail_or_quarantine_in_flight(op_id, permit, &msg).await;
                 return DaemonResponse::Error {
                     code: "record_build_failed".into(),
                     message: msg,
@@ -2369,12 +2417,8 @@ impl DaemonService {
             Ok(signed) => signed,
             Err(err) => {
                 let msg = err.to_string();
-                self.quarantine_in_flight_to_manual_reconciliation(
-                    op_id,
-                    permit.lease_token(),
-                    &msg,
-                )
-                .await;
+                self.quarantine_in_flight_to_manual_reconciliation(op_id, permit, &msg)
+                    .await;
                 return DaemonResponse::Error {
                     code: "kms_signing_failed".into(),
                     message: msg,
@@ -2417,8 +2461,7 @@ impl DaemonService {
             Ok(Ok(Ok(decision))) => decision,
             Ok(Ok(Err(err))) => {
                 let msg = format!("containment gate initialization failed: {err}");
-                self.fail_or_quarantine_in_flight(op_id, permit, policy_digest, &msg)
-                    .await;
+                self.fail_or_quarantine_in_flight(op_id, permit, &msg).await;
                 return DaemonResponse::Error {
                     code: ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into(),
                     message: msg,
@@ -2426,12 +2469,8 @@ impl DaemonService {
             }
             Ok(Err(err)) => {
                 let msg = format!("evidence store persistence failed: {err}");
-                self.quarantine_in_flight_to_manual_reconciliation(
-                    op_id,
-                    permit.lease_token(),
-                    &msg,
-                )
-                .await;
+                self.quarantine_in_flight_to_manual_reconciliation(op_id, permit, &msg)
+                    .await;
                 return DaemonResponse::Error {
                     code: "journal_error".into(),
                     message: msg,
@@ -2439,12 +2478,8 @@ impl DaemonService {
             }
             Err(err) => {
                 let msg = err.to_string();
-                self.quarantine_in_flight_to_manual_reconciliation(
-                    op_id,
-                    permit.lease_token(),
-                    &msg,
-                )
-                .await;
+                self.quarantine_in_flight_to_manual_reconciliation(op_id, permit, &msg)
+                    .await;
                 return DaemonResponse::Error {
                     code: "journal_error".into(),
                     message: msg,
@@ -2452,12 +2487,11 @@ impl DaemonService {
             }
         };
 
-        match verify_decision {
-            GateDecision::Allow { .. } => {}
+        let commit_proof = match verify_decision {
+            GateDecision::Allow { commit_proof, .. } => commit_proof,
             GateDecision::Reject(rejection) => {
                 let msg = format!("post-execution gate rejected: {rejection}");
-                self.fail_or_quarantine_in_flight(op_id, permit, policy_digest, &msg)
-                    .await;
+                self.fail_or_quarantine_in_flight(op_id, permit, &msg).await;
                 return DaemonResponse::Error {
                     code: "post_execution_rejected".into(),
                     message: msg,
@@ -2465,14 +2499,13 @@ impl DaemonService {
             }
             GateDecision::Permit(_) => {
                 let msg = "unexpected Permit decision during post-execution phase".to_string();
-                self.fail_or_quarantine_in_flight(op_id, permit, policy_digest, &msg)
-                    .await;
+                self.fail_or_quarantine_in_flight(op_id, permit, &msg).await;
                 return DaemonResponse::Error {
                     code: "post_execution_rejected".into(),
                     message: msg,
                 };
             }
-        }
+        };
 
         // Phase 2c: Independently re-execute allowlisted tests in an isolated sandbox and obtain
         // a signed VerificationBundle (fail closed if verifier is unavailable or times out).
@@ -2490,8 +2523,7 @@ impl DaemonService {
                 Ok(bundle) => Some(bundle),
                 Err(err) => {
                     let msg = format!("independent sandbox verifier failed: {err}");
-                    self.fail_or_quarantine_in_flight(op_id, permit, policy_digest, &msg)
-                        .await;
+                    self.fail_or_quarantine_in_flight(op_id, permit, &msg).await;
                     return DaemonResponse::Error {
                         code: "verification_failed".into(),
                         message: msg,
@@ -2515,8 +2547,7 @@ impl DaemonService {
 
         if review_decision == ReviewDecision::AutoReject {
             let msg = "review router rejected execution result";
-            self.fail_or_quarantine_in_flight(op_id, permit, policy_digest, msg)
-                .await;
+            self.fail_or_quarantine_in_flight(op_id, permit, msg).await;
             return DaemonResponse::Error {
                 code: "review_rejected".into(),
                 message: msg.into(),
@@ -2530,8 +2561,7 @@ impl DaemonService {
             Ok(v) => v,
             Err(err) => {
                 let msg = err.to_string();
-                self.fail_or_quarantine_in_flight(op_id, permit, policy_digest, &msg)
-                    .await;
+                self.fail_or_quarantine_in_flight(op_id, permit, &msg).await;
                 return DaemonResponse::Error {
                     code: "serialization_error".into(),
                     message: msg,
@@ -2563,8 +2593,7 @@ impl DaemonService {
             Ok(bytes) => bytes,
             Err(err) => {
                 let msg = err.to_string();
-                self.fail_or_quarantine_in_flight(op_id, permit, policy_digest, &msg)
-                    .await;
+                self.fail_or_quarantine_in_flight(op_id, permit, &msg).await;
                 return DaemonResponse::Error {
                     code: "serialization_error".into(),
                     message: msg,
@@ -2575,24 +2604,12 @@ impl DaemonService {
         let journal_res = match review_decision {
             ReviewDecision::ReviewRequired => {
                 self.journal
-                    .mark_awaiting_review_fenced(
-                        op_id,
-                        permit.lease_token(),
-                        permit.fencing_epoch(),
-                        policy_digest,
-                        serialized,
-                    )
+                    .mark_awaiting_review(op_id, &commit_proof, permit.fencing_epoch(), serialized)
                     .await
             }
             ReviewDecision::AutoAccept => {
                 self.journal
-                    .mark_completed_fenced(
-                        op_id,
-                        permit.lease_token(),
-                        permit.fencing_epoch(),
-                        policy_digest,
-                        serialized,
-                    )
+                    .mark_completed(op_id, &commit_proof, permit.fencing_epoch(), serialized)
                     .await
             }
             ReviewDecision::AutoReject => unreachable!("handled above"),
@@ -2600,7 +2617,7 @@ impl DaemonService {
 
         if let Err(err) = journal_res {
             let msg = err.to_string();
-            self.quarantine_in_flight_to_manual_reconciliation(op_id, permit.lease_token(), &msg)
+            self.quarantine_in_flight_to_manual_reconciliation(op_id, permit, &msg)
                 .await;
             return DaemonResponse::Error {
                 code: "journal_error".into(),
@@ -3360,7 +3377,7 @@ impl ReconcileRowContext {
                         self.quarantine_resumed_row(
                             op_id,
                             &op_hex,
-                            permit.lease_token(),
+                            &permit,
                             &mut owner_guard,
                             &err_reason,
                         )
@@ -3455,7 +3472,7 @@ impl ReconcileRowContext {
                         self.quarantine_resumed_row(
                             op_id,
                             &op_hex,
-                            permit.lease_token(),
+                            &permit,
                             &mut owner_guard,
                             &err_reason,
                         )
@@ -3474,13 +3491,18 @@ impl ReconcileRowContext {
         &self,
         op_id: ContentHash,
         op_hex: &str,
-        lease: &LeaseToken,
+        permit: &DispatchPermit,
         owner_guard: &mut SqliteOwnerGuard,
         reason: &str,
     ) {
         match self
             .journal
-            .mark_manual_reconciliation_with_reason(op_id, lease, reason)
+            .mark_manual_reconciliation_with_reason(
+                op_id,
+                permit.abort_commit_proof(),
+                permit.fencing_epoch(),
+                reason,
+            )
             .await
         {
             Ok(()) => owner_guard.disarm(),
@@ -3873,8 +3895,14 @@ mod tests {
             .record_session(op_id, &promo, "sessions/poison-1", None)
             .await
             .unwrap();
+        let commit_proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+            op_id,
+            lease.clone(),
+            policy_digest,
+            clearance,
+        );
         journal
-            .mark_manual_reconciliation(op_id, &lease)
+            .mark_manual_reconciliation(op_id, &commit_proof, 0)
             .await
             .unwrap();
 

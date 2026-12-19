@@ -915,63 +915,6 @@ impl SqliteJournal {
         Ok(())
     }
 
-    /// Atomically transitions `Admitted -> Leased` with a unique lease token and explicit TTL
-    /// inside `BEGIN IMMEDIATE`.
-    pub fn acquire_lease_with_ttl(
-        &self,
-        operation_id: ContentHash,
-        parameters_digest: ContentHash,
-        lease_id: &str,
-        ttl_secs: i64,
-    ) -> Result<(), JournalError> {
-        let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let op_hex = operation_id.to_hex();
-        let now = now_unix_secs();
-        let lease_expires_at = now.saturating_add(ttl_secs.max(1));
-
-        let row =
-            load_row(&tx, &op_hex)?.ok_or(JournalError::OperationNotFound { operation_id })?;
-        if row.entry.conflicted || row.entry.parameters_digest != parameters_digest {
-            return Err(JournalError::Conflict { operation_id });
-        }
-        if row.entry.status != Status::Admitted {
-            return Err(JournalError::InvalidTransition {
-                operation_id,
-                from: row.entry.status,
-                to: Status::Leased,
-            });
-        }
-
-        tx.execute(
-            "UPDATE operations \
-             SET status = ?2, lease_id = ?3, lease_expires_at = ?4, updated_at = ?5 \
-             WHERE operation_id = ?1 AND status = ?6 AND conflicted = 0",
-            params![
-                op_hex,
-                status_to_str(Status::Leased),
-                lease_id,
-                lease_expires_at,
-                now,
-                status_to_str(Status::Admitted)
-            ],
-        )?;
-        record_event(
-            &tx,
-            &op_hex,
-            Some(Status::Admitted),
-            Status::Leased,
-            Some(lease_id),
-            None,
-            None,
-            None,
-            Some("lease_acquired"),
-            now,
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
     /// Transactionally promotes `Leased -> InFlight` and persists `session_name` and optional
     /// `session_url` for an operation whose `SessionPromotionProof` matches the active lease and
     /// has not expired.
@@ -1846,12 +1789,11 @@ impl SqliteJournal {
     fn transition(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         target: Status,
         response: Option<Vec<u8>>,
         failure_reason: Option<&str>,
-        expected_fencing_epoch: Option<u64>,
-        expected_policy_digest: Option<ContentHash>,
     ) -> Result<(), JournalError> {
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1861,24 +1803,13 @@ impl SqliteJournal {
         let row =
             load_row(&tx, &op_hex)?.ok_or(JournalError::OperationNotFound { operation_id })?;
         let mutation =
-            state_machine::validate_transition(EntrySnapshot::from(&row.entry), lease, target)?;
-        if let Some(expected_epoch) = expected_fencing_epoch {
-            if row.entry.fencing_epoch != expected_epoch {
-                return Err(JournalError::FencingEpochMismatch {
-                    operation_id,
-                    expected: row.entry.fencing_epoch,
-                    found: expected_epoch,
-                });
-            }
-        }
-        if let Some(expected_policy) = expected_policy_digest {
-            if row.entry.policy_digest != Some(expected_policy) {
-                return Err(JournalError::PolicyDigestMismatch {
-                    operation_id,
-                    expected: expected_policy,
-                    found: row.entry.policy_digest.unwrap_or(ContentHash::ZERO),
-                });
-            }
+            state_machine::validate_transition(EntrySnapshot::from(&row.entry), proof, target)?;
+        if row.entry.fencing_epoch != expected_fencing_epoch {
+            return Err(JournalError::FencingEpochMismatch {
+                operation_id,
+                expected: row.entry.fencing_epoch,
+                found: expected_fencing_epoch,
+            });
         }
 
         let new_response = response.or(row.response_payload);
@@ -1887,44 +1818,49 @@ impl SqliteJournal {
             .or(row.entry.failure_reason);
 
         let clear_owner = mutation.to_status != Status::InFlight;
-        let current_epoch_i64 = i64::try_from(row.entry.fencing_epoch).map_err(|_| {
-            JournalError::Serialization(format!(
-                "fencing_epoch overflow: {}",
-                row.entry.fencing_epoch
-            ))
+        let expected_epoch_i64 = i64::try_from(expected_fencing_epoch).map_err(|_| {
+            JournalError::Serialization(format!("fencing_epoch overflow: {expected_fencing_epoch}"))
         })?;
+        let policy_hex = proof.policy_digest().to_hex();
+        let clearance_hex = proof.safety_clearance_hash().to_hex();
         let changed = if clear_owner {
             tx.execute(
                 "UPDATE operations \
                  SET status = ?2, lease_expires_at = NULL, response_payload = ?3, failure_reason = ?4, \
                      reconcile_owner_id = NULL, reconcile_lease_expires_at = NULL, \
                      updated_at = ?5 \
-                 WHERE operation_id = ?1 AND conflicted = 0 AND status = ?7 AND lease_id = ?6 AND fencing_epoch = ?8",
+                 WHERE operation_id = ?1 AND conflicted = 0 AND status = ?7 AND lease_id = ?6 \
+                   AND policy_digest = ?8 AND safety_clearance_hash = ?9 AND fencing_epoch = ?10",
                 params![
                     op_hex,
                     status_to_str(mutation.to_status),
                     new_response,
                     new_reason,
                     now,
-                    lease.as_str(),
+                    proof.lease_token().as_str(),
                     status_to_str(mutation.from_status),
-                    current_epoch_i64,
+                    policy_hex,
+                    clearance_hex,
+                    expected_epoch_i64,
                 ],
             )?
         } else {
             tx.execute(
                 "UPDATE operations \
                  SET status = ?2, lease_expires_at = NULL, response_payload = ?3, failure_reason = ?4, updated_at = ?5 \
-                 WHERE operation_id = ?1 AND conflicted = 0 AND status = ?7 AND lease_id = ?6 AND fencing_epoch = ?8",
+                 WHERE operation_id = ?1 AND conflicted = 0 AND status = ?7 AND lease_id = ?6 \
+                   AND policy_digest = ?8 AND safety_clearance_hash = ?9 AND fencing_epoch = ?10",
                 params![
                     op_hex,
                     status_to_str(mutation.to_status),
                     new_response,
                     new_reason,
                     now,
-                    lease.as_str(),
+                    proof.lease_token().as_str(),
                     status_to_str(mutation.from_status),
-                    current_epoch_i64,
+                    policy_hex,
+                    clearance_hex,
+                    expected_epoch_i64,
                 ],
             )?
         };
@@ -1932,7 +1868,7 @@ impl SqliteJournal {
             return Err(JournalError::FencingEpochMismatch {
                 operation_id,
                 expected: row.entry.fencing_epoch,
-                found: expected_fencing_epoch.unwrap_or(row.entry.fencing_epoch),
+                found: expected_fencing_epoch,
             });
         }
         record_event(
@@ -1940,9 +1876,9 @@ impl SqliteJournal {
             &op_hex,
             Some(mutation.from_status),
             mutation.to_status,
-            Some(lease.as_str()),
-            row.entry.policy_digest.as_ref(),
-            row.entry.safety_clearance_hash.as_ref(),
+            Some(proof.lease_token().as_str()),
+            Some(&proof.policy_digest()),
+            Some(&proof.safety_clearance_hash()),
             row.entry.pre_dispatch_evidence_digest.as_ref(),
             failure_reason,
             now,
@@ -1951,152 +1887,133 @@ impl SqliteJournal {
         Ok(())
     }
 
+    /// Transiciona uma operação `InFlight` para `AwaitingReview` exigindo uma
+    /// `ReconciliationCommitProof` selada e `expected_fencing_epoch`.
+    ///
+    /// Chamar este método com um `LeaseToken` cru não compila:
+    /// ```compile_fail
+    /// use arkhe_jules_core::ContentHash;
+    /// use arkhe_jules_journal::{LeaseToken, SqliteJournal};
+    /// fn bypass(journal: &SqliteJournal, op: ContentHash, lease: &LeaseToken) {
+    ///     let _ = journal.mark_awaiting_review(op, lease, 0, Vec::new());
+    /// }
+    /// ```
     pub fn mark_awaiting_review(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
-        response: Vec<u8>,
-    ) -> Result<(), JournalError> {
-        self.transition(
-            operation_id,
-            lease,
-            Status::AwaitingReview,
-            Some(response),
-            None,
-            None,
-            None,
-        )
-    }
-
-    pub fn mark_awaiting_review_fenced(
-        &self,
-        operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
         expected_fencing_epoch: u64,
-        expected_policy_digest: ContentHash,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         self.transition(
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             Status::AwaitingReview,
             Some(response),
             None,
-            Some(expected_fencing_epoch),
-            Some(expected_policy_digest),
         )
     }
 
+    /// Transiciona uma operação `InFlight` para `Completed` exigindo uma
+    /// `ReconciliationCommitProof` selada emitida por `ContainmentGate` e `expected_fencing_epoch`.
+    ///
+    /// Chamar este método com um `LeaseToken` cru não compila:
+    /// ```compile_fail
+    /// use arkhe_jules_core::ContentHash;
+    /// use arkhe_jules_journal::{LeaseToken, SqliteJournal};
+    /// fn bypass(journal: &SqliteJournal, op: ContentHash, lease: &LeaseToken) {
+    ///     let _ = journal.mark_completed(op, lease, 0, Vec::new());
+    /// }
+    /// ```
     pub fn mark_completed(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
-        response: Vec<u8>,
-    ) -> Result<(), JournalError> {
-        self.transition(
-            operation_id,
-            lease,
-            Status::Completed,
-            Some(response),
-            None,
-            None,
-            None,
-        )
-    }
-
-    pub fn mark_completed_fenced(
-        &self,
-        operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
         expected_fencing_epoch: u64,
-        expected_policy_digest: ContentHash,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         self.transition(
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             Status::Completed,
             Some(response),
             None,
-            Some(expected_fencing_epoch),
-            Some(expected_policy_digest),
         )
     }
 
+    /// Transiciona uma operação `Leased` ou `InFlight` para `Failed` exigindo
+    /// `ReconciliationCommitProof` selada e `expected_fencing_epoch`.
     pub fn mark_failed(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
     ) -> Result<(), JournalError> {
-        self.transition(operation_id, lease, Status::Failed, None, None, None, None)
+        self.transition(
+            operation_id,
+            proof,
+            expected_fencing_epoch,
+            Status::Failed,
+            None,
+            None,
+        )
     }
 
+    /// Transiciona uma operação `Leased` ou `InFlight` para `Failed` registrando o motivo,
+    /// exigindo `ReconciliationCommitProof` selada e `expected_fencing_epoch`.
     pub fn mark_failed_with_reason(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
-        reason: &str,
-    ) -> Result<(), JournalError> {
-        self.transition(
-            operation_id,
-            lease,
-            Status::Failed,
-            None,
-            Some(reason),
-            None,
-            None,
-        )
-    }
-
-    pub fn mark_failed_with_reason_fenced(
-        &self,
-        operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
         expected_fencing_epoch: u64,
-        expected_policy_digest: ContentHash,
         reason: &str,
     ) -> Result<(), JournalError> {
         self.transition(
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             Status::Failed,
             None,
             Some(reason),
-            Some(expected_fencing_epoch),
-            Some(expected_policy_digest),
         )
     }
 
+    /// Coloca uma operação `Leased` ou `InFlight` em `ManualReconciliationRequired`
+    /// exigindo `ReconciliationCommitProof` selada e `expected_fencing_epoch`.
     pub fn mark_manual_reconciliation(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
     ) -> Result<(), JournalError> {
         self.transition(
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             Status::ManualReconciliationRequired,
-            None,
-            None,
             None,
             None,
         )
     }
 
+    /// Coloca uma operação `Leased` ou `InFlight` em `ManualReconciliationRequired`
+    /// registrando o motivo, exigindo `ReconciliationCommitProof` selada e `expected_fencing_epoch`.
     pub fn mark_manual_reconciliation_with_reason(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         reason: &str,
     ) -> Result<(), JournalError> {
         self.transition(
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             Status::ManualReconciliationRequired,
             None,
             Some(reason),
-            None,
-            None,
         )
     }
 
@@ -2772,8 +2689,10 @@ mod tests {
                     Some("https://jules/1"),
                 )
                 .unwrap();
+            let c1 =
+                ReconciliationCommitProof::for_test(op_completed, l1.clone(), policy, clearance);
             legacy
-                .mark_completed(op_completed, &l1, b"{\"ok\":true}".to_vec())
+                .mark_completed(op_completed, &c1, 0, b"{\"ok\":true}".to_vec())
                 .unwrap();
 
             let l2 = LeaseToken::from_persisted("lease-legacy").unwrap();
@@ -2876,8 +2795,10 @@ mod tests {
                 now_unix_secs() + 300,
             )
             .unwrap();
+        let manual_commit =
+            ReconciliationCommitProof::for_test(op_manual, lease_manual.clone(), policy, clearance);
         writer
-            .mark_manual_reconciliation_with_reason(op_manual, &lease_manual, "needs operator")
+            .mark_manual_reconciliation_with_reason(op_manual, &manual_commit, 0, "needs operator")
             .unwrap();
         writer.admit_operation(op_done, params).unwrap();
         writer
@@ -2893,11 +2814,13 @@ mod tests {
             .unwrap();
         let done_proof =
             SessionPromotionProof::for_test(op_done, lease_done.clone(), policy, clearance);
+        let done_commit =
+            ReconciliationCommitProof::for_test(op_done, lease_done.clone(), policy, clearance);
         writer
             .record_session(op_done, &done_proof, "sessions/done", None)
             .unwrap();
         writer
-            .mark_completed(op_done, &lease_done, b"{\"status\":\"ok\"}".to_vec())
+            .mark_completed(op_done, &done_commit, 0, b"{\"status\":\"ok\"}".to_vec())
             .unwrap();
 
         assert_eq!(reader.pending_reconciliation_count().unwrap(), 1);
@@ -3036,12 +2959,16 @@ mod tests {
         ));
 
         // Unleased transitions fail with LeaseMismatch.
+        let valid_commit =
+            ReconciliationCommitProof::for_test(op, lease.clone(), policy, clearance);
+        let wrong_commit =
+            ReconciliationCommitProof::for_test(op, wrong_lease.clone(), policy, clearance);
         assert!(matches!(
-            journal.mark_completed(op, &lease, b"resp".to_vec()),
+            journal.mark_completed(op, &valid_commit, 0, b"resp".to_vec()),
             Err(JournalError::LeaseMismatch { operation_id }) if operation_id == op
         ));
         assert!(matches!(
-            journal.mark_failed(op, &lease),
+            journal.mark_failed(op, &valid_commit, 0),
             Err(JournalError::LeaseMismatch { operation_id }) if operation_id == op
         ));
 
@@ -3071,7 +2998,7 @@ mod tests {
             Err(JournalError::LeaseMismatch { operation_id }) if operation_id == op
         ));
         assert!(matches!(
-            journal.mark_failed(op, &wrong_lease),
+            journal.mark_failed(op, &wrong_commit, 0),
             Err(JournalError::LeaseMismatch { operation_id }) if operation_id == op
         ));
 
@@ -3088,11 +3015,11 @@ mod tests {
         );
 
         assert!(matches!(
-            journal.mark_completed(op, &wrong_lease, b"done".to_vec()),
+            journal.mark_completed(op, &wrong_commit, 0, b"done".to_vec()),
             Err(JournalError::LeaseMismatch { operation_id }) if operation_id == op
         ));
         journal
-            .mark_completed(op, &lease, b"done".to_vec())
+            .mark_completed(op, &valid_commit, 0, b"done".to_vec())
             .unwrap();
 
         // Every state transition wrote an audit row in journal_events.
@@ -3320,7 +3247,11 @@ mod tests {
         journal
             .record_session(op, &promo, "sessions/fenced-1", None)
             .unwrap();
-        journal.mark_manual_reconciliation(op, &lease).unwrap();
+        let manual_commit =
+            ReconciliationCommitProof::for_test(op, lease.clone(), policy_v1, clearance);
+        journal
+            .mark_manual_reconciliation(op, &manual_commit, 0)
+            .unwrap();
 
         // Owner 1 claims reconciliation ownership (bumping epoch 0 -> 1); Owner 2 is blocked while lease is active.
         let epoch1 = journal
@@ -3553,8 +3484,14 @@ mod tests {
                 9_000,
             )
             .unwrap();
+        let fail_leased_commit = ReconciliationCommitProof::for_test(
+            op_fail_leased,
+            lease_fail_leased.clone(),
+            policy,
+            clearance_1,
+        );
         journal
-            .mark_failed_with_reason(op_fail_leased, &lease_fail_leased, "aborted")
+            .mark_failed_with_reason(op_fail_leased, &fail_leased_commit, 0, "aborted")
             .unwrap();
         let failed_leased = journal.get_entry(&op_fail_leased).unwrap().unwrap();
         assert_eq!(failed_leased.status, Status::Failed);
@@ -3635,8 +3572,19 @@ mod tests {
         journal
             .record_session(op_manual, &promo_manual, "sessions/manual-1", None)
             .unwrap();
+        let manual_quarantine_proof = ReconciliationCommitProof::for_test(
+            op_manual,
+            lease_manual.clone(),
+            policy,
+            clearance_1,
+        );
         journal
-            .mark_manual_reconciliation_with_reason(op_manual, &lease_manual, "quarantined")
+            .mark_manual_reconciliation_with_reason(
+                op_manual,
+                &manual_quarantine_proof,
+                0,
+                "quarantined",
+            )
             .unwrap();
 
         assert!(matches!(
@@ -4435,8 +4383,10 @@ mod tests {
         journal
             .record_session(op, &session_proof, "sessions/promote-ev-1", None)
             .unwrap();
+        let awaiting_commit =
+            ReconciliationCommitProof::for_test(op, lease.clone(), policy, pre_dispatch_clearance);
         journal
-            .mark_awaiting_review(op, &lease, b"{\"awaiting\":true}".to_vec())
+            .mark_awaiting_review(op, &awaiting_commit, 0, b"{\"awaiting\":true}".to_vec())
             .unwrap();
 
         let promo_approval = ContentHash::hash(b"promotion-approval");

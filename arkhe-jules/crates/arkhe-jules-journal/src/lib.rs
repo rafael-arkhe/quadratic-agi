@@ -116,11 +116,19 @@ impl SessionPromotionProof {
     }
 }
 
-/// Sealed capability proof issued exclusively by `ContainmentGate::authorize_reconciliation`
-/// or `ContainmentGate::verify_execution` authorizing a reconciliation commit transition
-/// (`reconcile_to_awaiting_review`, `reconcile_to_completed`, `reconcile_to_failed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitProofScope {
+    /// Emitida após validação pós-execução (`verify_execution`) ou reconciliação (`authorize_reconciliation`).
+    /// Autoriza transições positivas (`Completed`, `AwaitingReview`) e de falha/quarentena.
+    PostExecutionOrReconciliation,
+    /// Emitida no pré-despacho (`authorize_dispatch_with_clearance`), restrita a `Failed` e `ManualReconciliationRequired`.
+    AbortOrQuarantineOnly,
+}
+
+/// Prova selada de capacidade emitida exclusivamente por `ContainmentGate` autorizando
+/// transições terminais e de reconciliação no journal (`mark_*` e `reconcile_to_*`).
 ///
-/// Private fields prevent external callers from forging a proof without passing through
+/// Campos privados impedem chamadores externos de forjar uma prova sem passar por
 /// `ContainmentGate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconciliationCommitProof {
@@ -128,6 +136,7 @@ pub struct ReconciliationCommitProof {
     lease_token: LeaseToken,
     policy_digest: ContentHash,
     safety_clearance_hash: ContentHash,
+    scope: CommitProofScope,
 }
 
 impl ReconciliationCommitProof {
@@ -147,6 +156,10 @@ impl ReconciliationCommitProof {
         self.safety_clearance_hash
     }
 
+    pub(crate) fn allows_positive_commit(&self) -> bool {
+        self.scope == CommitProofScope::PostExecutionOrReconciliation
+    }
+
     #[cfg(any(test, feature = "test-utils"))]
     pub fn for_test(
         operation_id: ContentHash,
@@ -159,6 +172,7 @@ impl ReconciliationCommitProof {
             lease_token,
             policy_digest,
             safety_clearance_hash,
+            scope: CommitProofScope::PostExecutionOrReconciliation,
         }
     }
 }
@@ -228,7 +242,7 @@ impl ReviewPromotionProof {
 #[doc(hidden)]
 pub mod __containment_internal {
     use super::{
-        ContentHash, LeaseToken, ReconciliationCommitProof, ReviewPromotionProof,
+        CommitProofScope, ContentHash, LeaseToken, ReconciliationCommitProof, ReviewPromotionProof,
         SessionPromotionProof,
     };
 
@@ -257,6 +271,22 @@ pub mod __containment_internal {
             lease_token,
             policy_digest,
             safety_clearance_hash,
+            scope: CommitProofScope::PostExecutionOrReconciliation,
+        }
+    }
+
+    pub fn mint_abort_commit_proof(
+        operation_id: ContentHash,
+        lease_token: LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+    ) -> ReconciliationCommitProof {
+        ReconciliationCommitProof {
+            operation_id,
+            lease_token,
+            policy_digest,
+            safety_clearance_hash,
+            scope: CommitProofScope::AbortOrQuarantineOnly,
         }
     }
 
@@ -757,10 +787,12 @@ fn resume_for_reconciliation_in_map(
     Ok(next_epoch)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transition_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
-    lease: &LeaseToken,
+    proof: &ReconciliationCommitProof,
+    expected_fencing_epoch: u64,
     target: Status,
     response: Option<Vec<u8>>,
     metadata: Option<ReconciliationMetadata>,
@@ -769,9 +801,20 @@ fn transition_in_map(
         .get_mut(&operation_id)
         .ok_or(JournalError::OperationNotFound { operation_id })?;
     let mutation =
-        state_machine::validate_transition(entry.as_snapshot(operation_id), lease, target)?;
+        state_machine::validate_transition(entry.as_snapshot(operation_id), proof, target)?;
+    if entry.fencing_epoch != expected_fencing_epoch {
+        return Err(JournalError::FencingEpochMismatch {
+            operation_id,
+            expected: entry.fencing_epoch,
+            found: expected_fencing_epoch,
+        });
+    }
     entry.status = mutation.to_status;
     entry.lease_expires_at = mutation.lease_expires_at;
+    if mutation.to_status != Status::InFlight {
+        entry.reconcile_owner_id = None;
+        entry.reconcile_lease_expires_at = None;
+    }
     if let Some(resp) = response {
         entry.response = Some(resp);
     }
@@ -819,32 +862,38 @@ fn record_session_in_map(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reconcile_transition_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
+    proof: &ReconciliationCommitProof,
+    expected_fencing_epoch: u64,
     target: Status,
     response: Option<Vec<u8>>,
     failure_reason: Option<&str>,
 ) -> Result<(), JournalError> {
+    if proof.operation_id() != operation_id {
+        return Err(JournalError::LeaseMismatch { operation_id });
+    }
     let entry = map
         .get_mut(&operation_id)
         .ok_or(JournalError::OperationNotFound { operation_id })?;
-    if entry.conflicted
-        || !matches!(
-            entry.status,
-            Status::InFlight | Status::ManualReconciliationRequired
-        )
-    {
-        return Err(JournalError::InvalidTransition {
+    let mutation = state_machine::validate_reconcile_transition(
+        entry.as_snapshot(operation_id),
+        proof,
+        target,
+    )?;
+    if entry.fencing_epoch != expected_fencing_epoch {
+        return Err(JournalError::FencingEpochMismatch {
             operation_id,
-            from: entry.status,
-            to: target,
+            expected: entry.fencing_epoch,
+            found: expected_fencing_epoch,
         });
     }
-    if entry.session_name.is_none() {
-        return Err(JournalError::MissingSessionName { operation_id });
-    }
-    entry.status = target;
+    entry.status = mutation.to_status;
+    entry.lease_expires_at = mutation.lease_expires_at;
+    entry.reconcile_owner_id = None;
+    entry.reconcile_lease_expires_at = None;
     if let Some(resp) = response {
         entry.response = Some(resp);
     }
@@ -1087,14 +1136,16 @@ impl InMemoryJournal {
     pub fn mark_awaiting_review(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         transition_in_map(
             &mut g,
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             Status::AwaitingReview,
             Some(response),
             None,
@@ -1104,14 +1155,16 @@ impl InMemoryJournal {
     pub fn mark_completed(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         transition_in_map(
             &mut g,
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             Status::Completed,
             Some(response),
             None,
@@ -1121,23 +1174,34 @@ impl InMemoryJournal {
     pub fn mark_failed(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        transition_in_map(&mut g, operation_id, lease, Status::Failed, None, None)
+        transition_in_map(
+            &mut g,
+            operation_id,
+            proof,
+            expected_fencing_epoch,
+            Status::Failed,
+            None,
+            None,
+        )
     }
 
     pub fn mark_failed_with_reason(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         reason: impl Into<String>,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         transition_in_map(
             &mut g,
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             Status::Failed,
             None,
             Some(ReconciliationMetadata {
@@ -1151,13 +1215,15 @@ impl InMemoryJournal {
     pub fn mark_manual_reconciliation(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         transition_in_map(
             &mut g,
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             Status::ManualReconciliationRequired,
             None,
             None,
@@ -1167,14 +1233,16 @@ impl InMemoryJournal {
     pub fn mark_manual_reconciliation_with_metadata(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         metadata: ReconciliationMetadata,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         transition_in_map(
             &mut g,
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             Status::ManualReconciliationRequired,
             None,
             Some(metadata),
@@ -1252,27 +1320,46 @@ impl InMemoryJournal {
     pub fn reconcile_to_awaiting_review(
         &self,
         operation_id: ContentHash,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         reconcile_transition_in_map(
             &mut g,
             operation_id,
+            proof,
+            expected_fencing_epoch,
             Status::AwaitingReview,
             Some(response),
             None,
         )
     }
 
+    /// Transiciona uma operação `InFlight` para `Completed` usando uma
+    /// `ReconciliationCommitProof` selada emitida por `ContainmentGate`.
+    ///
+    /// Chamar este método sem prova selada (ou com `LeaseToken` cru) não compila:
+    /// ```compile_fail
+    /// use arkhe_jules_core::ContentHash;
+    /// use arkhe_jules_journal::{InMemoryJournal, LeaseToken};
+    /// fn bypass(journal: &InMemoryJournal, op: ContentHash, lease: &LeaseToken) {
+    ///     let _ = journal.reconcile_to_completed(op, lease, 0, Vec::new());
+    /// }
+    /// ```
     pub fn reconcile_to_completed(
         &self,
         operation_id: ContentHash,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         reconcile_transition_in_map(
             &mut g,
             operation_id,
+            proof,
+            expected_fencing_epoch,
             Status::Completed,
             Some(response),
             None,
@@ -1282,10 +1369,20 @@ impl InMemoryJournal {
     pub fn reconcile_to_failed(
         &self,
         operation_id: ContentHash,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         reason: &str,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        reconcile_transition_in_map(&mut g, operation_id, Status::Failed, None, Some(reason))
+        reconcile_transition_in_map(
+            &mut g,
+            operation_id,
+            proof,
+            expected_fencing_epoch,
+            Status::Failed,
+            None,
+            Some(reason),
+        )
     }
 
     pub fn promote_to_completed(
@@ -1518,16 +1615,26 @@ impl FileJournal {
         self.with_locked_read(|map| map.get(operation_id).and_then(|e| e.response.clone()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn transition_and_persist(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         target: Status,
         response: Option<Vec<u8>>,
         metadata: Option<ReconciliationMetadata>,
     ) -> Result<(), JournalError> {
         self.with_locked_write(|map| {
-            transition_in_map(map, operation_id, lease, target, response, metadata)?;
+            transition_in_map(
+                map,
+                operation_id,
+                proof,
+                expected_fencing_epoch,
+                target,
+                response,
+                metadata,
+            )?;
             Ok(((), true))
         })
     }
@@ -1595,12 +1702,14 @@ impl FileJournal {
     pub fn mark_awaiting_review(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         self.transition_and_persist(
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             Status::AwaitingReview,
             Some(response),
             None,
@@ -1610,29 +1719,47 @@ impl FileJournal {
     pub fn mark_completed(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
-        self.transition_and_persist(operation_id, lease, Status::Completed, Some(response), None)
+        self.transition_and_persist(
+            operation_id,
+            proof,
+            expected_fencing_epoch,
+            Status::Completed,
+            Some(response),
+            None,
+        )
     }
 
     pub fn mark_failed(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
     ) -> Result<(), JournalError> {
-        self.transition_and_persist(operation_id, lease, Status::Failed, None, None)
+        self.transition_and_persist(
+            operation_id,
+            proof,
+            expected_fencing_epoch,
+            Status::Failed,
+            None,
+            None,
+        )
     }
 
     pub fn mark_failed_with_reason(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         reason: impl Into<String>,
     ) -> Result<(), JournalError> {
         self.transition_and_persist(
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             Status::Failed,
             None,
             Some(ReconciliationMetadata {
@@ -1646,11 +1773,13 @@ impl FileJournal {
     pub fn mark_manual_reconciliation(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
     ) -> Result<(), JournalError> {
         self.transition_and_persist(
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             Status::ManualReconciliationRequired,
             None,
             None,
@@ -1660,12 +1789,14 @@ impl FileJournal {
     pub fn mark_manual_reconciliation_with_metadata(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         metadata: ReconciliationMetadata,
     ) -> Result<(), JournalError> {
         self.transition_and_persist(
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             Status::ManualReconciliationRequired,
             None,
             Some(metadata),
@@ -1675,12 +1806,14 @@ impl FileJournal {
     pub fn mark_manual_reconciliation_with_reason(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         reason: impl Into<String>,
     ) -> Result<(), JournalError> {
         self.mark_manual_reconciliation_with_metadata(
             operation_id,
-            lease,
+            proof,
+            expected_fencing_epoch,
             ReconciliationMetadata {
                 session_name: None,
                 session_url: None,
@@ -1781,12 +1914,16 @@ impl FileJournal {
     pub fn reconcile_to_awaiting_review(
         &self,
         operation_id: ContentHash,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         self.with_locked_write(|map| {
             reconcile_transition_in_map(
                 map,
                 operation_id,
+                proof,
+                expected_fencing_epoch,
                 Status::AwaitingReview,
                 Some(response),
                 None,
@@ -1795,15 +1932,30 @@ impl FileJournal {
         })
     }
 
+    /// Transiciona uma operação `InFlight` para `Completed` usando uma
+    /// `ReconciliationCommitProof` selada emitida por `ContainmentGate`.
+    ///
+    /// Chamar este método sem prova selada (ou com `LeaseToken` cru) não compila:
+    /// ```compile_fail
+    /// use arkhe_jules_core::ContentHash;
+    /// use arkhe_jules_journal::{FileJournal, LeaseToken};
+    /// fn bypass(journal: &FileJournal, op: ContentHash, lease: &LeaseToken) {
+    ///     let _ = journal.reconcile_to_completed(op, lease, 0, Vec::new());
+    /// }
+    /// ```
     pub fn reconcile_to_completed(
         &self,
         operation_id: ContentHash,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         self.with_locked_write(|map| {
             reconcile_transition_in_map(
                 map,
                 operation_id,
+                proof,
+                expected_fencing_epoch,
                 Status::Completed,
                 Some(response),
                 None,
@@ -1815,10 +1967,20 @@ impl FileJournal {
     pub fn reconcile_to_failed(
         &self,
         operation_id: ContentHash,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         reason: &str,
     ) -> Result<(), JournalError> {
         self.with_locked_write(|map| {
-            reconcile_transition_in_map(map, operation_id, Status::Failed, None, Some(reason))?;
+            reconcile_transition_in_map(
+                map,
+                operation_id,
+                proof,
+                expected_fencing_epoch,
+                Status::Failed,
+                None,
+                Some(reason),
+            )?;
             Ok(((), true))
         })
     }
@@ -1888,6 +2050,10 @@ mod tests {
         SessionPromotionProof::for_test(op, lease.clone(), test_policy(), test_clearance())
     }
 
+    fn test_commit_proof(op: ContentHash, lease: &LeaseToken) -> ReconciliationCommitProof {
+        ReconciliationCommitProof::for_test(op, lease.clone(), test_policy(), test_clearance())
+    }
+
     fn test_evidence_digest() -> ContentHash {
         ContentHash::hash(b"pre-dispatch-evidence-v1")
     }
@@ -1938,8 +2104,9 @@ mod tests {
         journal
             .record_session(op_done, &proof_done, "sessions/done", None)
             .unwrap();
+        let commit_done = test_commit_proof(op_done, &lease_done);
         journal
-            .mark_completed(op_done, &lease_done, b"{\"ok\":true}".to_vec())
+            .mark_completed(op_done, &commit_done, 0, b"{\"ok\":true}".to_vec())
             .unwrap();
         assert_eq!(
             journal.admit_operation(op_done, params).unwrap(),
@@ -1968,7 +2135,8 @@ mod tests {
                 future_expiry(),
             )
             .unwrap();
-        journal.mark_failed(op_failed, &lease_failed).unwrap();
+        let commit_failed = test_commit_proof(op_failed, &lease_failed);
+        journal.mark_failed(op_failed, &commit_failed, 0).unwrap();
         assert_eq!(
             journal.admit_operation(op_failed, params).unwrap(),
             AdmissionResult::PriorFailure {
@@ -1995,8 +2163,9 @@ mod tests {
                 future_expiry(),
             )
             .unwrap();
+        let commit_manual = test_commit_proof(op_manual, &lease_manual);
         journal
-            .mark_manual_reconciliation(op_manual, &lease_manual)
+            .mark_manual_reconciliation(op_manual, &commit_manual, 0)
             .unwrap();
         assert_eq!(
             journal.admit_operation(op_manual, params).unwrap(),
@@ -2033,28 +2202,30 @@ mod tests {
         let missing = ContentHash::hash(b"missing");
         let any_lease = test_lease("lease-any");
 
+        let any_commit_missing = test_commit_proof(missing, &any_lease);
         assert!(matches!(
-            journal.mark_completed(missing, &any_lease, b"resp".to_vec()),
+            journal.mark_completed(missing, &any_commit_missing, 0, b"resp".to_vec()),
             Err(JournalError::OperationNotFound { operation_id }) if operation_id == missing
         ));
         assert!(matches!(
-            journal.mark_failed(missing, &any_lease),
+            journal.mark_failed(missing, &any_commit_missing, 0),
             Err(JournalError::OperationNotFound { operation_id }) if operation_id == missing
         ));
         assert!(matches!(
-            journal.mark_manual_reconciliation(missing, &any_lease),
+            journal.mark_manual_reconciliation(missing, &any_commit_missing, 0),
             Err(JournalError::OperationNotFound { operation_id }) if operation_id == missing
         ));
 
         // Unleased Admitted entry rejects terminal transitions with LeaseMismatch
         let op_unleased = ContentHash::hash(b"unleased");
+        let any_commit_unleased = test_commit_proof(op_unleased, &any_lease);
         journal.admit_operation(op_unleased, params).unwrap();
         assert!(matches!(
-            journal.mark_completed(op_unleased, &any_lease, b"ok".to_vec()),
+            journal.mark_completed(op_unleased, &any_commit_unleased, 0, b"ok".to_vec()),
             Err(JournalError::LeaseMismatch { operation_id }) if operation_id == op_unleased
         ));
         assert!(matches!(
-            journal.mark_failed(op_unleased, &any_lease),
+            journal.mark_failed(op_unleased, &any_commit_unleased, 0),
             Err(JournalError::LeaseMismatch { operation_id }) if operation_id == op_unleased
         ));
         let any_proof = test_promo_proof(op_unleased, &any_lease);
@@ -2082,11 +2253,12 @@ mod tests {
         journal
             .record_session(op_done, &proof_done, "sessions/done", None)
             .unwrap();
+        let commit_done = test_commit_proof(op_done, &lease_done);
         journal
-            .mark_completed(op_done, &lease_done, b"ok".to_vec())
+            .mark_completed(op_done, &commit_done, 0, b"ok".to_vec())
             .unwrap();
         assert!(matches!(
-            journal.mark_failed(op_done, &lease_done),
+            journal.mark_failed(op_done, &commit_done, 0),
             Err(JournalError::InvalidTransition {
                 from: Status::Completed,
                 to: Status::Failed,
@@ -2094,7 +2266,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            journal.mark_manual_reconciliation(op_done, &lease_done),
+            journal.mark_manual_reconciliation(op_done, &commit_done, 0),
             Err(JournalError::InvalidTransition {
                 from: Status::Completed,
                 to: Status::ManualReconciliationRequired,
@@ -2102,7 +2274,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            journal.mark_completed(op_done, &lease_done, b"again".to_vec()),
+            journal.mark_completed(op_done, &commit_done, 0, b"again".to_vec()),
             Err(JournalError::InvalidTransition {
                 from: Status::Completed,
                 to: Status::Completed,
@@ -2113,6 +2285,7 @@ mod tests {
         // Failed cannot transition again
         let op_fail = ContentHash::hash(b"fail");
         let lease_fail = test_lease("lease-fail");
+        let commit_fail = test_commit_proof(op_fail, &lease_fail);
         journal.admit_operation(op_fail, params).unwrap();
         journal
             .acquire_lease(
@@ -2125,9 +2298,9 @@ mod tests {
                 future_expiry(),
             )
             .unwrap();
-        journal.mark_failed(op_fail, &lease_fail).unwrap();
+        journal.mark_failed(op_fail, &commit_fail, 0).unwrap();
         assert!(matches!(
-            journal.mark_completed(op_fail, &lease_fail, b"ok".to_vec()),
+            journal.mark_completed(op_fail, &commit_fail, 0, b"ok".to_vec()),
             Err(JournalError::InvalidTransition {
                 from: Status::Failed,
                 to: Status::Completed,
@@ -2138,6 +2311,7 @@ mod tests {
         // ManualReconciliationRequired cannot transition via mark_completed
         let op_manual = ContentHash::hash(b"manual");
         let lease_manual = test_lease("lease-manual");
+        let commit_manual = test_commit_proof(op_manual, &lease_manual);
         journal.admit_operation(op_manual, params).unwrap();
         journal
             .acquire_lease(
@@ -2151,10 +2325,10 @@ mod tests {
             )
             .unwrap();
         journal
-            .mark_manual_reconciliation(op_manual, &lease_manual)
+            .mark_manual_reconciliation(op_manual, &commit_manual, 0)
             .unwrap();
         assert!(matches!(
-            journal.mark_completed(op_manual, &lease_manual, b"ok".to_vec()),
+            journal.mark_completed(op_manual, &commit_manual, 0, b"ok".to_vec()),
             Err(JournalError::InvalidTransition {
                 from: Status::ManualReconciliationRequired,
                 to: Status::Completed,
@@ -2164,12 +2338,13 @@ mod tests {
 
         // Conflicted entry cannot transition
         let op_conf = ContentHash::hash(b"conf");
+        let any_commit_conf = test_commit_proof(op_conf, &any_lease);
         journal.admit_operation(op_conf, params).unwrap();
         journal
             .admit_operation(op_conf, ContentHash::hash(b"other"))
             .unwrap();
         assert!(matches!(
-            journal.mark_completed(op_conf, &any_lease, b"ok".to_vec()),
+            journal.mark_completed(op_conf, &any_commit_conf, 0, b"ok".to_vec()),
             Err(JournalError::InvalidTransition { .. })
         ));
     }
@@ -2203,16 +2378,17 @@ mod tests {
             journal.get_response(&op),
             Err(JournalError::LockPoisoned)
         ));
+        let commit = test_commit_proof(op, &lease);
         assert!(matches!(
-            journal.mark_completed(op, &lease, b"resp".to_vec()),
+            journal.mark_completed(op, &commit, 0, b"resp".to_vec()),
             Err(JournalError::LockPoisoned)
         ));
         assert!(matches!(
-            journal.mark_failed(op, &lease),
+            journal.mark_failed(op, &commit, 0),
             Err(JournalError::LockPoisoned)
         ));
         assert!(matches!(
-            journal.mark_manual_reconciliation(op, &lease),
+            journal.mark_manual_reconciliation(op, &commit, 0),
             Err(JournalError::LockPoisoned)
         ));
     }
@@ -2251,8 +2427,9 @@ mod tests {
             journal
                 .record_session(op_completed, &p1, "sessions/c1", None)
                 .unwrap();
+            let c1 = test_commit_proof(op_completed, &l1);
             journal
-                .mark_completed(op_completed, &l1, b"cached-payload".to_vec())
+                .mark_completed(op_completed, &c1, 0, b"cached-payload".to_vec())
                 .unwrap();
 
             let l2 = test_lease("l2");
@@ -2271,7 +2448,8 @@ mod tests {
                     future_expiry(),
                 )
                 .unwrap();
-            journal.mark_failed(op_failed, &l2).unwrap();
+            let c2 = test_commit_proof(op_failed, &l2);
+            journal.mark_failed(op_failed, &c2, 0).unwrap();
 
             let l3 = test_lease("l3");
             assert_eq!(
@@ -2289,7 +2467,10 @@ mod tests {
                     future_expiry(),
                 )
                 .unwrap();
-            journal.mark_manual_reconciliation(op_manual, &l3).unwrap();
+            let c3 = test_commit_proof(op_manual, &l3);
+            journal
+                .mark_manual_reconciliation(op_manual, &c3, 0)
+                .unwrap();
 
             assert_eq!(
                 journal.admit_operation(op_pending, params).unwrap(),
@@ -2455,7 +2636,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(j2.get_status(&op_review).unwrap(), Some(Status::InFlight));
-        j1.mark_awaiting_review(op_review, &lease_review, b"{\"diff\":\"...\"}".to_vec())
+        let commit_review = test_commit_proof(op_review, &lease_review);
+        j1.mark_awaiting_review(op_review, &commit_review, 0, b"{\"diff\":\"...\"}".to_vec())
             .unwrap();
         assert_eq!(
             j2.admit_operation(op_review, params).unwrap(),
@@ -2467,7 +2649,7 @@ mod tests {
         );
         // AwaitingReview is terminal for automated transitions
         assert!(matches!(
-            j1.mark_completed(op_review, &lease_review, b"done".to_vec()),
+            j1.mark_completed(op_review, &commit_review, 0, b"done".to_vec()),
             Err(JournalError::InvalidTransition {
                 from: Status::AwaitingReview,
                 to: Status::Completed,
@@ -2498,9 +2680,11 @@ mod tests {
             Some("https://jules.example/sessions/rec-1"),
         )
         .unwrap();
+        let commit_reconcile = test_commit_proof(op_reconcile, &lease_reconcile);
         j1.mark_manual_reconciliation_with_metadata(
             op_reconcile,
-            &lease_reconcile,
+            &commit_reconcile,
+            0,
             ReconciliationMetadata {
                 session_name: None,
                 session_url: None,
@@ -2614,8 +2798,9 @@ mod tests {
 
         // Move to AwaitingReview with response payload.
         let payload = br#"{"status":"awaiting"}"#.to_vec();
+        let commit_proof = test_commit_proof(op, &lease);
         journal
-            .mark_awaiting_review(op, &lease, payload.clone())
+            .mark_awaiting_review(op, &commit_proof, 0, payload.clone())
             .unwrap();
         assert_eq!(
             journal.get_status(&op).unwrap(),
@@ -2725,7 +2910,8 @@ mod tests {
         .unwrap();
         mem.record_session(op, &proof, "sessions/promote-mem-1", None)
             .unwrap();
-        mem.mark_awaiting_review(op, &lease, payload).unwrap();
+        mem.mark_awaiting_review(op, &commit_proof, 0, payload)
+            .unwrap();
         assert!(matches!(
             mem.promote_to_completed(op, &wrong_lease_proof, b"bad-lease".to_vec()),
             Err(JournalError::LeaseMismatch { .. })
@@ -2793,20 +2979,59 @@ mod tests {
                     .record_session(op, &proof, sname, Some(&url))
                     .unwrap();
             }
-            journal.mark_manual_reconciliation(op, &lease).unwrap();
+            let commit_proof = test_commit_proof(op, &lease);
+            journal
+                .mark_manual_reconciliation(op, &commit_proof, 0)
+                .unwrap();
         }
 
-        // Reconcile without session_name must fail closed with MissingSessionName.
+        let lease_rec = test_lease("lease-rec");
+        let proof_no_session = test_commit_proof(op_no_session, &lease_rec);
+        let proof_review = test_commit_proof(op_review, &lease_rec);
+        let proof_complete = test_commit_proof(op_complete, &lease_rec);
+        let proof_fail = test_commit_proof(op_fail, &lease_rec);
+
+        // Reconcile without resuming from ManualReconciliationRequired must fail closed with InvalidTransition.
         assert!(matches!(
-            journal.reconcile_to_completed(op_no_session, b"ok".to_vec()),
-            Err(JournalError::MissingSessionName { .. })
+            journal.reconcile_to_completed(op_no_session, &proof_no_session, 0, b"ok".to_vec()),
+            Err(JournalError::InvalidTransition {
+                from: Status::ManualReconciliationRequired,
+                to: Status::Completed,
+                ..
+            })
         ));
         assert!(matches!(
-            journal.reconcile_to_awaiting_review(op_no_session, b"ok".to_vec()),
-            Err(JournalError::MissingSessionName { .. })
+            journal.reconcile_to_awaiting_review(
+                op_no_session,
+                &proof_no_session,
+                0,
+                b"ok".to_vec()
+            ),
+            Err(JournalError::InvalidTransition {
+                from: Status::ManualReconciliationRequired,
+                to: Status::AwaitingReview,
+                ..
+            })
         ));
         assert!(matches!(
-            journal.reconcile_to_failed(op_no_session, "remote failed"),
+            journal.reconcile_to_failed(op_no_session, &proof_no_session, 0, "remote failed"),
+            Err(JournalError::InvalidTransition {
+                from: Status::ManualReconciliationRequired,
+                to: Status::Failed,
+                ..
+            })
+        ));
+        // Resuming an entry without session_name must fail closed with MissingSessionName.
+        assert!(matches!(
+            journal.resume_for_reconciliation(
+                op_no_session,
+                params,
+                &lease_rec,
+                test_policy(),
+                test_clearance(),
+                test_evidence_digest(),
+                0,
+            ),
             Err(JournalError::MissingSessionName { .. })
         ));
 
@@ -2819,24 +3044,75 @@ mod tests {
             .iter()
             .all(|e| e.request_payload.as_deref() == Some(br#"{"repo":"o/r"}"#.as_slice())));
 
+        let epoch_review = journal
+            .resume_for_reconciliation(
+                op_review,
+                params,
+                &lease_rec,
+                test_policy(),
+                test_clearance(),
+                test_evidence_digest(),
+                0,
+            )
+            .unwrap();
+        assert!(matches!(
+            journal.reconcile_to_awaiting_review(op_review, &proof_review, 0, b"stale".to_vec()),
+            Err(JournalError::FencingEpochMismatch {
+                expected: 1,
+                found: 0,
+                ..
+            })
+        ));
         journal
-            .reconcile_to_awaiting_review(op_review, b"review-resp".to_vec())
+            .reconcile_to_awaiting_review(
+                op_review,
+                &proof_review,
+                epoch_review,
+                b"review-resp".to_vec(),
+            )
             .unwrap();
         assert_eq!(
             journal.get_status(&op_review).unwrap(),
             Some(Status::AwaitingReview)
         );
 
+        let epoch_complete = journal
+            .resume_for_reconciliation(
+                op_complete,
+                params,
+                &lease_rec,
+                test_policy(),
+                test_clearance(),
+                test_evidence_digest(),
+                0,
+            )
+            .unwrap();
         journal
-            .reconcile_to_completed(op_complete, b"complete-resp".to_vec())
+            .reconcile_to_completed(
+                op_complete,
+                &proof_complete,
+                epoch_complete,
+                b"complete-resp".to_vec(),
+            )
             .unwrap();
         assert_eq!(
             journal.get_status(&op_complete).unwrap(),
             Some(Status::Completed)
         );
 
+        let epoch_fail = journal
+            .resume_for_reconciliation(
+                op_fail,
+                params,
+                &lease_rec,
+                test_policy(),
+                test_clearance(),
+                test_evidence_digest(),
+                0,
+            )
+            .unwrap();
         journal
-            .reconcile_to_failed(op_fail, "remote session failed")
+            .reconcile_to_failed(op_fail, &proof_fail, epoch_fail, "remote session failed")
             .unwrap();
         assert_eq!(journal.get_status(&op_fail).unwrap(), Some(Status::Failed));
         assert_eq!(
@@ -2958,7 +3234,8 @@ mod tests {
             5_000,
         )
         .unwrap();
-        mem.mark_failed(op_fail, &lease_fail).unwrap();
+        let commit_fail = test_commit_proof(op_fail, &lease_fail);
+        mem.mark_failed(op_fail, &commit_fail, 0).unwrap();
         assert_eq!(
             mem.get_entry(&op_fail).unwrap().unwrap().lease_expires_at,
             None

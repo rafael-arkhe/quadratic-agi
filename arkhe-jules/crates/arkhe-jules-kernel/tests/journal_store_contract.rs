@@ -62,10 +62,40 @@ trait ContractJournalHarness: JournalStore {
         session_name: &str,
     ) -> Result<(), JournalError>;
     fn lease_expires_at_for(&self, op_id: &ContentHash) -> Option<i64>;
-    fn mark_awaiting_review_for(&self, op_id: ContentHash, lease: &LeaseToken, response: Vec<u8>);
-    fn mark_completed_for(&self, op_id: ContentHash, lease: &LeaseToken, response: Vec<u8>);
-    fn mark_failed_for(&self, op_id: ContentHash, lease: &LeaseToken);
-    fn mark_manual_reconciliation_for(&self, op_id: ContentHash, lease: &LeaseToken);
+    fn mark_awaiting_review_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        expected_fencing_epoch: u64,
+        response: Vec<u8>,
+    );
+    fn mark_completed_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        expected_fencing_epoch: u64,
+        response: Vec<u8>,
+    );
+    fn mark_failed_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        expected_fencing_epoch: u64,
+    );
+    fn mark_manual_reconciliation_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        expected_fencing_epoch: u64,
+    );
 }
 
 impl ContractJournalHarness for InMemoryJournal {
@@ -118,20 +148,78 @@ impl ContractJournalHarness for InMemoryJournal {
             .and_then(|e| e.lease_expires_at)
     }
 
-    fn mark_awaiting_review_for(&self, op_id: ContentHash, lease: &LeaseToken, response: Vec<u8>) {
-        self.mark_awaiting_review(op_id, lease, response).unwrap();
+    fn mark_awaiting_review_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        expected_fencing_epoch: u64,
+        response: Vec<u8>,
+    ) {
+        let proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+            op_id,
+            lease.clone(),
+            policy_digest,
+            safety_clearance_hash,
+        );
+        self.mark_awaiting_review(op_id, &proof, expected_fencing_epoch, response)
+            .unwrap();
     }
 
-    fn mark_completed_for(&self, op_id: ContentHash, lease: &LeaseToken, response: Vec<u8>) {
-        self.mark_completed(op_id, lease, response).unwrap();
+    fn mark_completed_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        expected_fencing_epoch: u64,
+        response: Vec<u8>,
+    ) {
+        let proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+            op_id,
+            lease.clone(),
+            policy_digest,
+            safety_clearance_hash,
+        );
+        self.mark_completed(op_id, &proof, expected_fencing_epoch, response)
+            .unwrap();
     }
 
-    fn mark_failed_for(&self, op_id: ContentHash, lease: &LeaseToken) {
-        self.mark_failed(op_id, lease).unwrap();
+    fn mark_failed_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        expected_fencing_epoch: u64,
+    ) {
+        let proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+            op_id,
+            lease.clone(),
+            policy_digest,
+            safety_clearance_hash,
+        );
+        self.mark_failed(op_id, &proof, expected_fencing_epoch)
+            .unwrap();
     }
 
-    fn mark_manual_reconciliation_for(&self, op_id: ContentHash, lease: &LeaseToken) {
-        self.mark_manual_reconciliation(op_id, lease).unwrap();
+    fn mark_manual_reconciliation_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        expected_fencing_epoch: u64,
+    ) {
+        let proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+            op_id,
+            lease.clone(),
+            policy_digest,
+            safety_clearance_hash,
+        );
+        self.mark_manual_reconciliation(op_id, &proof, expected_fencing_epoch)
+            .unwrap();
     }
 }
 
@@ -185,20 +273,78 @@ impl ContractJournalHarness for SqliteJournal {
             .and_then(|e| e.lease_expires_at)
     }
 
-    fn mark_awaiting_review_for(&self, op_id: ContentHash, lease: &LeaseToken, response: Vec<u8>) {
-        self.mark_awaiting_review(op_id, lease, response).unwrap();
+    fn mark_awaiting_review_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        expected_fencing_epoch: u64,
+        response: Vec<u8>,
+    ) {
+        let proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+            op_id,
+            lease.clone(),
+            policy_digest,
+            safety_clearance_hash,
+        );
+        self.mark_awaiting_review(op_id, &proof, expected_fencing_epoch, response)
+            .unwrap();
     }
 
-    fn mark_completed_for(&self, op_id: ContentHash, lease: &LeaseToken, response: Vec<u8>) {
-        self.mark_completed(op_id, lease, response).unwrap();
+    fn mark_completed_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        expected_fencing_epoch: u64,
+        response: Vec<u8>,
+    ) {
+        let proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+            op_id,
+            lease.clone(),
+            policy_digest,
+            safety_clearance_hash,
+        );
+        self.mark_completed(op_id, &proof, expected_fencing_epoch, response)
+            .unwrap();
     }
 
-    fn mark_failed_for(&self, op_id: ContentHash, lease: &LeaseToken) {
-        self.mark_failed(op_id, lease).unwrap();
+    fn mark_failed_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        expected_fencing_epoch: u64,
+    ) {
+        let proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+            op_id,
+            lease.clone(),
+            policy_digest,
+            safety_clearance_hash,
+        );
+        self.mark_failed(op_id, &proof, expected_fencing_epoch)
+            .unwrap();
     }
 
-    fn mark_manual_reconciliation_for(&self, op_id: ContentHash, lease: &LeaseToken) {
-        self.mark_manual_reconciliation(op_id, lease).unwrap();
+    fn mark_manual_reconciliation_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        expected_fencing_epoch: u64,
+    ) {
+        let proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+            op_id,
+            lease.clone(),
+            policy_digest,
+            safety_clearance_hash,
+        );
+        self.mark_manual_reconciliation(op_id, &proof, expected_fencing_epoch)
+            .unwrap();
     }
 }
 
@@ -252,20 +398,78 @@ impl ContractJournalHarness for FileJournal {
             .and_then(|e| e.lease_expires_at)
     }
 
-    fn mark_awaiting_review_for(&self, op_id: ContentHash, lease: &LeaseToken, response: Vec<u8>) {
-        self.mark_awaiting_review(op_id, lease, response).unwrap();
+    fn mark_awaiting_review_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        expected_fencing_epoch: u64,
+        response: Vec<u8>,
+    ) {
+        let proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+            op_id,
+            lease.clone(),
+            policy_digest,
+            safety_clearance_hash,
+        );
+        self.mark_awaiting_review(op_id, &proof, expected_fencing_epoch, response)
+            .unwrap();
     }
 
-    fn mark_completed_for(&self, op_id: ContentHash, lease: &LeaseToken, response: Vec<u8>) {
-        self.mark_completed(op_id, lease, response).unwrap();
+    fn mark_completed_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        expected_fencing_epoch: u64,
+        response: Vec<u8>,
+    ) {
+        let proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+            op_id,
+            lease.clone(),
+            policy_digest,
+            safety_clearance_hash,
+        );
+        self.mark_completed(op_id, &proof, expected_fencing_epoch, response)
+            .unwrap();
     }
 
-    fn mark_failed_for(&self, op_id: ContentHash, lease: &LeaseToken) {
-        self.mark_failed(op_id, lease).unwrap();
+    fn mark_failed_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        expected_fencing_epoch: u64,
+    ) {
+        let proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+            op_id,
+            lease.clone(),
+            policy_digest,
+            safety_clearance_hash,
+        );
+        self.mark_failed(op_id, &proof, expected_fencing_epoch)
+            .unwrap();
     }
 
-    fn mark_manual_reconciliation_for(&self, op_id: ContentHash, lease: &LeaseToken) {
-        self.mark_manual_reconciliation(op_id, lease).unwrap();
+    fn mark_manual_reconciliation_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        expected_fencing_epoch: u64,
+    ) {
+        let proof = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+            op_id,
+            lease.clone(),
+            policy_digest,
+            safety_clearance_hash,
+        );
+        self.mark_manual_reconciliation(op_id, &proof, expected_fencing_epoch)
+            .unwrap();
     }
 }
 
@@ -552,7 +756,14 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
     );
 
     // Complete operation and verify terminal state rejections.
-    journal.mark_completed_for(op_happy, &lease_1, b"{\"ok\":true}".to_vec());
+    journal.mark_completed_for(
+        op_happy,
+        &lease_1,
+        policy_digest,
+        clearance_1,
+        0,
+        b"{\"ok\":true}".to_vec(),
+    );
     assert_eq!(
         journal.lookup(&op_happy),
         JournalLookup::Admitted {
@@ -673,7 +884,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
         clearance_1,
         "sessions/contract-rec-1",
     );
-    journal.mark_manual_reconciliation_for(op_rec, &lease_rec);
+    journal.mark_manual_reconciliation_for(op_rec, &lease_rec, policy_digest, clearance_1, 0);
     assert_eq!(
         journal.lookup(&op_rec),
         JournalLookup::Admitted {
@@ -874,7 +1085,14 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
         clearance_1,
         "sessions/contract-review",
     );
-    journal.mark_awaiting_review_for(op_review, &lease_review, b"{\"review\":true}".to_vec());
+    journal.mark_awaiting_review_for(
+        op_review,
+        &lease_review,
+        policy_digest,
+        clearance_1,
+        0,
+        b"{\"review\":true}".to_vec(),
+    );
     assert_eq!(
         journal.lookup(&op_review),
         JournalLookup::Admitted {
@@ -910,7 +1128,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             future_expiry(),
         )
         .unwrap();
-    journal.mark_failed_for(op_failed, &lease_failed);
+    journal.mark_failed_for(op_failed, &lease_failed, policy_digest, clearance_1, 0);
     assert_eq!(
         journal.get_entry_for(&op_failed).unwrap().lease_expires_at,
         None
@@ -1061,8 +1279,14 @@ fn contract_sqlite() {
             None,
         )
         .unwrap();
+    let persist_commit = arkhe_jules_journal::ReconciliationCommitProof::for_test(
+        op_persist,
+        lease.clone(),
+        policy_digest,
+        clearance_1,
+    );
     reopened
-        .mark_manual_reconciliation(op_persist, &lease)
+        .mark_manual_reconciliation(op_persist, &persist_commit, 0)
         .unwrap();
     drop(reopened);
 
