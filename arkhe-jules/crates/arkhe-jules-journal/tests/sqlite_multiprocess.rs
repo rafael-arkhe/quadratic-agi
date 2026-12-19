@@ -1,7 +1,7 @@
 use arkhe_jules_core::ContentHash;
 use arkhe_jules_journal::{
-    AdmissionResult, JournalError, LeaseToken, ReconciliationCommitProof, ReviewPromotionProof,
-    SessionPromotionProof, SqliteJournal, Status,
+    AdmissionResult, JournalError, LeaseToken, PreSessionReclaimMode, ReconciliationCommitProof,
+    ReviewPromotionProof, SessionPromotionProof, SqliteJournal, Status,
 };
 use std::collections::HashMap;
 use std::process::Command;
@@ -459,7 +459,12 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
 
     // Not yet expired -> returns Ok(false) and stays Leased.
     assert!(!journal
-        .reclaim_expired_pre_session_lease(op_crash_admitted, exp - 1, true, "expired")
+        .reclaim_expired_pre_session_lease(
+            op_crash_admitted,
+            exp - 1,
+            PreSessionReclaimMode::RollbackToAdmitted,
+            "expired"
+        )
         .unwrap());
     assert_eq!(
         journal.get_status(&op_crash_admitted).unwrap(),
@@ -471,7 +476,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
         .reclaim_expired_pre_session_lease(
             op_crash_admitted,
             exp,
-            true,
+            PreSessionReclaimMode::RollbackToAdmitted,
             "pre-session lease expired"
         )
         .unwrap());
@@ -508,7 +513,12 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
         )
         .unwrap();
     assert!(journal
-        .reclaim_expired_pre_session_lease(op_crash_failed, exp2 + 1, false, "pre-session crash")
+        .reclaim_expired_pre_session_lease(
+            op_crash_failed,
+            exp2 + 1,
+            PreSessionReclaimMode::MarkFailed,
+            "pre-session crash"
+        )
         .unwrap());
     assert_eq!(
         journal.get_status(&op_crash_failed).unwrap(),

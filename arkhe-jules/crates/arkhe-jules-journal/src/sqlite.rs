@@ -1,7 +1,8 @@
 use crate::state_machine::{self, EntrySnapshot};
 use crate::{
-    AdmissionResult, JournalEntry, JournalError, LeaseToken, ReconcileCandidate,
-    ReconciliationCommitProof, ReviewPromotionProof, SessionPromotionProof, Status,
+    AdmissionResult, EffectReversibility, JournalEntry, JournalError, LeaseToken,
+    PreSessionReclaimMode, ReconcileCandidate, ReconciliationCommitProof, ReviewPromotionProof,
+    SessionPromotionProof, Status,
 };
 pub use crate::{DEFAULT_ADMITTED_TTL_SECS, DEFAULT_RECONCILE_BATCH_SIZE};
 use arkhe_jules_core::{ContentHash, GatePhase, SafetyClearance};
@@ -155,6 +156,7 @@ pub struct JournalEvent {
     pub safety_clearance_hash: Option<ContentHash>,
     pub pre_dispatch_evidence_digest: Option<ContentHash>,
     pub reason: Option<String>,
+    pub effect_reversibility: EffectReversibility,
     pub created_at: i64,
 }
 
@@ -339,6 +341,7 @@ fn load_row(conn: &Connection, op_hex: &str) -> Result<Option<StoredRow>, Journa
             reconcile_owner_id,
             reconcile_lease_expires_at,
             fencing_epoch: decode_fencing_epoch(fencing_epoch_raw)?,
+            effect_reversibility: EffectReversibility::Irreversible,
         },
         response_payload,
         updated_at,
@@ -393,6 +396,7 @@ fn list_reconcilable_from_conn(
             reconcile_owner_id: row.get(13)?,
             reconcile_lease_expires_at: row.get(14)?,
             fencing_epoch: decode_fencing_epoch(fencing_epoch_raw)?,
+            effect_reversibility: EffectReversibility::Irreversible,
             updated_at: row.get(16)?,
         })
     };
@@ -639,6 +643,20 @@ impl SqliteJournal {
         operation_id: ContentHash,
         parameters_digest: ContentHash,
     ) -> Result<AdmissionResult, JournalError> {
+        self.admit_operation_with_reversibility(
+            operation_id,
+            parameters_digest,
+            EffectReversibility::Irreversible,
+        )
+    }
+
+    /// Admite uma operação declarando explicitamente o contrato [`EffectReversibility`].
+    pub fn admit_operation_with_reversibility(
+        &self,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        effect_reversibility: EffectReversibility,
+    ) -> Result<AdmissionResult, JournalError> {
         let admitted_expires_at = now_unix_secs().saturating_add(DEFAULT_ADMITTED_TTL_SECS);
         self.admit_operation_inner(
             operation_id,
@@ -647,6 +665,7 @@ impl SqliteJournal {
             admitted_expires_at,
             None,
             None,
+            effect_reversibility,
         )
     }
 
@@ -662,6 +681,30 @@ impl SqliteJournal {
         owner_id: Option<&str>,
         owner_lease_expires_at: Option<i64>,
     ) -> Result<AdmissionResult, JournalError> {
+        self.admit_operation_with_payload_and_reversibility(
+            operation_id,
+            parameters_digest,
+            request_payload,
+            admitted_expires_at,
+            owner_id,
+            owner_lease_expires_at,
+            EffectReversibility::Irreversible,
+        )
+    }
+
+    /// Persiste atomicamente uma nova linha `Status::Admitted` com `request_payload`,
+    /// TTL limitado, lease opcional e contrato explícito [`EffectReversibility`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_operation_with_payload_and_reversibility(
+        &self,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        request_payload: Vec<u8>,
+        admitted_expires_at: i64,
+        owner_id: Option<&str>,
+        owner_lease_expires_at: Option<i64>,
+        effect_reversibility: EffectReversibility,
+    ) -> Result<AdmissionResult, JournalError> {
         self.admit_operation_inner(
             operation_id,
             parameters_digest,
@@ -669,9 +712,11 @@ impl SqliteJournal {
             admitted_expires_at,
             owner_id,
             owner_lease_expires_at,
+            effect_reversibility,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn admit_operation_inner(
         &self,
         operation_id: ContentHash,
@@ -680,6 +725,7 @@ impl SqliteJournal {
         admitted_expires_at: i64,
         owner_id: Option<&str>,
         owner_lease_expires_at: Option<i64>,
+        _effect_reversibility: EffectReversibility,
     ) -> Result<AdmissionResult, JournalError> {
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1579,13 +1625,76 @@ impl SqliteJournal {
         Ok(changed > 0)
     }
 
+    /// Valida se a operação admite rollback em memória conforme o contrato [`EffectReversibility`].
+    pub fn validate_in_memory_rollback(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<EffectReversibility, JournalError> {
+        let conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let row =
+            load_row(&conn, &operation_id.to_hex())?.ok_or(JournalError::OperationNotFound {
+                operation_id: *operation_id,
+            })?;
+        state_machine::validate_in_memory_rollback(EntrySnapshot::from(&row.entry))?;
+        Ok(row.entry.effect_reversibility)
+    }
+
+    /// Executa rollback em memória para `Status::Admitted`, bloqueando fail-closed qualquer
+    /// operação cujo [`EffectReversibility`] não seja [`EffectReversibility::ReversibleLocal`].
+    pub fn rollback_in_memory(
+        &self,
+        operation_id: ContentHash,
+        reason: &str,
+    ) -> Result<(), JournalError> {
+        let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let op_hex = operation_id.to_hex();
+        let now = now_unix_secs();
+
+        let row =
+            load_row(&tx, &op_hex)?.ok_or(JournalError::OperationNotFound { operation_id })?;
+        let mutation = state_machine::validate_in_memory_rollback(EntrySnapshot::from(&row.entry))?;
+
+        let next_admitted_expiry = now.saturating_add(DEFAULT_ADMITTED_TTL_SECS);
+        tx.execute(
+            "UPDATE operations \
+             SET status = ?2, lease_id = NULL, lease_expires_at = NULL, \
+                 admitted_expires_at = ?6, \
+                 reconcile_owner_id = NULL, reconcile_lease_expires_at = NULL, \
+                 failure_reason = ?3, updated_at = ?4 \
+             WHERE operation_id = ?1 AND status = ?5 AND session_name IS NULL AND conflicted = 0",
+            params![
+                op_hex,
+                status_to_str(mutation.to_status),
+                reason,
+                now,
+                status_to_str(mutation.from_status),
+                next_admitted_expiry,
+            ],
+        )?;
+        record_event(
+            &tx,
+            &op_hex,
+            Some(mutation.from_status),
+            mutation.to_status,
+            None,
+            row.entry.policy_digest.as_ref(),
+            row.entry.safety_clearance_hash.as_ref(),
+            row.entry.pre_dispatch_evidence_digest.as_ref(),
+            Some(reason),
+            now,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Reclaims an expired `Admitted` row, an expired pre-session lease (`Leased` or legacy
     /// `InFlight` with `session_name IS NULL`), or an expired reconciliation owner lease.
     pub fn reclaim_expired_pre_session_lease(
         &self,
         operation_id: ContentHash,
         now_unix: i64,
-        rollback_to_admitted: bool,
+        reclaim_mode: PreSessionReclaimMode,
         reason: &str,
     ) -> Result<bool, JournalError> {
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
@@ -1642,7 +1751,7 @@ impl SqliteJournal {
             }
 
             let prev_status = row.entry.status;
-            if rollback_to_admitted {
+            if reclaim_mode == PreSessionReclaimMode::RollbackToAdmitted {
                 let next_admitted_expiry = now_unix
                     .max(now_unix_secs())
                     .saturating_add(DEFAULT_ADMITTED_TTL_SECS);
@@ -1779,6 +1888,7 @@ impl SqliteJournal {
                     "pre_dispatch_evidence_digest",
                 )?,
                 reason: row.get(8)?,
+                effect_reversibility: EffectReversibility::Irreversible,
                 created_at: row.get(9)?,
             });
         }
@@ -3203,7 +3313,7 @@ mod tests {
             .reclaim_expired_pre_session_lease(
                 op,
                 1_700_000_100,
-                false,
+                PreSessionReclaimMode::MarkFailed,
                 "admitted operation expired before lease acquisition",
             )
             .unwrap());

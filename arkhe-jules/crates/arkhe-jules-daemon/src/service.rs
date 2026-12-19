@@ -13,7 +13,7 @@ use arkhe_jules_core::{
     RunSessionResult, SessionAttestationQuote, Timestamp, WorkIntent, WorkIntentType,
 };
 use arkhe_jules_journal::{
-    AdmissionResult, JournalError, LeaseToken, ReconcileCandidate, Status,
+    AdmissionResult, JournalError, LeaseToken, PreSessionReclaimMode, ReconcileCandidate, Status,
     DEFAULT_ADMITTED_TTL_SECS, DEFAULT_LEASE_TTL_SECS, DEFAULT_RECONCILE_BATCH_SIZE,
     DEFAULT_RECONCILE_LEASE_TTL_SECS,
 };
@@ -3224,7 +3224,7 @@ impl ReconcileRowContext {
                     .reclaim_expired_pre_session_lease(
                         op_id,
                         now_secs,
-                        false,
+                        PreSessionReclaimMode::MarkFailed,
                         "expired pre-session lease reclaimed",
                     )
                     .await,
