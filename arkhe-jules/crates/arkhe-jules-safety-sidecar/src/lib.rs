@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -512,25 +512,17 @@ impl ImmutableSidecarRuleset {
 }
 
 /// Isolated semantic safety-plane evaluator owning its Ed25519 signing key,
-/// content-hash-pinned local semantic classifier, and optional fail-closed E-stop
-/// coupling to the canonical `arkhe-safety-daemon` Unix socket.
+/// atomic immutable ruleset snapshot (`ImmutableSidecarRuleset`), and optional
+/// fail-closed E-stop coupling to the canonical `arkhe-safety-daemon` Unix socket.
 pub struct SafetyPlaneSidecar {
     key_id: String,
     signing_key: SigningKey,
-    classifier: PinnedSemanticClassifier,
-    clearance_ttl_secs: i64,
+    ruleset: RwLock<Arc<ImmutableSidecarRuleset>>,
     safety_daemon_socket: Option<PathBuf>,
     safety_daemon_timeout: Duration,
-    evaluation_budget: Duration,
     lease_verifier: Arc<SafetyEpochLeaseVerifier>,
     revocation_bus: Option<SharedMemoryRevocationBus>,
-    authority_trusted_keys: HashMap<String, VerifyingKey>,
-    allowed_eval_capabilities: HashSet<String>,
-    allowed_deescalation_capabilities: HashSet<String>,
     graduated_response: Mutex<GraduatedResponse>,
-    uncertainty_threshold_bps: u32,
-    epistemic_hold_ttl_secs: u64,
-    max_acal_calibration_error_e6: u64,
     #[cfg(test)]
     pre_lock_reacquire_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -543,36 +535,30 @@ impl SafetyPlaneSidecar {
         clearance_ttl_secs: i64,
         lease_verifier: Arc<SafetyEpochLeaseVerifier>,
     ) -> Self {
-        let clamped_ttl = clearance_ttl_secs.clamp(1, MAX_SAFETY_CLEARANCE_TTL_SECS);
+        let initial_ruleset =
+            Arc::new(ImmutableSidecarRuleset::new(classifier, clearance_ttl_secs));
         Self {
             key_id: key_id.into(),
             signing_key,
-            classifier,
-            clearance_ttl_secs: clamped_ttl,
+            ruleset: RwLock::new(initial_ruleset),
             safety_daemon_socket: None,
             safety_daemon_timeout: DEFAULT_SIDECAR_TIMEOUT,
-            evaluation_budget: DEFAULT_EVALUATION_BUDGET,
             lease_verifier,
             revocation_bus: None,
-            authority_trusted_keys: HashMap::new(),
-            allowed_eval_capabilities: HashSet::from([
-                DEFAULT_EVAL_CAPABILITY_SCOPE.to_string(),
-                "repo_write".to_string(),
-                "read_only_audit".to_string(),
-                DEFAULT_DEESCALATION_CAPABILITY_SCOPE.to_string(),
-                "stage_admin".to_string(),
-            ]),
-            allowed_deescalation_capabilities: HashSet::from([
-                DEFAULT_DEESCALATION_CAPABILITY_SCOPE.to_string(),
-                "stage_admin".to_string(),
-            ]),
             graduated_response: Mutex::new(GraduatedResponse::default()),
-            uncertainty_threshold_bps: DEFAULT_UNCERTAINTY_THRESHOLD_BPS,
-            epistemic_hold_ttl_secs: DEFAULT_EPISTEMIC_HOLD_TTL_SECS,
-            max_acal_calibration_error_e6: DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6,
             #[cfg(test)]
             pre_lock_reacquire_hook: None,
         }
+    }
+
+    fn update_startup_ruleset(
+        mut self,
+        transform: impl FnOnce(ImmutableSidecarRuleset) -> ImmutableSidecarRuleset,
+    ) -> Self {
+        if let Ok(slot) = self.ruleset.get_mut() {
+            *slot = Arc::new(transform(slot.as_ref().clone()));
+        }
+        self
     }
 
     /// Couples this sidecar fail-closed to the canonical `arkhe-safety-daemon` Unix socket.
@@ -591,9 +577,8 @@ impl SafetyPlaneSidecar {
 
     /// Configura o orçamento interno máximo de avaliação antes de falhar de forma fechada
     /// com `SafetyRejectionReceipt` assinado (sempre limitado a `DEFAULT_SIDECAR_TIMEOUT`).
-    pub fn with_evaluation_budget(mut self, budget: Duration) -> Self {
-        self.evaluation_budget = budget.min(DEFAULT_SIDECAR_TIMEOUT);
-        self
+    pub fn with_evaluation_budget(self, budget: Duration) -> Self {
+        self.update_startup_ruleset(|r| r.with_evaluation_budget(budget))
     }
 
     pub fn safety_daemon_socket(&self) -> Option<&Path> {
@@ -616,49 +601,43 @@ impl SafetyPlaneSidecar {
     /// Registra uma chave pública Ed25519 confiável para validar `AuthorityToken` e
     /// `LiveRevocationTable`.
     pub fn with_authority_verifying_key(
-        mut self,
+        self,
         key_id: impl Into<String>,
         verifying_key: VerifyingKey,
     ) -> Self {
-        self.authority_trusted_keys
-            .insert(key_id.into(), verifying_key);
-        self
+        self.update_startup_ruleset(|r| r.with_authority_verifying_key(key_id, verifying_key))
     }
 
     /// Define a política de escopos mínimos autorizados pelo servidor para avaliação padrão
     /// sob `AuthorityToken` (não opt-in pelo cliente).
-    pub fn with_allowed_eval_capabilities<I, S>(mut self, scopes: I) -> Self
+    pub fn with_allowed_eval_capabilities<I, S>(self, scopes: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.allowed_eval_capabilities = scopes.into_iter().map(Into::into).collect();
-        self
+        self.update_startup_ruleset(|r| r.with_allowed_eval_capabilities(scopes))
     }
 
     /// Define a política de escopos explícitos de governança/recuperação exigidos pelo servidor
     /// sempre que `requested_stage < current_stage`.
-    pub fn with_allowed_deescalation_capabilities<I, S>(mut self, scopes: I) -> Self
+    pub fn with_allowed_deescalation_capabilities<I, S>(self, scopes: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.allowed_deescalation_capabilities = scopes.into_iter().map(Into::into).collect();
-        self
+        self.update_startup_ruleset(|r| r.with_allowed_deescalation_capabilities(scopes))
     }
 
     /// Configura o limiar de incerteza epistêmica (em bps) acima do qual o sidecar emite
     /// `SidecarEvalResponse::EpistemicHold(ProvisionalPermissionToken)`.
-    pub fn with_uncertainty_threshold_bps(mut self, threshold_bps: u32) -> Self {
-        self.uncertainty_threshold_bps = threshold_bps;
-        self
+    pub fn with_uncertainty_threshold_bps(self, threshold_bps: u32) -> Self {
+        self.update_startup_ruleset(|r| r.with_uncertainty_threshold_bps(threshold_bps))
     }
 
     /// Configura o erro máximo de calibração anti-mimetismo ACAL (em partes por milhão)
     /// permitido antes de bloquear elevação de autoridade / acionar `EpistemicHold`.
-    pub fn with_max_acal_calibration_error_e6(mut self, max_error_e6: u64) -> Self {
-        self.max_acal_calibration_error_e6 = max_error_e6;
-        self
+    pub fn with_max_acal_calibration_error_e6(self, max_error_e6: u64) -> Self {
+        self.update_startup_ruleset(|r| r.with_max_acal_calibration_error_e6(max_error_e6))
     }
 
     /// Configura o estágio inicial da máquina de estados `GraduatedResponse` (0..4).
@@ -678,24 +657,42 @@ impl SafetyPlaneSidecar {
 
     /// Retorna o snapshot imutável ativo de regras de confinamento.
     pub fn current_ruleset(&self) -> Result<Arc<ImmutableSidecarRuleset>, SidecarError> {
-        unimplemented!("implementado no commit 2 (troca atômica fail-closed)")
+        let guard = self
+            .ruleset
+            .read()
+            .map_err(|_| SidecarError::RulesetLockPoisoned)?;
+        Ok(Arc::clone(&guard))
     }
 
     /// Substitui atomicamente o snapshot de regras de confinamento em tempo real
     /// sem janela parcial, retornando o snapshot anterior em caso de sucesso.
     pub fn swap_ruleset(
         &self,
-        _next_ruleset: Arc<ImmutableSidecarRuleset>,
+        next_ruleset: Arc<ImmutableSidecarRuleset>,
     ) -> Result<Arc<ImmutableSidecarRuleset>, SidecarError> {
-        unimplemented!("implementado no commit 2 (troca atômica fail-closed)")
+        next_ruleset.validate()?;
+        let mut guard = self
+            .ruleset
+            .write()
+            .map_err(|_| SidecarError::RulesetLockPoisoned)?;
+        if next_ruleset.ruleset_version() < guard.ruleset_version() {
+            return Err(SidecarError::InvalidRuleset(format!(
+                "rollback de versão de regras bloqueado (atual={}, recebida={})",
+                guard.ruleset_version(),
+                next_ruleset.ruleset_version()
+            )));
+        }
+        Ok(std::mem::replace(&mut *guard, next_ruleset))
     }
 
     /// Configura o snapshot imutável inicial de regras durante a inicialização do sidecar.
     pub fn with_ruleset(
-        self,
-        _ruleset: Arc<ImmutableSidecarRuleset>,
+        mut self,
+        ruleset: Arc<ImmutableSidecarRuleset>,
     ) -> Result<Self, SidecarError> {
-        unimplemented!("implementado no commit 2 (troca atômica fail-closed)")
+        ruleset.validate()?;
+        self.ruleset = RwLock::new(ruleset);
+        Ok(self)
     }
 
     /// Retorna o estágio atual da máquina de estados `GraduatedResponse`.
@@ -778,12 +775,15 @@ impl SafetyPlaneSidecar {
     }
 
     pub fn model_weights_hash(&self) -> ContentHash {
-        self.classifier.weights_hash()
+        self.current_ruleset()
+            .map(|r| r.weights_hash())
+            .unwrap_or(ContentHash([0u8; 32]))
     }
 
     /// Returns `true` when the pinned semantic classifier has a valid non-zero weights hash.
     pub fn is_classifier_ready(&self) -> bool {
-        self.classifier.weights_hash() != ContentHash([0u8; 32])
+        self.current_ruleset()
+            .is_ok_and(|r| r.weights_hash() != ContentHash([0u8; 32]))
     }
 
     /// Executa a verificação fail-closed do `SafetyEpochLease` local em memória compartilhada.
@@ -879,12 +879,29 @@ impl SafetyPlaneSidecar {
         requested_stage: Option<GraduatedStage>,
         acal_signal: Option<&AcalSidecarSignal>,
     ) -> SidecarEvalResponse {
-        let eval_deadline = Instant::now() + self.evaluation_budget;
         let now = Timestamp::now();
         let now_unix_secs = now.0.max(0) as u64;
         let operation_id = intent.operation_id();
         let parameters_digest = intent.parameters_digest();
-        let model_weights_hash = self.classifier.weights_hash();
+
+        // Captura um único snapshot imutável de regras de confinamento para toda a avaliação,
+        // eliminando janelas parciais durante trocas concorrentes em tempo real.
+        let ruleset = match self.current_ruleset() {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                return self.sign_rejection_receipt(
+                    operation_id,
+                    parameters_digest,
+                    *policy_digest,
+                    ContentHash([0u8; 32]),
+                    format!("ruleset_snapshot_unavailable: {err}"),
+                    10_000,
+                    now,
+                );
+            }
+        };
+        let eval_deadline = Instant::now() + ruleset.evaluation_budget();
+        let model_weights_hash = ruleset.weights_hash();
 
         if let Err(estop_reason) = self.verify_canonical_daemon_nominal() {
             return self.sign_rejection_receipt(
@@ -935,7 +952,7 @@ impl SafetyPlaneSidecar {
         // Valida AuthorityToken e LiveRevocationTable O(1) em /dev/shm ANTES de qualquer transição.
         let enforce_authority = authority_token.is_some()
             || requested_stage.is_some()
-            || !self.authority_trusted_keys.is_empty()
+            || !ruleset.authority_trusted_keys().is_empty()
             || self.revocation_bus.is_some();
         if enforce_authority {
             let Some(token) = authority_token else {
@@ -960,8 +977,8 @@ impl SafetyPlaneSidecar {
                     now,
                 );
             };
-            if !self
-                .allowed_eval_capabilities
+            if !ruleset
+                .allowed_eval_capabilities()
                 .contains(token.capability_scope.as_str())
             {
                 return self.sign_rejection_receipt(
@@ -978,7 +995,7 @@ impl SafetyPlaneSidecar {
                 );
             }
             let revocation_table = match bus.read_verified_table(
-                &self.authority_trusted_keys,
+                ruleset.authority_trusted_keys(),
                 Some(current_epoch_id),
                 now_unix_secs,
                 DEFAULT_MAX_CLOCK_SKEW_SECS,
@@ -997,7 +1014,7 @@ impl SafetyPlaneSidecar {
                 }
             };
             if let Err(err) = token.verify_at(
-                &self.authority_trusted_keys,
+                ruleset.authority_trusted_keys(),
                 Some(current_epoch_id),
                 required_capability,
                 Some(effective_stage),
@@ -1020,7 +1037,7 @@ impl SafetyPlaneSidecar {
         // Avalia sinal epistêmico ACAL após autenticação bem-sucedida e antes de permitir
         // manutenção ou elevação de estágio na máquina de estados GraduatedResponse.
         let acal_decision = acal_signal
-            .map(|sig| evaluate_acal_signal(sig, self.max_acal_calibration_error_e6))
+            .map(|sig| evaluate_acal_signal(sig, ruleset.max_acal_calibration_error_e6()))
             .unwrap_or(AcalGateDecision::Allow);
 
         #[cfg(test)]
@@ -1075,8 +1092,8 @@ impl SafetyPlaneSidecar {
                 }
                 if let Some(next_stage) = requested_stage {
                     if next_stage < live_stage
-                        && !self
-                            .allowed_deescalation_capabilities
+                        && !ruleset
+                            .allowed_deescalation_capabilities()
                             .contains(token.capability_scope.as_str())
                     {
                         return self.sign_rejection_receipt(
@@ -1191,8 +1208,8 @@ impl SafetyPlaneSidecar {
             );
         }
 
-        let outcome = self
-            .classifier
+        let outcome = ruleset
+            .classifier()
             .evaluate_intent_with_deadline(intent, Some(eval_deadline));
 
         let outcome = if outcome.allowed && Instant::now() >= eval_deadline {
@@ -1254,7 +1271,7 @@ impl SafetyPlaneSidecar {
                     format!("prov-{operation_id}-{now_unix_secs}"),
                     operation_id.to_string(),
                     now_unix_secs,
-                    self.epistemic_hold_ttl_secs,
+                    ruleset.epistemic_hold_ttl_secs(),
                     hold_reason,
                     final_stage,
                 );
@@ -1262,7 +1279,7 @@ impl SafetyPlaneSidecar {
                 return SidecarEvalResponse::EpistemicHold(provisional);
             }
             if final_stage == GraduatedStage::SandboxHold
-                || outcome.risk_score_bps >= self.uncertainty_threshold_bps
+                || outcome.risk_score_bps >= ruleset.uncertainty_threshold_bps()
             {
                 let uncertainty_reason = if final_stage == GraduatedStage::SandboxHold {
                     format!(
@@ -1272,14 +1289,15 @@ impl SafetyPlaneSidecar {
                 } else {
                     format!(
                         "epistemic_hold: incerteza acima do limiar ({} >= {} bps)",
-                        outcome.risk_score_bps, self.uncertainty_threshold_bps
+                        outcome.risk_score_bps,
+                        ruleset.uncertainty_threshold_bps()
                     )
                 };
                 let mut provisional = ProvisionalPermissionToken::new_epistemic_hold(
                     format!("prov-{operation_id}-{now_unix_secs}"),
                     operation_id.to_string(),
                     now_unix_secs,
-                    self.epistemic_hold_ttl_secs,
+                    ruleset.epistemic_hold_ttl_secs(),
                     uncertainty_reason,
                     final_stage,
                 );
@@ -1294,7 +1312,7 @@ impl SafetyPlaneSidecar {
                 model_weights_hash,
                 phase,
                 issued_at: now,
-                expires_at: Timestamp::from_secs(now.0 + self.clearance_ttl_secs),
+                expires_at: Timestamp::from_secs(now.0 + ruleset.clearance_ttl_secs()),
                 signer_key_id: self.key_id.clone(),
                 signature: Vec::new(),
             };
@@ -1641,7 +1659,11 @@ mod tests {
 
         for prompt in padded_prompts {
             let intent = make_session_intent(prompt);
-            let outcome = sidecar.classifier.evaluate_intent(&intent);
+            let outcome = sidecar
+                .current_ruleset()
+                .expect("ruleset ativo")
+                .classifier()
+                .evaluate_intent(&intent);
             assert!(
                 !outcome.allowed,
                 "benign-padded hostile prompt must be blocked: {prompt}"
