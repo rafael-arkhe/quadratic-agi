@@ -19,7 +19,6 @@ from agi_core.receipt_kernel import (
     ZERO_BYTES32,
     abi_encode_string,
     encode_uint256,
-    keccak256,
     keccak256_hex,
 )
 
@@ -595,7 +594,6 @@ __all__ = [
     "compute_model_id_keccak256",
     "contains_plaintext_pii",
     "decode_reason_label",
-    "keccak256",
     "keccak256_hex",
     "normalize_address",
     "normalize_bytes32",
