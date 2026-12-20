@@ -8,7 +8,11 @@ version = "0.2.0"
 description = "Núcleo canônico AGI-N1 (Estágios 0 a 3 e conformidade Marco M6) em layout src único"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = []
+# Contrato de empacotamento: `agi_core.copilot.propose` importa `agi_n1_stages.runtime_client`
+# obrigatoriamente; ambas as wheels são construídas e verificadas com hash-lock no mesmo release.
+dependencies = [
+    "agi-n1-stages>=0.1.0,<0.2.0",
+]
 
 [project.optional-dependencies]
 dev = [
