@@ -30,6 +30,9 @@ permissions:
 jobs:
   containment-secondary-oidc:
     name: Reusable Secondary Containment OIDC Conformance
+    # O workflow reutilizável declara escopos de escrita no job opcional containment-secondary-attest,
+    # validados pelo GitHub Actions no startup. Excluir eventos de PR preserva privilégio mínimo.
+    if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
     uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-secondary-containment-oidc.yml@2e60e086bb2e7820f6434f903aa715e4a665b647
     permissions:
       contents: read
