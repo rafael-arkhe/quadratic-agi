@@ -99,6 +99,7 @@ from .agi_n1_receipt_canon import (
     validate_evidence_not_observational_telemetry,
 )
 from .cli import (
+    ERROR_RECONCILIATION_REQUIRED,
     EXIT_CLI_USAGE,
     EXIT_OK,
     EXIT_RPC_ERROR,
@@ -109,8 +110,10 @@ from .cli import (
 from .client import (
     AutoReceiptVerificationResult,
     OfflineMmrVerificationResult,
+    ReceiptReconciliationRecord,
     ReceiptVerificationError,
     ReceiptVerificationResult,
+    ReconciliationState,
     Stage1VerificationResult,
     Stage3VerificationResult,
     extract_receipt_anchored_event,
@@ -188,6 +191,7 @@ __all__ = [
     "ERR_TCB_ISOLATION_VIOLATION",
     "ERR_TELEMETRY_AS_PROOF_REJECTED",
     "ERR_UNATTESTED_CONFIRMADO_REJECTED",
+    "ERROR_RECONCILIATION_REQUIRED",
     "EXIT_CLI_USAGE",
     "EXIT_OK",
     "EXIT_RPC_ERROR",
@@ -237,9 +241,11 @@ __all__ = [
     "OfflineMmrVerificationResult",
     "ReasonCodes",
     "ReceiptAnchoredEvent",
+    "ReceiptReconciliationRecord",
     "ReceiptV19Fields",
     "ReceiptVerificationError",
     "ReceiptVerificationResult",
+    "ReconciliationState",
     "ReplayDifferentialOracle",
     "ReplayOracleError",
     "ReplayOracleSuite",

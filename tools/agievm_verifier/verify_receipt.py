@@ -14,6 +14,7 @@ if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
 from agievm_verifier.cli import (  # noqa: E402
     ERROR_CLI_USAGE,
     ERROR_INVALID_RECEIPT_JSON,
+    ERROR_RECONCILIATION_REQUIRED,
     ERROR_RPC_PROTOCOL,
     ERROR_RPC_TRANSPORT,
     ERROR_VERIFICATION_MISMATCH,
@@ -25,6 +26,8 @@ from agievm_verifier.cli import (  # noqa: E402
     EXIT_VERIFICATION_FAILED,
     ErrorCodes,
     ExitCodes,
+    ReceiptReconciliationRecord,
+    ReconciliationState,
     VerificationError,
     VerifierErrorCode,
     main,
@@ -34,6 +37,7 @@ from agievm_verifier.cli import (  # noqa: E402
 __all__ = [
     "ERROR_CLI_USAGE",
     "ERROR_INVALID_RECEIPT_JSON",
+    "ERROR_RECONCILIATION_REQUIRED",
     "ERROR_RPC_PROTOCOL",
     "ERROR_RPC_TRANSPORT",
     "ERROR_VERIFICATION_MISMATCH",
@@ -45,6 +49,8 @@ __all__ = [
     "EXIT_VERIFICATION_FAILED",
     "ErrorCodes",
     "ExitCodes",
+    "ReceiptReconciliationRecord",
+    "ReconciliationState",
     "VerificationError",
     "VerifierErrorCode",
     "main",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 from .abi import (
@@ -38,6 +39,65 @@ from .replay_oracle import (
     verify_replay_answer,
 )
 from .rpc import JsonRpcClient
+
+
+class ReconciliationState(StrEnum):
+    """Estado estruturado do ciclo de reconciliação de um recibo AGIEVM."""
+
+    CONFIRMED = "CONFIRMED"
+    RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
+    RECONCILED = "RECONCILED"
+    TERMINAL_FAILURE = "TERMINAL_FAILURE"
+
+
+@dataclass(frozen=True)
+class ReceiptReconciliationRecord:
+    """Registro imutável de reconciliação idempotente de recibo AGIEVM."""
+
+    idempotency_key: str
+    tx_hash: str
+    mode: str
+    state: ReconciliationState
+    attempts: int = 1
+    error_code: str | None = None
+    detail: str | None = None
+    receipt_hash: str | None = None
+    gate_address: str | None = None
+    model_address: str | None = None
+    result: (
+        ReceiptVerificationResult | Stage3VerificationResult | AutoReceiptVerificationResult | None
+    ) = None
+
+    @property
+    def verified(self) -> bool:
+        """Retorna True somente quando o recibo foi confirmado ou reconciliado."""
+        return self.state in {
+            ReconciliationState.CONFIRMED,
+            ReconciliationState.RECONCILED,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o registro de reconciliação em dicionário compatível com JSON."""
+        payload: dict[str, Any] = {
+            "idempotency_key": self.idempotency_key,
+            "tx_hash": self.tx_hash,
+            "mode": self.mode,
+            "state": self.state.value,
+            "reconciliation_state": self.state.value,
+            "verified": self.verified,
+            "attempts": self.attempts,
+        }
+        if self.error_code is not None:
+            payload["error_code"] = self.error_code
+        if self.detail is not None:
+            payload["detail"] = self.detail
+        if self.receipt_hash is not None:
+            payload["receipt_hash"] = self.receipt_hash
+        if self.gate_address is not None:
+            payload["gate_address"] = self.gate_address
+        if self.model_address is not None:
+            payload["model_address"] = self.model_address
+        return payload
 
 
 class ReceiptVerificationError(ValueError):

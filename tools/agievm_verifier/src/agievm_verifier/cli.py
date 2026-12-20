@@ -27,7 +27,9 @@ from agievm_verifier.abi import (
     hex_to_bytes,
 )
 from agievm_verifier.client import (
+    ReceiptReconciliationRecord,
     ReceiptVerificationError,
+    ReconciliationState,
     verify_offline_mmr_bundle,
     verify_stage0_receipt,
     verify_stage1_receipts,
@@ -57,6 +59,7 @@ class VerifierErrorCode(StrEnum):
     INVALID_RECEIPT_JSON = "INVALID_RECEIPT_JSON"
     VERIFICATION_MISMATCH = "VERIFICATION_MISMATCH"
     RECEIPT_NOT_FOUND = "RECEIPT_NOT_FOUND"
+    RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
     TX_REVERTED = "TX_REVERTED"
     MMR_PROOF_INVALID = "MMR_PROOF_INVALID"
     REPLAY_TRANSCRIPT_MISMATCH = "REPLAY_TRANSCRIPT_MISMATCH"
@@ -71,6 +74,7 @@ class ErrorCodes:
     INVALID_RECEIPT_JSON: str = VerifierErrorCode.INVALID_RECEIPT_JSON.value
     VERIFICATION_MISMATCH: str = VerifierErrorCode.VERIFICATION_MISMATCH.value
     RECEIPT_NOT_FOUND: str = VerifierErrorCode.RECEIPT_NOT_FOUND.value
+    RECONCILIATION_REQUIRED: str = VerifierErrorCode.RECONCILIATION_REQUIRED.value
     TX_REVERTED: str = VerifierErrorCode.TX_REVERTED.value
     MMR_PROOF_INVALID: str = VerifierErrorCode.MMR_PROOF_INVALID.value
     REPLAY_TRANSCRIPT_MISMATCH: str = VerifierErrorCode.REPLAY_TRANSCRIPT_MISMATCH.value
@@ -88,6 +92,7 @@ EXIT_RPC_ERROR: int = ExitCodes.RPC_ERROR
 ERROR_CLI_USAGE: str = ErrorCodes.CLI_USAGE_ERROR
 ERROR_INVALID_RECEIPT_JSON: str = ErrorCodes.INVALID_RECEIPT_JSON
 ERROR_VERIFICATION_MISMATCH: str = ErrorCodes.VERIFICATION_MISMATCH
+ERROR_RECONCILIATION_REQUIRED: str = ErrorCodes.RECONCILIATION_REQUIRED
 ERROR_REPLAY_TRANSCRIPT_MISMATCH: str = ErrorCodes.REPLAY_TRANSCRIPT_MISMATCH
 ERROR_RPC_TRANSPORT: str = ErrorCodes.RPC_TRANSPORT_ERROR
 ERROR_RPC_PROTOCOL: str = ErrorCodes.RPC_PROTOCOL_ERROR
@@ -104,12 +109,18 @@ class VerificationError(RuntimeError):
         *,
         error_code: VerifierErrorCode | str = VerifierErrorCode.VERIFICATION_MISMATCH,
         exit_code: int = EXIT_VERIFICATION_FAILED,
+        reconciliation_state: ReconciliationState | None = None,
+        idempotency_key: str | None = None,
+        reconciliation_record: ReceiptReconciliationRecord | None = None,
     ) -> None:
         super().__init__(message)
         self.error_code: str = (
             error_code.value if isinstance(error_code, VerifierErrorCode) else str(error_code)
         )
         self.exit_code: int = int(exit_code)
+        self.reconciliation_state: ReconciliationState | None = reconciliation_state
+        self.idempotency_key: str | None = idempotency_key
+        self.reconciliation_record: ReceiptReconciliationRecord | None = reconciliation_record
 
 
 class _JsonArgumentParser(argparse.ArgumentParser):
