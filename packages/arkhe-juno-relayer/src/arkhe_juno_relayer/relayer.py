@@ -33,6 +33,7 @@ from .crypto import (
 from .errors import (
     REJECTED_HIGH_S_SIGNATURE,
     REJECTED_INVALID_INPUT,
+    REJECTED_INVALID_PREREG_COMMITMENT,
     REJECTED_INVALID_SIGNATURE,
     REJECTED_RPC_UNAVAILABLE,
     REJECTED_SPONSOR_EXHAUSTED,
@@ -66,6 +67,7 @@ from .transport import (
     JunoRelayerConfig,
     build_anchor_receipt_msg,
     build_axelar_gmp_execute_msg,
+    build_commit_prereg_msg,
     build_junod_execute_cmd,
     default_command_runner,
 )
@@ -618,6 +620,7 @@ class AnchorReceiptPayload:
             signature=self.signature,
             model_id=self.model_id,
             chat_seed=self.chat_seed,
+            functional_evidence=self.functional_evidence,
         )
 
 
@@ -753,6 +756,18 @@ class JunoAnchorRelayer:
             else payload
         )
         msg = effective_payload.to_execute_msg()
+        return self._execute_msg_with_retries(
+            msg,
+            action_desc=f"ancorar recibo {payload.receipt_hash} (source_chain={payload.source_chain})",
+        )
+
+    def _execute_msg_with_retries(
+        self,
+        msg: Mapping[str, Any],
+        *,
+        action_desc: str,
+    ) -> bool:
+        """Executa uma `ExecuteMsg` via `junod` em modo fail-closed (sem retry em rejeições terminais)."""
         cmd = build_junod_execute_cmd(self.config, msg)
         total_attempts = 1 + self.config.max_retries
         last_transient_detail = ""
@@ -767,20 +782,19 @@ class JunoAnchorRelayer:
                     self.last_rejection_code = rejection
                     self.last_error_detail = detail
                     self._logger.error(
-                        "%s: falha fechada ao ancorar recibo %s (source_chain=%s): %s",
+                        "%s: falha fechada ao %s: %s",
                         rejection,
-                        payload.receipt_hash,
-                        payload.source_chain,
+                        action_desc,
                         detail,
                     )
                     return False
 
                 last_transient_detail = detail
                 self._logger.warning(
-                    "Erro transitório na tentativa %d/%d ao ancorar recibo %s: %s",
+                    "Erro transitório na tentativa %d/%d ao %s: %s",
                     attempt,
                     total_attempts,
-                    payload.receipt_hash,
+                    action_desc,
                     detail,
                 )
             else:
@@ -792,9 +806,8 @@ class JunoAnchorRelayer:
                         if isinstance(tx_hash, str) and tx_hash.strip():
                             self.last_tx_hash = tx_hash.strip()
                     self._logger.info(
-                        "Recibo %s ancorado com sucesso na Juno (source_chain=%s, tentativa=%d/%d).",
-                        payload.receipt_hash,
-                        payload.source_chain,
+                        "Operação concluída com sucesso na Juno ao %s (tentativa=%d/%d).",
+                        action_desc,
                         attempt,
                         total_attempts,
                     )
@@ -804,20 +817,19 @@ class JunoAnchorRelayer:
                     self.last_rejection_code = outcome
                     self.last_error_detail = detail
                     self._logger.error(
-                        "%s: falha fechada ao ancorar recibo %s (source_chain=%s): %s",
+                        "%s: falha fechada ao %s: %s",
                         outcome,
-                        payload.receipt_hash,
-                        payload.source_chain,
+                        action_desc,
                         detail,
                     )
                     return False
 
                 last_transient_detail = detail
                 self._logger.warning(
-                    "Falha transitória na tentativa %d/%d ao ancorar recibo %s: %s",
+                    "Falha transitória na tentativa %d/%d ao %s: %s",
                     attempt,
                     total_attempts,
-                    payload.receipt_hash,
+                    action_desc,
                     detail,
                 )
 
@@ -830,11 +842,10 @@ class JunoAnchorRelayer:
             last_transient_detail or f"tentativas esgotadas ({total_attempts}/{total_attempts})"
         )
         self._logger.error(
-            "Tentativas esgotadas (%d/%d) ao ancorar recibo %s (source_chain=%s).",
+            "Tentativas esgotadas (%d/%d) ao %s.",
             total_attempts,
             total_attempts,
-            payload.receipt_hash,
-            payload.source_chain,
+            action_desc,
         )
         return False
 
@@ -892,7 +903,36 @@ class JunoAnchorRelayer:
         seed_count: int,
     ) -> bool:
         """Submete `ExecuteMsg::CommitPrereg` ao `ReceiptAnchor` em modo fail-closed."""
-        raise NotImplementedError("commit_prereg será implementado no commit de implementação.")
+        self.last_rejection_code = None
+        self.last_error_detail = ""
+        self.last_tx_hash = None
+
+        try:
+            msg = build_commit_prereg_msg(
+                prereg_id=prereg_id,
+                protocol_hash=protocol_hash,
+                seed_count=seed_count,
+            )
+        except ValueError as exc:
+            detail = str(exc)
+            self.last_rejection_code = (
+                REJECTED_INVALID_INPUT
+                if "não pode ser vazio" in detail
+                else REJECTED_INVALID_PREREG_COMMITMENT
+            )
+            self.last_error_detail = detail
+            self._logger.error(
+                "%s: falha fechada antes do broadcast ao comprometer pré-registro %r: %s",
+                self.last_rejection_code,
+                prereg_id,
+                detail,
+            )
+            return False
+
+        return self._execute_msg_with_retries(
+            msg,
+            action_desc=f"comprometer pré-registro {prereg_id.strip()}",
+        )
 
     @staticmethod
     def _evaluate_result(result: CommandResult) -> tuple[str, str]:
