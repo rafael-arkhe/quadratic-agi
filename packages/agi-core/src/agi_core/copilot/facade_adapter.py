@@ -26,8 +26,15 @@ from agi_core.copilot.schemas import (
     OnChainReceipt,
     SafetyDecision,
     decode_reason_label,
+)
+from agi_core.receipt_kernel import (
+    abi_encode_string,
+    encode_bool,
+    encode_bytes,
+    encode_bytes32,
+    encode_bytes32_array,
+    encode_uint256,
     keccak256_hex,
-    normalize_bytes32,
 )
 
 ADAPTER_DEPRECATION_STAGE = "agi-n1-facade-compat-v1"
@@ -37,13 +44,6 @@ ADAPTER_REMOVAL_DEADLINE = "2027-03-31"
 DEFAULT_DECREE_13135_POLICY_DOMAIN = keccak256_hex(
     b"LGPD_13709_2018::DECRETO_13135_2026::HUMAN_OVERSIGHT_REQUIRED"
 )
-
-LEGACY_CONTRACT_MAP: dict[str, str] = {
-    "AgiN1ActionGate": "AgiN1GateFacade",
-    "AgiN1SafetyPlane": "SafetyPlane",
-    "AgiN1Stage3SafetyPlane": "SafetyPlane",
-    "ModelVersionRegistry": "ModelRegistry",
-}
 
 LEGACY_CONSUMERS: tuple[str, ...] = (
     "packages/agi-n1-stages/src/agi_n1_stages/orchestrator/core.py",
@@ -61,8 +61,8 @@ _LEGACY_CONSUMER_MARKERS: tuple[str, ...] = (
 
 
 @dataclass(frozen=True)
-class FacadeProposal:
-    """Representação tipada da struct `AgiN1GateFacade.Proposal`."""
+class _ProposalPayload:
+    """Representação interna tipada da struct `AgiN1GateFacade.Proposal`."""
 
     proposal_hash: str
     model_id: str
@@ -93,35 +93,6 @@ class FacadeComplianceContext:
     lgpd_anonymization_opinion: bool
 
 
-def _pad32(data: bytes) -> bytes:
-    rem = len(data) % 32
-    return data if rem == 0 else data + (b"\x00" * (32 - rem))
-
-
-def _enc_uint(value: int) -> bytes:
-    return int(value).to_bytes(32, "big")
-
-
-def _enc_bool(value: bool) -> bytes:
-    return _enc_uint(1 if value else 0)
-
-
-def _enc_bytes32(hex_value: str) -> bytes:
-    return bytes.fromhex(normalize_bytes32(hex_value)[2:])
-
-
-def _enc_bytes(data: bytes) -> bytes:
-    return _enc_uint(len(data)) + _pad32(data)
-
-
-def _enc_string(text: str) -> bytes:
-    return _enc_bytes(text.encode("utf-8"))
-
-
-def _enc_bytes32_array(values: tuple[str, ...]) -> bytes:
-    return _enc_uint(len(values)) + b"".join(_enc_bytes32(v) for v in values)
-
-
 def _encode_abi_tuple(fields: list[tuple[bool, bytes]]) -> bytes:
     """Codifica tupla ABI Solidity suportando campos estáticos de 1 ou mais palavras (structs estáticas)."""
     head_size = sum(32 if is_dynamic else len(encoded) for is_dynamic, encoded in fields)
@@ -130,7 +101,7 @@ def _encode_abi_tuple(fields: list[tuple[bool, bytes]]) -> bytes:
     tail_offset = head_size
     for is_dynamic, encoded in fields:
         if is_dynamic:
-            head_parts.append(_enc_uint(tail_offset))
+            head_parts.append(encode_uint256(tail_offset))
             tail_parts.append(encoded)
             tail_offset += len(encoded)
         else:
@@ -169,40 +140,13 @@ def _read_dynamic_bytes(buf: bytes, offset: int) -> bytes:
     return buf[start:end]
 
 
-def emit_adapter_deprecation_warning(
-    legacy_symbol: str,
-    canonical_symbol: str,
-    *,
-    stacklevel: int = 3,
-) -> None:
-    """Emite `DeprecationWarning` explícito com prazo de remoção do adaptador."""
-    warnings.warn(
-        (
-            f"Adaptador temporário ({ADAPTER_DEPRECATION_STAGE}): '{legacy_symbol}' está "
-            f"depreciado em favor de '{canonical_symbol}' e será removido na release "
-            f"{ADAPTER_SUNSET_RELEASE} (prazo máximo: {ADAPTER_REMOVAL_DEADLINE})."
-        ),
-        DeprecationWarning,
-        stacklevel=stacklevel,
-    )
-
-
-def resolve_legacy_contract_name(contract_name: str) -> str:
-    """Resolve um nome de contrato legado para seu nome canônico em `arkhe-chain`."""
-    if contract_name in LEGACY_CONTRACT_MAP:
-        canonical = LEGACY_CONTRACT_MAP[contract_name]
-        emit_adapter_deprecation_warning(contract_name, canonical)
-        return canonical
-    return contract_name
-
-
 def compute_signer_key(signature_scheme: str, pubkey_bytes: bytes) -> str:
     """Calcula `keccak256(abi.encode(signatureScheme, pubkey))` conforme `AgiN1GateFacade`."""
     return keccak256_hex(
         _encode_abi_tuple(
             [
-                (False, _enc_bytes32(signature_scheme)),
-                (True, _enc_bytes(pubkey_bytes)),
+                (False, encode_bytes32(signature_scheme)),
+                (True, encode_bytes(pubkey_bytes)),
             ]
         )
     )
@@ -213,22 +157,8 @@ def compute_model_id(model_name: str, model_version: str) -> str:
     return keccak256_hex(
         _encode_abi_tuple(
             [
-                (True, _enc_string(model_name)),
-                (True, _enc_string(model_version)),
-            ]
-        )
-    )
-
-
-def compute_proposal_hash(proposal: N1Proposal) -> str:
-    """Deriva determinísticamente `proposalHash` a partir dos campos de `N1Proposal`."""
-    return keccak256_hex(
-        _encode_abi_tuple(
-            [
-                (False, _enc_bytes32(proposal.context_hash)),
-                (False, _enc_bytes32(keccak256_hex(proposal.payload))),
-                (False, _enc_bytes32(proposal.action_type_hash)),
-                (True, _enc_string(proposal.proposal_id)),
+                (True, abi_encode_string(model_name)),
+                (True, abi_encode_string(model_version)),
             ]
         )
     )
@@ -241,42 +171,59 @@ def translate_n1_proposal_to_facade(
     policy_id: str,
     policy_version: str,
     emit_warning: bool = True,
-) -> tuple[FacadeProposal, FacadeComplianceContext]:
-    """Traduz `N1Proposal` legada para `(FacadeProposal, FacadeComplianceContext)`."""
+) -> tuple[_ProposalPayload, FacadeComplianceContext]:
+    """Traduz `N1Proposal` legada para `(_ProposalPayload, FacadeComplianceContext)`."""
     if emit_warning:
-        emit_adapter_deprecation_warning(
-            "ActionGateCopilotClient.submit_proposal(N1Proposal)",
-            "AgiN1GateFacade.evaluateProposalWithCompliance(Proposal,ComplianceContext,bytes)",
+        warnings.warn(
+            (
+                f"Adaptador temporário ({ADAPTER_DEPRECATION_STAGE}): "
+                "'ActionGateCopilotClient.submit_proposal(N1Proposal)' está "
+                "depreciado em favor de "
+                "'AgiN1GateFacade.evaluateProposalWithCompliance(Proposal,ComplianceContext,bytes)' "
+                f"e será removido na release {ADAPTER_SUNSET_RELEASE} "
+                f"(prazo máximo: {ADAPTER_REMOVAL_DEADLINE})."
+            ),
+            DeprecationWarning,
+            stacklevel=2,
         )
     if nonce < 1:
         raise ValueError(f"nonce deve ser >= 1 para AgiN1GateFacade, obtido {nonce}")
 
     model_id = proposal.model_id or compute_model_id(proposal.model_name, proposal.model_version)
-    proposal_hash = proposal.proposal_hash or compute_proposal_hash(proposal)
+    proposal_hash = proposal.proposal_hash or keccak256_hex(
+        _encode_abi_tuple(
+            [
+                (False, encode_bytes32(proposal.context_hash)),
+                (False, encode_bytes32(keccak256_hex(proposal.payload))),
+                (False, encode_bytes32(proposal.action_type_hash)),
+                (True, abi_encode_string(proposal.proposal_id)),
+            ]
+        )
+    )
     pubkey_bytes = bytes.fromhex(proposal.pubkey[2:])
 
     pii_commitment = keccak256_hex(
         _encode_abi_tuple(
             [
-                (True, _enc_string("AGI_N1_SANITIZED_PII_COMMITMENT")),
-                (False, _enc_bytes32(proposal.context_hash)),
-                (False, _enc_bool(proposal.pii_exposed)),
-                (False, _enc_bytes32(proposal.consent_scope)),
+                (True, abi_encode_string("AGI_N1_SANITIZED_PII_COMMITMENT")),
+                (False, encode_bytes32(proposal.context_hash)),
+                (False, encode_bool(proposal.pii_exposed)),
+                (False, encode_bytes32(proposal.consent_scope)),
             ]
         )
     )
     regulatory_trail_hash = keccak256_hex(
         _encode_abi_tuple(
             [
-                (False, _enc_bytes32(DEFAULT_DECREE_13135_POLICY_DOMAIN)),
-                (False, _enc_bytes32(policy_id)),
-                (True, _enc_string(policy_version)),
-                (False, _enc_bytes32(proposal.consent_scope)),
+                (False, encode_bytes32(DEFAULT_DECREE_13135_POLICY_DOMAIN)),
+                (False, encode_bytes32(policy_id)),
+                (True, abi_encode_string(policy_version)),
+                (False, encode_bytes32(proposal.consent_scope)),
             ]
         )
     )
 
-    facade_proposal = FacadeProposal(
+    facade_proposal = _ProposalPayload(
         proposal_hash=proposal_hash,
         model_id=model_id,
         model_name=proposal.model_name,
@@ -304,78 +251,73 @@ def translate_n1_proposal_to_facade(
     return facade_proposal, compliance
 
 
-def encode_facade_proposal_tuple(proposal: FacadeProposal) -> bytes:
+def _encode_proposal_struct(proposal: _ProposalPayload) -> bytes:
     """Codifica a struct `AgiN1GateFacade.Proposal` (14 campos) em ABI Solidity."""
     return _encode_abi_tuple(
         [
-            (False, _enc_bytes32(proposal.proposal_hash)),
-            (False, _enc_bytes32(proposal.model_id)),
-            (True, _enc_string(proposal.model_name)),
-            (True, _enc_string(proposal.model_version)),
-            (False, _enc_bytes32(proposal.context_hash)),
-            (True, _enc_bytes(proposal.payload)),
-            (False, _enc_bytes32(proposal.action_type)),
-            (False, _enc_uint(proposal.risk_score)),
-            (False, _enc_bool(proposal.is_write_action)),
-            (True, _enc_bytes32_array(proposal.evidence_refs)),
-            (False, _enc_uint(proposal.evidence_coverage)),
-            (True, _enc_bytes(proposal.pubkey)),
-            (False, _enc_bytes32(proposal.signature_scheme)),
-            (False, _enc_uint(proposal.nonce)),
+            (False, encode_bytes32(proposal.proposal_hash)),
+            (False, encode_bytes32(proposal.model_id)),
+            (True, abi_encode_string(proposal.model_name)),
+            (True, abi_encode_string(proposal.model_version)),
+            (False, encode_bytes32(proposal.context_hash)),
+            (True, encode_bytes(proposal.payload)),
+            (False, encode_bytes32(proposal.action_type)),
+            (False, encode_uint256(proposal.risk_score)),
+            (False, encode_bool(proposal.is_write_action)),
+            (True, encode_bytes32_array(proposal.evidence_refs)),
+            (False, encode_uint256(proposal.evidence_coverage)),
+            (True, encode_bytes(proposal.pubkey)),
+            (False, encode_bytes32(proposal.signature_scheme)),
+            (False, encode_uint256(proposal.nonce)),
         ]
     )
 
 
-def encode_facade_compliance_tuple(compliance: FacadeComplianceContext) -> bytes:
+def _encode_compliance_struct(compliance: FacadeComplianceContext) -> bytes:
     """Codifica a struct estática `AgiN1GateFacade.ComplianceContext` (7 campos, 224 bytes)."""
     return _encode_abi_tuple(
         [
-            (False, _enc_bytes32(compliance.consent_scope)),
-            (False, _enc_bytes32(compliance.pii_commitment)),
-            (False, _enc_bytes32(compliance.regulatory_trail_hash)),
-            (False, _enc_bool(compliance.pii_exposed)),
-            (False, _enc_bool(compliance.pii_sanitized)),
-            (False, _enc_bool(compliance.decree13135_human_oversight)),
-            (False, _enc_bool(compliance.lgpd_anonymization_opinion)),
+            (False, encode_bytes32(compliance.consent_scope)),
+            (False, encode_bytes32(compliance.pii_commitment)),
+            (False, encode_bytes32(compliance.regulatory_trail_hash)),
+            (False, encode_bool(compliance.pii_exposed)),
+            (False, encode_bool(compliance.pii_sanitized)),
+            (False, encode_bool(compliance.decree13135_human_oversight)),
+            (False, encode_bool(compliance.lgpd_anonymization_opinion)),
         ]
     )
 
 
-def encode_facade_last_nonce_calldata(signer_key: str, selector: bytes) -> str:
-    """Codifica calldata de `lastNonce(bytes32)`."""
-    return "0x" + (selector + _enc_bytes32(signer_key)).hex()
-
-
 def encode_facade_compute_signing_digest_calldata(
-    proposal: FacadeProposal,
+    proposal: _ProposalPayload,
     selector: bytes,
     compliance: FacadeComplianceContext | None = None,
 ) -> str:
     """Codifica calldata de `computeSigningDigest(Proposal,ComplianceContext)` (ou legado de 1 argumento)."""
-    fields: list[tuple[bool, bytes]] = [(True, encode_facade_proposal_tuple(proposal))]
+    fields: list[tuple[bool, bytes]] = [(True, _encode_proposal_struct(proposal))]
     if compliance is not None:
-        fields.append((False, encode_facade_compliance_tuple(compliance)))
+        fields.append((False, _encode_compliance_struct(compliance)))
     body = _encode_abi_tuple(fields)
     return "0x" + (selector + body).hex()
 
 
 def encode_facade_evaluate_proposal_calldata(
-    proposal: FacadeProposal,
+    proposal: _ProposalPayload,
     signature: bytes,
     selector: bytes,
 ) -> str:
     """Codifica calldata de `evaluateProposal(Proposal,bytes)`."""
     body = _encode_abi_tuple(
         [
-            (True, encode_facade_proposal_tuple(proposal)),
-            (True, _enc_bytes(signature)),
+            (True, _encode_proposal_struct(proposal)),
+            (True, encode_bytes(signature)),
         ]
     )
     return "0x" + (selector + body).hex()
 
 
 def encode_facade_evaluate_with_compliance_calldata(
-    proposal: FacadeProposal,
+    proposal: _ProposalPayload,
     compliance: FacadeComplianceContext,
     signature: bytes,
     selector: bytes,
@@ -383,9 +325,9 @@ def encode_facade_evaluate_with_compliance_calldata(
     """Codifica calldata de `evaluateProposalWithCompliance(Proposal,ComplianceContext,bytes)`."""
     body = _encode_abi_tuple(
         [
-            (True, encode_facade_proposal_tuple(proposal)),
-            (False, encode_facade_compliance_tuple(compliance)),
-            (True, _enc_bytes(signature)),
+            (True, _encode_proposal_struct(proposal)),
+            (False, _encode_compliance_struct(compliance)),
+            (True, encode_bytes(signature)),
         ]
     )
     return "0x" + (selector + body).hex()
@@ -561,3 +503,17 @@ def check_adapter_sunset_gate(
         f"Adaptador dentro da janela de migração até {ADAPTER_REMOVAL_DEADLINE} "
         f"(consumidores pendentes: {', '.join(remaining_legacy)}).",
     )
+
+
+__all__ = [
+    "ADAPTER_REMOVAL_DEADLINE",
+    "LEGACY_CONSUMERS",
+    "FacadeComplianceContext",
+    "translate_n1_proposal_to_facade",
+    "encode_facade_compute_signing_digest_calldata",
+    "encode_facade_evaluate_proposal_calldata",
+    "encode_facade_evaluate_with_compliance_calldata",
+    "decode_facade_decision",
+    "facade_decision_to_onchain_receipt",
+    "check_adapter_sunset_gate",
+]
