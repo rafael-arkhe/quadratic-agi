@@ -116,8 +116,11 @@ from .client import (
     ReconciliationState,
     Stage1VerificationResult,
     Stage3VerificationResult,
+    compute_reconciliation_idempotency_key,
     extract_receipt_anchored_event,
     extract_stage3_event,
+    is_rpc_timeout_error,
+    reconcile_tx_receipt,
     verify_offline_mmr_bundle,
     verify_stage0_receipt,
     verify_stage1_receipts,
@@ -157,7 +160,13 @@ from .replay_oracle import (
     verify_canonical_replay_vector,
     verify_replay_answer,
 )
-from .rpc import RPC_URL_ENV_VARS, JsonRpcClient, JsonRpcError, resolve_rpc_url
+from .rpc import (
+    RPC_URL_ENV_VARS,
+    JsonRpcClient,
+    JsonRpcError,
+    is_timeout_exception,
+    resolve_rpc_url,
+)
 
 try:
     from .signing import (
@@ -265,6 +274,7 @@ __all__ = [
     "compute_message_hash_local",
     "compute_receipt_hash",
     "compute_receipt_hash_v2",
+    "compute_reconciliation_idempotency_key",
     "compute_replay_transcript_hash",
     "compute_skill_bound_receipt_hash",
     "compute_typed_receipt_hash",
@@ -306,12 +316,15 @@ __all__ = [
     "hash_mmr_leaf",
     "hash_mmr_node",
     "hex_to_bytes",
+    "is_rpc_timeout_error",
+    "is_timeout_exception",
     "keccak256",
     "load_abi_manifest",
     "load_canonical_replay_suite",
     "load_contract_abi",
     "make_high_s_malleable",
     "normalize_low_s",
+    "reconcile_tx_receipt",
     "resolve_rpc_url",
     "selector_from_abi",
     "sign_digest_low_s",

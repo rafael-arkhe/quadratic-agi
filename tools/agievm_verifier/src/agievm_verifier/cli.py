@@ -30,6 +30,8 @@ from agievm_verifier.client import (
     ReceiptReconciliationRecord,
     ReceiptVerificationError,
     ReconciliationState,
+    compute_reconciliation_idempotency_key,
+    is_rpc_timeout_error,
     verify_offline_mmr_bundle,
     verify_stage0_receipt,
     verify_stage1_receipts,
@@ -144,16 +146,50 @@ def _extract_mode_from_argv(argv: Sequence[str] | None) -> str:
     return "stage0"
 
 
-def _classify_rpc_error(exc: JsonRpcError) -> VerificationError:
-    is_transport = exc.is_transport or isinstance(
-        exc.__cause__, (urllib.error.URLError, TimeoutError, OSError)
-    )
+def _classify_rpc_error(
+    exc: JsonRpcError,
+    *,
+    mode: str = "stage0",
+    tx_hash: str | None = None,
+    idempotency_key: str | None = None,
+    gate_address: str | None = None,
+) -> VerificationError:
+    if is_rpc_timeout_error(exc):
+        record = (
+            ReceiptReconciliationRecord(
+                idempotency_key=idempotency_key,
+                tx_hash=tx_hash or "",
+                mode=mode,
+                state=ReconciliationState.RECONCILIATION_REQUIRED,
+                error_code=VerifierErrorCode.RECONCILIATION_REQUIRED.value,
+                detail=str(exc),
+                gate_address=gate_address.lower() if gate_address else None,
+            )
+            if idempotency_key is not None
+            else None
+        )
+        return VerificationError(
+            str(exc),
+            error_code=VerifierErrorCode.RECONCILIATION_REQUIRED,
+            exit_code=EXIT_RPC_ERROR,
+            reconciliation_state=ReconciliationState.RECONCILIATION_REQUIRED,
+            idempotency_key=idempotency_key,
+            reconciliation_record=record,
+        )
+
+    is_transport = exc.is_transport or isinstance(exc.__cause__, (urllib.error.URLError, OSError))
     error_code = (
         VerifierErrorCode.RPC_TRANSPORT_ERROR
         if is_transport
         else VerifierErrorCode.RPC_PROTOCOL_ERROR
     )
-    return VerificationError(str(exc), error_code=error_code, exit_code=EXIT_RPC_ERROR)
+    return VerificationError(
+        str(exc),
+        error_code=error_code,
+        exit_code=EXIT_RPC_ERROR,
+        reconciliation_state=ReconciliationState.TERMINAL_FAILURE,
+        idempotency_key=idempotency_key,
+    )
 
 
 def _classify_receipt_error(exc: ReceiptVerificationError) -> VerificationError:
@@ -214,6 +250,14 @@ def verify_receipt(
             exit_code=EXIT_CLI_USAGE,
         ) from exc
 
+    idempotency_key = compute_reconciliation_idempotency_key(
+        mode="stage0",
+        tx_hash=tx_hash,
+        prompt=prompt,
+        gate_address=gate_address,
+        nonce=nonce,
+    )
+
     try:
         res = verify_stage0_receipt(
             rpc_client,
@@ -231,7 +275,13 @@ def verify_receipt(
     except ReceiptVerificationError as exc:
         raise _classify_receipt_error(exc) from exc
     except JsonRpcError as exc:
-        raise _classify_rpc_error(exc) from exc
+        raise _classify_rpc_error(
+            exc,
+            mode="stage0",
+            tx_hash=tx_hash,
+            idempotency_key=idempotency_key,
+            gate_address=gate_address,
+        ) from exc
     except ValueError as exc:
         raise VerificationError(
             str(exc),
@@ -244,6 +294,8 @@ def verify_receipt(
         "command": "verify",
         "verified": True,
         "mode": "stage0",
+        "reconciliation_state": ReconciliationState.CONFIRMED.value,
+        "idempotency_key": idempotency_key,
         "tx_hash": res.tx_hash,
         "block": block or "latest",
         "gate_address": res.gate_address,
@@ -360,6 +412,11 @@ def _run_stage1(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
         )
     rpc_client = JsonRpcClient(rpc_url, timeout=args.timeout)
     prompt_bytes = _load_optional_prompt(args, receipt_data)
+    idempotency_key = compute_reconciliation_idempotency_key(
+        mode="stage1",
+        anchor_address=str(anchor_address),
+        prompt=prompt_bytes,
+    )
     try:
         res = verify_stage1_receipts(
             rpc_client,
@@ -374,7 +431,11 @@ def _run_stage1(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
     except ReceiptVerificationError as exc:
         raise _classify_receipt_error(exc) from exc
     except JsonRpcError as exc:
-        raise _classify_rpc_error(exc) from exc
+        raise _classify_rpc_error(
+            exc,
+            mode="stage1",
+            idempotency_key=idempotency_key,
+        ) from exc
     except ValueError as exc:
         raise VerificationError(
             str(exc),
@@ -387,6 +448,8 @@ def _run_stage1(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
         "command": "verify",
         "verified": True,
         "mode": "stage1",
+        "reconciliation_state": ReconciliationState.CONFIRMED.value,
+        "idempotency_key": idempotency_key,
         "anchor_address": res.anchor_address,
         "receipt_count": len(res.receipts),
         "latest_sequence": res.receipts[-1].sequence,
@@ -421,16 +484,25 @@ def _run_stage3(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
         )
     prompt_bytes = _load_prompt(args, receipt_data)
     nonce = args.nonce if args.nonce is not None else receipt_data.get("nonce")
+    resolved_gate = args.gate_address or receipt_data.get("gate_address")
+    resolved_nonce = int(nonce) if nonce is not None else None
+    idempotency_key = compute_reconciliation_idempotency_key(
+        mode="stage3",
+        tx_hash=str(tx_hash),
+        prompt=prompt_bytes,
+        gate_address=resolved_gate,
+        nonce=resolved_nonce,
+    )
     rpc_client = JsonRpcClient(rpc_url, timeout=args.timeout)
     try:
         res = verify_stage3_receipt(
             rpc_client,
             tx_hash=str(tx_hash),
             prompt=prompt_bytes,
-            gate_address=args.gate_address or receipt_data.get("gate_address"),
+            gate_address=resolved_gate,
             model_registry_address=args.model_registry or receipt_data.get("model_registry"),
             model_address=args.model_address or receipt_data.get("model_address"),
-            nonce=int(nonce) if nonce is not None else None,
+            nonce=resolved_nonce,
             skill_id=args.skill_id or receipt_data.get("skill_id"),
             skill_hash=args.skill_hash or receipt_data.get("skill_hash"),
             expected_chat_seed=receipt_data.get("chat_seed")
@@ -453,7 +525,13 @@ def _run_stage3(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
     except ReceiptVerificationError as exc:
         raise _classify_receipt_error(exc) from exc
     except JsonRpcError as exc:
-        raise _classify_rpc_error(exc) from exc
+        raise _classify_rpc_error(
+            exc,
+            mode="stage3",
+            tx_hash=str(tx_hash),
+            idempotency_key=idempotency_key,
+            gate_address=resolved_gate,
+        ) from exc
     except ValueError as exc:
         raise VerificationError(
             str(exc),
@@ -466,6 +544,8 @@ def _run_stage3(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
         "command": "verify",
         "verified": True,
         "mode": "stage3",
+        "reconciliation_state": ReconciliationState.CONFIRMED.value,
+        "idempotency_key": idempotency_key,
         "variant": res.variant,
         "tx_hash": res.tx_hash,
         "gate_address": res.gate_address,
@@ -724,18 +804,20 @@ _build_parser = build_parser
 
 
 def _emit_error(mode: str, exc: VerificationError) -> int:
+    payload: dict[str, Any] = {
+        "ok": False,
+        "command": "verify",
+        "verified": False,
+        "mode": mode,
+        "error_code": exc.error_code,
+        "error": str(exc),
+    }
+    if exc.reconciliation_state is not None:
+        payload["reconciliation_state"] = exc.reconciliation_state.value
+    if exc.idempotency_key is not None:
+        payload["idempotency_key"] = exc.idempotency_key
     print(
-        json.dumps(
-            {
-                "ok": False,
-                "command": "verify",
-                "verified": False,
-                "mode": mode,
-                "error_code": exc.error_code,
-                "error": str(exc),
-            },
-            ensure_ascii=False,
-        ),
+        json.dumps(payload, ensure_ascii=False),
         file=sys.stderr,
     )
     return exc.exit_code
