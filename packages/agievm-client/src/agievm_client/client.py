@@ -9,6 +9,7 @@ from typing import Any, Protocol
 from eth_abi import decode as abi_decode
 from web3 import Web3
 from web3.contract import Contract
+from web3.types import TxParams
 
 from agievm_client.abis import load_abi
 from agievm_client.constants import (
@@ -748,7 +749,7 @@ class SeamS7Client:
             )
         )
 
-    def encode_register_authority_token(
+    def encode_register_authority_token_with_envelope(
         self,
         *,
         proposal_hash: bytes,
@@ -757,11 +758,12 @@ class SeamS7Client:
         signer_key: bytes,
         commit_certificate_digest: bytes,
         expires_at: int,
+        envelope: OperationalEnvelope,
     ) -> str:
-        """Codifica calldata para `SeamS7AuthorityVerifier.registerAuthorityToken(...)`."""
+        """Codifica calldata para `SeamS7AuthorityVerifier.registerAuthorityTokenWithEnvelope(...)`."""
         return str(
             self.contract.encode_abi(
-                "registerAuthorityToken",
+                "registerAuthorityTokenWithEnvelope",
                 args=[
                     proposal_hash,
                     model_id,
@@ -769,6 +771,53 @@ class SeamS7Client:
                     signer_key,
                     commit_certificate_digest,
                     expires_at,
+                    envelope.as_contract_tuple(),
+                ],
+            )
+        )
+
+    def encode_verify_seam_s7_with_envelope(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        message_hash: bytes,
+        signer_key: bytes,
+        context: OperationalContext,
+    ) -> str:
+        """Codifica calldata para `SeamS7AuthorityVerifier.verifySeamS7WithEnvelope(...)`."""
+        return str(
+            self.contract.encode_abi(
+                "verifySeamS7WithEnvelope",
+                args=[
+                    proposal_hash,
+                    model_id,
+                    message_hash,
+                    signer_key,
+                    context.as_contract_tuple(),
+                ],
+            )
+        )
+
+    def encode_enforce_seam_s7_with_envelope(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        message_hash: bytes,
+        signer_key: bytes,
+        context: OperationalContext,
+    ) -> str:
+        """Codifica calldata para `SeamS7AuthorityVerifier.enforceSeamS7WithEnvelope(...)`."""
+        return str(
+            self.contract.encode_abi(
+                "enforceSeamS7WithEnvelope",
+                args=[
+                    proposal_hash,
+                    model_id,
+                    message_hash,
+                    signer_key,
+                    context.as_contract_tuple(),
                 ],
             )
         )
@@ -834,6 +883,115 @@ class SeamS7Client:
         reason_bytes = bytes(reason_code)
         return SeamS7Verification(
             approved=bool(approved),
+            reason_code=reason_bytes,
+            seam_digest=bytes(seam_digest),
+            reason_name=decode_reason_code(reason_bytes),
+        )
+
+    @staticmethod
+    def decode_seam_s7_envelope_verification(raw: bytes | str) -> SeamS7EnvelopeVerification:
+        """Decodifica retorno ABI `(bool approved, uint8 verdict, bytes32 reasonCode, bytes32 seamDigest)`."""
+        data = _from_hex(raw)
+        approved, verdict_raw, reason_code, seam_digest = abi_decode(
+            ["bool", "uint8", "bytes32", "bytes32"],
+            data,
+        )
+        return SeamS7EnvelopeVerification(
+            approved=bool(approved),
+            verdict=EnvelopeVerdict(int(verdict_raw)),
+            reason_code=bytes(reason_code),
+            seam_digest=bytes(seam_digest),
+        )
+
+    def verify_seam_s7_with_envelope(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        message_hash: bytes,
+        signer_key: bytes,
+        context: OperationalContext,
+        raise_on_rpc_error: bool = False,
+    ) -> SeamS7EnvelopeVerification:
+        """Invoca `SeamS7AuthorityVerifier.verifySeamS7WithEnvelope` em modo fail-closed."""
+        try:
+            approved, verdict_raw, reason_code, seam_digest = (
+                self.contract.functions.verifySeamS7WithEnvelope(
+                    proposal_hash,
+                    model_id,
+                    message_hash,
+                    signer_key,
+                    context.as_contract_tuple(),
+                ).call()
+            )
+        except Exception as exc:
+            classified = classify_rpc_exception(
+                exc,
+                method="SeamS7AuthorityVerifier.verifySeamS7WithEnvelope",
+            )
+            if raise_on_rpc_error:
+                raise classified from exc
+            return SeamS7EnvelopeVerification(
+                approved=False,
+                verdict=EnvelopeVerdict.REVOKE,
+                reason_code=ReasonCodes.REJECTED_SEAM_S7_FAILED,
+                reason_name=decode_reason_code(ReasonCodes.REJECTED_SEAM_S7_FAILED),
+                error_code=classified.error_code,
+                error_detail=classified.detail,
+            )
+        reason_bytes = bytes(reason_code)
+        return SeamS7EnvelopeVerification(
+            approved=bool(approved),
+            verdict=EnvelopeVerdict(int(verdict_raw)),
+            reason_code=reason_bytes,
+            seam_digest=bytes(seam_digest),
+            reason_name=decode_reason_code(reason_bytes),
+        )
+
+    def enforce_seam_s7_with_envelope(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        message_hash: bytes,
+        signer_key: bytes,
+        context: OperationalContext,
+        sender: str | None = None,
+        raise_on_rpc_error: bool = False,
+    ) -> SeamS7EnvelopeVerification:
+        """Invoca `SeamS7AuthorityVerifier.enforceSeamS7WithEnvelope` em modo fail-closed."""
+        tx_params: TxParams = {}
+        if sender is not None:
+            tx_params["from"] = Web3.to_checksum_address(sender)
+        try:
+            approved, verdict_raw, reason_code, seam_digest = (
+                self.contract.functions.enforceSeamS7WithEnvelope(
+                    proposal_hash,
+                    model_id,
+                    message_hash,
+                    signer_key,
+                    context.as_contract_tuple(),
+                ).call(tx_params)
+            )
+        except Exception as exc:
+            classified = classify_rpc_exception(
+                exc,
+                method="SeamS7AuthorityVerifier.enforceSeamS7WithEnvelope",
+            )
+            if raise_on_rpc_error:
+                raise classified from exc
+            return SeamS7EnvelopeVerification(
+                approved=False,
+                verdict=EnvelopeVerdict.REVOKE,
+                reason_code=ReasonCodes.REJECTED_SEAM_S7_FAILED,
+                reason_name=decode_reason_code(ReasonCodes.REJECTED_SEAM_S7_FAILED),
+                error_code=classified.error_code,
+                error_detail=classified.detail,
+            )
+        reason_bytes = bytes(reason_code)
+        return SeamS7EnvelopeVerification(
+            approved=bool(approved),
+            verdict=EnvelopeVerdict(int(verdict_raw)),
             reason_code=reason_bytes,
             seam_digest=bytes(seam_digest),
             reason_name=decode_reason_code(reason_bytes),
