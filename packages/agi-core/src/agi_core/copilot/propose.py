@@ -17,13 +17,14 @@ import time
 import urllib.parse
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 try:
     from agi_n1_stages.runtime_client import (
         HttpRuntimeClient,
-        RuntimeClientError,
-        RuntimeHandoffPort,
+    )
+    from agi_n1_stages.runtime_client import (
+        RuntimeClientError as _StagesRuntimeClientError,
     )
 except ModuleNotFoundError:
     _sibling_stages_src = Path(__file__).resolve().parents[4] / "agi-n1-stages" / "src"
@@ -31,8 +32,9 @@ except ModuleNotFoundError:
         sys.path.insert(0, str(_sibling_stages_src))
     from agi_n1_stages.runtime_client import (
         HttpRuntimeClient,
-        RuntimeClientError,
-        RuntimeHandoffPort,
+    )
+    from agi_n1_stages.runtime_client import (
+        RuntimeClientError as _StagesRuntimeClientError,
     )
 
 from agi_core.copilot.facade_adapter import (
@@ -85,6 +87,32 @@ DEFAULT_ABI_PATH = DEFAULT_ABI_DIR / "AgiN1GateFacade.json"
 DEFAULT_MANIFEST_PATH = DEFAULT_ABI_DIR / "manifest.json"
 DEFAULT_ABI_MANIFEST_PATH = DEFAULT_MANIFEST_PATH
 EXPECTED_ABI_SCHEMA_VERSION = "agi-n1-abi-v1"
+
+
+class RuntimeClientError(RuntimeError):
+    """Erro fail-closed em chamadas delegadas de transporte RPC do copiloto."""
+
+    def __init__(self, message: str, *, quarantined: bool = False) -> None:
+        super().__init__(message)
+        self.quarantined = quarantined
+
+
+@runtime_checkable
+class RuntimeHandoffPort(Protocol):
+    """Porta mínima fail-closed para submissão JSON-RPC do copiloto N1."""
+
+    def submit_copilot_rpc(
+        self,
+        method: str,
+        params: list[Any],
+        *,
+        actor: str | None = None,
+        path: str = "",
+        timeout_secs: float | None = None,
+    ) -> Any:
+        """Executa chamada JSON-RPC 2.0 do copiloto com token delegado HMAC-SHA256 e timeout fail-closed."""
+        ...
+
 
 # Parâmetros da curva secp256k1 (Ethereum ECDSA).
 _SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
@@ -657,7 +685,7 @@ def _resolve_copilot_delegation_key(
                 b"arkhe-runtime-copilot-local-v1:" + private_key.encode("utf-8")
             ).digest()
         return os.urandom(32)
-    raise RuntimeClientError(
+    raise _StagesRuntimeClientError(
         "FAIL_CLOSED: ARKHE_RUNTIME_DELEGATION_KEY ou delegation_key obrigatório para RPC não-loopback."
     )
 
