@@ -533,7 +533,10 @@ def _abi_encode_fields(fields: Sequence[tuple[bool, bytes]]) -> bytes:
     return b"".join(head) + b"".join(tail)
 
 
-def _read_word(buf: bytes, idx: int) -> bytes:
+def read_abi_word(buf: bytes, idx: int) -> bytes:
+    """Lê a palavra ABI de 32 bytes no índice `idx` em modo fail-closed."""
+    if idx < 0:
+        raise ValueError(f"Índice de palavra ABI inválido (negativo): {idx}")
     start = idx * 32
     end = start + 32
     if end > len(buf):
@@ -541,16 +544,19 @@ def _read_word(buf: bytes, idx: int) -> bytes:
     return buf[start:end]
 
 
-def _read_uint(buf: bytes, idx: int) -> int:
-    return int.from_bytes(_read_word(buf, idx), "big")
+def read_abi_uint(buf: bytes, idx: int) -> int:
+    """Lê um inteiro sem sinal ABI (`uint256`, big-endian) na palavra `idx` em modo fail-closed."""
+    return int.from_bytes(read_abi_word(buf, idx), "big")
 
 
-def _read_bytes32(buf: bytes, idx: int) -> str:
-    return "0x" + _read_word(buf, idx).hex()
+def read_abi_bytes32(buf: bytes, idx: int) -> str:
+    """Lê uma palavra ABI `bytes32` como string hexadecimal `0x...` em modo fail-closed."""
+    return "0x" + read_abi_word(buf, idx).hex()
 
 
-def _read_dynamic_bytes(buf: bytes, offset: int) -> bytes:
-    if offset + 32 > len(buf):
+def read_abi_dynamic_bytes(buf: bytes, offset: int) -> bytes:
+    """Lê um campo ABI dinâmico (`bytes`/`string`) a partir de `offset` em modo fail-closed."""
+    if offset < 0 or offset + 32 > len(buf):
         raise ValueError("Log ABI truncado no cabeçalho dinâmico")
     length = int.from_bytes(buf[offset : offset + 32], "big")
     start = offset + 32
@@ -558,6 +564,12 @@ def _read_dynamic_bytes(buf: bytes, offset: int) -> bytes:
     if end > len(buf):
         raise ValueError("Log ABI truncado no corpo dinâmico")
     return buf[start:end]
+
+
+_read_word = read_abi_word
+_read_uint = read_abi_uint
+_read_bytes32 = read_abi_bytes32
+_read_dynamic_bytes = read_abi_dynamic_bytes
 
 
 def _normalize_decision_code_bytes32(value: str) -> str:
@@ -1124,6 +1136,10 @@ __all__ = [
     "parse_effect_ledger_transition_json",
     "parse_effect_state",
     "private_key_to_address",
+    "read_abi_bytes32",
+    "read_abi_dynamic_bytes",
+    "read_abi_uint",
+    "read_abi_word",
     "rederive_receipt_hash",
     "serialize_effect_ledger_transition_json",
     "sign_digest_secp256k1",
