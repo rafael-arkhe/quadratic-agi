@@ -1,8 +1,9 @@
 """Protocolos de transporte e construtores de mensagens CosmWasm para `ReceiptAnchor` na Juno.
 
-Alinhado com `contracts/cosmwasm/receipt-anchor/src/msg.rs:L54-L79`:
+Alinhado com `contracts/cosmwasm/receipt-anchor/src/msg.rs`:
 - `ExecuteMsg::AnchorReceipt` (transporte direto patrocinado via `x/feepay`)
 - `ExecuteMsg::ExecuteAxelarGmp` (transporte preparado para ponte Axelar GMP)
+- `ExecuteMsg::CommitPrereg` (compromisso imutável pré-registrado de protocolo ACAL)
 """
 
 from __future__ import annotations
@@ -133,6 +134,39 @@ class JunoRelayerConfig:
             raise ValueError("timeout_seconds deve ser > 0.")
 
 
+@dataclass(frozen=True)
+class FunctionalEvidencePayload:
+    """Referência estruturada de evidência funcional ACAL e disciplina epistêmica `τ`.
+
+    Alinhada com `FunctionalEvidenceRef` em `contracts/cosmwasm/receipt-anchor/src/state.rs`.
+    """
+
+    evidence_digest: str
+    provenance: str
+    tau_label: str
+    prereg_id: str
+
+    def to_dict(self) -> dict[str, str]:
+        """Serializa a referência no formato JSON esperado por `ReceiptAnchor`."""
+        return {
+            "evidence_digest": self.evidence_digest,
+            "provenance": self.provenance,
+            "tau_label": self.tau_label,
+            "prereg_id": self.prereg_id,
+        }
+
+
+def build_commit_prereg_msg(
+    prereg_id: str,
+    protocol_hash: str,
+    seed_count: int,
+) -> dict[str, dict[str, Any]]:
+    """Monta `ExecuteMsg::CommitPrereg` compatível com `receipt-anchor/src/msg.rs`."""
+    raise NotImplementedError(
+        "build_commit_prereg_msg será implementado no commit de implementação."
+    )
+
+
 def build_anchor_receipt_msg(
     *,
     source_chain: str,
@@ -142,6 +176,7 @@ def build_anchor_receipt_msg(
     signature: str | bytes,
     model_id: str | None = None,
     chat_seed: str | None = None,
+    functional_evidence: FunctionalEvidencePayload | Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Monta `ExecuteMsg::AnchorReceipt` compatível com `receipt-anchor/src/msg.rs:L58-L70`."""
     if not isinstance(source_chain, str) or not source_chain.strip():
@@ -184,6 +219,7 @@ def build_axelar_gmp_execute_msg(
     signature: str | bytes,
     model_id: str | None = None,
     chat_seed: str | None = None,
+    functional_evidence: FunctionalEvidencePayload | Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Monta `ExecuteMsg::ExecuteAxelarGmp` compatível com `receipt-anchor/src/msg.rs:L75-L79`."""
     if not isinstance(source_chain, str) or not source_chain.strip():
@@ -314,6 +350,7 @@ class JunoReceiptAnchorClient:
         signature: bytes | str,
         model_id: str | None = None,
         chat_seed: str | None = None,
+        functional_evidence: FunctionalEvidencePayload | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Monta o payload JSON de `ExecuteMsg::AnchorReceipt` compatível com o contrato CosmWasm."""
         return build_anchor_receipt_msg(
@@ -324,6 +361,7 @@ class JunoReceiptAnchorClient:
             signature=signature,
             model_id=model_id,
             chat_seed=chat_seed,
+            functional_evidence=functional_evidence,
         )
 
     def submit_execute_msg(self, msg: dict[str, Any]) -> str:
@@ -348,6 +386,7 @@ class JunoReceiptAnchorClient:
         signature: bytes | str,
         model_id: str | None = None,
         chat_seed: str | None = None,
+        functional_evidence: FunctionalEvidencePayload | Mapping[str, Any] | None = None,
     ) -> str:
         """Submete `AnchorReceipt` diretamente à Juno (patrocinado via `x/feepay` com `--fees 0ujuno`)."""
         msg = self.build_anchor_receipt_msg(
@@ -358,6 +397,7 @@ class JunoReceiptAnchorClient:
             signature=signature,
             model_id=model_id,
             chat_seed=chat_seed,
+            functional_evidence=functional_evidence,
         )
         return self.submit_execute_msg(msg)
 

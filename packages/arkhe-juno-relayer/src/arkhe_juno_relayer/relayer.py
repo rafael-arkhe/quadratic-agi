@@ -59,6 +59,7 @@ from .transport import (
     DEFAULT_TIMEOUT_SECONDS,
     CommandResult,
     CommandRunner,
+    FunctionalEvidencePayload,
     JunoAxelarTransport,
     JunoReceiptAnchorClient,
     JunoReceiptTransport,
@@ -589,6 +590,7 @@ class AnchorReceiptPayload:
     signature: str
     model_id: str | None = None
     chat_seed: str | None = None
+    functional_evidence: FunctionalEvidencePayload | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.source_chain, str) or not self.source_chain.strip():
@@ -844,6 +846,9 @@ class JunoAnchorRelayer:
         timestamp: int,
         emitter_address: str | None = None,
         signature: str | None = None,
+        model_id: str | None = None,
+        chat_seed: str | None = None,
+        functional_evidence: FunctionalEvidencePayload | None = None,
     ) -> bool:
         """Valida campos obrigatórios e submete `anchor_receipt` ao `ReceiptAnchor`."""
         self.last_rejection_code = None
@@ -874,8 +879,20 @@ class JunoAnchorRelayer:
             timestamp=timestamp,
             emitter_address=emitter_address,
             signature=signature,
+            model_id=model_id,
+            chat_seed=chat_seed,
+            functional_evidence=functional_evidence,
         )
         return self.submit_receipt(payload)
+
+    def commit_prereg(
+        self,
+        prereg_id: str,
+        protocol_hash: str,
+        seed_count: int,
+    ) -> bool:
+        """Submete `ExecuteMsg::CommitPrereg` ao `ReceiptAnchor` em modo fail-closed."""
+        raise NotImplementedError("commit_prereg será implementado no commit de implementação.")
 
     @staticmethod
     def _evaluate_result(result: CommandResult) -> tuple[str, str]:
@@ -918,6 +935,9 @@ def anchor_receipt(
     timestamp: int,
     emitter_address: str | None = None,
     signature: str | None = None,
+    model_id: str | None = None,
+    chat_seed: str | None = None,
+    functional_evidence: FunctionalEvidencePayload | None = None,
     chain_id: str = DEFAULT_CHAIN_ID,
     node: str = DEFAULT_NODE,
     junod_bin: str = DEFAULT_JUNOD_BIN,
@@ -953,6 +973,9 @@ def anchor_receipt(
         timestamp=timestamp,
         emitter_address=emitter_address,
         signature=signature,
+        model_id=model_id,
+        chat_seed=chat_seed,
+        functional_evidence=functional_evidence,
     )
 
 
