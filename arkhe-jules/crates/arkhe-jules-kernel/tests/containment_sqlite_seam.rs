@@ -916,6 +916,129 @@ fn containment_gate_sqlite_evidence_store_survives_restart_for_reconciliation() 
 }
 
 #[test]
+fn content_addressed_evidence_store_avoids_full_table_rescan_on_hot_reads_and_appends() {
+    let evidence_guard = TempSqliteGuard::new("evidence-incremental-hotpath");
+    let store = ContentAddressedEvidenceStore::open(evidence_guard.path()).unwrap();
+    assert_eq!(
+        store.full_scan_count(),
+        1,
+        "abertura inicial deve executar exatamente uma varredura completa"
+    );
+
+    const TOTAL_RECORDS: usize = 64;
+    let mut keys = Vec::with_capacity(TOTAL_RECORDS);
+    let mut receipts = Vec::with_capacity(TOTAL_RECORDS);
+    for idx in 0..TOTAL_RECORDS {
+        let key = ContentHash::hash(format!("hotpath-evidence-key-{idx}").as_bytes());
+        let payload = format!("{{\"seq_hint\":{idx},\"kind\":\"hotpath-evidence\"}}").into_bytes();
+        let receipt = store.put_raw(key, &payload).unwrap();
+        keys.push(key);
+        receipts.push((receipt, payload));
+    }
+    assert_eq!(
+        store.full_scan_count(),
+        1,
+        "put_raw em caminho quente não deve reexecutar verify_chain_and_build_mmr"
+    );
+
+    // Leituras quentes devem retornar os bytes íntegros sem varredura completa.
+    for (idx, key) in keys.iter().enumerate() {
+        let fetched = store.get_raw(key).unwrap().expect("evidence must exist");
+        assert_eq!(fetched, receipts[idx].1);
+    }
+    assert_eq!(
+        store.full_scan_count(),
+        1,
+        "get_raw em caminho quente não deve reexecutar verify_chain_and_build_mmr"
+    );
+
+    // Provas de inclusão devem resolver leaf_index em O(1) e prova em O(log N) sem full scan.
+    let latest_root = receipts.last().unwrap().0.mmr_root;
+    for &idx in &[0usize, TOTAL_RECORDS / 2, TOTAL_RECORDS - 1] {
+        let (leaf, proof, root) = store
+            .generate_inclusion_proof(&keys[idx])
+            .unwrap()
+            .expect("inclusion proof must exist");
+        assert_eq!(leaf, receipts[idx].0.chain_hash);
+        assert_eq!(root, latest_root);
+        assert_eq!(proof.leaf_index, idx as u64);
+        assert_eq!(proof.total_leaves, TOTAL_RECORDS as u64);
+    }
+    assert_eq!(
+        store.full_scan_count(),
+        1,
+        "generate_inclusion_proof não deve reexecutar verify_chain_and_build_mmr"
+    );
+
+    // Adultera diretamente no SQLite apenas o registro frio #0 (sem tocar os demais).
+    {
+        let raw_conn = rusqlite::Connection::open(evidence_guard.path()).unwrap();
+        raw_conn
+            .execute_batch("DROP TRIGGER evidence_records_no_update;")
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE evidence_records SET payload = ?1 WHERE lookup_key = ?2",
+                rusqlite::params![b"tampered-cold-row-0".as_slice(), keys[0].to_hex()],
+            )
+            .unwrap();
+    }
+
+    // 1) Leitura pontual do registro adulterado falha fechado em O(1) pelo content_hash.
+    assert!(matches!(
+        store.get_raw(&keys[0]),
+        Err(EvidenceStoreError::IntegrityViolation { .. })
+    ));
+
+    // 2) Leitura, append e prova em registros íntegros NÃO varrem o registro frio #0.
+    //    Se a otimização incremental for removida, todas estas operações falhariam ao varrer #0.
+    let intact_idx = TOTAL_RECORDS - 1;
+    assert_eq!(
+        store.get_raw(&keys[intact_idx]).unwrap().as_deref(),
+        Some(receipts[intact_idx].1.as_slice())
+    );
+    let extra_key = ContentHash::hash(b"hotpath-evidence-key-extra");
+    let extra_receipt = store
+        .put_raw(
+            extra_key,
+            b"{\"kind\":\"hotpath-append-after-cold-tamper\"}",
+        )
+        .unwrap();
+    assert_eq!(
+        extra_receipt.prev_chain_hash,
+        receipts[intact_idx].0.chain_hash
+    );
+    let (extra_leaf, extra_proof, extra_root) = store
+        .generate_inclusion_proof(&extra_key)
+        .unwrap()
+        .expect("inclusion proof for newly appended key must exist");
+    assert_eq!(extra_leaf, extra_receipt.chain_hash);
+    assert_eq!(extra_root, extra_receipt.mmr_root);
+    assert_eq!(extra_proof.leaf_index, TOTAL_RECORDS as u64);
+    assert_eq!(extra_proof.total_leaves, (TOTAL_RECORDS + 1) as u64);
+    assert_eq!(
+        store.full_scan_count(),
+        1,
+        "operações quentes após adulteração fria não devem disparar varredura completa"
+    );
+
+    // 3) Auditoria explícita (`verify_integrity`) e reabertura (`open`) continuam fail-closed.
+    assert!(matches!(
+        store.verify_integrity(),
+        Err(EvidenceStoreError::IntegrityViolation { .. })
+    ));
+    assert_eq!(
+        store.full_scan_count(),
+        2,
+        "verify_integrity deve executar varredura completa O(N)"
+    );
+    assert!(matches!(
+        ContentAddressedEvidenceStore::open(evidence_guard.path()),
+        Err(EvidenceStoreError::IntegrityViolation { .. })
+    ));
+}
+
+#[test]
 fn content_addressed_evidence_store_decouples_hot_paths_from_full_payload_scan() {
     let evidence_guard = TempSqliteGuard::new("evidence-hot-path-decouple");
     let store = ContentAddressedEvidenceStore::open(evidence_guard.path()).unwrap();
@@ -961,7 +1084,7 @@ fn content_addressed_evidence_store_decouples_hot_paths_from_full_payload_scan()
         Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r1.seq
     ));
 
-    // 2. `put_raw` usa metadados leves (`seq, lookup_key, chain_hash`) sem re-hashar payloads
+    // 2. `put_raw` usa o estado incremental validado sem re-hashar payloads
     //    históricos; reinserção idempotente e conflito permanecem íntegros.
     let r3 = store.put_raw(key_appended, payload_appended).unwrap();
     assert_eq!(r3.prev_chain_hash, r2.chain_hash);
@@ -971,7 +1094,7 @@ fn content_addressed_evidence_store_decouples_hot_paths_from_full_payload_scan()
         Err(EvidenceStoreError::ContentConflict { .. })
     ));
 
-    // 3. `generate_inclusion_proof` reconstrói o MMR via metadados leves em passagem única.
+    // 3. `generate_inclusion_proof` gera prova MMR em O(log N) via estado incremental.
     let (leaf, _proof, root) = store
         .generate_inclusion_proof(&key_appended)
         .unwrap()

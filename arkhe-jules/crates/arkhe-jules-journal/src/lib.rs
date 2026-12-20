@@ -4,8 +4,8 @@ pub mod state_machine;
 
 pub use evidence_store::{
     compute_evidence_chain_hash, compute_evidence_content_hash, ContentAddressedEvidenceStore,
-    EvidenceChainHead, EvidenceReceipt, EvidenceStoreError, EvidenceVerificationPolicy,
-    EVIDENCE_CHAIN_DOMAIN, EVIDENCE_CONTENT_DOMAIN,
+    EvidenceChainHead, EvidenceReceipt, EvidenceStoreError, EvidenceVerificationMode,
+    EvidenceVerificationPolicy, EVIDENCE_CHAIN_DOMAIN, EVIDENCE_CONTENT_DOMAIN,
 };
 pub use sqlite::{
     compute_chained_event_hash, compute_journal_schema_digest, ChainedJournalEvent,

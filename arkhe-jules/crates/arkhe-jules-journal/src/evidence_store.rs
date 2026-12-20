@@ -2,7 +2,9 @@ use arkhe_jules_core::ContentHash;
 use arkhe_jules_wormgraph::{InclusionProof, Mmr};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use thiserror::Error;
 
@@ -55,6 +57,18 @@ pub struct EvidenceChainHead {
     pub mmr_root: ContentHash,
 }
 
+/// Modo de verificação de integridade aplicado às operações do `ContentAddressedEvidenceStore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceVerificationMode {
+    /// Varredura completa O(N) com recálculo de `content_hash`, encadeamento `chain_hash` e
+    /// reconstrução integral do `Mmr`. Aplicada na inicialização (`open`) e em `verify_integrity`.
+    FullChainScan,
+    /// Caminho quente O(1)/O(log N) sustentado pelo estado incremental validado em memória
+    /// sob o mesmo lock da conexão SQLite, combinado com verificação pontual fail-closed do
+    /// `content_hash` lido em `get_raw`.
+    IncrementalValidated,
+}
+
 /// Política de verificação aplicada às operações de leitura, escrita e auditoria
 /// do [`ContentAddressedEvidenceStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,16 +81,129 @@ pub enum EvidenceVerificationPolicy {
     /// verifica `content_hash` e `chain_hash` apenas da linha consultada, sem varrer
     /// nem re-hashar os demais blobs `payload` da tabela.
     PointLookupContentHash,
-    /// Reconstrução leve de metadados (`put_raw` e `generate_inclusion_proof`):
-    /// consulta apenas `(seq, lookup_key, chain_hash)` ordenados por `seq ASC`,
-    /// sem carregar nem re-hashar blobs `payload` de todas as linhas.
+    /// Caminho quente sem recarregar nem re-hashar blobs `payload` históricos
+    /// (`put_raw` e `generate_inclusion_proof`), sustentado pelo estado incremental validado
+    /// em memória (`EvidenceVerificationMode::IncrementalValidated`).
     LightweightMetadataMmr,
 }
 
-struct LightweightMmrIndex {
+/// Entrada indexada em O(1) para um registro validado no `EvidenceIncrementalState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IndexedEvidenceLeaf {
+    pub(crate) leaf_index: usize,
+    pub(crate) content_hash: ContentHash,
+    pub(crate) chain_hash: ContentHash,
+}
+
+/// Resultado de um append incremental preparado sobre `EvidenceIncrementalState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StagedEvidenceAppend {
+    pub(crate) prev_chain_hash: ContentHash,
+    pub(crate) chain_hash: ContentHash,
+    pub(crate) mmr_root: ContentHash,
+}
+
+/// Estado incremental validado do `ContentAddressedEvidenceStore`, mantido sob o mesmo
+/// `Mutex` da conexão SQLite (`LockedEvidenceStore`).
+///
+/// # Invariantes de rollback seguro em caso de falha SQLite
+///
+/// 1. O estado incremental é mantido como `Option<EvidenceIncrementalState>` dentro do lock.
+/// 2. Antes de mutar `mmr`, `head` ou `leaf_index_by_key` em `put_raw`, o chamador DEVE
+///    retirar o estado do lock com `Option::take()` (operação O(1), sem clonar o `Mmr`).
+/// 3. O estado mutado só é restaurado (`locked.state = Some(state)`) DEPOIS que `INSERT` e
+///    `tx.commit()?` concluem com sucesso no SQLite.
+/// 4. Se qualquer operação SQLite falhar (ou retornar erro antes do `commit`), a transação
+///    SQLite sofre rollback automático ao ser descartada e `locked.state` permanece `None`,
+///    impedindo qualquer divergência silenciosa entre a memória e o banco.
+/// 5. A operação seguinte ao erro detecta `locked.state.is_none()` e reconstrói o estado
+///    incremental de forma fail-closed via `verify_chain_and_build_mmr`.
+#[derive(Debug)]
+pub(crate) struct EvidenceIncrementalState {
     head: EvidenceChainHead,
     mmr: Mmr,
-    target_leaf: Option<(usize, ContentHash)>,
+    leaf_index_by_key: HashMap<ContentHash, IndexedEvidenceLeaf>,
+}
+
+impl EvidenceIncrementalState {
+    pub(crate) fn from_verified_parts(
+        head: EvidenceChainHead,
+        mmr: Mmr,
+        leaf_index_by_key: HashMap<ContentHash, IndexedEvidenceLeaf>,
+    ) -> Self {
+        Self {
+            head,
+            mmr,
+            leaf_index_by_key,
+        }
+    }
+
+    pub(crate) fn head(&self) -> &EvidenceChainHead {
+        &self.head
+    }
+
+    pub(crate) fn mmr(&self) -> &Mmr {
+        &self.mmr
+    }
+
+    pub(crate) fn lookup_leaf(&self, lookup_key: &ContentHash) -> Option<IndexedEvidenceLeaf> {
+        self.leaf_index_by_key.get(lookup_key).copied()
+    }
+
+    /// Aplica um novo registro ao estado incremental já retirado do lock (`Option::take()`).
+    ///
+    /// Só pode ser restaurado no `LockedEvidenceStore` após `tx.commit()?` no SQLite.
+    pub(crate) fn apply_append(
+        &mut self,
+        lookup_key: ContentHash,
+        content_hash: ContentHash,
+    ) -> StagedEvidenceAppend {
+        let prev_chain_hash = self.head.chain_hash;
+        let chain_hash = compute_evidence_chain_hash(&prev_chain_hash, &lookup_key, &content_hash);
+        let leaf_index = self.head.count;
+        let mmr_root = self.mmr.append(chain_hash);
+        self.head = EvidenceChainHead {
+            count: leaf_index + 1,
+            chain_hash,
+            mmr_root,
+        };
+        self.leaf_index_by_key.insert(
+            lookup_key,
+            IndexedEvidenceLeaf {
+                leaf_index,
+                content_hash,
+                chain_hash,
+            },
+        );
+        StagedEvidenceAppend {
+            prev_chain_hash,
+            chain_hash,
+            mmr_root,
+        }
+    }
+}
+
+/// Conexão SQLite e estado incremental validado protegidos pelo mesmo `Mutex`.
+pub(crate) struct LockedEvidenceStore {
+    pub(crate) conn: Connection,
+    pub(crate) state: Option<EvidenceIncrementalState>,
+}
+
+impl LockedEvidenceStore {
+    pub(crate) fn new(conn: Connection, state: EvidenceIncrementalState) -> Self {
+        Self {
+            conn,
+            state: Some(state),
+        }
+    }
+
+    pub(crate) fn invalidate_state(&mut self) {
+        self.state = None;
+    }
+
+    pub(crate) fn record_full_scan_counter(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Computes the domain-separated content hash over canonical evidence bytes.
@@ -118,7 +245,8 @@ fn parse_hash(hex_str: &str, column: &'static str) -> Result<ContentHash, Eviden
 /// hash chaining and `arkhe-jules-wormgraph` MMR root anchoring.
 pub struct ContentAddressedEvidenceStore {
     path: PathBuf,
-    conn: Mutex<Connection>,
+    inner: Mutex<LockedEvidenceStore>,
+    full_scan_count: AtomicU64,
 }
 
 impl ContentAddressedEvidenceStore {
@@ -169,37 +297,55 @@ impl ContentAddressedEvidenceStore {
             ",
         )?;
 
-        let store = Self {
+        let full_scan_count = AtomicU64::new(0);
+        let state = Self::verify_chain_and_build_mmr(&conn, &full_scan_count)?;
+        Ok(Self {
             path,
-            conn: Mutex::new(conn),
-        };
-        store.verify_integrity()?;
-        Ok(store)
+            inner: Mutex::new(LockedEvidenceStore::new(conn, state)),
+            full_scan_count,
+        })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    /// Retorna o modo de verificação ativo no caminho quente deste repositório de evidências.
+    pub fn verification_mode(&self) -> EvidenceVerificationMode {
+        EvidenceVerificationMode::IncrementalValidated
+    }
+
+    /// Retorna o total de varreduras completas O(N) (`verify_chain_and_build_mmr`) executadas
+    /// desde a abertura desta instância (esperado: 1 na abertura + chamadas explícitas a
+    /// `verify_integrity` ou recuperação após falha SQLite).
+    pub fn full_scan_count(&self) -> u64 {
+        self.full_scan_count.load(Ordering::Relaxed)
+    }
+
     /// Retorna o modo numérico `PRAGMA synchronous` configurado na conexão SQLite
     /// (`0` = OFF, `1` = NORMAL, `2` = FULL, `3` = EXTRA).
     pub fn synchronous_mode(&self) -> Result<i64, EvidenceStoreError> {
-        let conn = self
-            .conn
+        let locked = self
+            .inner
             .lock()
             .map_err(|_| EvidenceStoreError::LockPoisoned)?;
-        let mode: i64 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        let mode: i64 = locked
+            .conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))?;
         Ok(mode)
     }
 
     /// Recomputes and verifies content hashes, hash-chain links, and `arkhe-jules-wormgraph::Mmr`
     /// roots across all persisted records. Fails closed on any mismatch.
     pub fn verify_integrity(&self) -> Result<EvidenceChainHead, EvidenceStoreError> {
-        let conn = self
-            .conn
+        let mut locked = self
+            .inner
             .lock()
             .map_err(|_| EvidenceStoreError::LockPoisoned)?;
-        let (head, _) = Self::verify_chain_and_build_mmr(&conn)?;
+        locked.invalidate_state();
+        let state = Self::verify_chain_and_build_mmr(&locked.conn, &self.full_scan_count)?;
+        let head = state.head().clone();
+        locked.state = Some(state);
         Ok(head)
     }
 
@@ -218,12 +364,19 @@ impl ContentAddressedEvidenceStore {
     ) -> Result<EvidenceReceipt, EvidenceStoreError> {
         let content_hash = compute_evidence_content_hash(payload);
         let lookup_key_hex = lookup_key.to_hex();
-        let mut conn = self
-            .conn
+        let mut locked = self
+            .inner
             .lock()
             .map_err(|_| EvidenceStoreError::LockPoisoned)?;
+        let LockedEvidenceStore { conn, state } = &mut *locked;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        if state.is_none() {
+            *state = Some(Self::verify_chain_and_build_mmr(
+                &tx,
+                &self.full_scan_count,
+            )?);
+        }
         if let Some((seq, stored_content_hex, prev_hex, chain_hex, mmr_hex)) = tx
             .query_row(
                 "SELECT seq, content_hash, prev_chain_hash, chain_hash, mmr_root \
@@ -261,11 +414,13 @@ impl ContentAddressedEvidenceStore {
             return Ok(receipt);
         }
 
-        let LightweightMmrIndex { head, mut mmr, .. } = Self::rebuild_mmr_from_metadata(&tx, None)?;
-
-        let prev_chain_hash = head.chain_hash;
-        let chain_hash = compute_evidence_chain_hash(&prev_chain_hash, &lookup_key, &content_hash);
-        let mmr_root = mmr.append(chain_hash);
+        // Retira o estado incremental antes de mutar o MMR em O(1): se o INSERT ou commit
+        // falhar no SQLite, `*state` permanece `None` e a próxima operação reconstrói a partir
+        // do banco de forma fail-closed.
+        let mut incremental = state
+            .take()
+            .expect("incremental state initialized before append");
+        let staged = incremental.apply_append(lookup_key, content_hash);
         let recorded_at = Utc::now().timestamp();
 
         tx.execute(
@@ -275,37 +430,45 @@ impl ContentAddressedEvidenceStore {
             params![
                 lookup_key_hex,
                 content_hash.to_hex(),
-                prev_chain_hash.to_hex(),
-                chain_hash.to_hex(),
-                mmr_root.to_hex(),
+                staged.prev_chain_hash.to_hex(),
+                staged.chain_hash.to_hex(),
+                staged.mmr_root.to_hex(),
                 payload,
                 recorded_at,
             ],
         )?;
         let seq = tx.last_insert_rowid();
         tx.commit()?;
+        *state = Some(incremental);
 
         Ok(EvidenceReceipt {
             seq,
             lookup_key,
             content_hash,
-            prev_chain_hash,
-            chain_hash,
-            mmr_root,
+            prev_chain_hash: staged.prev_chain_hash,
+            chain_hash: staged.chain_hash,
+            mmr_root: staged.mmr_root,
         })
     }
 
     /// Lê bytes canônicos de evidência para `lookup_key` via consulta indexada `O(1)`
-    /// (`WHERE lookup_key = ?1`), validando pontualmente `content_hash` e `chain_hash` da
-    /// linha retornada sem varrer os demais payloads.
+    /// (`WHERE lookup_key = ?1`), validando pontualmente `content_hash`, `chain_hash` e o
+    /// índice incremental validado em memória, sem varrer os demais payloads.
     ///
     /// Para verificação completa de todos os payloads históricos, utilize
     /// [`Self::verify_integrity`] (executado automaticamente em [`Self::open`]).
     pub fn get_raw(&self, lookup_key: &ContentHash) -> Result<Option<Vec<u8>>, EvidenceStoreError> {
-        let conn = self
-            .conn
+        let mut locked = self
+            .inner
             .lock()
             .map_err(|_| EvidenceStoreError::LockPoisoned)?;
+        let LockedEvidenceStore { conn, state } = &mut *locked;
+        if state.is_none() {
+            *state = Some(Self::verify_chain_and_build_mmr(
+                conn,
+                &self.full_scan_count,
+            )?);
+        }
         let record: Option<(i64, String, String, String, Vec<u8>)> = conn
             .query_row(
                 "SELECT seq, content_hash, prev_chain_hash, chain_hash, payload \
@@ -322,45 +485,73 @@ impl ContentAddressedEvidenceStore {
                 },
             )
             .optional()?;
-        match record {
-            Some((seq, content_hex, prev_hex, chain_hex, payload)) => {
-                Self::verify_row_content_hash(
+        let Some((seq, content_hex, prev_hex, chain_hex, payload)) = record else {
+            return Ok(None);
+        };
+        let (recomputed_content_hash, recomputed_chain_hash) = Self::verify_row_content_hash(
+            seq,
+            lookup_key,
+            &content_hex,
+            &prev_hex,
+            &chain_hex,
+            &payload,
+        )?;
+        if let Some(indexed) = state.as_ref().and_then(|s| s.lookup_leaf(lookup_key)) {
+            if indexed.content_hash != recomputed_content_hash {
+                return Err(EvidenceStoreError::IntegrityViolation {
                     seq,
-                    lookup_key,
-                    &content_hex,
-                    &prev_hex,
-                    &chain_hex,
-                    &payload,
-                )?;
-                Ok(Some(payload))
+                    reason: format!(
+                        "incremental content_hash mismatch: expected {}, recomputed {recomputed_content_hash}",
+                        indexed.content_hash
+                    ),
+                });
             }
-            None => Ok(None),
+            if indexed.chain_hash != recomputed_chain_hash {
+                return Err(EvidenceStoreError::IntegrityViolation {
+                    seq,
+                    reason: format!(
+                        "incremental chain_hash mismatch: expected {}, recomputed {recomputed_chain_hash}",
+                        indexed.chain_hash
+                    ),
+                });
+            }
         }
+        Ok(Some(payload))
     }
 
-    /// Gera uma prova de inclusão `AKG-MMR-v2` (de `arkhe-jules-wormgraph`) para o registro
-    /// endereçado por `lookup_key`, em passagem única sobre metadados leves
-    /// (`seq, lookup_key, chain_hash`) sem carregar nem re-hashar blobs `payload`.
+    /// Gera uma prova de inclusão `AKG-MMR-v2` (de `arkhe-jules-wormgraph`) em `O(log N)`
+    /// para o registro endereçado por `lookup_key` usando o estado incremental validado em
+    /// memória, sem varredura de tabela nem recálculo de payloads.
     pub fn generate_inclusion_proof(
         &self,
         lookup_key: &ContentHash,
     ) -> Result<Option<(ContentHash, InclusionProof, ContentHash)>, EvidenceStoreError> {
-        let conn = self
-            .conn
+        let mut locked = self
+            .inner
             .lock()
             .map_err(|_| EvidenceStoreError::LockPoisoned)?;
-        let LightweightMmrIndex {
-            head,
-            mmr,
-            target_leaf,
-        } = Self::rebuild_mmr_from_metadata(&conn, Some(lookup_key))?;
-        let Some((idx, chain_hash)) = target_leaf else {
+        let LockedEvidenceStore { conn, state } = &mut *locked;
+        if state.is_none() {
+            *state = Some(Self::verify_chain_and_build_mmr(
+                conn,
+                &self.full_scan_count,
+            )?);
+        }
+        let incremental = state
+            .as_ref()
+            .expect("incremental state initialized before proof generation");
+        let Some(indexed) = incremental.lookup_leaf(lookup_key) else {
             return Ok(None);
         };
-        let proof = mmr
-            .generate_proof(idx)
+        let proof = incremental
+            .mmr()
+            .generate_proof(indexed.leaf_index)
             .map_err(|err| EvidenceStoreError::Mmr(err.to_string()))?;
-        Ok(Some((chain_hash, proof, head.mmr_root)))
+        Ok(Some((
+            indexed.chain_hash,
+            proof,
+            incremental.head().mmr_root,
+        )))
     }
 
     fn verify_row_content_hash(
@@ -370,7 +561,7 @@ impl ContentAddressedEvidenceStore {
         stored_prev_hex: &str,
         stored_chain_hex: &str,
         payload: &[u8],
-    ) -> Result<(), EvidenceStoreError> {
+    ) -> Result<(ContentHash, ContentHash), EvidenceStoreError> {
         let stored_content_hash = parse_hash(stored_content_hex, "content_hash")?;
         let stored_prev_chain = parse_hash(stored_prev_hex, "prev_chain_hash")?;
         let stored_chain_hash = parse_hash(stored_chain_hex, "chain_hash")?;
@@ -396,57 +587,21 @@ impl ContentAddressedEvidenceStore {
             });
         }
 
-        Ok(())
-    }
-
-    fn rebuild_mmr_from_metadata(
-        conn: &Connection,
-        target_lookup_key: Option<&ContentHash>,
-    ) -> Result<LightweightMmrIndex, EvidenceStoreError> {
-        let target_hex = target_lookup_key.map(ContentHash::to_hex);
-        let mut stmt = conn
-            .prepare("SELECT seq, lookup_key, chain_hash FROM evidence_records ORDER BY seq ASC")?;
-        let mut rows = stmt.query([])?;
-        let mut mmr = Mmr::new();
-        let mut last_chain_hash = ContentHash::ZERO;
-        let mut count = 0usize;
-        let mut target_leaf = None;
-
-        while let Some(row) = rows.next()? {
-            let _seq: i64 = row.get(0)?;
-            let row_key: String = row.get(1)?;
-            let chain_hash = parse_hash(&row.get::<_, String>(2)?, "chain_hash")?;
-
-            let _ = mmr.append(chain_hash);
-            if target_leaf.is_none() && target_hex.as_deref() == Some(row_key.as_str()) {
-                target_leaf = Some((count, chain_hash));
-            }
-
-            last_chain_hash = chain_hash;
-            count += 1;
-        }
-
-        let head = EvidenceChainHead {
-            count,
-            chain_hash: last_chain_hash,
-            mmr_root: mmr.root(),
-        };
-        Ok(LightweightMmrIndex {
-            head,
-            mmr,
-            target_leaf,
-        })
+        Ok((recomputed_content_hash, recomputed_chain_hash))
     }
 
     fn verify_chain_and_build_mmr(
         conn: &Connection,
-    ) -> Result<(EvidenceChainHead, Mmr), EvidenceStoreError> {
+        full_scan_count: &AtomicU64,
+    ) -> Result<EvidenceIncrementalState, EvidenceStoreError> {
+        LockedEvidenceStore::record_full_scan_counter(full_scan_count);
         let mut stmt = conn.prepare(
             "SELECT seq, lookup_key, content_hash, prev_chain_hash, chain_hash, mmr_root, payload \
              FROM evidence_records ORDER BY seq ASC",
         )?;
         let mut rows = stmt.query([])?;
         let mut mmr = Mmr::new();
+        let mut leaf_index_by_key = HashMap::new();
         let mut prev_chain = ContentHash::ZERO;
         let mut count = 0usize;
 
@@ -496,6 +651,14 @@ impl ContentAddressedEvidenceStore {
                 });
             }
 
+            leaf_index_by_key.insert(
+                lookup_key,
+                IndexedEvidenceLeaf {
+                    leaf_index: count,
+                    content_hash: recomputed_content_hash,
+                    chain_hash: recomputed_chain_hash,
+                },
+            );
             prev_chain = recomputed_chain_hash;
             count += 1;
         }
@@ -505,7 +668,11 @@ impl ContentAddressedEvidenceStore {
             chain_hash: prev_chain,
             mmr_root: mmr.root(),
         };
-        Ok((head, mmr))
+        Ok(EvidenceIncrementalState::from_verified_parts(
+            head,
+            mmr,
+            leaf_index_by_key,
+        ))
     }
 }
 
@@ -624,6 +791,74 @@ mod tests {
     }
 
     #[test]
+    fn content_addressed_store_rolls_back_incremental_state_safely_on_sqlite_failure() {
+        let path = temp_db("sqlite-rollback");
+        cleanup(&path);
+
+        let key1 = ContentHash::hash(b"rollback-key-1");
+        let key2 = ContentHash::hash(b"rollback-key-2");
+        let key3 = ContentHash::hash(b"rollback-key-3-abort");
+        let key4 = ContentHash::hash(b"rollback-key-4-recover");
+
+        let store = ContentAddressedEvidenceStore::open(&path).unwrap();
+        assert_eq!(store.full_scan_count(), 1);
+        assert_eq!(
+            store.verification_mode(),
+            EvidenceVerificationMode::IncrementalValidated
+        );
+
+        let _r1 = store.put_raw(key1, b"payload-1").unwrap();
+        let r2 = store.put_raw(key2, b"payload-2").unwrap();
+        assert_eq!(store.full_scan_count(), 1);
+
+        // Injeta um trigger temporário para forçar erro SQLite durante o INSERT de `key3`.
+        let raw_conn = Connection::open(&path).unwrap();
+        raw_conn
+            .execute_batch(&format!(
+                "CREATE TRIGGER inject_abort_key3 BEFORE INSERT ON evidence_records \
+                 WHEN NEW.lookup_key = '{}' \
+                 BEGIN SELECT RAISE(ABORT, 'injected sqlite failure'); END;",
+                key3.to_hex()
+            ))
+            .unwrap();
+
+        assert!(matches!(
+            store.put_raw(key3, b"payload-3-aborted"),
+            Err(EvidenceStoreError::Sqlite(_))
+        ));
+
+        // Remove o trigger e valida que o estado incremental foi invalidado e reconstruído
+        // sem incorporar a folha abortada `key3`.
+        raw_conn
+            .execute_batch("DROP TRIGGER inject_abort_key3;")
+            .unwrap();
+        drop(raw_conn);
+
+        let r4 = store.put_raw(key4, b"payload-4-recovered").unwrap();
+        assert_eq!(store.full_scan_count(), 2);
+        assert_eq!(r4.prev_chain_hash, r2.chain_hash);
+        assert_eq!(store.get_raw(&key3).unwrap(), None);
+        assert_eq!(
+            store.get_raw(&key4).unwrap().as_deref(),
+            Some(b"payload-4-recovered".as_slice())
+        );
+
+        let (leaf4, proof4, root4) = store.generate_inclusion_proof(&key4).unwrap().unwrap();
+        assert_eq!(leaf4, r4.chain_hash);
+        assert_eq!(root4, r4.mmr_root);
+        assert!(Mmr::verify_proof(&leaf4, &proof4, &root4));
+
+        // Reabertura independente confirma integridade completa da cadeia e do MMR.
+        let reopened = ContentAddressedEvidenceStore::open(&path).unwrap();
+        let head = reopened.verify_integrity().unwrap();
+        assert_eq!(head.count, 3);
+        assert_eq!(head.chain_hash, r4.chain_hash);
+        assert_eq!(head.mmr_root, r4.mmr_root);
+
+        cleanup(&path);
+    }
+
+    #[test]
     fn hot_paths_decouple_full_payload_scan_while_preserving_point_and_full_verification() {
         let path = temp_db("decouple-hot-paths");
         cleanup(&path);
@@ -673,7 +908,7 @@ mod tests {
             Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r1.seq
         ));
 
-        // `put_raw` e `generate_inclusion_proof` usam metadados leves (sem re-hashar payloads).
+        // `put_raw` e `generate_inclusion_proof` usam o estado incremental (sem re-hashar payloads).
         let r3 = store.put_raw(key3, payload3).unwrap();
         assert_eq!(r3.prev_chain_hash, r2.chain_hash);
         let (leaf, proof, root) = store.generate_inclusion_proof(&key3).unwrap().unwrap();
