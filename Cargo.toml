@@ -58,7 +58,7 @@ arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev =
 arkhe-evidence-client = { git = "https://github.com/rafael-arkhe/arkhe", rev = "59d36f55ace7d59dd1e8b7c7e788449ef437eab2" }
 arkhe-evidence-service = { git = "https://github.com/rafael-arkhe/arkhe", rev = "59d36f55ace7d59dd1e8b7c7e788449ef437eab2" }
 arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", default-features = false }
-arkhe-safety-lease-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "b045f0b578a99c81bc2a41c76fe783a1ddc5bc76" }
+arkhe-safety-lease-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "949bb637baf63a2fc12280e78b7ef317a9c591e9" }
 
 # Dependências externas unificadas
 aho-corasick = "1"
