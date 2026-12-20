@@ -78,6 +78,8 @@ class PretrainingPromotionBundle:
     weights_sha256: str
     external_replication_count: int
     evidence_metrics: Mapping[str, float] = field(default_factory=dict)
+    shard_report_digest: str | None = None
+    mup_evidence_digest: str | None = None
     global_agi_validated: bool = False
 
 
