@@ -445,27 +445,12 @@ dependencies = [
 [[package]]
 name = "arkhe-federation-proto"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=9bec1318f54ec7c3583da385bb09c257c3e6e184#9bec1318f54ec7c3583da385bb09c257c3e6e184"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=7626a4b6b106ddcd0fe33baebe37dc982e255d30#7626a4b6b106ddcd0fe33baebe37dc982e255d30"
 dependencies = [
  "blake3",
  "ed25519-dalek",
  "prost 0.13.5",
  "protoc-bin-vendored",
- "rustls",
- "thiserror 2.0.21",
- "tonic",
- "tonic-build",
- "x509-parser",
-]
-
-[[package]]
-name = "arkhe-federation-proto"
-version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=ac3b2182ba3613bba5c52fe0fca338b3b6ec38bf#ac3b2182ba3613bba5c52fe0fca338b3b6ec38bf"
-dependencies = [
- "blake3",
- "ed25519-dalek",
- "prost 0.13.5",
  "rustls",
  "thiserror 2.0.21",
  "tonic",
@@ -562,7 +547,7 @@ name = "arkhe-jules-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arkhe-federation-proto 0.1.0 (git+https://github.com/rafael-arkhe/arkhe-chain?rev=9bec1318f54ec7c3583da385bb09c257c3e6e184)",
+ "arkhe-federation-proto",
  "arkhe-health",
  "arkhe-jules-client",
  "arkhe-jules-core",
@@ -3521,7 +3506,7 @@ dependencies = [
  "arkhe-crypto",
  "arkhe-evidence-client",
  "arkhe-evidence-service",
- "arkhe-federation-proto 0.1.0 (git+https://github.com/rafael-arkhe/arkhe-chain?rev=ac3b2182ba3613bba5c52fe0fca338b3b6ec38bf)",
+ "arkhe-federation-proto",
  "arkhe-governance",
  "arkhe-kernel",
  "arkhe-l10n",
