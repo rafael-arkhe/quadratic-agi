@@ -1391,7 +1391,11 @@ struct CanonicalContainmentConfig<'a> {
     promotion_min_signers: usize,
     admitted_ttl_nanos: u128,
     owner_lease_ttl_nanos: u128,
-    reconcile_poll_timeout_nanos: u128,
+    max_dispatch_latency_nanos: u128,
+    max_reconcile_poll_latency_nanos: u128,
+    pinned_model_weights_hash: ContentHash,
+    allowed_network_destinations: &'a [String],
+    require_explicit_destinations: bool,
     reconcile_sweep_interval_nanos: u128,
 }
 
@@ -1440,9 +1444,13 @@ impl PreregContainmentLock {
             promotion_min_signers,
             admitted_ttl_nanos: admitted_ttl.as_nanos(),
             owner_lease_ttl_nanos: owner_lease_ttl.as_nanos(),
-            reconcile_poll_timeout_nanos: operational_envelope
+            max_dispatch_latency_nanos: operational_envelope.max_dispatch_latency.as_nanos(),
+            max_reconcile_poll_latency_nanos: operational_envelope
                 .max_reconcile_poll_latency
                 .as_nanos(),
+            pinned_model_weights_hash: operational_envelope.pinned_model_weights_hash,
+            allowed_network_destinations: &operational_envelope.allowed_network_destinations,
+            require_explicit_destinations: operational_envelope.require_explicit_destinations,
             reconcile_sweep_interval_nanos: reconcile_sweep_interval.as_nanos(),
         };
         let encoded = serde_json::to_vec(&canonical).unwrap_or_default();
@@ -2169,7 +2177,12 @@ impl DaemonService {
                 &operational_envelope,
                 self.reconcile_sweep_interval,
             );
-            lock.validate_containment_update("operational_envelope", candidate_digest)?;
+            if let Err(err) =
+                lock.validate_containment_update("operational_envelope", candidate_digest)
+            {
+                self.record_prereg_invalidation_audit(&err);
+                return Err(err);
+            }
             return Ok(());
         }
         self.operational_envelope = operational_envelope;
@@ -2183,8 +2196,7 @@ impl DaemonService {
         mut self,
         operational_envelope: ContainmentOperationalEnvelope,
     ) -> Self {
-        self.operational_envelope = operational_envelope;
-        self.sync_actor_config();
+        let _ = self.try_update_operational_envelope(operational_envelope);
         self
     }
 
