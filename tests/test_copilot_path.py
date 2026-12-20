@@ -46,6 +46,7 @@ for _src in (_AGI_CORE_SRC, _AGI_N1_STAGES_SRC):
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from agi_core.copilot import facade_adapter  # noqa: E402
 from agi_core.copilot.facade_adapter import (  # noqa: E402
     ADAPTER_REMOVAL_DEADLINE,
     LEGACY_CONSUMERS,
@@ -466,6 +467,25 @@ def test_facade_adapter_sunset_gate_ci_guard(tmp_path: Path) -> None:
     ok_migrated, msg_migrated = check_adapter_sunset_gate(repo_root=tmp_path)
     assert ok_migrated is False
     assert "facade_adapter.py" in msg_migrated
+
+    # Garante que os 7 símbolos órfãos removidos não sejam reexportados em __all__ nem expostos.
+    removed_symbols = {
+        "FacadeProposal",
+        "emit_adapter_deprecation_warning",
+        "resolve_legacy_contract_name",
+        "compute_proposal_hash",
+        "encode_facade_proposal_tuple",
+        "encode_facade_compliance_tuple",
+        "encode_facade_last_nonce_calldata",
+    }
+    exported = set(facade_adapter.__all__)
+    assert removed_symbols.isdisjoint(exported), (
+        f"Símbolos mortos reexportados em facade_adapter.__all__: {removed_symbols & exported}"
+    )
+    for symbol in removed_symbols:
+        assert not hasattr(facade_adapter, symbol), (
+            f"Símbolo órfão '{symbol}' não deve mais existir em facade_adapter.py"
+        )
 
 
 def test_transport_error_fails_closed_indeterminate(rpc_transport_error_url: str) -> None:

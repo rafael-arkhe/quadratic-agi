@@ -34,8 +34,8 @@ from agi_core.copilot.schemas import (
     REASON_REJECTED_POLICY_VIOLATION,
     REASON_SAFETY_VETO,
     ZERO_BYTES32,
-    keccak256,
 )
+from agi_core.receipt_kernel import keccak256
 from agi_n1_stages.model_registry import ModelVersionRegistryClient
 
 from tests.helpers.real_anvil import (

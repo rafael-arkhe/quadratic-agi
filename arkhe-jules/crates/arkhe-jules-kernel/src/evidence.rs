@@ -25,6 +25,8 @@ pub struct SafetyRejectionReceipt {
     pub parameters_digest: ContentHash,
     pub policy_digest: ContentHash,
     pub model_weights_hash: ContentHash,
+    /// Identificador criptográfico do workload do sidecar atestado (binário + configuração).
+    pub workload_id: ContentHash,
     pub reason: String,
     pub risk_score_bps: u32,
     pub issued_at: Timestamp,
@@ -38,6 +40,7 @@ struct UnsignedSafetyRejection<'a> {
     parameters_digest: &'a ContentHash,
     policy_digest: &'a ContentHash,
     model_weights_hash: &'a ContentHash,
+    workload_id: &'a ContentHash,
     reason: &'a str,
     risk_score_bps: u32,
     issued_at: Timestamp,
@@ -51,6 +54,7 @@ impl SafetyRejectionReceipt {
             parameters_digest: &self.parameters_digest,
             policy_digest: &self.policy_digest,
             model_weights_hash: &self.model_weights_hash,
+            workload_id: &self.workload_id,
             reason: &self.reason,
             risk_score_bps: self.risk_score_bps,
             issued_at: self.issued_at,
@@ -219,6 +223,7 @@ pub struct ZeroModelWeightsHashError;
 pub struct TrustedKeyRegistry {
     keys: HashMap<String, TrustedKey>,
     pinned_model_weights_hash: ContentHash,
+    pinned_workload_id: Option<ContentHash>,
 }
 
 impl TrustedKeyRegistry {
@@ -233,6 +238,7 @@ impl TrustedKeyRegistry {
         Ok(Self {
             keys: HashMap::new(),
             pinned_model_weights_hash,
+            pinned_workload_id: None,
         })
     }
 
@@ -241,7 +247,24 @@ impl TrustedKeyRegistry {
         Self {
             keys: HashMap::new(),
             pinned_model_weights_hash: ContentHash::ZERO,
+            pinned_workload_id: None,
         }
+    }
+
+    /// Fixa um `workload_id` esperado não-nulo para validação fail-closed no consumidor.
+    pub fn set_pinned_workload_id(&mut self, workload_id: ContentHash) -> Result<(), ArkheError> {
+        if workload_id == ContentHash::ZERO {
+            return Err(ArkheError::InvalidInput(
+                "pinned_workload_id must be non-zero".into(),
+            ));
+        }
+        self.pinned_workload_id = Some(workload_id);
+        Ok(())
+    }
+
+    /// Retorna o `workload_id` fixado no registro, se configurado.
+    pub fn pinned_workload_id(&self) -> Option<ContentHash> {
+        self.pinned_workload_id
     }
 
     pub fn set_pinned_model_weights_hash(
