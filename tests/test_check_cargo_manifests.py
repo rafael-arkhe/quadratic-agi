@@ -204,6 +204,46 @@ exclude = ["crates/standalone"]
             self.assertEqual(manifest_count, 3)
             self.assertEqual(errors, [])
 
+    def test_rejects_direct_and_renamed_fips204_dependencies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            root_manifest = root / "Cargo.toml"
+            root_manifest.write_text(
+                """
+[workspace]
+members = ["crates/app"]
+
+[workspace.dependencies]
+fips204 = "=0.4.6"
+""",
+                encoding="utf-8",
+            )
+
+            app_manifest = root / "crates" / "app" / "Cargo.toml"
+            app_manifest.parent.mkdir(parents=True)
+            app_manifest.write_text(
+                """
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+fips204.workspace = true
+
+[dev-dependencies]
+pqc_raw = { package = "fips204", version = "=0.4.6" }
+""",
+                encoding="utf-8",
+            )
+
+            _, errors = check_cargo_manifests.check_manifests(root)
+            self.assertEqual(len(errors), 3)
+            joined = "\n".join(errors)
+            self.assertIn("Cargo.toml [workspace.dependencies]", joined)
+            self.assertIn("crates/app/Cargo.toml [dependencies]", joined)
+            self.assertIn("crates/app/Cargo.toml [dev-dependencies]", joined)
+            self.assertIn("arkhe-pqc-core", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

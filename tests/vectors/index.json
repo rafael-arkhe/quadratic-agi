@@ -78,6 +78,24 @@
       "source": "arkhe-verify-primitives/src/signature.rs",
       "ascii": "arkhe-pqc-mldsa87-v1",
       "fips204_context_hex": "61726b68652d7071632d6d6c64736138372d7631"
+    },
+    {
+      "id": "arkhe-pqc-v1",
+      "source": "arkhe-verify-primitives/src/signature.rs",
+      "ascii": "arkhe-pqc-v1",
+      "fips204_context_hex": "61726b68652d7071632d7631"
+    },
+    {
+      "id": "identity-v1",
+      "source": "arkhe-verify-primitives/src/signature.rs",
+      "ascii": "arkhe-identity-v1",
+      "fips204_context_hex": "61726b68652d6964656e746974792d7631"
+    },
+    {
+      "id": "aid-v1",
+      "source": "arkhe-verify-primitives/src/signature.rs",
+      "ascii": "arkhe-aid-v1",
+      "fips204_context_hex": "61726b68652d6169642d7631"
     }
   ],
   "manifests": [
@@ -129,7 +147,7 @@
       "path": "tests/vectors/afir_mldsa65_v1.json",
       "generator": "arkhe/crates/arkhe-crypto/src/bin/generate_fips204_vectors.rs",
       "vector_count": 8,
-      "sha256": "09a72186382fba81879451f8b75c46418b7d1ac7e0f77a3faa0d228171ee581c"
+      "sha256": "6991ff8ff02452b4cd918840c488c169939aaba2d46a08b16a58d0da40453f44"
     },
     {
       "domain": "tee_collateral",
@@ -149,7 +167,7 @@
       "path": "tests/vectors/rfc0002_conformance_v1.json",
       "generator": "arkhe/crates/arkhe-crypto/src/bin/generate_fips204_vectors.rs",
       "vector_count": 13,
-      "sha256": "7d1250000ead0ca2a661df617692b289ac928dd2e2f24053d43bf968371af3dd"
+      "sha256": "227734d6200e2931c01bb4c2a986256480f59ce7d8ba3fdb5f61482a1588cd45"
     },
     {
       "domain": "acal_conformance",

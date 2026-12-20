@@ -24,11 +24,14 @@ Verificadores cross-stack (Rust, WASM, MCP, C2PA e CLI) **DEVEM** passar os byte
 | `receipt-envelope-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-receipt-envelope-v1"`) | `"arkhe-receipt-envelope-v1"` | `"61726b68652d726563656970742d656e76656c6f70652d7631"` | `25` |
 | `hybrid-pqc-v1` | `arkhe-crypto-pqc/src/signature.rs` (`b"arkhe-hybrid-pqc-v1"`) | `"arkhe-hybrid-pqc-v1"` | `"61726b68652d6879627269642d7071632d7631"` | `19` |
 | `pqc-mldsa87-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-pqc-mldsa87-v1"`) | `"arkhe-pqc-mldsa87-v1"` | `"61726b68652d7071632d6d6c64736138372d7631"` | `20` |
+| `arkhe-pqc-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-pqc-v1"`) | `"arkhe-pqc-v1"` | `"61726b68652d7071632d7631"` | `12` |
+| `identity-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-identity-v1"`) | `"arkhe-identity-v1"` | `"61726b68652d6964656e746974792d7631"` | `17` |
+| `aid-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-aid-v1"`) | `"arkhe-aid-v1"` | `"61726b68652d6169642d7631"` | `12` |
 
 ## Notas de Implementação
 
 1. **Limite FIPS 204**: O comprimento do contexto `ctx` deve estar entre 1 e 255 bytes conforme a seção 5.2 da FIPS 204 e o registro canônico `Fips204Context::ALL`.
-2. **Determinismo dos Vetores**: O gerador canônico de vetores ML-DSA-65 (`arkhe/crates/arkhe-crypto/src/bin/generate_fips204_vectors.rs`, invocado via `cargo run --locked -p arkhe-crypto --bin generate_fips204_vectors -- --check all`) utiliza a implementação de referência `fips204` em modo determinístico (`keygen_from_seed` e `try_sign_with_seed`), garantindo saída reproduzível bit a bit entre execuções de CI.
+2. **Determinismo dos Vetores**: O gerador canônico de vetores ML-DSA-65 (`arkhe/crates/arkhe-crypto/src/bin/generate_fips204_vectors.rs`, invocado via `cargo run --locked -p arkhe-crypto --bin generate_fips204_vectors -- --check all`) utiliza o núcleo auditado `arkhe-pqc-core` em modo determinístico (`keygen_ml_dsa_65_from_seed` e `sign_deterministic`), garantindo saída reproduzível bit a bit entre execuções de CI.
 3. **Alinhamento entre Repositórios**: Esta especificação espelha `docs/FIPS-204-CONTEXTOS.md` no repositório `rafael-arkhe/arkhe`.
 
 ## Contexto ML-DSA-87 (`pqc-mldsa87-v1`) e Política de Auditoria Legada

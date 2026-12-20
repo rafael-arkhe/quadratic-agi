@@ -10,7 +10,7 @@ test-utils = []
 sha2.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
-fips204.workspace = true
+arkhe-pqc-core.workspace = true
 rand.workspace = true
 hex.workspace = true
 serde = { version = "1", features = ["derive"] }

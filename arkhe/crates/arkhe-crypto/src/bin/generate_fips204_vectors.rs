@@ -4,12 +4,11 @@
 //! Todos os vetores usam exclusivamente contextos FIPS 204 registrados e não
 //! vazios (`Fips204Context::ALL`). O contexto legado vazio (`b""`) foi removido.
 //!
-//! Usa `fips204::ml_dsa_65` em modo determinístico (`keygen_from_seed` e
-//! `try_sign_with_seed(&[0u8; 32], message, ctx)`) para garantir reprodutibilidade
+//! Usa `arkhe_pqc_core` em modo determinístico (`keygen_ml_dsa_65_from_seed` e
+//! `sign_deterministic(message, ctx)`) para garantir reprodutibilidade
 //! bit a bit em CI.
 
-use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
+use arkhe_pqc_core::keygen_ml_dsa_65_from_seed;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs;
@@ -31,6 +30,9 @@ const CTX_CHAIN_MLDSA65_V1: &[u8] = b"AKG:CHAIN:MLDSA65:v1";
 const CTX_RECEIPT_ENVELOPE_V1: &[u8] = b"arkhe-receipt-envelope-v1";
 const CTX_HYBRID_PQC_V1: &[u8] = b"arkhe-hybrid-pqc-v1";
 const CTX_PQC_MLDSA87_V1: &[u8] = b"arkhe-pqc-mldsa87-v1";
+const CTX_ARKHE_PQC_V1: &[u8] = b"arkhe-pqc-v1";
+const CTX_IDENTITY_V1: &[u8] = b"arkhe-identity-v1";
+const CTX_AID_V1: &[u8] = b"arkhe-aid-v1";
 
 #[derive(Serialize)]
 struct ContextEntry {
@@ -280,12 +282,12 @@ fn make_afir_receipt_vector(
     payload.push(profile_byte);
     payload.extend_from_slice(&encode_canonical_cbor(&receipt));
 
-    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&keygen_seed);
+    let (pk, sk) = keygen_ml_dsa_65_from_seed(&keygen_seed);
     let sig = sk
-        .try_sign_with_seed(&sign_seed, &payload, CTX_AFIR_V2)
+        .sign_deterministic(&payload, CTX_AFIR_V2)
         .expect("assinatura determinística ML-DSA-65 para recibo AFiR deve suceder");
     assert!(
-        pk.verify(&payload, &sig, CTX_AFIR_V2),
+        pk.verify(&payload, &sig, CTX_AFIR_V2).is_ok(),
         "autoverificação positiva falhou para {id}"
     );
 
@@ -302,7 +304,7 @@ fn make_afir_receipt_vector(
         sign_seed_hex: hex::encode(sign_seed),
         message_hex: hex::encode(&payload),
         payload_blake3_hex: blake3::hash(&payload).to_hex().to_string(),
-        public_key_hex: hex::encode(pk.into_bytes()),
+        public_key_hex: hex::encode(pk.to_bytes()),
         signature_hex: hex::encode(sig),
         expected_valid: true,
     }
@@ -336,7 +338,7 @@ fn migrated_afir_receipt_vectors() -> Vec<AfirVector> {
             "01",
             receipt_01,
             [0x11u8; 32],
-            [0x22u8; 32],
+            [0u8; 32],
         )),
         AfirVector::Receipt(make_afir_receipt_vector(
             "AFIR-003",
@@ -345,7 +347,7 @@ fn migrated_afir_receipt_vectors() -> Vec<AfirVector> {
             "03",
             receipt_03,
             [0x33u8; 32],
-            [0x44u8; 32],
+            [0u8; 32],
         )),
     ]
 }
@@ -379,7 +381,6 @@ fn migrated_rfc0002_appendix_vectors() -> Vec<Rfc0002Vector> {
 
     let domain_verify_sig: &[u8] = b"AKG:VERIFY-SIG:v1\0";
     let keygen_seed = [0x55u8; 32];
-    let sign_seed = [0x66u8; 32];
 
     let record_c01 = Rfc0002VerificationRecord {
         author: "principal:alice",
@@ -395,12 +396,14 @@ fn migrated_rfc0002_appendix_vectors() -> Vec<Rfc0002Vector> {
     let mut signing_bytes_c01 = Vec::from(domain_verify_sig);
     signing_bytes_c01.extend_from_slice(&encode_canonical_cbor(&record_c01_val));
 
-    let (pk_c01, sk_c01) = ml_dsa_65::KG::keygen_from_seed(&keygen_seed);
+    let (pk_c01, sk_c01) = keygen_ml_dsa_65_from_seed(&keygen_seed);
     let sig_c01 = sk_c01
-        .try_sign_with_seed(&sign_seed, &signing_bytes_c01, CTX_RFC0002_V1)
+        .sign_deterministic(&signing_bytes_c01, CTX_RFC0002_V1)
         .expect("assinatura determinística RFC0002-C01 deve suceder");
     assert!(
-        pk_c01.verify(&signing_bytes_c01, &sig_c01, CTX_RFC0002_V1),
+        pk_c01
+            .verify(&signing_bytes_c01, &sig_c01, CTX_RFC0002_V1)
+            .is_ok(),
         "autoverificação positiva falhou para RFC0002-C01"
     );
 
@@ -410,7 +413,9 @@ fn migrated_rfc0002_appendix_vectors() -> Vec<Rfc0002Vector> {
     let mut signing_bytes_c02 = Vec::from(domain_verify_sig);
     signing_bytes_c02.extend_from_slice(&encode_canonical_cbor(&record_c02_val));
     assert!(
-        !pk_c01.verify(&signing_bytes_c02, &sig_c01, CTX_RFC0002_V1),
+        pk_c01
+            .verify(&signing_bytes_c02, &sig_c01, CTX_RFC0002_V1)
+            .is_err(),
         "autoverificação negativa falhou para RFC0002-C02"
     );
 
@@ -424,11 +429,13 @@ fn migrated_rfc0002_appendix_vectors() -> Vec<Rfc0002Vector> {
     let mut sig_c21_bad = sig_c01;
     sig_c21_bad[0] ^= 0xFF;
     assert!(
-        !pk_c01.verify(&signing_bytes_c21_bad, &sig_c21_bad, CTX_RFC0002_V1),
+        pk_c01
+            .verify(&signing_bytes_c21_bad, &sig_c21_bad, CTX_RFC0002_V1)
+            .is_err(),
         "autoverificação negativa falhou para RFC0002-C21"
     );
 
-    let pk_c01_hex = hex::encode(pk_c01.into_bytes());
+    let pk_c01_hex = hex::encode(pk_c01.to_bytes());
     let sig_c01_hex = hex::encode(sig_c01);
     let sig_c21_bad_hex = hex::encode(sig_c21_bad);
     let rfc_ctx_hex = hex::encode(CTX_RFC0002_V1);
@@ -677,6 +684,27 @@ fn active_contexts() -> Vec<ContextEntry> {
             fips204_context_hex: hex::encode(CTX_PQC_MLDSA87_V1),
             length_bytes: CTX_PQC_MLDSA87_V1.len(),
         },
+        ContextEntry {
+            id: "arkhe-pqc-v1",
+            source: "arkhe-verify-primitives/src/signature.rs",
+            ascii: "arkhe-pqc-v1",
+            fips204_context_hex: hex::encode(CTX_ARKHE_PQC_V1),
+            length_bytes: CTX_ARKHE_PQC_V1.len(),
+        },
+        ContextEntry {
+            id: "identity-v1",
+            source: "arkhe-verify-primitives/src/signature.rs",
+            ascii: "arkhe-identity-v1",
+            fips204_context_hex: hex::encode(CTX_IDENTITY_V1),
+            length_bytes: CTX_IDENTITY_V1.len(),
+        },
+        ContextEntry {
+            id: "aid-v1",
+            source: "arkhe-verify-primitives/src/signature.rs",
+            ascii: "arkhe-aid-v1",
+            fips204_context_hex: hex::encode(CTX_AID_V1),
+            length_bytes: CTX_AID_V1.len(),
+        },
     ]
 }
 
@@ -693,16 +721,16 @@ fn make_valid_vector(
         !ctx.is_empty(),
         "contexto FIPS 204 não pode ser vazio em {id}"
     );
-    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
+    let (pk, sk) = keygen_ml_dsa_65_from_seed(&seed);
     let msg = message_utf8.as_bytes();
     let sig = sk
-        .try_sign_with_seed(&[0u8; 32], msg, ctx)
+        .sign_deterministic(msg, ctx)
         .expect("assinatura determinística ML-DSA-65 deve suceder");
     assert!(
-        pk.verify(msg, &sig, ctx),
+        pk.verify(msg, &sig, ctx).is_ok(),
         "autoverificação positiva falhou para {id}"
     );
-    let pk_bytes = pk.into_bytes();
+    let pk_bytes = pk.to_bytes();
     MlDsa65Vector {
         id,
         description,
@@ -752,13 +780,15 @@ fn generate_afir() -> AfirManifest {
 
     // Negativo 1: mensagem adulterada
     let seed4 = [0x44u8; 32];
-    let (pk4, sk4) = ml_dsa_65::KG::keygen_from_seed(&seed4);
+    let (pk4, sk4) = keygen_ml_dsa_65_from_seed(&seed4);
     let orig_msg4 = "arkhe:afir:v2:record:original";
     let tampered_msg4 = "arkhe:afir:v2:record:tampered";
     let sig4 = sk4
-        .try_sign_with_seed(&[0u8; 32], orig_msg4.as_bytes(), CTX_AFIR_V2)
+        .sign_deterministic(orig_msg4.as_bytes(), CTX_AFIR_V2)
         .expect("sign");
-    assert!(!pk4.verify(tampered_msg4.as_bytes(), &sig4, CTX_AFIR_V2));
+    assert!(pk4
+        .verify(tampered_msg4.as_bytes(), &sig4, CTX_AFIR_V2)
+        .is_err());
     let v4 = MlDsa65Vector {
         id: "AFIR-MLDSA65-004",
         description: "Assinatura ML-DSA-65 rejeitada quando a mensagem AFiR é adulterada",
@@ -770,7 +800,7 @@ fn generate_afir() -> AfirManifest {
         message_utf8: tampered_msg4,
         message_hex: hex::encode(tampered_msg4.as_bytes()),
         payload_blake3_hex: blake3::hash(tampered_msg4.as_bytes()).to_hex().to_string(),
-        public_key_hex: hex::encode(pk4.into_bytes()),
+        public_key_hex: hex::encode(pk4.to_bytes()),
         signature_hex: hex::encode(sig4),
         expected_valid: false,
         failure_reason: Some("tampered_message"),
@@ -778,13 +808,13 @@ fn generate_afir() -> AfirManifest {
 
     // Negativo 2: assinatura adulterada
     let seed5 = [0x55u8; 32];
-    let (pk5, sk5) = ml_dsa_65::KG::keygen_from_seed(&seed5);
+    let (pk5, sk5) = keygen_ml_dsa_65_from_seed(&seed5);
     let msg5 = "arkhe:afir:v2:record:sig-tamper";
     let mut sig5 = sk5
-        .try_sign_with_seed(&[0u8; 32], msg5.as_bytes(), CTX_AFIR_V2)
+        .sign_deterministic(msg5.as_bytes(), CTX_AFIR_V2)
         .expect("sign");
     sig5[0] ^= 0x01;
-    assert!(!pk5.verify(msg5.as_bytes(), &sig5, CTX_AFIR_V2));
+    assert!(pk5.verify(msg5.as_bytes(), &sig5, CTX_AFIR_V2).is_err());
     let v5 = MlDsa65Vector {
         id: "AFIR-MLDSA65-005",
         description: "Assinatura ML-DSA-65 rejeitada quando um bit da assinatura é alterado",
@@ -796,7 +826,7 @@ fn generate_afir() -> AfirManifest {
         message_utf8: msg5,
         message_hex: hex::encode(msg5.as_bytes()),
         payload_blake3_hex: blake3::hash(msg5.as_bytes()).to_hex().to_string(),
-        public_key_hex: hex::encode(pk5.into_bytes()),
+        public_key_hex: hex::encode(pk5.to_bytes()),
         signature_hex: hex::encode(sig5),
         expected_valid: false,
         failure_reason: Some("tampered_signature"),
@@ -804,12 +834,14 @@ fn generate_afir() -> AfirManifest {
 
     // Negativo 3: divergência de contexto FIPS 204
     let seed6 = [0x66u8; 32];
-    let (pk6, sk6) = ml_dsa_65::KG::keygen_from_seed(&seed6);
+    let (pk6, sk6) = keygen_ml_dsa_65_from_seed(&seed6);
     let msg6 = "arkhe:afir:v2:cross-context-isolation";
     let sig6 = sk6
-        .try_sign_with_seed(&[0u8; 32], msg6.as_bytes(), CTX_WORMGRAPH_V1)
+        .sign_deterministic(msg6.as_bytes(), CTX_WORMGRAPH_V1)
         .expect("sign");
-    assert!(!pk6.verify(msg6.as_bytes(), &sig6, CTX_EVIDENTIAL_V3));
+    assert!(pk6
+        .verify(msg6.as_bytes(), &sig6, CTX_EVIDENTIAL_V3)
+        .is_err());
     let v6 = MlDsa65Vector {
         id: "AFIR-MLDSA65-006",
         description: "Assinatura gerada sob arkhe-wormgraph-v1 rejeitada ao verificar sob arkhe-evidential-v3",
@@ -821,7 +853,7 @@ fn generate_afir() -> AfirManifest {
         message_utf8: msg6,
         message_hex: hex::encode(msg6.as_bytes()),
         payload_blake3_hex: blake3::hash(msg6.as_bytes()).to_hex().to_string(),
-        public_key_hex: hex::encode(pk6.into_bytes()),
+        public_key_hex: hex::encode(pk6.to_bytes()),
         signature_hex: hex::encode(sig6),
         expected_valid: false,
         failure_reason: Some("fips204_context_mismatch"),
@@ -882,12 +914,14 @@ fn generate_rfc0002() -> Rfc0002Manifest {
 
     // Negativo 1: envelope Wormgraph verificado com contexto divergente (arkhe-hybrid-pqc-v1)
     let seed4 = [0xA4u8; 32];
-    let (pk4, sk4) = ml_dsa_65::KG::keygen_from_seed(&seed4);
+    let (pk4, sk4) = keygen_ml_dsa_65_from_seed(&seed4);
     let msg4 = "rfc0002:v1:wormgraph:entry:seq=2:context-check";
     let sig4 = sk4
-        .try_sign_with_seed(&[0u8; 32], msg4.as_bytes(), CTX_WORMGRAPH_V1)
+        .sign_deterministic(msg4.as_bytes(), CTX_WORMGRAPH_V1)
         .expect("sign");
-    assert!(!pk4.verify(msg4.as_bytes(), &sig4, CTX_HYBRID_PQC_V1));
+    assert!(pk4
+        .verify(msg4.as_bytes(), &sig4, CTX_HYBRID_PQC_V1)
+        .is_err());
     let v4 = MlDsa65Vector {
         id: "RFC0002-MLDSA65-004",
         description:
@@ -900,7 +934,7 @@ fn generate_rfc0002() -> Rfc0002Manifest {
         message_utf8: msg4,
         message_hex: hex::encode(msg4.as_bytes()),
         payload_blake3_hex: blake3::hash(msg4.as_bytes()).to_hex().to_string(),
-        public_key_hex: hex::encode(pk4.into_bytes()),
+        public_key_hex: hex::encode(pk4.to_bytes()),
         signature_hex: hex::encode(sig4),
         expected_valid: false,
         failure_reason: Some("fips204_context_mismatch"),
@@ -908,13 +942,15 @@ fn generate_rfc0002() -> Rfc0002Manifest {
 
     // Negativo 2: recibo evidencial com assinatura adulterada
     let seed5 = [0xA5u8; 32];
-    let (pk5, sk5) = ml_dsa_65::KG::keygen_from_seed(&seed5);
+    let (pk5, sk5) = keygen_ml_dsa_65_from_seed(&seed5);
     let msg5 = "rfc0002:v3:evidential:receipt:epoch=43:tampered-sig";
     let mut sig5 = sk5
-        .try_sign_with_seed(&[0u8; 32], msg5.as_bytes(), CTX_EVIDENTIAL_V3)
+        .sign_deterministic(msg5.as_bytes(), CTX_EVIDENTIAL_V3)
         .expect("sign");
     sig5[10] ^= 0x80;
-    assert!(!pk5.verify(msg5.as_bytes(), &sig5, CTX_EVIDENTIAL_V3));
+    assert!(pk5
+        .verify(msg5.as_bytes(), &sig5, CTX_EVIDENTIAL_V3)
+        .is_err());
     let v5 = MlDsa65Vector {
         id: "RFC0002-MLDSA65-005",
         description:
@@ -927,7 +963,7 @@ fn generate_rfc0002() -> Rfc0002Manifest {
         message_utf8: msg5,
         message_hex: hex::encode(msg5.as_bytes()),
         payload_blake3_hex: blake3::hash(msg5.as_bytes()).to_hex().to_string(),
-        public_key_hex: hex::encode(pk5.into_bytes()),
+        public_key_hex: hex::encode(pk5.to_bytes()),
         signature_hex: hex::encode(sig5),
         expected_valid: false,
         failure_reason: Some("tampered_signature"),
