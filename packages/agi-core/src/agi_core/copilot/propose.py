@@ -62,6 +62,11 @@ from agi_core.receipt_kernel import (
     keccak256,
     keccak256_hex,
 )
+from agi_core.runtime_client import (
+    HttpRuntimeClient,
+    RuntimeClientError,
+    RuntimeHandoffPort,
+)
 
 DEFAULT_ABI_DIR = Path(__file__).resolve().parent.parent / "abi"
 DEFAULT_ABI_PATH = DEFAULT_ABI_DIR / "AgiN1GateFacade.json"
@@ -70,17 +75,9 @@ DEFAULT_ABI_MANIFEST_PATH = DEFAULT_MANIFEST_PATH
 EXPECTED_ABI_SCHEMA_VERSION = "agi-n1-abi-v1"
 
 
-class RuntimeClientError(RuntimeError):
-    """Erro fail-closed em chamadas delegadas de transporte RPC do copiloto."""
-
-    def __init__(self, message: str, *, quarantined: bool = False) -> None:
-        super().__init__(message)
-        self.quarantined = quarantined
-
-
 @runtime_checkable
-class RuntimeHandoffPort(Protocol):
-    """Porta mínima fail-closed para submissão JSON-RPC do copiloto N1."""
+class CopilotRpcPort(Protocol):
+    """Porta mínima fail-closed para injeção de transporte JSON-RPC do copiloto N1."""
 
     def submit_copilot_rpc(
         self,
@@ -654,7 +651,6 @@ def _resolve_copilot_delegation_key(
     *,
     delegation_key: bytes | str | None = None,
     private_key: str | None = None,
-    error_cls: type[RuntimeError] = RuntimeClientError,
 ) -> bytes | str:
     if delegation_key is not None:
         return delegation_key
@@ -667,7 +663,7 @@ def _resolve_copilot_delegation_key(
                 b"arkhe-runtime-copilot-local-v1:" + private_key.encode("utf-8")
             ).digest()
         return os.urandom(32)
-    raise error_cls(
+    raise RuntimeClientError(
         "FAIL_CLOSED: ARKHE_RUNTIME_DELEGATION_KEY ou delegation_key obrigatório para RPC não-loopback."
     )
 
@@ -679,25 +675,12 @@ def _resolve_default_runtime_client(
     private_key: str | None = None,
     actor: str = "quadratic-agi-n1",
     timeout_secs: float = 10.0,
-) -> RuntimeHandoffPort:
-    """Resolve `HttpRuntimeClient` sob demanda quando nenhum transporte `RuntimeHandoffPort` foi injetado."""
-    try:
-        from agi_n1_stages.runtime_client import (
-            HttpRuntimeClient,
-        )
-        from agi_n1_stages.runtime_client import (
-            RuntimeClientError as StagesRuntimeClientError,
-        )
-    except ModuleNotFoundError as exc:
-        raise RuntimeClientError(
-            "FAIL_CLOSED: nenhum runtime_client injetado e pacote opcional "
-            "'agi_n1_stages.runtime_client' indisponível neste ambiente."
-        ) from exc
+) -> HttpRuntimeClient:
+    """Resolve `HttpRuntimeClient` canônico de `agi_core.runtime_client` quando nenhum transporte foi injetado."""
     effective_key = _resolve_copilot_delegation_key(
         rpc_url,
         delegation_key=delegation_key,
         private_key=private_key,
-        error_cls=StagesRuntimeClientError,
     )
     return HttpRuntimeClient(
         base_url=rpc_url,
@@ -713,11 +696,11 @@ def _json_rpc(
     params: list[Any],
     timeout_secs: float = 10.0,
     *,
-    runtime_client: RuntimeHandoffPort | None = None,
+    runtime_client: RuntimeHandoffPort | CopilotRpcPort | None = None,
     delegation_key: bytes | str | None = None,
     actor: str = "quadratic-agi-n1",
 ) -> Any:
-    client = (
+    client: RuntimeHandoffPort | CopilotRpcPort = (
         runtime_client
         if runtime_client is not None
         else _resolve_default_runtime_client(
@@ -747,7 +730,7 @@ class ActionGateCopilotClient:
         abi_path: str | Path | None = None,
         sender_address: str | None = None,
         timeout_secs: float = 10.0,
-        runtime_client: RuntimeHandoffPort | None = None,
+        runtime_client: RuntimeHandoffPort | CopilotRpcPort | None = None,
         delegation_key: bytes | str | None = None,
         runtime_actor: str = "quadratic-agi-n1",
     ) -> None:
@@ -763,7 +746,17 @@ class ActionGateCopilotClient:
         self.timeout_secs = float(timeout_secs)
         self.runtime_actor = runtime_actor
         self._delegation_key = delegation_key
-        self._runtime_client: RuntimeHandoffPort | None = runtime_client
+        self._runtime_client: RuntimeHandoffPort | CopilotRpcPort = (
+            runtime_client
+            if runtime_client is not None
+            else _resolve_default_runtime_client(
+                rpc_url,
+                delegation_key=delegation_key,
+                private_key=private_key,
+                actor=runtime_actor,
+                timeout_secs=self.timeout_secs,
+            )
+        )
         self.abi_bundle = load_action_gate_abi(abi_path)
         self._is_facade = self.abi_bundle["contract"] == "AgiN1GateFacade"
         self._compute_digest_selector: bytes = self.abi_bundle["selectors"]["computeSigningDigest"]
@@ -788,15 +781,7 @@ class ActionGateCopilotClient:
         )
         self._receipt_sealed_topic0: str = self.abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
 
-    def _get_runtime_client(self) -> RuntimeHandoffPort:
-        if self._runtime_client is None:
-            self._runtime_client = _resolve_default_runtime_client(
-                self.rpc_url,
-                delegation_key=self._delegation_key,
-                private_key=self.private_key,
-                actor=self.runtime_actor,
-                timeout_secs=self.timeout_secs,
-            )
+    def _get_runtime_client(self) -> RuntimeHandoffPort | CopilotRpcPort:
         return self._runtime_client
 
     def _read_policy_metadata(self) -> tuple[str, str]:
