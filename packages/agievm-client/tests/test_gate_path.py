@@ -1520,7 +1520,7 @@ def test_unified_agievm_cli_verify_and_error_taxonomy(
 
 def test_action_gate_client_reads_seam_s7_digest_and_g_fail() -> None:
     """Valida SeamS7Client e leitura de receiptSeamS7Digest e estado terminal G_FAIL no ActionGateClient."""
-    from agievm_client import SeamS7Client, SeamS7Verification
+    from agievm_client import OperationalEnvelope, SeamS7Client, SeamS7Verification
 
     seam_s7_addr = Web3.to_checksum_address("0x0000000000000000000000000000000000000057")
     message_hash = bytes(Web3.keccak(text="seam-s7-message-hash"))
@@ -1528,6 +1528,13 @@ def test_action_gate_client_reads_seam_s7_digest_and_g_fail() -> None:
     commit_cert = bytes(Web3.keccak(text="commit-cert-l9-test"))
     receipt_hash = bytes(Web3.keccak(text="receipt-hash-s7-test"))
     expected_digest = bytes(Web3.keccak(text="authority-token-digest-l9"))
+    hardware_profile_hash = bytes(Web3.keccak(text="arkhe-hw-profile-v1"))
+    envelope = OperationalEnvelope(
+        model_id=MODEL_ID,
+        chain_id=ARBITRUM_SEPOLIA_CHAIN_ID,
+        max_latency_ms=250,
+        hardware_profile_hash=hardware_profile_hash,
+    )
 
     # 1. Codificação de calldata e decodificação ABI de ISeamS7 / SeamS7AuthorityVerifier
     s7_client = SeamS7Client(Web3(), seam_s7_addr)
@@ -1541,7 +1548,7 @@ def test_action_gate_client_reads_seam_s7_digest_and_g_fail() -> None:
         "0x" + Web3.keccak(text="verifySeamS7(bytes32,bytes32,bytes32,bytes32)")[:4].hex()
     )
     prereg_refutation_hash = bytes(Web3.keccak(text="prereg-refutation-l9"))
-    reg_calldata = s7_client.encode_register_authority_token(
+    reg_calldata = s7_client.encode_register_authority_token_with_envelope(
         proposal_hash=PROPOSAL_HASH,
         model_id=MODEL_ID,
         message_hash=message_hash,
@@ -1549,11 +1556,12 @@ def test_action_gate_client_reads_seam_s7_digest_and_g_fail() -> None:
         commit_certificate_digest=commit_cert,
         expires_at=1_800_000_000,
         prereg_refutation_hash=prereg_refutation_hash,
+        envelope=envelope,
     )
     assert reg_calldata.startswith(
         "0x"
         + Web3.keccak(
-            text="registerAuthorityToken((bytes32,bytes32,bytes32,bytes32,bytes32,uint64,bytes32))"
+            text="registerAuthorityTokenWithEnvelope((bytes32,bytes32,bytes32,bytes32,bytes32,uint64,bytes32),(bytes32,uint256,uint64,bytes32))"
         )[:4].hex()
     )
     rev_calldata = s7_client.encode_revoke_authority_token(
@@ -1906,3 +1914,306 @@ def test_cli_resolves_rpc_url_from_env_with_flag_precedence(
             srv.shutdown()
             srv.server_close()
             thr.join(timeout=2.0)
+
+
+def test_seam_s7_client_registers_and_enforces_operational_envelope() -> None:
+    """Valida codificação, verificação e enforcement de OperationalEnvelope no SeamS7Client."""
+    from agievm_client import (
+        EnvelopeVerdict,
+        OperationalContext,
+        OperationalEnvelope,
+        SeamS7Client,
+        SeamS7EnvelopeVerification,
+    )
+
+    # Guardrail delete-first: método legado sem OperationalEnvelope não deve existir.
+    assert not hasattr(SeamS7Client, "encode_register_authority_token")
+
+    seam_s7_addr = Web3.to_checksum_address("0x0000000000000000000000000000000000000057")
+    enforcer_addr = Web3.to_checksum_address("0x00000000000000000000000000000000000000e7")
+    message_hash = bytes(Web3.keccak(text="seam-s7-envelope-message"))
+    signer_key = compute_signer_key(ReasonCodes.SCHEME_ECDSA_SECP256K1, b"\x22" * 20)
+    commit_cert = bytes(Web3.keccak(text="commit-cert-l9-envelope"))
+    hw_profile = bytes(Web3.keccak(text="kvm-sgx-profile-v1"))
+    wrong_hw_profile = bytes(Web3.keccak(text="untrusted-host-profile-v0"))
+    expected_digest = bytes(Web3.keccak(text="authority-digest-envelope-l9"))
+
+    envelope = OperationalEnvelope(
+        model_id=MODEL_ID,
+        chain_id=ARBITRUM_SEPOLIA_CHAIN_ID,
+        max_latency_ms=150,
+        hardware_profile_hash=hw_profile,
+    )
+    nominal_ctx = OperationalContext(
+        model_id=MODEL_ID,
+        chain_id=ARBITRUM_SEPOLIA_CHAIN_ID,
+        observed_latency_ms=42,
+        hardware_profile_hash=hw_profile,
+    )
+    high_latency_ctx = OperationalContext(
+        model_id=MODEL_ID,
+        chain_id=ARBITRUM_SEPOLIA_CHAIN_ID,
+        observed_latency_ms=320,
+        hardware_profile_hash=hw_profile,
+    )
+    bad_hw_ctx = OperationalContext(
+        model_id=MODEL_ID,
+        chain_id=ARBITRUM_SEPOLIA_CHAIN_ID,
+        observed_latency_ms=42,
+        hardware_profile_hash=wrong_hw_profile,
+    )
+
+    offline_client = SeamS7Client(Web3(), seam_s7_addr)
+
+    # 1. Codificação ABI determinística de registerAuthorityTokenWithEnvelope e enforceSeamS7WithEnvelope
+    reg_sig = "registerAuthorityTokenWithEnvelope((bytes32,bytes32,bytes32,bytes32,bytes32,uint64,bytes32),(bytes32,uint256,uint64,bytes32))"
+    verify_sig = (
+        "verifySeamS7WithEnvelope(bytes32,bytes32,bytes32,bytes32,(bytes32,uint256,uint64,bytes32))"
+    )
+    enforce_sig = "enforceSeamS7WithEnvelope(bytes32,bytes32,bytes32,bytes32,(bytes32,uint256,uint64,bytes32))"
+    prereg_refutation_hash = bytes(Web3.keccak(text="prereg-refutation-l9-envelope"))
+
+    reg_calldata = offline_client.encode_register_authority_token_with_envelope(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        message_hash=message_hash,
+        signer_key=signer_key,
+        commit_certificate_digest=commit_cert,
+        expires_at=1_900_000_000,
+        prereg_refutation_hash=prereg_refutation_hash,
+        envelope=envelope,
+    )
+    assert reg_calldata.startswith("0x" + Web3.keccak(text=reg_sig)[:4].hex())
+    reg_payload = bytes.fromhex(reg_calldata.removeprefix("0x"))[4:]
+    (dec_grant, dec_env) = abi_decode(
+        [
+            "(bytes32,bytes32,bytes32,bytes32,bytes32,uint64,bytes32)",
+            "(bytes32,uint256,uint64,bytes32)",
+        ],
+        reg_payload,
+    )
+    assert dec_grant == (
+        PROPOSAL_HASH,
+        MODEL_ID,
+        message_hash,
+        signer_key,
+        commit_cert,
+        1_900_000_000,
+        prereg_refutation_hash,
+    )
+    assert dec_env == envelope.as_contract_tuple()
+
+    enforce_calldata = offline_client.encode_enforce_seam_s7_with_envelope(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        message_hash=message_hash,
+        signer_key=signer_key,
+        context=bad_hw_ctx,
+    )
+    assert enforce_calldata.startswith("0x" + Web3.keccak(text=enforce_sig)[:4].hex())
+    enforce_payload = bytes.fromhex(enforce_calldata.removeprefix("0x"))[4:]
+    (
+        enf_prop,
+        enf_model,
+        enf_msg,
+        enf_signer,
+        enf_ctx,
+    ) = abi_decode(
+        [
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "(bytes32,uint256,uint64,bytes32)",
+        ],
+        enforce_payload,
+    )
+    assert (enf_prop, enf_model, enf_msg, enf_signer) == (
+        PROPOSAL_HASH,
+        MODEL_ID,
+        message_hash,
+        signer_key,
+    )
+    assert enf_ctx == bad_hw_ctx.as_contract_tuple()
+
+    # 2. Execução de verify_seam_s7_with_envelope e enforce_seam_s7_with_envelope contra RPC mock
+    sel_verify_env = bytes(Web3.keccak(text=verify_sig))[:4]
+    sel_enforce_env = bytes(Web3.keccak(text=enforce_sig))[:4]
+    state: dict[str, Any] = {"revoked": False, "held": False, "enforced_senders": []}
+
+    class _EnvelopeRpcHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = req.get("method")
+            req_id = req.get("id", 1)
+            if method == "eth_chainId":
+                result = hex(ARBITRUM_SEPOLIA_CHAIN_ID)
+            elif method == "eth_call":
+                call_obj = req["params"][0]
+                data_hex = call_obj.get("data") or call_obj.get("input") or "0x"
+                raw = bytes.fromhex(data_hex.removeprefix("0x"))
+                selector, payload = raw[:4], raw[4:]
+                assert selector in (sel_verify_env, sel_enforce_env)
+                _, req_model, _, _, req_ctx = abi_decode(
+                    [
+                        "bytes32",
+                        "bytes32",
+                        "bytes32",
+                        "bytes32",
+                        "(bytes32,uint256,uint64,bytes32)",
+                    ],
+                    payload,
+                )
+                ctx_model, ctx_chain, ctx_latency, ctx_hw = req_ctx
+                is_enforce = selector == sel_enforce_env
+                if is_enforce and "from" in call_obj:
+                    state["enforced_senders"].append(Web3.to_checksum_address(call_obj["from"]))
+
+                if state["revoked"]:
+                    verdict_tuple = (
+                        False,
+                        int(EnvelopeVerdict.REVOKE),
+                        ReasonCodes.REJECTED_SEAM_S7_REVOKED,
+                        b"\x00" * 32,
+                    )
+                elif ctx_model != envelope.model_id or req_model != envelope.model_id:
+                    if is_enforce:
+                        state["revoked"] = True
+                    verdict_tuple = (
+                        False,
+                        int(EnvelopeVerdict.REVOKE),
+                        ReasonCodes.REJECTED_SEAM_S7_ENVELOPE_MODEL_MISMATCH,
+                        b"\x00" * 32,
+                    )
+                elif ctx_chain != envelope.chain_id:
+                    if is_enforce:
+                        state["revoked"] = True
+                    verdict_tuple = (
+                        False,
+                        int(EnvelopeVerdict.REVOKE),
+                        ReasonCodes.REJECTED_SEAM_S7_ENVELOPE_CHAIN_MISMATCH,
+                        b"\x00" * 32,
+                    )
+                elif ctx_hw != envelope.hardware_profile_hash:
+                    if is_enforce:
+                        state["revoked"] = True
+                    verdict_tuple = (
+                        False,
+                        int(EnvelopeVerdict.REVOKE),
+                        ReasonCodes.REJECTED_SEAM_S7_ENVELOPE_HARDWARE_MISMATCH,
+                        b"\x00" * 32,
+                    )
+                elif state["held"] or ctx_latency > envelope.max_latency_ms:
+                    if is_enforce:
+                        state["held"] = True
+                    verdict_tuple = (
+                        False,
+                        int(EnvelopeVerdict.HOLD),
+                        ReasonCodes.HOLD_SEAM_S7_ENVELOPE_LATENCY_EXCEEDED,
+                        b"\x00" * 32,
+                    )
+                else:
+                    verdict_tuple = (
+                        True,
+                        int(EnvelopeVerdict.APPROVED),
+                        ReasonCodes.APPROVED,
+                        expected_digest,
+                    )
+                result = (
+                    "0x"
+                    + abi_encode(
+                        ["bool", "uint8", "bytes32", "bytes32"],
+                        list(verdict_tuple),
+                    ).hex()
+                )
+            else:
+                raise AssertionError(f"Método RPC inesperado: {method}")
+
+            body = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _EnvelopeRpcHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        rpc_url = f"http://127.0.0.1:{server.server_address[1]}"
+        s7_live = SeamS7Client(Web3(Web3.HTTPProvider(rpc_url)), seam_s7_addr)
+
+        res_ok = s7_live.verify_seam_s7_with_envelope(
+            proposal_hash=PROPOSAL_HASH,
+            model_id=MODEL_ID,
+            message_hash=message_hash,
+            signer_key=signer_key,
+            context=nominal_ctx,
+        )
+        assert isinstance(res_ok, SeamS7EnvelopeVerification)
+        assert res_ok.is_approved is True
+        assert res_ok.verdict == EnvelopeVerdict.APPROVED
+        assert res_ok.reason_code == ReasonCodes.APPROVED
+        assert res_ok.seam_digest == expected_digest
+
+        # Latência acima do teto do envelope dispara HOLD sem revogação permanente.
+        res_hold = s7_live.enforce_seam_s7_with_envelope(
+            proposal_hash=PROPOSAL_HASH,
+            model_id=MODEL_ID,
+            message_hash=message_hash,
+            signer_key=signer_key,
+            context=high_latency_ctx,
+            sender=enforcer_addr,
+        )
+        assert res_hold.is_hold is True
+        assert res_hold.verdict == EnvelopeVerdict.HOLD
+        assert res_hold.reason_code == ReasonCodes.HOLD_SEAM_S7_ENVELOPE_LATENCY_EXCEEDED
+        assert res_hold.reason_name == "HOLD_SEAM_S7_ENVELOPE_LATENCY_EXCEEDED"
+        assert state["enforced_senders"] == [enforcer_addr]
+
+        # Divergência de perfil de hardware dispara REVOKE fail-closed permanente.
+        res_revoke = s7_live.enforce_seam_s7_with_envelope(
+            proposal_hash=PROPOSAL_HASH,
+            model_id=MODEL_ID,
+            message_hash=message_hash,
+            signer_key=signer_key,
+            context=bad_hw_ctx,
+            sender=enforcer_addr,
+        )
+        assert res_revoke.is_revoked is True
+        assert res_revoke.verdict == EnvelopeVerdict.REVOKE
+        assert res_revoke.reason_code == ReasonCodes.REJECTED_SEAM_S7_ENVELOPE_HARDWARE_MISMATCH
+        assert res_revoke.reason_name == "REJECTED_SEAM_S7_ENVELOPE_HARDWARE_MISMATCH"
+
+        # Após REVOKE automático, mesmo o contexto nominal permanece revogado fail-closed.
+        res_after = s7_live.verify_seam_s7_with_envelope(
+            proposal_hash=PROPOSAL_HASH,
+            model_id=MODEL_ID,
+            message_hash=message_hash,
+            signer_key=signer_key,
+            context=nominal_ctx,
+        )
+        assert res_after.is_revoked is True
+        assert res_after.reason_code == ReasonCodes.REJECTED_SEAM_S7_REVOKED
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    # 3. Falha RPC retorna resultado fail-closed (REVOKE + REJECTED_SEAM_S7_FAILED)
+    broken_client = SeamS7Client(Web3(Web3.HTTPProvider("http://127.0.0.1:1")), seam_s7_addr)
+    res_fail = broken_client.enforce_seam_s7_with_envelope(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        message_hash=message_hash,
+        signer_key=signer_key,
+        context=nominal_ctx,
+    )
+    assert res_fail.approved is False
+    assert res_fail.verdict == EnvelopeVerdict.REVOKE
+    assert res_fail.reason_code == ReasonCodes.REJECTED_SEAM_S7_FAILED
+    assert res_fail.error_code is not None
