@@ -16,8 +16,8 @@ pub use ipc::{
     PeerAuthPolicy, SocketCleanupGuard, DEFAULT_SHUTDOWN_TIMEOUT_SECS,
 };
 pub use journal_actor::{
-    AsyncSqliteJournal, JournalActorConfig, DEFAULT_READER_THREADS, DEFAULT_READ_QUEUE_CAPACITY,
-    DEFAULT_WRITE_QUEUE_CAPACITY,
+    AsyncSqliteJournal, JournalActorConfig, JournalRecoveryState, DEFAULT_READER_THREADS,
+    DEFAULT_READ_QUEUE_CAPACITY, DEFAULT_WRITE_QUEUE_CAPACITY,
 };
 pub use kms::{HttpKmsSigner, KmsTlsConfig};
 pub use l10_quarantine::{read_correlated_audit_log, L10BlockError, L10QuarantineGuard};
