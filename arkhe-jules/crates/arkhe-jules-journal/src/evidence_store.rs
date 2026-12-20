@@ -55,6 +55,30 @@ pub struct EvidenceChainHead {
     pub mmr_root: ContentHash,
 }
 
+/// Política de verificação aplicada às operações de leitura, escrita e auditoria
+/// do [`ContentAddressedEvidenceStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceVerificationPolicy {
+    /// Varredura completa de todos os registros (`open` e `verify_integrity`):
+    /// carrega e recalcula `content_hash` de cada `payload`, valida o encadeamento
+    /// `prev_chain_hash -> chain_hash` e reconstrói integralmente a raiz MMR.
+    FullScan,
+    /// Validação pontual `O(1)` em consulta indexada `WHERE lookup_key = ?1` (`get_raw`):
+    /// verifica `content_hash` e `chain_hash` apenas da linha consultada, sem varrer
+    /// nem re-hashar os demais blobs `payload` da tabela.
+    PointLookupContentHash,
+    /// Reconstrução leve de metadados (`put_raw` e `generate_inclusion_proof`):
+    /// consulta apenas `(seq, lookup_key, chain_hash)` ordenados por `seq ASC`,
+    /// sem carregar nem re-hashar blobs `payload` de todas as linhas.
+    LightweightMetadataMmr,
+}
+
+struct LightweightMmrIndex {
+    head: EvidenceChainHead,
+    mmr: Mmr,
+    target_leaf: Option<(usize, ContentHash)>,
+}
+
 /// Computes the domain-separated content hash over canonical evidence bytes.
 pub fn compute_evidence_content_hash(payload: &[u8]) -> ContentHash {
     ContentHash::domain(EVIDENCE_CONTENT_DOMAIN, &[payload])
@@ -98,6 +122,15 @@ pub struct ContentAddressedEvidenceStore {
 }
 
 impl ContentAddressedEvidenceStore {
+    /// Política de verificação pontual `O(1)` aplicada às leituras em [`Self::get_raw`].
+    pub const GET_RAW_VERIFICATION_POLICY: EvidenceVerificationPolicy =
+        EvidenceVerificationPolicy::PointLookupContentHash;
+
+    /// Política de reconstrução leve sem `payload` aplicada a [`Self::put_raw`] e
+    /// [`Self::generate_inclusion_proof`].
+    pub const HOT_PATH_MMR_VERIFICATION_POLICY: EvidenceVerificationPolicy =
+        EvidenceVerificationPolicy::LightweightMetadataMmr;
+
     /// Opens (or initializes) a SQLite-backed `ContentAddressedEvidenceStore` and fails closed
     /// if any stored row violates content addressing, hash-chain linkage, or MMR root integrity.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EvidenceStoreError> {
@@ -162,16 +195,21 @@ impl ContentAddressedEvidenceStore {
     /// Recomputes and verifies content hashes, hash-chain links, and `arkhe-jules-wormgraph::Mmr`
     /// roots across all persisted records. Fails closed on any mismatch.
     pub fn verify_integrity(&self) -> Result<EvidenceChainHead, EvidenceStoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| EvidenceStoreError::LockPoisoned)?;
         let (head, _) = Self::verify_chain_and_build_mmr(&conn)?;
         Ok(head)
     }
 
-    /// Persists canonical evidence bytes addressed by `lookup_key`, extending the cryptographic
-    /// hash chain and `arkhe-jules-wormgraph::Mmr` atomically inside an `IMMEDIATE` transaction.
+    /// Persiste bytes canônicos de evidência endereçados por `lookup_key`, estendendo a cadeia
+    /// criptográfica de hashes e o `arkhe-jules-wormgraph::Mmr` atomicamente em uma transação
+    /// `IMMEDIATE` usando metadados leves (`seq, lookup_key, chain_hash`) sem recarregar nem
+    /// re-hashar blobs `payload` existentes.
     ///
-    /// Re-inserting the exact same `(lookup_key, payload)` is idempotent and returns the existing
-    /// receipt; re-inserting a different payload under an existing `lookup_key` fails closed with
+    /// Reinserir o mesmo `(lookup_key, payload)` é idempotente em `O(1)` e retorna o recibo
+    /// existente; reinserir payload distinto sob uma `lookup_key` existente falha fechado com
     /// `EvidenceStoreError::ContentConflict`.
     pub fn put_raw(
         &self,
@@ -180,10 +218,11 @@ impl ContentAddressedEvidenceStore {
     ) -> Result<EvidenceReceipt, EvidenceStoreError> {
         let content_hash = compute_evidence_content_hash(payload);
         let lookup_key_hex = lookup_key.to_hex();
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| EvidenceStoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        let (head, mut mmr) = Self::verify_chain_and_build_mmr(&tx)?;
 
         if let Some((seq, stored_content_hex, prev_hex, chain_hex, mmr_hex)) = tx
             .query_row(
@@ -222,6 +261,8 @@ impl ContentAddressedEvidenceStore {
             return Ok(receipt);
         }
 
+        let LightweightMmrIndex { head, mut mmr, .. } = Self::rebuild_mmr_from_metadata(&tx, None)?;
+
         let prev_chain_hash = head.chain_hash;
         let chain_hash = compute_evidence_chain_hash(&prev_chain_hash, &lookup_key, &content_hash);
         let mmr_root = mmr.append(chain_hash);
@@ -254,48 +295,147 @@ impl ContentAddressedEvidenceStore {
         })
     }
 
-    /// Reads canonical evidence bytes for `lookup_key` after verifying chain and MMR integrity.
-    /// Fails closed if the store has been tampered with.
+    /// Lê bytes canônicos de evidência para `lookup_key` via consulta indexada `O(1)`
+    /// (`WHERE lookup_key = ?1`), validando pontualmente `content_hash` e `chain_hash` da
+    /// linha retornada sem varrer os demais payloads.
+    ///
+    /// Para verificação completa de todos os payloads históricos, utilize
+    /// [`Self::verify_integrity`] (executado automaticamente em [`Self::open`]).
     pub fn get_raw(&self, lookup_key: &ContentHash) -> Result<Option<Vec<u8>>, EvidenceStoreError> {
-        let conn = self.conn.lock().unwrap();
-        let _ = Self::verify_chain_and_build_mmr(&conn)?;
-        let payload: Option<Vec<u8>> = conn
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| EvidenceStoreError::LockPoisoned)?;
+        let record: Option<(i64, String, String, String, Vec<u8>)> = conn
             .query_row(
-                "SELECT payload FROM evidence_records WHERE lookup_key = ?1",
+                "SELECT seq, content_hash, prev_chain_hash, chain_hash, payload \
+                 FROM evidence_records WHERE lookup_key = ?1",
                 params![lookup_key.to_hex()],
-                |row| row.get(0),
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Vec<u8>>(4)?,
+                    ))
+                },
             )
             .optional()?;
-        Ok(payload)
+        match record {
+            Some((seq, content_hex, prev_hex, chain_hex, payload)) => {
+                Self::verify_row_content_hash(
+                    seq,
+                    lookup_key,
+                    &content_hex,
+                    &prev_hex,
+                    &chain_hex,
+                    &payload,
+                )?;
+                Ok(Some(payload))
+            }
+            None => Ok(None),
+        }
     }
 
-    /// Generates an `AKG-MMR-v2` inclusion proof (from `arkhe-jules-wormgraph`) for the
-    /// evidence record addressed by `lookup_key`, along with the verified current MMR root
-    /// and the leaf `chain_hash`.
+    /// Gera uma prova de inclusão `AKG-MMR-v2` (de `arkhe-jules-wormgraph`) para o registro
+    /// endereçado por `lookup_key`, em passagem única sobre metadados leves
+    /// (`seq, lookup_key, chain_hash`) sem carregar nem re-hashar blobs `payload`.
     pub fn generate_inclusion_proof(
         &self,
         lookup_key: &ContentHash,
     ) -> Result<Option<(ContentHash, InclusionProof, ContentHash)>, EvidenceStoreError> {
-        let conn = self.conn.lock().unwrap();
-        let (head, mmr) = Self::verify_chain_and_build_mmr(&conn)?;
-        let target_hex = lookup_key.to_hex();
-        let mut stmt =
-            conn.prepare("SELECT lookup_key, chain_hash FROM evidence_records ORDER BY seq ASC")?;
-        let mut rows = stmt.query([])?;
-        let mut idx = 0usize;
-        while let Some(row) = rows.next()? {
-            let row_key: String = row.get(0)?;
-            if row_key == target_hex {
-                let chain_hex: String = row.get(1)?;
-                let chain_hash = parse_hash(&chain_hex, "chain_hash")?;
-                let proof = mmr
-                    .generate_proof(idx)
-                    .map_err(|err| EvidenceStoreError::Mmr(err.to_string()))?;
-                return Ok(Some((chain_hash, proof, head.mmr_root)));
-            }
-            idx += 1;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| EvidenceStoreError::LockPoisoned)?;
+        let LightweightMmrIndex {
+            head,
+            mmr,
+            target_leaf,
+        } = Self::rebuild_mmr_from_metadata(&conn, Some(lookup_key))?;
+        let Some((idx, chain_hash)) = target_leaf else {
+            return Ok(None);
+        };
+        let proof = mmr
+            .generate_proof(idx)
+            .map_err(|err| EvidenceStoreError::Mmr(err.to_string()))?;
+        Ok(Some((chain_hash, proof, head.mmr_root)))
+    }
+
+    fn verify_row_content_hash(
+        seq: i64,
+        lookup_key: &ContentHash,
+        stored_content_hex: &str,
+        stored_prev_hex: &str,
+        stored_chain_hex: &str,
+        payload: &[u8],
+    ) -> Result<(), EvidenceStoreError> {
+        let stored_content_hash = parse_hash(stored_content_hex, "content_hash")?;
+        let stored_prev_chain = parse_hash(stored_prev_hex, "prev_chain_hash")?;
+        let stored_chain_hash = parse_hash(stored_chain_hex, "chain_hash")?;
+
+        let recomputed_content_hash = compute_evidence_content_hash(payload);
+        if recomputed_content_hash != stored_content_hash {
+            return Err(EvidenceStoreError::IntegrityViolation {
+                seq,
+                reason: format!(
+                    "content_hash mismatch: expected {recomputed_content_hash}, stored {stored_content_hash}"
+                ),
+            });
         }
-        Ok(None)
+
+        let recomputed_chain_hash =
+            compute_evidence_chain_hash(&stored_prev_chain, lookup_key, &recomputed_content_hash);
+        if recomputed_chain_hash != stored_chain_hash {
+            return Err(EvidenceStoreError::IntegrityViolation {
+                seq,
+                reason: format!(
+                    "chain_hash mismatch: expected {recomputed_chain_hash}, stored {stored_chain_hash}"
+                ),
+            });
+        }
+
+        Ok(())
+    }
+
+    fn rebuild_mmr_from_metadata(
+        conn: &Connection,
+        target_lookup_key: Option<&ContentHash>,
+    ) -> Result<LightweightMmrIndex, EvidenceStoreError> {
+        let target_hex = target_lookup_key.map(ContentHash::to_hex);
+        let mut stmt = conn
+            .prepare("SELECT seq, lookup_key, chain_hash FROM evidence_records ORDER BY seq ASC")?;
+        let mut rows = stmt.query([])?;
+        let mut mmr = Mmr::new();
+        let mut last_chain_hash = ContentHash::ZERO;
+        let mut count = 0usize;
+        let mut target_leaf = None;
+
+        while let Some(row) = rows.next()? {
+            let _seq: i64 = row.get(0)?;
+            let row_key: String = row.get(1)?;
+            let chain_hash = parse_hash(&row.get::<_, String>(2)?, "chain_hash")?;
+
+            let _ = mmr.append(chain_hash);
+            if target_leaf.is_none() && target_hex.as_deref() == Some(row_key.as_str()) {
+                target_leaf = Some((count, chain_hash));
+            }
+
+            last_chain_hash = chain_hash;
+            count += 1;
+        }
+
+        let head = EvidenceChainHead {
+            count,
+            chain_hash: last_chain_hash,
+            mmr_root: mmr.root(),
+        };
+        Ok(LightweightMmrIndex {
+            head,
+            mmr,
+            target_leaf,
+        })
     }
 
     fn verify_chain_and_build_mmr(
@@ -478,6 +618,77 @@ mod tests {
         assert!(matches!(
             ContentAddressedEvidenceStore::open(&path),
             Err(EvidenceStoreError::IntegrityViolation { .. })
+        ));
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn hot_paths_decouple_full_payload_scan_while_preserving_point_and_full_verification() {
+        let path = temp_db("decouple-hot-paths");
+        cleanup(&path);
+
+        assert_eq!(
+            ContentAddressedEvidenceStore::GET_RAW_VERIFICATION_POLICY,
+            EvidenceVerificationPolicy::PointLookupContentHash
+        );
+        assert_eq!(
+            ContentAddressedEvidenceStore::HOT_PATH_MMR_VERIFICATION_POLICY,
+            EvidenceVerificationPolicy::LightweightMetadataMmr
+        );
+
+        let key1 = ContentHash::hash(b"hot-path-key-1");
+        let key2 = ContentHash::hash(b"hot-path-key-2");
+        let key3 = ContentHash::hash(b"hot-path-key-3");
+        let payload1 = b"payload-1-original";
+        let payload2 = b"payload-2-intact";
+        let payload3 = b"payload-3-appended";
+
+        let store = ContentAddressedEvidenceStore::open(&path).unwrap();
+        let r1 = store.put_raw(key1, payload1).unwrap();
+        let r2 = store.put_raw(key2, payload2).unwrap();
+        assert_eq!(r2.prev_chain_hash, r1.chain_hash);
+
+        // Corrompe apenas o blob `payload` da linha 1 diretamente no SQLite.
+        let raw_conn = Connection::open(&path).unwrap();
+        raw_conn
+            .execute_batch("DROP TRIGGER evidence_records_no_update;")
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE evidence_records SET payload = ?1 WHERE lookup_key = ?2",
+                params![b"payload-1-tampered".as_slice(), key1.to_hex()],
+            )
+            .unwrap();
+        drop(raw_conn);
+
+        // `get_raw` faz validação pontual O(1): lê `key2` intacta sem varrer `key1`,
+        // mas falha fechado ao consultar `key1`.
+        assert_eq!(
+            store.get_raw(&key2).unwrap().as_deref(),
+            Some(&payload2[..])
+        );
+        assert!(matches!(
+            store.get_raw(&key1),
+            Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r1.seq
+        ));
+
+        // `put_raw` e `generate_inclusion_proof` usam metadados leves (sem re-hashar payloads).
+        let r3 = store.put_raw(key3, payload3).unwrap();
+        assert_eq!(r3.prev_chain_hash, r2.chain_hash);
+        let (leaf, proof, root) = store.generate_inclusion_proof(&key3).unwrap().unwrap();
+        assert_eq!(leaf, r3.chain_hash);
+        assert_eq!(root, r3.mmr_root);
+        assert!(Mmr::verify_proof(&leaf, &proof, &root));
+
+        // Auditoria completa (`verify_integrity` e `open`) continua falhando fechado.
+        assert!(matches!(
+            store.verify_integrity(),
+            Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r1.seq
+        ));
+        assert!(matches!(
+            ContentAddressedEvidenceStore::open(&path),
+            Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r1.seq
         ));
 
         cleanup(&path);
