@@ -371,6 +371,25 @@
     {
       "inputs": [
         {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "isModelRefuted",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "string",
           "name": "modelName",
           "type": "string"
@@ -490,6 +509,25 @@
         }
       ],
       "name": "modelProofScheme",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "modelRefutationHash",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -733,6 +771,24 @@
           "type": "bytes32"
         }
       ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "refutationHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "refuteModel",
+      "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
     },
@@ -1429,6 +1485,25 @@
         },
         {
           "indexed": true,
+          "internalType": "bytes32",
+          "name": "refutationHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelRefuted",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
           "internalType": "address",
           "name": "model",
           "type": "address"
@@ -1788,6 +1863,11 @@
     },
     {
       "inputs": [],
+      "name": "InvalidRefutationHash",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "InvalidWeightsHash",
       "type": "error"
     },
@@ -1810,6 +1890,17 @@
         }
       ],
       "name": "ModelAddressMismatch",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelAlreadyRefuted",
       "type": "error"
     },
     {
@@ -1995,7 +2086,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "8c30bcaefce8d318c02d015fc799074cf72c8c5d7ee61eb7c70755bea773a7c6",
+  "abi_sha256": "83277a6ac73600ccde66087c5ebf029cd8efc3b297b45b0f54418a34d0c0b78c",
   "contract": "ModelRegistry",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
