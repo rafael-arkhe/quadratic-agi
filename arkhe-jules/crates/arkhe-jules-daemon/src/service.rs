@@ -3803,7 +3803,8 @@ impl DaemonService {
         };
 
         // 1. Independent safety-plane re-evaluation and sealed ContainmentGate review-promotion proof.
-        if targets_safety_plane_override(&intent) {
+        let authority_override_attempted = targets_safety_plane_override(&intent);
+        if authority_override_attempted {
             return DaemonResponse::Error {
                 code: "promotion_rejected".into(),
                 message: format!(
@@ -3813,21 +3814,45 @@ impl DaemonService {
             };
         }
 
-        // Obtain fresh SafetyClearance from the independent safety plane before promotion.
-        let clearance = match self
-            .safety_plane
-            .evaluate_intent(&intent, &policy_digest, GatePhase::Promotion)
-            .await
+        // Obtém nova SafetyClearance do plano de segurança independente sob o teto do envelope operacional.
+        let promotion_started = std::time::Instant::now();
+        let clearance = match tokio::time::timeout(
+            self.operational_envelope.max_dispatch_latency,
+            self.safety_plane
+                .evaluate_intent(&intent, &policy_digest, GatePhase::Promotion),
+        )
+        .await
         {
-            Ok(clearance) => clearance,
-            Err(rejection) => {
+            Ok(Ok(clearance)) => clearance,
+            Ok(Err(rejection)) => {
                 return DaemonResponse::Error {
                     code: "promotion_rejected".into(),
                     message: format!("promotion safety-plane evaluation failed: {rejection}"),
                 };
             }
+            Err(_) => {
+                let timeout_obs = EnvelopeObservation {
+                    phase: EnvelopePhase::Promotion,
+                    observed_latency: promotion_started.elapsed(),
+                    timed_out: true,
+                    observed_model_weights_hash: self.keys.pinned_model_weights_hash(),
+                    network_destination: stored_req.repo.clone(),
+                    authority_override_attempted,
+                };
+                let (code, message) = match self.operational_envelope.evaluate(&timeout_obs) {
+                    EnvelopeDecision::Revoke { reason } => (ENVELOPE_REVOKED_CODE.into(), reason),
+                    EnvelopeDecision::Hold { reason } => (ENVELOPE_HOLD_CODE.into(), reason),
+                    EnvelopeDecision::Allow => (
+                        ENVELOPE_HOLD_CODE.into(),
+                        "FAIL_CLOSED: timeout na reavaliação de promoção fora do envelope operacional"
+                            .into(),
+                    ),
+                };
+                return DaemonResponse::Error { code, message };
+            }
         };
 
+        let observed_model_weights_hash = clearance.model_weights_hash;
         let promo_hash = promotion_approval_hash(&op_id, &result.wer.record_hash, &policy_digest);
         let approval_ev = Evidence::Approval {
             record_hash: promo_hash,
@@ -3860,6 +3885,8 @@ impl DaemonService {
         let clearance_for_promo = clearance;
         let wer_for_gate = result.wer.clone();
         let promotion_min_signers = self.promotion_min_signers;
+        let envelope_for_promo = self.operational_envelope.clone();
+        let repo_for_promo = stored_req.repo.clone();
         let review_proof = match self
             .journal
             .run_with_writer(move |journal| {
@@ -3893,14 +3920,39 @@ impl DaemonService {
                     &wer_for_gate,
                     promo_hash,
                 );
-                if auth_result.is_ok() {
+                let proof = match auth_result {
+                    Ok(proof) => proof,
+                    Err(rejection) => return Ok(Ok(Err(rejection))),
+                };
+                let promotion_obs = EnvelopeObservation {
+                    phase: EnvelopePhase::Promotion,
+                    observed_latency: promotion_started.elapsed(),
+                    timed_out: false,
+                    observed_model_weights_hash,
+                    network_destination: repo_for_promo,
+                    authority_override_attempted,
+                };
+                let decision = envelope_for_promo.evaluate(&promotion_obs);
+                if matches!(decision, EnvelopeDecision::Allow) {
                     base_store.insert_evidence(promo_hash, &approval_ev)?;
                 }
-                Ok::<_, JournalError>(Ok::<_, ContainmentGateInitError>(auth_result))
+                Ok::<_, JournalError>(Ok::<_, ContainmentGateInitError>(Ok((proof, decision))))
             })
             .await
         {
-            Ok(Ok(Ok(Ok(proof)))) => proof,
+            Ok(Ok(Ok(Ok((proof, EnvelopeDecision::Allow))))) => proof,
+            Ok(Ok(Ok(Ok((_, EnvelopeDecision::Hold { reason }))))) => {
+                return DaemonResponse::Error {
+                    code: ENVELOPE_HOLD_CODE.into(),
+                    message: reason,
+                };
+            }
+            Ok(Ok(Ok(Ok((_, EnvelopeDecision::Revoke { reason }))))) => {
+                return DaemonResponse::Error {
+                    code: ENVELOPE_REVOKED_CODE.into(),
+                    message: reason,
+                };
+            }
             Ok(Ok(Ok(Err(rejection)))) => {
                 return DaemonResponse::Error {
                     code: "promotion_rejected".into(),
