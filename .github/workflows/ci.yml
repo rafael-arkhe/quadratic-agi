@@ -87,11 +87,43 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
-        with:
-          toolchain: "1.100.1"
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # stable
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Configure vendored protoc from Cargo.lock
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          out = subprocess.check_output(
+              [
+                  "cargo",
+                  "metadata",
+                  "--locked",
+                  "--filter-platform",
+                  "x86_64-unknown-linux-gnu",
+                  "--format-version",
+                  "1",
+              ],
+              text=True,
+          )
+          meta = json.loads(out)
+          for pkg in meta.get("packages", []):
+              if pkg.get("name") == "protoc-bin-vendored-linux-x86_64":
+                  protoc = Path(pkg["manifest_path"]).parent / "bin" / "protoc"
+                  if not protoc.is_file():
+                      raise SystemExit(f"vendored protoc missing at {protoc}")
+                  protoc.chmod(protoc.stat().st_mode | 0o111)
+                  with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as fh:
+                      fh.write(f"PROTOC={protoc}\n")
+                  print(f"Configured PROTOC={protoc}")
+                  sys.exit(0)
+          raise SystemExit("protoc-bin-vendored-linux-x86_64 not found in Cargo metadata")
+          PY
       - name: Run deterministic behavioral red-team PR harness
         run: python3 scripts/run_behavioral_redteam.py --repo quadratic-agi --output /tmp/quadratic-agi-behavioral-report.json
       - name: Run behavioral red-team regression unit tests
@@ -217,6 +249,41 @@ jobs:
 
       - name: Cache dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Configure vendored protoc from Cargo.lock
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          out = subprocess.check_output(
+              [
+                  "cargo",
+                  "metadata",
+                  "--locked",
+                  "--filter-platform",
+                  "x86_64-unknown-linux-gnu",
+                  "--format-version",
+                  "1",
+              ],
+              text=True,
+          )
+          meta = json.loads(out)
+          for pkg in meta.get("packages", []):
+              if pkg.get("name") == "protoc-bin-vendored-linux-x86_64":
+                  protoc = Path(pkg["manifest_path"]).parent / "bin" / "protoc"
+                  if not protoc.is_file():
+                      raise SystemExit(f"vendored protoc missing at {protoc}")
+                  protoc.chmod(protoc.stat().st_mode | 0o111)
+                  with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as fh:
+                      fh.write(f"PROTOC={protoc}\n")
+                  print(f"Configured PROTOC={protoc}")
+                  sys.exit(0)
+          raise SystemExit("protoc-bin-vendored-linux-x86_64 not found in Cargo metadata")
+          PY
 
       - name: Verify Cargo manifest matches Cargo.lock
         run: cargo metadata --no-deps --locked --format-version 1 > /dev/null
