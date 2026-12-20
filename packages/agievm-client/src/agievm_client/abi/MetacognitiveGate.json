@@ -80,6 +80,19 @@
     },
     {
       "inputs": [],
+      "name": "ABLATION_DOMAIN_SEPARATOR_TAG",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "AGENTS_DAO_ID",
       "outputs": [
         {
@@ -239,6 +252,25 @@
           "type": "bytes32"
         }
       ],
+      "name": "approvedAblationDigests",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
       "name": "approvedTransitions",
       "outputs": [
         {
@@ -267,6 +299,62 @@
         }
       ],
       "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "benchmarkId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "baselineAnchor",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "lesionedAnchor",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint16",
+              "name": "seedCount",
+              "type": "uint16"
+            },
+            {
+              "internalType": "uint32",
+              "name": "pValueFp",
+              "type": "uint32"
+            },
+            {
+              "internalType": "int32",
+              "name": "effectSizeFp",
+              "type": "int32"
+            },
+            {
+              "internalType": "bool",
+              "name": "lesionDegraded",
+              "type": "bool"
+            }
+          ],
+          "internalType": "struct IAcalAblationAttestor.AblationEvidence",
+          "name": "evidence",
+          "type": "tuple"
+        }
+      ],
+      "name": "computeAblationDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "pure",
       "type": "function"
     },
     {
@@ -627,6 +715,63 @@
           "internalType": "string",
           "name": "modelVersion",
           "type": "string"
+        },
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "benchmarkId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "baselineAnchor",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "lesionedAnchor",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint16",
+              "name": "seedCount",
+              "type": "uint16"
+            },
+            {
+              "internalType": "uint32",
+              "name": "pValueFp",
+              "type": "uint32"
+            },
+            {
+              "internalType": "int32",
+              "name": "effectSizeFp",
+              "type": "int32"
+            },
+            {
+              "internalType": "bool",
+              "name": "lesionDegraded",
+              "type": "bool"
+            }
+          ],
+          "internalType": "struct IAcalAblationAttestor.AblationEvidence",
+          "name": "ablationEvidence",
+          "type": "tuple"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "ablationDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes",
+          "name": "ablationSignature",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "ablationPubkey",
+          "type": "bytes"
         }
       ],
       "name": "evaluateAndRegisterWithPromotion",
@@ -1161,6 +1306,131 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "benchmarkId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "baselineAnchor",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "lesionedAnchor",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint16",
+              "name": "seedCount",
+              "type": "uint16"
+            },
+            {
+              "internalType": "uint32",
+              "name": "pValueFp",
+              "type": "uint32"
+            },
+            {
+              "internalType": "int32",
+              "name": "effectSizeFp",
+              "type": "int32"
+            },
+            {
+              "internalType": "bool",
+              "name": "lesionDegraded",
+              "type": "bool"
+            }
+          ],
+          "internalType": "struct IAcalAblationAttestor.AblationEvidence",
+          "name": "evidence",
+          "type": "tuple"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "ablationDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes",
+          "name": "signature",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "pubkey",
+          "type": "bytes"
+        }
+      ],
+      "name": "verifyAblationReceipt",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "valid",
+          "type": "bool"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "newModelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "ablationDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "benchmarkId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint16",
+          "name": "seedCount",
+          "type": "uint16"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint32",
+          "name": "pValueFp",
+          "type": "uint32"
+        },
+        {
+          "indexed": false,
+          "internalType": "int32",
+          "name": "effectSizeFp",
+          "type": "int32"
+        }
+      ],
+      "name": "AblationEvidenceVerified",
+      "type": "event"
+    },
+    {
       "anonymous": false,
       "inputs": [
         {
@@ -1348,6 +1618,17 @@
       "type": "event"
     },
     {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        }
+      ],
+      "name": "AblationEvidenceRejected",
+      "type": "error"
+    },
+    {
       "inputs": [],
       "name": "EmptyAllowedScopes",
       "type": "error"
@@ -1414,7 +1695,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "8f9cae693698430c52520149be89a956987907cba2402d94c4259526c3801d89",
+  "abi_sha256": "59609736a7573e81a81c999f65fca75552b6e6c77c15183ed6105a9be2b20711",
   "contract": "MetacognitiveGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

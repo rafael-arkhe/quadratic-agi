@@ -23,6 +23,14 @@ from typing import Any, Protocol, runtime_checkable
 import httpx
 
 from .crypto import keccak256, keccak256_hex
+from .messages_ptbr import (
+    MCP_REASON_APPROVED,
+    MCP_REASON_CODE_NAMES,
+    MCP_REASON_SKILL_HASH_MISMATCH,
+    MCP_REASON_UNKNOWN,
+    MCP_REASON_UNPINNED_SKILL,
+    format_operator_message,
+)
 
 JUNO_MAINNET_CHAIN_ID = "juno-1"
 JUNO_SKILL_REGISTRY_CODE_ID = 5145
@@ -34,12 +42,7 @@ EXPECTED_AEGIS_POLICY_REGISTRY_CONTRACT = "AegisPolicyRegistry"
 EXPECTED_CONTRACT_NAME = EXPECTED_AEGIS_POLICY_REGISTRY_CONTRACT
 EVM_RPC_BATCH_CHUNK_SIZE = 25
 
-REASON_CODE_NAMES: tuple[str, ...] = (
-    "APPROVED",
-    "REJECTED_UNPINNED_SKILL",
-    "REJECTED_REVOKED_SKILL",
-    "REJECTED_SKILL_HASH_MISMATCH",
-)
+REASON_CODE_NAMES: tuple[str, ...] = MCP_REASON_CODE_NAMES
 
 REASON_CODE_HASH_TO_NAME: dict[str, str] = {
     keccak256_hex(name.encode("utf-8")): name for name in REASON_CODE_NAMES
@@ -91,24 +94,26 @@ def normalize_bytes32(value: str | bytes) -> str:
         raw_bytes = bytes(value)
         if len(raw_bytes) != 32:
             raise JunoSkillMcpError(
-                f"Valor bytes32 deve possuir exatamente 32 bytes: obtido {len(raw_bytes)}."
+                format_operator_message("mcp.bytes32.invalid_byte_length", length=len(raw_bytes))
             )
         return "0x" + raw_bytes.hex()
     if not isinstance(value, str):
         raise JunoSkillMcpError(
-            f"Valor bytes32 inválido: esperado str ou bytes, recebido {type(value).__name__}."
+            format_operator_message("mcp.bytes32.invalid_type", type_name=type(value).__name__)
         )
     raw = value.strip().lower()
     if raw.startswith("0x"):
         raw = raw[2:]
     if len(raw) != 64:
         raise JunoSkillMcpError(
-            f"Valor bytes32 deve possuir exatamente 64 dígitos hexadecimais: {value!r}"
+            format_operator_message("mcp.bytes32.invalid_hex_length", value=value)
         )
     try:
         bytes.fromhex(raw)
     except ValueError as exc:
-        raise JunoSkillMcpError(f"Valor bytes32 não é hexadecimal válido: {value!r}") from exc
+        raise JunoSkillMcpError(
+            format_operator_message("mcp.bytes32.invalid_hex", value=value)
+        ) from exc
     return "0x" + raw
 
 
@@ -126,13 +131,17 @@ def canonical_skill_payload_bytes(payload: bytes | str | Mapping[str, Any]) -> b
             ensure_ascii=False,
             allow_nan=False,
         ).encode("utf-8")
-    raise JunoSkillMcpError(f"Tipo de payload de skill não suportado: {type(payload).__name__}")
+    raise JunoSkillMcpError(
+        format_operator_message(
+            "mcp.skill.unsupported_payload_type", type_name=type(payload).__name__
+        )
+    )
 
 
 def compute_skill_id(skill_name: str) -> str:
     """Calcula o `skillId` canônico `keccak256(bytes(skill_name))` compatível com `AegisPolicyRegistry`."""
     if not isinstance(skill_name, str) or not skill_name.strip():
-        raise JunoSkillMcpError("skill_name deve ser uma string não vazia.")
+        raise JunoSkillMcpError(format_operator_message("mcp.skill.empty_name"))
     return keccak256_hex(skill_name.encode("utf-8"))
 
 
@@ -140,7 +149,7 @@ def compute_skill_hash(payload: bytes | str | Mapping[str, Any]) -> str:
     """Calcula o `skillHash` canônico SHA-256 (`0x` + 64 hex) sobre o payload normalizado do skill."""
     raw = canonical_skill_payload_bytes(payload)
     if not raw:
-        raise JunoSkillMcpError("Payload do skill não pode ser vazio.")
+        raise JunoSkillMcpError(format_operator_message("mcp.skill.empty_payload"))
     return "0x" + hashlib.sha256(raw).hexdigest()
 
 
@@ -233,8 +242,8 @@ class PinnedSkillRegistryAbi:
                 skill_id=norm_id,
                 skill_hash=norm_hash,
                 allowed=False,
-                reason_code="REJECTED_UNPINNED_SKILL",
-                reason_code_hash=REASON_CODE_NAME_TO_HASH["REJECTED_UNPINNED_SKILL"],
+                reason_code=MCP_REASON_UNPINNED_SKILL,
+                reason_code_hash=REASON_CODE_NAME_TO_HASH[MCP_REASON_UNPINNED_SKILL],
                 abi_sha256=self.abi_sha256,
             )
 
@@ -256,9 +265,9 @@ class PinnedSkillRegistryAbi:
 
         allowed = bool_word == 1
         reason_hash = "0x" + raw_bytes[32:64].hex()
-        reason_name = REASON_CODE_HASH_TO_NAME.get(reason_hash, "REJECTED_UNKNOWN_REASON")
+        reason_name = REASON_CODE_HASH_TO_NAME.get(reason_hash, MCP_REASON_UNKNOWN)
 
-        if allowed and reason_name != "APPROVED":
+        if allowed and reason_name != MCP_REASON_APPROVED:
             # Defesa em profundidade fail-closed: aprovação exige razão canônica APPROVED.
             allowed = False
 
@@ -282,48 +291,78 @@ def load_pinned_skill_registry_abi(
     if isinstance(source, (str, Path)):
         path = Path(source)
         if not path.is_file():
-            raise AbiLoadError(f"Arquivo de ABI não encontrado: {path}")
+            raise AbiLoadError(format_operator_message("mcp.abi.file_not_found", path=path))
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise AbiLoadError(
+                format_operator_message(
+                    "mcp.abi.invalid_json",
+                    path=path,
+                    lineno=exc.lineno,
+                    colno=exc.colno,
+                )
+            ) from exc
         except Exception as exc:
-            raise AbiLoadError(f"Falha ao ler JSON de ABI em {path}: {exc}") from exc
+            raise AbiLoadError(
+                format_operator_message("mcp.abi.read_failed", path=path, detail=exc)
+            ) from exc
         if not isinstance(payload, Mapping):
-            raise AbiLoadError(f"Conteúdo de '{path}' não é um objeto JSON.")
+            raise AbiLoadError(format_operator_message("mcp.abi.not_json_object", path=path))
     elif isinstance(source, Mapping):
         payload = dict(source)
     else:
-        raise AbiLoadError(f"Origem de ABI inválida: {type(source).__name__}")
+        raise AbiLoadError(
+            format_operator_message("mcp.abi.invalid_source", type_name=type(source).__name__)
+        )
 
     schema_version = str(payload.get("schema_version", ""))
     if schema_version != expected_schema_version:
         raise AbiLoadError(
-            f"schema_version incompatível: esperado {expected_schema_version!r}, "
-            f"recebido {schema_version!r}"
+            format_operator_message(
+                "mcp.abi.schema_mismatch",
+                expected=expected_schema_version,
+                actual=schema_version,
+            )
         )
 
     contract = str(payload.get("contract", ""))
     if contract != expected_contract:
         raise AbiLoadError(
-            f"Contrato ABI incompatível: esperado {expected_contract!r}, recebido {contract!r}"
+            format_operator_message(
+                "mcp.abi.contract_mismatch",
+                expected=expected_contract,
+                actual=contract,
+            )
         )
 
     abi_entries = payload.get("abi")
     if not isinstance(abi_entries, list) or not abi_entries:
-        raise AbiLoadError(f"Campo `abi` ausente ou vazio em {expected_contract}.json.")
+        raise AbiLoadError(
+            format_operator_message("mcp.abi.missing_entries", contract=expected_contract)
+        )
 
     declared_raw = payload.get("abi_sha256")
     if not isinstance(declared_raw, str):
-        raise AbiLoadError(f"Campo `abi_sha256` inválido em {expected_contract}.json.")
+        raise AbiLoadError(
+            format_operator_message("mcp.abi.invalid_sha256", contract=expected_contract)
+        )
     declared_sha256 = declared_raw.strip().lower()
     if len(declared_sha256) != 64:
-        raise AbiLoadError(f"Campo `abi_sha256` inválido em {expected_contract}.json.")
+        raise AbiLoadError(
+            format_operator_message("mcp.abi.invalid_sha256", contract=expected_contract)
+        )
 
     canonical_abi = json.dumps(abi_entries, separators=(",", ":"), sort_keys=True).encode("utf-8")
     computed_sha256 = hashlib.sha256(canonical_abi).hexdigest()
     if declared_sha256 != computed_sha256:
         raise AbiLoadError(
-            f"Integridade de ABI violada em {expected_contract}.json: "
-            f"abi_sha256 declarado ({declared_sha256}) != calculado ({computed_sha256})."
+            format_operator_message(
+                "mcp.abi.integrity_violation",
+                contract=expected_contract,
+                declared=declared_sha256,
+                computed=computed_sha256,
+            )
         )
 
     verify_fn: Mapping[str, Any] | None = None
@@ -346,9 +385,7 @@ def load_pinned_skill_registry_abi(
                 break
 
     if verify_fn is None:
-        raise AbiLoadError(
-            "Função obrigatória `verifySkill(bytes32,bytes32) returns (bool,bytes32)` ausente na ABI."
-        )
+        raise AbiLoadError(format_operator_message("mcp.abi.missing_verify_skill"))
 
     selector = "0x" + keccak256(b"verifySkill(bytes32,bytes32)")[:4].hex()
     return PinnedSkillRegistryAbi(
@@ -375,9 +412,13 @@ class HttpMcpTransport:
         client: httpx.Client | None = None,
     ) -> None:
         if not endpoint_url or not endpoint_url.startswith(("http://", "https://")):
-            raise JunoSkillMcpError(f"Endpoint MCP inválido: {endpoint_url!r}")
+            raise JunoSkillMcpError(
+                format_operator_message(
+                    "mcp.transport.invalid_mcp_endpoint", endpoint_url=endpoint_url
+                )
+            )
         if isinstance(timeout_secs, bool) or timeout_secs <= 0:
-            raise JunoSkillMcpError("timeout_secs deve ser positivo.")
+            raise JunoSkillMcpError(format_operator_message("mcp.transport.invalid_timeout"))
         self.endpoint_url = endpoint_url
         self.timeout_secs = timeout_secs
         self._req_id = 0
@@ -429,21 +470,33 @@ class HttpMcpTransport:
             raw = resp.text
         except (httpx.HTTPError, OSError) as exc:
             raise JunoSkillMcpError(
-                f"Falha ao consultar servidor MCP em {self.endpoint_url}: {exc}"
+                format_operator_message(
+                    "mcp.transport.mcp_call_failed",
+                    endpoint_url=self.endpoint_url,
+                    detail=exc,
+                )
             ) from exc
 
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise JunoSkillMcpError(f"Resposta MCP não é JSON válido: {exc}") from exc
+            raise JunoSkillMcpError(
+                format_operator_message(
+                    "mcp.transport.mcp_invalid_json",
+                    lineno=exc.lineno,
+                    colno=exc.colno,
+                )
+            ) from exc
 
         if not isinstance(parsed, Mapping):
-            raise JunoSkillMcpError("Resposta MCP inválida: objeto JSON esperado.")
+            raise JunoSkillMcpError(format_operator_message("mcp.transport.mcp_expected_object"))
         if "error" in parsed and parsed["error"] is not None:
-            raise JunoSkillMcpError(f"Servidor MCP retornou erro: {parsed['error']}")
+            raise JunoSkillMcpError(
+                format_operator_message("mcp.transport.mcp_server_error", error=parsed["error"])
+            )
         result = parsed.get("result")
         if not isinstance(result, Mapping):
-            raise JunoSkillMcpError("Resposta MCP ausente ou sem objeto `result`.")
+            raise JunoSkillMcpError(format_operator_message("mcp.transport.mcp_missing_result"))
         return result
 
 
@@ -460,9 +513,11 @@ class HttpEvmRpcTransport:
         client: httpx.Client | None = None,
     ) -> None:
         if not rpc_url or not rpc_url.startswith(("http://", "https://")):
-            raise JunoSkillMcpError(f"URL RPC EVM inválida: {rpc_url!r}")
+            raise JunoSkillMcpError(
+                format_operator_message("mcp.transport.invalid_rpc_url", rpc_url=rpc_url)
+            )
         if isinstance(timeout_secs, bool) or timeout_secs <= 0:
-            raise JunoSkillMcpError("timeout_secs deve ser positivo.")
+            raise JunoSkillMcpError(format_operator_message("mcp.transport.invalid_timeout"))
         self.rpc_url = rpc_url
         self.timeout_secs = timeout_secs
         self._req_id = 0
@@ -515,20 +570,34 @@ class HttpEvmRpcTransport:
             resp.raise_for_status()
             raw = resp.text
         except (httpx.HTTPError, OSError) as exc:
-            raise JunoSkillMcpError(f"Falha em `eth_call` para {self.rpc_url}: {exc}") from exc
+            raise JunoSkillMcpError(
+                format_operator_message(
+                    "mcp.transport.eth_call_failed", rpc_url=self.rpc_url, detail=exc
+                )
+            ) from exc
 
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise JunoSkillMcpError(f"Resposta EVM RPC inválida: {exc}") from exc
+            raise JunoSkillMcpError(
+                format_operator_message(
+                    "mcp.transport.rpc_invalid_json",
+                    lineno=exc.lineno,
+                    colno=exc.colno,
+                )
+            ) from exc
 
         if not isinstance(parsed, Mapping):
-            raise JunoSkillMcpError("Resposta EVM RPC inválida: objeto JSON esperado.")
+            raise JunoSkillMcpError(format_operator_message("mcp.transport.rpc_expected_object"))
         if "error" in parsed and parsed["error"] is not None:
-            raise JunoSkillMcpError(f"Erro retornado por `eth_call`: {parsed['error']}")
+            raise JunoSkillMcpError(
+                format_operator_message("mcp.transport.eth_call_error", error=parsed["error"])
+            )
         result = parsed.get("result")
         if not isinstance(result, str):
-            raise JunoSkillMcpError("Campo `result` inválido na resposta de `eth_call`.")
+            raise JunoSkillMcpError(
+                format_operator_message("mcp.transport.eth_call_invalid_result")
+            )
         return result
 
     def eth_call_batch(self, calls: Sequence[tuple[str, str]]) -> list[str]:
@@ -564,27 +633,39 @@ class HttpEvmRpcTransport:
                 raw = resp.text
             except (httpx.HTTPError, OSError) as exc:
                 raise JunoSkillMcpError(
-                    f"Falha em lote `eth_call` para {self.rpc_url}: {exc}"
+                    format_operator_message(
+                        "mcp.transport.eth_call_batch_failed",
+                        rpc_url=self.rpc_url,
+                        detail=exc,
+                    )
                 ) from exc
 
             try:
                 parsed = json.loads(raw)
             except json.JSONDecodeError as exc:
-                raise JunoSkillMcpError(f"Resposta EVM RPC em lote inválida: {exc}") from exc
+                raise JunoSkillMcpError(
+                    format_operator_message(
+                        "mcp.transport.rpc_batch_invalid_json",
+                        lineno=exc.lineno,
+                        colno=exc.colno,
+                    )
+                ) from exc
 
             if not isinstance(parsed, list) or len(parsed) != len(chunk):
                 raise JunoSkillMcpError(
-                    "Resposta EVM RPC em lote inválida: array JSON com tamanho compatível esperado."
+                    format_operator_message("mcp.transport.rpc_batch_expected_array")
                 )
 
             by_id: dict[int, Mapping[str, Any]] = {}
             for item in parsed:
                 if not isinstance(item, Mapping):
-                    raise JunoSkillMcpError("Item inválido na resposta EVM RPC em lote.")
+                    raise JunoSkillMcpError(
+                        format_operator_message("mcp.transport.rpc_batch_invalid_item")
+                    )
                 item_id = item.get("id")
                 if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id in by_id:
                     raise JunoSkillMcpError(
-                        "Identificador inválido ou duplicado na resposta EVM RPC em lote."
+                        format_operator_message("mcp.transport.rpc_batch_invalid_id")
                     )
                 by_id[item_id] = item
 
@@ -592,16 +673,18 @@ class HttpEvmRpcTransport:
                 item = by_id.get(req_id)
                 if item is None:
                     raise JunoSkillMcpError(
-                        f"Resposta ausente para id {req_id} no lote `eth_call`."
+                        format_operator_message("mcp.transport.rpc_batch_missing_id", req_id=req_id)
                     )
                 if "error" in item and item["error"] is not None:
                     raise JunoSkillMcpError(
-                        f"Erro retornado por `eth_call` em lote: {item['error']}"
+                        format_operator_message(
+                            "mcp.transport.eth_call_batch_error", error=item["error"]
+                        )
                     )
                 res = item.get("result")
                 if not isinstance(res, str):
                     raise JunoSkillMcpError(
-                        "Campo `result` inválido na resposta em lote de `eth_call`."
+                        format_operator_message("mcp.transport.eth_call_batch_invalid_result")
                     )
                 results.append(res)
         return results
@@ -609,11 +692,15 @@ class HttpEvmRpcTransport:
 
 def _validate_evm_address(address: str) -> str:
     if not isinstance(address, str) or not address.startswith("0x") or len(address) != 42:
-        raise JunoSkillMcpError(f"Endereço de AegisPolicyRegistry inválido: {address!r}")
+        raise JunoSkillMcpError(
+            format_operator_message("mcp.registry.invalid_address", address=address)
+        )
     try:
         bytes.fromhex(address[2:])
     except ValueError as exc:
-        raise JunoSkillMcpError(f"Endereço de AegisPolicyRegistry inválido: {address!r}") from exc
+        raise JunoSkillMcpError(
+            format_operator_message("mcp.registry.invalid_address", address=address)
+        ) from exc
     return address
 
 
@@ -634,7 +721,11 @@ class JunoSkillMcpClient:
     ) -> None:
         if chain_id != JUNO_MAINNET_CHAIN_ID:
             raise JunoSkillMcpError(
-                f"Cadeia Juno não suportada: esperado {JUNO_MAINNET_CHAIN_ID!r}, recebido {chain_id!r}."
+                format_operator_message(
+                    "mcp.client.unsupported_chain",
+                    expected=JUNO_MAINNET_CHAIN_ID,
+                    actual=chain_id,
+                )
             )
         if (
             isinstance(code_id, bool)
@@ -642,10 +733,16 @@ class JunoSkillMcpClient:
             or code_id != JUNO_SKILL_REGISTRY_CODE_ID
         ):
             raise JunoSkillMcpError(
-                f"codeId do skill-registry incompatível: esperado {JUNO_SKILL_REGISTRY_CODE_ID}, recebido {code_id!r}."
+                format_operator_message(
+                    "mcp.client.incompatible_code_id",
+                    expected=JUNO_SKILL_REGISTRY_CODE_ID,
+                    actual=code_id,
+                )
             )
         if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers <= 0:
-            raise JunoSkillMcpError(f"max_workers deve ser um inteiro positivo: {max_workers!r}")
+            raise JunoSkillMcpError(
+                format_operator_message("mcp.client.invalid_max_workers", value=max_workers)
+            )
 
         self.mcp_transport = mcp_transport
         self.evm_transport = evm_transport
@@ -679,7 +776,9 @@ class JunoSkillMcpClient:
     ) -> list[JunoSkillRecord]:
         """Consulta o `skill-registry` (`codeId 5145`) em `juno-1` via MCP e calcula hashes canônicos."""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
-            raise JunoSkillMcpError(f"limit deve ser inteiro positivo: {limit!r}")
+            raise JunoSkillMcpError(
+                format_operator_message("mcp.client.invalid_limit", value=limit)
+            )
 
         arguments: dict[str, Any] = {
             "chain_id": self.chain_id,
@@ -692,32 +791,44 @@ class JunoSkillMcpClient:
 
         response = self.mcp_transport.call_tool(self.discovery_tool, arguments)
         if not isinstance(response, Mapping):
-            raise JunoSkillMcpError("Resposta de descoberta MCP inválida.")
+            raise JunoSkillMcpError(
+                format_operator_message("mcp.client.invalid_discovery_response")
+            )
 
         resp_chain_id = str(response.get("chain_id", ""))
         if resp_chain_id != self.chain_id:
             raise JunoSkillMcpError(
-                f"chain_id divergente na resposta MCP: esperado {self.chain_id!r}, recebido {resp_chain_id!r}."
+                format_operator_message(
+                    "mcp.client.chain_id_mismatch",
+                    expected=self.chain_id,
+                    actual=resp_chain_id,
+                )
             )
 
         resp_code_id = response.get("code_id")
         if isinstance(resp_code_id, bool) or resp_code_id != self.code_id:
             raise JunoSkillMcpError(
-                f"code_id divergente na resposta MCP: esperado {self.code_id}, recebido {resp_code_id!r}."
+                format_operator_message(
+                    "mcp.client.code_id_mismatch",
+                    expected=self.code_id,
+                    actual=resp_code_id,
+                )
             )
 
         raw_skills = response.get("skills")
         if not isinstance(raw_skills, Sequence) or isinstance(raw_skills, (str, bytes, bytearray)):
-            raise JunoSkillMcpError("Campo `skills` ausente ou inválido na resposta MCP.")
+            raise JunoSkillMcpError(format_operator_message("mcp.client.missing_skills"))
 
         records: list[JunoSkillRecord] = []
         for item in raw_skills:
             if not isinstance(item, Mapping):
-                raise JunoSkillMcpError("Registro de skill malformado na resposta MCP.")
+                raise JunoSkillMcpError(
+                    format_operator_message("mcp.client.malformed_skill_record")
+                )
 
             skill_name = str(item.get("name") or item.get("skill_name") or "").strip()
             if not skill_name:
-                raise JunoSkillMcpError("Registro de skill sem `name` ou `skill_name`.")
+                raise JunoSkillMcpError(format_operator_message("mcp.client.missing_skill_name"))
 
             raw_skill_id = item.get("skill_id")
             skill_id = (
@@ -731,7 +842,9 @@ class JunoSkillMcpClient:
                 payload = item.get("content")
             if payload is None:
                 raise JunoSkillMcpError(
-                    f"Registro de skill {skill_name!r} sem `payload` ou `content`."
+                    format_operator_message(
+                        "mcp.client.missing_skill_payload", skill_name=skill_name
+                    )
                 )
 
             computed_hash = compute_skill_hash(payload)
@@ -775,8 +888,8 @@ class JunoSkillMcpClient:
                 skill_id=norm_id,
                 skill_hash=norm_hash,
                 allowed=False,
-                reason_code="REJECTED_UNPINNED_SKILL",
-                reason_code_hash=REASON_CODE_NAME_TO_HASH["REJECTED_UNPINNED_SKILL"],
+                reason_code=MCP_REASON_UNPINNED_SKILL,
+                reason_code_hash=REASON_CODE_NAME_TO_HASH[MCP_REASON_UNPINNED_SKILL],
                 abi_sha256=self.abi.abi_sha256,
             )
 
@@ -791,8 +904,8 @@ class JunoSkillMcpClient:
                 skill_id=record.skill_id,
                 skill_hash=record.skill_hash,
                 allowed=False,
-                reason_code="REJECTED_SKILL_HASH_MISMATCH",
-                reason_code_hash=REASON_CODE_NAME_TO_HASH["REJECTED_SKILL_HASH_MISMATCH"],
+                reason_code=MCP_REASON_SKILL_HASH_MISMATCH,
+                reason_code_hash=REASON_CODE_NAME_TO_HASH[MCP_REASON_SKILL_HASH_MISMATCH],
                 abi_sha256=self.abi.abi_sha256,
             )
         return self.verify_skill_pin(record.skill_id, record.skill_hash)
@@ -815,8 +928,8 @@ class JunoSkillMcpClient:
                     skill_id=record.skill_id,
                     skill_hash=record.skill_hash,
                     allowed=False,
-                    reason_code="REJECTED_SKILL_HASH_MISMATCH",
-                    reason_code_hash=REASON_CODE_NAME_TO_HASH["REJECTED_SKILL_HASH_MISMATCH"],
+                    reason_code=MCP_REASON_SKILL_HASH_MISMATCH,
+                    reason_code_hash=REASON_CODE_NAME_TO_HASH[MCP_REASON_SKILL_HASH_MISMATCH],
                     abi_sha256=self.abi.abi_sha256,
                 )
             else:
@@ -869,10 +982,7 @@ class JunoSkillMcpClient:
         return [
             {
                 "name": "discover_juno_skills",
-                "description": (
-                    "Descobre skills no skill-registry da Juno mainnet (juno-1, codeId 5145) "
-                    "e verifica o pin no AegisPolicyRegistry."
-                ),
+                "description": format_operator_message("mcp.tool.discover_description"),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -883,10 +993,7 @@ class JunoSkillMcpClient:
             },
             {
                 "name": "verify_skill_pin",
-                "description": (
-                    "Verifica em modo fail-closed (skillId, skillHash) contra "
-                    "AegisPolicyRegistry.verifySkill."
-                ),
+                "description": format_operator_message("mcp.tool.verify_description"),
                 "inputSchema": {
                     "type": "object",
                     "required": ["skill_id", "skill_hash"],
@@ -904,7 +1011,7 @@ class JunoSkillMcpClient:
         method = request.get("method")
         params = request.get("params") or {}
         if not isinstance(params, Mapping):
-            raise JunoSkillMcpError("Campo 'params' MCP deve ser um objeto.")
+            raise JunoSkillMcpError(format_operator_message("mcp.request.params_not_object"))
 
         if method == "tools/list":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self.list_mcp_tools()}}
@@ -913,7 +1020,7 @@ class JunoSkillMcpClient:
             tool_name = params.get("name")
             arguments = params.get("arguments") or {}
             if not isinstance(arguments, Mapping):
-                raise JunoSkillMcpError("Campo 'arguments' MCP deve ser um objeto.")
+                raise JunoSkillMcpError(format_operator_message("mcp.request.arguments_not_object"))
 
             if tool_name == "discover_juno_skills":
                 results = self.discover_and_verify_skills(
@@ -954,7 +1061,7 @@ class JunoSkillMcpClient:
             if tool_name == "verify_skill_pin":
                 if "skill_id" not in arguments or "skill_hash" not in arguments:
                     raise JunoSkillMcpError(
-                        "Argumentos obrigatórios 'skill_id' e 'skill_hash' ausentes."
+                        format_operator_message("mcp.request.missing_verify_args")
                     )
                 verification = self.verify_skill_pin(
                     arguments["skill_id"],
@@ -977,6 +1084,10 @@ class JunoSkillMcpClient:
                     },
                 }
 
-            raise JunoSkillMcpError(f"Ferramenta MCP desconhecida: {tool_name!r}")
+            raise JunoSkillMcpError(
+                format_operator_message("mcp.request.unknown_tool", tool_name=tool_name)
+            )
 
-        raise JunoSkillMcpError(f"Método MCP não suportado: {method!r}")
+        raise JunoSkillMcpError(
+            format_operator_message("mcp.request.unsupported_method", method=method)
+        )

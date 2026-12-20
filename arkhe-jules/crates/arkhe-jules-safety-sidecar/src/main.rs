@@ -63,6 +63,9 @@ struct SidecarCli {
     /// Limiar de incerteza epistêmica em bps para emissão de `EpistemicHold`.
     #[arg(long)]
     uncertainty_threshold_bps: Option<u32>,
+    /// Identificador criptográfico `workload_id` (32 bytes hex) derivado do binário/configuração.
+    #[arg(long)]
+    workload_id_hex: Option<String>,
     /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
     #[arg(long = "allowed-peer-uid")]
     allowed_peer_uids: Vec<u32>,
@@ -201,6 +204,14 @@ async fn main() -> Result<()> {
             .with_revocation_bus(SharedMemoryRevocationBus::new(cfg.revocation_path))
             .with_authority_verifying_key(cfg.key_id, cfg.verifying_key);
     }
+    if let Some(workload_hex) = cli
+        .workload_id_hex
+        .or_else(|| std::env::var("ARKHE_SAFETY_SIDECAR_WORKLOAD_ID_HEX").ok())
+        .filter(|s| !s.trim().is_empty())
+    {
+        let workload_id = ContentHash(decode_32_hex(&workload_hex, "workload_id_hex")?);
+        sidecar = sidecar.with_workload_id(workload_id)?;
+    }
     if let Some(threshold_bps) = cli.uncertainty_threshold_bps {
         sidecar = sidecar.with_uncertainty_threshold_bps(threshold_bps);
     }
@@ -219,6 +230,7 @@ async fn main() -> Result<()> {
     tracing::info!(
         socket = %cli.socket.display(),
         model_weights_hash = %sidecar.model_weights_hash(),
+        workload_id = %sidecar.workload_id(),
         "arkhe-jules-safety-sidecar pronto em modo isolado sem rede"
     );
 

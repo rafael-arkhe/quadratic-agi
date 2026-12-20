@@ -109,6 +109,7 @@ impl AsyncSafetyPlane for StubSafetyPlane {
             parameters_digest: intent.parameters_digest(),
             policy_digest: *policy_digest,
             model_weights_hash: default_model_weights_hash(),
+            workload_id: ContentHash::hash(b"l10-e2e-workload-v1"),
             phase,
             issued_at: now,
             expires_at: Timestamp::from_secs(now.0 + 60),
