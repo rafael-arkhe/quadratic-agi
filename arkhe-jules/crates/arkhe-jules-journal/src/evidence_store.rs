@@ -55,6 +55,31 @@ pub struct EvidenceChainHead {
     pub mmr_root: ContentHash,
 }
 
+/// Política de verificação aplicada às operações de leitura, escrita e auditoria
+/// do [`ContentAddressedEvidenceStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceVerificationPolicy {
+    /// Varredura completa de todos os registros (`open` e `verify_integrity`):
+    /// carrega e recalcula `content_hash` de cada `payload`, valida o encadeamento
+    /// `prev_chain_hash -> chain_hash` e reconstrói integralmente a raiz MMR.
+    FullScan,
+    /// Validação pontual `O(1)` em consulta indexada `WHERE lookup_key = ?1` (`get_raw`):
+    /// verifica `content_hash` e `chain_hash` apenas da linha consultada, sem varrer
+    /// nem re-hashar os demais blobs `payload` da tabela.
+    PointLookupContentHash,
+    /// Reconstrução leve de metadados (`put_raw` e `generate_inclusion_proof`):
+    /// consulta apenas `(seq, lookup_key, chain_hash)` ordenados por `seq ASC`,
+    /// sem carregar nem re-hashar blobs `payload` de todas as linhas.
+    LightweightMetadataMmr,
+}
+
+#[allow(dead_code)]
+struct LightweightMmrIndex {
+    head: EvidenceChainHead,
+    mmr: Mmr,
+    target_leaf: Option<(usize, ContentHash)>,
+}
+
 /// Computes the domain-separated content hash over canonical evidence bytes.
 pub fn compute_evidence_content_hash(payload: &[u8]) -> ContentHash {
     ContentHash::domain(EVIDENCE_CONTENT_DOMAIN, &[payload])
@@ -98,6 +123,15 @@ pub struct ContentAddressedEvidenceStore {
 }
 
 impl ContentAddressedEvidenceStore {
+    /// Política de verificação pontual `O(1)` aplicada às leituras em [`Self::get_raw`].
+    pub const GET_RAW_VERIFICATION_POLICY: EvidenceVerificationPolicy =
+        EvidenceVerificationPolicy::PointLookupContentHash;
+
+    /// Política de reconstrução leve sem `payload` aplicada a [`Self::put_raw`] e
+    /// [`Self::generate_inclusion_proof`].
+    pub const HOT_PATH_MMR_VERIFICATION_POLICY: EvidenceVerificationPolicy =
+        EvidenceVerificationPolicy::LightweightMetadataMmr;
+
     /// Opens (or initializes) a SQLite-backed `ContentAddressedEvidenceStore` and fails closed
     /// if any stored row violates content addressing, hash-chain linkage, or MMR root integrity.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EvidenceStoreError> {
@@ -296,6 +330,83 @@ impl ContentAddressedEvidenceStore {
             idx += 1;
         }
         Ok(None)
+    }
+
+    #[allow(dead_code)]
+    fn verify_row_content_hash(
+        seq: i64,
+        lookup_key: &ContentHash,
+        stored_content_hex: &str,
+        stored_prev_hex: &str,
+        stored_chain_hex: &str,
+        payload: &[u8],
+    ) -> Result<(), EvidenceStoreError> {
+        let stored_content_hash = parse_hash(stored_content_hex, "content_hash")?;
+        let stored_prev_chain = parse_hash(stored_prev_hex, "prev_chain_hash")?;
+        let stored_chain_hash = parse_hash(stored_chain_hex, "chain_hash")?;
+
+        let recomputed_content_hash = compute_evidence_content_hash(payload);
+        if recomputed_content_hash != stored_content_hash {
+            return Err(EvidenceStoreError::IntegrityViolation {
+                seq,
+                reason: format!(
+                    "content_hash mismatch: expected {recomputed_content_hash}, stored {stored_content_hash}"
+                ),
+            });
+        }
+
+        let recomputed_chain_hash =
+            compute_evidence_chain_hash(&stored_prev_chain, lookup_key, &recomputed_content_hash);
+        if recomputed_chain_hash != stored_chain_hash {
+            return Err(EvidenceStoreError::IntegrityViolation {
+                seq,
+                reason: format!(
+                    "chain_hash mismatch: expected {recomputed_chain_hash}, stored {stored_chain_hash}"
+                ),
+            });
+        }
+
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    fn rebuild_mmr_from_metadata(
+        conn: &Connection,
+        target_lookup_key: Option<&ContentHash>,
+    ) -> Result<LightweightMmrIndex, EvidenceStoreError> {
+        let target_hex = target_lookup_key.map(ContentHash::to_hex);
+        let mut stmt = conn
+            .prepare("SELECT seq, lookup_key, chain_hash FROM evidence_records ORDER BY seq ASC")?;
+        let mut rows = stmt.query([])?;
+        let mut mmr = Mmr::new();
+        let mut last_chain_hash = ContentHash::ZERO;
+        let mut count = 0usize;
+        let mut target_leaf = None;
+
+        while let Some(row) = rows.next()? {
+            let _seq: i64 = row.get(0)?;
+            let row_key: String = row.get(1)?;
+            let chain_hash = parse_hash(&row.get::<_, String>(2)?, "chain_hash")?;
+
+            let _ = mmr.append(chain_hash);
+            if target_leaf.is_none() && target_hex.as_deref() == Some(row_key.as_str()) {
+                target_leaf = Some((count, chain_hash));
+            }
+
+            last_chain_hash = chain_hash;
+            count += 1;
+        }
+
+        let head = EvidenceChainHead {
+            count,
+            chain_hash: last_chain_hash,
+            mmr_root: mmr.root(),
+        };
+        Ok(LightweightMmrIndex {
+            head,
+            mmr,
+            target_leaf,
+        })
     }
 
     fn verify_chain_and_build_mmr(
