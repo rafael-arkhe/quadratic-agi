@@ -72,6 +72,9 @@ struct DaemonCli {
     /// Timeout em milissegundos para chamadas IPC ao plano de segurança independente.
     #[arg(long)]
     safety_plane_timeout_ms: Option<u64>,
+    /// `workload_id` SHA/BLAKE3 esperado (64 chars hex / 32 bytes) do sidecar de segurança (`ARKHE_SAFETY_PLANE_WORKLOAD_ID`).
+    #[arg(long)]
+    safety_plane_workload_id: Option<String>,
     /// Caminho do arquivo JSON de configuração do verificador em sandbox (`SandboxVerifierConfig`).
     #[arg(long)]
     verifier_config: Option<PathBuf>,
@@ -147,6 +150,48 @@ fn parse_pinned_root_key(hex_str: &str) -> Result<VerifyingKey> {
         anyhow::anyhow!("root_pubkey_hex deve ter 32 bytes (recebido {})", v.len())
     })?;
     VerifyingKey::from_bytes(&arr).context("chave pública Ed25519 raiz inválida")
+}
+
+#[allow(dead_code)]
+fn parse_workload_id_hex(raw: &str) -> Result<ContentHash> {
+    let trimmed = raw.trim();
+    let hex_body = trimmed.strip_prefix("0x").unwrap_or(trimmed);
+    let bytes = hex::decode(hex_body).with_context(|| {
+        format!("FAIL_CLOSED: safety_plane_workload_id hex inválido: '{trimmed}'")
+    })?;
+    let arr: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
+        anyhow::anyhow!(
+            "FAIL_CLOSED: safety_plane_workload_id deve ter 32 bytes (recebido {})",
+            v.len()
+        )
+    })?;
+    let hash = ContentHash(arr);
+    if hash == ContentHash::ZERO {
+        anyhow::bail!("FAIL_CLOSED: safety_plane_workload_id não pode ser ContentHash::ZERO");
+    }
+    Ok(hash)
+}
+
+#[allow(dead_code)]
+fn resolve_pinned_workload_id(
+    cli_arg: Option<String>,
+    manifest: &TrustRootManifest,
+) -> Result<ContentHash> {
+    let manifest_wid = manifest.require_pinned_workload_id().map_err(|err| {
+        anyhow::anyhow!("FAIL_CLOSED: manifesto de trust root sem pinned_workload_id válido: {err}")
+    })?;
+    let explicit = cli_arg
+        .or_else(|| std::env::var("ARKHE_SAFETY_PLANE_WORKLOAD_ID").ok())
+        .filter(|s| !s.trim().is_empty());
+    if let Some(raw) = explicit {
+        let parsed = parse_workload_id_hex(&raw)?;
+        if parsed != manifest_wid {
+            anyhow::bail!(
+                "FAIL_CLOSED: safety_plane_workload_id informado ({parsed}) diverge do pinned_workload_id do manifesto ({manifest_wid})"
+            );
+        }
+    }
+    Ok(manifest_wid)
 }
 
 fn load_verifier_config(path: &Path) -> Result<SandboxVerifierConfig> {

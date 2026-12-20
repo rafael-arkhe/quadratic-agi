@@ -26,6 +26,10 @@ pub struct TrustRootManifest {
     pub keys: Vec<TrustRootKeyEntry>,
     /// Mandatory non-zero content-hash pin for the semantic safety-plane classifier weights.
     pub pinned_model_weights_hash: ContentHash,
+    /// Pin criptográfico opcional (obrigatório no bootstrap do daemon) para o `workload_id`
+    /// do sidecar do plano de segurança.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_workload_id: Option<ContentHash>,
     /// Hex-encoded 64-byte Ed25519 signature by the pinned root key over `self.digest()`.
     pub signature_hex: String,
 }
@@ -36,6 +40,8 @@ struct UnsignedTrustRootManifest<'a> {
     issued_at: Timestamp,
     keys: &'a [TrustRootKeyEntry],
     pinned_model_weights_hash: &'a ContentHash,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pinned_workload_id: Option<&'a ContentHash>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -46,6 +52,10 @@ pub enum TrustRootError {
     EmptyKeys,
     #[error("trust root manifest pinned_model_weights_hash must be non-zero")]
     ZeroPinnedModelWeightsHash,
+    #[error("trust root manifest pinned_workload_id must be non-zero")]
+    ZeroPinnedWorkloadId,
+    #[error("trust root manifest must pin a non-zero pinned_workload_id")]
+    MissingPinnedWorkloadId,
     #[error("duplicate key_id '{key_id}' in trust root manifest")]
     DuplicateKeyId { key_id: String },
     #[error("invalid hex encoding for {field}: {reason}")]
@@ -121,6 +131,7 @@ impl TrustRootManifest {
             issued_at: self.issued_at,
             keys: &self.keys,
             pinned_model_weights_hash: &self.pinned_model_weights_hash,
+            pinned_workload_id: self.pinned_workload_id.as_ref(),
         };
         let bytes = cbor::canonical(&unsigned)
             .map_err(|e| TrustRootError::CanonicalEncoding(e.to_string()))?;
@@ -162,12 +173,52 @@ impl TrustRootManifest {
             issued_at,
             keys,
             pinned_model_weights_hash,
+            pinned_workload_id: None,
             signature_hex: String::new(),
         };
         let digest = manifest.digest()?;
         let sig = root_signing_key.sign(digest.as_bytes());
         manifest.signature_hex = hex::encode(sig.to_bytes());
         Ok(manifest)
+    }
+
+    /// Cria e assina um novo `TrustRootManifest` fixando `pinned_model_weights_hash` e
+    /// `pinned_workload_id` obrigatórios não-nulos (fail-closed para `ContentHash::ZERO`).
+    pub fn sign_with_workload_id(
+        version: u64,
+        issued_at: Timestamp,
+        keys: Vec<TrustRootKeyEntry>,
+        pinned_model_weights_hash: ContentHash,
+        pinned_workload_id: ContentHash,
+        root_signing_key: &SigningKey,
+    ) -> Result<Self, TrustRootError> {
+        if pinned_model_weights_hash == ContentHash::ZERO {
+            return Err(TrustRootError::ZeroPinnedModelWeightsHash);
+        }
+        if pinned_workload_id == ContentHash::ZERO {
+            return Err(TrustRootError::ZeroPinnedWorkloadId);
+        }
+        let mut manifest = Self {
+            version,
+            issued_at,
+            keys,
+            pinned_model_weights_hash,
+            pinned_workload_id: Some(pinned_workload_id),
+            signature_hex: String::new(),
+        };
+        let digest = manifest.digest()?;
+        let sig = root_signing_key.sign(digest.as_bytes());
+        manifest.signature_hex = hex::encode(sig.to_bytes());
+        Ok(manifest)
+    }
+
+    /// Retorna o `pinned_workload_id` não-nulo do manifesto ou falha fechado.
+    pub fn require_pinned_workload_id(&self) -> Result<ContentHash, TrustRootError> {
+        match self.pinned_workload_id {
+            None => Err(TrustRootError::MissingPinnedWorkloadId),
+            Some(wid) if wid == ContentHash::ZERO => Err(TrustRootError::ZeroPinnedWorkloadId),
+            Some(wid) => Ok(wid),
+        }
     }
 
     /// Parses a JSON-encoded `TrustRootManifest`.

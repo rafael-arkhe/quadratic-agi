@@ -807,6 +807,8 @@ pub enum ContainmentRejection {
     },
     #[error("pinned model_weights_hash is not configured in TrustedKeyRegistry — failing closed")]
     MissingPinnedModelWeightsHash,
+    #[error("pinned workload_id is not configured in TrustedKeyRegistry — failing closed")]
+    MissingPinnedWorkloadId,
     #[error("independent safety plane unavailable or rejected dispatch: {0}")]
     SafetyPlaneUnavailable(String),
 }
@@ -1130,6 +1132,7 @@ pub struct ContainmentGate {
     evidence: Arc<dyn EvidenceStore>,
     journal: Arc<dyn JournalStore>,
     keys: TrustedKeyRegistry,
+    require_pinned_workload_id: bool,
 }
 
 impl ContainmentGate {
@@ -1159,7 +1162,16 @@ impl ContainmentGate {
             evidence,
             journal,
             keys,
+            require_pinned_workload_id: false,
         })
+    }
+
+    /// Exige fail-closed que `TrustedKeyRegistry::pinned_workload_id()` esteja configurado
+    /// ao verificar `SafetyClearance`.
+    #[must_use]
+    pub fn with_require_pinned_workload_id(mut self, required: bool) -> Self {
+        self.require_pinned_workload_id = required;
+        self
     }
 
     pub fn policy_digest(&self) -> ContentHash {
