@@ -78,11 +78,76 @@
         },
         {
           "internalType": "bytes32",
+          "name": "weightsHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "assuranceBundleHashFor",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "weightsHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "assuranceBundleHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "bindModelAssuranceBundleHash",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
           "name": "proofSchemeId",
           "type": "bytes32"
         }
       ],
       "name": "bindModelProofScheme",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "weightsHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "bindModelWeightsHash",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -347,6 +412,25 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "modelAssuranceBundleHash",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [],
       "name": "modelCount",
       "outputs": [
@@ -387,6 +471,25 @@
         }
       ],
       "name": "modelProofScheme",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "modelWeightsHash",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -491,6 +594,34 @@
         }
       ],
       "name": "promote",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "modelName",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "modelVersion",
+          "type": "string"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "weightsHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "assuranceBundleHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "promoteWithAssurance",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -757,6 +888,19 @@
     },
     {
       "inputs": [],
+      "name": "requireAssuranceBundleBeforePromote",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "requirePinBeforePromote",
       "outputs": [
         {
@@ -984,6 +1128,19 @@
           "type": "bool"
         }
       ],
+      "name": "setRequireAssuranceBundleBeforePromote",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
       "name": "setRequirePinBeforePromote",
       "outputs": [],
       "stateMutability": "nonpayable",
@@ -1166,6 +1323,31 @@
         {
           "indexed": true,
           "internalType": "bytes32",
+          "name": "weightsHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "assuranceBundleHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelAssuranceBundleHashBound",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
           "name": "proofSchemeId",
           "type": "bytes32"
         }
@@ -1310,6 +1492,25 @@
         {
           "indexed": true,
           "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "weightsHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelWeightsHashBound",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
           "name": "proofSchemeId",
           "type": "bytes32"
         }
@@ -1409,6 +1610,19 @@
       "anonymous": false,
       "inputs": [
         {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
+      "name": "RequireAssuranceBundleBeforePromoteUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
           "indexed": true,
           "internalType": "address",
           "name": "stylusGate",
@@ -1459,6 +1673,11 @@
     },
     {
       "inputs": [],
+      "name": "InvalidAssuranceBundleHash",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "InvalidModelId",
       "type": "error"
     },
@@ -1500,6 +1719,11 @@
       "type": "error"
     },
     {
+      "inputs": [],
+      "name": "InvalidWeightsHash",
+      "type": "error"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -1529,6 +1753,17 @@
         }
       ],
       "name": "ModelAlreadyRegistered",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelAssuranceBundleHashAlreadyBound",
       "type": "error"
     },
     {
@@ -1589,6 +1824,49 @@
       "inputs": [
         {
           "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelWeightsHashAlreadyBound",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "expected",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "actual",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelWeightsHashMismatch",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelWeightsHashNotBound",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
           "name": "schemeId",
           "type": "bytes32"
         }
@@ -1638,7 +1916,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "30a6be1e3bc65e8f9554839e48b873280a132326cde8d2f0cf8164b473bb5270",
+  "abi_sha256": "cba7677a756cc3281998be8baf1f3fd80b36cafe26c71a3b25e5104bf798d05a",
   "contract": "ModelRegistry",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

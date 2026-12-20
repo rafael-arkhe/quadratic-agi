@@ -1220,6 +1220,18 @@ impl ContainmentGate {
                 found: clearance.model_weights_hash,
             });
         }
+        if clearance.workload_id == ContentHash::ZERO {
+            return Err(ContainmentRejection::SafetyClearanceMismatch {
+                field: "workload_id".into(),
+            });
+        }
+        if let Some(expected_workload_id) = self.keys.pinned_workload_id() {
+            if clearance.workload_id != expected_workload_id {
+                return Err(ContainmentRejection::SafetyClearanceMismatch {
+                    field: "workload_id".into(),
+                });
+            }
+        }
 
         let ttl = clearance.expires_at.0.saturating_sub(clearance.issued_at.0);
         if clearance.expires_at.0 < clearance.issued_at.0

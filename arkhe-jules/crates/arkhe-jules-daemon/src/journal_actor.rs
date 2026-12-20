@@ -1,8 +1,8 @@
 use arkhe_jules_core::ContentHash;
 use arkhe_jules_journal::{
     AdmissionResult, JournalEntry, JournalError, LeaseToken, LegacyImportReport,
-    ReconcileCandidate, ReconciliationCommitProof, ReviewPromotionProof, SessionPromotionProof,
-    SqliteJournal, SqliteJournalReader, Status,
+    PreSessionReclaimMode, ReconcileCandidate, ReconciliationCommitProof, ReviewPromotionProof,
+    SessionPromotionProof, SqliteJournal, SqliteJournalReader, Status,
 };
 use std::any::Any;
 use std::collections::HashSet;
@@ -72,6 +72,9 @@ fn classify_fault(err: &JournalError) -> Option<(&'static str, String)> {
         JournalError::LockTimeout { .. } => Some(("lock_timeout", err.to_string())),
         JournalError::Sqlite(msg) => Some(("sqlite", msg.clone())),
         JournalError::Serialization(msg) => Some(("serialization", msg.clone())),
+        JournalError::ExportIntegrityViolation { reason } => {
+            Some(("export_integrity_violation", reason.clone()))
+        }
         JournalError::OperationNotFound { .. }
         | JournalError::Conflict { .. }
         | JournalError::LeaseMismatch { .. }
@@ -82,7 +85,8 @@ fn classify_fault(err: &JournalError) -> Option<(&'static str, String)> {
         | JournalError::SafetyClearanceMismatch { .. }
         | JournalError::PreDispatchEvidenceDigestMismatch { .. }
         | JournalError::MissingSessionName { .. }
-        | JournalError::InvalidTransition { .. } => None,
+        | JournalError::InvalidTransition { .. }
+        | JournalError::IrreversibleRollbackForbidden { .. } => None,
     }
 }
 
@@ -292,7 +296,7 @@ enum WriteCommand {
     ReclaimExpiredPreSessionLease {
         operation_id: ContentHash,
         now_unix: i64,
-        rollback_to_admitted: bool,
+        reclaim_mode: PreSessionReclaimMode,
         reason: String,
         reply: oneshot::Sender<Result<bool, JournalError>>,
     },
@@ -1270,14 +1274,14 @@ impl AsyncSqliteJournal {
         &self,
         operation_id: ContentHash,
         now_unix: i64,
-        rollback_to_admitted: bool,
+        reclaim_mode: PreSessionReclaimMode,
         reason: &str,
     ) -> Result<bool, JournalError> {
         let reason = reason.to_owned();
         self.send_write(|reply| WriteCommand::ReclaimExpiredPreSessionLease {
             operation_id,
             now_unix,
-            rollback_to_admitted,
+            reclaim_mode,
             reason,
             reply,
         })
@@ -1777,7 +1781,7 @@ fn execute_write_command(
         WriteCommand::ReclaimExpiredPreSessionLease {
             operation_id,
             now_unix,
-            rollback_to_admitted,
+            reclaim_mode,
             reason,
             reply,
         } => {
@@ -1786,7 +1790,7 @@ fn execute_write_command(
                 writer_journal.reclaim_expired_pre_session_lease(
                     operation_id,
                     now_unix,
-                    rollback_to_admitted,
+                    reclaim_mode,
                     &reason,
                 ),
             );

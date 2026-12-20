@@ -17,6 +17,9 @@ from agi_core.receipt_kernel import (
     SCHEME_ECDSA_SECP256K1,
     ZERO_ADDRESS,
     ZERO_BYTES32,
+    abi_encode_string,
+    encode_uint256,
+    keccak256,
     keccak256_hex,
 )
 
@@ -25,18 +28,11 @@ MAX_BPS = 10_000
 
 def compute_model_id_keccak256(model_name: str, model_version: str) -> str:
     """Deriva `modelId = keccak256(abi.encode(modelName, modelVersion))` alinhado a `ModelRegistry.sol`."""
-    name_bytes = model_name.encode("utf-8")
-    ver_bytes = model_version.encode("utf-8")
-
-    def _pad32(raw: bytes) -> bytes:
-        rem = len(raw) % 32
-        return raw if rem == 0 else raw + (b"\x00" * (32 - rem))
-
-    enc_name = len(name_bytes).to_bytes(32, "big") + _pad32(name_bytes)
-    enc_ver = len(ver_bytes).to_bytes(32, "big") + _pad32(ver_bytes)
-    offset_name = (64).to_bytes(32, "big")
-    offset_ver = (64 + len(enc_name)).to_bytes(32, "big")
-    return keccak256_hex(offset_name + offset_ver + enc_name + enc_ver)
+    enc_name = abi_encode_string(model_name)
+    enc_ver = abi_encode_string(model_version)
+    return keccak256_hex(
+        encode_uint256(64) + encode_uint256(64 + len(enc_name)) + enc_name + enc_ver
+    )
 
 
 # Códigos canônicos de decisão alinhados a `ReasonCodes.sol` e `AgiN1GateFacade.sol` em `arkhe-chain`.
@@ -567,3 +563,41 @@ class ProposalOutcome:
             raise ValueError(
                 "Violação de invariante: HumanDecision não pode existir sem encaminhamento ao atendente"
             )
+
+
+__all__ = [
+    "ComplianceContext",
+    "FORBIDDEN_MODEL_ALIASES",
+    "HumanDecision",
+    "MAX_BPS",
+    "N1Proposal",
+    "OnChainReceipt",
+    "ProposalOutcome",
+    "REASON_APPROVED",
+    "REASON_CODE_LABELS",
+    "REASON_REJECTED_COMPLIANCE_VIOLATION",
+    "REASON_REJECTED_INDETERMINATE",
+    "REASON_REJECTED_INSUFFICIENT_EVIDENCE",
+    "REASON_REJECTED_INVALID_SIGNATURE",
+    "REASON_REJECTED_MODEL_NOT_PINNED",
+    "REASON_REJECTED_POLICY_VIOLATION",
+    "REASON_REJECTED_REPLAY_NONCE",
+    "REASON_REJECTED_SAFETY_PLANE",
+    "REASON_REJECTED_SAFETY_VETO",
+    "REASON_REJECTED_UNAUTHORIZED_SIGNER",
+    "REASON_REJECTED_UNKNOWN_MODEL",
+    "REASON_REJECTED_UNSUPPORTED_SIGNATURE_SCHEME",
+    "REASON_SAFETY_VETO",
+    "SCHEME_ECDSA_SECP256K1",
+    "SafetyDecision",
+    "ZERO_ADDRESS",
+    "ZERO_BYTES32",
+    "compute_model_id_keccak256",
+    "contains_plaintext_pii",
+    "decode_reason_label",
+    "keccak256",
+    "keccak256_hex",
+    "normalize_address",
+    "normalize_bytes32",
+    "normalize_hex_bytes",
+]
