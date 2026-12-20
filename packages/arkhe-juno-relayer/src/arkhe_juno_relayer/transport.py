@@ -1,8 +1,9 @@
 """Protocolos de transporte e construtores de mensagens CosmWasm para `ReceiptAnchor` na Juno.
 
-Alinhado com `contracts/cosmwasm/receipt-anchor/src/msg.rs:L54-L79`:
+Alinhado com `contracts/cosmwasm/receipt-anchor/src/msg.rs`:
 - `ExecuteMsg::AnchorReceipt` (transporte direto patrocinado via `x/feepay`)
 - `ExecuteMsg::ExecuteAxelarGmp` (transporte preparado para ponte Axelar GMP)
+- `ExecuteMsg::CommitPrereg` (compromisso imutável pré-registrado de protocolo ACAL)
 """
 
 from __future__ import annotations
@@ -29,6 +30,33 @@ DEFAULT_TIMEOUT_SECONDS = 30.0
 
 FEEPAY_ZERO_FEE = "0ujuno"
 DEFAULT_FEEPAY_ZERO_FEE = FEEPAY_ZERO_FEE
+
+VALID_FUNCTIONAL_EVIDENCE_PROVENANCES: frozenset[str] = frozenset(
+    {"hardware_attested", "in_memory_simulation"}
+)
+VALID_TAU_LABELS: frozenset[str] = frozenset(
+    {"CONFIRMADO", "REPORTADO", "DERIVADO", "HIPÓTESE", "NÃO ENCONTRADO"}
+)
+MAX_U32 = 0xFFFFFFFF
+
+
+def _validate_hex32_non_zero(raw: str, *, field_name: str) -> str:
+    """Valida em modo fail-closed um hash/digest hexadecimal de 32 bytes não nulo."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{field_name} não pode ser vazio.")
+    stripped = raw.strip()
+    normalized = stripped[2:] if stripped.startswith(("0x", "0X")) else stripped
+    if len(normalized) != 64:
+        raise ValueError(
+            f"{field_name} deve conter exatamente 32 bytes em hex (64 dígitos); obtido {len(normalized)}."
+        )
+    try:
+        decoded = bytes.fromhex(normalized)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} hexadecimal inválido: {exc}") from exc
+    if len(decoded) != 32 or all(byte == 0 for byte in decoded):
+        raise ValueError(f"{field_name} não pode ser nulo (32 bytes zero).")
+    return stripped
 
 
 class CommandResult(Protocol):
@@ -133,6 +161,108 @@ class JunoRelayerConfig:
             raise ValueError("timeout_seconds deve ser > 0.")
 
 
+@dataclass(frozen=True)
+class FunctionalEvidencePayload:
+    """Referência estruturada de evidência funcional ACAL e disciplina epistêmica `τ`.
+
+    Alinhada com `FunctionalEvidenceRef` em `contracts/cosmwasm/receipt-anchor/src/state.rs`.
+    """
+
+    evidence_digest: str
+    provenance: str
+    tau_label: str
+    prereg_id: str
+
+    def __post_init__(self) -> None:
+        _validate_hex32_non_zero(self.evidence_digest, field_name="evidence_digest")
+        if not isinstance(self.provenance, str) or not self.provenance.strip():
+            raise ValueError("provenance não pode ser vazio.")
+        provenance = self.provenance.strip()
+        if provenance not in VALID_FUNCTIONAL_EVIDENCE_PROVENANCES:
+            raise ValueError(
+                f"provenance inválida {self.provenance!r}; esperado 'hardware_attested' ou 'in_memory_simulation'."
+            )
+        if not isinstance(self.tau_label, str) or not self.tau_label.strip():
+            raise ValueError("tau_label não pode ser vazio.")
+        tau_label = self.tau_label.strip()
+        if tau_label not in VALID_TAU_LABELS:
+            raise ValueError(f"tau_label inválido {self.tau_label!r}.")
+        if tau_label == "CONFIRMADO" and provenance != "hardware_attested":
+            raise ValueError(
+                f"tau_label 'CONFIRMADO' exige provenance 'hardware_attested'; obtido {provenance!r}."
+            )
+        if provenance == "in_memory_simulation" and tau_label not in ("DERIVADO", "HIPÓTESE"):
+            raise ValueError(
+                f"provenance 'in_memory_simulation' permite apenas DERIVADO ou HIPÓTESE; obtido {tau_label!r}."
+            )
+        if not isinstance(self.prereg_id, str) or not self.prereg_id.strip():
+            raise ValueError("prereg_id não pode ser vazio.")
+
+    def to_dict(self) -> dict[str, str]:
+        """Serializa a referência no formato JSON esperado por `ReceiptAnchor`."""
+        return {
+            "evidence_digest": self.evidence_digest.strip(),
+            "provenance": self.provenance.strip(),
+            "tau_label": self.tau_label.strip(),
+            "prereg_id": self.prereg_id.strip(),
+        }
+
+
+def _serialize_functional_evidence(
+    evidence: FunctionalEvidencePayload | Mapping[str, Any],
+) -> dict[str, str]:
+    """Valida e serializa `functional_evidence` em modo fail-closed para `FunctionalEvidenceRef`."""
+    if isinstance(evidence, FunctionalEvidencePayload):
+        return evidence.to_dict()
+    if not isinstance(evidence, Mapping):
+        raise ValueError(
+            "functional_evidence deve ser FunctionalEvidencePayload ou mapeamento JSON."
+        )
+    allowed_keys = {"evidence_digest", "provenance", "tau_label", "prereg_id"}
+    extra_keys = set(evidence.keys()) - allowed_keys
+    if extra_keys:
+        raise ValueError(
+            f"functional_evidence contém campos adicionais não permitidos: {sorted(extra_keys)}"
+        )
+    missing_keys = [key for key in sorted(allowed_keys) if key not in evidence]
+    if missing_keys:
+        raise ValueError(
+            f"functional_evidence com campos obrigatórios ausentes: {', '.join(missing_keys)}"
+        )
+    payload = FunctionalEvidencePayload(
+        evidence_digest=evidence["evidence_digest"],
+        provenance=evidence["provenance"],
+        tau_label=evidence["tau_label"],
+        prereg_id=evidence["prereg_id"],
+    )
+    return payload.to_dict()
+
+
+def build_commit_prereg_msg(
+    prereg_id: str,
+    protocol_hash: str,
+    seed_count: int,
+) -> dict[str, dict[str, Any]]:
+    """Monta `ExecuteMsg::CommitPrereg` compatível com `receipt-anchor/src/msg.rs`."""
+    if not isinstance(prereg_id, str) or not prereg_id.strip():
+        raise ValueError("prereg_id não pode ser vazio.")
+    validated_hash = _validate_hex32_non_zero(protocol_hash, field_name="protocol_hash")
+    if (
+        isinstance(seed_count, bool)
+        or not isinstance(seed_count, int)
+        or seed_count < 1
+        or seed_count > MAX_U32
+    ):
+        raise ValueError(f"seed_count deve ser um inteiro entre 1 e {MAX_U32}.")
+    return {
+        "commit_prereg": {
+            "prereg_id": prereg_id.strip(),
+            "protocol_hash": validated_hash,
+            "seed_count": seed_count,
+        }
+    }
+
+
 def build_anchor_receipt_msg(
     *,
     source_chain: str,
@@ -142,6 +272,7 @@ def build_anchor_receipt_msg(
     signature: str | bytes,
     model_id: str | None = None,
     chat_seed: str | None = None,
+    functional_evidence: FunctionalEvidencePayload | Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Monta `ExecuteMsg::AnchorReceipt` compatível com `receipt-anchor/src/msg.rs:L58-L70`."""
     if not isinstance(source_chain, str) or not source_chain.strip():
@@ -171,6 +302,8 @@ def build_anchor_receipt_msg(
         body["model_id"] = model_id
     if chat_seed is not None:
         body["chat_seed"] = chat_seed
+    if functional_evidence is not None:
+        body["functional_evidence"] = _serialize_functional_evidence(functional_evidence)
     return {"anchor_receipt": body}
 
 
@@ -184,6 +317,7 @@ def build_axelar_gmp_execute_msg(
     signature: str | bytes,
     model_id: str | None = None,
     chat_seed: str | None = None,
+    functional_evidence: FunctionalEvidencePayload | Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Monta `ExecuteMsg::ExecuteAxelarGmp` compatível com `receipt-anchor/src/msg.rs:L75-L79`."""
     if not isinstance(source_chain, str) or not source_chain.strip():
@@ -214,6 +348,8 @@ def build_axelar_gmp_execute_msg(
         inner_payload["model_id"] = model_id
     if chat_seed is not None:
         inner_payload["chat_seed"] = chat_seed
+    if functional_evidence is not None:
+        inner_payload["functional_evidence"] = _serialize_functional_evidence(functional_evidence)
 
     payload_bytes = json.dumps(inner_payload, separators=(",", ":")).encode("utf-8")
     return {
@@ -314,6 +450,7 @@ class JunoReceiptAnchorClient:
         signature: bytes | str,
         model_id: str | None = None,
         chat_seed: str | None = None,
+        functional_evidence: FunctionalEvidencePayload | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Monta o payload JSON de `ExecuteMsg::AnchorReceipt` compatível com o contrato CosmWasm."""
         return build_anchor_receipt_msg(
@@ -324,6 +461,7 @@ class JunoReceiptAnchorClient:
             signature=signature,
             model_id=model_id,
             chat_seed=chat_seed,
+            functional_evidence=functional_evidence,
         )
 
     def submit_execute_msg(self, msg: dict[str, Any]) -> str:
@@ -338,6 +476,34 @@ class JunoReceiptAnchorClient:
             reason_code = extract_rejection_reason_code(str(exc))
             raise RelayerRejectionError(reason_code, str(exc)) from exc
 
+    @staticmethod
+    def build_commit_prereg_msg(
+        prereg_id: str,
+        protocol_hash: str,
+        seed_count: int,
+    ) -> dict[str, Any]:
+        """Monta o payload JSON de `ExecuteMsg::CommitPrereg` compatível com o contrato CosmWasm."""
+        return build_commit_prereg_msg(
+            prereg_id=prereg_id,
+            protocol_hash=protocol_hash,
+            seed_count=seed_count,
+        )
+
+    def submit_commit_prereg(
+        self,
+        *,
+        prereg_id: str,
+        protocol_hash: str,
+        seed_count: int,
+    ) -> str:
+        """Submete `CommitPrereg` diretamente à Juno (patrocinado via `x/feepay` com `--fees 0ujuno`)."""
+        msg = self.build_commit_prereg_msg(
+            prereg_id=prereg_id,
+            protocol_hash=protocol_hash,
+            seed_count=seed_count,
+        )
+        return self.submit_execute_msg(msg)
+
     def submit_anchor_receipt(
         self,
         *,
@@ -348,6 +514,7 @@ class JunoReceiptAnchorClient:
         signature: bytes | str,
         model_id: str | None = None,
         chat_seed: str | None = None,
+        functional_evidence: FunctionalEvidencePayload | Mapping[str, Any] | None = None,
     ) -> str:
         """Submete `AnchorReceipt` diretamente à Juno (patrocinado via `x/feepay` com `--fees 0ujuno`)."""
         msg = self.build_anchor_receipt_msg(
@@ -358,6 +525,7 @@ class JunoReceiptAnchorClient:
             signature=signature,
             model_id=model_id,
             chat_seed=chat_seed,
+            functional_evidence=functional_evidence,
         )
         return self.submit_execute_msg(msg)
 

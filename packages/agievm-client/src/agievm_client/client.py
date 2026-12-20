@@ -758,19 +758,23 @@ class SeamS7Client:
         signer_key: bytes,
         commit_certificate_digest: bytes,
         expires_at: int,
+        prereg_refutation_hash: bytes,
         envelope: OperationalEnvelope,
     ) -> str:
-        """Codifica calldata para `SeamS7AuthorityVerifier.registerAuthorityTokenWithEnvelope(...)`."""
+        """Codifica calldata para `SeamS7AuthorityVerifier.registerAuthorityTokenWithEnvelope(AuthorityGrant, OperationalEnvelope)`."""
         return str(
             self.contract.encode_abi(
                 "registerAuthorityTokenWithEnvelope",
                 args=[
-                    proposal_hash,
-                    model_id,
-                    message_hash,
-                    signer_key,
-                    commit_certificate_digest,
-                    expires_at,
+                    (
+                        proposal_hash,
+                        model_id,
+                        message_hash,
+                        signer_key,
+                        commit_certificate_digest,
+                        expires_at,
+                        prereg_refutation_hash,
+                    ),
                     envelope.as_contract_tuple(),
                 ],
             )
@@ -1006,6 +1010,7 @@ class SeamS7Client:
         signer_key: bytes,
         commit_certificate_digest: bytes,
         expires_at: int,
+        prereg_refutation_hash: bytes,
     ) -> bytes:
         """Invoca `SeamS7AuthorityVerifier.computeAuthorityDigest(...)` on-chain."""
         return bytes(
@@ -1016,6 +1021,7 @@ class SeamS7Client:
                 signer_key,
                 commit_certificate_digest,
                 expires_at,
+                prereg_refutation_hash,
             ).call()
         )
 

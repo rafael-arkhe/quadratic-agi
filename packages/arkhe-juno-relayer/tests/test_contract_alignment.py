@@ -6,36 +6,33 @@ import base64
 import copy
 import json
 import os
+import re
+import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from arkhe_juno_relayer import (
     CONTRACT_REJECTION_CODES,
     DEFAULT_CHAIN_ID,
     DEFAULT_FEEPAY_WALLET_LIMIT,
+    EXIT_CODE_ANCHOR,
+    EXIT_CODE_VALIDATION,
+    EXIT_CODES,
     FAIL_CLOSED_REJECTION_CODES,
     FEEPAY_ZERO_FEE,
     REJECTED_AXELAR_NOT_CONFIGURED,
+    REJECTED_DUPLICATE_PREREG_COMMITMENT,
     REJECTED_DUPLICATE_RECEIPT,
-    REJECTED_EMPTY_ALLOWLIST,
-    REJECTED_EMPTY_EMITTER_ALLOWLIST,
-    REJECTED_HIGH_S_SIGNATURE,
-    REJECTED_INVALID_AXELAR_PAYLOAD,
-    REJECTED_INVALID_EMITTER_PUBKEY,
-    REJECTED_INVALID_INPUT,
-    REJECTED_INVALID_RATE_LIMIT,
-    REJECTED_INVALID_SIGNATURE,
+    REJECTED_INVALID_PREREG_COMMITMENT,
     REJECTED_INVALID_TRUST_DECLARATION,
-    REJECTED_RATE_LIMIT_EXCEEDED,
+    REJECTED_MISSING_PREREG_COMMITMENT,
     REJECTED_SPONSOR_EXHAUSTED,
-    REJECTED_UNAUTHORIZED_ADMIN,
-    REJECTED_UNAUTHORIZED_AXELAR_SOURCE,
-    REJECTED_UNAUTHORIZED_RELAYER,
-    REJECTED_UNEXPECTED_FUNDS,
-    REJECTED_UNKNOWN_EMITTER,
-    REJECTED_UNVERIFIED_EVIDENCE,
+    AnchorReceiptPayload,
+    FunctionalEvidencePayload,
+    JunoAnchorRelayer,
     JunoRelayerConfig,
     Uni7AgentTrustRecord,
     Uni7ClientConfig,
@@ -44,6 +41,7 @@ from arkhe_juno_relayer import (
     Uni7ReadOnlyClient,
     build_anchor_receipt_msg,
     build_axelar_gmp_execute_msg,
+    build_commit_prereg_msg,
     build_junod_execute_cmd,
     classify_fail_closed_rejection,
     validate_axelar_trust_declaration,
@@ -188,26 +186,14 @@ def _validate_against_subschema(
     return errors
 
 
-EXPECTED_ERROR_RS_CODES: tuple[str, ...] = (
-    REJECTED_UNAUTHORIZED_RELAYER,
-    REJECTED_UNAUTHORIZED_ADMIN,
-    REJECTED_UNKNOWN_EMITTER,
-    REJECTED_HIGH_S_SIGNATURE,
-    REJECTED_INVALID_SIGNATURE,
-    REJECTED_RATE_LIMIT_EXCEEDED,
-    REJECTED_INVALID_RATE_LIMIT,
-    REJECTED_AXELAR_NOT_CONFIGURED,
-    REJECTED_UNAUTHORIZED_AXELAR_SOURCE,
-    REJECTED_INVALID_TRUST_DECLARATION,
-    REJECTED_INVALID_AXELAR_PAYLOAD,
-    REJECTED_EMPTY_ALLOWLIST,
-    REJECTED_EMPTY_EMITTER_ALLOWLIST,
-    REJECTED_INVALID_EMITTER_PUBKEY,
-    REJECTED_INVALID_INPUT,
-    REJECTED_DUPLICATE_RECEIPT,
-    REJECTED_UNEXPECTED_FUNDS,
-    REJECTED_UNVERIFIED_EVIDENCE,
-)
+def _extract_error_rs_rejection_codes() -> tuple[str, ...]:
+    """Extrai diretamente todos os códigos `REJECTED_*` do enum `ContractError` em `error.rs`."""
+    error_rs_path = _resolve_arkhe_chain_receipt_anchor_dir() / "src" / "error.rs"
+    content = error_rs_path.read_text(encoding="utf-8")
+    matches = re.findall(r'#\[error\(\s*"(REJECTED_[A-Z0-9_]+):', content)
+    extracted = tuple(dict.fromkeys(matches))
+    assert extracted, f"Nenhum código REJECTED_* encontrado em {error_rs_path}"
+    return extracted
 
 
 def test_default_testnet_chain_id_is_uni7_and_feepay_defaults() -> None:
@@ -223,17 +209,181 @@ def test_default_testnet_chain_id_is_uni7_and_feepay_defaults() -> None:
 
 
 def test_all_error_rs_rejection_codes_are_classified_fail_closed() -> None:
-    assert set(CONTRACT_REJECTION_CODES) == set(EXPECTED_ERROR_RS_CODES)
+    error_rs_codes = _extract_error_rs_rejection_codes()
+    assert set(CONTRACT_REJECTION_CODES) == set(error_rs_codes)
     assert REJECTED_DUPLICATE_RECEIPT in FAIL_CLOSED_REJECTION_CODES
     assert REJECTED_AXELAR_NOT_CONFIGURED in FAIL_CLOSED_REJECTION_CODES
 
-    for code in EXPECTED_ERROR_RS_CODES:
+    for code in error_rs_codes:
         assert classify_fail_closed_rejection(f"execute wasm failed: {code}: detail") == code
 
     assert (
         classify_fail_closed_rejection("x/feepay: sponsor exhausted") == REJECTED_SPONSOR_EXHAUSTED
     )
     assert classify_fail_closed_rejection("temporary 503 EOF") is None
+
+
+def test_prereg_rejection_codes_fail_closed_and_commit_prereg_schema_alignment() -> None:
+    """Valida paridade dos 21 códigos de `error.rs`, schema de `CommitPrereg`/`functional_evidence` e fail-closed sem retry."""
+    error_rs_codes = _extract_error_rs_rejection_codes()
+    assert len(error_rs_codes) == 21
+    assert set(CONTRACT_REJECTION_CODES) == set(error_rs_codes)
+    assert len(CONTRACT_REJECTION_CODES) == 21
+
+    for prereg_code in (
+        REJECTED_MISSING_PREREG_COMMITMENT,
+        REJECTED_DUPLICATE_PREREG_COMMITMENT,
+        REJECTED_INVALID_PREREG_COMMITMENT,
+    ):
+        assert prereg_code in CONTRACT_REJECTION_CODES
+        assert prereg_code in FAIL_CLOSED_REJECTION_CODES
+        assert (
+            classify_fail_closed_rejection(f"execute wasm failed: {prereg_code}: detalhe")
+            == prereg_code
+        )
+    assert EXIT_CODES[REJECTED_INVALID_PREREG_COMMITMENT] == EXIT_CODE_VALIDATION
+    assert EXIT_CODES[REJECTED_MISSING_PREREG_COMMITMENT] == EXIT_CODE_ANCHOR
+    assert EXIT_CODES[REJECTED_DUPLICATE_PREREG_COMMITMENT] == EXIT_CODE_ANCHOR
+
+    schema = _load_exported_cosmwasm_schema()
+    execute_schema = schema["execute"]
+    sig_bytes = b"\x22" * 64
+    sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
+    protocol_hash = "0x" + ("ab" * 32)
+    evidence_digest = "0x" + ("cd" * 32)
+
+    # 1. `build_commit_prereg_msg` deve validar contra `schema/receipt-anchor.json`.
+    commit_msg = build_commit_prereg_msg(
+        prereg_id="acal-prereg-2026-001",
+        protocol_hash=protocol_hash,
+        seed_count=5,
+    )
+    assert commit_msg == {
+        "commit_prereg": {
+            "prereg_id": "acal-prereg-2026-001",
+            "protocol_hash": protocol_hash,
+            "seed_count": 5,
+        }
+    }
+    assert _validate_against_subschema(commit_msg, execute_schema, execute_schema) == []
+
+    # Entradas inválidas para CommitPrereg falham fechado antes do broadcast.
+    with pytest.raises(ValueError, match="seed_count"):
+        build_commit_prereg_msg("acal-prereg-2026-001", protocol_hash, 0)
+    with pytest.raises(ValueError, match="protocol_hash"):
+        build_commit_prereg_msg("acal-prereg-2026-001", "0x" + ("00" * 32), 5)
+    with pytest.raises(ValueError, match="prereg_id"):
+        build_commit_prereg_msg("   ", protocol_hash, 5)
+
+    # 2. `build_anchor_receipt_msg` e `AnchorReceiptPayload` com `functional_evidence` validam contra o schema.
+    evidence = FunctionalEvidencePayload(
+        evidence_digest=evidence_digest,
+        provenance="hardware_attested",
+        tau_label="CONFIRMADO",
+        prereg_id="acal-prereg-2026-001",
+    )
+    anchor_msg = build_anchor_receipt_msg(
+        source_chain="arbitrum",
+        receipt_hash="0x" + ("11" * 32),
+        timestamp=1_765_000_100,
+        emitter_address="02" + ("aa" * 32),
+        signature=sig_bytes,
+        functional_evidence=evidence,
+    )
+    assert _validate_against_subschema(anchor_msg, execute_schema, execute_schema) == []
+    assert anchor_msg["anchor_receipt"]["functional_evidence"] == {
+        "evidence_digest": evidence_digest,
+        "provenance": "hardware_attested",
+        "tau_label": "CONFIRMADO",
+        "prereg_id": "acal-prereg-2026-001",
+    }
+
+    payload_obj = AnchorReceiptPayload(
+        source_chain="arbitrum",
+        receipt_hash="0x" + ("11" * 32),
+        timestamp=1_765_000_100,
+        emitter_address="02" + ("aa" * 32),
+        signature=sig_b64,
+        functional_evidence=evidence,
+    )
+    assert (
+        _validate_against_subschema(payload_obj.to_execute_msg(), execute_schema, execute_schema)
+        == []
+    )
+
+    # Violação de disciplina τ falha fechado.
+    with pytest.raises(ValueError, match="CONFIRMADO"):
+        FunctionalEvidencePayload(
+            evidence_digest=evidence_digest,
+            provenance="in_memory_simulation",
+            tau_label="CONFIRMADO",
+            prereg_id="acal-prereg-2026-001",
+        )
+
+    # 3. `JunoAnchorRelayer` rejeita `REJECTED_MISSING_PREREG_COMMITMENT` em 1 tentativa (sem retry).
+    cfg = JunoRelayerConfig(
+        contract_address="juno1contract",
+        from_key="arkhe-relayer",
+        max_retries=3,
+        retry_backoff_seconds=0.1,
+    )
+    missing_prereg_runner = MagicMock(
+        return_value=subprocess.CompletedProcess(
+            args=["junod"],
+            returncode=1,
+            stdout="",
+            stderr=(
+                f"execute wasm failed: {REJECTED_MISSING_PREREG_COMMITMENT}: "
+                "pré-registro 'acal-prereg-2026-001' ausente"
+            ),
+        )
+    )
+    sleep_mock = MagicMock()
+    relayer = JunoAnchorRelayer(cfg, runner=missing_prereg_runner, sleep_fn=sleep_mock)
+    ok = relayer.anchor_receipt(
+        source_chain="arbitrum",
+        receipt_hash="0x" + ("11" * 32),
+        timestamp=1_765_000_100,
+        emitter_address="02" + ("aa" * 32),
+        signature=sig_b64,
+        functional_evidence=evidence,
+    )
+    assert ok is False
+    assert relayer.last_rejection_code == REJECTED_MISSING_PREREG_COMMITMENT
+    assert missing_prereg_runner.call_count == 1
+    sleep_mock.assert_not_called()
+
+    # 4. `JunoAnchorRelayer.commit_prereg` envia payload válido em sucesso e não faz retry em rejeição terminal.
+    ok_runner = MagicMock(
+        return_value=subprocess.CompletedProcess(
+            args=["junod"],
+            returncode=0,
+            stdout=json.dumps({"code": 0, "txhash": "TX_COMMIT_PREREG_OK"}),
+            stderr="",
+        )
+    )
+    ok_relayer = JunoAnchorRelayer(cfg, runner=ok_runner, sleep_fn=MagicMock())
+    assert ok_relayer.commit_prereg("acal-prereg-2026-001", protocol_hash, 5) is True
+    assert ok_relayer.last_tx_hash == "TX_COMMIT_PREREG_OK"
+    sent_cmd = ok_runner.call_args.args[0]
+    sent_msg = json.loads(sent_cmd[5])
+    assert _validate_against_subschema(sent_msg, execute_schema, execute_schema) == []
+    assert sent_msg == commit_msg
+
+    dup_runner = MagicMock(
+        return_value=subprocess.CompletedProcess(
+            args=["junod"],
+            returncode=1,
+            stdout="",
+            stderr=f"execute wasm failed: {REJECTED_DUPLICATE_PREREG_COMMITMENT}: já comprometido",
+        )
+    )
+    dup_sleep = MagicMock()
+    dup_relayer = JunoAnchorRelayer(cfg, runner=dup_runner, sleep_fn=dup_sleep)
+    assert dup_relayer.commit_prereg("acal-prereg-2026-001", protocol_hash, 5) is False
+    assert dup_relayer.last_rejection_code == REJECTED_DUPLICATE_PREREG_COMMITMENT
+    assert dup_runner.call_count == 1
+    dup_sleep.assert_not_called()
 
 
 def test_canonical_axelar_trust_declaration_v1_passes_validation() -> None:
