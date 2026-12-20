@@ -2,7 +2,9 @@ use arkhe_jules_core::ContentHash;
 use arkhe_jules_wormgraph::{InclusionProof, Mmr};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use thiserror::Error;
 
@@ -53,6 +55,143 @@ pub struct EvidenceChainHead {
     pub count: usize,
     pub chain_hash: ContentHash,
     pub mmr_root: ContentHash,
+}
+
+/// Modo de verificação de integridade aplicado às operações do `ContentAddressedEvidenceStore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceVerificationMode {
+    /// Varredura completa O(N) com recálculo de `content_hash`, encadeamento `chain_hash` e
+    /// reconstrução integral do `Mmr`. Aplicada na inicialização (`open`) e em `verify_integrity`.
+    FullChainScan,
+    /// Caminho quente O(1)/O(log N) sustentado pelo estado incremental validado em memória
+    /// sob o mesmo lock da conexão SQLite, combinado com verificação pontual fail-closed do
+    /// `content_hash` lido em `get_raw`.
+    IncrementalValidated,
+}
+
+/// Entrada indexada em O(1) para um registro validado no `EvidenceIncrementalState`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IndexedEvidenceLeaf {
+    pub(crate) leaf_index: usize,
+    pub(crate) content_hash: ContentHash,
+    pub(crate) chain_hash: ContentHash,
+}
+
+/// Resultado de um append incremental preparado sobre `EvidenceIncrementalState`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StagedEvidenceAppend {
+    pub(crate) prev_chain_hash: ContentHash,
+    pub(crate) chain_hash: ContentHash,
+    pub(crate) mmr_root: ContentHash,
+}
+
+/// Estado incremental validado do `ContentAddressedEvidenceStore`, mantido sob o mesmo
+/// `Mutex` da conexão SQLite (`LockedEvidenceStore`).
+///
+/// # Invariantes de rollback seguro em caso de falha SQLite
+///
+/// 1. O estado incremental é mantido como `Option<EvidenceIncrementalState>` dentro do lock.
+/// 2. Antes de mutar `mmr`, `head` ou `leaf_index_by_key` em `put_raw`, o chamador DEVE
+///    retirar o estado do lock com `Option::take()` (operação O(1), sem clonar o `Mmr`).
+/// 3. O estado mutado só é restaurado (`locked.state = Some(state)`) DEPOIS que `INSERT` e
+///    `tx.commit()?` concluem com sucesso no SQLite.
+/// 4. Se qualquer operação SQLite falhar (ou retornar erro antes do `commit`), a transação
+///    SQLite sofre rollback automático ao ser descartada e `locked.state` permanece `None`,
+///    impedindo qualquer divergência silenciosa entre a memória e o banco.
+/// 5. A operação seguinte ao erro detecta `locked.state.is_none()` e reconstrói o estado
+///    incremental de forma fail-closed via `verify_chain_and_build_mmr`.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct EvidenceIncrementalState {
+    head: EvidenceChainHead,
+    mmr: Mmr,
+    leaf_index_by_key: HashMap<ContentHash, IndexedEvidenceLeaf>,
+}
+
+#[allow(dead_code)]
+impl EvidenceIncrementalState {
+    pub(crate) fn from_verified_parts(
+        head: EvidenceChainHead,
+        mmr: Mmr,
+        leaf_index_by_key: HashMap<ContentHash, IndexedEvidenceLeaf>,
+    ) -> Self {
+        Self {
+            head,
+            mmr,
+            leaf_index_by_key,
+        }
+    }
+
+    pub(crate) fn head(&self) -> &EvidenceChainHead {
+        &self.head
+    }
+
+    pub(crate) fn mmr(&self) -> &Mmr {
+        &self.mmr
+    }
+
+    pub(crate) fn lookup_leaf(&self, lookup_key: &ContentHash) -> Option<IndexedEvidenceLeaf> {
+        self.leaf_index_by_key.get(lookup_key).copied()
+    }
+
+    /// Aplica um novo registro ao estado incremental já retirado do lock (`Option::take()`).
+    ///
+    /// Só pode ser restaurado no `LockedEvidenceStore` após `tx.commit()?` no SQLite.
+    pub(crate) fn apply_append(
+        &mut self,
+        lookup_key: ContentHash,
+        content_hash: ContentHash,
+    ) -> StagedEvidenceAppend {
+        let prev_chain_hash = self.head.chain_hash;
+        let chain_hash = compute_evidence_chain_hash(&prev_chain_hash, &lookup_key, &content_hash);
+        let leaf_index = self.head.count;
+        let mmr_root = self.mmr.append(chain_hash);
+        self.head = EvidenceChainHead {
+            count: leaf_index + 1,
+            chain_hash,
+            mmr_root,
+        };
+        self.leaf_index_by_key.insert(
+            lookup_key,
+            IndexedEvidenceLeaf {
+                leaf_index,
+                content_hash,
+                chain_hash,
+            },
+        );
+        StagedEvidenceAppend {
+            prev_chain_hash,
+            chain_hash,
+            mmr_root,
+        }
+    }
+}
+
+/// Conexão SQLite e estado incremental validado protegidos pelo mesmo `Mutex`.
+#[allow(dead_code)]
+pub(crate) struct LockedEvidenceStore {
+    pub(crate) conn: Connection,
+    pub(crate) state: Option<EvidenceIncrementalState>,
+}
+
+#[allow(dead_code)]
+impl LockedEvidenceStore {
+    pub(crate) fn new(conn: Connection, state: EvidenceIncrementalState) -> Self {
+        Self {
+            conn,
+            state: Some(state),
+        }
+    }
+
+    pub(crate) fn invalidate_state(&mut self) {
+        self.state = None;
+    }
+
+    pub(crate) fn record_full_scan_counter(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Computes the domain-separated content hash over canonical evidence bytes.
