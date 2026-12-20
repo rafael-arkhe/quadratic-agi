@@ -1532,6 +1532,7 @@ fn verify_l9_formal_verdict_authority_token_and_quorum_commit<R: PolicyResolver>
         canonical_digest: vec![],
         signer_public_key: vec![],
         signature: vec![],
+        acal_attestation: None,
     };
     sign_authority_token(&mut authority_token, &runtime_key);
     verify_authority_token(&authority_token, &runtime_key.verifying_key())
