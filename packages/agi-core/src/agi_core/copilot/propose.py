@@ -12,28 +12,17 @@ import hashlib
 import hmac
 import json
 import os
-import sys
 import time
 import urllib.parse
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-try:
-    from agi_n1_stages.runtime_client import (
-        HttpRuntimeClient,
-        RuntimeClientError,
-        RuntimeHandoffPort,
-    )
-except ModuleNotFoundError:
-    _sibling_stages_src = Path(__file__).resolve().parents[4] / "agi-n1-stages" / "src"
-    if _sibling_stages_src.is_dir() and str(_sibling_stages_src) not in sys.path:
-        sys.path.insert(0, str(_sibling_stages_src))
-    from agi_n1_stages.runtime_client import (
-        HttpRuntimeClient,
-        RuntimeClientError,
-        RuntimeHandoffPort,
-    )
+from agi_n1_stages.runtime_client import (
+    HttpRuntimeClient,
+    RuntimeClientError,
+    RuntimeHandoffPort,
+)
 
 from agi_core.copilot.facade_adapter import (
     FacadeComplianceContext,
