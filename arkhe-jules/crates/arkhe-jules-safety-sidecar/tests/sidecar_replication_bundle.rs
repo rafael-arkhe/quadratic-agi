@@ -51,7 +51,11 @@ fn setup_nominal_lease(tag: &str) -> (Arc<SafetyEpochLeaseVerifier>, PathBuf) {
         juno_block_height: 700,
         juno_block_time_secs: now,
         juno_block_hash: format!("juno_replication_{tag}"),
-        evm_proof_hash: "ef".repeat(32),
+        evm_proof_hash: hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+            700,
+            now,
+            &format!("juno_replication_{tag}"),
+        )),
         global_estop: false,
         safety_veto_active: false,
         local_estop_revoked: false,

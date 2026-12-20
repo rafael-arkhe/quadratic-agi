@@ -120,7 +120,11 @@ fn make_nominal_lease_verifier(label: &str) -> (Arc<SafetyEpochLeaseVerifier>, P
         juno_block_height: 500,
         juno_block_time_secs: now,
         juno_block_hash: "juno_hash_workload_test".into(),
-        evm_proof_hash: "cd".repeat(32),
+        evm_proof_hash: hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+            500,
+            now,
+            "juno_hash_workload_test",
+        )),
         global_estop: false,
         safety_veto_active: false,
         local_estop_revoked: false,
