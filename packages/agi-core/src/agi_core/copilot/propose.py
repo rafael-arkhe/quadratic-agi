@@ -18,12 +18,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from agi_n1_stages.runtime_client import (
-    HttpRuntimeClient,
-    RuntimeClientError,
-    RuntimeHandoffPort,
-)
-
 from agi_core.copilot.facade_adapter import (
     FacadeComplianceContext,
     encode_facade_compute_signing_digest_calldata,
@@ -67,6 +61,11 @@ from agi_core.receipt_kernel import (
     encode_uint256,
     keccak256,
     keccak256_hex,
+)
+from agi_core.runtime_client import (
+    HttpRuntimeClient,
+    RuntimeClientError,
+    RuntimeHandoffPort,
 )
 
 DEFAULT_ABI_DIR = Path(__file__).resolve().parent.parent / "abi"

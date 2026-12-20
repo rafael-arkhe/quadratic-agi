@@ -2,10 +2,12 @@
 
 Garante que:
 1. Nenhuma chamada direta a `urllib.request.urlopen` (ou `urllib.request.Request`) exista fora
-   de `packages/agi-n1-stages/src/agi_n1_stages/runtime_client.py` nos pacotes de runtime/N1.
-2. `HttpN1EpisodicReader` e `ActionGateCopilotClient`/`_json_rpc` roteiam integralmente pelo
+   de `packages/agi-core/src/agi_core/runtime_client.py` nos pacotes de runtime/N1.
+2. `agi_n1_stages.runtime_client` atua apenas como shim fino de re-exportação para
+   `agi_core.runtime_client` (sem duplicar implementação ou chamadas HTTP).
+3. `HttpN1EpisodicReader` e `ActionGateCopilotClient`/`_json_rpc` roteiam integralmente pelo
    cliente canônico `HttpRuntimeClient` com token delegado HMAC-SHA256 e timeout fail-closed.
-3. O detector AST falha imediatamente se qualquer chamada direta `urllib.request.urlopen`
+4. O detector AST falha imediatamente se qualquer chamada direta `urllib.request.urlopen`
    for reintroduzida.
 """
 
@@ -32,6 +34,8 @@ for _src in (
     if _src.is_dir() and str(_src) not in sys.path:
         sys.path.insert(0, str(_src))
 
+from agi_core import runtime_client as canonical_runtime_client  # noqa: E402
+from agi_n1_stages import runtime_client as stages_runtime_client_shim  # noqa: E402
 from agi_n1_stages.episodic import (  # noqa: E402
     REASON_OK,
     REASON_REJECTED_INDETERMINATE,
@@ -46,7 +50,7 @@ from agi_n1_stages.runtime_client import (  # noqa: E402
 )
 
 CANONICAL_RUNTIME_CLIENT = (
-    REPO_ROOT / "packages" / "agi-n1-stages" / "src" / "agi_n1_stages" / "runtime_client.py"
+    REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "runtime_client.py"
 ).resolve()
 
 RUNTIME_N1_PACKAGE_DIRS: tuple[Path, ...] = (
@@ -147,6 +151,11 @@ def test_no_ad_hoc_urllib_calls_bypass_runtime_client() -> None:
         "Chamadas urllib.request ad-hoc detectadas fora de runtime_client.py:\n"
         + "\n".join(violations)
     )
+    assert stages_runtime_client_shim.__all__ == canonical_runtime_client.__all__
+    for symbol in canonical_runtime_client.__all__:
+        assert getattr(stages_runtime_client_shim, symbol) is getattr(
+            canonical_runtime_client, symbol
+        ), f"Shim agi_n1_stages.runtime_client divergiu de agi_core.runtime_client em {symbol}"
 
 
 def _h(label: str) -> str:

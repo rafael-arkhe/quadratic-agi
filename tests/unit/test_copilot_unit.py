@@ -495,6 +495,7 @@ def test_unit_copilot_imports_cleanly_and_selector_parity_with_receipt_kernel() 
 
     assert "keccak256" in receipt_kernel.__all__
     assert "keccak256_hex" in receipt_kernel.__all__
+    assert not hasattr(copilot_schemas, "keccak256")
     assert copilot_schemas.keccak256_hex is receipt_kernel.keccak256_hex
     assert copilot_propose.keccak256 is receipt_kernel.keccak256
 
@@ -513,6 +514,7 @@ def test_unit_copilot_imports_cleanly_and_selector_parity_with_receipt_kernel() 
                 "agi_core.copilot.propose as propose, "
                 "agi_core.copilot.schemas as schemas, "
                 "agi_core.receipt_kernel as kernel; "
+                "assert not hasattr(schemas, 'keccak256'); "
                 "assert schemas.keccak256_hex is kernel.keccak256_hex; "
                 "assert propose.keccak256 is kernel.keccak256; "
                 "assert hasattr(copilot, 'ActionGateCopilotClient')"

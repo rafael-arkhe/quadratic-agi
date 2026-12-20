@@ -194,12 +194,12 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
     verified = verify_pinned_abis()
     expected_hashes: dict[str, tuple[str, str]] = {
         "ActionGate": (
-            "fb9512e7953c7f60cc8c0902b1e69f1c2b3dbc36f0c20d4c195941e84a3f9aae",
-            "c19d8c65b8454aeaa39c956998c7f42efffdf7cee5c1dd2fb93b7ced94657937",
+            "74667498883f7704e88fddba5256d487a102069d4739b892e3ab246d44e68b5e",
+            "6981c48fbf69fdb6b10753a2adfa62b82f41c42cb55a093bdeb7d5f2d2c733a2",
         ),
         "AegisPolicyRegistry": (
-            "da39c3e0b0dff43766285b61f6b53a9489c31ec50c9fbdca56e0fd78a0fefc5f",
-            "e6e7397a5dd86bb81ccdd7f624e91fcd281b8097e934c01506480cbdf3f0359f",
+            "d7691853af2c78a2b8d7e2868e2c3d2015257015ac6e072e53eff868326dda58",
+            "4a3caa5fcb9c489022f53ed9378c5e504f89309cbe086b63fea996dfcff9d2e0",
         ),
         "AgiN1GateFacade": (
             "e183bd9e6b0726cf07a5f5f74dee14089bbf69f37fcae9eb5686774f07f15ea6",
@@ -230,8 +230,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "e8362f6622f912f5733fad228b6a2fdc49ada0bf830a86ef6fcab02973f7ce2f",
         ),
         "ISeamS7": (
-            "011fb4cd93af6a19daed6f5b917342968af6d5599a835b43297ae413cbfbee04",
-            "547a36f47c7e9b3cf4544ef6b19b682746ac227a480663bfba7ce2bf8c03d55f",
+            "054ab5375709858b829d7a49c8bef40d1cfe36de25330e1d596cae8e31f0fb83",
+            "5cec8c3a149c0a87796d9b0c9b4db915777f983541174d2219541ef8a37c4d1c",
         ),
         "LeanIMTPlus": (
             "624f82fd3368bd46d685b9710bc9f4ef75fd1c7d6d6be6c7dea973b0139544ad",
@@ -242,8 +242,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "967eb134f3c4aa1bbcc5eb39dabeb579fbc2bc15ae03cd4271044f3c984dea51",
         ),
         "ModelRegistry": (
-            "8c30bcaefce8d318c02d015fc799074cf72c8c5d7ee61eb7c70755bea773a7c6",
-            "e0bb34bec75fa993f47075a741a99250551a1ba1d740348e27397eeaf1b4c896",
+            "83277a6ac73600ccde66087c5ebf029cd8efc3b297b45b0f54418a34d0c0b78c",
+            "323d9bce654d1f36bd3117979e1c59af6421e0ccf629d12f0d054de4d993ccd7",
         ),
         "PqStarkVerifierAdapter": (
             "1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7",
@@ -262,8 +262,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "7dadcd4eb0186d342836704bd125160fe50977c78dfda10e458e73dcde492120",
         ),
         "SeamS7AuthorityVerifier": (
-            "897ffaaaccbc51e9c3d328903972ce32ef4587d903fd31af2a2186fa64333455",
-            "d0ce0ad5dc8a32a1b003d70d337b2ec6e9629cc5e56d6b8d27d8bf1acb29ae52",
+            "f5fcff664a55100f781d54165eef58cb3c7ed0944c154849f1e2d4372639d944",
+            "0284eef5d8daaedde6c946687dfb88b08c5f5a38a1224322aff5971ab4e921d6",
         ),
         "Uni7BridgeReceiver": (
             "a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce",
@@ -1540,6 +1540,7 @@ def test_action_gate_client_reads_seam_s7_digest_and_g_fail() -> None:
     assert verify_calldata.startswith(
         "0x" + Web3.keccak(text="verifySeamS7(bytes32,bytes32,bytes32,bytes32)")[:4].hex()
     )
+    prereg_refutation_hash = bytes(Web3.keccak(text="prereg-refutation-l9"))
     reg_calldata = s7_client.encode_register_authority_token(
         proposal_hash=PROPOSAL_HASH,
         model_id=MODEL_ID,
@@ -1547,11 +1548,12 @@ def test_action_gate_client_reads_seam_s7_digest_and_g_fail() -> None:
         signer_key=signer_key,
         commit_certificate_digest=commit_cert,
         expires_at=1_800_000_000,
+        prereg_refutation_hash=prereg_refutation_hash,
     )
     assert reg_calldata.startswith(
         "0x"
         + Web3.keccak(
-            text="registerAuthorityToken(bytes32,bytes32,bytes32,bytes32,bytes32,uint64)"
+            text="registerAuthorityToken((bytes32,bytes32,bytes32,bytes32,bytes32,uint64,bytes32))"
         )[:4].hex()
     )
     rev_calldata = s7_client.encode_revoke_authority_token(

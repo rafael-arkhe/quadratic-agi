@@ -40,7 +40,7 @@ jobs:
     permissions:
       contents: read
     env:
-      ARKHE_CHAIN_PINNED_REV: "86ed2c68a74c8514823091987b82b19aa973d46b"
+      ARKHE_CHAIN_PINNED_REV: "4de6f55048564c5bc9cb3f9e77d38985059ea8b9"
     outputs:
       package_version: ${{ steps.meta.outputs.package_version }}
       stages_package_version: ${{ steps.meta.outputs.stages_package_version }}
