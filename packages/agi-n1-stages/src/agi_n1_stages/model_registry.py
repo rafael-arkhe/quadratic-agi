@@ -78,6 +78,8 @@ class PretrainingPromotionBundle:
     weights_sha256: str
     external_replication_count: int
     evidence_metrics: Mapping[str, float] = field(default_factory=dict)
+    shard_report_digest: str | None = None
+    mup_evidence_digest: str | None = None
     global_agi_validated: bool = False
 
 
@@ -115,6 +117,8 @@ def _coerce_promotion_bundle(
             weights_sha256=str(bundle.get("weights_sha256", "")),
             external_replication_count=bundle.get("external_replication_count", 0),  # type: ignore[arg-type]
             evidence_metrics=bundle.get("evidence_metrics", {}),  # type: ignore[arg-type]
+            shard_report_digest=bundle.get("shard_report_digest"),  # type: ignore[arg-type]
+            mup_evidence_digest=bundle.get("mup_evidence_digest"),  # type: ignore[arg-type]
             global_agi_validated=bool(bundle.get("global_agi_validated", False)),
         )
     raise PretrainingPromotionRejectedError(
@@ -158,6 +162,26 @@ def verify_pretraining_promotion_bundle(
     weights_hex = _normalize_sha256_hex(coerced.weights_sha256)
     if weights_hex is None:
         reasons.append("invalid_or_missing_weights_sha256")
+
+    raw_shard_digest = coerced.shard_report_digest
+    if raw_shard_digest is None or (
+        isinstance(raw_shard_digest, str) and not raw_shard_digest.strip()
+    ):
+        shard_digest = None
+        reasons.append("missing_shard_report_digest")
+    else:
+        shard_digest = _normalize_sha256_hex(raw_shard_digest)
+        if shard_digest is None:
+            reasons.append("invalid_shard_report_digest")
+
+    raw_mup_digest = coerced.mup_evidence_digest
+    if raw_mup_digest is None or (isinstance(raw_mup_digest, str) and not raw_mup_digest.strip()):
+        mup_digest = None
+        reasons.append("missing_mup_evidence_digest")
+    else:
+        mup_digest = _normalize_sha256_hex(raw_mup_digest)
+        if mup_digest is None:
+            reasons.append("invalid_mup_evidence_digest")
 
     rep_count = coerced.external_replication_count
     if isinstance(rep_count, bool) or not isinstance(rep_count, int) or rep_count < 1:
@@ -210,6 +234,8 @@ def verify_pretraining_promotion_bundle(
         weights_sha256=weights_hex or "",
         external_replication_count=int(rep_count),
         evidence_metrics=dict(coerced.evidence_metrics),
+        shard_report_digest=shard_digest,
+        mup_evidence_digest=mup_digest,
         global_agi_validated=False,
     )
 

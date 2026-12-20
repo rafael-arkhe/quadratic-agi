@@ -136,6 +136,8 @@ def _build_stage2_environment(
             weights_sha256=weights_sha256,
             external_replication_count=1,
             evidence_metrics={"ood_score": 0.82, "retention_score": 0.98},
+            shard_report_digest="33" * 32,
+            mup_evidence_digest="44" * 32,
             global_agi_validated=False,
         ),
     )

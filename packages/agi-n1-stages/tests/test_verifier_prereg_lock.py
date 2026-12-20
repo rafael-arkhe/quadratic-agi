@@ -225,6 +225,8 @@ def test_model_registry_client_rejects_promotion_without_f2_f6_bundle() -> None:
         weights_sha256=weights_sha256,
         external_replication_count=1,
         evidence_metrics={"ood_score": 0.82, "retention_score": 0.98},
+        shard_report_digest="3" * 64,
+        mup_evidence_digest="4" * 64,
         global_agi_validated=False,
     )
 
@@ -288,4 +290,119 @@ def test_model_registry_client_rejects_promotion_without_f2_f6_bundle() -> None:
     assert promoted.pinned is True
     assert promoted.weights_sha256 == weights_sha256
     assert reg.active_version_of("arkhe-agi-n1") == "3.0.0"
+    assert "agi_core.copilot" not in sys.modules
+
+
+def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
+    """Garante fail-closed em `promote()` para `shard_report_digest` e `mup_evidence_digest` ausentes ou inválidos."""
+    assert "agi_core.copilot" not in sys.modules
+    from agi_n1_stages.model_registry import (
+        APPROVED_F6_ASSURANCE_VERDICT,
+        ModelVersionRegistryClient,
+        PretrainingPromotionBundle,
+        PretrainingPromotionRejectedError,
+        verify_pretraining_promotion_bundle,
+    )
+
+    reg = ModelVersionRegistryClient()
+    model_addr = "0x" + "cd" * 20
+    weights_sha256 = "8" * 64
+    shard_digest = "a" * 64
+    mup_digest = "b" * 64
+
+    reg.register_model("arkhe-agi-n1", "3.1.0", model_addr)
+    reg.bind_model_weights_hash("arkhe-agi-n1", "3.1.0", weights_sha256)
+    reg.pin("arkhe-agi-n1", "3.1.0")
+
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash="1" * 64,
+        isoflop_forecast_id="isoflop-f4-002",
+        f2_independent_eval_digest="2" * 64,
+        f6_assurance_verdict=APPROVED_F6_ASSURANCE_VERDICT,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.84, "retention_score": 0.99},
+        shard_report_digest=shard_digest,
+        mup_evidence_digest=mup_digest,
+        global_agi_validated=False,
+    )
+
+    # 1. shard_report_digest ausente (None, vazio ou espaços) -> missing_shard_report_digest
+    for missing_val in (None, "", "   "):
+        bundle_no_shard = dataclasses.replace(valid_bundle, shard_report_digest=missing_val)
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_missing_shard:
+            reg.promote("arkhe-agi-n1", "3.1.0", promotion_bundle=bundle_no_shard)
+        assert "missing_shard_report_digest" in exc_missing_shard.value.reasons
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 2. shard_report_digest inválido (all-zero, curto, não-hex) -> invalid_shard_report_digest
+    for invalid_val in ("0" * 64, "abc123", "z" * 64, "1" * 63):
+        bundle_bad_shard = dataclasses.replace(valid_bundle, shard_report_digest=invalid_val)
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_bad_shard:
+            reg.promote("arkhe-agi-n1", "3.1.0", promotion_bundle=bundle_bad_shard)
+        assert "invalid_shard_report_digest" in exc_bad_shard.value.reasons
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 3. mup_evidence_digest ausente (None, vazio ou espaços) -> missing_mup_evidence_digest
+    for missing_val in (None, "", "   "):
+        bundle_no_mup = dataclasses.replace(valid_bundle, mup_evidence_digest=missing_val)
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_missing_mup:
+            reg.promote("arkhe-agi-n1", "3.1.0", promotion_bundle=bundle_no_mup)
+        assert "missing_mup_evidence_digest" in exc_missing_mup.value.reasons
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 4. mup_evidence_digest inválido (all-zero, curto, não-hex) -> invalid_mup_evidence_digest
+    for invalid_val in ("0" * 64, "def456", "g" * 64, "2" * 65):
+        bundle_bad_mup = dataclasses.replace(valid_bundle, mup_evidence_digest=invalid_val)
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_bad_mup:
+            reg.promote("arkhe-agi-n1", "3.1.0", promotion_bundle=bundle_bad_mup)
+        assert "invalid_mup_evidence_digest" in exc_bad_mup.value.reasons
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 5. Mapping sem as chaves ou com tipos inválidos -> rejeitado em modo fail-closed
+    base_mapping: dict[str, Any] = {
+        "f1_experiment_hash": "1" * 64,
+        "isoflop_forecast_id": "isoflop-f4-002",
+        "f2_independent_eval_digest": "2" * 64,
+        "f6_assurance_verdict": APPROVED_F6_ASSURANCE_VERDICT,
+        "weights_sha256": weights_sha256,
+        "external_replication_count": 1,
+        "evidence_metrics": {"ood_score": 0.84, "retention_score": 0.99},
+        "global_agi_validated": False,
+    }
+    with pytest.raises(PretrainingPromotionRejectedError) as exc_map_missing:
+        reg.promote("arkhe-agi-n1", "3.1.0", promotion_bundle=base_mapping)
+    assert "missing_shard_report_digest" in exc_map_missing.value.reasons
+    assert "missing_mup_evidence_digest" in exc_map_missing.value.reasons
+    assert reg.active_version_of("arkhe-agi-n1") is None
+
+    bad_type_mapping = {
+        **base_mapping,
+        "shard_report_digest": 12345,
+        "mup_evidence_digest": True,
+    }
+    with pytest.raises(PretrainingPromotionRejectedError) as exc_map_invalid:
+        reg.promote("arkhe-agi-n1", "3.1.0", promotion_bundle=bad_type_mapping)
+    assert "invalid_shard_report_digest" in exc_map_invalid.value.reasons
+    assert "invalid_mup_evidence_digest" in exc_map_invalid.value.reasons
+    assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 6. Controle positivo com Mapping (incluindo prefixo 0x / maiúsculas): normaliza digests e mantém global_agi_validated=False
+    valid_mapping = {
+        **base_mapping,
+        "shard_report_digest": "0x" + shard_digest.upper(),
+        "mup_evidence_digest": "0x" + mup_digest.upper(),
+    }
+    verified = verify_pretraining_promotion_bundle(
+        valid_mapping,
+        expected_weights_sha256=weights_sha256,
+    )
+    assert verified.shard_report_digest == shard_digest
+    assert verified.mup_evidence_digest == mup_digest
+    assert verified.global_agi_validated is False
+
+    promoted = reg.promote("arkhe-agi-n1", "3.1.0", promotion_bundle=valid_mapping)
+    assert promoted.promoted is True
+    assert promoted.weights_sha256 == weights_sha256
+    assert reg.active_version_of("arkhe-agi-n1") == "3.1.0"
     assert "agi_core.copilot" not in sys.modules
