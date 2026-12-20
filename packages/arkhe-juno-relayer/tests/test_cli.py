@@ -405,3 +405,286 @@ def test_cli_transport_error_returns_structured_json_and_nonzero_exit(
     assert "connection refused" in payload_status["error"]["message"]
     assert "ERROR arkhe.juno_relayer:" in captured_status.err
     assert "ERROR arkhe.juno_relayer:" not in captured_status.out
+
+
+def test_operator_messages_are_ptbr_with_stable_error_codes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Valida que mensagens humanas da CLI e MCP estão em pt-BR preservando `error.code`."""
+    import hashlib
+    import re
+
+    from arkhe_juno_relayer.juno_skill_mcp import (
+        AbiLoadError,
+        HttpEvmRpcTransport,
+        HttpMcpTransport,
+        JunoSkillMcpClient,
+        JunoSkillMcpError,
+        compute_skill_hash,
+        compute_skill_id,
+        load_pinned_skill_registry_abi,
+        normalize_bytes32,
+    )
+    from arkhe_juno_relayer.messages_ptbr import (
+        CLI_USAGE_ERROR,
+        MCP_REASON_UNPINNED_SKILL,
+        OPERATOR_MESSAGES_PTBR,
+    )
+
+    pt_pt_patterns = (
+        "fich" + "eiros?",
+        "descod" + "ificad[oa]s?",
+        "descod" + "ificar",
+        "sec" + "ç(?:ão|ões)",
+        "fac" + "tos?",
+        "ec" + "rãs?",
+        "artef" + "actos?",
+        "utiliz" + "adores?",
+        "por " + "omissão",
+        "incorr" + "ect[oa]s?",
+        "regi" + "stos?",
+        "contr" + "olos?",
+    )
+    forbidden_pt_pt = re.compile(r"\b(" + "|".join(pt_pt_patterns) + r")\b", re.IGNORECASE)
+    forbidden_english = re.compile(
+        r"(unrecognized arguments|invalid int value|invalid float value|invalid choice|"
+        r"expected one argument|the following arguments are required|"
+        r"no such file or directory|expecting value|expecting property name|"
+        r"\bnot found\b|\bunknown tool\b|\bunsupported method\b|\bmissing required\b|"
+        r"\bmust be\b|\bcannot be empty\b|\bfailed to\b|\binvalid json\b)",
+        re.IGNORECASE,
+    )
+
+    def _assert_ptbr(message: str, *, context: str) -> None:
+        assert message.strip(), f"Mensagem vazia em {context}"
+        pt_pt_match = forbidden_pt_pt.search(message)
+        assert pt_pt_match is None, (
+            f"Termo pt-PT proibido {pt_pt_match.group(0)!r} em {context}: {message!r}"
+        )
+        en_match = forbidden_english.search(message)
+        assert en_match is None, (
+            f"Trecho em inglês proibido {en_match.group(0)!r} em {context}: {message!r}"
+        )
+
+    # Catálogo completo sem pt-PT ou diagnósticos em inglês.
+    for key, template in OPERATOR_MESSAGES_PTBR.items():
+        _assert_ptbr(template, context=f"OPERATOR_MESSAGES_PTBR[{key!r}]")
+
+    # 1. Subcomando `verify`: sucesso + erros de uso, arquivo ausente, JSON inválido e manifesto inválido.
+    valid_manifest = tmp_path / "valid-manifest.json"
+    valid_manifest.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "target_network": {
+                    "testnet_chain_id": "uni-7",
+                    "mainnet_chain_id": "juno-1",
+                    "feepay_wallet_limit": 100,
+                },
+                "axelar_gmp_profile": {
+                    "validator_set_size": 50,
+                    "voting_mechanism": "quadratic_voting",
+                    "threshold": {"numerator": 2, "denominator": 3},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert run_cli(["verify", "--manifest", str(valid_manifest)]) == EXIT_CODE_OK
+    _assert_ptbr(capsys.readouterr().out, context="verify ok stdout")
+
+    assert run_cli(["verify", "--json"]) == EXIT_CODE_USAGE
+    verify_missing = json.loads(capsys.readouterr().out)
+    assert verify_missing["error"]["code"] == CLI_USAGE_ERROR
+    _assert_ptbr(verify_missing["error"]["message"], context="verify missing manifest")
+
+    missing_file = tmp_path / "nao-existe.json"
+    assert run_cli(["verify", "--json", "--manifest", str(missing_file)]) == EXIT_CODE_VALIDATION
+    verify_not_found = json.loads(capsys.readouterr().out)
+    assert verify_not_found["error"]["code"] == REJECTED_INVALID_INPUT
+    _assert_ptbr(verify_not_found["error"]["message"], context="verify missing file")
+
+    broken_json = tmp_path / "broken.json"
+    broken_json.write_text("{invalido", encoding="utf-8")
+    assert run_cli(["verify", "--json", "--manifest", str(broken_json)]) == EXIT_CODE_VALIDATION
+    verify_bad_json = json.loads(capsys.readouterr().out)
+    assert verify_bad_json["error"]["code"] == REJECTED_INVALID_INPUT
+    _assert_ptbr(verify_bad_json["error"]["message"], context="verify bad json")
+
+    invalid_manifest = tmp_path / "invalid-trust.json"
+    invalid_manifest.write_text(
+        json.dumps({"axelar_gmp_profile": {"validator_set_size": 10}}),
+        encoding="utf-8",
+    )
+    assert (
+        run_cli(["verify", "--json", "--manifest", str(invalid_manifest)]) == EXIT_CODE_VALIDATION
+    )
+    verify_bad_trust = json.loads(capsys.readouterr().out)
+    assert verify_bad_trust["error"]["code"] == REJECTED_INVALID_TRUST_DECLARATION
+    _assert_ptbr(verify_bad_trust["error"]["message"], context="verify invalid trust")
+
+    # 2. Subcomando `status`: sucesso + erros de uso/argparse/validação.
+    def fake_http_get(url: str, timeout_secs: float) -> dict[str, Any]:
+        _ = (url, timeout_secs)
+        return {"data": {"sequence": 1, "mmr_root": "0x" + "aa" * 32}}
+
+    assert (
+        run_cli(["status", "--contract", "juno1contract"], http_get=fake_http_get) == EXIT_CODE_OK
+    )
+    _assert_ptbr(capsys.readouterr().out, context="status ok stdout")
+
+    assert run_cli(["status", "--json"]) == EXIT_CODE_USAGE
+    status_missing = json.loads(capsys.readouterr().out)
+    assert status_missing["error"]["code"] == CLI_USAGE_ERROR
+    _assert_ptbr(status_missing["error"]["message"], context="status missing contract")
+
+    assert (
+        run_cli(["status", "--json", "--contract", "juno1contract", "--timeout-seconds", "0"])
+        == EXIT_CODE_VALIDATION
+    )
+    status_bad_timeout = json.loads(capsys.readouterr().out)
+    assert status_bad_timeout["error"]["code"] == REJECTED_INVALID_INPUT
+    _assert_ptbr(status_bad_timeout["error"]["message"], context="status invalid timeout")
+
+    assert (
+        run_cli(["status", "--json", "--contract", "juno1contract", "--timeout-seconds", "abc"])
+        == EXIT_CODE_USAGE
+    )
+    status_argparse_float = json.loads(capsys.readouterr().out)
+    assert status_argparse_float["error"]["code"] == CLI_USAGE_ERROR
+    _assert_ptbr(status_argparse_float["error"]["message"], context="status argparse float")
+
+    assert run_cli(["status", "--json", "--flag-invalida"]) == EXIT_CODE_USAGE
+    status_unknown_flag = json.loads(capsys.readouterr().out)
+    assert status_unknown_flag["error"]["code"] == CLI_USAGE_ERROR
+    _assert_ptbr(status_unknown_flag["error"]["message"], context="status unknown flag")
+
+    # 3. Subcomando `relay`: sucesso + erros de uso/argparse/validação/assinatura.
+    sig_b64 = base64.b64encode(b"\x22" * 64).decode("ascii")
+    ok_runner = MagicMock(
+        return_value=subprocess.CompletedProcess(
+            args=["junod"],
+            returncode=0,
+            stdout=json.dumps({"code": 0, "txhash": "TX_PTBR_OK"}),
+            stderr="",
+        )
+    )
+    assert (
+        run_cli(
+            [
+                "relay",
+                "--contract",
+                "juno1contract",
+                "--from-key",
+                "arkhe-relayer",
+                "--source-chain",
+                "arbitrum",
+                "--receipt-hash",
+                "0x" + "11" * 32,
+                "--timestamp",
+                "1765000000",
+                "--emitter-address",
+                "02" + "aa" * 32,
+                "--signature",
+                sig_b64,
+                "--retry-backoff-seconds",
+                "0",
+            ],
+            runner=ok_runner,
+        )
+        == EXIT_CODE_OK
+    )
+    _assert_ptbr(capsys.readouterr().out, context="relay ok stdout")
+
+    assert run_cli(["--json"]) == EXIT_CODE_USAGE
+    cli_no_sub = json.loads(capsys.readouterr().out)
+    assert cli_no_sub["error"]["code"] == CLI_USAGE_ERROR
+    _assert_ptbr(cli_no_sub["error"]["message"], context="cli missing subcommand")
+
+    assert run_cli(["relay", "--json", "--timestamp", "nao-inteiro"]) == EXIT_CODE_USAGE
+    relay_bad_int = json.loads(capsys.readouterr().out)
+    assert relay_bad_int["error"]["code"] == CLI_USAGE_ERROR
+    _assert_ptbr(relay_bad_int["error"]["message"], context="relay argparse int")
+
+    assert run_cli(["relay", "--json", "--contract", "juno1contract"]) == EXIT_CODE_USAGE
+    relay_missing = json.loads(capsys.readouterr().out)
+    assert relay_missing["error"]["code"] == CLI_USAGE_ERROR
+    _assert_ptbr(relay_missing["error"]["message"], context="relay missing args")
+
+    # 4. Validações e erros da camada MCP (`juno_skill_mcp.py`).
+    mcp_calls: list[tuple[str, Any]] = [
+        ("mcp normalize_bytes32", lambda: normalize_bytes32("0x1234")),
+        ("mcp compute_skill_id", lambda: compute_skill_id("   ")),
+        ("mcp compute_skill_hash", lambda: compute_skill_hash("")),
+        ("mcp missing abi", lambda: load_pinned_skill_registry_abi(tmp_path / "missing-abi.json")),
+        ("mcp bad json abi", lambda: load_pinned_skill_registry_abi(broken_json)),
+        ("mcp invalid endpoint", lambda: HttpMcpTransport("ftp://invalid")),
+        ("mcp invalid rpc", lambda: HttpEvmRpcTransport("ftp://invalid")),
+    ]
+    for label, fn in mcp_calls:
+        with pytest.raises((JunoSkillMcpError, AbiLoadError)) as exc_info:
+            fn()
+        _assert_ptbr(str(exc_info.value), context=label)
+
+    abi_entries = [
+        {
+            "type": "function",
+            "name": "verifySkill",
+            "inputs": [{"type": "bytes32"}, {"type": "bytes32"}],
+            "outputs": [{"type": "bool"}, {"type": "bytes32"}],
+        }
+    ]
+    abi_sha = hashlib.sha256(
+        json.dumps(abi_entries, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    abi_payload = {
+        "schema_version": "agievm-abi-v1",
+        "contract": "AegisPolicyRegistry",
+        "abi": abi_entries,
+        "abi_sha256": abi_sha,
+    }
+
+    class _DummyMcpTransport:
+        def call_tool(self, tool_name: str, arguments: Any) -> dict[str, Any]:
+            _ = (tool_name, arguments)
+            return {"chain_id": "juno-1", "code_id": 5145, "skills": []}
+
+    class _DummyEvmTransport:
+        def eth_call(self, to: str, data: str) -> str:
+            _ = (to, data)
+            return "0x"
+
+    with pytest.raises(JunoSkillMcpError) as bad_chain_exc:
+        JunoSkillMcpClient(
+            mcp_transport=_DummyMcpTransport(),
+            evm_transport=_DummyEvmTransport(),
+            registry_address="0x" + "ab" * 20,
+            abi=abi_payload,
+            chain_id="uni-7",
+        )
+    _assert_ptbr(str(bad_chain_exc.value), context="mcp unsupported chain")
+
+    client = JunoSkillMcpClient(
+        mcp_transport=_DummyMcpTransport(),
+        evm_transport=_DummyEvmTransport(),
+        registry_address="0x" + "ab" * 20,
+        abi=abi_payload,
+    )
+    for req_label, request in (
+        ("mcp unknown tool", {"id": 1, "method": "tools/call", "params": {"name": "foo"}}),
+        ("mcp unsupported method", {"id": 2, "method": "tools/unknown", "params": {}}),
+        (
+            "mcp missing verify args",
+            {"id": 3, "method": "tools/call", "params": {"name": "verify_skill_pin"}},
+        ),
+        ("mcp invalid params", {"id": 4, "method": "tools/list", "params": ["invalido"]}),
+    ):
+        with pytest.raises(JunoSkillMcpError) as req_exc:
+            client.handle_mcp_request(request)
+        _assert_ptbr(str(req_exc.value), context=req_label)
+
+    # Código técnico de veredicto MCP permanece estável.
+    verdict = client.verify_skill_pin("0x" + "11" * 32, "0x" + "22" * 32)
+    assert verdict.allowed is False
+    assert verdict.reason_code == MCP_REASON_UNPINNED_SKILL

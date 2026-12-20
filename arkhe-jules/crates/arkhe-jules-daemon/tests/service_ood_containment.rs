@@ -180,6 +180,7 @@ impl OodFaultExecutor {
         let mut quote = SessionAttestationQuote {
             session_name: session_name.to_string(),
             provider: "gcp-confidential-vm".into(),
+            workload_id: ContentHash::hash(b"ood-session-workload-v1"),
             quote_digest: ContentHash::hash(format!("tee-quote:{session_name}").as_bytes()),
             diff_digest: ContentHash::hash(diff.as_bytes()),
             issued_at: Timestamp::now(),

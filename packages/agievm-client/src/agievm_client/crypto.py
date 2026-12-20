@@ -342,8 +342,25 @@ def compute_request_v2_message_hash(
     action_type: int = 0,
     dapp_name: str = "",
     proof_scheme_id: bytes | str = b"\x00" * 32,
+    action_scope: bytes | str = b"\x00" * 32,
+    plan_id: bytes | str = b"\x00" * 32,
+    step_index: int = 0,
+    parent_receipt_hash: bytes | str = b"\x00" * 32,
 ) -> bytes:
     """Calcula o digest V2 idêntico a `ActionGate.computeRequestV2MessageHash`."""
+    htn_digest = bytes(
+        Web3.keccak(
+            abi_encode(
+                ["bytes32", "bytes32", "uint256", "bytes32"],
+                [
+                    _as_bytes32(action_scope, "action_scope"),
+                    _as_bytes32(plan_id, "plan_id"),
+                    step_index,
+                    _as_bytes32(parent_receipt_hash, "parent_receipt_hash"),
+                ],
+            )
+        )
+    )
     encoded = abi_encode(
         [
             "uint256",
@@ -358,6 +375,7 @@ def compute_request_v2_message_hash(
             "bytes32",
             "bytes32",
             "uint8",
+            "bytes32",
             "bytes32",
             "bytes32",
         ],
@@ -376,6 +394,7 @@ def compute_request_v2_message_hash(
             int(action_type),
             bytes(Web3.keccak(dapp_name.encode("utf-8"))),
             _as_bytes32(proof_scheme_id, "proof_scheme_id"),
+            htn_digest,
         ],
     )
     return bytes(Web3.keccak(encoded))
@@ -400,10 +419,17 @@ def compute_receipt_hash_v2(
     proof_digest: bytes | str = b"\x00" * 32,
     constitutional_root: bytes | str = b"\x00" * 32,
     quorum_digest: bytes | str = b"\x00" * 32,
+    action_scope: bytes | str = b"\x00" * 32,
+    plan_id: bytes | str = b"\x00" * 32,
+    step_index: int = 0,
+    parent_receipt_hash: bytes | str = b"\x00" * 32,
 ) -> bytes:
-    """Calcula o `receiptHash` V2 ancorado em `ActionGate.executeRequestV2` (15 campos ou 17 com Seam S6)."""
+    """Calcula o `receiptHash` V2 ancorado em `ActionGate.executeRequestV2` (com Seam S6 e HTN opcionais)."""
     s6_root = _as_bytes32(constitutional_root, "constitutional_root")
     s6_quorum = _as_bytes32(quorum_digest, "quorum_digest")
+    scope_b32 = _as_bytes32(action_scope, "action_scope")
+    plan_b32 = _as_bytes32(plan_id, "plan_id")
+    parent_b32 = _as_bytes32(parent_receipt_hash, "parent_receipt_hash")
     zero32 = b"\x00" * 32
     types = [
         "bytes32",
@@ -442,6 +468,17 @@ def compute_receipt_hash_v2(
     if s6_root != zero32 or s6_quorum != zero32:
         types.extend(["bytes32", "bytes32"])
         values.extend([s6_root, s6_quorum])
+    if scope_b32 != zero32 or plan_b32 != zero32 or step_index != 0 or parent_b32 != zero32:
+        htn_digest = bytes(
+            Web3.keccak(
+                abi_encode(
+                    ["bytes32", "bytes32", "uint256", "bytes32"],
+                    [scope_b32, plan_b32, step_index, parent_b32],
+                )
+            )
+        )
+        types.append("bytes32")
+        values.append(htn_digest)
     encoded = abi_encode(types, values)
     return bytes(Web3.keccak(encoded))
 

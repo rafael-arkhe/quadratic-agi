@@ -27,13 +27,16 @@ pub use safety_plane::{
     DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
 pub use service::{
-    derive_request_identity, verify_session_attestation, CreatedSession, DaemonInitError,
-    DaemonService, ExecutedSession, JulesSessionExecutor, OodContainmentAction,
+    derive_request_identity, verify_session_attestation, ContainmentOperationalEnvelope,
+    CreatedSession, DaemonInitError, DaemonService, EnvelopeDecision, EnvelopeObservation,
+    EnvelopePhase, ExecutedSession, JulesSessionExecutor, OodContainmentAction,
     OodContainmentVerdict, OodExecutionStage, OodFaultClass, OodFaultContainmentPolicy,
-    RemoteSessionStatus, SessionExecutionError, SessionExecutor, CRASH_RECOVERY_QUARANTINE_REASON,
-    DEFAULT_ADMITTED_TTL, DEFAULT_RECONCILE_BATCH_LIMIT, DEFAULT_RECONCILE_CONCURRENCY,
+    PreregContainmentLock, PreregInvalidationRecord, PreregLockError, RemoteSessionStatus,
+    SessionExecutionError, SessionExecutor, CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_ADMITTED_TTL,
+    DEFAULT_MAX_DISPATCH_LATENCY, DEFAULT_RECONCILE_BATCH_LIMIT, DEFAULT_RECONCILE_CONCURRENCY,
     DEFAULT_RECONCILE_POLL_TIMEOUT, DEFAULT_RECONCILE_QUEUE_CAPACITY,
-    DEFAULT_RECONCILE_SWEEP_INTERVAL,
+    DEFAULT_RECONCILE_SWEEP_INTERVAL, ENVELOPE_HOLD_CODE, ENVELOPE_REVOKED_CODE,
+    PREREG_RUN_INVALIDATED_CODE,
 };
 pub use shadow_eval::{
     build_shadow_evaluator_from_config, canonical_effect_digest, detect_shadow_divergence,

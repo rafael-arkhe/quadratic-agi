@@ -1,4 +1,6 @@
-use crate::{JournalEntry, JournalError, LeaseToken, ReconciliationCommitProof, Status};
+use crate::{
+    EffectReversibility, JournalEntry, JournalError, LeaseToken, ReconciliationCommitProof, Status,
+};
 use arkhe_jules_core::ContentHash;
 
 /// Backend-neutral read-only snapshot of a persisted journal row used by the
@@ -15,6 +17,7 @@ pub struct EntrySnapshot<'a> {
     pub safety_clearance_hash: Option<ContentHash>,
     pub pre_dispatch_evidence_digest: Option<ContentHash>,
     pub session_name: Option<&'a str>,
+    pub effect_reversibility: EffectReversibility,
 }
 
 impl<'a> From<&'a JournalEntry> for EntrySnapshot<'a> {
@@ -30,6 +33,51 @@ impl<'a> From<&'a JournalEntry> for EntrySnapshot<'a> {
             safety_clearance_hash: entry.safety_clearance_hash,
             pre_dispatch_evidence_digest: entry.pre_dispatch_evidence_digest,
             session_name: entry.session_name.as_deref(),
+            effect_reversibility: entry.effect_reversibility,
+        }
+    }
+}
+
+/// Mutação validada para rollback em memória de volta para `Status::Admitted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RollbackMutation {
+    pub from_status: Status,
+    pub to_status: Status,
+}
+
+/// Valida uma tentativa de rollback em memória para `Status::Admitted` conforme o
+/// contrato explícito [`EffectReversibility`].
+pub fn validate_in_memory_rollback(
+    entry: EntrySnapshot<'_>,
+) -> Result<RollbackMutation, JournalError> {
+    if entry.conflicted {
+        return Err(JournalError::Conflict {
+            operation_id: entry.operation_id,
+        });
+    }
+    match entry.effect_reversibility {
+        EffectReversibility::Irreversible | EffectReversibility::Compensatable => {
+            Err(JournalError::IrreversibleRollbackForbidden {
+                operation_id: entry.operation_id,
+                reversibility: entry.effect_reversibility,
+                required_status: Status::ManualReconciliationRequired,
+            })
+        }
+        EffectReversibility::ReversibleLocal => {
+            if entry.status == Status::Leased
+                || (entry.status == Status::InFlight && entry.session_name.is_none())
+            {
+                Ok(RollbackMutation {
+                    from_status: entry.status,
+                    to_status: Status::Admitted,
+                })
+            } else {
+                Err(JournalError::InvalidTransition {
+                    operation_id: entry.operation_id,
+                    from: entry.status,
+                    to: Status::Admitted,
+                })
+            }
         }
     }
 }
@@ -464,6 +512,7 @@ mod tests {
             safety_clearance_hash: Some(clearance_hash()),
             pre_dispatch_evidence_digest: Some(evidence_digest()),
             session_name: None,
+            effect_reversibility: EffectReversibility::Irreversible,
         }
     }
 
@@ -509,6 +558,7 @@ mod tests {
             safety_clearance_hash: Some(clearance_hash()),
             pre_dispatch_evidence_digest: Some(evidence_digest()),
             session_name: Some("sessions/legacy"),
+            effect_reversibility: EffectReversibility::Irreversible,
         };
 
         let err = validate_resume_for_reconciliation(
@@ -543,6 +593,7 @@ mod tests {
             safety_clearance_hash: Some(clearance_hash()),
             pre_dispatch_evidence_digest: None,
             session_name: Some("sessions/legacy-v2"),
+            effect_reversibility: EffectReversibility::Irreversible,
         };
 
         let err = validate_resume_for_reconciliation(
@@ -606,6 +657,7 @@ mod tests {
             safety_clearance_hash: Some(clearance_hash()),
             pre_dispatch_evidence_digest: Some(evidence_digest()),
             session_name: Some("sessions/1"),
+            effect_reversibility: EffectReversibility::Irreversible,
         };
         assert!(matches!(
             validate_reconcile_transition(manual, &proof, Status::Failed),
