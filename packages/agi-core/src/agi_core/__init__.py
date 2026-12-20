@@ -15,6 +15,7 @@ __all__ = [
     "model_registry",
     "pii_guard",
     "receipt_kernel",
+    "runtime_client",
     "safety",
     "schema",
     "telemetry",
