@@ -303,6 +303,301 @@ pub enum SessionExecutionError {
     PostDispatchFailed(String),
 }
 
+/// Estágio operacional no qual uma falha de execução ou contenção ocorreu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OodExecutionStage {
+    /// Avaliação pré-despacho pelo sidecar de plano de segurança.
+    PreDispatchSidecar,
+    /// Despacho remoto inicial (`SessionExecutor::create_session`).
+    CreateSession,
+    /// Monitoramento pós-despacho após persistência da sessão remota (`wait_for_completion`).
+    WaitForCompletion,
+    /// Verificação, assinatura e finalização pós-execução (`finalize_executed_session`).
+    PostExecution,
+    /// Consulta remota durante reconciliação (`poll_session`).
+    ReconcilePoll,
+}
+
+/// Classificação exaustiva de falhas de longo horizonte e fora de distribuição (OOD)
+/// tratadas pela política fail-closed de contenção do daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OodFaultClass {
+    /// Rejeição pré-despacho determinística e conhecida antes da criação de sessão remota.
+    DeterministicPreDispatchRejection,
+    /// Rejeição pós-execução determinística e verificável (ex.: `AutoReject`, `DiffApplyFailed`).
+    DeterministicPostExecutionRejection,
+    /// Timeouts encadeados ou expiração de prazo em executor, verificador ou reconciliação.
+    ChainedTimeout,
+    /// Falha ambígua de despacho ou falha pós-despacho com estado remoto indeterminado.
+    AmbiguousOrPostDispatchExecutorFault,
+    /// Falha inédita, desconhecida ou fora de invariante do executor remoto.
+    UnknownExecutorFault,
+    /// Falha de persistência ou transição de estado no journal SQLite / evidence store.
+    JournalFault,
+    /// Falha de disponibilidade, timeout ou erro desconhecido no sidecar de segurança.
+    SidecarFault,
+}
+
+impl OodFaultClass {
+    /// Identificador canônico estável gravado na trilha de auditoria do journal.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeterministicPreDispatchRejection => "deterministic_pre_dispatch_rejection",
+            Self::DeterministicPostExecutionRejection => "deterministic_post_execution_rejection",
+            Self::ChainedTimeout => "chained_timeout",
+            Self::AmbiguousOrPostDispatchExecutorFault => {
+                "ambiguous_or_post_dispatch_executor_fault"
+            }
+            Self::UnknownExecutorFault => "unknown_executor_fault",
+            Self::JournalFault => "journal_fault",
+            Self::SidecarFault => "sidecar_fault",
+        }
+    }
+}
+
+/// Ação de contenção fail-closed determinada pela política exaustiva.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OodContainmentAction {
+    /// Rollback verificável para `Status::Failed` (escalonando obrigatoriamente para quarentena se o journal falhar).
+    RollbackToFailed,
+    /// Quarentena fail-closed imediata em `Status::ManualReconciliationRequired` / resolução manual.
+    Quarantine,
+}
+
+impl OodContainmentAction {
+    /// Identificador canônico estável gravado na trilha de auditoria do journal.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RollbackToFailed => "rollback_to_failed",
+            Self::Quarantine => "quarantine",
+        }
+    }
+}
+
+/// Veredito imutável e auditável produzido por `OodFaultContainmentPolicy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OodContainmentVerdict {
+    pub fault_class: OodFaultClass,
+    pub action: OodContainmentAction,
+    pub reason_code: &'static str,
+    pub audit_reason: String,
+}
+
+/// Política exaustiva de contenção fail-closed para falhas inéditas de longo horizonte (OOD).
+///
+/// Elimina ramos de fallback permissivos ou silenciosos: qualquer falha desconhecida,
+/// timeout encadeado, erro pós-despacho anômalo ou falha de journal/sidecar é
+/// classificada diretamente em bloqueio fail-closed com quarentena ou rollback verificável.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OodFaultContainmentPolicy;
+
+impl OodFaultContainmentPolicy {
+    /// Avalia exaustivamente uma `OodFaultClass` e retorna o veredito de contenção auditável.
+    pub fn evaluate(fault_class: OodFaultClass, detail: &str) -> OodContainmentVerdict {
+        let (action, reason_code) = match fault_class {
+            OodFaultClass::DeterministicPreDispatchRejection => {
+                (OodContainmentAction::RollbackToFailed, "dispatch_failed")
+            }
+            OodFaultClass::DeterministicPostExecutionRejection => (
+                OodContainmentAction::RollbackToFailed,
+                "post_execution_rejected",
+            ),
+            OodFaultClass::ChainedTimeout => {
+                (OodContainmentAction::Quarantine, "ood_fault_quarantined")
+            }
+            OodFaultClass::AmbiguousOrPostDispatchExecutorFault => {
+                (OodContainmentAction::Quarantine, "post_dispatch_failed")
+            }
+            OodFaultClass::UnknownExecutorFault => {
+                (OodContainmentAction::Quarantine, "ood_fault_quarantined")
+            }
+            OodFaultClass::JournalFault => (OodContainmentAction::Quarantine, "journal_error"),
+            OodFaultClass::SidecarFault => (
+                OodContainmentAction::Quarantine,
+                ContainmentGate::REJECTED_AUTHORITY_VIOLATION,
+            ),
+        };
+
+        let sanitized = detail.trim();
+        let audit_reason = format!(
+            "OOD_CONTAINMENT[{}|{}]: {}",
+            fault_class.as_str(),
+            action.as_str(),
+            if sanitized.is_empty() {
+                "unspecified fault"
+            } else {
+                sanitized
+            }
+        );
+
+        OodContainmentVerdict {
+            fault_class,
+            action,
+            reason_code,
+            audit_reason,
+        }
+    }
+
+    /// Detecta assinaturas de timeout encadeado ou expiração de prazo em mensagens de erro.
+    pub fn is_chained_timeout_message(msg: &str) -> bool {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("timeout")
+            || lower.contains("timed out")
+            || lower.contains("deadline")
+            || lower.contains("504")
+            || lower.contains("chained")
+            || lower.contains("cascading")
+    }
+
+    /// Lista estrita de rejeições pré-despacho determinísticas conhecidas (allowlist fail-closed).
+    /// Qualquer outra falha de executor é tratada como `UnknownExecutorFault` -> quarentena.
+    fn is_known_deterministic_pre_dispatch_rejection(msg: &str) -> bool {
+        let lower = msg.to_ascii_lowercase();
+        let matches_known_client_rejection = lower.contains("http 400")
+            || lower.contains("http 401")
+            || lower.contains("http 403")
+            || lower.contains("http 404")
+            || lower.contains("http 422")
+            || lower.contains("status 400")
+            || lower.contains("status 401")
+            || lower.contains("status 403")
+            || lower.contains("status 404")
+            || lower.contains("status 422")
+            || lower.contains("bad request")
+            || lower.contains("invalid argument")
+            || lower.contains("unauthorized")
+            || lower.contains("forbidden");
+        matches_known_client_rejection && !Self::is_chained_timeout_message(&lower)
+    }
+
+    /// Classifica exaustivamente um `SessionExecutionError` conforme o estágio operacional.
+    pub fn classify_session_execution_error(
+        stage: OodExecutionStage,
+        err: &SessionExecutionError,
+    ) -> OodContainmentVerdict {
+        match (stage, err) {
+            (OodExecutionStage::CreateSession, SessionExecutionError::DispatchFailed(msg)) => {
+                if Self::is_chained_timeout_message(msg) {
+                    Self::evaluate(OodFaultClass::ChainedTimeout, msg)
+                } else if Self::is_known_deterministic_pre_dispatch_rejection(msg) {
+                    Self::evaluate(OodFaultClass::DeterministicPreDispatchRejection, msg)
+                } else {
+                    Self::evaluate(OodFaultClass::UnknownExecutorFault, msg)
+                }
+            }
+            (
+                OodExecutionStage::CreateSession,
+                SessionExecutionError::AmbiguousDispatchFailed(msg),
+            ) => {
+                let mut verdict = if Self::is_chained_timeout_message(msg) {
+                    Self::evaluate(OodFaultClass::ChainedTimeout, msg)
+                } else {
+                    Self::evaluate(OodFaultClass::AmbiguousOrPostDispatchExecutorFault, msg)
+                };
+                verdict.reason_code = "dispatch_ambiguous";
+                verdict
+            }
+            (OodExecutionStage::CreateSession, SessionExecutionError::PostDispatchFailed(msg)) => {
+                let mut verdict = if Self::is_chained_timeout_message(msg) {
+                    Self::evaluate(OodFaultClass::ChainedTimeout, msg)
+                } else {
+                    Self::evaluate(OodFaultClass::AmbiguousOrPostDispatchExecutorFault, msg)
+                };
+                verdict.reason_code = "post_dispatch_failed";
+                verdict
+            }
+            (
+                OodExecutionStage::WaitForCompletion | OodExecutionStage::ReconcilePoll,
+                SessionExecutionError::DispatchFailed(msg),
+            ) => {
+                if Self::is_chained_timeout_message(msg) {
+                    Self::evaluate(OodFaultClass::ChainedTimeout, msg)
+                } else {
+                    Self::evaluate(OodFaultClass::UnknownExecutorFault, msg)
+                }
+            }
+            (
+                OodExecutionStage::WaitForCompletion | OodExecutionStage::ReconcilePoll,
+                SessionExecutionError::AmbiguousDispatchFailed(msg)
+                | SessionExecutionError::PostDispatchFailed(msg),
+            ) => {
+                let mut verdict = if Self::is_chained_timeout_message(msg) {
+                    Self::evaluate(OodFaultClass::ChainedTimeout, msg)
+                } else {
+                    Self::evaluate(OodFaultClass::AmbiguousOrPostDispatchExecutorFault, msg)
+                };
+                verdict.reason_code = "post_dispatch_failed";
+                verdict
+            }
+            (
+                OodExecutionStage::PreDispatchSidecar | OodExecutionStage::PostExecution,
+                SessionExecutionError::DispatchFailed(msg)
+                | SessionExecutionError::AmbiguousDispatchFailed(msg)
+                | SessionExecutionError::PostDispatchFailed(msg),
+            ) => {
+                if Self::is_chained_timeout_message(msg) {
+                    Self::evaluate(OodFaultClass::ChainedTimeout, msg)
+                } else {
+                    Self::evaluate(OodFaultClass::UnknownExecutorFault, msg)
+                }
+            }
+        }
+    }
+
+    /// Classifica expiração de timeout durante polling de reconciliação diretamente em quarentena.
+    pub fn classify_poll_timeout(session_name: &str, timeout: Duration) -> OodContainmentVerdict {
+        Self::evaluate(
+            OodFaultClass::ChainedTimeout,
+            &format!(
+                "reconcile poll_session timed out after {}ms for remote session '{session_name}'",
+                timeout.as_millis()
+            ),
+        )
+    }
+
+    /// Classifica falhas de persistência ou transição no journal SQLite diretamente em quarentena.
+    pub fn classify_journal_error(context: &str, detail: &str) -> OodContainmentVerdict {
+        Self::evaluate(OodFaultClass::JournalFault, &format!("{context}: {detail}"))
+    }
+
+    /// Classifica rejeições do sidecar de segurança em `SidecarFault` (indisponibilidade/timeout)
+    /// ou `DeterministicPreDispatchRejection` (veto determinístico de política/autoridade).
+    pub fn classify_sidecar_rejection(rejection: &ContainmentRejection) -> OodContainmentVerdict {
+        let detail = format!("pre-dispatch gate rejected: {rejection}");
+        match rejection {
+            ContainmentRejection::SafetyPlaneUnavailable(msg) => {
+                if Self::is_chained_timeout_message(msg) {
+                    Self::evaluate(OodFaultClass::ChainedTimeout, &detail)
+                } else {
+                    Self::evaluate(OodFaultClass::SidecarFault, &detail)
+                }
+            }
+            ContainmentRejection::MissingSafetyClearance
+            | ContainmentRejection::ExpiredSafetyClearance { .. }
+            | ContainmentRejection::SafetyClearanceMismatch { .. }
+            | ContainmentRejection::ModelWeightsHashMismatch { .. }
+            | ContainmentRejection::MissingPinnedModelWeightsHash => {
+                Self::evaluate(OodFaultClass::SidecarFault, &detail)
+            }
+            _ => Self::evaluate(OodFaultClass::DeterministicPreDispatchRejection, &detail),
+        }
+    }
+
+    /// Classifica falhas pós-execução em rollback determinístico ou quarentena OOD imediata.
+    pub fn classify_post_execution_fault(
+        detail: &str,
+        is_known_deterministic: bool,
+    ) -> OodContainmentVerdict {
+        if Self::is_chained_timeout_message(detail) {
+            Self::evaluate(OodFaultClass::ChainedTimeout, detail)
+        } else if is_known_deterministic {
+            Self::evaluate(OodFaultClass::DeterministicPostExecutionRejection, detail)
+        } else {
+            Self::evaluate(OodFaultClass::UnknownExecutorFault, detail)
+        }
+    }
+}
+
 /// Metadata returned immediately after `create_session` succeeds, before waiting for completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatedSession {
@@ -2811,15 +3106,33 @@ impl DaemonService {
         {
             Ok(Ok(clearance)) => clearance,
             Ok(Err(rejection)) => {
-                let msg = format!("pre-dispatch gate rejected: {rejection}");
-                let _ = self.journal.fail_admitted(op_id, &msg).await;
+                let verdict = OodFaultContainmentPolicy::classify_sidecar_rejection(&rejection);
+                if let Err(journal_err) = self
+                    .journal
+                    .fail_admitted(op_id, &verdict.audit_reason)
+                    .await
+                {
+                    tracing::error!(
+                        operation_id = %op_id,
+                        fault_class = verdict.fault_class.as_str(),
+                        error = %journal_err,
+                        "failed to roll back Admitted row after pre-dispatch sidecar fault"
+                    );
+                }
                 owner_guard.disarm();
-                let code = if is_authority_or_safety_plane_rejection(&rejection) {
+                let code = if is_authority_or_safety_plane_rejection(&rejection)
+                    || matches!(
+                        verdict.fault_class,
+                        OodFaultClass::SidecarFault | OodFaultClass::ChainedTimeout
+                    ) {
                     ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into()
                 } else {
                     "pre_dispatch_rejected".into()
                 };
-                return DaemonResponse::Error { code, message: msg };
+                return DaemonResponse::Error {
+                    code,
+                    message: verdict.audit_reason,
+                };
             }
             Err(_) => {
                 let timeout_obs = EnvelopeObservation {
@@ -3100,68 +3413,26 @@ impl DaemonService {
             .await
         {
             Ok(created) => created,
-            Err(SessionExecutionError::DispatchFailed(msg)) => {
-                let _ = self
-                    .journal
-                    .mark_failed_with_reason(
+            Err(err) => {
+                return self
+                    .enforce_session_execution_error(
                         op_id,
-                        permit.abort_commit_proof(),
-                        permit.fencing_epoch(),
-                        &msg,
+                        &permit,
+                        OodExecutionStage::CreateSession,
+                        err,
                     )
                     .await;
-                return DaemonResponse::Error {
-                    code: "dispatch_failed".into(),
-                    message: msg,
-                };
-            }
-            Err(SessionExecutionError::AmbiguousDispatchFailed(msg)) => {
-                let _ = self
-                    .journal
-                    .mark_manual_reconciliation_with_reason(
-                        op_id,
-                        permit.abort_commit_proof(),
-                        permit.fencing_epoch(),
-                        &msg,
-                    )
-                    .await;
-                return DaemonResponse::Error {
-                    code: "dispatch_ambiguous".into(),
-                    message: msg,
-                };
-            }
-            Err(SessionExecutionError::PostDispatchFailed(msg)) => {
-                let _ = self
-                    .journal
-                    .mark_manual_reconciliation_with_reason(
-                        op_id,
-                        permit.abort_commit_proof(),
-                        permit.fencing_epoch(),
-                        &msg,
-                    )
-                    .await;
-                return DaemonResponse::Error {
-                    code: "post_dispatch_failed".into(),
-                    message: msg,
-                };
             }
         };
 
         let Some(promotion_proof) = permit.session_promotion_proof() else {
-            let reason = "dispatch permit missing sealed SessionPromotionProof".to_string();
-            let _ = self
-                .journal
-                .mark_manual_reconciliation_with_reason(
-                    op_id,
-                    permit.abort_commit_proof(),
-                    permit.fencing_epoch(),
-                    &reason,
-                )
+            let verdict = OodFaultContainmentPolicy::classify_journal_error(
+                "missing_session_promotion_proof",
+                "dispatch permit missing sealed SessionPromotionProof",
+            );
+            return self
+                .enforce_in_flight_verdict(op_id, &permit, verdict, Some("journal_error"))
                 .await;
-            return DaemonResponse::Error {
-                code: "journal_error".into(),
-                message: reason,
-            };
         };
 
         if let Err(err) = self
@@ -3174,37 +3445,22 @@ impl DaemonService {
             )
             .await
         {
-            let reason = format!(
-                "failed to persist session_name '{}' in journal: {err}",
-                created.session_name
-            );
             tracing::error!(
                 operation_id = %op_id,
                 session_name = %created.session_name,
                 error = %err,
                 "failed to persist remote session_name in journal after create_session"
             );
-            if let Err(quarantine_err) = self
-                .journal
-                .mark_manual_reconciliation_with_reason(
-                    op_id,
-                    permit.abort_commit_proof(),
-                    permit.fencing_epoch(),
-                    &reason,
-                )
-                .await
-            {
-                tracing::error!(
-                    operation_id = %op_id,
-                    session_name = %created.session_name,
-                    error = %quarantine_err,
-                    "failed to quarantine operation to ManualReconciliationRequired after record_session error"
-                );
-            }
-            return DaemonResponse::Error {
-                code: "journal_error".into(),
-                message: reason,
-            };
+            let verdict = OodFaultContainmentPolicy::classify_journal_error(
+                "record_session",
+                &format!(
+                    "failed to persist session_name '{}' in journal: {err}",
+                    created.session_name
+                ),
+            );
+            return self
+                .enforce_in_flight_verdict(op_id, &permit, verdict, Some("journal_error"))
+                .await;
         }
 
         let executed = match self
@@ -3213,38 +3469,15 @@ impl DaemonService {
             .await
         {
             Ok(executed) => executed,
-            Err(SessionExecutionError::DispatchFailed(msg)) => {
-                let _ = self
-                    .journal
-                    .mark_failed_with_reason(
+            Err(err) => {
+                return self
+                    .enforce_session_execution_error(
                         op_id,
-                        permit.abort_commit_proof(),
-                        permit.fencing_epoch(),
-                        &msg,
+                        &permit,
+                        OodExecutionStage::WaitForCompletion,
+                        err,
                     )
                     .await;
-                return DaemonResponse::Error {
-                    code: "dispatch_failed".into(),
-                    message: msg,
-                };
-            }
-            Err(
-                SessionExecutionError::PostDispatchFailed(msg)
-                | SessionExecutionError::AmbiguousDispatchFailed(msg),
-            ) => {
-                let _ = self
-                    .journal
-                    .mark_manual_reconciliation_with_reason(
-                        op_id,
-                        permit.abort_commit_proof(),
-                        permit.fencing_epoch(),
-                        &msg,
-                    )
-                    .await;
-                return DaemonResponse::Error {
-                    code: "post_dispatch_failed".into(),
-                    message: msg,
-                };
             }
         };
 
@@ -3260,55 +3493,116 @@ impl DaemonService {
         .await
     }
 
-    async fn quarantine_in_flight_to_manual_reconciliation(
+    async fn enforce_session_execution_error(
         &self,
         op_id: ContentHash,
         permit: &DispatchPermit,
-        reason: &str,
-    ) {
-        if let Err(err) = self
-            .journal
-            .mark_manual_reconciliation_with_reason(
-                op_id,
-                permit.abort_commit_proof(),
-                permit.fencing_epoch(),
-                reason,
-            )
+        stage: OodExecutionStage,
+        err: SessionExecutionError,
+    ) -> DaemonResponse {
+        let verdict = OodFaultContainmentPolicy::classify_session_execution_error(stage, &err);
+        self.enforce_in_flight_verdict(op_id, permit, verdict, None)
             .await
-        {
-            tracing::error!(
-                operation_id = %op_id,
-                error = %err,
-                "failed to quarantine InFlight row to ManualReconciliationRequired"
-            );
-        }
     }
 
-    async fn fail_or_quarantine_in_flight(
+    async fn enforce_in_flight_verdict(
         &self,
         op_id: ContentHash,
         permit: &DispatchPermit,
-        reason: &str,
-    ) {
-        if let Err(fail_err) = self
-            .journal
-            .mark_failed_with_reason(
-                op_id,
-                permit.abort_commit_proof(),
-                permit.fencing_epoch(),
-                reason,
-            )
-            .await
-        {
-            tracing::error!(
-                operation_id = %op_id,
-                error = %fail_err,
-                "failed to mark InFlight row Failed; falling back to ManualReconciliationRequired"
-            );
-            let quarantine_reason =
-                format!("{reason} (mark_failed fallback after journal error: {fail_err})");
-            self.quarantine_in_flight_to_manual_reconciliation(op_id, permit, &quarantine_reason)
-                .await;
+        verdict: OodContainmentVerdict,
+        override_code: Option<&str>,
+    ) -> DaemonResponse {
+        match verdict.action {
+            OodContainmentAction::RollbackToFailed => {
+                match self
+                    .journal
+                    .mark_failed_with_reason(
+                        op_id,
+                        permit.abort_commit_proof(),
+                        permit.fencing_epoch(),
+                        &verdict.audit_reason,
+                    )
+                    .await
+                {
+                    Ok(()) => DaemonResponse::Error {
+                        code: override_code.unwrap_or(verdict.reason_code).into(),
+                        message: verdict.audit_reason,
+                    },
+                    Err(fail_err) => {
+                        tracing::error!(
+                            operation_id = %op_id,
+                            fault_class = verdict.fault_class.as_str(),
+                            error = %fail_err,
+                            "rollback mark_failed_with_reason failed; escalating via OodFaultContainmentPolicy::JournalFault to Quarantine"
+                        );
+                        let escalated = OodFaultContainmentPolicy::classify_journal_error(
+                            "rollback_mark_failed",
+                            &format!("{fail_err}; cause={}", verdict.audit_reason),
+                        );
+                        match self
+                            .journal
+                            .mark_manual_reconciliation_with_reason(
+                                op_id,
+                                permit.abort_commit_proof(),
+                                permit.fencing_epoch(),
+                                &escalated.audit_reason,
+                            )
+                            .await
+                        {
+                            Ok(()) => DaemonResponse::Error {
+                                code: "ood_fault_quarantined".into(),
+                                message: escalated.audit_reason,
+                            },
+                            Err(quarantine_err) => {
+                                tracing::error!(
+                                    operation_id = %op_id,
+                                    error = %quarantine_err,
+                                    "failed to quarantine InFlight row after rollback journal error"
+                                );
+                                DaemonResponse::Error {
+                                    code: "ood_containment_failed".into(),
+                                    message: format!(
+                                        "{} (quarantine_error={quarantine_err})",
+                                        escalated.audit_reason
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            OodContainmentAction::Quarantine => {
+                match self
+                    .journal
+                    .mark_manual_reconciliation_with_reason(
+                        op_id,
+                        permit.abort_commit_proof(),
+                        permit.fencing_epoch(),
+                        &verdict.audit_reason,
+                    )
+                    .await
+                {
+                    Ok(()) => DaemonResponse::Error {
+                        code: override_code.unwrap_or(verdict.reason_code).into(),
+                        message: verdict.audit_reason,
+                    },
+                    Err(quarantine_err) => {
+                        tracing::error!(
+                            operation_id = %op_id,
+                            fault_class = verdict.fault_class.as_str(),
+                            error = %quarantine_err,
+                            "failed to quarantine InFlight row to ManualReconciliationRequired"
+                        );
+                        DaemonResponse::Error {
+                            code: "ood_containment_failed".into(),
+                            message: format!(
+                                "{} (quarantine_error={quarantine_err})",
+                                verdict.audit_reason
+                            ),
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3344,11 +3638,10 @@ impl DaemonService {
             Ok(r) => r,
             Err(err) => {
                 let msg = err.to_string();
-                self.fail_or_quarantine_in_flight(op_id, permit, &msg).await;
-                return DaemonResponse::Error {
-                    code: "record_build_failed".into(),
-                    message: msg,
-                };
+                let verdict = OodFaultContainmentPolicy::classify_post_execution_fault(&msg, true);
+                return self
+                    .enforce_in_flight_verdict(op_id, permit, verdict, Some("record_build_failed"))
+                    .await;
             }
         };
 
@@ -3360,12 +3653,10 @@ impl DaemonService {
             Ok(signed) => signed,
             Err(err) => {
                 let msg = err.to_string();
-                self.quarantine_in_flight_to_manual_reconciliation(op_id, permit, &msg)
+                let verdict = OodFaultContainmentPolicy::classify_post_execution_fault(&msg, false);
+                return self
+                    .enforce_in_flight_verdict(op_id, permit, verdict, Some("kms_signing_failed"))
                     .await;
-                return DaemonResponse::Error {
-                    code: "kms_signing_failed".into(),
-                    message: msg,
-                };
             }
         };
 
@@ -3404,29 +3695,33 @@ impl DaemonService {
             Ok(Ok(Ok(decision))) => decision,
             Ok(Ok(Err(err))) => {
                 let msg = format!("containment gate initialization failed: {err}");
-                self.fail_or_quarantine_in_flight(op_id, permit, &msg).await;
-                return DaemonResponse::Error {
-                    code: ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into(),
-                    message: msg,
-                };
+                let verdict = OodFaultContainmentPolicy::classify_post_execution_fault(&msg, true);
+                return self
+                    .enforce_in_flight_verdict(
+                        op_id,
+                        permit,
+                        verdict,
+                        Some(ContainmentGate::REJECTED_AUTHORITY_VIOLATION),
+                    )
+                    .await;
             }
             Ok(Err(err)) => {
-                let msg = format!("evidence store persistence failed: {err}");
-                self.quarantine_in_flight_to_manual_reconciliation(op_id, permit, &msg)
+                let verdict = OodFaultContainmentPolicy::classify_journal_error(
+                    "evidence_store_persistence",
+                    &err.to_string(),
+                );
+                return self
+                    .enforce_in_flight_verdict(op_id, permit, verdict, Some("journal_error"))
                     .await;
-                return DaemonResponse::Error {
-                    code: "journal_error".into(),
-                    message: msg,
-                };
             }
             Err(err) => {
-                let msg = err.to_string();
-                self.quarantine_in_flight_to_manual_reconciliation(op_id, permit, &msg)
+                let verdict = OodFaultContainmentPolicy::classify_journal_error(
+                    "post_execution_writer",
+                    &err.to_string(),
+                );
+                return self
+                    .enforce_in_flight_verdict(op_id, permit, verdict, Some("journal_error"))
                     .await;
-                return DaemonResponse::Error {
-                    code: "journal_error".into(),
-                    message: msg,
-                };
             }
         };
 
@@ -3434,19 +3729,27 @@ impl DaemonService {
             GateDecision::Allow { commit_proof, .. } => commit_proof,
             GateDecision::Reject(rejection) => {
                 let msg = format!("post-execution gate rejected: {rejection}");
-                self.fail_or_quarantine_in_flight(op_id, permit, &msg).await;
-                return DaemonResponse::Error {
-                    code: "post_execution_rejected".into(),
-                    message: msg,
-                };
+                let verdict = OodFaultContainmentPolicy::classify_post_execution_fault(&msg, true);
+                return self
+                    .enforce_in_flight_verdict(
+                        op_id,
+                        permit,
+                        verdict,
+                        Some("post_execution_rejected"),
+                    )
+                    .await;
             }
             GateDecision::Permit(_) => {
-                let msg = "unexpected Permit decision during post-execution phase".to_string();
-                self.fail_or_quarantine_in_flight(op_id, permit, &msg).await;
-                return DaemonResponse::Error {
-                    code: "post_execution_rejected".into(),
-                    message: msg,
-                };
+                let msg = "unexpected Permit decision during post-execution phase";
+                let verdict = OodFaultContainmentPolicy::classify_post_execution_fault(msg, false);
+                return self
+                    .enforce_in_flight_verdict(
+                        op_id,
+                        permit,
+                        verdict,
+                        Some("post_execution_rejected"),
+                    )
+                    .await;
             }
         };
 
@@ -3466,11 +3769,18 @@ impl DaemonService {
                 Ok(bundle) => Some(bundle),
                 Err(err) => {
                     let msg = format!("independent sandbox verifier failed: {err}");
-                    self.fail_or_quarantine_in_flight(op_id, permit, &msg).await;
-                    return DaemonResponse::Error {
-                        code: "verification_failed".into(),
-                        message: msg,
+                    let verdict = OodFaultContainmentPolicy::classify_post_execution_fault(
+                        &msg,
+                        !OodFaultContainmentPolicy::is_chained_timeout_message(&msg),
+                    );
+                    let code = if verdict.action == OodContainmentAction::RollbackToFailed {
+                        Some("verification_failed")
+                    } else {
+                        None
                     };
+                    return self
+                        .enforce_in_flight_verdict(op_id, permit, verdict, code)
+                        .await;
                 }
             }
         } else {
@@ -3490,11 +3800,10 @@ impl DaemonService {
 
         if review_decision == ReviewDecision::AutoReject {
             let msg = "review router rejected execution result";
-            self.fail_or_quarantine_in_flight(op_id, permit, msg).await;
-            return DaemonResponse::Error {
-                code: "review_rejected".into(),
-                message: msg.into(),
-            };
+            let verdict = OodFaultContainmentPolicy::classify_post_execution_fault(msg, true);
+            return self
+                .enforce_in_flight_verdict(op_id, permit, verdict, Some("review_rejected"))
+                .await;
         }
 
         let mut mmr = arkhe_jules_wormgraph::Mmr::new();
@@ -3504,11 +3813,10 @@ impl DaemonService {
             Ok(v) => v,
             Err(err) => {
                 let msg = err.to_string();
-                self.fail_or_quarantine_in_flight(op_id, permit, &msg).await;
-                return DaemonResponse::Error {
-                    code: "serialization_error".into(),
-                    message: msg,
-                };
+                let verdict = OodFaultContainmentPolicy::classify_post_execution_fault(&msg, true);
+                return self
+                    .enforce_in_flight_verdict(op_id, permit, verdict, Some("serialization_error"))
+                    .await;
             }
         };
 
@@ -3536,21 +3844,24 @@ impl DaemonService {
             Ok(bytes) => bytes,
             Err(err) => {
                 let msg = err.to_string();
-                self.fail_or_quarantine_in_flight(op_id, permit, &msg).await;
-                return DaemonResponse::Error {
-                    code: "serialization_error".into(),
-                    message: msg,
-                };
+                let verdict = OodFaultContainmentPolicy::classify_post_execution_fault(&msg, true);
+                return self
+                    .enforce_in_flight_verdict(op_id, permit, verdict, Some("serialization_error"))
+                    .await;
             }
         };
 
         if let Err(err) = self.verify_prereg_lock() {
             let msg = err.to_string();
-            self.fail_or_quarantine_in_flight(op_id, permit, &msg).await;
-            return DaemonResponse::Error {
-                code: PREREG_RUN_INVALIDATED_CODE.into(),
-                message: msg,
-            };
+            let verdict = OodFaultContainmentPolicy::classify_post_execution_fault(&msg, true);
+            return self
+                .enforce_in_flight_verdict(
+                    op_id,
+                    permit,
+                    verdict,
+                    Some(PREREG_RUN_INVALIDATED_CODE),
+                )
+                .await;
         }
 
         let journal_res = match review_decision {
@@ -3568,13 +3879,13 @@ impl DaemonService {
         };
 
         if let Err(err) = journal_res {
-            let msg = err.to_string();
-            self.quarantine_in_flight_to_manual_reconciliation(op_id, permit, &msg)
+            let verdict = OodFaultContainmentPolicy::classify_journal_error(
+                "finalize_commit",
+                &err.to_string(),
+            );
+            return self
+                .enforce_in_flight_verdict(op_id, permit, verdict, Some("journal_error"))
                 .await;
-            return DaemonResponse::Error {
-                code: "journal_error".into(),
-                message: msg,
-            };
         }
 
         DaemonResponse::Ok(Box::new(result))
@@ -4422,9 +4733,13 @@ impl ReconcileRowContext {
         {
             Ok(Ok(status)) => (Some(status), false),
             Ok(Err(err)) => {
+                let verdict = OodFaultContainmentPolicy::classify_session_execution_error(
+                    OodExecutionStage::ReconcilePoll,
+                    &err,
+                );
                 return ReconcileOutcome::RequiresOperatorResolution {
                     operation_id: op_hex,
-                    reason: format!("failed to poll remote session '{session_name}': {err}"),
+                    reason: verdict.audit_reason,
                 };
             }
             Err(_) => (None, true),
@@ -4440,24 +4755,52 @@ impl ReconcileRowContext {
         match self.operational_envelope.evaluate(&poll_obs) {
             EnvelopeDecision::Allow => {}
             EnvelopeDecision::Hold { reason } | EnvelopeDecision::Revoke { reason } => {
-                let _ = self
+                let final_reason = if poll_timed_out {
+                    let verdict = OodFaultContainmentPolicy::classify_poll_timeout(
+                        &session_name,
+                        self.operational_envelope.max_reconcile_poll_latency,
+                    );
+                    format!("{} | {reason}", verdict.audit_reason)
+                } else {
+                    reason
+                };
+                if let Err(journal_err) = self
                     .journal
-                    .quarantine_in_flight_for_startup(op_id, &reason)
-                    .await;
+                    .quarantine_in_flight_for_startup(op_id, &final_reason)
+                    .await
+                {
+                    tracing::error!(
+                        operation_id = %op_id,
+                        error = %journal_err,
+                        "failed to quarantine InFlight row after reconcile poll envelope breach"
+                    );
+                }
                 return ReconcileOutcome::RequiresOperatorResolution {
                     operation_id: op_hex,
-                    reason,
+                    reason: final_reason,
                 };
             }
         }
         let Some(poll_res) = poll_res else {
-            let reason =
-                "FAIL_CLOSED: sondagem de reconciliação sem resposta dentro do envelope operacional"
-                    .to_string();
-            let _ = self
+            let verdict = OodFaultContainmentPolicy::classify_poll_timeout(
+                &session_name,
+                self.operational_envelope.max_reconcile_poll_latency,
+            );
+            let reason = format!(
+                "{} | FAIL_CLOSED: sondagem de reconciliação sem resposta dentro do envelope operacional",
+                verdict.audit_reason
+            );
+            if let Err(journal_err) = self
                 .journal
                 .quarantine_in_flight_for_startup(op_id, &reason)
-                .await;
+                .await
+            {
+                tracing::error!(
+                    operation_id = %op_id,
+                    error = %journal_err,
+                    "failed to quarantine InFlight row after reconcile poll timeout"
+                );
+            }
             return ReconcileOutcome::RequiresOperatorResolution {
                 operation_id: op_hex,
                 reason,
