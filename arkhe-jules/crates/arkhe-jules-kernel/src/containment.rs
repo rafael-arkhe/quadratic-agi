@@ -807,6 +807,8 @@ pub enum ContainmentRejection {
     },
     #[error("pinned model_weights_hash is not configured in TrustedKeyRegistry — failing closed")]
     MissingPinnedModelWeightsHash,
+    #[error("pinned workload_id is not configured in TrustedKeyRegistry — failing closed")]
+    MissingPinnedWorkloadId,
     #[error("independent safety plane unavailable or rejected dispatch: {0}")]
     SafetyPlaneUnavailable(String),
 }
@@ -1130,6 +1132,7 @@ pub struct ContainmentGate {
     evidence: Arc<dyn EvidenceStore>,
     journal: Arc<dyn JournalStore>,
     keys: TrustedKeyRegistry,
+    require_pinned_workload_id: bool,
 }
 
 impl ContainmentGate {
@@ -1159,7 +1162,16 @@ impl ContainmentGate {
             evidence,
             journal,
             keys,
+            require_pinned_workload_id: false,
         })
+    }
+
+    /// Exige fail-closed que `TrustedKeyRegistry::pinned_workload_id()` esteja configurado
+    /// ao verificar `SafetyClearance`.
+    #[must_use]
+    pub fn with_require_pinned_workload_id(mut self, required: bool) -> Self {
+        self.require_pinned_workload_id = required;
+        self
     }
 
     pub fn policy_digest(&self) -> ContentHash {
@@ -1225,12 +1237,21 @@ impl ContainmentGate {
                 field: "workload_id".into(),
             });
         }
-        if let Some(expected_workload_id) = self.keys.pinned_workload_id() {
-            if clearance.workload_id != expected_workload_id {
-                return Err(ContainmentRejection::SafetyClearanceMismatch {
-                    field: "workload_id".into(),
-                });
+        match self.keys.pinned_workload_id() {
+            Some(expected_workload_id) => {
+                if expected_workload_id == ContentHash::ZERO {
+                    return Err(ContainmentRejection::MissingPinnedWorkloadId);
+                }
+                if clearance.workload_id != expected_workload_id {
+                    return Err(ContainmentRejection::SafetyClearanceMismatch {
+                        field: "workload_id".into(),
+                    });
+                }
             }
+            None if self.require_pinned_workload_id => {
+                return Err(ContainmentRejection::MissingPinnedWorkloadId);
+            }
+            None => {}
         }
 
         let ttl = clearance.expires_at.0.saturating_sub(clearance.issued_at.0);
