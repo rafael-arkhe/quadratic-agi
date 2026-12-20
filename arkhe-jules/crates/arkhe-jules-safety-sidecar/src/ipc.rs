@@ -486,7 +486,11 @@ mod tests {
             juno_block_height: 1_000,
             juno_block_time_secs: issued_at_unix_secs,
             juno_block_hash: "juno_hash_ipc_health_test".into(),
-            evm_proof_hash: "ab".repeat(32),
+            evm_proof_hash: hex::encode(crate::derive_evm_proof_hash(
+                1_000,
+                issued_at_unix_secs,
+                "juno_hash_ipc_health_test",
+            )),
             global_estop: false,
             safety_veto_active: false,
             local_estop_revoked: false,

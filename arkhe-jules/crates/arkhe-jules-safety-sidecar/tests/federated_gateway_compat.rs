@@ -82,7 +82,11 @@ async fn jules_4byte_framing_gateway_preserves_pinned_classifier_and_fails_close
         juno_block_height: 1_000,
         juno_block_time_secs: now,
         juno_block_hash: "juno_hash_gw_compat".into(),
-        evm_proof_hash: "ab".repeat(32),
+        evm_proof_hash: hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+            1_000,
+            now,
+            "juno_hash_gw_compat",
+        )),
         global_estop: false,
         safety_veto_active: false,
         local_estop_revoked: false,

@@ -189,7 +189,11 @@ fn write_test_lease(lease_path: &std::path::Path) -> Arc<SafetyEpochLeaseVerifie
         juno_block_time_secs: now_secs,
         juno_block_hash: "0x1111111111111111111111111111111111111111111111111111111111111111"
             .into(),
-        evm_proof_hash: "0x2222222222222222222222222222222222222222222222222222222222222222".into(),
+        evm_proof_hash: hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+            100,
+            now_secs,
+            "0x1111111111111111111111111111111111111111111111111111111111111111",
+        )),
         global_estop: false,
         safety_veto_active: false,
         local_estop_revoked: false,
