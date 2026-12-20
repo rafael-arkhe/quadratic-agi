@@ -36,6 +36,26 @@ def resolve_rpc_url(
     return None
 
 
+def is_timeout_exception(exc: BaseException | None) -> bool:
+    """Identifica se uma exceção (ou sua cadeia de causa) representa timeout de RPC."""
+    visited: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in visited:
+        visited.add(id(cur))
+        if isinstance(cur, TimeoutError):
+            return True
+        if isinstance(cur, urllib.error.HTTPError) and cur.code in {408, 504}:
+            return True
+        if isinstance(cur, urllib.error.URLError):
+            reason = cur.reason
+            if isinstance(reason, BaseException) and is_timeout_exception(reason):
+                return True
+            if isinstance(reason, str) and "timed out" in reason.lower():
+                return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 class JsonRpcError(RuntimeError):
     """Erro retornado por um endpoint JSON-RPC Ethereum ou falha de transporte."""
 
@@ -46,11 +66,13 @@ class JsonRpcError(RuntimeError):
         data: Any = None,
         *,
         is_transport: bool = False,
+        is_timeout: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.data = data
         self.is_transport = is_transport
+        self.is_timeout = is_timeout
 
 
 class JsonRpcClient:
@@ -91,16 +113,25 @@ class JsonRpcClient:
                 f"HTTP {exc.code} ao chamar {method}: {detail}",
                 code=exc.code,
                 is_transport=True,
+                is_timeout=exc.code in {408, 504},
             ) from exc
         except urllib.error.URLError as exc:
             raise JsonRpcError(
                 f"Falha de rede ao chamar {method}: {exc.reason}",
                 is_transport=True,
+                is_timeout=is_timeout_exception(exc),
             ) from exc
-        except (TimeoutError, OSError) as exc:
+        except TimeoutError as exc:
+            raise JsonRpcError(
+                f"Timeout de transporte ao chamar {method}: {exc}",
+                is_transport=True,
+                is_timeout=True,
+            ) from exc
+        except OSError as exc:
             raise JsonRpcError(
                 f"Falha de transporte ao chamar {method}: {exc}",
                 is_transport=True,
+                is_timeout=is_timeout_exception(exc),
             ) from exc
 
         try:
