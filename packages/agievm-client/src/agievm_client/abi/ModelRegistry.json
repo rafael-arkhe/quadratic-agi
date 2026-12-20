@@ -470,6 +470,25 @@
           "type": "bytes32"
         }
       ],
+      "name": "modelPreregHash",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
       "name": "modelProofScheme",
       "outputs": [
         {
@@ -757,6 +776,11 @@
           "internalType": "address",
           "name": "model",
           "type": "address"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "preregHash",
+          "type": "bytes32"
         }
       ],
       "name": "registerModel",
@@ -780,6 +804,11 @@
           "internalType": "address",
           "name": "modelAddress",
           "type": "address"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "preregHash",
+          "type": "bytes32"
         }
       ],
       "name": "registerModelVersion",
@@ -814,6 +843,11 @@
           "internalType": "bytes32",
           "name": "proofSchemeId",
           "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "preregHash",
+          "type": "bytes32"
         }
       ],
       "name": "registerModelVersionWithScheme",
@@ -842,6 +876,11 @@
         {
           "internalType": "bytes32",
           "name": "proofSchemeId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "preregHash",
           "type": "bytes32"
         }
       ],
@@ -879,6 +918,11 @@
           "internalType": "address",
           "name": "model",
           "type": "address"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "preregHash",
+          "type": "bytes32"
         }
       ],
       "name": "registerVersion",
@@ -1348,6 +1392,25 @@
         {
           "indexed": true,
           "internalType": "bytes32",
+          "name": "preregHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelPreregCommitmentBound",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
           "name": "proofSchemeId",
           "type": "bytes32"
         }
@@ -1694,6 +1757,11 @@
     },
     {
       "inputs": [],
+      "name": "InvalidPreregCommitment",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "InvalidProofScheme",
       "type": "error"
     },
@@ -1775,6 +1843,17 @@
         }
       ],
       "name": "ModelNotRegistered",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelPreregCommitmentAlreadyBound",
       "type": "error"
     },
     {
@@ -1916,7 +1995,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "cba7677a756cc3281998be8baf1f3fd80b36cafe26c71a3b25e5104bf798d05a",
+  "abi_sha256": "8c30bcaefce8d318c02d015fc799074cf72c8c5d7ee61eb7c70755bea773a7c6",
   "contract": "ModelRegistry",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
