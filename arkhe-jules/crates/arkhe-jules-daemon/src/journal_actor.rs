@@ -1,8 +1,8 @@
 use arkhe_jules_core::ContentHash;
 use arkhe_jules_journal::{
     AdmissionResult, JournalEntry, JournalError, LeaseToken, LegacyImportReport,
-    ReconcileCandidate, ReconciliationCommitProof, ReviewPromotionProof, SessionPromotionProof,
-    SqliteJournal, SqliteJournalReader, Status,
+    PreSessionReclaimMode, ReconcileCandidate, ReconciliationCommitProof, ReviewPromotionProof,
+    SessionPromotionProof, SqliteJournal, SqliteJournalReader, Status,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -173,7 +173,7 @@ enum WriteCommand {
     ReclaimExpiredPreSessionLease {
         operation_id: ContentHash,
         now_unix: i64,
-        rollback_to_admitted: bool,
+        reclaim_mode: PreSessionReclaimMode,
         reason: String,
         reply: oneshot::Sender<Result<bool, JournalError>>,
     },
@@ -559,14 +559,14 @@ impl AsyncSqliteJournal {
                         WriteCommand::ReclaimExpiredPreSessionLease {
                             operation_id,
                             now_unix,
-                            rollback_to_admitted,
+                            reclaim_mode,
                             reason,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.reclaim_expired_pre_session_lease(
                                 operation_id,
                                 now_unix,
-                                rollback_to_admitted,
+                                reclaim_mode,
                                 &reason,
                             ));
                         }
@@ -1183,14 +1183,14 @@ impl AsyncSqliteJournal {
         &self,
         operation_id: ContentHash,
         now_unix: i64,
-        rollback_to_admitted: bool,
+        reclaim_mode: PreSessionReclaimMode,
         reason: &str,
     ) -> Result<bool, JournalError> {
         let reason = reason.to_owned();
         self.send_write(|reply| WriteCommand::ReclaimExpiredPreSessionLease {
             operation_id,
             now_unix,
-            rollback_to_admitted,
+            reclaim_mode,
             reason,
             reply,
         })

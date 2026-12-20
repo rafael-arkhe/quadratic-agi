@@ -194,16 +194,16 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
     verified = verify_pinned_abis()
     expected_hashes: dict[str, tuple[str, str]] = {
         "ActionGate": (
-            "aadc9937a17b066bad06901e754ba675e4a0e28bf05b7ddbe507f798233089a3",
-            "60800a1af5e58997d18c5ea6478047618ecd57683358987f402ae575fdb971a5",
+            "fb9512e7953c7f60cc8c0902b1e69f1c2b3dbc36f0c20d4c195941e84a3f9aae",
+            "c19d8c65b8454aeaa39c956998c7f42efffdf7cee5c1dd2fb93b7ced94657937",
         ),
         "AegisPolicyRegistry": (
             "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
             "45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1",
         ),
         "AgiN1GateFacade": (
-            "175657c0604332de5adac612ac5eba82f2a4bfbb7e5021d63d4c81e39826ba8c",
-            "73f6963a35deaae7e03f96f235524afe221fbe91be9e7ae30288c6030d8286dc",
+            "e183bd9e6b0726cf07a5f5f74dee14089bbf69f37fcae9eb5686774f07f15ea6",
+            "e055b8adcc1083b9beeabfe1645a0b6273b9b77ab63611b3a8d77d99e053c315",
         ),
         "AutomataDcapQuoteAdapter": (
             "054544b6d3c0b0235be75591ec4ca12bd541da74df45a833119b5021234784ba",
@@ -230,20 +230,20 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "e8362f6622f912f5733fad228b6a2fdc49ada0bf830a86ef6fcab02973f7ce2f",
         ),
         "ISeamS7": (
-            "442f32f0593fb4a05a412801c9af60af6a9a53b6764edda849555f2ed5d39559",
-            "7e9e2e1ed1b328aa819bc9228a18e87b2b5369ea68c0c9d147919c2681a4fb74",
+            "011fb4cd93af6a19daed6f5b917342968af6d5599a835b43297ae413cbfbee04",
+            "547a36f47c7e9b3cf4544ef6b19b682746ac227a480663bfba7ce2bf8c03d55f",
         ),
         "LeanIMTPlus": (
             "624f82fd3368bd46d685b9710bc9f4ef75fd1c7d6d6be6c7dea973b0139544ad",
             "8512d792731e9a938cc2d7900a1133bc5c9f26ae807837d77871d530370f90fd",
         ),
         "MetacognitiveGate": (
-            "8f9cae693698430c52520149be89a956987907cba2402d94c4259526c3801d89",
-            "60af992b86c6cba14b66170713980a2164e81aed88000e7e3893a46c87f403ea",
+            "59609736a7573e81a81c999f65fca75552b6e6c77c15183ed6105a9be2b20711",
+            "967eb134f3c4aa1bbcc5eb39dabeb579fbc2bc15ae03cd4271044f3c984dea51",
         ),
         "ModelRegistry": (
-            "30a6be1e3bc65e8f9554839e48b873280a132326cde8d2f0cf8164b473bb5270",
-            "def885030bd837e30843d1653eee0ecc414fd197deaaf057c39f4f6ed189ca2e",
+            "cba7677a756cc3281998be8baf1f3fd80b36cafe26c71a3b25e5104bf798d05a",
+            "772b6ccbb9b7b304eef5b9501206c0fdc7100cc70109de0a389dd18675bd95e7",
         ),
         "PqStarkVerifierAdapter": (
             "1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7",
@@ -254,16 +254,16 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96",
         ),
         "SafetyPlane": (
-            "d91768a5e94960cf77695cb914388992c2e80390c20da776a14b6fe805bf50a9",
-            "346b648d2f94540b51237cc7c206c522549ca2a224af050a4c744081c46f0d09",
+            "b8d88872295359a49dddc7271f559831f0bb9f5276fdf0e0bf81fba136d54320",
+            "21d4911409db07ac52e675c1444d2fe110ebeb38a6616100a0a88dd8fce8fe77",
         ),
         "SeamS6AxiomaticCore": (
             "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
             "7dadcd4eb0186d342836704bd125160fe50977c78dfda10e458e73dcde492120",
         ),
         "SeamS7AuthorityVerifier": (
-            "5133bbf4cbbb32c4da720434718e208cae149a6e79d4cf7efe6813df2970e1f6",
-            "e3d362d15da89bd7e590f26027e7355e9021c8aecdbac896da19a9eef1f9e062",
+            "897ffaaaccbc51e9c3d328903972ce32ef4587d903fd31af2a2186fa64333455",
+            "d0ce0ad5dc8a32a1b003d70d337b2ec6e9629cc5e56d6b8d27d8bf1acb29ae52",
         ),
         "Uni7BridgeReceiver": (
             "a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce",
@@ -725,6 +725,7 @@ def test_action_gate_abi_exposes_only_stage0_and_v2_entrypoints() -> None:
     )
     assert execute_functions == [
         ("executeAction", 7),
+        ("executeActionWithBitLlmReceipt", 8),
         ("executeActionWithIdentity", 8),
         ("executeRequestV2", 1),
         ("executeRequestV2WithIdentity", 2),
@@ -751,6 +752,9 @@ def test_action_gate_abi_exposes_only_stage0_and_v2_entrypoints() -> None:
         "skillHash",
         "proofSchemeId",
         "proofDigest",
+        "planId",
+        "stepIndex",
+        "parentReceiptHash",
         "constitutionalRoot",
         "quorumDigest",
     ]

@@ -2,7 +2,9 @@ pub mod classifier;
 pub mod ipc;
 pub mod policy_ast;
 
-use arkhe_jules_core::{ContentHash, GatePhase, Timestamp, WorkIntent, MAX_IPC_FRAME_BYTES};
+use arkhe_jules_core::{
+    derive_workload_id, ContentHash, GatePhase, Timestamp, WorkIntent, MAX_IPC_FRAME_BYTES,
+};
 use arkhe_jules_kernel::{
     ContainmentRejection, IndependentSafetyPlane, SafetyClearance, SafetyRejectionReceipt,
     MAX_SAFETY_CLEARANCE_TTL_SECS,
@@ -24,6 +26,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub use arkhe_health::ipc::{HealthIpcRequest, HealthIpcResponse};
+pub use arkhe_jules_core::{derive_workload_id as derive_core_workload_id, WORKLOAD_ID_DOMAIN};
 pub use arkhe_safety_lease_core::{
     derive_evm_proof_hash, encode_canonical_signing_bytes_v2, AuthorityError, AuthorityToken,
     GraduatedResponse, GraduatedStage, LeaseSignature, LiveRevocationTable,
@@ -74,6 +77,130 @@ pub const SIDECAR_DETERMINISTIC_SEED_DOMAIN: &str =
     "arkhe.jules.safety_sidecar.deterministic_seed.v1";
 /// Capacidade máxima padrão do buffer circular de artefatos de replicação emitidos pelo sidecar.
 pub const DEFAULT_MAX_REPLICATION_ARTIFACTS: usize = 256;
+/// Domínio de hash determinístico para o digest do binário do safety sidecar.
+pub const SIDECAR_BINARY_DIGEST_DOMAIN: &str = "ARKHE/JULES/SIDECAR_BINARY/v1";
+
+/// Calcula o digest determinístico do binário do sidecar para derivação de `workload_id`.
+pub fn default_sidecar_binary_digest() -> ContentHash {
+    ContentHash::domain(
+        SIDECAR_BINARY_DIGEST_DOMAIN,
+        &[
+            env!("CARGO_PKG_NAME").as_bytes(),
+            env!("CARGO_PKG_VERSION").as_bytes(),
+        ],
+    )
+}
+
+/// Deriva o `workload_id: ContentHash` padrão do sidecar a partir do digest do binário e do
+/// digest de configuração/pesos fixados do classificador (fail-closed se `config_digest` for nulo).
+pub fn default_sidecar_workload_id(
+    config_digest: ContentHash,
+) -> Result<ContentHash, SidecarError> {
+    derive_workload_id(default_sidecar_binary_digest(), config_digest)
+        .map_err(|err| SidecarError::InvalidWorkloadId(err.to_string()))
+}
+
+/// Verifica fail-closed um `SafetyClearance` recebido do sidecar exigindo `workload_id`
+/// não-nulo, correspondente ao `expected_workload_id` e coberto por assinatura Ed25519
+/// válida de um assinante `SignerRole::SafetyPlane` confiável.
+pub fn verify_sidecar_clearance(
+    clearance: &SafetyClearance,
+    expected_workload_id: ContentHash,
+    keys: &arkhe_jules_kernel::TrustedKeyRegistry,
+) -> Result<(), SidecarError> {
+    if expected_workload_id == ContentHash::ZERO {
+        return Err(SidecarError::WorkloadAttestationFailed(
+            "expected_workload_id não pode ser ContentHash::ZERO".into(),
+        ));
+    }
+    if clearance.workload_id == ContentHash::ZERO {
+        return Err(SidecarError::WorkloadAttestationFailed(
+            "SafetyClearance sem workload_id verificado (ContentHash::ZERO)".into(),
+        ));
+    }
+    if clearance.workload_id != expected_workload_id {
+        return Err(SidecarError::WorkloadAttestationFailed(format!(
+            "SafetyClearance workload_id divergente (esperado={}, recebido={})",
+            expected_workload_id, clearance.workload_id
+        )));
+    }
+    let payload = clearance.signing_payload().map_err(|err| {
+        SidecarError::WorkloadAttestationFailed(format!(
+            "falha ao computar payload CBOR canônico do SafetyClearance: {err}"
+        ))
+    })?;
+    keys.verify_strict(
+        &clearance.signer_key_id,
+        arkhe_jules_kernel::SignerRole::SafetyPlane,
+        payload.as_bytes(),
+        &clearance.signature,
+    )
+    .map_err(|err| {
+        SidecarError::WorkloadAttestationFailed(format!(
+            "assinatura Ed25519 inválida no SafetyClearance: {err:?}"
+        ))
+    })
+}
+
+/// Verifica fail-closed um `SafetyRejectionReceipt` recebido do sidecar exigindo `workload_id`
+/// não-nulo, correspondente ao `expected_workload_id` e coberto por assinatura Ed25519
+/// válida de um assinante `SignerRole::SafetyPlane` confiável.
+pub fn verify_sidecar_rejection_receipt(
+    receipt: &SafetyRejectionReceipt,
+    expected_workload_id: ContentHash,
+    keys: &arkhe_jules_kernel::TrustedKeyRegistry,
+) -> Result<(), SidecarError> {
+    if expected_workload_id == ContentHash::ZERO {
+        return Err(SidecarError::WorkloadAttestationFailed(
+            "expected_workload_id não pode ser ContentHash::ZERO".into(),
+        ));
+    }
+    if receipt.workload_id == ContentHash::ZERO {
+        return Err(SidecarError::WorkloadAttestationFailed(
+            "SafetyRejectionReceipt sem workload_id verificado (ContentHash::ZERO)".into(),
+        ));
+    }
+    if receipt.workload_id != expected_workload_id {
+        return Err(SidecarError::WorkloadAttestationFailed(format!(
+            "SafetyRejectionReceipt workload_id divergente (esperado={}, recebido={})",
+            expected_workload_id, receipt.workload_id
+        )));
+    }
+    let payload = receipt.signing_payload().map_err(|err| {
+        SidecarError::WorkloadAttestationFailed(format!(
+            "falha ao computar payload CBOR canônico do SafetyRejectionReceipt: {err}"
+        ))
+    })?;
+    keys.verify_strict(
+        &receipt.signer_key_id,
+        arkhe_jules_kernel::SignerRole::SafetyPlane,
+        payload.as_bytes(),
+        &receipt.signature,
+    )
+    .map_err(|err| {
+        SidecarError::WorkloadAttestationFailed(format!(
+            "assinatura Ed25519 inválida no SafetyRejectionReceipt: {err:?}"
+        ))
+    })
+}
+
+/// Verifica fail-closed a vinculação de `workload_id` e assinatura Ed25519 em qualquer
+/// recibo emitido em `SidecarEvalResponse`.
+pub fn verify_sidecar_response_workload_id(
+    response: &SidecarEvalResponse,
+    expected_workload_id: ContentHash,
+    keys: &arkhe_jules_kernel::TrustedKeyRegistry,
+) -> Result<(), SidecarError> {
+    match response {
+        SidecarEvalResponse::Cleared(clearance) => {
+            verify_sidecar_clearance(clearance, expected_workload_id, keys)
+        }
+        SidecarEvalResponse::Rejected(receipt) => {
+            verify_sidecar_rejection_receipt(receipt, expected_workload_id, keys)
+        }
+        SidecarEvalResponse::EpistemicHold(_) => Ok(()),
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum SidecarError {
@@ -99,6 +226,10 @@ pub enum SidecarError {
     InvalidRuleset(String),
     #[error("lock do conjunto de regras do sidecar envenenado (fail-closed)")]
     RulesetLockPoisoned,
+    #[error("workload_id do sidecar inválido ou nulo (fail-closed): {0}")]
+    InvalidWorkloadId(String),
+    #[error("atestação de workload_id do recibo do sidecar falhou (fail-closed): {0}")]
+    WorkloadAttestationFailed(String),
     #[error("artefato de replicação do sidecar inválido (fail-closed): {0}")]
     InvalidReplicationArtifact(String),
 }
@@ -796,6 +927,7 @@ struct ReplicationEvalContext {
 pub struct SafetyPlaneSidecar {
     key_id: String,
     signing_key: SigningKey,
+    workload_id: ContentHash,
     ruleset: RwLock<Arc<ImmutableSidecarRuleset>>,
     safety_daemon_socket: Option<PathBuf>,
     safety_daemon_timeout: Duration,
@@ -817,9 +949,12 @@ impl SafetyPlaneSidecar {
     ) -> Self {
         let initial_ruleset =
             Arc::new(ImmutableSidecarRuleset::new(classifier, clearance_ttl_secs));
+        let workload_id = default_sidecar_workload_id(initial_ruleset.weights_hash())
+            .unwrap_or(ContentHash::ZERO);
         Self {
             key_id: key_id.into(),
             signing_key,
+            workload_id,
             ruleset: RwLock::new(initial_ruleset),
             safety_daemon_socket: None,
             safety_daemon_timeout: DEFAULT_SIDECAR_TIMEOUT,
@@ -830,6 +965,33 @@ impl SafetyPlaneSidecar {
             #[cfg(test)]
             pre_lock_reacquire_hook: None,
         }
+    }
+
+    /// Vincula explicitamente um `workload_id: ContentHash` atestado e não-nulo ao sidecar.
+    pub fn with_workload_id(mut self, workload_id: ContentHash) -> Result<Self, SidecarError> {
+        if workload_id == ContentHash::ZERO {
+            return Err(SidecarError::InvalidWorkloadId(
+                "workload_id não pode ser ContentHash::ZERO".into(),
+            ));
+        }
+        self.workload_id = workload_id;
+        Ok(self)
+    }
+
+    /// Deriva e vincula `workload_id` a partir do digest do binário e da configuração atestada.
+    pub fn with_attested_workload(
+        self,
+        binary_digest: ContentHash,
+        config_digest: ContentHash,
+    ) -> Result<Self, SidecarError> {
+        let workload_id = derive_workload_id(binary_digest, config_digest)
+            .map_err(|err| SidecarError::InvalidWorkloadId(err.to_string()))?;
+        self.with_workload_id(workload_id)
+    }
+
+    /// Retorna o `workload_id: ContentHash` criptograficamente vinculado aos recibos emitidos.
+    pub fn workload_id(&self) -> ContentHash {
+        self.workload_id
     }
 
     fn update_startup_ruleset(
@@ -1061,10 +1223,13 @@ impl SafetyPlaneSidecar {
             .unwrap_or(ContentHash([0u8; 32]))
     }
 
-    /// Returns `true` when the pinned semantic classifier has a valid non-zero weights hash.
+    /// Returns `true` when the pinned semantic classifier has a valid non-zero weights hash
+    /// and a valid non-zero attested `workload_id`.
     pub fn is_classifier_ready(&self) -> bool {
-        self.current_ruleset()
-            .is_ok_and(|r| r.weights_hash() != ContentHash([0u8; 32]))
+        self.workload_id != ContentHash::ZERO
+            && self
+                .current_ruleset()
+                .is_ok_and(|r| r.weights_hash() != ContentHash([0u8; 32]))
     }
 
     /// Executa a verificação fail-closed do `SafetyEpochLease` local em memória compartilhada.
@@ -1161,6 +1326,7 @@ impl SafetyPlaneSidecar {
             parameters_digest: ctx.parameters_digest,
             policy_digest: ctx.policy_digest,
             model_weights_hash: ctx.model_weights_hash,
+            workload_id: self.workload_id,
             reason,
             risk_score_bps,
             issued_at: now,
@@ -1628,11 +1794,21 @@ impl SafetyPlaneSidecar {
                 );
             }
 
+            if self.workload_id == ContentHash::ZERO {
+                return self.sign_rejection_receipt(
+                    eval_ctx,
+                    "workload_id_unattested: sidecar sem workload_id não-nulo (fail-closed)".into(),
+                    10_000,
+                    now,
+                );
+            }
+
             let mut clearance = SafetyClearance {
                 operation_id,
                 parameters_digest,
                 policy_digest: *policy_digest,
                 model_weights_hash,
+                workload_id: self.workload_id,
                 phase,
                 issued_at: now,
                 expires_at: Timestamp::from_secs(now.0 + ruleset.clearance_ttl_secs()),

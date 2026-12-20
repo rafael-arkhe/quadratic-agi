@@ -34,6 +34,31 @@ assert_fail() {
     fi
 }
 
+assert_fail_stderr_contains() {
+    local expected_substr="$1"
+    local name="$2"
+    shift 2
+
+    local stderr_file="$TMP_ROOT/last_stderr.txt"
+    local rc=0
+    "$@" >/dev/null 2>"$stderr_file" || rc=$?
+
+    if [ "$rc" -eq 0 ]; then
+        echo "❌ FAIL (esperado exit != 0, obtido 0): $name" >&2
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+        return
+    fi
+
+    if grep -Fq "$expected_substr" "$stderr_file"; then
+        echo "✅ PASS (rejeitado com diagnóstico '${expected_substr}'): $name"
+        PASS_COUNT=$((PASS_COUNT + 1))
+    else
+        echo "❌ FAIL (stderr não contém '${expected_substr}'): $name" >&2
+        echo "   stderr obtido: $(cat "$stderr_file")" >&2
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+    fi
+}
+
 sha256_of() {
     sha256sum -- "$1" | awk '{print $1}'
 }
@@ -688,15 +713,74 @@ EOF
         "$DIFF_SCRIPT" --repo-root "$FIX14" --base-ref "$FIX14_DRIFTED_BASE_SHA" --head-ref "$FIX14_ARBITRARY_SHA"
 fi
 
-# 15. Regression: scope.normative jq-1.8.1 precedence compatibility and jq stderr diagnostics
-test_scope_normative_jq_compat_and_stderr() {
-    local fix_dir="$TMP_ROOT/scope_normative_jq_compat"
+# 15. Diagnóstico explícito em stderr por campo inválido de T0.json (contrato independente de versão do jq)
+FIX15="$TMP_ROOT/schema_field_diagnostics"
+make_base_fixture "$FIX15"
+
+# 15a. JSON sintaticamente inválido reporta erro de parse JSON em stderr
+printf '{ "artifacts": [\n' > "$FIX15/bad_json.json"
+assert_fail_stderr_contains "JSON inválido" \
+    "diagnóstico explícito em stderr para JSON sintaticamente inválido" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_json.json --hashes-only
+
+# 15b. artifacts[0].sha256 malformado reporta campo artifacts[0].sha256 em stderr
+jq '.artifacts[0].sha256 = "NOT_A_VALID_SHA256"' "$FIX15/T0.json" > "$FIX15/bad_sha.json"
+assert_fail_stderr_contains "artifacts[0].sha256" \
+    "diagnóstico explícito em stderr para artifacts[0].sha256 malformado" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_sha.json --hashes-only
+
+# 15c. artifacts[0].normative não-booleano (ex.: inteiro 1) reporta artifacts[0].normative
+jq '.artifacts[0].normative = 1' "$FIX15/T0.json" > "$FIX15/bad_norm_type.json"
+assert_fail_stderr_contains "artifacts[0].normative" \
+    "diagnóstico explícito em stderr para artifacts[0].normative não-booleano" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_norm_type.json --hashes-only
+
+# 15d. scope.normative com caminho exato não coberto reporta scope.normative[0] e o caminho
+jq '. + {"scope": {"normative": ["nao_coberto.md"]}}' "$FIX15/T0.json" > "$FIX15/bad_scope_exact.json"
+assert_fail_stderr_contains "scope.normative[0]" \
+    "diagnóstico explícito em stderr para scope.normative[0] exato não coberto" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_scope_exact.json --hashes-only
+assert_fail_stderr_contains "nao_coberto.md" \
+    "diagnóstico explícito em stderr inclui o caminho ausente em scope.normative" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_scope_exact.json --hashes-only
+
+# 15e. scope.normative com prefixo de diretório sem correspondência reporta scope.normative[0] e o prefixo
+jq '. + {"scope": {"normative": ["dir_inexistente/"]}}' "$FIX15/T0.json" > "$FIX15/bad_scope_dir.json"
+assert_fail_stderr_contains "scope.normative[0]" \
+    "diagnóstico explícito em stderr para prefixo de diretório em scope.normative[0]" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_scope_dir.json --hashes-only
+assert_fail_stderr_contains "dir_inexistente/" \
+    "diagnóstico explícito em stderr inclui o prefixo de diretório não coberto" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_scope_dir.json --hashes-only
+
+# 15f. signatures.git_commit vazio reporta signatures.git_commit em stderr
+jq '.signatures.git_commit = ""' "$FIX15/T0.json" > "$FIX15/bad_git_commit.json"
+assert_fail_stderr_contains "signatures.git_commit" \
+    "diagnóstico explícito em stderr para signatures.git_commit vazio" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_git_commit.json --hashes-only
+
+# 15g. signatures.sigstore_bundle ausente reporta signatures.sigstore_bundle em stderr
+jq 'del(.signatures.sigstore_bundle)' "$FIX15/T0.json" > "$FIX15/bad_bundle.json"
+assert_fail_stderr_contains "signatures.sigstore_bundle" \
+    "diagnóstico explícito em stderr para signatures.sigstore_bundle ausente" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_bundle.json --hashes-only
+
+# 15h. supersedes_artifacts[0].predecessor_sha256 malformado reporta o campo em stderr
+jq '. + {"supersedes_artifacts": [{"path": "spec one.md", "predecessor_manifest": "../T0.json", "predecessor_sha256": "invalid"}]}' \
+    "$FIX15/T0.json" > "$FIX15/bad_supersedes.json"
+assert_fail_stderr_contains "supersedes_artifacts[0].predecessor_sha256" \
+    "diagnóstico explícito em stderr para supersedes_artifacts[0].predecessor_sha256 malformado" \
+    env T0_DIR="$FIX15" "$VERIFY_SCRIPT" --manifest bad_supersedes.json --hashes-only
+
+# 16. Regressão de compatibilidade scope.normative (prefixo de diretório + caminho exato + entrada não-string)
+test_scope_normative_compat() {
+    local fix_dir="$TMP_ROOT/scope_normative_compat"
     mkdir -p "$fix_dir/artifacts"
     printf 'normative payload\n' > "$fix_dir/artifacts/spec.md"
     local spec_sha
     spec_sha="$(sha256_of "$fix_dir/artifacts/spec.md")"
 
-    # 15a. Valid scope.normative (directory prefix + exact path) passes
+    # 16a. scope.normative válido (prefixo de diretório + caminho exato) passa
     cat > "$fix_dir/T0.json" <<EOF
 {
   "schema_version": "arkhe-t0-v1",
@@ -715,10 +799,10 @@ test_scope_normative_jq_compat_and_stderr() {
   }
 }
 EOF
-    assert_pass "scope.normative jq compat: valid prefix and exact path pass" \
+    assert_pass "scope.normative compat: valid prefix and exact path pass" \
         env T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --hashes-only
 
-    # 15b. Non-string entry in scope.normative fails closed cleanly
+    # 16b. Entrada não-string em scope.normative falha de modo fechado com diagnóstico em stderr
     cat > "$fix_dir/T0.json" <<EOF
 {
   "schema_version": "arkhe-t0-v1",
@@ -734,61 +818,12 @@ EOF
   }
 }
 EOF
-    assert_fail "scope.normative jq compat: non-string entry fails closed" \
+    assert_fail_stderr_contains "scope.normative[0]" \
+        "scope.normative compat: non-string entry fails closed with field diagnostic" \
         env T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --hashes-only
-
-    # 15c. Uncovered path in scope.normative fails closed
-    cat > "$fix_dir/T0.json" <<EOF
-{
-  "schema_version": "arkhe-t0-v1",
-  "scope": {
-    "normative": ["artifacts/missing.md"]
-  },
-  "artifacts": [
-    { "path": "artifacts/spec.md", "sha256": "${spec_sha}", "normative": true }
-  ],
-  "signatures": {
-    "git_commit": "0123456789abcdef0123456789abcdef01234567",
-    "sigstore_bundle": "T0.json.bundle"
-  }
-}
-EOF
-    assert_fail "scope.normative jq compat: uncovered path fails closed" \
-        env T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --hashes-only
-
-    # 15d. Malformed JSON surfaces jq stderr diagnostic instead of silently discarding it
-    printf '{ invalid json\n' > "$fix_dir/T0.json"
-    local err_file="$fix_dir/jq_stderr.log"
-    local exit_code=0
-    T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --hashes-only >/dev/null 2>"$err_file" || exit_code=$?
-    if [ "$exit_code" -ne 0 ] && grep -qi "parse error" "$err_file" && grep -q "Invalid T0.json manifest" "$err_file"; then
-        echo "✅ PASS: jq error diagnostic is preserved on stderr alongside Invalid T0.json manifest"
-        PASS_COUNT=$((PASS_COUNT + 1))
-    else
-        echo "❌ FAIL: expected jq parse error diagnostic and Invalid T0.json manifest on stderr (exit=$exit_code)" >&2
-        cat "$err_file" >&2 || true
-        FAIL_COUNT=$((FAIL_COUNT + 1))
-    fi
-
-    # 15e. Guard against jq-1.8.1 precedence bug: . as $norm_path | must precede (type == "string" and length > 0) and
-    if awk '
-        /\.scope\.normative\[\] \|/ { in_block = 1; next }
-        in_block && /\. as \$norm_path \|/ { saw_bind = 1; next }
-        in_block && /\(type == "string" and length > 0\) and/ {
-            if (saw_bind) { ok = 1 }
-            exit
-        }
-        END { exit(ok ? 0 : 1) }
-    ' "$VERIFY_SCRIPT"; then
-        echo "✅ PASS: scope.normative binds \$norm_path before boolean 'and' (jq-1.8.1 compatible)"
-        PASS_COUNT=$((PASS_COUNT + 1))
-    else
-        echo "❌ FAIL: verify_t0.sh mixes 'and' before '. as \$norm_path |' (breaks under jq-1.8.1)" >&2
-        FAIL_COUNT=$((FAIL_COUNT + 1))
-    fi
 }
 
-test_scope_normative_jq_compat_and_stderr
+test_scope_normative_compat
 
 echo ""
 echo "Test summary: $PASS_COUNT passed, $FAIL_COUNT failed."

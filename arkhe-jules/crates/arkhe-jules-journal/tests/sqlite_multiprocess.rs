@@ -1,7 +1,7 @@
 use arkhe_jules_core::ContentHash;
 use arkhe_jules_journal::{
-    AdmissionResult, JournalError, LeaseToken, ReconciliationCommitProof, ReviewPromotionProof,
-    SessionPromotionProof, SqliteJournal, Status,
+    AdmissionResult, EffectReversibility, JournalError, LeaseToken, PreSessionReclaimMode,
+    ReconciliationCommitProof, ReviewPromotionProof, SessionPromotionProof, SqliteJournal, Status,
 };
 use std::collections::HashMap;
 use std::process::Command;
@@ -30,7 +30,7 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
 
     let journal = SqliteJournal::open(&path).unwrap();
     assert_eq!(journal.journal_mode().unwrap().to_lowercase(), "wal");
-    assert_eq!(journal.schema_version().unwrap(), 6);
+    assert_eq!(journal.schema_version().unwrap(), 7);
 
     let op = ContentHash::hash(b"op-wal-1");
     let params = ContentHash::hash(b"params-wal-1");
@@ -62,7 +62,7 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
     // Re-open to verify durability and idempotent migrations.
     drop(journal);
     let reopened = SqliteJournal::open(&path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 6);
+    assert_eq!(reopened.schema_version().unwrap(), 7);
     let entry = reopened.get_entry(&op).unwrap().unwrap();
     assert_eq!(entry.status, Status::InFlight);
     assert_eq!(entry.lease_id.as_deref(), Some("lease-1"));
@@ -108,6 +108,7 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
         parameters_digest: params,
         policy_digest: policy,
         model_weights_hash: ContentHash::hash(b"weights-mp-1"),
+        workload_id: ContentHash::hash(b"workload-mp-1"),
         phase: arkhe_jules_core::GatePhase::Promotion,
         issued_at: arkhe_jules_core::Timestamp::from_secs(1_700_000_000),
         expires_at: arkhe_jules_core::Timestamp::from_secs(1_700_000_120),
@@ -441,7 +442,13 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
     let op_crash_admitted = ContentHash::hash(b"op-crash-admitted");
     let lease_crash_1 = LeaseToken::from_persisted("lease-crash-1").unwrap();
     let lease_recovered_2 = LeaseToken::from_persisted("lease-recovered-2").unwrap();
-    journal.admit_operation(op_crash_admitted, params).unwrap();
+    journal
+        .admit_operation_with_reversibility(
+            op_crash_admitted,
+            params,
+            EffectReversibility::ReversibleLocal,
+        )
+        .unwrap();
     let exp = 10_000;
     journal
         .acquire_lease(
@@ -459,7 +466,12 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
 
     // Not yet expired -> returns Ok(false) and stays Leased.
     assert!(!journal
-        .reclaim_expired_pre_session_lease(op_crash_admitted, exp - 1, true, "expired")
+        .reclaim_expired_pre_session_lease(
+            op_crash_admitted,
+            exp - 1,
+            PreSessionReclaimMode::RollbackToAdmitted,
+            "expired"
+        )
         .unwrap());
     assert_eq!(
         journal.get_status(&op_crash_admitted).unwrap(),
@@ -471,7 +483,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
         .reclaim_expired_pre_session_lease(
             op_crash_admitted,
             exp,
-            true,
+            PreSessionReclaimMode::RollbackToAdmitted,
             "pre-session lease expired"
         )
         .unwrap());
@@ -508,7 +520,12 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
         )
         .unwrap();
     assert!(journal
-        .reclaim_expired_pre_session_lease(op_crash_failed, exp2 + 1, false, "pre-session crash")
+        .reclaim_expired_pre_session_lease(
+            op_crash_failed,
+            exp2 + 1,
+            PreSessionReclaimMode::MarkFailed,
+            "pre-session crash"
+        )
         .unwrap());
     assert_eq!(
         journal.get_status(&op_crash_failed).unwrap(),

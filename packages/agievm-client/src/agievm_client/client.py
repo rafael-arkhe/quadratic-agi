@@ -208,6 +208,10 @@ class SignedActionRequestV2:
         tuple[int, int],
         bytes,
     ] = ((0, 0), ((0, 0), (0, 0)), (0, 0), (0, 0), b"")
+    action_scope: bytes = b"\x00" * 32
+    plan_id: bytes = b"\x00" * 32
+    step_index: int = 0
+    parent_receipt_hash: bytes = b"\x00" * 32
 
     def as_contract_tuple(self) -> tuple[object, ...]:
         return (
@@ -228,6 +232,10 @@ class SignedActionRequestV2:
             list(self.proof_public_inputs),
             self.tee_attestation,
             self.dual_factor,
+            self.action_scope,
+            self.plan_id,
+            self.step_index,
+            self.parent_receipt_hash,
         )
 
 
@@ -1336,6 +1344,10 @@ class ActionGateClient:
         action_type: ActionType = ActionType.CHAT,
         dapp_name: str = "",
         proof_scheme_id: bytes = b"\x00" * 32,
+        action_scope: bytes = b"\x00" * 32,
+        plan_id: bytes = b"\x00" * 32,
+        step_index: int = 0,
+        parent_receipt_hash: bytes = b"\x00" * 32,
     ) -> bytes:
         return compute_request_v2_message_hash(
             chain_id=self.chain_id,
@@ -1352,6 +1364,10 @@ class ActionGateClient:
             action_type=action_type,
             dapp_name=dapp_name,
             proof_scheme_id=proof_scheme_id,
+            action_scope=action_scope,
+            plan_id=plan_id,
+            step_index=step_index,
+            parent_receipt_hash=parent_receipt_hash,
         )
 
     def sign_request_v2(
@@ -1379,6 +1395,10 @@ class ActionGateClient:
             tuple[int, int],
             bytes,
         ] = ((0, 0), ((0, 0), (0, 0)), (0, 0), (0, 0), b""),
+        action_scope: bytes = b"\x00" * 32,
+        plan_id: bytes = b"\x00" * 32,
+        step_index: int = 0,
+        parent_receipt_hash: bytes = b"\x00" * 32,
     ) -> SignedActionRequestV2:
         """Assina uma requisição S1 versionada (`executeRequestV2`) impondo `low-s` e `v ∈ {27, 28}`."""
         message_hash = self.compute_request_v2_message_hash_local(
@@ -1392,6 +1412,10 @@ class ActionGateClient:
             action_type=action_type,
             dapp_name=dapp_name,
             proof_scheme_id=proof_scheme_id,
+            action_scope=action_scope,
+            plan_id=plan_id,
+            step_index=step_index,
+            parent_receipt_hash=parent_receipt_hash,
         )
         signature, pubkey = sign_message_hash(private_key, message_hash)
         return SignedActionRequestV2(
@@ -1413,6 +1437,10 @@ class ActionGateClient:
             proof_public_inputs=proof_public_inputs,
             tee_attestation=tee_attestation,
             dual_factor=dual_factor,
+            action_scope=action_scope,
+            plan_id=plan_id,
+            step_index=step_index,
+            parent_receipt_hash=parent_receipt_hash,
         )
 
     def encode_execute_request_v2(self, request: SignedActionRequestV2) -> str:

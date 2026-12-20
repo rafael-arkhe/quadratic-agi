@@ -39,6 +39,7 @@ FORBIDDEN_JUNO_CHAIN_IDS = frozenset({"juno-1"})
 EXPECTED_ABI_SCHEMA_VERSION = "agievm-abi-v1"
 UNI7_SOURCE_CHAIN_ID = keccak256_hex(PINNED_JUNO_CHAIN_ID.encode("utf-8"))
 UNI7_BRIDGE_DOMAIN_TAG = keccak256_hex(b"ARKHE_UNI7_MODEL_PROMOTION_BRIDGE_V1")
+REJECTED_NO_MANDATE = "REJECTED_NO_MANDATE"
 
 TRUST_FIXED_POINT_SCALE = 1_000_000
 SECONDS_PER_DAY = 86_400
@@ -107,6 +108,20 @@ class Uni7ScopeError(Uni7Error):
 
 class Uni7QueryError(Uni7Error):
     """Erro fail-closed ao consultar, validar ou codificar estado da Juno `uni-7` / AGIEVM."""
+
+
+class Uni7MandateError(Uni7Error):
+    """Erro fail-closed quando o mandato DAODAO + Agents DAO está ausente, inativo ou expirado."""
+
+    def __init__(
+        self,
+        message: str = "Mandato DAODAO + Agents DAO ausente, inativo ou expirado.",
+        *,
+        reason_code: str = REJECTED_NO_MANDATE,
+    ) -> None:
+        formatted = message if reason_code in message else f"{reason_code}: {message}"
+        super().__init__(formatted)
+        self.reason_code = reason_code
 
 
 @runtime_checkable
@@ -1022,6 +1037,29 @@ class Uni7PromotionPayload:
         _abi_word_bool(self.agents_dao_mandate_active, "agents_dao_mandate_active")
         _abi_word_bool(self.pin_version, "pin_version")
 
+    def validate_mandate(self, now_secs: int) -> None:
+        """Valida em modo fail-closed o mandato conjunto DAODAO + Agents DAO no instante `now_secs`."""
+        if isinstance(now_secs, bool) or not isinstance(now_secs, int) or now_secs < 0:
+            raise Uni7MandateError(
+                f"now_secs inválido para validação de mandato: {now_secs!r}.",
+                reason_code=REJECTED_NO_MANDATE,
+            )
+        if self.daodao_mandate_active is not True:
+            raise Uni7MandateError(
+                "Mandato DAODAO inativo (daodao_mandate_active=False).",
+                reason_code=REJECTED_NO_MANDATE,
+            )
+        if self.agents_dao_mandate_active is not True:
+            raise Uni7MandateError(
+                "Mandato Agents DAO inativo (agents_dao_mandate_active=False).",
+                reason_code=REJECTED_NO_MANDATE,
+            )
+        if self.mandate_expires_at <= now_secs:
+            raise Uni7MandateError(
+                f"Mandato expirado: mandate_expires_at={self.mandate_expires_at} <= now_secs={now_secs}.",
+                reason_code=REJECTED_NO_MANDATE,
+            )
+
     def compute_message_hash(self) -> str:
         """Calcula o digest canônico em paridade exata com `Uni7BridgeReceiver.computeMessageHash`."""
         encoded = b"".join(
@@ -1477,10 +1515,17 @@ class Uni7EvmAdapter:
             )
         return onchain_value
 
-    def encode_promotion_message_hash(self, payload: Uni7PromotionPayload) -> str:
-        """Codifica calldata `Uni7BridgeReceiver.computeMessageHash(PromotionPayload)`."""
+    def encode_promotion_message_hash(
+        self,
+        payload: Uni7PromotionPayload,
+        *,
+        now_secs: int | None = None,
+    ) -> str:
+        """Codifica calldata `Uni7BridgeReceiver.computeMessageHash(PromotionPayload)` após validar mandato."""
         if self.bridge_receiver_abi is None:
             raise Uni7QueryError("Uni7BridgeReceiverAbi não configurado no Uni7EvmAdapter.")
+        current_ts = int(time.time()) if now_secs is None else now_secs
+        payload.validate_mandate(current_ts)
         return self.bridge_receiver_abi.encode_compute_message_hash(payload)
 
     def encode_relay_promotion(
@@ -1489,10 +1534,14 @@ class Uni7EvmAdapter:
         signature: bytes | bytearray | str,
         pubkey: bytes | bytearray | str,
         signature_scheme: str | bytes,
+        *,
+        now_secs: int | None = None,
     ) -> str:
-        """Codifica calldata `Uni7BridgeReceiver.relayPromotion(PromotionPayload,bytes,bytes,bytes32)`."""
+        """Codifica calldata `Uni7BridgeReceiver.relayPromotion(PromotionPayload,bytes,bytes,bytes32)` após validar mandato."""
         if self.bridge_receiver_abi is None:
             raise Uni7QueryError("Uni7BridgeReceiverAbi não configurado no Uni7EvmAdapter.")
+        current_ts = int(time.time()) if now_secs is None else now_secs
+        payload.validate_mandate(current_ts)
         return self.bridge_receiver_abi.encode_relay_promotion(
             payload, signature, pubkey, signature_scheme
         )

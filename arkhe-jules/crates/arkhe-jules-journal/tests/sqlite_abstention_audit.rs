@@ -30,7 +30,7 @@ fn distinguishes_agent_calibrated_abstention_from_gate_veto() {
     cleanup_db(&path);
 
     let journal = SqliteJournal::open(&path).unwrap();
-    assert_eq!(journal.schema_version().unwrap(), 6);
+    assert_eq!(journal.schema_version().unwrap(), 7);
 
     let params_digest = ContentHash::hash(b"params-containment-audit");
     let op_abstained = ContentHash::hash(b"op-agent-calibrated-abstention");

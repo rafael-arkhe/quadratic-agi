@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -45,6 +46,21 @@ VERIFIER_SCRIPT = REPO_ROOT / "scripts" / "verify_proposal_receipt.py"
 def unit_double_rpc() -> str:
     with serve_local_anvil_double() as (_, rpc_url):
         yield rpc_url
+
+
+def test_schemas_reexports_canonical_keccak256_from_receipt_kernel() -> None:
+    """Valida contrato público `__all__` e re-exportação canônica de `keccak256`/`keccak256_hex`."""
+    from agi_core import receipt_kernel
+    from agi_core.copilot import schemas
+
+    assert "keccak256" in schemas.__all__
+    assert "keccak256_hex" in schemas.__all__
+    for symbol in schemas.__all__:
+        assert hasattr(schemas, symbol), f"Símbolo ausente em schemas.__all__: {symbol}"
+
+    assert schemas.keccak256 is receipt_kernel.keccak256
+    assert schemas.keccak256_hex is receipt_kernel.keccak256_hex
+    assert schemas.keccak256(b"") == bytes.fromhex(schemas.keccak256_hex(b"")[2:])
 
 
 def test_unit_abi_loader_verifies_agi_n1_v1_manifest() -> None:
@@ -469,3 +485,66 @@ def test_unit_isolated_verifier_validates_19_field_receipt_and_rejects_tampering
     )
     assert isolation_probe.returncode == 2
     assert "agi_core.copilot" in isolation_probe.stderr
+
+
+def test_unit_copilot_imports_cleanly_and_selector_parity_with_receipt_kernel() -> None:
+    """Garante importação limpa de `agi_core.copilot` e paridade de seletores via `receipt_kernel`."""
+    import agi_core.copilot.propose as copilot_propose
+    import agi_core.copilot.schemas as copilot_schemas
+    import agi_core.receipt_kernel as receipt_kernel
+
+    assert "keccak256" in receipt_kernel.__all__
+    assert "keccak256_hex" in receipt_kernel.__all__
+    assert not hasattr(copilot_schemas, "keccak256")
+    assert copilot_propose.keccak256 is receipt_kernel.keccak256
+
+    agi_core_src = str(REPO_ROOT / "packages" / "agi-core" / "src")
+    env = dict(os.environ)
+    existing_pypath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{agi_core_src}{os.pathsep}{existing_pypath}" if existing_pypath else agi_core_src
+    )
+    import_probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import agi_core.copilot as copilot, "
+                "agi_core.copilot.propose as propose, "
+                "agi_core.copilot.schemas as schemas, "
+                "agi_core.receipt_kernel as kernel; "
+                "assert not hasattr(schemas, 'keccak256'); "
+                "assert propose.keccak256 is kernel.keccak256; "
+                "assert hasattr(copilot, 'ActionGateCopilotClient')"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert import_probe.returncode == 0, (
+        f"Importação limpa de agi_core.copilot falhou: "
+        f"stdout={import_probe.stdout}\nstderr={import_probe.stderr}"
+    )
+
+    bundle = load_action_gate_abi()
+    assert (
+        bundle["event_topics"]["AgiN1ReceiptSealed"] == receipt_kernel.AGI_N1_RECEIPT_SEALED_TOPIC0
+    )
+    for fn_name in ("computeSigningDigest", "evaluateProposalWithCompliance"):
+        entry = next(
+            item
+            for item in bundle["abi"]
+            if item.get("type") == "function" and item.get("name") == fn_name
+        )
+        sig = copilot_propose._abi_entry_signature(entry)
+        expected_selector = receipt_kernel.keccak256(sig.encode("utf-8"))[:4]
+        assert len(expected_selector) == 4
+        assert bundle["selectors"][fn_name] == expected_selector
+
+    model_id_sig = b"computeModelId(string,string)"
+    assert (
+        receipt_kernel.keccak256(model_id_sig).hex()
+        == receipt_kernel.keccak256_hex(model_id_sig)[2:]
+    )

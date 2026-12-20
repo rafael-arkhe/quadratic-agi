@@ -1139,3 +1139,143 @@ def test_juno_skill_mcp_verifies_skills_concurrently() -> None:
         with HttpEvmRpcTransport("https://rpc.example.invalid/err", client=mock_http) as rpc_err:
             with pytest.raises(JunoSkillMcpError, match="Falha em `eth_call`"):
                 rpc_err.eth_call(REGISTRY_ADDR, "0x1234")
+
+
+def test_uni7_effective_trust_monotonic_decay_never_increases_trust() -> None:
+    """Garante monotonicidade estrita não crescente: `effective_trust(d+1) <= effective_trust(d) <= trust_score`."""
+    trust_scores = (0, 1, 250_000, 750_000, 900_000, 1_000_000)
+    lambdas_per_day = (0, 1_000, 50_000, 250_000, 1_000_000)
+
+    for trust_score in trust_scores:
+        for lambda_per_day in lambdas_per_day:
+            prev = compute_effective_trust_fp(trust_score, lambda_per_day, 0)
+            assert prev == trust_score
+            for day in range(1, 61):
+                curr = compute_effective_trust_fp(trust_score, lambda_per_day, day)
+                assert 0 <= curr <= prev <= trust_score
+                prev = curr
+            if trust_score > 0 and lambda_per_day > 0:
+                assert prev < trust_score
+            saturated = compute_effective_trust_fp(trust_score, lambda_per_day, 100_000)
+            assert 0 <= saturated <= prev <= trust_score
+
+    base_ts = 1_700_000_000
+    record = pkg.Uni7AgentTrustRecord(
+        agent_id="agent-decay-check",
+        active=True,
+        revoked=False,
+        trust_score=900_000,
+        last_updated_at=base_ts,
+        evidence_digest="0x" + ("ab" * 32),
+        tau_label="CONFIRMADO",
+        provenance="hardware_attested",
+    )
+    # Timestamp anterior à última atualização nunca pode elevar confiança acima de trust_score.
+    assert record.effective_trust(lambda_per_day=50_000, now_secs=base_ts - 86_400) == 900_000
+    prev_record_trust = record.effective_trust(lambda_per_day=50_000, now_secs=base_ts)
+    assert prev_record_trust == 900_000
+    for day in range(1, 31):
+        curr_record_trust = record.effective_trust(
+            lambda_per_day=50_000,
+            now_secs=base_ts + (day * uni7_client_mod.SECONDS_PER_DAY),
+        )
+        assert 0 <= curr_record_trust <= prev_record_trust <= record.trust_score
+        prev_record_trust = curr_record_trust
+    assert prev_record_trust < record.trust_score
+
+
+def test_uni7_promotion_rejects_missing_or_expired_daodao_mandate(tmp_path: Path) -> None:
+    """Exige falha fechada (`REJECTED_NO_MANDATE`) quando o mandato DAODAO + Agents DAO está ausente ou expirado."""
+    now_secs = 1_800_000_000
+    adapter = Uni7EvmAdapter.from_abi_paths(
+        action_gate_abi_path=ACTION_GATE_ABI_PATH,
+        bridge_receiver_abi_path=_resolve_uni7_bridge_abi_path(tmp_path),
+    )
+    assert adapter.bridge_receiver_abi is not None
+
+    def _build_payload(
+        *,
+        daodao_active: bool = True,
+        agents_dao_active: bool = True,
+        expires_at: int = now_secs + 3_600,
+    ) -> Uni7PromotionPayload:
+        return Uni7PromotionPayload(
+            source_contract_hash="0x" + ("ab" * 32),
+            target_chain_id=31337,
+            target_bridge_receiver=BRIDGE_RECEIVER_ADDR,
+            bridge_nonce=7,
+            proposal_id="0x" + ("cd" * 32),
+            model_name="arkhe-core",
+            model_version="2.0.0",
+            new_model_address=MODEL_ADDR,
+            model_hash_before="0x" + ("01" * 32),
+            model_hash_after="0x" + ("02" * 32),
+            proof_hash="0x" + ("03" * 32),
+            mandate_expires_at=expires_at,
+            daodao_mandate_active=daodao_active,
+            agents_dao_mandate_active=agents_dao_active,
+            pin_version=True,
+            source_chain_id=UNI7_SOURCE_CHAIN_ID,
+        )
+
+    sig = b"\x11" * 64
+    pk = b"\x02" + (b"\x22" * 32)
+    scheme = "0x" + ("ee" * 32)
+
+    # Mandato conjunto válido e não expirado deve passar tanto na validação direta quanto no adaptador.
+    valid_payload = _build_payload()
+    valid_payload.validate_mandate(now_secs)
+    hash_calldata = adapter.encode_promotion_message_hash(valid_payload, now_secs=now_secs)
+    assert hash_calldata.startswith(adapter.bridge_receiver_abi.compute_message_hash_selector)
+    relay_calldata = adapter.encode_relay_promotion(
+        valid_payload,
+        signature=sig,
+        pubkey=pk,
+        signature_scheme=scheme,
+        now_secs=now_secs,
+    )
+    assert relay_calldata.startswith(adapter.bridge_receiver_abi.relay_promotion_selector)
+
+    # Todos os cenários de mandato ausente, inativo ou expirado devem falhar fechado com REJECTED_NO_MANDATE.
+    invalid_cases = [
+        _build_payload(daodao_active=False, agents_dao_active=True, expires_at=now_secs + 3_600),
+        _build_payload(daodao_active=True, agents_dao_active=False, expires_at=now_secs + 3_600),
+        _build_payload(daodao_active=False, agents_dao_active=False, expires_at=now_secs + 3_600),
+        _build_payload(daodao_active=True, agents_dao_active=True, expires_at=now_secs),
+        _build_payload(daodao_active=True, agents_dao_active=True, expires_at=now_secs - 1),
+    ]
+    for bad_payload in invalid_cases:
+        with pytest.raises(uni7_client_mod.Uni7MandateError, match="REJECTED_NO_MANDATE") as exc:
+            bad_payload.validate_mandate(now_secs)
+        assert exc.value.reason_code == "REJECTED_NO_MANDATE"
+
+        with pytest.raises(uni7_client_mod.Uni7MandateError, match="REJECTED_NO_MANDATE") as exc_h:
+            adapter.encode_promotion_message_hash(bad_payload, now_secs=now_secs)
+        assert exc_h.value.reason_code == "REJECTED_NO_MANDATE"
+
+        with pytest.raises(uni7_client_mod.Uni7MandateError, match="REJECTED_NO_MANDATE") as exc_r:
+            adapter.encode_relay_promotion(
+                bad_payload,
+                signature=sig,
+                pubkey=pk,
+                signature_scheme=scheme,
+                now_secs=now_secs,
+            )
+        assert exc_r.value.reason_code == "REJECTED_NO_MANDATE"
+
+    # Sem now_secs explícito, o adaptador ainda valida contra o relógio atual (mandato passado falha fechado).
+    past_payload = _build_payload(expires_at=1_000_000)
+    with pytest.raises(uni7_client_mod.Uni7MandateError, match="REJECTED_NO_MANDATE") as exc_now:
+        adapter.encode_relay_promotion(
+            past_payload,
+            signature=sig,
+            pubkey=pk,
+            signature_scheme=scheme,
+        )
+    assert exc_now.value.reason_code == "REJECTED_NO_MANDATE"
+
+    # now_secs inválido (negativo ou booleano) também falha fechado com REJECTED_NO_MANDATE.
+    for bad_now in (-1, True):
+        with pytest.raises(uni7_client_mod.Uni7MandateError, match="REJECTED_NO_MANDATE") as exc_ts:
+            valid_payload.validate_mandate(bad_now)  # type: ignore[arg-type]
+        assert exc_ts.value.reason_code == "REJECTED_NO_MANDATE"

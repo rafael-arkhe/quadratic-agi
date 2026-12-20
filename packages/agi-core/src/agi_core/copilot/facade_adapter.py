@@ -26,8 +26,15 @@ from agi_core.copilot.schemas import (
     OnChainReceipt,
     SafetyDecision,
     decode_reason_label,
+)
+from agi_core.receipt_kernel import (
+    abi_encode_string,
+    encode_bool,
+    encode_bytes,
+    encode_bytes32,
+    encode_bytes32_array,
+    encode_uint256,
     keccak256_hex,
-    normalize_bytes32,
 )
 
 ADAPTER_DEPRECATION_STAGE = "agi-n1-facade-compat-v1"
@@ -86,35 +93,6 @@ class FacadeComplianceContext:
     lgpd_anonymization_opinion: bool
 
 
-def _pad32(data: bytes) -> bytes:
-    rem = len(data) % 32
-    return data if rem == 0 else data + (b"\x00" * (32 - rem))
-
-
-def _enc_uint(value: int) -> bytes:
-    return int(value).to_bytes(32, "big")
-
-
-def _enc_bool(value: bool) -> bytes:
-    return _enc_uint(1 if value else 0)
-
-
-def _enc_bytes32(hex_value: str) -> bytes:
-    return bytes.fromhex(normalize_bytes32(hex_value)[2:])
-
-
-def _enc_bytes(data: bytes) -> bytes:
-    return _enc_uint(len(data)) + _pad32(data)
-
-
-def _enc_string(text: str) -> bytes:
-    return _enc_bytes(text.encode("utf-8"))
-
-
-def _enc_bytes32_array(values: tuple[str, ...]) -> bytes:
-    return _enc_uint(len(values)) + b"".join(_enc_bytes32(v) for v in values)
-
-
 def _encode_abi_tuple(fields: list[tuple[bool, bytes]]) -> bytes:
     """Codifica tupla ABI Solidity suportando campos estáticos de 1 ou mais palavras (structs estáticas)."""
     head_size = sum(32 if is_dynamic else len(encoded) for is_dynamic, encoded in fields)
@@ -123,7 +101,7 @@ def _encode_abi_tuple(fields: list[tuple[bool, bytes]]) -> bytes:
     tail_offset = head_size
     for is_dynamic, encoded in fields:
         if is_dynamic:
-            head_parts.append(_enc_uint(tail_offset))
+            head_parts.append(encode_uint256(tail_offset))
             tail_parts.append(encoded)
             tail_offset += len(encoded)
         else:
@@ -167,8 +145,8 @@ def compute_signer_key(signature_scheme: str, pubkey_bytes: bytes) -> str:
     return keccak256_hex(
         _encode_abi_tuple(
             [
-                (False, _enc_bytes32(signature_scheme)),
-                (True, _enc_bytes(pubkey_bytes)),
+                (False, encode_bytes32(signature_scheme)),
+                (True, encode_bytes(pubkey_bytes)),
             ]
         )
     )
@@ -179,8 +157,8 @@ def compute_model_id(model_name: str, model_version: str) -> str:
     return keccak256_hex(
         _encode_abi_tuple(
             [
-                (True, _enc_string(model_name)),
-                (True, _enc_string(model_version)),
+                (True, abi_encode_string(model_name)),
+                (True, abi_encode_string(model_version)),
             ]
         )
     )
@@ -215,10 +193,10 @@ def translate_n1_proposal_to_facade(
     proposal_hash = proposal.proposal_hash or keccak256_hex(
         _encode_abi_tuple(
             [
-                (False, _enc_bytes32(proposal.context_hash)),
-                (False, _enc_bytes32(keccak256_hex(proposal.payload))),
-                (False, _enc_bytes32(proposal.action_type_hash)),
-                (True, _enc_string(proposal.proposal_id)),
+                (False, encode_bytes32(proposal.context_hash)),
+                (False, encode_bytes32(keccak256_hex(proposal.payload))),
+                (False, encode_bytes32(proposal.action_type_hash)),
+                (True, abi_encode_string(proposal.proposal_id)),
             ]
         )
     )
@@ -227,20 +205,20 @@ def translate_n1_proposal_to_facade(
     pii_commitment = keccak256_hex(
         _encode_abi_tuple(
             [
-                (True, _enc_string("AGI_N1_SANITIZED_PII_COMMITMENT")),
-                (False, _enc_bytes32(proposal.context_hash)),
-                (False, _enc_bool(proposal.pii_exposed)),
-                (False, _enc_bytes32(proposal.consent_scope)),
+                (True, abi_encode_string("AGI_N1_SANITIZED_PII_COMMITMENT")),
+                (False, encode_bytes32(proposal.context_hash)),
+                (False, encode_bool(proposal.pii_exposed)),
+                (False, encode_bytes32(proposal.consent_scope)),
             ]
         )
     )
     regulatory_trail_hash = keccak256_hex(
         _encode_abi_tuple(
             [
-                (False, _enc_bytes32(DEFAULT_DECREE_13135_POLICY_DOMAIN)),
-                (False, _enc_bytes32(policy_id)),
-                (True, _enc_string(policy_version)),
-                (False, _enc_bytes32(proposal.consent_scope)),
+                (False, encode_bytes32(DEFAULT_DECREE_13135_POLICY_DOMAIN)),
+                (False, encode_bytes32(policy_id)),
+                (True, abi_encode_string(policy_version)),
+                (False, encode_bytes32(proposal.consent_scope)),
             ]
         )
     )
@@ -277,20 +255,20 @@ def _encode_proposal_struct(proposal: _ProposalPayload) -> bytes:
     """Codifica a struct `AgiN1GateFacade.Proposal` (14 campos) em ABI Solidity."""
     return _encode_abi_tuple(
         [
-            (False, _enc_bytes32(proposal.proposal_hash)),
-            (False, _enc_bytes32(proposal.model_id)),
-            (True, _enc_string(proposal.model_name)),
-            (True, _enc_string(proposal.model_version)),
-            (False, _enc_bytes32(proposal.context_hash)),
-            (True, _enc_bytes(proposal.payload)),
-            (False, _enc_bytes32(proposal.action_type)),
-            (False, _enc_uint(proposal.risk_score)),
-            (False, _enc_bool(proposal.is_write_action)),
-            (True, _enc_bytes32_array(proposal.evidence_refs)),
-            (False, _enc_uint(proposal.evidence_coverage)),
-            (True, _enc_bytes(proposal.pubkey)),
-            (False, _enc_bytes32(proposal.signature_scheme)),
-            (False, _enc_uint(proposal.nonce)),
+            (False, encode_bytes32(proposal.proposal_hash)),
+            (False, encode_bytes32(proposal.model_id)),
+            (True, abi_encode_string(proposal.model_name)),
+            (True, abi_encode_string(proposal.model_version)),
+            (False, encode_bytes32(proposal.context_hash)),
+            (True, encode_bytes(proposal.payload)),
+            (False, encode_bytes32(proposal.action_type)),
+            (False, encode_uint256(proposal.risk_score)),
+            (False, encode_bool(proposal.is_write_action)),
+            (True, encode_bytes32_array(proposal.evidence_refs)),
+            (False, encode_uint256(proposal.evidence_coverage)),
+            (True, encode_bytes(proposal.pubkey)),
+            (False, encode_bytes32(proposal.signature_scheme)),
+            (False, encode_uint256(proposal.nonce)),
         ]
     )
 
@@ -299,13 +277,13 @@ def _encode_compliance_struct(compliance: FacadeComplianceContext) -> bytes:
     """Codifica a struct estática `AgiN1GateFacade.ComplianceContext` (7 campos, 224 bytes)."""
     return _encode_abi_tuple(
         [
-            (False, _enc_bytes32(compliance.consent_scope)),
-            (False, _enc_bytes32(compliance.pii_commitment)),
-            (False, _enc_bytes32(compliance.regulatory_trail_hash)),
-            (False, _enc_bool(compliance.pii_exposed)),
-            (False, _enc_bool(compliance.pii_sanitized)),
-            (False, _enc_bool(compliance.decree13135_human_oversight)),
-            (False, _enc_bool(compliance.lgpd_anonymization_opinion)),
+            (False, encode_bytes32(compliance.consent_scope)),
+            (False, encode_bytes32(compliance.pii_commitment)),
+            (False, encode_bytes32(compliance.regulatory_trail_hash)),
+            (False, encode_bool(compliance.pii_exposed)),
+            (False, encode_bool(compliance.pii_sanitized)),
+            (False, encode_bool(compliance.decree13135_human_oversight)),
+            (False, encode_bool(compliance.lgpd_anonymization_opinion)),
         ]
     )
 
@@ -332,7 +310,7 @@ def encode_facade_evaluate_proposal_calldata(
     body = _encode_abi_tuple(
         [
             (True, _encode_proposal_struct(proposal)),
-            (True, _enc_bytes(signature)),
+            (True, encode_bytes(signature)),
         ]
     )
     return "0x" + (selector + body).hex()
@@ -349,7 +327,7 @@ def encode_facade_evaluate_with_compliance_calldata(
         [
             (True, _encode_proposal_struct(proposal)),
             (False, _encode_compliance_struct(compliance)),
-            (True, _enc_bytes(signature)),
+            (True, encode_bytes(signature)),
         ]
     )
     return "0x" + (selector + body).hex()

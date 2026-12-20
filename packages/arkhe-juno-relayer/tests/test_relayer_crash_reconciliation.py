@@ -1,0 +1,391 @@
+"""Testes consumidores de persistência, crash-recovery e reconciliação do ledger de efeitos."""
+
+from __future__ import annotations
+
+import base64
+import json
+import sqlite3
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+from arkhe_juno_relayer import (
+    REJECTED_DUPLICATE_RECEIPT,
+    REJECTED_RPC_UNAVAILABLE,
+    ZERO_BYTES32_HEX,
+    AnchorEffectState,
+    AnchorRelayer,
+    AnchorRelayerConfig,
+    EffectLedger,
+    EvmReceiptEvent,
+    SqliteEffectLedger,
+    canonical_receipt_digest,
+    compute_idempotency_key,
+    compute_mmr_root,
+    is_low_s,
+    sign_receipt_low_s,
+)
+
+CANONICAL_MANIFEST_V1: dict[str, Any] = {
+    "schema_version": "1.0.0",
+    "contract": "contracts/cosmwasm/receipt-anchor",
+    "target_network": {
+        "testnet_chain_id": "uni-7",
+        "mainnet_chain_id": "juno-1",
+        "feepay_wallet_limit": 100,
+    },
+    "transport_mode": "direct_relayer_with_staged_axelar_gmp",
+    "axelar_gmp_profile": {
+        "status": "inactive_until_governance_activation",
+        "validator_set_size": 50,
+        "voting_mechanism": "quadratic_voting",
+        "threshold": {"numerator": 2, "denominator": 3},
+    },
+}
+
+
+class SimulatedProcessCrashError(RuntimeError):
+    """Exceção simulando término abrupto do processo do relayer após broadcast."""
+
+
+class FaultInjectableJunoTransport:
+    """Simulador de transporte Juno com injeção de falhas pós-broadcast e contadores de chamadas."""
+
+    def __init__(self) -> None:
+        self.anchored_hashes: list[str] = []
+        self.receipts: dict[str, dict[str, Any]] = {}
+        self.sequence: int = 0
+        self.mmr_root: str = ZERO_BYTES32_HEX
+        self.submit_calls: int = 0
+        self.query_receipt_calls: int = 0
+        self.crash_on_query_anchor_state: bool = False
+        self.timeout_after_anchoring: bool = False
+        self.timeout_before_anchoring: bool = False
+        self.fail_query_receipt: bool = False
+
+    def _anchor(self, receipt_hash: str, sig_bytes: bytes) -> None:
+        if not is_low_s(sig_bytes):
+            raise RuntimeError("REJECTED_HIGH_S_SIGNATURE")
+        if receipt_hash in self.receipts:
+            raise RuntimeError(f"{REJECTED_DUPLICATE_RECEIPT}: {receipt_hash}")
+        self.sequence += 1
+        self.anchored_hashes.append(receipt_hash)
+        self.mmr_root = compute_mmr_root(self.anchored_hashes)
+        self.receipts[receipt_hash] = {
+            "receipt_hash": receipt_hash,
+            "sequence": self.sequence,
+            "mmr_root": self.mmr_root,
+        }
+
+    def submit_anchor_receipt(
+        self,
+        *,
+        contract_address: str,
+        sender_address: str,
+        execute_msg: Mapping[str, Any],
+        fee: str,
+    ) -> Mapping[str, Any]:
+        _ = (contract_address, sender_address, fee)
+        self.submit_calls += 1
+        if self.timeout_before_anchoring:
+            raise TimeoutError("broadcast timeout antes da inclusão em bloco")
+        body = execute_msg["anchor_receipt"]
+        self._anchor(body["receipt_hash"], base64.b64decode(body["signature"]))
+        if self.timeout_after_anchoring:
+            raise TimeoutError("broadcast timeout após inclusão em bloco")
+        return {"tx_hash": f"DIRECT_TX_{self.sequence}"}
+
+    def submit_axelar_gmp(
+        self,
+        *,
+        contract_address: str,
+        sender_address: str,
+        execute_msg: Mapping[str, Any],
+        fee: str,
+    ) -> Mapping[str, Any]:
+        _ = (contract_address, sender_address, fee)
+        self.submit_calls += 1
+        if self.timeout_before_anchoring:
+            raise TimeoutError("broadcast timeout antes da inclusão em bloco")
+        gmp = execute_msg["execute_axelar_gmp"]
+        payload = json.loads(base64.b64decode(gmp["payload"]).decode("utf-8"))
+        self._anchor(payload["receipt_hash"], base64.b64decode(payload["signature"]))
+        if self.timeout_after_anchoring:
+            raise TimeoutError("broadcast timeout após inclusão em bloco")
+        return {"tx_hash": f"GMP_TX_{self.sequence}"}
+
+    def query_anchor_state(self, *, contract_address: str) -> Mapping[str, Any]:
+        _ = contract_address
+        if self.crash_on_query_anchor_state:
+            raise SimulatedProcessCrashError("crash simulado entre BROADCASTED e CONFIRMED")
+        return {"sequence": self.sequence, "mmr_root": self.mmr_root}
+
+    def query_receipt(self, *, contract_address: str, receipt_hash: str) -> Mapping[str, Any]:
+        _ = contract_address
+        self.query_receipt_calls += 1
+        if self.fail_query_receipt:
+            raise ConnectionError("juno lcd indisponível durante reconciliação")
+        return {"receipt": self.receipts.get(receipt_hash)}
+
+
+def _sample_event(seq: int = 1) -> EvmReceiptEvent:
+    r_hash = f"0x{seq:064x}"
+    return EvmReceiptEvent(
+        source_chain="arbitrum",
+        source_address="0x1234567890abcdef1234567890abcdef12345678",
+        receipt_hash=r_hash,
+        parent_hash=ZERO_BYTES32_HEX,
+        model_id=ZERO_BYTES32_HEX,
+        chat_seed=ZERO_BYTES32_HEX,
+        evm_sequence=seq,
+        evm_mmr_root=r_hash,
+        block_number=seq,
+        tx_hash=r_hash,
+        timestamp=1_765_000_000 + seq,
+    )
+
+
+def _make_config(db_path: Path) -> AnchorRelayerConfig:
+    return AnchorRelayerConfig(
+        juno_contract_address="juno1receiptanchorcontract",
+        relayer_address="juno1relayer",
+        trust_declaration=CANONICAL_MANIFEST_V1,
+        juno_chain_id="uni-7",
+        transport_mode="direct",
+        ledger_path=db_path,
+    )
+
+
+def test_crash_after_broadcast_enters_reconciliation_and_blocks_duplicate_anchor(
+    tmp_path: Path,
+) -> None:
+    """Crash após broadcast persiste BROADCASTED, promove a RECONCILIATION_REQUIRED e bloqueia duplicata."""
+    db_path = tmp_path / "relayer_effects.db"
+    transport = FaultInjectableJunoTransport()
+    transport.crash_on_query_anchor_state = True
+
+    event = _sample_event(seq=101)
+    pub_hex, low_sig = sign_receipt_low_s(
+        7, event.source_chain, event.receipt_hash, event.timestamp
+    )
+
+    # 1. Processo inicial faz broadcast com sucesso on-chain e sofre crash antes de CONFIRMED.
+    ledger_before = SqliteEffectLedger(db_path)
+    assert isinstance(ledger_before, EffectLedger)
+    relayer_before = AnchorRelayer(
+        config=_make_config(db_path),
+        transport=transport,
+        ledger=ledger_before,
+    )
+    with pytest.raises(SimulatedProcessCrashError):
+        relayer_before.relay_event(
+            event=event,
+            emitter_pubkey_hex=pub_hex,
+            signature=low_sig,
+        )
+
+    assert transport.submit_calls == 1
+    assert event.receipt_hash in transport.receipts
+
+    # Verifica durabilidade em disco com WAL habilitado e estado BROADCASTED antes do reinício.
+    idem_key = relayer_before.compute_event_idempotency_key(event)
+    persisted_before_restart = ledger_before.get(idem_key)
+    assert persisted_before_restart is not None
+    assert persisted_before_restart.state == AnchorEffectState.BROADCASTED
+    assert persisted_before_restart.tx_hash == "DIRECT_TX_1"
+    ledger_before.close()
+
+    with sqlite3.connect(db_path) as raw_conn:
+        journal_mode = raw_conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        assert str(journal_mode).lower() == "wal"
+
+    # 2. Reinício do relayer sobre o mesmo SQLite promove o efeito incompleto a RECONCILIATION_REQUIRED.
+    transport.crash_on_query_anchor_state = False
+    ledger_after = SqliteEffectLedger(db_path)
+    relayer_after = AnchorRelayer(
+        config=_make_config(db_path),
+        transport=transport,
+        ledger=ledger_after,
+    )
+
+    pending = ledger_after.list_pending_reconciliation()
+    assert len(pending) == 1
+    assert pending[0].idempotency_key == idem_key
+    assert pending[0].state == AnchorEffectState.RECONCILIATION_REQUIRED
+    assert pending[0].tx_hash == "DIRECT_TX_1"
+
+    # 3. Reprocessar o mesmo evento consulta ReceiptAnchor on-chain e bloqueia submissão duplicada.
+    res = relayer_after.relay_event(
+        event=event,
+        emitter_pubkey_hex=pub_hex,
+        signature=low_sig,
+    )
+    assert res.status == "ANCHORED"
+    assert res.juno_tx_hash == "DIRECT_TX_1"
+    assert res.juno_sequence == 1
+    assert res.juno_mmr_root == transport.mmr_root
+    assert transport.query_receipt_calls == 1
+    assert transport.submit_calls == 1  # Nenhuma submissão duplicada!
+
+    confirmed = ledger_after.get(idem_key)
+    assert confirmed is not None
+    assert confirmed.state == AnchorEffectState.CONFIRMED
+    assert ledger_after.list_pending_reconciliation() == []
+
+    # 4. Uma terceira tentativa também é bloqueada diretamente pelo estado CONFIRMED no ledger.
+    res_again = relayer_after.relay_event(
+        event=event,
+        emitter_pubkey_hex=pub_hex,
+        signature=low_sig,
+    )
+    assert res_again.status == "ANCHORED"
+    assert transport.submit_calls == 1
+    ledger_after.close()
+
+
+def test_broadcast_timeout_when_tx_landed_on_chain_reconciles_without_duplicate(
+    tmp_path: Path,
+) -> None:
+    """Timeout de broadcast após inclusão on-chain entra em RECONCILIATION_REQUIRED e evita duplicata."""
+    db_path = tmp_path / "timeout_landed.db"
+    transport = FaultInjectableJunoTransport()
+    transport.timeout_after_anchoring = True
+
+    event = _sample_event(seq=202)
+    pub_hex, low_sig = sign_receipt_low_s(
+        7, event.source_chain, event.receipt_hash, event.timestamp
+    )
+
+    with SqliteEffectLedger(db_path) as ledger:
+        relayer = AnchorRelayer(
+            config=_make_config(db_path),
+            transport=transport,
+            ledger=ledger,
+        )
+        res_timeout = relayer.relay_event(
+            event=event,
+            emitter_pubkey_hex=pub_hex,
+            signature=low_sig,
+        )
+        assert res_timeout.status == "REJECTED"
+        assert res_timeout.reason_code == REJECTED_RPC_UNAVAILABLE
+        assert transport.submit_calls == 1
+        assert len(ledger.list_pending_reconciliation()) == 1
+
+        transport.timeout_after_anchoring = False
+        reconciled = relayer.reconcile_pending()
+        assert len(reconciled) == 1
+        assert reconciled[0].state == AnchorEffectState.CONFIRMED
+        assert transport.query_receipt_calls == 1
+        assert transport.submit_calls == 1
+        assert ledger.list_pending_reconciliation() == []
+
+
+def test_broadcast_timeout_when_absent_on_chain_allows_safe_resubmission(
+    tmp_path: Path,
+) -> None:
+    """Timeout antes da inclusão on-chain verifica ausência via GetReceipt e permite reenvio único."""
+    db_path = tmp_path / "timeout_absent.db"
+    transport = FaultInjectableJunoTransport()
+    transport.timeout_before_anchoring = True
+
+    event = _sample_event(seq=303)
+    pub_hex, low_sig = sign_receipt_low_s(
+        7, event.source_chain, event.receipt_hash, event.timestamp
+    )
+
+    with SqliteEffectLedger(db_path) as ledger:
+        relayer = AnchorRelayer(
+            config=_make_config(db_path),
+            transport=transport,
+            ledger=ledger,
+        )
+        res_timeout = relayer.relay_event(
+            event=event,
+            emitter_pubkey_hex=pub_hex,
+            signature=low_sig,
+        )
+        assert res_timeout.status == "REJECTED"
+        assert res_timeout.reason_code == REJECTED_RPC_UNAVAILABLE
+        assert transport.submit_calls == 1
+        assert len(ledger.list_pending_reconciliation()) == 1
+
+        # Rede recupera: reconciliação confirma ausência on-chain e conclui ancoragem.
+        transport.timeout_before_anchoring = False
+        res_retry = relayer.relay_event(
+            event=event,
+            emitter_pubkey_hex=pub_hex,
+            signature=low_sig,
+        )
+        assert res_retry.status == "ANCHORED"
+        assert transport.query_receipt_calls == 1
+        assert transport.submit_calls == 2
+        assert ledger.list_pending_reconciliation() == []
+
+
+def test_reconciliation_rpc_failure_fails_closed_without_resubmitting(
+    tmp_path: Path,
+) -> None:
+    """Falha ao consultar ReceiptAnchor durante reconciliação falha fechado sem reenviar."""
+    db_path = tmp_path / "reconcile_rpc_fail.db"
+    transport = FaultInjectableJunoTransport()
+    transport.timeout_before_anchoring = True
+
+    event = _sample_event(seq=404)
+    pub_hex, low_sig = sign_receipt_low_s(
+        7, event.source_chain, event.receipt_hash, event.timestamp
+    )
+
+    with SqliteEffectLedger(db_path) as ledger:
+        relayer = AnchorRelayer(
+            config=_make_config(db_path),
+            transport=transport,
+            ledger=ledger,
+        )
+        relayer.relay_event(event=event, emitter_pubkey_hex=pub_hex, signature=low_sig)
+        assert transport.submit_calls == 1
+
+        transport.timeout_before_anchoring = False
+        transport.fail_query_receipt = True
+        res = relayer.relay_event(event=event, emitter_pubkey_hex=pub_hex, signature=low_sig)
+        assert res.status == "REJECTED"
+        assert res.reason_code == REJECTED_RPC_UNAVAILABLE
+        assert transport.query_receipt_calls == 1
+        assert transport.submit_calls == 1  # Não reenviou sem confirmar estado on-chain!
+        assert len(ledger.list_pending_reconciliation()) == 1
+
+
+def test_idempotency_key_and_removal_of_volatile_memory_tracking(tmp_path: Path) -> None:
+    """Verifica derivação determinística da chave e remoção de pending_queue/tracked_receipts."""
+    event = _sample_event(seq=505)
+    digest = canonical_receipt_digest(event.source_chain, event.receipt_hash, event.timestamp)
+    k1 = compute_idempotency_key(
+        receipt_digest=digest,
+        chain_id="uni-7",
+        contract_addr="juno1contractA",
+    )
+    k2 = compute_idempotency_key(
+        receipt_digest=digest,
+        chain_id="juno-1",
+        contract_addr="juno1contractA",
+    )
+    k3 = compute_idempotency_key(
+        receipt_digest=digest,
+        chain_id="uni-7",
+        contract_addr="juno1contractB",
+    )
+    assert len(k1) == 64
+    assert k1 != k2
+    assert k1 != k3
+    assert k2 != k3
+
+    db_path = tmp_path / "volatile_removed.db"
+    with SqliteEffectLedger(db_path) as ledger:
+        relayer = AnchorRelayer(
+            config=_make_config(db_path),
+            transport=FaultInjectableJunoTransport(),
+            ledger=ledger,
+        )
+        assert not hasattr(relayer, "pending_queue")
+        assert not hasattr(relayer, "tracked_receipts")
