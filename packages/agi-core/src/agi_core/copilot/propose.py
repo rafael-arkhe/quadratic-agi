@@ -16,7 +16,7 @@ import time
 import urllib.parse
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from agi_core.copilot.facade_adapter import (
     FacadeComplianceContext,
@@ -73,6 +73,24 @@ DEFAULT_ABI_PATH = DEFAULT_ABI_DIR / "AgiN1GateFacade.json"
 DEFAULT_MANIFEST_PATH = DEFAULT_ABI_DIR / "manifest.json"
 DEFAULT_ABI_MANIFEST_PATH = DEFAULT_MANIFEST_PATH
 EXPECTED_ABI_SCHEMA_VERSION = "agi-n1-abi-v1"
+
+
+@runtime_checkable
+class CopilotRpcPort(Protocol):
+    """Porta mínima fail-closed para injeção de transporte JSON-RPC do copiloto N1."""
+
+    def submit_copilot_rpc(
+        self,
+        method: str,
+        params: list[Any],
+        *,
+        actor: str | None = None,
+        path: str = "",
+        timeout_secs: float | None = None,
+    ) -> Any:
+        """Executa chamada JSON-RPC 2.0 do copiloto com token delegado HMAC-SHA256 e timeout fail-closed."""
+        ...
+
 
 # Parâmetros da curva secp256k1 (Ethereum ECDSA).
 _SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
@@ -650,30 +668,48 @@ def _resolve_copilot_delegation_key(
     )
 
 
+def _resolve_default_runtime_client(
+    rpc_url: str,
+    *,
+    delegation_key: bytes | str | None = None,
+    private_key: str | None = None,
+    actor: str = "quadratic-agi-n1",
+    timeout_secs: float = 10.0,
+) -> HttpRuntimeClient:
+    """Resolve `HttpRuntimeClient` canônico de `agi_core.runtime_client` quando nenhum transporte foi injetado."""
+    effective_key = _resolve_copilot_delegation_key(
+        rpc_url,
+        delegation_key=delegation_key,
+        private_key=private_key,
+    )
+    return HttpRuntimeClient(
+        base_url=rpc_url,
+        delegation_key=effective_key,
+        actor=actor,
+        timeout_secs=timeout_secs,
+    )
+
+
 def _json_rpc(
     rpc_url: str,
     method: str,
     params: list[Any],
     timeout_secs: float = 10.0,
     *,
-    runtime_client: RuntimeHandoffPort | None = None,
+    runtime_client: RuntimeHandoffPort | CopilotRpcPort | None = None,
     delegation_key: bytes | str | None = None,
     actor: str = "quadratic-agi-n1",
 ) -> Any:
-    client: RuntimeHandoffPort
-    if runtime_client is not None:
-        client = runtime_client
-    else:
-        effective_key = _resolve_copilot_delegation_key(
+    client: RuntimeHandoffPort | CopilotRpcPort = (
+        runtime_client
+        if runtime_client is not None
+        else _resolve_default_runtime_client(
             rpc_url,
             delegation_key=delegation_key,
-        )
-        client = HttpRuntimeClient(
-            base_url=rpc_url,
-            delegation_key=effective_key,
             actor=actor,
             timeout_secs=timeout_secs,
         )
+    )
     return client.submit_copilot_rpc(
         method,
         params,
@@ -683,7 +719,7 @@ def _json_rpc(
 
 
 class ActionGateCopilotClient:
-    """Cliente do copiloto N1 para submissão de propostas ao `AgiN1GateFacade` via SDK canônico `runtime_client.py`."""
+    """Cliente do copiloto N1 para submissão de propostas ao `AgiN1GateFacade` via porta `RuntimeHandoffPort`."""
 
     def __init__(
         self,
@@ -694,7 +730,7 @@ class ActionGateCopilotClient:
         abi_path: str | Path | None = None,
         sender_address: str | None = None,
         timeout_secs: float = 10.0,
-        runtime_client: RuntimeHandoffPort | None = None,
+        runtime_client: RuntimeHandoffPort | CopilotRpcPort | None = None,
         delegation_key: bytes | str | None = None,
         runtime_actor: str = "quadratic-agi-n1",
     ) -> None:
@@ -709,20 +745,18 @@ class ActionGateCopilotClient:
         )
         self.timeout_secs = float(timeout_secs)
         self.runtime_actor = runtime_actor
-        if runtime_client is not None:
-            self._runtime_client: RuntimeHandoffPort = runtime_client
-        else:
-            effective_key = _resolve_copilot_delegation_key(
+        self._delegation_key = delegation_key
+        self._runtime_client: RuntimeHandoffPort | CopilotRpcPort = (
+            runtime_client
+            if runtime_client is not None
+            else _resolve_default_runtime_client(
                 rpc_url,
                 delegation_key=delegation_key,
                 private_key=private_key,
-            )
-            self._runtime_client = HttpRuntimeClient(
-                base_url=rpc_url,
-                delegation_key=effective_key,
                 actor=runtime_actor,
                 timeout_secs=self.timeout_secs,
             )
+        )
         self.abi_bundle = load_action_gate_abi(abi_path)
         self._is_facade = self.abi_bundle["contract"] == "AgiN1GateFacade"
         self._compute_digest_selector: bytes = self.abi_bundle["selectors"]["computeSigningDigest"]
@@ -747,13 +781,17 @@ class ActionGateCopilotClient:
         )
         self._receipt_sealed_topic0: str = self.abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
 
+    def _get_runtime_client(self) -> RuntimeHandoffPort | CopilotRpcPort:
+        return self._runtime_client
+
     def _read_policy_metadata(self) -> tuple[str, str]:
         if self._policy_metadata_cache is not None:
             return self._policy_metadata_cache
         policy_id = ZERO_BYTES32
         policy_version = "0.1.0"
+        runtime_client = self._get_runtime_client()
         if self._policy_id_selector is not None:
-            raw_pid = self._runtime_client.submit_copilot_rpc(
+            raw_pid = runtime_client.submit_copilot_rpc(
                 "eth_call",
                 [
                     {"to": self.gate_address, "data": "0x" + self._policy_id_selector.hex()},
@@ -765,7 +803,7 @@ class ActionGateCopilotClient:
             if isinstance(raw_pid, str) and len(raw_pid) >= 66:
                 policy_id = normalize_bytes32(raw_pid[:66], "policy_id")
         if self._policy_version_selector is not None:
-            raw_pver = self._runtime_client.submit_copilot_rpc(
+            raw_pver = runtime_client.submit_copilot_rpc(
                 "eth_call",
                 [
                     {"to": self.gate_address, "data": "0x" + self._policy_version_selector.hex()},
@@ -838,7 +876,7 @@ class ActionGateCopilotClient:
         calldata = encode_last_nonce_calldata(
             signer_key, self._last_nonce_selector, abi_bundle=self.abi_bundle
         )
-        raw = self._runtime_client.submit_copilot_rpc(
+        raw = self._get_runtime_client().submit_copilot_rpc(
             "eth_call",
             [{"to": self.gate_address, "data": calldata}, "latest"],
             actor=self.runtime_actor,
@@ -873,7 +911,8 @@ class ActionGateCopilotClient:
 
         chain_id = 0
         try:
-            chain_id_hex = self._runtime_client.submit_copilot_rpc(
+            runtime_client = self._get_runtime_client()
+            chain_id_hex = runtime_client.submit_copilot_rpc(
                 "eth_chainId",
                 [],
                 actor=self.runtime_actor,
@@ -908,7 +947,7 @@ class ActionGateCopilotClient:
                 self._compute_digest_selector,
                 compliance=effective_compliance,
             )
-            digest_hex = self._runtime_client.submit_copilot_rpc(
+            digest_hex = runtime_client.submit_copilot_rpc(
                 "eth_call",
                 [{"to": self.gate_address, "data": digest_calldata}, "latest"],
                 actor=self.runtime_actor,
@@ -936,7 +975,7 @@ class ActionGateCopilotClient:
                     self._evaluate_proposal_selector,
                 )
 
-            call_raw = self._runtime_client.submit_copilot_rpc(
+            call_raw = runtime_client.submit_copilot_rpc(
                 "eth_call",
                 [
                     {"from": self.sender_address, "to": self.gate_address, "data": eval_calldata},
@@ -947,7 +986,7 @@ class ActionGateCopilotClient:
             )
             decoded = _adapter_decode_facade_decision(str(call_raw))
 
-            tx_hash = self._runtime_client.submit_copilot_rpc(
+            tx_hash = runtime_client.submit_copilot_rpc(
                 "eth_sendTransaction",
                 [
                     {
@@ -963,7 +1002,7 @@ class ActionGateCopilotClient:
             tx_receipt = None
             receipt_deadline = time.monotonic() + min(self.timeout_secs, 5.0)
             while time.monotonic() < receipt_deadline:
-                tx_receipt = self._runtime_client.submit_copilot_rpc(
+                tx_receipt = runtime_client.submit_copilot_rpc(
                     "eth_getTransactionReceipt",
                     [tx_hash],
                     actor=self.runtime_actor,

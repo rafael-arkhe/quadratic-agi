@@ -10,7 +10,12 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 from agi_core.copilot.mock_backend import MockCopilotBackend
-from agi_core.copilot.propose import ActionGateCopilotClient, load_action_gate_abi
+from agi_core.copilot.propose import (
+    ActionGateCopilotClient,
+    RuntimeClientError,
+    RuntimeHandoffPort,
+    load_action_gate_abi,
+)
 from agi_core.copilot.schemas import (
     HumanDecision,
     N1Proposal,
@@ -52,6 +57,8 @@ __all__ = [
     "N1TicketRequest",
     "OnChainReceipt",
     "ProposalOutcome",
+    "RuntimeClientError",
+    "RuntimeHandoffPort",
     "SafetyDecision",
     "Stage2SimulationResult",
     "governance",

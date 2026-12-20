@@ -896,6 +896,19 @@ class LocalAnvilActionGateNode:
 
         raise ValueError(f"Método JSON-RPC não suportado: {method}")
 
+    def submit_copilot_rpc(
+        self,
+        method: str,
+        params: list[Any],
+        *,
+        actor: str | None = None,
+        path: str = "",
+        timeout_secs: float | None = None,
+    ) -> Any:
+        """Implementa `RuntimeHandoffPort` delegando diretamente para `handle_rpc`."""
+        _ = (actor, path, timeout_secs)
+        return self.handle_rpc(method, params)
+
 
 @contextmanager
 def serve_local_anvil_double(
