@@ -35,6 +35,9 @@ from agi_core.receipt_kernel import (
     encode_bytes32_array,
     encode_uint256,
     keccak256_hex,
+    read_abi_bytes32,
+    read_abi_dynamic_bytes,
+    read_abi_uint,
 )
 
 ADAPTER_DEPRECATION_STAGE = "agi-n1-facade-compat-v1"
@@ -111,33 +114,6 @@ def _encode_abi_tuple(fields: list[tuple[bool, bytes]]) -> bytes:
                 )
             head_parts.append(encoded)
     return b"".join(head_parts) + b"".join(tail_parts)
-
-
-def _read_word(buf: bytes, index: int) -> bytes:
-    start = index * 32
-    end = start + 32
-    if end > len(buf):
-        raise ValueError(f"Retorno ABI truncado ao ler palavra {index}")
-    return buf[start:end]
-
-
-def _read_uint(buf: bytes, index: int) -> int:
-    return int.from_bytes(_read_word(buf, index), "big")
-
-
-def _read_bytes32(buf: bytes, index: int) -> str:
-    return "0x" + _read_word(buf, index).hex()
-
-
-def _read_dynamic_bytes(buf: bytes, offset: int) -> bytes:
-    if offset + 32 > len(buf):
-        raise ValueError("Retorno ABI truncado ao ler comprimento dinâmico")
-    length = int.from_bytes(buf[offset : offset + 32], "big")
-    start = offset + 32
-    end = start + length
-    if end > len(buf):
-        raise ValueError("Retorno ABI truncado ao ler dados dinâmicos")
-    return buf[start:end]
 
 
 def compute_signer_key(signature_scheme: str, pubkey_bytes: bytes) -> str:
@@ -337,38 +313,38 @@ def decode_facade_decision(raw_hex: str) -> dict[str, Any]:
     """Decodificador canônico único do retorno ABI `FacadeDecision` (18 campos de `SealedReceipt`)."""
     cleaned = raw_hex[2:] if raw_hex.startswith("0x") else raw_hex
     data = bytes.fromhex(cleaned)
-    root_offset = _read_uint(data, 0)
+    root_offset = read_abi_uint(data, 0)
     dec_buf = data[root_offset:]
 
-    approved = _read_uint(dec_buf, 0) != 0
-    reason_code = _read_bytes32(dec_buf, 1)
-    receipt_offset = _read_uint(dec_buf, 2)
+    approved = read_abi_uint(dec_buf, 0) != 0
+    reason_code = read_abi_bytes32(dec_buf, 1)
+    receipt_offset = read_abi_uint(dec_buf, 2)
     rec_buf = dec_buf[receipt_offset:]
 
-    model_name_offset = _read_uint(rec_buf, 2)
+    model_name_offset = read_abi_uint(rec_buf, 2)
     if model_name_offset < 18 * 32:
         raise ValueError(
             f"Retorno ABI SealedReceipt truncado: cabeçalho esperado >= 18 palavras, obtido offset {model_name_offset}"
         )
 
-    proposal_hash = _read_bytes32(rec_buf, 0)
-    model_id = _read_bytes32(rec_buf, 1)
-    model_name = _read_dynamic_bytes(rec_buf, model_name_offset).decode("utf-8")
-    model_version = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 3)).decode("utf-8")
-    policy_id = _read_bytes32(rec_buf, 4)
-    policy_version = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 5)).decode("utf-8")
-    context_hash = _read_bytes32(rec_buf, 6)
-    evidence_coverage = _read_uint(rec_buf, 7)
-    risk_score = _read_uint(rec_buf, 8)
-    safety_approved = _read_uint(rec_buf, 9) != 0
-    safety_reason_code = _read_bytes32(rec_buf, 10)
-    safety_veto_hash = _read_bytes32(rec_buf, 11)
-    decision_code = _read_bytes32(rec_buf, 12)
-    receipt_hash = _read_bytes32(rec_buf, 13)
-    consent_scope = _read_bytes32(rec_buf, 14)
-    pii_commitment = _read_bytes32(rec_buf, 15)
-    regulatory_trail_hash = _read_bytes32(rec_buf, 16)
-    pinned_model_id = _read_bytes32(rec_buf, 17)
+    proposal_hash = read_abi_bytes32(rec_buf, 0)
+    model_id = read_abi_bytes32(rec_buf, 1)
+    model_name = read_abi_dynamic_bytes(rec_buf, model_name_offset).decode("utf-8")
+    model_version = read_abi_dynamic_bytes(rec_buf, read_abi_uint(rec_buf, 3)).decode("utf-8")
+    policy_id = read_abi_bytes32(rec_buf, 4)
+    policy_version = read_abi_dynamic_bytes(rec_buf, read_abi_uint(rec_buf, 5)).decode("utf-8")
+    context_hash = read_abi_bytes32(rec_buf, 6)
+    evidence_coverage = read_abi_uint(rec_buf, 7)
+    risk_score = read_abi_uint(rec_buf, 8)
+    safety_approved = read_abi_uint(rec_buf, 9) != 0
+    safety_reason_code = read_abi_bytes32(rec_buf, 10)
+    safety_veto_hash = read_abi_bytes32(rec_buf, 11)
+    decision_code = read_abi_bytes32(rec_buf, 12)
+    receipt_hash = read_abi_bytes32(rec_buf, 13)
+    consent_scope = read_abi_bytes32(rec_buf, 14)
+    pii_commitment = read_abi_bytes32(rec_buf, 15)
+    regulatory_trail_hash = read_abi_bytes32(rec_buf, 16)
+    pinned_model_id = read_abi_bytes32(rec_buf, 17)
 
     safety_decision = SafetyDecision(
         approved=safety_approved,

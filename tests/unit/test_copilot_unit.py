@@ -7,6 +7,7 @@ para fornecer feedback local imediato em segundos.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -495,7 +496,7 @@ def test_unit_copilot_imports_cleanly_and_selector_parity_with_receipt_kernel() 
 
     assert "keccak256" in receipt_kernel.__all__
     assert "keccak256_hex" in receipt_kernel.__all__
-    assert copilot_schemas.keccak256 is receipt_kernel.keccak256
+    assert not hasattr(copilot_schemas, "keccak256")
     assert copilot_propose.keccak256 is receipt_kernel.keccak256
 
     agi_core_src = str(REPO_ROOT / "packages" / "agi-core" / "src")
@@ -513,7 +514,7 @@ def test_unit_copilot_imports_cleanly_and_selector_parity_with_receipt_kernel() 
                 "agi_core.copilot.propose as propose, "
                 "agi_core.copilot.schemas as schemas, "
                 "agi_core.receipt_kernel as kernel; "
-                "assert schemas.keccak256 is kernel.keccak256; "
+                "assert not hasattr(schemas, 'keccak256'); "
                 "assert propose.keccak256 is kernel.keccak256; "
                 "assert hasattr(copilot, 'ActionGateCopilotClient')"
             ),
@@ -547,4 +548,71 @@ def test_unit_copilot_imports_cleanly_and_selector_parity_with_receipt_kernel() 
     assert (
         receipt_kernel.keccak256(model_id_sig).hex()
         == receipt_kernel.keccak256_hex(model_id_sig)[2:]
+    )
+
+
+def test_abi_readers_and_decode_facade_decision_single_source() -> None:
+    """Confirma fonte única canônica dos leitores ABI em `receipt_kernel` e `decode_facade_decision` em `facade_adapter`."""
+    import agi_core.copilot.facade_adapter as facade_adapter
+    import agi_core.copilot.propose as copilot_propose
+    import agi_core.receipt_kernel as receipt_kernel
+
+    canonical_readers = (
+        "read_abi_word",
+        "read_abi_uint",
+        "read_abi_bytes32",
+        "read_abi_dynamic_bytes",
+    )
+    for symbol in canonical_readers:
+        assert symbol in receipt_kernel.__all__, (
+            f"Símbolo ausente em receipt_kernel.__all__: {symbol}"
+        )
+        assert callable(getattr(receipt_kernel, symbol))
+
+    assert copilot_propose.decode_facade_decision is facade_adapter.decode_facade_decision
+    assert copilot_propose.read_abi_uint is receipt_kernel.read_abi_uint
+    assert copilot_propose.read_abi_dynamic_bytes is receipt_kernel.read_abi_dynamic_bytes
+    assert facade_adapter.read_abi_uint is receipt_kernel.read_abi_uint
+    assert facade_adapter.read_abi_bytes32 is receipt_kernel.read_abi_bytes32
+    assert facade_adapter.read_abi_dynamic_bytes is receipt_kernel.read_abi_dynamic_bytes
+
+    # Semântica fail-closed dos leitores ABI canônicos (truncamento e índices/offsets negativos).
+    with pytest.raises(ValueError):
+        receipt_kernel.read_abi_word(b"\x00" * 31, 0)
+    with pytest.raises(ValueError):
+        receipt_kernel.read_abi_word(b"\x00" * 32, -1)
+    with pytest.raises(ValueError):
+        receipt_kernel.read_abi_uint(b"", 0)
+    with pytest.raises(ValueError):
+        receipt_kernel.read_abi_bytes32(b"\x00" * 16, 0)
+    with pytest.raises(ValueError):
+        receipt_kernel.read_abi_dynamic_bytes(b"\x00" * 16, 0)
+    with pytest.raises(ValueError):
+        receipt_kernel.read_abi_dynamic_bytes(b"\x00" * 64, -1)
+    with pytest.raises(ValueError):
+        receipt_kernel.read_abi_dynamic_bytes((64).to_bytes(32, "big") + b"\x00" * 10, 0)
+
+    # Garante ausência de redefinições locais dos leitores ABI em `copilot/` e fonte única de `decode_facade_decision`.
+    forbidden_local_defs = {
+        "_read_word",
+        "_read_uint",
+        "_read_bytes32",
+        "_read_dynamic_bytes",
+        *canonical_readers,
+    }
+    copilot_dir = REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "copilot"
+    decode_facade_def_files: list[str] = []
+    for py_file in sorted(copilot_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                assert node.name not in forbidden_local_defs, (
+                    f"Redefinição local proibida de leitor ABI '{node.name}' em {py_file.name}"
+                )
+                if node.name == "decode_facade_decision":
+                    decode_facade_def_files.append(py_file.name)
+
+    assert decode_facade_def_files == ["facade_adapter.py"], (
+        f"Esperada definição única de decode_facade_decision em facade_adapter.py, "
+        f"encontrado em: {decode_facade_def_files}"
     )
