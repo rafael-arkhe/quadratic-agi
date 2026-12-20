@@ -25,3 +25,6 @@ jobs:
 
       - name: Verificar cobertura de workspaces Cargo em .github/workflows/
         run: python3 scripts/check_cargo_workspace_ci_coverage.py --repo-root .
+
+      - name: Validar manifestos Cargo e bloquear dependência direta de fips204
+        run: python3 scripts/check_cargo_manifests.py --repo-root .
