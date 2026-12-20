@@ -49,18 +49,18 @@ def unit_double_rpc() -> str:
 
 
 def test_schemas_reexports_canonical_keccak256_from_receipt_kernel() -> None:
-    """Valida contrato público `__all__` e re-exportação canônica de `keccak256`/`keccak256_hex`."""
+    """Valida contrato público `__all__` e re-exportação canônica de `keccak256_hex` (sem `keccak256`)."""
     from agi_core import receipt_kernel
     from agi_core.copilot import schemas
 
-    assert "keccak256" in schemas.__all__
+    assert "keccak256" not in schemas.__all__
+    assert not hasattr(schemas, "keccak256")
     assert "keccak256_hex" in schemas.__all__
     for symbol in schemas.__all__:
         assert hasattr(schemas, symbol), f"Símbolo ausente em schemas.__all__: {symbol}"
 
-    assert schemas.keccak256 is receipt_kernel.keccak256
     assert schemas.keccak256_hex is receipt_kernel.keccak256_hex
-    assert schemas.keccak256(b"") == bytes.fromhex(schemas.keccak256_hex(b"")[2:])
+    assert receipt_kernel.keccak256(b"") == bytes.fromhex(schemas.keccak256_hex(b"")[2:])
 
 
 def test_unit_abi_loader_verifies_agi_n1_v1_manifest() -> None:
