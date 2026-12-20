@@ -10,9 +10,8 @@ use arkhe_mmr::{
     verify_consistency_proof, verify_inclusion_proof, ConsistencyProof, InclusionProof, Mmr,
     PROFILE_ID,
 };
+use arkhe_pqc_core::verify_ml_dsa_65;
 use arkhe_verify::Fips204Context;
-use fips204::ml_dsa_65;
-use fips204::traits::{SerDes, Verifier as PqcVerifier};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -91,16 +90,7 @@ pub fn verify_ml_dsa_65_hex(payload_hex: &str, sig_hex: &str, pk_hex: &str, ctx_
     let Ok(sig_vec) = hex::decode(sig_hex) else {
         return false;
     };
-    let Ok(pk_arr): Result<[u8; ml_dsa_65::PK_LEN], _> = pk_vec.try_into() else {
-        return false;
-    };
-    let Ok(sig_arr): Result<[u8; ml_dsa_65::SIG_LEN], _> = sig_vec.try_into() else {
-        return false;
-    };
-    let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
-        return false;
-    };
-    pk.verify(&payload, &sig_arr, &ctx)
+    verify_ml_dsa_65(&pk_vec, &payload, &sig_vec, &ctx).is_ok()
 }
 
 /// Verificador Rust nativo apoiado nos crates canônicos `arkhe-core` e `arkhe-mmr`.

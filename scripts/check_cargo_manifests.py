@@ -111,7 +111,10 @@ def _iter_forbidden_deps_in_table(
     for dep_key, spec in table.items():
         pkg_name = spec.get("package") if isinstance(spec, dict) else None
         resolved_pkg = pkg_name if isinstance(pkg_name, str) else dep_key
-        if dep_key in FORBIDDEN_DIRECT_DEPENDENCIES or resolved_pkg in FORBIDDEN_DIRECT_DEPENDENCIES:
+        if (
+            dep_key in FORBIDDEN_DIRECT_DEPENDENCIES
+            or resolved_pkg in FORBIDDEN_DIRECT_DEPENDENCIES
+        ):
             yield section_name, dep_key, resolved_pkg
 
 
