@@ -65,6 +65,19 @@
     },
     {
       "inputs": [],
+      "name": "RECOVERY_PROOF_TTL",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "RECOVERY_RELEASE_HOLD",
       "outputs": [
         {
@@ -247,6 +260,19 @@
     },
     {
       "inputs": [],
+      "name": "activeEnvelopeDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "activePolicyId",
       "outputs": [
         {
@@ -364,6 +390,56 @@
     {
       "inputs": [
         {
+          "components": [
+            {
+              "internalType": "uint64",
+              "name": "epochId",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "policyId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "policyVersion",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bool",
+              "name": "requireRegisteredClaim",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "requireActionScope",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "policyBundleHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "activatedAt",
+              "type": "uint64"
+            }
+          ],
+          "internalType": "struct ISafetyPlane.AtomicPolicyEpoch",
+          "name": "nextEpoch",
+          "type": "tuple"
+        }
+      ],
+      "name": "commitAtomicPolicyEpoch",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "bytes32",
           "name": "proposalHash",
           "type": "bytes32"
@@ -409,6 +485,35 @@
         }
       ],
       "name": "computeRecoveryActionHash",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "envelopeDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "recoveryEvidenceDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "measuredAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "computeRecoveryProofDigest",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -521,6 +626,56 @@
     },
     {
       "inputs": [],
+      "name": "currentPolicyEpoch",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "uint64",
+              "name": "epochId",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "policyId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "policyVersion",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bool",
+              "name": "requireRegisteredClaim",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "requireActionScope",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "policyBundleHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "activatedAt",
+              "type": "uint64"
+            }
+          ],
+          "internalType": "struct ISafetyPlane.AtomicPolicyEpoch",
+          "name": "",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "defaultMaxGas",
       "outputs": [
         {
@@ -546,7 +701,45 @@
       "type": "function"
     },
     {
-      "inputs": [],
+      "inputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "envelopeDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "recoveryEvidenceDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "measuredAt",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes",
+              "name": "signature",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "pubkey",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signatureScheme",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct IGuardianHierarchy.EnvelopeRecoveryProof",
+          "name": "proof",
+          "type": "tuple"
+        }
+      ],
       "name": "disarmCircuitBreaker",
       "outputs": [],
       "stateMutability": "nonpayable",
@@ -1384,6 +1577,25 @@
           "type": "bytes32"
         }
       ],
+      "name": "proposalHoldEpochId",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
       "name": "proposalHoldReason",
       "outputs": [
         {
@@ -1504,6 +1716,43 @@
           "internalType": "bytes32",
           "name": "proposalHash",
           "type": "bytes32"
+        },
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "envelopeDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "recoveryEvidenceDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "measuredAt",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes",
+              "name": "signature",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "pubkey",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signatureScheme",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct IGuardianHierarchy.EnvelopeRecoveryProof",
+          "name": "proof",
+          "type": "tuple"
         }
       ],
       "name": "releaseProposalHold",
@@ -1585,16 +1834,11 @@
       "inputs": [
         {
           "internalType": "bytes32",
-          "name": "policyId",
+          "name": "envelopeDigest",
           "type": "bytes32"
-        },
-        {
-          "internalType": "uint256",
-          "name": "version",
-          "type": "uint256"
         }
       ],
-      "name": "setActivePolicy",
+      "name": "setActiveEnvelopeDigest",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1767,32 +2011,6 @@
     {
       "inputs": [
         {
-          "internalType": "bool",
-          "name": "required",
-          "type": "bool"
-        }
-      ],
-      "name": "setRequireActionScope",
-      "outputs": [],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bool",
-          "name": "required",
-          "type": "bool"
-        }
-      ],
-      "name": "setRequireRegisteredClaim",
-      "outputs": [],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
           "internalType": "contract ISignatureVerifier",
           "name": "verifier",
           "type": "address"
@@ -1848,6 +2066,25 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "signedVetoEpochId",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [],
       "name": "strictConsentRegistry",
       "outputs": [
@@ -1886,11 +2123,99 @@
           "internalType": "bytes32",
           "name": "modelId",
           "type": "bytes32"
+        },
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "envelopeDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "recoveryEvidenceDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "measuredAt",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes",
+              "name": "signature",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "pubkey",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signatureScheme",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct IGuardianHierarchy.EnvelopeRecoveryProof",
+          "name": "proof",
+          "type": "tuple"
         }
       ],
       "name": "unpauseModel",
       "outputs": [],
       "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "envelopeDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "recoveryEvidenceDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "measuredAt",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes",
+              "name": "signature",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "pubkey",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signatureScheme",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct IGuardianHierarchy.EnvelopeRecoveryProof",
+          "name": "proof",
+          "type": "tuple"
+        }
+      ],
+      "name": "verifyRecoveryProof",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
       "type": "function"
     },
     {
@@ -1968,17 +2293,60 @@
         {
           "indexed": true,
           "internalType": "bytes32",
+          "name": "envelopeDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ActiveEnvelopeDigestUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "uint64",
+          "name": "epochId",
+          "type": "uint64"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
           "name": "policyId",
           "type": "bytes32"
         },
         {
           "indexed": true,
           "internalType": "uint256",
-          "name": "version",
+          "name": "policyVersion",
           "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "requireRegisteredClaim",
+          "type": "bool"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "requireActionScope",
+          "type": "bool"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "policyBundleHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "activatedAt",
+          "type": "uint64"
         }
       ],
-      "name": "ActivePolicyUpdated",
+      "name": "AtomicPolicyEpochCommitted",
       "type": "event"
     },
     {
@@ -2099,6 +2467,55 @@
         }
       ],
       "name": "DefaultMaxGasUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "actionType",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "targetId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "actionHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "address",
+          "name": "executor",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "envelopeDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "recoveryEvidenceDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "measuredAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "EnvelopeRecoveryExecuted",
       "type": "event"
     },
     {
@@ -2378,6 +2795,18 @@
           "internalType": "address",
           "name": "executor",
           "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "envelopeDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "recoveryEvidenceDigest",
+          "type": "bytes32"
         }
       ],
       "name": "ProposalHoldReleased",
@@ -2406,32 +2835,6 @@
         }
       ],
       "name": "ProposalVetoUpdated",
-      "type": "event"
-    },
-    {
-      "anonymous": false,
-      "inputs": [
-        {
-          "indexed": false,
-          "internalType": "bool",
-          "name": "required",
-          "type": "bool"
-        }
-      ],
-      "name": "RequireActionScopeUpdated",
-      "type": "event"
-    },
-    {
-      "anonymous": false,
-      "inputs": [
-        {
-          "indexed": false,
-          "internalType": "bool",
-          "name": "required",
-          "type": "bool"
-        }
-      ],
-      "name": "RequireRegisteredClaimUpdated",
       "type": "event"
     },
     {
@@ -2680,6 +3083,22 @@
     {
       "inputs": [
         {
+          "internalType": "uint64",
+          "name": "providedActivatedAt",
+          "type": "uint64"
+        },
+        {
+          "internalType": "uint64",
+          "name": "currentTimestamp",
+          "type": "uint64"
+        }
+      ],
+      "name": "FuturePolicyEpochActivation",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "enum IGuardianHierarchy.GuardianRole",
           "name": "role",
           "type": "uint8"
@@ -2695,12 +3114,22 @@
     },
     {
       "inputs": [],
+      "name": "InvalidPolicyBundleHash",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "InvalidProposalHash",
       "type": "error"
     },
     {
       "inputs": [],
       "name": "InvalidRecoveryAction",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidRecoveryProof",
       "type": "error"
     },
     {
@@ -2717,6 +3146,22 @@
         }
       ],
       "name": "InvalidWardenIndex",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint64",
+          "name": "providedEpochId",
+          "type": "uint64"
+        },
+        {
+          "internalType": "uint64",
+          "name": "currentEpochId",
+          "type": "uint64"
+        }
+      ],
+      "name": "NonMonotonicPolicyEpoch",
       "type": "error"
     },
     {
@@ -2815,7 +3260,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "b8d88872295359a49dddc7271f559831f0bb9f5276fdf0e0bf81fba136d54320",
+  "abi_sha256": "01fc1db6f0f710dd08f509746c8378e03a40ff056b93a1947eecc380f45f6789",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

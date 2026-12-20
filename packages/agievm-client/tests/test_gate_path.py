@@ -198,8 +198,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "c19d8c65b8454aeaa39c956998c7f42efffdf7cee5c1dd2fb93b7ced94657937",
         ),
         "AegisPolicyRegistry": (
-            "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
-            "45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1",
+            "da39c3e0b0dff43766285b61f6b53a9489c31ec50c9fbdca56e0fd78a0fefc5f",
+            "e6e7397a5dd86bb81ccdd7f624e91fcd281b8097e934c01506480cbdf3f0359f",
         ),
         "AgiN1GateFacade": (
             "e183bd9e6b0726cf07a5f5f74dee14089bbf69f37fcae9eb5686774f07f15ea6",
@@ -242,8 +242,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "967eb134f3c4aa1bbcc5eb39dabeb579fbc2bc15ae03cd4271044f3c984dea51",
         ),
         "ModelRegistry": (
-            "cba7677a756cc3281998be8baf1f3fd80b36cafe26c71a3b25e5104bf798d05a",
-            "772b6ccbb9b7b304eef5b9501206c0fdc7100cc70109de0a389dd18675bd95e7",
+            "8c30bcaefce8d318c02d015fc799074cf72c8c5d7ee61eb7c70755bea773a7c6",
+            "e0bb34bec75fa993f47075a741a99250551a1ba1d740348e27397eeaf1b4c896",
         ),
         "PqStarkVerifierAdapter": (
             "1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7",
@@ -254,8 +254,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96",
         ),
         "SafetyPlane": (
-            "b8d88872295359a49dddc7271f559831f0bb9f5276fdf0e0bf81fba136d54320",
-            "21d4911409db07ac52e675c1444d2fe110ebeb38a6616100a0a88dd8fce8fe77",
+            "01fc1db6f0f710dd08f509746c8378e03a40ff056b93a1947eecc380f45f6789",
+            "3b47174d8bcbf8973683c0c73da752c94478559d1013c21d1e39fda75ed5abc7",
         ),
         "SeamS6AxiomaticCore": (
             "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
