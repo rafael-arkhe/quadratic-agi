@@ -47,6 +47,7 @@ impl DiffVerifier for StubDiffVerifier {
         let mut bundle = VerificationBundle {
             operation_id: req.operation_id,
             session_id: req.session_id.clone(),
+            workload_id: ContentHash::hash(b"envelope-verifier-workload-v1"),
             diff_digest: ContentHash::hash(req.diff.as_bytes()),
             modified_paths: vec!["src/lib.rs".into()],
             disallowed_paths: Vec::new(),
@@ -104,6 +105,7 @@ impl AsyncSafetyPlane for StubSafetyPlane {
             parameters_digest: intent.parameters_digest(),
             policy_digest: *policy_digest,
             model_weights_hash: self.model_weights_hash,
+            workload_id: ContentHash::hash(b"envelope-safety-plane-workload-v1"),
             phase,
             issued_at: now,
             expires_at: Timestamp::from_secs(now.0 + 120),
@@ -168,6 +170,7 @@ impl SessionExecutor for EnvelopeTestExecutor {
         let mut quote = SessionAttestationQuote {
             session_name: session_name.to_string(),
             provider: "gcp-confidential-vm".into(),
+            workload_id: ContentHash::hash(b"envelope-session-workload-v1"),
             quote_digest: ContentHash::hash(format!("tee-quote:{session_name}").as_bytes()),
             diff_digest: ContentHash::hash(diff.as_bytes()),
             issued_at: Timestamp::now(),
