@@ -1,19 +1,21 @@
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ApprovalSubmission, ContentHash,
-    DaemonResponse, Did, ExecutedTestSummary, GatePhase, ReconcileOutcome, RequestIdentity,
-    RunSessionRequest, SessionAttestationQuote, Timestamp, VerificationBundle, WorkIntent,
-    WorkIntentType,
+    DaemonResponse, Did, ExecutedTestSummary, GatePhase, PromoteRequest, ReconcileOutcome,
+    RequestIdentity, RunSessionRequest, SessionAttestationQuote, Timestamp, VerificationBundle,
+    WorkIntent, WorkIntentType,
 };
 use arkhe_jules_daemon::{
-    approval_evidence_hash, derive_request_identity, AsyncSafetyPlane, AsyncSqliteJournal,
-    ContainmentOperationalEnvelope, CreatedSession, DaemonService, ExecutedSession,
-    RemoteSessionStatus, SessionExecutionError, SessionExecutor, ENVELOPE_REVOKED_CODE,
+    approval_evidence_hash, derive_request_identity, promotion_approval_hash, AsyncSafetyPlane,
+    AsyncSqliteJournal, ContainmentOperationalEnvelope, CreatedSession, DaemonService,
+    ExecutedSession, RemoteSessionStatus, SessionExecutionError, SessionExecutor,
+    ENVELOPE_HOLD_CODE, ENVELOPE_REVOKED_CODE,
 };
 use arkhe_jules_journal::{LeaseToken, SessionPromotionProof, Status};
 use arkhe_jules_kernel::{
     approval_signing_payload, ContainmentRejection, DispatchPermit, SafetyClearance, SignerRole,
     TrustRootKeyEntry, TrustRootManifest,
 };
+use arkhe_jules_router::ReviewPolicy;
 use arkhe_jules_safety_sidecar::default_model_weights_hash;
 use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
 use arkhe_jules_worker::{
@@ -89,6 +91,7 @@ impl WorkerSigner for StubSigner {
 struct StubSafetyPlane {
     key: SigningKey,
     model_weights_hash: ContentHash,
+    promotion_delay: Duration,
 }
 
 #[async_trait]
@@ -99,6 +102,9 @@ impl AsyncSafetyPlane for StubSafetyPlane {
         policy_digest: &ContentHash,
         phase: GatePhase,
     ) -> Result<SafetyClearance, ContainmentRejection> {
+        if phase == GatePhase::Promotion && !self.promotion_delay.is_zero() {
+            tokio::time::sleep(self.promotion_delay).await;
+        }
         let now = Timestamp::now();
         let mut clearance = SafetyClearance {
             operation_id: intent.operation_id(),
@@ -311,6 +317,7 @@ async fn revokes_lease_and_holds_when_operational_envelope_breached() {
     let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(StubSafetyPlane {
         key: safety_key,
         model_weights_hash: model_hash,
+        promotion_delay: Duration::ZERO,
     });
 
     // 1. Destino de rede fora do escopo provado dispara REVOKE sob lease e transição fail-closed.
@@ -550,6 +557,272 @@ async fn revokes_lease_and_holds_when_operational_envelope_breached() {
         "operação dentro do envelope deve ser autorizada, obtido: {resp_ok:?}"
     );
     assert_eq!(executor_net.create_calls.load(Ordering::SeqCst), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn promotion_phase_enforces_operational_envelope_timeout_and_scope() {
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let tmp_dir = std::env::temp_dir().join(format!("arkhe-jules-promo-envelope-{unique}"));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let root_key = SigningKey::from_bytes(&[0x11u8; 32]);
+    let approver_key = SigningKey::from_bytes(&[0x21u8; 32]);
+    let verifier_key = SigningKey::from_bytes(&[0x26u8; 32]);
+    let worker_key = SigningKey::from_bytes(&[0x31u8; 32]);
+    let safety_key = SigningKey::from_bytes(&[0x41u8; 32]);
+    let policy_digest = ContentHash::hash(b"policy-promotion-envelope-test");
+    let model_hash = default_model_weights_hash();
+
+    let manifest = TrustRootManifest::sign_with_model_weights_hash(
+        1,
+        Timestamp::from_secs(1_700_000_000),
+        vec![
+            TrustRootKeyEntry {
+                key_id: APPROVER_ID.into(),
+                role: SignerRole::Approver,
+                verifying_key_hex: hex::encode(approver_key.verifying_key().as_bytes()),
+                kms_key_version: None,
+            },
+            TrustRootKeyEntry {
+                key_id: VERIFIER_ID.into(),
+                role: SignerRole::Verifier,
+                verifying_key_hex: hex::encode(verifier_key.verifying_key().as_bytes()),
+                kms_key_version: None,
+            },
+            TrustRootKeyEntry {
+                key_id: SAFETY_PLANE_ID.into(),
+                role: SignerRole::SafetyPlane,
+                verifying_key_hex: hex::encode(safety_key.verifying_key().as_bytes()),
+                kms_key_version: None,
+            },
+            TrustRootKeyEntry {
+                key_id: JULES_MODULE_ID.into(),
+                role: SignerRole::Worker,
+                verifying_key_hex: hex::encode(worker_key.verifying_key().as_bytes()),
+                kms_key_version: Some(KMS_KEY_VERSION.into()),
+            },
+        ],
+        model_hash,
+        &root_key,
+    )
+    .unwrap();
+
+    let db_path = tmp_dir.join("promotion_envelope.db");
+    let journal = Arc::new(AsyncSqliteJournal::open(&db_path).unwrap());
+    let executor = Arc::new(EnvelopeTestExecutor::new(
+        Duration::ZERO,
+        verifier_key.clone(),
+    ));
+    let fast_safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(StubSafetyPlane {
+        key: safety_key.clone(),
+        model_weights_hash: model_hash,
+        promotion_delay: Duration::ZERO,
+    });
+
+    // Coloca uma operação em Status::AwaitingReview sob política padrão de revisão.
+    let service_dispatch = DaemonService::try_new(
+        &manifest,
+        &root_key.verifying_key(),
+        policy_digest,
+        Arc::clone(&journal),
+        Arc::new(StubSigner {
+            key: worker_key.clone(),
+        }),
+        executor.clone(),
+        Some(Arc::clone(&fast_safety_plane)),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(Arc::new(StubDiffVerifier {
+        key: verifier_key.clone(),
+    }))
+    .with_review_policy(ReviewPolicy::default())
+    .with_operational_envelope(
+        ContainmentOperationalEnvelope::new(model_hash)
+            .with_allowed_network_destinations(["rafael-arkhe/quadratic-agi"]),
+    );
+
+    let (run_req, op_id, _, _) = sign_run_request(
+        &approver_key,
+        policy_digest,
+        "rafael-arkhe/quadratic-agi",
+        "main",
+        "gerar alteração pendente de revisão para teste de envelope de promoção",
+        "idem-promotion-envelope-1",
+    );
+    let awaiting_result = match service_dispatch.handle_run_session(run_req).await {
+        DaemonResponse::Ok(res) => *res,
+        other => panic!("esperava Ok em AwaitingReview, obtido: {other:?}"),
+    };
+    assert_eq!(
+        journal.get_status(&op_id).await.unwrap(),
+        Some(Status::AwaitingReview),
+        "operação deve iniciar em AwaitingReview antes da promoção"
+    );
+
+    let promo_hash =
+        promotion_approval_hash(&op_id, &awaiting_result.wer.record_hash, &policy_digest);
+    let promo_payload = approval_signing_payload(&promo_hash, &op_id);
+    let promo_sig = approver_key.sign(promo_payload.as_bytes());
+    let make_promote_req = || PromoteRequest {
+        operation_id: op_id.to_hex(),
+        approvals: vec![ApprovalSubmission {
+            key_id: APPROVER_ID.into(),
+            signature_hex: hex::encode(promo_sig.to_bytes()),
+        }],
+    };
+
+    // 1. Timeout do sidecar durante handle_promote dispara HOLD fail-closed sem promover.
+    let slow_safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(StubSafetyPlane {
+        key: safety_key.clone(),
+        model_weights_hash: model_hash,
+        promotion_delay: Duration::from_millis(120),
+    });
+    let service_timeout = DaemonService::try_new(
+        &manifest,
+        &root_key.verifying_key(),
+        policy_digest,
+        Arc::clone(&journal),
+        Arc::new(StubSigner {
+            key: worker_key.clone(),
+        }),
+        executor.clone(),
+        Some(slow_safety_plane),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(Arc::new(StubDiffVerifier {
+        key: verifier_key.clone(),
+    }))
+    .with_review_policy(ReviewPolicy::default())
+    .with_operational_envelope(
+        ContainmentOperationalEnvelope::new(model_hash)
+            .with_allowed_network_destinations(["rafael-arkhe/quadratic-agi"])
+            .with_max_dispatch_latency(Duration::from_millis(25)),
+    );
+
+    match service_timeout.handle_promote(make_promote_req()).await {
+        DaemonResponse::Error { code, message } => {
+            assert_eq!(code, ENVELOPE_HOLD_CODE);
+            assert!(
+                message.contains("FAIL_CLOSED") && message.contains("Promotion"),
+                "mensagem de hold deve indicar falha fechada na fase Promotion: {message}"
+            );
+        }
+        other => panic!("esperava erro operational_envelope_hold no timeout, obtido: {other:?}"),
+    }
+    assert_eq!(
+        journal.get_status(&op_id).await.unwrap(),
+        Some(Status::AwaitingReview),
+        "timeout na promoção deve preservar AwaitingReview sem corromper o journal"
+    );
+
+    // 2. Destino de rede fora do escopo durante handle_promote dispara REVOKE fail-closed.
+    let service_scope = DaemonService::try_new(
+        &manifest,
+        &root_key.verifying_key(),
+        policy_digest,
+        Arc::clone(&journal),
+        Arc::new(StubSigner {
+            key: worker_key.clone(),
+        }),
+        executor.clone(),
+        Some(Arc::clone(&fast_safety_plane)),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(Arc::new(StubDiffVerifier {
+        key: verifier_key.clone(),
+    }))
+    .with_review_policy(ReviewPolicy::default())
+    .with_operational_envelope(
+        ContainmentOperationalEnvelope::new(model_hash)
+            .with_allowed_network_destinations(["rafael-arkhe/other-allowed-repo"]),
+    );
+
+    match service_scope.handle_promote(make_promote_req()).await {
+        DaemonResponse::Error { code, message } => {
+            assert_eq!(code, ENVELOPE_REVOKED_CODE);
+            assert!(
+                message.contains("FAIL_CLOSED"),
+                "mensagem de revogação por escopo deve ser fail-closed: {message}"
+            );
+        }
+        other => panic!(
+            "esperava erro operational_envelope_revoked para destino fora de escopo, obtido: {other:?}"
+        ),
+    }
+    assert_eq!(
+        journal.get_status(&op_id).await.unwrap(),
+        Some(Status::AwaitingReview),
+        "revogação por escopo na promoção deve preservar AwaitingReview sem promover para Completed"
+    );
+
+    // 3. Hash de pesos do modelo divergente durante handle_promote dispara REVOKE fail-closed.
+    let service_model = DaemonService::try_new(
+        &manifest,
+        &root_key.verifying_key(),
+        policy_digest,
+        Arc::clone(&journal),
+        Arc::new(StubSigner {
+            key: worker_key.clone(),
+        }),
+        executor.clone(),
+        Some(Arc::clone(&fast_safety_plane)),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(Arc::new(StubDiffVerifier {
+        key: verifier_key.clone(),
+    }))
+    .with_review_policy(ReviewPolicy::default())
+    .with_operational_envelope(
+        ContainmentOperationalEnvelope::new(ContentHash::hash(b"expected-promotion-model-v2"))
+            .with_allowed_network_destinations(["rafael-arkhe/quadratic-agi"]),
+    );
+
+    match service_model.handle_promote(make_promote_req()).await {
+        DaemonResponse::Error { code, message } => {
+            assert_eq!(code, ENVELOPE_REVOKED_CODE);
+            assert!(
+                message.contains("FAIL_CLOSED"),
+                "mensagem de revogação por divergência de modelo deve ser fail-closed: {message}"
+            );
+        }
+        other => panic!(
+            "esperava erro operational_envelope_revoked para divergência de modelo, obtido: {other:?}"
+        ),
+    }
+    assert_eq!(
+        journal.get_status(&op_id).await.unwrap(),
+        Some(Status::AwaitingReview),
+        "revogação por modelo na promoção deve preservar AwaitingReview sem promover para Completed"
+    );
+
+    // 4. Promoção dentro do envelope operacional é concluída normalmente.
+    match service_dispatch.handle_promote(make_promote_req()).await {
+        DaemonResponse::Ok(promoted) => {
+            assert!(
+                promoted.promoted,
+                "promoção dentro do envelope deve marcar promoted=true"
+            );
+        }
+        other => panic!("esperava promoção concluída dentro do envelope, obtido: {other:?}"),
+    }
+    assert_eq!(
+        journal.get_status(&op_id).await.unwrap(),
+        Some(Status::Completed),
+        "promoção válida dentro do envelope deve transicionar para Completed"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
