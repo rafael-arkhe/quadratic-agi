@@ -15,6 +15,7 @@ from agievm_client.constants import (
     DEFAULT_GATE_VERSION,
     DEFAULT_POLICY_ID,
     ActionType,
+    EnvelopeVerdict,
     ReasonCodes,
     SeamS6Verdict,
     decode_reason_code,
@@ -107,6 +108,101 @@ class SeamS6Evaluation:
     @property
     def is_hold(self) -> bool:
         return not self.allowed and self.reason_code == ReasonCodes.WARDEN_HOLD
+
+
+@dataclass(frozen=True)
+class OperationalEnvelope:
+    """Envelope operacional imutável (`ISeamS7OperationalEnvelope.OperationalEnvelope`)."""
+
+    model_id: bytes
+    chain_id: int
+    max_latency_ms: int
+    hardware_profile_hash: bytes
+
+    def __post_init__(self) -> None:
+        if len(self.model_id) != 32:
+            raise ValueError(f"model_id deve ter 32 bytes (recebido {len(self.model_id)})")
+        if self.chain_id <= 0:
+            raise ValueError(f"chain_id deve ser positivo (recebido {self.chain_id})")
+        if self.max_latency_ms <= 0:
+            raise ValueError(f"max_latency_ms deve ser positivo (recebido {self.max_latency_ms})")
+        if len(self.hardware_profile_hash) != 32:
+            raise ValueError(
+                "hardware_profile_hash deve ter 32 bytes "
+                f"(recebido {len(self.hardware_profile_hash)})"
+            )
+
+    def as_contract_tuple(self) -> tuple[bytes, int, int, bytes]:
+        """Serializa o envelope no formato de tupla ABI do contrato `SeamS7AuthorityVerifier`."""
+        return (
+            self.model_id,
+            self.chain_id,
+            self.max_latency_ms,
+            self.hardware_profile_hash,
+        )
+
+
+@dataclass(frozen=True)
+class OperationalContext:
+    """Contexto operacional observado (`ISeamS7OperationalEnvelope.OperationalContext`)."""
+
+    model_id: bytes
+    chain_id: int
+    observed_latency_ms: int
+    hardware_profile_hash: bytes
+
+    def __post_init__(self) -> None:
+        if len(self.model_id) != 32:
+            raise ValueError(f"model_id deve ter 32 bytes (recebido {len(self.model_id)})")
+        if self.chain_id < 0:
+            raise ValueError(f"chain_id não pode ser negativo (recebido {self.chain_id})")
+        if self.observed_latency_ms < 0:
+            raise ValueError(
+                f"observed_latency_ms não pode ser negativo (recebido {self.observed_latency_ms})"
+            )
+        if len(self.hardware_profile_hash) != 32:
+            raise ValueError(
+                "hardware_profile_hash deve ter 32 bytes "
+                f"(recebido {len(self.hardware_profile_hash)})"
+            )
+
+    def as_contract_tuple(self) -> tuple[bytes, int, int, bytes]:
+        """Serializa o contexto observado no formato de tupla ABI do `SeamS7AuthorityVerifier`."""
+        return (
+            self.model_id,
+            self.chain_id,
+            self.observed_latency_ms,
+            self.hardware_profile_hash,
+        )
+
+
+@dataclass(frozen=True)
+class SeamS7EnvelopeVerification:
+    """Resultado de verificação/enforcement do Seam S7 com `OperationalEnvelope`."""
+
+    approved: bool
+    verdict: EnvelopeVerdict
+    reason_code: bytes
+    seam_digest: bytes = b"\x00" * 32
+    reason_name: str | None = None
+    error_code: str | None = None
+    error_detail: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.reason_name is None and len(self.reason_code) == 32:
+            object.__setattr__(self, "reason_name", decode_reason_code(self.reason_code))
+
+    @property
+    def is_approved(self) -> bool:
+        return self.approved and self.verdict == EnvelopeVerdict.APPROVED
+
+    @property
+    def is_hold(self) -> bool:
+        return not self.approved and self.verdict == EnvelopeVerdict.HOLD
+
+    @property
+    def is_revoked(self) -> bool:
+        return not self.approved and self.verdict == EnvelopeVerdict.REVOKE
 
 
 @dataclass(frozen=True)

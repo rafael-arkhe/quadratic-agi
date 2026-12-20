@@ -31,6 +31,14 @@ class SeamS6Verdict(IntEnum):
     REJECT = 2
 
 
+class EnvelopeVerdict(IntEnum):
+    """Espelho canônico do enum `ISeamS7OperationalEnvelope.EnvelopeVerdict`."""
+
+    APPROVED = 0
+    HOLD = 1
+    REVOKE = 2
+
+
 # Raiz SHA-256 canônica de `formal/constitutional_invariants.json` (INV-ARKHE-01..18).
 CANONICAL_CONSTITUTIONAL_ROOT: bytes = bytes.fromhex(
     "c5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e"
@@ -79,6 +87,19 @@ class ReasonCodes:
     REJECTED_SEAM_S7_MISSING: bytes = _keccak_str("REJECTED_SEAM_S7_MISSING")
     REJECTED_SEAM_S7_FAILED: bytes = _keccak_str("REJECTED_SEAM_S7_FAILED")
     REJECTED_SEAM_S7_REVOKED: bytes = _keccak_str("REJECTED_SEAM_S7_REVOKED")
+    REJECTED_SEAM_S7_ENVELOPE_UNBOUND: bytes = _keccak_str("REJECTED_SEAM_S7_ENVELOPE_UNBOUND")
+    REJECTED_SEAM_S7_ENVELOPE_MODEL_MISMATCH: bytes = _keccak_str(
+        "REJECTED_SEAM_S7_ENVELOPE_MODEL_MISMATCH"
+    )
+    REJECTED_SEAM_S7_ENVELOPE_CHAIN_MISMATCH: bytes = _keccak_str(
+        "REJECTED_SEAM_S7_ENVELOPE_CHAIN_MISMATCH"
+    )
+    HOLD_SEAM_S7_ENVELOPE_LATENCY_EXCEEDED: bytes = _keccak_str(
+        "HOLD_SEAM_S7_ENVELOPE_LATENCY_EXCEEDED"
+    )
+    REJECTED_SEAM_S7_ENVELOPE_HARDWARE_MISMATCH: bytes = _keccak_str(
+        "REJECTED_SEAM_S7_ENVELOPE_HARDWARE_MISMATCH"
+    )
 
     SCHEME_ECDSA_SECP256K1: bytes = _keccak_str("ECDSA_SECP256K1")
     SCHEME_EIP1271: bytes = _keccak_str("EIP1271")
