@@ -39,7 +39,7 @@ jobs:
     permissions:
       contents: read
     env:
-      ARKHE_CHAIN_PINNED_REV: "86ed2c68a74c8514823091987b82b19aa973d46b"
+      ARKHE_CHAIN_PINNED_REV: "4de6f55048564c5bc9cb3f9e77d38985059ea8b9"
     outputs:
       package_version: ${{ steps.meta.outputs.package_version }}
       wheel_filename: ${{ steps.build.outputs.wheel_filename }}
@@ -149,7 +149,7 @@ jobs:
           printf 'agi-core==%s --hash=sha256:%s\n' "${PACKAGE_VERSION}" "${WHEEL_SHA256}" > "${RUNNER_TEMP}/agi-core.lock"
           "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" -m pip install --no-cache-dir --no-deps --require-hashes --no-index --find-links dist/agi-core -r "${RUNNER_TEMP}/agi-core.lock"
           "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" -m pip install --no-cache-dir pytest==8.3.5
-          "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" -m pytest tests/unit/test_copilot_unit.py -v
+          PYTHONPATH="packages/agi-n1-stages/src" "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" -m pytest tests/unit/test_copilot_unit.py -v
           "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" scripts/verify_proposal_receipt.py --help
           PYTHONPATH="packages/agi-n1-stages/src" "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" -m unittest tests/test_agi_n1_stages_and_m6.py -v
           PYTHONPATH="packages/agi-n1-stages/src" "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" scripts/verify_agi_n1_receipts.py
