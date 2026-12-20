@@ -303,6 +303,8 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                 weights_sha256=weights_hex,
                 external_replication_count=1,
                 evidence_metrics={"ood_score": 0.80, "retention_score": 0.97},
+                shard_report_digest="3" * 64,
+                mup_evidence_digest="4" * 64,
                 global_agi_validated=False,
             )
 
@@ -1169,6 +1171,8 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     weights_sha256="d" * 64,
                     external_replication_count=1,
                     evidence_metrics={"ood_score": 0.80, "retention_score": 0.97},
+                    shard_report_digest="3" * 64,
+                    mup_evidence_digest="4" * 64,
                     global_agi_validated=False,
                 ),
             )
