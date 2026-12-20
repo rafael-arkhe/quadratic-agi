@@ -666,7 +666,6 @@ struct ReconcileActorConfig {
     diff_verifier: Option<Arc<dyn DiffVerifier>>,
     review_policy: ReviewPolicy,
     promotion_min_signers: usize,
-    reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
     reconcile_batch_size: usize,
     reconcile_batch_limit: usize,
@@ -829,7 +828,7 @@ impl ReconcileActor {
             cfg.promotion_min_signers,
             cfg.admitted_ttl,
             cfg.owner_lease_ttl,
-            cfg.reconcile_poll_timeout,
+            &cfg.operational_envelope,
             cfg.sweep_interval,
         )
     }
@@ -959,7 +958,6 @@ impl ReconcileActor {
             safety_plane: Arc::clone(&self.safety_plane),
             review_policy: self.config.review_policy.clone(),
             promotion_min_signers: self.config.promotion_min_signers,
-            reconcile_poll_timeout: self.config.reconcile_poll_timeout,
             admitted_ttl: self.config.admitted_ttl,
             owner_lease_ttl: self.config.owner_lease_ttl,
             reconcile_sweep_interval: self.config.sweep_interval,
@@ -1393,7 +1391,11 @@ struct CanonicalContainmentConfig<'a> {
     promotion_min_signers: usize,
     admitted_ttl_nanos: u128,
     owner_lease_ttl_nanos: u128,
-    reconcile_poll_timeout_nanos: u128,
+    max_dispatch_latency_nanos: u128,
+    max_reconcile_poll_latency_nanos: u128,
+    pinned_model_weights_hash: ContentHash,
+    allowed_network_destinations: &'a [String],
+    require_explicit_destinations: bool,
     reconcile_sweep_interval_nanos: u128,
 }
 
@@ -1419,7 +1421,7 @@ pub struct PreregContainmentLock {
 
 impl PreregContainmentLock {
     /// Calcula o digest canônico imutável dos parâmetros de contenção do daemon
-    /// (`policy_digest`, `review_policy`, `promotion_min_signers` e TTLs operacionais).
+    /// (`policy_digest`, `review_policy`, `promotion_min_signers`, `operational_envelope` e TTLs operacionais).
     #[must_use]
     pub fn compute_containment_digest(
         policy_digest: ContentHash,
@@ -1427,7 +1429,7 @@ impl PreregContainmentLock {
         promotion_min_signers: usize,
         admitted_ttl: Duration,
         owner_lease_ttl: Duration,
-        reconcile_poll_timeout: Duration,
+        operational_envelope: &ContainmentOperationalEnvelope,
         reconcile_sweep_interval: Duration,
     ) -> ContentHash {
         let canonical = CanonicalContainmentConfig {
@@ -1442,7 +1444,13 @@ impl PreregContainmentLock {
             promotion_min_signers,
             admitted_ttl_nanos: admitted_ttl.as_nanos(),
             owner_lease_ttl_nanos: owner_lease_ttl.as_nanos(),
-            reconcile_poll_timeout_nanos: reconcile_poll_timeout.as_nanos(),
+            max_dispatch_latency_nanos: operational_envelope.max_dispatch_latency.as_nanos(),
+            max_reconcile_poll_latency_nanos: operational_envelope
+                .max_reconcile_poll_latency
+                .as_nanos(),
+            pinned_model_weights_hash: operational_envelope.pinned_model_weights_hash,
+            allowed_network_destinations: &operational_envelope.allowed_network_destinations,
+            require_explicit_destinations: operational_envelope.require_explicit_destinations,
             reconcile_sweep_interval_nanos: reconcile_sweep_interval.as_nanos(),
         };
         let encoded = serde_json::to_vec(&canonical).unwrap_or_default();
@@ -1870,7 +1878,6 @@ impl DaemonService {
             diff_verifier: None,
             review_policy: review_policy.clone(),
             promotion_min_signers: 1,
-            reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
             reconcile_batch_size: DEFAULT_RECONCILE_BATCH_SIZE,
             reconcile_batch_limit: DEFAULT_RECONCILE_BATCH_LIMIT,
@@ -1938,7 +1945,7 @@ impl DaemonService {
             self.promotion_min_signers,
             self.admitted_ttl,
             self.owner_lease_ttl,
-            self.operational_envelope.max_reconcile_poll_latency,
+            &self.operational_envelope,
             self.reconcile_sweep_interval,
         )
     }
@@ -2025,7 +2032,6 @@ impl DaemonService {
             diff_verifier: self.diff_verifier.clone(),
             review_policy: self.review_policy.clone(),
             promotion_min_signers: self.promotion_min_signers,
-            reconcile_poll_timeout: self.operational_envelope.max_reconcile_poll_latency,
             reconcile_concurrency: self.reconcile_concurrency,
             reconcile_batch_size: self.reconcile_batch_size,
             reconcile_batch_limit: self.reconcile_batch_limit,
@@ -2089,7 +2095,7 @@ impl DaemonService {
                 self.promotion_min_signers,
                 self.admitted_ttl,
                 self.owner_lease_ttl,
-                self.operational_envelope.max_reconcile_poll_latency,
+                &self.operational_envelope,
                 self.reconcile_sweep_interval,
             );
             if let Err(err) = lock.validate_containment_update("review_policy", candidate_digest) {
@@ -2140,7 +2146,7 @@ impl DaemonService {
                 clamped,
                 self.admitted_ttl,
                 self.owner_lease_ttl,
-                self.operational_envelope.max_reconcile_poll_latency,
+                &self.operational_envelope,
                 self.reconcile_sweep_interval,
             );
             if let Err(err) =
@@ -2167,14 +2173,43 @@ impl DaemonService {
         self.promotion_min_signers
     }
 
+    /// Atualiza `operational_envelope` apenas quando nenhum protocolo pré-registrado estiver travado.
+    /// Se travado e o digest divergir, invalida explicitamente (fail-closed) com `PreregRunInvalidated`
+    /// sem mutar silenciosamente a configuração do daemon ou do ator de reconciliação.
+    pub fn try_update_operational_envelope(
+        &mut self,
+        operational_envelope: ContainmentOperationalEnvelope,
+    ) -> Result<(), PreregLockError> {
+        if let Some(lock) = self.prereg_lock.as_ref() {
+            let candidate_digest = PreregContainmentLock::compute_containment_digest(
+                self.policy_digest,
+                &self.review_policy,
+                self.promotion_min_signers,
+                self.admitted_ttl,
+                self.owner_lease_ttl,
+                &operational_envelope,
+                self.reconcile_sweep_interval,
+            );
+            if let Err(err) =
+                lock.validate_containment_update("operational_envelope", candidate_digest)
+            {
+                self.record_prereg_invalidation_audit(&err);
+                return Err(err);
+            }
+            return Ok(());
+        }
+        self.operational_envelope = operational_envelope;
+        self.sync_actor_config();
+        Ok(())
+    }
+
     /// Configura o envelope operacional validado atomicamente antes de cada despacho
     /// e reconciliação sob lease.
     pub fn with_operational_envelope(
         mut self,
         operational_envelope: ContainmentOperationalEnvelope,
     ) -> Self {
-        self.operational_envelope = operational_envelope;
-        self.sync_actor_config();
+        let _ = self.try_update_operational_envelope(operational_envelope);
         self
     }
 
@@ -2190,13 +2225,15 @@ impl DaemonService {
         timeout: Duration,
     ) -> Result<(), PreregLockError> {
         if let Some(lock) = self.prereg_lock.as_ref() {
+            let mut candidate_envelope = self.operational_envelope.clone();
+            candidate_envelope.max_reconcile_poll_latency = timeout;
             let candidate_digest = PreregContainmentLock::compute_containment_digest(
                 self.policy_digest,
                 &self.review_policy,
                 self.promotion_min_signers,
                 self.admitted_ttl,
                 self.owner_lease_ttl,
-                timeout,
+                &candidate_envelope,
                 self.reconcile_sweep_interval,
             );
             if let Err(err) =
@@ -2250,7 +2287,7 @@ impl DaemonService {
                 self.promotion_min_signers,
                 self.admitted_ttl,
                 self.owner_lease_ttl,
-                self.operational_envelope.max_reconcile_poll_latency,
+                &self.operational_envelope,
                 clamped,
             );
             if let Err(err) =
@@ -2280,7 +2317,7 @@ impl DaemonService {
                 self.promotion_min_signers,
                 ttl,
                 self.owner_lease_ttl,
-                self.operational_envelope.max_reconcile_poll_latency,
+                &self.operational_envelope,
                 self.reconcile_sweep_interval,
             );
             if let Err(err) = lock.validate_containment_update("admitted_ttl", candidate_digest) {
@@ -2309,7 +2346,7 @@ impl DaemonService {
                 self.promotion_min_signers,
                 self.admitted_ttl,
                 clamped,
-                self.operational_envelope.max_reconcile_poll_latency,
+                &self.operational_envelope,
                 self.reconcile_sweep_interval,
             );
             if let Err(err) = lock.validate_containment_update("owner_lease_ttl", candidate_digest)
@@ -3984,7 +4021,6 @@ struct ReconcileRowContext {
     safety_plane: Arc<dyn AsyncSafetyPlane>,
     review_policy: ReviewPolicy,
     promotion_min_signers: usize,
-    reconcile_poll_timeout: Duration,
     admitted_ttl: Duration,
     owner_lease_ttl: Duration,
     reconcile_sweep_interval: Duration,
@@ -4003,7 +4039,7 @@ impl ReconcileRowContext {
             self.promotion_min_signers,
             self.admitted_ttl,
             self.owner_lease_ttl,
-            self.reconcile_poll_timeout,
+            &self.operational_envelope,
             self.reconcile_sweep_interval,
         );
         lock.verify_digest(current_digest, "reconcile_row")
