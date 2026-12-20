@@ -32,6 +32,9 @@ wheels = [
 name = "agi-core"
 version = "0.2.0"
 source = { editable = "packages/agi-core" }
+dependencies = [
+    { name = "agi-n1-stages" },
+]
 
 [package.optional-dependencies]
 dev = [
@@ -43,6 +46,7 @@ governance = [
 
 [package.metadata]
 requires-dist = [
+    { name = "agi-n1-stages", editable = "packages/agi-n1-stages" },
     { name = "cryptography", marker = "extra == 'governance'", specifier = ">=42.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
 ]
