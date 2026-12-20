@@ -408,7 +408,7 @@ async fn invalidates_run_on_containment_config_change() {
         service.promotion_min_signers(),
         arkhe_jules_daemon::DEFAULT_ADMITTED_TTL,
         Duration::from_secs(arkhe_jules_journal::DEFAULT_RECONCILE_LEASE_TTL_SECS as u64),
-        arkhe_jules_daemon::DEFAULT_RECONCILE_POLL_TIMEOUT,
+        service.operational_envelope(),
         arkhe_jules_daemon::DEFAULT_RECONCILE_SWEEP_INTERVAL,
     );
     assert_ne!(drifted_digest, lock.locked_digest());
