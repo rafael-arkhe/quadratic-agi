@@ -242,6 +242,9 @@ impl TrustRootManifest {
         if self.pinned_model_weights_hash == ContentHash::ZERO {
             return Err(TrustRootError::ZeroPinnedModelWeightsHash);
         }
+        if self.pinned_workload_id == Some(ContentHash::ZERO) {
+            return Err(TrustRootError::ZeroPinnedWorkloadId);
+        }
 
         let digest = self.digest()?;
         let sig_bytes = decode_fixed_hex::<64>(&self.signature_hex, "signature_hex")?;
@@ -253,6 +256,11 @@ impl TrustRootManifest {
         let mut seen = HashSet::with_capacity(self.keys.len());
         let mut registry = TrustedKeyRegistry::try_new(self.pinned_model_weights_hash)
             .map_err(|_| TrustRootError::ZeroPinnedModelWeightsHash)?;
+        if let Some(workload_id) = self.pinned_workload_id {
+            registry
+                .set_pinned_workload_id(workload_id)
+                .map_err(|_| TrustRootError::ZeroPinnedWorkloadId)?;
+        }
         for entry in &self.keys {
             if !seen.insert(entry.key_id.as_str()) {
                 return Err(TrustRootError::DuplicateKeyId {
@@ -344,4 +352,81 @@ pub fn verify_worker_record_offline(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_pins_workload_id_into_registry() {
+        let root_key = SigningKey::from_bytes(&[0x11u8; 32]);
+        let safety_key = SigningKey::from_bytes(&[0x22u8; 32]);
+        let weights_hash = ContentHash::hash(b"semantic-safety-weights-v3");
+        let expected_workload_id = ContentHash::hash(b"sidecar-workload-id-v1");
+        let entries = vec![TrustRootKeyEntry {
+            key_id: "safety-plane-v1".into(),
+            role: SignerRole::SafetyPlane,
+            verifying_key_hex: hex::encode(safety_key.verifying_key().as_bytes()),
+            kms_key_version: None,
+        }];
+
+        // 1. Rejeita fail-closed pinned_workload_id zerado na assinatura.
+        assert_eq!(
+            TrustRootManifest::sign_with_workload_id(
+                1,
+                Timestamp::from_secs(1_700_000_000),
+                entries.clone(),
+                weights_hash,
+                ContentHash::ZERO,
+                &root_key,
+            )
+            .unwrap_err(),
+            TrustRootError::ZeroPinnedWorkloadId
+        );
+
+        // 2. Assina manifesto com pinned_workload_id válido e verifica propagação para TrustedKeyRegistry.
+        let manifest = TrustRootManifest::sign_with_workload_id(
+            1,
+            Timestamp::from_secs(1_700_000_000),
+            entries.clone(),
+            weights_hash,
+            expected_workload_id,
+            &root_key,
+        )
+        .expect("deve assinar manifesto com pinned_workload_id não-nulo");
+        assert_eq!(
+            manifest.require_pinned_workload_id().unwrap(),
+            expected_workload_id
+        );
+
+        let (registry, _digest) = manifest
+            .verify_and_build_registry(&root_key.verifying_key())
+            .expect("manifesto válido deve construir registro com pinned_workload_id");
+        assert_eq!(registry.pinned_workload_id(), Some(expected_workload_id));
+
+        // 3. Adulterar pinned_workload_id após a assinatura invalida a assinatura Ed25519 do manifesto.
+        let mut tampered = manifest.clone();
+        tampered.pinned_workload_id = Some(ContentHash::hash(b"rogue-workload-id"));
+        assert_eq!(
+            tampered
+                .verify_and_build_registry(&root_key.verifying_key())
+                .unwrap_err(),
+            TrustRootError::InvalidManifestSignature
+        );
+
+        // 4. Manifesto sem pinned_workload_id falha fechado em require_pinned_workload_id.
+        let unpinned = TrustRootManifest::sign_with_model_weights_hash(
+            1,
+            Timestamp::from_secs(1_700_000_000),
+            entries,
+            weights_hash,
+            &root_key,
+        )
+        .unwrap();
+        assert_eq!(
+            unpinned.require_pinned_workload_id().unwrap_err(),
+            TrustRootError::MissingPinnedWorkloadId
+        );
+    }
 }

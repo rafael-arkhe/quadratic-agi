@@ -1237,12 +1237,21 @@ impl ContainmentGate {
                 field: "workload_id".into(),
             });
         }
-        if let Some(expected_workload_id) = self.keys.pinned_workload_id() {
-            if clearance.workload_id != expected_workload_id {
-                return Err(ContainmentRejection::SafetyClearanceMismatch {
-                    field: "workload_id".into(),
-                });
+        match self.keys.pinned_workload_id() {
+            Some(expected_workload_id) => {
+                if expected_workload_id == ContentHash::ZERO {
+                    return Err(ContainmentRejection::MissingPinnedWorkloadId);
+                }
+                if clearance.workload_id != expected_workload_id {
+                    return Err(ContainmentRejection::SafetyClearanceMismatch {
+                        field: "workload_id".into(),
+                    });
+                }
             }
+            None if self.require_pinned_workload_id => {
+                return Err(ContainmentRejection::MissingPinnedWorkloadId);
+            }
+            None => {}
         }
 
         let ttl = clearance.expires_at.0.saturating_sub(clearance.issued_at.0);

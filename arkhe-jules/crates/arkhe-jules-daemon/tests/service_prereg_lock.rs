@@ -248,7 +248,7 @@ impl PreregTestFixture {
             lease_verifier,
         ));
 
-        let manifest = TrustRootManifest::sign(
+        let manifest = TrustRootManifest::sign_with_workload_id(
             1,
             Timestamp::now(),
             vec![
@@ -278,6 +278,7 @@ impl PreregTestFixture {
                 },
             ],
             default_model_weights_hash(),
+            sidecar.workload_id(),
             &root_key,
         )
         .unwrap();

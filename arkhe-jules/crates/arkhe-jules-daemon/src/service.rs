@@ -1731,6 +1731,19 @@ impl DaemonService {
                 TrustRootError::ZeroPinnedModelWeightsHash,
             ));
         }
+        match keys.pinned_workload_id() {
+            None => {
+                return Err(DaemonInitError::TrustRoot(
+                    TrustRootError::MissingPinnedWorkloadId,
+                ));
+            }
+            Some(wid) if wid == ContentHash::ZERO => {
+                return Err(DaemonInitError::TrustRoot(
+                    TrustRootError::ZeroPinnedWorkloadId,
+                ));
+            }
+            Some(_) => {}
+        }
         let kms_vk = worker_signer.verifying_key().await?;
 
         let worker_entry =
@@ -2823,7 +2836,7 @@ impl DaemonService {
                     journal.clone(),
                     keys_for_gate,
                 ) {
-                    Ok(gate) => gate,
+                    Ok(gate) => gate.with_require_pinned_workload_id(true),
                     Err(err) => return Ok(Err(err)),
                 };
                 Ok(Ok(gate.authorize_dispatch_with_clearance(
@@ -3338,7 +3351,7 @@ impl DaemonService {
                     journal.clone(),
                     keys_for_gate,
                 ) {
-                    Ok(gate) => gate,
+                    Ok(gate) => gate.with_require_pinned_workload_id(true),
                     Err(err) => return Ok(Err(err)),
                 };
                 Ok(Ok(gate.verify_execution(
@@ -3881,7 +3894,7 @@ impl DaemonService {
                     journal.clone(),
                     keys_for_gate,
                 ) {
-                    Ok(gate) => gate,
+                    Ok(gate) => gate.with_require_pinned_workload_id(true),
                     Err(err) => return Ok(Err(err)),
                 };
                 let auth_result = gate.authorize_promotion(
@@ -4106,7 +4119,7 @@ impl ReconcileRowContext {
                     journal.clone(),
                     keys_for_gate,
                 ) {
-                    Ok(gate) => gate,
+                    Ok(gate) => gate.with_require_pinned_workload_id(true),
                     Err(err) => return Ok(Err(err)),
                 };
                 Ok(Ok(gate.authorize_reconciliation(
@@ -4610,7 +4623,8 @@ impl ReconcileRowContext {
                     store_for_gate,
                     journal.clone(),
                     keys_for_gate,
-                )?;
+                )?
+                .with_require_pinned_workload_id(true);
                 Ok::<_, ContainmentGateInitError>(gate.verify_execution(
                     &intent_for_gate,
                     &permit_for_gate,
@@ -4881,7 +4895,7 @@ mod tests {
         let root_key = SigningKey::from_bytes(&[1u8; 32]);
         let worker_key = SigningKey::from_bytes(&[2u8; 32]);
         let safety_plane_key = SigningKey::from_bytes(&[3u8; 32]);
-        let manifest = TrustRootManifest::sign_with_model_weights_hash(
+        let manifest = TrustRootManifest::sign_with_workload_id(
             1,
             Timestamp::now(),
             vec![
@@ -4899,6 +4913,7 @@ mod tests {
                 },
             ],
             ContentHash::hash(b"poison-model-weights"),
+            ContentHash::hash(b"poison-workload-id"),
             &root_key,
         )
         .unwrap();
@@ -5132,7 +5147,8 @@ mod tests {
             verifier,
         );
 
-        let manifest = TrustRootManifest::sign(
+        let expected_workload_id = sidecar.workload_id();
+        let manifest = TrustRootManifest::sign_with_workload_id(
             1,
             Timestamp::now(),
             vec![
@@ -5150,6 +5166,7 @@ mod tests {
                 },
             ],
             default_model_weights_hash(),
+            expected_workload_id,
             &root_key,
         )
         .unwrap();
@@ -5289,9 +5306,10 @@ mod tests {
             60,
             verifier,
         );
+        let expected_workload_id = sidecar.workload_id();
         let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(InProcessSidecarPlane { sidecar });
 
-        let manifest = TrustRootManifest::sign(
+        let manifest = TrustRootManifest::sign_with_workload_id(
             1,
             Timestamp::now(),
             vec![
@@ -5315,6 +5333,7 @@ mod tests {
                 },
             ],
             default_model_weights_hash(),
+            expected_workload_id,
             &root_key,
         )
         .unwrap();

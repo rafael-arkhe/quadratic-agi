@@ -92,6 +92,7 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
 
     let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
     let (shutdown_trigger, shutdown) = arkhe_supervisor::ShutdownToken::pair();
+    let expected_workload_id = sidecar.workload_id();
     let server_handle = tokio::spawn(run_sidecar_unix_server_with_shutdown(
         listener,
         sidecar,
@@ -100,7 +101,9 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
         Duration::from_secs(5),
     ));
 
-    let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2));
+    let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2))
+        .with_expected_workload_id(expected_workload_id)
+        .unwrap();
 
     // 1. Health probe over IPC returns coarse arkhe-health payload.
     let health = client.health().await.expect("sidecar health response");

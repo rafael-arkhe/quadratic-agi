@@ -362,12 +362,16 @@ impl UnixSafetyPlaneClient {
                         .into(),
                 ));
             }
-            if let Some(expected) = self.expected_workload_id {
-                if actual != expected {
-                    return Err(SidecarError::WorkloadAttestationFailed(format!(
-                        "recibo do sidecar com workload_id divergente (esperado={expected}, recebido={actual})"
-                    )));
-                }
+            let Some(expected) = self.expected_workload_id else {
+                return Err(SidecarError::WorkloadAttestationFailed(
+                    "expected_workload_id não configurado no UnixSafetyPlaneClient (fail-closed)"
+                        .into(),
+                ));
+            };
+            if actual != expected {
+                return Err(SidecarError::WorkloadAttestationFailed(format!(
+                    "recibo do sidecar com workload_id divergente (esperado={expected}, recebido={actual})"
+                )));
             }
         }
         Ok(())

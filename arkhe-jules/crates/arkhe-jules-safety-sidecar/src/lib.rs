@@ -2267,9 +2267,12 @@ mod tests {
 
         let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
         let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+        let expected_workload_id = sidecar.workload_id();
         let server_handle = tokio::spawn(run_sidecar_unix_server(listener, sidecar, auth));
 
-        let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2));
+        let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2))
+            .with_expected_workload_id(expected_workload_id)
+            .unwrap();
         let policy_digest = ContentHash::hash(b"policy-v1");
 
         let ok_intent = make_session_intent("Implement helper function in lib.rs");
@@ -2760,9 +2763,12 @@ mod tests {
         let sidecar_sock = sidecar_sock_dir.join("safety.sock");
         let sidecar_listener = bind_sidecar_unix_listener(&sidecar_sock).unwrap();
         let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+        let expected_workload_id = sidecar.workload_id();
         let sidecar_task = tokio::spawn(run_sidecar_unix_server(sidecar_listener, sidecar, auth));
 
-        let client = UnixSafetyPlaneClient::new(&sidecar_sock, Duration::from_secs(2));
+        let client = UnixSafetyPlaneClient::new(&sidecar_sock, Duration::from_secs(2))
+            .with_expected_workload_id(expected_workload_id)
+            .unwrap();
         let policy_digest = ContentHash::hash(b"policy-v1");
         let benign = make_session_intent("Add unit test for canonical safety framing.");
 
@@ -3054,9 +3060,12 @@ mod tests {
 
         let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
         let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+        let expected_workload_id = sidecar.workload_id();
         let server_handle = tokio::spawn(run_sidecar_unix_server(listener, sidecar, auth));
 
-        let client = UnixSafetyPlaneClient::new(&socket_path, DEFAULT_SIDECAR_TIMEOUT);
+        let client = UnixSafetyPlaneClient::new(&socket_path, DEFAULT_SIDECAR_TIMEOUT)
+            .with_expected_workload_id(expected_workload_id)
+            .unwrap();
         let policy_digest = ContentHash::hash(b"policy-lag-v1");
         let long_prompt = "Refactor the parser error handling in arkhe-jules-router and add unit tests covering UTF-8 normalization, schema validation, and deterministic receipt signing. ".repeat(4);
 

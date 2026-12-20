@@ -273,7 +273,7 @@ async fn revokes_lease_and_holds_when_operational_envelope_breached() {
     let policy_digest = ContentHash::hash(b"policy-operational-envelope-test");
     let model_hash = default_model_weights_hash();
 
-    let manifest = TrustRootManifest::sign_with_model_weights_hash(
+    let manifest = TrustRootManifest::sign_with_workload_id(
         1,
         Timestamp::from_secs(1_700_000_000),
         vec![
@@ -303,6 +303,7 @@ async fn revokes_lease_and_holds_when_operational_envelope_breached() {
             },
         ],
         model_hash,
+        ContentHash::hash(b"envelope-safety-plane-workload-v1"),
         &root_key,
     )
     .unwrap();

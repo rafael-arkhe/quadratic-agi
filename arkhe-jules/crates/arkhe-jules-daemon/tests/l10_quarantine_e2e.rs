@@ -150,7 +150,7 @@ async fn daemon_blocks_dispatch_on_l10_quarantine_and_writes_audit() {
     let hub_key = SigningKey::from_bytes(&[61u8; 32]);
     let rogue_key = SigningKey::from_bytes(&[62u8; 32]);
 
-    let manifest = TrustRootManifest::sign_with_model_weights_hash(
+    let manifest = TrustRootManifest::sign_with_workload_id(
         1,
         Timestamp::from_secs(1_700_000_000),
         vec![
@@ -180,6 +180,7 @@ async fn daemon_blocks_dispatch_on_l10_quarantine_and_writes_audit() {
             },
         ],
         default_model_weights_hash(),
+        ContentHash::hash(b"l10-e2e-workload-v1"),
         &root_key,
     )
     .unwrap();

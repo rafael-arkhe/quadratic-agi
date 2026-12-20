@@ -249,12 +249,14 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
         sidecar.clone(),
         sp_auth,
     ));
-    let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
-        &safety_plane_socket_path,
-        DEFAULT_SAFETY_PLANE_TIMEOUT,
-    ));
+    let expected_workload_id = sidecar.workload_id();
+    let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(
+        UnixSafetyPlaneClient::new(&safety_plane_socket_path, DEFAULT_SAFETY_PLANE_TIMEOUT)
+            .with_expected_workload_id(expected_workload_id)
+            .unwrap(),
+    );
 
-    let manifest = TrustRootManifest::sign_with_model_weights_hash(
+    let manifest = TrustRootManifest::sign_with_workload_id(
         1,
         Timestamp::from_secs(1_700_000_000),
         vec![
@@ -284,6 +286,7 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
             },
         ],
         default_model_weights_hash(),
+        expected_workload_id,
         &root_key,
     )
     .unwrap();
