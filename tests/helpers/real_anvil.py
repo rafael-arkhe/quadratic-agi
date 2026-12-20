@@ -387,12 +387,13 @@ def start_real_anvil_environment(
             to=model_registry_addr,
             data="0x"
             + (
-                _selector("registerModelVersion(string,string,address)")
+                _selector("registerModelVersion(string,string,address,bytes32)")
                 + encode_tuple(
                     [
                         (True, _enc_string(DEFAULT_MODEL_NAME)),
                         (True, _enc_string(DEFAULT_MODEL_VERSION)),
                         (False, _enc_address(MODEL_IMPL_ADDRESS)),
+                        (False, _enc_bytes32(keccak256_hex(b"agi-n1-stage0-model-prereg-v1"))),
                     ]
                 )
             ).hex(),
@@ -469,8 +470,20 @@ def start_real_anvil_environment(
             to=safety_plane_addr,
             data="0x"
             + (
-                _selector("setActivePolicy(bytes32,uint256)")
-                + encode_tuple([(False, _enc_bytes32(DEFAULT_POLICY_ID)), (False, _enc_uint(1))])
+                _selector(
+                    "commitAtomicPolicyEpoch((uint64,bytes32,uint256,bool,bool,bytes32,uint64))"
+                )
+                + encode_tuple(
+                    [
+                        (False, _enc_uint(1)),
+                        (False, _enc_bytes32(DEFAULT_POLICY_ID)),
+                        (False, _enc_uint(1)),
+                        (False, _enc_bool(False)),
+                        (False, _enc_bool(False)),
+                        (False, _enc_bytes32(keccak256_hex(b"agi-n1-stage0-policy-bundle-v1"))),
+                        (False, _enc_uint(0)),
+                    ]
+                )
             ).hex(),
         )
         _send_tx(
@@ -657,8 +670,16 @@ def start_real_anvil_environment(
         )
         for sel, args in (
             (
-                "setActivePolicy(bytes32,uint256)",
-                [(False, _enc_bytes32(DEFAULT_POLICY_ID)), (False, _enc_uint(1))],
+                "commitAtomicPolicyEpoch((uint64,bytes32,uint256,bool,bool,bytes32,uint64))",
+                [
+                    (False, _enc_uint(1)),
+                    (False, _enc_bytes32(DEFAULT_POLICY_ID)),
+                    (False, _enc_uint(1)),
+                    (False, _enc_bool(False)),
+                    (False, _enc_bool(False)),
+                    (False, _enc_bytes32(keccak256_hex(b"agi-n1-facade-policy-bundle-v1"))),
+                    (False, _enc_uint(0)),
+                ],
             ),
             (
                 "setModelAllowed(bytes32,bool)",

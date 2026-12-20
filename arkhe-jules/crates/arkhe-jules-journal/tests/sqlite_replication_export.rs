@@ -137,10 +137,10 @@ fn exports_deterministic_hash_chained_containment_log() {
     let empty_journal = SqliteJournal::open(&path_empty).unwrap();
     let empty_bundle = empty_journal.export_chained_journal().unwrap();
     assert_eq!(empty_bundle.format_version, JOURNAL_EXPORT_FORMAT_VERSION);
-    assert_eq!(empty_bundle.schema_version, 6);
+    assert_eq!(empty_bundle.schema_version, 7);
     assert_eq!(
         empty_bundle.schema_digest,
-        compute_journal_schema_digest(6).unwrap()
+        compute_journal_schema_digest(7).unwrap()
     );
     assert_eq!(empty_bundle.event_count, 0);
     assert!(empty_bundle.events.is_empty());

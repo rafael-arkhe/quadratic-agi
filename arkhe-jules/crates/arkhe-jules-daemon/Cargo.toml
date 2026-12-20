@@ -11,7 +11,7 @@ name = "arkhe-jules-daemon"
 path = "src/main.rs"
 
 [dependencies]
-arkhe-federation-proto = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "9bec1318f54ec7c3583da385bb09c257c3e6e184", default-features = false, features = ["ring"] }
+arkhe-federation-proto = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7626a4b6b106ddcd0fe33baebe37dc982e255d30", default-features = false, features = ["ring"] }
 arkhe-health = { workspace = true }
 arkhe-jules-core = { workspace = true }
 arkhe-jules-client = { workspace = true }

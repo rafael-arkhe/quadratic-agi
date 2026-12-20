@@ -72,6 +72,9 @@ struct DaemonCli {
     /// Timeout em milissegundos para chamadas IPC ao plano de segurança independente.
     #[arg(long)]
     safety_plane_timeout_ms: Option<u64>,
+    /// `workload_id` SHA/BLAKE3 esperado (64 chars hex / 32 bytes) do sidecar de segurança (`ARKHE_SAFETY_PLANE_WORKLOAD_ID`).
+    #[arg(long)]
+    safety_plane_workload_id: Option<String>,
     /// Caminho do arquivo JSON de configuração do verificador em sandbox (`SandboxVerifierConfig`).
     #[arg(long)]
     verifier_config: Option<PathBuf>,
@@ -147,6 +150,46 @@ fn parse_pinned_root_key(hex_str: &str) -> Result<VerifyingKey> {
         anyhow::anyhow!("root_pubkey_hex deve ter 32 bytes (recebido {})", v.len())
     })?;
     VerifyingKey::from_bytes(&arr).context("chave pública Ed25519 raiz inválida")
+}
+
+fn parse_workload_id_hex(raw: &str) -> Result<ContentHash> {
+    let trimmed = raw.trim();
+    let hex_body = trimmed.strip_prefix("0x").unwrap_or(trimmed);
+    let bytes = hex::decode(hex_body).with_context(|| {
+        format!("FAIL_CLOSED: safety_plane_workload_id hex inválido: '{trimmed}'")
+    })?;
+    let arr: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
+        anyhow::anyhow!(
+            "FAIL_CLOSED: safety_plane_workload_id deve ter 32 bytes (recebido {})",
+            v.len()
+        )
+    })?;
+    let hash = ContentHash(arr);
+    if hash == ContentHash::ZERO {
+        anyhow::bail!("FAIL_CLOSED: safety_plane_workload_id não pode ser ContentHash::ZERO");
+    }
+    Ok(hash)
+}
+
+fn resolve_pinned_workload_id(
+    cli_arg: Option<String>,
+    manifest: &TrustRootManifest,
+) -> Result<ContentHash> {
+    let manifest_wid = manifest.require_pinned_workload_id().map_err(|err| {
+        anyhow::anyhow!("FAIL_CLOSED: manifesto de trust root sem pinned_workload_id válido: {err}")
+    })?;
+    let explicit = cli_arg
+        .or_else(|| std::env::var("ARKHE_SAFETY_PLANE_WORKLOAD_ID").ok())
+        .filter(|s| !s.trim().is_empty());
+    if let Some(raw) = explicit {
+        let parsed = parse_workload_id_hex(&raw)?;
+        if parsed != manifest_wid {
+            anyhow::bail!(
+                "FAIL_CLOSED: safety_plane_workload_id informado ({parsed}) diverge do pinned_workload_id do manifesto ({manifest_wid})"
+            );
+        }
+    }
+    Ok(manifest_wid)
 }
 
 fn load_verifier_config(path: &Path) -> Result<SandboxVerifierConfig> {
@@ -356,6 +399,7 @@ async fn main() -> Result<()> {
     })?;
     let manifest = TrustRootManifest::from_json_str(&manifest_json)
         .context("falha ao interpretar manifesto de trust root")?;
+    let pinned_workload_id = resolve_pinned_workload_id(cli.safety_plane_workload_id, &manifest)?;
 
     let api_key = std::env::var("JULES_API_KEY")
         .context("variável de ambiente JULES_API_KEY obrigatória no daemon")?;
@@ -401,10 +445,11 @@ async fn main() -> Result<()> {
         kms_tls,
     )?);
     let executor = Arc::new(JulesSessionExecutor::new(api_key));
-    let safety_plane = Arc::new(UnixSafetyPlaneClient::new(
-        safety_plane_socket,
-        safety_plane_timeout,
-    ));
+    let safety_plane = Arc::new(
+        UnixSafetyPlaneClient::new(safety_plane_socket, safety_plane_timeout)
+            .with_expected_workload_id(pinned_workload_id)
+            .context("falha ao fixar expected_workload_id no UnixSafetyPlaneClient")?,
+    );
 
     let shadow_evaluator = build_shadow_evaluator_from_config(&ShadowBackendCliConfig {
         backend: cli.shadow_backend,
@@ -668,5 +713,69 @@ mod tests {
         .err()
         .expect("configuração KVM com caminhos ausentes deve falhar fechado");
         assert!(err.to_string().contains("FAIL_CLOSED"));
+    }
+
+    #[test]
+    fn cli_and_resolve_pinned_workload_id_enforce_fail_closed_pinning() {
+        use arkhe_jules_core::Timestamp;
+        use arkhe_jules_kernel::{SignerRole, TrustRootKeyEntry};
+
+        let root_key = SigningKey::from_bytes(&[0x12u8; 32]);
+        let safety_key = SigningKey::from_bytes(&[0x23u8; 32]);
+        let weights_hash = ContentHash::hash(b"daemon-cli-weights-v1");
+        let expected_wid = ContentHash::hash(b"daemon-cli-workload-v1");
+        let other_wid = ContentHash::hash(b"daemon-cli-other-workload");
+        let keys = vec![TrustRootKeyEntry {
+            key_id: "safety-plane-v1".into(),
+            role: SignerRole::SafetyPlane,
+            verifying_key_hex: hex::encode(safety_key.verifying_key().as_bytes()),
+            kms_key_version: None,
+        }];
+
+        let unpinned = TrustRootManifest::sign_with_model_weights_hash(
+            1,
+            Timestamp::from_secs(1_700_000_000),
+            keys.clone(),
+            weights_hash,
+            &root_key,
+        )
+        .unwrap();
+        let err_missing = resolve_pinned_workload_id(None, &unpinned).unwrap_err();
+        assert!(err_missing.to_string().contains("FAIL_CLOSED"));
+
+        let pinned = TrustRootManifest::sign_with_workload_id(
+            1,
+            Timestamp::from_secs(1_700_000_000),
+            keys,
+            weights_hash,
+            expected_wid,
+            &root_key,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_pinned_workload_id(None, &pinned).unwrap(),
+            expected_wid
+        );
+
+        let cli = DaemonCli::try_parse_from([
+            "arkhe-jules-daemon",
+            "--safety-plane-workload-id",
+            &hex::encode(expected_wid.as_bytes()),
+        ])
+        .unwrap();
+        assert_eq!(
+            resolve_pinned_workload_id(cli.safety_plane_workload_id, &pinned).unwrap(),
+            expected_wid
+        );
+
+        let err_mismatch =
+            resolve_pinned_workload_id(Some(hex::encode(other_wid.as_bytes())), &pinned)
+                .unwrap_err();
+        assert!(err_mismatch.to_string().contains("FAIL_CLOSED"));
+
+        let err_zero =
+            resolve_pinned_workload_id(Some(hex::encode(ContentHash::ZERO.as_bytes())), &pinned)
+                .unwrap_err();
+        assert!(err_zero.to_string().contains("FAIL_CLOSED"));
     }
 }

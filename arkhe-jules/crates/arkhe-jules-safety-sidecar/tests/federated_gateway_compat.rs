@@ -82,7 +82,11 @@ async fn jules_4byte_framing_gateway_preserves_pinned_classifier_and_fails_close
         juno_block_height: 1_000,
         juno_block_time_secs: now,
         juno_block_hash: "juno_hash_gw_compat".into(),
-        evm_proof_hash: "ab".repeat(32),
+        evm_proof_hash: hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+            1_000,
+            now,
+            "juno_hash_gw_compat",
+        )),
         global_estop: false,
         safety_veto_active: false,
         local_estop_revoked: false,
@@ -138,7 +142,7 @@ async fn jules_4byte_framing_gateway_preserves_pinned_classifier_and_fails_close
                     parameters_digest: req.intent.parameters_digest(),
                     policy_digest: req.policy_digest,
                     model_weights_hash: ContentHash::hash(b"gateway-estop"),
-                    workload_id: ContentHash::hash(b"gateway-estop-workload"),
+                    workload_id: sidecar_ref.workload_id(),
                     reason: "federated_estop_veto: ActiveStop".to_string(),
                     risk_score_bps: 10_000,
                     issued_at: Timestamp::now(),
@@ -160,7 +164,9 @@ async fn jules_4byte_framing_gateway_preserves_pinned_classifier_and_fails_close
         }
     });
 
-    let client = UnixSafetyPlaneClient::new(&gw_socket, Duration::from_secs(2));
+    let client = UnixSafetyPlaneClient::new(&gw_socket, Duration::from_secs(2))
+        .with_expected_workload_id(sidecar.workload_id())
+        .unwrap();
     let intent = sample_benign_intent();
     let policy_digest = ContentHash::hash(b"policy-v1");
 

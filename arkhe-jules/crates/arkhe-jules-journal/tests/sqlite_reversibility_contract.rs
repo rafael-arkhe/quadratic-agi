@@ -47,7 +47,7 @@ impl Drop for TempPathGuard {
 fn rejects_in_memory_rollback_for_irreversible_effects() {
     let db = TempPathGuard::new("contract", "db");
     let journal = SqliteJournal::open(db.path()).unwrap();
-    assert_eq!(journal.schema_version().unwrap(), 6);
+    assert_eq!(journal.schema_version().unwrap(), 7);
 
     let params = ContentHash::hash(b"reversibility-params");
     let policy = ContentHash::hash(b"reversibility-policy");
@@ -311,9 +311,9 @@ fn migration_0006_defaults_legacy_v1_rows_to_irreversible_and_blocks_rollback() 
         .unwrap();
     }
 
-    // Abrir via SqliteJournal aplica migrações v2..v6 forward-only e atribui Irreversible por padrão.
+    // Abrir via SqliteJournal aplica migrações v2..v7 forward-only e atribui Irreversible por padrão.
     let journal = SqliteJournal::open(db.path()).unwrap();
-    assert_eq!(journal.schema_version().unwrap(), 6);
+    assert_eq!(journal.schema_version().unwrap(), 7);
 
     let migrated = journal.get_entry(&op_legacy).unwrap().unwrap();
     assert_eq!(migrated.status, Status::Leased);

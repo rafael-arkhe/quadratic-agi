@@ -1,5 +1,5 @@
 //! Harness agregador de conformidade de vetores golden (`golden-vectors-v2`)
-//! apoiado nos crates canônicos `arkhe-core`, `arkhe-wormgraph`, `arkhe-mmr` e `fips204`.
+//! apoiado nos crates canônicos `arkhe-core`, `arkhe-wormgraph`, `arkhe-mmr` e `arkhe-pqc-core`.
 //!
 //! Preserva o alvo público `--test golden_vectors` agregando as 10 categorias
 //! organizadas em módulos dedicados em `tests/golden_vectors/`:

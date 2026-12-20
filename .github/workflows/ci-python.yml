@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      ARKHE_CHAIN_PINNED_REV: "7402f315e592dc93870cb77a24d0f3a9c606aea4"
+      ARKHE_CHAIN_PINNED_REV: "86ed2c68a74c8514823091987b82b19aa973d46b"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,7 +93,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      ARKHE_CHAIN_PINNED_REV: "7402f315e592dc93870cb77a24d0f3a9c606aea4"
+      ARKHE_CHAIN_PINNED_REV: "86ed2c68a74c8514823091987b82b19aa973d46b"
     strategy:
       fail-fast: false
       matrix:
@@ -240,7 +240,7 @@ jobs:
     permissions:
       contents: read
     env:
-      ARKHE_CHAIN_PINNED_REV: "7402f315e592dc93870cb77a24d0f3a9c606aea4"
+      ARKHE_CHAIN_PINNED_REV: "86ed2c68a74c8514823091987b82b19aa973d46b"
       REQUIRE_ANVIL: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

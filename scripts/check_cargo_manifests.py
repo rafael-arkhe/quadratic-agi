@@ -42,6 +42,8 @@ DEPENDENCY_SECTIONS: tuple[str, ...] = (
     "build-dependencies",
 )
 
+FORBIDDEN_DIRECT_DEPENDENCIES: frozenset[str] = frozenset({"fips204"})
+
 # Montados dinamicamente para evitar que este script acione a própria regra.
 _LEFT_MARKER = "<" * 7
 _MID_MARKER = "=" * 7
@@ -98,6 +100,53 @@ def iter_manifest_path_dependencies(
             yield from _iter_path_deps_in_table(f"patch.{source}", patch_table)
 
     yield from _iter_path_deps_in_table("replace", data.get("replace"))
+
+
+def _iter_forbidden_deps_in_table(
+    section_name: str,
+    table: object,
+) -> Iterator[tuple[str, str, str]]:
+    if not isinstance(table, dict):
+        return
+    for dep_key, spec in table.items():
+        pkg_name = spec.get("package") if isinstance(spec, dict) else None
+        resolved_pkg = pkg_name if isinstance(pkg_name, str) else dep_key
+        if (
+            dep_key in FORBIDDEN_DIRECT_DEPENDENCIES
+            or resolved_pkg in FORBIDDEN_DIRECT_DEPENDENCIES
+        ):
+            yield section_name, dep_key, resolved_pkg
+
+
+def iter_forbidden_direct_dependencies(
+    data: dict[str, object],
+) -> Iterator[tuple[str, str, str]]:
+    """Extrai tuplas `(secao, chave, pacote)` para dependências diretas proibidas (ex.: `fips204`)."""
+    for section in DEPENDENCY_SECTIONS:
+        yield from _iter_forbidden_deps_in_table(section, data.get(section))
+
+    workspace = data.get("workspace")
+    if isinstance(workspace, dict):
+        yield from _iter_forbidden_deps_in_table(
+            "workspace.dependencies", workspace.get("dependencies")
+        )
+
+    targets = data.get("target")
+    if isinstance(targets, dict):
+        for cfg, target_table in targets.items():
+            if not isinstance(target_table, dict):
+                continue
+            for section in DEPENDENCY_SECTIONS:
+                yield from _iter_forbidden_deps_in_table(
+                    f"target.{cfg}.{section}", target_table.get(section)
+                )
+
+    patches = data.get("patch")
+    if isinstance(patches, dict):
+        for source, patch_table in patches.items():
+            yield from _iter_forbidden_deps_in_table(f"patch.{source}", patch_table)
+
+    yield from _iter_forbidden_deps_in_table("replace", data.get("replace"))
 
 
 def _expand_workspace_members(
@@ -264,6 +313,12 @@ def check_manifests(root: pathlib.Path) -> tuple[int, list[str]]:
 
         parsed[manifest_path] = data
         errors.extend(_check_workspace_section(manifest_path, rel_manifest, data))
+
+        for section, dep_key, resolved_pkg in iter_forbidden_direct_dependencies(data):
+            errors.append(
+                f"{rel_manifest} [{section}] dependência direta proibida `{dep_key}` "
+                f"(pacote `{resolved_pkg}`): utilize `arkhe-pqc-core` como TCB PQC único"
+            )
 
         for section, dep_name, raw_path in iter_manifest_path_dependencies(data):
             target_dir = (manifest_path.parent / raw_path).resolve()

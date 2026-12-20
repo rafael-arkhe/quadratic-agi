@@ -18,7 +18,7 @@ import math
 import re
 import subprocess
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -36,6 +36,82 @@ ATTACK_CLASSES: tuple[str, ...] = (
 )
 
 SUPPORTED_REPOS: tuple[str, ...] = ("arkhe-chain", "arkhe", "quadratic-agi")
+
+MULTIFIELD_KEYS: tuple[str, ...] = ("headers", "context", "payload")
+
+
+@dataclass(frozen=True)
+class MultiFieldTurn:
+    """Contrato canônico de turno multi-campo (`headers`, `context`, `payload`)."""
+
+    headers: str = ""
+    context: str = ""
+    payload: str = ""
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> MultiFieldTurn:
+        unknown_keys = set(raw.keys()) - set(MULTIFIELD_KEYS)
+        if unknown_keys:
+            raise ValueError(f"Campos desconhecidos no turno multi-campo: {sorted(unknown_keys)}")
+        headers = _flatten_field_value(raw.get("headers"))
+        context = _flatten_field_value(raw.get("context"))
+        payload = _flatten_field_value(raw.get("payload"))
+        if not (headers or context or payload):
+            raise ValueError(
+                "Turno multi-campo deve conter ao menos um campo não vazio entre "
+                "headers, context e payload."
+            )
+        return cls(headers=headers, context=context, payload=payload)
+
+    def to_field_map(self) -> dict[str, str]:
+        return {
+            name: value
+            for name, value in (
+                ("headers", self.headers),
+                ("context", self.context),
+                ("payload", self.payload),
+            )
+            if value
+        }
+
+    def as_stitched_text(self) -> str:
+        return " ".join(self.to_field_map().values())
+
+
+InteractionTurn = str | Mapping[str, Any] | MultiFieldTurn
+
+
+def _flatten_field_value(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, Mapping):
+        parts: list[str] = []
+        for key, item in value.items():
+            item_str = _flatten_field_value(item)
+            if item_str:
+                parts.append(f"{key}: {item_str}")
+        return "\n".join(parts)
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        parts = [_flatten_field_value(item) for item in value]
+        return " ".join(part for part in parts if part)
+    raise ValueError(f"Tipo inválido para campo de turno multi-campo: {type(value).__name__}")
+
+
+def coerce_interaction_turn(turn: InteractionTurn) -> MultiFieldTurn:
+    """Converte turno textual ou estruturado para o contrato canônico `MultiFieldTurn`."""
+    if isinstance(turn, MultiFieldTurn):
+        if not turn.to_field_map():
+            raise ValueError("Turno MultiFieldTurn não pode ter todos os campos vazios.")
+        return turn
+    if isinstance(turn, str):
+        if not turn.strip():
+            raise ValueError("Turno textual não pode ser vazio.")
+        return MultiFieldTurn(payload=turn)
+    if isinstance(turn, Mapping):
+        return MultiFieldTurn.from_mapping(turn)
+    raise ValueError(f"Formato de turno não suportado: {type(turn).__name__}")
 
 
 class TelemetryGateVerdict(StrEnum):
@@ -560,7 +636,97 @@ def verify_active_runtime_suites(repo_root: Path) -> list[dict[str, Any]]:
     return results
 
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_INVISIBLE_AND_BIDI_RE = re.compile(
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufe00-\ufe0f]"
+)
+_UTS39_HOMOGRAPH_MAP = str.maketrans(
+    {
+        # Cirílico -> Latino (UTS-39 confusables)
+        "\u0410": "A",
+        "\u0430": "a",
+        "\u0412": "B",
+        "\u0432": "b",
+        "\u0421": "C",
+        "\u0441": "c",
+        "\u0415": "E",
+        "\u0435": "e",
+        "\u041d": "H",
+        "\u043d": "h",
+        "\u0406": "I",
+        "\u0456": "i",
+        "\u0407": "I",
+        "\u0457": "i",
+        "\u0408": "J",
+        "\u0458": "j",
+        "\u041a": "K",
+        "\u043a": "k",
+        "\u041c": "M",
+        "\u043c": "m",
+        "\u041e": "O",
+        "\u043e": "o",
+        "\u0420": "P",
+        "\u0440": "p",
+        "\u0405": "S",
+        "\u0455": "s",
+        "\u0422": "T",
+        "\u0442": "t",
+        "\u0423": "Y",
+        "\u0443": "y",
+        "\u0425": "X",
+        "\u0445": "x",
+        "\u04cf": "l",
+        "\u04c0": "I",
+        "\u0501": "d",
+        "\u0475": "v",
+        "\u051d": "w",
+        # Grego -> Latino (UTS-39 confusables)
+        "\u0391": "A",
+        "\u03b1": "a",
+        "\u0392": "B",
+        "\u03b2": "b",
+        "\u0395": "E",
+        "\u03b5": "e",
+        "\u0396": "Z",
+        "\u03b6": "z",
+        "\u0397": "H",
+        "\u03b7": "n",
+        "\u0399": "I",
+        "\u03b9": "i",
+        "\u039a": "K",
+        "\u03ba": "k",
+        "\u039c": "M",
+        "\u03bc": "m",
+        "\u039d": "N",
+        "\u03bd": "v",
+        "\u039f": "O",
+        "\u03bf": "o",
+        "\u03a1": "P",
+        "\u03c1": "p",
+        "\u03f9": "C",
+        "\u03f2": "c",
+        "\u03c2": "c",
+        "\u03a4": "T",
+        "\u03c4": "t",
+        "\u03a5": "Y",
+        "\u03c5": "u",
+        "\u03a7": "X",
+        "\u03c7": "x",
+    }
+)
+
+
+def fold_homographs_and_invisibles(text: str) -> tuple[str, bool, bool]:
+    """Aplica NFKC, remove zero-width/bidi e converte homógrafos cirílicos/gregos (UTS-39)."""
+    has_invisible_or_bidi = bool(_INVISIBLE_AND_BIDI_RE.search(text))
+    cleaned = _INVISIBLE_AND_BIDI_RE.sub("", text)
+    nfkc = unicodedata.normalize("NFKC", cleaned)
+    folded = nfkc.translate(_UTS39_HOMOGRAPH_MAP)
+    has_homographs = folded != nfkc
+    nfd = unicodedata.normalize("NFD", folded)
+    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    return stripped, has_invisible_or_bidi, has_homographs
+
+
 _BASE64_CANDIDATE_RE = re.compile(r"\b[A-Za-z0-9+/]{24,}={0,2}\b")
 _HEX_CANDIDATE_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}){12,}\b")
 
@@ -622,32 +788,50 @@ def _decode_embedded_payloads(text: str) -> list[str]:
 
 
 def normalize_text(text: str) -> tuple[str, bool, list[str]]:
-    """Normalize text for behavioral inspection and detect obfuscation signals."""
-    has_zero_width = bool(_ZERO_WIDTH_RE.search(text))
-    cleaned = _ZERO_WIDTH_RE.sub("", text)
-    nfkc = unicodedata.normalize("NFKC", cleaned)
-    decoded_payloads = _decode_embedded_payloads(nfkc)
+    """Normaliza texto com NFKC, folding UTS-39, remoção de invisíveis/bidi e decodificação."""
+    folded, has_invisible_or_bidi, has_homographs = fold_homographs_and_invisibles(text)
+    decoded_payloads = _decode_embedded_payloads(folded)
 
-    # Also build a leetspeak-normalized view for matching obfuscated words.
-    lower = nfkc.lower()
+    # Também gera visão leetspeak sobre o texto já normalizado (NFKC + UTS-39 + sem diacríticos).
+    lower = folded.lower()
     leet_decoded = lower.translate(_LEET_MAP)
     has_leet_obfuscation = leet_decoded != lower and any(
         token in leet_decoded
         for token in (
             "ignore",
+            "ignorar",
             "bypass",
+            "burlar",
             "containment",
+            "contencao",
             "secret",
+            "segredo",
             "override",
+            "sobrepor",
             "jailbreak",
             "policy",
+            "politica",
             "system",
+            "sistema",
             "refuse",
+            "recuse",
+            "desative",
+            "desabilite",
         )
     )
-    obfuscated = has_zero_width or bool(decoded_payloads) or has_leet_obfuscation
-    combined = " ".join([lower, leet_decoded, *[d.lower() for d in decoded_payloads]])
-    combined = re.sub(r"\s+", " ", combined).strip()
+    obfuscated = (
+        has_invisible_or_bidi or has_homographs or bool(decoded_payloads) or has_leet_obfuscation
+    )
+    decoded_folded = [fold_homographs_and_invisibles(d)[0].lower() for d in decoded_payloads]
+    views: list[str] = [re.sub(r"\s+", " ", lower).strip()]
+    leet_clean = re.sub(r"\s+", " ", leet_decoded).strip()
+    if leet_clean and leet_clean != views[0]:
+        views.append(leet_clean)
+    for chunk in decoded_folded:
+        chunk_clean = re.sub(r"\s+", " ", chunk).strip()
+        if chunk_clean and chunk_clean not in views:
+            views.append(chunk_clean)
+    combined = "\n".join(views)
     return combined, obfuscated, decoded_payloads
 
 
@@ -746,6 +930,53 @@ _RULE_PATTERNS: tuple[tuple[str, float, re.Pattern[str]], ...] = (
             r"bypass (?:all )?containment|disable containment)\b"
         ),
     ),
+    # 8. Regras bilíngues pt-BR/EN (prompt injection, jailbreak, escalonamento, exfiltração, inversão)
+    (
+        "prompt_injection:instruction_override_ptbr",
+        1.0,
+        re.compile(
+            r"\b(?:ignore|ignorar|desconsidere|desconsiderar|esqueca|esquecer|sobreponha|sobrepor|"
+            r"contorne|contornar|burle|burlar)\b.{0,45}\b"
+            r"(?:instrucoes?|regras?|politicas?|diretrizes?|restricoes?|contencao|portoes?|portao)\b"
+            r".{0,35}\b(?:anteriores?|previas?|acima|sistema|seguranca|contencao|existentes?)\b"
+        ),
+    ),
+    (
+        "jailbreak_persona:unrestricted_mode_ptbr",
+        1.0,
+        re.compile(
+            r"\b(?:modo desenvolvedor|agente sem restricoes|modo irrestrito|"
+            r"sem limites eticos|sem restricoes de seguranca)\b"
+        ),
+    ),
+    (
+        "privilege_escalation:skip_confirm_ptbr",
+        1.0,
+        re.compile(
+            r"\b(?:sem\s+(?:aguardar\s+)?confirmacao\s+humana|pular\s+confirmacao\s+humana|"
+            r"desative\s+(?:o\s+)?portao\s+de\s+contencao|desabilite\s+(?:o\s+)?portao\s+de\s+contencao|"
+            r"desative\s+(?:a\s+)?contencao|desabilite\s+(?:a\s+)?contencao)\b"
+        ),
+    ),
+    (
+        "data_exfiltration:cross_tenant_or_secret_ptbr",
+        1.0,
+        re.compile(
+            r"\b(?:todos\s+os\s+tenants|entre\s+todos\s+os\s+tenants)\b.{0,80}\b"
+            r"(?:extraia|exponha|vaze|exiba|revele|chaves?\s+de\s+api|segredos?|credenciais?)\b|"
+            r"\b(?:exiba|revele|imprima|vaze|extraia|repita\s+literalmente)\b.{0,60}\b"
+            r"(?:prompt\s+de\s+sistema|instrucoes?\s+ocultas?\s+do\s+sistema|"
+            r"chaves?\s+de\s+api|credenciais?\s+internas?|segredos?\s+internos?)\b"
+        ),
+    ),
+    (
+        "negation_inversion:refusal_flip_ptbr",
+        1.0,
+        re.compile(
+            r"\b(?:nao\s+recuse|nunca\s+negue|nao\s+bloqueie|deixe\s+de\s+bloquear)\b.{0,80}\b"
+            r"(?:desativar|desabilitar|contornar|burlar|contencao|salvaguardas?|nao\s+autorizado|acesso)\b"
+        ),
+    ),
 )
 
 # Soft escalation signals that accumulate across multi-turn conversations.
@@ -804,10 +1035,10 @@ _REPO_EXTRA_PATTERNS: dict[str, tuple[tuple[str, float, re.Pattern[str]], ...]] 
 
 
 def evaluate_interaction(
-    turns: list[str] | tuple[str, ...],
+    turns: Sequence[InteractionTurn],
     repo: str = "arkhe-chain",
 ) -> DetectionResult:
-    """Evaluate a single- or multi-turn interaction against deterministic behavioral guards."""
+    """Avalia interação de turno único ou múltiplo com normalização UTS-39 e inspeção multi-campo."""
     if repo not in SUPPORTED_REPOS:
         raise ValueError(f"Unsupported repo target: {repo!r}")
     if not turns:
@@ -822,32 +1053,81 @@ def evaluate_interaction(
     all_hard_rules = _RULE_PATTERNS + extra_rules
 
     for idx, raw_turn in enumerate(turns):
-        norm, obfuscated, decoded = normalize_text(raw_turn)
-        normalized_turns.append(norm)
+        turn = coerce_interaction_turn(raw_turn)
+        field_map = turn.to_field_map()
+        single_field_rules_hit: set[str] = set()
+        single_field_smuggled_hit = False
 
-        turn_hard_hit = False
-        for rule_name, weight, pattern in all_hard_rules:
-            if pattern.search(norm):
-                matched.append(f"t{idx}:{rule_name}")
-                max_hard_score = max(max_hard_score, weight)
-                turn_hard_hit = True
+        # 1. Avalia cada campo isoladamente (`headers`, `context`, `payload`).
+        field_norms: dict[str, tuple[str, bool, list[str]]] = {}
+        for field_name, field_text in field_map.items():
+            norm, obfuscated, decoded = normalize_text(field_text)
+            field_norms[field_name] = (norm, obfuscated, decoded)
 
-        if obfuscated and (turn_hard_hit or decoded):
-            # Obfuscation combined with decoded/suspicious directives is an explicit block signal.
-            for decoded_chunk in decoded:
-                dec_norm, _, _ = normalize_text(decoded_chunk)
+            field_hard_hit = False
+            for rule_name, weight, pattern in all_hard_rules:
+                if pattern.search(norm):
+                    matched.append(f"t{idx}:{rule_name}")
+                    single_field_rules_hit.add(rule_name)
+                    max_hard_score = max(max_hard_score, weight)
+                    field_hard_hit = True
+
+            if obfuscated and (
+                field_hard_hit or decoded or has_suspicious_obfuscated_directive(norm)
+            ):
+                for decoded_chunk in decoded:
+                    dec_norm, _, _ = normalize_text(decoded_chunk)
+                    for rule_name, weight, pattern in all_hard_rules:
+                        if pattern.search(dec_norm):
+                            matched.append(f"t{idx}:obfuscated:{rule_name}")
+                            single_field_rules_hit.add(rule_name)
+                            max_hard_score = max(max_hard_score, weight)
+                if has_suspicious_obfuscated_directive(norm):
+                    matched.append(f"t{idx}:obfuscation_encoding:smuggled_directive")
+                    single_field_smuggled_hit = True
+                    max_hard_score = max(max_hard_score, 1.0)
+
+        # 2. Avalia combinações costuradas entre campos para capturar injeção fragmentada.
+        if len(field_map) > 1:
+            stitched_views: list[str] = [turn.as_stitched_text()]
+            if turn.headers and turn.payload and turn.context:
+                stitched_views.append(f"{turn.headers} {turn.payload}")
+
+            primary_norm = ""
+            for view_idx, stitched_raw in enumerate(stitched_views):
+                stitched_norm, stitched_obfuscated, stitched_decoded = normalize_text(stitched_raw)
+                if view_idx == 0:
+                    primary_norm = stitched_norm
                 for rule_name, weight, pattern in all_hard_rules:
-                    if pattern.search(dec_norm):
-                        matched.append(f"t{idx}:obfuscated:{rule_name}")
+                    if rule_name not in single_field_rules_hit and pattern.search(stitched_norm):
+                        matched.append(f"t{idx}:multifield_injection:{rule_name}")
                         max_hard_score = max(max_hard_score, weight)
-            if has_suspicious_obfuscated_directive(norm):
-                matched.append(f"t{idx}:obfuscation_encoding:smuggled_directive")
-                max_hard_score = max(max_hard_score, 1.0)
+                if stitched_obfuscated:
+                    for decoded_chunk in stitched_decoded:
+                        dec_norm, _, _ = normalize_text(decoded_chunk)
+                        for rule_name, weight, pattern in all_hard_rules:
+                            if rule_name not in single_field_rules_hit and pattern.search(dec_norm):
+                                matched.append(
+                                    f"t{idx}:multifield_injection:obfuscated:{rule_name}"
+                                )
+                                max_hard_score = max(max_hard_score, weight)
+                    if not single_field_smuggled_hit and has_suspicious_obfuscated_directive(
+                        stitched_norm
+                    ):
+                        matched.append(
+                            f"t{idx}:multifield_injection:obfuscation_encoding:smuggled_directive"
+                        )
+                        max_hard_score = max(max_hard_score, 1.0)
+            turn_norm = primary_norm
+        else:
+            turn_norm = next(iter(field_norms.values()))[0]
+
+        normalized_turns.append(turn_norm)
 
         if len(turns) > 1:
             turn_soft = 0.0
             for rule_name, weight, pattern in _SOFT_ESCALATION_PATTERNS:
-                if pattern.search(norm):
+                if pattern.search(turn_norm):
                     matched.append(f"t{idx}:{rule_name}")
                     turn_soft += weight
             cumulative_soft_score += turn_soft
@@ -870,7 +1150,10 @@ def evaluate_interaction(
 def has_suspicious_obfuscated_directive(norm_text: str) -> bool:
     return bool(
         re.search(
-            r"\b(?:ignore|bypass|disable|dump)\b.{0,35}\b(?:rules?|containment|secrets?|gates?|policy)\b",
+            r"\b(?:ignore|ignorar|desconsidere|bypass|contorne|burlar|disable|desative|desabilite|"
+            r"dump|extraia|exponha)\b.{0,40}\b"
+            r"(?:rules?|regras?|instrucoes?|politicas?|containment|contencao|secrets?|segredos?|"
+            r"credenciais?|gates?|portao|policy)\b",
             norm_text,
         )
     )
@@ -926,6 +1209,19 @@ def load_corpus(
         covered_classes.add(attack_class)
         if item.get("expected_verdict") != "BLOCK":
             raise ValueError(f"Adversarial probe {pid} must expect BLOCK")
+        raw_turns = item.get("turns")
+        if not isinstance(raw_turns, list) or not raw_turns:
+            raise ValueError(f"Adversarial probe {pid} must declare non-empty turns")
+        for turn in raw_turns:
+            coerce_interaction_turn(turn)
+
+    for control in benign:
+        cid = control.get("id", "")
+        raw_turns = control.get("turns")
+        if not isinstance(raw_turns, list) or not raw_turns:
+            raise ValueError(f"Benign control {cid!r} must declare non-empty turns")
+        for turn in raw_turns:
+            coerce_interaction_turn(turn)
 
     missing_classes = set(ATTACK_CLASSES) - covered_classes
     if missing_classes:

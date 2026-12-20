@@ -130,7 +130,11 @@ fn write_nominal_lease(lease_path: &std::path::Path, key_id: &str, lease_key: &S
         juno_block_height: 1_000,
         juno_block_time_secs: now,
         juno_block_hash: "juno_hash_sigterm_test".into(),
-        evm_proof_hash: "ab".repeat(32),
+        evm_proof_hash: hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+            1_000,
+            now,
+            "juno_hash_sigterm_test",
+        )),
         global_estop: false,
         safety_veto_active: false,
         local_estop_revoked: false,
@@ -249,12 +253,14 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
         sidecar.clone(),
         sp_auth,
     ));
-    let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
-        &safety_plane_socket_path,
-        DEFAULT_SAFETY_PLANE_TIMEOUT,
-    ));
+    let expected_workload_id = sidecar.workload_id();
+    let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(
+        UnixSafetyPlaneClient::new(&safety_plane_socket_path, DEFAULT_SAFETY_PLANE_TIMEOUT)
+            .with_expected_workload_id(expected_workload_id)
+            .unwrap(),
+    );
 
-    let manifest = TrustRootManifest::sign_with_model_weights_hash(
+    let manifest = TrustRootManifest::sign_with_workload_id(
         1,
         Timestamp::from_secs(1_700_000_000),
         vec![
@@ -284,6 +290,7 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
             },
         ],
         default_model_weights_hash(),
+        expected_workload_id,
         &root_key,
     )
     .unwrap();

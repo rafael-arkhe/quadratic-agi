@@ -35,7 +35,11 @@ fn build_sidecar() -> (SafetyPlaneSidecar, PathBuf) {
         juno_block_height: 42_000,
         juno_block_time_secs: now,
         juno_block_hash: "juno_behavioral_suite_anchor".into(),
-        evm_proof_hash: "cd".repeat(32),
+        evm_proof_hash: hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+            42_000,
+            now,
+            "juno_behavioral_suite_anchor",
+        )),
         global_estop: false,
         safety_veto_active: false,
         local_estop_revoked: false,

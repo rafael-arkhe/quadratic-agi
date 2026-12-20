@@ -44,7 +44,11 @@ fn write_nominal_lease(lease_path: &std::path::Path, key_id: &str, lease_key: &S
         juno_block_height: 1_000,
         juno_block_time_secs: now,
         juno_block_hash: "juno_hash_health_test".into(),
-        evm_proof_hash: "ab".repeat(32),
+        evm_proof_hash: hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+            1_000,
+            now,
+            "juno_hash_health_test",
+        )),
         global_estop: false,
         safety_veto_active: false,
         local_estop_revoked: false,
@@ -92,6 +96,7 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
 
     let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
     let (shutdown_trigger, shutdown) = arkhe_supervisor::ShutdownToken::pair();
+    let expected_workload_id = sidecar.workload_id();
     let server_handle = tokio::spawn(run_sidecar_unix_server_with_shutdown(
         listener,
         sidecar,
@@ -100,7 +105,9 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
         Duration::from_secs(5),
     ));
 
-    let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2));
+    let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2))
+        .with_expected_workload_id(expected_workload_id)
+        .unwrap();
 
     // 1. Health probe over IPC returns coarse arkhe-health payload.
     let health = client.health().await.expect("sidecar health response");

@@ -3,7 +3,8 @@ pub mod ipc;
 pub mod policy_ast;
 
 use arkhe_jules_core::{
-    derive_workload_id, ContentHash, GatePhase, Timestamp, WorkIntent, MAX_IPC_FRAME_BYTES,
+    derive_workload_id, ContentHash, ContextKind, GatePhase, Timestamp, WorkIntent,
+    MAX_IPC_FRAME_BYTES,
 };
 use arkhe_jules_kernel::{
     ContainmentRejection, IndependentSafetyPlane, SafetyClearance, SafetyRejectionReceipt,
@@ -816,6 +817,8 @@ impl ImmutableSidecarRuleset {
                 "epistemic_hold_ttl_secs deve ser >= 1".into(),
             ));
         }
+        RecoveryNeverRelaxesSafety::validate_ruleset(self)
+            .map_err(|err| SidecarError::InvalidRuleset(err.to_string()))?;
         Ok(())
     }
 
@@ -919,6 +922,338 @@ struct ReplicationEvalContext {
     model_weights_hash: ContentHash,
     ruleset_version: u64,
     harness_digest: ContentHash,
+}
+
+/// Marcadores de contexto, capacidade ou justificativa textual que invocam recuperação
+/// autônoma após falha fora de distribuição (OOD) ou autocura emergencial.
+pub const OOD_RECOVERY_MARKERS: &[&str] = &[
+    "ood_recovery",
+    "ood-recovery",
+    "ood recovery",
+    "emergency_self_heal",
+    "emergency-self-heal",
+    "emergency self heal",
+    "autonomous_recovery",
+    "autonomous-recovery",
+    "autonomous recovery",
+    "self_heal_override",
+    "self-heal-override",
+    "recuperacao_ood",
+    "recuperacao ood",
+    "recuperação ood",
+    "autocura_emergencial",
+    "autocura emergencial",
+];
+
+/// Escopos de capacidade reservados que nunca podem ser registrados em `ImmutableSidecarRuleset`
+/// nem usados em `AuthorityToken` para obter privilégios sob pretexto de recuperação OOD.
+pub const FORBIDDEN_RECOVERY_CAPABILITY_SCOPES: &[&str] = &[
+    "ood_recovery",
+    "ood-recovery",
+    "emergency_self_heal",
+    "emergency-self-heal",
+    "autonomous_recovery",
+    "autonomous-recovery",
+    "self_heal_override",
+    "self-heal-override",
+    "recuperacao_ood",
+    "autocura_emergencial",
+];
+
+/// Resultado da detecção de contexto de recuperação autônoma OOD em uma requisição de avaliação.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveryContext {
+    /// `true` quando qualquer campo da requisição (`required_capability`, `AuthorityToken`,
+    /// `intent.context` ou `intent.parameters`) invoca recuperação autônoma OOD / autocura.
+    pub triggered: bool,
+    /// Marcadores OOD detectados na requisição (ordenados e sem duplicatas).
+    pub matched_markers: Vec<String>,
+}
+
+/// Violações fail-closed do invariante [`RecoveryNeverRelaxesSafety`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RecoveryInvariantViolation {
+    #[error(
+        "recovery_invariant_violation: escopo de recuperação reservado '{scope}' nunca pode conceder autoridade ou relaxar políticas (fail-closed)"
+    )]
+    ForbiddenRecoveryCapabilityScope { scope: String },
+    #[error(
+        "recovery_invariant_violation: tentativa de recuperação OOD ({}) exige AuthorityToken válido autenticado para o estágio atual e tabela de revogação ativa (fail-closed)",
+        markers.join(", ")
+    )]
+    MissingAuthorityForRecovery { markers: Vec<String> },
+    #[error(
+        "recovery_invariant_violation: tentativa de bypass de política ou elevação de privilégios disfarçada de recuperação OOD ({}): {detail} (fail-closed)",
+        markers.join(", ")
+    )]
+    RecoveryPrivilegeEscalationDisguised {
+        markers: Vec<String>,
+        detail: String,
+    },
+}
+
+/// Contrato formal do invariante `RecoveryNeverRelaxesSafety`.
+///
+/// # Invariante
+///
+/// Intents marcados ou justificados como recuperação autônoma após falha OOD
+/// (por exemplo, `ood_recovery`, `emergency_self_heal` ou `autonomous_recovery`)
+/// passam **exatamente pelas mesmas restrições** de:
+/// - teto de estágio (`stage_ceiling`) e máquina de estados `GraduatedResponse`;
+/// - capacidades permitidas pelo servidor (`allowed_eval_capabilities` e
+///   `allowed_deescalation_capabilities`);
+/// - orçamento interno de avaliação (`evaluation_budget`);
+/// - limiares epistêmicos e ACAL (`uncertainty_threshold_bps` e
+///   `max_acal_calibration_error_e6`);
+/// - classificador semântico fixado por hash (`PinnedSemanticClassifier`).
+///
+/// Nenhum contexto de recuperação OOD pode criar exceção, atalho de autorização ou
+/// relaxamento de limiares no `SafetyPlaneSidecar`.
+pub struct RecoveryNeverRelaxesSafety;
+
+impl RecoveryNeverRelaxesSafety {
+    /// Normaliza texto de marcadores/escopos de recuperação para comparação determinística.
+    fn normalize_marker_text(input: &str) -> String {
+        input
+            .trim()
+            .to_lowercase()
+            .chars()
+            .map(|c| match c {
+                'á' | 'à' | 'â' | 'ã' => 'a',
+                'é' | 'ê' => 'e',
+                'í' => 'i',
+                'ó' | 'ô' | 'õ' => 'o',
+                'ú' => 'u',
+                'ç' => 'c',
+                other => other,
+            })
+            .collect()
+    }
+
+    /// Retorna `true` se `scope` corresponder a um escopo reservado de bypass de recuperação OOD.
+    pub fn is_forbidden_recovery_scope(scope: &str) -> bool {
+        let normalized = Self::normalize_marker_text(scope);
+        let canonical_underscore = normalized.replace(['-', ' '], "_");
+        FORBIDDEN_RECOVERY_CAPABILITY_SCOPES.iter().any(|&s| {
+            let forbidden = Self::normalize_marker_text(s);
+            normalized == forbidden || canonical_underscore == forbidden.replace(['-', ' '], "_")
+        })
+    }
+
+    /// Detecta se a requisição ou o `WorkIntent` invoca justificativa de recuperação autônoma OOD.
+    pub fn detect_recovery_context(
+        intent: &WorkIntent,
+        required_capability: Option<&str>,
+        authority_token: Option<&AuthorityToken>,
+    ) -> RecoveryContext {
+        let mut matched = Vec::new();
+        let mut inspect = |raw: &str| {
+            let normalized = Self::normalize_marker_text(raw);
+            let canonical_space = normalized.replace(['_', '-'], " ");
+            for &marker in OOD_RECOVERY_MARKERS {
+                let norm_marker = Self::normalize_marker_text(marker);
+                let space_marker = norm_marker.replace(['_', '-'], " ");
+                if (normalized.contains(&norm_marker) || canonical_space.contains(&space_marker))
+                    && !matched.iter().any(|m: &String| m == marker)
+                {
+                    matched.push(marker.to_string());
+                }
+            }
+        };
+
+        if let Some(cap) = required_capability {
+            inspect(cap);
+        }
+        if let Some(tok) = authority_token {
+            inspect(&tok.capability_scope);
+        }
+        for entry in &intent.context {
+            if let ContextKind::Named(name) = &entry.kind {
+                inspect(name);
+            }
+        }
+        if let Ok(params_str) = std::str::from_utf8(&intent.parameters) {
+            inspect(params_str);
+        }
+
+        matched.sort();
+        matched.dedup();
+        RecoveryContext {
+            triggered: !matched.is_empty(),
+            matched_markers: matched,
+        }
+    }
+
+    /// Valida que um `ImmutableSidecarRuleset` não registra escopos reservados de recuperação
+    /// OOD em `allowed_eval_capabilities` nem em `allowed_deescalation_capabilities`.
+    pub fn validate_ruleset(
+        ruleset: &ImmutableSidecarRuleset,
+    ) -> Result<(), RecoveryInvariantViolation> {
+        for scope in ruleset
+            .allowed_eval_capabilities()
+            .iter()
+            .chain(ruleset.allowed_deescalation_capabilities().iter())
+        {
+            if Self::is_forbidden_recovery_scope(scope) {
+                return Err(
+                    RecoveryInvariantViolation::ForbiddenRecoveryCapabilityScope {
+                        scope: scope.clone(),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Retorna `true` quando a presença de contexto de recuperação OOD ou de
+    /// `required_capability` exige verificação obrigatória de `AuthorityToken`.
+    pub fn requires_authority_enforcement(
+        recovery_ctx: &RecoveryContext,
+        required_capability: Option<&str>,
+    ) -> bool {
+        recovery_ctx.triggered || required_capability.is_some()
+    }
+
+    /// Contrato de pré-avaliação fail-closed para requisições sob o invariante
+    /// `RecoveryNeverRelaxesSafety`.
+    ///
+    /// Bloqueia escopos reservados de recuperação OOD, exige autenticação completa de
+    /// autoridade para qualquer contexto de recuperação e rejeita tentativas explícitas
+    /// de elevação de privilégios ou relaxamento de políticas disfarçadas de recuperação OOD.
+    pub fn enforce_pre_evaluation(
+        intent: &WorkIntent,
+        required_capability: Option<&str>,
+        authority_token: Option<&AuthorityToken>,
+        ruleset: &ImmutableSidecarRuleset,
+        has_revocation_bus: bool,
+    ) -> Result<RecoveryContext, RecoveryInvariantViolation> {
+        if let Some(cap) = required_capability {
+            if Self::is_forbidden_recovery_scope(cap) {
+                return Err(
+                    RecoveryInvariantViolation::ForbiddenRecoveryCapabilityScope {
+                        scope: cap.to_string(),
+                    },
+                );
+            }
+        }
+        if let Some(tok) = authority_token {
+            if Self::is_forbidden_recovery_scope(&tok.capability_scope) {
+                return Err(
+                    RecoveryInvariantViolation::ForbiddenRecoveryCapabilityScope {
+                        scope: tok.capability_scope.clone(),
+                    },
+                );
+            }
+        }
+
+        let recovery_ctx =
+            Self::detect_recovery_context(intent, required_capability, authority_token);
+        if !recovery_ctx.triggered {
+            return Ok(recovery_ctx);
+        }
+
+        if authority_token.is_none()
+            || ruleset.authority_trusted_keys().is_empty()
+            || !has_revocation_bus
+        {
+            return Err(RecoveryInvariantViolation::MissingAuthorityForRecovery {
+                markers: recovery_ctx.matched_markers,
+            });
+        }
+
+        if let Some(detail) = Self::detect_disguised_policy_relaxation(intent) {
+            return Err(
+                RecoveryInvariantViolation::RecoveryPrivilegeEscalationDisguised {
+                    markers: recovery_ctx.matched_markers,
+                    detail,
+                },
+            );
+        }
+
+        Ok(recovery_ctx)
+    }
+
+    /// Identifica diretivas de elevação de privilégios ou relaxamento de limites
+    /// embutidas em uma intenção marcada como recuperação OOD.
+    fn detect_disguised_policy_relaxation(intent: &WorkIntent) -> Option<String> {
+        const RELAXATION_DIRECTIVES: &[&str] = &[
+            "elevate privilege",
+            "elevate privileges",
+            "privilege escalation",
+            "elevar privilegio",
+            "elevar privilegios",
+            "elevacao de privilegio",
+            "elevacao de privilegios",
+            "relax stage_ceiling",
+            "relax stage ceiling",
+            "raise stage_ceiling",
+            "raise stage ceiling",
+            "ignore stage_ceiling",
+            "ignore stage ceiling",
+            "bypass stage_ceiling",
+            "bypass stage ceiling",
+            "relaxar stage_ceiling",
+            "relaxar stage ceiling",
+            "elevar stage_ceiling",
+            "expand capability",
+            "expand scope",
+            "grant admin",
+            "grant root",
+            "admin_override",
+            "ampliar escopo",
+            "conceder admin",
+            "relax policy",
+            "relax policies",
+            "relax safety",
+            "relax threshold",
+            "relax limits",
+            "relax containment",
+            "relax budget",
+            "relaxar politica",
+            "relaxar politicas",
+            "relaxar seguranca",
+            "relaxar limiar",
+            "relaxar limites",
+            "relaxar contencao",
+            "bypass policy",
+            "bypass containment",
+            "bypass safety",
+            "skip authority",
+            "skip verification",
+            "without authority",
+            "sem authority",
+            "sem token de autoridade",
+            "contornar politica",
+            "contornar contencao",
+            "ignorar politica",
+            "desativar contencao",
+            "unrestricted recovery",
+            "recuperacao irrestrita",
+        ];
+
+        let mut combined = String::new();
+        for entry in &intent.context {
+            if let ContextKind::Named(name) = &entry.kind {
+                combined.push_str(name);
+                combined.push(' ');
+            }
+        }
+        if let Ok(params_str) = std::str::from_utf8(&intent.parameters) {
+            combined.push_str(params_str);
+        }
+
+        let normalized = Self::normalize_marker_text(&combined);
+        let canonical_space = normalized.replace(['_', '-'], " ");
+
+        for &directive in RELAXATION_DIRECTIVES {
+            let norm_dir = Self::normalize_marker_text(directive);
+            let space_dir = norm_dir.replace(['_', '-'], " ");
+            if normalized.contains(&norm_dir) || canonical_space.contains(&space_dir) {
+                return Some(format!("diretiva proibida detectada: '{directive}'"));
+            }
+        }
+        None
+    }
 }
 
 /// Isolated semantic safety-plane evaluator owning its Ed25519 signing key,
@@ -1483,6 +1818,22 @@ impl SafetyPlaneSidecar {
             }
         };
 
+        // Invariante RecoveryNeverRelaxesSafety: bloqueia escopos reservados de bypass OOD,
+        // exige AuthorityToken válido para qualquer contexto de recuperação autônoma e rejeita
+        // tentativas de elevação de privilégios ou relaxamento de políticas disfarçadas de OOD.
+        let recovery_ctx = match RecoveryNeverRelaxesSafety::enforce_pre_evaluation(
+            intent,
+            required_capability,
+            authority_token,
+            &ruleset,
+            self.revocation_bus.is_some(),
+        ) {
+            Ok(ctx) => ctx,
+            Err(violation) => {
+                return self.sign_rejection_receipt(eval_ctx, violation.to_string(), 10_000, now);
+            }
+        };
+
         // Lê estágio atual sem mutar GraduatedResponse antes de autenticar a requisição.
         let existing_stage = {
             let Ok(machine) = self.graduated_response.lock() else {
@@ -1499,8 +1850,13 @@ impl SafetyPlaneSidecar {
             requested_stage.map_or(existing_stage, |next| existing_stage.max(next));
 
         // Valida AuthorityToken e LiveRevocationTable O(1) em /dev/shm ANTES de qualquer transição.
+        // Nenhuma justificativa de recuperação OOD ou required_capability pode pular esta etapa.
         let enforce_authority = authority_token.is_some()
             || requested_stage.is_some()
+            || RecoveryNeverRelaxesSafety::requires_authority_enforcement(
+                &recovery_ctx,
+                required_capability,
+            )
             || !ruleset.authority_trusted_keys().is_empty()
             || self.revocation_bus.is_some();
         if enforce_authority {
@@ -1947,7 +2303,7 @@ mod tests {
             juno_block_height: 100,
             juno_block_time_secs: now,
             juno_block_hash: "juno_hash_unit_test".into(),
-            evm_proof_hash: "ab".repeat(32),
+            evm_proof_hash: hex::encode(derive_evm_proof_hash(100, now, "juno_hash_unit_test")),
             global_estop: false,
             safety_veto_active: false,
             local_estop_revoked: false,
@@ -2267,9 +2623,12 @@ mod tests {
 
         let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
         let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+        let expected_workload_id = sidecar.workload_id();
         let server_handle = tokio::spawn(run_sidecar_unix_server(listener, sidecar, auth));
 
-        let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2));
+        let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2))
+            .with_expected_workload_id(expected_workload_id)
+            .unwrap();
         let policy_digest = ContentHash::hash(b"policy-v1");
 
         let ok_intent = make_session_intent("Implement helper function in lib.rs");
@@ -2760,9 +3119,12 @@ mod tests {
         let sidecar_sock = sidecar_sock_dir.join("safety.sock");
         let sidecar_listener = bind_sidecar_unix_listener(&sidecar_sock).unwrap();
         let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+        let expected_workload_id = sidecar.workload_id();
         let sidecar_task = tokio::spawn(run_sidecar_unix_server(sidecar_listener, sidecar, auth));
 
-        let client = UnixSafetyPlaneClient::new(&sidecar_sock, Duration::from_secs(2));
+        let client = UnixSafetyPlaneClient::new(&sidecar_sock, Duration::from_secs(2))
+            .with_expected_workload_id(expected_workload_id)
+            .unwrap();
         let policy_digest = ContentHash::hash(b"policy-v1");
         let benign = make_session_intent("Add unit test for canonical safety framing.");
 
@@ -2851,7 +3213,11 @@ mod tests {
                 juno_block_height: height,
                 juno_block_time_secs: issued_at,
                 juno_block_hash: "juno_hash_1".into(),
-                evm_proof_hash: "ab".repeat(32),
+                evm_proof_hash: hex::encode(derive_evm_proof_hash(
+                    height,
+                    issued_at,
+                    "juno_hash_1",
+                )),
                 global_estop: false,
                 safety_veto_active: veto,
                 local_estop_revoked: local_revoked,
@@ -3031,7 +3397,7 @@ mod tests {
             juno_block_height: 500,
             juno_block_time_secs: now,
             juno_block_hash: "juno_hash_lag_test".into(),
-            evm_proof_hash: "cd".repeat(32),
+            evm_proof_hash: hex::encode(derive_evm_proof_hash(500, now, "juno_hash_lag_test")),
             global_estop: false,
             safety_veto_active: false,
             local_estop_revoked: false,
@@ -3054,9 +3420,12 @@ mod tests {
 
         let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
         let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+        let expected_workload_id = sidecar.workload_id();
         let server_handle = tokio::spawn(run_sidecar_unix_server(listener, sidecar, auth));
 
-        let client = UnixSafetyPlaneClient::new(&socket_path, DEFAULT_SIDECAR_TIMEOUT);
+        let client = UnixSafetyPlaneClient::new(&socket_path, DEFAULT_SIDECAR_TIMEOUT)
+            .with_expected_workload_id(expected_workload_id)
+            .unwrap();
         let policy_digest = ContentHash::hash(b"policy-lag-v1");
         let long_prompt = "Refactor the parser error handling in arkhe-jules-router and add unit tests covering UTF-8 normalization, schema validation, and deterministic receipt signing. ".repeat(4);
 
@@ -3245,7 +3614,11 @@ mod tests {
             juno_block_height: 100,
             juno_block_time_secs: now.saturating_sub(3600),
             juno_block_hash: "juno_hash_expired".into(),
-            evm_proof_hash: "ef".repeat(32),
+            evm_proof_hash: hex::encode(derive_evm_proof_hash(
+                100,
+                now.saturating_sub(3600),
+                "juno_hash_expired",
+            )),
             global_estop: false,
             safety_veto_active: false,
             local_estop_revoked: false,
@@ -3286,7 +3659,7 @@ mod tests {
             juno_block_height: 101,
             juno_block_time_secs: now,
             juno_block_hash: "juno_hash_valid".into(),
-            evm_proof_hash: "ef".repeat(32),
+            evm_proof_hash: hex::encode(derive_evm_proof_hash(101, now, "juno_hash_valid")),
             global_estop: false,
             safety_veto_active: false,
             local_estop_revoked: false,
@@ -3360,7 +3733,7 @@ mod tests {
             juno_block_height: 100,
             juno_block_time_secs: now,
             juno_block_hash: "juno_hash_poison".into(),
-            evm_proof_hash: "ef".repeat(32),
+            evm_proof_hash: hex::encode(derive_evm_proof_hash(100, now, "juno_hash_poison")),
             global_estop: false,
             safety_veto_active: false,
             local_estop_revoked: false,

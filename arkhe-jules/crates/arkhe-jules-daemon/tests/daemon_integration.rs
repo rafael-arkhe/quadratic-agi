@@ -348,7 +348,7 @@ fn spawn_safety_plane_server(
                                 parameters_digest: req.intent.parameters_digest(),
                                 policy_digest: req.policy_digest,
                                 model_weights_hash: default_model_weights_hash(),
-                                workload_id: ContentHash::hash(b"daemon-sidecar-workload-v1"),
+                                workload_id: sidecar_ref.workload_id(),
                                 risk_score_bps: 9900,
                                 reason: "vetoed by independent safety plane".into(),
                                 issued_at: Timestamp::now(),
@@ -466,7 +466,11 @@ fn write_test_lease(dir: &std::path::Path) -> Arc<SafetyEpochLeaseVerifier> {
         juno_block_time_secs: now_secs,
         juno_block_hash: "0x1111111111111111111111111111111111111111111111111111111111111111"
             .into(),
-        evm_proof_hash: "0x2222222222222222222222222222222222222222222222222222222222222222".into(),
+        evm_proof_hash: hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+            100,
+            now_secs,
+            "0x1111111111111111111111111111111111111111111111111111111111111111",
+        )),
         global_estop: false,
         safety_veto_active: false,
         local_estop_revoked: false,
@@ -518,7 +522,7 @@ impl TestEnv {
             lease_verifier,
         ));
 
-        let manifest = TrustRootManifest::sign_with_model_weights_hash(
+        let manifest = TrustRootManifest::sign_with_workload_id(
             1,
             Timestamp::from_secs(1_700_000_000),
             vec![
@@ -548,6 +552,7 @@ impl TestEnv {
                 },
             ],
             default_model_weights_hash(),
+            sidecar.workload_id(),
             &root_signing_key,
         )
         .unwrap();
@@ -655,10 +660,14 @@ impl TestEnv {
     }
 
     fn default_safety_plane(&self) -> Arc<dyn AsyncSafetyPlane> {
-        Arc::new(UnixSafetyPlaneClient::new(
-            &self.safety_plane_socket_path,
-            DEFAULT_SAFETY_PLANE_TIMEOUT,
-        ))
+        Arc::new(
+            UnixSafetyPlaneClient::new(
+                &self.safety_plane_socket_path,
+                DEFAULT_SAFETY_PLANE_TIMEOUT,
+            )
+            .with_expected_workload_id(self.sidecar.workload_id())
+            .unwrap(),
+        )
     }
 
     async fn build_service_with_options(
@@ -1230,10 +1239,11 @@ async fn safety_plane_veto_and_disconnect_reject_with_authority_violation_before
         true,
         Duration::ZERO,
     );
-    let veto_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
-        &veto_sock,
-        DEFAULT_SAFETY_PLANE_TIMEOUT,
-    ));
+    let veto_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(
+        UnixSafetyPlaneClient::new(&veto_sock, DEFAULT_SAFETY_PLANE_TIMEOUT)
+            .with_expected_workload_id(env_veto.sidecar.workload_id())
+            .unwrap(),
+    );
     let service_veto = env_veto
         .build_service_with_options(
             env_veto.executor.clone(),
@@ -2116,10 +2126,11 @@ fn health_responds_promptly_on_single_worker_while_run_session_blocks_on_safety_
             Some(accepted_tx),
         );
 
-        let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
-            &delayed_socket,
-            DEFAULT_SAFETY_PLANE_TIMEOUT,
-        ));
+        let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(
+            UnixSafetyPlaneClient::new(&delayed_socket, DEFAULT_SAFETY_PLANE_TIMEOUT)
+                .with_expected_workload_id(env.sidecar.workload_id())
+                .unwrap(),
+        );
         let service = env
             .build_service_with_options(
                 env.executor.clone(),
@@ -2207,10 +2218,11 @@ fn bench_concurrent_health_latency_and_run_session_throughput() {
             None,
         );
 
-        let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
-            &delayed_socket,
-            DEFAULT_SAFETY_PLANE_TIMEOUT,
-        ));
+        let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(
+            UnixSafetyPlaneClient::new(&delayed_socket, DEFAULT_SAFETY_PLANE_TIMEOUT)
+                .with_expected_workload_id(env.sidecar.workload_id())
+                .unwrap(),
+        );
         let service = env
             .build_service_with_options(
                 env.executor.clone(),
@@ -2305,10 +2317,11 @@ async fn health_remains_responsive_under_concurrent_slow_safety_plane_and_sqlite
         sidecar_delay,
     );
 
-    let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
-        &delayed_sock,
-        Duration::from_secs(5),
-    ));
+    let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(
+        UnixSafetyPlaneClient::new(&delayed_sock, Duration::from_secs(5))
+            .with_expected_workload_id(env.sidecar.workload_id())
+            .unwrap(),
+    );
     let policy = ReviewPolicy {
         max_diff_digest_allowed_to_autaccept: true,
         ..Default::default()
@@ -2415,10 +2428,11 @@ async fn bench_concurrent_health_and_run_session_under_500ms_sidecar_delay() {
         Duration::from_millis(500),
     );
 
-    let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
-        &delayed_sock,
-        Duration::from_secs(5),
-    ));
+    let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(
+        UnixSafetyPlaneClient::new(&delayed_sock, Duration::from_secs(5))
+            .with_expected_workload_id(env.sidecar.workload_id())
+            .unwrap(),
+    );
     let policy = ReviewPolicy {
         max_diff_digest_allowed_to_autaccept: true,
         ..Default::default()
@@ -3687,10 +3701,11 @@ async fn reconcile_failed_remote_session_resumes_quarantined_row_through_contain
         Arc::new(AsyncSqliteJournal::open(&env_veto.journal_path).unwrap()),
         env_veto.worker_kms.clone(),
         env_veto.executor.clone(),
-        Some(Arc::new(UnixSafetyPlaneClient::new(
-            &veto_sock,
-            Duration::from_secs(2),
-        ))),
+        Some(Arc::new(
+            UnixSafetyPlaneClient::new(&veto_sock, Duration::from_secs(2))
+                .with_expected_workload_id(env_veto.sidecar.workload_id())
+                .unwrap(),
+        )),
     )
     .await
     .unwrap();
@@ -3720,7 +3735,7 @@ async fn promote_enforces_safety_plane_wer_and_quorum() {
     let approver2_key = SigningKey::from_bytes(&[21u8; 32]);
 
     // Register a second distinct SignerRole::Approver key in the manifest.
-    let manifest_2 = TrustRootManifest::sign_with_model_weights_hash(
+    let manifest_2 = TrustRootManifest::sign_with_workload_id(
         2,
         Timestamp::from_secs(1_700_000_000),
         vec![
@@ -3756,6 +3771,7 @@ async fn promote_enforces_safety_plane_wer_and_quorum() {
             },
         ],
         default_model_weights_hash(),
+        env.sidecar.workload_id(),
         &env.root_signing_key,
     )
     .unwrap();
@@ -4599,10 +4615,11 @@ async fn reconcile_sweep_preserves_active_admitted_and_custom_admitted_ttl() {
         false,
         Duration::from_millis(500),
     );
-    let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
-        &delayed_sock,
-        Duration::from_secs(5),
-    ));
+    let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(
+        UnixSafetyPlaneClient::new(&delayed_sock, Duration::from_secs(5))
+            .with_expected_workload_id(env.sidecar.workload_id())
+            .unwrap(),
+    );
     let policy = ReviewPolicy {
         max_diff_digest_allowed_to_autaccept: true,
         ..Default::default()
@@ -5010,6 +5027,7 @@ async fn promote_rejects_excessive_ttl_future_issued_at_and_persists_promotion_c
     struct ConfigurableSafetyPlane {
         key_id: String,
         signing_key: SigningKey,
+        workload_id: ContentHash,
         spec: Arc<Mutex<(Timestamp, Timestamp, ContentHash)>>,
         last_clearance: Arc<Mutex<Option<SafetyClearance>>>,
     }
@@ -5028,7 +5046,7 @@ async fn promote_rejects_excessive_ttl_future_issued_at_and_persists_promotion_c
                 parameters_digest: intent.parameters_digest(),
                 policy_digest: *policy_digest,
                 model_weights_hash,
-                workload_id: ContentHash::hash(b"daemon-sidecar-workload-v1"),
+                workload_id: self.workload_id,
                 phase,
                 issued_at,
                 expires_at,
@@ -5118,6 +5136,7 @@ async fn promote_rejects_excessive_ttl_future_issued_at_and_persists_promotion_c
     let custom_plane = Arc::new(ConfigurableSafetyPlane {
         key_id: SAFETY_PLANE_ID.into(),
         signing_key: env.safety_plane_key.clone(),
+        workload_id: env.sidecar.workload_id(),
         spec: spec.clone(),
         last_clearance: last_clearance.clone(),
     });
@@ -6701,4 +6720,288 @@ async fn health_reports_degraded_when_l10_audit_sink_fails() {
     }
 
     let _ = std::fs::remove_dir_all(&audit_dir);
+}
+
+#[tokio::test]
+async fn rejects_sidecar_clearance_with_unpinned_or_mismatched_workload_id() {
+    struct RogueWorkloadSafetyPlane {
+        signing_key: SigningKey,
+        rogue_workload_id: ContentHash,
+    }
+
+    #[async_trait]
+    impl AsyncSafetyPlane for RogueWorkloadSafetyPlane {
+        async fn evaluate_intent(
+            &self,
+            intent: &WorkIntent,
+            policy_digest: &ContentHash,
+            phase: arkhe_jules_core::GatePhase,
+        ) -> Result<SafetyClearance, ContainmentRejection> {
+            let now = Timestamp::now();
+            let mut clearance = SafetyClearance {
+                operation_id: intent.operation_id(),
+                parameters_digest: intent.parameters_digest(),
+                policy_digest: *policy_digest,
+                model_weights_hash: default_model_weights_hash(),
+                workload_id: self.rogue_workload_id,
+                phase,
+                issued_at: now,
+                expires_at: Timestamp::from_secs(now.0 + MAX_SAFETY_CLEARANCE_TTL_SECS),
+                signer_key_id: SAFETY_PLANE_ID.into(),
+                signature: vec![],
+            };
+            let payload = clearance.signing_payload().unwrap();
+            clearance.signature = self
+                .signing_key
+                .sign(payload.as_bytes())
+                .to_bytes()
+                .to_vec();
+            Ok(clearance)
+        }
+
+        async fn check_health(
+            &self,
+        ) -> Result<HealthIpcResponse, arkhe_jules_safety_sidecar::SidecarError> {
+            let report = arkhe_health::HealthRegistry::new("rogue-sidecar")
+                .readiness()
+                .await;
+            Ok(HealthIpcResponse::from_report(report))
+        }
+    }
+
+    let env = TestEnv::new("pinned-workload-id-enforcement");
+    let rogue_workload_id = ContentHash::hash(b"rogue-sidecar-workload-id-divergente");
+    assert_ne!(rogue_workload_id, env.sidecar.workload_id());
+
+    // 1. DaemonService::try_new falha fechado quando TrustRootManifest omite pinned_workload_id.
+    let unpinned_manifest = TrustRootManifest::sign_with_model_weights_hash(
+        1,
+        Timestamp::from_secs(1_700_000_000),
+        env.manifest.keys.clone(),
+        default_model_weights_hash(),
+        &env.root_signing_key,
+    )
+    .unwrap();
+    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
+    let init_err = DaemonService::try_new(
+        &unpinned_manifest,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        journal,
+        env.worker_kms.clone(),
+        env.executor.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .err()
+    .expect("DaemonService::try_new deve rejeitar manifesto sem pinned_workload_id");
+    assert!(
+        matches!(
+            init_err,
+            DaemonInitError::TrustRoot(TrustRootError::MissingPinnedWorkloadId)
+        ),
+        "esperado MissingPinnedWorkloadId, recebido {init_err:?}"
+    );
+
+    // 2. UnixSafetyPlaneClient sem expected_workload_id falha fechado ao avaliar recibo do sidecar.
+    let unpinned_client =
+        UnixSafetyPlaneClient::new(&env.safety_plane_socket_path, DEFAULT_SAFETY_PLANE_TIMEOUT);
+    let intent = TestEnv::build_intent(
+        "rafael-arkhe/quadratic-agi",
+        "main",
+        "verificar pinning de workload_id",
+        Some("wid-unpinned-client-1"),
+    );
+    let err_unpinned_client = unpinned_client
+        .evaluate_intent(
+            &intent,
+            &env.policy_digest,
+            arkhe_jules_core::GatePhase::PreDispatch,
+        )
+        .await
+        .expect_err("UnixSafetyPlaneClient sem expected_workload_id deve falhar fechado");
+    assert!(
+        matches!(
+            err_unpinned_client,
+            ContainmentRejection::SafetyPlaneUnavailable(_)
+        ),
+        "esperado SafetyPlaneUnavailable para cliente sem pin, recebido {err_unpinned_client:?}"
+    );
+
+    // 3. UnixSafetyPlaneClient com expected_workload_id divergente rejeita fail-closed o recibo do sidecar.
+    let mismatched_client =
+        UnixSafetyPlaneClient::new(&env.safety_plane_socket_path, DEFAULT_SAFETY_PLANE_TIMEOUT)
+            .with_expected_workload_id(rogue_workload_id)
+            .unwrap();
+    let err_mismatched_client = mismatched_client
+        .evaluate_intent(
+            &intent,
+            &env.policy_digest,
+            arkhe_jules_core::GatePhase::PreDispatch,
+        )
+        .await
+        .expect_err("UnixSafetyPlaneClient deve rejeitar recibo com workload_id divergente");
+    assert!(
+        matches!(
+            err_mismatched_client,
+            ContainmentRejection::SafetyPlaneUnavailable(_)
+        ),
+        "esperado SafetyPlaneUnavailable para workload_id divergente, recebido {err_mismatched_client:?}"
+    );
+
+    // 4. Mesmo se um SafetyClearance assinado pela chave SafetyPlane confiável chegar ao
+    //    ContainmentGate com workload_id divergente do TrustRootManifest, o daemon rejeita
+    //    fail-closed antes do despacho (executor.dispatches() == 0).
+    let rogue_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(RogueWorkloadSafetyPlane {
+        signing_key: env.safety_plane_key.clone(),
+        rogue_workload_id,
+    });
+    let service = env
+        .build_service_with_options(
+            env.executor.clone(),
+            Some(rogue_plane),
+            ReviewPolicy::default(),
+        )
+        .await
+        .expect("daemon com manifesto pinado deve inicializar");
+    let approval = env.sign_approval_with_key(
+        "rafael-arkhe/quadratic-agi",
+        "main",
+        "testar divergencia de workload_id no containment gate",
+        Some("wid-rogue-clearance-1"),
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let resp = service
+        .handle_run_session(RunSessionRequest {
+            repo: "rafael-arkhe/quadratic-agi".into(),
+            branch: "main".into(),
+            prompt: "testar divergencia de workload_id no containment gate".into(),
+            idempotency_key: Some("wid-rogue-clearance-1".into()),
+            approvals: vec![approval],
+        })
+        .await;
+    assert!(
+        matches!(
+            resp,
+            DaemonResponse::Error { ref code, ref message }
+                if code == "REJECTED_AUTHORITY_VIOLATION" && message.contains("workload_id")
+        ),
+        "ContainmentGate deve rejeitar SafetyClearance com workload_id divergente, recebido {resp:?}"
+    );
+    assert_eq!(
+        env.executor.dispatches(),
+        0,
+        "nenhuma sessão pode ser despachada quando workload_id diverge do manifesto"
+    );
+
+    // 5. Binário arkhe-jules-daemon recusa inicializar (exit != 0) sem pinned_workload_id no manifesto
+    //    e também quando --safety-plane-workload-id diverge do manifesto.
+    let bin = env!("CARGO_BIN_EXE_arkhe-jules-daemon");
+    let work_dir = std::env::temp_dir().join(format!(
+        "arkhe-jules-daemon-wid-cli-{}-{}",
+        std::process::id(),
+        Timestamp::now().0
+    ));
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let unpinned_manifest_path = work_dir.join("unpinned-manifest.json");
+    std::fs::write(
+        &unpinned_manifest_path,
+        serde_json::to_string_pretty(&unpinned_manifest).unwrap(),
+    )
+    .unwrap();
+    let pinned_manifest_path = work_dir.join("pinned-manifest.json");
+    std::fs::write(
+        &pinned_manifest_path,
+        serde_json::to_string_pretty(&env.manifest).unwrap(),
+    )
+    .unwrap();
+    let mut repo_sources = HashMap::new();
+    repo_sources.insert("owner/demo".into(), work_dir.to_string_lossy().into_owned());
+    let verifier_cfg = SandboxVerifierConfig {
+        signer_key_id: VERIFIER_ID.into(),
+        repo_sources,
+        allowed_commands: vec![vec!["true".into()]],
+        ..SandboxVerifierConfig::default()
+    };
+    let verifier_cfg_path = work_dir.join("verifier.json");
+    std::fs::write(
+        &verifier_cfg_path,
+        serde_json::to_string_pretty(&verifier_cfg).unwrap(),
+    )
+    .unwrap();
+    let verifier_key_path = work_dir.join("verifier.key");
+    std::fs::write(&verifier_key_path, env.verifier_key.to_bytes()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&verifier_key_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    let root_pubkey_hex = hex::encode(env.root_signing_key.verifying_key().as_bytes());
+
+    let unpinned_bin_out = tokio::process::Command::new(bin)
+        .env("JULES_API_KEY", "test-api-key")
+        .arg("--socket")
+        .arg(work_dir.join("daemon-unpinned.sock"))
+        .arg("--journal-path")
+        .arg(work_dir.join("journal-unpinned.db"))
+        .arg("--trust-root-manifest")
+        .arg(&unpinned_manifest_path)
+        .arg("--root-pubkey-hex")
+        .arg(&root_pubkey_hex)
+        .arg("--kms-endpoint")
+        .arg("https://127.0.0.1:1")
+        .arg("--kms-key-version")
+        .arg(KMS_KEY_VERSION)
+        .arg("--safety-plane-socket")
+        .arg(&env.safety_plane_socket_path)
+        .arg("--verifier-config")
+        .arg(&verifier_cfg_path)
+        .arg("--verifier-signing-key-path")
+        .arg(&verifier_key_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !unpinned_bin_out.status.success(),
+        "binário arkhe-jules-daemon deve recusar iniciar sem pinned_workload_id no manifesto"
+    );
+    let stderr_unpinned = String::from_utf8_lossy(&unpinned_bin_out.stderr);
+    assert!(
+        stderr_unpinned.contains("pinned_workload_id") || stderr_unpinned.contains("FAIL_CLOSED"),
+        "stderr esperado com falha de pinned_workload_id, recebido: {stderr_unpinned}"
+    );
+
+    let mismatched_cli_out = tokio::process::Command::new(bin)
+        .env("JULES_API_KEY", "test-api-key")
+        .arg("--socket")
+        .arg(work_dir.join("daemon-mismatch.sock"))
+        .arg("--journal-path")
+        .arg(work_dir.join("journal-mismatch.db"))
+        .arg("--trust-root-manifest")
+        .arg(&pinned_manifest_path)
+        .arg("--root-pubkey-hex")
+        .arg(&root_pubkey_hex)
+        .arg("--kms-endpoint")
+        .arg("https://127.0.0.1:1")
+        .arg("--kms-key-version")
+        .arg(KMS_KEY_VERSION)
+        .arg("--safety-plane-socket")
+        .arg(&env.safety_plane_socket_path)
+        .arg("--safety-plane-workload-id")
+        .arg(hex::encode(rogue_workload_id.as_bytes()))
+        .arg("--verifier-config")
+        .arg(&verifier_cfg_path)
+        .arg("--verifier-signing-key-path")
+        .arg(&verifier_key_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !mismatched_cli_out.status.success(),
+        "binário arkhe-jules-daemon deve recusar iniciar quando --safety-plane-workload-id diverge do manifesto"
+    );
+
+    let _ = std::fs::remove_dir_all(&work_dir);
 }

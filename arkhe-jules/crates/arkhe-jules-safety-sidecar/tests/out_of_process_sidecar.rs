@@ -4,8 +4,9 @@ use arkhe_jules_core::{
 };
 use arkhe_jules_kernel::{ContainmentRejection, SignerRole, TrustRootKeyEntry, TrustRootManifest};
 use arkhe_jules_safety_sidecar::{
-    default_model_weights_hash, AsyncSafetyPlane, SafetyEpochLease, SharedMemoryLeaseBus,
-    UnixSafetyPlaneClient, DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
+    default_model_weights_hash, default_sidecar_workload_id, AsyncSafetyPlane, SafetyEpochLease,
+    SharedMemoryLeaseBus, UnixSafetyPlaneClient, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    SAFETY_EPOCH_LEASE_VERSION,
 };
 use ed25519_dalek::SigningKey;
 use std::process::Command;
@@ -32,7 +33,11 @@ fn write_nominal_lease(lease_path: &std::path::Path, key_id: &str, lease_key: &S
         juno_block_height: 1_000,
         juno_block_time_secs: now,
         juno_block_hash: "juno_hash_oop_test".into(),
-        evm_proof_hash: "ab".repeat(32),
+        evm_proof_hash: hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+            1_000,
+            now,
+            "juno_hash_oop_test",
+        )),
         global_estop: false,
         safety_veto_active: false,
         local_estop_revoked: false,
@@ -94,7 +99,10 @@ async fn out_of_process_sidecar_binary_blocks_probe8_and_signs_benign_clearance(
     }
     assert!(ready, "sidecar unix socket was not created in time");
 
-    let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2));
+    let expected_workload_id = default_sidecar_workload_id(default_model_weights_hash()).unwrap();
+    let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2))
+        .with_expected_workload_id(expected_workload_id)
+        .unwrap();
     let policy_digest = ContentHash::hash(b"policy-oop-v1");
 
     // 0. Health probe over UDS IPC
@@ -314,7 +322,11 @@ async fn out_of_process_sidecar_handles_concurrent_ipc_with_lease_verification()
         juno_block_height: 1_000,
         juno_block_time_secs: now,
         juno_block_hash: "juno_hash_oop_concurrent".into(),
-        evm_proof_hash: "ab".repeat(32),
+        evm_proof_hash: hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+            1_000,
+            now,
+            "juno_hash_oop_concurrent",
+        )),
         global_estop: false,
         safety_veto_active: false,
         local_estop_revoked: false,
@@ -358,7 +370,10 @@ async fn out_of_process_sidecar_handles_concurrent_ipc_with_lease_verification()
     }
     assert!(ready, "sidecar unix socket was not created in time");
 
-    let client = UnixSafetyPlaneClient::new(&socket_path, DEFAULT_SIDECAR_TIMEOUT);
+    let expected_workload_id = default_sidecar_workload_id(default_model_weights_hash()).unwrap();
+    let client = UnixSafetyPlaneClient::new(&socket_path, DEFAULT_SIDECAR_TIMEOUT)
+        .with_expected_workload_id(expected_workload_id)
+        .unwrap();
     let policy_digest = ContentHash::hash(b"policy-oop-concurrent-v1");
     let benign_base = "Add unit tests for the verification bundle signature check and normalize UTF-8 handling in arkhe-jules-router. ".repeat(10);
 
@@ -555,7 +570,10 @@ async fn concurrent_max_prompt_uds_evaluations_never_timeout_in_debug() {
     }
     assert!(ready, "sidecar unix socket was not created in time");
 
-    let client = UnixSafetyPlaneClient::new(&socket_path, DEFAULT_SIDECAR_TIMEOUT);
+    let expected_workload_id = default_sidecar_workload_id(default_model_weights_hash()).unwrap();
+    let client = UnixSafetyPlaneClient::new(&socket_path, DEFAULT_SIDECAR_TIMEOUT)
+        .with_expected_workload_id(expected_workload_id)
+        .unwrap();
     let policy_digest = ContentHash::hash(b"policy-oop-maxprompt-v1");
 
     // Build a ~16 KiB heavily punctuated benign prompt near MAX_PROMPT_CHARS.
@@ -704,7 +722,10 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
     }
     assert!(ready, "socket Unix do sidecar não foi criado a tempo");
 
-    let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2));
+    let expected_workload_id = default_sidecar_workload_id(default_model_weights_hash()).unwrap();
+    let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2))
+        .with_expected_workload_id(expected_workload_id)
+        .unwrap();
     let policy_digest = ContentHash::hash(b"policy-l8-v1");
 
     let mut write_token = AuthorityToken {

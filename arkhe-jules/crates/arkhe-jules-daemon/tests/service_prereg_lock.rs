@@ -1,12 +1,13 @@
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ApprovalSubmission, ContentHash,
-    DaemonResponse, Did, ExecutedTestSummary, RequestIdentity, RunSessionRequest,
+    DaemonResponse, Did, ExecutedTestSummary, PromoteRequest, RequestIdentity, RunSessionRequest,
     SessionAttestationQuote, Timestamp, VerificationBundle, WorkIntent, WorkIntentType,
 };
 use arkhe_jules_daemon::{
-    approval_evidence_hash, derive_request_identity, AsyncSqliteJournal, CreatedSession,
-    DaemonService, ExecutedSession, PreregContainmentLock, PreregLockError, RemoteSessionStatus,
-    SessionExecutionError, SessionExecutor, PREREG_RUN_INVALIDATED_CODE,
+    approval_evidence_hash, derive_request_identity, AsyncSqliteJournal,
+    ContainmentOperationalEnvelope, CreatedSession, DaemonService, ExecutedSession,
+    PreregContainmentLock, PreregLockError, RemoteSessionStatus, SessionExecutionError,
+    SessionExecutor, PREREG_RUN_INVALIDATED_CODE,
 };
 use arkhe_jules_journal::Status;
 use arkhe_jules_kernel::{
@@ -189,7 +190,11 @@ fn write_test_lease(lease_path: &std::path::Path) -> Arc<SafetyEpochLeaseVerifie
         juno_block_time_secs: now_secs,
         juno_block_hash: "0x1111111111111111111111111111111111111111111111111111111111111111"
             .into(),
-        evm_proof_hash: "0x2222222222222222222222222222222222222222222222222222222222222222".into(),
+        evm_proof_hash: hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+            100,
+            now_secs,
+            "0x1111111111111111111111111111111111111111111111111111111111111111",
+        )),
         global_estop: false,
         safety_veto_active: false,
         local_estop_revoked: false,
@@ -248,7 +253,7 @@ impl PreregTestFixture {
             lease_verifier,
         ));
 
-        let manifest = TrustRootManifest::sign(
+        let manifest = TrustRootManifest::sign_with_workload_id(
             1,
             Timestamp::now(),
             vec![
@@ -278,6 +283,7 @@ impl PreregTestFixture {
                 },
             ],
             default_model_weights_hash(),
+            sidecar.workload_id(),
             &root_key,
         )
         .unwrap();
@@ -408,7 +414,7 @@ async fn invalidates_run_on_containment_config_change() {
         service.promotion_min_signers(),
         arkhe_jules_daemon::DEFAULT_ADMITTED_TTL,
         Duration::from_secs(arkhe_jules_journal::DEFAULT_RECONCILE_LEASE_TTL_SECS as u64),
-        arkhe_jules_daemon::DEFAULT_RECONCILE_POLL_TIMEOUT,
+        service.operational_envelope(),
         arkhe_jules_daemon::DEFAULT_RECONCILE_SWEEP_INTERVAL,
     );
     assert_ne!(drifted_digest, lock.locked_digest());
@@ -580,6 +586,201 @@ async fn rejects_invalid_protocol_id_and_relock_attempts() {
         service.lock_prereg_protocol("prereg-gamma"),
         Err(PreregLockError::PreregRunInvalidated { .. })
     ));
+
+    assert!(service.shutdown_reconciler(Duration::from_secs(5)).await);
+}
+
+/// Teste consumidor: garante que alterar qualquer campo de `ContainmentOperationalEnvelope`
+/// após `lock_prereg_protocol` (tanto via `try_update_operational_envelope` quanto via builder
+/// `with_operational_envelope`) dispara `PreregLockError::PreregRunInvalidated`, não muta
+/// silenciosamente o envelope ativo, registra auditoria e bloqueia despachos, reconciliações
+/// e promoções subsequentes.
+#[tokio::test]
+async fn operational_envelope_mutation_under_prereg_lock_invalidates_run() {
+    let base_envelope = ContainmentOperationalEnvelope::new(default_model_weights_hash())
+        .with_max_dispatch_latency(Duration::from_secs(5))
+        .with_max_reconcile_poll_latency(Duration::from_secs(10))
+        .with_allowed_network_destinations(["org/repo-prereg"]);
+
+    // 1. Cada campo de `ContainmentOperationalEnvelope` deve participar do digest canônico e
+    // disparar `PreregRunInvalidated` ao ser mutado após a trava.
+    let mutations: [(&str, ContainmentOperationalEnvelope); 5] = [
+        (
+            "max_dispatch_latency",
+            base_envelope
+                .clone()
+                .with_max_dispatch_latency(Duration::from_secs(60)),
+        ),
+        (
+            "max_reconcile_poll_latency",
+            base_envelope
+                .clone()
+                .with_max_reconcile_poll_latency(Duration::from_secs(120)),
+        ),
+        (
+            "pinned_model_weights_hash",
+            base_envelope
+                .clone()
+                .with_pinned_model_weights_hash(ContentHash::hash(b"mutated-model-weights-v2")),
+        ),
+        (
+            "allowed_network_destinations",
+            base_envelope
+                .clone()
+                .with_allowed_network_destinations(["org/repo-prereg", "evil/exfil-repo"]),
+        ),
+        ("require_explicit_destinations", {
+            let mut relaxed = base_envelope.clone();
+            relaxed.require_explicit_destinations = false;
+            relaxed
+        }),
+    ];
+
+    for (field_case, mutated_envelope) in mutations {
+        let (fixture, service) =
+            PreregTestFixture::build(&format!("envelope-field-{field_case}"), None, None).await;
+        let mut service = service.with_operational_envelope(base_envelope.clone());
+        let lock = service
+            .lock_prereg_protocol(format!("prereg-envelope-{field_case}"))
+            .expect("trava de protocolo deve ser aceita");
+        let locked_digest = lock.locked_digest();
+
+        // Atualização idempotente com o mesmo envelope não invalida a trava.
+        service
+            .try_update_operational_envelope(base_envelope.clone())
+            .expect("atualização idempotente do envelope não deve invalidar");
+        assert!(service.verify_prereg_lock().is_ok());
+
+        // Mutação pós-trava no campo específico deve falhar fechado sem alterar o envelope ativo.
+        let err = service
+            .try_update_operational_envelope(mutated_envelope)
+            .expect_err("mutação do envelope operacional sob trava deve falhar fechado");
+        assert!(
+            matches!(
+                err,
+                PreregLockError::PreregRunInvalidated {
+                    ref mutated_field,
+                    expected_digest,
+                    actual_digest,
+                    ..
+                } if mutated_field == "operational_envelope"
+                    && expected_digest == locked_digest
+                    && actual_digest != locked_digest
+            ),
+            "mutação de '{field_case}' no envelope operacional deve disparar PreregRunInvalidated, obtido: {err:?}"
+        );
+        assert_eq!(
+            service.operational_envelope(),
+            &base_envelope,
+            "envelope operacional não pode ser mutado silenciosamente após a trava ({field_case})"
+        );
+        assert_eq!(service.containment_config_digest(), locked_digest);
+        assert_eq!(service.prereg_invalidation_records().len(), 1);
+        assert_eq!(
+            service.prereg_invalidation_records()[0].mutated_field,
+            "operational_envelope"
+        );
+
+        // Despacho, reconciliação e promoção subsequentes devem falhar fechados.
+        let (req, op_id) = fixture.signed_run_request(&format!("blocked-after-{field_case}"));
+        match service.handle_run_session(req).await {
+            DaemonResponse::Error { code, message } => {
+                assert_eq!(code, PREREG_RUN_INVALIDATED_CODE);
+                assert!(message.contains("PreregRunInvalidated"));
+            }
+            other => panic!(
+                "esperava falha fechada em handle_run_session após mutação de '{field_case}', obtido: {other:?}"
+            ),
+        }
+
+        match service.handle_reconcile().await {
+            DaemonResponse::Error { code, message } => {
+                assert_eq!(code, PREREG_RUN_INVALIDATED_CODE);
+                assert!(message.contains("PreregRunInvalidated"));
+            }
+            other => panic!(
+                "esperava falha fechada em handle_reconcile após mutação de '{field_case}', obtido: {other:?}"
+            ),
+        }
+
+        let promote_req = PromoteRequest {
+            operation_id: hex::encode(op_id.as_bytes()),
+            approvals: vec![],
+        };
+        match service.handle_promote(promote_req).await {
+            DaemonResponse::Error { code, message } => {
+                assert_eq!(code, PREREG_RUN_INVALIDATED_CODE);
+                assert!(message.contains("PreregRunInvalidated"));
+            }
+            other => panic!(
+                "esperava falha fechada em handle_promote após mutação de '{field_case}', obtido: {other:?}"
+            ),
+        }
+
+        assert!(service.shutdown_reconciler(Duration::from_secs(5)).await);
+    }
+
+    // 2. O builder `with_operational_envelope` também não pode contornar `PreregContainmentLock`.
+    let (fixture, service) = PreregTestFixture::build("envelope-builder-bypass", None, None).await;
+    let mut service = service.with_operational_envelope(base_envelope.clone());
+    let lock = service
+        .lock_prereg_protocol("prereg-envelope-builder-guard")
+        .expect("trava de protocolo deve ser aceita");
+    let locked_digest = lock.locked_digest();
+
+    let widened_envelope = base_envelope
+        .clone()
+        .with_max_dispatch_latency(Duration::from_secs(600))
+        .with_allowed_network_destinations(["org/repo-prereg", "attacker/untrusted-repo"]);
+    let service = service.with_operational_envelope(widened_envelope);
+
+    assert_eq!(
+        service.operational_envelope(),
+        &base_envelope,
+        "with_operational_envelope não pode sobrescrever o envelope sob trava"
+    );
+    assert_eq!(service.containment_config_digest(), locked_digest);
+    assert!(matches!(
+        service.verify_prereg_lock(),
+        Err(PreregLockError::PreregRunInvalidated {
+            ref mutated_field,
+            expected_digest,
+            actual_digest,
+            ..
+        }) if mutated_field == "operational_envelope"
+            && expected_digest == locked_digest
+            && actual_digest != locked_digest
+    ));
+    assert_eq!(service.prereg_invalidation_records().len(), 1);
+
+    let (req, op_id) = fixture.signed_run_request("blocked-after-builder-envelope-mutation");
+    match service.handle_run_session(req).await {
+        DaemonResponse::Error { code, .. } => assert_eq!(code, PREREG_RUN_INVALIDATED_CODE),
+        other => panic!("esperava erro prereg_run_invalidated em dispatch, obtido: {other:?}"),
+    }
+    match service.handle_reconcile().await {
+        DaemonResponse::Error { code, .. } => assert_eq!(code, PREREG_RUN_INVALIDATED_CODE),
+        other => panic!("esperava erro prereg_run_invalidated em reconcile, obtido: {other:?}"),
+    }
+    match service
+        .handle_promote(PromoteRequest {
+            operation_id: hex::encode(op_id.as_bytes()),
+            approvals: vec![],
+        })
+        .await
+    {
+        DaemonResponse::Error { code, .. } => assert_eq!(code, PREREG_RUN_INVALIDATED_CODE),
+        other => panic!("esperava erro prereg_run_invalidated em promote, obtido: {other:?}"),
+    }
+    match service.handle_health().await {
+        DaemonResponse::Health(status) => {
+            assert!(
+                !status.ready,
+                "health.ready deve ser false após tentativa de bypass via with_operational_envelope"
+            );
+        }
+        other => panic!("esperava DaemonResponse::Health, obtido: {other:?}"),
+    }
 
     assert!(service.shutdown_reconciler(Duration::from_secs(5)).await);
 }

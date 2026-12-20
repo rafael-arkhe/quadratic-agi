@@ -226,7 +226,11 @@ fn write_test_lease(lease_path: &std::path::Path) -> Arc<SafetyEpochLeaseVerifie
         juno_block_time_secs: now_secs,
         juno_block_hash: "0x1111111111111111111111111111111111111111111111111111111111111111"
             .into(),
-        evm_proof_hash: "0x2222222222222222222222222222222222222222222222222222222222222222".into(),
+        evm_proof_hash: hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+            100,
+            now_secs,
+            "0x1111111111111111111111111111111111111111111111111111111111111111",
+        )),
         global_estop: false,
         safety_veto_active: false,
         local_estop_revoked: false,
@@ -360,12 +364,14 @@ impl AsyncTestHarness {
             .unwrap();
         ready_rx.recv().unwrap();
 
-        let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
-            &safety_plane_socket_path,
-            DEFAULT_SAFETY_PLANE_TIMEOUT,
-        ));
+        let expected_workload_id = sidecar.workload_id();
+        let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(
+            UnixSafetyPlaneClient::new(&safety_plane_socket_path, DEFAULT_SAFETY_PLANE_TIMEOUT)
+                .with_expected_workload_id(expected_workload_id)
+                .unwrap(),
+        );
 
-        let manifest = TrustRootManifest::sign_with_model_weights_hash(
+        let manifest = TrustRootManifest::sign_with_workload_id(
             1,
             Timestamp::from_secs(1_700_000_000),
             vec![
@@ -395,6 +401,7 @@ impl AsyncTestHarness {
                 },
             ],
             default_model_weights_hash(),
+            expected_workload_id,
             &root_key,
         )
         .unwrap();
