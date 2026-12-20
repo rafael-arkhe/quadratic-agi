@@ -61,12 +61,14 @@ pub enum EnvelopePhase {
     Dispatch,
     /// Avaliação atômica sob lease durante reconciliação remota no `ReconcileActor`.
     Reconcile,
+    /// Avaliação atômica na reavaliação do plano de segurança durante promoção (`handle_promote`).
+    Promotion,
 }
 
-/// Observação operacional coletada atomicamente antes do despacho ou reconciliação sob lease.
+/// Observação operacional coletada atomicamente antes do despacho, reconciliação ou promoção sob lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvelopeObservation {
-    /// Fase avaliada (`Dispatch` ou `Reconcile`).
+    /// Fase avaliada (`Dispatch`, `Reconcile` ou `Promotion`).
     pub phase: EnvelopePhase,
     /// Latência observada na etapa de controle ou sondagem remota.
     pub observed_latency: Duration,
@@ -223,7 +225,7 @@ impl ContainmentOperationalEnvelope {
         }
 
         let max_latency = match observation.phase {
-            EnvelopePhase::Dispatch => self.max_dispatch_latency,
+            EnvelopePhase::Dispatch | EnvelopePhase::Promotion => self.max_dispatch_latency,
             EnvelopePhase::Reconcile => self.max_reconcile_poll_latency,
         };
         if max_latency.is_zero()
