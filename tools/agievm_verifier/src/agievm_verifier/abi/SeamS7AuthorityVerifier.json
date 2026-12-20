@@ -129,6 +129,19 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "REASON_MISSING_PREREG_REFUTATION",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -171,6 +184,11 @@
         {
           "internalType": "bytes32",
           "name": "tokenDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "preregRefutationHash",
           "type": "bytes32"
         },
         {
@@ -274,6 +292,11 @@
           "internalType": "uint64",
           "name": "expiresAt",
           "type": "uint64"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "preregRefutationHash",
+          "type": "bytes32"
         }
       ],
       "name": "computeAuthorityDigest",
@@ -322,6 +345,11 @@
         {
           "internalType": "bytes32",
           "name": "envelopeDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "preregRefutationHash",
           "type": "bytes32"
         }
       ],
@@ -573,6 +601,25 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "bindingKey",
+          "type": "bytes32"
+        }
+      ],
+      "name": "getPreregRefutationHash",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [],
       "name": "globalPaused",
       "outputs": [
@@ -601,34 +648,46 @@
     {
       "inputs": [
         {
-          "internalType": "bytes32",
-          "name": "proposalHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "modelId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "messageHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "signerKey",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "tokenDigest",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "uint64",
-          "name": "expiresAt",
-          "type": "uint64"
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "proposalHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "messageHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signerKey",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "tokenDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "expiresAt",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "preregRefutationHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct ISeamS7.AuthorityGrant",
+          "name": "grant",
+          "type": "tuple"
         }
       ],
       "name": "registerAuthority",
@@ -645,34 +704,46 @@
     {
       "inputs": [
         {
-          "internalType": "bytes32",
-          "name": "proposalHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "modelId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "messageHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "signerKey",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "commitCertificateDigest",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "uint64",
-          "name": "expiresAt",
-          "type": "uint64"
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "proposalHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "messageHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signerKey",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "tokenDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "expiresAt",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "preregRefutationHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct ISeamS7.AuthorityGrant",
+          "name": "grant",
+          "type": "tuple"
         }
       ],
       "name": "registerAuthorityToken",
@@ -689,34 +760,46 @@
     {
       "inputs": [
         {
-          "internalType": "bytes32",
-          "name": "proposalHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "modelId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "messageHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "signerKey",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "commitCertificateDigest",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "uint64",
-          "name": "expiresAt",
-          "type": "uint64"
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "proposalHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "messageHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signerKey",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "tokenDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "expiresAt",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "preregRefutationHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct ISeamS7.AuthorityGrant",
+          "name": "grant",
+          "type": "tuple"
         },
         {
           "components": [
@@ -760,34 +843,46 @@
     {
       "inputs": [
         {
-          "internalType": "bytes32",
-          "name": "proposalHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "modelId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "messageHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "signerKey",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "tokenDigest",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "uint64",
-          "name": "expiresAt",
-          "type": "uint64"
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "proposalHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "messageHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signerKey",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "tokenDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "expiresAt",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "preregRefutationHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct ISeamS7.AuthorityGrant",
+          "name": "grant",
+          "type": "tuple"
         },
         {
           "components": [
@@ -1442,6 +1537,31 @@
       "type": "event"
     },
     {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "bindingKey",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "preregRefutationHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "PreregRefutationBound",
+      "type": "event"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -1465,6 +1585,11 @@
     {
       "inputs": [],
       "name": "InvalidOperationalEnvelope",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "MissingPreregRefutationHash",
       "type": "error"
     },
     {
@@ -1493,7 +1618,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "897ffaaaccbc51e9c3d328903972ce32ef4587d903fd31af2a2186fa64333455",
+  "abi_sha256": "f5fcff664a55100f781d54165eef58cb3c7ed0944c154849f1e2d4372639d944",
   "contract": "SeamS7AuthorityVerifier",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
