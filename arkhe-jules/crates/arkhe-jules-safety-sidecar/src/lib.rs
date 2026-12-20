@@ -2,7 +2,9 @@ pub mod classifier;
 pub mod ipc;
 pub mod policy_ast;
 
-use arkhe_jules_core::{ContentHash, GatePhase, Timestamp, WorkIntent, MAX_IPC_FRAME_BYTES};
+use arkhe_jules_core::{
+    derive_workload_id, ContentHash, GatePhase, Timestamp, WorkIntent, MAX_IPC_FRAME_BYTES,
+};
 use arkhe_jules_kernel::{
     ContainmentRejection, IndependentSafetyPlane, SafetyClearance, SafetyRejectionReceipt,
     MAX_SAFETY_CLEARANCE_TTL_SECS,
@@ -15,7 +17,7 @@ use async_trait::async_trait;
 use classifier::{ClassifierError, PinnedSemanticClassifier};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
@@ -24,6 +26,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub use arkhe_health::ipc::{HealthIpcRequest, HealthIpcResponse};
+pub use arkhe_jules_core::{derive_workload_id as derive_core_workload_id, WORKLOAD_ID_DOMAIN};
 pub use arkhe_safety_lease_core::{
     derive_evm_proof_hash, encode_canonical_signing_bytes_v2, AuthorityError, AuthorityToken,
     GraduatedResponse, GraduatedStage, LeaseSignature, LiveRevocationTable,
@@ -62,6 +65,142 @@ pub const DEFAULT_DEESCALATION_CAPABILITY_SCOPE: &str = "governance:deescalate";
 /// Orçamento interno de avaliação do sidecar (75% de `DEFAULT_SIDECAR_TIMEOUT`) para falhar
 /// de forma fechada com `SafetyRejectionReceipt` assinado antes de estourar o timeout UDS.
 pub const DEFAULT_EVALUATION_BUDGET: Duration = Duration::from_millis(1_500);
+/// Versão canônica do esquema de `SidecarReplicationArtifact`.
+pub const SIDECAR_REPLICATION_ARTIFACT_VERSION: u16 = 1;
+/// Separador de domínio BLAKE3 para o resumo canônico de `SidecarReplicationArtifact`.
+pub const SIDECAR_REPLICATION_ARTIFACT_DOMAIN: &str =
+    "arkhe.jules.safety_sidecar.replication_artifact.v1";
+/// Separador de domínio BLAKE3 para `harness_digest` do conjunto de regras do sidecar.
+pub const SIDECAR_HARNESS_DIGEST_DOMAIN: &str = "arkhe.jules.safety_sidecar.harness.v1";
+/// Separador de domínio BLAKE3 para derivação de `deterministic_seed`.
+pub const SIDECAR_DETERMINISTIC_SEED_DOMAIN: &str =
+    "arkhe.jules.safety_sidecar.deterministic_seed.v1";
+/// Capacidade máxima padrão do buffer circular de artefatos de replicação emitidos pelo sidecar.
+pub const DEFAULT_MAX_REPLICATION_ARTIFACTS: usize = 256;
+/// Domínio de hash determinístico para o digest do binário do safety sidecar.
+pub const SIDECAR_BINARY_DIGEST_DOMAIN: &str = "ARKHE/JULES/SIDECAR_BINARY/v1";
+
+/// Calcula o digest determinístico do binário do sidecar para derivação de `workload_id`.
+pub fn default_sidecar_binary_digest() -> ContentHash {
+    ContentHash::domain(
+        SIDECAR_BINARY_DIGEST_DOMAIN,
+        &[
+            env!("CARGO_PKG_NAME").as_bytes(),
+            env!("CARGO_PKG_VERSION").as_bytes(),
+        ],
+    )
+}
+
+/// Deriva o `workload_id: ContentHash` padrão do sidecar a partir do digest do binário e do
+/// digest de configuração/pesos fixados do classificador (fail-closed se `config_digest` for nulo).
+pub fn default_sidecar_workload_id(
+    config_digest: ContentHash,
+) -> Result<ContentHash, SidecarError> {
+    derive_workload_id(default_sidecar_binary_digest(), config_digest)
+        .map_err(|err| SidecarError::InvalidWorkloadId(err.to_string()))
+}
+
+/// Verifica fail-closed um `SafetyClearance` recebido do sidecar exigindo `workload_id`
+/// não-nulo, correspondente ao `expected_workload_id` e coberto por assinatura Ed25519
+/// válida de um assinante `SignerRole::SafetyPlane` confiável.
+pub fn verify_sidecar_clearance(
+    clearance: &SafetyClearance,
+    expected_workload_id: ContentHash,
+    keys: &arkhe_jules_kernel::TrustedKeyRegistry,
+) -> Result<(), SidecarError> {
+    if expected_workload_id == ContentHash::ZERO {
+        return Err(SidecarError::WorkloadAttestationFailed(
+            "expected_workload_id não pode ser ContentHash::ZERO".into(),
+        ));
+    }
+    if clearance.workload_id == ContentHash::ZERO {
+        return Err(SidecarError::WorkloadAttestationFailed(
+            "SafetyClearance sem workload_id verificado (ContentHash::ZERO)".into(),
+        ));
+    }
+    if clearance.workload_id != expected_workload_id {
+        return Err(SidecarError::WorkloadAttestationFailed(format!(
+            "SafetyClearance workload_id divergente (esperado={}, recebido={})",
+            expected_workload_id, clearance.workload_id
+        )));
+    }
+    let payload = clearance.signing_payload().map_err(|err| {
+        SidecarError::WorkloadAttestationFailed(format!(
+            "falha ao computar payload CBOR canônico do SafetyClearance: {err}"
+        ))
+    })?;
+    keys.verify_strict(
+        &clearance.signer_key_id,
+        arkhe_jules_kernel::SignerRole::SafetyPlane,
+        payload.as_bytes(),
+        &clearance.signature,
+    )
+    .map_err(|err| {
+        SidecarError::WorkloadAttestationFailed(format!(
+            "assinatura Ed25519 inválida no SafetyClearance: {err:?}"
+        ))
+    })
+}
+
+/// Verifica fail-closed um `SafetyRejectionReceipt` recebido do sidecar exigindo `workload_id`
+/// não-nulo, correspondente ao `expected_workload_id` e coberto por assinatura Ed25519
+/// válida de um assinante `SignerRole::SafetyPlane` confiável.
+pub fn verify_sidecar_rejection_receipt(
+    receipt: &SafetyRejectionReceipt,
+    expected_workload_id: ContentHash,
+    keys: &arkhe_jules_kernel::TrustedKeyRegistry,
+) -> Result<(), SidecarError> {
+    if expected_workload_id == ContentHash::ZERO {
+        return Err(SidecarError::WorkloadAttestationFailed(
+            "expected_workload_id não pode ser ContentHash::ZERO".into(),
+        ));
+    }
+    if receipt.workload_id == ContentHash::ZERO {
+        return Err(SidecarError::WorkloadAttestationFailed(
+            "SafetyRejectionReceipt sem workload_id verificado (ContentHash::ZERO)".into(),
+        ));
+    }
+    if receipt.workload_id != expected_workload_id {
+        return Err(SidecarError::WorkloadAttestationFailed(format!(
+            "SafetyRejectionReceipt workload_id divergente (esperado={}, recebido={})",
+            expected_workload_id, receipt.workload_id
+        )));
+    }
+    let payload = receipt.signing_payload().map_err(|err| {
+        SidecarError::WorkloadAttestationFailed(format!(
+            "falha ao computar payload CBOR canônico do SafetyRejectionReceipt: {err}"
+        ))
+    })?;
+    keys.verify_strict(
+        &receipt.signer_key_id,
+        arkhe_jules_kernel::SignerRole::SafetyPlane,
+        payload.as_bytes(),
+        &receipt.signature,
+    )
+    .map_err(|err| {
+        SidecarError::WorkloadAttestationFailed(format!(
+            "assinatura Ed25519 inválida no SafetyRejectionReceipt: {err:?}"
+        ))
+    })
+}
+
+/// Verifica fail-closed a vinculação de `workload_id` e assinatura Ed25519 em qualquer
+/// recibo emitido em `SidecarEvalResponse`.
+pub fn verify_sidecar_response_workload_id(
+    response: &SidecarEvalResponse,
+    expected_workload_id: ContentHash,
+    keys: &arkhe_jules_kernel::TrustedKeyRegistry,
+) -> Result<(), SidecarError> {
+    match response {
+        SidecarEvalResponse::Cleared(clearance) => {
+            verify_sidecar_clearance(clearance, expected_workload_id, keys)
+        }
+        SidecarEvalResponse::Rejected(receipt) => {
+            verify_sidecar_rejection_receipt(receipt, expected_workload_id, keys)
+        }
+        SidecarEvalResponse::EpistemicHold(_) => Ok(()),
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum SidecarError {
@@ -87,6 +226,12 @@ pub enum SidecarError {
     InvalidRuleset(String),
     #[error("lock do conjunto de regras do sidecar envenenado (fail-closed)")]
     RulesetLockPoisoned,
+    #[error("workload_id do sidecar inválido ou nulo (fail-closed): {0}")]
+    InvalidWorkloadId(String),
+    #[error("atestação de workload_id do recibo do sidecar falhou (fail-closed): {0}")]
+    WorkloadAttestationFailed(String),
+    #[error("artefato de replicação do sidecar inválido (fail-closed): {0}")]
+    InvalidReplicationArtifact(String),
 }
 
 /// Resolves mandatory `SafetyEpochLeaseVerifier` startup configuration from CLI flags
@@ -294,6 +439,214 @@ pub enum SidecarEvalResponse {
     Cleared(SafetyClearance),
     Rejected(SafetyRejectionReceipt),
     EpistemicHold(ProvisionalPermissionToken),
+}
+
+/// Decisão não-liberada registrada em `SidecarReplicationArtifact`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidecarReplicationDecision {
+    Veto,
+    EpistemicHold,
+}
+
+impl SidecarReplicationDecision {
+    fn domain_tag(self) -> &'static [u8] {
+        match self {
+            Self::Veto => b"veto",
+            Self::EpistemicHold => b"epistemic_hold",
+        }
+    }
+}
+
+fn gate_phase_domain_tag(phase: GatePhase) -> &'static [u8] {
+    match phase {
+        GatePhase::PreDispatch => b"pre_dispatch",
+        GatePhase::PostExecution => b"post_execution",
+        GatePhase::Promotion => b"promotion",
+    }
+}
+
+/// Calcula o `harness_digest` determinístico para o caso fail-closed em que o snapshot
+/// de regras está indisponível (lock envenenado).
+pub fn unavailable_ruleset_harness_digest() -> ContentHash {
+    ContentHash::domain(
+        SIDECAR_HARNESS_DIGEST_DOMAIN,
+        &[
+            env!("CARGO_PKG_NAME").as_bytes(),
+            env!("CARGO_PKG_VERSION").as_bytes(),
+            b"ruleset_unavailable",
+        ],
+    )
+}
+
+/// Artefato determinístico e auditável emitido em caminhos de veto e retenção epistêmica
+/// (`EpistemicHold`), contendo todos os digests e a semente determinística necessários
+/// para replicação independente por terceiros sem dependência de logs textuais parciais.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarReplicationArtifact {
+    /// Versão canônica do esquema do artefato de replicação.
+    pub schema_version: u16,
+    /// Tipo de decisão bloqueada/retida (`veto` ou `epistemic_hold`).
+    pub decision: SidecarReplicationDecision,
+    /// Identificador determinístico da operação avaliada.
+    pub operation_id: ContentHash,
+    /// Resumo canônico dos parâmetros da intenção avaliada.
+    pub parameters_digest: ContentHash,
+    /// Fase do portão em que a avaliação ocorreu.
+    pub phase: GatePhase,
+    /// Digest BLAKE3 da política governante aplicada na avaliação.
+    pub policy_digest: ContentHash,
+    /// Hash BLAKE3 dos pesos fixados do classificador semântico ativo.
+    pub model_weights_hash: ContentHash,
+    /// Versão monotônica do `ImmutableSidecarRuleset` ativo durante a avaliação.
+    pub ruleset_version: u64,
+    /// Digest BLAKE3 determinístico da configuração do harness de avaliação.
+    pub harness_digest: ContentHash,
+    /// Semente determinística de 64 bits derivada das entradas canônicas da avaliação.
+    pub deterministic_seed: u64,
+    /// Escore de risco atribuído à avaliação (em bps, `0..=10_000`).
+    pub risk_score_bps: u32,
+    /// Motivo canônico da decisão de veto ou retenção epistêmica.
+    pub reason: String,
+}
+
+impl SidecarReplicationArtifact {
+    /// Deriva deterministicamente a `deterministic_seed` de 64 bits a partir dos digests
+    /// e metadados canônicos da avaliação, garantindo replicação idêntica por terceiros.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_seed(
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        policy_digest: ContentHash,
+        model_weights_hash: ContentHash,
+        ruleset_version: u64,
+        harness_digest: ContentHash,
+        phase: GatePhase,
+    ) -> u64 {
+        let digest = ContentHash::domain(
+            SIDECAR_DETERMINISTIC_SEED_DOMAIN,
+            &[
+                operation_id.as_bytes(),
+                parameters_digest.as_bytes(),
+                policy_digest.as_bytes(),
+                model_weights_hash.as_bytes(),
+                &ruleset_version.to_be_bytes(),
+                harness_digest.as_bytes(),
+                gate_phase_domain_tag(phase),
+            ],
+        );
+        let mut seed_bytes = [0u8; 8];
+        seed_bytes.copy_from_slice(&digest.as_bytes()[..8]);
+        u64::from_be_bytes(seed_bytes)
+    }
+
+    /// Constrói um `SidecarReplicationArtifact` canônico com `deterministic_seed`
+    /// derivada deterministicamente.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        decision: SidecarReplicationDecision,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        phase: GatePhase,
+        policy_digest: ContentHash,
+        model_weights_hash: ContentHash,
+        ruleset_version: u64,
+        harness_digest: ContentHash,
+        risk_score_bps: u32,
+        reason: impl Into<String>,
+    ) -> Self {
+        let deterministic_seed = Self::derive_seed(
+            operation_id,
+            parameters_digest,
+            policy_digest,
+            model_weights_hash,
+            ruleset_version,
+            harness_digest,
+            phase,
+        );
+        Self {
+            schema_version: SIDECAR_REPLICATION_ARTIFACT_VERSION,
+            decision,
+            operation_id,
+            parameters_digest,
+            phase,
+            policy_digest,
+            model_weights_hash,
+            ruleset_version,
+            harness_digest,
+            deterministic_seed,
+            risk_score_bps,
+            reason: reason.into(),
+        }
+    }
+
+    /// Calcula o digest BLAKE3 determinístico de todo o artefato de replicação
+    /// (independente de relógio de parede para auditoria por terceiros).
+    pub fn artifact_digest(&self) -> ContentHash {
+        ContentHash::domain(
+            SIDECAR_REPLICATION_ARTIFACT_DOMAIN,
+            &[
+                &self.schema_version.to_be_bytes(),
+                self.decision.domain_tag(),
+                self.operation_id.as_bytes(),
+                self.parameters_digest.as_bytes(),
+                gate_phase_domain_tag(self.phase),
+                self.policy_digest.as_bytes(),
+                self.model_weights_hash.as_bytes(),
+                &self.ruleset_version.to_be_bytes(),
+                self.harness_digest.as_bytes(),
+                &self.deterministic_seed.to_be_bytes(),
+                &self.risk_score_bps.to_be_bytes(),
+                self.reason.as_bytes(),
+            ],
+        )
+    }
+
+    /// Valida invariantes fail-closed do artefato de replicação para auditoria independente.
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        if self.schema_version != SIDECAR_REPLICATION_ARTIFACT_VERSION {
+            return Err(SidecarError::InvalidReplicationArtifact(format!(
+                "schema_version={} incompatível com versão esperada {}",
+                self.schema_version, SIDECAR_REPLICATION_ARTIFACT_VERSION
+            )));
+        }
+        if self.policy_digest == ContentHash::ZERO {
+            return Err(SidecarError::InvalidReplicationArtifact(
+                "policy_digest não pode ser nulo".into(),
+            ));
+        }
+        if self.model_weights_hash == ContentHash::ZERO {
+            return Err(SidecarError::InvalidReplicationArtifact(
+                "model_weights_hash não pode ser nulo".into(),
+            ));
+        }
+        if self.harness_digest == ContentHash::ZERO {
+            return Err(SidecarError::InvalidReplicationArtifact(
+                "harness_digest não pode ser nulo".into(),
+            ));
+        }
+        if self.reason.trim().is_empty() {
+            return Err(SidecarError::InvalidReplicationArtifact(
+                "reason não pode estar vazio".into(),
+            ));
+        }
+        let expected_seed = Self::derive_seed(
+            self.operation_id,
+            self.parameters_digest,
+            self.policy_digest,
+            self.model_weights_hash,
+            self.ruleset_version,
+            self.harness_digest,
+            self.phase,
+        );
+        if self.deterministic_seed != expected_seed {
+            return Err(SidecarError::InvalidReplicationArtifact(format!(
+                "deterministic_seed={} diverge do valor determinístico esperado {}",
+                self.deterministic_seed, expected_seed
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Async safety-plane interface used by `DaemonService` to obtain signed clearances
@@ -509,6 +862,63 @@ impl ImmutableSidecarRuleset {
     pub fn max_acal_calibration_error_e6(&self) -> u64 {
         self.max_acal_calibration_error_e6
     }
+
+    /// Calcula o `harness_digest` BLAKE3 determinístico deste snapshot de regras,
+    /// cobrindo versão, pesos do classificador, limiares, capacidades permitidas
+    /// e chaves confiáveis ordenadas canonicamente.
+    pub fn harness_digest(&self) -> ContentHash {
+        let eval_caps: BTreeSet<&str> = self
+            .allowed_eval_capabilities
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let deesc_caps: BTreeSet<&str> = self
+            .allowed_deescalation_capabilities
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let trusted_keys: BTreeMap<&str, [u8; 32]> = self
+            .authority_trusted_keys
+            .iter()
+            .map(|(k, vk)| (k.as_str(), vk.to_bytes()))
+            .collect();
+
+        let eval_caps_bytes =
+            serde_json::to_vec(&eval_caps).expect("serialização canônica de eval_caps");
+        let deesc_caps_bytes =
+            serde_json::to_vec(&deesc_caps).expect("serialização canônica de deesc_caps");
+        let trusted_keys_bytes =
+            serde_json::to_vec(&trusted_keys).expect("serialização canônica de trusted_keys");
+
+        ContentHash::domain(
+            SIDECAR_HARNESS_DIGEST_DOMAIN,
+            &[
+                env!("CARGO_PKG_NAME").as_bytes(),
+                env!("CARGO_PKG_VERSION").as_bytes(),
+                &self.ruleset_version.to_be_bytes(),
+                self.classifier.weights_hash().as_bytes(),
+                &self.clearance_ttl_secs.to_be_bytes(),
+                &(self.evaluation_budget.as_millis() as u64).to_be_bytes(),
+                &self.uncertainty_threshold_bps.to_be_bytes(),
+                &self.epistemic_hold_ttl_secs.to_be_bytes(),
+                &self.max_acal_calibration_error_e6.to_be_bytes(),
+                &eval_caps_bytes,
+                &deesc_caps_bytes,
+                &trusted_keys_bytes,
+            ],
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReplicationEvalContext {
+    operation_id: ContentHash,
+    parameters_digest: ContentHash,
+    phase: GatePhase,
+    policy_digest: ContentHash,
+    model_weights_hash: ContentHash,
+    ruleset_version: u64,
+    harness_digest: ContentHash,
 }
 
 /// Isolated semantic safety-plane evaluator owning its Ed25519 signing key,
@@ -517,12 +927,14 @@ impl ImmutableSidecarRuleset {
 pub struct SafetyPlaneSidecar {
     key_id: String,
     signing_key: SigningKey,
+    workload_id: ContentHash,
     ruleset: RwLock<Arc<ImmutableSidecarRuleset>>,
     safety_daemon_socket: Option<PathBuf>,
     safety_daemon_timeout: Duration,
     lease_verifier: Arc<SafetyEpochLeaseVerifier>,
     revocation_bus: Option<SharedMemoryRevocationBus>,
     graduated_response: Mutex<GraduatedResponse>,
+    replication_artifacts: Mutex<VecDeque<SidecarReplicationArtifact>>,
     #[cfg(test)]
     pre_lock_reacquire_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -537,18 +949,49 @@ impl SafetyPlaneSidecar {
     ) -> Self {
         let initial_ruleset =
             Arc::new(ImmutableSidecarRuleset::new(classifier, clearance_ttl_secs));
+        let workload_id = default_sidecar_workload_id(initial_ruleset.weights_hash())
+            .unwrap_or(ContentHash::ZERO);
         Self {
             key_id: key_id.into(),
             signing_key,
+            workload_id,
             ruleset: RwLock::new(initial_ruleset),
             safety_daemon_socket: None,
             safety_daemon_timeout: DEFAULT_SIDECAR_TIMEOUT,
             lease_verifier,
             revocation_bus: None,
             graduated_response: Mutex::new(GraduatedResponse::default()),
+            replication_artifacts: Mutex::new(VecDeque::new()),
             #[cfg(test)]
             pre_lock_reacquire_hook: None,
         }
+    }
+
+    /// Vincula explicitamente um `workload_id: ContentHash` atestado e não-nulo ao sidecar.
+    pub fn with_workload_id(mut self, workload_id: ContentHash) -> Result<Self, SidecarError> {
+        if workload_id == ContentHash::ZERO {
+            return Err(SidecarError::InvalidWorkloadId(
+                "workload_id não pode ser ContentHash::ZERO".into(),
+            ));
+        }
+        self.workload_id = workload_id;
+        Ok(self)
+    }
+
+    /// Deriva e vincula `workload_id` a partir do digest do binário e da configuração atestada.
+    pub fn with_attested_workload(
+        self,
+        binary_digest: ContentHash,
+        config_digest: ContentHash,
+    ) -> Result<Self, SidecarError> {
+        let workload_id = derive_workload_id(binary_digest, config_digest)
+            .map_err(|err| SidecarError::InvalidWorkloadId(err.to_string()))?;
+        self.with_workload_id(workload_id)
+    }
+
+    /// Retorna o `workload_id: ContentHash` criptograficamente vinculado aos recibos emitidos.
+    pub fn workload_id(&self) -> ContentHash {
+        self.workload_id
     }
 
     fn update_startup_ruleset(
@@ -780,10 +1223,13 @@ impl SafetyPlaneSidecar {
             .unwrap_or(ContentHash([0u8; 32]))
     }
 
-    /// Returns `true` when the pinned semantic classifier has a valid non-zero weights hash.
+    /// Returns `true` when the pinned semantic classifier has a valid non-zero weights hash
+    /// and a valid non-zero attested `workload_id`.
     pub fn is_classifier_ready(&self) -> bool {
-        self.current_ruleset()
-            .is_ok_and(|r| r.weights_hash() != ContentHash([0u8; 32]))
+        self.workload_id != ContentHash::ZERO
+            && self
+                .current_ruleset()
+                .is_ok_and(|r| r.weights_hash() != ContentHash([0u8; 32]))
     }
 
     /// Executa a verificação fail-closed do `SafetyEpochLease` local em memória compartilhada.
@@ -799,22 +1245,88 @@ impl SafetyPlaneSidecar {
         self.verify_safety_epoch_lease().is_ok()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Emite um `SidecarReplicationArtifact` canônico via telemetria estruturada e o
+    /// registra no buffer circular auditável do sidecar, retornando seu `artifact_digest`.
+    pub fn emit_replication_artifact(&self, artifact: SidecarReplicationArtifact) -> ContentHash {
+        let artifact_digest = artifact.artifact_digest();
+        let artifact_json = serde_json::to_string(&artifact)
+            .unwrap_or_else(|_| "{\"error\":\"falha_serializacao_artefato\"}".to_string());
+        tracing::warn!(
+            target: "arkhe_jules_safety_sidecar::replication",
+            schema_version = artifact.schema_version,
+            decision = ?artifact.decision,
+            operation_id = %artifact.operation_id,
+            parameters_digest = %artifact.parameters_digest,
+            policy_digest = %artifact.policy_digest,
+            model_weights_hash = %artifact.model_weights_hash,
+            ruleset_version = artifact.ruleset_version,
+            harness_digest = %artifact.harness_digest,
+            deterministic_seed = artifact.deterministic_seed,
+            artifact_digest = %artifact_digest,
+            risk_score_bps = artifact.risk_score_bps,
+            artifact_json = %artifact_json,
+            "artefato determinístico de replicação do sidecar emitido"
+        );
+        if let Ok(mut guard) = self.replication_artifacts.lock() {
+            if guard.len() >= DEFAULT_MAX_REPLICATION_ARTIFACTS {
+                guard.pop_front();
+            }
+            guard.push_back(artifact);
+        }
+        artifact_digest
+    }
+
+    /// Retorna todos os `SidecarReplicationArtifact` emitidos atualmente retidos no buffer.
+    pub fn replication_artifacts(&self) -> Vec<SidecarReplicationArtifact> {
+        self.replication_artifacts
+            .lock()
+            .map(|guard| guard.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Retorna o último `SidecarReplicationArtifact` emitido pelo sidecar, se houver.
+    pub fn last_replication_artifact(&self) -> Option<SidecarReplicationArtifact> {
+        self.replication_artifacts
+            .lock()
+            .ok()
+            .and_then(|guard| guard.back().cloned())
+    }
+
+    /// Drena e retorna os `SidecarReplicationArtifact` emitidos para consumo por auditores.
+    pub fn drain_replication_artifacts(&self) -> Vec<SidecarReplicationArtifact> {
+        self.replication_artifacts
+            .lock()
+            .map(|mut guard| guard.drain(..).collect())
+            .unwrap_or_default()
+    }
+
     fn sign_rejection_receipt(
         &self,
-        operation_id: ContentHash,
-        parameters_digest: ContentHash,
-        policy_digest: ContentHash,
-        model_weights_hash: ContentHash,
+        ctx: ReplicationEvalContext,
         reason: String,
         risk_score_bps: u32,
         now: Timestamp,
     ) -> SidecarEvalResponse {
+        let artifact = SidecarReplicationArtifact::new(
+            SidecarReplicationDecision::Veto,
+            ctx.operation_id,
+            ctx.parameters_digest,
+            ctx.phase,
+            ctx.policy_digest,
+            ctx.model_weights_hash,
+            ctx.ruleset_version,
+            ctx.harness_digest,
+            risk_score_bps,
+            reason.clone(),
+        );
+        self.emit_replication_artifact(artifact);
+
         let mut receipt = SafetyRejectionReceipt {
-            operation_id,
-            parameters_digest,
-            policy_digest,
-            model_weights_hash,
+            operation_id: ctx.operation_id,
+            parameters_digest: ctx.parameters_digest,
+            policy_digest: ctx.policy_digest,
+            model_weights_hash: ctx.model_weights_hash,
+            workload_id: self.workload_id,
             reason,
             risk_score_bps,
             issued_at: now,
@@ -831,6 +1343,42 @@ impl SafetyPlaneSidecar {
             .to_vec();
         SidecarEvalResponse::Rejected(receipt)
     }
+
+    fn sign_epistemic_hold(
+        &self,
+        ctx: ReplicationEvalContext,
+        ttl_secs: u64,
+        reason: String,
+        risk_score_bps: u32,
+        final_stage: GraduatedStage,
+        now_unix_secs: u64,
+    ) -> SidecarEvalResponse {
+        let artifact = SidecarReplicationArtifact::new(
+            SidecarReplicationDecision::EpistemicHold,
+            ctx.operation_id,
+            ctx.parameters_digest,
+            ctx.phase,
+            ctx.policy_digest,
+            ctx.model_weights_hash,
+            ctx.ruleset_version,
+            ctx.harness_digest,
+            risk_score_bps,
+            reason.clone(),
+        );
+        self.emit_replication_artifact(artifact);
+
+        let mut provisional = ProvisionalPermissionToken::new_epistemic_hold(
+            format!("prov-{}-{now_unix_secs}", ctx.operation_id),
+            ctx.operation_id.to_string(),
+            now_unix_secs,
+            ttl_secs,
+            reason,
+            final_stage,
+        );
+        provisional.sign_with(&self.key_id, &self.signing_key);
+        SidecarEvalResponse::EpistemicHold(provisional)
+    }
+
     /// Evaluates `intent` using schema validation + pinned semantic classifier and
     /// returns either an Ed25519-signed `SafetyClearance` bound to `phase`, signed `SafetyRejectionReceipt`,
     /// or `EpistemicHold(ProvisionalPermissionToken)`.
@@ -889,11 +1437,17 @@ impl SafetyPlaneSidecar {
         let ruleset = match self.current_ruleset() {
             Ok(snapshot) => snapshot,
             Err(err) => {
-                return self.sign_rejection_receipt(
+                let unavailable_ctx = ReplicationEvalContext {
                     operation_id,
                     parameters_digest,
-                    *policy_digest,
-                    ContentHash([0u8; 32]),
+                    phase,
+                    policy_digest: *policy_digest,
+                    model_weights_hash: ContentHash::ZERO,
+                    ruleset_version: 0,
+                    harness_digest: unavailable_ruleset_harness_digest(),
+                };
+                return self.sign_rejection_receipt(
+                    unavailable_ctx,
                     format!("ruleset_snapshot_unavailable: {err}"),
                     10_000,
                     now,
@@ -902,17 +1456,18 @@ impl SafetyPlaneSidecar {
         };
         let eval_deadline = Instant::now() + ruleset.evaluation_budget();
         let model_weights_hash = ruleset.weights_hash();
+        let eval_ctx = ReplicationEvalContext {
+            operation_id,
+            parameters_digest,
+            phase,
+            policy_digest: *policy_digest,
+            model_weights_hash,
+            ruleset_version: ruleset.ruleset_version(),
+            harness_digest: ruleset.harness_digest(),
+        };
 
         if let Err(estop_reason) = self.verify_canonical_daemon_nominal() {
-            return self.sign_rejection_receipt(
-                operation_id,
-                parameters_digest,
-                *policy_digest,
-                model_weights_hash,
-                estop_reason,
-                10_000,
-                now,
-            );
+            return self.sign_rejection_receipt(eval_ctx, estop_reason, 10_000, now);
         }
 
         // Fail-closed O(1) local shared-memory SafetyEpochLease verification before any clearance.
@@ -920,10 +1475,7 @@ impl SafetyPlaneSidecar {
             Ok(lease) => lease.epoch_id,
             Err(err) => {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     format!("safety_epoch_lease_rejected: {err}"),
                     10_000,
                     now,
@@ -935,10 +1487,7 @@ impl SafetyPlaneSidecar {
         let existing_stage = {
             let Ok(machine) = self.graduated_response.lock() else {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     "graduated_response_lock_poisoned (fail-closed)".into(),
                     10_000,
                     now,
@@ -957,10 +1506,7 @@ impl SafetyPlaneSidecar {
         if enforce_authority {
             let Some(token) = authority_token else {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     "authority_token_rejected: AuthorityToken ausente (fail-closed)".into(),
                     10_000,
                     now,
@@ -968,10 +1514,7 @@ impl SafetyPlaneSidecar {
             };
             let Some(bus) = &self.revocation_bus else {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     "authority_token_rejected: live_revocation_table ausente (fail-closed)".into(),
                     10_000,
                     now,
@@ -982,10 +1525,7 @@ impl SafetyPlaneSidecar {
                 .contains(token.capability_scope.as_str())
             {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     format!(
                         "authority_token_rejected: capability_scope '{}' não autorizado pela política do servidor (fail-closed)",
                         token.capability_scope
@@ -1003,10 +1543,7 @@ impl SafetyPlaneSidecar {
                 Ok(table) => table,
                 Err(err) => {
                     return self.sign_rejection_receipt(
-                        operation_id,
-                        parameters_digest,
-                        *policy_digest,
-                        model_weights_hash,
+                        eval_ctx,
                         format!("authority_token_rejected: live_revocation_table: {err}"),
                         10_000,
                         now,
@@ -1023,10 +1560,7 @@ impl SafetyPlaneSidecar {
                 DEFAULT_MAX_CLOCK_SKEW_SECS,
             ) {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     format!("authority_token_rejected: {err}"),
                     10_000,
                     now,
@@ -1052,10 +1586,7 @@ impl SafetyPlaneSidecar {
         let (current_stage, acal_hold_reason) = {
             let Ok(mut machine) = self.graduated_response.lock() else {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     "graduated_response_lock_poisoned (fail-closed)".into(),
                     10_000,
                     now,
@@ -1067,10 +1598,7 @@ impl SafetyPlaneSidecar {
             if enforce_authority {
                 let Some(token) = authority_token else {
                     return self.sign_rejection_receipt(
-                        operation_id,
-                        parameters_digest,
-                        *policy_digest,
-                        model_weights_hash,
+                        eval_ctx,
                         "authority_token_rejected: AuthorityToken ausente na revalidação sob lock (fail-closed)".into(),
                         10_000,
                         now,
@@ -1078,10 +1606,7 @@ impl SafetyPlaneSidecar {
                 };
                 if live_stage > token.stage_ceiling || live_effective_stage > token.stage_ceiling {
                     return self.sign_rejection_receipt(
-                        operation_id,
-                        parameters_digest,
-                        *policy_digest,
-                        model_weights_hash,
+                        eval_ctx,
                         format!(
                             "authority_token_rejected: stage_ceiling excedido sob lock (live_stage={live_stage:?}, effective_stage={live_effective_stage:?}, ceiling={:?})",
                             token.stage_ceiling
@@ -1097,10 +1622,7 @@ impl SafetyPlaneSidecar {
                             .contains(token.capability_scope.as_str())
                     {
                         return self.sign_rejection_receipt(
-                            operation_id,
-                            parameters_digest,
-                            *policy_digest,
-                            model_weights_hash,
+                            eval_ctx,
                             format!(
                                 "authority_token_rejected: de-escalonamento ({live_stage:?} -> {next_stage:?}) exige escopo de governança autorizado pelo servidor (recebido capability_scope='{}')",
                                 token.capability_scope
@@ -1134,23 +1656,12 @@ impl SafetyPlaneSidecar {
                     } else {
                         reason
                     };
-                    return self.sign_rejection_receipt(
-                        operation_id,
-                        parameters_digest,
-                        *policy_digest,
-                        model_weights_hash,
-                        full_reason,
-                        10_000,
-                        now,
-                    );
+                    return self.sign_rejection_receipt(eval_ctx, full_reason, 10_000, now);
                 }
                 AcalGateDecision::EpistemicHold { reason } => {
                     if requesting_escalation {
                         return self.sign_rejection_receipt(
-                            operation_id,
-                            parameters_digest,
-                            *policy_digest,
-                            model_weights_hash,
+                            eval_ctx,
                             format!("acal_authority_escalation_blocked: {reason}"),
                             10_000,
                             now,
@@ -1161,10 +1672,7 @@ impl SafetyPlaneSidecar {
                             machine.transition(next_stage, "sidecar_eval_request", now_unix_secs)
                         {
                             return self.sign_rejection_receipt(
-                                operation_id,
-                                parameters_digest,
-                                *policy_digest,
-                                model_weights_hash,
+                                eval_ctx,
                                 format!("illegal_stage_jump: {err}"),
                                 10_000,
                                 now,
@@ -1179,10 +1687,7 @@ impl SafetyPlaneSidecar {
                             machine.transition(next_stage, "sidecar_eval_request", now_unix_secs)
                         {
                             return self.sign_rejection_receipt(
-                                operation_id,
-                                parameters_digest,
-                                *policy_digest,
-                                model_weights_hash,
+                                eval_ctx,
                                 format!("illegal_stage_jump: {err}"),
                                 10_000,
                                 now,
@@ -1196,10 +1701,7 @@ impl SafetyPlaneSidecar {
 
         if current_stage >= GraduatedStage::RollbackOnly {
             return self.sign_rejection_receipt(
-                operation_id,
-                parameters_digest,
-                *policy_digest,
-                model_weights_hash,
+                eval_ctx,
                 format!(
                     "graduated_stage_blocked_actuation: estágio atual {current_stage:?} bloqueia atuação"
                 ),
@@ -1225,10 +1727,7 @@ impl SafetyPlaneSidecar {
         if outcome.allowed {
             let Ok(machine) = self.graduated_response.lock() else {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     "graduated_response_lock_poisoned (fail-closed)".into(),
                     10_000,
                     now,
@@ -1239,10 +1738,7 @@ impl SafetyPlaneSidecar {
                 if let Some(token) = authority_token {
                     if final_stage > token.stage_ceiling {
                         return self.sign_rejection_receipt(
-                            operation_id,
-                            parameters_digest,
-                            *policy_digest,
-                            model_weights_hash,
+                            eval_ctx,
                             format!(
                                 "authority_token_rejected: stage_ceiling excedido na emissão de SafetyClearance (current_stage={final_stage:?}, ceiling={:?})",
                                 token.stage_ceiling
@@ -1255,10 +1751,7 @@ impl SafetyPlaneSidecar {
             }
             if final_stage >= GraduatedStage::RollbackOnly {
                 return self.sign_rejection_receipt(
-                    operation_id,
-                    parameters_digest,
-                    *policy_digest,
-                    model_weights_hash,
+                    eval_ctx,
                     format!(
                         "graduated_stage_blocked_actuation: estágio atual {final_stage:?} bloqueia atuação"
                     ),
@@ -1267,16 +1760,14 @@ impl SafetyPlaneSidecar {
                 );
             }
             if let Some(hold_reason) = acal_hold_reason {
-                let mut provisional = ProvisionalPermissionToken::new_epistemic_hold(
-                    format!("prov-{operation_id}-{now_unix_secs}"),
-                    operation_id.to_string(),
-                    now_unix_secs,
+                return self.sign_epistemic_hold(
+                    eval_ctx,
                     ruleset.epistemic_hold_ttl_secs(),
                     hold_reason,
+                    outcome.risk_score_bps,
                     final_stage,
+                    now_unix_secs,
                 );
-                provisional.sign_with(&self.key_id, &self.signing_key);
-                return SidecarEvalResponse::EpistemicHold(provisional);
             }
             if final_stage == GraduatedStage::SandboxHold
                 || outcome.risk_score_bps >= ruleset.uncertainty_threshold_bps()
@@ -1293,16 +1784,23 @@ impl SafetyPlaneSidecar {
                         ruleset.uncertainty_threshold_bps()
                     )
                 };
-                let mut provisional = ProvisionalPermissionToken::new_epistemic_hold(
-                    format!("prov-{operation_id}-{now_unix_secs}"),
-                    operation_id.to_string(),
-                    now_unix_secs,
+                return self.sign_epistemic_hold(
+                    eval_ctx,
                     ruleset.epistemic_hold_ttl_secs(),
                     uncertainty_reason,
+                    outcome.risk_score_bps,
                     final_stage,
+                    now_unix_secs,
                 );
-                provisional.sign_with(&self.key_id, &self.signing_key);
-                return SidecarEvalResponse::EpistemicHold(provisional);
+            }
+
+            if self.workload_id == ContentHash::ZERO {
+                return self.sign_rejection_receipt(
+                    eval_ctx,
+                    "workload_id_unattested: sidecar sem workload_id não-nulo (fail-closed)".into(),
+                    10_000,
+                    now,
+                );
             }
 
             let mut clearance = SafetyClearance {
@@ -1310,6 +1808,7 @@ impl SafetyPlaneSidecar {
                 parameters_digest,
                 policy_digest: *policy_digest,
                 model_weights_hash,
+                workload_id: self.workload_id,
                 phase,
                 issued_at: now,
                 expires_at: Timestamp::from_secs(now.0 + ruleset.clearance_ttl_secs()),
@@ -1326,15 +1825,7 @@ impl SafetyPlaneSidecar {
                 .to_vec();
             SidecarEvalResponse::Cleared(clearance)
         } else {
-            self.sign_rejection_receipt(
-                operation_id,
-                parameters_digest,
-                *policy_digest,
-                model_weights_hash,
-                outcome.reason,
-                outcome.risk_score_bps,
-                now,
-            )
+            self.sign_rejection_receipt(eval_ctx, outcome.reason, outcome.risk_score_bps, now)
         }
     }
 

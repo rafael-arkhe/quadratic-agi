@@ -353,6 +353,7 @@ mod tests {
         let mut bundle = VerificationBundle {
             operation_id: ContentHash::hash(b"op-1"),
             session_id: record.session_id.clone(),
+            workload_id: ContentHash::hash(b"verifier-workload-v1"),
             diff_digest: record.diff_digest,
             modified_paths: vec!["a.rs".into()],
             disallowed_paths: vec![],
@@ -376,6 +377,7 @@ mod tests {
         let mut quote = SessionAttestationQuote {
             session_name: record.session_id.clone(),
             provider: "gcp-confidential-vm".into(),
+            workload_id: ContentHash::hash(b"session-workload-v1"),
             quote_digest: ContentHash::hash(b"tee-quote-1"),
             diff_digest: record.diff_digest,
             issued_at,

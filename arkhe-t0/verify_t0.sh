@@ -334,6 +334,11 @@ if ! command -v sha256sum >/dev/null 2>&1; then
     exit 1
 fi
 
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "❌ python3 não encontrado. Instale python3 para validar o schema de $MANIFEST_FILE." >&2
+    exit 1
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK_DIR="${T0_DIR:-$SCRIPT_DIR}"
 cd "$WORK_DIR"
@@ -345,59 +350,152 @@ fi
 
 echo "Validating $MANIFEST_FILE manifest schema..."
 
-# Fail closed on invalid JSON, empty artifacts, invalid artifact entries,
-# zero normative: true entries, uncovered scope.normative entries, or missing
-# signatures metadata.
-if ! jq -e '
-    type == "object" and
-    (.artifacts | type == "array" and length > 0) and
-    ([.artifacts[] | (
-        type == "object" and
-        (.path | type == "string" and length > 0) and
-        (.sha256 | type == "string" and test("^[0-9a-f]{64}$")) and
-        (.normative | type == "boolean")
-    )] | all) and
-    ([.artifacts[] | select(.normative == true)] | length > 0) and
-    (
-        ((.scope? | type) != "object") or
-        ((.scope | has("normative")) | not) or
-        (
-            (.scope.normative | type == "array" and length > 0) and
-            (
-                . as $root |
-                [
-                    .scope.normative[] |
-                    (type == "string" and length > 0) and
-                    . as $norm_path |
-                    (
-                        if ($norm_path | endswith("/")) then
-                            any($root.artifacts[]; .normative == true and (.path | startswith($norm_path)))
-                        else
-                            any($root.artifacts[]; .normative == true and .path == $norm_path)
-                        end
-                    )
-                ] | all
-            )
-        )
-    ) and
-    (.signatures | type == "object") and
-    (.signatures.git_commit | type == "string" and length > 0) and
-    (.signatures.sigstore_bundle | type == "string" and length > 0) and
-    (
-        (has("supersedes_artifacts") | not) or
-        (
-            (.supersedes_artifacts | type == "array") and
-            ([.supersedes_artifacts[] | (
-                type == "object" and
-                (.path | type == "string" and length > 0) and
-                (.predecessor_manifest | type == "string" and length > 0) and
-                ((has("predecessor_sha256") | not) or (.predecessor_sha256 | type == "string" and test("^[0-9a-f]{64}$"))) and
-                ((has("new_sha256") | not) or (.new_sha256 | type == "string" and test("^[0-9a-f]{64}$")))
-            )] | all)
-        )
+# Validação estrutural determinística em Python stdlib (imune a divergências
+# de precedência entre versões do jq), com diagnóstico explícito por campo em stderr.
+if ! python3 - "$MANIFEST_FILE" <<'PY'
+import json
+import re
+import sys
+
+manifest_path = sys.argv[1]
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except json.JSONDecodeError as exc:
+    sys.stderr.write(
+        f"❌ Invalid {manifest_path} manifest: JSON inválido "
+        f"(linha {exc.lineno}, coluna {exc.colno}: {exc.msg}).\n"
     )
-' "$MANIFEST_FILE" >/dev/null 2>&1; then
-    echo "❌ Invalid $MANIFEST_FILE manifest: must be valid JSON with non-empty artifacts (valid path/sha256/normative), at least one normative: true entry, complete scope.normative coverage in artifacts, and signatures metadata." >&2
+    sys.exit(1)
+except OSError as exc:
+    sys.stderr.write(
+        f"❌ Invalid {manifest_path} manifest: falha ao ler arquivo ({exc}).\n"
+    )
+    sys.exit(1)
+
+errors: list[str] = []
+
+if not isinstance(data, dict):
+    errors.append("raiz: deve ser um objeto JSON")
+else:
+    artifacts = data.get("artifacts")
+    normative_paths: list[str] = []
+    if not isinstance(artifacts, list) or len(artifacts) == 0:
+        errors.append("artifacts: deve ser um array não vazio")
+    else:
+        for idx, entry in enumerate(artifacts):
+            if not isinstance(entry, dict):
+                errors.append(f"artifacts[{idx}]: deve ser um objeto JSON")
+                continue
+
+            path = entry.get("path")
+            if not isinstance(path, str) or len(path) == 0:
+                errors.append(f"artifacts[{idx}].path: deve ser string não vazia")
+
+            sha256 = entry.get("sha256")
+            if not isinstance(sha256, str) or SHA256_RE.fullmatch(sha256) is None:
+                errors.append(
+                    f"artifacts[{idx}].sha256: deve ser SHA-256 hex minúsculo de 64 caracteres"
+                )
+
+            normative = entry.get("normative")
+            if not isinstance(normative, bool):
+                errors.append(f"artifacts[{idx}].normative: deve ser booleano")
+            elif normative is True and isinstance(path, str) and len(path) > 0:
+                normative_paths.append(path)
+
+        if len(normative_paths) == 0:
+            errors.append(
+                "artifacts: deve conter ao menos uma entrada com normative: true"
+            )
+
+    scope = data.get("scope")
+    if isinstance(scope, dict) and "normative" in scope:
+        scope_normative = scope["normative"]
+        if not isinstance(scope_normative, list) or len(scope_normative) == 0:
+            errors.append("scope.normative: deve ser um array não vazio")
+        else:
+            for idx, norm_path in enumerate(scope_normative):
+                if not isinstance(norm_path, str) or len(norm_path) == 0:
+                    errors.append(
+                        f"scope.normative[{idx}]: deve ser string não vazia"
+                    )
+                    continue
+
+                if norm_path.endswith("/"):
+                    covered = any(p.startswith(norm_path) for p in normative_paths)
+                else:
+                    covered = any(p == norm_path for p in normative_paths)
+
+                if not covered:
+                    errors.append(
+                        f"scope.normative[{idx}]: caminho '{norm_path}' não coberto por "
+                        f"nenhum artefato com normative: true em artifacts[]"
+                    )
+
+    signatures = data.get("signatures")
+    if not isinstance(signatures, dict):
+        errors.append("signatures: deve ser um objeto JSON")
+    else:
+        git_commit = signatures.get("git_commit")
+        if not isinstance(git_commit, str) or len(git_commit) == 0:
+            errors.append("signatures.git_commit: deve ser string não vazia")
+
+        sigstore_bundle = signatures.get("sigstore_bundle")
+        if not isinstance(sigstore_bundle, str) or len(sigstore_bundle) == 0:
+            errors.append("signatures.sigstore_bundle: deve ser string não vazia")
+
+    if "supersedes_artifacts" in data:
+        supersedes = data["supersedes_artifacts"]
+        if not isinstance(supersedes, list):
+            errors.append("supersedes_artifacts: deve ser um array")
+        else:
+            for idx, entry in enumerate(supersedes):
+                if not isinstance(entry, dict):
+                    errors.append(
+                        f"supersedes_artifacts[{idx}]: deve ser um objeto JSON"
+                    )
+                    continue
+
+                sup_path = entry.get("path")
+                if not isinstance(sup_path, str) or len(sup_path) == 0:
+                    errors.append(
+                        f"supersedes_artifacts[{idx}].path: deve ser string não vazia"
+                    )
+
+                pred_manifest = entry.get("predecessor_manifest")
+                if not isinstance(pred_manifest, str) or len(pred_manifest) == 0:
+                    errors.append(
+                        f"supersedes_artifacts[{idx}].predecessor_manifest: deve ser string não vazia"
+                    )
+
+                if "predecessor_sha256" in entry:
+                    pred_sha = entry["predecessor_sha256"]
+                    if not isinstance(pred_sha, str) or SHA256_RE.fullmatch(pred_sha) is None:
+                        errors.append(
+                            f"supersedes_artifacts[{idx}].predecessor_sha256: "
+                            f"deve ser SHA-256 hex minúsculo de 64 caracteres"
+                        )
+
+                if "new_sha256" in entry:
+                    new_sha = entry["new_sha256"]
+                    if not isinstance(new_sha, str) or SHA256_RE.fullmatch(new_sha) is None:
+                        errors.append(
+                            f"supersedes_artifacts[{idx}].new_sha256: "
+                            f"deve ser SHA-256 hex minúsculo de 64 caracteres"
+                        )
+
+if errors:
+    sys.stderr.write(
+        f"❌ Invalid {manifest_path} manifest: falha na validação estrutural do schema:\n"
+    )
+    for err in errors:
+        sys.stderr.write(f"   - {err}\n")
+    sys.exit(1)
+PY
+then
     exit 1
 fi
 

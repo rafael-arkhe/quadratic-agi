@@ -462,33 +462,58 @@ def normalize_address(value: str, name: str = "address") -> str:
     return "0x" + cleaned
 
 
-def _pad32(data: bytes) -> bytes:
+def pad32(data: bytes) -> bytes:
+    """Preenche `data` à direita com bytes nulos até o próximo múltiplo de 32 bytes (ABI Solidity)."""
     rem = len(data) % 32
     return data if rem == 0 else data + (b"\x00" * (32 - rem))
 
 
-def _enc_uint(val: int) -> bytes:
+def encode_uint256(val: int) -> bytes:
+    """Codifica um inteiro não negativo em palavra ABI `uint256` (32 bytes big-endian)."""
     int_val = int(val)
     if int_val < 0:
         raise ValueError(f"Inteiro ABI sem sinal não pode ser negativo: {int_val}")
     return int_val.to_bytes(32, "big")
 
 
-def _enc_bool(val: bool) -> bytes:
-    return _enc_uint(1 if val else 0)
+def encode_bool(val: bool) -> bytes:
+    """Codifica um booleano em palavra ABI `bool` (32 bytes)."""
+    return encode_uint256(1 if val else 0)
 
 
-def _enc_address(addr: str) -> bytes:
+def encode_address(addr: str) -> bytes:
+    """Codifica um endereço EVM de 20 bytes em palavra ABI `address` (32 bytes)."""
     return (b"\x00" * 12) + bytes.fromhex(normalize_address(addr, "address")[2:])
 
 
-def _enc_bytes32(val: str) -> bytes:
+def encode_bytes32(val: str) -> bytes:
+    """Codifica uma string hexadecimal `bytes32` em exatamente 32 bytes ABI."""
     return bytes.fromhex(normalize_bytes32(val, "bytes32")[2:])
 
 
-def _enc_string(text: str) -> bytes:
-    raw = text.encode("utf-8")
-    return _enc_uint(len(raw)) + _pad32(raw)
+def encode_bytes(data: bytes) -> bytes:
+    """Codifica `bytes` dinâmicos em ABI Solidity (`uint256(len) || pad32(data)`)."""
+    return encode_uint256(len(data)) + pad32(data)
+
+
+def abi_encode_string(text: str) -> bytes:
+    """Codifica `string` UTF-8 em ABI Solidity (`uint256(len) || pad32(utf8)`)."""
+    return encode_bytes(text.encode("utf-8"))
+
+
+def encode_bytes32_array(values: Sequence[str]) -> bytes:
+    """Codifica `bytes32[]` dinâmico em ABI Solidity (`uint256(len) || elem_0 || ...`)."""
+    return encode_uint256(len(values)) + b"".join(encode_bytes32(v) for v in values)
+
+
+_pad32 = pad32
+_enc_uint = encode_uint256
+_enc_bool = encode_bool
+_enc_address = encode_address
+_enc_bytes32 = encode_bytes32
+_enc_bytes = encode_bytes
+_enc_string = abi_encode_string
+_enc_bytes32_array = encode_bytes32_array
 
 
 def _abi_encode_fields(fields: Sequence[tuple[bool, bytes]]) -> bytes:
@@ -1057,3 +1082,53 @@ def verify_human_decision_signature(
 
     recovered = ecrecover_secp256k1(digest, signature)
     return recovered is not None and recovered == expected_signer
+
+
+__all__ = [
+    "AGI_N1_RECEIPT_SEALED_SIGNATURE",
+    "AGI_N1_RECEIPT_SEALED_TOPIC0",
+    "APPROVED_CODE",
+    "CANONICAL_EFFECT_STATES",
+    "CANONICAL_EFFECT_TRANSITIONS",
+    "EFFECT_LEDGER_SCHEMA_DOMAIN",
+    "EFFECT_LEDGER_SCHEMA_VERSION",
+    "EFFECT_LEDGER_TRANSITION_DOMAIN",
+    "FORBIDDEN_MODEL_ALIASES",
+    "HUMAN_DECISION_TYPE_TO_UINT8",
+    "SCHEME_ECDSA_SECP256K1",
+    "ZERO_ADDRESS",
+    "ZERO_BYTES32",
+    "AgiN1ReceiptSealed",
+    "EffectLedgerError",
+    "EffectLedgerState",
+    "EffectLedgerTransitionRecord",
+    "abi_encode_receipt_19_fields",
+    "abi_encode_string",
+    "canonical_effect_ledger_schema_digest",
+    "canonical_effect_ledger_schema_json",
+    "compute_human_decision_digest",
+    "compute_mmr_root",
+    "decode_agi_n1_receipt_sealed_log",
+    "ecrecover_secp256k1",
+    "encode_address",
+    "encode_bool",
+    "encode_bytes",
+    "encode_bytes32",
+    "encode_bytes32_array",
+    "encode_uint256",
+    "keccak256",
+    "keccak256_hex",
+    "normalize_address",
+    "normalize_bytes32",
+    "pad32",
+    "parse_effect_ledger_transition_json",
+    "parse_effect_state",
+    "private_key_to_address",
+    "rederive_receipt_hash",
+    "serialize_effect_ledger_transition_json",
+    "sign_digest_secp256k1",
+    "validate_effect_ledger_boundary_payload",
+    "validate_effect_transition",
+    "verify_effect_ledger_transition_for_receipt",
+    "verify_human_decision_signature",
+]

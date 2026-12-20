@@ -851,10 +851,17 @@ def compute_receipt_hash_v2(
     proof_digest: bytes | str = b"\x00" * 32,
     constitutional_root: bytes | str = b"\x00" * 32,
     quorum_digest: bytes | str = b"\x00" * 32,
+    action_scope: bytes | str = b"\x00" * 32,
+    plan_id: bytes | str = b"\x00" * 32,
+    step_index: int = 0,
+    parent_receipt_hash: bytes | str = b"\x00" * 32,
 ) -> bytes:
-    """Calcula `receiptHash` V2 canônico (15 ou 17 campos com Seam S6) idêntico a `ActionGate._computeReceiptHashV2`."""
+    """Calcula `receiptHash` V2 canônico (com Seam S6 e HTN opcionais) idêntico a `ActionGate._computeReceiptHashV2`."""
     s6_root = encode_bytes32(constitutional_root)
     s6_quorum = encode_bytes32(quorum_digest)
+    scope_b32 = encode_bytes32(action_scope)
+    plan_b32 = encode_bytes32(plan_id)
+    parent_b32 = encode_bytes32(parent_receipt_hash)
     zero32 = b"\x00" * 32
     payload = (
         encode_bytes32(proposal_hash)
@@ -875,6 +882,9 @@ def compute_receipt_hash_v2(
     )
     if s6_root != zero32 or s6_quorum != zero32:
         payload += s6_root + s6_quorum
+    if scope_b32 != zero32 or plan_b32 != zero32 or step_index != 0 or parent_b32 != zero32:
+        htn_digest = keccak256(scope_b32 + plan_b32 + encode_uint256(step_index) + parent_b32)
+        payload += htn_digest
     return keccak256(payload)
 
 

@@ -8,12 +8,15 @@ Mantém operação estritamente fail-closed:
 
 from __future__ import annotations
 
-import json
+import os
 from dataclasses import dataclass
 from typing import Any, Protocol
-from urllib.error import URLError
-from urllib.parse import urlencode
-from urllib.request import urlopen
+
+from agi_n1_stages.runtime_client import (
+    HttpRuntimeClient,
+    RuntimeClientError,
+    RuntimeEvidencePort,
+)
 
 REASON_OK = "OK"
 REASON_REJECTED_INDETERMINATE = "REJECTED_INDETERMINATE"
@@ -186,11 +189,43 @@ class InMemoryN1EpisodicReader:
 
 
 class HttpN1EpisodicReader:
-    """Cliente HTTP fail-closed compatível com `/v1/wormgraph/receipts` do `arkhe-chain`."""
+    """Cliente HTTP fail-closed roteado pelo SDK canônico `runtime_client.py` para `/v1/wormgraph/receipts`."""
 
-    def __init__(self, base_url: str, *, timeout_secs: float = 2.0) -> None:
-        self.base_url = base_url.rstrip("/")
+    def __init__(
+        self,
+        base_url: str | None = None,
+        *,
+        timeout_secs: float = 2.0,
+        delegation_key: bytes | str | None = None,
+        actor: str = "quadratic-agi-n1",
+        runtime_client: RuntimeEvidencePort | None = None,
+    ) -> None:
         self.timeout_secs = float(timeout_secs)
+        if runtime_client is not None:
+            self._runtime_client: RuntimeEvidencePort = runtime_client
+            self.base_url = (
+                base_url.rstrip("/")
+                if base_url
+                else str(getattr(runtime_client, "base_url", "")).rstrip("/")
+            )
+            return
+
+        if not base_url:
+            raise RuntimeClientError(
+                "FAIL_CLOSED: informe runtime_client ou base_url para HttpN1EpisodicReader."
+            )
+        effective_key: bytes | str = (
+            delegation_key
+            if delegation_key is not None
+            else os.environ.get("ARKHE_RUNTIME_DELEGATION_KEY", "")
+        )
+        self._runtime_client = HttpRuntimeClient(
+            base_url=base_url,
+            delegation_key=effective_key,
+            actor=actor,
+            timeout_secs=timeout_secs,
+        )
+        self.base_url = base_url.rstrip("/")
 
     def query_finalized_n1_episodes(
         self,
@@ -199,24 +234,13 @@ class HttpN1EpisodicReader:
         consent_scope: str | None = None,
         limit: int = 16,
     ) -> EpisodicQueryResult:
-        params: dict[str, str] = {
-            "require_onchain_finality": "true",
-            "limit": str(max(1, int(limit))),
-        }
-        if intent_category is not None:
-            params["goal"] = intent_category
-        url = f"{self.base_url}/v1/wormgraph/receipts?{urlencode(params)}"
         try:
-            with urlopen(url, timeout=self.timeout_secs) as resp:
-                raw = resp.read().decode("utf-8")
-            data = json.loads(raw)
-            items = data.get("receipts", data) if isinstance(data, dict) else data
-            if not isinstance(items, list):
-                return EpisodicQueryResult(
-                    available=False,
-                    reason_code=REASON_REJECTED_INDETERMINATE,
-                    error="payload malformado do WormGraph",
-                )
+            items = self._runtime_client.query_episodic_receipts(
+                intent_category=intent_category,
+                consent_scope=consent_scope,
+                limit=limit,
+                timeout_secs=self.timeout_secs,
+            )
             episodes = [N1Episode.from_dict(item) for item in items if isinstance(item, dict)]
             finalized = tuple(
                 ep
@@ -229,7 +253,7 @@ class HttpN1EpisodicReader:
                 reason_code=REASON_OK,
                 episodes=finalized,
             )
-        except (URLError, TimeoutError, OSError, ValueError, KeyError) as exc:
+        except (RuntimeClientError, TimeoutError, OSError, ValueError, KeyError) as exc:
             return EpisodicQueryResult(
                 available=False,
                 reason_code=REASON_REJECTED_INDETERMINATE,

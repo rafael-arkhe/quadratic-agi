@@ -1574,8 +1574,9 @@ def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
     from agievm_verifier.abi import CANONICAL_CONSTITUTIONAL_ROOT
 
     # Vetor golden 1 (640 bytes): emitido por ActionGate.sol (7402f315e) com dappName="juno.swap.v1",
-    # Seam S6 ativo (hash de 17 campos), campos HTN zerados e dapp_offset=0x240 (576).
-    golden_topic0 = bytes_to_hex(ACTION_RECEIPT_V2_ANCHORED_TOPIC)
+    # Seam S6 ativo (hash de 17 campos), campos HTN zerados e dapp_offset=0x240 (576), validado
+    # externamente via eth_abi + web3.py contra ActionGate.json canônico.
+    golden_topic0 = "0x951b7f01ad687e6efc05f89c8020ee01f8c439181cd0d22d1f928ce756f5dd97"
     golden_receipt_hash = "0x35790ae7c6cccf1806fffe9fde10b05462b1e6e0d82b9a19fa10ab336bcab841"
     golden_proposal_hash = "0x06f0addc1dc132b0f0ca300f76ff7a6c098454288d6d30baff3b92762af79e4f"
     golden_model_id = "0xf7b70dcaed300726ed226ff429469b6a086f3382b4f875e793df9730cf1d9e45"
@@ -1614,7 +1615,7 @@ def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
     }
     assert len(hex_to_bytes(golden_data)) == 640
 
-    # Vetor golden 2 (608 bytes): caso de borda dappName="" e Seam S6 zerado (hash de 15 campos;
+    # Vetor golden 2 (608 bytes): caso de borda dappName="" e Seam S6/HTN zerados (hash de 15 campos;
     # 18 palavras = 576 + length 0 = 32)
     empty_dapp_receipt_hash = "0x6ca7dd631f13dbe70ba838a6d77ecf85525ed234602a9a1798cceeba29aefa03"
     empty_dapp_data = (
@@ -1651,8 +1652,8 @@ def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
     }
     assert len(hex_to_bytes(empty_dapp_data)) == 608
 
-    # Rejeição fail-closed de dapp_offset != 576 (ex.: layout legado de 480 bytes ou 640 bytes)
-    for invalid_offset in (480, 640):
+    # Rejeição fail-closed de dapp_offset != 576 (ex.: layouts legados de 416, 480 ou 640 bytes)
+    for invalid_offset in (416, 480, 640):
         bad_offset_bytes = bytearray(hex_to_bytes(golden_data))
         bad_offset_bytes[256:288] = encode_uint256(invalid_offset)
         bad_offset_log = {
