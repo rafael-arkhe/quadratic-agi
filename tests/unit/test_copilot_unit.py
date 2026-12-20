@@ -35,7 +35,11 @@ from agi_core.copilot.schemas import (
     OnChainReceipt,
 )
 
-from tests.unit.fakes.anvil_double import GATE_ADDRESS, serve_local_anvil_double
+from tests.unit.fakes.anvil_double import (
+    GATE_ADDRESS,
+    LocalAnvilActionGateNode,
+    serve_local_anvil_double,
+)
 
 UNIT_TEST_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -43,9 +47,9 @@ VERIFIER_SCRIPT = REPO_ROOT / "scripts" / "verify_proposal_receipt.py"
 
 
 @pytest.fixture()
-def unit_double_rpc() -> str:
-    with serve_local_anvil_double() as (_, rpc_url):
-        yield rpc_url
+def unit_double() -> tuple[LocalAnvilActionGateNode, str]:
+    with serve_local_anvil_double() as (node, rpc_url):
+        yield node, rpc_url
 
 
 def test_schemas_reexports_canonical_keccak256_from_receipt_kernel() -> None:
@@ -184,13 +188,17 @@ def test_unit_abi_loader_verifies_agi_n1_gate_facade_contract(tmp_path: Path) ->
         load_action_gate_abi(bad_file)
 
 
-def test_unit_client_fail_closed_routing_and_14_field_receipt(unit_double_rpc: str) -> None:
+def test_unit_client_fail_closed_routing_and_14_field_receipt(
+    unit_double: tuple[LocalAnvilActionGateNode, str],
+) -> None:
+    node, unit_double_rpc = unit_double
     signer_addr = private_key_to_address(UNIT_TEST_PK)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=11)
     client = ActionGateCopilotClient(
         rpc_url=unit_double_rpc,
         gate_address=GATE_ADDRESS,
         private_key=UNIT_TEST_PK,
+        runtime_client=node,
     )
 
     def attendant(prop: N1Proposal, rec: OnChainReceipt) -> HumanDecision:
@@ -364,15 +372,17 @@ def test_unit_anvil_double_rejects_compute_signing_digest_without_compliance_con
 
 
 def test_unit_external_verifier_approves_onchain_receipt_to_dict(
-    unit_double_rpc: str, tmp_path: Path
+    unit_double: tuple[LocalAnvilActionGateNode, str], tmp_path: Path
 ) -> None:
     """`scripts/verify_proposal_receipt.py` aprova diretamente `OnChainReceipt.to_dict()` em processo isolado."""
+    node, unit_double_rpc = unit_double
     signer_addr = private_key_to_address(UNIT_TEST_PK)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=55)
     client = ActionGateCopilotClient(
         rpc_url=unit_double_rpc,
         gate_address=GATE_ADDRESS,
         private_key=UNIT_TEST_PK,
+        runtime_client=node,
     )
     outcome = client.propose_and_deliver(backend.generate_proposal("approved"))
     assert outcome.receipt.approved is True
@@ -401,15 +411,17 @@ def test_unit_external_verifier_approves_onchain_receipt_to_dict(
 
 
 def test_unit_isolated_verifier_validates_19_field_receipt_and_rejects_tampering(
-    unit_double_rpc: str, tmp_path: Path
+    unit_double: tuple[LocalAnvilActionGateNode, str], tmp_path: Path
 ) -> None:
     """Valida `scripts/verify_proposal_receipt.py` contra evento `AgiN1ReceiptSealed` de 19 campos."""
+    node, unit_double_rpc = unit_double
     signer_addr = private_key_to_address(UNIT_TEST_PK)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=33)
     client = ActionGateCopilotClient(
         rpc_url=unit_double_rpc,
         gate_address=GATE_ADDRESS,
         private_key=UNIT_TEST_PK,
+        runtime_client=node,
     )
 
     approved = client.propose_and_deliver(backend.generate_proposal("approved"))
