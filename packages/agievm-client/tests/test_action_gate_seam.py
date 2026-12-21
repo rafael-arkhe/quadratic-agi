@@ -71,9 +71,7 @@ class _MockStage3ActionGateRPC:
         "bytes32,bytes32,uint256,bytes32,uint64,bytes32)"
     )
     SEL_EXEC_8 = bytes(
-        Web3.keccak(
-            text="executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint64)"
-        )
+        Web3.keccak(text="executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint64)")
     )[:4]
     SEL_EXEC_V2 = bytes(Web3.keccak(text=f"executeRequestV2({_REQ_V2_TUPLE_TYPE})"))[:4]
 

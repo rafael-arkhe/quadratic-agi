@@ -3113,4 +3113,3 @@ def test_policy_epoch_and_gas_used_event_layouts_reject_legacy_truncation() -> N
     legacy_576_log = dict(v2_log, data=bytes_to_hex(v2_raw[:576]))
     with pytest.raises(AbiDecodingError, match="608 bytes"):
         decode_action_receipt_v2_anchored_log(legacy_576_log)
-

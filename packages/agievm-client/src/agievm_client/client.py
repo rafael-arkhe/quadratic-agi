@@ -35,9 +35,7 @@ from agievm_client.crypto import (
 )
 from agievm_client.errors import AgievmContractError, classify_rpc_exception
 
-_EXECUTE_ACTION_8_SIG = (
-    "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint64)"
-)
+_EXECUTE_ACTION_8_SIG = "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint64)"
 _EXECUTE_ACTION_SKILL_SIG = (
     "executeAction(bytes32,bytes32,uint256,bytes,bytes32,bytes32,bytes,bytes,bytes32)"
 )

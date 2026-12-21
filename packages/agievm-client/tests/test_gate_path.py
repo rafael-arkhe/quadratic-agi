@@ -2284,7 +2284,9 @@ def test_s1_policy_epoch_workload_id_and_prereg_manifest_digest_codecs() -> None
     # 3. WavsSgxTeeVerifier exige `bytes32 workloadId` em `verifyTeeAttestation`.
     wavs_abi = load_abi("WavsSgxTeeVerifier")
     verify_fn = next(
-        e for e in wavs_abi if e.get("type") == "function" and e.get("name") == "verifyTeeAttestation"
+        e
+        for e in wavs_abi
+        if e.get("type") == "function" and e.get("name") == "verifyTeeAttestation"
     )
     assert [(i["name"], i["type"]) for i in verify_fn["inputs"]] == [
         ("proofSchemeId", "bytes32"),
@@ -2293,4 +2295,3 @@ def test_s1_policy_epoch_workload_id_and_prereg_manifest_digest_codecs() -> None
         ("workloadId", "bytes32"),
         ("teeAttestation", "bytes"),
     ]
-
