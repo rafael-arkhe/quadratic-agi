@@ -260,6 +260,22 @@ pub struct ChainedJournalExportBundle {
     pub events: Vec<ChainedJournalEvent>,
 }
 
+/// Marcador determinístico gravado em `operations.request_payload` e `operations.response_payload`
+/// após expiração de TTL, preservando metadados e hashes de auditoria.
+pub const REDACTED_TTL_EXPIRED_MARKER: &[u8] = b"[REDACTED_TTL_EXPIRED]";
+
+/// Contrato de retenção por TTL para redação determinística de payloads expirados na tabela
+/// `operations`, sem violar a imutabilidade append-only de `journal_events` e `evidence_records`.
+pub trait OperationPayloadRetention {
+    /// Substitui `request_payload` e `response_payload` de operações expiradas
+    /// (`updated_at <= now_unix - retention_secs`) por [`REDACTED_TTL_EXPIRED_MARKER`].
+    fn purge_expired_operation_payloads(
+        &self,
+        retention_secs: i64,
+        now_unix: i64,
+    ) -> Result<usize, JournalError>;
+}
+
 /// Contrato de exportação determinística da trilha `journal_events` com encadeamento BLAKE3.
 pub trait DeterministicJournalExport {
     /// Exporta toda a trilha `journal_events` em ordem canônica `(id, operation_id)` com
@@ -3443,6 +3459,29 @@ impl SqliteJournal {
             .query_row(params![hash_hex], |row| row.get::<_, Vec<u8>>(0))
             .optional()?;
         Ok(payload)
+    }
+
+    /// Substitui `request_payload` e `response_payload` expirados na tabela `operations`
+    /// pelo marcador determinístico [`REDACTED_TTL_EXPIRED_MARKER`], preservando metadados,
+    /// hashes de auditoria e a trilha append-only (`journal_events` e `evidence_records`).
+    pub fn purge_expired_operation_payloads(
+        &self,
+        _retention_secs: i64,
+        _now_unix: i64,
+    ) -> Result<usize, JournalError> {
+        Err(JournalError::Sqlite(
+            "purge_expired_operation_payloads ainda não implementado".into(),
+        ))
+    }
+}
+
+impl OperationPayloadRetention for SqliteJournal {
+    fn purge_expired_operation_payloads(
+        &self,
+        retention_secs: i64,
+        now_unix: i64,
+    ) -> Result<usize, JournalError> {
+        SqliteJournal::purge_expired_operation_payloads(self, retention_secs, now_unix)
     }
 }
 
