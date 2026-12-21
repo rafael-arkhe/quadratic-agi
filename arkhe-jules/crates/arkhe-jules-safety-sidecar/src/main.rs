@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
-use arkhe_jules_core::ContentHash;
+use arkhe_jules_core::{ContentHash, LoopbackMetricsBind, ARKHE_SAFETY_SIDECAR_METRICS_BIND_ENV};
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
-    bind_sidecar_unix_listener, resolve_sidecar_lease_verifier,
-    run_sidecar_unix_server_with_peer_auth, PeerAuthPolicy, SafetyPlaneSidecar,
-    SharedMemoryRevocationBus, DEFAULT_CLEARANCE_TTL_SECS, DEFAULT_SIDECAR_DRAIN_TIMEOUT,
-    REVOCATION_TABLE_PATH_ENV,
+    bind_loopback_metrics_listener, bind_sidecar_unix_listener, init_sidecar_telemetry,
+    resolve_sidecar_lease_verifier, run_sidecar_unix_server_with_peer_auth, serve_loopback_metrics,
+    PeerAuthPolicy, SafetyPlaneSidecar, SharedMemoryRevocationBus, DEFAULT_CLEARANCE_TTL_SECS,
+    DEFAULT_SIDECAR_DRAIN_TIMEOUT, REVOCATION_TABLE_PATH_ENV,
 };
 use arkhe_supervisor::ShutdownToken;
 use clap::Parser;
@@ -69,6 +69,10 @@ struct SidecarCli {
     /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
     #[arg(long = "allowed-peer-uid")]
     allowed_peer_uids: Vec<u32>,
+    /// Endereço loopback opcional (127.0.0.1:<porta> ou [::1]:<porta>) para expor `/metrics` Prometheus
+    /// (ou variável ARKHE_SAFETY_SIDECAR_METRICS_BIND). Endereços não-loopback são rejeitados fail-closed (CG-7).
+    #[arg(long)]
+    metrics_bind: Option<String>,
 }
 
 fn decode_32_hex(input: &str, label: &str) -> Result<[u8; 32]> {
@@ -122,11 +126,14 @@ fn resolve_authority_config(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
-
     let cli = SidecarCli::parse();
+    let metrics_bind = LoopbackMetricsBind::resolve(
+        cli.metrics_bind.as_deref(),
+        ARKHE_SAFETY_SIDECAR_METRICS_BIND_ENV,
+    )
+    .map_err(anyhow::Error::from)?;
+
+    let telemetry = init_sidecar_telemetry().await.map_err(anyhow::Error::msg)?;
     let key_hex = match cli.signing_key_hex {
         Some(h) => h,
         None => std::env::var("ARKHE_SAFETY_SIDECAR_KEY_HEX")
@@ -227,10 +234,35 @@ async fn main() -> Result<()> {
     };
 
     let listener = bind_sidecar_unix_listener(&cli.socket)?;
+    let shutdown = ShutdownToken::with_os_signals();
+
+    let (metrics_bound_addr, metrics_task) = if let Some(bind) = metrics_bind {
+        let metrics_listener = bind_loopback_metrics_listener(bind)
+            .context("falha ao abrir listener loopback de métricas Prometheus do sidecar")?;
+        let bound_addr = metrics_listener.local_addr()?;
+        let metrics_sidecar = Arc::clone(&sidecar);
+        let metrics_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move {
+            if let Err(err) = serve_loopback_metrics(
+                metrics_listener,
+                move || metrics_sidecar.render_prometheus_metrics(),
+                metrics_shutdown.cancelled(),
+            )
+            .await
+            {
+                tracing::warn!(error = %err, "servidor loopback /metrics do sidecar encerrado com erro");
+            }
+        });
+        (Some(bound_addr.to_string()), Some(task))
+    } else {
+        (None, None)
+    };
+
     tracing::info!(
         socket = %cli.socket.display(),
         model_weights_hash = %sidecar.model_weights_hash(),
         workload_id = %sidecar.workload_id(),
+        metrics_bind = metrics_bound_addr.as_deref().unwrap_or("disabled"),
         "arkhe-jules-safety-sidecar pronto em modo isolado sem rede"
     );
 
@@ -238,15 +270,19 @@ async fn main() -> Result<()> {
         listener,
         sidecar,
         peer_auth,
-        ShutdownToken::with_os_signals(),
+        shutdown,
         DEFAULT_SIDECAR_DRAIN_TIMEOUT,
     )
     .await?;
+    if let Some(task) = metrics_task {
+        let _ = task.await;
+    }
     tracing::info!(
         drained_cleanly = report.drained_cleanly,
         aborted_tasks = report.aborted_tasks,
         "arkhe-jules-safety-sidecar encerrado graciosamente"
     );
+    telemetry.shutdown().await;
     Ok(())
 }
 

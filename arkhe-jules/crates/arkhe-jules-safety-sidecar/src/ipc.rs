@@ -4,20 +4,24 @@ use crate::{
 };
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
 use arkhe_jules_core::{
-    ContentHash, GatePhase, LoopbackMetricsBind, WorkIntent, MAX_IPC_FRAME_BYTES,
+    sanitize_w3c_traceparent, ContentHash, GatePhase, LoopbackMetricsBind, WorkIntent,
+    MAX_IPC_FRAME_BYTES,
 };
 use arkhe_jules_kernel::{ContainmentRejection, SafetyClearance};
 use arkhe_safety_protocol::{decode_json_line, encode_json_line};
 use arkhe_supervisor::{serve_unix_ipc_with_lifecycle, ShutdownToken, UnixIpcLifecycleReport};
 use async_trait::async_trait;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as FmtWrite;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::sync::Semaphore;
+use tracing::Instrument;
 
 pub const DEFAULT_SIDECAR_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_SIDECAR_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -39,15 +43,214 @@ pub struct SidecarMetrics {
     pub(crate) eval_duration_buckets: [std::sync::atomic::AtomicU64; 10],
 }
 
+const METRICS_HISTOGRAM_BUCKETS_SECS: [f64; 10] =
+    [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5];
+const METRICS_HTTP_MAX_REQUEST_BYTES: usize = 4096;
+const METRICS_HTTP_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
 impl SidecarMetrics {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Renderiza o snapshot Prometheus em formato texto `0.0.4`.
-    pub fn render_prometheus(&self, _health_ready: bool) -> String {
-        String::new()
+    pub fn record_ipc_evaluate(&self) {
+        self.ipc_requests_evaluate.fetch_add(1, Ordering::Relaxed);
     }
+
+    pub fn record_ipc_health(&self) {
+        self.ipc_requests_health.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_ipc_invalid(&self) {
+        self.ipc_requests_invalid.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_traceparent_propagated(&self) {
+        self.traceparent_propagated.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_decision(&self, resp: &SidecarEvalResponse, duration: Duration) {
+        match resp {
+            SidecarEvalResponse::Cleared(_) => {
+                self.decisions_cleared.fetch_add(1, Ordering::Relaxed);
+            }
+            SidecarEvalResponse::Rejected(_) => {
+                self.decisions_veto.fetch_add(1, Ordering::Relaxed);
+            }
+            SidecarEvalResponse::EpistemicHold(_) => {
+                self.decisions_epistemic_hold
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.record_duration(duration);
+    }
+
+    pub fn record_decision_error(&self, duration: Duration) {
+        self.decisions_error.fetch_add(1, Ordering::Relaxed);
+        self.record_duration(duration);
+    }
+
+    fn record_duration(&self, duration: Duration) {
+        let secs = duration.as_secs_f64();
+        let micros = duration.as_micros().min(u64::MAX as u128) as u64;
+        self.eval_duration_sum_micros
+            .fetch_add(micros, Ordering::Relaxed);
+        self.eval_duration_count.fetch_add(1, Ordering::Relaxed);
+        for (idx, bound) in METRICS_HISTOGRAM_BUCKETS_SECS.iter().enumerate() {
+            if secs <= *bound {
+                self.eval_duration_buckets[idx].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Renderiza o snapshot Prometheus em formato texto `0.0.4`.
+    pub fn render_prometheus(&self, health_ready: bool) -> String {
+        let mut out = String::with_capacity(1536);
+        let eval_req = self.ipc_requests_evaluate.load(Ordering::Relaxed);
+        let health_req = self.ipc_requests_health.load(Ordering::Relaxed);
+        let invalid_req = self.ipc_requests_invalid.load(Ordering::Relaxed);
+        let cleared = self.decisions_cleared.load(Ordering::Relaxed);
+        let veto = self.decisions_veto.load(Ordering::Relaxed);
+        let hold = self.decisions_epistemic_hold.load(Ordering::Relaxed);
+        let errors = self.decisions_error.load(Ordering::Relaxed);
+        let traceparent = self.traceparent_propagated.load(Ordering::Relaxed);
+        let count = self.eval_duration_count.load(Ordering::Relaxed);
+        let sum_secs = self.eval_duration_sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+
+        let _ = writeln!(
+            out,
+            "# HELP arkhe_safety_sidecar_ipc_requests_total Total de requisições IPC recebidas pelo sidecar de segurança."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE arkhe_safety_sidecar_ipc_requests_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "arkhe_safety_sidecar_ipc_requests_total{{command=\"evaluate\"}} {eval_req}"
+        );
+        let _ = writeln!(
+            out,
+            "arkhe_safety_sidecar_ipc_requests_total{{command=\"health\"}} {health_req}"
+        );
+        let _ = writeln!(
+            out,
+            "arkhe_safety_sidecar_ipc_requests_total{{command=\"invalid\"}} {invalid_req}"
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP arkhe_safety_sidecar_decisions_total Total de decisões de segurança emitidas pelo sidecar."
+        );
+        let _ = writeln!(out, "# TYPE arkhe_safety_sidecar_decisions_total counter");
+        let _ = writeln!(
+            out,
+            "arkhe_safety_sidecar_decisions_total{{decision=\"cleared\"}} {cleared}"
+        );
+        let _ = writeln!(
+            out,
+            "arkhe_safety_sidecar_decisions_total{{decision=\"veto\"}} {veto}"
+        );
+        let _ = writeln!(
+            out,
+            "arkhe_safety_sidecar_decisions_total{{decision=\"epistemic_hold\"}} {hold}"
+        );
+        let _ = writeln!(
+            out,
+            "arkhe_safety_sidecar_decisions_total{{decision=\"error\"}} {errors}"
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP arkhe_safety_sidecar_traceparent_propagated_total Total de avaliações IPC correlacionadas com W3C traceparent."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE arkhe_safety_sidecar_traceparent_propagated_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "arkhe_safety_sidecar_traceparent_propagated_total {traceparent}"
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP arkhe_safety_sidecar_evaluation_duration_seconds Latência das avaliações do plano de segurança no sidecar."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE arkhe_safety_sidecar_evaluation_duration_seconds histogram"
+        );
+        for (idx, bound) in METRICS_HISTOGRAM_BUCKETS_SECS.iter().enumerate() {
+            let bucket_val = self.eval_duration_buckets[idx].load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "arkhe_safety_sidecar_evaluation_duration_seconds_bucket{{le=\"{bound}\"}} {bucket_val}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "arkhe_safety_sidecar_evaluation_duration_seconds_bucket{{le=\"+Inf\"}} {count}"
+        );
+        let _ = writeln!(
+            out,
+            "arkhe_safety_sidecar_evaluation_duration_seconds_sum {sum_secs:.6}"
+        );
+        let _ = writeln!(
+            out,
+            "arkhe_safety_sidecar_evaluation_duration_seconds_count {count}"
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP arkhe_safety_sidecar_health_ready Prontidão operacional atual do sidecar de segurança (1=pronto, 0=indisponível)."
+        );
+        let _ = writeln!(out, "# TYPE arkhe_safety_sidecar_health_ready gauge");
+        let _ = writeln!(
+            out,
+            "arkhe_safety_sidecar_health_ready {}",
+            if health_ready { 1 } else { 0 }
+        );
+        out
+    }
+}
+
+fn is_loopback_otlp_endpoint(endpoint: &str) -> bool {
+    let trimmed = endpoint.trim();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+/// Inicializa o runtime de telemetria JSON + W3C `traceparent` do `arkhe-jules-safety-sidecar`
+/// preservando o invariante CG-7 (zero egress externo; rejeita fail-closed qualquer endpoint
+/// OTLP não-loopback e não abre sockets de rede quando `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` está ausente).
+pub async fn init_sidecar_telemetry() -> Result<arkhe_telemetry::TelemetryGuard, String> {
+    for env_var in [
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+    ] {
+        if let Ok(endpoint) = std::env::var(env_var) {
+            if !endpoint.trim().is_empty() && !is_loopback_otlp_endpoint(&endpoint) {
+                return Err(format!(
+                    "FAIL_CLOSED: CG-7 proíbe endpoint OTLP não-loopback em {env_var}='{endpoint}'"
+                ));
+            }
+        }
+    }
+    arkhe_telemetry::init(
+        "arkhe-jules-safety-sidecar",
+        "info,arkhe_jules_safety_sidecar=info",
+    )
+    .await
 }
 
 /// Abre um `TcpListener` assíncrono validado fail-closed como exclusivamente loopback (CG-7).
@@ -66,17 +269,78 @@ pub fn bind_loopback_metrics_listener(
     Ok(tokio::net::TcpListener::from_std(std_listener)?)
 }
 
+async fn handle_metrics_http_connection<F>(mut stream: TcpStream, render_metrics: Arc<F>)
+where
+    F: Fn() -> String + Send + Sync + 'static,
+{
+    let mut buf = [0u8; METRICS_HTTP_MAX_REQUEST_BYTES];
+    let n = match tokio::time::timeout(METRICS_HTTP_IO_TIMEOUT, stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => n,
+        _ => return,
+    };
+    let req_head = String::from_utf8_lossy(&buf[..n]);
+    let first_line = req_head.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let path = target.split('?').next().unwrap_or("");
+
+    let response = if method != "GET" {
+        "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_string()
+    } else if path != "/metrics" {
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+    } else {
+        let body = render_metrics();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    };
+    let _ = tokio::time::timeout(METRICS_HTTP_IO_TIMEOUT, async {
+        stream.write_all(response.as_bytes()).await?;
+        stream.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+}
+
 /// Serve `GET /metrics` em loopback até o sinal `shutdown` resolver.
 pub async fn serve_loopback_metrics<F, S>(
-    _listener: tokio::net::TcpListener,
-    _render_metrics: F,
+    listener: tokio::net::TcpListener,
+    render_metrics: F,
     shutdown: S,
 ) -> Result<(), SidecarError>
 where
     F: Fn() -> String + Send + Sync + 'static,
     S: std::future::Future<Output = ()>,
 {
-    shutdown.await;
+    let local_addr = listener.local_addr()?;
+    if !local_addr.ip().is_loopback() {
+        return Err(SidecarError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("FAIL_CLOSED: listener de métricas '{local_addr}' não é loopback (CG-7)"),
+        )));
+    }
+    let render_metrics = Arc::new(render_metrics);
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _)) => {
+                        let render = Arc::clone(&render_metrics);
+                        tokio::spawn(handle_metrics_http_connection(stream, render));
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "erro ao aceitar conexão HTTP loopback de métricas");
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -220,40 +484,76 @@ async fn handle_sidecar_connection(
 
     let req: SidecarIpcRequest = match decode_json_line(&req_line) {
         Ok(r) => r,
-        Err(_) => return,
+        Err(_) => {
+            sidecar.metrics().record_ipc_invalid();
+            return;
+        }
     };
 
     match req {
         SidecarIpcRequest::Health(HealthIpcRequest::Health) => {
+            sidecar.metrics().record_ipc_health();
             let report = health.readiness().await;
             let resp = HealthIpcResponse::from_report(report);
             let _ = write_json_line(&mut stream, &resp, MAX_IPC_FRAME_BYTES, io_timeout).await;
         }
         SidecarIpcRequest::Evaluate(eval_req) => {
-            let permit =
-                match tokio::time::timeout(io_timeout, eval_semaphore.acquire_owned()).await {
-                    Ok(Ok(permit)) => permit,
-                    Ok(Err(err)) => {
-                        tracing::error!(error = %err, "sidecar evaluation semaphore closed");
-                        return;
-                    }
-                    Err(_) => {
-                        tracing::error!(
-                            timeout_ms = io_timeout.as_millis() as u64,
-                            "timed out waiting for sidecar evaluation semaphore permit"
+            let metrics = sidecar.metrics();
+            metrics.record_ipc_evaluate();
+            let phase = eval_req.phase;
+            let eval_span = tracing::info_span!("sidecar.ipc.evaluate", phase = ?phase);
+            if let Some(tp) = sanitize_w3c_traceparent(eval_req.traceparent.as_deref()) {
+                metrics.record_traceparent_propagated();
+                let mut carrier = HashMap::with_capacity(1);
+                carrier.insert("traceparent".to_string(), tp);
+                arkhe_telemetry::restore_parent(&eval_span, &carrier);
+            }
+
+            async move {
+                let started = Instant::now();
+                let permit =
+                    match tokio::time::timeout(io_timeout, eval_semaphore.acquire_owned()).await {
+                        Ok(Ok(permit)) => permit,
+                        Ok(Err(err)) => {
+                            metrics.record_decision_error(started.elapsed());
+                            tracing::error!(error = %err, "sidecar evaluation semaphore closed");
+                            return;
+                        }
+                        Err(_) => {
+                            metrics.record_decision_error(started.elapsed());
+                            tracing::error!(
+                                timeout_ms = io_timeout.as_millis() as u64,
+                                "timed out waiting for sidecar evaluation semaphore permit"
+                            );
+                            return;
+                        }
+                    };
+                let resp = match sidecar.evaluate_request_blocking(eval_req).await {
+                    Ok(resp) => {
+                        metrics.record_decision(&resp, started.elapsed());
+                        let decision_label = match &resp {
+                            SidecarEvalResponse::Cleared(_) => "cleared",
+                            SidecarEvalResponse::Rejected(_) => "veto",
+                            SidecarEvalResponse::EpistemicHold(_) => "epistemic_hold",
+                        };
+                        tracing::info!(
+                            decision = decision_label,
+                            phase = ?phase,
+                            "avaliação IPC do plano de segurança concluída"
                         );
+                        resp
+                    }
+                    Err(err) => {
+                        metrics.record_decision_error(started.elapsed());
+                        tracing::error!(error = %err, "sidecar blocking evaluation task failed");
                         return;
                     }
                 };
-            let resp = match sidecar.evaluate_request_blocking(eval_req).await {
-                Ok(resp) => resp,
-                Err(err) => {
-                    tracing::error!(error = %err, "sidecar blocking evaluation task failed");
-                    return;
-                }
-            };
-            drop(permit);
-            let _ = write_json_line(&mut stream, &resp, MAX_IPC_FRAME_BYTES, io_timeout).await;
+                drop(permit);
+                let _ = write_json_line(&mut stream, &resp, MAX_IPC_FRAME_BYTES, io_timeout).await;
+            }
+            .instrument(eval_span)
+            .await;
         }
     }
 }
@@ -473,7 +773,9 @@ impl UnixSafetyPlaneClient {
             required_capability: None,
             requested_stage: None,
             acal_signal: None,
-            traceparent: None,
+            traceparent: sanitize_w3c_traceparent(
+                arkhe_telemetry::current_traceparent().as_deref(),
+            ),
         };
         self.evaluate_raw_request(&req).await
     }
@@ -484,10 +786,17 @@ impl UnixSafetyPlaneClient {
         &self,
         req: &SidecarEvalRequest,
     ) -> Result<SidecarEvalResponse, SidecarError> {
+        let mut outbound = req.clone();
+        if outbound.traceparent.is_none() {
+            outbound.traceparent =
+                sanitize_w3c_traceparent(arkhe_telemetry::current_traceparent().as_deref());
+        } else {
+            outbound.traceparent = sanitize_w3c_traceparent(outbound.traceparent.as_deref());
+        }
         let mut stream = tokio::time::timeout(self.timeout, UnixStream::connect(&self.socket_path))
             .await
             .map_err(|_| SidecarError::Timeout)??;
-        write_json_line(&mut stream, req, MAX_IPC_FRAME_BYTES, self.timeout).await?;
+        write_json_line(&mut stream, &outbound, MAX_IPC_FRAME_BYTES, self.timeout).await?;
         let resp_line = read_json_line(&mut stream, MAX_IPC_FRAME_BYTES, self.timeout).await?;
         let resp: SidecarEvalResponse =
             decode_json_line(&resp_line).map_err(|e| SidecarError::Protocol(e.to_string()))?;

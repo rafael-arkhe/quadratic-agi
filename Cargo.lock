@@ -634,6 +634,7 @@ dependencies = [
  "arkhe-safety-lease-core",
  "arkhe-safety-protocol",
  "arkhe-supervisor",
+ "arkhe-telemetry",
  "async-trait",
  "clap",
  "ed25519-dalek",
@@ -643,7 +644,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

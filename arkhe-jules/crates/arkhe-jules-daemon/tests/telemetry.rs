@@ -292,7 +292,7 @@ async fn jules_daemon_exposes_loopback_prometheus_metrics_and_propagates_tracepa
     )
     .unwrap();
 
-    let journal = Arc::new(AsyncSqliteJournal::open(&dir.join("journal.db")).unwrap());
+    let journal = Arc::new(AsyncSqliteJournal::open(dir.join("journal.db")).unwrap());
     let safety_client = Arc::new(
         UnixSafetyPlaneClient::new(&sidecar_sock, DEFAULT_SAFETY_PLANE_TIMEOUT)
             .with_expected_workload_id(sidecar.workload_id())

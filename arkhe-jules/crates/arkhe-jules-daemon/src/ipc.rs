@@ -234,16 +234,23 @@ pub async fn serve_connection(
         }
     };
 
-    let response = match serde_json::from_slice::<DaemonRequest>(&raw_request) {
-        Ok(DaemonRequest::RunSession(req)) => service.handle_run_session(req).await,
-        Ok(DaemonRequest::Reconcile) => service.handle_reconcile().await,
-        Ok(DaemonRequest::Promote(req)) => service.handle_promote(req).await,
-        Ok(DaemonRequest::Health) => service.handle_health().await,
-        Err(err) => DaemonResponse::Error {
-            code: "invalid_request".into(),
-            message: format!("malformed IPC request JSON: {err}"),
-        },
+    let (command, response) = match serde_json::from_slice::<DaemonRequest>(&raw_request) {
+        Ok(DaemonRequest::RunSession(req)) => {
+            ("run_session", service.handle_run_session(req).await)
+        }
+        Ok(DaemonRequest::Reconcile) => ("reconcile", service.handle_reconcile().await),
+        Ok(DaemonRequest::Promote(req)) => ("promote", service.handle_promote(req).await),
+        Ok(DaemonRequest::Health) => ("health", service.handle_health().await),
+        Err(err) => (
+            "invalid",
+            DaemonResponse::Error {
+                code: "invalid_request".into(),
+                message: format!("malformed IPC request JSON: {err}"),
+            },
+        ),
     };
+    let ok = !matches!(response, DaemonResponse::Error { .. });
+    service.metrics().record_ipc_request(command, ok);
 
     let encoded_response = serde_json::to_vec(&response)?;
     write_frame(&mut stream, &encoded_response, max_frame_bytes).await?;

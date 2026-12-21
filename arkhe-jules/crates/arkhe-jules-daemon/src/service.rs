@@ -2861,6 +2861,12 @@ impl DaemonService {
     /// Caller-supplied public keys are never accepted; only `key_id` + signature pairs
     /// verified against the daemon's signed trust root and `SignerRole::Approver` are honored.
     pub async fn handle_run_session(&self, req: RunSessionRequest) -> DaemonResponse {
+        let resp = self.handle_run_session_inner(req).await;
+        self.metrics.record_session_response(&resp);
+        resp
+    }
+
+    async fn handle_run_session_inner(&self, req: RunSessionRequest) -> DaemonResponse {
         if self.is_shutting_down() {
             return DaemonResponse::Error {
                 code: "shutting_down".into(),
@@ -2901,6 +2907,7 @@ impl DaemonService {
             if let Err(err) =
                 q.check_dispatch_allowed("run_session", corr_id, intent_digest.as_bytes())
             {
+                self.metrics.record_l10_quarantine_block();
                 return DaemonResponse::Error {
                     code: "network_quarantined".into(),
                     message: err.to_string(),
@@ -3119,6 +3126,7 @@ impl DaemonService {
         };
 
         // Fase 1a/1b: Avaliação assíncrona no plano de segurança limitada pelo teto do envelope operacional.
+        let safety_eval_started = std::time::Instant::now();
         let clearance = match tokio::time::timeout(
             self.operational_envelope.max_dispatch_latency,
             self.safety_plane
@@ -3126,8 +3134,14 @@ impl DaemonService {
         )
         .await
         {
-            Ok(Ok(clearance)) => clearance,
+            Ok(Ok(clearance)) => {
+                self.metrics
+                    .record_safety_eval("cleared", safety_eval_started.elapsed());
+                clearance
+            }
             Ok(Err(rejection)) => {
+                self.metrics
+                    .record_safety_eval("rejected", safety_eval_started.elapsed());
                 let verdict = OodFaultContainmentPolicy::classify_sidecar_rejection(&rejection);
                 if let Err(journal_err) = self
                     .journal
@@ -4206,14 +4220,22 @@ impl DaemonService {
         )
         .await
         {
-            Ok(Ok(clearance)) => clearance,
+            Ok(Ok(clearance)) => {
+                self.metrics
+                    .record_safety_eval("cleared", promotion_started.elapsed());
+                clearance
+            }
             Ok(Err(rejection)) => {
+                self.metrics
+                    .record_safety_eval("rejected", promotion_started.elapsed());
                 return DaemonResponse::Error {
                     code: "promotion_rejected".into(),
                     message: format!("promotion safety-plane evaluation failed: {rejection}"),
                 };
             }
             Err(_) => {
+                self.metrics
+                    .record_safety_eval("error", promotion_started.elapsed());
                 let timeout_obs = EnvelopeObservation {
                     phase: EnvelopePhase::Promotion,
                     observed_latency: promotion_started.elapsed(),

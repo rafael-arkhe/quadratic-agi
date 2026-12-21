@@ -13,6 +13,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 RUNTIME_SERVICES: list[tuple[str, bool]] = [
     ("arkhe-jules/crates/arkhe-jules-daemon", False),
+    ("arkhe-jules/crates/arkhe-jules-safety-sidecar", False),
 ]
 
 
