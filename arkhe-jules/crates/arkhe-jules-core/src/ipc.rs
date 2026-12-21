@@ -1,12 +1,124 @@
 use crate::hash::ContentHash;
 use crate::wer::WorkerExecutionRecord;
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use thiserror::Error;
 
 /// Maximum allowed IPC message frame size in bytes (64 KiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024;
 
 /// Default restricted Unix domain socket path for `arkhe-jules-daemon`.
 pub const DEFAULT_DAEMON_SOCKET_PATH: &str = "/run/arkhe-jules/daemon.sock";
+
+/// Variável de ambiente para configurar o endereço loopback de métricas Prometheus do `arkhe-jules-daemon`.
+pub const ARKHE_JULES_METRICS_BIND_ENV: &str = "ARKHE_JULES_METRICS_BIND";
+
+/// Variável de ambiente para configurar o endereço loopback de métricas Prometheus do `arkhe-jules-safety-sidecar`.
+pub const ARKHE_SAFETY_SIDECAR_METRICS_BIND_ENV: &str = "ARKHE_SAFETY_SIDECAR_METRICS_BIND";
+
+/// Comprimento máximo permitido para cabeçalhos W3C `traceparent` propagados via IPC local.
+pub const MAX_W3C_TRACEPARENT_BYTES: usize = 512;
+
+/// Erro fail-closed ao validar configuração de bind loopback para exposição de `/metrics`.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum LoopbackBindError {
+    #[error("FAIL_CLOSED: endereço de métricas inválido '{raw}': {reason}")]
+    InvalidAddress { raw: String, reason: String },
+    #[error(
+        "FAIL_CLOSED: endereço de métricas '{addr}' não é loopback (CG-7 exige 127.0.0.1 ou [::1])"
+    )]
+    NonLoopbackAddress { addr: SocketAddr },
+}
+
+/// Endereço de bind validado fail-closed como exclusivamente loopback (`127.0.0.1` ou `::1`),
+/// garantindo o invariante CG-7 (sem exposição em interfaces externas nem `0.0.0.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopbackMetricsBind(SocketAddr);
+
+impl LoopbackMetricsBind {
+    /// Valida e constrói um `LoopbackMetricsBind` rejeitando endereços inválidos ou não-loopback.
+    pub fn parse(raw: &str) -> Result<Self, LoopbackBindError> {
+        let trimmed = raw.trim();
+        let addr =
+            trimmed
+                .parse::<SocketAddr>()
+                .map_err(|err| LoopbackBindError::InvalidAddress {
+                    raw: trimmed.to_string(),
+                    reason: err.to_string(),
+                })?;
+        if !addr.ip().is_loopback() {
+            return Err(LoopbackBindError::NonLoopbackAddress { addr });
+        }
+        Ok(Self(addr))
+    }
+
+    /// Resolve a configuração opcional de bind loopback a partir de flag CLI ou variável de ambiente.
+    /// Retorna `Ok(None)` quando ambos estiverem ausentes/vazios e falha fechado para endereços não-loopback.
+    pub fn resolve(
+        cli_arg: Option<&str>,
+        env_var: &str,
+    ) -> Result<Option<Self>, LoopbackBindError> {
+        let raw = cli_arg
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                std::env::var(env_var)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        match raw {
+            Some(val) => Self::parse(&val).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Retorna o `SocketAddr` loopback validado.
+    pub fn addr(&self) -> SocketAddr {
+        self.0
+    }
+}
+
+/// Contexto W3C opcional propagado no envelope IPC de avaliação do plano de segurança.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyPlaneTraceContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
+}
+
+/// Valida e sanitiza um valor W3C `traceparent` (`00-<32hex>-<16hex>-<2hex>` com IDs não-nulos).
+/// Retorna `None` para entradas ausentes, excessivas ou malformadas, evitando injeção de cabeçalhos/logs.
+pub fn sanitize_w3c_traceparent(raw: Option<&str>) -> Option<String> {
+    let value = raw?.trim();
+    if value.is_empty() || value.len() > MAX_W3C_TRACEPARENT_BYTES {
+        return None;
+    }
+    let mut parts = value.split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let is_lower_hex = |s: &str, expected_len: usize| {
+        s.len() == expected_len
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    if !is_lower_hex(version, 2)
+        || version == "ff"
+        || !is_lower_hex(trace_id, 32)
+        || trace_id.bytes().all(|b| b == b'0')
+        || !is_lower_hex(parent_id, 16)
+        || parent_id.bytes().all(|b| b == b'0')
+        || !is_lower_hex(flags, 2)
+    {
+        return None;
+    }
+    Some(value.to_string())
+}
 
 /// Approval attestation submitted by an untrusted CLI caller.
 /// Note: Public keys are NEVER accepted from callers; the daemon resolves
@@ -120,4 +232,68 @@ pub enum DaemonResponse {
     Reconciled { outcomes: Vec<ReconcileOutcome> },
     Health(HealthStatus),
     Error { code: String, message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_metrics_bind_accepts_loopback_and_rejects_external_fail_closed() {
+        let v4 = LoopbackMetricsBind::parse("127.0.0.1:9108").expect("IPv4 loopback válido");
+        assert_eq!(v4.addr().to_string(), "127.0.0.1:9108");
+
+        let v4_ephemeral = LoopbackMetricsBind::parse("127.0.0.1:0").expect("porta efêmera válida");
+        assert_eq!(v4_ephemeral.addr().port(), 0);
+
+        let v6 = LoopbackMetricsBind::parse("[::1]:9108").expect("IPv6 loopback válido");
+        assert!(v6.addr().ip().is_loopback());
+
+        for bad in [
+            "0.0.0.0:9108",
+            "192.168.1.50:9108",
+            "[::]:9108",
+            "10.0.0.1:9108",
+        ] {
+            let err = LoopbackMetricsBind::parse(bad)
+                .expect_err("endereço não-loopback deve falhar fechado (CG-7)");
+            assert!(
+                err.to_string().contains("FAIL_CLOSED"),
+                "erro deve conter FAIL_CLOSED: {err}"
+            );
+            assert!(matches!(err, LoopbackBindError::NonLoopbackAddress { .. }));
+        }
+
+        let invalid = LoopbackMetricsBind::parse("nao-e-endereco").unwrap_err();
+        assert!(matches!(invalid, LoopbackBindError::InvalidAddress { .. }));
+    }
+
+    #[test]
+    fn sanitize_w3c_traceparent_accepts_valid_and_rejects_malformed() {
+        let valid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        assert_eq!(
+            sanitize_w3c_traceparent(Some(valid)).as_deref(),
+            Some(valid)
+        );
+        assert_eq!(sanitize_w3c_traceparent(None), None);
+        assert_eq!(sanitize_w3c_traceparent(Some("")), None);
+        assert_eq!(
+            sanitize_w3c_traceparent(Some(
+                "00-00000000000000000000000000000000-00f067aa0ba902b7-01"
+            )),
+            None
+        );
+        assert_eq!(
+            sanitize_w3c_traceparent(Some(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"
+            )),
+            None
+        );
+        assert_eq!(
+            sanitize_w3c_traceparent(Some(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\nX-Injected: 1"
+            )),
+            None
+        );
+    }
 }

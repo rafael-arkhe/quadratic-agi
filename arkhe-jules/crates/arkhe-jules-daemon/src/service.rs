@@ -1998,6 +1998,7 @@ pub struct DaemonService {
     heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
     l10_quarantine: Option<Arc<L10QuarantineGuard>>,
     prereg_lock: Option<PreregContainmentLock>,
+    metrics: Arc<crate::telemetry::DaemonMetrics>,
 }
 
 impl Drop for DaemonService {
@@ -2230,7 +2231,28 @@ impl DaemonService {
             heartbeat,
             l10_quarantine: None,
             prereg_lock: None,
+            metrics: Arc::new(crate::telemetry::DaemonMetrics::new()),
         })
+    }
+
+    /// Retorna o coletor de métricas Prometheus em loopback do daemon.
+    pub fn metrics(&self) -> Arc<crate::telemetry::DaemonMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// Renderiza o snapshot Prometheus atual do daemon com estado de saúde e quarentena L10.
+    pub fn render_prometheus_metrics(&self) -> String {
+        let l10_active = self
+            .l10_quarantine
+            .as_ref()
+            .is_some_and(|q| q.is_quarantined());
+        let l10_audit_ok = self
+            .l10_quarantine
+            .as_ref()
+            .is_none_or(|q| q.audit_sink_healthy());
+        let ready = !self.is_shutting_down() && l10_audit_ok && self.verify_prereg_lock().is_ok();
+        self.metrics
+            .render_prometheus(ready, self.active_requests(), l10_active)
     }
 
     /// Calcula o digest imutável da configuração de contenção atualmente ativa neste daemon.

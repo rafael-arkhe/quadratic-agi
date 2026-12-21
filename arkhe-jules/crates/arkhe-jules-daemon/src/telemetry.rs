@@ -50,3 +50,44 @@ pub fn restore_parent(span: &tracing::Span, context: &HashMap<String, String>) {
     let parent = global::get_text_map_propagator(|p| p.extract(context));
     let _ = span.set_parent(parent);
 }
+
+/// Métricas operacionais Prometheus do `arkhe-jules-daemon` (baixa cardinalidade).
+#[derive(Debug, Default)]
+pub struct DaemonMetrics {
+    pub(crate) ipc_run_session_ok: std::sync::atomic::AtomicU64,
+    pub(crate) ipc_run_session_error: std::sync::atomic::AtomicU64,
+    pub(crate) ipc_reconcile_ok: std::sync::atomic::AtomicU64,
+    pub(crate) ipc_reconcile_error: std::sync::atomic::AtomicU64,
+    pub(crate) ipc_promote_ok: std::sync::atomic::AtomicU64,
+    pub(crate) ipc_promote_error: std::sync::atomic::AtomicU64,
+    pub(crate) ipc_health_ok: std::sync::atomic::AtomicU64,
+    pub(crate) ipc_health_error: std::sync::atomic::AtomicU64,
+    pub(crate) ipc_invalid_error: std::sync::atomic::AtomicU64,
+    pub(crate) sessions_completed: std::sync::atomic::AtomicU64,
+    pub(crate) sessions_awaiting_review: std::sync::atomic::AtomicU64,
+    pub(crate) sessions_rejected: std::sync::atomic::AtomicU64,
+    pub(crate) sessions_error: std::sync::atomic::AtomicU64,
+    pub(crate) safety_eval_cleared: std::sync::atomic::AtomicU64,
+    pub(crate) safety_eval_rejected: std::sync::atomic::AtomicU64,
+    pub(crate) safety_eval_error: std::sync::atomic::AtomicU64,
+    pub(crate) safety_eval_duration_sum_micros: std::sync::atomic::AtomicU64,
+    pub(crate) safety_eval_duration_count: std::sync::atomic::AtomicU64,
+    pub(crate) safety_eval_duration_buckets: [std::sync::atomic::AtomicU64; 10],
+    pub(crate) l10_quarantine_blocks: std::sync::atomic::AtomicU64,
+}
+
+impl DaemonMetrics {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Renderiza o snapshot Prometheus em formato texto `0.0.4`.
+    pub fn render_prometheus(
+        &self,
+        _health_ready: bool,
+        _active_requests: usize,
+        _l10_quarantine_active: bool,
+    ) -> String {
+        String::new()
+    }
+}

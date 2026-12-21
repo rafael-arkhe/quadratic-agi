@@ -21,9 +21,11 @@ pub use diff_paths::{
 pub use error::ArkheError;
 pub use hash::ContentHash;
 pub use ipc::{
-    ApprovalSubmission, DaemonRequest, DaemonResponse, HealthStatus, PromoteRequest,
-    ReconcileOutcome, RunSessionRequest, RunSessionResult, DEFAULT_DAEMON_SOCKET_PATH,
-    MAX_IPC_FRAME_BYTES,
+    sanitize_w3c_traceparent, ApprovalSubmission, DaemonRequest, DaemonResponse, HealthStatus,
+    LoopbackBindError, LoopbackMetricsBind, PromoteRequest, ReconcileOutcome, RunSessionRequest,
+    RunSessionResult, SafetyPlaneTraceContext, ARKHE_JULES_METRICS_BIND_ENV,
+    ARKHE_SAFETY_SIDECAR_METRICS_BIND_ENV, DEFAULT_DAEMON_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
+    MAX_W3C_TRACEPARENT_BYTES,
 };
 pub use safety_text::{
     fold_confusable_char, fold_unicode_scalar_uts39, is_invisible_format_char,

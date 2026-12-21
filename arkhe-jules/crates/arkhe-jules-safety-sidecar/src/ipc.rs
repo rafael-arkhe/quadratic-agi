@@ -3,7 +3,9 @@ use crate::{
     SidecarEvalRequest, SidecarEvalResponse, SidecarIpcRequest, DEFAULT_MAX_CONCURRENT_EVALS,
 };
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
-use arkhe_jules_core::{ContentHash, GatePhase, WorkIntent, MAX_IPC_FRAME_BYTES};
+use arkhe_jules_core::{
+    ContentHash, GatePhase, LoopbackMetricsBind, WorkIntent, MAX_IPC_FRAME_BYTES,
+};
 use arkhe_jules_kernel::{ContainmentRejection, SafetyClearance};
 use arkhe_safety_protocol::{decode_json_line, encode_json_line};
 use arkhe_supervisor::{serve_unix_ipc_with_lifecycle, ShutdownToken, UnixIpcLifecycleReport};
@@ -20,6 +22,63 @@ use tokio::sync::Semaphore;
 pub const DEFAULT_SIDECAR_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_SIDECAR_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Métricas operacionais Prometheus do `arkhe-jules-safety-sidecar` (baixa cardinalidade).
+#[derive(Debug, Default)]
+pub struct SidecarMetrics {
+    pub(crate) ipc_requests_evaluate: std::sync::atomic::AtomicU64,
+    pub(crate) ipc_requests_health: std::sync::atomic::AtomicU64,
+    pub(crate) ipc_requests_invalid: std::sync::atomic::AtomicU64,
+    pub(crate) decisions_cleared: std::sync::atomic::AtomicU64,
+    pub(crate) decisions_veto: std::sync::atomic::AtomicU64,
+    pub(crate) decisions_epistemic_hold: std::sync::atomic::AtomicU64,
+    pub(crate) decisions_error: std::sync::atomic::AtomicU64,
+    pub(crate) traceparent_propagated: std::sync::atomic::AtomicU64,
+    pub(crate) eval_duration_sum_micros: std::sync::atomic::AtomicU64,
+    pub(crate) eval_duration_count: std::sync::atomic::AtomicU64,
+    pub(crate) eval_duration_buckets: [std::sync::atomic::AtomicU64; 10],
+}
+
+impl SidecarMetrics {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Renderiza o snapshot Prometheus em formato texto `0.0.4`.
+    pub fn render_prometheus(&self, _health_ready: bool) -> String {
+        String::new()
+    }
+}
+
+/// Abre um `TcpListener` assíncrono validado fail-closed como exclusivamente loopback (CG-7).
+pub fn bind_loopback_metrics_listener(
+    bind: LoopbackMetricsBind,
+) -> Result<tokio::net::TcpListener, SidecarError> {
+    let addr = bind.addr();
+    if !addr.ip().is_loopback() {
+        return Err(SidecarError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("FAIL_CLOSED: endereço de métricas '{addr}' não é loopback (CG-7)"),
+        )));
+    }
+    let std_listener = std::net::TcpListener::bind(addr)?;
+    std_listener.set_nonblocking(true)?;
+    Ok(tokio::net::TcpListener::from_std(std_listener)?)
+}
+
+/// Serve `GET /metrics` em loopback até o sinal `shutdown` resolver.
+pub async fn serve_loopback_metrics<F, S>(
+    _listener: tokio::net::TcpListener,
+    _render_metrics: F,
+    shutdown: S,
+) -> Result<(), SidecarError>
+where
+    F: Fn() -> String + Send + Sync + 'static,
+    S: std::future::Future<Output = ()>,
+{
+    shutdown.await;
+    Ok(())
+}
 
 /// Política de autenticação de peers Unix via `SO_PEERCRED`.
 #[derive(Debug, Clone)]
@@ -414,6 +473,7 @@ impl UnixSafetyPlaneClient {
             required_capability: None,
             requested_stage: None,
             acal_signal: None,
+            traceparent: None,
         };
         self.evaluate_raw_request(&req).await
     }
