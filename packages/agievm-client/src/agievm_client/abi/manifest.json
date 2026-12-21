@@ -76,9 +76,9 @@
       "file_sha256": "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96"
     },
     "SafetyPlane": {
-      "abi_sha256": "e5567688b8ee857e8f108cfbc7665ea78360eca06b0fb227ece005aad35ef9fa",
+      "abi_sha256": "cdd5c2880153d186267ea21dbd66392317f1041ada288372914a6c1a700074b1",
       "file": "SafetyPlane.json",
-      "file_sha256": "f5cbb507966cd10e3ebef85acb415e2b44e66839d9328b56fddc53438310b2f4"
+      "file_sha256": "282699a92f6d2a128ff9c9080dce277cdc39a3a62d3232fc03046aaa72be54e5"
     },
     "SeamS6AxiomaticCore": {
       "abi_sha256": "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
@@ -218,7 +218,7 @@
       "action_budget_window"
     ],
     "schema_version": "agievm-seams-v1",
-    "seams_sha256": "1396f39b3748fe9dbb347375d619846bcbd7bde363e72d5ec0c332bd1c30ffc4",
+    "seams_sha256": "17c66c845e7dde932b90346b7b4b16c8314ed2402630289de8b27a146acd3a8b",
     "sources": {
       "ActionGate.sol": {
         "path": "contracts/agievm/src/ActionGate.sol",
@@ -234,7 +234,7 @@
       },
       "SafetyPlane.sol": {
         "path": "contracts/agievm/src/SafetyPlane.sol",
-        "sha256": "daa0f3cc2d121c01bc41662cd6cc80ac27ddb57902bdebdb4e84000a91e94a2a"
+        "sha256": "5baef851c189298e811bbca6cfb65a42b5c76a5dad5a1a5cca95e4865b4caeda"
       }
     }
   },

@@ -29,6 +29,7 @@ from agievm_client import (  # noqa: E402
     ActionGateClient,
     ActionType,
     ChatAnswer,
+    EnvelopeRecoveryProof,
     ReasonCodes,
     SafetyPlaneClient,
     compute_receipt_hash,
@@ -254,8 +255,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96",
         ),
         "SafetyPlane": (
-            "e5567688b8ee857e8f108cfbc7665ea78360eca06b0fb227ece005aad35ef9fa",
-            "f5cbb507966cd10e3ebef85acb415e2b44e66839d9328b56fddc53438310b2f4",
+            "cdd5c2880153d186267ea21dbd66392317f1041ada288372914a6c1a700074b1",
+            "282699a92f6d2a128ff9c9080dce277cdc39a3a62d3232fc03046aaa72be54e5",
         ),
         "SeamS6AxiomaticCore": (
             "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
@@ -2295,3 +2296,165 @@ def test_s1_policy_epoch_workload_id_and_prereg_manifest_digest_codecs() -> None
         ("workloadId", "bytes32"),
         ("teeAttestation", "bytes"),
     ]
+
+
+def test_safety_plane_client_l7_hold_and_recovery_write_abi() -> None:
+    """Valida ABI canônica L7 do `SafetyPlane`, codificação calldata e despacho `eth_sendTransaction`."""
+    # 1. Garante integridade dos hashes pinados e presença das novas funções L7 na ABI.
+    verified = verify_pinned_abis()
+    assert verified["SafetyPlane"] == (
+        "cdd5c2880153d186267ea21dbd66392317f1041ada288372914a6c1a700074b1",
+        "282699a92f6d2a128ff9c9080dce277cdc39a3a62d3232fc03046aaa72be54e5",
+    )
+    safety_abi = load_abi("SafetyPlane")
+    fn_names = {entry["name"] for entry in safety_abi if entry.get("type") == "function"}
+    for required_fn in (
+        "canPerformContainment",
+        "placeProposalHold",
+        "approveRecoveryAction",
+        "releaseProposalHold",
+        "disarmCircuitBreaker",
+        "RECOVERY_SET_GUARDIAN_AI",
+        "RECOVERY_SET_AUTHORIZED_GATE",
+        "RECOVERY_SET_SIGNATURE_VERIFIER",
+        "RECOVERY_SET_ACTIVE_POLICY",
+        "RECOVERY_SET_HEARTBEAT_CONFIG",
+    ):
+        assert required_fn in fn_names, f"Função L7 ausente na ABI SafetyPlane: {required_fn}"
+
+    # 2. Monta servidor JSON-RPC mock local capturando as 4 chamadas eth_sendTransaction.
+    captured_requests: list[dict[str, Any]] = []
+
+    class _MockRpcHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = payload.get("method")
+            result: Any
+            if method == "eth_sendTransaction":
+                captured_requests.append(payload)
+                tx_idx = len(captured_requests)
+                result = f"0x{tx_idx:064x}"
+            elif method == "eth_getBlockByNumber":
+                result = {
+                    "number": "0x1",
+                    "baseFeePerGas": "0x3b9aca00",
+                    "gasLimit": "0x1c9c380",
+                }
+            elif method == "eth_maxPriorityFeePerGas":
+                result = "0x3b9aca00"
+            elif method == "eth_gasPrice":
+                result = "0x3b9aca00"
+            else:
+                result = "0x0"
+            resp = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": payload.get("id", 1),
+                    "result": result,
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockRpcHandler)
+    host, port = server.server_address
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        safety_addr = "0x1111111111111111111111111111111111111111"
+        sender_addr = "0x2222222222222222222222222222222222222222"
+        w3 = Web3(Web3.HTTPProvider(f"http://{host}:{port}"))
+        plane = SafetyPlaneClient(w3, safety_addr, chain_id=ARBITRUM_SEPOLIA_CHAIN_ID)
+
+        proposal_hash = b"\x11" * 32
+        reason_code = b"\x22" * 32
+        action_hash = b"\x33" * 32
+        proof = EnvelopeRecoveryProof(
+            envelope_digest=b"\x44" * 32,
+            recovery_evidence_digest=b"\x55" * 32,
+            measured_at=1_700_000_123,
+            signature=b"\xaa" * 65,
+            pubkey=b"\xbb" * 20,
+            signature_scheme=b"\x66" * 32,
+        )
+
+        # 3. Valida seletores Keccak-256 de 4 bytes e codificação ABI.
+        hold_data = plane.encode_place_proposal_hold(
+            proposal_hash=proposal_hash,
+            reason_code=reason_code,
+        )
+        approve_data = plane.encode_approve_recovery_action(action_hash=action_hash)
+        release_data = plane.encode_release_proposal_hold(
+            proposal_hash=proposal_hash,
+            proof=proof,
+        )
+        disarm_data = plane.encode_disarm_circuit_breaker(proof=proof)
+
+        assert hold_data[:10] == "0x" + Web3.keccak(text="placeProposalHold(bytes32,bytes32)").hex()[:8]
+        assert approve_data[:10] == "0x" + Web3.keccak(text="approveRecoveryAction(bytes32)").hex()[:8]
+        assert (
+            release_data[:10]
+            == "0x"
+            + Web3.keccak(
+                text="releaseProposalHold(bytes32,(bytes32,bytes32,uint64,bytes,bytes,bytes32))"
+            ).hex()[:8]
+        )
+        assert (
+            disarm_data[:10]
+            == "0x"
+            + Web3.keccak(
+                text="disarmCircuitBreaker((bytes32,bytes32,uint64,bytes,bytes,bytes32))"
+            ).hex()[:8]
+        )
+
+        # 4. Valida envio de transações via eth_sendTransaction.
+        tx_opts = {"gas": 300_000, "gasPrice": 1_000_000_000}
+        tx1 = plane.place_proposal_hold(
+            proposal_hash=proposal_hash,
+            reason_code=reason_code,
+            sender=sender_addr,
+            tx_params=tx_opts,
+        )
+        tx2 = plane.approve_recovery_action(
+            action_hash=action_hash,
+            sender=sender_addr,
+            tx_params=tx_opts,
+        )
+        tx3 = plane.release_proposal_hold(
+            proposal_hash=proposal_hash,
+            proof=proof,
+            sender=sender_addr,
+            tx_params=tx_opts,
+        )
+        tx4 = plane.disarm_circuit_breaker(
+            proof=proof,
+            sender=sender_addr,
+            tx_params=tx_opts,
+        )
+
+        assert tx1 == bytes.fromhex(f"{1:064x}")
+        assert tx2 == bytes.fromhex(f"{2:064x}")
+        assert tx3 == bytes.fromhex(f"{3:064x}")
+        assert tx4 == bytes.fromhex(f"{4:064x}")
+
+        assert len(captured_requests) == 4
+        expected_datas = [hold_data, approve_data, release_data, disarm_data]
+        for idx, (req, expected_data) in enumerate(
+            zip(captured_requests, expected_datas, strict=True)
+        ):
+            assert req["method"] == "eth_sendTransaction", f"método divergente no passo {idx}"
+            tx_obj = req["params"][0]
+            assert tx_obj["to"].lower() == safety_addr.lower()
+            assert tx_obj["from"].lower() == sender_addr.lower()
+            assert tx_obj["data"].lower() == expected_data.lower()
+    finally:
+        server.shutdown()
+        server.server_close()
