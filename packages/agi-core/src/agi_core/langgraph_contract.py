@@ -1,0 +1,439 @@
+"""Contrato canônico de interface para orquestração em grafo (`ArkheGraphAdapter`).
+
+Isola os tipos internos do Arkhe da API externa do LangGraph e garante geração de
+digests determinísticos (`SHA-256`) compatíveis com recibos Arkhe, sem depender de
+metadados voláteis de runtime.
+
+INVARIANTE CONSTITUCIONAL:
+Este módulo usa exclusivamente a biblioteca padrão Python e NUNCA importa `langgraph`
+nem `agi_core.copilot`, preservando o isolamento de TCB e a instalação `--no-deps`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, Protocol, runtime_checkable
+
+LANGGRAPH_CONTRACT_SCHEMA_VERSION: str = "arkhe.langgraph-contract.v1"
+LANGGRAPH_STATE_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:STATE:v1\x00"
+MULTIMODAL_ATTACHMENT_DIGEST_DOMAIN: bytes = b"ARKHE:MULTIMODAL:ATTACHMENT:v1\x00"
+GRAPH_INPUT_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:INPUT:v1\x00"
+
+
+class LangGraphContractError(ValueError):
+    """Erro determinístico fail-closed do contrato de orquestração em grafo Arkhe."""
+
+
+class MediaModality(StrEnum):
+    """Modalidades de entrada suportadas pela ponte multimodal do copiloto."""
+
+    IMAGE = "image"
+    AUDIO = "audio"
+
+
+ALLOWED_MIME_TYPES_BY_MODALITY: Mapping[MediaModality, frozenset[str]] = {
+    MediaModality.IMAGE: frozenset({"image/png", "image/jpeg", "image/webp"}),
+    MediaModality.AUDIO: frozenset(
+        {"audio/wav", "audio/mpeg", "audio/ogg", "audio/flac", "audio/webm"}
+    ),
+}
+
+
+class CheckpointerKind(StrEnum):
+    """Tipo de persistência de checkpoint configurado no adaptador de grafo."""
+
+    MEMORY = "memory"
+    POSTGRES = "postgres"
+
+
+class GraphExecutionStatus(StrEnum):
+    """Estados canônicos de execução de uma thread no grafo declarativo."""
+
+    PENDING = "pending"
+    PAUSED = "paused"
+    COMPLETED = "completed"
+    REJECTED = "rejected"
+
+
+def _validate_non_empty_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise LangGraphContractError(f"FAIL_CLOSED: campo {field_name} deve ser string não vazia.")
+    return value.strip()
+
+
+def _validate_sha256_hex(value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: campo {field_name} deve ser digest hexadecimal de 64 caracteres."
+        )
+    cleaned = value.strip().lower()
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    if len(cleaned) != 64 or any(ch not in "0123456789abcdef" for ch in cleaned):
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: campo {field_name} inválido: esperados 64 caracteres hexadecimais minúsculos."
+        )
+    return cleaned
+
+
+def _normalize_metadata(
+    metadata: Mapping[str, str] | Sequence[tuple[str, str]] | None,
+) -> tuple[tuple[str, str], ...]:
+    if metadata is None:
+        return ()
+    items = metadata.items() if isinstance(metadata, Mapping) else metadata
+    normalized: list[tuple[str, str]] = []
+    for pair in items:
+        if not isinstance(pair, tuple) or len(pair) != 2:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: metadata deve conter pares (chave, valor) de strings."
+            )
+        key, val = pair
+        if not isinstance(key, str) or not key.strip():
+            raise LangGraphContractError(
+                "FAIL_CLOSED: chave de metadata deve ser string não vazia."
+            )
+        if not isinstance(val, str):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: valor de metadata para {key!r} deve ser string."
+            )
+        normalized.append((key.strip(), val))
+    normalized.sort(key=lambda item: item[0])
+    return tuple(normalized)
+
+
+def canonical_json_dumps(payload: Mapping[str, Any]) -> str:
+    """Serializa um mapeamento em JSON compacto determinístico com chaves ordenadas."""
+    try:
+        return json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: payload não serializável em JSON canônico: {exc}"
+        ) from exc
+
+
+def compute_canonical_state_digest(state_payload: Mapping[str, Any]) -> str:
+    """Calcula o digest `SHA-256` determinístico do estado canônico para recibos Arkhe."""
+    encoded = canonical_json_dumps(state_payload).encode("utf-8")
+    return hashlib.sha256(LANGGRAPH_STATE_DIGEST_DOMAIN + encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class MultimodalAttachment:
+    """Descritor imutável e auditável de entrada multimodal (imagem ou áudio)."""
+
+    modality: MediaModality
+    mime_type: str
+    content_sha256: str
+    size_bytes: int
+    storage_uri: str | None = None
+    metadata: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        if isinstance(self.modality, str) and not isinstance(self.modality, MediaModality):
+            try:
+                parsed_modality = MediaModality(self.modality.strip().lower())
+            except ValueError as exc:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: modalidade multimodal não suportada: {self.modality!r}"
+                ) from exc
+            object.__setattr__(self, "modality", parsed_modality)
+        elif not isinstance(self.modality, MediaModality):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: modalidade multimodal inválida: {self.modality!r}"
+            )
+
+        mime = _validate_non_empty_str(self.mime_type, "mime_type").lower()
+        allowed_mimes = ALLOWED_MIME_TYPES_BY_MODALITY[self.modality]
+        if mime not in allowed_mimes:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: mime_type {mime!r} não permitido para modalidade {self.modality.value!r}."
+            )
+        object.__setattr__(self, "mime_type", mime)
+
+        digest = _validate_sha256_hex(self.content_sha256, "content_sha256")
+        object.__setattr__(self, "content_sha256", digest)
+
+        if (
+            isinstance(self.size_bytes, bool)
+            or not isinstance(self.size_bytes, int)
+            or self.size_bytes <= 0
+        ):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: size_bytes do anexo multimodal deve ser inteiro > 0."
+            )
+
+        if self.storage_uri is not None:
+            object.__setattr__(
+                self, "storage_uri", _validate_non_empty_str(self.storage_uri, "storage_uri")
+            )
+
+        object.__setattr__(self, "metadata", _normalize_metadata(self.metadata))
+
+    @classmethod
+    def from_bytes(
+        cls,
+        *,
+        modality: MediaModality | str,
+        mime_type: str,
+        payload: bytes,
+        storage_uri: str | None = None,
+        metadata: Mapping[str, str] | None = None,
+    ) -> MultimodalAttachment:
+        """Constrói `MultimodalAttachment` calculando `SHA-256` determinístico a partir dos bytes."""
+        if not isinstance(payload, (bytes, bytearray)) or len(payload) == 0:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: payload binário do anexo multimodal deve ser bytes não vazios."
+            )
+        raw = bytes(payload)
+        parsed_modality = (
+            modality
+            if isinstance(modality, MediaModality)
+            else MediaModality(_validate_non_empty_str(modality, "modality").lower())
+        )
+        return cls(
+            modality=parsed_modality,
+            mime_type=mime_type,
+            content_sha256=hashlib.sha256(raw).hexdigest(),
+            size_bytes=len(raw),
+            storage_uri=storage_uri,
+            metadata=_normalize_metadata(metadata),
+        )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível do anexo multimodal."""
+        return {
+            "content_sha256": self.content_sha256,
+            "metadata": dict(self.metadata),
+            "mime_type": self.mime_type,
+            "modality": self.modality.value,
+            "size_bytes": self.size_bytes,
+            "storage_uri": self.storage_uri,
+        }
+
+    def canonical_digest_sha256(self) -> str:
+        """Calcula o digest `SHA-256` canônico do descritor de anexo multimodal."""
+        encoded = canonical_json_dumps(self.to_canonical_dict()).encode("utf-8")
+        return hashlib.sha256(MULTIMODAL_ATTACHMENT_DIGEST_DOMAIN + encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class ArkheGraphInput:
+    """Entrada canônica Arkhe para execução ou retomada de um turno no grafo."""
+
+    thread_id: str
+    step_input: str
+    context_hash: str
+    attachments: tuple[MultimodalAttachment, ...] = ()
+    checkpoint_id: str | None = None
+    metadata: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "thread_id", _validate_non_empty_str(self.thread_id, "thread_id"))
+        object.__setattr__(
+            self, "step_input", _validate_non_empty_str(self.step_input, "step_input")
+        )
+        object.__setattr__(
+            self, "context_hash", _validate_sha256_hex(self.context_hash, "context_hash")
+        )
+        if not isinstance(self.attachments, tuple):
+            object.__setattr__(self, "attachments", tuple(self.attachments))
+        for item in self.attachments:
+            if not isinstance(item, MultimodalAttachment):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: todos os anexos devem ser instâncias de MultimodalAttachment."
+                )
+        if self.checkpoint_id is not None:
+            object.__setattr__(
+                self, "checkpoint_id", _validate_non_empty_str(self.checkpoint_id, "checkpoint_id")
+            )
+        object.__setattr__(self, "metadata", _normalize_metadata(self.metadata))
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna representação canônica determinística da entrada do grafo."""
+        return {
+            "attachments": [item.to_canonical_dict() for item in self.attachments],
+            "checkpoint_id": self.checkpoint_id,
+            "context_hash": self.context_hash,
+            "metadata": dict(self.metadata),
+            "step_input": self.step_input,
+            "thread_id": self.thread_id,
+        }
+
+    def canonical_digest_sha256(self) -> str:
+        """Calcula o digest `SHA-256` canônico da entrada do grafo."""
+        encoded = canonical_json_dumps(self.to_canonical_dict()).encode("utf-8")
+        return hashlib.sha256(GRAPH_INPUT_DIGEST_DOMAIN + encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class GraphStepRecord:
+    """Registro determinístico de uma etapa executada no grafo declarativo."""
+
+    step_index: int
+    node_name: str
+    input_digest: str
+    output_digest: str
+    status: GraphExecutionStatus
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.step_index, bool)
+            or not isinstance(self.step_index, int)
+            or self.step_index < 0
+        ):
+            raise LangGraphContractError("FAIL_CLOSED: step_index deve ser inteiro >= 0.")
+        object.__setattr__(self, "node_name", _validate_non_empty_str(self.node_name, "node_name"))
+        object.__setattr__(
+            self, "input_digest", _validate_sha256_hex(self.input_digest, "input_digest")
+        )
+        object.__setattr__(
+            self, "output_digest", _validate_sha256_hex(self.output_digest, "output_digest")
+        )
+        if isinstance(self.status, str) and not isinstance(self.status, GraphExecutionStatus):
+            object.__setattr__(self, "status", GraphExecutionStatus(self.status))
+        elif not isinstance(self.status, GraphExecutionStatus):
+            raise LangGraphContractError(f"FAIL_CLOSED: status de etapa inválido: {self.status!r}")
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível do registro de etapa."""
+        return {
+            "input_digest": self.input_digest,
+            "node_name": self.node_name,
+            "output_digest": self.output_digest,
+            "status": self.status.value,
+            "step_index": self.step_index,
+        }
+
+
+@dataclass(frozen=True)
+class ArkheGraphResult:
+    """Resultado canônico isolado da API externa do LangGraph com digest de recibo Arkhe."""
+
+    thread_id: str
+    checkpoint_id: str
+    status: GraphExecutionStatus
+    steps_executed: tuple[GraphStepRecord, ...]
+    output_payload: dict[str, Any]
+    attachment_digests: tuple[str, ...]
+    state_digest_sha256: str
+    resumed_from_checkpoint: bool = False
+    schema_version: str = LANGGRAPH_CONTRACT_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "thread_id", _validate_non_empty_str(self.thread_id, "thread_id"))
+        object.__setattr__(
+            self, "checkpoint_id", _validate_non_empty_str(self.checkpoint_id, "checkpoint_id")
+        )
+        if isinstance(self.status, str) and not isinstance(self.status, GraphExecutionStatus):
+            object.__setattr__(self, "status", GraphExecutionStatus(self.status))
+        elif not isinstance(self.status, GraphExecutionStatus):
+            raise LangGraphContractError(f"FAIL_CLOSED: status inválido: {self.status!r}")
+        if not isinstance(self.steps_executed, tuple):
+            object.__setattr__(self, "steps_executed", tuple(self.steps_executed))
+        for step in self.steps_executed:
+            if not isinstance(step, GraphStepRecord):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: steps_executed deve conter apenas GraphStepRecord."
+                )
+        if not isinstance(self.output_payload, dict):
+            raise LangGraphContractError("FAIL_CLOSED: output_payload deve ser dicionário.")
+        object.__setattr__(
+            self,
+            "attachment_digests",
+            tuple(
+                _validate_sha256_hex(digest, "attachment_digests")
+                for digest in self.attachment_digests
+            ),
+        )
+        object.__setattr__(
+            self,
+            "state_digest_sha256",
+            _validate_sha256_hex(self.state_digest_sha256, "state_digest_sha256"),
+        )
+        object.__setattr__(self, "resumed_from_checkpoint", bool(self.resumed_from_checkpoint))
+        if self.schema_version != LANGGRAPH_CONTRACT_SCHEMA_VERSION:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: schema_version divergente: esperado "
+                f"{LANGGRAPH_CONTRACT_SCHEMA_VERSION!r}, recebido {self.schema_version!r}"
+            )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica do resultado de execução em grafo."""
+        return {
+            "attachment_digests": list(self.attachment_digests),
+            "checkpoint_id": self.checkpoint_id,
+            "output_payload": self.output_payload,
+            "resumed_from_checkpoint": self.resumed_from_checkpoint,
+            "schema_version": self.schema_version,
+            "state_digest_sha256": self.state_digest_sha256,
+            "status": self.status.value,
+            "steps_executed": [step.to_canonical_dict() for step in self.steps_executed],
+            "thread_id": self.thread_id,
+        }
+
+    def to_canonical_json(self) -> str:
+        """Serializa o resultado em JSON compacto determinístico."""
+        return canonical_json_dumps(self.to_canonical_dict())
+
+
+@runtime_checkable
+class ArkheGraphAdapter(Protocol):
+    """Protocolo de adaptação que isola o núcleo Arkhe da API externa do LangGraph."""
+
+    @property
+    def checkpointer_kind(self) -> CheckpointerKind:
+        """Indica o tipo de checkpointer ativo (`memory` ou `postgres`)."""
+        ...
+
+    def invoke(self, request: ArkheGraphInput) -> ArkheGraphResult:
+        """Executa um fluxo declarativo em grafo e persiste o checkpoint da thread."""
+        ...
+
+    def resume(
+        self,
+        thread_id: str,
+        *,
+        step_input: str | None = None,
+        attachments: Sequence[MultimodalAttachment] = (),
+    ) -> ArkheGraphResult:
+        """Retoma uma thread existente a partir do último checkpoint persistido (fail-closed)."""
+        ...
+
+    def get_state_digest(self, thread_id: str) -> str | None:
+        """Retorna o digest `SHA-256` determinístico do último checkpoint da thread, se existir."""
+        ...
+
+    def get_checkpoint_history(self, thread_id: str) -> tuple[str, ...]:
+        """Lista os identificadores de checkpoint persistidos para a thread informada."""
+        ...
+
+
+__all__ = [
+    "ALLOWED_MIME_TYPES_BY_MODALITY",
+    "GRAPH_INPUT_DIGEST_DOMAIN",
+    "LANGGRAPH_CONTRACT_SCHEMA_VERSION",
+    "LANGGRAPH_STATE_DIGEST_DOMAIN",
+    "MULTIMODAL_ATTACHMENT_DIGEST_DOMAIN",
+    "ArkheGraphAdapter",
+    "ArkheGraphInput",
+    "ArkheGraphResult",
+    "CheckpointerKind",
+    "GraphExecutionStatus",
+    "GraphStepRecord",
+    "LangGraphContractError",
+    "MediaModality",
+    "MultimodalAttachment",
+    "canonical_json_dumps",
+    "compute_canonical_state_digest",
+]
