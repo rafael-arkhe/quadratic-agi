@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import time
+import urllib.error
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
+import requests
 from eth_abi import decode as abi_decode
 from web3 import Web3
 from web3.contract import Contract
@@ -30,7 +33,7 @@ from agievm_client.crypto import (
     compute_typed_message_hash,
     sign_message_hash,
 )
-from agievm_client.errors import classify_rpc_exception
+from agievm_client.errors import AgievmContractError, classify_rpc_exception
 
 _EXECUTE_ACTION_8_SIG = "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
 _EXECUTE_ACTION_SKILL_SIG = (
@@ -48,6 +51,194 @@ def _from_hex(value: str | bytes) -> bytes:
     if isinstance(value, (bytes, bytearray)):
         return bytes(value)
     return bytes.fromhex(value.removeprefix("0x"))
+
+
+@dataclass(frozen=True)
+class RpcResiliencePolicy:
+    """Política unificada de resiliência RPC para leitura e envio no `agievm-client`.
+
+    Aplica retry com backoff exponencial apenas em falhas transitórias
+    (`ConnectionError`, `TimeoutError`, HTTP 429/5xx) e alterna entre
+    `fallback_rpc_urls`, preservando estritamente rejeições determinísticas
+    `REJECTED_*` em modo fail-closed (zero retries).
+    """
+
+    timeout_seconds: float = 15.0
+    max_retries: int = 3
+    backoff_seconds: float = 1.0
+    fallback_rpc_urls: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if isinstance(self.timeout_seconds, bool) or self.timeout_seconds <= 0:
+            raise ValueError("timeout_seconds deve ser > 0.")
+        if (
+            isinstance(self.max_retries, bool)
+            or not isinstance(self.max_retries, int)
+            or self.max_retries < 0
+        ):
+            raise ValueError("max_retries deve ser um inteiro >= 0.")
+        if isinstance(self.backoff_seconds, bool) or self.backoff_seconds < 0:
+            raise ValueError("backoff_seconds deve ser >= 0.")
+        normalized: list[str] = []
+        for url in self.fallback_rpc_urls:
+            if not isinstance(url, str):
+                raise ValueError("fallback_rpc_urls deve conter apenas strings de URL.")
+            cleaned = url.strip()
+            if cleaned and cleaned not in normalized:
+                normalized.append(cleaned)
+        object.__setattr__(self, "fallback_rpc_urls", tuple(normalized))
+
+    def build_web3(self, rpc_url: str) -> Web3:
+        """Constrói uma instância `Web3` com `HTTPProvider` usando `timeout_seconds`."""
+        try:
+            provider = Web3.HTTPProvider(
+                rpc_url,
+                request_kwargs={"timeout": self.timeout_seconds},
+                exception_retry_configuration=None,
+            )
+        except TypeError:
+            provider = Web3.HTTPProvider(
+                rpc_url,
+                request_kwargs={"timeout": self.timeout_seconds},
+            )
+        return Web3(provider)
+
+
+_T = TypeVar("_T")
+_NON_RETRYABLE_TOKENS: tuple[str, ...] = (
+    "REJECTED_",
+    "SAFETY_VETO",
+    "WARDEN_HOLD",
+    "G_FAIL",
+)
+_NON_RETRYABLE_CLASS_NAMES: frozenset[str] = frozenset(
+    {
+        "ContractLogicError",
+        "ContractCustomError",
+        "ContractPanicError",
+        "BadFunctionCallOutput",
+    }
+)
+
+
+def _iter_exception_chain(exc: BaseException) -> Iterator[BaseException]:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ if current.__cause__ is not None else current.__context__
+
+
+def _is_transient_rpc_error(exc: BaseException) -> bool:
+    """Retorna `True` apenas para falhas transitórias (`ConnectionError`, `TimeoutError`, HTTP 429/5xx).
+
+    Rejeições determinísticas `REJECTED_*`, `SAFETY_VETO`, `WARDEN_HOLD`, `G_FAIL`
+    e erros lógicos de contrato (`AgievmContractError`) nunca são retentados.
+    """
+    chain = list(_iter_exception_chain(exc))
+    for item in chain:
+        if isinstance(item, AgievmContractError):
+            return False
+        if type(item).__name__ in _NON_RETRYABLE_CLASS_NAMES:
+            return False
+        reason_name = getattr(item, "reason_name", None)
+        if isinstance(reason_name, str) and any(
+            token in reason_name.upper() for token in _NON_RETRYABLE_TOKENS
+        ):
+            return False
+        upper_msg = str(item).upper()
+        if any(token in upper_msg for token in _NON_RETRYABLE_TOKENS):
+            return False
+
+    for item in chain:
+        if isinstance(item, requests.exceptions.HTTPError):
+            response = item.response
+            status = getattr(response, "status_code", None) if response is not None else None
+            if isinstance(status, int):
+                return status == 429 or 500 <= status < 600
+            return False
+        if isinstance(item, urllib.error.HTTPError):
+            status = getattr(item, "code", None)
+            if isinstance(status, int):
+                return status == 429 or 500 <= status < 600
+            return False
+        if isinstance(
+            item,
+            (
+                ConnectionError,
+                TimeoutError,
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+            ),
+        ):
+            return True
+
+    return False
+
+
+class _RpcExecutor:
+    """Executor interno de retry exponencial e failover multi-RPC sob `RpcResiliencePolicy`."""
+
+    def __init__(
+        self,
+        primary_w3: Web3,
+        policy: RpcResiliencePolicy | None = None,
+        *,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.primary_w3 = primary_w3
+        self.policy = policy if policy is not None else RpcResiliencePolicy()
+        self.sleep_fn = sleep_fn
+        self._endpoints: list[Web3] = self._build_endpoints()
+        self._active_index: int = 0
+        self._contract_cache: dict[tuple[int, str, str], Contract] = {}
+
+    def _build_endpoints(self) -> list[Web3]:
+        endpoints: list[Web3] = [self.primary_w3]
+        primary_uri = getattr(getattr(self.primary_w3, "provider", None), "endpoint_uri", None)
+        primary_normalized = primary_uri.strip() if isinstance(primary_uri, str) else None
+        for fallback_url in self.policy.fallback_rpc_urls:
+            if primary_normalized is not None and fallback_url == primary_normalized:
+                continue
+            endpoints.append(self.policy.build_web3(fallback_url))
+        return endpoints
+
+    def contract_for(
+        self,
+        w3: Web3,
+        *,
+        primary_contract: Contract,
+        address: str,
+        abi_name: str,
+    ) -> Contract:
+        if w3 is self.primary_w3:
+            return primary_contract
+        key = (id(w3), address, abi_name)
+        cached = self._contract_cache.get(key)
+        if cached is None:
+            cached = w3.eth.contract(address=address, abi=load_abi(abi_name))
+            self._contract_cache[key] = cached
+        return cached
+
+    def execute(self, fn: Callable[[Web3], _T]) -> _T:
+        max_retries = self.policy.max_retries
+        num_endpoints = len(self._endpoints)
+        for attempt in range(max_retries + 1):
+            endpoint_idx = (self._active_index + attempt) % num_endpoints
+            w3_candidate = self._endpoints[endpoint_idx]
+            try:
+                result = fn(w3_candidate)
+            except Exception as exc:
+                if attempt >= max_retries or not _is_transient_rpc_error(exc):
+                    raise
+                delay = self.policy.backoff_seconds * (2**attempt)
+                if delay > 0:
+                    self.sleep_fn(delay)
+            else:
+                self._active_index = endpoint_idx
+                return result
+        raise AssertionError("unreachable")
 
 
 @dataclass(frozen=True)
@@ -412,20 +603,34 @@ class SafetyPlaneClient:
         address: str,
         *,
         chain_id: int | None = None,
+        rpc_policy: RpcResiliencePolicy | None = None,
+        _sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.w3 = w3
         self.address = Web3.to_checksum_address(address)
         self._chain_id = chain_id
+        self.rpc_policy: RpcResiliencePolicy = (
+            rpc_policy if rpc_policy is not None else RpcResiliencePolicy()
+        )
+        self._rpc = _RpcExecutor(w3, self.rpc_policy, sleep_fn=_sleep_fn)
         self.contract: Contract = w3.eth.contract(
             address=self.address,
             abi=load_abi("SafetyPlane"),
+        )
+
+    def _contract_for(self, w3: Web3) -> Contract:
+        return self._rpc.contract_for(
+            w3,
+            primary_contract=self.contract,
+            address=self.address,
+            abi_name="SafetyPlane",
         )
 
     @property
     def chain_id(self) -> int:
         if self._chain_id is not None:
             return self._chain_id
-        return int(self.w3.eth.chain_id)
+        return self._rpc.execute(lambda w3: int(w3.eth.chain_id))
 
     def compute_signed_veto_digest_local(
         self,
@@ -445,9 +650,11 @@ class SafetyPlaneClient:
         proposal_hash: bytes,
         model_id: bytes,
     ) -> tuple[bool, bytes]:
-        allowed, reason_code = self.contract.functions.isActionAllowed(
-            proposal_hash, model_id
-        ).call()
+        allowed, reason_code = self._rpc.execute(
+            lambda w3: (
+                self._contract_for(w3).functions.isActionAllowed(proposal_hash, model_id).call()
+            )
+        )
         return bool(allowed), bytes(reason_code)
 
     def encode_evaluate_action(
@@ -480,11 +687,17 @@ class SafetyPlaneClient:
         `raise_on_rpc_error=True`, levanta `AgievmRpcError` / `AgievmContractError`.
         """
         try:
-            allowed, reason_code = self.contract.functions.evaluateAction(
-                proposal_hash,
-                model_id,
-                signer_key,
-            ).call()
+            allowed, reason_code = self._rpc.execute(
+                lambda w3: (
+                    self._contract_for(w3)
+                    .functions.evaluateAction(
+                        proposal_hash,
+                        model_id,
+                        signer_key,
+                    )
+                    .call()
+                )
+            )
         except Exception as exc:
             classified = classify_rpc_exception(exc, method="SafetyPlane.evaluateAction")
             if raise_on_rpc_error:
@@ -512,18 +725,28 @@ class SafetyPlaneClient:
         pubkey: bytes,
         signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1,
     ) -> bytes:
-        veto_hash = self.contract.functions.recordSignedSafetyVeto(
-            proposal_hash,
-            reason_code,
-            signature,
-            pubkey,
-            signature_scheme,
-        ).call()
+        veto_hash = self._rpc.execute(
+            lambda w3: (
+                self._contract_for(w3)
+                .functions.recordSignedSafetyVeto(
+                    proposal_hash,
+                    reason_code,
+                    signature,
+                    pubkey,
+                    signature_scheme,
+                )
+                .call()
+            )
+        )
         return bytes(veto_hash)
 
     def get_signed_safety_veto(self, proposal_hash: bytes) -> SignedSafetyVetoRecord:
         active, veto_hash, guardian, reason_code, signature_scheme, signature, recorded_at = (
-            self.contract.functions.getSignedSafetyVeto(proposal_hash).call()
+            self._rpc.execute(
+                lambda w3: (
+                    self._contract_for(w3).functions.getSignedSafetyVeto(proposal_hash).call()
+                )
+            )
         )
         return SignedSafetyVetoRecord(
             active=bool(active),
@@ -615,20 +838,43 @@ class Stage0Receipt:
 class ChatModelClient:
     """Adaptador `web3.py` para a interface canônica `IChatModel` do whitepaper ChatEVM."""
 
-    def __init__(self, w3: Web3, address: str) -> None:
+    def __init__(
+        self,
+        w3: Web3,
+        address: str,
+        *,
+        rpc_policy: RpcResiliencePolicy | None = None,
+        _sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         self.w3 = w3
         self.address = Web3.to_checksum_address(address)
+        self.rpc_policy: RpcResiliencePolicy = (
+            rpc_policy if rpc_policy is not None else RpcResiliencePolicy()
+        )
+        self._rpc = _RpcExecutor(w3, self.rpc_policy, sleep_fn=_sleep_fn)
         self.contract: Contract = w3.eth.contract(
             address=self.address,
             abi=load_abi("IChatModel"),
         )
 
+    def _contract_for(self, w3: Web3) -> Contract:
+        return self._rpc.contract_for(
+            w3,
+            primary_contract=self.contract,
+            address=self.address,
+            abi_name="IChatModel",
+        )
+
     def chat(self, prompt: bytes) -> ChatAnswer:
-        read, reply, seed = self.contract.functions.chat(prompt).call()
+        read, reply, seed = self._rpc.execute(
+            lambda w3: self._contract_for(w3).functions.chat(prompt).call()
+        )
         return ChatAnswer(read=bytes(read), reply=bytes(reply), seed=bytes(seed))
 
     def replay(self, prompt: bytes, seed: bytes) -> ChatAnswer:
-        read, reply, returned_seed = self.contract.functions.replay(prompt, seed).call()
+        read, reply, returned_seed = self._rpc.execute(
+            lambda w3: self._contract_for(w3).functions.replay(prompt, seed).call()
+        )
         return ChatAnswer(
             read=bytes(read),
             reply=bytes(reply),
@@ -636,18 +882,37 @@ class ChatModelClient:
         )
 
     def card(self) -> str:
-        return str(self.contract.functions.card().call())
+        return str(self._rpc.execute(lambda w3: self._contract_for(w3).functions.card().call()))
 
 
 class SeamS6Client:
     """Adaptador `web3.py` S1 para `ISeamS6` (Camada L7 constitucional e estado `HOLD`)."""
 
-    def __init__(self, w3: Web3, address: str) -> None:
+    def __init__(
+        self,
+        w3: Web3,
+        address: str,
+        *,
+        rpc_policy: RpcResiliencePolicy | None = None,
+        _sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         self.w3 = w3
         self.address = Web3.to_checksum_address(address)
+        self.rpc_policy: RpcResiliencePolicy = (
+            rpc_policy if rpc_policy is not None else RpcResiliencePolicy()
+        )
+        self._rpc = _RpcExecutor(w3, self.rpc_policy, sleep_fn=_sleep_fn)
         self.contract: Contract = w3.eth.contract(
             address=self.address,
             abi=load_abi("ISeamS6"),
+        )
+
+    def _contract_for(self, w3: Web3) -> Contract:
+        return self._rpc.contract_for(
+            w3,
+            primary_contract=self.contract,
+            address=self.address,
+            abi_name="ISeamS6",
         )
 
     def encode_evaluate_seam_s6(
@@ -690,12 +955,16 @@ class SeamS6Client:
     ) -> SeamS6Evaluation:
         """Invoca `ISeamS6.evaluateSeamS6` em modo fail-closed (`REJECTED_SEAM_S6_UNAVAILABLE` em falha RPC)."""
         try:
-            allowed, reason_code, constitutional_root, quorum_digest = (
-                self.contract.functions.evaluateSeamS6(
-                    proposal_hash,
-                    model_id,
-                    signer_key,
-                ).call()
+            allowed, reason_code, constitutional_root, quorum_digest = self._rpc.execute(
+                lambda w3: (
+                    self._contract_for(w3)
+                    .functions.evaluateSeamS6(
+                        proposal_hash,
+                        model_id,
+                        signer_key,
+                    )
+                    .call()
+                )
             )
         except Exception as exc:
             classified = classify_rpc_exception(exc, method="ISeamS6.evaluateSeamS6")
@@ -719,18 +988,41 @@ class SeamS6Client:
 
     def constitutional_root(self) -> bytes:
         """Retorna a raiz constitucional imutável ancorada em `ISeamS6.constitutionalRoot()`."""
-        return bytes(self.contract.functions.constitutionalRoot().call())
+        return bytes(
+            self._rpc.execute(
+                lambda w3: self._contract_for(w3).functions.constitutionalRoot().call()
+            )
+        )
 
 
 class SeamS7Client:
     """Adaptador `web3.py` S1 para `ISeamS7` / `SeamS7AuthorityVerifier` (AuthorityToken L9)."""
 
-    def __init__(self, w3: Web3, address: str) -> None:
+    def __init__(
+        self,
+        w3: Web3,
+        address: str,
+        *,
+        rpc_policy: RpcResiliencePolicy | None = None,
+        _sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         self.w3 = w3
         self.address = Web3.to_checksum_address(address)
+        self.rpc_policy: RpcResiliencePolicy = (
+            rpc_policy if rpc_policy is not None else RpcResiliencePolicy()
+        )
+        self._rpc = _RpcExecutor(w3, self.rpc_policy, sleep_fn=_sleep_fn)
         self.contract: Contract = w3.eth.contract(
             address=self.address,
             abi=load_abi("SeamS7AuthorityVerifier"),
+        )
+
+    def _contract_for(self, w3: Web3) -> Contract:
+        return self._rpc.contract_for(
+            w3,
+            primary_contract=self.contract,
+            address=self.address,
+            abi_name="SeamS7AuthorityVerifier",
         )
 
     def encode_verify_seam_s7(
@@ -867,12 +1159,18 @@ class SeamS7Client:
     ) -> SeamS7Verification:
         """Invoca `ISeamS7.verifySeamS7` em modo fail-closed (`REJECTED_SEAM_S7_FAILED` em falha RPC)."""
         try:
-            approved, reason_code, seam_digest = self.contract.functions.verifySeamS7(
-                proposal_hash,
-                model_id,
-                message_hash,
-                signer_key,
-            ).call()
+            approved, reason_code, seam_digest = self._rpc.execute(
+                lambda w3: (
+                    self._contract_for(w3)
+                    .functions.verifySeamS7(
+                        proposal_hash,
+                        model_id,
+                        message_hash,
+                        signer_key,
+                    )
+                    .call()
+                )
+            )
         except Exception as exc:
             classified = classify_rpc_exception(exc, method="ISeamS7.verifySeamS7")
             if raise_on_rpc_error:
@@ -919,14 +1217,18 @@ class SeamS7Client:
     ) -> SeamS7EnvelopeVerification:
         """Invoca `SeamS7AuthorityVerifier.verifySeamS7WithEnvelope` em modo fail-closed."""
         try:
-            approved, verdict_raw, reason_code, seam_digest = (
-                self.contract.functions.verifySeamS7WithEnvelope(
-                    proposal_hash,
-                    model_id,
-                    message_hash,
-                    signer_key,
-                    context.as_contract_tuple(),
-                ).call()
+            approved, verdict_raw, reason_code, seam_digest = self._rpc.execute(
+                lambda w3: (
+                    self._contract_for(w3)
+                    .functions.verifySeamS7WithEnvelope(
+                        proposal_hash,
+                        model_id,
+                        message_hash,
+                        signer_key,
+                        context.as_contract_tuple(),
+                    )
+                    .call()
+                )
             )
         except Exception as exc:
             classified = classify_rpc_exception(
@@ -968,14 +1270,18 @@ class SeamS7Client:
         if sender is not None:
             tx_params["from"] = Web3.to_checksum_address(sender)
         try:
-            approved, verdict_raw, reason_code, seam_digest = (
-                self.contract.functions.enforceSeamS7WithEnvelope(
-                    proposal_hash,
-                    model_id,
-                    message_hash,
-                    signer_key,
-                    context.as_contract_tuple(),
-                ).call(tx_params)
+            approved, verdict_raw, reason_code, seam_digest = self._rpc.execute(
+                lambda w3: (
+                    self._contract_for(w3)
+                    .functions.enforceSeamS7WithEnvelope(
+                        proposal_hash,
+                        model_id,
+                        message_hash,
+                        signer_key,
+                        context.as_contract_tuple(),
+                    )
+                    .call(tx_params)
+                )
             )
         except Exception as exc:
             classified = classify_rpc_exception(
@@ -1014,15 +1320,21 @@ class SeamS7Client:
     ) -> bytes:
         """Invoca `SeamS7AuthorityVerifier.computeAuthorityDigest(...)` on-chain."""
         return bytes(
-            self.contract.functions.computeAuthorityDigest(
-                proposal_hash,
-                model_id,
-                message_hash,
-                signer_key,
-                commit_certificate_digest,
-                expires_at,
-                prereg_refutation_hash,
-            ).call()
+            self._rpc.execute(
+                lambda w3: (
+                    self._contract_for(w3)
+                    .functions.computeAuthorityDigest(
+                        proposal_hash,
+                        model_id,
+                        message_hash,
+                        signer_key,
+                        commit_certificate_digest,
+                        expires_at,
+                        prereg_refutation_hash,
+                    )
+                    .call()
+                )
+            )
         )
 
 
@@ -1041,12 +1353,18 @@ class ActionGateClient:
         safety_plane_address: str | None = None,
         seam_s6_address: str | None = None,
         seam_s7_address: str | None = None,
+        rpc_policy: RpcResiliencePolicy | None = None,
+        _sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.w3 = w3
         self.gate_address = Web3.to_checksum_address(gate_address)
         self._chain_id = chain_id
         self.gate_version = gate_version
         self.policy_id = policy_id
+        self.rpc_policy: RpcResiliencePolicy = (
+            rpc_policy if rpc_policy is not None else RpcResiliencePolicy()
+        )
+        self._rpc = _RpcExecutor(w3, self.rpc_policy, sleep_fn=_sleep_fn)
         self.contract: Contract = w3.eth.contract(
             address=self.gate_address,
             abi=load_abi("ActionGate"),
@@ -1054,27 +1372,63 @@ class ActionGateClient:
         if safety_plane is not None:
             self.safety_plane: SafetyPlaneProtocol | None = safety_plane
         elif safety_plane_address is not None:
-            self.safety_plane = SafetyPlaneClient(w3, safety_plane_address, chain_id=chain_id)
+            self.safety_plane = SafetyPlaneClient(
+                w3,
+                safety_plane_address,
+                chain_id=chain_id,
+                rpc_policy=self.rpc_policy,
+                _sleep_fn=_sleep_fn,
+            )
         else:
             self.safety_plane = None
         self.seam_s6: SeamS6Client | None = (
-            SeamS6Client(w3, seam_s6_address) if seam_s6_address is not None else None
+            SeamS6Client(
+                w3,
+                seam_s6_address,
+                rpc_policy=self.rpc_policy,
+                _sleep_fn=_sleep_fn,
+            )
+            if seam_s6_address is not None
+            else None
         )
         self.seam_s7: SeamS7Client | None = (
-            SeamS7Client(w3, seam_s7_address) if seam_s7_address is not None else None
+            SeamS7Client(
+                w3,
+                seam_s7_address,
+                rpc_policy=self.rpc_policy,
+                _sleep_fn=_sleep_fn,
+            )
+            if seam_s7_address is not None
+            else None
+        )
+
+    def _contract_for(self, w3: Web3) -> Contract:
+        return self._rpc.contract_for(
+            w3,
+            primary_contract=self.contract,
+            address=self.gate_address,
+            abi_name="ActionGate",
         )
 
     @property
     def chain_id(self) -> int:
         if self._chain_id is not None:
             return self._chain_id
-        return int(self.w3.eth.chain_id)
+        return self._rpc.execute(lambda w3: int(w3.eth.chain_id))
 
     def resolve_safety_plane(self) -> SafetyPlaneProtocol:
         """Retorna o `SafetyPlane` configurado ou resolve `ActionGate.safetyPlane()`."""
         if self.safety_plane is None:
-            addr = str(self.contract.functions.safetyPlane().call())
-            self.safety_plane = SafetyPlaneClient(self.w3, addr, chain_id=self._chain_id)
+            addr = str(
+                self._rpc.execute(lambda w3: self._contract_for(w3).functions.safetyPlane().call())
+            )
+            self.safety_plane = SafetyPlaneClient(
+                self.w3,
+                addr,
+                chain_id=self._chain_id,
+                rpc_policy=self.rpc_policy,
+                _sleep_fn=self._rpc.sleep_fn,
+            )
         return self.safety_plane
 
     def evaluate_safety_action(
@@ -1132,8 +1486,15 @@ class ActionGateClient:
     def resolve_seam_s6(self) -> SeamS6Client:
         """Retorna o `SeamS6Client` configurado ou resolve `ActionGate.seamS6()`."""
         if self.seam_s6 is None:
-            addr = str(self.contract.functions.seamS6().call())
-            self.seam_s6 = SeamS6Client(self.w3, addr)
+            addr = str(
+                self._rpc.execute(lambda w3: self._contract_for(w3).functions.seamS6().call())
+            )
+            self.seam_s6 = SeamS6Client(
+                self.w3,
+                addr,
+                rpc_policy=self.rpc_policy,
+                _sleep_fn=self._rpc.sleep_fn,
+            )
         return self.seam_s6
 
     def evaluate_seam_s6(
@@ -1168,8 +1529,15 @@ class ActionGateClient:
     def resolve_seam_s7(self) -> SeamS7Client:
         """Retorna o `SeamS7Client` configurado ou resolve `ActionGate.seamS7()`."""
         if self.seam_s7 is None:
-            addr = str(self.contract.functions.seamS7().call())
-            self.seam_s7 = SeamS7Client(self.w3, addr)
+            addr = str(
+                self._rpc.execute(lambda w3: self._contract_for(w3).functions.seamS7().call())
+            )
+            self.seam_s7 = SeamS7Client(
+                self.w3,
+                addr,
+                rpc_policy=self.rpc_policy,
+                _sleep_fn=self._rpc.sleep_fn,
+            )
         return self.seam_s7
 
     def verify_seam_s7(
@@ -1211,23 +1579,45 @@ class ActionGateClient:
 
     def receipt_seam_s7_digest(self, receipt_hash: bytes) -> bytes:
         """Lê `ActionGate.receiptSeamS7Digest(bytes32)` para o recibo ancorado."""
-        return bytes(self.contract.functions.receiptSeamS7Digest(receipt_hash).call())
+        return bytes(
+            self._rpc.execute(
+                lambda w3: self._contract_for(w3).functions.receiptSeamS7Digest(receipt_hash).call()
+            )
+        )
 
     def last_terminal_state(self) -> bytes:
         """Lê `ActionGate.lastTerminalState()` (`APPROVED` ou `G_FAIL`)."""
-        return bytes(self.contract.functions.lastTerminalState().call())
+        return bytes(
+            self._rpc.execute(
+                lambda w3: self._contract_for(w3).functions.lastTerminalState().call()
+            )
+        )
 
     def last_failure_cause(self) -> bytes:
         """Lê `ActionGate.lastFailureCause()` para a última falha em curto-circuito `G_FAIL`."""
-        return bytes(self.contract.functions.lastFailureCause().call())
+        return bytes(
+            self._rpc.execute(lambda w3: self._contract_for(w3).functions.lastFailureCause().call())
+        )
 
     def proposal_terminal_state(self, proposal_hash: bytes) -> bytes:
         """Lê `ActionGate.proposalTerminalState(bytes32)` para uma proposta específica."""
-        return bytes(self.contract.functions.proposalTerminalState(proposal_hash).call())
+        return bytes(
+            self._rpc.execute(
+                lambda w3: (
+                    self._contract_for(w3).functions.proposalTerminalState(proposal_hash).call()
+                )
+            )
+        )
 
     def proposal_failure_cause(self, proposal_hash: bytes) -> bytes:
         """Lê `ActionGate.proposalFailureCause(bytes32)` para uma proposta específica."""
-        return bytes(self.contract.functions.proposalFailureCause(proposal_hash).call())
+        return bytes(
+            self._rpc.execute(
+                lambda w3: (
+                    self._contract_for(w3).functions.proposalFailureCause(proposal_hash).call()
+                )
+            )
+        )
 
     def is_g_fail(self, proposal_hash: bytes | None = None) -> bool:
         """Retorna `True` quando o estado terminal (`lastTerminalState` ou da proposta) é `G_FAIL`."""
@@ -1313,8 +1703,17 @@ class ActionGateClient:
         nonce: int,
         prompt: bytes,
     ) -> bytes:
-        fn = self.contract.get_function_by_signature(_COMPUTE_MSG_HASH_4_SIG)
-        return bytes(fn(proposal_hash, model_id, nonce, prompt).call())
+        return bytes(
+            self._rpc.execute(
+                lambda w3: (
+                    self._contract_for(w3)
+                    .get_function_by_signature(_COMPUTE_MSG_HASH_4_SIG)(
+                        proposal_hash, model_id, nonce, prompt
+                    )
+                    .call()
+                )
+            )
+        )
 
     def compute_skill_message_hash_onchain(
         self,
@@ -1326,8 +1725,17 @@ class ActionGateClient:
         skill_id: bytes,
         skill_hash: bytes,
     ) -> bytes:
-        fn = self.contract.get_function_by_signature(_COMPUTE_MSG_HASH_6_SIG)
-        return bytes(fn(proposal_hash, model_id, nonce, prompt, skill_id, skill_hash).call())
+        return bytes(
+            self._rpc.execute(
+                lambda w3: (
+                    self._contract_for(w3)
+                    .get_function_by_signature(_COMPUTE_MSG_HASH_6_SIG)(
+                        proposal_hash, model_id, nonce, prompt, skill_id, skill_hash
+                    )
+                    .call()
+                )
+            )
+        )
 
     def compute_typed_message_hash_onchain(
         self,
@@ -1341,15 +1749,21 @@ class ActionGateClient:
         skill_hash: bytes,
     ) -> bytes:
         return bytes(
-            self.contract.functions.computeTypedMessageHash(
-                proposal_hash,
-                model_id,
-                nonce,
-                prompt,
-                int(action_type),
-                dapp_name,
-                skill_hash,
-            ).call()
+            self._rpc.execute(
+                lambda w3: (
+                    self._contract_for(w3)
+                    .functions.computeTypedMessageHash(
+                        proposal_hash,
+                        model_id,
+                        nonce,
+                        prompt,
+                        int(action_type),
+                        dapp_name,
+                        skill_hash,
+                    )
+                    .call()
+                )
+            )
         )
 
     def sign_action(
@@ -1540,16 +1954,21 @@ class ActionGateClient:
         if not allowed:
             return self._rejected_gate_result(safety_reason)
 
-        fn = self.contract.get_function_by_signature(_EXECUTE_ACTION_8_SIG)
-        approved, reason_code, receipt_hash, chat_seed, reply_hash, reply = fn(
-            request.proposal_hash,
-            request.model_id,
-            request.nonce,
-            request.prompt,
-            request.signature,
-            request.pubkey,
-            request.signature_scheme,
-        ).call()
+        approved, reason_code, receipt_hash, chat_seed, reply_hash, reply = self._rpc.execute(
+            lambda w3: (
+                self._contract_for(w3)
+                .get_function_by_signature(_EXECUTE_ACTION_8_SIG)(
+                    request.proposal_hash,
+                    request.model_id,
+                    request.nonce,
+                    request.prompt,
+                    request.signature,
+                    request.pubkey,
+                    request.signature_scheme,
+                )
+                .call()
+            )
+        )
         return GateExecutionResult(
             approved=bool(approved),
             reason_code=bytes(reason_code),
@@ -1570,18 +1989,23 @@ class ActionGateClient:
         if not allowed:
             return self._rejected_gate_result(safety_reason)
 
-        fn = self.contract.get_function_by_signature(_EXECUTE_ACTION_SKILL_SIG)
-        approved, reason_code, receipt_hash, chat_seed, reply_hash, reply = fn(
-            request.proposal_hash,
-            request.model_id,
-            request.nonce,
-            request.prompt,
-            request.skill_id,
-            request.skill_hash,
-            request.signature,
-            request.pubkey,
-            request.signature_scheme,
-        ).call()
+        approved, reason_code, receipt_hash, chat_seed, reply_hash, reply = self._rpc.execute(
+            lambda w3: (
+                self._contract_for(w3)
+                .get_function_by_signature(_EXECUTE_ACTION_SKILL_SIG)(
+                    request.proposal_hash,
+                    request.model_id,
+                    request.nonce,
+                    request.prompt,
+                    request.skill_id,
+                    request.skill_hash,
+                    request.signature,
+                    request.pubkey,
+                    request.signature_scheme,
+                )
+                .call()
+            )
+        )
         return GateExecutionResult(
             approved=bool(approved),
             reason_code=bytes(reason_code),
@@ -1719,8 +2143,12 @@ class ActionGateClient:
         if not allowed:
             return self._rejected_gate_result(safety_reason)
 
-        approved, reason_code, receipt_hash, chat_seed, reply_hash, reply = (
-            self.contract.functions.executeRequestV2(request.as_contract_tuple()).call()
+        approved, reason_code, receipt_hash, chat_seed, reply_hash, reply = self._rpc.execute(
+            lambda w3: (
+                self._contract_for(w3)
+                .functions.executeRequestV2(request.as_contract_tuple())
+                .call()
+            )
         )
         return GateExecutionResult(
             approved=bool(approved),
@@ -1757,7 +2185,9 @@ class ActionGateClient:
             request.skill_hash,
         )
         approved, reason_code, receipt_hash, chat_seed, reply_hash, reply, skill_hash = (
-            self.contract.functions.executeTypedAction(req_tuple).call()
+            self._rpc.execute(
+                lambda w3: self._contract_for(w3).functions.executeTypedAction(req_tuple).call()
+            )
         )
         return TypedGateExecutionResult(
             approved=bool(approved),
