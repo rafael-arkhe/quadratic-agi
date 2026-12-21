@@ -24,17 +24,41 @@ import json
 import re
 import sys
 import tarfile
+from dataclasses import dataclass
 from decimal import Decimal
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCKFILE_REL = Path("formal/bundle.lock.json")
-LOCKFILE_SCHEMA_VERSION = "arkhe-formal-bundle-lock-v1"
+LOCKFILE_SCHEMA_VERSION = "arkhe-formal-bundle-lock-v2"
 FIXED_POINT_SCALE = 1_000_000
 EXPECTED_MAX_WEIGHT_NORM_FP = 25_000_000
 EXPECTED_NEURAL_CERT_CODES = {0, 1, 18, 19, 20, 21, 22}
 ACAL_TAU_MEMBER = "AcalTau.lean"
+FORBIDDEN_LEAN_KEYWORDS: tuple[str, ...] = ("admit", "axiom", "sorry")
+PROOF_HASH_MEMBERS: tuple[str, ...] = (
+    "AcalTau.lean",
+    "agi_kernel_vectors.json",
+    "agi_params.json",
+)
+AXIOMS_MANIFEST_MEMBERS: tuple[str, ...] = (
+    "agi_kernel_abi.json",
+    "manifest.json",
+)
+REQUIRED_TRUSTED_BASE_FIELDS: tuple[str, ...] = (
+    "compiler_version",
+    "binary_hash",
+    "proof_hash",
+    "axioms_manifest_hash",
+    "declared_scope",
+    "residual_risks",
+)
+DISALLOWED_COMPILER_PLACEHOLDERS: frozenset[str] = frozenset(
+    {"unknown", "unpinned", "latest", "dev", "tbd", "none", "n/a"}
+)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 REQUIRED_ACAL_TAU_MARKERS: tuple[str, ...] = (
     "inductive TauEpistemicStatus",
     "inductive AcalProvenance",
@@ -44,6 +68,55 @@ REQUIRED_ACAL_TAU_MARKERS: tuple[str, ...] = (
     "theorem confirmado_requires_hardware_attested",
     "theorem insufficient_seeds_rejected",
 )
+
+
+class FailClosedCode(StrEnum):
+    """Códigos determinísticos de rejeição fail-closed do lockfile formal."""
+
+    INVALID_SCHEMA_VERSION = "FAIL_CLOSED_INVALID_SCHEMA_VERSION"
+    MISSING_TRUSTED_BASE = "FAIL_CLOSED_MISSING_TRUSTED_BASE"
+    INVALID_TRUSTED_BASE_FIELD = "FAIL_CLOSED_INVALID_TRUSTED_BASE_FIELD"
+    BINARY_HASH_MISMATCH = "FAIL_CLOSED_BINARY_HASH_MISMATCH"
+    PROOF_HASH_MISMATCH = "FAIL_CLOSED_PROOF_HASH_MISMATCH"
+    AXIOMS_MANIFEST_HASH_MISMATCH = "FAIL_CLOSED_AXIOMS_MANIFEST_HASH_MISMATCH"
+    STALE_PROOF_CACHE = "FAIL_CLOSED_STALE_PROOF_CACHE"
+    IDENTITY_DIVERGENCE = "FAIL_CLOSED_IDENTITY_DIVERGENCE"
+
+
+@dataclass(frozen=True)
+class TrustedBaseManifest:
+    """Contrato fail-closed do bloco `trusted_base` em `formal/bundle.lock.json`."""
+
+    compiler_version: str
+    binary_hash: str
+    proof_hash: str
+    axioms_manifest_hash: str
+    declared_scope: tuple[str, ...]
+    residual_risks: tuple[str, ...]
+
+    @classmethod
+    def from_mapping(cls, raw: Any) -> TrustedBaseManifest:
+        """Valida e constrói `TrustedBaseManifest` a partir do JSON do lockfile."""
+        raise NotImplementedError("TrustedBaseManifest.from_mapping ainda não implementado")
+
+
+def compute_proof_hash(extracted: dict[str, bytes]) -> str:
+    """Calcula o digest SHA-256 canônico dos artefatos de prova do bundle."""
+    raise NotImplementedError("compute_proof_hash ainda não implementado")
+
+
+def compute_axioms_manifest_hash(extracted: dict[str, bytes]) -> str:
+    """Calcula o digest SHA-256 canônico do manifesto e política de axiomas do bundle."""
+    raise NotImplementedError("compute_axioms_manifest_hash ainda não implementado")
+
+
+def verify_trusted_base(
+    lock: dict[str, Any],
+    extracted: dict[str, bytes],
+    actual_bundle_sha: str,
+) -> TrustedBaseManifest:
+    """Valida fail-closed o bloco `trusted_base` contra o bundle extraído."""
+    raise NotImplementedError("verify_trusted_base ainda não implementado")
 
 
 def _sha256_bytes(data: bytes) -> str:
