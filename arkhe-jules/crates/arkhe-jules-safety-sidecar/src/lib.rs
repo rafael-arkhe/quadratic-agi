@@ -48,9 +48,10 @@ pub use classifier::{
 pub use ipc::{
     bind_loopback_metrics_listener, bind_sidecar_unix_listener, build_sidecar_health_registry,
     init_sidecar_telemetry, run_sidecar_unix_server, run_sidecar_unix_server_with_peer_auth,
-    run_sidecar_unix_server_with_shutdown, serve_loopback_metrics, PeerAuthPolicy, SidecarMetrics,
-    UnixSafetyPlaneClient, DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_SIDECAR_DRAIN_TIMEOUT,
-    DEFAULT_SIDECAR_TIMEOUT,
+    run_sidecar_unix_server_with_shutdown, serve_loopback_metrics, validate_loopback_otlp_endpoint,
+    PeerAuthPolicy, SidecarMetrics, UnixSafetyPlaneClient, DEFAULT_SHUTDOWN_TIMEOUT,
+    DEFAULT_SIDECAR_DRAIN_TIMEOUT, DEFAULT_SIDECAR_TIMEOUT,
+    METRICS_HTTP_MAX_CONCURRENT_CONNECTIONS,
 };
 pub use policy_ast::{NormalizedStream, PolicyAstSchema, PolicyExpr, PolicyRule};
 
