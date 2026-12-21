@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import urllib.error
 
@@ -105,6 +106,9 @@ def is_sponsor_exhausted(text: str) -> bool:
     return any(marker in normalized for marker in JUNOD_SPONSOR_EXHAUSTED_MARKERS)
 
 
+_GENERIC_REJECTED_PATTERN = re.compile(r"\b(REJECTED_[A-Z0-9_]+)\b")
+
+
 def classify_fail_closed_rejection(text: str) -> str | None:
     """Classifica erros fail-closed (sem retry) a partir do texto de resposta/erro."""
     normalized = text.lower()
@@ -113,6 +117,11 @@ def classify_fail_closed_rejection(text: str) -> str | None:
             return code
     if is_sponsor_exhausted(text):
         return REJECTED_SPONSOR_EXHAUSTED
+    match = _GENERIC_REJECTED_PATTERN.search(text.upper())
+    if match is not None:
+        matched_code = match.group(1)
+        if matched_code != REJECTED_RPC_UNAVAILABLE:
+            return matched_code
     return None
 
 

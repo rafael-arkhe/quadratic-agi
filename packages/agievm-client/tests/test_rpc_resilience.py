@@ -224,10 +224,20 @@ def test_failover_recovers_on_transient_503_and_does_not_retry_rejected_reason()
         assert sleeps == []
 
 
+def test_default_timeout_matches_connector_blueprint_sla() -> None:
+    """Garante que o timeout padrão de `RpcResiliencePolicy` cumpre o SLA `agievm` (5.0s) de `connectors-blueprints.json`."""
+    policy = RpcResiliencePolicy()
+    assert policy.timeout_seconds == 5.0
+    assert policy.max_retries == 3
+    w3 = policy.build_web3("http://127.0.0.1:8545")
+    request_kwargs = getattr(w3.provider, "_request_kwargs", {})
+    assert request_kwargs.get("timeout") == 5.0
+
+
 def test_rpc_resilience_policy_validation_and_exponential_backoff() -> None:
     """Valida defaults, invariantes fail-closed e backoff exponencial em HTTP 429/503."""
     default_policy = RpcResiliencePolicy()
-    assert default_policy.timeout_seconds == 15.0
+    assert default_policy.timeout_seconds == 5.0
     assert default_policy.max_retries == 3
     assert default_policy.backoff_seconds == 1.0
     assert default_policy.fallback_rpc_urls == ()
