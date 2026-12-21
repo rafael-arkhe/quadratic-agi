@@ -194,8 +194,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
     verified = verify_pinned_abis()
     expected_hashes: dict[str, tuple[str, str]] = {
         "ActionGate": (
-            "74667498883f7704e88fddba5256d487a102069d4739b892e3ab246d44e68b5e",
-            "6981c48fbf69fdb6b10753a2adfa62b82f41c42cb55a093bdeb7d5f2d2c733a2",
+            "9af4ae25e03b0d28308b3520f44e3a001af2980bbd063d6c42425b280749e48f",
+            "3a6c83d969d0e2305d740ffcadc09bdf4e443d143bba26c69b82865657ff7119",
         ),
         "AegisPolicyRegistry": (
             "d7691853af2c78a2b8d7e2868e2c3d2015257015ac6e072e53eff868326dda58",
@@ -254,8 +254,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96",
         ),
         "SafetyPlane": (
-            "01fc1db6f0f710dd08f509746c8378e03a40ff056b93a1947eecc380f45f6789",
-            "3b47174d8bcbf8973683c0c73da752c94478559d1013c21d1e39fda75ed5abc7",
+            "e5567688b8ee857e8f108cfbc7665ea78360eca06b0fb227ece005aad35ef9fa",
+            "f5cbb507966cd10e3ebef85acb415e2b44e66839d9328b56fddc53438310b2f4",
         ),
         "SeamS6AxiomaticCore": (
             "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
@@ -270,8 +270,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f",
         ),
         "WavsSgxTeeVerifier": (
-            "e16c8a3c6ad7f8a5404f30612cbbc2c0e85c56bbfc78322bbc54c85c724cdd19",
-            "bb64dd844f1e0b5b01d5dbb553fa47a249de2ed672c018817021257c580ee751",
+            "63d48cbaf6ac63efc71627961a69a140f93fe1f58444a3a56aa81d2afeda4bd4",
+            "7c5443223a7d448358c397f9a08823b637f1b92416bf34279aa72a8e12e8bfa5",
         ),
     }
     assert set(verified.keys()) == set(expected_hashes.keys())
@@ -697,7 +697,7 @@ def test_verify_receipt_has_zero_arkhe_imports_ast() -> None:
 
 
 def test_action_gate_abi_preserves_stage0_selector() -> None:
-    # Preserva compatibilidade do seletor Stage 0 de 7 argumentos em ActionGateClient.
+    # Preserva compatibilidade do seletor Stage 0 de 8 argumentos (incluindo uint64 policyEpoch) em ActionGateClient.
     client = _build_client()
     request = client.sign_action(
         private_key=SIGNER_PK,
@@ -705,15 +705,26 @@ def test_action_gate_abi_preserves_stage0_selector() -> None:
         model_id=MODEL_ID,
         nonce=1,
         prompt=PROMPT,
+        policy_epoch=7,
     )
     encoded = client.encode_execute_action(request)
     expected_selector = (
         "0x"
-        + Web3.keccak(text="executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)")[
-            :4
-        ].hex()
+        + Web3.keccak(
+            text="executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint64)"
+        )[:4].hex()
     )
     assert encoded.startswith(expected_selector)
+    # Alterar policy_epoch deve alterar deterministicamente o digest assinado.
+    other_epoch_req = client.sign_action(
+        private_key=SIGNER_PK,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        prompt=PROMPT,
+        policy_epoch=8,
+    )
+    assert other_epoch_req.message_hash != request.message_hash
 
 
 def test_action_gate_abi_exposes_only_stage0_and_v2_entrypoints() -> None:
@@ -724,9 +735,9 @@ def test_action_gate_abi_exposes_only_stage0_and_v2_entrypoints() -> None:
         if entry.get("type") == "function" and entry.get("name", "").startswith("execute")
     )
     assert execute_functions == [
-        ("executeAction", 7),
-        ("executeActionWithBitLlmReceipt", 8),
-        ("executeActionWithIdentity", 8),
+        ("executeAction", 8),
+        ("executeActionWithBitLlmReceipt", 9),
+        ("executeActionWithIdentity", 9),
         ("executeRequestV2", 1),
         ("executeRequestV2WithIdentity", 2),
     ]
@@ -741,6 +752,7 @@ def test_action_gate_abi_exposes_only_stage0_and_v2_entrypoints() -> None:
         "modelId",
         "nonce",
         "chatSeed",
+        "gasUsed",
         "replyHash",
         "gateVersion",
         "policyId",
@@ -862,9 +874,9 @@ def test_seam_action_gate_client_stage3_abi_bindings() -> None:
         "0x" + Web3.keccak(text="evaluateAction(bytes32,bytes32,bytes32)")[:4].hex()
     )
 
-    # Entrypoint Stage 0 (7 argumentos) e entrypoint consolidado V2 presentes no ActionGate ABI
+    # Entrypoint Stage 0 (8 argumentos com uint64 policyEpoch) e entrypoint consolidado V2 presentes no ActionGate ABI
     stage0_fn = client.contract.get_function_by_signature(
-        "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
+        "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint64)"
     )
     assert stage0_fn is not None
 
@@ -2217,3 +2229,68 @@ def test_seam_s7_client_registers_and_enforces_operational_envelope() -> None:
     assert res_fail.verdict == EnvelopeVerdict.REVOKE
     assert res_fail.reason_code == ReasonCodes.REJECTED_SEAM_S7_FAILED
     assert res_fail.error_code is not None
+
+
+def test_s1_policy_epoch_workload_id_and_prereg_manifest_digest_codecs() -> None:
+    """Valida codecs S1 atualizados para `policyEpoch`, `workloadId` e `preregManifestDigest`."""
+    client = _build_client()
+    workload_id = bytes(Web3.keccak(text="workload-sgx-v1"))
+    prereg_digest = bytes(Web3.keccak(text="prereg-manifest-v1"))
+
+    # 1. policy_epoch fora de uint64 deve falhar fechado.
+    for bad_epoch in (-1, 1 << 64, True):
+        with pytest.raises(ValueError, match="policy_epoch"):
+            client.compute_message_hash_local(
+                proposal_hash=PROPOSAL_HASH,
+                model_id=MODEL_ID,
+                nonce=1,
+                prompt=PROMPT,
+                policy_epoch=bad_epoch,  # type: ignore[arg-type]
+            )
+
+    # 2. RequestV2 com policyEpoch, workloadId e preregManifestDigest altera digest e codifica 24 campos.
+    base_v2 = client.sign_request_v2(
+        private_key=SIGNER_PK,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=5,
+        prompt=PROMPT,
+        policy_epoch=1,
+    )
+    with_workload = client.sign_request_v2(
+        private_key=SIGNER_PK,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=5,
+        prompt=PROMPT,
+        policy_epoch=1,
+        workload_id=workload_id,
+    )
+    with_prereg = client.sign_request_v2(
+        private_key=SIGNER_PK,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=5,
+        prompt=PROMPT,
+        policy_epoch=1,
+        workload_id=workload_id,
+        prereg_manifest_digest=prereg_digest,
+    )
+    assert len({base_v2.message_hash, with_workload.message_hash, with_prereg.message_hash}) == 3
+    assert len(with_prereg.as_contract_tuple()) == 24
+    encoded_v2 = client.encode_execute_request_v2(with_prereg)
+    assert encoded_v2.startswith("0x") and len(encoded_v2) > 10
+
+    # 3. WavsSgxTeeVerifier exige `bytes32 workloadId` em `verifyTeeAttestation`.
+    wavs_abi = load_abi("WavsSgxTeeVerifier")
+    verify_fn = next(
+        e for e in wavs_abi if e.get("type") == "function" and e.get("name") == "verifyTeeAttestation"
+    )
+    assert [(i["name"], i["type"]) for i in verify_fn["inputs"]] == [
+        ("proofSchemeId", "bytes32"),
+        ("actionDigest", "bytes32"),
+        ("proofDigest", "bytes32"),
+        ("workloadId", "bytes32"),
+        ("teeAttestation", "bytes"),
+    ]
+

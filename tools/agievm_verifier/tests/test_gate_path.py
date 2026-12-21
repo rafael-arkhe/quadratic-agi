@@ -142,6 +142,7 @@ def build_signed_action_request(
     prompt: bytes,
     private_key: bytes | str,
     signature_scheme: bytes | str = ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    policy_epoch: int = 0,
 ) -> _TestSignedRequest:
     """Helper local de teste (S1 permanece exclusivo em `packages/agievm-client`)."""
     digest = compute_message_hash_local(
@@ -153,6 +154,7 @@ def build_signed_action_request(
         model_id=model_id,
         nonce=nonce,
         prompt=prompt,
+        policy_epoch=policy_epoch,
     )
     signature = sign_digest_low_s(private_key, digest)
     pubkey = derive_signer_address(private_key)
@@ -165,6 +167,7 @@ def build_signed_action_request(
         signature=signature,
         pubkey=pubkey,
         signature_scheme=scheme_bytes,
+        policy_epoch=policy_epoch,
     )
     return _TestSignedRequest(
         message_hash=digest,
@@ -256,6 +259,7 @@ class Stage0GateSimulator:
             signature=args["signature"],
             pubkey=args["pubkey"],
             signature_scheme=args["signature_scheme"],
+            policy_epoch=args["policy_epoch"],
         )
 
     def execute_action(
@@ -268,6 +272,7 @@ class Stage0GateSimulator:
         signature: bytes,
         pubkey: bytes,
         signature_scheme: bytes,
+        policy_epoch: int = 0,
     ) -> GateResult:
         # 1. Plano de segurança (SafetyPlaneStub)
         allowed, safety_reason = self.is_action_allowed(proposal_hash, model_id)
@@ -285,6 +290,7 @@ class Stage0GateSimulator:
             model_id=model_id,
             nonce=nonce,
             prompt=prompt,
+            policy_epoch=policy_epoch,
         )
         valid_sig, verify_reason = verify_ecdsa_signature(
             message_hash=message_hash,
@@ -466,10 +472,10 @@ def test_stage0_selectors_and_event_topic_parity() -> None:
     assert SELECTOR_RESOLVE == function_selector("resolve(bytes32)")
     assert SELECTOR_SET_MODEL == function_selector("setModel(bytes32,address)")
     assert SELECTOR_COMPUTE_MESSAGE_HASH == function_selector(
-        "computeMessageHash(bytes32,bytes32,uint256,bytes)"
+        "computeMessageHash(bytes32,bytes32,uint256,bytes,uint64)"
     )
     assert SELECTOR_EXECUTE_ACTION == function_selector(
-        "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
+        "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint64)"
     )
     assert SELECTOR_EVALUATE_ACTION == function_selector("evaluateAction(bytes32,bytes32,bytes32)")
     assert SELECTOR_VERIFY == function_selector("verify(bytes32,bytes,bytes,bytes32)")
@@ -1070,15 +1076,18 @@ def test_seam_agievm_verifier_stage3_manifest_selectors() -> None:
             "bytes",
             "bytes",
             "bytes32",
+            "uint64",
         ),
-    ) == function_selector("executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)")
+    ) == function_selector(
+        "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint64)"
+    )
     assert selector_from_abi("ActionGate", "executeRequestV2") == SELECTOR_EXECUTE_REQUEST_V2
     assert (
         selector_from_abi("ActionGate", "computeRequestV2MessageHash")
         == SELECTOR_COMPUTE_REQUEST_V2_MESSAGE_HASH
     )
     assert ACTION_RECEIPT_V2_ANCHORED_TOPIC == keccak256(
-        b"ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32)"
+        b"ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32)"
     )
     for contract_name in (
         "Uni7BridgeReceiver",
@@ -1570,13 +1579,13 @@ def test_s3_mode_offline_mmr_blake3_vectors_and_cli(tmp_path: Path) -> None:
 
 
 def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
-    """Valida verificação S3 contra vetores golden reais de `ActionGate.sol` (`7402f315e`, 21 parâmetros / 18 palavras)."""
+    """Valida verificação S3 contra vetores golden reais de `ActionGate.sol` (`0440bbd8c`, 22 parâmetros / 19 palavras)."""
     from agievm_verifier.abi import CANONICAL_CONSTITUTIONAL_ROOT
 
-    # Vetor golden 1 (640 bytes): emitido por ActionGate.sol (7402f315e) com dappName="juno.swap.v1",
-    # Seam S6 ativo (hash de 17 campos), campos HTN zerados e dapp_offset=0x240 (576), validado
-    # externamente via eth_abi + web3.py contra ActionGate.json canônico.
-    golden_topic0 = "0x951b7f01ad687e6efc05f89c8020ee01f8c439181cd0d22d1f928ce756f5dd97"
+    # Vetor golden 1 (672 bytes): emitido por ActionGate.sol (0440bbd8c) com gasUsed=0,
+    # dappName="juno.swap.v1", Seam S6 ativo (hash de 17 campos), campos HTN zerados e
+    # dapp_offset=0x260 (608), alinhado com ActionGate.json canônico.
+    golden_topic0 = bytes_to_hex(ACTION_RECEIPT_V2_ANCHORED_TOPIC)
     golden_receipt_hash = "0x35790ae7c6cccf1806fffe9fde10b05462b1e6e0d82b9a19fa10ab336bcab841"
     golden_proposal_hash = "0x06f0addc1dc132b0f0ca300f76ff7a6c098454288d6d30baff3b92762af79e4f"
     golden_model_id = "0xf7b70dcaed300726ed226ff429469b6a086f3382b4f875e793df9730cf1d9e45"
@@ -1584,13 +1593,14 @@ def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
         "0x"
         "000000000000000000000000000000000000000000000000000000000000002a"
         "bc242f83d2a033fc57189ae9ca3f19fef506ed40735e59017b75a74afbb5784c"
+        "0000000000000000000000000000000000000000000000000000000000000000"
         "40c014384969cc61b960c9fab88f62d0b54cd27d68b34e34437f7aa4d1de32d3"
         "63d190a2e21bddec9b62de5999ddddf9a7765bf980785cf03297fc484650acd6"
         "587b6954188a0f953d4494b8cb3c3ed1fb3cc90ae027979da411962d9a0d501e"
         "96eac0935664d19b611cbe212cd7f5eddedcaa2eba334832172d3b2e06dcf8c5"
         "000000000000000000000000000000000000000000000000000000000000000b"
         "0000000000000000000000000000000000000000000000000000000000000001"
-        "0000000000000000000000000000000000000000000000000000000000000240"
+        "0000000000000000000000000000000000000000000000000000000000000260"
         "7ca3ac44f20ee824b45fec93f99719f01c0221ae338b627213de198a6751ebec"
         "897f72e3f475c8190c70885b178c9217c1dfb1f22462b703eef7c061ac084846"
         "15871e53162fb5e77cda3132b8566f1eab17eb02cbb028bfb25027e1c5b11c4c"
@@ -1613,22 +1623,23 @@ def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
         ],
         "data": golden_data,
     }
-    assert len(hex_to_bytes(golden_data)) == 640
+    assert len(hex_to_bytes(golden_data)) == 672
 
-    # Vetor golden 2 (608 bytes): caso de borda dappName="" e Seam S6/HTN zerados (hash de 15 campos;
-    # 18 palavras = 576 + length 0 = 32)
+    # Vetor golden 2 (640 bytes): caso de borda dappName="" e Seam S6/HTN zerados (hash de 15 campos;
+    # 19 palavras = 608 + length 0 = 32)
     empty_dapp_receipt_hash = "0x6ca7dd631f13dbe70ba838a6d77ecf85525ed234602a9a1798cceeba29aefa03"
     empty_dapp_data = (
         "0x"
         "000000000000000000000000000000000000000000000000000000000000002b"
         "f0efc103839e6d8d9d63b525e3a2f92db8c92298418a15804f0b410f8f759fbb"
+        "0000000000000000000000000000000000000000000000000000000000000000"
         "40c014384969cc61b960c9fab88f62d0b54cd27d68b34e34437f7aa4d1de32d3"
         "63d190a2e21bddec9b62de5999ddddf9a7765bf980785cf03297fc484650acd6"
         "587b6954188a0f953d4494b8cb3c3ed1fb3cc90ae027979da411962d9a0d501e"
         "96eac0935664d19b611cbe212cd7f5eddedcaa2eba334832172d3b2e06dcf8c5"
         "0000000000000000000000000000000000000000000000000000000000000000"
         "0000000000000000000000000000000000000000000000000000000000000000"
-        "0000000000000000000000000000000000000000000000000000000000000240"
+        "0000000000000000000000000000000000000000000000000000000000000260"
         "0000000000000000000000000000000000000000000000000000000000000000"
         "0000000000000000000000000000000000000000000000000000000000000000"
         "0000000000000000000000000000000000000000000000000000000000000000"
@@ -1650,12 +1661,12 @@ def test_s3_stage3_verifies_canonical_action_gate_v2_golden_log() -> None:
         ],
         "data": empty_dapp_data,
     }
-    assert len(hex_to_bytes(empty_dapp_data)) == 608
+    assert len(hex_to_bytes(empty_dapp_data)) == 640
 
-    # Rejeição fail-closed de dapp_offset != 576 (ex.: layouts legados de 416 ou 480 bytes)
-    for invalid_offset in (416, 480):
+    # Rejeição fail-closed de dapp_offset != 608 (ex.: layouts legados de 416, 480 ou 576 bytes)
+    for invalid_offset in (416, 480, 576):
         bad_offset_bytes = bytearray(hex_to_bytes(golden_data))
-        bad_offset_bytes[256:288] = encode_uint256(invalid_offset)
+        bad_offset_bytes[288:320] = encode_uint256(invalid_offset)
         bad_offset_log = {
             "address": GATE_ADDR,
             "topics": golden_log["topics"],
@@ -3021,3 +3032,85 @@ def test_stage0_stage1_stage3_replay_divergence_returns_replay_transcript_mismat
         err_bad = json.loads(captured.err)
         assert err_bad["verified"] is False
         assert err_bad["error_code"] == "REPLAY_TRANSCRIPT_MISMATCH"
+
+
+def test_policy_epoch_and_gas_used_event_layouts_reject_legacy_truncation() -> None:
+    """Valida codecs S1/S3 com `policyEpoch` e `gasUsed` (192 B e >=608 B) e rejeição fail-closed de layouts legados."""
+    # 1. computeMessageHash (5 palavras de cabeçalho = 160 B) e executeAction (8 palavras = 256 B)
+    msg_cd = encode_compute_message_hash(PROPOSAL_HASH, MODEL_ID, 3, PROMPT, policy_epoch=12)
+    assert msg_cd[:4] == SELECTOR_COMPUTE_MESSAGE_HASH
+    assert int.from_bytes(msg_cd[4 + 96 : 4 + 128], "big") == 160
+    assert int.from_bytes(msg_cd[4 + 128 : 4 + 160], "big") == 12
+
+    req = build_signed_action_request(
+        chain_id=CHAIN_ID,
+        gate_address=GATE_ADDR,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=9,
+        prompt=PROMPT,
+        private_key=SIGNER_PK,
+        policy_epoch=42,
+    )
+    decoded_cd = decode_execute_action_calldata(req.calldata)
+    assert decoded_cd["policy_epoch"] == 42
+    assert decoded_cd["nonce"] == 9
+    assert decoded_cd["prompt"] == PROMPT
+
+    # 2. ReceiptAnchored exige exatamente 192 bytes (com gasUsed) e rejeita layout legado de 160 bytes.
+    ra_event = ReceiptAnchoredEvent(
+        receipt_hash=keccak256(b"ra-192"),
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        chat_seed=FIXED_SEED,
+        gas_used=123_456,
+        reply_hash=keccak256(DEFAULT_REPLY),
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        emitter=GATE_ADDR,
+    )
+    ra_log = encode_receipt_anchored_log(ra_event, GATE_ADDR)
+    assert len(hex_to_bytes(ra_log["data"])) == 192
+    decoded_ra = decode_receipt_anchored_log(ra_log)
+    assert decoded_ra.gas_used == 123_456
+    assert decoded_ra == ra_event
+
+    legacy_160_log = dict(ra_log, data=bytes_to_hex(hex_to_bytes(ra_log["data"])[:160]))
+    with pytest.raises(AbiDecodingError, match="192 bytes"):
+        decode_receipt_anchored_log(legacy_160_log)
+
+    # 3. ActionReceiptV2Anchored exige mínimo 608 bytes (com gasUsed) e rejeita layout legado de 576 bytes.
+    v2_event = ActionReceiptV2AnchoredEvent(
+        receipt_hash=keccak256(b"v2-608"),
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=9,
+        chat_seed=FIXED_SEED,
+        gas_used=654_321,
+        reply_hash=keccak256(DEFAULT_REPLY),
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=3,
+        action_type=1,
+        dapp_name="arkhe-dex",
+        skill_id=keccak256(b"skill-id"),
+        skill_hash=keccak256(b"skill-hash"),
+        proof_scheme_id=keccak256(b"proof-scheme"),
+        proof_digest=keccak256(b"proof-digest"),
+        emitter=GATE_ADDR,
+    )
+    v2_log = encode_action_receipt_v2_anchored_log(v2_event, GATE_ADDR)
+    v2_raw = hex_to_bytes(v2_log["data"])
+    assert len(v2_raw) >= 608
+    decoded_v2 = decode_action_receipt_v2_anchored_log(v2_log)
+    assert decoded_v2.gas_used == 654_321
+    assert decoded_v2 == v2_event
+
+    legacy_576_log = dict(v2_log, data=bytes_to_hex(v2_raw[:576]))
+    with pytest.raises(AbiDecodingError, match="608 bytes"):
+        decode_action_receipt_v2_anchored_log(legacy_576_log)
+

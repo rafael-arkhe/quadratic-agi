@@ -55,9 +55,11 @@ def _make_stage0_log(
     gate_version: str,
     policy_id: str,
     signature_scheme: str,
+    gas_used: int = 0,
 ) -> dict[str, Any]:
     data = (
         bytes.fromhex(chat_seed[2:])
+        + gas_used.to_bytes(32, "big")
         + bytes.fromhex(reply_hash[2:])
         + bytes.fromhex(gate_version[2:])
         + bytes.fromhex(policy_id[2:])
@@ -463,7 +465,7 @@ class VerifyReceiptTests(unittest.TestCase):
             + ",".join(inp["type"] for inp in v2_event_abi["inputs"])
             + ")"
         )
-        self.assertEqual(len(v2_event_abi["inputs"]), 21)
+        self.assertEqual(len(v2_event_abi["inputs"]), 22)
         self.assertEqual(sum(1 for inp in v2_event_abi["inputs"] if inp.get("indexed")), 3)
         self.assertEqual(verify_receipt.ACTION_RECEIPT_V2_ANCHORED_SIGNATURE, canonical_sig)
         self.assertEqual(

@@ -612,6 +612,7 @@ def decode_action_receipt_v2_log(log: Mapping[str, Any]) -> ActionReceiptV2Ancho
         constitutional_root=bytes_to_hex(ev.constitutional_root),
         quorum_digest=bytes_to_hex(ev.quorum_digest),
         gate_address=ev.emitter,
+        gas_used=ev.gas_used,
         plan_id=bytes_to_hex(ev.plan_id),
         step_index=ev.step_index,
         parent_receipt_hash=bytes_to_hex(ev.parent_receipt_hash),

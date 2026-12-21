@@ -22,7 +22,7 @@ cpsat = ["arkhe-ecosystem[cpsat]>=0.1.0,<0.2.0"]
 dev = ["pytest>=8.0", "ruff>=0.4"]
 
 [tool.uv.sources]
-arkhe-ecosystem = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "4de6f55048564c5bc9cb3f9e77d38985059ea8b9" }
+arkhe-ecosystem = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "0440bbd8c7f0dfbcafbccce44f9c26a75f31539f" }
 agi-n1-stages = { workspace = true }
 agievm-verifier = { workspace = true }
 
