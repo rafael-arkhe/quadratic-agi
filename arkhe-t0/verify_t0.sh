@@ -2,6 +2,79 @@
 set -euo pipefail
 
 # ==============================================================================
+# Contrato T0HermeticEnvSpec (Interface / Especificação Canônica de Ambiente)
+# ==============================================================================
+# Define o contrato obrigatório de re-execução auto-hermética via `env -i` em
+# verify_t0.sh e o schema canônico do relatório opcional de ambiente:
+#
+#   Contrato: "T0HermeticEnvSpec"
+#   Schema do relatório (--emit-env-report <path>): "arkhe-t0-env-report-v1"
+#   Variáveis fixas canônicas no subambiente:
+#     - PATH                     : "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+#     - LC_ALL                   : "C.UTF-8"
+#     - LANG                     : "C.UTF-8"
+#     - TZ                       : "UTC"
+#     - ARKHE_T0_HERMETIC_ACTIVE : "1" (sentinela interno verificado contra allowlist)
+#   Allowlist estrita de variáveis propagadas do processo pai (somente se definidas):
+#     - T0_DIR
+#     - MANIFEST_FILE
+#     - ARKHE_REPO_MAP
+#     - ARKHE_SUPERSEDED_BY
+#     - ARKHE_REQUIRE_PREREG
+#     - ARKHE_PREREG_MANIFEST
+#     - ARKHE_PREREG_DIGEST
+#     - ARKHE_PREREG_ALLOWED_SIGNERS
+#     - ARKHE_COSIGN_BIN
+#
+#   Schema JSON do relatório (--emit-env-report <path>):
+#     - schema_version           : "arkhe-t0-env-report-v1"
+#     - contract                 : "T0HermeticEnvSpec"
+#     - hermetic_reexec_active   : boolean == true
+#     - canonical_path           : string == T0_HERMETIC_CANONICAL_PATH
+#     - allowlist                : array ordenado de nomes permitidos
+#     - sanitized_env            : objeto ordenado com o subambiente efetivo
+#                                  (excluindo transitórios do shell: PWD, SHLVL, _)
+#     - unexpected_env_keys      : array ordenado (deve ser [] em execução válida)
+#     - canonical_env_sha256     : SHA-256 hex minúsculo (64 chars) do JSON
+#                                  canônico compacto de sanitized_env
+#
+#   Código de saída fail-closed (T0HermeticEnvSpec):
+#     14 = T0_HERMETIC_EXIT_ENV_VIOLATION (violação de isolamento ou falha ao emitir relatório)
+# ==============================================================================
+readonly T0_HERMETIC_CONTRACT_NAME="T0HermeticEnvSpec"
+readonly T0_HERMETIC_ENV_REPORT_SCHEMA="arkhe-t0-env-report-v1"
+readonly T0_HERMETIC_CANONICAL_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+readonly T0_HERMETIC_CANONICAL_LC_ALL="C.UTF-8"
+readonly T0_HERMETIC_CANONICAL_LANG="C.UTF-8"
+readonly T0_HERMETIC_CANONICAL_TZ="UTC"
+readonly T0_HERMETIC_SENTINEL_VAR="ARKHE_T0_HERMETIC_ACTIVE"
+readonly -a T0_HERMETIC_ALLOWED_ENV_VARS=(
+    "T0_DIR"
+    "MANIFEST_FILE"
+    "ARKHE_REPO_MAP"
+    "ARKHE_SUPERSEDED_BY"
+    "ARKHE_REQUIRE_PREREG"
+    "ARKHE_PREREG_MANIFEST"
+    "ARKHE_PREREG_DIGEST"
+    "ARKHE_PREREG_ALLOWED_SIGNERS"
+    "ARKHE_COSIGN_BIN"
+)
+readonly T0_HERMETIC_EXIT_ENV_VIOLATION=14
+
+t0_hermetic_env_contract() {
+    local allowlist_csv
+    allowlist_csv="$(IFS=','; echo "${T0_HERMETIC_ALLOWED_ENV_VARS[*]}")"
+    cat <<EOF
+Contrato: ${T0_HERMETIC_CONTRACT_NAME}
+Schema: ${T0_HERMETIC_ENV_REPORT_SCHEMA}
+PATH canônico: ${T0_HERMETIC_CANONICAL_PATH}
+Locale/TZ canônicos: LC_ALL=${T0_HERMETIC_CANONICAL_LC_ALL}, LANG=${T0_HERMETIC_CANONICAL_LANG}, TZ=${T0_HERMETIC_CANONICAL_TZ}
+Allowlist: ${allowlist_csv}
+Código fail-closed: env_violation=${T0_HERMETIC_EXIT_ENV_VIOLATION}
+EOF
+}
+
+# ==============================================================================
 # Contrato T0PreregCheck (Interface / Especificação Canônica Fail-Closed)
 # ==============================================================================
 # Define o contrato obrigatório para validação de manifestos pré-registrados
@@ -57,6 +130,7 @@ EOF
 }
 
 HASHES_ONLY=0
+EMIT_ENV_REPORT=""
 MANIFEST_FILE="${MANIFEST_FILE:-T0.json}"
 REQUIRE_PREREG=0
 PREREG_MANIFEST="${ARKHE_PREREG_MANIFEST:-}"
@@ -83,7 +157,7 @@ fi
 
 usage() {
     cat <<'EOF'
-Uso: verify_t0.sh [--manifest <arquivo>] [--repo-map <nome>=<dir>]... [--superseded-by <manifesto>]... [--require-prereg] [--prereg <arquivo>] [--prereg-digest <sha256>] [--prereg-allowed-signers <arquivo>] [--hashes-only] [--print-prereg-contract] [-h|--help]
+Uso: verify_t0.sh [--manifest <arquivo>] [--repo-map <nome>=<dir>]... [--superseded-by <manifesto>]... [--require-prereg] [--prereg <arquivo>] [--prereg-digest <sha256>] [--prereg-allowed-signers <arquivo>] [--emit-env-report <arquivo>] [--hashes-only] [--print-prereg-contract] [--print-hermetic-env-contract] [-h|--help]
 
 Verifica um manifesto selado Arkhe (padrão: T0.json; sobrescreva via --manifest ou MANIFEST_FILE):
   1. Valida o schema JSON do manifesto, artefatos não vazios, >= 1 entrada normative: true
@@ -107,18 +181,23 @@ Opções:
   --prereg <arquivo>                   Caminho para o manifesto pré-registrado (arkhe-t0-prereg-v1).
   --prereg-digest <sha256>             Digest SHA-256 canônico travado esperado para o pré-registro.
   --prereg-allowed-signers <arquivo>   Arquivo allowed_signers confiável para verificar a assinatura do pré-registro.
+  --emit-env-report <arquivo>          Emite relatório JSON canônico (arkhe-t0-env-report-v1) com digest SHA-256 do ambiente sanitizado.
   --hashes-only                        Verifica schema e hashes SHA-256 dos artefatos T0–T4 (pula Cosign/Git com aviso;
                                        NÃO pula T0PreregCheck quando pré-registro é exigido).
   --print-prereg-contract              Exibe o contrato T0PreregCheck e sai com código 0.
+  --print-hermetic-env-contract        Exibe o contrato T0HermeticEnvSpec e sai com código 0.
   -h, --help                           Exibe esta mensagem de ajuda e sai.
 
-Variáveis de ambiente:
+Variáveis de ambiente (allowlist estrita preservada na re-execução env -i):
+  T0_DIR                               Diretório de trabalho contendo o manifesto alvo.
+  MANIFEST_FILE                        Nome do manifesto dentro de T0_DIR (padrão: T0.json).
   ARKHE_REPO_MAP                       Mapeamentos cross-repo separados por vírgula (<nome>=<dir>,...).
   ARKHE_SUPERSEDED_BY                  Caminhos para manifestos sucessores separados por vírgula.
   ARKHE_REQUIRE_PREREG                 Define 1 para exigir T0PreregCheck em modo fail-closed.
   ARKHE_PREREG_MANIFEST                Caminho para o manifesto pré-registrado.
   ARKHE_PREREG_DIGEST                  Digest SHA-256 canônico travado esperado.
   ARKHE_PREREG_ALLOWED_SIGNERS         Arquivo allowed_signers confiável para T0PreregCheck.
+  ARKHE_COSIGN_BIN                     Caminho explícito para o binário cosign (opcional).
 EOF
 }
 
@@ -303,8 +382,30 @@ while [ "$#" -gt 0 ]; do
             REQUIRE_PREREG=1
             shift
             ;;
+        --emit-env-report)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo "❌ [T0HermeticEnvSpec] --emit-env-report exige um caminho de arquivo não vazio." >&2
+                usage >&2
+                exit "$T0_HERMETIC_EXIT_ENV_VIOLATION"
+            fi
+            EMIT_ENV_REPORT="$2"
+            shift 2
+            ;;
+        --emit-env-report=*)
+            EMIT_ENV_REPORT="${1#*=}"
+            if [ -z "$EMIT_ENV_REPORT" ]; then
+                echo "❌ [T0HermeticEnvSpec] --emit-env-report exige um caminho de arquivo não vazio." >&2
+                usage >&2
+                exit "$T0_HERMETIC_EXIT_ENV_VIOLATION"
+            fi
+            shift
+            ;;
         --print-prereg-contract)
             t0_prereg_check_contract
+            exit 0
+            ;;
+        --print-hermetic-env-contract)
+            t0_hermetic_env_contract
             exit 0
             ;;
         --hashes-only)
