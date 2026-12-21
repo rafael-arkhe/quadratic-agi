@@ -334,7 +334,7 @@ def encode_facade_evaluate_with_compliance_calldata(
 
 
 def decode_facade_decision(raw_hex: str) -> dict[str, Any]:
-    """Decodifica o retorno ABI `FacadeDecision` (18 campos de `SealedReceipt`)."""
+    """Decodificador canônico único do retorno ABI de `AgiN1GateFacade` (`struct FacadeDecision`, 18 campos de `SealedReceipt`)."""
     cleaned = raw_hex[2:] if raw_hex.startswith("0x") else raw_hex
     data = bytes.fromhex(cleaned)
     root_offset = _read_uint(data, 0)
