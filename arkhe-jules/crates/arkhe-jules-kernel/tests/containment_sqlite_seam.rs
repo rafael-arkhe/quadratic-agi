@@ -970,7 +970,8 @@ fn content_addressed_evidence_store_avoids_full_table_rescan_on_hot_reads_and_ap
         "generate_inclusion_proof não deve reexecutar verify_chain_and_build_mmr"
     );
 
-    // Adultera diretamente no SQLite apenas o registro frio #0 (sem tocar os demais).
+    // Adultera diretamente no SQLite o registro #0 via outra conexão:
+    // `PRAGMA data_version` detecta o commit externo e todas as operações falham fechado.
     {
         let raw_conn = rusqlite::Connection::open(evidence_guard.path()).unwrap();
         raw_conn
@@ -984,53 +985,38 @@ fn content_addressed_evidence_store_avoids_full_table_rescan_on_hot_reads_and_ap
             .unwrap();
     }
 
-    // 1) Leitura pontual do registro adulterado falha fechado em O(1) pelo content_hash.
+    // 1) Leituras, append e provas detectam o commit externo via `PRAGMA data_version` e
+    //    falham fechado com `IntegrityViolation`.
     assert!(matches!(
         store.get_raw(&keys[0]),
         Err(EvidenceStoreError::IntegrityViolation { .. })
     ));
-
-    // 2) Leitura, append e prova em registros íntegros NÃO varrem o registro frio #0.
-    //    Se a otimização incremental for removida, todas estas operações falhariam ao varrer #0.
     let intact_idx = TOTAL_RECORDS - 1;
-    assert_eq!(
-        store.get_raw(&keys[intact_idx]).unwrap().as_deref(),
-        Some(receipts[intact_idx].1.as_slice())
-    );
+    assert!(matches!(
+        store.get_raw(&keys[intact_idx]),
+        Err(EvidenceStoreError::IntegrityViolation { .. })
+    ));
     let extra_key = ContentHash::hash(b"hotpath-evidence-key-extra");
-    let extra_receipt = store
-        .put_raw(
+    assert!(matches!(
+        store.put_raw(
             extra_key,
             b"{\"kind\":\"hotpath-append-after-cold-tamper\"}",
-        )
-        .unwrap();
-    assert_eq!(
-        extra_receipt.prev_chain_hash,
-        receipts[intact_idx].0.chain_hash
-    );
-    let (extra_leaf, extra_proof, extra_root) = store
-        .generate_inclusion_proof(&extra_key)
-        .unwrap()
-        .expect("inclusion proof for newly appended key must exist");
-    assert_eq!(extra_leaf, extra_receipt.chain_hash);
-    assert_eq!(extra_root, extra_receipt.mmr_root);
-    assert_eq!(extra_proof.leaf_index, TOTAL_RECORDS as u64);
-    assert_eq!(extra_proof.total_leaves, (TOTAL_RECORDS + 1) as u64);
-    assert_eq!(
-        store.full_scan_count(),
-        1,
-        "operações quentes após adulteração fria não devem disparar varredura completa"
-    );
+        ),
+        Err(EvidenceStoreError::IntegrityViolation { .. })
+    ));
+    assert!(matches!(
+        store.generate_inclusion_proof(&keys[intact_idx]),
+        Err(EvidenceStoreError::IntegrityViolation { .. })
+    ));
 
-    // 3) Auditoria explícita (`verify_integrity`) e reabertura (`open`) continuam fail-closed.
+    // 2) Auditoria explícita (`verify_integrity`) e reabertura (`open`) continuam fail-closed.
     assert!(matches!(
         store.verify_integrity(),
         Err(EvidenceStoreError::IntegrityViolation { .. })
     ));
-    assert_eq!(
-        store.full_scan_count(),
-        2,
-        "verify_integrity deve executar varredura completa O(N)"
+    assert!(
+        store.full_scan_count() >= 2,
+        "refresh via PRAGMA data_version e verify_integrity devem registrar varredura completa"
     );
     assert!(matches!(
         ContentAddressedEvidenceStore::open(evidence_guard.path()),
@@ -1042,6 +1028,7 @@ fn content_addressed_evidence_store_avoids_full_table_rescan_on_hot_reads_and_ap
 fn content_addressed_evidence_store_decouples_hot_paths_from_full_payload_scan() {
     let evidence_guard = TempSqliteGuard::new("evidence-hot-path-decouple");
     let store = ContentAddressedEvidenceStore::open(evidence_guard.path()).unwrap();
+    assert_eq!(store.full_scan_count(), 1);
 
     let key_corrupted = ContentHash::hash(b"seam-hot-path-corrupted-row");
     let key_intact = ContentHash::hash(b"seam-hot-path-intact-row");
@@ -1055,7 +1042,37 @@ fn content_addressed_evidence_store_decouples_hot_paths_from_full_payload_scan()
     let r2 = store.put_raw(key_intact, payload_intact).unwrap();
     assert_eq!(r2.prev_chain_hash, r1.chain_hash);
 
-    // Simula corrupção isolada no blob `payload` da linha histórica (sem alterar `chain_hash`).
+    // 1. No caminho quente single-handle, `get_raw`, `put_raw` (incluindo ramo idempotente e
+    //    conflito) e `generate_inclusion_proof` operam sem varredura completa adicional.
+    assert_eq!(
+        store.get_raw(&key_intact).unwrap().as_deref(),
+        Some(&payload_intact[..])
+    );
+    let r3 = store.put_raw(key_appended, payload_appended).unwrap();
+    assert_eq!(r3.prev_chain_hash, r2.chain_hash);
+    assert_eq!(store.put_raw(key_appended, payload_appended).unwrap(), r3);
+    assert!(matches!(
+        store.put_raw(key_appended, b"conflicting-appended-payload"),
+        Err(EvidenceStoreError::ContentConflict { .. })
+    ));
+    let (leaf, _proof, root) = store
+        .generate_inclusion_proof(&key_appended)
+        .unwrap()
+        .expect("registro recém-inserido deve possuir prova de inclusão MMR");
+    assert_eq!(leaf, r3.chain_hash);
+    assert_eq!(root, r3.mmr_root);
+    assert!(store
+        .generate_inclusion_proof(&ContentHash::hash(b"seam-hot-path-missing-key"))
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store.full_scan_count(),
+        1,
+        "caminho quente single-handle deve permanecer em 1 varredura completa"
+    );
+
+    // 2. Simula corrupção isolada no blob `payload` da linha histórica via outra conexão:
+    //    `PRAGMA data_version` invalida o cache e toda operação subsequente falha fechado.
     {
         let raw_conn = rusqlite::Connection::open(evidence_guard.path()).unwrap();
         raw_conn
@@ -1072,41 +1089,18 @@ fn content_addressed_evidence_store_decouples_hot_paths_from_full_payload_scan()
             .unwrap();
     }
 
-    // 1. `get_raw` usa consulta indexada O(1) com validação pontual de `content_hash`:
-    //    linha intacta é lida sem varrer nem re-hashar payloads de outras linhas;
-    //    linha corrompida falha fechado com `IntegrityViolation`.
-    assert_eq!(
-        store.get_raw(&key_intact).unwrap().as_deref(),
-        Some(&payload_intact[..])
-    );
     assert!(matches!(
         store.get_raw(&key_corrupted),
         Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r1.seq
     ));
-
-    // 2. `put_raw` usa o estado incremental validado sem re-hashar payloads
-    //    históricos; reinserção idempotente e conflito permanecem íntegros.
-    let r3 = store.put_raw(key_appended, payload_appended).unwrap();
-    assert_eq!(r3.prev_chain_hash, r2.chain_hash);
-    assert_eq!(store.put_raw(key_appended, payload_appended).unwrap(), r3);
     assert!(matches!(
-        store.put_raw(key_appended, b"conflicting-appended-payload"),
-        Err(EvidenceStoreError::ContentConflict { .. })
+        store.get_raw(&key_intact),
+        Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r1.seq
     ));
-
-    // 3. `generate_inclusion_proof` gera prova MMR em O(log N) via estado incremental.
-    let (leaf, _proof, root) = store
-        .generate_inclusion_proof(&key_appended)
-        .unwrap()
-        .expect("registro recém-inserido deve possuir prova de inclusão MMR");
-    assert_eq!(leaf, r3.chain_hash);
-    assert_eq!(root, r3.mmr_root);
-    assert!(store
-        .generate_inclusion_proof(&ContentHash::hash(b"seam-hot-path-missing-key"))
-        .unwrap()
-        .is_none());
-
-    // 4. Verificação completa (`verify_integrity` e `open`) continua falhando fechado.
+    assert!(matches!(
+        store.put_raw(key_corrupted, payload_corrupted),
+        Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r1.seq
+    ));
     assert!(matches!(
         store.verify_integrity(),
         Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r1.seq
@@ -1114,5 +1108,117 @@ fn content_addressed_evidence_store_decouples_hot_paths_from_full_payload_scan()
     assert!(matches!(
         ContentAddressedEvidenceStore::open(evidence_guard.path()),
         Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r1.seq
+    ));
+}
+
+#[test]
+fn content_addressed_evidence_store_stays_consistent_across_two_concurrent_handles_and_rejects_idempotent_tamper(
+) {
+    let evidence_guard = TempSqliteGuard::new("evidence-two-handles-sync");
+    let store_a = ContentAddressedEvidenceStore::open(evidence_guard.path()).unwrap();
+    let store_b = ContentAddressedEvidenceStore::open(evidence_guard.path()).unwrap();
+
+    let key_a1 = ContentHash::hash(b"concurrent-handle-a-1");
+    let key_b1 = ContentHash::hash(b"concurrent-handle-b-1");
+    let key_a2 = ContentHash::hash(b"concurrent-handle-a-2");
+    let key_b2 = ContentHash::hash(b"concurrent-handle-b-2");
+
+    let payload_a1 = b"{\"writer\":\"store_a\",\"seq\":1}";
+    let payload_b1 = b"{\"writer\":\"store_b\",\"seq\":2}";
+    let payload_a2 = b"{\"writer\":\"store_a\",\"seq\":3}";
+    let payload_b2 = b"{\"writer\":\"store_b\",\"seq\":4}";
+
+    // 1. Intercala escritas entre dois handles abertos no mesmo arquivo SQLite WAL:
+    //    `PRAGMA data_version` sincroniza o estado incremental sem bifurcar `prev_chain_hash`
+    //    nem corromper `mmr_root`.
+    let r_a1 = store_a.put_raw(key_a1, payload_a1).unwrap();
+    assert_eq!(r_a1.prev_chain_hash, ContentHash::ZERO);
+
+    let r_b1 = store_b.put_raw(key_b1, payload_b1).unwrap();
+    assert_eq!(r_b1.prev_chain_hash, r_a1.chain_hash);
+    assert_ne!(r_b1.mmr_root, r_a1.mmr_root);
+
+    let r_a2 = store_a.put_raw(key_a2, payload_a2).unwrap();
+    assert_eq!(r_a2.prev_chain_hash, r_b1.chain_hash);
+
+    let r_b2 = store_b.put_raw(key_b2, payload_b2).unwrap();
+    assert_eq!(r_b2.prev_chain_hash, r_a2.chain_hash);
+
+    // Leituras cruzadas entre handles retornam os blobs íntegros.
+    assert_eq!(
+        store_a.get_raw(&key_b2).unwrap().as_deref(),
+        Some(&payload_b2[..])
+    );
+    assert_eq!(
+        store_b.get_raw(&key_a1).unwrap().as_deref(),
+        Some(&payload_a1[..])
+    );
+
+    // Provas de inclusão MMR funcionam em ambos os handles, inclusive para chaves gravadas
+    // pelo handle oposto, convergindo para a mesma raiz `r_b2.mmr_root`.
+    for (idx, (key, receipt)) in [
+        (key_a1, &r_a1),
+        (key_b1, &r_b1),
+        (key_a2, &r_a2),
+        (key_b2, &r_b2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (leaf_a, proof_a, root_a) = store_a
+            .generate_inclusion_proof(&key)
+            .unwrap()
+            .expect("store_a deve gerar prova MMR para todas as chaves");
+        let (leaf_b, proof_b, root_b) = store_b
+            .generate_inclusion_proof(&key)
+            .unwrap()
+            .expect("store_b deve gerar prova MMR para todas as chaves");
+        assert_eq!(leaf_a, receipt.chain_hash);
+        assert_eq!(leaf_b, receipt.chain_hash);
+        assert_eq!(root_a, r_b2.mmr_root);
+        assert_eq!(root_b, r_b2.mmr_root);
+        assert_eq!(proof_a.leaf_index, idx as u64);
+        assert_eq!(proof_b.leaf_index, idx as u64);
+        assert_eq!(proof_a.total_leaves, 4);
+        assert_eq!(proof_b.total_leaves, 4);
+    }
+
+    // Re-put idempotente em ambos os handles retorna o mesmo recibo.
+    assert_eq!(store_a.put_raw(key_b1, payload_b1).unwrap(), r_b1);
+    assert_eq!(store_b.put_raw(key_a2, payload_a2).unwrap(), r_a2);
+
+    // Auditoria completa passa em ambos os handles e em nova abertura independente.
+    let head_a = store_a.verify_integrity().unwrap();
+    let head_b = store_b.verify_integrity().unwrap();
+    assert_eq!(head_a, head_b);
+    assert_eq!(head_a.count, 4);
+    assert_eq!(head_a.chain_hash, r_b2.chain_hash);
+    assert_eq!(head_a.mmr_root, r_b2.mmr_root);
+
+    let reopened = ContentAddressedEvidenceStore::open(evidence_guard.path()).unwrap();
+    assert_eq!(reopened.verify_integrity().unwrap(), head_a);
+
+    // 2. Adulterar o `payload` de uma linha existente faz o re-`put_raw` idempotente falhar
+    //    fechado com `EvidenceStoreError::IntegrityViolation`.
+    {
+        let raw_conn = rusqlite::Connection::open(evidence_guard.path()).unwrap();
+        raw_conn
+            .execute_batch("DROP TRIGGER evidence_records_no_update;")
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE evidence_records SET payload = ?1 WHERE lookup_key = ?2",
+                rusqlite::params![b"tampered-idempotent-blob".as_slice(), key_a1.to_hex()],
+            )
+            .unwrap();
+    }
+
+    assert!(matches!(
+        store_a.put_raw(key_a1, payload_a1),
+        Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r_a1.seq
+    ));
+    assert!(matches!(
+        store_b.put_raw(key_a1, payload_a1),
+        Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r_a1.seq
     ));
 }

@@ -187,22 +187,70 @@ impl EvidenceIncrementalState {
 pub(crate) struct LockedEvidenceStore {
     pub(crate) conn: Connection,
     pub(crate) state: Option<EvidenceIncrementalState>,
+    pub(crate) cached_data_version: Option<i64>,
 }
 
 impl LockedEvidenceStore {
-    pub(crate) fn new(conn: Connection, state: EvidenceIncrementalState) -> Self {
+    pub(crate) fn new(
+        conn: Connection,
+        state: EvidenceIncrementalState,
+        data_version: i64,
+    ) -> Self {
         Self {
             conn,
             state: Some(state),
+            cached_data_version: Some(data_version),
         }
     }
 
     pub(crate) fn invalidate_state(&mut self) {
         self.state = None;
+        self.cached_data_version = None;
     }
 
     pub(crate) fn record_full_scan_counter(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Garante que o estado incremental em memória está sincronizado com a versão atual do
+    /// banco SQLite (`PRAGMA data_version`).
+    ///
+    /// # Invariante
+    ///
+    /// Toda operação quente (`put_raw`, `get_raw`, `generate_inclusion_proof`) deve consultar
+    /// `PRAGMA data_version` dentro da conexão/transação ativa e invalidar/reconstruir `state`
+    /// via `verify_chain_and_build_mmr` quando `data_version` divergir do último valor válido
+    /// em cache ou após erro SQLite (`state.is_none()`).
+    fn ensure_fresh_state(
+        &mut self,
+        full_scan_count: &AtomicU64,
+    ) -> Result<&EvidenceIncrementalState, EvidenceStoreError> {
+        Self::ensure_fresh_state_on_conn(
+            &self.conn,
+            &mut self.state,
+            &mut self.cached_data_version,
+            full_scan_count,
+        )
+    }
+
+    fn ensure_fresh_state_on_conn<'a>(
+        conn: &Connection,
+        state: &'a mut Option<EvidenceIncrementalState>,
+        cached_data_version: &mut Option<i64>,
+        full_scan_count: &AtomicU64,
+    ) -> Result<&'a EvidenceIncrementalState, EvidenceStoreError> {
+        let current_version = ContentAddressedEvidenceStore::query_data_version(conn)?;
+        if state.is_none() || *cached_data_version != Some(current_version) {
+            *state = None;
+            *cached_data_version = None;
+            let rebuilt =
+                ContentAddressedEvidenceStore::verify_chain_and_build_mmr(conn, full_scan_count)?;
+            *state = Some(rebuilt);
+            *cached_data_version = Some(current_version);
+        }
+        Ok(state
+            .as_ref()
+            .expect("incremental state initialized after ensure_fresh_state"))
     }
 }
 
@@ -298,10 +346,11 @@ impl ContentAddressedEvidenceStore {
         )?;
 
         let full_scan_count = AtomicU64::new(0);
+        let data_version = Self::query_data_version(&conn)?;
         let state = Self::verify_chain_and_build_mmr(&conn, &full_scan_count)?;
         Ok(Self {
             path,
-            inner: Mutex::new(LockedEvidenceStore::new(conn, state)),
+            inner: Mutex::new(LockedEvidenceStore::new(conn, state, data_version)),
             full_scan_count,
         })
     }
@@ -343,10 +392,8 @@ impl ContentAddressedEvidenceStore {
             .lock()
             .map_err(|_| EvidenceStoreError::LockPoisoned)?;
         locked.invalidate_state();
-        let state = Self::verify_chain_and_build_mmr(&locked.conn, &self.full_scan_count)?;
-        let head = state.head().clone();
-        locked.state = Some(state);
-        Ok(head)
+        let state = locked.ensure_fresh_state(&self.full_scan_count)?;
+        Ok(state.head().clone())
     }
 
     /// Persiste bytes canônicos de evidência endereçados por `lookup_key`, estendendo a cadeia
@@ -355,7 +402,8 @@ impl ContentAddressedEvidenceStore {
     /// re-hashar blobs `payload` existentes.
     ///
     /// Reinserir o mesmo `(lookup_key, payload)` é idempotente em `O(1)` e retorna o recibo
-    /// existente; reinserir payload distinto sob uma `lookup_key` existente falha fechado com
+    /// existente após validar `payload`/`chain_hash` contra o índice incremental; reinserir
+    /// payload distinto sob uma `lookup_key` existente falha fechado com
     /// `EvidenceStoreError::ContentConflict`.
     pub fn put_raw(
         &self,
@@ -368,18 +416,22 @@ impl ContentAddressedEvidenceStore {
             .inner
             .lock()
             .map_err(|_| EvidenceStoreError::LockPoisoned)?;
-        let LockedEvidenceStore { conn, state } = &mut *locked;
+        let LockedEvidenceStore {
+            conn,
+            state,
+            cached_data_version,
+        } = &mut *locked;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        if state.is_none() {
-            *state = Some(Self::verify_chain_and_build_mmr(
-                &tx,
-                &self.full_scan_count,
-            )?);
-        }
-        if let Some((seq, stored_content_hex, prev_hex, chain_hex, mmr_hex)) = tx
+        LockedEvidenceStore::ensure_fresh_state_on_conn(
+            &tx,
+            state,
+            cached_data_version,
+            &self.full_scan_count,
+        )?;
+        if let Some((seq, stored_content_hex, prev_hex, chain_hex, mmr_hex, stored_payload)) = tx
             .query_row(
-                "SELECT seq, content_hash, prev_chain_hash, chain_hash, mmr_root \
+                "SELECT seq, content_hash, prev_chain_hash, chain_hash, mmr_root, payload \
                  FROM evidence_records WHERE lookup_key = ?1",
                 params![&lookup_key_hex],
                 |row| {
@@ -389,37 +441,61 @@ impl ContentAddressedEvidenceStore {
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
                         row.get::<_, String>(4)?,
+                        row.get::<_, Vec<u8>>(5)?,
                     ))
                 },
             )
             .optional()?
         {
-            let existing_content_hash = parse_hash(&stored_content_hex, "content_hash")?;
-            if existing_content_hash != content_hash {
+            let (recomputed_content_hash, recomputed_chain_hash) = Self::verify_row_content_hash(
+                seq,
+                &lookup_key,
+                &stored_content_hex,
+                &prev_hex,
+                &chain_hex,
+                &stored_payload,
+            )?;
+            let Some(indexed) = state.as_ref().and_then(|s| s.lookup_leaf(&lookup_key)) else {
+                return Err(EvidenceStoreError::IntegrityViolation {
+                    seq,
+                    reason: format!(
+                        "record {lookup_key} present in sqlite but missing from refreshed incremental index"
+                    ),
+                });
+            };
+            Self::verify_indexed_leaf(
+                seq,
+                indexed,
+                recomputed_content_hash,
+                recomputed_chain_hash,
+            )?;
+            if recomputed_content_hash != content_hash {
                 return Err(EvidenceStoreError::ContentConflict {
                     lookup_key,
-                    existing_content_hash,
+                    existing_content_hash: recomputed_content_hash,
                     new_content_hash: content_hash,
                 });
             }
             let receipt = EvidenceReceipt {
                 seq,
                 lookup_key,
-                content_hash: existing_content_hash,
+                content_hash: recomputed_content_hash,
                 prev_chain_hash: parse_hash(&prev_hex, "prev_chain_hash")?,
-                chain_hash: parse_hash(&chain_hex, "chain_hash")?,
+                chain_hash: recomputed_chain_hash,
                 mmr_root: parse_hash(&mmr_hex, "mmr_root")?,
             };
             tx.commit()?;
+            *cached_data_version = Some(Self::query_data_version(conn)?);
             return Ok(receipt);
         }
 
         // Retira o estado incremental antes de mutar o MMR em O(1): se o INSERT ou commit
-        // falhar no SQLite, `*state` permanece `None` e a próxima operação reconstrói a partir
-        // do banco de forma fail-closed.
+        // falhar no SQLite, `*state` e `*cached_data_version` permanecem `None` e a próxima
+        // operação reconstrói a partir do banco de forma fail-closed.
         let mut incremental = state
             .take()
             .expect("incremental state initialized before append");
+        *cached_data_version = None;
         let staged = incremental.apply_append(lookup_key, content_hash);
         let recorded_at = Utc::now().timestamp();
 
@@ -440,6 +516,7 @@ impl ContentAddressedEvidenceStore {
         let seq = tx.last_insert_rowid();
         tx.commit()?;
         *state = Some(incremental);
+        *cached_data_version = Some(Self::query_data_version(conn)?);
 
         Ok(EvidenceReceipt {
             seq,
@@ -462,14 +539,11 @@ impl ContentAddressedEvidenceStore {
             .inner
             .lock()
             .map_err(|_| EvidenceStoreError::LockPoisoned)?;
-        let LockedEvidenceStore { conn, state } = &mut *locked;
-        if state.is_none() {
-            *state = Some(Self::verify_chain_and_build_mmr(
-                conn,
-                &self.full_scan_count,
-            )?);
-        }
-        let record: Option<(i64, String, String, String, Vec<u8>)> = conn
+        let indexed = locked
+            .ensure_fresh_state(&self.full_scan_count)?
+            .lookup_leaf(lookup_key);
+        let record: Option<(i64, String, String, String, Vec<u8>)> = locked
+            .conn
             .query_row(
                 "SELECT seq, content_hash, prev_chain_hash, chain_hash, payload \
                  FROM evidence_records WHERE lookup_key = ?1",
@@ -496,26 +570,24 @@ impl ContentAddressedEvidenceStore {
             &chain_hex,
             &payload,
         )?;
-        if let Some(indexed) = state.as_ref().and_then(|s| s.lookup_leaf(lookup_key)) {
-            if indexed.content_hash != recomputed_content_hash {
-                return Err(EvidenceStoreError::IntegrityViolation {
-                    seq,
-                    reason: format!(
-                        "incremental content_hash mismatch: expected {}, recomputed {recomputed_content_hash}",
-                        indexed.content_hash
-                    ),
-                });
+        let indexed = match indexed {
+            Some(indexed) => indexed,
+            None => {
+                // Caso outro handle tenha inserido o registro entre `ensure_fresh_state` e
+                // `query_row`, revalida via `PRAGMA data_version`; se ainda não constar no
+                // índice após refresh, falha fechado com `IntegrityViolation`.
+                locked
+                    .ensure_fresh_state(&self.full_scan_count)?
+                    .lookup_leaf(lookup_key)
+                    .ok_or_else(|| EvidenceStoreError::IntegrityViolation {
+                        seq,
+                        reason: format!(
+                            "record {lookup_key} present in sqlite but missing from refreshed incremental index"
+                        ),
+                    })?
             }
-            if indexed.chain_hash != recomputed_chain_hash {
-                return Err(EvidenceStoreError::IntegrityViolation {
-                    seq,
-                    reason: format!(
-                        "incremental chain_hash mismatch: expected {}, recomputed {recomputed_chain_hash}",
-                        indexed.chain_hash
-                    ),
-                });
-            }
-        }
+        };
+        Self::verify_indexed_leaf(seq, indexed, recomputed_content_hash, recomputed_chain_hash)?;
         Ok(Some(payload))
     }
 
@@ -530,16 +602,7 @@ impl ContentAddressedEvidenceStore {
             .inner
             .lock()
             .map_err(|_| EvidenceStoreError::LockPoisoned)?;
-        let LockedEvidenceStore { conn, state } = &mut *locked;
-        if state.is_none() {
-            *state = Some(Self::verify_chain_and_build_mmr(
-                conn,
-                &self.full_scan_count,
-            )?);
-        }
-        let incremental = state
-            .as_ref()
-            .expect("incremental state initialized before proof generation");
+        let incremental = locked.ensure_fresh_state(&self.full_scan_count)?;
         let Some(indexed) = incremental.lookup_leaf(lookup_key) else {
             return Ok(None);
         };
@@ -552,6 +615,37 @@ impl ContentAddressedEvidenceStore {
             proof,
             incremental.head().mmr_root,
         )))
+    }
+
+    fn query_data_version(conn: &Connection) -> Result<i64, EvidenceStoreError> {
+        Ok(conn.pragma_query_value(None, "data_version", |row| row.get(0))?)
+    }
+
+    fn verify_indexed_leaf(
+        seq: i64,
+        indexed: IndexedEvidenceLeaf,
+        recomputed_content_hash: ContentHash,
+        recomputed_chain_hash: ContentHash,
+    ) -> Result<(), EvidenceStoreError> {
+        if indexed.content_hash != recomputed_content_hash {
+            return Err(EvidenceStoreError::IntegrityViolation {
+                seq,
+                reason: format!(
+                    "incremental content_hash mismatch: expected {}, recomputed {recomputed_content_hash}",
+                    indexed.content_hash
+                ),
+            });
+        }
+        if indexed.chain_hash != recomputed_chain_hash {
+            return Err(EvidenceStoreError::IntegrityViolation {
+                seq,
+                reason: format!(
+                    "incremental chain_hash mismatch: expected {}, recomputed {recomputed_chain_hash}",
+                    indexed.chain_hash
+                ),
+            });
+        }
+        Ok(())
     }
 
     fn verify_row_content_hash(
@@ -835,7 +929,9 @@ mod tests {
         drop(raw_conn);
 
         let r4 = store.put_raw(key4, b"payload-4-recovered").unwrap();
-        assert_eq!(store.full_scan_count(), 2);
+        // 1 (open) + 1 (refresh após CREATE TRIGGER externo em put_raw(key3)) +
+        // 1 (reconstrução após rollback SQLite/DROP TRIGGER em put_raw(key4)).
+        assert_eq!(store.full_scan_count(), 3);
         assert_eq!(r4.prev_chain_hash, r2.chain_hash);
         assert_eq!(store.get_raw(&key3).unwrap(), None);
         assert_eq!(
@@ -847,6 +943,7 @@ mod tests {
         assert_eq!(leaf4, r4.chain_hash);
         assert_eq!(root4, r4.mmr_root);
         assert!(Mmr::verify_proof(&leaf4, &proof4, &root4));
+        assert_eq!(store.full_scan_count(), 3);
 
         // Reabertura independente confirma integridade completa da cadeia e do MMR.
         let reopened = ContentAddressedEvidenceStore::open(&path).unwrap();
@@ -880,11 +977,27 @@ mod tests {
         let payload3 = b"payload-3-appended";
 
         let store = ContentAddressedEvidenceStore::open(&path).unwrap();
+        assert_eq!(store.full_scan_count(), 1);
         let r1 = store.put_raw(key1, payload1).unwrap();
         let r2 = store.put_raw(key2, payload2).unwrap();
         assert_eq!(r2.prev_chain_hash, r1.chain_hash);
 
-        // Corrompe apenas o blob `payload` da linha 1 diretamente no SQLite.
+        // No caminho quente single-handle, `get_raw`, `put_raw` e `generate_inclusion_proof`
+        // operam em O(1)/O(log N) sem reexecutar varredura completa.
+        assert_eq!(
+            store.get_raw(&key2).unwrap().as_deref(),
+            Some(&payload2[..])
+        );
+        let r3 = store.put_raw(key3, payload3).unwrap();
+        assert_eq!(r3.prev_chain_hash, r2.chain_hash);
+        let (leaf, proof, root) = store.generate_inclusion_proof(&key3).unwrap().unwrap();
+        assert_eq!(leaf, r3.chain_hash);
+        assert_eq!(root, r3.mmr_root);
+        assert!(Mmr::verify_proof(&leaf, &proof, &root));
+        assert_eq!(store.full_scan_count(), 1);
+
+        // Corrompe o blob `payload` da linha 1 diretamente no SQLite por outra conexão:
+        // `PRAGMA data_version` sinaliza o commit externo e toda operação falha fechado.
         let raw_conn = Connection::open(&path).unwrap();
         raw_conn
             .execute_batch("DROP TRIGGER evidence_records_no_update;")
@@ -897,24 +1010,22 @@ mod tests {
             .unwrap();
         drop(raw_conn);
 
-        // `get_raw` faz validação pontual O(1): lê `key2` intacta sem varrer `key1`,
-        // mas falha fechado ao consultar `key1`.
-        assert_eq!(
-            store.get_raw(&key2).unwrap().as_deref(),
-            Some(&payload2[..])
-        );
         assert!(matches!(
             store.get_raw(&key1),
             Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r1.seq
         ));
-
-        // `put_raw` e `generate_inclusion_proof` usam o estado incremental (sem re-hashar payloads).
-        let r3 = store.put_raw(key3, payload3).unwrap();
-        assert_eq!(r3.prev_chain_hash, r2.chain_hash);
-        let (leaf, proof, root) = store.generate_inclusion_proof(&key3).unwrap().unwrap();
-        assert_eq!(leaf, r3.chain_hash);
-        assert_eq!(root, r3.mmr_root);
-        assert!(Mmr::verify_proof(&leaf, &proof, &root));
+        assert!(matches!(
+            store.get_raw(&key2),
+            Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r1.seq
+        ));
+        assert!(matches!(
+            store.put_raw(key1, payload1),
+            Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r1.seq
+        ));
+        assert!(matches!(
+            store.generate_inclusion_proof(&key3),
+            Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r1.seq
+        ));
 
         // Auditoria completa (`verify_integrity` e `open`) continua falhando fechado.
         assert!(matches!(
@@ -925,6 +1036,43 @@ mod tests {
             ContentAddressedEvidenceStore::open(&path),
             Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r1.seq
         ));
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn idempotent_put_raw_fails_closed_even_when_payload_tampered_without_data_version_change() {
+        let path = temp_db("idempotent-same-conn-tamper");
+        cleanup(&path);
+
+        let key1 = ContentHash::hash(b"same-conn-tamper-key-1");
+        let payload1 = b"authentic-idempotent-payload";
+        let store = ContentAddressedEvidenceStore::open(&path).unwrap();
+        let r1 = store.put_raw(key1, payload1).unwrap();
+        assert_eq!(store.full_scan_count(), 1);
+
+        // Adultera o payload na mesma conexão do store (PRAGMA data_version não muda) para
+        // exercitar diretamente a validação fail-closed no ramo idempotente de `put_raw`.
+        {
+            let locked = store.inner.lock().unwrap();
+            locked
+                .conn
+                .execute_batch("DROP TRIGGER evidence_records_no_update;")
+                .unwrap();
+            locked
+                .conn
+                .execute(
+                    "UPDATE evidence_records SET payload = ?1 WHERE lookup_key = ?2",
+                    params![b"tampered-same-conn".as_slice(), key1.to_hex()],
+                )
+                .unwrap();
+        }
+
+        assert!(matches!(
+            store.put_raw(key1, payload1),
+            Err(EvidenceStoreError::IntegrityViolation { seq, .. }) if seq == r1.seq
+        ));
+        assert_eq!(store.full_scan_count(), 1);
 
         cleanup(&path);
     }
