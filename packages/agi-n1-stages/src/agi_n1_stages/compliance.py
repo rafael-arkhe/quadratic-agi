@@ -152,7 +152,11 @@ def validate_m6_compliance(compliance_dir: Path | None = None) -> M6ComplianceRe
     if not isinstance(activities, list) or not activities:
         errors.append("registro-base-legal-finalidade.json deve declarar ao menos uma atividade")
     else:
+        seen_activity_ids: set[str] = set()
         for act in activities:
+            if not isinstance(act, dict):
+                errors.append("Atividade de tratamento inválida (esperado objeto JSON)")
+                continue
             for field in (
                 "activity_id",
                 "purpose",
@@ -161,9 +165,34 @@ def validate_m6_compliance(compliance_dir: Path | None = None) -> M6ComplianceRe
             ):
                 if not act.get(field):
                     errors.append(f"Atividade de tratamento sem campo obrigatório {field!r}")
+            activity_id = act.get("activity_id")
+            if isinstance(activity_id, str) and activity_id:
+                if activity_id in seen_activity_ids:
+                    errors.append(f"activity_id duplicado no registro LGPD: {activity_id!r}")
+                seen_activity_ids.add(activity_id)
             if act.get("human_oversight_mandatory") is not True:
                 errors.append(
-                    f"Atividade {act.get('activity_id')!r} deve exigir supervisão humana obrigatória"
+                    f"Atividade {activity_id!r} deve exigir supervisão humana obrigatória"
+                )
+            retention_days = act.get("retention_days")
+            if (
+                isinstance(retention_days, bool)
+                or not isinstance(retention_days, int)
+                or retention_days <= 0
+                or retention_days > MAX_RETENTION_DAYS
+            ):
+                errors.append(
+                    f"Atividade {activity_id!r} com retention_days inválido: "
+                    f"esperado inteiro entre 1 e {MAX_RETENTION_DAYS}, recebido {retention_days!r}"
+                )
+            disposal_action = act.get("disposal_action")
+            if (
+                not isinstance(disposal_action, str)
+                or disposal_action not in VALID_DISPOSAL_ACTIONS
+            ):
+                errors.append(
+                    f"Atividade {activity_id!r} com disposal_action inválido: "
+                    f"esperado um de {sorted(VALID_DISPOSAL_ACTIONS)}, recebido {disposal_action!r}"
                 )
 
     controls = matrix.get("controls", [])
