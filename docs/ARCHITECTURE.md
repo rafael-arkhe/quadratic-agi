@@ -126,6 +126,12 @@ Conforme formalizado em `rafael-arkhe/arkhe-chain:docs/adr/ADR-020-juno-xclock-v
 - **Papel de `quadratic-agi`**: mantém apenas integrações off-chain de relayer/cliente e referências arquiteturais.
 - **Exclusão explícita de `cw-hooks` (Juno Prop 380)**: o módulo `cw-hooks` está explicitamente excluído de curto prazo porque a **Juno Prop 380** neutralizou seus parâmetros para **`gas=1, failure=1, max=1`**. Qualquer PR em `arkhe-chain` ou `quadratic-agi` que introduza código ou dependências `cw-hooks` é rejeitado automaticamente pelo workflow `architecture-registry-guard.yml`.
 
+### 3.6. Threat Models STRIDE Canônicos (Fonte Única em `rafael-arkhe/arkhe-chain`)
+Os threat models **STRIDE** formais e verificados mecanicamente em CI residem exclusivamente em `rafael-arkhe/arkhe-chain` (sem duplicação neste repositório), cobrindo explicitamente as superfícies consumidoras e de relayer de `quadratic-agi`:
+- **APIs, RAG, Runtime Cognitivo e IPC/HTTP (`arkhe-jules-daemon`, `arkhe-jules-safety-sidecar`, `ContainmentGate`)**: [`rafael-arkhe/arkhe-chain:docs/security/THREAT-MODEL-API-RAG-HTTP.md`](https://github.com/rafael-arkhe/arkhe-chain/blob/main/docs/security/THREAT-MODEL-API-RAG-HTTP.md)
+- **P2P, Consenso On-Chain, Bridges e Signatários (`packages/arkhe-juno-relayer`)**: [`rafael-arkhe/arkhe-chain:docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md`](https://github.com/rafael-arkhe/arkhe-chain/blob/main/docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md)
+- **Validação automática em CI (fail-closed)**: `ops/multicloud/scripts/check_stride_threat_models.py` e `ops/multicloud/tests/test_security_architecture.py` em `rafael-arkhe/arkhe-chain`.
+
 ---
 
 ## 4. Invariantes do Sistema (Fail-Closed Guarantees)
