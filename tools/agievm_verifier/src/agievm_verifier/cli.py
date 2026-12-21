@@ -568,6 +568,7 @@ def _run_stage3(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
     }
     if isinstance(res.event, ActionReceiptV2AnchoredEvent):
         payload["nonce"] = res.event.nonce
+        payload["gas_used"] = res.event.gas_used
         payload["capability_flags"] = res.event.capability_flags
         payload["action_type"] = res.event.action_type
         payload["dapp_name"] = res.event.dapp_name

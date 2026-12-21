@@ -35,11 +35,11 @@ from agievm_client.crypto import (
 )
 from agievm_client.errors import AgievmContractError, classify_rpc_exception
 
-_EXECUTE_ACTION_8_SIG = "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
+_EXECUTE_ACTION_8_SIG = "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint64)"
 _EXECUTE_ACTION_SKILL_SIG = (
     "executeAction(bytes32,bytes32,uint256,bytes,bytes32,bytes32,bytes,bytes,bytes32)"
 )
-_COMPUTE_MSG_HASH_4_SIG = "computeMessageHash(bytes32,bytes32,uint256,bytes)"
+_COMPUTE_MSG_HASH_5_SIG = "computeMessageHash(bytes32,bytes32,uint256,bytes,uint64)"
 _COMPUTE_MSG_HASH_6_SIG = "computeMessageHash(bytes32,bytes32,uint256,bytes,bytes32,bytes32)"
 
 
@@ -433,6 +433,7 @@ class SignedActionRequest:
     signature: bytes
     pubkey: bytes
     signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1
+    policy_epoch: int = 0
 
 
 @dataclass(frozen=True)
@@ -486,6 +487,7 @@ class SignedActionRequestV2:
     action_type: ActionType = ActionType.CHAT
     dapp_name: str = ""
     proof_scheme_id: bytes = b"\x00" * 32
+    workload_id: bytes = b"\x00" * 32
     proof_envelope: bytes = b""
     proof_public_inputs: tuple[bytes, ...] = ()
     tee_attestation: bytes = b""
@@ -495,11 +497,14 @@ class SignedActionRequestV2:
         tuple[int, int],
         tuple[int, int],
         bytes,
-    ] = ((0, 0), ((0, 0), (0, 0)), (0, 0), (0, 0), b"")
+        bytes,
+    ] = ((0, 0), ((0, 0), (0, 0)), (0, 0), (0, 0), b"\x00" * 32, b"")
     action_scope: bytes = b"\x00" * 32
     plan_id: bytes = b"\x00" * 32
     step_index: int = 0
     parent_receipt_hash: bytes = b"\x00" * 32
+    policy_epoch: int = 0
+    prereg_manifest_digest: bytes = b"\x00" * 32
 
     def as_contract_tuple(self) -> tuple[object, ...]:
         return (
@@ -516,6 +521,7 @@ class SignedActionRequestV2:
             int(self.action_type),
             self.dapp_name,
             self.proof_scheme_id,
+            self.workload_id,
             self.proof_envelope,
             list(self.proof_public_inputs),
             self.tee_attestation,
@@ -524,6 +530,8 @@ class SignedActionRequestV2:
             self.plan_id,
             self.step_index,
             self.parent_receipt_hash,
+            self.policy_epoch,
+            self.prereg_manifest_digest,
         )
 
 
@@ -1635,6 +1643,7 @@ class ActionGateClient:
         model_id: bytes,
         nonce: int,
         prompt: bytes,
+        policy_epoch: int = 0,
     ) -> bytes:
         return compute_message_hash(
             chain_id=self.chain_id,
@@ -1645,6 +1654,7 @@ class ActionGateClient:
             model_id=model_id,
             nonce=nonce,
             prompt=prompt,
+            policy_epoch=policy_epoch,
         )
 
     def compute_skill_message_hash_local(
@@ -1702,13 +1712,14 @@ class ActionGateClient:
         model_id: bytes,
         nonce: int,
         prompt: bytes,
+        policy_epoch: int = 0,
     ) -> bytes:
         return bytes(
             self._rpc.execute(
                 lambda w3: (
                     self._contract_for(w3)
-                    .get_function_by_signature(_COMPUTE_MSG_HASH_4_SIG)(
-                        proposal_hash, model_id, nonce, prompt
+                    .get_function_by_signature(_COMPUTE_MSG_HASH_5_SIG)(
+                        proposal_hash, model_id, nonce, prompt, policy_epoch
                     )
                     .call()
                 )
@@ -1775,6 +1786,7 @@ class ActionGateClient:
         nonce: int,
         prompt: bytes,
         signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        policy_epoch: int = 0,
     ) -> SignedActionRequest:
         """Assina uma requisição S1 impondo `low-s` e `v ∈ {27, 28}`."""
         message_hash = self.compute_message_hash_local(
@@ -1782,6 +1794,7 @@ class ActionGateClient:
             model_id=model_id,
             nonce=nonce,
             prompt=prompt,
+            policy_epoch=policy_epoch,
         )
         signature, pubkey = sign_message_hash(private_key, message_hash)
         return SignedActionRequest(
@@ -1793,6 +1806,7 @@ class ActionGateClient:
             signature=signature,
             pubkey=pubkey,
             signature_scheme=signature_scheme,
+            policy_epoch=policy_epoch,
         )
 
     def sign_skill_action(
@@ -1940,11 +1954,12 @@ class ActionGateClient:
                 request.signature,
                 request.pubkey,
                 request.signature_scheme,
+                request.policy_epoch,
             )._encode_transaction_data()
         )
 
     def execute_action_call(self, request: SignedActionRequest) -> GateExecutionResult:
-        """Executa `ActionGate.executeAction` (8 campos) via `eth_call` após `SafetyPlane.evaluateAction`."""
+        """Executa `ActionGate.executeAction` (8 argumentos) via `eth_call` após `SafetyPlane.evaluateAction`."""
         allowed, safety_reason = self._check_safety_plane(
             proposal_hash=request.proposal_hash,
             model_id=request.model_id,
@@ -1965,6 +1980,7 @@ class ActionGateClient:
                     request.signature,
                     request.pubkey,
                     request.signature_scheme,
+                    request.policy_epoch,
                 )
                 .call()
             )
@@ -2028,10 +2044,13 @@ class ActionGateClient:
         action_type: ActionType = ActionType.CHAT,
         dapp_name: str = "",
         proof_scheme_id: bytes = b"\x00" * 32,
+        workload_id: bytes = b"\x00" * 32,
         action_scope: bytes = b"\x00" * 32,
         plan_id: bytes = b"\x00" * 32,
         step_index: int = 0,
         parent_receipt_hash: bytes = b"\x00" * 32,
+        policy_epoch: int = 0,
+        prereg_manifest_digest: bytes = b"\x00" * 32,
     ) -> bytes:
         return compute_request_v2_message_hash(
             chain_id=self.chain_id,
@@ -2048,10 +2067,13 @@ class ActionGateClient:
             action_type=action_type,
             dapp_name=dapp_name,
             proof_scheme_id=proof_scheme_id,
+            workload_id=workload_id,
             action_scope=action_scope,
             plan_id=plan_id,
             step_index=step_index,
             parent_receipt_hash=parent_receipt_hash,
+            policy_epoch=policy_epoch,
+            prereg_manifest_digest=prereg_manifest_digest,
         )
 
     def sign_request_v2(
@@ -2069,6 +2091,7 @@ class ActionGateClient:
         action_type: ActionType = ActionType.CHAT,
         dapp_name: str = "",
         proof_scheme_id: bytes = b"\x00" * 32,
+        workload_id: bytes = b"\x00" * 32,
         proof_envelope: bytes = b"",
         proof_public_inputs: tuple[bytes, ...] = (),
         tee_attestation: bytes = b"",
@@ -2078,11 +2101,14 @@ class ActionGateClient:
             tuple[int, int],
             tuple[int, int],
             bytes,
-        ] = ((0, 0), ((0, 0), (0, 0)), (0, 0), (0, 0), b""),
+            bytes,
+        ] = ((0, 0), ((0, 0), (0, 0)), (0, 0), (0, 0), b"\x00" * 32, b""),
         action_scope: bytes = b"\x00" * 32,
         plan_id: bytes = b"\x00" * 32,
         step_index: int = 0,
         parent_receipt_hash: bytes = b"\x00" * 32,
+        policy_epoch: int = 0,
+        prereg_manifest_digest: bytes = b"\x00" * 32,
     ) -> SignedActionRequestV2:
         """Assina uma requisição S1 versionada (`executeRequestV2`) impondo `low-s` e `v ∈ {27, 28}`."""
         message_hash = self.compute_request_v2_message_hash_local(
@@ -2096,10 +2122,13 @@ class ActionGateClient:
             action_type=action_type,
             dapp_name=dapp_name,
             proof_scheme_id=proof_scheme_id,
+            workload_id=workload_id,
             action_scope=action_scope,
             plan_id=plan_id,
             step_index=step_index,
             parent_receipt_hash=parent_receipt_hash,
+            policy_epoch=policy_epoch,
+            prereg_manifest_digest=prereg_manifest_digest,
         )
         signature, pubkey = sign_message_hash(private_key, message_hash)
         return SignedActionRequestV2(
@@ -2117,6 +2146,7 @@ class ActionGateClient:
             action_type=action_type,
             dapp_name=dapp_name,
             proof_scheme_id=proof_scheme_id,
+            workload_id=workload_id,
             proof_envelope=proof_envelope,
             proof_public_inputs=proof_public_inputs,
             tee_attestation=tee_attestation,
@@ -2125,6 +2155,8 @@ class ActionGateClient:
             plan_id=plan_id,
             step_index=step_index,
             parent_receipt_hash=parent_receipt_hash,
+            policy_epoch=policy_epoch,
+            prereg_manifest_digest=prereg_manifest_digest,
         )
 
     def encode_execute_request_v2(self, request: SignedActionRequestV2) -> str:

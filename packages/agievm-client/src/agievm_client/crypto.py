@@ -44,12 +44,15 @@ def compute_message_hash(
     model_id: bytes | str,
     nonce: int,
     prompt: bytes,
+    policy_epoch: int = 0,
 ) -> bytes:
     """Calcula o digest separado por domínio idêntico a `ActionGate.computeMessageHash`."""
     if chain_id < 0:
         raise ValueError("chain_id deve ser não negativo")
     if nonce < 0:
         raise ValueError("nonce deve ser não negativo")
+    if isinstance(policy_epoch, bool) or policy_epoch < 0 or policy_epoch >= (1 << 64):
+        raise ValueError("policy_epoch deve ser um uint64 válido (0 <= policy_epoch < 2^64)")
 
     encoded = abi_encode(
         [
@@ -61,6 +64,7 @@ def compute_message_hash(
             "bytes32",
             "uint256",
             "bytes32",
+            "uint64",
         ],
         [
             chain_id,
@@ -71,6 +75,7 @@ def compute_message_hash(
             _as_bytes32(model_id, "model_id"),
             nonce,
             bytes(Web3.keccak(prompt)),
+            policy_epoch,
         ],
     )
     return bytes(Web3.keccak(encoded))
@@ -342,25 +347,55 @@ def compute_request_v2_message_hash(
     action_type: int = 0,
     dapp_name: str = "",
     proof_scheme_id: bytes | str = b"\x00" * 32,
+    workload_id: bytes | str = b"\x00" * 32,
     action_scope: bytes | str = b"\x00" * 32,
     plan_id: bytes | str = b"\x00" * 32,
     step_index: int = 0,
     parent_receipt_hash: bytes | str = b"\x00" * 32,
+    policy_epoch: int = 0,
+    prereg_manifest_digest: bytes | str = b"\x00" * 32,
 ) -> bytes:
     """Calcula o digest V2 idêntico a `ActionGate.computeRequestV2MessageHash`."""
-    htn_digest = bytes(
-        Web3.keccak(
-            abi_encode(
-                ["bytes32", "bytes32", "uint256", "bytes32"],
-                [
-                    _as_bytes32(action_scope, "action_scope"),
-                    _as_bytes32(plan_id, "plan_id"),
-                    step_index,
-                    _as_bytes32(parent_receipt_hash, "parent_receipt_hash"),
-                ],
+    if isinstance(policy_epoch, bool) or policy_epoch < 0 or policy_epoch >= (1 << 64):
+        raise ValueError("policy_epoch deve ser um uint64 válido (0 <= policy_epoch < 2^64)")
+    workload_b32 = _as_bytes32(workload_id, "workload_id")
+    prereg_b32 = _as_bytes32(prereg_manifest_digest, "prereg_manifest_digest")
+    zero32 = b"\x00" * 32
+    if workload_b32 == zero32:
+        htn_digest = bytes(
+            Web3.keccak(
+                abi_encode(
+                    ["bytes32", "bytes32", "uint256", "bytes32", "uint64"],
+                    [
+                        _as_bytes32(action_scope, "action_scope"),
+                        _as_bytes32(plan_id, "plan_id"),
+                        step_index,
+                        _as_bytes32(parent_receipt_hash, "parent_receipt_hash"),
+                        policy_epoch,
+                    ],
+                )
             )
         )
-    )
+    else:
+        htn_digest = bytes(
+            Web3.keccak(
+                abi_encode(
+                    ["bytes32", "bytes32", "uint256", "bytes32", "uint64", "bytes32"],
+                    [
+                        _as_bytes32(action_scope, "action_scope"),
+                        _as_bytes32(plan_id, "plan_id"),
+                        step_index,
+                        _as_bytes32(parent_receipt_hash, "parent_receipt_hash"),
+                        policy_epoch,
+                        workload_b32,
+                    ],
+                )
+            )
+        )
+    if prereg_b32 != zero32:
+        htn_digest = bytes(
+            Web3.keccak(abi_encode(["bytes32", "bytes32"], [htn_digest, prereg_b32]))
+        )
     encoded = abi_encode(
         [
             "uint256",

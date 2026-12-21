@@ -271,6 +271,50 @@
           "internalType": "bytes32",
           "name": "modelId",
           "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "workloadId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "computeExpectedProofPublicInputs",
+      "outputs": [
+        {
+          "internalType": "bytes32[]",
+          "name": "expectedInputs",
+          "type": "bytes32[]"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proofSchemeId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "messageHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "workloadId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "preregManifestDigest",
+          "type": "bytes32"
         }
       ],
       "name": "computeExpectedProofPublicInputs",
@@ -305,6 +349,11 @@
           "internalType": "bytes",
           "name": "prompt",
           "type": "bytes"
+        },
+        {
+          "internalType": "uint64",
+          "name": "policyEpoch",
+          "type": "uint64"
         }
       ],
       "name": "computeMessageHash",
@@ -388,6 +437,11 @@
               "type": "bytes32"
             },
             {
+              "internalType": "bytes32",
+              "name": "workloadId",
+              "type": "bytes32"
+            },
+            {
               "internalType": "bytes",
               "name": "proofEnvelope",
               "type": "bytes"
@@ -425,6 +479,11 @@
                   "type": "uint256[2]"
                 },
                 {
+                  "internalType": "bytes32",
+                  "name": "workloadId",
+                  "type": "bytes32"
+                },
+                {
                   "internalType": "bytes",
                   "name": "teeAttestation",
                   "type": "bytes"
@@ -452,6 +511,16 @@
             {
               "internalType": "bytes32",
               "name": "parentReceiptHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "policyEpoch",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "preregManifestDigest",
               "type": "bytes32"
             }
           ],
@@ -577,6 +646,11 @@
           "internalType": "bytes32",
           "name": "signatureScheme",
           "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "policyEpoch",
+          "type": "uint64"
         }
       ],
       "name": "executeAction",
@@ -658,6 +732,11 @@
           "internalType": "bytes32",
           "name": "signatureScheme",
           "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "policyEpoch",
+          "type": "uint64"
         },
         {
           "components": [
@@ -796,6 +875,11 @@
           "internalType": "bytes32",
           "name": "signatureScheme",
           "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "policyEpoch",
+          "type": "uint64"
         },
         {
           "components": [
@@ -973,6 +1057,11 @@
               "type": "bytes32"
             },
             {
+              "internalType": "bytes32",
+              "name": "workloadId",
+              "type": "bytes32"
+            },
+            {
               "internalType": "bytes",
               "name": "proofEnvelope",
               "type": "bytes"
@@ -1010,6 +1099,11 @@
                   "type": "uint256[2]"
                 },
                 {
+                  "internalType": "bytes32",
+                  "name": "workloadId",
+                  "type": "bytes32"
+                },
+                {
                   "internalType": "bytes",
                   "name": "teeAttestation",
                   "type": "bytes"
@@ -1037,6 +1131,16 @@
             {
               "internalType": "bytes32",
               "name": "parentReceiptHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "policyEpoch",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "preregManifestDigest",
               "type": "bytes32"
             }
           ],
@@ -1158,6 +1262,11 @@
               "type": "bytes32"
             },
             {
+              "internalType": "bytes32",
+              "name": "workloadId",
+              "type": "bytes32"
+            },
+            {
               "internalType": "bytes",
               "name": "proofEnvelope",
               "type": "bytes"
@@ -1195,6 +1304,11 @@
                   "type": "uint256[2]"
                 },
                 {
+                  "internalType": "bytes32",
+                  "name": "workloadId",
+                  "type": "bytes32"
+                },
+                {
                   "internalType": "bytes",
                   "name": "teeAttestation",
                   "type": "bytes"
@@ -1222,6 +1336,16 @@
             {
               "internalType": "bytes32",
               "name": "parentReceiptHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "policyEpoch",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "preregManifestDigest",
               "type": "bytes32"
             }
           ],
@@ -1357,6 +1481,19 @@
     {
       "inputs": [],
       "name": "expectedConstitutionalRoot",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "expectedPreregManifestDigest",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -1872,6 +2009,19 @@
     {
       "inputs": [
         {
+          "internalType": "bytes32",
+          "name": "digest_",
+          "type": "bytes32"
+        }
+      ],
+      "name": "setExpectedPreregManifestDigest",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "address",
           "name": "newGovernance",
           "type": "address"
@@ -2237,6 +2387,12 @@
         },
         {
           "indexed": false,
+          "internalType": "uint256",
+          "name": "gasUsed",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
           "internalType": "bytes32",
           "name": "replyHash",
           "type": "bytes32"
@@ -2497,6 +2653,25 @@
         {
           "indexed": true,
           "internalType": "bytes32",
+          "name": "previousDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "newDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ExpectedPreregManifestDigestUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
           "name": "terminalState",
           "type": "bytes32"
         },
@@ -2566,6 +2741,12 @@
           "indexed": false,
           "internalType": "bytes32",
           "name": "proofDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "preregManifestDigest",
           "type": "bytes32"
         }
       ],
@@ -2787,6 +2968,12 @@
           "internalType": "bytes32",
           "name": "chatSeed",
           "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "gasUsed",
+          "type": "uint256"
         },
         {
           "indexed": false,
@@ -3015,6 +3202,22 @@
       "type": "error"
     },
     {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "expected",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "actual",
+          "type": "bytes32"
+        }
+      ],
+      "name": "InvalidPreregManifestDigest",
+      "type": "error"
+    },
+    {
       "inputs": [],
       "name": "InvalidScheme",
       "type": "error"
@@ -3050,7 +3253,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "74667498883f7704e88fddba5256d487a102069d4739b892e3ab246d44e68b5e",
+  "abi_sha256": "9af4ae25e03b0d28308b3520f44e3a001af2980bbd063d6c42425b280749e48f",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
