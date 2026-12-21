@@ -559,7 +559,7 @@ def verify_receipt_replay(
 
 @dataclass(frozen=True)
 class ActionReceiptV2AnchoredLog:
-    """Visão serializada em hex do evento canônico `ActionReceiptV2Anchored` (21 parâmetros)."""
+    """Visão serializada em hex do evento canônico `ActionReceiptV2Anchored` (22 parâmetros)."""
 
     receipt_hash: str
     proposal_hash: str
@@ -580,6 +580,7 @@ class ActionReceiptV2AnchoredLog:
     constitutional_root: str
     quorum_digest: str
     gate_address: str
+    gas_used: int = 0
     plan_id: str = ZERO_BYTES32_HEX
     step_index: int = 0
     parent_receipt_hash: str = ZERO_BYTES32_HEX

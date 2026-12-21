@@ -35,11 +35,13 @@ from agievm_client.crypto import (
 )
 from agievm_client.errors import AgievmContractError, classify_rpc_exception
 
-_EXECUTE_ACTION_8_SIG = "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
+_EXECUTE_ACTION_8_SIG = (
+    "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint64)"
+)
 _EXECUTE_ACTION_SKILL_SIG = (
     "executeAction(bytes32,bytes32,uint256,bytes,bytes32,bytes32,bytes,bytes,bytes32)"
 )
-_COMPUTE_MSG_HASH_4_SIG = "computeMessageHash(bytes32,bytes32,uint256,bytes)"
+_COMPUTE_MSG_HASH_5_SIG = "computeMessageHash(bytes32,bytes32,uint256,bytes,uint64)"
 _COMPUTE_MSG_HASH_6_SIG = "computeMessageHash(bytes32,bytes32,uint256,bytes,bytes32,bytes32)"
 
 
@@ -433,6 +435,7 @@ class SignedActionRequest:
     signature: bytes
     pubkey: bytes
     signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1
+    policy_epoch: int = 0
 
 
 @dataclass(frozen=True)
@@ -486,6 +489,7 @@ class SignedActionRequestV2:
     action_type: ActionType = ActionType.CHAT
     dapp_name: str = ""
     proof_scheme_id: bytes = b"\x00" * 32
+    workload_id: bytes = b"\x00" * 32
     proof_envelope: bytes = b""
     proof_public_inputs: tuple[bytes, ...] = ()
     tee_attestation: bytes = b""
@@ -500,6 +504,8 @@ class SignedActionRequestV2:
     plan_id: bytes = b"\x00" * 32
     step_index: int = 0
     parent_receipt_hash: bytes = b"\x00" * 32
+    policy_epoch: int = 0
+    prereg_manifest_digest: bytes = b"\x00" * 32
 
     def as_contract_tuple(self) -> tuple[object, ...]:
         return (
@@ -516,6 +522,7 @@ class SignedActionRequestV2:
             int(self.action_type),
             self.dapp_name,
             self.proof_scheme_id,
+            self.workload_id,
             self.proof_envelope,
             list(self.proof_public_inputs),
             self.tee_attestation,
@@ -524,6 +531,8 @@ class SignedActionRequestV2:
             self.plan_id,
             self.step_index,
             self.parent_receipt_hash,
+            self.policy_epoch,
+            self.prereg_manifest_digest,
         )
 
 

@@ -336,7 +336,9 @@ class ReasonCodes:
     REJECTED_REVOKED_SKILL: bytes = keccak256(b"REJECTED_REVOKED_SKILL")
     REJECTED_SKILL_HASH_MISMATCH: bytes = keccak256(b"REJECTED_SKILL_HASH_MISMATCH")
     REJECTED_POLICY_SCOPE_MISMATCH: bytes = keccak256(b"REJECTED_POLICY_SCOPE_MISMATCH")
+    REJECTED_STALE_POLICY_EPOCH: bytes = keccak256(b"REJECTED_STALE_POLICY_EPOCH")
     REJECTED_GAS_LIMIT_EXCEEDED: bytes = keccak256(b"REJECTED_GAS_LIMIT_EXCEEDED")
+    REJECTED_WORKLOAD_ID_MISMATCH: bytes = keccak256(b"REJECTED_WORKLOAD_ID_MISMATCH")
     WARDEN_HOLD: bytes = keccak256(b"WARDEN_HOLD")
     REJECTED_AXIOMATIC_INVARIANT: bytes = keccak256(b"REJECTED_AXIOMATIC_INVARIANT")
     REJECTED_SEAM_S6_UNAVAILABLE: bytes = keccak256(b"REJECTED_SEAM_S6_UNAVAILABLE")
@@ -362,7 +364,7 @@ SELECTOR_SET_MODEL: bytes = selector_from_abi("ModelRegistry", "setModel")
 SELECTOR_COMPUTE_MESSAGE_HASH: bytes = selector_from_abi(
     "ActionGate",
     "computeMessageHash",
-    input_types=("bytes32", "bytes32", "uint256", "bytes"),
+    input_types=("bytes32", "bytes32", "uint256", "bytes", "uint64"),
 )
 SELECTOR_COMPUTE_REQUEST_V2_MESSAGE_HASH: bytes = selector_from_abi(
     "ActionGate", "computeRequestV2MessageHash"
@@ -376,7 +378,7 @@ SELECTOR_COMPUTE_TYPED_MESSAGE_HASH: bytes = function_selector(
 SELECTOR_EXECUTE_ACTION: bytes = selector_from_abi(
     "ActionGate",
     "executeAction",
-    input_types=("bytes32", "bytes32", "uint256", "bytes", "bytes", "bytes", "bytes32"),
+    input_types=("bytes32", "bytes32", "uint256", "bytes", "bytes", "bytes", "bytes32", "uint64"),
 )
 SELECTOR_EXECUTE_REQUEST_V2: bytes = selector_from_abi("ActionGate", "executeRequestV2")
 SELECTOR_EXECUTE_SKILL_ACTION: bytes = function_selector(
@@ -564,7 +566,7 @@ class GateResult:
 
 @dataclass(frozen=True)
 class ReceiptAnchoredEvent:
-    """Espelho canônico do evento `ActionGate.ReceiptAnchored` (8 campos)."""
+    """Espelho canônico do evento `ActionGate.ReceiptAnchored` (9 campos, incluindo `gasUsed`)."""
 
     receipt_hash: bytes
     proposal_hash: bytes
@@ -574,6 +576,7 @@ class ReceiptAnchoredEvent:
     gate_version: bytes
     policy_id: bytes
     signature_scheme: bytes
+    gas_used: int = 0
     emitter: str | None = None
 
 
@@ -597,7 +600,7 @@ class ActionReceiptAnchoredEvent:
 
 @dataclass(frozen=True)
 class ActionReceiptV2AnchoredEvent:
-    """Espelho canônico do evento V2 `ActionGate.ActionReceiptV2Anchored` (21 parâmetros)."""
+    """Espelho canônico do evento V2 `ActionGate.ActionReceiptV2Anchored` (22 parâmetros, incluindo `gasUsed`)."""
 
     receipt_hash: bytes
     proposal_hash: bytes
@@ -615,6 +618,7 @@ class ActionReceiptV2AnchoredEvent:
     skill_hash: bytes
     proof_scheme_id: bytes
     proof_digest: bytes
+    gas_used: int = 0
     plan_id: bytes = b"\x00" * 32
     step_index: int = 0
     parent_receipt_hash: bytes = b"\x00" * 32
