@@ -169,6 +169,33 @@ def test_readme_paths_exist_in_repo() -> None:
     assert not missing, f"Caminhos inexistentes citados no README.md: {missing}"
 
 
+RETIRED_ADR_PREFIXES = ("GLOBAL-", "VERIF-", "P2P-")
+CANONICAL_ADR_ID_RE = re.compile(r"\bADR-\d{3}\b")
+CI_SCRIPTS_TESTS_CMD = "python3 -m unittest discover -s scripts/tests"
+
+
+def test_adr_readme_and_ci_python_conformance() -> None:
+    """`docs/adr/README.md` usa numeração global `ADR-XXX` e `ci-python.yml` executa `scripts/tests`."""
+    adr_readme_path = REPO_ROOT / "docs" / "adr" / "README.md"
+    assert adr_readme_path.is_file(), "docs/adr/README.md ausente no repositório"
+    adr_readme_text = adr_readme_path.read_text(encoding="utf-8")
+
+    retired_hits = [prefix for prefix in RETIRED_ADR_PREFIXES if prefix in adr_readme_text]
+    assert not retired_hits, (
+        f"docs/adr/README.md ainda referencia prefixos ADR aposentados: {retired_hits}"
+    )
+    assert CANONICAL_ADR_ID_RE.search(adr_readme_text), (
+        "docs/adr/README.md deve referenciar identificadores globais canônicos no formato ADR-XXX"
+    )
+
+    ci_python_path = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
+    assert ci_python_path.is_file(), ".github/workflows/ci-python.yml ausente no repositório"
+    ci_python_text = ci_python_path.read_text(encoding="utf-8")
+    assert CI_SCRIPTS_TESTS_CMD in ci_python_text, (
+        f".github/workflows/ci-python.yml deve executar `{CI_SCRIPTS_TESTS_CMD}`"
+    )
+
+
 class TestDevDoctor(unittest.TestCase):
     """Integração com `python3 -m unittest discover -s scripts/tests`."""
 
@@ -180,6 +207,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_readme_paths_exist_in_repo(self) -> None:
         test_readme_paths_exist_in_repo()
+
+    def test_adr_readme_and_ci_python_conformance(self) -> None:
+        test_adr_readme_and_ci_python_conformance()
 
 
 if __name__ == "__main__":
