@@ -13,6 +13,7 @@ __all__ = [
     "copilot",
     "episodic",
     "langgraph_contract",
+    "langgraph_runner",
     "model_registry",
     "pii_guard",
     "receipt_kernel",

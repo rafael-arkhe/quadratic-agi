@@ -12,6 +12,8 @@ requires-python = ">=3.10"
 # obrigatoriamente; ambas as wheels são construídas e verificadas com hash-lock no mesmo release.
 dependencies = [
     "agi-n1-stages>=0.1.0,<0.2.0",
+    "langgraph>=1.0.0,<2.0.0",
+    "langgraph-checkpoint-postgres>=3.0.0,<4.0.0",
 ]
 
 [project.optional-dependencies]

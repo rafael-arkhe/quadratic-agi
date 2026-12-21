@@ -5,6 +5,8 @@ description = "Consumidor versionado da camada Python unificada (arkhe-ecosystem
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "arkhe-ecosystem>=0.1.0,<0.2.0",
+    "langgraph>=1.0.0,<2.0.0",
+    "langgraph-checkpoint-postgres>=3.0.0,<4.0.0",
 ]
 
 [tool.uv.workspace]
