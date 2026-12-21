@@ -33,7 +33,7 @@ set -euo pipefail
 #     - canonical_path           : string == T0_HERMETIC_CANONICAL_PATH
 #     - allowlist                : array ordenado de nomes permitidos
 #     - sanitized_env            : objeto ordenado com o subambiente efetivo
-#                                  (excluindo transitórios do shell: PWD, SHLVL, _)
+#                                  (excluindo transitórios do shell: PWD, OLDPWD, SHLVL, _)
 #     - unexpected_env_keys      : array ordenado (deve ser [] em execução válida)
 #     - canonical_env_sha256     : SHA-256 hex minúsculo (64 chars) do JSON
 #                                  canônico compacto de sanitized_env
@@ -73,6 +73,78 @@ Allowlist: ${allowlist_csv}
 Código fail-closed: env_violation=${T0_HERMETIC_EXIT_ENV_VIOLATION}
 EOF
 }
+
+t0_resolve_env_bin() {
+    if command -v env >/dev/null 2>&1; then
+        command -v env
+    elif [ -x /usr/bin/env ]; then
+        printf '%s\n' "/usr/bin/env"
+    elif [ -x /bin/env ]; then
+        printf '%s\n' "/bin/env"
+    else
+        echo "❌ [${T0_HERMETIC_CONTRACT_NAME}] Utilitário 'env' não encontrado para re-execução auto-hermética." >&2
+        exit "$T0_HERMETIC_EXIT_ENV_VIOLATION"
+    fi
+}
+
+t0_env_is_hermetic() {
+    local env_bin="$1"
+    [ "${ARKHE_T0_HERMETIC_ACTIVE:-}" = "1" ] || return 1
+    [ "${PATH:-}" = "$T0_HERMETIC_CANONICAL_PATH" ] || return 1
+    [ "${LC_ALL:-}" = "$T0_HERMETIC_CANONICAL_LC_ALL" ] || return 1
+    [ "${LANG:-}" = "$T0_HERMETIC_CANONICAL_LANG" ] || return 1
+    [ "${TZ:-}" = "$T0_HERMETIC_CANONICAL_TZ" ] || return 1
+
+    local entry name allowed_var matched
+    while IFS= read -r -d '' entry; do
+        name="${entry%%=*}"
+        [ -z "$name" ] && continue
+        case "$name" in
+            PATH|LC_ALL|LANG|TZ|PWD|SHLVL|_|"${T0_HERMETIC_SENTINEL_VAR}")
+                continue
+                ;;
+        esac
+        matched=0
+        for allowed_var in "${T0_HERMETIC_ALLOWED_ENV_VARS[@]}"; do
+            if [ "$name" = "$allowed_var" ]; then
+                matched=1
+                break
+            fi
+        done
+        if [ "$matched" -ne 1 ]; then
+            return 1
+        fi
+    done < <("$env_bin" -0)
+    return 0
+}
+
+t0_hermetic_reexec_if_needed() {
+    local env_bin
+    env_bin="$(t0_resolve_env_bin)"
+    if t0_env_is_hermetic "$env_bin"; then
+        return 0
+    fi
+
+    local -a env_args=(
+        "-i"
+        "PATH=${T0_HERMETIC_CANONICAL_PATH}"
+        "LC_ALL=${T0_HERMETIC_CANONICAL_LC_ALL}"
+        "LANG=${T0_HERMETIC_CANONICAL_LANG}"
+        "TZ=${T0_HERMETIC_CANONICAL_TZ}"
+        "${T0_HERMETIC_SENTINEL_VAR}=1"
+    )
+    local allowed_var
+    for allowed_var in "${T0_HERMETIC_ALLOWED_ENV_VARS[@]}"; do
+        if [[ -n "${!allowed_var+x}" ]]; then
+            env_args+=("${allowed_var}=${!allowed_var}")
+        fi
+    done
+
+    exec "$env_bin" "${env_args[@]}" bash "${BASH_SOURCE[0]}" "$@"
+}
+
+# Re-execução auto-hermética obrigatória antes de qualquer leitura de ambiente ou argumentos.
+t0_hermetic_reexec_if_needed "$@"
 
 # ==============================================================================
 # Contrato T0PreregCheck (Interface / Especificação Canônica Fail-Closed)
@@ -131,29 +203,14 @@ EOF
 
 HASHES_ONLY=0
 EMIT_ENV_REPORT=""
-MANIFEST_FILE="${MANIFEST_FILE:-T0.json}"
+WORK_DIR=""
 REQUIRE_PREREG=0
-PREREG_MANIFEST="${ARKHE_PREREG_MANIFEST:-}"
-PREREG_EXPECTED_DIGEST="${ARKHE_PREREG_DIGEST:-}"
-PREREG_ALLOWED_SIGNERS_OVERRIDE="${ARKHE_PREREG_ALLOWED_SIGNERS:-}"
+PREREG_MANIFEST=""
+PREREG_EXPECTED_DIGEST=""
+PREREG_ALLOWED_SIGNERS_OVERRIDE=""
+COSIGN_BIN_OVERRIDE=""
 declare -A REPO_MAP=()
 declare -a SUPERSEDED_BY_MANIFESTS=()
-
-case "${ARKHE_REQUIRE_PREREG:-0}" in
-    1|true|TRUE)
-        REQUIRE_PREREG=1
-        ;;
-    0|false|FALSE|"")
-        ;;
-    *)
-        echo "❌ [T0PreregCheck] Valor inválido para ARKHE_REQUIRE_PREREG: '${ARKHE_REQUIRE_PREREG}' (esperado 0 ou 1)." >&2
-        exit "$T0_PREREG_EXIT_INVALID_SCHEMA"
-        ;;
-esac
-
-if [ -n "$PREREG_MANIFEST" ] || [ -n "$PREREG_EXPECTED_DIGEST" ] || [ -n "$PREREG_ALLOWED_SIGNERS_OVERRIDE" ]; then
-    REQUIRE_PREREG=1
-fi
 
 usage() {
     cat <<'EOF'
@@ -238,25 +295,54 @@ register_repo_map() {
     REPO_MAP["$repo_name"]="$abs_dir"
 }
 
-if [ -n "${ARKHE_REPO_MAP:-}" ]; then
-    IFS=',' read -r -a _env_repo_maps <<< "$ARKHE_REPO_MAP"
-    for _entry in "${_env_repo_maps[@]}"; do
-        if [ -n "$_entry" ]; then
-            register_repo_map "$_entry"
-        fi
-    done
-    unset _env_repo_maps _entry
-fi
+t0_load_sanitized_env() {
+    MANIFEST_FILE="${MANIFEST_FILE:-T0.json}"
+    WORK_DIR="${T0_DIR:-}"
+    PREREG_MANIFEST="${ARKHE_PREREG_MANIFEST:-}"
+    PREREG_EXPECTED_DIGEST="${ARKHE_PREREG_DIGEST:-}"
+    PREREG_ALLOWED_SIGNERS_OVERRIDE="${ARKHE_PREREG_ALLOWED_SIGNERS:-}"
+    COSIGN_BIN_OVERRIDE="${ARKHE_COSIGN_BIN:-}"
 
-if [ -n "${ARKHE_SUPERSEDED_BY:-}" ]; then
-    IFS=',' read -r -a _env_superseded_by <<< "$ARKHE_SUPERSEDED_BY"
-    for _entry in "${_env_superseded_by[@]}"; do
-        if [ -n "$_entry" ]; then
-            SUPERSEDED_BY_MANIFESTS+=("$_entry")
-        fi
-    done
-    unset _env_superseded_by _entry
-fi
+    case "${ARKHE_REQUIRE_PREREG:-0}" in
+        1|true|TRUE)
+            REQUIRE_PREREG=1
+            ;;
+        0|false|FALSE|"")
+            ;;
+        *)
+            echo "❌ [T0PreregCheck] Valor inválido para ARKHE_REQUIRE_PREREG: '${ARKHE_REQUIRE_PREREG}' (esperado 0 ou 1)." >&2
+            exit "$T0_PREREG_EXIT_INVALID_SCHEMA"
+            ;;
+    esac
+
+    if [ -n "$PREREG_MANIFEST" ] || [ -n "$PREREG_EXPECTED_DIGEST" ] || [ -n "$PREREG_ALLOWED_SIGNERS_OVERRIDE" ]; then
+        REQUIRE_PREREG=1
+    fi
+
+    if [ -n "${ARKHE_REPO_MAP:-}" ]; then
+        local -a _env_repo_maps=()
+        local _entry
+        IFS=',' read -r -a _env_repo_maps <<< "$ARKHE_REPO_MAP"
+        for _entry in "${_env_repo_maps[@]}"; do
+            if [ -n "$_entry" ]; then
+                register_repo_map "$_entry"
+            fi
+        done
+    fi
+
+    if [ -n "${ARKHE_SUPERSEDED_BY:-}" ]; then
+        local -a _env_superseded_by=()
+        local _entry
+        IFS=',' read -r -a _env_superseded_by <<< "$ARKHE_SUPERSEDED_BY"
+        for _entry in "${_env_superseded_by[@]}"; do
+            if [ -n "$_entry" ]; then
+                SUPERSEDED_BY_MANIFESTS+=("$_entry")
+            fi
+        done
+    fi
+}
+
+t0_load_sanitized_env
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -441,8 +527,115 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WORK_DIR="${T0_DIR:-$SCRIPT_DIR}"
+if [ -n "$EMIT_ENV_REPORT" ]; then
+    EMIT_ENV_REPORT="$(canonical_path "$EMIT_ENV_REPORT")"
+fi
+WORK_DIR="${WORK_DIR:-$SCRIPT_DIR}"
 cd "$WORK_DIR"
+
+t0_emit_env_report_if_requested() {
+    if [ -z "$EMIT_ENV_REPORT" ]; then
+        return 0
+    fi
+
+    local report_dir
+    report_dir="$(dirname "$EMIT_ENV_REPORT")"
+    if [ ! -d "$report_dir" ]; then
+        echo "❌ [${T0_HERMETIC_CONTRACT_NAME}] Diretório de destino inexistente para --emit-env-report: '$report_dir'." >&2
+        exit "$T0_HERMETIC_EXIT_ENV_VIOLATION"
+    fi
+
+    local allowlist_csv
+    allowlist_csv="$(IFS=','; echo "${T0_HERMETIC_ALLOWED_ENV_VARS[*]}")"
+
+    if ! python3 - \
+        "$EMIT_ENV_REPORT" \
+        "$T0_HERMETIC_ENV_REPORT_SCHEMA" \
+        "$T0_HERMETIC_CONTRACT_NAME" \
+        "$T0_HERMETIC_CANONICAL_PATH" \
+        "$T0_HERMETIC_CANONICAL_LC_ALL" \
+        "$T0_HERMETIC_CANONICAL_LANG" \
+        "$T0_HERMETIC_CANONICAL_TZ" \
+        "$T0_HERMETIC_SENTINEL_VAR" \
+        "$allowlist_csv" <<'PY'
+import hashlib
+import json
+import os
+import sys
+
+(
+    report_path,
+    schema_version,
+    contract_name,
+    canonical_path,
+    canonical_lc_all,
+    canonical_lang,
+    canonical_tz,
+    sentinel_var,
+    allowlist_csv,
+) = sys.argv[1:10]
+
+allowed_propagated = [item for item in allowlist_csv.split(",") if item]
+fixed_keys = {"PATH", "LC_ALL", "LANG", "TZ", sentinel_var}
+shell_transients = {"PWD", "OLDPWD", "SHLVL", "_"}
+full_allowlist = sorted(fixed_keys | set(allowed_propagated))
+allowed_set = set(full_allowlist)
+
+unexpected_keys = sorted(
+    k for k in os.environ.keys() if k not in allowed_set and k not in shell_transients
+)
+sanitized_env = {
+    k: os.environ[k]
+    for k in sorted(os.environ.keys())
+    if k not in shell_transients
+}
+
+violations: list[str] = []
+if os.environ.get(sentinel_var) != "1":
+    violations.append(f"{sentinel_var} != '1'")
+if os.environ.get("PATH") != canonical_path:
+    violations.append(f"PATH divergente do canônico: {os.environ.get('PATH')!r}")
+if os.environ.get("LC_ALL") != canonical_lc_all:
+    violations.append(f"LC_ALL divergente do canônico: {os.environ.get('LC_ALL')!r}")
+if os.environ.get("LANG") != canonical_lang:
+    violations.append(f"LANG divergente do canônico: {os.environ.get('LANG')!r}")
+if os.environ.get("TZ") != canonical_tz:
+    violations.append(f"TZ divergente do canônico: {os.environ.get('TZ')!r}")
+if unexpected_keys:
+    violations.append(f"variáveis não permitidas no subambiente: {unexpected_keys}")
+
+if violations:
+    sys.stderr.write(
+        f"❌ [{contract_name}] Violação de isolamento hermético: {'; '.join(violations)}\n"
+    )
+    sys.exit(1)
+
+canonical_payload = json.dumps(
+    sanitized_env, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+).encode("utf-8")
+canonical_env_sha256 = hashlib.sha256(canonical_payload).hexdigest()
+
+report = {
+    "allowlist": full_allowlist,
+    "canonical_env_sha256": canonical_env_sha256,
+    "canonical_path": canonical_path,
+    "contract": contract_name,
+    "hermetic_reexec_active": True,
+    "sanitized_env": sanitized_env,
+    "schema_version": schema_version,
+    "unexpected_env_keys": unexpected_keys,
+}
+
+with open(report_path, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(report, sort_keys=True, indent=2, ensure_ascii=False))
+    fh.write("\n")
+PY
+    then
+        exit "$T0_HERMETIC_EXIT_ENV_VIOLATION"
+    fi
+
+    echo "✅ [${T0_HERMETIC_CONTRACT_NAME}] Relatório de ambiente sanitizado emitido: ${EMIT_ENV_REPORT}"
+}
 
 if [ ! -f "$MANIFEST_FILE" ]; then
     echo "❌ $MANIFEST_FILE not found in $WORK_DIR." >&2
@@ -1064,6 +1257,7 @@ fi
 echo "✅ All $CHECKED file hashes verified successfully."
 
 if [ "$HASHES_ONLY" -eq 1 ]; then
+    t0_emit_env_report_if_requested
     echo "⚠️  WARNING: --hashes-only especificado; pulando verificação de bundle Cosign e assinatura de commit Git (T0PreregCheck permanece obrigatório quando ativo)." >&2
     exit 0
 fi
@@ -1091,7 +1285,30 @@ if [ ! -s "$SIGSTORE_BUNDLE" ]; then
 fi
 
 # Verify Cosign blob signature
-if ! command -v cosign >/dev/null 2>&1; then
+resolve_cosign_bin() {
+    if [ -n "$COSIGN_BIN_OVERRIDE" ]; then
+        if [ -x "$COSIGN_BIN_OVERRIDE" ]; then
+            printf '%s\n' "$COSIGN_BIN_OVERRIDE"
+            return 0
+        fi
+        echo "❌ [${T0_HERMETIC_CONTRACT_NAME}] ARKHE_COSIGN_BIN não é executável: '$COSIGN_BIN_OVERRIDE'." >&2
+        return 1
+    fi
+    if command -v cosign >/dev/null 2>&1; then
+        command -v cosign
+        return 0
+    fi
+    local candidate
+    for candidate in /opt/hostedtoolcache/cosign/*/*/cosign; do
+        if [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+if ! COSIGN_BIN="$(resolve_cosign_bin)"; then
     echo "❌ cosign could not be found. Install cosign to verify $SIGSTORE_BUNDLE, or pass --hashes-only for offline hash-only checks." >&2
     exit 1
 fi
@@ -1102,12 +1319,12 @@ if [ -n "$COSIGN_PUBLIC_KEY" ]; then
         exit 1
     fi
     if jq -e '.rekorBundle != null' "$SIGSTORE_BUNDLE" >/dev/null 2>&1; then
-        cosign verify-blob --key "$COSIGN_PUBLIC_KEY" --bundle "$SIGSTORE_BUNDLE" "$MANIFEST_FILE"
+        "$COSIGN_BIN" verify-blob --key "$COSIGN_PUBLIC_KEY" --bundle "$SIGSTORE_BUNDLE" "$MANIFEST_FILE"
     else
-        cosign verify-blob --key "$COSIGN_PUBLIC_KEY" --bundle "$SIGSTORE_BUNDLE" --offline --insecure-ignore-tlog "$MANIFEST_FILE"
+        "$COSIGN_BIN" verify-blob --key "$COSIGN_PUBLIC_KEY" --bundle "$SIGSTORE_BUNDLE" --offline --insecure-ignore-tlog "$MANIFEST_FILE"
     fi
 elif [ -n "$CERT_IDENTITY" ] && [ -n "$CERT_OIDC_ISSUER" ]; then
-    cosign verify-blob \
+    "$COSIGN_BIN" verify-blob \
         --bundle "$SIGSTORE_BUNDLE" \
         --certificate-identity "$CERT_IDENTITY" \
         --certificate-oidc-issuer "$CERT_OIDC_ISSUER" \
@@ -1142,4 +1359,5 @@ else
 fi
 
 echo "✅ Git commit signature verified: $GIT_COMMIT"
+t0_emit_env_report_if_requested
 echo "✅ $MANIFEST_FILE verification PASSED."

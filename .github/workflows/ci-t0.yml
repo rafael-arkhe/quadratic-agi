@@ -87,3 +87,6 @@ jobs:
 
       - name: Run T0 preregistration gate tests
         run: bash arkhe-t0/tests/test_t0_prereg_gate.sh
+
+      - name: Run T0 hermetic environment isolation tests
+        run: bash arkhe-t0/tests/test_t0_isolated_repl.sh
