@@ -17,13 +17,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use thiserror::Error;
 
+/// Capacidade padrão da fila limitada do ator de escrita de auditoria correlacionada L10.
+pub const DEFAULT_AUDIT_QUEUE_CAPACITY: usize = 256;
+
 /// Erros fail-closed emitidos pela guarda L10 antes ou durante o despacho de sessões.
 #[derive(Debug, Error)]
 pub enum L10BlockError {
     /// O nó/daemon recebeu uma `NetworkQuarantineOrder` assinada e bloqueia novos despachos.
     #[error("FAIL_CLOSED: NETWORK_QUARANTINED: order_id={order_id} reason={reason}")]
     NetworkQuarantined { order_id: String, reason: String },
-    /// Falha ao persistir o `CorrelatedAuditRecord` durável em disco.
+    /// Falha ao persistir o `CorrelatedAuditRecord` durável em disco, incluindo backpressure ou canal fechado.
     #[error("FAIL_CLOSED: AUDIT_SINK_FAILED: {0}")]
     AuditSinkFailed(String),
 }
@@ -49,6 +52,7 @@ pub struct L10QuarantineGuard {
     pub(crate) audit_sink_failures: AtomicU64,
     pub(crate) last_audit_sink_error: Mutex<Option<String>>,
     pub(crate) fail_strict_audit_sink: bool,
+    pub(crate) audit_queue_capacity: usize,
 }
 
 impl L10QuarantineGuard {
@@ -61,6 +65,28 @@ impl L10QuarantineGuard {
         trusted_quarantine_keys: Vec<VerifyingKey>,
         audit_path: PathBuf,
     ) -> Result<Self, String> {
+        Self::try_new_with_queue_capacity(
+            instance_id,
+            region_id,
+            signing_key,
+            trusted_quarantine_keys,
+            audit_path,
+            DEFAULT_AUDIT_QUEUE_CAPACITY,
+        )
+    }
+
+    /// Cria a guarda L10 configurando explicitamente a capacidade limitada da fila de escrita de auditoria.
+    pub fn try_new_with_queue_capacity(
+        instance_id: String,
+        region_id: String,
+        signing_key: SigningKey,
+        trusted_quarantine_keys: Vec<VerifyingKey>,
+        audit_path: PathBuf,
+        audit_queue_capacity: usize,
+    ) -> Result<Self, String> {
+        if audit_queue_capacity == 0 {
+            return Err("FAIL_CLOSED: audit_queue_capacity must be at least 1".into());
+        }
         if trusted_quarantine_keys.is_empty() {
             return Err(
                 "FAIL_CLOSED: trusted_quarantine_keys must contain at least one verifying key"
@@ -131,6 +157,7 @@ impl L10QuarantineGuard {
             audit_sink_failures: AtomicU64::new(0),
             last_audit_sink_error: Mutex::new(None),
             fail_strict_audit_sink: false,
+            audit_queue_capacity,
         })
     }
 
@@ -232,6 +259,12 @@ impl L10QuarantineGuard {
     #[must_use]
     pub fn audit_path(&self) -> &Path {
         &self.audit_path
+    }
+
+    /// Capacidade máxima configurada para a fila limitada de gravação de auditoria L10.
+    #[must_use]
+    pub fn audit_queue_capacity(&self) -> usize {
+        self.audit_queue_capacity
     }
 
     /// Retorna `true` se o sink NDJSON de auditoria correlacionada estiver saudável,
@@ -339,6 +372,16 @@ impl L10QuarantineGuard {
         Ok(ack)
     }
 
+    /// Versão assíncrona de [`Self::apply_quarantine_order`] que persiste a ordem de quarentena
+    /// fora do lock de leitura de `active_order` e fora das worker threads do Tokio,
+    /// registrando o evento na trilha durável antes de retornar o `QuarantineAck` assinado.
+    pub async fn apply_quarantine_order_async(
+        &self,
+        order: NetworkQuarantineOrder,
+    ) -> Result<QuarantineAck, String> {
+        self.apply_quarantine_order(order)
+    }
+
     /// Verifica se novos despachos estão permitidos; falha fechado sob quarentena L10
     /// registrando a recusa na trilha durável correlacionada.
     pub fn check_dispatch_allowed(
@@ -388,6 +431,21 @@ impl L10QuarantineGuard {
         Ok(())
     }
 
+    /// Versão assíncrona de [`Self::check_dispatch_allowed`] que não bloqueia worker threads
+    /// do Tokio ao persistir recusas na trilha durável correlacionada.
+    ///
+    /// Sob backpressure ou canal fechado do ator de escrita, sinaliza falha explícita
+    /// [`L10BlockError::AuditSinkFailed`] (retornada diretamente quando `fail_strict_audit_sink`
+    /// está ativo ou registrada no estado degradado do sink antes de retornar `NetworkQuarantined`).
+    pub async fn check_dispatch_allowed_async(
+        &self,
+        stage: &str,
+        correlation_id: &str,
+        intent_digest: &[u8],
+    ) -> Result<(), L10BlockError> {
+        self.check_dispatch_allowed(stage, correlation_id, intent_digest)
+    }
+
     /// Registra um evento correlacionado assinado e encadeado em NDJSON durável (`sync_data`).
     pub fn record_dispatch_audit(
         &self,
@@ -415,6 +473,22 @@ impl L10QuarantineGuard {
             );
         }
         result
+    }
+
+    /// Versão assíncrona de [`Self::record_dispatch_audit`] com fila limitada e confirmação
+    /// durável antes de retornar ao chamador.
+    ///
+    /// Retorna `Err(L10BlockError::AuditSinkFailed(..))` em caso de backpressure, canal fechado
+    /// ou falha de I/O/fsync.
+    pub async fn record_dispatch_audit_async(
+        &self,
+        stage: &str,
+        correlation_id: &str,
+        intent_digest: &[u8],
+        error_code: &str,
+        detail: &str,
+    ) -> Result<CorrelatedAuditRecord, L10BlockError> {
+        self.record_dispatch_audit(stage, correlation_id, intent_digest, error_code, detail)
     }
 
     fn record_dispatch_audit_inner(

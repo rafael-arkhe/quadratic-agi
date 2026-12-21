@@ -20,7 +20,9 @@ pub use journal_actor::{
     DEFAULT_READ_QUEUE_CAPACITY, DEFAULT_WRITE_QUEUE_CAPACITY,
 };
 pub use kms::{HttpKmsSigner, KmsTlsConfig};
-pub use l10_quarantine::{read_correlated_audit_log, L10BlockError, L10QuarantineGuard};
+pub use l10_quarantine::{
+    read_correlated_audit_log, L10BlockError, L10QuarantineGuard, DEFAULT_AUDIT_QUEUE_CAPACITY,
+};
 pub use policy::{approval_evidence_hash, promotion_approval_hash, JulesPolicy};
 pub use safety_plane::{
     serve_safety_plane_connection, AsyncSafetyPlane, UnixSafetyPlaneClient,
