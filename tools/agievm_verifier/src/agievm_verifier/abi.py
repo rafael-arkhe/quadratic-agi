@@ -336,7 +336,9 @@ class ReasonCodes:
     REJECTED_REVOKED_SKILL: bytes = keccak256(b"REJECTED_REVOKED_SKILL")
     REJECTED_SKILL_HASH_MISMATCH: bytes = keccak256(b"REJECTED_SKILL_HASH_MISMATCH")
     REJECTED_POLICY_SCOPE_MISMATCH: bytes = keccak256(b"REJECTED_POLICY_SCOPE_MISMATCH")
+    REJECTED_STALE_POLICY_EPOCH: bytes = keccak256(b"REJECTED_STALE_POLICY_EPOCH")
     REJECTED_GAS_LIMIT_EXCEEDED: bytes = keccak256(b"REJECTED_GAS_LIMIT_EXCEEDED")
+    REJECTED_WORKLOAD_ID_MISMATCH: bytes = keccak256(b"REJECTED_WORKLOAD_ID_MISMATCH")
     WARDEN_HOLD: bytes = keccak256(b"WARDEN_HOLD")
     REJECTED_AXIOMATIC_INVARIANT: bytes = keccak256(b"REJECTED_AXIOMATIC_INVARIANT")
     REJECTED_SEAM_S6_UNAVAILABLE: bytes = keccak256(b"REJECTED_SEAM_S6_UNAVAILABLE")
@@ -362,7 +364,7 @@ SELECTOR_SET_MODEL: bytes = selector_from_abi("ModelRegistry", "setModel")
 SELECTOR_COMPUTE_MESSAGE_HASH: bytes = selector_from_abi(
     "ActionGate",
     "computeMessageHash",
-    input_types=("bytes32", "bytes32", "uint256", "bytes"),
+    input_types=("bytes32", "bytes32", "uint256", "bytes", "uint64"),
 )
 SELECTOR_COMPUTE_REQUEST_V2_MESSAGE_HASH: bytes = selector_from_abi(
     "ActionGate", "computeRequestV2MessageHash"
@@ -376,7 +378,7 @@ SELECTOR_COMPUTE_TYPED_MESSAGE_HASH: bytes = function_selector(
 SELECTOR_EXECUTE_ACTION: bytes = selector_from_abi(
     "ActionGate",
     "executeAction",
-    input_types=("bytes32", "bytes32", "uint256", "bytes", "bytes", "bytes", "bytes32"),
+    input_types=("bytes32", "bytes32", "uint256", "bytes", "bytes", "bytes", "bytes32", "uint64"),
 )
 SELECTOR_EXECUTE_REQUEST_V2: bytes = selector_from_abi("ActionGate", "executeRequestV2")
 SELECTOR_EXECUTE_SKILL_ACTION: bytes = function_selector(
@@ -454,6 +456,23 @@ def encode_uint256(value: int) -> bytes:
 def decode_uint256(data: bytes, offset: int = 0) -> int:
     """Decodifica `uint256` em 32 bytes big-endian."""
     return int.from_bytes(_require_word(data, offset), "big")
+
+
+def encode_uint64(value: int) -> bytes:
+    """Codifica `uint64` em palavra ABI de 32 bytes big-endian."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise AbiEncodingError(f"uint64 requer int, obtido {type(value).__name__}")
+    if value < 0 or value >= (1 << 64):
+        raise AbiEncodingError(f"uint64 fora dos limites: {value}")
+    return value.to_bytes(32, "big")
+
+
+def decode_uint64(data: bytes, offset: int = 0) -> int:
+    """Decodifica `uint64` estritamente verificando os limites de 64 bits."""
+    raw = decode_uint256(data, offset)
+    if raw >= (1 << 64):
+        raise AbiDecodingError(f"uint64 ABI fora dos limites: {raw}")
+    return raw
 
 
 def encode_bool(value: bool) -> bytes:
@@ -564,7 +583,7 @@ class GateResult:
 
 @dataclass(frozen=True)
 class ReceiptAnchoredEvent:
-    """Espelho canônico do evento `ActionGate.ReceiptAnchored` (8 campos)."""
+    """Espelho canônico do evento `ActionGate.ReceiptAnchored` (9 campos, incluindo `gasUsed`)."""
 
     receipt_hash: bytes
     proposal_hash: bytes
@@ -574,6 +593,7 @@ class ReceiptAnchoredEvent:
     gate_version: bytes
     policy_id: bytes
     signature_scheme: bytes
+    gas_used: int = 0
     emitter: str | None = None
 
 
@@ -597,7 +617,7 @@ class ActionReceiptAnchoredEvent:
 
 @dataclass(frozen=True)
 class ActionReceiptV2AnchoredEvent:
-    """Espelho canônico do evento V2 `ActionGate.ActionReceiptV2Anchored` (21 parâmetros)."""
+    """Espelho canônico do evento V2 `ActionGate.ActionReceiptV2Anchored` (22 parâmetros, incluindo `gasUsed`)."""
 
     receipt_hash: bytes
     proposal_hash: bytes
@@ -615,6 +635,7 @@ class ActionReceiptV2AnchoredEvent:
     skill_hash: bytes
     proof_scheme_id: bytes
     proof_digest: bytes
+    gas_used: int = 0
     plan_id: bytes = b"\x00" * 32
     step_index: int = 0
     parent_receipt_hash: bytes = b"\x00" * 32
@@ -735,6 +756,7 @@ def compute_message_hash_local(
     model_id: bytes | str,
     nonce: int,
     prompt: bytes,
+    policy_epoch: int = 0,
 ) -> bytes:
     """Calcula localmente o digest canônico equivalente a `ActionGate.computeMessageHash`."""
     payload = (
@@ -746,6 +768,7 @@ def compute_message_hash_local(
         + encode_bytes32(model_id)
         + encode_uint256(nonce)
         + keccak256(prompt)
+        + encode_uint64(policy_epoch)
     )
     return keccak256(payload)
 
@@ -893,14 +916,17 @@ def encode_compute_message_hash(
     model_id: bytes | str,
     nonce: int,
     prompt: bytes,
+    policy_epoch: int = 0,
 ) -> bytes:
-    """Codifica calldata para `ActionGate.computeMessageHash(bytes32,bytes32,uint256,bytes)`."""
+    """Codifica calldata para `ActionGate.computeMessageHash(bytes32,bytes32,uint256,bytes,uint64)`."""
+    # 5 argumentos no cabeçalho -> 5 * 32 = 160 bytes (0xa0)
     return (
         SELECTOR_COMPUTE_MESSAGE_HASH
         + encode_bytes32(proposal_hash)
         + encode_bytes32(model_id)
         + encode_uint256(nonce)
-        + encode_uint256(128)
+        + encode_uint256(160)
+        + encode_uint64(policy_epoch)
         + encode_bytes_tail(prompt)
     )
 
@@ -913,14 +939,15 @@ def encode_execute_action(
     signature: bytes,
     pubkey: bytes,
     signature_scheme: bytes | str,
+    policy_epoch: int = 0,
 ) -> bytes:
-    """Codifica calldata para `ActionGate.executeAction(...)`."""
+    """Codifica calldata para `ActionGate.executeAction(...,uint64)`."""
     prompt_tail = encode_bytes_tail(prompt)
     sig_tail = encode_bytes_tail(signature)
     pubkey_tail = encode_bytes_tail(pubkey)
 
-    # 7 argumentos no cabeçalho -> 7 * 32 = 224 bytes (0xe0)
-    prompt_offset = 224
+    # 8 argumentos no cabeçalho -> 8 * 32 = 256 bytes (0x100)
+    prompt_offset = 256
     sig_offset = prompt_offset + len(prompt_tail)
     pubkey_offset = sig_offset + len(sig_tail)
 
@@ -933,6 +960,7 @@ def encode_execute_action(
         + encode_uint256(sig_offset)
         + encode_uint256(pubkey_offset)
         + encode_bytes32(signature_scheme)
+        + encode_uint64(policy_epoch)
         + prompt_tail
         + sig_tail
         + pubkey_tail
@@ -940,8 +968,8 @@ def encode_execute_action(
 
 
 def decode_execute_action_calldata(calldata: bytes) -> dict[str, Any]:
-    """Decodifica calldata de `ActionGate.executeAction(...)`."""
-    if len(calldata) < 4 + 224 or calldata[:4] != SELECTOR_EXECUTE_ACTION:
+    """Decodifica calldata de `ActionGate.executeAction(...,uint64)`."""
+    if len(calldata) < 4 + 256 or calldata[:4] != SELECTOR_EXECUTE_ACTION:
         raise AbiDecodingError("Calldata inválida para ActionGate.executeAction")
     body = calldata[4:]
     proposal_hash = decode_bytes32(body, 0)
@@ -951,6 +979,7 @@ def decode_execute_action_calldata(calldata: bytes) -> dict[str, Any]:
     sig_offset = decode_uint256(body, 128)
     pubkey_offset = decode_uint256(body, 160)
     signature_scheme = decode_bytes32(body, 192)
+    policy_epoch = decode_uint64(body, 224)
     return {
         "proposal_hash": proposal_hash,
         "model_id": model_id,
@@ -959,6 +988,7 @@ def decode_execute_action_calldata(calldata: bytes) -> dict[str, Any]:
         "signature": decode_bytes_at(body, sig_offset),
         "pubkey": decode_bytes_at(body, pubkey_offset),
         "signature_scheme": signature_scheme,
+        "policy_epoch": policy_epoch,
     }
 
 
@@ -1001,9 +1031,10 @@ def decode_gate_result(data: bytes) -> GateResult:
 
 
 def encode_receipt_anchored_log(event: ReceiptAnchoredEvent, emitter: str) -> dict[str, Any]:
-    """Constrói um log JSON-RPC canônico correspondente ao evento `ReceiptAnchored`."""
+    """Constrói um log JSON-RPC canônico correspondente ao evento `ReceiptAnchored` (192 bytes)."""
     data = (
         encode_bytes32(event.chat_seed)
+        + encode_uint256(event.gas_used)
         + encode_bytes32(event.reply_hash)
         + encode_bytes32(event.gate_version)
         + encode_bytes32(event.policy_id)
@@ -1022,7 +1053,7 @@ def encode_receipt_anchored_log(event: ReceiptAnchoredEvent, emitter: str) -> di
 
 
 def decode_receipt_anchored_log(log: dict[str, Any]) -> ReceiptAnchoredEvent:
-    """Decodifica um log JSON-RPC de `ReceiptAnchored`."""
+    """Decodifica um log JSON-RPC de `ReceiptAnchored` (6 palavras = 192 bytes)."""
     topics = log.get("topics")
     if not isinstance(topics, list) or len(topics) != 4:
         raise AbiDecodingError("Log ReceiptAnchored deve possuir exatamente 4 tópicos")
@@ -1035,9 +1066,9 @@ def decode_receipt_anchored_log(log: dict[str, Any]) -> ReceiptAnchoredEvent:
     model_id = hex_to_bytes(topics[3], expected_len=32)
 
     data = hex_to_bytes(log.get("data", "0x"))
-    if len(data) != 160:
+    if len(data) != 192:
         raise AbiDecodingError(
-            f"Dados do evento ReceiptAnchored inválidos: esperado 160 bytes, obtido {len(data)}"
+            f"Dados do evento ReceiptAnchored inválidos: esperado 192 bytes, obtido {len(data)}"
         )
 
     emitter = log.get("address")
@@ -1046,10 +1077,11 @@ def decode_receipt_anchored_log(log: dict[str, Any]) -> ReceiptAnchoredEvent:
         proposal_hash=proposal_hash,
         model_id=model_id,
         chat_seed=decode_bytes32(data, 0),
-        reply_hash=decode_bytes32(data, 32),
-        gate_version=decode_bytes32(data, 64),
-        policy_id=decode_bytes32(data, 96),
-        signature_scheme=decode_bytes32(data, 128),
+        gas_used=decode_uint256(data, 32),
+        reply_hash=decode_bytes32(data, 64),
+        gate_version=decode_bytes32(data, 96),
+        policy_id=decode_bytes32(data, 128),
+        signature_scheme=decode_bytes32(data, 160),
         emitter=str(emitter).lower() if emitter is not None else None,
     )
 
@@ -1134,19 +1166,20 @@ def decode_action_receipt_anchored_log(log: dict[str, Any]) -> ActionReceiptAnch
 def encode_action_receipt_v2_anchored_log(
     event: ActionReceiptV2AnchoredEvent, emitter: str
 ) -> dict[str, Any]:
-    """Constrói um log JSON-RPC canônico correspondente a `ActionReceiptV2Anchored` (21 parâmetros)."""
+    """Constrói um log JSON-RPC canônico correspondente a `ActionReceiptV2Anchored` (22 parâmetros)."""
     dapp_tail = encode_string_tail(event.dapp_name)
-    # 18 palavras no cabeçalho (18 * 32 = 576 bytes); campo 8 (`dappName`) é dinâmico.
+    # 19 palavras no cabeçalho (19 * 32 = 608 bytes); campo 9 (`dappName`) é dinâmico.
     data = (
         encode_uint256(event.nonce)
         + encode_bytes32(event.chat_seed)
+        + encode_uint256(event.gas_used)
         + encode_bytes32(event.reply_hash)
         + encode_bytes32(event.gate_version)
         + encode_bytes32(event.policy_id)
         + encode_bytes32(event.signature_scheme)
         + encode_uint256(event.capability_flags)
         + encode_uint256(int(event.action_type))
-        + encode_uint256(576)
+        + encode_uint256(608)
         + encode_bytes32(event.skill_id)
         + encode_bytes32(event.skill_hash)
         + encode_bytes32(event.proof_scheme_id)
@@ -1171,7 +1204,7 @@ def encode_action_receipt_v2_anchored_log(
 
 
 def decode_action_receipt_v2_anchored_log(log: dict[str, Any]) -> ActionReceiptV2AnchoredEvent:
-    """Decodifica um log JSON-RPC do evento V2 canônico `ActionReceiptV2Anchored` (18 palavras)."""
+    """Decodifica um log JSON-RPC do evento V2 canônico `ActionReceiptV2Anchored` (19 palavras)."""
     topics = log.get("topics")
     if not isinstance(topics, list) or len(topics) != 4:
         raise AbiDecodingError("Log ActionReceiptV2Anchored deve possuir exatamente 4 tópicos")
@@ -1184,36 +1217,37 @@ def decode_action_receipt_v2_anchored_log(log: dict[str, Any]) -> ActionReceiptV
     model_id = hex_to_bytes(topics[3], expected_len=32)
 
     data = hex_to_bytes(log.get("data", "0x"))
-    if len(data) < 576:
+    if len(data) < 608:
         raise AbiDecodingError(
-            f"Dados do evento ActionReceiptV2Anchored truncados: mínimo 576 bytes, obtido {len(data)}"
+            f"Dados do evento ActionReceiptV2Anchored truncados: mínimo 608 bytes, obtido {len(data)}"
         )
 
     nonce = decode_uint256(data, 0)
     chat_seed = decode_bytes32(data, 32)
-    reply_hash = decode_bytes32(data, 64)
-    gate_version = decode_bytes32(data, 96)
-    policy_id = decode_bytes32(data, 128)
-    signature_scheme = decode_bytes32(data, 160)
-    capability_flags = decode_uint256(data, 192)
-    action_type = decode_uint256(data, 224)
+    gas_used = decode_uint256(data, 64)
+    reply_hash = decode_bytes32(data, 96)
+    gate_version = decode_bytes32(data, 128)
+    policy_id = decode_bytes32(data, 160)
+    signature_scheme = decode_bytes32(data, 192)
+    capability_flags = decode_uint256(data, 224)
+    action_type = decode_uint256(data, 256)
     if action_type >= 256:
         raise AbiDecodingError(f"actionType uint8 fora dos limites: {action_type}")
-    dapp_offset = decode_uint256(data, 256)
-    if dapp_offset != 576 or dapp_offset + 32 > len(data):
+    dapp_offset = decode_uint256(data, 288)
+    if dapp_offset != 608 or dapp_offset + 32 > len(data):
         raise AbiDecodingError(
             f"Offset ABI inválido para dappName em ActionReceiptV2Anchored: "
-            f"esperado 576 dentro de {len(data)} bytes, obtido {dapp_offset}"
+            f"esperado 608 dentro de {len(data)} bytes, obtido {dapp_offset}"
         )
-    skill_id = decode_bytes32(data, 288)
-    skill_hash = decode_bytes32(data, 320)
-    proof_scheme_id = decode_bytes32(data, 352)
-    proof_digest = decode_bytes32(data, 384)
-    plan_id = decode_bytes32(data, 416)
-    step_index = decode_uint256(data, 448)
-    parent_receipt_hash = decode_bytes32(data, 480)
-    constitutional_root = decode_bytes32(data, 512)
-    quorum_digest = decode_bytes32(data, 544)
+    skill_id = decode_bytes32(data, 320)
+    skill_hash = decode_bytes32(data, 352)
+    proof_scheme_id = decode_bytes32(data, 384)
+    proof_digest = decode_bytes32(data, 416)
+    plan_id = decode_bytes32(data, 448)
+    step_index = decode_uint256(data, 480)
+    parent_receipt_hash = decode_bytes32(data, 512)
+    constitutional_root = decode_bytes32(data, 544)
+    quorum_digest = decode_bytes32(data, 576)
     dapp_name = decode_string_at(data, dapp_offset)
 
     emitter = log.get("address")
@@ -1223,6 +1257,7 @@ def decode_action_receipt_v2_anchored_log(log: dict[str, Any]) -> ActionReceiptV
         model_id=model_id,
         nonce=nonce,
         chat_seed=chat_seed,
+        gas_used=gas_used,
         reply_hash=reply_hash,
         gate_version=gate_version,
         policy_id=policy_id,

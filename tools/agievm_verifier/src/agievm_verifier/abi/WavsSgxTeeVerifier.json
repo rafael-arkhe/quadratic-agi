@@ -304,6 +304,11 @@
           "internalType": "bytes32",
           "name": "proofDigest",
           "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "workloadId",
+          "type": "bytes32"
         }
       ],
       "name": "computeReportData",
@@ -333,6 +338,11 @@
           "internalType": "bytes32",
           "name": "proofDigest",
           "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "workloadId",
+          "type": "bytes32"
         }
       ],
       "name": "computeReportDataDigest",
@@ -361,6 +371,11 @@
         {
           "internalType": "bytes32",
           "name": "proofDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "workloadId",
           "type": "bytes32"
         }
       ],
@@ -773,6 +788,11 @@
           "type": "bytes32"
         },
         {
+          "internalType": "bytes32",
+          "name": "workloadId",
+          "type": "bytes32"
+        },
+        {
           "internalType": "bytes",
           "name": "teeAttestation",
           "type": "bytes"
@@ -1059,7 +1079,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "e16c8a3c6ad7f8a5404f30612cbbc2c0e85c56bbfc78322bbc54c85c724cdd19",
+  "abi_sha256": "63d48cbaf6ac63efc71627961a69a140f93fe1f58444a3a56aa81d2afeda4bd4",
   "contract": "WavsSgxTeeVerifier",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

@@ -93,6 +93,7 @@ class LocalGateSimulator:
         signature: bytes,
         pubkey: bytes,
         signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        policy_epoch: int = 0,
     ) -> GateExecutionResult:
         signer_key = compute_signer_key(signature_scheme, pubkey)
 
@@ -113,6 +114,7 @@ class LocalGateSimulator:
             model_id=model_id,
             nonce=nonce,
             prompt=prompt,
+            policy_epoch=policy_epoch,
         )
         valid_sig, verify_reason = verify_ecdsa_signature(
             message_hash=message_hash,

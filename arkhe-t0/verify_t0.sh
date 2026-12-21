@@ -8,12 +8,15 @@ set -euo pipefail
 # verify_t0.sh e o schema canônico do relatório opcional de ambiente:
 #
 #   Contrato: "T0HermeticEnvSpec"
+#   Especificação canônica: "arkhe-t0-hermetic-env-v1"
 #   Schema do relatório (--emit-env-report <path>): "arkhe-t0-env-report-v1"
 #   Variáveis fixas canônicas no subambiente:
 #     - PATH                     : "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 #     - LC_ALL                   : "C.UTF-8"
 #     - LANG                     : "C.UTF-8"
 #     - TZ                       : "UTC"
+#     - GIT_CONFIG_NOSYSTEM      : "1"
+#     - GIT_CONFIG_GLOBAL        : "/dev/null"
 #     - ARKHE_T0_HERMETIC_ACTIVE : "1" (sentinela interno verificado contra allowlist)
 #   Allowlist estrita de variáveis propagadas do processo pai (somente se definidas):
 #     - T0_DIR
@@ -25,6 +28,7 @@ set -euo pipefail
 #     - ARKHE_PREREG_DIGEST
 #     - ARKHE_PREREG_ALLOWED_SIGNERS
 #     - ARKHE_COSIGN_BIN
+#     - ARKHE_STRICT_ENV
 #
 #   Schema JSON do relatório (--emit-env-report <path>):
 #     - schema_version           : "arkhe-t0-env-report-v1"
@@ -38,15 +42,20 @@ set -euo pipefail
 #     - canonical_env_sha256     : SHA-256 hex minúsculo (64 chars) do JSON
 #                                  canônico compacto de sanitized_env
 #
-#   Código de saída fail-closed (T0HermeticEnvSpec):
-#     14 = T0_HERMETIC_EXIT_ENV_VIOLATION (violação de isolamento ou falha ao emitir relatório)
+#   Códigos de saída fail-closed (T0HermeticEnvSpec):
+#     14 = T0_HERMETIC_EXIT_ENV_VIOLATION    (violação de isolamento ou falha ao emitir relatório)
+#     20 = T0_HERMETIC_EXIT_ENV_CONTAMINATED (variável contaminante ou fora da allowlist com --strict-env)
+#     21 = T0_HERMETIC_EXIT_TMPDIR_UNISOLATED (TMPDIR compartilhado, inseguro ou falha ao isolar temporários)
 # ==============================================================================
 readonly T0_HERMETIC_CONTRACT_NAME="T0HermeticEnvSpec"
+readonly T0_HERMETIC_SPEC_VERSION="arkhe-t0-hermetic-env-v1"
 readonly T0_HERMETIC_ENV_REPORT_SCHEMA="arkhe-t0-env-report-v1"
 readonly T0_HERMETIC_CANONICAL_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 readonly T0_HERMETIC_CANONICAL_LC_ALL="C.UTF-8"
 readonly T0_HERMETIC_CANONICAL_LANG="C.UTF-8"
 readonly T0_HERMETIC_CANONICAL_TZ="UTC"
+readonly T0_HERMETIC_GIT_CONFIG_NOSYSTEM="1"
+readonly T0_HERMETIC_GIT_CONFIG_GLOBAL="/dev/null"
 readonly T0_HERMETIC_SENTINEL_VAR="ARKHE_T0_HERMETIC_ACTIVE"
 readonly -a T0_HERMETIC_ALLOWED_ENV_VARS=(
     "T0_DIR"
@@ -58,19 +67,23 @@ readonly -a T0_HERMETIC_ALLOWED_ENV_VARS=(
     "ARKHE_PREREG_DIGEST"
     "ARKHE_PREREG_ALLOWED_SIGNERS"
     "ARKHE_COSIGN_BIN"
+    "ARKHE_STRICT_ENV"
 )
 readonly T0_HERMETIC_EXIT_ENV_VIOLATION=14
+readonly T0_HERMETIC_EXIT_ENV_CONTAMINATED=20
+readonly T0_HERMETIC_EXIT_TMPDIR_UNISOLATED=21
 
 t0_hermetic_env_contract() {
     local allowlist_csv
-    allowlist_csv="$(IFS=','; echo "${T0_HERMETIC_ALLOWED_ENV_VARS[*]}")"
+    allowlist_csv="$(IFS=','; printf '%s' "${T0_HERMETIC_ALLOWED_ENV_VARS[*]}")"
     cat <<EOF
 Contrato: ${T0_HERMETIC_CONTRACT_NAME}
+Versão: ${T0_HERMETIC_SPEC_VERSION}
 Schema: ${T0_HERMETIC_ENV_REPORT_SCHEMA}
 PATH canônico: ${T0_HERMETIC_CANONICAL_PATH}
-Locale/TZ canônicos: LC_ALL=${T0_HERMETIC_CANONICAL_LC_ALL}, LANG=${T0_HERMETIC_CANONICAL_LANG}, TZ=${T0_HERMETIC_CANONICAL_TZ}
+Ambiente canônico: LC_ALL=${T0_HERMETIC_CANONICAL_LC_ALL}, LANG=${T0_HERMETIC_CANONICAL_LANG}, TZ=${T0_HERMETIC_CANONICAL_TZ}, GIT_CONFIG_NOSYSTEM=${T0_HERMETIC_GIT_CONFIG_NOSYSTEM}, GIT_CONFIG_GLOBAL=${T0_HERMETIC_GIT_CONFIG_GLOBAL}
 Allowlist: ${allowlist_csv}
-Código fail-closed: env_violation=${T0_HERMETIC_EXIT_ENV_VIOLATION}
+Códigos fail-closed: ${T0_HERMETIC_EXIT_ENV_VIOLATION}=ENV_VIOLATION, ${T0_HERMETIC_EXIT_ENV_CONTAMINATED}=ENV_CONTAMINATED, ${T0_HERMETIC_EXIT_TMPDIR_UNISOLATED}=TMPDIR_UNISOLATED
 EOF
 }
 
@@ -87,6 +100,89 @@ t0_resolve_env_bin() {
     fi
 }
 
+t0_hermetic_is_isolated_tmpdir() {
+    local dir="$1"
+    if [ -z "$dir" ] || [ -L "$dir" ] || [ ! -d "$dir" ] || [ ! -w "$dir" ] || [ ! -O "$dir" ]; then
+        return 1
+    fi
+    local normalized="${dir%/}"
+    if [ -z "$normalized" ] || [ "$normalized" = "/tmp" ] || [ "$normalized" = "/var/tmp" ]; then
+        return 1
+    fi
+    local perms
+    perms="$(stat -c '%a' "$dir" 2>/dev/null || stat -f '%Lp' "$dir" 2>/dev/null || true)"
+    if [ "$perms" != "700" ]; then
+        return 1
+    fi
+    return 0
+}
+
+t0_hermetic_is_allowlisted_var() {
+    local candidate="$1"
+    local allowed_var
+    for allowed_var in "${T0_HERMETIC_ALLOWED_ENV_VARS[@]}"; do
+        if [ "$candidate" = "$allowed_var" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+t0_validate_strict_env_before_reexec() {
+    local env_bin="$1"
+    local entry name
+    while IFS= read -r -d '' entry; do
+        name="${entry%%=*}"
+        [ -z "$name" ] && continue
+        case "$name" in
+            PATH|PWD|OLDPWD|SHLVL|_|"${T0_HERMETIC_SENTINEL_VAR}")
+                ;;
+            TMPDIR)
+                if ! t0_hermetic_is_isolated_tmpdir "${TMPDIR:-}"; then
+                    echo "❌ [${T0_HERMETIC_CONTRACT_NAME}] TMPDIR não isolado rejeitado em modo --strict-env (TMPDIR_UNISOLATED): '${TMPDIR:-}'." >&2
+                    exit "$T0_HERMETIC_EXIT_TMPDIR_UNISOLATED"
+                fi
+                ;;
+            LC_ALL)
+                if [ "${LC_ALL:-}" != "$T0_HERMETIC_CANONICAL_LC_ALL" ] && [ "${LC_ALL:-}" != "C" ]; then
+                    echo "❌ [${T0_HERMETIC_CONTRACT_NAME}] Variável contaminante rejeitada em modo --strict-env (ENV_CONTAMINATED): LC_ALL='${LC_ALL:-}' (esperado '${T0_HERMETIC_CANONICAL_LC_ALL}')." >&2
+                    exit "$T0_HERMETIC_EXIT_ENV_CONTAMINATED"
+                fi
+                ;;
+            LANG)
+                if [ "${LANG:-}" != "$T0_HERMETIC_CANONICAL_LANG" ] && [ "${LANG:-}" != "C" ]; then
+                    echo "❌ [${T0_HERMETIC_CONTRACT_NAME}] Variável contaminante rejeitada em modo --strict-env (ENV_CONTAMINATED): LANG='${LANG:-}' (esperado '${T0_HERMETIC_CANONICAL_LANG}')." >&2
+                    exit "$T0_HERMETIC_EXIT_ENV_CONTAMINATED"
+                fi
+                ;;
+            TZ)
+                if [ "${TZ:-}" != "$T0_HERMETIC_CANONICAL_TZ" ]; then
+                    echo "❌ [${T0_HERMETIC_CONTRACT_NAME}] Variável contaminante rejeitada em modo --strict-env (ENV_CONTAMINATED): TZ='${TZ:-}' (esperado '${T0_HERMETIC_CANONICAL_TZ}')." >&2
+                    exit "$T0_HERMETIC_EXIT_ENV_CONTAMINATED"
+                fi
+                ;;
+            GIT_CONFIG_NOSYSTEM)
+                if [ "${GIT_CONFIG_NOSYSTEM:-}" != "$T0_HERMETIC_GIT_CONFIG_NOSYSTEM" ]; then
+                    echo "❌ [${T0_HERMETIC_CONTRACT_NAME}] Variável contaminante rejeitada em modo --strict-env (ENV_CONTAMINATED): GIT_CONFIG_NOSYSTEM='${GIT_CONFIG_NOSYSTEM:-}' (esperado '${T0_HERMETIC_GIT_CONFIG_NOSYSTEM}')." >&2
+                    exit "$T0_HERMETIC_EXIT_ENV_CONTAMINATED"
+                fi
+                ;;
+            GIT_CONFIG_GLOBAL)
+                if [ "${GIT_CONFIG_GLOBAL:-}" != "$T0_HERMETIC_GIT_CONFIG_GLOBAL" ]; then
+                    echo "❌ [${T0_HERMETIC_CONTRACT_NAME}] Variável contaminante rejeitada em modo --strict-env (ENV_CONTAMINATED): GIT_CONFIG_GLOBAL='${GIT_CONFIG_GLOBAL:-}' (esperado '${T0_HERMETIC_GIT_CONFIG_GLOBAL}')." >&2
+                    exit "$T0_HERMETIC_EXIT_ENV_CONTAMINATED"
+                fi
+                ;;
+            *)
+                if ! t0_hermetic_is_allowlisted_var "$name"; then
+                    echo "❌ [${T0_HERMETIC_CONTRACT_NAME}] Variável fora da allowlist rejeitada em modo --strict-env (ENV_CONTAMINATED): ${name}." >&2
+                    exit "$T0_HERMETIC_EXIT_ENV_CONTAMINATED"
+                fi
+                ;;
+        esac
+    done < <("$env_bin" -0)
+}
+
 t0_env_is_hermetic() {
     local env_bin="$1"
     [ "${ARKHE_T0_HERMETIC_ACTIVE:-}" = "1" ] || return 1
@@ -94,24 +190,19 @@ t0_env_is_hermetic() {
     [ "${LC_ALL:-}" = "$T0_HERMETIC_CANONICAL_LC_ALL" ] || return 1
     [ "${LANG:-}" = "$T0_HERMETIC_CANONICAL_LANG" ] || return 1
     [ "${TZ:-}" = "$T0_HERMETIC_CANONICAL_TZ" ] || return 1
+    [ "${GIT_CONFIG_NOSYSTEM:-}" = "$T0_HERMETIC_GIT_CONFIG_NOSYSTEM" ] || return 1
+    [ "${GIT_CONFIG_GLOBAL:-}" = "$T0_HERMETIC_GIT_CONFIG_GLOBAL" ] || return 1
 
-    local entry name allowed_var matched
+    local entry name
     while IFS= read -r -d '' entry; do
         name="${entry%%=*}"
         [ -z "$name" ] && continue
         case "$name" in
-            PATH|LC_ALL|LANG|TZ|PWD|SHLVL|_|"${T0_HERMETIC_SENTINEL_VAR}")
+            PATH|LC_ALL|LANG|TZ|GIT_CONFIG_NOSYSTEM|GIT_CONFIG_GLOBAL|PWD|SHLVL|_|"${T0_HERMETIC_SENTINEL_VAR}")
                 continue
                 ;;
         esac
-        matched=0
-        for allowed_var in "${T0_HERMETIC_ALLOWED_ENV_VARS[@]}"; do
-            if [ "$name" = "$allowed_var" ]; then
-                matched=1
-                break
-            fi
-        done
-        if [ "$matched" -ne 1 ]; then
+        if ! t0_hermetic_is_allowlisted_var "$name"; then
             return 1
         fi
     done < <("$env_bin" -0)
@@ -125,12 +216,37 @@ t0_hermetic_reexec_if_needed() {
         return 0
     fi
 
+    local strict_requested=0
+    case "${ARKHE_STRICT_ENV:-0}" in
+        1|true|TRUE)
+            strict_requested=1
+            ;;
+        0|false|FALSE|"")
+            ;;
+        *)
+            echo "❌ [${T0_HERMETIC_CONTRACT_NAME}] Valor inválido para ARKHE_STRICT_ENV: '${ARKHE_STRICT_ENV}' (esperado 0 ou 1)." >&2
+            exit "$T0_HERMETIC_EXIT_ENV_CONTAMINATED"
+            ;;
+    esac
+    local arg
+    for arg in "$@"; do
+        if [ "$arg" = "--strict-env" ]; then
+            strict_requested=1
+            break
+        fi
+    done
+    if [ "$strict_requested" -eq 1 ]; then
+        t0_validate_strict_env_before_reexec "$env_bin"
+    fi
+
     local -a env_args=(
         "-i"
         "PATH=${T0_HERMETIC_CANONICAL_PATH}"
         "LC_ALL=${T0_HERMETIC_CANONICAL_LC_ALL}"
         "LANG=${T0_HERMETIC_CANONICAL_LANG}"
         "TZ=${T0_HERMETIC_CANONICAL_TZ}"
+        "GIT_CONFIG_NOSYSTEM=${T0_HERMETIC_GIT_CONFIG_NOSYSTEM}"
+        "GIT_CONFIG_GLOBAL=${T0_HERMETIC_GIT_CONFIG_GLOBAL}"
         "${T0_HERMETIC_SENTINEL_VAR}=1"
     )
     local allowed_var
@@ -202,8 +318,12 @@ EOF
 }
 
 HASHES_ONLY=0
+STRICT_ENV=0
 EMIT_ENV_REPORT=""
 WORK_DIR=""
+T0_HERMETIC_TMPDIR=""
+T0_VERIFIED_PREREG_SHA256=""
+declare -a T0_VERIFIED_ARTIFACT_RECORDS=()
 REQUIRE_PREREG=0
 PREREG_MANIFEST=""
 PREREG_EXPECTED_DIGEST=""
@@ -214,7 +334,7 @@ declare -a SUPERSEDED_BY_MANIFESTS=()
 
 usage() {
     cat <<'EOF'
-Uso: verify_t0.sh [--manifest <arquivo>] [--repo-map <nome>=<dir>]... [--superseded-by <manifesto>]... [--require-prereg] [--prereg <arquivo>] [--prereg-digest <sha256>] [--prereg-allowed-signers <arquivo>] [--emit-env-report <arquivo>] [--hashes-only] [--print-prereg-contract] [--print-hermetic-env-contract] [-h|--help]
+Uso: verify_t0.sh [--manifest <arquivo>] [--repo-map <nome>=<dir>]... [--superseded-by <manifesto>]... [--require-prereg] [--prereg <arquivo>] [--prereg-digest <sha256>] [--prereg-allowed-signers <arquivo>] [--emit-env-report <arquivo>] [--strict-env] [--hashes-only] [--print-prereg-contract] [--print-hermetic-env-contract|--print-hermetic-contract] [-h|--help]
 
 Verifica um manifesto selado Arkhe (padrão: T0.json; sobrescreva via --manifest ou MANIFEST_FILE):
   1. Valida o schema JSON do manifesto, artefatos não vazios, >= 1 entrada normative: true
@@ -239,10 +359,12 @@ Opções:
   --prereg-digest <sha256>             Digest SHA-256 canônico travado esperado para o pré-registro.
   --prereg-allowed-signers <arquivo>   Arquivo allowed_signers confiável para verificar a assinatura do pré-registro.
   --emit-env-report <arquivo>          Emite relatório JSON canônico (arkhe-t0-env-report-v1) com digest SHA-256 do ambiente sanitizado.
+  --strict-env                         Falha em modo fail-closed (20=ENV_CONTAMINATED, 21=TMPDIR_UNISOLATED)
+                                       diante de variáveis de ambiente contaminantes ou TMPDIR não isolado.
   --hashes-only                        Verifica schema e hashes SHA-256 dos artefatos T0–T4 (pula Cosign/Git com aviso;
                                        NÃO pula T0PreregCheck quando pré-registro é exigido).
   --print-prereg-contract              Exibe o contrato T0PreregCheck e sai com código 0.
-  --print-hermetic-env-contract        Exibe o contrato T0HermeticEnvSpec e sai com código 0.
+  --print-hermetic-env-contract        Exibe o contrato T0HermeticEnvSpec e sai com código 0 (alias: --print-hermetic-contract).
   -h, --help                           Exibe esta mensagem de ajuda e sai.
 
 Variáveis de ambiente (allowlist estrita preservada na re-execução env -i):
@@ -255,6 +377,7 @@ Variáveis de ambiente (allowlist estrita preservada na re-execução env -i):
   ARKHE_PREREG_DIGEST                  Digest SHA-256 canônico travado esperado.
   ARKHE_PREREG_ALLOWED_SIGNERS         Arquivo allowed_signers confiável para T0PreregCheck.
   ARKHE_COSIGN_BIN                     Caminho explícito para o binário cosign (opcional).
+  ARKHE_STRICT_ENV                     Define 1 para exigir T0HermeticEnvSpec em modo fail-closed.
 EOF
 }
 
@@ -312,6 +435,18 @@ t0_load_sanitized_env() {
         *)
             echo "❌ [T0PreregCheck] Valor inválido para ARKHE_REQUIRE_PREREG: '${ARKHE_REQUIRE_PREREG}' (esperado 0 ou 1)." >&2
             exit "$T0_PREREG_EXIT_INVALID_SCHEMA"
+            ;;
+    esac
+
+    case "${ARKHE_STRICT_ENV:-0}" in
+        1|true|TRUE)
+            STRICT_ENV=1
+            ;;
+        0|false|FALSE|"")
+            ;;
+        *)
+            echo "❌ [${T0_HERMETIC_CONTRACT_NAME}] Valor inválido para ARKHE_STRICT_ENV: '${ARKHE_STRICT_ENV}' (esperado 0 ou 1)." >&2
+            exit "$T0_HERMETIC_EXIT_ENV_CONTAMINATED"
             ;;
     esac
 
@@ -490,9 +625,13 @@ while [ "$#" -gt 0 ]; do
             t0_prereg_check_contract
             exit 0
             ;;
-        --print-hermetic-env-contract)
+        --print-hermetic-env-contract|--print-hermetic-contract)
             t0_hermetic_env_contract
             exit 0
+            ;;
+        --strict-env)
+            STRICT_ENV=1
+            shift
             ;;
         --hashes-only)
             HASHES_ONLY=1
@@ -509,6 +648,35 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+# ==============================================================================
+# Inicialização Hermética de Temporários (T0HermeticEnvSpec)
+# ==============================================================================
+t0_hermetic_cleanup() {
+    if [ -n "${T0_HERMETIC_TMPDIR:-}" ] && [ -d "$T0_HERMETIC_TMPDIR" ]; then
+        rm -rf -- "$T0_HERMETIC_TMPDIR"
+    fi
+}
+
+t0_hermetic_env_init() {
+    # Cria TMPDIR isolado (0700) sem herdar TMPDIR externo e registra limpeza automática.
+    # Mantém T0_HERMETIC_TMPDIR fora do ambiente exportado para preservar o digest canônico
+    # determinístico de --emit-env-report (sanitized_env livre de caminhos temporários).
+    T0_HERMETIC_TMPDIR="$(mktemp -d "/tmp/arkhe-t0-hermetic.XXXXXX" 2>/dev/null || true)"
+    if [ -z "$T0_HERMETIC_TMPDIR" ] || [ ! -d "$T0_HERMETIC_TMPDIR" ]; then
+        echo "❌ [${T0_HERMETIC_CONTRACT_NAME}] Falha ao criar diretório temporário isolado (TMPDIR_UNISOLATED)." >&2
+        exit "$T0_HERMETIC_EXIT_TMPDIR_UNISOLATED"
+    fi
+    trap t0_hermetic_cleanup EXIT
+    chmod 700 "$T0_HERMETIC_TMPDIR"
+    if ! t0_hermetic_is_isolated_tmpdir "$T0_HERMETIC_TMPDIR"; then
+        echo "❌ [${T0_HERMETIC_CONTRACT_NAME}] Diretório temporário não atende ao contrato de isolamento 0700 (TMPDIR_UNISOLATED): $T0_HERMETIC_TMPDIR" >&2
+        exit "$T0_HERMETIC_EXIT_TMPDIR_UNISOLATED"
+    fi
+    mkdir -m 700 -p "${T0_HERMETIC_TMPDIR}/home" "${T0_HERMETIC_TMPDIR}/home/.cache" "${T0_HERMETIC_TMPDIR}/home/.sigstore/root"
+}
+
+t0_hermetic_env_init
 
 # Check required hash/JSON tools
 if ! command -v jq >/dev/null 2>&1; then
@@ -556,6 +724,8 @@ t0_emit_env_report_if_requested() {
         "$T0_HERMETIC_CANONICAL_LC_ALL" \
         "$T0_HERMETIC_CANONICAL_LANG" \
         "$T0_HERMETIC_CANONICAL_TZ" \
+        "$T0_HERMETIC_GIT_CONFIG_NOSYSTEM" \
+        "$T0_HERMETIC_GIT_CONFIG_GLOBAL" \
         "$T0_HERMETIC_SENTINEL_VAR" \
         "$allowlist_csv" <<'PY'
 import hashlib
@@ -571,12 +741,22 @@ import sys
     canonical_lc_all,
     canonical_lang,
     canonical_tz,
+    canonical_git_nosystem,
+    canonical_git_global,
     sentinel_var,
     allowlist_csv,
-) = sys.argv[1:10]
+) = sys.argv[1:12]
 
 allowed_propagated = [item for item in allowlist_csv.split(",") if item]
-fixed_keys = {"PATH", "LC_ALL", "LANG", "TZ", sentinel_var}
+fixed_keys = {
+    "PATH",
+    "LC_ALL",
+    "LANG",
+    "TZ",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_GLOBAL",
+    sentinel_var,
+}
 shell_transients = {"PWD", "OLDPWD", "SHLVL", "_"}
 full_allowlist = sorted(fixed_keys | set(allowed_propagated))
 allowed_set = set(full_allowlist)
@@ -601,6 +781,14 @@ if os.environ.get("LANG") != canonical_lang:
     violations.append(f"LANG divergente do canônico: {os.environ.get('LANG')!r}")
 if os.environ.get("TZ") != canonical_tz:
     violations.append(f"TZ divergente do canônico: {os.environ.get('TZ')!r}")
+if os.environ.get("GIT_CONFIG_NOSYSTEM") != canonical_git_nosystem:
+    violations.append(
+        f"GIT_CONFIG_NOSYSTEM divergente do canônico: {os.environ.get('GIT_CONFIG_NOSYSTEM')!r}"
+    )
+if os.environ.get("GIT_CONFIG_GLOBAL") != canonical_git_global:
+    violations.append(
+        f"GIT_CONFIG_GLOBAL divergente do canônico: {os.environ.get('GIT_CONFIG_GLOBAL')!r}"
+    )
 if unexpected_keys:
     violations.append(f"variáveis não permitidas no subambiente: {unexpected_keys}")
 
@@ -960,10 +1148,8 @@ t0_prereg_check() {
         exit "$T0_PREREG_EXIT_INVALID_SCHEMA"
     fi
 
-    local payload_tmp
-    payload_tmp="$(mktemp)"
+    local payload_tmp="${T0_HERMETIC_TMPDIR}/prereg.payload.json"
     if ! jq -cS 'del(.canonical_sha256, .signature)' "$prereg_path" > "$payload_tmp"; then
-        rm -f "$payload_tmp"
         echo "❌ [T0PreregCheck] Falha ao serializar payload canônico de $prereg_path." >&2
         exit "$T0_PREREG_EXIT_INVALID_SCHEMA"
     fi
@@ -973,7 +1159,6 @@ t0_prereg_check() {
     declared_prereg_sha256="$(jq -er '.canonical_sha256' "$prereg_path")"
 
     if [ "$actual_prereg_sha256" != "$declared_prereg_sha256" ]; then
-        rm -f "$payload_tmp"
         echo "❌ [T0PreregCheck] Adulteração detectada em $prereg_path: canonical_sha256 divergente." >&2
         echo "   Declarado:  $declared_prereg_sha256" >&2
         echo "   Calculado:  $actual_prereg_sha256" >&2
@@ -981,7 +1166,6 @@ t0_prereg_check() {
     fi
 
     if [ -n "$expected_digest" ] && [ "$actual_prereg_sha256" != "$expected_digest" ]; then
-        rm -f "$payload_tmp"
         echo "❌ [T0PreregCheck] Manifesto pré-registrado diverge do digest travado esperado." >&2
         echo "   Esperado:   $expected_digest" >&2
         echo "   Calculado:  $actual_prereg_sha256" >&2
@@ -989,7 +1173,6 @@ t0_prereg_check() {
     fi
 
     if ! command -v ssh-keygen >/dev/null 2>&1; then
-        rm -f "$payload_tmp"
         echo "❌ [T0PreregCheck] ssh-keygen não encontrado para verificar assinatura '${T0_PREREG_SIG_SCHEME}'." >&2
         exit "$T0_PREREG_EXIT_SIGNATURE_INVALID"
     fi
@@ -1002,14 +1185,12 @@ t0_prereg_check() {
     prereg_signers_rel="$(jq -er '.signature.allowed_signers' "$prereg_path")"
 
     if ! is_safe_relative_path "$prereg_sig_rel"; then
-        rm -f "$payload_tmp"
         echo "❌ [T0PreregCheck] signature.signature_file inválido (absoluto ou path traversal rejeitado): '$prereg_sig_rel'." >&2
         exit "$T0_PREREG_EXIT_SIGNATURE_INVALID"
     fi
 
     sig_file_abs="${prereg_dir}/${prereg_sig_rel}"
     if [ ! -s "$sig_file_abs" ]; then
-        rm -f "$payload_tmp"
         echo "❌ [T0PreregCheck] Arquivo de assinatura ausente ou vazio: '$sig_file_abs'." >&2
         exit "$T0_PREREG_EXIT_SIGNATURE_INVALID"
     fi
@@ -1018,7 +1199,6 @@ t0_prereg_check() {
         allowed_signers_abs="$(canonical_path "$PREREG_ALLOWED_SIGNERS_OVERRIDE")"
     else
         if ! is_safe_relative_path "$prereg_signers_rel"; then
-            rm -f "$payload_tmp"
             echo "❌ [T0PreregCheck] signature.allowed_signers inválido (absoluto ou path traversal rejeitado): '$prereg_signers_rel'." >&2
             exit "$T0_PREREG_EXIT_SIGNATURE_INVALID"
         fi
@@ -1026,7 +1206,6 @@ t0_prereg_check() {
     fi
 
     if [ ! -s "$allowed_signers_abs" ]; then
-        rm -f "$payload_tmp"
         echo "❌ [T0PreregCheck] Arquivo allowed_signers ausente ou vazio: '$allowed_signers_abs'." >&2
         exit "$T0_PREREG_EXIT_SIGNATURE_INVALID"
     fi
@@ -1036,12 +1215,11 @@ t0_prereg_check() {
         -I "$prereg_signer" \
         -n "$T0_PREREG_SIG_NAMESPACE" \
         -s "$sig_file_abs" < "$payload_tmp" >/dev/null 2>&1; then
-        rm -f "$payload_tmp"
         echo "❌ [T0PreregCheck] Assinatura criptográfica inválida ou signatário não autorizado para '$prereg_path' (signatário='$prereg_signer')." >&2
         exit "$T0_PREREG_EXIT_SIGNATURE_INVALID"
     fi
 
-    rm -f "$payload_tmp"
+    T0_VERIFIED_PREREG_SHA256="$actual_prereg_sha256"
     echo "✅ [T0PreregCheck] Manifesto pré-registrado validado (experimento=${prereg_exp_id}, sha256=${actual_prereg_sha256:0:12}..., signatário=${prereg_signer})."
 }
 
@@ -1077,10 +1255,17 @@ if [ "${#SUPERSEDED_BY_MANIFESTS[@]}" -gt 0 ]; then
 
         succ_dir="$(dirname "$succ_abs")"
         succ_file="$(basename "$succ_abs")"
-        succ_cmd=(env -u ARKHE_SUPERSEDED_BY -u ARKHE_REQUIRE_PREREG -u ARKHE_PREREG_MANIFEST -u ARKHE_PREREG_DIGEST -u ARKHE_PREREG_ALLOWED_SIGNERS "T0_DIR=${succ_dir}" "MANIFEST_FILE=${succ_file}" "${SCRIPT_DIR}/verify_t0.sh")
+        succ_cmd=(env -i "PATH=${PATH}" "T0_DIR=${succ_dir}" "MANIFEST_FILE=${succ_file}")
+        if [ -n "$COSIGN_BIN_OVERRIDE" ]; then
+            succ_cmd+=("ARKHE_COSIGN_BIN=${COSIGN_BIN_OVERRIDE}")
+        fi
+        succ_cmd+=("${SCRIPT_DIR}/verify_t0.sh")
         for _rm_key in "${!REPO_MAP[@]}"; do
             succ_cmd+=(--repo-map "${_rm_key}=${REPO_MAP[$_rm_key]}")
         done
+        if [ "$STRICT_ENV" -eq 1 ]; then
+            succ_cmd+=(--strict-env)
+        fi
         if [ "$HASHES_ONLY" -eq 1 ]; then
             succ_cmd+=(--hashes-only)
         fi
@@ -1216,6 +1401,7 @@ while IFS= read -r -d '' path && IFS= read -r -d '' expected_sha256; do
             ACTUAL_HASH="$(git cat-file -p "${HIST_COMMIT}:${REPO_REL_PATH}" | sha256sum | awk '{print $1}')"
             if [ "$ACTUAL_HASH" = "$expected_sha256" ]; then
                 echo "✅ OK (superseded by $SUP_BY; verified historical blob at ${HIST_COMMIT:0:12}): $path"
+                T0_VERIFIED_ARTIFACT_RECORDS+=("${path}"$'\t'"${ACTUAL_HASH}")
             else
                 echo "❌ Historical hash mismatch for superseded artifact $path at commit $HIST_COMMIT" >&2
                 echo "   Expected: $expected_sha256" >&2
@@ -1236,6 +1422,7 @@ while IFS= read -r -d '' path && IFS= read -r -d '' expected_sha256; do
 
     if [ "$ACTUAL_HASH" = "$expected_sha256" ]; then
         echo "✅ OK: $path"
+        T0_VERIFIED_ARTIFACT_RECORDS+=("${path}"$'\t'"${ACTUAL_HASH}")
     else
         echo "❌ Hash mismatch for $path" >&2
         echo "   Expected: $expected_sha256" >&2
@@ -1254,10 +1441,72 @@ if [ "$FAILED" -ne 0 ]; then
     exit 1
 fi
 
+t0_emit_verification_digest() {
+    local verified_git_commit="${1:-}"
+    local manifest_sha256 manifest_basename digest
+    manifest_sha256="$(sha256sum -- "$MANIFEST_FILE" | awk '{print $1}')"
+    manifest_basename="$(basename "$MANIFEST_FILE")"
+
+    digest="$(python3 - \
+        "$T0_HERMETIC_SPEC_VERSION" \
+        "$manifest_basename" \
+        "$manifest_sha256" \
+        "$HASHES_ONLY" \
+        "$T0_VERIFIED_PREREG_SHA256" \
+        "$verified_git_commit" \
+        "${LC_ALL:-}" \
+        "${TZ:-}" \
+        "${GIT_CONFIG_NOSYSTEM:-}" \
+        "${GIT_CONFIG_GLOBAL:-}" \
+        "${T0_VERIFIED_ARTIFACT_RECORDS[@]}" <<'PY'
+import hashlib
+import json
+import sys
+
+spec_version = sys.argv[1]
+manifest_file = sys.argv[2]
+manifest_sha256 = sys.argv[3]
+hashes_only = sys.argv[4] == "1"
+prereg_sha256 = sys.argv[5]
+git_commit = sys.argv[6]
+lc_all = sys.argv[7]
+tz = sys.argv[8]
+git_nosystem = sys.argv[9]
+git_global = sys.argv[10]
+
+artifacts = []
+for raw in sys.argv[11:]:
+    path, sha = raw.split("\t", 1)
+    artifacts.append({"path": path, "sha256": sha})
+artifacts.sort(key=lambda item: (item["path"], item["sha256"]))
+
+payload = {
+    "spec_version": spec_version,
+    "env": {
+        "LC_ALL": lc_all,
+        "TZ": tz,
+        "GIT_CONFIG_NOSYSTEM": git_nosystem,
+        "GIT_CONFIG_GLOBAL": git_global,
+    },
+    "manifest_file": manifest_file,
+    "manifest_sha256": manifest_sha256,
+    "hashes_only": hashes_only,
+    "prereg_sha256": prereg_sha256,
+    "git_commit": git_commit,
+    "artifacts": artifacts,
+}
+canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+print(hashlib.sha256(canonical).hexdigest())
+PY
+)"
+    echo "T0_VERIFICATION_DIGEST=${digest}"
+}
+
 echo "✅ All $CHECKED file hashes verified successfully."
 
 if [ "$HASHES_ONLY" -eq 1 ]; then
     t0_emit_env_report_if_requested
+    t0_emit_verification_digest ""
     echo "⚠️  WARNING: --hashes-only especificado; pulando verificação de bundle Cosign e assinatura de commit Git (T0PreregCheck permanece obrigatório quando ativo)." >&2
     exit 0
 fi
@@ -1309,16 +1558,14 @@ resolve_cosign_bin() {
 }
 
 run_cosign_hermetic() {
-    local cosign_tmp_home cosign_rc=0
-    cosign_tmp_home="$(mktemp -d)"
-    mkdir -p "${cosign_tmp_home}/.cache" "${cosign_tmp_home}/.sigstore/root"
+    local cosign_home="${T0_HERMETIC_TMPDIR}/home"
+    mkdir -m 700 -p "${cosign_home}/.cache" "${cosign_home}/.sigstore/root"
     env \
-        "HOME=${cosign_tmp_home}" \
-        "XDG_CACHE_HOME=${cosign_tmp_home}/.cache" \
-        "TUF_ROOT=${cosign_tmp_home}/.sigstore/root" \
-        "$COSIGN_BIN" "$@" || cosign_rc=$?
-    rm -rf "$cosign_tmp_home"
-    return "$cosign_rc"
+        "TMPDIR=${T0_HERMETIC_TMPDIR}" \
+        "HOME=${cosign_home}" \
+        "XDG_CACHE_HOME=${cosign_home}/.cache" \
+        "TUF_ROOT=${cosign_home}/.sigstore/root" \
+        "$COSIGN_BIN" "$@"
 }
 
 if ! COSIGN_BIN="$(resolve_cosign_bin)"; then
@@ -1373,4 +1620,5 @@ fi
 
 echo "✅ Git commit signature verified: $GIT_COMMIT"
 t0_emit_env_report_if_requested
+t0_emit_verification_digest "$GIT_COMMIT"
 echo "✅ $MANIFEST_FILE verification PASSED."

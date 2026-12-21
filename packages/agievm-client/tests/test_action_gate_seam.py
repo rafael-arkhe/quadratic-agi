@@ -66,12 +66,12 @@ class _MockStage3ActionGateRPC:
 
     _REQ_V2_TUPLE_TYPE = (
         "(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint256,bytes32,bytes32,"
-        "uint8,string,bytes32,bytes,bytes32[],bytes,"
-        "(uint256[2],uint256[2][2],uint256[2],uint256[2],bytes),"
-        "bytes32,bytes32,uint256,bytes32)"
+        "uint8,string,bytes32,bytes32,bytes,bytes32[],bytes,"
+        "(uint256[2],uint256[2][2],uint256[2],uint256[2],bytes32,bytes),"
+        "bytes32,bytes32,uint256,bytes32,uint64,bytes32)"
     )
     SEL_EXEC_8 = bytes(
-        Web3.keccak(text="executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)")
+        Web3.keccak(text="executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint64)")
     )[:4]
     SEL_EXEC_V2 = bytes(Web3.keccak(text=f"executeRequestV2({_REQ_V2_TUPLE_TYPE})"))[:4]
 
@@ -89,8 +89,8 @@ class _MockStage3ActionGateRPC:
         reply_hash = bytes(Web3.keccak(REPLY))
 
         if selector == self.SEL_EXEC_8:
-            proposal_hash, model_id, nonce, _prompt, _sig, _pk, scheme = abi_decode(
-                ["bytes32", "bytes32", "uint256", "bytes", "bytes", "bytes", "bytes32"],
+            proposal_hash, model_id, nonce, _prompt, _sig, _pk, scheme, _policy_epoch = abi_decode(
+                ["bytes32", "bytes32", "uint256", "bytes", "bytes", "bytes", "bytes32", "uint64"],
                 payload,
             )
             receipt_hash = compute_receipt_hash(
@@ -125,6 +125,7 @@ class _MockStage3ActionGateRPC:
                 action_type,
                 dapp_name,
                 proof_scheme_id,
+                _workload_id,
                 _proof_envelope,
                 _proof_public_inputs,
                 _tee_attestation,
@@ -133,6 +134,8 @@ class _MockStage3ActionGateRPC:
                 _plan_id,
                 _step_index,
                 _parent_receipt_hash,
+                _policy_epoch,
+                _prereg_manifest_digest,
             ) = req
             receipt_hash = compute_receipt_hash_v2(
                 proposal_hash=bytes(proposal_hash),
