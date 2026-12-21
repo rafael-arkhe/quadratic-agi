@@ -12,10 +12,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
 use thiserror::Error;
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 /// Capacidade padrão da fila limitada do ator de escrita de auditoria correlacionada L10.
 pub const DEFAULT_AUDIT_QUEUE_CAPACITY: usize = 256;
@@ -38,6 +42,233 @@ pub(crate) struct AuditChainState {
     pub(crate) prev_hash: Vec<u8>,
 }
 
+/// Descritor de arquivo aberto e identidade de inode para reutilização segura no ator de escrita.
+struct OpenAuditFile {
+    file: File,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl OpenAuditFile {
+    fn open(path: &Path) -> Result<Self, L10BlockError> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| {
+                L10BlockError::AuditSinkFailed(format!("failed to open '{}': {e}", path.display()))
+            })?;
+        #[cfg(unix)]
+        let (dev, ino) = {
+            let meta = file.metadata().map_err(|e| {
+                L10BlockError::AuditSinkFailed(format!(
+                    "failed to stat opened '{}': {e}",
+                    path.display()
+                ))
+            })?;
+            (meta.dev(), meta.ino())
+        };
+        Ok(Self {
+            file,
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        })
+    }
+
+    fn matches_path(&self, path: &Path) -> Result<bool, L10BlockError> {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Ok(false);
+                }
+                #[cfg(unix)]
+                {
+                    Ok(meta.dev() == self.dev && meta.ino() == self.ino)
+                }
+                #[cfg(not(unix))]
+                {
+                    Ok(true)
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(L10BlockError::AuditSinkFailed(format!(
+                "failed to stat '{}': {e}",
+                path.display()
+            ))),
+        }
+    }
+}
+
+/// Canal de confirmação de durabilidade retornado pelo ator de escrita ao chamador.
+enum AuditReplyChannel {
+    Async(oneshot::Sender<Result<CorrelatedAuditRecord, L10BlockError>>),
+    Sync(std::sync::mpsc::SyncSender<Result<CorrelatedAuditRecord, L10BlockError>>),
+}
+
+impl std::fmt::Debug for AuditReplyChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Async(_) => f.write_str("AuditReplyChannel::Async"),
+            Self::Sync(_) => f.write_str("AuditReplyChannel::Sync"),
+        }
+    }
+}
+
+impl AuditReplyChannel {
+    fn send(self, result: Result<CorrelatedAuditRecord, L10BlockError>) {
+        match self {
+            Self::Async(tx) => {
+                let _ = tx.send(result);
+            }
+            Self::Sync(tx) => {
+                let _ = tx.send(result);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AuditWriteCommand {
+    stage: String,
+    correlation_id: String,
+    intent_digest: Vec<u8>,
+    error_code: String,
+    detail: String,
+    reply: AuditReplyChannel,
+}
+
+/// Ator dedicado de escrita em thread OS que reutiliza o descritor NDJSON e garante `sync_data`
+/// antes de confirmar cada registro encadeado ao chamador.
+struct AuditWriterActor {
+    instance_id: String,
+    region_id: String,
+    signing_key: SigningKey,
+    audit_path: PathBuf,
+    audit_state: AuditChainState,
+    open_file: Option<OpenAuditFile>,
+}
+
+impl AuditWriterActor {
+    fn ensure_open_file(&mut self) -> Result<&mut File, L10BlockError> {
+        let needs_reopen = match self.open_file.as_ref() {
+            Some(open) => match open.matches_path(&self.audit_path) {
+                Ok(true) => false,
+                Ok(false) => {
+                    self.open_file = None;
+                    true
+                }
+                Err(err) => {
+                    self.open_file = None;
+                    return Err(err);
+                }
+            },
+            None => true,
+        };
+        if needs_reopen {
+            self.open_file = Some(OpenAuditFile::open(&self.audit_path)?);
+        }
+        self.open_file
+            .as_mut()
+            .map(|open| &mut open.file)
+            .ok_or_else(|| L10BlockError::AuditSinkFailed("audit file handle unavailable".into()))
+    }
+
+    fn write_record(
+        &mut self,
+        stage: &str,
+        correlation_id: &str,
+        intent_digest: &[u8],
+        error_code: &str,
+        detail: &str,
+    ) -> Result<CorrelatedAuditRecord, L10BlockError> {
+        let next_clock = self.audit_state.logical_clock.saturating_add(1);
+        let payload_digest = blake3::hash(detail.as_bytes()).as_bytes().to_vec();
+
+        let mut record = CorrelatedAuditRecord {
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            instance_id: self.instance_id.clone(),
+            region_id: self.region_id.clone(),
+            correlation_id: correlation_id.to_string(),
+            logical_clock: next_clock,
+            source_component: "arkhe-jules-daemon".to_string(),
+            stage: stage.to_string(),
+            intent_digest: intent_digest.to_vec(),
+            error_code: error_code.to_string(),
+            payload_digest,
+            prev_hash: self.audit_state.prev_hash.clone(),
+            canonical_digest: Vec::new(),
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+            acal_attestation: None,
+        };
+        let digest = sign_correlated_audit_record(&mut record, &self.signing_key);
+
+        let line = json!({
+            "protocol_version": record.protocol_version,
+            "instance_id": record.instance_id,
+            "region_id": record.region_id,
+            "correlation_id": record.correlation_id,
+            "logical_clock": record.logical_clock,
+            "source_component": record.source_component,
+            "stage": record.stage,
+            "intent_digest_hex": hex::encode(&record.intent_digest),
+            "error_code": record.error_code,
+            "payload_digest_hex": hex::encode(&record.payload_digest),
+            "prev_hash_hex": hex::encode(&record.prev_hash),
+            "canonical_digest_hex": hex::encode(&record.canonical_digest),
+            "signer_public_key_hex": hex::encode(&record.signer_public_key),
+            "signature_hex": hex::encode(&record.signature),
+        });
+        let mut serialized = serde_json::to_string(&line)
+            .map_err(|e| L10BlockError::AuditSinkFailed(e.to_string()))?;
+        serialized.push('\n');
+
+        let audit_path_display = self.audit_path.display().to_string();
+        let file = self.ensure_open_file()?;
+        if let Err(e) = file.write_all(serialized.as_bytes()) {
+            self.open_file = None;
+            return Err(L10BlockError::AuditSinkFailed(format!(
+                "failed to write '{audit_path_display}': {e}"
+            )));
+        }
+        if let Err(e) = file.sync_data() {
+            self.open_file = None;
+            return Err(L10BlockError::AuditSinkFailed(format!(
+                "failed to fsync '{audit_path_display}': {e}"
+            )));
+        }
+
+        self.audit_state.logical_clock = next_clock;
+        self.audit_state.prev_hash = digest.to_vec();
+        Ok(record)
+    }
+
+    fn run(mut self, mut rx: mpsc::Receiver<AuditWriteCommand>) {
+        while let Some(cmd) = rx.blocking_recv() {
+            let AuditWriteCommand {
+                stage,
+                correlation_id,
+                intent_digest,
+                error_code,
+                detail,
+                reply,
+            } = cmd;
+            let result = self.write_record(
+                &stage,
+                &correlation_id,
+                &intent_digest,
+                &error_code,
+                &detail,
+            );
+            reply.send(result);
+        }
+    }
+}
+
 /// Guarda de quarentena L10 e trilha de auditoria correlacionada do `arkhe-jules-daemon`.
 #[derive(Debug)]
 pub struct L10QuarantineGuard {
@@ -46,13 +277,26 @@ pub struct L10QuarantineGuard {
     pub(crate) signing_key: SigningKey,
     pub(crate) trusted_quarantine_keys: Vec<VerifyingKey>,
     pub(crate) active_order: RwLock<Option<NetworkQuarantineOrder>>,
+    pub(crate) quarantine_persist_lock: AsyncMutex<()>,
     pub(crate) audit_path: PathBuf,
-    pub(crate) audit_state: Mutex<AuditChainState>,
+    audit_writer_tx: Option<mpsc::Sender<AuditWriteCommand>>,
+    audit_writer_handle: Mutex<Option<JoinHandle<()>>>,
     pub(crate) audit_sink_healthy: AtomicBool,
     pub(crate) audit_sink_failures: AtomicU64,
     pub(crate) last_audit_sink_error: Mutex<Option<String>>,
     pub(crate) fail_strict_audit_sink: bool,
     pub(crate) audit_queue_capacity: usize,
+}
+
+impl Drop for L10QuarantineGuard {
+    fn drop(&mut self) {
+        self.audit_writer_tx.take();
+        if let Ok(mut guard) = self.audit_writer_handle.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 impl L10QuarantineGuard {
@@ -103,16 +347,7 @@ impl L10QuarantineGuard {
                 })?;
             }
         }
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&audit_path)
-            .map_err(|e| {
-                format!(
-                    "FAIL_CLOSED: failed to open correlated audit log '{}': {e}",
-                    audit_path.display()
-                )
-            })?;
+        let initial_open_file = OpenAuditFile::open(&audit_path).map_err(|err| err.to_string())?;
 
         let existing = read_correlated_audit_log(&audit_path)?;
         let mut logical_clock = 0u64;
@@ -142,17 +377,33 @@ impl L10QuarantineGuard {
             }
         }
 
+        let (audit_writer_tx, audit_writer_rx) = mpsc::channel(audit_queue_capacity);
+        let actor = AuditWriterActor {
+            instance_id: instance_id.clone(),
+            region_id: region_id.clone(),
+            signing_key: signing_key.clone(),
+            audit_path: audit_path.clone(),
+            audit_state: AuditChainState {
+                logical_clock,
+                prev_hash,
+            },
+            open_file: Some(initial_open_file),
+        };
+        let audit_writer_handle = std::thread::Builder::new()
+            .name("l10-audit-writer".to_string())
+            .spawn(move || actor.run(audit_writer_rx))
+            .map_err(|e| format!("FAIL_CLOSED: failed to spawn L10 audit writer thread: {e}"))?;
+
         Ok(Self {
             instance_id,
             region_id,
             signing_key,
             trusted_quarantine_keys,
             active_order: RwLock::new(restored_order),
+            quarantine_persist_lock: AsyncMutex::new(()),
             audit_path,
-            audit_state: Mutex::new(AuditChainState {
-                logical_clock,
-                prev_hash,
-            }),
+            audit_writer_tx: Some(audit_writer_tx),
+            audit_writer_handle: Mutex::new(Some(audit_writer_handle)),
             audit_sink_healthy: AtomicBool::new(true),
             audit_sink_failures: AtomicU64::new(0),
             last_audit_sink_error: Mutex::new(None),
@@ -323,6 +574,81 @@ impl L10QuarantineGuard {
             .and_then(|guard| guard.clone())
     }
 
+    fn build_signed_quarantine_ack(&self, order_id: String) -> QuarantineAck {
+        let mut ack = QuarantineAck {
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            hub_id: self.instance_id.clone(),
+            region_id: self.region_id.clone(),
+            order_id,
+            quarantine_active: true,
+            acked_at_unix: Utc::now().timestamp(),
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+            ood_hold_state: OodHoldState::Quarantined as i32,
+        };
+        sign_quarantine_ack(&mut ack, &self.signing_key);
+        ack
+    }
+
+    fn handle_quarantine_rejection_audit_error(
+        &self,
+        order_id: &str,
+        stage: &str,
+        correlation_id: &str,
+        audit_err: &L10BlockError,
+    ) {
+        self.audit_sink_healthy.store(false, Ordering::SeqCst);
+        let failure_count = self
+            .audit_sink_failures
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        if let Ok(mut last_err) = self.last_audit_sink_error.lock() {
+            *last_err = Some(audit_err.to_string());
+        }
+        tracing::error!(
+            order_id = %order_id,
+            stage = %stage,
+            correlation_id = %correlation_id,
+            audit_path = %self.audit_path.display(),
+            audit_sink_failures = failure_count,
+            error = %audit_err,
+            "falha ao persistir registro de auditoria correlacionada L10 durante recusa em quarentena"
+        );
+    }
+
+    fn observe_audit_write_result(
+        &self,
+        stage: &str,
+        correlation_id: &str,
+        result: &Result<CorrelatedAuditRecord, L10BlockError>,
+    ) {
+        if let Err(ref err) = result {
+            self.audit_sink_healthy.store(false, Ordering::SeqCst);
+            tracing::error!(
+                stage,
+                correlation_id,
+                audit_path = %self.audit_path.display(),
+                error = %err,
+                "falha ao persistir registro correlacionado no sink NDJSON L10; marcando sink como degradado"
+            );
+        }
+    }
+
+    fn enqueue_audit_command(&self, cmd: AuditWriteCommand) -> Result<(), L10BlockError> {
+        let tx = self.audit_writer_tx.as_ref().ok_or_else(|| {
+            L10BlockError::AuditSinkFailed("audit writer actor channel closed".into())
+        })?;
+        tx.try_send(cmd).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => L10BlockError::AuditSinkFailed(format!(
+                "audit writer queue full (capacity={}): backpressure fail-closed",
+                self.audit_queue_capacity
+            )),
+            mpsc::error::TrySendError::Closed(_) => {
+                L10BlockError::AuditSinkFailed("audit writer actor channel closed".into())
+            }
+        })
+    }
+
     /// Valida e aplica uma `NetworkQuarantineOrder` assinada por uma chave confiável,
     /// registrando o evento na trilha durável e retornando um `QuarantineAck` assinado.
     pub fn apply_quarantine_order(
@@ -339,12 +665,12 @@ impl L10QuarantineGuard {
         let order_id = order.order_id.clone();
         let reason = order.reason.clone();
         let state_path = quarantine_state_path(&self.audit_path);
+        persist_quarantine_order_atomic(&state_path, &order)?;
         {
             let mut guard = self
                 .active_order
                 .write()
                 .map_err(|_| "FAIL_CLOSED: quarantine state lock poisoned".to_string())?;
-            persist_quarantine_order_atomic(&state_path, &order)?;
             *guard = Some(order);
         }
 
@@ -357,19 +683,7 @@ impl L10QuarantineGuard {
         )
         .map_err(|err| err.to_string())?;
 
-        let mut ack = QuarantineAck {
-            protocol_version: PROTOCOL_VERSION.to_string(),
-            hub_id: self.instance_id.clone(),
-            region_id: self.region_id.clone(),
-            order_id,
-            quarantine_active: true,
-            acked_at_unix: Utc::now().timestamp(),
-            signer_public_key: Vec::new(),
-            signature: Vec::new(),
-            ood_hold_state: OodHoldState::Quarantined as i32,
-        };
-        sign_quarantine_ack(&mut ack, &self.signing_key);
-        Ok(ack)
+        Ok(self.build_signed_quarantine_ack(order_id))
     }
 
     /// Versão assíncrona de [`Self::apply_quarantine_order`] que persiste a ordem de quarentena
@@ -379,7 +693,43 @@ impl L10QuarantineGuard {
         &self,
         order: NetworkQuarantineOrder,
     ) -> Result<QuarantineAck, String> {
-        self.apply_quarantine_order(order)
+        ensure_protocol_version(&order.protocol_version)
+            .map_err(|err| format!("FAIL_CLOSED: {err}"))?;
+
+        let (order_digest, _signer) =
+            verify_quarantine_order_any_trusted(&order, &self.trusted_quarantine_keys)
+                .map_err(|err| format!("FAIL_CLOSED: {err}"))?;
+
+        let order_id = order.order_id.clone();
+        let reason = order.reason.clone();
+        let state_path = quarantine_state_path(&self.audit_path);
+        {
+            let _persist_guard = self.quarantine_persist_lock.lock().await;
+            let order_for_disk = order.clone();
+            tokio::task::spawn_blocking(move || {
+                persist_quarantine_order_atomic(&state_path, &order_for_disk)
+            })
+            .await
+            .map_err(|err| format!("FAIL_CLOSED: quarantine persistence task failed: {err}"))??;
+
+            let mut guard = self
+                .active_order
+                .write()
+                .map_err(|_| "FAIL_CLOSED: quarantine state lock poisoned".to_string())?;
+            *guard = Some(order);
+        }
+
+        self.record_dispatch_audit_async(
+            "quarantine_applied",
+            &order_id,
+            &order_digest,
+            "NETWORK_QUARANTINED",
+            &reason,
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+
+        Ok(self.build_signed_quarantine_ack(order_id))
     }
 
     /// Verifica se novos despachos estão permitidos; falha fechado sob quarentena L10
@@ -390,14 +740,15 @@ impl L10QuarantineGuard {
         correlation_id: &str,
         intent_digest: &[u8],
     ) -> Result<(), L10BlockError> {
-        let guard = self
-            .active_order
-            .read()
-            .map_err(|_| L10BlockError::AuditSinkFailed("quarantine state lock poisoned".into()))?;
-        if let Some(order) = guard.as_ref() {
-            let order_id = order.order_id.clone();
-            let reason = order.reason.clone();
-            drop(guard);
+        let active = {
+            let guard = self.active_order.read().map_err(|_| {
+                L10BlockError::AuditSinkFailed("quarantine state lock poisoned".into())
+            })?;
+            guard
+                .as_ref()
+                .map(|order| (order.order_id.clone(), order.reason.clone()))
+        };
+        if let Some((order_id, reason)) = active {
             if let Err(audit_err) = self.record_dispatch_audit(
                 &format!("{stage}_rejected_quarantined"),
                 correlation_id,
@@ -405,22 +756,11 @@ impl L10QuarantineGuard {
                 "FAIL_CLOSED: NETWORK_QUARANTINED",
                 &format!("order_id={order_id} reason={reason}"),
             ) {
-                self.audit_sink_healthy.store(false, Ordering::SeqCst);
-                let failure_count = self
-                    .audit_sink_failures
-                    .fetch_add(1, Ordering::SeqCst)
-                    .saturating_add(1);
-                if let Ok(mut last_err) = self.last_audit_sink_error.lock() {
-                    *last_err = Some(audit_err.to_string());
-                }
-                tracing::error!(
-                    order_id = %order_id,
-                    stage = %stage,
-                    correlation_id = %correlation_id,
-                    audit_path = %self.audit_path.display(),
-                    audit_sink_failures = failure_count,
-                    error = %audit_err,
-                    "falha ao persistir registro de auditoria correlacionada L10 durante recusa em quarentena"
+                self.handle_quarantine_rejection_audit_error(
+                    &order_id,
+                    stage,
+                    correlation_id,
+                    &audit_err,
                 );
                 if self.fail_strict_audit_sink {
                     return Err(audit_err);
@@ -443,7 +783,38 @@ impl L10QuarantineGuard {
         correlation_id: &str,
         intent_digest: &[u8],
     ) -> Result<(), L10BlockError> {
-        self.check_dispatch_allowed(stage, correlation_id, intent_digest)
+        let active = {
+            let guard = self.active_order.read().map_err(|_| {
+                L10BlockError::AuditSinkFailed("quarantine state lock poisoned".into())
+            })?;
+            guard
+                .as_ref()
+                .map(|order| (order.order_id.clone(), order.reason.clone()))
+        };
+        if let Some((order_id, reason)) = active {
+            if let Err(audit_err) = self
+                .record_dispatch_audit_async(
+                    &format!("{stage}_rejected_quarantined"),
+                    correlation_id,
+                    intent_digest,
+                    "FAIL_CLOSED: NETWORK_QUARANTINED",
+                    &format!("order_id={order_id} reason={reason}"),
+                )
+                .await
+            {
+                self.handle_quarantine_rejection_audit_error(
+                    &order_id,
+                    stage,
+                    correlation_id,
+                    &audit_err,
+                );
+                if self.fail_strict_audit_sink {
+                    return Err(audit_err);
+                }
+            }
+            return Err(L10BlockError::NetworkQuarantined { order_id, reason });
+        }
+        Ok(())
     }
 
     /// Registra um evento correlacionado assinado e encadeado em NDJSON durável (`sync_data`).
@@ -455,23 +826,25 @@ impl L10QuarantineGuard {
         error_code: &str,
         detail: &str,
     ) -> Result<CorrelatedAuditRecord, L10BlockError> {
-        let result = self.record_dispatch_audit_inner(
-            stage,
-            correlation_id,
-            intent_digest,
-            error_code,
-            detail,
-        );
-        if let Err(ref err) = result {
-            self.audit_sink_healthy.store(false, Ordering::SeqCst);
-            tracing::error!(
-                stage,
-                correlation_id,
-                audit_path = %self.audit_path.display(),
-                error = %err,
-                "falha ao persistir registro correlacionado no sink NDJSON L10; marcando sink como degradado"
-            );
-        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let cmd = AuditWriteCommand {
+            stage: stage.to_string(),
+            correlation_id: correlation_id.to_string(),
+            intent_digest: intent_digest.to_vec(),
+            error_code: error_code.to_string(),
+            detail: detail.to_string(),
+            reply: AuditReplyChannel::Sync(reply_tx),
+        };
+        let result = match self.enqueue_audit_command(cmd) {
+            Ok(()) => match reply_rx.recv() {
+                Ok(res) => res,
+                Err(_) => Err(L10BlockError::AuditSinkFailed(
+                    "audit writer actor dropped reply channel".into(),
+                )),
+            },
+            Err(err) => Err(err),
+        };
+        self.observe_audit_write_result(stage, correlation_id, &result);
         result
     }
 
@@ -488,89 +861,26 @@ impl L10QuarantineGuard {
         error_code: &str,
         detail: &str,
     ) -> Result<CorrelatedAuditRecord, L10BlockError> {
-        self.record_dispatch_audit(stage, correlation_id, intent_digest, error_code, detail)
-    }
-
-    fn record_dispatch_audit_inner(
-        &self,
-        stage: &str,
-        correlation_id: &str,
-        intent_digest: &[u8],
-        error_code: &str,
-        detail: &str,
-    ) -> Result<CorrelatedAuditRecord, L10BlockError> {
-        let mut st = self
-            .audit_state
-            .lock()
-            .map_err(|_| L10BlockError::AuditSinkFailed("audit state lock poisoned".into()))?;
-        let next_clock = st.logical_clock.saturating_add(1);
-        let payload_digest = blake3::hash(detail.as_bytes()).as_bytes().to_vec();
-
-        let mut record = CorrelatedAuditRecord {
-            protocol_version: PROTOCOL_VERSION.to_string(),
-            instance_id: self.instance_id.clone(),
-            region_id: self.region_id.clone(),
-            correlation_id: correlation_id.to_string(),
-            logical_clock: next_clock,
-            source_component: "arkhe-jules-daemon".to_string(),
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let cmd = AuditWriteCommand {
             stage: stage.to_string(),
+            correlation_id: correlation_id.to_string(),
             intent_digest: intent_digest.to_vec(),
             error_code: error_code.to_string(),
-            payload_digest,
-            prev_hash: st.prev_hash.clone(),
-            canonical_digest: Vec::new(),
-            signer_public_key: Vec::new(),
-            signature: Vec::new(),
-            acal_attestation: None,
+            detail: detail.to_string(),
+            reply: AuditReplyChannel::Async(reply_tx),
         };
-        let digest = sign_correlated_audit_record(&mut record, &self.signing_key);
-
-        let line = json!({
-            "protocol_version": record.protocol_version,
-            "instance_id": record.instance_id,
-            "region_id": record.region_id,
-            "correlation_id": record.correlation_id,
-            "logical_clock": record.logical_clock,
-            "source_component": record.source_component,
-            "stage": record.stage,
-            "intent_digest_hex": hex::encode(&record.intent_digest),
-            "error_code": record.error_code,
-            "payload_digest_hex": hex::encode(&record.payload_digest),
-            "prev_hash_hex": hex::encode(&record.prev_hash),
-            "canonical_digest_hex": hex::encode(&record.canonical_digest),
-            "signer_public_key_hex": hex::encode(&record.signer_public_key),
-            "signature_hex": hex::encode(&record.signature),
-        });
-        let mut serialized = serde_json::to_string(&line)
-            .map_err(|e| L10BlockError::AuditSinkFailed(e.to_string()))?;
-        serialized.push('\n');
-
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.audit_path)
-            .map_err(|e| {
-                L10BlockError::AuditSinkFailed(format!(
-                    "failed to open '{}': {e}",
-                    self.audit_path.display()
-                ))
-            })?;
-        file.write_all(serialized.as_bytes()).map_err(|e| {
-            L10BlockError::AuditSinkFailed(format!(
-                "failed to write '{}': {e}",
-                self.audit_path.display()
-            ))
-        })?;
-        file.sync_data().map_err(|e| {
-            L10BlockError::AuditSinkFailed(format!(
-                "failed to fsync '{}': {e}",
-                self.audit_path.display()
-            ))
-        })?;
-
-        st.logical_clock = next_clock;
-        st.prev_hash = digest.to_vec();
-        Ok(record)
+        let result = match self.enqueue_audit_command(cmd) {
+            Ok(()) => match reply_rx.await {
+                Ok(res) => res,
+                Err(_) => Err(L10BlockError::AuditSinkFailed(
+                    "audit writer actor dropped reply channel".into(),
+                )),
+            },
+            Err(err) => Err(err),
+        };
+        self.observe_audit_write_result(stage, correlation_id, &result);
+        result
     }
 }
 
@@ -1290,6 +1600,152 @@ mod tests {
             "mensagem deve mencionar quarantine_applied, obtido: {err}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn async_methods_report_backpressure_and_closed_channel_fail_closed() {
+        let dir = unique_test_dir("async-backpressure");
+        let audit_path = dir.join("correlated_audit.ndjson");
+        let daemon_key = SigningKey::from_bytes(&[81u8; 32]);
+        let hub_key = SigningKey::from_bytes(&[82u8; 32]);
+
+        assert!(
+            L10QuarantineGuard::try_new_with_queue_capacity(
+                "jules-daemon-cap0".into(),
+                "us-east-1".into(),
+                daemon_key.clone(),
+                vec![hub_key.verifying_key()],
+                audit_path.clone(),
+                0,
+            )
+            .is_err(),
+            "capacidade zero deve falhar fechado"
+        );
+
+        let mut guard = L10QuarantineGuard::try_new_with_queue_capacity(
+            "jules-daemon-bp".into(),
+            "us-east-1".into(),
+            daemon_key.clone(),
+            vec![hub_key.verifying_key()],
+            audit_path.clone(),
+            1,
+        )
+        .unwrap();
+        assert_eq!(guard.audit_queue_capacity(), 1);
+
+        // Exercita apply_quarantine_order_async e check_dispatch_allowed_async no caminho saudável.
+        let order = signed_order(&hub_key, "q-async-bp-001", "fleet_coherence_breach");
+        let ack = guard
+            .apply_quarantine_order_async(order)
+            .await
+            .expect("apply_quarantine_order_async deve persistir e assinar ack");
+        verify_quarantine_ack(&ack, &daemon_key.verifying_key()).unwrap();
+        assert!(guard.is_quarantined());
+
+        // Encerra o ator original e substitui o canal por um canal limitado (cap=1) sem consumidor
+        // para exercitar backpressure determinístico (TrySendError::Full).
+        guard.audit_writer_tx.take();
+        if let Some(handle) = guard.audit_writer_handle.lock().unwrap().take() {
+            handle.join().unwrap();
+        }
+        let (stalled_tx, stalled_rx) = mpsc::channel(1);
+        let (dummy_reply_tx, _dummy_reply_rx) = oneshot::channel();
+        stalled_tx
+            .try_send(AuditWriteCommand {
+                stage: "occupy_slot".into(),
+                correlation_id: "slot-1".into(),
+                intent_digest: vec![0u8; 32],
+                error_code: String::new(),
+                detail: String::new(),
+                reply: AuditReplyChannel::Async(dummy_reply_tx),
+            })
+            .unwrap();
+        guard.audit_writer_tx = Some(stalled_tx);
+
+        let bp_err = guard
+            .record_dispatch_audit_async("run_session_admitted", "corr-bp", &[0xaa; 32], "", "bp")
+            .await
+            .expect_err("fila cheia deve retornar AuditSinkFailed por backpressure");
+        match bp_err {
+            L10BlockError::AuditSinkFailed(msg) => {
+                assert!(
+                    msg.contains("backpressure"),
+                    "mensagem deve indicar backpressure, obtido: {msg}"
+                );
+            }
+            other => panic!("esperado AuditSinkFailed sob backpressure, obtido: {other:?}"),
+        }
+        assert!(!guard.audit_sink_healthy());
+
+        // Fecha o receptor para exercitar erro explícito de canal fechado.
+        drop(stalled_rx);
+        let closed_err = guard
+            .record_dispatch_audit_async(
+                "run_session_admitted",
+                "corr-closed",
+                &[0xbb; 32],
+                "",
+                "closed",
+            )
+            .await
+            .expect_err("canal fechado deve retornar AuditSinkFailed");
+        match closed_err {
+            L10BlockError::AuditSinkFailed(msg) => {
+                assert!(
+                    msg.contains("closed"),
+                    "mensagem deve indicar canal fechado, obtido: {msg}"
+                );
+            }
+            other => panic!("esperado AuditSinkFailed com canal fechado, obtido: {other:?}"),
+        }
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn writer_actor_reopens_audit_file_after_rotation() {
+        let dir = unique_test_dir("writer-rotation");
+        let audit_path = dir.join("correlated_audit.ndjson");
+        let rotated_path = dir.join("correlated_audit.ndjson.1");
+        let daemon_key = SigningKey::from_bytes(&[83u8; 32]);
+        let hub_key = SigningKey::from_bytes(&[84u8; 32]);
+
+        let guard = L10QuarantineGuard::try_new(
+            "jules-daemon-rot".into(),
+            "us-east-1".into(),
+            daemon_key,
+            vec![hub_key.verifying_key()],
+            audit_path.clone(),
+        )
+        .unwrap();
+
+        let rec1 = guard
+            .record_dispatch_audit_async("pre_rotate", "corr-1", &[0x01; 32], "", "before")
+            .await
+            .unwrap();
+        assert_eq!(rec1.logical_clock, 1);
+
+        // Simula rotação externa do arquivo NDJSON; o ator deve reabrir o novo arquivo automaticamente.
+        std::fs::rename(&audit_path, &rotated_path).unwrap();
+
+        let rec2 = guard
+            .record_dispatch_audit_async("post_rotate", "corr-2", &[0x02; 32], "", "after")
+            .await
+            .unwrap();
+        assert_eq!(rec2.logical_clock, 2);
+        assert_eq!(rec2.prev_hash, rec1.canonical_digest);
+
+        let rotated_records = read_correlated_audit_log(&rotated_path).unwrap();
+        assert_eq!(rotated_records.len(), 1);
+        assert_eq!(rotated_records[0].stage, "pre_rotate");
+
+        let current_records = read_correlated_audit_log(&audit_path).unwrap();
+        assert_eq!(current_records.len(), 1);
+        assert_eq!(current_records[0].stage, "post_rotate");
+
+        drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -367,3 +367,216 @@ async fn daemon_blocks_dispatch_on_l10_quarantine_and_writes_audit() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l10_async_writer_actor_preserves_chain_and_avoids_worker_starvation_on_two_workers() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "arkhe-jules-l10-e2e-2workers-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let journal_path = tmp_dir.join("journal.db");
+    let audit_path = tmp_dir.join("daemon_correlated_audit.ndjson");
+
+    let root_key = SigningKey::from_bytes(&[11u8; 32]);
+    let approver_key = SigningKey::from_bytes(&[21u8; 32]);
+    let verifier_key = SigningKey::from_bytes(&[31u8; 32]);
+    let worker_key = SigningKey::from_bytes(&[41u8; 32]);
+    let safety_key = SigningKey::from_bytes(&[51u8; 32]);
+    let daemon_l10_key = SigningKey::from_bytes(&[63u8; 32]);
+    let hub_key = SigningKey::from_bytes(&[64u8; 32]);
+
+    let manifest = TrustRootManifest::sign_with_workload_id(
+        1,
+        Timestamp::from_secs(1_700_000_000),
+        vec![
+            TrustRootKeyEntry {
+                key_id: "approver-l10".into(),
+                role: SignerRole::Approver,
+                verifying_key_hex: hex::encode(approver_key.verifying_key().as_bytes()),
+                kms_key_version: None,
+            },
+            TrustRootKeyEntry {
+                key_id: "verifier-l10".into(),
+                role: SignerRole::Verifier,
+                verifying_key_hex: hex::encode(verifier_key.verifying_key().as_bytes()),
+                kms_key_version: None,
+            },
+            TrustRootKeyEntry {
+                key_id: "safety-plane-l10".into(),
+                role: SignerRole::SafetyPlane,
+                verifying_key_hex: hex::encode(safety_key.verifying_key().as_bytes()),
+                kms_key_version: None,
+            },
+            TrustRootKeyEntry {
+                key_id: JULES_MODULE_ID.into(),
+                role: SignerRole::Worker,
+                verifying_key_hex: hex::encode(worker_key.verifying_key().as_bytes()),
+                kms_key_version: Some(KMS_KEY_VERSION.into()),
+            },
+        ],
+        default_model_weights_hash(),
+        ContentHash::hash(b"l10-e2e-workload-v1"),
+        &root_key,
+    )
+    .unwrap();
+
+    let journal = Arc::new(AsyncSqliteJournal::open(&journal_path).unwrap());
+    let kms_signer = Arc::new(StubKmsSigner { key: worker_key });
+    let executor = Arc::new(CountingExecutor {
+        create_calls: AtomicUsize::new(0),
+    });
+    let safety_plane = Arc::new(StubSafetyPlane { key: safety_key });
+
+    let l10_guard = Arc::new(
+        L10QuarantineGuard::try_new(
+            "jules-daemon-2w".into(),
+            "us-east-1".into(),
+            daemon_l10_key.clone(),
+            vec![hub_key.verifying_key()],
+            audit_path.clone(),
+        )
+        .unwrap(),
+    );
+
+    let service = Arc::new(
+        DaemonService::try_new(
+            &manifest,
+            &root_key.verifying_key(),
+            ContentHash::hash(b"v1"),
+            journal,
+            kms_signer,
+            Arc::clone(&executor) as Arc<dyn SessionExecutor>,
+            Some(safety_plane),
+        )
+        .await
+        .unwrap()
+        .with_l10_quarantine(Arc::clone(&l10_guard)),
+    );
+
+    // Task leve concorrente que comprova ausência de starvation nas 2 worker threads do Tokio.
+    let heartbeat_ticks = Arc::new(AtomicUsize::new(0));
+    let heartbeat_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ticks_bg = Arc::clone(&heartbeat_ticks);
+    let stop_bg = Arc::clone(&heartbeat_stop);
+    let heartbeat_task = tokio::spawn(async move {
+        while !stop_bg.load(Ordering::Relaxed) {
+            ticks_bg.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    });
+
+    // Fase 1: 16 requisições concorrentes pré-quarentena + aplicação assíncrona de quarentena.
+    let mut pre_handles = Vec::new();
+    for i in 0..16usize {
+        let svc = Arc::clone(&service);
+        pre_handles.push(tokio::spawn(async move {
+            let resp = svc
+                .handle_run_session(RunSessionRequest {
+                    repo: "rafael-arkhe/quadratic-agi".into(),
+                    branch: "main".into(),
+                    prompt: format!("concurrent pre-quarantine {i}"),
+                    approvals: Vec::new(),
+                    idempotency_key: Some(format!("corr-2w-pre-{i}")),
+                })
+                .await;
+            if let DaemonResponse::Error { ref code, .. } = resp {
+                assert_ne!(code, "audit_sink_failed");
+            }
+        }));
+    }
+
+    let mut order = NetworkQuarantineOrder {
+        protocol_version: PROTOCOL_VERSION.into(),
+        order_id: "q-fleet-2w-001".into(),
+        issuer_hub_id: "hub-coord-a".into(),
+        region_id: "us-east-1".into(),
+        reason: "concurrent_2worker_quarantine".into(),
+        coherence_score_e6: 970_000,
+        threshold_e6: 850_000,
+        issued_at_unix: 1_700_000_200,
+        expires_at_unix: 1_700_003_800,
+        ..Default::default()
+    };
+    sign_quarantine_order(&mut order, &hub_key);
+    let ack = l10_guard
+        .apply_quarantine_order_async(order)
+        .await
+        .expect("apply_quarantine_order_async deve concluir sob carga concorrente");
+    verify_quarantine_ack(&ack, &daemon_l10_key.verifying_key()).unwrap();
+
+    for handle in pre_handles {
+        handle.await.unwrap();
+    }
+
+    // Fase 2: 16 recusas concorrentes pós-quarentena (run_session + promote).
+    let mut post_handles = Vec::new();
+    for i in 0..8usize {
+        let svc_run = Arc::clone(&service);
+        post_handles.push(tokio::spawn(async move {
+            let resp = svc_run
+                .handle_run_session(RunSessionRequest {
+                    repo: "rafael-arkhe/quadratic-agi".into(),
+                    branch: "main".into(),
+                    prompt: format!("concurrent blocked run {i}"),
+                    approvals: Vec::new(),
+                    idempotency_key: Some(format!("corr-2w-post-run-{i}")),
+                })
+                .await;
+            assert!(
+                matches!(resp, DaemonResponse::Error { ref code, .. } if code == "network_quarantined"),
+                "esperado network_quarantined, obtido {resp:?}"
+            );
+        }));
+
+        let svc_promote = Arc::clone(&service);
+        post_handles.push(tokio::spawn(async move {
+            let resp = svc_promote
+                .handle_promote(PromoteRequest {
+                    operation_id: hex::encode([i as u8; 32]),
+                    approvals: Vec::new(),
+                })
+                .await;
+            assert!(
+                matches!(resp, DaemonResponse::Error { ref code, .. } if code == "network_quarantined"),
+                "esperado network_quarantined em promote, obtido {resp:?}"
+            );
+        }));
+    }
+
+    for handle in post_handles {
+        handle.await.unwrap();
+    }
+
+    heartbeat_stop.store(true, Ordering::Relaxed);
+    heartbeat_task.await.unwrap();
+    assert!(
+        heartbeat_ticks.load(Ordering::Relaxed) >= 1,
+        "task leve concorrente deve progredir sem starvation em runtime Tokio de 2 workers"
+    );
+
+    drop(service);
+    drop(l10_guard);
+
+    // Todos os 33 eventos (16 pré + 1 quarantine_applied + 16 pós) devem manter cadeia BLAKE3 e assinaturas íntegras.
+    let records = read_correlated_audit_log(&audit_path).unwrap();
+    assert_eq!(
+        records.len(),
+        33,
+        "esperados 33 registros encadeados (16 pré + 1 quarentena + 16 pós)"
+    );
+    let mut expected_prev = vec![0u8; 32];
+    let mut prev_clock = 0u64;
+    for rec in &records {
+        assert_eq!(rec.prev_hash, expected_prev);
+        assert_eq!(rec.logical_clock, prev_clock + 1);
+        let digest = verify_correlated_audit_record(rec, &daemon_l10_key.verifying_key()).unwrap();
+        expected_prev = digest.to_vec();
+        prev_clock = rec.logical_clock;
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

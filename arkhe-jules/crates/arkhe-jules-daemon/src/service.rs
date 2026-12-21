@@ -2904,8 +2904,9 @@ impl DaemonService {
             let corr_id = req.idempotency_key.as_deref().unwrap_or(req.repo.as_str());
             let intent_digest =
                 blake3::hash(format!("{}:{}:{}", req.repo, req.branch, req.prompt).as_bytes());
-            if let Err(err) =
-                q.check_dispatch_allowed("run_session", corr_id, intent_digest.as_bytes())
+            if let Err(err) = q
+                .check_dispatch_allowed_async("run_session", corr_id, intent_digest.as_bytes())
+                .await
             {
                 self.metrics.record_l10_quarantine_block();
                 return DaemonResponse::Error {
@@ -2913,13 +2914,16 @@ impl DaemonService {
                     message: err.to_string(),
                 };
             }
-            if let Err(err) = q.record_dispatch_audit(
-                "run_session_admitted",
-                corr_id,
-                intent_digest.as_bytes(),
-                "",
-                &format!("repo={} branch={}", req.repo, req.branch),
-            ) {
+            if let Err(err) = q
+                .record_dispatch_audit_async(
+                    "run_session_admitted",
+                    corr_id,
+                    intent_digest.as_bytes(),
+                    "",
+                    &format!("repo={} branch={}", req.repo, req.branch),
+                )
+                .await
+            {
                 return DaemonResponse::Error {
                     code: "audit_sink_failed".into(),
                     message: err.to_string(),
@@ -4023,8 +4027,9 @@ impl DaemonService {
         let op_id = ContentHash(op_bytes);
 
         if let Some(q) = &self.l10_quarantine {
-            if let Err(err) =
-                q.check_dispatch_allowed("promote", req.operation_id.trim(), &op_bytes)
+            if let Err(err) = q
+                .check_dispatch_allowed_async("promote", req.operation_id.trim(), &op_bytes)
+                .await
             {
                 return DaemonResponse::Error {
                     code: "network_quarantined".into(),
