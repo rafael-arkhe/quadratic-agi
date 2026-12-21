@@ -12,6 +12,7 @@ nem `agi_core.copilot`, preservando o isolamento de TCB e a instalação `--no-d
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -126,6 +127,42 @@ def compute_canonical_state_digest(state_payload: Mapping[str, Any]) -> str:
     """Calcula o digest `SHA-256` determinístico do estado canônico para recibos Arkhe."""
     encoded = canonical_json_dumps(state_payload).encode("utf-8")
     return hashlib.sha256(LANGGRAPH_STATE_DIGEST_DOMAIN + encoded).hexdigest()
+
+
+def verify_canonical_state_digest(
+    state_payload: Mapping[str, Any],
+    expected_digest: str | None,
+) -> str:
+    """Verifica `expected_digest` contra o digest canônico do estado em modo estritamente fail-closed."""
+    if not isinstance(state_payload, Mapping):
+        raise LangGraphContractError(
+            "FAIL_CLOSED: state_payload deve ser um Mapping para verificação de digest."
+        )
+    normalized_expected = _validate_sha256_hex(expected_digest, "state_digest_sha256")
+    actual_digest = compute_canonical_state_digest(state_payload)
+    if not hmac.compare_digest(actual_digest, normalized_expected):
+        raise LangGraphContractError(
+            "FAIL_CLOSED: state_digest_sha256 divergente do estado carregado do checkpoint "
+            f"(esperado={normalized_expected}, calculado={actual_digest})."
+        )
+    return actual_digest
+
+
+def verify_thread_context_binding(
+    prior_context_hash: str | None,
+    requested_context_hash: str,
+) -> str:
+    """Garante imutabilidade de `context_hash` em uma thread já inicializada (fail-closed)."""
+    normalized_requested = _validate_sha256_hex(requested_context_hash, "context_hash")
+    if prior_context_hash is None:
+        return normalized_requested
+    normalized_prior = _validate_sha256_hex(prior_context_hash, "prior_context_hash")
+    if not hmac.compare_digest(normalized_prior, normalized_requested):
+        raise LangGraphContractError(
+            "FAIL_CLOSED: context_hash drift detectado na thread "
+            f"(anterior={normalized_prior}, solicitado={normalized_requested})."
+        )
+    return normalized_requested
 
 
 @dataclass(frozen=True)
@@ -436,4 +473,6 @@ __all__ = [
     "MultimodalAttachment",
     "canonical_json_dumps",
     "compute_canonical_state_digest",
+    "verify_canonical_state_digest",
+    "verify_thread_context_binding",
 ]

@@ -28,6 +28,8 @@ from agi_core.langgraph_contract import (
     MultimodalAttachment,
     canonical_json_dumps,
     compute_canonical_state_digest,
+    verify_canonical_state_digest,
+    verify_thread_context_binding,
 )
 
 try:
@@ -60,6 +62,60 @@ class _ArkheGraphState(TypedDict):
 def _digest_domain_payload(domain: bytes, payload: Mapping[str, Any]) -> str:
     encoded = canonical_json_dumps(payload).encode("utf-8")
     return hashlib.sha256(domain + encoded).hexdigest()
+
+
+_REQUIRED_SEALED_STATE_FIELDS: tuple[str, ...] = (
+    "context_hash",
+    "output_payload",
+    "status",
+    "step_records",
+    "thread_id",
+    "turn_count",
+)
+
+
+def _build_canonical_state_projection(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Constrói a projeção canônica selada usada tanto na selagem quanto na verificação fail-closed."""
+    for field in _REQUIRED_SEALED_STATE_FIELDS:
+        if field not in state:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: campo obrigatório {field!r} ausente no estado do checkpoint."
+            )
+    raw_multimodal_items = state.get("multimodal_items", [])
+    if isinstance(raw_multimodal_items, (str, bytes)) or not isinstance(
+        raw_multimodal_items, Sequence
+    ):
+        raise LangGraphContractError(
+            "FAIL_CLOSED: campo 'multimodal_items' inválido no estado do checkpoint."
+        )
+    attachment_digests: list[str] = []
+    for item in raw_multimodal_items:
+        if not isinstance(item, Mapping) or "attachment_digest" not in item:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: item corrompido em 'multimodal_items' no estado do checkpoint."
+            )
+        attachment_digests.append(str(item["attachment_digest"]))
+    return {
+        "attachment_digests": attachment_digests,
+        "context_hash": state["context_hash"],
+        "output_payload": state["output_payload"],
+        "schema_version": LANGGRAPH_CONTRACT_SCHEMA_VERSION,
+        "status": state["status"],
+        "steps_executed": state["step_records"],
+        "thread_id": state["thread_id"],
+        "turn_count": state["turn_count"],
+    }
+
+
+def _verify_checkpoint_snapshot(values: Mapping[str, Any]) -> str:
+    """Valida a integridade criptográfica do snapshot carregado do checkpointer (fail-closed)."""
+    canonical_projection = _build_canonical_state_projection(values)
+    raw_digest = values.get("state_digest_sha256")
+    if raw_digest is not None and not isinstance(raw_digest, str):
+        raise LangGraphContractError(
+            "FAIL_CLOSED: campo state_digest_sha256 deve ser digest hexadecimal de 64 caracteres."
+        )
+    return verify_canonical_state_digest(canonical_projection, raw_digest)
 
 
 class MultimodalInputBridge:
@@ -278,19 +334,7 @@ class LangGraphRunner:
         }
 
     def _node_seal_state_digest(self, state: _ArkheGraphState) -> dict[str, Any]:
-        attachment_digests = [
-            str(item["attachment_digest"]) for item in state.get("multimodal_items", [])
-        ]
-        canonical_projection = {
-            "attachment_digests": attachment_digests,
-            "context_hash": state["context_hash"],
-            "output_payload": state["output_payload"],
-            "schema_version": LANGGRAPH_CONTRACT_SCHEMA_VERSION,
-            "status": state["status"],
-            "steps_executed": state["step_records"],
-            "thread_id": state["thread_id"],
-            "turn_count": state["turn_count"],
-        }
+        canonical_projection = _build_canonical_state_projection(state)
         digest = compute_canonical_state_digest(canonical_projection)
         return {"state_digest_sha256": digest}
 
@@ -311,6 +355,8 @@ class LangGraphRunner:
     def _get_snapshot_values(self, config: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
         snapshot = self._compiled.get_state(config)
         values = dict(snapshot.values) if snapshot and isinstance(snapshot.values, Mapping) else {}
+        if values:
+            _verify_checkpoint_snapshot(values)
         ckpt_id: str | None = None
         if snapshot and isinstance(snapshot.config, Mapping):
             configurable = snapshot.config.get("configurable", {})
@@ -387,6 +433,13 @@ class LangGraphRunner:
         lookup_config = self._build_config(request.thread_id, checkpoint_id=request.checkpoint_id)
         prior_values, prior_ckpt_id = self._get_snapshot_values(lookup_config)
         has_prior = bool(prior_values) and prior_ckpt_id is not None
+        if prior_values:
+            raw_prior_context_hash = prior_values.get("context_hash")
+            if not isinstance(raw_prior_context_hash, str):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: context_hash ausente ou inválido no checkpoint anterior da thread."
+                )
+            verify_thread_context_binding(raw_prior_context_hash, request.context_hash)
         return self._run_turn(
             thread_id=request.thread_id,
             context_hash=request.context_hash,
