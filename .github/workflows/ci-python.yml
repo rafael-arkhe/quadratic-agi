@@ -103,7 +103,7 @@ jobs:
             tests: tools/agievm_verifier/tests/
           - name: agi-core-copilot
             package: packages/agi-core
-            tests: tests/unit/test_copilot_unit.py
+            tests: tests/unit/test_copilot_unit.py tests/unit/test_stateful_graph_consumer.py
           - name: agi-n1-stages
             package: packages/agi-n1-stages
             tests: tests/test_agi_n1_stages_and_m6.py tests/test_agi_n1_governance_compliance.py
