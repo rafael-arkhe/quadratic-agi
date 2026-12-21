@@ -162,7 +162,7 @@ class JunoRelayerConfig:
             raise ValueError("retry_backoff_seconds deve ser >= 0.")
         if isinstance(self.timeout_seconds, bool) or self.timeout_seconds <= 0:
             raise ValueError("timeout_seconds deve ser > 0.")
-        if isinstance(self.fallback_nodes, str):
+        if isinstance(self.fallback_nodes, (str, bytes)):
             raise ValueError("fallback_nodes deve ser uma sequência de strings de URL.")
         primary_node = self.node.strip()
         normalized_fallbacks: list[str] = []

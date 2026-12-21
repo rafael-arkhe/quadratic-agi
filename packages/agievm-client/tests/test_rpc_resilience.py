@@ -224,6 +224,30 @@ def test_failover_recovers_on_transient_503_and_does_not_retry_rejected_reason()
         assert sleeps == []
 
 
+def test_default_timeout_matches_connector_blueprint_sla() -> None:
+    """Garante que o timeout padrão de `RpcResiliencePolicy` e CLI cumpre o SLA `agievm` (5.0s)."""
+    policy = RpcResiliencePolicy()
+    assert policy.timeout_seconds == 5.0
+    assert policy.max_retries == 3
+
+    w3 = policy.build_web3("http://127.0.0.1:8545")
+    request_kwargs = getattr(w3.provider, "_request_kwargs", {})
+    assert request_kwargs.get("timeout") == 5.0
+
+    parser = client_cli._build_eval_parser(prog="agievm evaluate", command_name="evaluate")
+    parsed = parser.parse_args(
+        [
+            "--proposal-hash",
+            "0x" + PROPOSAL_OK.hex(),
+            "--model-id",
+            "0x" + MODEL_ID.hex(),
+            "--signer-key",
+            "0x" + SIGNER_KEY.hex(),
+        ]
+    )
+    assert parsed.timeout == 5.0
+
+
 def test_rpc_resilience_policy_validation_and_exponential_backoff() -> None:
     """Valida defaults, invariantes fail-closed e backoff exponencial em HTTP 429/503."""
     default_policy = RpcResiliencePolicy()
@@ -338,26 +362,3 @@ def test_cli_uses_unified_rpc_resilience_policy_for_failover(
         assert rc_invalid == 2
         err_payload = json.loads(captured_err.err)
         assert err_payload["error_code"] == "CLI_USAGE_ERROR"
-
-
-def test_default_timeout_matches_connector_blueprint_sla() -> None:
-    """Falha se `RpcResiliencePolicy().timeout_seconds` divergir do SLA canônico `5.0s`."""
-    policy = RpcResiliencePolicy()
-    assert policy.timeout_seconds == 5.0
-
-    w3 = policy.build_web3("http://127.0.0.1:8545")
-    request_kwargs = getattr(w3.provider, "_request_kwargs", {})
-    assert request_kwargs.get("timeout") == 5.0
-
-    parser = client_cli._build_eval_parser(prog="agievm evaluate", command_name="evaluate")
-    parsed = parser.parse_args(
-        [
-            "--proposal-hash",
-            "0x" + PROPOSAL_OK.hex(),
-            "--model-id",
-            "0x" + MODEL_ID.hex(),
-            "--signer-key",
-            "0x" + SIGNER_KEY.hex(),
-        ]
-    )
-    assert parsed.timeout == 5.0

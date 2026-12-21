@@ -419,7 +419,7 @@ def test_malformed_sig_and_rpc_error_and_direct_wallet_limit() -> None:
 
 
 def test_juno_relayer_failover_rotates_fallback_nodes_and_enforces_10s_default_timeout() -> None:
-    """Valida SLA `10.0s`, rotação de `fallback_nodes` em falhas transitórias e fail-closed em `REJECTED_*`."""
+    """Valida SLA `juno` (10.0s), rotação multi-endpoint em `fallback_nodes` e fail-closed em `REJECTED_*`."""
     assert DEFAULT_TIMEOUT_SECONDS == 10.0
 
     default_cfg = JunoRelayerConfig(
@@ -433,7 +433,7 @@ def test_juno_relayer_failover_rotates_fallback_nodes_and_enforces_10s_default_t
         JunoRelayerConfig(
             contract_address="juno1contract",
             from_key="arkhe-relayer",
-            fallback_nodes="https://rpc2.uni.junonetwork.io:443",  # type: ignore[arg-type]
+            fallback_nodes="https://rpc-invalid.junonetwork.io:443",  # type: ignore[arg-type]
         )
 
     primary_node = "https://rpc-primary.uni.junonetwork.io:443"
@@ -444,7 +444,7 @@ def test_juno_relayer_failover_rotates_fallback_nodes_and_enforces_10s_default_t
         contract_address="juno1contract",
         from_key="arkhe-relayer",
         node=primary_node,
-        fallback_nodes=(f" {fallback_1} ", primary_node, fallback_1, fallback_2, ""),
+        fallback_nodes=(f" {fallback_1} ", primary_node, fallback_1, fallback_2, "  "),
         max_retries=3,
         retry_backoff_seconds=0.25,
     )
@@ -456,28 +456,29 @@ def test_juno_relayer_failover_rotates_fallback_nodes_and_enforces_10s_default_t
     observed_timeouts: list[float] = []
     sleeps: list[float] = []
 
-    def failover_runner(cmd: list[str], timeout_seconds: float) -> subprocess.CompletedProcess[str]:
-        node_idx = cmd.index("--node") + 1
-        node = cmd[node_idx]
-        observed_nodes.append(node)
+    def failover_runner(
+        cmd: list[str] | tuple[str, ...], timeout_seconds: float
+    ) -> subprocess.CompletedProcess[str]:
+        node_value = cmd[cmd.index("--node") + 1]
+        observed_nodes.append(node_value)
         observed_timeouts.append(timeout_seconds)
-        if node == primary_node:
-            raise ConnectionError("connection refused: primary rpc down")
-        if node == fallback_1:
+        if node_value == primary_node:
+            raise TimeoutError("503 upstream rpc timeout on primary")
+        if node_value == fallback_1:
             return subprocess.CompletedProcess(
-                args=cmd,
+                args=list(cmd),
                 returncode=1,
                 stdout="",
-                stderr="503 Service Unavailable: upstream timeout",
+                stderr="EOF: temporary rpc disconnect on fallback-1",
             )
         return subprocess.CompletedProcess(
-            args=cmd,
+            args=list(cmd),
             returncode=0,
-            stdout=json.dumps({"code": 0, "txhash": "JUNO_FAILOVER_TX_01"}),
+            stdout=json.dumps({"code": 0, "txhash": "JUNO_FAILOVER_TX_OK"}),
             stderr="",
         )
 
-    relayer = JunoAnchorRelayer(cfg, runner=failover_runner, sleep_fn=sleeps.append)  # type: ignore[arg-type]
+    relayer = JunoAnchorRelayer(cfg, runner=failover_runner, sleep_fn=sleeps.append)
     sig_b64 = base64.b64encode(b"\x22" * 64).decode("ascii")
     ok = relayer.anchor_receipt(
         source_chain="arbitrum",
@@ -487,53 +488,58 @@ def test_juno_relayer_failover_rotates_fallback_nodes_and_enforces_10s_default_t
         signature=sig_b64,
     )
     assert ok is True
-    assert relayer.last_tx_hash == "JUNO_FAILOVER_TX_01"
+    assert relayer.last_tx_hash == "JUNO_FAILOVER_TX_OK"
     assert relayer.last_node_used == fallback_2
     assert observed_nodes == [primary_node, fallback_1, fallback_2]
     assert observed_timeouts == [10.0, 10.0, 10.0]
     assert sleeps == [0.25, 0.5]
 
-    # Chamada subsequente mantém o endpoint saudável ativo (sticky failover).
+    # Chamada subsequente permanece no endpoint saudável recém-promovido (`fallback_2`).
     observed_nodes.clear()
     sleeps.clear()
-    ok_second = relayer.anchor_receipt(
+    ok_sticky = relayer.anchor_receipt(
         source_chain="arbitrum",
         receipt_hash="0x" + "cc" * 32,
         timestamp=1_765_000_201,
         emitter_address="02" + "bb" * 32,
         signature=sig_b64,
     )
-    assert ok_second is True
+    assert ok_sticky is True
     assert observed_nodes == [fallback_2]
     assert sleeps == []
 
-    # Rejeição determinística REJECTED_* nunca rotaciona para fallback_nodes nem faz retry.
-    rejected_nodes: list[str] = []
-    rejected_sleeps: list[float] = []
+    # Rejeição determinística `REJECTED_*` nunca dispara retry nem rotação para `fallback_nodes`.
+    for rejected_code in (REJECTED_INVALID_SIGNATURE, "REJECTED_INDETERMINATE"):
+        rejected_nodes: list[str] = []
+        rejected_sleeps: list[float] = []
 
-    def rejected_runner(cmd: list[str], timeout_seconds: float) -> subprocess.CompletedProcess[str]:
-        _ = timeout_seconds
-        rejected_nodes.append(cmd[cmd.index("--node") + 1])
-        return subprocess.CompletedProcess(
-            args=cmd,
-            returncode=1,
-            stdout="",
-            stderr=f"execute wasm failed: {REJECTED_INVALID_SIGNATURE}",
+        def rejected_runner(
+            cmd: list[str] | tuple[str, ...],
+            timeout_seconds: float,
+            *,
+            code: str = rejected_code,
+            nodes: list[str] = rejected_nodes,
+        ) -> subprocess.CompletedProcess[str]:
+            _ = timeout_seconds
+            nodes.append(cmd[cmd.index("--node") + 1])
+            return subprocess.CompletedProcess(
+                args=list(cmd),
+                returncode=1,
+                stdout="",
+                stderr=f"execute wasm failed: {code}",
+            )
+
+        relayer_fail_closed = JunoAnchorRelayer(
+            cfg, runner=rejected_runner, sleep_fn=rejected_sleeps.append
         )
-
-    fail_closed_relayer = JunoAnchorRelayer(
-        cfg,
-        runner=rejected_runner,  # type: ignore[arg-type]
-        sleep_fn=rejected_sleeps.append,
-    )
-    ok_rejected = fail_closed_relayer.anchor_receipt(
-        source_chain="arbitrum",
-        receipt_hash="0x" + "dd" * 32,
-        timestamp=1_765_000_202,
-        emitter_address="02" + "bb" * 32,
-        signature=sig_b64,
-    )
-    assert ok_rejected is False
-    assert fail_closed_relayer.last_rejection_code == REJECTED_INVALID_SIGNATURE
-    assert rejected_nodes == [primary_node]
-    assert rejected_sleeps == []
+        ok_rejected = relayer_fail_closed.anchor_receipt(
+            source_chain="arbitrum",
+            receipt_hash="0x" + "dd" * 32,
+            timestamp=1_765_000_202,
+            emitter_address="02" + "bb" * 32,
+            signature=sig_b64,
+        )
+        assert ok_rejected is False
+        assert relayer_fail_closed.last_rejection_code == rejected_code
+        assert rejected_nodes == [primary_node]
+        assert rejected_sleeps == []

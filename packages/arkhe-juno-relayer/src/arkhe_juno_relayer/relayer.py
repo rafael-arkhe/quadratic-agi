@@ -694,11 +694,12 @@ class JunoAnchorRelayer:
         self._runner = runner or default_command_runner
         self._sleep = sleep_fn
         self._logger = logger or LOGGER
+        self._nodes: tuple[str, ...] = config.endpoints
+        self._active_node_index: int = 0
         self.last_rejection_code: str | None = None
         self.last_error_detail: str = ""
         self.last_tx_hash: str | None = None
         self.last_node_used: str | None = None
-        self._active_node_index: int = 0
 
     def submit_receipt(self, payload: AnchorReceiptPayload) -> bool:
         """Submete `AnchorReceiptPayload` ao `ReceiptAnchor` na Juno em modo fail-closed."""
@@ -769,7 +770,7 @@ class JunoAnchorRelayer:
         *,
         action_desc: str,
     ) -> bool:
-        """Executa uma `ExecuteMsg` via `junod` em modo fail-closed com failover em `fallback_nodes`."""
+        """Executa uma `ExecuteMsg` via `junod` com rotação de `fallback_nodes` e fail-closed em `REJECTED_*`."""
         endpoints = self.config.endpoints
         num_endpoints = len(endpoints)
         total_attempts = 1 + self.config.max_retries

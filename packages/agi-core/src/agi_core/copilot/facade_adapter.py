@@ -8,6 +8,7 @@ de remoção programado e gate de encerramento em CI.
 
 from __future__ import annotations
 
+import hashlib
 import warnings
 from dataclasses import dataclass
 from datetime import date
@@ -22,10 +23,13 @@ from agi_core.copilot.schemas import (
     REASON_REJECTED_UNAUTHORIZED_SIGNER,
     REASON_REJECTED_UNSUPPORTED_SIGNATURE_SCHEME,
     ZERO_ADDRESS,
+    ZERO_BYTES32,
+    HumanDecision,
     N1Proposal,
     OnChainReceipt,
     SafetyDecision,
     decode_reason_label,
+    normalize_address,
 )
 from agi_core.receipt_kernel import (
     abi_encode_string,
@@ -436,6 +440,54 @@ def facade_decision_to_onchain_receipt(
     )
 
 
+def derive_proposal_idempotency_key(
+    proposal: N1Proposal,
+    *,
+    gate_address: str,
+    explicit_key: str | None = None,
+) -> str:
+    """Deriva ou valida a `idempotency_key` determinística do acoplamento proposta <-> facade."""
+    if explicit_key is not None:
+        cleaned = explicit_key.strip()
+        if not cleaned:
+            raise ValueError("idempotency_key explícita não pode ser vazia")
+        return cleaned
+
+    norm_gate = normalize_address(gate_address, "gate_address")
+    material = "|".join(
+        (
+            "arkhe.copilot.proposal-effect.v1",
+            norm_gate,
+            proposal.proposal_id,
+            proposal.proposal_hash,
+            proposal.context_hash,
+            str(proposal.nonce),
+        )
+    )
+    return "idem-" + hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def validate_human_decision_binding(
+    receipt: OnChainReceipt,
+    human_decision: HumanDecision,
+) -> None:
+    """Valida em modo fail-closed o vínculo criptográfico entre `OnChainReceipt` e `HumanDecision`."""
+    if not receipt.approved or receipt.decision_code != REASON_APPROVED:
+        raise ValueError("FAIL_CLOSED: HumanDecision não pode ser vinculada a recibo não aprovado")
+    if receipt.receipt_hash == ZERO_BYTES32:
+        raise ValueError("FAIL_CLOSED: HumanDecision exige receipt_hash selado não nulo")
+    if human_decision.proposal_id != receipt.proposal_id:
+        raise ValueError(
+            "FAIL_CLOSED: HumanDecision órfã detectada "
+            f"(proposal_id={human_decision.proposal_id!r} != {receipt.proposal_id!r})"
+        )
+    if human_decision.receipt_hash != receipt.receipt_hash:
+        raise ValueError(
+            "FAIL_CLOSED: HumanDecision órfã detectada "
+            f"(receipt_hash={human_decision.receipt_hash!r} != {receipt.receipt_hash!r})"
+        )
+
+
 def check_adapter_sunset_gate(
     repo_root: Path | None = None,
     *,
@@ -485,11 +537,13 @@ __all__ = [
     "ADAPTER_REMOVAL_DEADLINE",
     "LEGACY_CONSUMERS",
     "FacadeComplianceContext",
+    "derive_proposal_idempotency_key",
     "translate_n1_proposal_to_facade",
     "encode_facade_compute_signing_digest_calldata",
     "encode_facade_evaluate_proposal_calldata",
     "encode_facade_evaluate_with_compliance_calldata",
     "decode_facade_decision",
     "facade_decision_to_onchain_receipt",
+    "validate_human_decision_binding",
     "check_adapter_sunset_gate",
 ]

@@ -45,7 +45,7 @@ A assinatura da interface `IChatModel` preserva integralmente o whitepaper ChatE
 
 ## Resiliência RPC (`RpcResiliencePolicy`)
 
-O `agievm-client` centraliza timeout, backoff exponencial e failover multi-RPC na política imutável `RpcResiliencePolicy(timeout_seconds=5.0, max_retries=3, backoff_seconds=1.0, fallback_rpc_urls=())`, utilizada tanto pelo SDK (`ActionGateClient`, `SafetyPlaneClient`, `ChatModelClient`, `SeamS6Client`, `SeamS7Client`) quanto pela CLI (`agievm evaluate` e `agievm evaluate-safety`):
+O `agievm-client` centraliza timeout, backoff exponencial e failover multi-RPC na política imutável `RpcResiliencePolicy(timeout_seconds=5.0, max_retries=3, backoff_seconds=1.0, fallback_rpc_urls=())`, alinhada ao SLA canônico (`timeout_ms = 5000`) de `arkhe-chain/docs/architecture/connectors-blueprints.json`, utilizada tanto pelo SDK (`ActionGateClient`, `SafetyPlaneClient`, `ChatModelClient`, `SeamS6Client`, `SeamS7Client`) quanto pela CLI (`agievm evaluate` e `agievm evaluate-safety`):
 
 - **Falhas transitórias com retry + failover**: apenas `ConnectionError`, `TimeoutError` e respostas HTTP `429` ou `5xx` (como `503 Service Unavailable`) acionam retry com backoff exponencial (`backoff_seconds * 2**tentativa`) e alternância para os endpoints de `fallback_rpc_urls`.
 - **Fail-closed estrito em `REJECTED_*`**: rejeições determinísticas do protocolo (`REJECTED_*`, `SAFETY_VETO`, `WARDEN_HOLD`, `G_FAIL`) e reversões de contrato (`AgievmContractError`) **nunca** sofrem retry, preservando a semântica fail-closed.
@@ -82,11 +82,11 @@ O `agievm-client` centraliza timeout, backoff exponencial e failover multi-RPC n
 
 | Dimensão | Alvo / Contrato Canônico | Comportamento Fail-Closed |
 | --- | --- | --- |
-| **Latência de confirmação (Arbitrum / AGIEVM)** | `eth_call` / `SafetyPlane.evaluateAction` com timeout padrão `5.0s` (`RpcResiliencePolicy.timeout_seconds`); confirmação L2 Arbitrum típica `< 2s` | Timeout/5xx esgotados retornam `REJECTED_INDETERMINATE` (ou `AgievmRpcError`, código de saída `4`) |
-| **Latência de confirmação (Juno / `ReceiptAnchor`)** | Finalidade Tendermint/CometBFT `~6s` por bloco; timeout de transporte `10.0s` (`DEFAULT_TIMEOUT_SECONDS`) | Falha transitória após broadcast marca `RECONCILIATION_REQUIRED` para checagem via `QueryMsg::GetReceipt` |
+| **Latência de confirmação (Arbitrum / AGIEVM)** | `eth_call` / `SafetyPlane.evaluateAction` com timeout padrão `5.0s` (`RpcResiliencePolicy.timeout_seconds`, alinhado a `connectors-blueprints.json`: `timeout_ms = 5000`, `p95 = 80ms`, `p99 = 100ms`); confirmação L2 Arbitrum típica `< 2s` | Timeout/5xx esgotados retornam `REJECTED_INDETERMINATE` (ou `AgievmRpcError`, código de saída `4`) |
+| **Latência de confirmação (Juno / `ReceiptAnchor`)** | Finalidade Tendermint/CometBFT `~6s` por bloco; timeout de transporte `10.0s` (`DEFAULT_TIMEOUT_SECONDS`, alinhado a `connectors-blueprints.json`: `timeout_ms = 10000`, `p95 = 1500ms`, `p99 = 3000ms`) | Falha transitória após broadcast marca `RECONCILIATION_REQUIRED` para checagem via `QueryMsg::GetReceipt` |
 | **RPO / RTO do ledger SQLite WAL** | **RPO = `0`** transições confirmadas perdidas (`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000`); **RTO = imediato** na inicialização do processo | Em crash entre `PREPARED`/`BROADCASTED` e confirmação, o reinício promove pendentes para `RECONCILIATION_REQUIRED` antes de qualquer novo envio |
 | **Orçamento de retries (`agievm-client`)** | `max_retries = 3`, `backoff_seconds = 1.0` (backoff exponencial `1s -> 2s -> 4s`, total `7s` de espera) + rotação sobre `fallback_rpc_urls` | **0 retries** para qualquer rejeição `REJECTED_*`, `SAFETY_VETO`, `WARDEN_HOLD`, `G_FAIL` ou reversão de contrato |
-| **Orçamento de retries (`arkhe-juno-relayer`)** | `DEFAULT_MAX_RETRIES = 3`, `DEFAULT_RETRY_BACKOFF_SECONDS = 1.0`, `DEFAULT_TIMEOUT_SECONDS = 10.0` + rotação sobre `fallback_nodes` | **0 retries** para rejeições terminais (`REJECTED_DUPLICATE_RECEIPT`, `REJECTED_AXELAR_NOT_CONFIGURED`, `REJECTED_HIGH_S_SIGNATURE`, etc.) |
+| **Orçamento de retries (`arkhe-juno-relayer`)** | `DEFAULT_MAX_RETRIES = 3`, `DEFAULT_RETRY_BACKOFF_SECONDS = 1.0`, `DEFAULT_TIMEOUT_SECONDS = 10.0` + rotação automática sobre `fallback_nodes` em falhas transitórias | **0 retries** para rejeições terminais (`REJECTED_DUPLICATE_RECEIPT`, `REJECTED_AXELAR_NOT_CONFIGURED`, `REJECTED_HIGH_S_SIGNATURE`, etc.) |
 
 ### Critério Explícito de Fallback: `x/feepay` vs `Axelar GMP`
 

@@ -1,0 +1,560 @@
+"""Contrato e protocolo do Effect Ledger idempotente no acoplamento proposta -> HumanDecision.
+
+Reutiliza diretamente o schema canônico cross-language v1 (`arkhe.effect-ledger.v1`)
+estabelecido em `agi_core.receipt_kernel`, evitando duplicação de enums ou máquinas
+de estado paralelas.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Protocol, runtime_checkable
+
+from agi_core.copilot.schemas import ZERO_BYTES32, HumanDecision, OnChainReceipt
+from agi_core.receipt_kernel import (
+    EFFECT_LEDGER_SCHEMA_VERSION,
+    EffectLedgerError,
+    EffectLedgerState,
+    EffectLedgerTransitionRecord,
+    parse_effect_ledger_transition_json,
+    parse_effect_state,
+    serialize_effect_ledger_transition_json,
+    validate_effect_transition,
+)
+
+COPILOT_IDEMPOTENCY_DOMAIN: bytes = b"ARKHE:COPILOT:EFFECT_LEDGER:IDEMPOTENCY:v1\x00"
+
+
+def derive_operation_id(idempotency_key: str) -> str:
+    """Deriva o `operation_id` canônico (64 hex minúsculos) a partir da `idempotency_key`."""
+    if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+        raise EffectLedgerError(
+            "FAIL_CLOSED: idempotency_key deve ser string não vazia para o Effect Ledger"
+        )
+    normalized = idempotency_key.strip()
+    return hashlib.sha256(COPILOT_IDEMPOTENCY_DOMAIN + normalized.encode("utf-8")).hexdigest()
+
+
+class EffectReservationStatus(StrEnum):
+    """Resultado determinístico da tentativa de reserva por `idempotency_key`."""
+
+    RESERVED = "RESERVED"
+    REPLAY_COMMITTED = "REPLAY_COMMITTED"
+    REPLAY_COMPENSATED = "REPLAY_COMPENSATED"
+    BLOCKED_RECONCILIATION_REQUIRED = "BLOCKED_RECONCILIATION_REQUIRED"
+    BLOCKED_IN_FLIGHT = "BLOCKED_IN_FLIGHT"
+
+
+@dataclass(frozen=True)
+class ProposalEffectRecord:
+    """Registro persistido de efeito vinculando proposta do copiloto a `HumanDecision`."""
+
+    idempotency_key: str
+    operation_id: str
+    proposal_id: str
+    proposal_hash: str
+    gate_address: str
+    state: EffectLedgerState
+    fence: int
+    forwarded_to_attendant: bool
+    receipt: OnChainReceipt | None = None
+    human_decision: HumanDecision | None = None
+    reason: str | None = None
+    transitions: tuple[EffectLedgerTransitionRecord, ...] = ()
+    schema_version: str = EFFECT_LEDGER_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.idempotency_key, str) or not self.idempotency_key.strip():
+            raise EffectLedgerError("FAIL_CLOSED: idempotency_key não pode ser vazio")
+        if self.schema_version != EFFECT_LEDGER_SCHEMA_VERSION:
+            raise EffectLedgerError(
+                "FAIL_CLOSED: schema_version divergente no registro do Effect Ledger: "
+                f"esperado {EFFECT_LEDGER_SCHEMA_VERSION!r}, recebido {self.schema_version!r}"
+            )
+        if isinstance(self.fence, bool) or not isinstance(self.fence, int) or self.fence < 0:
+            raise EffectLedgerError("FAIL_CLOSED: fence do registro deve ser inteiro >= 0")
+
+
+@dataclass(frozen=True)
+class EffectReservation:
+    """Retorno atômico de reserva no Effect Ledger antes de qualquer despacho externo."""
+
+    status: EffectReservationStatus
+    record: ProposalEffectRecord
+
+    @property
+    def can_dispatch(self) -> bool:
+        """Indica se o chamador adquiriu reserva exclusiva para despachar o efeito."""
+        return self.status == EffectReservationStatus.RESERVED
+
+
+@runtime_checkable
+class CopilotEffectLedgerPort(Protocol):
+    """Contrato fail-closed do Effect Ledger persistido no acoplamento proposta -> HumanDecision."""
+
+    def get(self, idempotency_key: str) -> ProposalEffectRecord | None:
+        """Consulta o estado atual persistido para `idempotency_key`, ou `None` se inexistente."""
+        ...
+
+    def reserve(
+        self,
+        *,
+        idempotency_key: str,
+        proposal_id: str,
+        proposal_hash: str,
+        gate_address: str,
+    ) -> EffectReservation:
+        """Reserva atomicamente uma `idempotency_key` em `Prepare` ou retorna estado existente."""
+        ...
+
+    def transition(
+        self,
+        *,
+        idempotency_key: str,
+        to_state: EffectLedgerState,
+        reason: str | None = None,
+        receipt: OnChainReceipt | None = None,
+        human_decision: HumanDecision | None = None,
+        forwarded_to_attendant: bool | None = None,
+    ) -> ProposalEffectRecord:
+        """Executa transição validada contra as 7 arestas canônicas do Effect Ledger v1."""
+        ...
+
+    def reconcile(
+        self,
+        *,
+        idempotency_key: str,
+        resolution: EffectLedgerState,
+        reason: str | None = None,
+        receipt: OnChainReceipt | None = None,
+        human_decision: HumanDecision | None = None,
+        forwarded_to_attendant: bool | None = None,
+    ) -> ProposalEffectRecord:
+        """Reconcilia explicitamente um registro em `RECONCILIATION_REQUIRED` para `Commit` ou `Compensate`."""
+        ...
+
+
+class SqliteProposalEffectLedger:
+    """Implementação persistida (SQLite WAL) fail-closed de `CopilotEffectLedgerPort`.
+
+    Garante atomicidade por `idempotency_key` entre processos/restarts usando
+    `BEGIN IMMEDIATE` e histórico imutável de `EffectLedgerTransitionRecord`.
+    """
+
+    def __init__(self, db_path: str | Path) -> None:
+        resolved = Path(db_path)
+        if not str(resolved).strip() or str(resolved) == ":memory:":
+            raise EffectLedgerError(
+                "FAIL_CLOSED: SqliteProposalEffectLedger exige caminho persistido em disco "
+                "(modos voláteis em memória são proibidos)"
+            )
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        self._db_path = resolved
+        self._init_schema()
+
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            str(self._db_path),
+            timeout=10.0,
+            isolation_level=None,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    def _init_schema(self) -> None:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS proposal_effects (
+                    idempotency_key TEXT PRIMARY KEY,
+                    operation_id TEXT NOT NULL UNIQUE,
+                    proposal_id TEXT NOT NULL,
+                    proposal_hash TEXT NOT NULL,
+                    gate_address TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    fence INTEGER NOT NULL,
+                    forwarded_to_attendant INTEGER NOT NULL,
+                    receipt_json TEXT,
+                    human_decision_json TEXT,
+                    reason TEXT,
+                    schema_version TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS effect_transitions (
+                    idempotency_key TEXT NOT NULL,
+                    fence INTEGER NOT NULL,
+                    transition_json TEXT NOT NULL,
+                    transition_digest TEXT NOT NULL,
+                    PRIMARY KEY (idempotency_key, fence),
+                    FOREIGN KEY (idempotency_key) REFERENCES proposal_effects(idempotency_key)
+                )
+                """
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def _load_record_locked(
+        self, conn: sqlite3.Connection, idempotency_key: str
+    ) -> ProposalEffectRecord | None:
+        row = conn.execute(
+            """
+            SELECT
+                idempotency_key,
+                operation_id,
+                proposal_id,
+                proposal_hash,
+                gate_address,
+                state,
+                fence,
+                forwarded_to_attendant,
+                receipt_json,
+                human_decision_json,
+                reason,
+                schema_version
+            FROM proposal_effects
+            WHERE idempotency_key = ?
+            """,
+            (idempotency_key,),
+        ).fetchone()
+        if row is None:
+            return None
+
+        tr_rows = conn.execute(
+            """
+            SELECT transition_json
+            FROM effect_transitions
+            WHERE idempotency_key = ?
+            ORDER BY fence ASC
+            """,
+            (idempotency_key,),
+        ).fetchall()
+        transitions = tuple(
+            parse_effect_ledger_transition_json(str(item["transition_json"])) for item in tr_rows
+        )
+        receipt = (
+            OnChainReceipt.from_dict(json.loads(str(row["receipt_json"])))
+            if row["receipt_json"] is not None
+            else None
+        )
+        human_decision = (
+            HumanDecision.from_dict(json.loads(str(row["human_decision_json"])))
+            if row["human_decision_json"] is not None
+            else None
+        )
+        return ProposalEffectRecord(
+            idempotency_key=str(row["idempotency_key"]),
+            operation_id=str(row["operation_id"]),
+            proposal_id=str(row["proposal_id"]),
+            proposal_hash=str(row["proposal_hash"]),
+            gate_address=str(row["gate_address"]),
+            state=parse_effect_state(str(row["state"])),
+            fence=int(row["fence"]),
+            forwarded_to_attendant=bool(row["forwarded_to_attendant"]),
+            receipt=receipt,
+            human_decision=human_decision,
+            reason=str(row["reason"]) if row["reason"] is not None else None,
+            transitions=transitions,
+            schema_version=str(row["schema_version"]),
+        )
+
+    def get(self, idempotency_key: str) -> ProposalEffectRecord | None:
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise EffectLedgerError("FAIL_CLOSED: idempotency_key não pode ser vazio")
+        normalized_key = idempotency_key.strip()
+        conn = self._connect()
+        try:
+            return self._load_record_locked(conn, normalized_key)
+        finally:
+            conn.close()
+
+    def reserve(
+        self,
+        *,
+        idempotency_key: str,
+        proposal_id: str,
+        proposal_hash: str,
+        gate_address: str,
+    ) -> EffectReservation:
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise EffectLedgerError("FAIL_CLOSED: idempotency_key não pode ser vazio")
+        normalized_key = idempotency_key.strip()
+        operation_id = derive_operation_id(normalized_key)
+        norm_proposal_hash = proposal_hash.lower()
+        norm_gate_address = gate_address.lower()
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = self._load_record_locked(conn, normalized_key)
+            if existing is not None:
+                if (
+                    existing.proposal_hash.lower() != norm_proposal_hash
+                    or existing.gate_address.lower() != norm_gate_address
+                ):
+                    raise EffectLedgerError(
+                        "FAIL_CLOSED: conflito de idempotency_key no Effect Ledger "
+                        f"para {normalized_key!r}: proposta ou gate divergente"
+                    )
+                conn.execute("COMMIT")
+                if existing.state == EffectLedgerState.COMMIT:
+                    status = EffectReservationStatus.REPLAY_COMMITTED
+                elif existing.state == EffectLedgerState.COMPENSATE:
+                    status = EffectReservationStatus.REPLAY_COMPENSATED
+                elif existing.state == EffectLedgerState.RECONCILIATION_REQUIRED:
+                    status = EffectReservationStatus.BLOCKED_RECONCILIATION_REQUIRED
+                else:
+                    status = EffectReservationStatus.BLOCKED_IN_FLIGHT
+                return EffectReservation(status=status, record=existing)
+
+            conn.execute(
+                """
+                INSERT INTO proposal_effects (
+                    idempotency_key,
+                    operation_id,
+                    proposal_id,
+                    proposal_hash,
+                    gate_address,
+                    state,
+                    fence,
+                    forwarded_to_attendant,
+                    receipt_json,
+                    human_decision_json,
+                    reason,
+                    schema_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    normalized_key,
+                    operation_id,
+                    proposal_id,
+                    norm_proposal_hash,
+                    norm_gate_address,
+                    EffectLedgerState.PREPARE.value,
+                    0,
+                    0,
+                    None,
+                    None,
+                    None,
+                    EFFECT_LEDGER_SCHEMA_VERSION,
+                ),
+            )
+            created = self._load_record_locked(conn, normalized_key)
+            if created is None:
+                raise EffectLedgerError(
+                    "FAIL_CLOSED: falha ao carregar registro recém-reservado no Effect Ledger"
+                )
+            conn.execute("COMMIT")
+            return EffectReservation(status=EffectReservationStatus.RESERVED, record=created)
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def transition(
+        self,
+        *,
+        idempotency_key: str,
+        to_state: EffectLedgerState,
+        reason: str | None = None,
+        receipt: OnChainReceipt | None = None,
+        human_decision: HumanDecision | None = None,
+        forwarded_to_attendant: bool | None = None,
+    ) -> ProposalEffectRecord:
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise EffectLedgerError("FAIL_CLOSED: idempotency_key não pode ser vazio")
+        normalized_key = idempotency_key.strip()
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = self._load_record_locked(conn, normalized_key)
+            if existing is None:
+                raise EffectLedgerError(
+                    f"FAIL_CLOSED: registro inexistente no Effect Ledger para {normalized_key!r}"
+                )
+
+            src, dst = validate_effect_transition(existing.state, to_state)
+            next_fence = existing.fence + 1
+            effective_receipt = receipt if receipt is not None else existing.receipt
+            effective_human_decision = (
+                human_decision if human_decision is not None else existing.human_decision
+            )
+            effective_forwarded = (
+                existing.forwarded_to_attendant
+                if forwarded_to_attendant is None
+                else bool(forwarded_to_attendant)
+            )
+
+            receipt_digest: str | None = None
+            if dst == EffectLedgerState.COMMIT:
+                if effective_receipt is None or not effective_receipt.approved:
+                    raise EffectLedgerError(
+                        "FAIL_CLOSED: transição para Commit exige OnChainReceipt aprovado"
+                    )
+                if effective_receipt.receipt_hash == ZERO_BYTES32:
+                    raise EffectLedgerError(
+                        "FAIL_CLOSED: transição para Commit exige receipt_hash não nulo"
+                    )
+                if effective_human_decision is not None:
+                    if effective_human_decision.proposal_id != effective_receipt.proposal_id:
+                        raise EffectLedgerError(
+                            "FAIL_CLOSED: HumanDecision órfã/divergente (proposal_id incompatível)"
+                        )
+                    if effective_human_decision.receipt_hash != effective_receipt.receipt_hash:
+                        raise EffectLedgerError(
+                            "FAIL_CLOSED: HumanDecision órfã/divergente (receipt_hash incompatível)"
+                        )
+                receipt_digest = effective_receipt.receipt_hash[2:].lower()
+            elif dst in (EffectLedgerState.COMPENSATE, EffectLedgerState.RECONCILIATION_REQUIRED):
+                effective_forwarded = False
+                effective_human_decision = None
+
+            transition_record = EffectLedgerTransitionRecord(
+                fence=next_fence,
+                from_state=src,
+                operation_id=existing.operation_id,
+                reason=reason,
+                receipt_digest=receipt_digest,
+                schema_version=EFFECT_LEDGER_SCHEMA_VERSION,
+                to_state=dst,
+            )
+            transition_json = serialize_effect_ledger_transition_json(transition_record)
+            transition_digest = transition_record.canonical_digest_sha256()
+
+            receipt_json = (
+                json.dumps(effective_receipt.to_dict(), sort_keys=True, separators=(",", ":"))
+                if effective_receipt is not None
+                else None
+            )
+            human_decision_json = (
+                json.dumps(
+                    effective_human_decision.to_dict(), sort_keys=True, separators=(",", ":")
+                )
+                if effective_human_decision is not None
+                else None
+            )
+
+            conn.execute(
+                """
+                UPDATE proposal_effects
+                SET
+                    state = ?,
+                    fence = ?,
+                    forwarded_to_attendant = ?,
+                    receipt_json = ?,
+                    human_decision_json = ?,
+                    reason = ?
+                WHERE idempotency_key = ?
+                """,
+                (
+                    dst.value,
+                    next_fence,
+                    1 if effective_forwarded else 0,
+                    receipt_json,
+                    human_decision_json,
+                    reason,
+                    normalized_key,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO effect_transitions (
+                    idempotency_key,
+                    fence,
+                    transition_json,
+                    transition_digest
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (normalized_key, next_fence, transition_json, transition_digest),
+            )
+            updated = self._load_record_locked(conn, normalized_key)
+            if updated is None:
+                raise EffectLedgerError(
+                    "FAIL_CLOSED: falha ao recarregar registro após transição no Effect Ledger"
+                )
+            conn.execute("COMMIT")
+            return updated
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def reconcile(
+        self,
+        *,
+        idempotency_key: str,
+        resolution: EffectLedgerState,
+        reason: str | None = None,
+        receipt: OnChainReceipt | None = None,
+        human_decision: HumanDecision | None = None,
+        forwarded_to_attendant: bool | None = None,
+    ) -> ProposalEffectRecord:
+        existing = self.get(idempotency_key)
+        if existing is None:
+            raise EffectLedgerError(
+                f"FAIL_CLOSED: registro inexistente para reconciliação: {idempotency_key!r}"
+            )
+        if existing.state != EffectLedgerState.RECONCILIATION_REQUIRED:
+            raise EffectLedgerError(
+                "FAIL_CLOSED: reconciliação permitida apenas a partir de "
+                f"RECONCILIATION_REQUIRED, estado atual={existing.state.value!r}"
+            )
+        if resolution not in (EffectLedgerState.COMMIT, EffectLedgerState.COMPENSATE):
+            raise EffectLedgerError(
+                "FAIL_CLOSED: resolução de reconciliação deve ser Commit ou Compensate, "
+                f"recebido {resolution!r}"
+            )
+        effective_forwarded = (
+            True
+            if (resolution == EffectLedgerState.COMMIT and forwarded_to_attendant is None)
+            else forwarded_to_attendant
+        )
+        return self.transition(
+            idempotency_key=idempotency_key,
+            to_state=resolution,
+            reason=reason,
+            receipt=receipt,
+            human_decision=human_decision,
+            forwarded_to_attendant=effective_forwarded,
+        )
+
+
+__all__ = [
+    "COPILOT_IDEMPOTENCY_DOMAIN",
+    "CopilotEffectLedgerPort",
+    "EFFECT_LEDGER_SCHEMA_VERSION",
+    "EffectLedgerError",
+    "EffectLedgerState",
+    "EffectLedgerTransitionRecord",
+    "EffectReservation",
+    "EffectReservationStatus",
+    "ProposalEffectRecord",
+    "SqliteProposalEffectLedger",
+    "derive_operation_id",
+    "validate_effect_transition",
+]
