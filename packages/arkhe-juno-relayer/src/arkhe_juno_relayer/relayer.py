@@ -697,6 +697,8 @@ class JunoAnchorRelayer:
         self.last_rejection_code: str | None = None
         self.last_error_detail: str = ""
         self.last_tx_hash: str | None = None
+        self.last_node_used: str | None = None
+        self._active_node_index: int = 0
 
     def submit_receipt(self, payload: AnchorReceiptPayload) -> bool:
         """Submete `AnchorReceiptPayload` ao `ReceiptAnchor` na Juno em modo fail-closed."""
@@ -767,12 +769,17 @@ class JunoAnchorRelayer:
         *,
         action_desc: str,
     ) -> bool:
-        """Executa uma `ExecuteMsg` via `junod` em modo fail-closed (sem retry em rejeições terminais)."""
-        cmd = build_junod_execute_cmd(self.config, msg)
+        """Executa uma `ExecuteMsg` via `junod` em modo fail-closed com failover em `fallback_nodes`."""
+        endpoints = self.config.endpoints
+        num_endpoints = len(endpoints)
         total_attempts = 1 + self.config.max_retries
         last_transient_detail = ""
 
         for attempt in range(1, total_attempts + 1):
+            endpoint_idx = (self._active_node_index + (attempt - 1)) % num_endpoints
+            target_node = endpoints[endpoint_idx]
+            self.last_node_used = target_node
+            cmd = build_junod_execute_cmd(self.config, msg, node=target_node)
             try:
                 result = self._runner(cmd, self.config.timeout_seconds)
             except Exception as exc:
@@ -782,34 +789,38 @@ class JunoAnchorRelayer:
                     self.last_rejection_code = rejection
                     self.last_error_detail = detail
                     self._logger.error(
-                        "%s: falha fechada ao %s: %s",
+                        "%s: falha fechada ao %s (node=%s): %s",
                         rejection,
                         action_desc,
+                        target_node,
                         detail,
                     )
                     return False
 
                 last_transient_detail = detail
                 self._logger.warning(
-                    "Erro transitório na tentativa %d/%d ao %s: %s",
+                    "Erro transitório na tentativa %d/%d ao %s (node=%s): %s",
                     attempt,
                     total_attempts,
                     action_desc,
+                    target_node,
                     detail,
                 )
             else:
                 outcome, detail = self._evaluate_result(result)
                 if outcome == "ok":
+                    self._active_node_index = endpoint_idx
                     parsed = _parse_json_object(detail)
                     if parsed is not None:
                         tx_hash = parsed.get("txhash") or parsed.get("tx_hash")
                         if isinstance(tx_hash, str) and tx_hash.strip():
                             self.last_tx_hash = tx_hash.strip()
                     self._logger.info(
-                        "Operação concluída com sucesso na Juno ao %s (tentativa=%d/%d).",
+                        "Operação concluída com sucesso na Juno ao %s (tentativa=%d/%d, node=%s).",
                         action_desc,
                         attempt,
                         total_attempts,
+                        target_node,
                     )
                     return True
 
@@ -817,19 +828,21 @@ class JunoAnchorRelayer:
                     self.last_rejection_code = outcome
                     self.last_error_detail = detail
                     self._logger.error(
-                        "%s: falha fechada ao %s: %s",
+                        "%s: falha fechada ao %s (node=%s): %s",
                         outcome,
                         action_desc,
+                        target_node,
                         detail,
                     )
                     return False
 
                 last_transient_detail = detail
                 self._logger.warning(
-                    "Falha transitória na tentativa %d/%d ao %s: %s",
+                    "Falha transitória na tentativa %d/%d ao %s (node=%s): %s",
                     attempt,
                     total_attempts,
                     action_desc,
+                    target_node,
                     detail,
                 )
 
@@ -988,6 +1001,7 @@ def anchor_receipt(
     retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     normalize_signature: bool = True,
+    fallback_nodes: tuple[str, ...] = (),
     runner: CommandRunner | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> bool:
@@ -1005,6 +1019,7 @@ def anchor_receipt(
         retry_backoff_seconds=retry_backoff_seconds,
         timeout_seconds=timeout_seconds,
         normalize_signature=normalize_signature,
+        fallback_nodes=fallback_nodes,
     )
     relayer = JunoAnchorRelayer(config, runner=runner, sleep_fn=sleep_fn)
     return relayer.anchor_receipt(
