@@ -1,5 +1,5 @@
 {
-  "schema_version": "arkhe-formal-bundle-lock-v1",
+  "schema_version": "arkhe-formal-bundle-lock-v2",
   "bundle_name": "arkhe-formal-bundle",
   "version": "v2.0.0",
   "source_repo": "rafael-arkhe/arkhe",
@@ -7,6 +7,22 @@
   "download_url": "https://github.com/rafael-arkhe/arkhe/releases/download/formal-bundle-v2.0.0/arkhe-formal-bundle-v2.0.0.tar.gz",
   "cache_path": "formal/vendor/arkhe-formal-bundle-v2.0.0.tar.gz",
   "bundle_sha256": "5009b4b3a91d98bedb75efa24588d63b327429f4719f656f047d892899ac6a66",
+  "trusted_base": {
+    "compiler_version": "leanprover/lean4:v4.14.0",
+    "binary_hash": "5009b4b3a91d98bedb75efa24588d63b327429f4719f656f047d892899ac6a66",
+    "proof_hash": "7080f6c4bc5e5db3e5428e6c87852bb04e9e9ec1ae01850d319ff7e373d3b1af",
+    "axioms_manifest_hash": "76d32739c1fb678407a0b9907d387b170fb4dd79b141595892adf3c6226b32ef",
+    "declared_scope": [
+      "AcalTau.lean: disciplina epistemológica τ fail-closed, piso minBaselineSeeds >= 20 e ausência de sorry/axiom/admit",
+      "agi_params.json: alinhamento determinístico de max_weight_norm=25.0 (25_000_000 em ponto fixo 1e6)",
+      "agi_kernel_vectors.json: 10 suítes canônicas incluindo validate_neural_cert com códigos 0, 1 e 18..22"
+    ],
+    "residual_risks": [
+      "Confiança no kernel Lean 4 e na toolchain declarada em compiler_version",
+      "Integridade do interpretador Python e do ambiente de execução do verificador offline",
+      "Atestação de hardware e telemetria em runtime permanecem fora do escopo estático de AcalTau.lean"
+    ]
+  },
   "files": {
     "AcalTau.lean": {
       "sha256": "9176eb44606aeaea19eefb5d38cd49411d0b3aff7b808b0d69e84bf98c304e71"
