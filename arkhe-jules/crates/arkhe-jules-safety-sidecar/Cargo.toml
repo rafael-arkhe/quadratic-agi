@@ -17,6 +17,7 @@ arkhe-jules-kernel = { workspace = true }
 arkhe-safety-lease-core = { workspace = true }
 arkhe-safety-protocol = { workspace = true }
 arkhe-supervisor = { workspace = true }
+arkhe-telemetry = { workspace = true }
 aho-corasick = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
@@ -28,7 +29,6 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 arkhe-safety-lease-core = { workspace = true, features = ["test-support"] }

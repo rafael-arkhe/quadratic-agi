@@ -1,7 +1,10 @@
 #![deny(unused_must_use)]
 
 use anyhow::{Context, Result};
-use arkhe_jules_core::{ContentHash, DaemonResponse, DEFAULT_DAEMON_SOCKET_PATH};
+use arkhe_jules_core::{
+    ContentHash, DaemonResponse, LoopbackMetricsBind, ARKHE_JULES_METRICS_BIND_ENV,
+    DEFAULT_DAEMON_SOCKET_PATH,
+};
 use arkhe_jules_daemon::{
     bind_restricted_unix_listener, build_shadow_evaluator_from_config, check_daemon_health,
     run_unix_server_with_shutdown, shutdown_signal, AsyncSqliteJournal, DaemonService,
@@ -11,6 +14,7 @@ use arkhe_jules_daemon::{
 };
 use arkhe_jules_kernel::TrustRootManifest;
 use arkhe_jules_router::ReviewPolicy;
+use arkhe_jules_safety_sidecar::{bind_loopback_metrics_listener, serve_loopback_metrics};
 use arkhe_jules_verifier::{SandboxVerificationRunner, SandboxVerifierConfig};
 use clap::Parser;
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -108,6 +112,10 @@ struct DaemonCli {
     /// Timeout em segundos para avaliação sombra KVM (`ARKHE_SHADOW_TIMEOUT_SECS`).
     #[arg(long)]
     shadow_timeout_secs: Option<u64>,
+    /// Endereço loopback opcional (127.0.0.1:<porta> ou [::1]:<porta>) para expor `/metrics` Prometheus
+    /// (ou variável `ARKHE_JULES_METRICS_BIND`). Endereços não-loopback são rejeitados fail-closed (CG-7).
+    #[arg(long)]
+    metrics_bind: Option<String>,
 }
 
 fn require_arg_or_env(arg: Option<String>, env_var: &str) -> Result<String> {
@@ -286,6 +294,9 @@ async fn main() -> Result<()> {
             .map_err(anyhow::Error::msg)?;
 
     let cli = DaemonCli::parse();
+    let metrics_bind =
+        LoopbackMetricsBind::resolve(cli.metrics_bind.as_deref(), ARKHE_JULES_METRICS_BIND_ENV)
+            .map_err(anyhow::Error::from)?;
     let socket = cli
         .socket
         .or_else(|| std::env::var("ARKHE_JULES_SOCKET").ok().map(PathBuf::from))
@@ -506,18 +517,47 @@ async fn main() -> Result<()> {
     };
 
     let listener = bind_restricted_unix_listener(&socket)?;
+    let (metrics_shutdown_tx, metrics_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let (metrics_bound_addr, metrics_task) = if let Some(bind) = metrics_bind {
+        let metrics_listener = bind_loopback_metrics_listener(bind)
+            .context("falha ao abrir listener loopback de métricas Prometheus do daemon")?;
+        let bound_addr = metrics_listener.local_addr()?;
+        let metrics_service = Arc::clone(&service);
+        let task = tokio::spawn(async move {
+            if let Err(err) = serve_loopback_metrics(
+                metrics_listener,
+                move || metrics_service.render_prometheus_metrics(),
+                async move {
+                    let _ = metrics_shutdown_rx.await;
+                },
+            )
+            .await
+            {
+                tracing::warn!(error = %err, "servidor loopback /metrics do daemon encerrado com erro");
+            }
+        });
+        (Some(bound_addr.to_string()), Some(task))
+    } else {
+        (None, None)
+    };
+
     tracing::info!(
         socket = %socket.display(),
         journal_path = %journal_path.display(),
         journal_mode = %service.journal_mode(),
         trust_root_digest = %service.trust_root_digest(),
         shutdown_timeout_secs = shutdown_timeout.as_secs(),
+        metrics_bind = metrics_bound_addr.as_deref().unwrap_or("disabled"),
         "arkhe-jules-daemon pronto para receber conexões IPC autenticadas"
     );
 
     let result =
         run_unix_server_with_shutdown(listener, service, auth, shutdown_signal(), shutdown_timeout)
             .await;
+    let _ = metrics_shutdown_tx.send(());
+    if let Some(task) = metrics_task {
+        let _ = task.await;
+    }
     arkhe_jules_daemon::telemetry::shutdown(telemetry).await;
     result?;
     Ok(())

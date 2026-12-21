@@ -46,3 +46,4 @@ pub use shadow_eval::{
     ShadowEvalError, ShadowEvaluator, ShadowVerdict, SHADOW_EVAL_BACKEND_ERROR_CODE,
     SHADOW_EVAL_DIVERGENCE_CODE,
 };
+pub use telemetry::DaemonMetrics;

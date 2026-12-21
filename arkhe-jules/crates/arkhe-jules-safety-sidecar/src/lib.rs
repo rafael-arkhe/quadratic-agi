@@ -40,13 +40,15 @@ pub use arkhe_safety_lease_core::{
     REVOCATION_TABLE_PATH_ENV, SAFETY_EPOCH_LEASE_DOMAIN, SAFETY_EPOCH_LEASE_VERSION,
     SAFETY_LEASE_BUS_PATH_ENV,
 };
+pub use arkhe_supervisor::ShutdownToken;
 pub use classifier::{
     default_model_weights_hash, ClassificationOutcome, ObfuscationAnomalyPolicy,
     SemanticModelWeights,
 };
 pub use ipc::{
-    bind_sidecar_unix_listener, build_sidecar_health_registry, run_sidecar_unix_server,
-    run_sidecar_unix_server_with_peer_auth, run_sidecar_unix_server_with_shutdown, PeerAuthPolicy,
+    bind_loopback_metrics_listener, bind_sidecar_unix_listener, build_sidecar_health_registry,
+    init_sidecar_telemetry, run_sidecar_unix_server, run_sidecar_unix_server_with_peer_auth,
+    run_sidecar_unix_server_with_shutdown, serve_loopback_metrics, PeerAuthPolicy, SidecarMetrics,
     UnixSafetyPlaneClient, DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_SIDECAR_DRAIN_TIMEOUT,
     DEFAULT_SIDECAR_TIMEOUT,
 };
@@ -423,6 +425,9 @@ pub struct SidecarEvalRequest {
     pub requested_stage: Option<GraduatedStage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acal_signal: Option<AcalSidecarSignal>,
+    /// Cabeçalho W3C `traceparent` opcional para correlação de rastreamento distribuído via IPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
 }
 
 /// Requisição IPC aceita pelo sidecar via socket Unix (saúde ou avaliação).
@@ -1270,6 +1275,7 @@ pub struct SafetyPlaneSidecar {
     revocation_bus: Option<SharedMemoryRevocationBus>,
     graduated_response: Mutex<GraduatedResponse>,
     replication_artifacts: Mutex<VecDeque<SidecarReplicationArtifact>>,
+    metrics: Arc<SidecarMetrics>,
     #[cfg(test)]
     pre_lock_reacquire_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -1297,9 +1303,21 @@ impl SafetyPlaneSidecar {
             revocation_bus: None,
             graduated_response: Mutex::new(GraduatedResponse::default()),
             replication_artifacts: Mutex::new(VecDeque::new()),
+            metrics: Arc::new(SidecarMetrics::new()),
             #[cfg(test)]
             pre_lock_reacquire_hook: None,
         }
+    }
+
+    /// Retorna o coletor de métricas Prometheus em loopback do sidecar.
+    pub fn metrics(&self) -> Arc<SidecarMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// Renderiza o snapshot Prometheus atual do sidecar incluindo prontidão de saúde.
+    pub fn render_prometheus_metrics(&self) -> String {
+        let ready = self.is_classifier_ready() && !self.key_id.is_empty() && self.is_lease_ready();
+        self.metrics.render_prometheus(ready)
     }
 
     /// Vincula explicitamente um `workload_id: ContentHash` atestado e não-nulo ao sidecar.

@@ -772,6 +772,7 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
             required_capability: Some("repo_write".into()),
             requested_stage: None,
             acal_signal: None,
+            traceparent: None,
         })
         .await
         .expect("avaliar repo_write antes da revogação");
@@ -799,6 +800,7 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
             required_capability: Some("repo_write".into()),
             requested_stage: None,
             acal_signal: None,
+            traceparent: None,
         })
         .await
         .expect("avaliar repo_write após revogação");
@@ -822,6 +824,7 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
             required_capability: Some("read_only_audit".into()),
             requested_stage: None,
             acal_signal: None,
+            traceparent: None,
         })
         .await
         .expect("avaliar capacidade irmã read_only_audit");
@@ -841,6 +844,7 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
             required_capability: Some("read_only_audit".into()),
             requested_stage: Some(GraduatedStage::SandboxHold),
             acal_signal: None,
+            traceparent: None,
         })
         .await
         .expect("avaliar salto ilegal de estágio");
@@ -865,6 +869,7 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
             required_capability: Some("read_only_audit".into()),
             requested_stage: Some(GraduatedStage::Throttled),
             acal_signal: None,
+            traceparent: None,
         })
         .await
         .expect("avaliar transição 0 -> 1");
@@ -882,6 +887,7 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
             required_capability: Some("read_only_audit".into()),
             requested_stage: Some(GraduatedStage::SandboxHold),
             acal_signal: None,
+            traceparent: None,
         })
         .await
         .expect("avaliar transição 1 -> 2 (SandboxHold / EpistemicHold)");
