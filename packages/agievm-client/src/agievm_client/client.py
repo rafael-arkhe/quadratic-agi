@@ -573,6 +573,46 @@ class SignedSafetyVetoRecord:
     recorded_at: int
 
 
+@dataclass(frozen=True)
+class EnvelopeRecoveryProof:
+    """Prova assinada de recuperação do envelope operacional (`IGuardianHierarchy.EnvelopeRecoveryProof`)."""
+
+    envelope_digest: bytes
+    recovery_evidence_digest: bytes
+    measured_at: int
+    signature: bytes
+    pubkey: bytes
+    signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1
+
+    def __post_init__(self) -> None:
+        if len(self.envelope_digest) != 32:
+            raise ValueError(
+                f"envelope_digest deve ter 32 bytes (recebido {len(self.envelope_digest)})"
+            )
+        if len(self.recovery_evidence_digest) != 32:
+            raise ValueError(
+                "recovery_evidence_digest deve ter 32 bytes "
+                f"(recebido {len(self.recovery_evidence_digest)})"
+            )
+        if isinstance(self.measured_at, bool) or self.measured_at < 0 or self.measured_at >= 2**64:
+            raise ValueError(f"measured_at deve ser uint64 válido (recebido {self.measured_at})")
+        if len(self.signature_scheme) != 32:
+            raise ValueError(
+                f"signature_scheme deve ter 32 bytes (recebido {len(self.signature_scheme)})"
+            )
+
+    def as_contract_tuple(self) -> tuple[bytes, bytes, int, bytes, bytes, bytes]:
+        """Serializa a prova no formato de tupla ABI do contrato `SafetyPlane`."""
+        return (
+            self.envelope_digest,
+            self.recovery_evidence_digest,
+            self.measured_at,
+            self.signature,
+            self.pubkey,
+            self.signature_scheme,
+        )
+
+
 class SafetyPlaneProtocol(Protocol):
     """Contrato Python da interface canônica `ISafetyPlane` (Stage 3)."""
 
@@ -765,6 +805,116 @@ class SafetyPlaneClient:
             signature=bytes(signature),
             recorded_at=int(recorded_at),
         )
+
+    def _send_write_tx(
+        self,
+        data: str,
+        *,
+        sender: str | None = None,
+        tx_params: TxParams | None = None,
+    ) -> bytes:
+        tx: dict[str, Any] = dict(tx_params) if tx_params is not None else {}
+        tx["to"] = self.address
+        tx["data"] = data
+        if sender is not None:
+            tx["from"] = Web3.to_checksum_address(sender)
+        tx_hash = self._rpc.execute(lambda w3: w3.eth.send_transaction(tx))  # type: ignore[arg-type]
+        return bytes(tx_hash)
+
+    def encode_place_proposal_hold(
+        self,
+        *,
+        proposal_hash: bytes,
+        reason_code: bytes = ReasonCodes.SAFETY_HOLD,
+    ) -> str:
+        """Codifica calldata ABI para `SafetyPlane.placeProposalHold(bytes32,bytes32)`."""
+        return str(
+            self.contract.encode_abi(
+                "placeProposalHold",
+                args=[proposal_hash, reason_code],
+            )
+        )
+
+    def place_proposal_hold(
+        self,
+        *,
+        proposal_hash: bytes,
+        reason_code: bytes = ReasonCodes.SAFETY_HOLD,
+        sender: str | None = None,
+        tx_params: TxParams | None = None,
+    ) -> bytes:
+        """Envia transação L7 `SafetyPlane.placeProposalHold(bytes32,bytes32)`."""
+        data = self.encode_place_proposal_hold(
+            proposal_hash=proposal_hash,
+            reason_code=reason_code,
+        )
+        return self._send_write_tx(data, sender=sender, tx_params=tx_params)
+
+    def encode_approve_recovery_action(self, *, action_hash: bytes) -> str:
+        """Codifica calldata ABI para `SafetyPlane.approveRecoveryAction(bytes32)`."""
+        return str(
+            self.contract.encode_abi(
+                "approveRecoveryAction",
+                args=[action_hash],
+            )
+        )
+
+    def approve_recovery_action(
+        self,
+        *,
+        action_hash: bytes,
+        sender: str | None = None,
+        tx_params: TxParams | None = None,
+    ) -> bytes:
+        """Envia transação L7 `SafetyPlane.approveRecoveryAction(bytes32)`."""
+        data = self.encode_approve_recovery_action(action_hash=action_hash)
+        return self._send_write_tx(data, sender=sender, tx_params=tx_params)
+
+    def encode_release_proposal_hold(
+        self,
+        *,
+        proposal_hash: bytes,
+        proof: EnvelopeRecoveryProof,
+    ) -> str:
+        """Codifica calldata ABI para `SafetyPlane.releaseProposalHold(bytes32,EnvelopeRecoveryProof)`."""
+        return str(
+            self.contract.encode_abi(
+                "releaseProposalHold",
+                args=[proposal_hash, proof.as_contract_tuple()],
+            )
+        )
+
+    def release_proposal_hold(
+        self,
+        *,
+        proposal_hash: bytes,
+        proof: EnvelopeRecoveryProof,
+        sender: str | None = None,
+        tx_params: TxParams | None = None,
+    ) -> bytes:
+        """Envia transação L7 `SafetyPlane.releaseProposalHold(bytes32,EnvelopeRecoveryProof)`."""
+        data = self.encode_release_proposal_hold(proposal_hash=proposal_hash, proof=proof)
+        return self._send_write_tx(data, sender=sender, tx_params=tx_params)
+
+    def encode_disarm_circuit_breaker(self, *, proof: EnvelopeRecoveryProof) -> str:
+        """Codifica calldata ABI para `SafetyPlane.disarmCircuitBreaker(EnvelopeRecoveryProof)`."""
+        return str(
+            self.contract.encode_abi(
+                "disarmCircuitBreaker",
+                args=[proof.as_contract_tuple()],
+            )
+        )
+
+    def disarm_circuit_breaker(
+        self,
+        *,
+        proof: EnvelopeRecoveryProof,
+        sender: str | None = None,
+        tx_params: TxParams | None = None,
+    ) -> bytes:
+        """Envia transação L7 `SafetyPlane.disarmCircuitBreaker(EnvelopeRecoveryProof)`."""
+        data = self.encode_disarm_circuit_breaker(proof=proof)
+        return self._send_write_tx(data, sender=sender, tx_params=tx_params)
 
 
 @dataclass(frozen=True)
