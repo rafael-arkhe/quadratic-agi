@@ -694,6 +694,8 @@ class JunoAnchorRelayer:
         self._runner = runner or default_command_runner
         self._sleep = sleep_fn
         self._logger = logger or LOGGER
+        self._nodes: tuple[str, ...] = (config.node.strip(), *config.fallback_nodes)
+        self._active_node_index: int = 0
         self.last_rejection_code: str | None = None
         self.last_error_detail: str = ""
         self.last_tx_hash: str | None = None
@@ -767,12 +769,15 @@ class JunoAnchorRelayer:
         *,
         action_desc: str,
     ) -> bool:
-        """Executa uma `ExecuteMsg` via `junod` em modo fail-closed (sem retry em rejeições terminais)."""
-        cmd = build_junod_execute_cmd(self.config, msg)
+        """Executa uma `ExecuteMsg` via `junod` com rotação de `fallback_nodes` e fail-closed em `REJECTED_*`."""
         total_attempts = 1 + self.config.max_retries
         last_transient_detail = ""
+        num_nodes = len(self._nodes)
 
         for attempt in range(1, total_attempts + 1):
+            node_idx = (self._active_node_index + (attempt - 1)) % num_nodes
+            target_node = self._nodes[node_idx]
+            cmd = build_junod_execute_cmd(self.config, msg, node=target_node)
             try:
                 result = self._runner(cmd, self.config.timeout_seconds)
             except Exception as exc:
@@ -782,34 +787,38 @@ class JunoAnchorRelayer:
                     self.last_rejection_code = rejection
                     self.last_error_detail = detail
                     self._logger.error(
-                        "%s: falha fechada ao %s: %s",
+                        "%s: falha fechada ao %s (node=%s): %s",
                         rejection,
                         action_desc,
+                        target_node,
                         detail,
                     )
                     return False
 
                 last_transient_detail = detail
                 self._logger.warning(
-                    "Erro transitório na tentativa %d/%d ao %s: %s",
+                    "Erro transitório na tentativa %d/%d ao %s (node=%s): %s",
                     attempt,
                     total_attempts,
                     action_desc,
+                    target_node,
                     detail,
                 )
             else:
                 outcome, detail = self._evaluate_result(result)
                 if outcome == "ok":
+                    self._active_node_index = node_idx
                     parsed = _parse_json_object(detail)
                     if parsed is not None:
                         tx_hash = parsed.get("txhash") or parsed.get("tx_hash")
                         if isinstance(tx_hash, str) and tx_hash.strip():
                             self.last_tx_hash = tx_hash.strip()
                     self._logger.info(
-                        "Operação concluída com sucesso na Juno ao %s (tentativa=%d/%d).",
+                        "Operação concluída com sucesso na Juno ao %s (tentativa=%d/%d, node=%s).",
                         action_desc,
                         attempt,
                         total_attempts,
+                        target_node,
                     )
                     return True
 
@@ -817,19 +826,21 @@ class JunoAnchorRelayer:
                     self.last_rejection_code = outcome
                     self.last_error_detail = detail
                     self._logger.error(
-                        "%s: falha fechada ao %s: %s",
+                        "%s: falha fechada ao %s (node=%s): %s",
                         outcome,
                         action_desc,
+                        target_node,
                         detail,
                     )
                     return False
 
                 last_transient_detail = detail
                 self._logger.warning(
-                    "Falha transitória na tentativa %d/%d ao %s: %s",
+                    "Falha transitória na tentativa %d/%d ao %s (node=%s): %s",
                     attempt,
                     total_attempts,
                     action_desc,
+                    target_node,
                     detail,
                 )
 
@@ -980,6 +991,7 @@ def anchor_receipt(
     functional_evidence: FunctionalEvidencePayload | None = None,
     chain_id: str = DEFAULT_CHAIN_ID,
     node: str = DEFAULT_NODE,
+    fallback_nodes: tuple[str, ...] = (),
     junod_bin: str = DEFAULT_JUNOD_BIN,
     gas: str = DEFAULT_GAS,
     broadcast_mode: str = DEFAULT_BROADCAST_MODE,
@@ -997,6 +1009,7 @@ def anchor_receipt(
         from_key=from_key,
         chain_id=chain_id,
         node=node,
+        fallback_nodes=fallback_nodes,
         junod_bin=junod_bin,
         gas=gas,
         broadcast_mode=broadcast_mode,

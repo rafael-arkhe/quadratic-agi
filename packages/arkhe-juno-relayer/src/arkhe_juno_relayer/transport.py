@@ -26,7 +26,7 @@ DEFAULT_GAS = "auto"
 DEFAULT_BROADCAST_MODE = "sync"
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_BACKOFF_SECONDS = 1.0
-DEFAULT_TIMEOUT_SECONDS = 30.0
+DEFAULT_TIMEOUT_SECONDS = 10.0
 
 FEEPAY_ZERO_FEE = "0ujuno"
 DEFAULT_FEEPAY_ZERO_FEE = FEEPAY_ZERO_FEE
@@ -135,6 +135,7 @@ class JunoRelayerConfig:
     from_key: str
     chain_id: str = DEFAULT_CHAIN_ID
     node: str = DEFAULT_NODE
+    fallback_nodes: tuple[str, ...] = ()
     junod_bin: str = DEFAULT_JUNOD_BIN
     gas: str = DEFAULT_GAS
     broadcast_mode: str = DEFAULT_BROADCAST_MODE
@@ -149,6 +150,19 @@ class JunoRelayerConfig:
             raise ValueError("contract_address deve ser uma string não vazia.")
         if not isinstance(self.from_key, str) or not self.from_key.strip():
             raise ValueError("from_key deve ser uma string não vazia.")
+        if not isinstance(self.node, str) or not self.node.strip():
+            raise ValueError("node deve ser uma string não vazia.")
+        if isinstance(self.fallback_nodes, (str, bytes)):
+            raise ValueError("fallback_nodes deve ser uma sequência de strings de URL.")
+        primary_node = self.node.strip()
+        normalized_fallbacks: list[str] = []
+        for candidate in self.fallback_nodes:
+            if not isinstance(candidate, str):
+                raise ValueError("fallback_nodes deve conter apenas strings de URL.")
+            cleaned = candidate.strip()
+            if cleaned and cleaned != primary_node and cleaned not in normalized_fallbacks:
+                normalized_fallbacks.append(cleaned)
+        object.__setattr__(self, "fallback_nodes", tuple(normalized_fallbacks))
         if (
             isinstance(self.max_retries, bool)
             or not isinstance(self.max_retries, int)
@@ -364,9 +378,12 @@ def build_axelar_gmp_execute_msg(
 def build_junod_execute_cmd(
     config: JunoRelayerConfig,
     msg: Mapping[str, Any],
+    *,
+    node: str | None = None,
 ) -> list[str]:
     """Monta o comando `junod tx wasm execute` com `--fees 0ujuno` (`x/feepay`)."""
     encoded_msg = json.dumps(msg, separators=(",", ":"), sort_keys=True)
+    target_node = node.strip() if isinstance(node, str) and node.strip() else config.node
     cmd = [
         config.junod_bin,
         "tx",
@@ -379,7 +396,7 @@ def build_junod_execute_cmd(
         "--chain-id",
         config.chain_id,
         "--node",
-        config.node,
+        target_node,
         "--fees",
         FEEPAY_ZERO_FEE,
         "--gas",
