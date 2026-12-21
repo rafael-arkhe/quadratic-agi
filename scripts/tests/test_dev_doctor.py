@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,23 @@ if str(SCRIPTS_DIR) not in sys.path:
 import dev_doctor  # noqa: E402
 
 REQUIRED_CHECK_FIELDS = {"tool", "required", "found", "ok", "hint"}
+FENCED_BLOCK_RE = re.compile(r"```(?:bash|sh|shell|powershell)\s*\n(.*?)```", re.DOTALL)
+PATH_PREFIXES = (
+    "packages/",
+    "tools/",
+    "tests/",
+    "scripts/",
+    "crates/",
+    "arkhe-t0",
+    "arkhe-t1",
+    "arkhe/",
+    "arkhe-jules/",
+    "arkhe-linux/",
+    "docs/",
+    "spec/",
+    "archive/",
+    "./",
+)
 
 
 def _make_fake_probe(responses: dict[str, tuple[int, str]]):
@@ -104,6 +123,52 @@ def test_doctor_foundry_optional_by_default_and_required_with_flag() -> None:
     assert by_tool_strict["forge"].ok is False
 
 
+def _extract_readme_command_paths(readme_text: str) -> list[tuple[Path, str]]:
+    """Extrai (base_dir, raw_path) de todos os comandos em blocos de código do README.md."""
+    found: list[tuple[Path, str]] = []
+    for block in FENCED_BLOCK_RE.findall(readme_text):
+        for raw_line in block.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            cwd = REPO_ROOT
+            for segment in (part.strip() for part in line.split("&&")):
+                if not segment:
+                    continue
+                try:
+                    tokens = shlex.split(segment)
+                except ValueError:
+                    tokens = segment.split()
+                if not tokens:
+                    continue
+                if tokens[0] == "cd" and len(tokens) >= 2:
+                    target = tokens[1]
+                    found.append((cwd, target))
+                    cwd = cwd / target
+                    continue
+                for token in tokens:
+                    if token.startswith("-"):
+                        continue
+                    if any(token.startswith(prefix) for prefix in PATH_PREFIXES):
+                        found.append((cwd, token))
+    return found
+
+
+def test_readme_paths_exist_in_repo() -> None:
+    """Todos os caminhos de comando citados no README.md devem existir na árvore."""
+    readme_path = REPO_ROOT / "README.md"
+    assert readme_path.is_file(), "README.md ausente na raiz do repositório"
+    readme_text = readme_path.read_text(encoding="utf-8")
+    extracted = _extract_readme_command_paths(readme_text)
+    assert extracted, "Nenhum caminho de comando encontrado nos blocos de código do README.md"
+    missing: list[str] = []
+    for base_dir, raw_path in extracted:
+        candidate = (base_dir / raw_path).resolve()
+        if not candidate.exists():
+            missing.append(f"{raw_path} (resolvido em {candidate})")
+    assert not missing, f"Caminhos inexistentes citados no README.md: {missing}"
+
+
 class TestDevDoctor(unittest.TestCase):
     """Integração com `python3 -m unittest discover -s scripts/tests`."""
 
@@ -112,6 +177,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_doctor_foundry_optional_by_default_and_required_with_flag(self) -> None:
         test_doctor_foundry_optional_by_default_and_required_with_flag()
+
+    def test_readme_paths_exist_in_repo(self) -> None:
+        test_readme_paths_exist_in_repo()
 
 
 if __name__ == "__main__":
