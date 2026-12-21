@@ -69,3 +69,7 @@ cargo test --workspace --locked
 cd arkhe-t0 && ./test_verify_t0.sh
 cd arkhe-t1 && ./verify_t0.sh
 ```
+
+### DevContainer Unificado Multi-Toolchain
+
+Para isolamento completo e paridade de sistema operacional Linux com os runners de CI, abra o repositório com `.devcontainer/devcontainer.json`. A imagem unificada (compartilhada em especificação com `rafael-arkhe/arkhe-chain`) inclui `rustc 1.100.1` (`rustfmt`, `clippy`, `wasm32-unknown-unknown`), `uv 0.13.10` + Python `3.12`, `Node.js 24.x` + `pnpm 11.25.0` e `Foundry v1.10.1` (com verificação `SHA-256`). O `postCreateCommand` executa `.devcontainer/post-create.sh` para validar os toolchains, verificar `uv.lock`, sincronizar o ambiente Python travado e validar o manifesto Cargo. O uso do DevContainer é complementar ao fluxo local nativo.
