@@ -39,5 +39,18 @@
     "manifest.json": {
       "sha256": "a90e746744d04ab47c1bc37597c7414e9cebc96801e15433522417666d530d2f"
     }
+  },
+  "trusted_base_manifest": {
+    "axioms_manifest_hash": "076e209dcb42a5b0fcd924b8a879203e55992f29a4bea146e83cf8075551c49c",
+    "binary_hash": "5009b4b3a91d98bedb75efa24588d63b327429f4719f656f047d892899ac6a66",
+    "compiler_version": "leanprover/lean4:v4.14.0",
+    "declared_scope": "arkhe-formal-bundle:v2.0.0:offline-verification:AcalTau+agi_kernel_vectors",
+    "proof_hash": "46797b32a53de4341bc5a9557ae32e540b61b6b26bf51d5f6be3de210c9a55f0",
+    "residual_risks": [
+      "Verificação offline valida integridade SHA-256 e marcadores sintáticos de AcalTau.lean sem reexecutar o kernel Lean localmente.",
+      "Confiança na assinatura de publicação do tarball depende da fixação imutável de formal/bundle.lock.json no repositório."
+    ],
+    "schema_version": "arkhe-trusted-base-manifest-v1",
+    "source_hash": "80351ac36db565c1ff793e338c822e6490172f3322015de757220daf924fbd0e"
   }
 }

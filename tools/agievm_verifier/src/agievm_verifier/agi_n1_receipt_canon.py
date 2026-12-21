@@ -7,9 +7,11 @@ sem dependências de terceiros e sem importar `agi_core`, `arkhe_runtime` ou `ag
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -1162,3 +1164,311 @@ def verify_independent_replay_bundle(
         expected_harness_hash=expected_harness_hash,
         loaded_modules=loaded_modules,
     )
+
+
+# ---------------------------------------------------------------------------
+# Contrato canônico unificado de identidade da base confiável (TrustedBaseManifest)
+# ---------------------------------------------------------------------------
+
+TRUSTED_BASE_MANIFEST_SCHEMA_VERSION: str = "arkhe-trusted-base-manifest-v1"
+
+ERR_TRUSTED_BASE_INVALID: str = "TRUSTED_BASE_INVALID"
+ERR_TRUSTED_BASE_MISSING_FIELD: str = "TRUSTED_BASE_MISSING_FIELD"
+ERR_TRUSTED_BASE_SCHEMA_MISMATCH: str = "TRUSTED_BASE_SCHEMA_MISMATCH"
+ERR_TRUSTED_BASE_SOURCE_HASH_MISMATCH: str = "TRUSTED_BASE_SOURCE_HASH_MISMATCH"
+ERR_TRUSTED_BASE_BINARY_HASH_MISMATCH: str = "TRUSTED_BASE_BINARY_HASH_MISMATCH"
+ERR_TRUSTED_BASE_PROOF_HASH_MISMATCH: str = "TRUSTED_BASE_PROOF_HASH_MISMATCH"
+ERR_TRUSTED_BASE_COMPILER_VERSION_MISMATCH: str = "TRUSTED_BASE_COMPILER_VERSION_MISMATCH"
+ERR_TRUSTED_BASE_AXIOMS_HASH_MISMATCH: str = "TRUSTED_BASE_AXIOMS_HASH_MISMATCH"
+ERR_TRUSTED_BASE_SCOPE_MISMATCH: str = "TRUSTED_BASE_SCOPE_MISMATCH"
+ERR_TRUSTED_BASE_RESIDUAL_RISKS_MISMATCH: str = "TRUSTED_BASE_RESIDUAL_RISKS_MISMATCH"
+
+_FORBIDDEN_COMPILER_VERSIONS: frozenset[str] = frozenset(
+    {
+        "",
+        "unknown",
+        "latest",
+        "unpinned",
+        "tbd",
+        "none",
+        "n/a",
+        "dev",
+    }
+)
+_SHA256_HEX_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}$")
+
+
+class TrustedBaseManifestError(ValueError):
+    """Erro fail-closed levantado quando um `TrustedBaseManifest` é ausente, inválido ou divergente."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = ERR_TRUSTED_BASE_INVALID,
+    ) -> None:
+        formatted = (
+            message
+            if message.startswith("FAIL_CLOSED:")
+            else f"FAIL_CLOSED: [{error_code}] {message}"
+        )
+        super().__init__(formatted)
+        self.error_code: str = error_code
+
+
+def _normalize_trusted_base_sha256(value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise TrustedBaseManifestError(
+            f"campo {field_name} deve ser digest SHA-256 hexadecimal (64 chars): {value!r}",
+            error_code=ERR_TRUSTED_BASE_INVALID,
+        )
+    cleaned = value.strip().lower().removeprefix("0x")
+    if not _SHA256_HEX_RE.fullmatch(cleaned):
+        raise TrustedBaseManifestError(
+            f"campo {field_name} não é um SHA-256 hexadecimal válido: {value!r}",
+            error_code=ERR_TRUSTED_BASE_INVALID,
+        )
+    if all(ch == "0" for ch in cleaned):
+        raise TrustedBaseManifestError(
+            f"campo {field_name} não pode ser digest SHA-256 nulo",
+            error_code=ERR_TRUSTED_BASE_INVALID,
+        )
+    return cleaned
+
+
+def _normalize_non_empty_text(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise TrustedBaseManifestError(
+            f"campo {field_name} deve ser texto não vazio: {value!r}",
+            error_code=ERR_TRUSTED_BASE_INVALID,
+        )
+    return value.strip()
+
+
+def _normalize_residual_risks(value: Any) -> tuple[str, ...]:
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+        raise TrustedBaseManifestError(
+            "campo residual_risks deve ser uma sequência não vazia de strings",
+            error_code=ERR_TRUSTED_BASE_INVALID,
+        )
+    normalized: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise TrustedBaseManifestError(
+                f"entrada inválida em residual_risks: {item!r}",
+                error_code=ERR_TRUSTED_BASE_INVALID,
+            )
+        normalized.append(item.strip())
+    if not normalized:
+        raise TrustedBaseManifestError(
+            "campo residual_risks não pode ser vazio (exige declaração explícita de riscos residuais)",
+            error_code=ERR_TRUSTED_BASE_INVALID,
+        )
+    return tuple(normalized)
+
+
+@dataclass(frozen=True)
+class TrustedBaseManifest:
+    """Contrato imutável e canônico de identidade da base confiável (TCB).
+
+    Compartilhado entre `scripts/verify_formal_bundle.py` e `tools/agievm_verifier`
+    em stdlib puro, garantindo validação fail-closed de:
+    `source_hash`, `binary_hash`, `proof_hash`, `compiler_version`,
+    `axioms_manifest_hash`, `declared_scope` e `residual_risks`.
+    """
+
+    source_hash: str
+    binary_hash: str
+    proof_hash: str
+    compiler_version: str
+    axioms_manifest_hash: str
+    declared_scope: str
+    residual_risks: tuple[str, ...]
+    schema_version: str = TRUSTED_BASE_MANIFEST_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        if self.schema_version != TRUSTED_BASE_MANIFEST_SCHEMA_VERSION:
+            raise TrustedBaseManifestError(
+                f"schema_version inválido: esperado {TRUSTED_BASE_MANIFEST_SCHEMA_VERSION!r}, "
+                f"obtido {self.schema_version!r}",
+                error_code=ERR_TRUSTED_BASE_SCHEMA_MISMATCH,
+            )
+        norm_source = _normalize_trusted_base_sha256(self.source_hash, "source_hash")
+        norm_binary = _normalize_trusted_base_sha256(self.binary_hash, "binary_hash")
+        norm_proof = _normalize_trusted_base_sha256(self.proof_hash, "proof_hash")
+        norm_compiler = _normalize_non_empty_text(self.compiler_version, "compiler_version")
+        if norm_compiler.lower() in _FORBIDDEN_COMPILER_VERSIONS:
+            raise TrustedBaseManifestError(
+                f"compiler_version não fixado ou proibido: {norm_compiler!r}",
+                error_code=ERR_TRUSTED_BASE_INVALID,
+            )
+        norm_axioms = _normalize_trusted_base_sha256(
+            self.axioms_manifest_hash, "axioms_manifest_hash"
+        )
+        norm_scope = _normalize_non_empty_text(self.declared_scope, "declared_scope")
+        norm_risks = _normalize_residual_risks(self.residual_risks)
+
+        object.__setattr__(self, "source_hash", norm_source)
+        object.__setattr__(self, "binary_hash", norm_binary)
+        object.__setattr__(self, "proof_hash", norm_proof)
+        object.__setattr__(self, "compiler_version", norm_compiler)
+        object.__setattr__(self, "axioms_manifest_hash", norm_axioms)
+        object.__setattr__(self, "declared_scope", norm_scope)
+        object.__setattr__(self, "residual_risks", norm_risks)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TrustedBaseManifest:
+        """Desserializa um mapeamento JSON em `TrustedBaseManifest` em modo fail-closed."""
+        if not isinstance(data, Mapping):
+            raise TrustedBaseManifestError(
+                "manifesto de base confiável deve ser um objeto JSON",
+                error_code=ERR_TRUSTED_BASE_INVALID,
+            )
+        evidence_ok, evidence_reason = validate_evidence_not_observational_telemetry(
+            data,
+            require_cryptographic_proof_for_confirmado=False,
+        )
+        if not evidence_ok:
+            raise TrustedBaseManifestError(
+                evidence_reason,
+                error_code=ERR_TELEMETRY_AS_PROOF_REJECTED,
+            )
+
+        required_fields = (
+            "source_hash",
+            "binary_hash",
+            "proof_hash",
+            "compiler_version",
+            "axioms_manifest_hash",
+            "declared_scope",
+            "residual_risks",
+        )
+        missing = [field for field in required_fields if data.get(field) is None]
+        if missing:
+            raise TrustedBaseManifestError(
+                f"campos obrigatórios ausentes em TrustedBaseManifest: {', '.join(missing)}",
+                error_code=ERR_TRUSTED_BASE_MISSING_FIELD,
+            )
+
+        schema_version = data.get("schema_version", TRUSTED_BASE_MANIFEST_SCHEMA_VERSION)
+        if not isinstance(schema_version, str):
+            raise TrustedBaseManifestError(
+                f"schema_version inválido em TrustedBaseManifest: {schema_version!r}",
+                error_code=ERR_TRUSTED_BASE_SCHEMA_MISMATCH,
+            )
+
+        return cls(
+            source_hash=data["source_hash"],
+            binary_hash=data["binary_hash"],
+            proof_hash=data["proof_hash"],
+            compiler_version=data["compiler_version"],
+            axioms_manifest_hash=data["axioms_manifest_hash"],
+            declared_scope=data["declared_scope"],
+            residual_risks=data["residual_risks"],
+            schema_version=schema_version,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o `TrustedBaseManifest` em dicionário compatível com JSON canônico."""
+        return {
+            "axioms_manifest_hash": self.axioms_manifest_hash,
+            "binary_hash": self.binary_hash,
+            "compiler_version": self.compiler_version,
+            "declared_scope": self.declared_scope,
+            "proof_hash": self.proof_hash,
+            "residual_risks": list(self.residual_risks),
+            "schema_version": self.schema_version,
+            "source_hash": self.source_hash,
+        }
+
+    def to_canonical_json(self) -> str:
+        """Emite a representação JSON canônica determinística (chaves ordenadas, compacta)."""
+        return json.dumps(
+            self.to_dict(),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+
+    def canonical_sha256(self) -> str:
+        """Calcula o resumo SHA-256 do JSON canônico do manifesto."""
+        return hashlib.sha256(self.to_canonical_json().encode("utf-8")).hexdigest()
+
+    def verify_consistency(
+        self,
+        expected: TrustedBaseManifest | Mapping[str, Any],
+    ) -> TrustedBaseManifest:
+        """Valida consistência estrita fail-closed entre este manifesto e um manifesto esperado."""
+        target = (
+            expected
+            if isinstance(expected, TrustedBaseManifest)
+            else TrustedBaseManifest.from_dict(expected)
+        )
+        checks: tuple[tuple[str, Any, Any, str], ...] = (
+            (
+                "schema_version",
+                self.schema_version,
+                target.schema_version,
+                ERR_TRUSTED_BASE_SCHEMA_MISMATCH,
+            ),
+            (
+                "source_hash",
+                self.source_hash,
+                target.source_hash,
+                ERR_TRUSTED_BASE_SOURCE_HASH_MISMATCH,
+            ),
+            (
+                "binary_hash",
+                self.binary_hash,
+                target.binary_hash,
+                ERR_TRUSTED_BASE_BINARY_HASH_MISMATCH,
+            ),
+            (
+                "proof_hash",
+                self.proof_hash,
+                target.proof_hash,
+                ERR_TRUSTED_BASE_PROOF_HASH_MISMATCH,
+            ),
+            (
+                "compiler_version",
+                self.compiler_version,
+                target.compiler_version,
+                ERR_TRUSTED_BASE_COMPILER_VERSION_MISMATCH,
+            ),
+            (
+                "axioms_manifest_hash",
+                self.axioms_manifest_hash,
+                target.axioms_manifest_hash,
+                ERR_TRUSTED_BASE_AXIOMS_HASH_MISMATCH,
+            ),
+            (
+                "declared_scope",
+                self.declared_scope,
+                target.declared_scope,
+                ERR_TRUSTED_BASE_SCOPE_MISMATCH,
+            ),
+            (
+                "residual_risks",
+                self.residual_risks,
+                target.residual_risks,
+                ERR_TRUSTED_BASE_RESIDUAL_RISKS_MISMATCH,
+            ),
+        )
+        for field_name, actual_val, expected_val, error_code in checks:
+            if actual_val != expected_val:
+                raise TrustedBaseManifestError(
+                    f"divergência em {field_name}: esperado {expected_val!r}, obtido {actual_val!r}",
+                    error_code=error_code,
+                )
+        return self
+
+
+def verify_trusted_base_manifest(
+    actual: TrustedBaseManifest | Mapping[str, Any],
+    expected: TrustedBaseManifest | Mapping[str, Any],
+) -> TrustedBaseManifest:
+    """Valida consistência fail-closed entre dois manifestos `TrustedBaseManifest`."""
+    actual_manifest = (
+        actual if isinstance(actual, TrustedBaseManifest) else TrustedBaseManifest.from_dict(actual)
+    )
+    return actual_manifest.verify_consistency(expected)

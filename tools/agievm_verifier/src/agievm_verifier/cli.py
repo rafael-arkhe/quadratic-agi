@@ -10,6 +10,7 @@ Suporta 4 modos via `--mode`:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import urllib.error
@@ -25,6 +26,11 @@ from agievm_verifier.abi import (
     decode_answer,
     encode_replay,
     hex_to_bytes,
+    load_abi_manifest,
+)
+from agievm_verifier.agi_n1_receipt_canon import (
+    TrustedBaseManifest,
+    TrustedBaseManifestError,
 )
 from agievm_verifier.client import (
     ReceiptReconciliationRecord,
@@ -65,6 +71,7 @@ class VerifierErrorCode(StrEnum):
     TX_REVERTED = "TX_REVERTED"
     MMR_PROOF_INVALID = "MMR_PROOF_INVALID"
     REPLAY_TRANSCRIPT_MISMATCH = "REPLAY_TRANSCRIPT_MISMATCH"
+    TRUSTED_BASE_MISMATCH = "TRUSTED_BASE_MISMATCH"
     RPC_TRANSPORT_ERROR = "RPC_TRANSPORT_ERROR"
     RPC_PROTOCOL_ERROR = "RPC_PROTOCOL_ERROR"
 
@@ -80,6 +87,7 @@ class ErrorCodes:
     TX_REVERTED: str = VerifierErrorCode.TX_REVERTED.value
     MMR_PROOF_INVALID: str = VerifierErrorCode.MMR_PROOF_INVALID.value
     REPLAY_TRANSCRIPT_MISMATCH: str = VerifierErrorCode.REPLAY_TRANSCRIPT_MISMATCH.value
+    TRUSTED_BASE_MISMATCH: str = VerifierErrorCode.TRUSTED_BASE_MISMATCH.value
     RPC_TRANSPORT_ERROR: str = VerifierErrorCode.RPC_TRANSPORT_ERROR.value
     RPC_PROTOCOL_ERROR: str = VerifierErrorCode.RPC_PROTOCOL_ERROR.value
 
@@ -96,10 +104,86 @@ ERROR_INVALID_RECEIPT_JSON: str = ErrorCodes.INVALID_RECEIPT_JSON
 ERROR_VERIFICATION_MISMATCH: str = ErrorCodes.VERIFICATION_MISMATCH
 ERROR_RECONCILIATION_REQUIRED: str = ErrorCodes.RECONCILIATION_REQUIRED
 ERROR_REPLAY_TRANSCRIPT_MISMATCH: str = ErrorCodes.REPLAY_TRANSCRIPT_MISMATCH
+ERROR_TRUSTED_BASE_MISMATCH: str = ErrorCodes.TRUSTED_BASE_MISMATCH
 ERROR_RPC_TRANSPORT: str = ErrorCodes.RPC_TRANSPORT_ERROR
 ERROR_RPC_PROTOCOL: str = ErrorCodes.RPC_PROTOCOL_ERROR
 
 _VALID_MODES: tuple[str, ...] = ("stage0", "stage1", "stage3", "offline-mmr", "replay-oracle")
+_VERIFIER_DECLARED_SCOPE: str = "agievm-verifier:s3:stage0+stage1+stage3+offline-mmr+replay-oracle"
+_VERIFIER_RESIDUAL_RISKS: tuple[str, ...] = (
+    "Verificador S3 depende da integridade do endpoint JSON-RPC informado em modos online "
+    "(stage0/stage1/stage3).",
+    "Provas off-chain e ABIs fixadas exigem paridade periódica com o manifesto canônico de "
+    "rafael-arkhe/arkhe-chain.",
+)
+
+
+def _sha256_canonical_json(payload: Any) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def build_agievm_verifier_trusted_base_manifest() -> TrustedBaseManifest:
+    """Deriva o `TrustedBaseManifest` canônico do verificador independente `agievm_verifier`."""
+    pkg_dir = Path(__file__).resolve().parent
+    abi_manifest = load_abi_manifest()
+
+    verifier_modules = {
+        py_file.name: hashlib.sha256(py_file.read_bytes()).hexdigest()
+        for py_file in sorted(pkg_dir.glob("*.py"))
+    }
+    seams = abi_manifest.get("seams", {})
+    source_hash = _sha256_canonical_json(
+        {
+            "seams_sources": seams.get("sources", {}),
+            "verifier_modules": verifier_modules,
+        }
+    )
+    binary_hash = _sha256_canonical_json(
+        {
+            "abi_schema_version": abi_manifest.get("schema_version", ""),
+            "contracts": abi_manifest.get("contracts", {}),
+        }
+    )
+    vectors_dir = pkg_dir / "vectors"
+    vector_digests = (
+        {
+            vec_file.name: hashlib.sha256(vec_file.read_bytes()).hexdigest()
+            for vec_file in sorted(vectors_dir.glob("*.json"))
+        }
+        if vectors_dir.is_dir()
+        else {}
+    )
+    proof_hash = _sha256_canonical_json(
+        {
+            "seams_sha256": seams.get("seams_sha256", ""),
+            "vectors": vector_digests,
+        }
+    )
+    solc_version = str(abi_manifest.get("solc_version", "")).strip()
+    evm_version = str(abi_manifest.get("evm_version", "")).strip()
+    compiler_version = (
+        f"solc-{solc_version}+evm-{evm_version}" if solc_version and evm_version else ""
+    )
+    axioms_manifest_hash = _sha256_canonical_json(
+        {
+            "action_gate_steps": seams.get("action_gate_steps", []),
+            "reason_codes": seams.get("reason_codes", []),
+            "safety_plane_checks": seams.get("safety_plane_checks", []),
+            "seams_sha256": seams.get("seams_sha256", ""),
+        }
+    )
+    return TrustedBaseManifest(
+        source_hash=source_hash,
+        binary_hash=binary_hash,
+        proof_hash=proof_hash,
+        compiler_version=compiler_version,
+        axioms_manifest_hash=axioms_manifest_hash,
+        declared_scope=_VERIFIER_DECLARED_SCOPE,
+        residual_risks=_VERIFIER_RESIDUAL_RISKS,
+    )
 
 
 class VerificationError(RuntimeError):
@@ -595,6 +679,17 @@ def _run_offline_mmr(args: argparse.Namespace) -> dict[str, Any]:
             exit_code=EXIT_CLI_USAGE,
         )
     bundle = _load_json_object(bundle_path, flag_name=flag_name)
+    if "trusted_base_manifest" in bundle:
+        try:
+            build_agievm_verifier_trusted_base_manifest().verify_consistency(
+                bundle["trusted_base_manifest"]
+            )
+        except TrustedBaseManifestError as exc:
+            raise VerificationError(
+                str(exc),
+                error_code=VerifierErrorCode.TRUSTED_BASE_MISMATCH,
+                exit_code=EXIT_VERIFICATION_FAILED,
+            ) from exc
     try:
         res = verify_offline_mmr_bundle(bundle)
     except ReceiptVerificationError as exc:
@@ -797,6 +892,17 @@ def build_parser(*, prog: str | None = "agievm-verify") -> _JsonArgumentParser:
     parser.add_argument(
         "--block", default=None, help="Bloco alvo para eth_call (padrão: bloco do recibo)"
     )
+    parser.add_argument(
+        "--emit-trusted-base-manifest",
+        action="store_true",
+        help="Emite o TrustedBaseManifest canônico (JSON ordenado) da base confiável e encerra",
+    )
+    parser.add_argument(
+        "--trusted-base-manifest",
+        type=Path,
+        default=None,
+        help="Caminho para arquivo JSON TrustedBaseManifest esperado para validação fail-closed",
+    )
     parser.add_argument("--timeout", type=float, default=15.0, help="Timeout HTTP em segundos")
     return parser
 
@@ -831,9 +937,38 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = parser.parse_args(argv)
         mode = args.mode
+        local_manifest = build_agievm_verifier_trusted_base_manifest()
+
+        if args.trusted_base_manifest is not None:
+            expected_manifest_data = _load_json_object(
+                args.trusted_base_manifest,
+                flag_name="--trusted-base-manifest",
+            )
+            try:
+                local_manifest.verify_consistency(expected_manifest_data)
+            except TrustedBaseManifestError as exc:
+                raise VerificationError(
+                    str(exc),
+                    error_code=VerifierErrorCode.TRUSTED_BASE_MISMATCH,
+                    exit_code=EXIT_VERIFICATION_FAILED,
+                ) from exc
+
+        if args.emit_trusted_base_manifest:
+            print(local_manifest.to_canonical_json())
+            return EXIT_OK
+
         receipt_data: dict[str, Any] = {}
         if args.receipt is not None and args.mode != "offline-mmr":
             receipt_data = _load_json_object(args.receipt, flag_name="--receipt")
+            if "trusted_base_manifest" in receipt_data:
+                try:
+                    local_manifest.verify_consistency(receipt_data["trusted_base_manifest"])
+                except TrustedBaseManifestError as exc:
+                    raise VerificationError(
+                        str(exc),
+                        error_code=VerifierErrorCode.TRUSTED_BASE_MISMATCH,
+                        exit_code=EXIT_VERIFICATION_FAILED,
+                    ) from exc
 
         if args.mode == "stage0":
             result = _run_stage0(args, receipt_data)
@@ -845,6 +980,7 @@ def main(argv: list[str] | None = None) -> int:
             result = _run_replay_oracle(args)
         else:
             result = _run_offline_mmr(args)
+        result["trusted_base_manifest"] = local_manifest.to_dict()
     except VerificationError as exc:
         return _emit_error(mode, exc)
 
