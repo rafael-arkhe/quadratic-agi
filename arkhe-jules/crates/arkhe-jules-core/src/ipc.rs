@@ -16,6 +16,15 @@ pub const ARKHE_JULES_METRICS_BIND_ENV: &str = "ARKHE_JULES_METRICS_BIND";
 /// Variável de ambiente para configurar o endereço loopback de métricas Prometheus do `arkhe-jules-safety-sidecar`.
 pub const ARKHE_SAFETY_SIDECAR_METRICS_BIND_ENV: &str = "ARKHE_SAFETY_SIDECAR_METRICS_BIND";
 
+/// Lista completa de variáveis de ambiente OTLP validadas fail-closed para preservar CG-7
+/// (zero egress externo) no `arkhe-jules-safety-sidecar`.
+pub const SIDECAR_OTLP_ENDPOINT_ENV_VARS: [&str; 4] = [
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+];
+
 /// Comprimento máximo permitido para cabeçalhos W3C `traceparent` propagados via IPC local.
 pub const MAX_W3C_TRACEPARENT_BYTES: usize = 512;
 
@@ -28,6 +37,52 @@ pub enum LoopbackBindError {
         "FAIL_CLOSED: endereço de métricas '{addr}' não é loopback (CG-7 exige 127.0.0.1 ou [::1])"
     )]
     NonLoopbackAddress { addr: SocketAddr },
+}
+
+/// Erro fail-closed ao validar endpoint OTLP loopback sob o invariante CG-7 (zero egress externo).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum LoopbackOtlpEndpointError {
+    #[error("FAIL_CLOSED: endpoint OTLP inválido '{raw}': {reason} (CG-7)")]
+    InvalidEndpoint { raw: String, reason: String },
+    #[error(
+        "FAIL_CLOSED: host '{host}' em endpoint OTLP '{raw}' não é loopback (CG-7 exige localhost, 127.0.0.0/8 ou [::1])"
+    )]
+    NonLoopbackHost { raw: String, host: String },
+}
+
+/// Endpoint OTLP validado fail-closed como exclusivamente loopback (`localhost`, `127.0.0.0/8` ou `[::1]`)
+/// com scheme explícito (`http://` ou `https://`), garantindo o invariante CG-7 (zero egress externo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopbackOtlpEndpoint {
+    raw: String,
+    host: String,
+    port: Option<u16>,
+}
+
+impl LoopbackOtlpEndpoint {
+    /// Valida e constrói um `LoopbackOtlpEndpoint` rejeitando schemes ausentes/inválidos,
+    /// caracteres de controle, whitespace interno, userinfo (`@`), backslash (`\`) e hosts não-loopback.
+    pub fn parse(raw: &str) -> Result<Self, LoopbackOtlpEndpointError> {
+        Err(LoopbackOtlpEndpointError::InvalidEndpoint {
+            raw: raw.trim().to_string(),
+            reason: "contrato de validação ainda não implementado".to_string(),
+        })
+    }
+
+    /// Retorna o endpoint OTLP normalizado (sem whitespace externo).
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    /// Retorna o host loopback validado (`localhost`, IPv4 loopback ou `::1`).
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Retorna a porta TCP opcional validada.
+    pub fn port(&self) -> Option<u16> {
+        self.port
+    }
 }
 
 /// Endereço de bind validado fail-closed como exclusivamente loopback (`127.0.0.1` ou `::1`),

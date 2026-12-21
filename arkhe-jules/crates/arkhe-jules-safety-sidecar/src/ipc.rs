@@ -4,8 +4,8 @@ use crate::{
 };
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
 use arkhe_jules_core::{
-    sanitize_w3c_traceparent, ContentHash, GatePhase, LoopbackMetricsBind, WorkIntent,
-    MAX_IPC_FRAME_BYTES,
+    sanitize_w3c_traceparent, ContentHash, GatePhase, LoopbackMetricsBind, LoopbackOtlpEndpoint,
+    WorkIntent, MAX_IPC_FRAME_BYTES,
 };
 use arkhe_jules_kernel::{ContainmentRejection, SafetyClearance};
 use arkhe_safety_protocol::{decode_json_line, encode_json_line};
@@ -47,6 +47,8 @@ const METRICS_HISTOGRAM_BUCKETS_SECS: [f64; 10] =
     [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5];
 const METRICS_HTTP_MAX_REQUEST_BYTES: usize = 4096;
 const METRICS_HTTP_IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Limite máximo de conexões HTTP simultâneas aceitas por `serve_loopback_metrics` (proteção contra DoS local).
+pub const METRICS_HTTP_MAX_CONCURRENT_CONNECTIONS: usize = 16;
 
 impl SidecarMetrics {
     pub fn new() -> Self {
@@ -213,6 +215,14 @@ impl SidecarMetrics {
         );
         out
     }
+}
+
+/// Valida fail-closed um endpoint OTLP configurado via variável de ambiente sob CG-7.
+pub fn validate_loopback_otlp_endpoint(
+    env_var: &str,
+    endpoint: &str,
+) -> Result<LoopbackOtlpEndpoint, String> {
+    LoopbackOtlpEndpoint::parse(endpoint).map_err(|err| format!("{err} (variável {env_var})"))
 }
 
 fn is_loopback_otlp_endpoint(endpoint: &str) -> bool {

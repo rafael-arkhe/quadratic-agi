@@ -1,11 +1,13 @@
 use arkhe_jules_core::{
-    canonical_session_parameters, frame_user_prompt, ContentHash, Did, GatePhase, RequestIdentity,
-    Timestamp, WorkIntent, WorkIntentType,
+    canonical_session_parameters, frame_user_prompt, ContentHash, Did, GatePhase,
+    LoopbackMetricsBind, RequestIdentity, Timestamp, WorkIntent, WorkIntentType,
+    SIDECAR_OTLP_ENDPOINT_ENV_VARS,
 };
 use arkhe_jules_safety_sidecar::{
-    default_model_weights_hash, derive_evm_proof_hash, SafetyEpochLease, SharedMemoryLeaseBus,
-    SidecarEvalRequest, SidecarEvalResponse, UnixSafetyPlaneClient, DEFAULT_MAX_CLOCK_SKEW_SECS,
-    SAFETY_EPOCH_LEASE_VERSION,
+    bind_loopback_metrics_listener, default_model_weights_hash, derive_evm_proof_hash,
+    serve_loopback_metrics, SafetyEpochLease, SharedMemoryLeaseBus, SidecarEvalRequest,
+    SidecarEvalResponse, UnixSafetyPlaneClient, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    METRICS_HTTP_MAX_CONCURRENT_CONNECTIONS, SAFETY_EPOCH_LEASE_VERSION,
 };
 use ed25519_dalek::SigningKey;
 use std::io::{BufRead, BufReader};
@@ -125,6 +127,8 @@ async fn safety_sidecar_emits_json_logs_and_enforces_loopback_only_metrics() {
         .arg("127.0.0.1:0")
         .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
         .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .env_remove("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+        .env_remove("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -312,5 +316,174 @@ async fn safety_sidecar_emits_json_logs_and_enforces_loopback_only_metrics() {
         "logs JSON do sidecar devem correlacionar o trace_id={trace_id} recebido via IPC, logs={collected_logs:?}"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn safety_sidecar_rejects_non_loopback_otlp_bypass_and_bounds_metrics_concurrency() {
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-sidecar-cg7-otlp-test-{}-{}",
+        std::process::id(),
+        Timestamp::now().0
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let socket_path = dir.join("safety.sock");
+    let signing_key = SigningKey::from_bytes(&[0x91u8; 32]);
+    let key_hex = hex::encode(signing_key.to_bytes());
+    let lease_path = dir.join("lease.json");
+    let lease_key = SigningKey::from_bytes(&[0x92u8; 32]);
+    let lease_vk_hex = hex::encode(lease_key.verifying_key().to_bytes());
+    write_nominal_lease(&lease_path, "cg7-lease-v1", &lease_key);
+    let weights_hash = default_model_weights_hash();
+
+    // 1. Rejeição fail-closed (CG-7) no binário real para todos os vetores de bypass OTLP.
+    let bypass_vectors = [
+        (
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+            "https://evil.example.com/v1/metrics",
+        ),
+        (
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+            "https://evil.example.com/v1/logs",
+        ),
+        (
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            "http://localhost:80@evil.example.com:4318/v1/traces",
+        ),
+        (
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "http://[::1]@evil.example.com:4318",
+        ),
+        (
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "http://127.0.0.1.evil.example.com:4318",
+        ),
+        (
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            r"http://localhost\@evil.example.com:4318",
+        ),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "localhost:4318"),
+    ];
+
+    for (env_var, endpoint) in bypass_vectors {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_arkhe-jules-safety-sidecar"));
+        cmd.arg("--socket")
+            .arg(&socket_path)
+            .arg("--key-id")
+            .arg("safety-plane-cg7-v1")
+            .arg("--signing-key-hex")
+            .arg(&key_hex)
+            .arg("--expected-weights-hash")
+            .arg(weights_hash.to_string())
+            .arg("--lease-path")
+            .arg(&lease_path)
+            .arg("--lease-key-id")
+            .arg("cg7-lease-v1")
+            .arg("--lease-verifying-key-hex")
+            .arg(&lease_vk_hex);
+        for var in SIDECAR_OTLP_ENDPOINT_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        cmd.env(env_var, endpoint);
+
+        let output = cmd
+            .output()
+            .unwrap_or_else(|e| panic!("executar sidecar com {env_var}={endpoint}: {e}"));
+        assert!(
+            !output.status.success(),
+            "sidecar deve falhar fechado (rc != 0) para {env_var}='{endpoint}' (CG-7)"
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            combined.contains("FAIL_CLOSED"),
+            "saída de erro deve conter FAIL_CLOSED para {env_var}='{endpoint}', obtido: {combined}"
+        );
+    }
+
+    // 2. Limite de concorrência em serve_loopback_metrics: saturação retorna 503 fail-closed
+    //    e liberação das conexões permite retomar 200 OK.
+    let bind = LoopbackMetricsBind::parse("127.0.0.1:0").expect("bind loopback efêmero");
+    let listener = bind_loopback_metrics_listener(bind).expect("abrir listener loopback");
+    let metrics_addr = listener.local_addr().expect("obter endereço local");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_task = tokio::spawn(serve_loopback_metrics(
+        listener,
+        || "arkhe_safety_sidecar_health_ready 1\n".to_string(),
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    // Ocupa todos os permits com conexões TCP ociosas em loopback.
+    let mut held_streams = Vec::with_capacity(METRICS_HTTP_MAX_CONCURRENT_CONNECTIONS);
+    for _ in 0..METRICS_HTTP_MAX_CONCURRENT_CONNECTIONS {
+        let stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(metrics_addr))
+            .await
+            .expect("timeout ao abrir conexão ociosa para /metrics")
+            .expect("conectar ao listener /metrics");
+        held_streams.push(stream);
+    }
+    // Aguarda o loop de accept capturar todas as conexões ociosas.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Conexão excedente deve receber 503 Service Unavailable fail-closed imediatamente.
+    let mut overflow_stream =
+        tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(metrics_addr))
+            .await
+            .expect("timeout ao conectar requisição excedente")
+            .expect("conectar requisição excedente");
+    let _ = overflow_stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await;
+    let mut overflow_resp = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        overflow_stream.read_to_string(&mut overflow_resp),
+    )
+    .await
+    .expect("timeout ao ler resposta 503 sob saturação")
+    .expect("ler resposta 503 sob saturação");
+    assert!(
+        overflow_resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+        "esperado HTTP 503 Service Unavailable sob saturação de concorrência, obtido: {overflow_resp}"
+    );
+
+    // Libera as conexões ociosas e confirma recuperação para 200 OK.
+    drop(held_streams);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut recovery_stream =
+        tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(metrics_addr))
+            .await
+            .expect("timeout ao reconectar após liberação")
+            .expect("reconectar após liberação");
+    recovery_stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut recovery_resp = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        recovery_stream.read_to_string(&mut recovery_resp),
+    )
+    .await
+    .expect("timeout ao ler resposta 200 OK após liberação")
+    .expect("ler resposta 200 OK após liberação");
+    assert!(
+        recovery_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+        "esperado HTTP 200 OK após liberação de permits, obtido: {recovery_resp}"
+    );
+
+    let _ = shutdown_tx.send(());
+    server_task
+        .await
+        .expect("task de serve_loopback_metrics")
+        .expect("encerramento limpo de serve_loopback_metrics");
     let _ = std::fs::remove_dir_all(&dir);
 }
