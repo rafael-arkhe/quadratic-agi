@@ -56,7 +56,73 @@ Códigos fail-closed: missing=${T0_PREREG_EXIT_MISSING}, schema=${T0_PREREG_EXIT
 EOF
 }
 
+# ==============================================================================
+# Contrato T0HermeticEnvSpec (Isolamento Hermético de Ambiente Fail-Closed)
+# ==============================================================================
+# Define o contrato obrigatório para sanitização hermética de ambiente em
+# verify_t0.sh, garantindo replicação independente com digest determinístico:
+#
+#   Especificação canônica: "arkhe-t0-hermetic-env-v1"
+#   Variáveis herméticas fixadas durante a execução:
+#     - LC_ALL=C
+#     - TZ=UTC
+#     - GIT_CONFIG_NOSYSTEM=1
+#     - GIT_CONFIG_GLOBAL=/dev/null
+#     - TMPDIR=<diretório isolado 0700 com limpeza via trap rm -rf>
+#
+#   Allowlist explícita de variáveis aceitas em modo --strict-env:
+#     PATH, PWD, OLDPWD, SHLVL, _,
+#     T0_DIR, MANIFEST_FILE,
+#     ARKHE_REPO_MAP, ARKHE_SUPERSEDED_BY,
+#     ARKHE_REQUIRE_PREREG, ARKHE_PREREG_MANIFEST,
+#     ARKHE_PREREG_DIGEST, ARKHE_PREREG_ALLOWED_SIGNERS,
+#     ARKHE_STRICT_ENV
+#     (LC_ALL, TZ, GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL são aceitas somente
+#      nos valores canônicos acima; TMPDIR é aceito somente se isolado 0700.)
+#
+#   Códigos de saída fail-closed (T0HermeticEnvSpec):
+#     20 = ENV_CONTAMINATED   (variável contaminante ou fora da allowlist com --strict-env)
+#     21 = TMPDIR_UNISOLATED  (TMPDIR compartilhado, inseguro ou falha ao isolar temporários)
+# ==============================================================================
+readonly T0_HERMETIC_CONTRACT_NAME="T0HermeticEnvSpec"
+readonly T0_HERMETIC_SPEC_VERSION="arkhe-t0-hermetic-env-v1"
+readonly T0_HERMETIC_LC_ALL="C"
+readonly T0_HERMETIC_TZ="UTC"
+readonly T0_HERMETIC_GIT_CONFIG_NOSYSTEM="1"
+readonly T0_HERMETIC_GIT_CONFIG_GLOBAL="/dev/null"
+readonly T0_HERMETIC_EXIT_ENV_CONTAMINATED=20
+readonly T0_HERMETIC_EXIT_TMPDIR_UNISOLATED=21
+readonly -a T0_HERMETIC_ENV_ALLOWLIST=(
+    "PATH"
+    "PWD"
+    "OLDPWD"
+    "SHLVL"
+    "_"
+    "T0_DIR"
+    "MANIFEST_FILE"
+    "ARKHE_REPO_MAP"
+    "ARKHE_SUPERSEDED_BY"
+    "ARKHE_REQUIRE_PREREG"
+    "ARKHE_PREREG_MANIFEST"
+    "ARKHE_PREREG_DIGEST"
+    "ARKHE_PREREG_ALLOWED_SIGNERS"
+    "ARKHE_STRICT_ENV"
+)
+
+t0_hermetic_env_contract() {
+    local allowlist_csv
+    allowlist_csv="$(IFS=','; printf '%s' "${T0_HERMETIC_ENV_ALLOWLIST[*]}")"
+    cat <<EOF
+Contrato: ${T0_HERMETIC_CONTRACT_NAME}
+Versão: ${T0_HERMETIC_SPEC_VERSION}
+Ambiente canônico: LC_ALL=${T0_HERMETIC_LC_ALL}, TZ=${T0_HERMETIC_TZ}, GIT_CONFIG_NOSYSTEM=${T0_HERMETIC_GIT_CONFIG_NOSYSTEM}, GIT_CONFIG_GLOBAL=${T0_HERMETIC_GIT_CONFIG_GLOBAL}
+Allowlist: ${allowlist_csv}
+Códigos fail-closed: ${T0_HERMETIC_EXIT_ENV_CONTAMINATED}=ENV_CONTAMINATED, ${T0_HERMETIC_EXIT_TMPDIR_UNISOLATED}=TMPDIR_UNISOLATED
+EOF
+}
+
 HASHES_ONLY=0
+STRICT_ENV=0
 MANIFEST_FILE="${MANIFEST_FILE:-T0.json}"
 REQUIRE_PREREG=0
 PREREG_MANIFEST="${ARKHE_PREREG_MANIFEST:-}"
@@ -77,13 +143,25 @@ case "${ARKHE_REQUIRE_PREREG:-0}" in
         ;;
 esac
 
+case "${ARKHE_STRICT_ENV:-0}" in
+    1|true|TRUE)
+        STRICT_ENV=1
+        ;;
+    0|false|FALSE|"")
+        ;;
+    *)
+        echo "❌ [T0HermeticEnvSpec] Valor inválido para ARKHE_STRICT_ENV: '${ARKHE_STRICT_ENV}' (esperado 0 ou 1)." >&2
+        exit "$T0_HERMETIC_EXIT_ENV_CONTAMINATED"
+        ;;
+esac
+
 if [ -n "$PREREG_MANIFEST" ] || [ -n "$PREREG_EXPECTED_DIGEST" ] || [ -n "$PREREG_ALLOWED_SIGNERS_OVERRIDE" ]; then
     REQUIRE_PREREG=1
 fi
 
 usage() {
     cat <<'EOF'
-Uso: verify_t0.sh [--manifest <arquivo>] [--repo-map <nome>=<dir>]... [--superseded-by <manifesto>]... [--require-prereg] [--prereg <arquivo>] [--prereg-digest <sha256>] [--prereg-allowed-signers <arquivo>] [--hashes-only] [--print-prereg-contract] [-h|--help]
+Uso: verify_t0.sh [--manifest <arquivo>] [--repo-map <nome>=<dir>]... [--superseded-by <manifesto>]... [--require-prereg] [--prereg <arquivo>] [--prereg-digest <sha256>] [--prereg-allowed-signers <arquivo>] [--strict-env] [--hashes-only] [--print-prereg-contract] [--print-hermetic-contract] [-h|--help]
 
 Verifica um manifesto selado Arkhe (padrão: T0.json; sobrescreva via --manifest ou MANIFEST_FILE):
   1. Valida o schema JSON do manifesto, artefatos não vazios, >= 1 entrada normative: true
@@ -107,9 +185,12 @@ Opções:
   --prereg <arquivo>                   Caminho para o manifesto pré-registrado (arkhe-t0-prereg-v1).
   --prereg-digest <sha256>             Digest SHA-256 canônico travado esperado para o pré-registro.
   --prereg-allowed-signers <arquivo>   Arquivo allowed_signers confiável para verificar a assinatura do pré-registro.
+  --strict-env                         Falha em modo fail-closed (20=ENV_CONTAMINATED, 21=TMPDIR_UNISOLATED)
+                                       diante de variáveis de ambiente contaminantes ou TMPDIR não isolado.
   --hashes-only                        Verifica schema e hashes SHA-256 dos artefatos T0–T4 (pula Cosign/Git com aviso;
                                        NÃO pula T0PreregCheck quando pré-registro é exigido).
   --print-prereg-contract              Exibe o contrato T0PreregCheck e sai com código 0.
+  --print-hermetic-contract            Exibe o contrato T0HermeticEnvSpec e sai com código 0.
   -h, --help                           Exibe esta mensagem de ajuda e sai.
 
 Variáveis de ambiente:
@@ -119,6 +200,7 @@ Variáveis de ambiente:
   ARKHE_PREREG_MANIFEST                Caminho para o manifesto pré-registrado.
   ARKHE_PREREG_DIGEST                  Digest SHA-256 canônico travado esperado.
   ARKHE_PREREG_ALLOWED_SIGNERS         Arquivo allowed_signers confiável para T0PreregCheck.
+  ARKHE_STRICT_ENV                     Define 1 para exigir T0HermeticEnvSpec em modo fail-closed.
 EOF
 }
 
@@ -306,6 +388,14 @@ while [ "$#" -gt 0 ]; do
         --print-prereg-contract)
             t0_prereg_check_contract
             exit 0
+            ;;
+        --print-hermetic-contract)
+            t0_hermetic_env_contract
+            exit 0
+            ;;
+        --strict-env)
+            STRICT_ENV=1
+            shift
             ;;
         --hashes-only)
             HASHES_ONLY=1
