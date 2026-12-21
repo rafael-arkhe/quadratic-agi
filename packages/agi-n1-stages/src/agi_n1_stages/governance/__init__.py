@@ -18,6 +18,11 @@ from .pii_guard import (
     detect_raw_pii_markers,
     evaluate_pii_and_consent,
 )
+from .retention import (
+    RetentionEngine,
+    execute_retention_sweep,
+    load_retention_policies,
+)
 from .schema import (
     MUTABLE_VERSION_ALIASES,
     ConsentScopeRecord,
@@ -48,12 +53,15 @@ __all__ = [
     "N1Receipt",
     "OrchestrationOutcome",
     "PiiGuardResult",
+    "RetentionEngine",
     "SafetyDecisionRecord",
     "WormGraphAnchorProof",
     "canonical_json_bytes",
     "compute_pinned_model_id",
     "detect_raw_pii_markers",
     "evaluate_pii_and_consent",
+    "execute_retention_sweep",
     "is_mutable_version_alias",
+    "load_retention_policies",
     "sha256_hex",
 ]

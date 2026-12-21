@@ -1900,5 +1900,178 @@ print(json.dumps({
     ]
 
 
+def test_m6_rejects_invalid_retention_days_and_executes_lgpd_sweep(tmp_path: Path) -> None:
+    """Teste de consumidor M6: rejeita retention_days/disposal_action inválidos e executa varredura LGPD."""
+    from agi_n1_stages.compliance import (
+        DEFAULT_COMPLIANCE_DIR,
+        MAX_RETENTION_DAYS,
+        RetentionSweepReport,
+    )
+    from agi_n1_stages.governance.pii_guard import detect_raw_pii_markers
+    from agi_n1_stages.governance.retention import (
+        RetentionEngine,
+        execute_retention_sweep,
+        load_retention_policies,
+    )
+
+    assert "agi_core.copilot" not in sys.modules
+
+    # 1. Validação contratual: copiar artefatos M6 e injetar valores inválidos de retention_days e disposal_action.
+    matrix_src = DEFAULT_COMPLIANCE_DIR / "matriz-rastreabilidade-m6.json"
+    registry_src = DEFAULT_COMPLIANCE_DIR / "registro-base-legal-finalidade.json"
+    base_registry = json.loads(registry_src.read_text(encoding="utf-8"))
+
+    def _validate_mutated_registry(
+        mutated_registry: dict[str, object],
+    ) -> tuple[bool, tuple[str, ...]]:
+        case_dir = (
+            tmp_path
+            / f"case-{hashlib.sha256(json.dumps(mutated_registry, sort_keys=True).encode()).hexdigest()[:12]}"
+        )
+        case_dir.mkdir(parents=True, exist_ok=True)
+        (case_dir / "matriz-rastreabilidade-m6.json").write_text(
+            matrix_src.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (case_dir / "registro-base-legal-finalidade.json").write_text(
+            json.dumps(mutated_registry, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        rep = validate_m6_compliance(compliance_dir=case_dir)
+        return rep.passed, rep.errors
+
+    # retention_days inválidos: 0, negativo, > 1825, bool, string, ausente, float
+    for bad_days in (0, -30, MAX_RETENTION_DAYS + 1, True, "365", None, 365.5):
+        mutated = json.loads(json.dumps(base_registry))
+        if bad_days is None:
+            mutated["processing_activities"][0].pop("retention_days", None)
+        else:
+            mutated["processing_activities"][0]["retention_days"] = bad_days
+        passed, errs = _validate_mutated_registry(mutated)
+        assert passed is False, f"retention_days={bad_days!r} deveria ser rejeitado"
+        assert any("retention_days" in e for e in errs), f"Erro sem menção a retention_days: {errs}"
+
+    # disposal_action inválidos: ausente, vazio, ação não permitida, tipo inválido
+    for bad_action in (None, "", "delete", "keep_forever", 123):
+        mutated = json.loads(json.dumps(base_registry))
+        if bad_action is None:
+            mutated["processing_activities"][0].pop("disposal_action", None)
+        else:
+            mutated["processing_activities"][0]["disposal_action"] = bad_action
+        passed, errs = _validate_mutated_registry(mutated)
+        assert passed is False, f"disposal_action={bad_action!r} deveria ser rejeitado"
+        assert any("disposal_action" in e for e in errs), (
+            f"Erro sem menção a disposal_action: {errs}"
+        )
+
+    # 2. Execução do motor de retenção LGPD sobre o registro canônico.
+    policies, expected_policy_sha256 = load_retention_policies()
+    assert set(policies.keys()) == {
+        "N1-ATENDIMENTO-ASSISTIDO",
+        "N1-AUDITORIA-CONFORMIDADE",
+        "N1-DADOS-SENSIVEIS-CONSENTIMENTO",
+    }
+    assert len(expected_policy_sha256) == 64
+
+    records = [
+        # Ainda válido (< 365 dias)
+        {
+            "record_id": "rec-active-01",
+            "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+            "created_at": "2026-06-01T12:00:00Z",
+            "payload": "Atendimento em aberto sem expiração",
+        },
+        # Expirado (> 365 dias) -> anonymize via pii_guard.py
+        {
+            "record_id": "rec-expired-anon-02",
+            "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+            "created_at": "2024-01-10T00:00:00Z",
+            "payload": "Cliente CPF 123.456.789-01 e email cliente@exemplo.com.br telefone 1198765-4321",
+            "nested": {"secret": "Contém SENHA_BANCO 123456"},
+        },
+        # Expirado (> 180 dias) -> purge
+        {
+            "record_id": "rec-expired-purge-03",
+            "activity_id": "N1-DADOS-SENSIVEIS-CONSENTIMENTO",
+            "created_at": "2025-01-01T00:00:00Z",
+            "payload": "Dados sensíveis expirados para expurgo total",
+        },
+        # Expirado (> 1825 dias) -> crypto_shred
+        {
+            "record_id": "rec-expired-shred-04",
+            "activity_id": "N1-AUDITORIA-CONFORMIDADE",
+            "created_at": "2020-01-01T00:00:00Z",
+            "payload": "Trilha de auditoria antiga CPF 987.654.321-00",
+        },
+    ]
+
+    resulting_records, report = execute_retention_sweep(
+        records,
+        now="2026-12-21T00:00:00Z",
+    )
+
+    assert isinstance(report, RetentionSweepReport)
+    assert report.evaluated_count == 4
+    assert report.retained_count == 1
+    assert report.anonymized_count == 1
+    assert report.purged_count == 1
+    assert report.crypto_shredded_count == 1
+    assert report.policy_sha256 == expected_policy_sha256
+    assert report.swept_at == "2026-12-21T00:00:00Z"
+    assert len(report.report_sha256) == 64
+
+    by_id = {rec["record_id"]: rec for rec in resulting_records}
+    assert set(by_id.keys()) == {"rec-active-01", "rec-expired-anon-02", "rec-expired-shred-04"}
+    assert "rec-expired-purge-03" not in by_id
+
+    # Registro ativo preservado intacto
+    assert by_id["rec-active-01"]["payload"] == "Atendimento em aberto sem expiração"
+    assert "retention_status" not in by_id["rec-active-01"]
+
+    # Registro anonimizado sem PII residual (reutilizando pii_guard.py)
+    anon_rec = by_id["rec-expired-anon-02"]
+    assert anon_rec["retention_status"] == "anonymized"
+    assert "[CPF_SANITIZADO]" in anon_rec["payload"]
+    assert "[EMAIL_SANITIZADO]" in anon_rec["payload"]
+    assert "[TELEFONE_SANITIZADO]" in anon_rec["payload"]
+    assert anon_rec["nested"]["secret"] == "[ANONIMIZADO_FAIL_CLOSED]"
+    assert detect_raw_pii_markers(json.dumps(anon_rec, ensure_ascii=False)) == {}
+    assert anon_rec["pii_commitment"].startswith("0x")
+
+    # Registro crypto_shred substituído por tombstone determinístico sem payload/PII
+    shred_rec = by_id["rec-expired-shred-04"]
+    assert shred_rec["retention_status"] == "crypto_shredded"
+    assert "payload" not in shred_rec
+    assert shred_rec["shred_commitment"].startswith("0x")
+    assert detect_raw_pii_markers(json.dumps(shred_rec, ensure_ascii=False)) == {}
+
+    # 3. Falha fechada em atividade desconhecida ou created_at inválido
+    engine = RetentionEngine.from_registry()
+    with pytest.raises(ValueError, match="activity_id"):
+        engine.sweep(
+            [
+                {
+                    "record_id": "x",
+                    "activity_id": "ATIVIDADE-INEXISTENTE",
+                    "created_at": "2025-01-01T00:00:00Z",
+                }
+            ],
+            now="2026-12-21T00:00:00Z",
+        )
+    with pytest.raises(ValueError, match="created_at"):
+        engine.sweep(
+            [
+                {
+                    "record_id": "x",
+                    "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+                    "created_at": "data-invalida",
+                }
+            ],
+            now="2026-12-21T00:00:00Z",
+        )
+
+    assert "agi_core.copilot" not in sys.modules
+
+
 if __name__ == "__main__":
     unittest.main()
