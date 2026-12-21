@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,8 @@ DEFAULT_COMPLIANCE_DIR = (
 )
 
 REQUIRED_FRAMEWORKS: frozenset[str] = frozenset({"LGPD", "Decreto 13.135/2026"})
+MAX_RETENTION_DAYS: int = 1825
+VALID_DISPOSAL_ACTIONS: frozenset[str] = frozenset({"anonymize", "purge", "crypto_shred"})
 REQUIRED_STAGE0_RECEIPT_FIELDS: tuple[str, ...] = (
     "model_name",
     "model_version",
@@ -28,6 +30,61 @@ REQUIRED_STAGE0_RECEIPT_FIELDS: tuple[str, ...] = (
     "decision_code",
     "receipt_hash",
 )
+
+
+@dataclass(frozen=True)
+class RetentionPolicy:
+    """Contrato imutável da política de retenção e descarte LGPD por atividade."""
+
+    activity_id: str
+    retention_days: int
+    disposal_action: str
+    consent_scope_id: str = ""
+    legal_basis_lgpd: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.activity_id, str) or not self.activity_id.strip():
+            raise ValueError("activity_id deve ser uma string não vazia")
+        if (
+            isinstance(self.retention_days, bool)
+            or not isinstance(self.retention_days, int)
+            or self.retention_days <= 0
+            or self.retention_days > MAX_RETENTION_DAYS
+        ):
+            raise ValueError(
+                f"retention_days inválido para {self.activity_id!r}: "
+                f"esperado inteiro entre 1 e {MAX_RETENTION_DAYS}, recebido {self.retention_days!r}"
+            )
+        if (
+            not isinstance(self.disposal_action, str)
+            or self.disposal_action not in VALID_DISPOSAL_ACTIONS
+        ):
+            raise ValueError(
+                f"disposal_action inválido para {self.activity_id!r}: "
+                f"esperado um de {sorted(VALID_DISPOSAL_ACTIONS)}, recebido {self.disposal_action!r}"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa a política de retenção em dicionário JSON-compatível."""
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class RetentionSweepReport:
+    """Recibo estruturado e auditável de uma varredura de retenção LGPD."""
+
+    evaluated_count: int
+    retained_count: int
+    anonymized_count: int
+    purged_count: int
+    crypto_shredded_count: int
+    policy_sha256: str
+    swept_at: str
+    report_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o recibo da varredura em dicionário JSON-compatível."""
+        return asdict(self)
 
 
 @dataclass(frozen=True)

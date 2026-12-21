@@ -25,6 +25,7 @@
       "consent_scope_id": "consent-n1-atendimento-v1",
       "allowed_actions": ["N1_TICKET_SUGGESTION", "N1_TICKET_ESCALATION"],
       "retention_days": 365,
+      "disposal_action": "anonymize",
       "human_oversight_mandatory": true
     },
     {
@@ -35,6 +36,7 @@
       "consent_scope_id": "consent-n1-auditoria-v1",
       "allowed_actions": ["N1_AUDIT_EXPORT", "N1_TICKET_SUGGESTION"],
       "retention_days": 1825,
+      "disposal_action": "crypto_shred",
       "human_oversight_mandatory": true
     },
     {
@@ -45,6 +47,7 @@
       "consent_scope_id": "consent-n1-pii-explicito-v1",
       "allowed_actions": ["N1_TICKET_SUGGESTION", "N1_TICKET_ESCALATION"],
       "retention_days": 180,
+      "disposal_action": "purge",
       "human_oversight_mandatory": true
     }
   ]
