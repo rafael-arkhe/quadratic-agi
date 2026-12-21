@@ -26,7 +26,7 @@ DEFAULT_GAS = "auto"
 DEFAULT_BROADCAST_MODE = "sync"
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_BACKOFF_SECONDS = 1.0
-DEFAULT_TIMEOUT_SECONDS = 30.0
+DEFAULT_TIMEOUT_SECONDS = 10.0
 
 FEEPAY_ZERO_FEE = "0ujuno"
 DEFAULT_FEEPAY_ZERO_FEE = FEEPAY_ZERO_FEE
@@ -143,22 +143,42 @@ class JunoRelayerConfig:
     retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     normalize_signature: bool = True
+    fallback_nodes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.contract_address, str) or not self.contract_address.strip():
             raise ValueError("contract_address deve ser uma string não vazia.")
         if not isinstance(self.from_key, str) or not self.from_key.strip():
             raise ValueError("from_key deve ser uma string não vazia.")
+        if not isinstance(self.node, str) or not self.node.strip():
+            raise ValueError("node deve ser uma string não vazia.")
         if (
             isinstance(self.max_retries, bool)
             or not isinstance(self.max_retries, int)
             or self.max_retries < 0
         ):
             raise ValueError("max_retries deve ser um inteiro >= 0.")
-        if self.retry_backoff_seconds < 0:
+        if isinstance(self.retry_backoff_seconds, bool) or self.retry_backoff_seconds < 0:
             raise ValueError("retry_backoff_seconds deve ser >= 0.")
-        if self.timeout_seconds <= 0:
+        if isinstance(self.timeout_seconds, bool) or self.timeout_seconds <= 0:
             raise ValueError("timeout_seconds deve ser > 0.")
+        if isinstance(self.fallback_nodes, str):
+            raise ValueError("fallback_nodes deve ser uma sequência de strings de URL.")
+        primary_node = self.node.strip()
+        normalized_fallbacks: list[str] = []
+        for fallback in self.fallback_nodes:
+            if not isinstance(fallback, str):
+                raise ValueError("fallback_nodes deve conter apenas strings de URL.")
+            cleaned = fallback.strip()
+            if cleaned and cleaned != primary_node and cleaned not in normalized_fallbacks:
+                normalized_fallbacks.append(cleaned)
+        object.__setattr__(self, "node", primary_node)
+        object.__setattr__(self, "fallback_nodes", tuple(normalized_fallbacks))
+
+    @property
+    def endpoints(self) -> tuple[str, ...]:
+        """Retorna a sequência ordenada de endpoints RPC (`node` primário + `fallback_nodes`)."""
+        return (self.node, *self.fallback_nodes)
 
 
 @dataclass(frozen=True)
@@ -364,9 +384,12 @@ def build_axelar_gmp_execute_msg(
 def build_junod_execute_cmd(
     config: JunoRelayerConfig,
     msg: Mapping[str, Any],
+    *,
+    node: str | None = None,
 ) -> list[str]:
     """Monta o comando `junod tx wasm execute` com `--fees 0ujuno` (`x/feepay`)."""
     encoded_msg = json.dumps(msg, separators=(",", ":"), sort_keys=True)
+    target_node = node.strip() if isinstance(node, str) and node.strip() else config.node
     cmd = [
         config.junod_bin,
         "tx",
@@ -379,7 +402,7 @@ def build_junod_execute_cmd(
         "--chain-id",
         config.chain_id,
         "--node",
-        config.node,
+        target_node,
         "--fees",
         FEEPAY_ZERO_FEE,
         "--gas",
