@@ -12,6 +12,7 @@ __all__ = [
     "compliance",
     "copilot",
     "episodic",
+    "graph_contract",
     "langgraph_contract",
     "langgraph_runner",
     "model_registry",
@@ -20,6 +21,7 @@ __all__ = [
     "runtime_client",
     "safety",
     "schema",
+    "stateful_graph",
     "telemetry",
     "verifier",
 ]
