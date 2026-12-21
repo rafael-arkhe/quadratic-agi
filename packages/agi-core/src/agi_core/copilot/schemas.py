@@ -17,6 +17,7 @@ from agi_core.receipt_kernel import (
     SCHEME_ECDSA_SECP256K1,
     ZERO_ADDRESS,
     ZERO_BYTES32,
+    EffectLedgerState,
     abi_encode_string,
     encode_uint256,
     keccak256_hex,
@@ -548,6 +549,8 @@ class ProposalOutcome:
     forwarded_to_attendant: bool
     human_decision: HumanDecision | None
     latency_ms: float
+    idempotency_key: str | None = None
+    effect_state: EffectLedgerState | None = None
 
     def __post_init__(self) -> None:
         # Invariante fail-closed: proposta rejeitada nunca chega ao atendente nem gera HumanDecision.
@@ -561,6 +564,13 @@ class ProposalOutcome:
         if not self.forwarded_to_attendant and self.human_decision is not None:
             raise ValueError(
                 "Violação de invariante: HumanDecision não pode existir sem encaminhamento ao atendente"
+            )
+        if self.effect_state == EffectLedgerState.RECONCILIATION_REQUIRED and (
+            self.forwarded_to_attendant or self.human_decision is not None
+        ):
+            raise ValueError(
+                "Violação de invariante fail-closed: estado RECONCILIATION_REQUIRED bloqueia "
+                "encaminhamento ao atendente e criação de HumanDecision até reconciliação"
             )
 
 

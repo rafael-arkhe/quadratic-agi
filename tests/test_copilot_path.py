@@ -47,6 +47,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from agi_core.copilot import facade_adapter  # noqa: E402
+from agi_core.copilot.effect_ledger import (  # noqa: E402
+    EffectLedgerError,
+    EffectLedgerState,
+    SqliteProposalEffectLedger,
+)
 from agi_core.copilot.facade_adapter import (  # noqa: E402
     ADAPTER_REMOVAL_DEADLINE,
     LEGACY_CONSUMERS,
@@ -59,6 +64,7 @@ from agi_core.copilot.mock_backend import (  # noqa: E402
 )
 from agi_core.copilot.propose import (  # noqa: E402
     ActionGateCopilotClient,
+    encode_tuple,
     load_action_gate_abi,
     private_key_to_address,
 )
@@ -76,7 +82,13 @@ from agi_core.copilot.schemas import (  # noqa: E402
     OnChainReceipt,
     keccak256_hex,
 )
-from agi_core.receipt_kernel import AGI_N1_RECEIPT_SEALED_TOPIC0  # noqa: E402
+from agi_core.receipt_kernel import (  # noqa: E402
+    AGI_N1_RECEIPT_SEALED_TOPIC0,
+    abi_encode_string,
+    encode_bool,
+    encode_bytes32,
+    encode_uint256,
+)
 from agi_n1_stages.abi_client import AgiN1ABIRegistry  # noqa: E402
 
 from tests.helpers.real_anvil import (  # noqa: E402
@@ -502,6 +514,361 @@ def test_transport_error_fails_closed_indeterminate(rpc_transport_error_url: str
     assert outcome.receipt.decision_code == REASON_REJECTED_INDETERMINATE
     assert outcome.forwarded_to_attendant is False
     assert outcome.human_decision is None
+    assert outcome.effect_state == EffectLedgerState.RECONCILIATION_REQUIRED
+
+
+class _EffectLedgerRpcHarness:
+    """Harness mínimo de `CopilotRpcPort` para testar idempotência e `RECONCILIATION_REQUIRED`."""
+
+    def __init__(
+        self,
+        *,
+        proposal: N1Proposal,
+        gate_address: str,
+        fail_receipt_lookup: bool = False,
+    ) -> None:
+        self.proposal = proposal
+        self.gate_address = gate_address.lower()
+        self.fail_receipt_lookup = fail_receipt_lookup
+        self.send_tx_calls = 0
+        self.receipt_hash = keccak256_hex(f"receipt:{proposal.proposal_id}".encode())
+        self.tx_hash = keccak256_hex(f"tx:{proposal.proposal_id}".encode())
+        self.signing_digest = keccak256_hex(f"digest:{proposal.proposal_id}".encode())
+        self.policy_id = keccak256_hex(b"policy:agi-n1:v1")
+        self.pii_commitment = keccak256_hex(b"pii:sanitized:v1")
+        self.regulatory_trail_hash = keccak256_hex(b"reg:lgpd:decreto-13135")
+        bundle = load_action_gate_abi()
+        self._compute_digest_sel = "0x" + bundle["selectors"]["computeSigningDigest"].hex()
+        self._policy_id_sel = "0x" + bundle["selectors"]["policyId"].hex()
+        self._policy_ver_sel = "0x" + bundle["selectors"]["policyVersion"].hex()
+
+    def _encode_approved_facade_decision(self) -> str:
+        rec_bytes = encode_tuple(
+            [
+                (False, encode_bytes32(self.proposal.proposal_hash)),
+                (False, encode_bytes32(self.proposal.model_id)),
+                (True, abi_encode_string(self.proposal.model_name)),
+                (True, abi_encode_string(self.proposal.model_version)),
+                (False, encode_bytes32(self.policy_id)),
+                (True, abi_encode_string("1.0.0")),
+                (False, encode_bytes32(self.proposal.context_hash)),
+                (False, encode_uint256(self.proposal.evidence_coverage)),
+                (False, encode_uint256(self.proposal.risk_score)),
+                (False, encode_bool(True)),
+                (False, encode_bytes32(REASON_APPROVED)),
+                (False, encode_bytes32(ZERO_BYTES32)),
+                (False, encode_bytes32(REASON_APPROVED)),
+                (False, encode_bytes32(self.receipt_hash)),
+                (False, encode_bytes32(self.proposal.consent_scope)),
+                (False, encode_bytes32(self.pii_commitment)),
+                (False, encode_bytes32(self.regulatory_trail_hash)),
+                (False, encode_bytes32(self.proposal.model_id)),
+            ]
+        )
+        dec_bytes = encode_tuple(
+            [
+                (False, encode_bool(True)),
+                (False, encode_bytes32(REASON_APPROVED)),
+                (True, rec_bytes),
+            ]
+        )
+        return "0x" + (encode_uint256(32) + dec_bytes).hex()
+
+    def submit_copilot_rpc(
+        self,
+        method: str,
+        params: list[Any],
+        *,
+        actor: str | None = None,
+        path: str = "",
+        timeout_secs: float | None = None,
+    ) -> Any:
+        if method == "eth_chainId":
+            return "0x7a69"
+        if method == "eth_call":
+            data = str((params[0] if params else {}).get("data", "")).lower()
+            if data.startswith(self._policy_id_sel):
+                return self.policy_id
+            if data.startswith(self._policy_ver_sel):
+                return "0x" + (encode_uint256(32) + abi_encode_string("1.0.0")).hex()
+            if data.startswith(self._compute_digest_sel):
+                return self.signing_digest
+            return self._encode_approved_facade_decision()
+        if method == "eth_sendTransaction":
+            self.send_tx_calls += 1
+            return self.tx_hash
+        if method == "eth_getTransactionReceipt":
+            if self.fail_receipt_lookup:
+                raise TimeoutError("timeout intermediário ao consultar eth_getTransactionReceipt")
+            return {
+                "status": "0x1",
+                "blockNumber": "0x2a",
+                "transactionHash": self.tx_hash,
+                "logs": [
+                    {
+                        "address": self.gate_address,
+                        "logIndex": "0x0",
+                        "topics": [
+                            AGI_N1_RECEIPT_SEALED_TOPIC0,
+                            self.receipt_hash,
+                            self.proposal.proposal_hash,
+                            REASON_APPROVED,
+                        ],
+                        "data": "0x",
+                    }
+                ],
+            }
+        raise RuntimeError(f"Método RPC inesperado no harness: {method}")
+
+
+def test_copilot_effect_ledger_idempotent_replay_and_restart_persistence(tmp_path: Path) -> None:
+    """Replay de proposta com a mesma `idempotency_key` nunca gera segunda tx nem segunda `HumanDecision`."""
+    gate_address = "0x0000000000000000000000000000000000001001"
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    proposal = MockCopilotBackend(signer_address=signer_addr, seed=701).generate_proposal(
+        "approved"
+    )
+    ledger_db = tmp_path / "copilot_effect_ledger.sqlite3"
+    rpc = _EffectLedgerRpcHarness(proposal=proposal, gate_address=gate_address)
+    idem_key = "idem-copilot-replay-001"
+
+    attendant_calls = 0
+
+    def attendant(prop: N1Proposal, rec: OnChainReceipt) -> HumanDecision:
+        nonlocal attendant_calls
+        attendant_calls += 1
+        return HumanDecision(
+            decision_id=f"hd-{prop.proposal_id}-{attendant_calls}",
+            proposal_id=prop.proposal_id,
+            receipt_hash=rec.receipt_hash,
+            attendant_id="attendant-n1-idem",
+            accepted=True,
+            rationale_code="APPROVED_ONCE",
+        )
+
+    client_a = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+        runtime_client=rpc,
+        effect_ledger_path=ledger_db,
+    )
+    first = client_a.propose_and_deliver(
+        proposal, attendant_callback=attendant, idempotency_key=idem_key
+    )
+    assert first.effect_state == EffectLedgerState.COMMIT
+    assert first.idempotency_key == idem_key
+    assert first.forwarded_to_attendant is True
+    assert first.human_decision is not None
+    assert rpc.send_tx_calls == 1
+    assert attendant_calls == 1
+
+    # Replay na mesma instância não re-despacha RPC nem cria segunda HumanDecision.
+    second = client_a.propose_and_deliver(
+        proposal, attendant_callback=attendant, idempotency_key=idem_key
+    )
+    assert second.effect_state == EffectLedgerState.COMMIT
+    assert second.human_decision == first.human_decision
+    assert rpc.send_tx_calls == 1
+    assert attendant_calls == 1
+
+    # Reinício do cliente sobre o mesmo banco SQLite preserva idempotência persistida.
+    client_restarted = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+        runtime_client=rpc,
+        effect_ledger_path=ledger_db,
+    )
+    third = client_restarted.propose_and_deliver(
+        proposal, attendant_callback=attendant, idempotency_key=idem_key
+    )
+    assert third.effect_state == EffectLedgerState.COMMIT
+    assert third.human_decision == first.human_decision
+    assert rpc.send_tx_calls == 1
+    assert attendant_calls == 1
+
+    persisted = SqliteProposalEffectLedger(ledger_db).get(idem_key)
+    assert persisted is not None
+    assert persisted.state == EffectLedgerState.COMMIT
+    assert persisted.fence == 2
+    assert [t.to_state for t in persisted.transitions] == [
+        EffectLedgerState.EXECUTE,
+        EffectLedgerState.COMMIT,
+    ]
+    assert persisted.transitions[-1].receipt_digest == first.receipt.receipt_hash[2:]
+
+
+def test_copilot_effect_ledger_reconciliation_required_blocks_duplicate_human_decision(
+    tmp_path: Path,
+) -> None:
+    """Timeout intermediário no atendente transiciona para `RECONCILIATION_REQUIRED` e bloqueia retry até reconciliação."""
+    gate_address = "0x0000000000000000000000000000000000001002"
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    proposal = MockCopilotBackend(signer_address=signer_addr, seed=702).generate_proposal(
+        "approved"
+    )
+    ledger_db = tmp_path / "copilot_reconcile_attendant.sqlite3"
+    rpc = _EffectLedgerRpcHarness(proposal=proposal, gate_address=gate_address)
+    idem_key = "idem-copilot-timeout-attendant-001"
+
+    attendant_calls = 0
+
+    def flaky_attendant(prop: N1Proposal, rec: OnChainReceipt) -> HumanDecision:
+        nonlocal attendant_calls
+        attendant_calls += 1
+        raise TimeoutError("timeout ao confirmar HumanDecision no painel N1")
+
+    client = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+        runtime_client=rpc,
+        effect_ledger_path=ledger_db,
+    )
+
+    first = client.propose_and_deliver(
+        proposal, attendant_callback=flaky_attendant, idempotency_key=idem_key
+    )
+    assert first.effect_state == EffectLedgerState.RECONCILIATION_REQUIRED
+    assert first.forwarded_to_attendant is False
+    assert first.human_decision is None
+    assert rpc.send_tx_calls == 1
+    assert attendant_calls == 1
+
+    # Retry com a mesma idempotency_key (mesmo após reinício) não pode re-despachar nem criar segunda HumanDecision.
+    def second_attendant_must_not_run(prop: N1Proposal, rec: OnChainReceipt) -> HumanDecision:
+        nonlocal attendant_calls
+        attendant_calls += 1
+        raise AssertionError("attendant_callback não pode ser chamado em RECONCILIATION_REQUIRED")
+
+    restarted = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+        runtime_client=rpc,
+        effect_ledger_path=ledger_db,
+    )
+    retry = restarted.propose_and_deliver(
+        proposal, attendant_callback=second_attendant_must_not_run, idempotency_key=idem_key
+    )
+    assert retry.effect_state == EffectLedgerState.RECONCILIATION_REQUIRED
+    assert retry.forwarded_to_attendant is False
+    assert retry.human_decision is None
+    assert rpc.send_tx_calls == 1
+    assert attendant_calls == 1
+
+    # HumanDecision órfã (receipt_hash divergente) é rejeitada na reconciliação.
+    orphan_hd = HumanDecision(
+        decision_id="hd-orphan-001",
+        proposal_id=proposal.proposal_id,
+        receipt_hash="0x" + ("99" * 32),
+        attendant_id="attendant-n1-reconcile",
+        accepted=True,
+        rationale_code="ORPHAN_MISMATCH",
+    )
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        restarted.reconcile_proposal_effect(
+            idempotency_key=idem_key,
+            resolution=EffectLedgerState.COMMIT,
+            human_decision=orphan_hd,
+        )
+
+    # Reconciliação explícita válida conclui o ciclo (`RECONCILIATION_REQUIRED -> Commit`).
+    reconciled_hd = HumanDecision(
+        decision_id="hd-reconciled-001",
+        proposal_id=proposal.proposal_id,
+        receipt_hash=first.receipt.receipt_hash,
+        attendant_id="attendant-n1-reconcile",
+        accepted=True,
+        rationale_code="RECONCILED_BY_OPERATOR",
+    )
+    reconciled_rec = restarted.reconcile_proposal_effect(
+        idempotency_key=idem_key,
+        resolution=EffectLedgerState.COMMIT,
+        reason="operator_confirmed_single_human_decision",
+        human_decision=reconciled_hd,
+    )
+    assert reconciled_rec.state == EffectLedgerState.COMMIT
+    assert reconciled_rec.fence == 3
+    assert [t.to_state for t in reconciled_rec.transitions] == [
+        EffectLedgerState.EXECUTE,
+        EffectLedgerState.RECONCILIATION_REQUIRED,
+        EffectLedgerState.COMMIT,
+    ]
+
+    after_reconcile = restarted.propose_and_deliver(
+        proposal, attendant_callback=second_attendant_must_not_run, idempotency_key=idem_key
+    )
+    assert after_reconcile.effect_state == EffectLedgerState.COMMIT
+    assert after_reconcile.forwarded_to_attendant is True
+    assert after_reconcile.human_decision == reconciled_hd
+    assert rpc.send_tx_calls == 1
+    assert attendant_calls == 1
+
+
+def test_copilot_effect_ledger_rpc_timeout_enters_reconciliation_and_blocks_retry(
+    tmp_path: Path,
+) -> None:
+    """Timeout intermediário após `eth_sendTransaction` entra em `RECONCILIATION_REQUIRED` e impede re-envio até compensação."""
+    gate_address = "0x0000000000000000000000000000000000001003"
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    proposal = MockCopilotBackend(signer_address=signer_addr, seed=703).generate_proposal(
+        "approved"
+    )
+    ledger_db = tmp_path / "copilot_reconcile_rpc.sqlite3"
+    rpc = _EffectLedgerRpcHarness(
+        proposal=proposal, gate_address=gate_address, fail_receipt_lookup=True
+    )
+    idem_key = "idem-copilot-rpc-timeout-001"
+    attendant_calls = 0
+
+    def attendant_never_called(prop: N1Proposal, rec: OnChainReceipt) -> HumanDecision:
+        nonlocal attendant_calls
+        attendant_calls += 1
+        raise AssertionError("attendant_callback não pode ser chamado após timeout de RPC")
+
+    client = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+        runtime_client=rpc,
+        effect_ledger_path=ledger_db,
+    )
+    first = client.propose_and_deliver(
+        proposal, attendant_callback=attendant_never_called, idempotency_key=idem_key
+    )
+    assert first.receipt.approved is False
+    assert first.receipt.decision_code == REASON_REJECTED_INDETERMINATE
+    assert first.effect_state == EffectLedgerState.RECONCILIATION_REQUIRED
+    assert first.forwarded_to_attendant is False
+    assert first.human_decision is None
+    assert rpc.send_tx_calls == 1
+    assert attendant_calls == 0
+
+    # Mesmo após o RPC voltar a responder, o retry com a mesma chave continua bloqueado até reconciliação.
+    rpc.fail_receipt_lookup = False
+    retry = client.propose_and_deliver(
+        proposal, attendant_callback=attendant_never_called, idempotency_key=idem_key
+    )
+    assert retry.effect_state == EffectLedgerState.RECONCILIATION_REQUIRED
+    assert retry.forwarded_to_attendant is False
+    assert retry.human_decision is None
+    assert rpc.send_tx_calls == 1
+    assert attendant_calls == 0
+
+    # Reconciliação para Compensate encerra em estado terminal sem gerar HumanDecision.
+    comp = client.reconcile_proposal_effect(
+        idempotency_key=idem_key,
+        resolution=EffectLedgerState.COMPENSATE,
+        reason="operator_compensated_uncertain_tx",
+    )
+    assert comp.state == EffectLedgerState.COMPENSATE
+    assert comp.human_decision is None
+
+    # Modo volátil em memória é proibido em modo fail-closed.
+    with pytest.raises(EffectLedgerError, match="FAIL_CLOSED"):
+        SqliteProposalEffectLedger(":memory:")
 
 
 def test_m3_and_m5_do_not_import_local_anvil_double() -> None:

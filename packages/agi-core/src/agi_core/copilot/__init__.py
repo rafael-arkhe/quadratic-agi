@@ -9,6 +9,15 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
+from agi_core.copilot.effect_ledger import (
+    CopilotEffectLedgerPort,
+    EffectLedgerError,
+    EffectLedgerState,
+    EffectReservation,
+    EffectReservationStatus,
+    ProposalEffectRecord,
+    SqliteProposalEffectLedger,
+)
 from agi_core.copilot.mock_backend import MockCopilotBackend
 from agi_core.copilot.propose import (
     ActionGateCopilotClient,
@@ -49,17 +58,24 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
 __all__ = [
     "ActionGateCopilotClient",
     "AdaptiveMode",
+    "CopilotEffectLedgerPort",
     "CopilotProposal",
+    "EffectLedgerError",
+    "EffectLedgerState",
+    "EffectReservation",
+    "EffectReservationStatus",
     "HumanDecision",
     "MockCopilotBackend",
     "N1AdaptiveOrchestrator",
     "N1Proposal",
     "N1TicketRequest",
     "OnChainReceipt",
+    "ProposalEffectRecord",
     "ProposalOutcome",
     "RuntimeClientError",
     "RuntimeHandoffPort",
     "SafetyDecision",
+    "SqliteProposalEffectLedger",
     "Stage2SimulationResult",
     "governance",
     "load_action_gate_abi",
