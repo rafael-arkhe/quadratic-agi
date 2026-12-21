@@ -24,6 +24,9 @@ from agi_core.langgraph_contract import (
     LangGraphContractError,
     MediaModality,
     MultimodalAttachment,
+    compute_canonical_state_digest,
+    verify_canonical_state_digest,
+    verify_thread_context_binding,
 )
 from agi_core.langgraph_runner import LangGraphRunner, MultimodalInputBridge
 
@@ -208,3 +211,94 @@ def test_langgraph_contract_isolates_arkhe_from_langgraph_and_copilot() -> None:
         check=False,
     )
     assert probe.returncode == 0, f"STDOUT={probe.stdout}\nSTDERR={probe.stderr}"
+
+
+def test_langgraph_rejects_tampered_checkpoint_digest_and_context_hash_drift_fail_closed() -> None:
+    """Adulteração de checkpoint ou drift de `context_hash` deve falhar fechado sem avançar o grafo."""
+    runner = LangGraphRunner(checkpointer_kind=CheckpointerKind.MEMORY)
+    thread_id = "thread-fail-closed-integrity-001"
+    drifted_context_hash = hashlib.sha256(b"arkhe-copilot-context-drifted-v2").hexdigest()
+
+    first_result = runner.invoke(
+        ArkheGraphInput(
+            thread_id=thread_id,
+            step_input="etapa-inicial-legitima",
+            context_hash=SAMPLE_CONTEXT_HASH,
+        )
+    )
+    assert first_result.resumed_from_checkpoint is False
+    history_after_first = runner.get_checkpoint_history(thread_id)
+
+    # 1. Tentar `invoke()` na mesma thread com `context_hash` diferente deve falhar fechado
+    # sem gravar novo checkpoint nem sobrescrever o contexto da thread.
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: context_hash drift"):
+        runner.invoke(
+            ArkheGraphInput(
+                thread_id=thread_id,
+                step_input="tentativa-drift-contexto",
+                context_hash=drifted_context_hash,
+            )
+        )
+    assert runner.get_checkpoint_history(thread_id) == history_after_first
+    assert runner.get_state_digest(thread_id) == first_result.state_digest_sha256
+
+    # 2. `invoke()` na mesma thread com o mesmo `context_hash` continua permitido.
+    second_result = runner.invoke(
+        ArkheGraphInput(
+            thread_id=thread_id,
+            step_input="etapa-segunda-mesmo-contexto",
+            context_hash=SAMPLE_CONTEXT_HASH,
+        )
+    )
+    assert second_result.resumed_from_checkpoint is True
+    assert second_result.output_payload["turn"] == 2
+    assert second_result.output_payload["context_hash"] == SAMPLE_CONTEXT_HASH
+
+    # 3. Adulterar `output_payload` diretamente no estado persistido (sem re-selar digest)
+    # deve bloquear `resume()` e `invoke()` em modo estritamente fail-closed.
+    config = {"configurable": {"thread_id": thread_id}}
+    tampered_payload = dict(second_result.output_payload)
+    tampered_payload["override"] = "INJECTED_ADMIN_OVERRIDE"
+    runner._compiled.update_state(config, {"output_payload": tampered_payload})
+    history_after_tamper = runner.get_checkpoint_history(thread_id)
+
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: state_digest_sha256 divergente"):
+        runner.resume(thread_id, step_input="tentativa-retomada-pos-adulteracao")
+    assert runner.get_checkpoint_history(thread_id) == history_after_tamper
+
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: state_digest_sha256 divergente"):
+        runner.invoke(
+            ArkheGraphInput(
+                thread_id=thread_id,
+                step_input="tentativa-invoke-pos-adulteracao",
+                context_hash=SAMPLE_CONTEXT_HASH,
+            )
+        )
+    assert runner.get_checkpoint_history(thread_id) == history_after_tamper
+
+
+def test_langgraph_contract_digest_and_context_binding_helpers_fail_closed() -> None:
+    """Helpers puros de contrato rejeitam digest ausente/malformado/divergente e drift de contexto."""
+    payload = {"status": "completed", "thread_id": "thread-helper-01", "turn_count": 1}
+    expected = compute_canonical_state_digest(payload)
+
+    assert verify_canonical_state_digest(payload, expected) == expected
+
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: campo state_digest_sha256"):
+        verify_canonical_state_digest(payload, None)
+
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: campo state_digest_sha256"):
+        verify_canonical_state_digest(payload, "digest-malformado")
+
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: state_digest_sha256 divergente"):
+        verify_canonical_state_digest({**payload, "turn_count": 2}, expected)
+
+    other_context = hashlib.sha256(b"arkhe-other-context").hexdigest()
+    assert verify_thread_context_binding(None, SAMPLE_CONTEXT_HASH) == SAMPLE_CONTEXT_HASH
+    assert (
+        verify_thread_context_binding(SAMPLE_CONTEXT_HASH, SAMPLE_CONTEXT_HASH)
+        == SAMPLE_CONTEXT_HASH
+    )
+
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: context_hash drift"):
+        verify_thread_context_binding(SAMPLE_CONTEXT_HASH, other_context)
