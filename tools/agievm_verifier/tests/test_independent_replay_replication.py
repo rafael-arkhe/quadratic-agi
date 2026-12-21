@@ -276,3 +276,101 @@ print(json.dumps({{"verified": verdict.verified, "digest": verdict.receipt_diges
         harness_hash=HARNESS_HASH,
     )
     assert INDEPENDENT_REPLAY_SCHEMA_VERSION == "agievm-independent-replay-bundle-v1"
+
+
+def test_trusted_base_manifest_emits_canonical_json_and_rejects_divergent_identity(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Valida emissão canônica `--emit-trusted-base-manifest` e rejeição fail-closed de `binary_hash`/`compiler_version` divergentes."""
+    from agievm_verifier import cli as verifier_cli
+    from agievm_verifier.agi_n1_receipt_canon import (
+        ERR_TRUSTED_BASE_BINARY_HASH_MISMATCH,
+        ERR_TRUSTED_BASE_COMPILER_VERSION_MISMATCH,
+        TRUSTED_BASE_MANIFEST_SCHEMA_VERSION,
+        TrustedBaseManifest,
+        TrustedBaseManifestError,
+        verify_trusted_base_manifest,
+    )
+
+    _assert_runtime_not_in_sys_modules()
+
+    rc = verifier_cli.main(["--emit-trusted-base-manifest"])
+    assert rc == verifier_cli.EXIT_OK
+    emitted_raw = capsys.readouterr().out.strip()
+    emitted_dict = json.loads(emitted_raw)
+    manifest = TrustedBaseManifest.from_dict(emitted_dict)
+
+    assert manifest.schema_version == TRUSTED_BASE_MANIFEST_SCHEMA_VERSION
+    assert emitted_raw == manifest.to_canonical_json()
+    assert len(manifest.source_hash) == 64
+    assert len(manifest.binary_hash) == 64
+    assert len(manifest.proof_hash) == 64
+    assert len(manifest.axioms_manifest_hash) == 64
+    assert manifest.compiler_version
+    assert manifest.declared_scope
+    assert len(manifest.residual_risks) >= 1
+
+    # Manifesto consistente via --trusted-base-manifest deve passar.
+    good_manifest_path = tmp_path / "trusted_base_good.json"
+    good_manifest_path.write_text(emitted_raw + "\n", encoding="utf-8")
+    assert (
+        verifier_cli.main(
+            [
+                "--emit-trusted-base-manifest",
+                "--trusted-base-manifest",
+                str(good_manifest_path),
+            ]
+        )
+        == verifier_cli.EXIT_OK
+    )
+    capsys.readouterr()
+
+    # Divergência de binary_hash deve falhar fechado no contrato e no CLI.
+    divergent_binary = {**emitted_dict, "binary_hash": "a" * 64}
+    with pytest.raises(
+        TrustedBaseManifestError, match=ERR_TRUSTED_BASE_BINARY_HASH_MISMATCH
+    ) as exc_bin:
+        verify_trusted_base_manifest(manifest, divergent_binary)
+    assert exc_bin.value.error_code == ERR_TRUSTED_BASE_BINARY_HASH_MISMATCH
+
+    bad_binary_path = tmp_path / "trusted_base_bad_binary.json"
+    bad_binary_path.write_text(json.dumps(divergent_binary), encoding="utf-8")
+    rc_bad_bin = verifier_cli.main(
+        [
+            "--emit-trusted-base-manifest",
+            "--trusted-base-manifest",
+            str(bad_binary_path),
+        ]
+    )
+    assert rc_bad_bin == verifier_cli.EXIT_VERIFICATION_FAILED
+    err_bin_payload = json.loads(capsys.readouterr().err)
+    assert err_bin_payload["error_code"] == verifier_cli.VerifierErrorCode.TRUSTED_BASE_MISMATCH.value
+    assert ERR_TRUSTED_BASE_BINARY_HASH_MISMATCH in err_bin_payload["error"]
+
+    # Divergência de compiler_version deve falhar fechado no contrato e no CLI.
+    divergent_compiler = {**emitted_dict, "compiler_version": "solc-0.7.6+evm-berlin"}
+    with pytest.raises(
+        TrustedBaseManifestError, match=ERR_TRUSTED_BASE_COMPILER_VERSION_MISMATCH
+    ) as exc_comp:
+        verify_trusted_base_manifest(manifest, divergent_compiler)
+    assert exc_comp.value.error_code == ERR_TRUSTED_BASE_COMPILER_VERSION_MISMATCH
+
+    bad_compiler_path = tmp_path / "trusted_base_bad_compiler.json"
+    bad_compiler_path.write_text(json.dumps(divergent_compiler), encoding="utf-8")
+    rc_bad_comp = verifier_cli.main(
+        [
+            "--emit-trusted-base-manifest",
+            "--trusted-base-manifest",
+            str(bad_compiler_path),
+        ]
+    )
+    assert rc_bad_comp == verifier_cli.EXIT_VERIFICATION_FAILED
+    err_comp_payload = json.loads(capsys.readouterr().err)
+    assert (
+        err_comp_payload["error_code"]
+        == verifier_cli.VerifierErrorCode.TRUSTED_BASE_MISMATCH.value
+    )
+    assert ERR_TRUSTED_BASE_COMPILER_VERSION_MISMATCH in err_comp_payload["error"]
+
+    _assert_runtime_not_in_sys_modules()
