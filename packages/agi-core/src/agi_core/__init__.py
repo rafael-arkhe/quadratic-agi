@@ -12,6 +12,7 @@ __all__ = [
     "compliance",
     "copilot",
     "episodic",
+    "langgraph_contract",
     "model_registry",
     "pii_guard",
     "receipt_kernel",
