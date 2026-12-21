@@ -63,7 +63,7 @@ class RpcResiliencePolicy:
     `REJECTED_*` em modo fail-closed (zero retries).
     """
 
-    timeout_seconds: float = 15.0
+    timeout_seconds: float = 5.0
     max_retries: int = 3
     backoff_seconds: float = 1.0
     fallback_rpc_urls: tuple[str, ...] = ()
