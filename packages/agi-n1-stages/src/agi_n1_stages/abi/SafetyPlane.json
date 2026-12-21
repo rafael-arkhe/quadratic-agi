@@ -104,6 +104,71 @@
     },
     {
       "inputs": [],
+      "name": "RECOVERY_SET_ACTIVE_POLICY",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_SET_AUTHORIZED_GATE",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_SET_GUARDIAN_AI",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_SET_HEARTBEAT_CONFIG",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_SET_SIGNATURE_VERIFIER",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "RECOVERY_UNPAUSE_MODEL",
       "outputs": [
         {
@@ -434,6 +499,30 @@
           "internalType": "address",
           "name": "",
           "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "account",
+          "type": "address"
+        },
+        {
+          "internalType": "enum IGuardianHierarchy.ContainmentDomain",
+          "name": "domain",
+          "type": "uint8"
+        }
+      ],
+      "name": "canPerformContainment",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
         }
       ],
       "stateMutability": "view",
@@ -3815,7 +3904,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "e5567688b8ee857e8f108cfbc7665ea78360eca06b0fb227ece005aad35ef9fa",
+  "abi_sha256": "cdd5c2880153d186267ea21dbd66392317f1041ada288372914a6c1a700074b1",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agi-n1-abi-v1",
