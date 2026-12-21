@@ -20,14 +20,12 @@ from typing import Any, Protocol, runtime_checkable
 
 from agi_core.copilot.facade_adapter import (
     FacadeComplianceContext,
+    decode_facade_decision,
     encode_facade_compute_signing_digest_calldata,
     encode_facade_evaluate_proposal_calldata,
     encode_facade_evaluate_with_compliance_calldata,
     facade_decision_to_onchain_receipt,
     translate_n1_proposal_to_facade,
-)
-from agi_core.copilot.facade_adapter import (
-    decode_facade_decision as _adapter_decode_facade_decision,
 )
 from agi_core.copilot.schemas import (
     REASON_APPROVED,
@@ -61,6 +59,8 @@ from agi_core.receipt_kernel import (
     encode_uint256,
     keccak256,
     keccak256_hex,
+    read_abi_dynamic_bytes,
+    read_abi_uint,
 )
 from agi_core.runtime_client import (
     HttpRuntimeClient,
@@ -541,102 +541,6 @@ def encode_last_nonce_calldata(
     return "0x" + (selector + encode_bytes32(signer_key)).hex()
 
 
-def _read_word(buf: bytes, index: int) -> bytes:
-    start = index * 32
-    end = start + 32
-    if end > len(buf):
-        raise ValueError(f"Retorno ABI truncado ao ler palavra {index}")
-    return buf[start:end]
-
-
-def _read_uint(buf: bytes, index: int) -> int:
-    return int.from_bytes(_read_word(buf, index), "big")
-
-
-def _read_bytes32(buf: bytes, index: int) -> str:
-    return "0x" + _read_word(buf, index).hex()
-
-
-def _read_dynamic_bytes(buf: bytes, offset: int) -> bytes:
-    if offset + 32 > len(buf):
-        raise ValueError("Retorno ABI truncado ao ler comprimento dinâmico")
-    length = int.from_bytes(buf[offset : offset + 32], "big")
-    start = offset + 32
-    end = start + length
-    if end > len(buf):
-        raise ValueError("Retorno ABI truncado ao ler dados dinâmicos")
-    return buf[start:end]
-
-
-def decode_facade_decision(raw_hex: str) -> dict[str, Any]:
-    """Decodifica o retorno ABI de `AgiN1GateFacade` (`struct FacadeDecision`, 18 campos em `SealedReceipt`)."""
-    cleaned = raw_hex[2:] if raw_hex.startswith("0x") else raw_hex
-    data = bytes.fromhex(cleaned)
-    root_offset = _read_uint(data, 0)
-    gate_buf = data[root_offset:]
-
-    approved = _read_uint(gate_buf, 0) != 0
-    reason_code = _read_bytes32(gate_buf, 1)
-    receipt_offset = _read_uint(gate_buf, 2)
-    rec_buf = gate_buf[receipt_offset:]
-
-    model_name_offset = _read_uint(rec_buf, 2)
-    if model_name_offset < 18 * 32:
-        raise ValueError(
-            f"Retorno ABI SealedReceipt truncado: cabeçalho esperado >= 18 palavras, obtido offset {model_name_offset}"
-        )
-    proposal_hash = _read_bytes32(rec_buf, 0)
-    model_id = _read_bytes32(rec_buf, 1)
-    model_name = _read_dynamic_bytes(rec_buf, model_name_offset).decode("utf-8")
-    model_version = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 3)).decode("utf-8")
-    policy_id = _read_bytes32(rec_buf, 4)
-    policy_version = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 5)).decode("utf-8")
-    context_hash = _read_bytes32(rec_buf, 6)
-    evidence_coverage = _read_uint(rec_buf, 7)
-    risk_score = _read_uint(rec_buf, 8)
-    safety_approved = _read_uint(rec_buf, 9) != 0
-    safety_reason_code = _read_bytes32(rec_buf, 10)
-    safety_veto_hash = _read_bytes32(rec_buf, 11)
-    decision_code = _read_bytes32(rec_buf, 12)
-    receipt_hash = _read_bytes32(rec_buf, 13)
-    consent_scope = _read_bytes32(rec_buf, 14)
-    pii_commitment = _read_bytes32(rec_buf, 15)
-    regulatory_trail_hash = _read_bytes32(rec_buf, 16)
-    pinned_model_id = _read_bytes32(rec_buf, 17)
-
-    safety_decision = SafetyDecision(
-        approved=safety_approved,
-        reason_code=safety_reason_code,
-        veto_hash=safety_veto_hash,
-        signature="0x",
-        safety_signer=ZERO_ADDRESS,
-    )
-
-    return {
-        "approved": approved,
-        "reason_code": reason_code,
-        "proposal_hash": proposal_hash,
-        "model_id": model_id,
-        "model_name": model_name,
-        "model_version": model_version,
-        "policy_id": policy_id,
-        "policy_version": policy_version,
-        "context_hash": context_hash,
-        "evidence_coverage": evidence_coverage,
-        "risk_score": risk_score,
-        "safety_approved": safety_approved,
-        "safety_reason_code": safety_reason_code,
-        "safety_veto_hash": safety_veto_hash,
-        "safety_plane_decision": safety_decision,
-        "decision_code": decision_code,
-        "receipt_hash": receipt_hash,
-        "consent_scope": consent_scope,
-        "pii_commitment": pii_commitment,
-        "regulatory_trail_hash": regulatory_trail_hash,
-        "pinned_model_id": pinned_model_id,
-    }
-
-
 def _is_loopback_http_url(url: str) -> bool:
     parsed = urllib.parse.urlparse(url.strip())
     return parsed.scheme in {"http", "https"} and parsed.hostname in {
@@ -815,8 +719,8 @@ class ActionGateCopilotClient:
             if isinstance(raw_pver, str) and len(raw_pver) >= 130:
                 cleaned = raw_pver[2:] if raw_pver.startswith("0x") else raw_pver
                 buf = bytes.fromhex(cleaned)
-                str_offset = _read_uint(buf, 0)
-                decoded_ver = _read_dynamic_bytes(buf, str_offset).decode("utf-8")
+                str_offset = read_abi_uint(buf, 0)
+                decoded_ver = read_abi_dynamic_bytes(buf, str_offset).decode("utf-8")
                 if decoded_ver:
                     policy_version = decoded_ver
         self._policy_metadata_cache = (policy_id, policy_version)
@@ -984,7 +888,7 @@ class ActionGateCopilotClient:
                 actor=self.runtime_actor,
                 timeout_secs=self.timeout_secs,
             )
-            decoded = _adapter_decode_facade_decision(str(call_raw))
+            decoded = decode_facade_decision(str(call_raw))
 
             tx_hash = runtime_client.submit_copilot_rpc(
                 "eth_sendTransaction",

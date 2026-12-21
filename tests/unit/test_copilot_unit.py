@@ -7,6 +7,7 @@ para fornecer feedback local imediato em segundos.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -562,3 +563,75 @@ def test_unit_copilot_imports_cleanly_and_selector_parity_with_receipt_kernel() 
         receipt_kernel.keccak256(model_id_sig).hex()
         == receipt_kernel.keccak256_hex(model_id_sig)[2:]
     )
+
+
+def test_unit_single_source_abi_readers_and_facade_decoder() -> None:
+    """Confirma fonte única canônica dos leitores ABI em `receipt_kernel` e de `decode_facade_decision` em `facade_adapter`."""
+    import agi_core.copilot.facade_adapter as facade_adapter
+    import agi_core.copilot.propose as copilot_propose
+    import agi_core.receipt_kernel as receipt_kernel
+
+    canonical_readers = (
+        "read_abi_word",
+        "read_abi_uint",
+        "read_abi_bytes32",
+        "read_abi_dynamic_bytes",
+    )
+    for symbol in canonical_readers:
+        assert symbol in receipt_kernel.__all__, f"{symbol} ausente em receipt_kernel.__all__"
+        assert callable(getattr(receipt_kernel, symbol))
+
+    # Semântica fail-closed dos leitores ABI canônicos.
+    with pytest.raises(ValueError, match="truncado"):
+        receipt_kernel.read_abi_word(b"\x00" * 31, 0)
+    with pytest.raises(ValueError, match="negativo"):
+        receipt_kernel.read_abi_word(b"\x00" * 32, -1)
+    with pytest.raises(ValueError, match="truncado"):
+        receipt_kernel.read_abi_dynamic_bytes(b"\x00" * 16, 0)
+    with pytest.raises(ValueError, match="truncado"):
+        receipt_kernel.read_abi_dynamic_bytes(b"\x00" * 32, -1)
+    with pytest.raises(ValueError, match="truncado"):
+        receipt_kernel.read_abi_dynamic_bytes((64).to_bytes(32, "big") + b"\xaa" * 10, 0)
+
+    # Identidade canônica única de decode_facade_decision.
+    assert "decode_facade_decision" in facade_adapter.__all__
+    assert copilot_propose.decode_facade_decision is facade_adapter.decode_facade_decision
+
+    # Análise AST em copilot/: nenhuma redefinição local de leitores ABI e definição única de decode_facade_decision.
+    forbidden_local_readers = {
+        "_read_word",
+        "_read_uint",
+        "_read_bytes32",
+        "_read_dynamic_bytes",
+        *canonical_readers,
+    }
+    copilot_dir = REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "copilot"
+    decoder_defs: list[str] = []
+    for py_file in sorted(copilot_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                assert node.name not in forbidden_local_readers, (
+                    f"Redefinição local proibida de leitor ABI '{node.name}' em {py_file.name}:{node.lineno}"
+                )
+                if node.name == "decode_facade_decision":
+                    decoder_defs.append(py_file.name)
+
+    assert decoder_defs == ["facade_adapter.py"], (
+        f"decode_facade_decision deve ter definição única em facade_adapter.py, encontrado em: {decoder_defs}"
+    )
+
+    # Confirma isolamento da TCB em tools/agievm_verifier/ (zero imports de agi_core).
+    verifier_dir = REPO_ROOT / "tools" / "agievm_verifier" / "src"
+    for py_file in sorted(verifier_dir.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("agi_core"), (
+                        f"TCB isolada violada em {py_file}: import {alias.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith("agi_core"), (
+                    f"TCB isolada violada em {py_file}: from {node.module} import ..."
+                )
