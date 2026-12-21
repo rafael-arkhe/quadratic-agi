@@ -2,8 +2,13 @@
 set -euo pipefail
 
 # Teste de consumidor/integração do contrato fail-closed T0HermeticEnvSpec em arkhe-t0/verify_t0.sh.
-# Garante que replicações independentes produzam digest idêntico sob ambientes limpos ou poluídos
-# e que contaminação de ambiente ou TMPDIR não isolado falhe em modo fail-closed com --strict-env.
+# Garante que:
+#   1. A re-execução auto-hermética via `env -i` elimine variáveis arbitrárias injetadas no
+#      processo pai e reproduza digest canônico idêntico do relatório de ambiente (--emit-env-report)
+#      e de verificação (T0_VERIFICATION_DIGEST);
+#   2. Contaminação de ambiente ou TMPDIR não isolado falhe em modo fail-closed com --strict-env
+#      (20=ENV_CONTAMINATED, 21=TMPDIR_UNISOLATED);
+#   3. A invocação de cosign via ARKHE_COSIGN_BIN use HOME efêmero isolado sem poluir sanitized_env.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 T0_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -14,6 +19,16 @@ trap 'rm -rf -- "$TMP_ROOT"' EXIT
 
 PASS_COUNT=0
 FAIL_COUNT=0
+
+pass_check() {
+    echo "✅ PASS: $1"
+    PASS_COUNT=$((PASS_COUNT + 1))
+}
+
+fail_check() {
+    echo "❌ FAIL: $1" >&2
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+}
 
 sha256_of() {
     sha256sum -- "$1" | awk '{print $1}'
@@ -78,21 +93,78 @@ make_fixture() {
 EOF
 }
 
+validate_env_report_schema() {
+    local report_path="$1"
+    python3 - "$report_path" <<'PY'
+import hashlib
+import json
+import re
+import sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+
+assert doc.get("schema_version") == "arkhe-t0-env-report-v1", f"schema_version inválido: {doc.get('schema_version')}"
+assert doc.get("contract") == "T0HermeticEnvSpec", f"contract inválido: {doc.get('contract')}"
+assert doc.get("hermetic_reexec_active") is True, f"hermetic_reexec_active esperado true: {doc.get('hermetic_reexec_active')}"
+assert doc.get("canonical_path") == "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", (
+    f"canonical_path inesperado: {doc.get('canonical_path')}"
+)
+assert doc.get("unexpected_env_keys") == [], f"chaves inesperadas sobreviveram: {doc.get('unexpected_env_keys')}"
+
+sanitized = doc.get("sanitized_env")
+assert isinstance(sanitized, dict), "sanitized_env deve ser objeto JSON"
+assert sanitized.get("PATH") == doc["canonical_path"], "sanitized_env.PATH diverge de canonical_path"
+assert sanitized.get("LC_ALL") == "C.UTF-8", f"LC_ALL inesperado: {sanitized.get('LC_ALL')}"
+assert sanitized.get("LANG") == "C.UTF-8", f"LANG inesperado: {sanitized.get('LANG')}"
+assert sanitized.get("TZ") == "UTC", f"TZ inesperado: {sanitized.get('TZ')}"
+assert sanitized.get("GIT_CONFIG_NOSYSTEM") == "1", f"GIT_CONFIG_NOSYSTEM inesperado: {sanitized.get('GIT_CONFIG_NOSYSTEM')}"
+assert sanitized.get("GIT_CONFIG_GLOBAL") == "/dev/null", f"GIT_CONFIG_GLOBAL inesperado: {sanitized.get('GIT_CONFIG_GLOBAL')}"
+assert sanitized.get("ARKHE_T0_HERMETIC_ACTIVE") == "1", "sentinela ARKHE_T0_HERMETIC_ACTIVE ausente"
+
+digest = doc.get("canonical_env_sha256")
+assert isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest), f"canonical_env_sha256 malformado: {digest}"
+
+canonical_bytes = json.dumps(sanitized, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+expected_digest = hashlib.sha256(canonical_bytes).hexdigest()
+assert digest == expected_digest, f"canonical_env_sha256 divergente: declarado={digest}, calculado={expected_digest}"
+
+for forbidden in (
+    "ARBITRARY_SECRET",
+    "EVIL_PAYLOAD",
+    "ARKHE_UNLISTED_VAR",
+    "PYTHONSTARTUP",
+    "SPOOFED_LEAK",
+    "LD_PRELOAD",
+    "HOME",
+    "TMPDIR",
+):
+    assert forbidden not in sanitized, f"variável injetada sobreviveu no subambiente: {forbidden}"
+PY
+}
+
 test_verify_t0_reproduces_identical_digest_in_clean_env() {
     echo "Executando test_verify_t0_reproduces_identical_digest_in_clean_env..."
 
-    # 1. Contrato T0HermeticEnvSpec deve estar exposto explicitamente
-    local contract_out
-    contract_out="$("$VERIFY_SCRIPT" --print-hermetic-contract)"
-    if grep -q "T0HermeticEnvSpec" <<<"$contract_out" \
+    # 1. Contrato explícito deve estar publicado via --print-hermetic-env-contract e --print-hermetic-contract
+    local contract_out contract_alias_out
+    if contract_out="$("$VERIFY_SCRIPT" --print-hermetic-env-contract 2>&1)" \
+        && grep -q "T0HermeticEnvSpec" <<<"$contract_out" \
+        && grep -q "arkhe-t0-env-report-v1" <<<"$contract_out" \
         && grep -q "20=ENV_CONTAMINATED" <<<"$contract_out" \
         && grep -q "21=TMPDIR_UNISOLATED" <<<"$contract_out" \
         && grep -q "Allowlist:" <<<"$contract_out"; then
-        echo "✅ PASS: contrato T0HermeticEnvSpec exposto por --print-hermetic-contract"
-        PASS_COUNT=$((PASS_COUNT + 1))
+        pass_check "contrato T0HermeticEnvSpec exposto por --print-hermetic-env-contract"
     else
-        echo "❌ FAIL: saída de --print-hermetic-contract incompleta: ${contract_out}" >&2
-        FAIL_COUNT=$((FAIL_COUNT + 1))
+        fail_check "saída de --print-hermetic-env-contract incompleta: ${contract_out}"
+    fi
+
+    if contract_alias_out="$("$VERIFY_SCRIPT" --print-hermetic-contract 2>&1)" \
+        && [ "$contract_alias_out" = "$contract_out" ]; then
+        pass_check "alias --print-hermetic-contract reproduz o mesmo contrato T0HermeticEnvSpec"
+    else
+        fail_check "alias --print-hermetic-contract divergiu de --print-hermetic-env-contract"
     fi
 
     local fix_dir="$TMP_ROOT/fixture_a"
@@ -102,51 +174,155 @@ test_verify_t0_reproduces_identical_digest_in_clean_env() {
     local evil_git_cfg="$TMP_ROOT/evil_gitconfig"
     printf '[invalid_section\n\tcorrupted = true\n' > "$evil_git_cfg"
 
-    # 2. Execução sob ambiente limpo (env -i PATH=...)
+    local clean_report="$TMP_ROOT/env_report_clean.json"
+    local dirty_report="$TMP_ROOT/env_report_dirty.json"
+    local spoofed_report="$TMP_ROOT/env_report_spoofed.json"
+    local allowlisted_report="$TMP_ROOT/env_report_allowlisted.json"
+
+    # 2. Execução em ambiente mínimo (env -i) gera relatório válido e T0_VERIFICATION_DIGEST válido
     local clean_out clean_digest
-    clean_out="$(env -i PATH="$PATH" T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --hashes-only 2>/dev/null)" || clean_out=""
+    clean_out="$(env -i \
+        PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+        T0_DIR="$fix_dir" \
+        "$VERIFY_SCRIPT" --hashes-only --emit-env-report "$clean_report" 2>/dev/null)" || clean_out=""
     clean_digest="$(extract_digest "$clean_out")"
-    if [[ "$clean_digest" =~ ^[0-9a-f]{64}$ ]]; then
-        echo "✅ PASS: ambiente limpo (env -i) emitiu T0_VERIFICATION_DIGEST válido (${clean_digest:0:12}...)"
-        PASS_COUNT=$((PASS_COUNT + 1))
+    if [ -s "$clean_report" ] && validate_env_report_schema "$clean_report"; then
+        pass_check "execução em ambiente limpo (env -i) emite relatório arkhe-t0-env-report-v1 válido"
     else
-        echo "❌ FAIL: ambiente limpo não emitiu T0_VERIFICATION_DIGEST SHA-256 válido (obtido: '${clean_digest}')" >&2
-        FAIL_COUNT=$((FAIL_COUNT + 1))
+        fail_check "execução em ambiente limpo (env -i) não emitiu relatório arkhe-t0-env-report-v1 válido"
+    fi
+    if [[ "$clean_digest" =~ ^[0-9a-f]{64}$ ]]; then
+        pass_check "ambiente limpo (env -i) emitiu T0_VERIFICATION_DIGEST válido (${clean_digest:0:12}...)"
+    else
+        fail_check "ambiente limpo não emitiu T0_VERIFICATION_DIGEST SHA-256 válido (obtido: '${clean_digest}')"
     fi
 
-    # 3. Execução sob ambiente poluído (LC_ALL, TZ, GIT_CONFIG_GLOBAL, ARKHE_UNKNOWN_VAR, TMPDIR)
+    # 3. Execução com variáveis arbitrárias, GIT_CONFIG_GLOBAL hostil, TMPDIR=/tmp e PATH contaminado
+    local evil_bin_dir="$TMP_ROOT/evil_bin"
+    mkdir -p "$evil_bin_dir"
     local polluted_out polluted_digest
     polluted_out="$(env \
-        LC_ALL="pt_BR.UTF-8" \
-        TZ="America/Sao_Paulo" \
-        GIT_CONFIG_GLOBAL="$evil_git_cfg" \
-        ARKHE_UNKNOWN_VAR="1" \
-        TMPDIR="/tmp" \
+        -u MANIFEST_FILE \
+        -u ARKHE_REPO_MAP \
+        -u ARKHE_SUPERSEDED_BY \
+        -u ARKHE_REQUIRE_PREREG \
+        -u ARKHE_PREREG_MANIFEST \
+        -u ARKHE_PREREG_DIGEST \
+        -u ARKHE_PREREG_ALLOWED_SIGNERS \
+        -u ARKHE_COSIGN_BIN \
+        -u ARKHE_STRICT_ENV \
         T0_DIR="$fix_dir" \
-        "$VERIFY_SCRIPT" --hashes-only 2>/dev/null)" || polluted_out=""
+        ARBITRARY_SECRET="nao-pode-sobreviver" \
+        EVIL_PAYLOAD="1" \
+        ARKHE_UNLISTED_VAR="bloqueado-por-allowlist" \
+        ARKHE_UNKNOWN_VAR="1" \
+        PYTHONSTARTUP="/tmp/nao_executar.py" \
+        GIT_CONFIG_GLOBAL="$evil_git_cfg" \
+        TMPDIR="/tmp" \
+        TZ="America/Sao_Paulo" \
+        LC_ALL="pt_BR.UTF-8" \
+        LANG="pt_BR.UTF-8" \
+        PATH="${evil_bin_dir}:${PATH:-/usr/bin:/bin}" \
+        "$VERIFY_SCRIPT" --hashes-only --emit-env-report "$dirty_report" 2>/dev/null)" || polluted_out=""
     polluted_digest="$(extract_digest "$polluted_out")"
 
-    if [ -n "$clean_digest" ] && [ "$clean_digest" = "$polluted_digest" ]; then
-        echo "✅ PASS: ambiente poluído produziu T0_VERIFICATION_DIGEST idêntico ao ambiente limpo"
-        PASS_COUNT=$((PASS_COUNT + 1))
+    if [ -s "$dirty_report" ] && validate_env_report_schema "$dirty_report"; then
+        pass_check "execução com variáveis arbitrárias no processo pai sanitiza o subambiente"
     else
-        echo "❌ FAIL: divergência de digest entre ambiente limpo ('${clean_digest}') e poluído ('${polluted_digest}')" >&2
-        FAIL_COUNT=$((FAIL_COUNT + 1))
+        fail_check "execução com variáveis arbitrárias no processo pai falhou ou vazou variáveis"
     fi
 
-    # 4. Execução sob ambiente limpo com --strict-env deve passar e produzir o mesmo digest
+    if [ -n "$clean_digest" ] && [ "$clean_digest" = "$polluted_digest" ]; then
+        pass_check "ambiente poluído produziu T0_VERIFICATION_DIGEST idêntico ao ambiente limpo"
+    else
+        fail_check "divergência de T0_VERIFICATION_DIGEST entre ambiente limpo ('${clean_digest}') e poluído ('${polluted_digest}')"
+    fi
+
+    # 4. Digest canônico e hash do relatório de ambiente devem ser idênticos entre ambiente limpo e contaminado
+    if [ -s "$clean_report" ] && [ -s "$dirty_report" ]; then
+        local clean_env_digest dirty_env_digest clean_file_sha dirty_file_sha
+        clean_env_digest="$(jq -er '.canonical_env_sha256' "$clean_report")"
+        dirty_env_digest="$(jq -er '.canonical_env_sha256' "$dirty_report")"
+        clean_file_sha="$(sha256_of "$clean_report")"
+        dirty_file_sha="$(sha256_of "$dirty_report")"
+
+        if [ "$clean_env_digest" = "$dirty_env_digest" ]; then
+            pass_check "canonical_env_sha256 idêntico entre ambiente limpo e contaminado (${clean_env_digest:0:12}...)"
+        else
+            fail_check "canonical_env_sha256 divergiu (limpo=${clean_env_digest}, contaminado=${dirty_env_digest})"
+        fi
+
+        if [ "$clean_file_sha" = "$dirty_file_sha" ]; then
+            pass_check "SHA-256 integral do relatório de ambiente é idêntico entre ambiente limpo e contaminado"
+        else
+            fail_check "SHA-256 integral do relatório divergiu (limpo=${clean_file_sha}, contaminado=${dirty_file_sha})"
+        fi
+    else
+        fail_check "relatórios ausentes para comparação de digest entre ambiente limpo e contaminado"
+    fi
+
+    # 5. Spoofing da sentinela ARKHE_T0_HERMETIC_ACTIVE=1 junto a variável injetada/PATH adulterado deve ainda forçar env -i
+    if env \
+        -u MANIFEST_FILE \
+        -u ARKHE_REPO_MAP \
+        -u ARKHE_SUPERSEDED_BY \
+        -u ARKHE_REQUIRE_PREREG \
+        -u ARKHE_PREREG_MANIFEST \
+        -u ARKHE_PREREG_DIGEST \
+        -u ARKHE_PREREG_ALLOWED_SIGNERS \
+        -u ARKHE_COSIGN_BIN \
+        -u ARKHE_STRICT_ENV \
+        T0_DIR="$fix_dir" \
+        ARKHE_T0_HERMETIC_ACTIVE="1" \
+        SPOOFED_LEAK="bypass-tentativa" \
+        PATH="${evil_bin_dir}:/usr/bin:/bin" \
+        "$VERIFY_SCRIPT" --hashes-only --emit-env-report "$spoofed_report" >/dev/null 2>&1 \
+        && [ -s "$spoofed_report" ] \
+        && validate_env_report_schema "$spoofed_report"; then
+        local spoofed_digest clean_digest_ref
+        spoofed_digest="$(jq -er '.canonical_env_sha256' "$spoofed_report")"
+        clean_digest_ref="$(jq -er '.canonical_env_sha256' "$clean_report" 2>/dev/null || true)"
+        if [ -n "$clean_digest_ref" ] && [ "$spoofed_digest" = "$clean_digest_ref" ]; then
+            pass_check "spoofing de ARKHE_T0_HERMETIC_ACTIVE=1 com variável injetada é neutralizado e reproduz digest idêntico"
+        else
+            fail_check "spoofing de ARKHE_T0_HERMETIC_ACTIVE=1 alterou o digest (esperado=${clean_digest_ref}, obtido=${spoofed_digest})"
+        fi
+    else
+        fail_check "spoofing de ARKHE_T0_HERMETIC_ACTIVE=1 não foi sanitizado corretamente"
+    fi
+
+    # 6. Variáveis documentadas na allowlist (ex.: MANIFEST_FILE) são preservadas explicitamente
+    if env \
+        -u ARKHE_COSIGN_BIN \
+        -u ARKHE_STRICT_ENV \
+        T0_DIR="$fix_dir" \
+        MANIFEST_FILE="T0.json" \
+        ARBITRARY_SECRET="deve-sumir" \
+        "$VERIFY_SCRIPT" --hashes-only --emit-env-report "$allowlisted_report" >/dev/null 2>&1 \
+        && [ -s "$allowlisted_report" ] \
+        && validate_env_report_schema "$allowlisted_report" \
+        && [ "$(jq -er '.sanitized_env.MANIFEST_FILE' "$allowlisted_report")" = "T0.json" ]; then
+        pass_check "variável documentada da allowlist (MANIFEST_FILE) preservada enquanto variáveis arbitrárias são descartadas"
+    else
+        fail_check "variável documentada da allowlist (MANIFEST_FILE) não foi preservada corretamente"
+    fi
+
+    # 7. --emit-env-report com argumento vazio deve falhar fail-closed (exit 14)
+    assert_exit_code 14 \
+        "--emit-env-report vazio falha fail-closed com exit 14" \
+        env T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --hashes-only --emit-env-report ""
+
+    # 8. Execução sob ambiente limpo com --strict-env deve passar e produzir o mesmo T0_VERIFICATION_DIGEST
     local strict_clean_out strict_clean_digest strict_clean_rc=0
     strict_clean_out="$(env -i PATH="$PATH" T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --strict-env --hashes-only 2>/dev/null)" || strict_clean_rc=$?
     strict_clean_digest="$(extract_digest "$strict_clean_out")"
     if [ "$strict_clean_rc" -eq 0 ] && [ -n "$clean_digest" ] && [ "$strict_clean_digest" = "$clean_digest" ]; then
-        echo "✅ PASS: --strict-env em ambiente limpo (env -i) passou com digest idêntico"
-        PASS_COUNT=$((PASS_COUNT + 1))
+        pass_check "--strict-env em ambiente limpo (env -i) passou com digest idêntico"
     else
-        echo "❌ FAIL: --strict-env em ambiente limpo falhou (rc=${strict_clean_rc}, digest='${strict_clean_digest}')" >&2
-        FAIL_COUNT=$((FAIL_COUNT + 1))
+        fail_check "--strict-env em ambiente limpo falhou (rc=${strict_clean_rc}, digest='${strict_clean_digest}')"
     fi
 
-    # 5. Rejeição fail-closed (exit 20 = ENV_CONTAMINATED) sob --strict-env para cada variável contaminante
+    # 9. Rejeição fail-closed (exit 20 = ENV_CONTAMINATED) sob --strict-env para cada variável contaminante
     assert_exit_code 20 \
         "--strict-env rejeita ARKHE_UNKNOWN_VAR=1 (20=ENV_CONTAMINATED)" \
         env -i PATH="$PATH" T0_DIR="$fix_dir" ARKHE_UNKNOWN_VAR=1 "$VERIFY_SCRIPT" --strict-env --hashes-only
@@ -172,26 +348,24 @@ test_verify_t0_reproduces_identical_digest_in_clean_env() {
             ARKHE_UNKNOWN_VAR="1" \
             "$VERIFY_SCRIPT" --strict-env --hashes-only
 
-    # 6. Rejeição fail-closed (exit 21 = TMPDIR_UNISOLATED) para TMPDIR compartilhado/não isolado
+    # 10. Rejeição fail-closed (exit 21 = TMPDIR_UNISOLATED) para TMPDIR compartilhado/não isolado
     assert_exit_code 21 \
         "--strict-env rejeita TMPDIR=/tmp não isolado (21=TMPDIR_UNISOLATED)" \
         env -i PATH="$PATH" T0_DIR="$fix_dir" TMPDIR="/tmp" "$VERIFY_SCRIPT" --strict-env --hashes-only
 
-    # 7. Digest deve mudar quando conteúdo do artefato/manifesto muda (anti-constante)
+    # 11. Digest deve mudar quando conteúdo do artefato/manifesto muda (anti-constante)
     local fix_dir_b="$TMP_ROOT/fixture_b"
     make_fixture "$fix_dir_b" "payload deterministico v2 diferente"
     local digest_b_out digest_b
     digest_b_out="$(env -i PATH="$PATH" T0_DIR="$fix_dir_b" "$VERIFY_SCRIPT" --hashes-only 2>/dev/null)" || digest_b_out=""
     digest_b="$(extract_digest "$digest_b_out")"
     if [[ "$digest_b" =~ ^[0-9a-f]{64}$ ]] && [ "$digest_b" != "$clean_digest" ]; then
-        echo "✅ PASS: T0_VERIFICATION_DIGEST altera quando artefatos mudam"
-        PASS_COUNT=$((PASS_COUNT + 1))
+        pass_check "T0_VERIFICATION_DIGEST altera quando artefatos mudam"
     else
-        echo "❌ FAIL: T0_VERIFICATION_DIGEST não refletiu alteração de artefato (a='${clean_digest}', b='${digest_b}')" >&2
-        FAIL_COUNT=$((FAIL_COUNT + 1))
+        fail_check "T0_VERIFICATION_DIGEST não refletiu alteração de artefato (a='${clean_digest}', b='${digest_b}')"
     fi
 
-    # 8. Isolamento de GIT_CONFIG_GLOBAL hostil em verificação com histórico Git (--superseded-by)
+    # 12. Isolamento de GIT_CONFIG_GLOBAL hostil em verificação com histórico Git (--superseded-by)
     local git_repo="$TMP_ROOT/git_hermetic_repo"
     mkdir -p "$git_repo/arkhe-t0" "$git_repo/arkhe-t1"
     git -C "$git_repo" init -q
@@ -244,11 +418,49 @@ EOF
     git_clean_digest="$(extract_digest "$git_clean_out")"
     git_polluted_digest="$(extract_digest "$git_polluted_out")"
     if [[ "$git_clean_digest" =~ ^[0-9a-f]{64}$ ]] && [ "$git_clean_digest" = "$git_polluted_digest" ]; then
-        echo "✅ PASS: verificação Git (--superseded-by) imune a GIT_CONFIG_GLOBAL hostil com digest idêntico"
-        PASS_COUNT=$((PASS_COUNT + 1))
+        pass_check "verificação Git (--superseded-by) imune a GIT_CONFIG_GLOBAL hostil com digest idêntico"
     else
-        echo "❌ FAIL: verificação Git divergiu sob GIT_CONFIG_GLOBAL hostil (limpo='${git_clean_digest}', poluído='${git_polluted_digest}')" >&2
-        FAIL_COUNT=$((FAIL_COUNT + 1))
+        fail_check "verificação Git divergiu sob GIT_CONFIG_GLOBAL hostil (limpo='${git_clean_digest}', poluído='${git_polluted_digest}')"
+    fi
+
+    # 13. Invocação de cosign via ARKHE_COSIGN_BIN recebe HOME efêmero isolado sem vazar HOME do processo pai
+    local cosign_mock_dir="$TMP_ROOT/cosign_mock"
+    local cosign_probe_out="$TMP_ROOT/cosign_probe.txt"
+    local parent_home="$TMP_ROOT/parent_home_secret"
+    mkdir -p "$cosign_mock_dir" "$parent_home"
+    cat > "$cosign_mock_dir/cosign" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+{
+    printf 'HOME=%s\n' "\${HOME:-}"
+    printf 'XDG_CACHE_HOME=%s\n' "\${XDG_CACHE_HOME:-}"
+    printf 'TUF_ROOT=%s\n' "\${TUF_ROOT:-}"
+    printf 'ARBITRARY_SECRET=%s\n' "\${ARBITRARY_SECRET:-}"
+} > "${cosign_probe_out}"
+[ -n "\${HOME:-}" ] && [ -d "\${HOME}" ]
+EOF
+    chmod +x "$cosign_mock_dir/cosign"
+
+    local t4_dir="${T0_ROOT}/../arkhe-t4"
+    local cosign_report="$TMP_ROOT/env_report_cosign.json"
+    if [ -f "${t4_dir}/T4.json" ] \
+        && env \
+            -u ARKHE_STRICT_ENV \
+            HOME="$parent_home" \
+            ARBITRARY_SECRET="nao-vazar-para-cosign" \
+            ARKHE_COSIGN_BIN="$cosign_mock_dir/cosign" \
+            T0_DIR="$t4_dir" \
+            MANIFEST_FILE="T4.json" \
+            "$VERIFY_SCRIPT" --emit-env-report "$cosign_report" >/dev/null 2>&1 \
+        && [ -s "$cosign_probe_out" ] \
+        && validate_env_report_schema "$cosign_report" \
+        && ! grep -q "^HOME=${parent_home}$" "$cosign_probe_out" \
+        && grep -q "^HOME=/tmp/" "$cosign_probe_out" \
+        && grep -q "^ARBITRARY_SECRET=$" "$cosign_probe_out" \
+        && [ "$(jq -r '.sanitized_env.HOME // empty' "$cosign_report")" = "" ]; then
+        pass_check "ARKHE_COSIGN_BIN executa cosign com HOME efêmero isolado sem poluir sanitized_env"
+    else
+        fail_check "ARKHE_COSIGN_BIN falhou ao isolar HOME efêmero ou vazou variáveis para cosign"
     fi
 }
 
