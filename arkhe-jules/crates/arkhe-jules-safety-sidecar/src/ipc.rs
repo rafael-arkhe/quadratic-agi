@@ -5,7 +5,7 @@ use crate::{
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
 use arkhe_jules_core::{
     sanitize_w3c_traceparent, ContentHash, GatePhase, LoopbackMetricsBind, LoopbackOtlpEndpoint,
-    WorkIntent, MAX_IPC_FRAME_BYTES,
+    WorkIntent, MAX_IPC_FRAME_BYTES, SIDECAR_OTLP_ENDPOINT_ENV_VARS,
 };
 use arkhe_jules_kernel::{ContainmentRejection, SafetyClearance};
 use arkhe_safety_protocol::{decode_json_line, encode_json_line};
@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::Instrument;
 
 pub const DEFAULT_SIDECAR_TIMEOUT: Duration = Duration::from_secs(2);
@@ -47,6 +47,9 @@ const METRICS_HISTOGRAM_BUCKETS_SECS: [f64; 10] =
     [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5];
 const METRICS_HTTP_MAX_REQUEST_BYTES: usize = 4096;
 const METRICS_HTTP_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const METRICS_HTTP_OVERLOAD_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
+const METRICS_HTTP_503_RESPONSE: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 /// Limite máximo de conexões HTTP simultâneas aceitas por `serve_loopback_metrics` (proteção contra DoS local).
 pub const METRICS_HTTP_MAX_CONCURRENT_CONNECTIONS: usize = 16;
 
@@ -225,34 +228,14 @@ pub fn validate_loopback_otlp_endpoint(
     LoopbackOtlpEndpoint::parse(endpoint).map_err(|err| format!("{err} (variável {env_var})"))
 }
 
-fn is_loopback_otlp_endpoint(endpoint: &str) -> bool {
-    let trimmed = endpoint.trim();
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(trimmed);
-    let authority = without_scheme.split('/').next().unwrap_or("");
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
-}
-
 /// Inicializa o runtime de telemetria JSON + W3C `traceparent` do `arkhe-jules-safety-sidecar`
 /// preservando o invariante CG-7 (zero egress externo; rejeita fail-closed qualquer endpoint
-/// OTLP não-loopback e não abre sockets de rede quando `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` está ausente).
+/// OTLP não-loopback em todas as variáveis OTLP e não abre sockets de rede quando ausentes).
 pub async fn init_sidecar_telemetry() -> Result<arkhe_telemetry::TelemetryGuard, String> {
-    for env_var in [
-        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-    ] {
+    for env_var in SIDECAR_OTLP_ENDPOINT_ENV_VARS {
         if let Ok(endpoint) = std::env::var(env_var) {
-            if !endpoint.trim().is_empty() && !is_loopback_otlp_endpoint(&endpoint) {
-                return Err(format!(
-                    "FAIL_CLOSED: CG-7 proíbe endpoint OTLP não-loopback em {env_var}='{endpoint}'"
-                ));
+            if !endpoint.trim().is_empty() {
+                validate_loopback_otlp_endpoint(env_var, &endpoint)?;
             }
         }
     }
@@ -279,8 +262,11 @@ pub fn bind_loopback_metrics_listener(
     Ok(tokio::net::TcpListener::from_std(std_listener)?)
 }
 
-async fn handle_metrics_http_connection<F>(mut stream: TcpStream, render_metrics: Arc<F>)
-where
+async fn handle_metrics_http_connection<F>(
+    mut stream: TcpStream,
+    render_metrics: Arc<F>,
+    _permit: OwnedSemaphorePermit,
+) where
     F: Fn() -> String + Send + Sync + 'static,
 {
     let mut buf = [0u8; METRICS_HTTP_MAX_REQUEST_BYTES];
@@ -334,15 +320,35 @@ where
         )));
     }
     let render_metrics = Arc::new(render_metrics);
+    let conn_semaphore = Arc::new(Semaphore::new(METRICS_HTTP_MAX_CONCURRENT_CONNECTIONS));
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
             accept_res = listener.accept() => {
                 match accept_res {
-                    Ok((stream, _)) => {
-                        let render = Arc::clone(&render_metrics);
-                        tokio::spawn(handle_metrics_http_connection(stream, render));
+                    Ok((mut stream, _)) => {
+                        match Arc::clone(&conn_semaphore).try_acquire_owned() {
+                            Ok(permit) => {
+                                let render = Arc::clone(&render_metrics);
+                                tokio::spawn(handle_metrics_http_connection(stream, render, permit));
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    max_connections = METRICS_HTTP_MAX_CONCURRENT_CONNECTIONS,
+                                    "limite de concorrência HTTP loopback de métricas atingido; rejeitando conexão com 503"
+                                );
+                                let _ = tokio::time::timeout(
+                                    METRICS_HTTP_OVERLOAD_WRITE_TIMEOUT,
+                                    async {
+                                        stream.write_all(METRICS_HTTP_503_RESPONSE).await?;
+                                        stream.shutdown().await?;
+                                        Ok::<(), std::io::Error>(())
+                                    },
+                                )
+                                .await;
+                            }
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "erro ao aceitar conexão HTTP loopback de métricas");

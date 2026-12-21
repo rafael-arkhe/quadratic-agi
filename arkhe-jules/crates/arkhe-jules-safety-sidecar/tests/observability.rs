@@ -386,13 +386,38 @@ async fn safety_sidecar_rejects_non_loopback_otlp_bypass_and_bounds_metrics_conc
         for var in SIDECAR_OTLP_ENDPOINT_ENV_VARS {
             cmd.env_remove(var);
         }
-        cmd.env(env_var, endpoint);
+        cmd.env(env_var, endpoint)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
-        let output = cmd
-            .output()
+        let mut child = cmd
+            .spawn()
             .unwrap_or_else(|e| panic!("executar sidecar com {env_var}={endpoint}: {e}"));
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let exited = loop {
+            if let Some(status) = child
+                .try_wait()
+                .expect("consultar estado do processo sidecar")
+            {
+                break Some(status);
+            }
+            if tokio::time::Instant::now() >= wait_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        let status = exited.unwrap_or_else(|| {
+            panic!(
+                "sidecar permaneceu em execução em vez de falhar fechado para {env_var}='{endpoint}' (CG-7)"
+            )
+        });
+        let output = child
+            .wait_with_output()
+            .expect("coletar stdout/stderr do sidecar");
         assert!(
-            !output.status.success(),
+            !status.success(),
             "sidecar deve falhar fechado (rc != 0) para {env_var}='{endpoint}' (CG-7)"
         );
         let combined = format!(
