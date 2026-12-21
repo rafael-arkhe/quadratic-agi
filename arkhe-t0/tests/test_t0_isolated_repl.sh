@@ -38,7 +38,7 @@ assert_exit_code() {
 
 extract_digest() {
     local output="$1"
-    printf '%s\n' "$output" | awk -F'=' '/^T0_VERIFICATION_DIGEST=/{print $2; exit}'
+    printf '%s\n' "$output" | awk -F'=' '/^T0_VERIFICATION_DIGEST=/{val=$2} END{if (val != "") print val}'
 }
 
 make_fixture() {
