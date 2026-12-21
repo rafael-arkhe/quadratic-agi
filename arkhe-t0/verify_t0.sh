@@ -1299,13 +1299,26 @@ resolve_cosign_bin() {
         return 0
     fi
     local candidate
-    for candidate in /opt/hostedtoolcache/cosign/*/*/cosign; do
+    for candidate in /opt/hostedtoolcache/cosign/*/*/cosign /home/runner/.cosign/cosign; do
         if [ -x "$candidate" ]; then
             printf '%s\n' "$candidate"
             return 0
         fi
     done
     return 1
+}
+
+run_cosign_hermetic() {
+    local cosign_tmp_home cosign_rc=0
+    cosign_tmp_home="$(mktemp -d)"
+    mkdir -p "${cosign_tmp_home}/.cache" "${cosign_tmp_home}/.sigstore/root"
+    env \
+        "HOME=${cosign_tmp_home}" \
+        "XDG_CACHE_HOME=${cosign_tmp_home}/.cache" \
+        "TUF_ROOT=${cosign_tmp_home}/.sigstore/root" \
+        "$COSIGN_BIN" "$@" || cosign_rc=$?
+    rm -rf "$cosign_tmp_home"
+    return "$cosign_rc"
 }
 
 if ! COSIGN_BIN="$(resolve_cosign_bin)"; then
@@ -1319,12 +1332,12 @@ if [ -n "$COSIGN_PUBLIC_KEY" ]; then
         exit 1
     fi
     if jq -e '.rekorBundle != null' "$SIGSTORE_BUNDLE" >/dev/null 2>&1; then
-        "$COSIGN_BIN" verify-blob --key "$COSIGN_PUBLIC_KEY" --bundle "$SIGSTORE_BUNDLE" "$MANIFEST_FILE"
+        run_cosign_hermetic verify-blob --key "$COSIGN_PUBLIC_KEY" --bundle "$SIGSTORE_BUNDLE" "$MANIFEST_FILE"
     else
-        "$COSIGN_BIN" verify-blob --key "$COSIGN_PUBLIC_KEY" --bundle "$SIGSTORE_BUNDLE" --offline --insecure-ignore-tlog "$MANIFEST_FILE"
+        run_cosign_hermetic verify-blob --key "$COSIGN_PUBLIC_KEY" --bundle "$SIGSTORE_BUNDLE" --offline --insecure-ignore-tlog "$MANIFEST_FILE"
     fi
 elif [ -n "$CERT_IDENTITY" ] && [ -n "$CERT_OIDC_ISSUER" ]; then
-    "$COSIGN_BIN" verify-blob \
+    run_cosign_hermetic verify-blob \
         --bundle "$SIGSTORE_BUNDLE" \
         --certificate-identity "$CERT_IDENTITY" \
         --certificate-oidc-issuer "$CERT_OIDC_ISSUER" \

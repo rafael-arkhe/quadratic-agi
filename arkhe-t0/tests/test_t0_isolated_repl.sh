@@ -141,6 +141,14 @@ test_verify_t0_reproduces_identical_digest_in_clean_env() {
     local evil_bin_dir="$TMP_ROOT/evil_bin"
     mkdir -p "$evil_bin_dir"
     if env \
+        -u MANIFEST_FILE \
+        -u ARKHE_REPO_MAP \
+        -u ARKHE_SUPERSEDED_BY \
+        -u ARKHE_REQUIRE_PREREG \
+        -u ARKHE_PREREG_MANIFEST \
+        -u ARKHE_PREREG_DIGEST \
+        -u ARKHE_PREREG_ALLOWED_SIGNERS \
+        -u ARKHE_COSIGN_BIN \
         T0_DIR="$fixture_dir" \
         ARBITRARY_SECRET="nao-pode-sobreviver" \
         EVIL_PAYLOAD="1" \
@@ -183,6 +191,14 @@ test_verify_t0_reproduces_identical_digest_in_clean_env() {
 
     # 5. Spoofing da sentinela ARKHE_T0_HERMETIC_ACTIVE=1 junto a variável injetada/PATH adulterado deve ainda forçar env -i
     if env \
+        -u MANIFEST_FILE \
+        -u ARKHE_REPO_MAP \
+        -u ARKHE_SUPERSEDED_BY \
+        -u ARKHE_REQUIRE_PREREG \
+        -u ARKHE_PREREG_MANIFEST \
+        -u ARKHE_PREREG_DIGEST \
+        -u ARKHE_PREREG_ALLOWED_SIGNERS \
+        -u ARKHE_COSIGN_BIN \
         T0_DIR="$fixture_dir" \
         ARKHE_T0_HERMETIC_ACTIVE="1" \
         SPOOFED_LEAK="bypass-tentativa" \
@@ -204,6 +220,7 @@ test_verify_t0_reproduces_identical_digest_in_clean_env() {
 
     # 6. Variáveis documentadas na allowlist (ex.: MANIFEST_FILE) são preservadas explicitamente
     if env \
+        -u ARKHE_COSIGN_BIN \
         T0_DIR="$fixture_dir" \
         MANIFEST_FILE="T0.json" \
         ARBITRARY_SECRET="deve-sumir" \
@@ -223,6 +240,45 @@ test_verify_t0_reproduces_identical_digest_in_clean_env() {
         pass_check "--emit-env-report vazio falha fail-closed com exit 14"
     else
         fail_check "--emit-env-report vazio retornou exit ${rc} (esperado 14)"
+    fi
+
+    # 8. Invocação de cosign via ARKHE_COSIGN_BIN recebe HOME efêmero isolado sem vazar HOME do processo pai
+    local cosign_mock_dir="$TMP_ROOT/cosign_mock"
+    local cosign_probe_out="$TMP_ROOT/cosign_probe.txt"
+    local parent_home="$TMP_ROOT/parent_home_secret"
+    mkdir -p "$cosign_mock_dir" "$parent_home"
+    cat > "$cosign_mock_dir/cosign" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+{
+    printf 'HOME=%s\n' "\${HOME:-}"
+    printf 'XDG_CACHE_HOME=%s\n' "\${XDG_CACHE_HOME:-}"
+    printf 'TUF_ROOT=%s\n' "\${TUF_ROOT:-}"
+    printf 'ARBITRARY_SECRET=%s\n' "\${ARBITRARY_SECRET:-}"
+} > "${cosign_probe_out}"
+[ -n "\${HOME:-}" ] && [ -d "\${HOME}" ]
+EOF
+    chmod +x "$cosign_mock_dir/cosign"
+
+    local t4_dir="${T0_ROOT}/../arkhe-t4"
+    local cosign_report="$TMP_ROOT/env_report_cosign.json"
+    if [ -f "${t4_dir}/T4.json" ] \
+        && env \
+            HOME="$parent_home" \
+            ARBITRARY_SECRET="nao-vazar-para-cosign" \
+            ARKHE_COSIGN_BIN="$cosign_mock_dir/cosign" \
+            T0_DIR="$t4_dir" \
+            MANIFEST_FILE="T4.json" \
+            "$VERIFY_SCRIPT" --emit-env-report "$cosign_report" >/dev/null 2>&1 \
+        && [ -s "$cosign_probe_out" ] \
+        && validate_env_report_schema "$cosign_report" \
+        && ! grep -q "^HOME=${parent_home}$" "$cosign_probe_out" \
+        && grep -q "^HOME=/tmp/" "$cosign_probe_out" \
+        && grep -q "^ARBITRARY_SECRET=$" "$cosign_probe_out" \
+        && [ "$(jq -r '.sanitized_env.HOME // empty' "$cosign_report")" = "" ]; then
+        pass_check "ARKHE_COSIGN_BIN executa cosign com HOME efêmero isolado sem poluir sanitized_env"
+    else
+        fail_check "ARKHE_COSIGN_BIN falhou ao isolar HOME efêmero ou vazou variáveis para cosign"
     fi
 }
 

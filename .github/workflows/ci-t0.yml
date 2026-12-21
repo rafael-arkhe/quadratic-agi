@@ -41,6 +41,16 @@ jobs:
         with:
           cosign-release: "v2.4.1"
 
+      - name: Export verified cosign binary path for hermetic T0 verification
+        run: |
+          set -euo pipefail
+          COSIGN_PATH="$(command -v cosign)"
+          if [ -z "$COSIGN_PATH" ] || [ ! -x "$COSIGN_PATH" ]; then
+            echo "❌ cosign binary not found after sigstore/cosign-installer." >&2
+            exit 1
+          fi
+          printf 'ARKHE_COSIGN_BIN=%s\n' "$COSIGN_PATH" >> "$GITHUB_ENV"
+
       - name: Block edits to frozen sealed paths on pull requests and merge pushes
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         env:
