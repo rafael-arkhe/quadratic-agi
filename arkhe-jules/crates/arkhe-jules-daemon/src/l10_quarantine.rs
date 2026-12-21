@@ -4,7 +4,7 @@
 use arkhe_federation_proto::{
     ensure_protocol_version, sign_correlated_audit_record, sign_quarantine_ack,
     verify_quarantine_order_any_trusted, CorrelatedAuditRecord, CrossValidationAttestation,
-    NetworkQuarantineOrder, QuarantineAck, PROTOCOL_VERSION,
+    NetworkQuarantineOrder, OodHoldState, QuarantineAck, PROTOCOL_VERSION,
 };
 use chrono::Utc;
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -333,6 +333,7 @@ impl L10QuarantineGuard {
             acked_at_unix: Utc::now().timestamp(),
             signer_public_key: Vec::new(),
             signature: Vec::new(),
+            ood_hold_state: OodHoldState::Quarantined as i32,
         };
         sign_quarantine_ack(&mut ack, &self.signing_key);
         Ok(ack)
@@ -603,6 +604,8 @@ struct PersistedQuarantineOrder {
     canonical_digest_hex: String,
     signer_public_key_hex: String,
     signature_hex: String,
+    #[serde(default)]
+    ood_hold_state: i32,
 }
 
 impl From<&CrossValidationAttestation> for PersistedCrossValidationAttestation {
@@ -666,6 +669,7 @@ impl From<&NetworkQuarantineOrder> for PersistedQuarantineOrder {
             canonical_digest_hex: hex::encode(&order.canonical_digest),
             signer_public_key_hex: hex::encode(&order.signer_public_key),
             signature_hex: hex::encode(&order.signature),
+            ood_hold_state: order.ood_hold_state,
         }
     }
 }
@@ -699,6 +703,7 @@ impl TryFrom<PersistedQuarantineOrder> for NetworkQuarantineOrder {
             canonical_digest: decode("canonical_digest_hex", &persisted.canonical_digest_hex)?,
             signer_public_key: decode("signer_public_key_hex", &persisted.signer_public_key_hex)?,
             signature: decode("signature_hex", &persisted.signature_hex)?,
+            ood_hold_state: persisted.ood_hold_state,
         })
     }
 }
@@ -880,6 +885,7 @@ mod tests {
                 signer_public_key: vec![0x33; 32],
                 signature: vec![0x44; 64],
             }],
+            ood_hold_state: OodHoldState::Quarantined as i32,
             ..Default::default()
         };
         sign_quarantine_order(&mut order, hub_key);
