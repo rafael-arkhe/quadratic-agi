@@ -12,20 +12,31 @@ import hashlib
 import hmac
 import json
 import os
+import tempfile
 import time
 import urllib.parse
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from agi_core.copilot.effect_ledger import (
+    CopilotEffectLedgerPort,
+    EffectLedgerState,
+    EffectReservationStatus,
+    ProposalEffectRecord,
+    SqliteProposalEffectLedger,
+)
 from agi_core.copilot.facade_adapter import (
     FacadeComplianceContext,
     decode_facade_decision,
+    derive_proposal_idempotency_key,
     encode_facade_compute_signing_digest_calldata,
     encode_facade_evaluate_proposal_calldata,
     encode_facade_evaluate_with_compliance_calldata,
     facade_decision_to_onchain_receipt,
     translate_n1_proposal_to_facade,
+    validate_human_decision_binding,
 )
 from agi_core.copilot.schemas import (
     REASON_APPROVED,
@@ -637,6 +648,8 @@ class ActionGateCopilotClient:
         runtime_client: RuntimeHandoffPort | CopilotRpcPort | None = None,
         delegation_key: bytes | str | None = None,
         runtime_actor: str = "quadratic-agi-n1",
+        effect_ledger: CopilotEffectLedgerPort | None = None,
+        effect_ledger_path: str | Path | None = None,
     ) -> None:
         self.rpc_url = rpc_url
         self.gate_address = normalize_address(gate_address, "gate_address")
@@ -684,6 +697,63 @@ class ActionGateCopilotClient:
             "policyVersion"
         )
         self._receipt_sealed_topic0: str = self.abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
+        self._effect_ledger: CopilotEffectLedgerPort = self._resolve_effect_ledger(
+            effect_ledger=effect_ledger,
+            effect_ledger_path=effect_ledger_path,
+        )
+
+    @staticmethod
+    def _resolve_effect_ledger(
+        *,
+        effect_ledger: CopilotEffectLedgerPort | None,
+        effect_ledger_path: str | Path | None,
+    ) -> CopilotEffectLedgerPort:
+        if effect_ledger is not None:
+            return effect_ledger
+        if effect_ledger_path is not None:
+            return SqliteProposalEffectLedger(effect_ledger_path)
+        env_path = os.environ.get("ARKHE_COPILOT_EFFECT_LEDGER_PATH", "").strip()
+        if env_path:
+            return SqliteProposalEffectLedger(env_path)
+        default_dir = Path(tempfile.gettempdir()) / "arkhe-copilot-effect-ledger"
+        return SqliteProposalEffectLedger(
+            default_dir / f"ledger-{os.getpid()}-{uuid.uuid4().hex}.sqlite3"
+        )
+
+    @property
+    def effect_ledger(self) -> CopilotEffectLedgerPort:
+        """Retorna o Effect Ledger persistido vinculado ao cliente do copiloto."""
+        return self._effect_ledger
+
+    def reconcile_proposal_effect(
+        self,
+        *,
+        idempotency_key: str,
+        resolution: EffectLedgerState,
+        reason: str | None = None,
+        receipt: OnChainReceipt | None = None,
+        human_decision: HumanDecision | None = None,
+        forwarded_to_attendant: bool | None = None,
+    ) -> ProposalEffectRecord:
+        """Reconcilia explicitamente um efeito em `RECONCILIATION_REQUIRED` para `Commit` ou `Compensate`."""
+        existing = self._effect_ledger.get(idempotency_key)
+        effective_receipt = (
+            receipt if receipt is not None else (existing.receipt if existing else None)
+        )
+        if resolution == EffectLedgerState.COMMIT and human_decision is not None:
+            if effective_receipt is None:
+                raise ValueError(
+                    "FAIL_CLOSED: reconciliação para Commit com HumanDecision exige OnChainReceipt"
+                )
+            validate_human_decision_binding(effective_receipt, human_decision)
+        return self._effect_ledger.reconcile(
+            idempotency_key=idempotency_key,
+            resolution=resolution,
+            reason=reason,
+            receipt=receipt,
+            human_decision=human_decision,
+            forwarded_to_attendant=forwarded_to_attendant,
+        )
 
     def _get_runtime_client(self) -> RuntimeHandoffPort | CopilotRpcPort:
         return self._runtime_client
@@ -1017,17 +1087,137 @@ class ActionGateCopilotClient:
         enforce_compliance: bool | None = None,
         compliance: ComplianceContext | None = None,
         use_compliance_endpoint: bool = True,
+        idempotency_key: str | None = None,
     ) -> ProposalOutcome:
-        """Submete a proposta ao `AgiN1GateFacade` e bloqueia entrega ao atendente se rejeitada."""
+        """Submete a proposta ao `AgiN1GateFacade` com Effect Ledger idempotente e fail-closed."""
         start = time.perf_counter()
-        receipt = self.submit_proposal(
+        resolved_key = derive_proposal_idempotency_key(
             proposal,
-            override_signature=override_signature,
-            enforce_compliance=enforce_compliance,
-            compliance=compliance,
-            use_compliance_endpoint=use_compliance_endpoint,
+            gate_address=self.gate_address,
+            explicit_key=idempotency_key,
         )
+        reservation = self._effect_ledger.reserve(
+            idempotency_key=resolved_key,
+            proposal_id=proposal.proposal_id,
+            proposal_hash=proposal.proposal_hash,
+            gate_address=self.gate_address,
+        )
+
+        if not reservation.can_dispatch:
+            latency_ms = (time.perf_counter() - start) * 1000.0
+            existing = reservation.record
+            if reservation.status == EffectReservationStatus.REPLAY_COMMITTED:
+                persisted_receipt = existing.receipt or self._fail_closed_indeterminate_receipt(
+                    proposal, chain_id=0
+                )
+                return ProposalOutcome(
+                    proposal=proposal,
+                    receipt=persisted_receipt,
+                    forwarded_to_attendant=existing.forwarded_to_attendant,
+                    human_decision=existing.human_decision,
+                    latency_ms=latency_ms,
+                    idempotency_key=resolved_key,
+                    effect_state=EffectLedgerState.COMMIT,
+                )
+            if reservation.status == EffectReservationStatus.REPLAY_COMPENSATED:
+                persisted_receipt = existing.receipt or self._fail_closed_indeterminate_receipt(
+                    proposal, chain_id=0
+                )
+                return ProposalOutcome(
+                    proposal=proposal,
+                    receipt=persisted_receipt,
+                    forwarded_to_attendant=False,
+                    human_decision=None,
+                    latency_ms=latency_ms,
+                    idempotency_key=resolved_key,
+                    effect_state=EffectLedgerState.COMPENSATE,
+                )
+            if (
+                reservation.status == EffectReservationStatus.BLOCKED_IN_FLIGHT
+                and existing.state == EffectLedgerState.EXECUTE
+            ):
+                existing = self._effect_ledger.transition(
+                    idempotency_key=resolved_key,
+                    to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                    reason="interrupted_or_concurrent_execution_requires_reconciliation",
+                    forwarded_to_attendant=False,
+                )
+            blocked_receipt = existing.receipt or self._fail_closed_indeterminate_receipt(
+                proposal, chain_id=0
+            )
+            return ProposalOutcome(
+                proposal=proposal,
+                receipt=blocked_receipt,
+                forwarded_to_attendant=False,
+                human_decision=None,
+                latency_ms=latency_ms,
+                idempotency_key=resolved_key,
+                effect_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+            )
+
+        self._effect_ledger.transition(
+            idempotency_key=resolved_key,
+            to_state=EffectLedgerState.EXECUTE,
+        )
+
+        try:
+            receipt = self.submit_proposal(
+                proposal,
+                override_signature=override_signature,
+                enforce_compliance=enforce_compliance,
+                compliance=compliance,
+                use_compliance_endpoint=use_compliance_endpoint,
+            )
+        except AbiArityMismatchError:
+            self._effect_ledger.transition(
+                idempotency_key=resolved_key,
+                to_state=EffectLedgerState.COMPENSATE,
+                reason="abi_arity_mismatch_before_dispatch",
+                forwarded_to_attendant=False,
+            )
+            raise
+        except Exception as exc:
+            indeterminate = self._fail_closed_indeterminate_receipt(proposal, chain_id=0)
+            self._effect_ledger.transition(
+                idempotency_key=resolved_key,
+                to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                reason=f"uncertain_submit_failure:{type(exc).__name__}:{exc}",
+                receipt=indeterminate,
+                forwarded_to_attendant=False,
+            )
+            return ProposalOutcome(
+                proposal=proposal,
+                receipt=indeterminate,
+                forwarded_to_attendant=False,
+                human_decision=None,
+                latency_ms=(time.perf_counter() - start) * 1000.0,
+                idempotency_key=resolved_key,
+                effect_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+            )
+
         latency_ms = (time.perf_counter() - start) * 1000.0
+
+        # Falha incerta de transporte/timeout ou recibo não selado on-chain -> RECONCILIATION_REQUIRED.
+        is_uncertain_failure = receipt.decision_code == REASON_REJECTED_INDETERMINATE and (
+            receipt.tx_hash == ZERO_BYTES32 or receipt.receipt_hash == ZERO_BYTES32
+        )
+        if is_uncertain_failure:
+            self._effect_ledger.transition(
+                idempotency_key=resolved_key,
+                to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                reason="indeterminate_rpc_or_receipt_timeout",
+                receipt=receipt,
+                forwarded_to_attendant=False,
+            )
+            return ProposalOutcome(
+                proposal=proposal,
+                receipt=receipt,
+                forwarded_to_attendant=False,
+                human_decision=None,
+                latency_ms=latency_ms,
+                idempotency_key=resolved_key,
+                effect_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+            )
 
         # Salvaguarda fail-closed: rejeições, REJECTED_INDETERMINATE, COMPLIANCE_VIOLATION e SAFETY_VETO nunca chegam ao atendente.
         blocked_codes = {
@@ -1044,21 +1234,59 @@ class ActionGateCopilotClient:
             and receipt.safety_plane_decision.approved
         )
         if not is_strictly_approved:
+            self._effect_ledger.transition(
+                idempotency_key=resolved_key,
+                to_state=EffectLedgerState.COMPENSATE,
+                reason=f"onchain_rejected:{receipt.decision_label}",
+                receipt=receipt,
+                forwarded_to_attendant=False,
+            )
             return ProposalOutcome(
                 proposal=proposal,
                 receipt=receipt,
                 forwarded_to_attendant=False,
                 human_decision=None,
                 latency_ms=latency_ms,
+                idempotency_key=resolved_key,
+                effect_state=EffectLedgerState.COMPENSATE,
             )
 
-        human_decision = (
-            attendant_callback(proposal, receipt) if attendant_callback is not None else None
+        human_decision: HumanDecision | None = None
+        if attendant_callback is not None:
+            try:
+                human_decision = attendant_callback(proposal, receipt)
+                validate_human_decision_binding(receipt, human_decision)
+            except Exception as exc:
+                self._effect_ledger.transition(
+                    idempotency_key=resolved_key,
+                    to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                    reason=f"attendant_delivery_uncertain:{type(exc).__name__}:{exc}",
+                    receipt=receipt,
+                    forwarded_to_attendant=False,
+                )
+                return ProposalOutcome(
+                    proposal=proposal,
+                    receipt=receipt,
+                    forwarded_to_attendant=False,
+                    human_decision=None,
+                    latency_ms=(time.perf_counter() - start) * 1000.0,
+                    idempotency_key=resolved_key,
+                    effect_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                )
+
+        self._effect_ledger.transition(
+            idempotency_key=resolved_key,
+            to_state=EffectLedgerState.COMMIT,
+            receipt=receipt,
+            human_decision=human_decision,
+            forwarded_to_attendant=True,
         )
         return ProposalOutcome(
             proposal=proposal,
             receipt=receipt,
             forwarded_to_attendant=True,
             human_decision=human_decision,
-            latency_ms=latency_ms,
+            latency_ms=(time.perf_counter() - start) * 1000.0,
+            idempotency_key=resolved_key,
+            effect_state=EffectLedgerState.COMMIT,
         )
