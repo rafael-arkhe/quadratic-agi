@@ -37,11 +37,15 @@ class FormalBundleVerificationTests(unittest.TestCase):
         extracted = verify_formal_bundle.load_and_verify_bundle(lock_path)
 
         without_acal = {k: v for k, v in extracted.items() if k != "AcalTau.lean"}
-        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED: módulo formal 'AcalTau.lean' ausente"):
+        with self.assertRaisesRegex(
+            ValueError, "FAIL_CLOSED: módulo formal 'AcalTau.lean' ausente"
+        ):
             verify_formal_bundle.verify_bundle_contents(without_acal)
 
         with_sorry = dict(extracted)
-        with_sorry["AcalTau.lean"] = extracted["AcalTau.lean"] + b"\ntheorem bad : True := by sorry\n"
+        with_sorry["AcalTau.lean"] = (
+            extracted["AcalTau.lean"] + b"\ntheorem bad : True := by sorry\n"
+        )
         with self.assertRaisesRegex(ValueError, "FAIL_CLOSED: palavra-chave proibida"):
             verify_formal_bundle.verify_bundle_contents(with_sorry)
 

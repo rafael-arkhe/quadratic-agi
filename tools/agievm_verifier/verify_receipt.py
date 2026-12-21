@@ -17,6 +17,7 @@ from agievm_verifier.cli import (  # noqa: E402
     ERROR_RECONCILIATION_REQUIRED,
     ERROR_RPC_PROTOCOL,
     ERROR_RPC_TRANSPORT,
+    ERROR_TRUSTED_BASE_MISMATCH,
     ERROR_VERIFICATION_MISMATCH,
     EXIT_CLI_USAGE,
     EXIT_OK,
@@ -30,6 +31,7 @@ from agievm_verifier.cli import (  # noqa: E402
     ReconciliationState,
     VerificationError,
     VerifierErrorCode,
+    build_agievm_verifier_trusted_base_manifest,
     main,
     verify_receipt,
 )
@@ -40,6 +42,7 @@ __all__ = [
     "ERROR_RECONCILIATION_REQUIRED",
     "ERROR_RPC_PROTOCOL",
     "ERROR_RPC_TRANSPORT",
+    "ERROR_TRUSTED_BASE_MISMATCH",
     "ERROR_VERIFICATION_MISMATCH",
     "EXIT_CLI_USAGE",
     "EXIT_OK",
@@ -53,6 +56,7 @@ __all__ = [
     "ReconciliationState",
     "VerificationError",
     "VerifierErrorCode",
+    "build_agievm_verifier_trusted_base_manifest",
     "main",
     "verify_receipt",
 ]

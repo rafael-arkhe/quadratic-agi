@@ -1469,8 +1469,6 @@ def verify_trusted_base_manifest(
 ) -> TrustedBaseManifest:
     """Valida consistência fail-closed entre dois manifestos `TrustedBaseManifest`."""
     actual_manifest = (
-        actual
-        if isinstance(actual, TrustedBaseManifest)
-        else TrustedBaseManifest.from_dict(actual)
+        actual if isinstance(actual, TrustedBaseManifest) else TrustedBaseManifest.from_dict(actual)
     )
     return actual_manifest.verify_consistency(expected)

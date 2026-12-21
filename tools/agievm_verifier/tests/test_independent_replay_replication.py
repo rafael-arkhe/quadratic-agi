@@ -345,7 +345,9 @@ def test_trusted_base_manifest_emits_canonical_json_and_rejects_divergent_identi
     )
     assert rc_bad_bin == verifier_cli.EXIT_VERIFICATION_FAILED
     err_bin_payload = json.loads(capsys.readouterr().err)
-    assert err_bin_payload["error_code"] == verifier_cli.VerifierErrorCode.TRUSTED_BASE_MISMATCH.value
+    assert (
+        err_bin_payload["error_code"] == verifier_cli.VerifierErrorCode.TRUSTED_BASE_MISMATCH.value
+    )
     assert ERR_TRUSTED_BASE_BINARY_HASH_MISMATCH in err_bin_payload["error"]
 
     # Divergência de compiler_version deve falhar fechado no contrato e no CLI.
@@ -368,8 +370,7 @@ def test_trusted_base_manifest_emits_canonical_json_and_rejects_divergent_identi
     assert rc_bad_comp == verifier_cli.EXIT_VERIFICATION_FAILED
     err_comp_payload = json.loads(capsys.readouterr().err)
     assert (
-        err_comp_payload["error_code"]
-        == verifier_cli.VerifierErrorCode.TRUSTED_BASE_MISMATCH.value
+        err_comp_payload["error_code"] == verifier_cli.VerifierErrorCode.TRUSTED_BASE_MISMATCH.value
     )
     assert ERR_TRUSTED_BASE_COMPILER_VERSION_MISMATCH in err_comp_payload["error"]
 

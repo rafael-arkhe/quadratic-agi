@@ -29,12 +29,30 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+_VERIFIER_SRC = ROOT / "tools" / "agievm_verifier" / "src"
+if _VERIFIER_SRC.is_dir() and str(_VERIFIER_SRC) not in sys.path:
+    sys.path.insert(0, str(_VERIFIER_SRC))
+
+from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
+    ERR_TRUSTED_BASE_MISSING_FIELD,
+    TrustedBaseManifest,
+    TrustedBaseManifestError,
+)
+
 LOCKFILE_REL = Path("formal/bundle.lock.json")
 LOCKFILE_SCHEMA_VERSION = "arkhe-formal-bundle-lock-v1"
 FIXED_POINT_SCALE = 1_000_000
 EXPECTED_MAX_WEIGHT_NORM_FP = 25_000_000
 EXPECTED_NEURAL_CERT_CODES = {0, 1, 18, 19, 20, 21, 22}
 ACAL_TAU_MEMBER = "AcalTau.lean"
+FORMAL_COMPILER_VERSION = "leanprover/lean4:v4.14.0"
+FORMAL_DECLARED_SCOPE = "arkhe-formal-bundle:v2.0.0:offline-verification:AcalTau+agi_kernel_vectors"
+FORMAL_RESIDUAL_RISKS: tuple[str, ...] = (
+    "Verificação offline valida integridade SHA-256 e marcadores sintáticos de AcalTau.lean "
+    "sem reexecutar o kernel Lean localmente.",
+    "Confiança na assinatura de publicação do tarball depende da fixação imutável de "
+    "formal/bundle.lock.json no repositório.",
+)
 REQUIRED_ACAL_TAU_MARKERS: tuple[str, ...] = (
     "inductive TauEpistemicStatus",
     "inductive AcalProvenance",
@@ -50,8 +68,75 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def load_and_verify_bundle(lock_path: Path) -> dict[str, bytes]:
-    """Carrega e verifica o bundle formal offline por SHA-256 (fail-closed)."""
+def _sha256_canonical_json(payload: Any) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return _sha256_bytes(canonical.encode("utf-8"))
+
+
+def build_formal_trusted_base_manifest(
+    lock: dict[str, Any],
+    extracted: dict[str, bytes],
+    *,
+    bundle_sha256: str,
+) -> TrustedBaseManifest:
+    """Deriva o `TrustedBaseManifest` canônico diretamente dos artefatos verificados do bundle."""
+    required_members = (
+        "manifest.json",
+        ACAL_TAU_MEMBER,
+        "agi_kernel_abi.json",
+        "agi_kernel_vectors.json",
+        "agi_params.json",
+    )
+    for member in required_members:
+        if member not in extracted:
+            raise ValueError(
+                f"FAIL_CLOSED: artefato obrigatório {member!r} ausente para compor TrustedBaseManifest"
+            )
+
+    bundle_manifest = json.loads(extracted["manifest.json"].decode("utf-8"))
+    source_repo = str(bundle_manifest.get("source_repo") or lock.get("source_repo") or "")
+    source_rev = str(bundle_manifest.get("source_rev") or lock.get("source_rev") or "")
+    source_files = {
+        name: _sha256_bytes(extracted[name])
+        for name in sorted(extracted)
+        if name != "manifest.json"
+    }
+    source_hash = _sha256_canonical_json(
+        {
+            "files": source_files,
+            "source_repo": source_repo,
+            "source_rev": source_rev,
+        }
+    )
+    proof_hash = _sha256_canonical_json(
+        {
+            "acal_tau_sha256": _sha256_bytes(extracted[ACAL_TAU_MEMBER]),
+            "vectors_sha256": _sha256_bytes(extracted["agi_kernel_vectors.json"]),
+        }
+    )
+    axioms_manifest_hash = _sha256_canonical_json(
+        {
+            "agi_kernel_abi_sha256": _sha256_bytes(extracted["agi_kernel_abi.json"]),
+            "agi_params_sha256": _sha256_bytes(extracted["agi_params.json"]),
+            "forbidden_keywords": ["admit", "axiom", "sorry"],
+            "required_markers": list(REQUIRED_ACAL_TAU_MARKERS),
+        }
+    )
+    return TrustedBaseManifest(
+        source_hash=source_hash,
+        binary_hash=bundle_sha256,
+        proof_hash=proof_hash,
+        compiler_version=FORMAL_COMPILER_VERSION,
+        axioms_manifest_hash=axioms_manifest_hash,
+        declared_scope=FORMAL_DECLARED_SCOPE,
+        residual_risks=FORMAL_RESIDUAL_RISKS,
+    )
+
+
+def _load_and_verify_bundle_with_manifest(
+    lock_path: Path,
+) -> tuple[dict[str, bytes], TrustedBaseManifest]:
+    """Carrega, verifica SHA-256 e valida o `TrustedBaseManifest` do lockfile (fail-closed)."""
     resolved_lock = lock_path.resolve()
     if not resolved_lock.is_file():
         raise ValueError(f"FAIL_CLOSED: lockfile formal ausente: {resolved_lock}")
@@ -110,6 +195,25 @@ def load_and_verify_bundle(lock_path: Path) -> dict[str, bytes]:
                 f"esperado {expected_file_sha}, obtido {actual_file_sha}"
             )
 
+    declared_manifest = lock.get("trusted_base_manifest")
+    if not isinstance(declared_manifest, dict):
+        raise TrustedBaseManifestError(
+            f"bloco trusted_base_manifest ausente ou inválido em {resolved_lock}",
+            error_code=ERR_TRUSTED_BASE_MISSING_FIELD,
+        )
+    derived_manifest = build_formal_trusted_base_manifest(
+        lock,
+        extracted,
+        bundle_sha256=actual_bundle_sha,
+    )
+    derived_manifest.verify_consistency(declared_manifest)
+
+    return extracted, derived_manifest
+
+
+def load_and_verify_bundle(lock_path: Path) -> dict[str, bytes]:
+    """Carrega e verifica o bundle formal offline por SHA-256 e `TrustedBaseManifest` (fail-closed)."""
+    extracted, _ = _load_and_verify_bundle_with_manifest(lock_path)
     return extracted
 
 
@@ -231,6 +335,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Valida formal/bundle.lock.json, SHA-256 do bundle e conteúdo canônico.",
     )
     parser.add_argument(
+        "--emit-trusted-base-manifest",
+        action="store_true",
+        help="Emite o TrustedBaseManifest canônico (JSON ordenado) do bundle formal verificado.",
+    )
+    parser.add_argument(
         "--lockfile",
         type=Path,
         default=ROOT / LOCKFILE_REL,
@@ -238,14 +347,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    extracted = load_and_verify_bundle(args.lockfile)
+    extracted, manifest = _load_and_verify_bundle_with_manifest(args.lockfile)
     summary = verify_bundle_contents(extracted)
+    if args.emit_trusted_base_manifest:
+        print(manifest.to_canonical_json())
+        return 0
     print(
         f"ok: bundle formal verificado ({args.lockfile.name}) — "
         f"max_weight_norm_fp={summary['max_weight_norm_fp']}, "
         f"suítes={summary['vector_suites']}, "
         f"neural_cert_codes={summary['neural_cert_codes']}, "
-        f"acal_tau_sha256={summary['acal_tau_sha256'][:12]}"
+        f"trusted_base_sha256={manifest.canonical_sha256()[:12]}"
     )
     return 0
 

@@ -114,12 +114,14 @@ from .agi_n1_receipt_canon import (
 )
 from .cli import (
     ERROR_RECONCILIATION_REQUIRED,
+    ERROR_TRUSTED_BASE_MISMATCH,
     EXIT_CLI_USAGE,
     EXIT_OK,
     EXIT_RPC_ERROR,
     EXIT_VERIFICATION_FAILED,
     VerificationError,
     VerifierErrorCode,
+    build_agievm_verifier_trusted_base_manifest,
 )
 from .client import (
     AutoReceiptVerificationResult,
@@ -225,6 +227,7 @@ __all__ = [
     "ERR_TRUSTED_BASE_SOURCE_HASH_MISMATCH",
     "ERR_UNATTESTED_CONFIRMADO_REJECTED",
     "ERROR_RECONCILIATION_REQUIRED",
+    "ERROR_TRUSTED_BASE_MISMATCH",
     "EXIT_CLI_USAGE",
     "EXIT_OK",
     "EXIT_RPC_ERROR",
@@ -295,6 +298,7 @@ __all__ = [
     "assert_tcb_isolated",
     "bag_mmr_peaks",
     "blake3_hash",
+    "build_agievm_verifier_trusted_base_manifest",
     "bytes_to_hex",
     "canonical_abi_type",
     "canonical_signature",
