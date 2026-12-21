@@ -51,6 +51,46 @@ def _from_hex(value: str | bytes) -> bytes:
 
 
 @dataclass(frozen=True)
+class RpcResiliencePolicy:
+    """Política unificada de resiliência RPC para leitura e envio no `agievm-client`.
+
+    Aplica retry com backoff exponencial apenas em falhas transitórias
+    (`ConnectionError`, `TimeoutError`, HTTP 429/5xx) e alterna entre
+    `fallback_rpc_urls`, preservando estritamente rejeições determinísticas
+    `REJECTED_*` em modo fail-closed (zero retries).
+    """
+
+    timeout_seconds: float = 15.0
+    max_retries: int = 3
+    backoff_seconds: float = 1.0
+    fallback_rpc_urls: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if isinstance(self.timeout_seconds, bool) or self.timeout_seconds <= 0:
+            raise ValueError("timeout_seconds deve ser > 0.")
+        if (
+            isinstance(self.max_retries, bool)
+            or not isinstance(self.max_retries, int)
+            or self.max_retries < 0
+        ):
+            raise ValueError("max_retries deve ser um inteiro >= 0.")
+        if isinstance(self.backoff_seconds, bool) or self.backoff_seconds < 0:
+            raise ValueError("backoff_seconds deve ser >= 0.")
+        normalized: list[str] = []
+        for url in self.fallback_rpc_urls:
+            if not isinstance(url, str):
+                raise ValueError("fallback_rpc_urls deve conter apenas strings de URL.")
+            cleaned = url.strip()
+            if cleaned and cleaned not in normalized:
+                normalized.append(cleaned)
+        object.__setattr__(self, "fallback_rpc_urls", tuple(normalized))
+
+    def build_web3(self, rpc_url: str) -> Web3:
+        """Constrói uma instância `Web3` com `HTTPProvider` usando `timeout_seconds`."""
+        return Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": self.timeout_seconds}))
+
+
+@dataclass(frozen=True)
 class ChatAnswer:
     """Resposta canônica `IChatModel.Answer(bytes read, bytes reply, bytes32 seed)`."""
 
