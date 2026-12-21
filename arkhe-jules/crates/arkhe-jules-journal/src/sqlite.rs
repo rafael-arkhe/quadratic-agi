@@ -3466,12 +3466,37 @@ impl SqliteJournal {
     /// hashes de auditoria e a trilha append-only (`journal_events` e `evidence_records`).
     pub fn purge_expired_operation_payloads(
         &self,
-        _retention_secs: i64,
-        _now_unix: i64,
+        retention_secs: i64,
+        now_unix: i64,
     ) -> Result<usize, JournalError> {
-        Err(JournalError::Sqlite(
-            "purge_expired_operation_payloads ainda não implementado".into(),
-        ))
+        if retention_secs < 0 {
+            return Err(JournalError::Serialization(format!(
+                "retention_secs não pode ser negativo: {retention_secs}"
+            )));
+        }
+
+        let cutoff = now_unix.saturating_sub(retention_secs);
+        let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE operations \
+                SET request_payload = CASE \
+                        WHEN request_payload IS NOT NULL AND request_payload != ?1 THEN ?1 \
+                        ELSE request_payload \
+                    END, \
+                    response_payload = CASE \
+                        WHEN response_payload IS NOT NULL AND response_payload != ?1 THEN ?1 \
+                        ELSE response_payload \
+                    END \
+              WHERE updated_at <= ?2 \
+                AND ( \
+                    (request_payload IS NOT NULL AND request_payload != ?1) \
+                    OR (response_payload IS NOT NULL AND response_payload != ?1) \
+                )",
+            params![REDACTED_TTL_EXPIRED_MARKER, cutoff],
+        )?;
+        tx.commit()?;
+        Ok(changed)
     }
 }
 
@@ -5440,6 +5465,171 @@ mod tests {
         let all = journal.list_reconcilable(usize::MAX, None).unwrap();
         assert_eq!(all.len(), 3);
         assert_eq!(all[2].operation_id, op_newest_updated);
+
+        drop(journal);
+        let _ = fs::remove_file(&sqlite_path);
+        let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", sqlite_path.display()));
+    }
+
+    #[test]
+    fn test_purge_expired_operation_payloads_preserves_append_only_audit() {
+        let sqlite_path = temp_path("purge-expired-payloads.db");
+        let _ = fs::remove_file(&sqlite_path);
+        let journal = SqliteJournal::open(&sqlite_path).unwrap();
+
+        let op_expired = ContentHash::hash(b"op-expired-pii");
+        let op_fresh = ContentHash::hash(b"op-fresh-pii");
+        let params_expired = ContentHash::hash(b"params-expired");
+        let params_fresh = ContentHash::hash(b"params-fresh");
+        let policy = ContentHash::hash(b"policy-ttl-test");
+        let clearance = ContentHash::hash(b"clearance-ttl-test");
+        let evidence_digest = ContentHash::hash(b"evidence-ttl-test");
+
+        let raw_request_expired = b"{\"cpf\":\"123.456.789-00\",\"prompt\":\"expired\"}".to_vec();
+        let raw_response_expired = b"{\"output\":\"sensitive-expired-response\"}".to_vec();
+        let raw_request_fresh = b"{\"cpf\":\"999.888.777-66\",\"prompt\":\"fresh\"}".to_vec();
+        let raw_response_fresh = b"{\"output\":\"sensitive-fresh-response\"}".to_vec();
+
+        // Seed an append-only evidence record.
+        assert!(journal
+            .insert_evidence_record(&evidence_digest, b"immutable-evidence-payload")
+            .unwrap());
+
+        // Complete both operations so both request_payload and response_payload are populated.
+        let expiry = now_unix_secs() + 300;
+        for (op, params_hash, req, resp, lease_label, session) in [
+            (
+                op_expired,
+                params_expired,
+                raw_request_expired.clone(),
+                raw_response_expired.clone(),
+                "lease-expired",
+                "sessions/expired",
+            ),
+            (
+                op_fresh,
+                params_fresh,
+                raw_request_fresh.clone(),
+                raw_response_fresh.clone(),
+                "lease-fresh",
+                "sessions/fresh",
+            ),
+        ] {
+            let lease = LeaseToken::from_persisted(lease_label).unwrap();
+            let promo = SessionPromotionProof::for_test(op, lease.clone(), policy, clearance);
+            let commit = ReconciliationCommitProof::for_test(op, lease.clone(), policy, clearance);
+
+            assert_eq!(
+                journal
+                    .admit_operation_with_payload(op, params_hash, req, expiry, None, None)
+                    .unwrap(),
+                AdmissionResult::New
+            );
+            journal
+                .acquire_lease(
+                    op,
+                    params_hash,
+                    &lease,
+                    policy,
+                    clearance,
+                    evidence_digest,
+                    expiry,
+                )
+                .unwrap();
+            journal
+                .record_session(op, &promo, session, Some("https://jules/session"))
+                .unwrap();
+            journal.mark_completed(op, &commit, 0, resp).unwrap();
+        }
+
+        // Backdate op_expired to timestamp 1_000 and set op_fresh to 10_000.
+        journal
+            .execute_test_sql(&format!(
+                "UPDATE operations SET updated_at = 1000 WHERE operation_id = '{}'; \
+                 UPDATE operations SET updated_at = 10000 WHERE operation_id = '{}';",
+                op_expired.to_hex(),
+                op_fresh.to_hex()
+            ))
+            .unwrap();
+
+        let export_before = journal.export_chained_journal().unwrap();
+        export_before.verify_chain().unwrap();
+
+        // Negative retention must fail closed.
+        assert!(journal
+            .purge_expired_operation_payloads(-1, 10_500)
+            .is_err());
+
+        // Retention of 3_600s at now = 10_500 -> cutoff = 6_900:
+        // op_expired (1_000 <= 6_900) is redacted; op_fresh (10_000 > 6_900) is untouched.
+        let redacted_count = journal
+            .purge_expired_operation_payloads(3_600, 10_500)
+            .unwrap();
+        assert_eq!(redacted_count, 1);
+
+        // Idempotent second invocation returns 0.
+        assert_eq!(
+            journal
+                .purge_expired_operation_payloads(3_600, 10_500)
+                .unwrap(),
+            0
+        );
+
+        // Expired operation payloads are replaced by deterministic marker.
+        assert_eq!(
+            journal.get_request_payload(&op_expired).unwrap().as_deref(),
+            Some(REDACTED_TTL_EXPIRED_MARKER)
+        );
+        assert_eq!(
+            journal.get_response(&op_expired).unwrap().as_deref(),
+            Some(REDACTED_TTL_EXPIRED_MARKER)
+        );
+
+        // Fresh operation payloads remain intact.
+        assert_eq!(
+            journal.get_request_payload(&op_fresh).unwrap(),
+            Some(raw_request_fresh)
+        );
+        assert_eq!(
+            journal.get_response(&op_fresh).unwrap(),
+            Some(raw_response_fresh)
+        );
+
+        // Metadata and audit hashes on the expired operation are preserved verbatim.
+        let expired_entry = journal.get_entry(&op_expired).unwrap().unwrap();
+        assert_eq!(expired_entry.parameters_digest, params_expired);
+        assert_eq!(expired_entry.status, Status::Completed);
+        assert_eq!(expired_entry.policy_digest, Some(policy));
+        assert_eq!(expired_entry.safety_clearance_hash, Some(clearance));
+        assert_eq!(
+            expired_entry.pre_dispatch_evidence_digest,
+            Some(evidence_digest)
+        );
+        assert_eq!(
+            expired_entry.session_name.as_deref(),
+            Some("sessions/expired")
+        );
+
+        // Append-only audit trail (journal_events + evidence_records) and BLAKE3 chain are intact.
+        let export_after = journal.export_chained_journal().unwrap();
+        export_after.verify_chain().unwrap();
+        assert_eq!(export_before.bundle_digest, export_after.bundle_digest);
+        assert_eq!(
+            journal
+                .get_evidence_record(&evidence_digest)
+                .unwrap()
+                .as_deref(),
+            Some(b"immutable-evidence-payload".as_slice())
+        );
+
+        // Append-only BEFORE DELETE triggers remain enforced on journal_events and evidence_records.
+        assert!(journal
+            .execute_test_sql("DELETE FROM journal_events;")
+            .is_err());
+        assert!(journal
+            .execute_test_sql("DELETE FROM evidence_records;")
+            .is_err());
 
         drop(journal);
         let _ = fs::remove_file(&sqlite_path);
