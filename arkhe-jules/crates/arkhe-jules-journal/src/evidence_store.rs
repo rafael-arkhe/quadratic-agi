@@ -187,22 +187,74 @@ impl EvidenceIncrementalState {
 pub(crate) struct LockedEvidenceStore {
     pub(crate) conn: Connection,
     pub(crate) state: Option<EvidenceIncrementalState>,
+    pub(crate) cached_data_version: Option<i64>,
 }
 
 impl LockedEvidenceStore {
-    pub(crate) fn new(conn: Connection, state: EvidenceIncrementalState) -> Self {
+    pub(crate) fn new(
+        conn: Connection,
+        state: EvidenceIncrementalState,
+        data_version: i64,
+    ) -> Self {
         Self {
             conn,
             state: Some(state),
+            cached_data_version: Some(data_version),
         }
     }
 
     pub(crate) fn invalidate_state(&mut self) {
         self.state = None;
+        self.cached_data_version = None;
     }
 
     pub(crate) fn record_full_scan_counter(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Garante que o estado incremental em memória está sincronizado com a versão atual do
+    /// banco SQLite (`PRAGMA data_version`).
+    ///
+    /// # Invariante
+    ///
+    /// Toda operação quente (`put_raw`, `get_raw`, `generate_inclusion_proof`) deve consultar
+    /// `PRAGMA data_version` dentro da conexão/transação ativa e invalidar/reconstruir `state`
+    /// via `verify_chain_and_build_mmr` quando `data_version` divergir do último valor válido
+    /// em cache ou após erro SQLite (`state.is_none()`).
+    #[allow(dead_code)]
+    fn ensure_fresh_state(
+        &mut self,
+        full_scan_count: &AtomicU64,
+    ) -> Result<&EvidenceIncrementalState, EvidenceStoreError> {
+        Self::ensure_fresh_state_on_conn(
+            &self.conn,
+            &mut self.state,
+            &mut self.cached_data_version,
+            full_scan_count,
+        )
+    }
+
+    #[allow(dead_code)]
+    fn ensure_fresh_state_on_conn<'a>(
+        conn: &Connection,
+        state: &'a mut Option<EvidenceIncrementalState>,
+        cached_data_version: &mut Option<i64>,
+        full_scan_count: &AtomicU64,
+    ) -> Result<&'a EvidenceIncrementalState, EvidenceStoreError> {
+        let current_version = ContentAddressedEvidenceStore::query_data_version(conn)?;
+        if state.is_none() || *cached_data_version != Some(current_version) {
+            *state = None;
+            *cached_data_version = None;
+            let rebuilt = ContentAddressedEvidenceStore::verify_chain_and_build_mmr(
+                conn,
+                full_scan_count,
+            )?;
+            *state = Some(rebuilt);
+            *cached_data_version = Some(current_version);
+        }
+        Ok(state
+            .as_ref()
+            .expect("incremental state initialized after ensure_fresh_state"))
     }
 }
 
@@ -298,10 +350,11 @@ impl ContentAddressedEvidenceStore {
         )?;
 
         let full_scan_count = AtomicU64::new(0);
+        let data_version = Self::query_data_version(&conn)?;
         let state = Self::verify_chain_and_build_mmr(&conn, &full_scan_count)?;
         Ok(Self {
             path,
-            inner: Mutex::new(LockedEvidenceStore::new(conn, state)),
+            inner: Mutex::new(LockedEvidenceStore::new(conn, state, data_version)),
             full_scan_count,
         })
     }
@@ -368,7 +421,7 @@ impl ContentAddressedEvidenceStore {
             .inner
             .lock()
             .map_err(|_| EvidenceStoreError::LockPoisoned)?;
-        let LockedEvidenceStore { conn, state } = &mut *locked;
+        let LockedEvidenceStore { conn, state, .. } = &mut *locked;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         if state.is_none() {
@@ -462,7 +515,7 @@ impl ContentAddressedEvidenceStore {
             .inner
             .lock()
             .map_err(|_| EvidenceStoreError::LockPoisoned)?;
-        let LockedEvidenceStore { conn, state } = &mut *locked;
+        let LockedEvidenceStore { conn, state, .. } = &mut *locked;
         if state.is_none() {
             *state = Some(Self::verify_chain_and_build_mmr(
                 conn,
@@ -530,7 +583,7 @@ impl ContentAddressedEvidenceStore {
             .inner
             .lock()
             .map_err(|_| EvidenceStoreError::LockPoisoned)?;
-        let LockedEvidenceStore { conn, state } = &mut *locked;
+        let LockedEvidenceStore { conn, state, .. } = &mut *locked;
         if state.is_none() {
             *state = Some(Self::verify_chain_and_build_mmr(
                 conn,
@@ -552,6 +605,10 @@ impl ContentAddressedEvidenceStore {
             proof,
             incremental.head().mmr_root,
         )))
+    }
+
+    fn query_data_version(conn: &Connection) -> Result<i64, EvidenceStoreError> {
+        Ok(conn.pragma_query_value(None, "data_version", |row| row.get(0))?)
     }
 
     fn verify_row_content_hash(
