@@ -269,6 +269,13 @@ pub const REDACTED_TTL_EXPIRED_MARKER: &[u8] = b"[REDACTED_TTL_EXPIRED]";
 pub trait OperationPayloadRetention {
     /// Substitui `request_payload` e `response_payload` de operações expiradas
     /// (`updated_at <= now_unix - retention_secs`) por [`REDACTED_TTL_EXPIRED_MARKER`].
+    ///
+    /// # Invariante Fail-Closed
+    /// Apenas operações em estados terminais (`Status::Completed | Status::Failed`) são elegíveis
+    /// à redação por TTL. Operações em estados não terminais (`Status::Admitted`, `Status::Leased`,
+    /// `Status::InFlight`, `Status::AwaitingReview` e `Status::ManualReconciliationRequired`)
+    /// devem preservar intactos seus `request_payload` e `response_payload` para garantir a
+    /// promoção de revisão (`handle_promote`) e a reconciliação ativa (`reconcile_row`).
     fn purge_expired_operation_payloads(
         &self,
         retention_secs: i64,
@@ -3464,6 +3471,12 @@ impl SqliteJournal {
     /// Substitui `request_payload` e `response_payload` expirados na tabela `operations`
     /// pelo marcador determinístico [`REDACTED_TTL_EXPIRED_MARKER`], preservando metadados,
     /// hashes de auditoria e a trilha append-only (`journal_events` e `evidence_records`).
+    ///
+    /// # Invariante Fail-Closed
+    /// Apenas operações em estados terminais (`Status::Completed | Status::Failed`) são elegíveis
+    /// à redação por TTL; operações em estados não terminais (`Status::Admitted`, `Status::Leased`,
+    /// `Status::InFlight`, `Status::AwaitingReview` e `Status::ManualReconciliationRequired`)
+    /// permanecem intactas.
     pub fn purge_expired_operation_payloads(
         &self,
         retention_secs: i64,
