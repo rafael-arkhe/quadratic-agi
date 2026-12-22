@@ -17,11 +17,14 @@ from contextlib import ExitStack
 from typing import Any, TypedDict
 
 from agi_core.langgraph_contract import (
+    CODE_INTERPRETER_TOOL_NAME,
     LANGGRAPH_CONTRACT_SCHEMA_VERSION,
     ArkheGraphAdapter,
     ArkheGraphInput,
     ArkheGraphResult,
     CheckpointerKind,
+    CodeInterpreterLimits,
+    CodeInterpreterOutput,
     GraphExecutionStatus,
     GraphStepRecord,
     LangGraphContractError,
@@ -362,12 +365,22 @@ class LangGraphRunner:
                 tool_name,
                 requested_capabilities=requested_caps,
             )
-            authorized_records.append(
-                {
-                    "capabilities": list(authorized_caps),
-                    "tool": tool_name,
+            validated_code_limits: CodeInterpreterLimits | None = None
+            if tool_name == CODE_INTERPRETER_TOOL_NAME:
+                validated_code_limits = (
+                    self._tool_capability_policy.validate_code_interpreter_arguments(tool_args)
+                )
+                tool_args = {
+                    **tool_args,
+                    "limits": validated_code_limits.to_canonical_dict(),
                 }
-            )
+            record_entry: dict[str, Any] = {
+                "capabilities": list(authorized_caps),
+                "tool": tool_name,
+            }
+            if validated_code_limits is not None:
+                record_entry["limits"] = validated_code_limits.to_canonical_dict()
+            authorized_records.append(record_entry)
             if self._tool_executor is not None:
                 raw_result = self._tool_executor(tool_name, tool_args)
                 if not isinstance(raw_result, Mapping):
@@ -375,6 +388,19 @@ class LangGraphRunner:
                         f"FAIL_CLOSED: tool_executor para {tool_name!r} deve retornar Mapping serializável."
                     )
                 canonical_result = dict(raw_result)
+                if validated_code_limits is not None:
+                    ci_output = CodeInterpreterOutput(
+                        stdout=canonical_result.get("stdout", ""),
+                        stdout_sha256=canonical_result.get("stdout_sha256", ""),
+                        fuel_consumed=canonical_result.get("fuel_consumed", -1),
+                        exit_code=canonical_result.get("exit_code", 1),
+                    )
+                    if ci_output.fuel_consumed > validated_code_limits.max_fuel:
+                        raise LangGraphContractError(
+                            f"FAIL_CLOSED: fuel_consumed ({ci_output.fuel_consumed}) excedeu "
+                            f"max_fuel ({validated_code_limits.max_fuel}) no code_interpreter."
+                        )
+                    canonical_result = ci_output.to_canonical_dict()
                 canonical_json_dumps(canonical_result)
                 executed_results.append(
                     {
