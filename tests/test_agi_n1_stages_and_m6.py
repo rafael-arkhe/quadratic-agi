@@ -316,6 +316,24 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             triggered_count=0,
         )
 
+        from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
+
+        def _aibom(weights_sha256: str) -> AibomDocument:
+            return AibomDocument(
+                artifacts=(
+                    AiArtifactPin(
+                        model_id="arkhe-agi-n1",
+                        hf_commit_sha="ab" * 20,
+                        weights_sha256=weights_sha256,
+                        policy_epoch=1,
+                        safety_plane_epoch=1,
+                        signature_ref="sig://h5-v2/arkhe-agi-n1",
+                    ),
+                ),
+                v0_formal_anchor_digest="e" * 64,
+                signature_ref="sig://h5-v2/aibom-arkhe-agi-n1",
+            )
+
         reg.register_model("arkhe-agi-n1", "1.0.0", addr_v1)
         reg.bind_model_weights_hash("arkhe-agi-n1", "1.0.0", "a" * 64)
         reg.pin("arkhe-agi-n1", "1.0.0")
@@ -324,6 +342,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "1.0.0",
             promotion_bundle=_bundle("1.0.0", "a" * 64),
             refutation_clearance=clearance,
+            aibom_document=_aibom("a" * 64),
         )
 
         reg.register_model("arkhe-agi-n1", "1.1.0", addr_v11)
@@ -334,6 +353,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "1.1.0",
             promotion_bundle=_bundle("1.1.0", "b" * 64),
             refutation_clearance=clearance,
+            aibom_document=_aibom("b" * 64),
         )
 
         reg.register_model("arkhe-agi-n1", "2.0.0", addr_v2)
@@ -344,6 +364,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "2.0.0",
             promotion_bundle=_bundle("2.0.0", "c" * 64),
             refutation_clearance=clearance,
+            aibom_document=_aibom("c" * 64),
         )
         reg.pin("arkhe-agi-n1", "1.1.0")
 
@@ -1075,7 +1096,13 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 captured_requests.append(
-                    {"path": self.path, "actor": claims["tenant_id"], "body": body}
+                    {
+                        "path": self.path,
+                        "actor": claims["tenant_id"],
+                        "body": body,
+                        "traceparent": self.headers.get("traceparent"),
+                        "tracestate": self.headers.get("tracestate"),
+                    }
                 )
                 mode = handoff_mode["kind"]
                 if mode == "quarantined_403":
@@ -1124,7 +1151,14 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     self.send_response(404)
                     self.end_headers()
                     return
-                captured_requests.append({"path": self.path, "actor": claims["tenant_id"]})
+                captured_requests.append(
+                    {
+                        "path": self.path,
+                        "actor": claims["tenant_id"],
+                        "traceparent": self.headers.get("traceparent"),
+                        "tracestate": self.headers.get("tracestate"),
+                    }
+                )
                 resp = {
                     "record_hash": expected_record_hash,
                     "kind": "CognitiveProposal",
@@ -1183,6 +1217,8 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             registry.register_model("arkhe-agi-n1", "1.0.0", "0x" + "11" * 20)
             registry.bind_model_weights_hash("arkhe-agi-n1", "1.0.0", "d" * 64)
             registry.pin("arkhe-agi-n1", "1.0.0")
+            from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
+
             registry.promote(
                 "arkhe-agi-n1",
                 "1.0.0",
@@ -1203,6 +1239,20 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     prereg_digest="6" * 64,
                     evaluated_criteria=("acal_negative_control_separation",),
                     triggered_count=0,
+                ),
+                aibom_document=AibomDocument(
+                    artifacts=(
+                        AiArtifactPin(
+                            model_id="arkhe-agi-n1",
+                            hf_commit_sha="ab" * 20,
+                            weights_sha256="d" * 64,
+                            policy_epoch=1,
+                            safety_plane_epoch=1,
+                            signature_ref="sig://h5-v2/arkhe-agi-n1-handoff",
+                        ),
+                    ),
+                    v0_formal_anchor_digest="e" * 64,
+                    signature_ref="sig://h5-v2/aibom-handoff",
                 ),
             )
 
@@ -1397,6 +1447,71 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     RuntimeClientError, msg=f"token com {label} deve ser rejeitado fail-closed"
                 ):
                     verify_delegated_runtime_token(bad_tok, delegation_key, now_unix=now_ts)
+
+            # Propagação W3C traceparent/tracestate em HttpRuntimeClient (explícita, OTel e sanitização)
+            import types
+            from unittest import mock
+
+            handoff_mode["kind"] = "admitted"
+            valid_tp_upper = "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01"
+            valid_tp_lower = valid_tp_upper.lower()
+
+            runtime_client.submit_cognition_handoff(
+                sample_req,
+                traceparent=valid_tp_upper,
+                tracestate="arkhe=n1-handoff",
+            )
+            self.assertEqual(captured_requests[-1]["traceparent"], valid_tp_lower)
+            self.assertEqual(captured_requests[-1]["tracestate"], "arkhe=n1-handoff")
+
+            runtime_client.get_evidence(
+                expected_record_hash,
+                traceparent=valid_tp_lower,
+            )
+            self.assertEqual(captured_requests[-1]["traceparent"], valid_tp_lower)
+            self.assertIsNone(captured_requests[-1]["tracestate"])
+
+            status_code, _ = runtime_client.request_json_with_status(
+                method="GET",
+                path=f"/v1/evidence/{expected_record_hash}",
+                traceparent=valid_tp_lower,
+                tracestate="arkhe=n1-status",
+            )
+            self.assertEqual(status_code, 200)
+            self.assertEqual(captured_requests[-1]["traceparent"], valid_tp_lower)
+            self.assertEqual(captured_requests[-1]["tracestate"], "arkhe=n1-status")
+
+            for malformed_tp in (
+                "not-a-valid-traceparent",
+                "00-" + "0" * 32 + "-00f067aa0ba902b7-01",
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-" + "0" * 16 + "-01",
+                f"{valid_tp_lower}\r\nX-Injected: 1",
+            ):
+                runtime_client.get_evidence(
+                    expected_record_hash,
+                    traceparent=malformed_tp,
+                    tracestate="arkhe=should-not-pass",
+                )
+                self.assertIsNone(
+                    captured_requests[-1]["traceparent"],
+                    msg=f"traceparent malformado não deve ser propagado: {malformed_tp!r}",
+                )
+                self.assertIsNone(captured_requests[-1]["tracestate"])
+
+            otel_tp = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+            fake_propagate = types.SimpleNamespace(
+                inject=lambda carrier: carrier.update(
+                    {"traceparent": otel_tp, "tracestate": "arkhe=otel-ctx"}
+                )
+            )
+            fake_otel = types.SimpleNamespace(propagate=fake_propagate)
+            with mock.patch.dict(
+                sys.modules,
+                {"opentelemetry": fake_otel, "opentelemetry.propagate": fake_propagate},
+            ):
+                runtime_client.get_evidence(expected_record_hash)
+            self.assertEqual(captured_requests[-1]["traceparent"], otel_tp)
+            self.assertEqual(captured_requests[-1]["tracestate"], "arkhe=otel-ctx")
         finally:
             server.shutdown()
             server.server_close()
@@ -1552,6 +1667,8 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             registry.register_model("arkhe-agi-n1", "1.0.0", "0x" + "11" * 20)
             registry.bind_model_weights_hash("arkhe-agi-n1", "1.0.0", "d" * 64)
             registry.pin("arkhe-agi-n1", "1.0.0")
+            from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
+
             registry.promote(
                 "arkhe-agi-n1",
                 "1.0.0",
@@ -1572,6 +1689,20 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     prereg_digest="6" * 64,
                     evaluated_criteria=("acal_negative_control_separation",),
                     triggered_count=0,
+                ),
+                aibom_document=AibomDocument(
+                    artifacts=(
+                        AiArtifactPin(
+                            model_id="arkhe-agi-n1",
+                            hf_commit_sha="ab" * 20,
+                            weights_sha256="d" * 64,
+                            policy_epoch=1,
+                            safety_plane_epoch=1,
+                            signature_ref="sig://h5-v2/arkhe-agi-n1-ssrf",
+                        ),
+                    ),
+                    v0_formal_anchor_digest="e" * 64,
+                    signature_ref="sig://h5-v2/aibom-ssrf",
                 ),
             )
             ticket = N1TicketRequest(

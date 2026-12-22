@@ -1155,10 +1155,10 @@ def compute_sandbox_receipt_digest(payload: Mapping[str, Any]) -> str:
 class SandboxExecSpec:
     """Especificação imutável e fail-closed para execução REPL Python/SQL em sandbox.
 
-    INVARIANTE DE SEGURANÇA:
+    INVARIANTE DE INFRAESTRUTURA:
     `target_environment` e `isolation_backend` são parâmetros de infraestrutura
-    controlados exclusivamente pelo host/política e NUNCA devem ser lidos ou
-    sobrescritos pelo payload `arguments` da ferramenta.
+    controlados exclusivamente pelo host/política e NUNCA podem ser fornecidos ou
+    sobrescritos pelo payload não confiável da ferramenta (`arguments`).
     """
 
     code: str
@@ -3109,7 +3109,7 @@ class SandboxExecutor(Protocol):
     """
 
     def execute(self, spec: SandboxExecSpec) -> SandboxExecReceipt:
-        """Executa código isolado ou lança `SandboxUnavailableError` se não houver driver real."""
+        """Executa código isolado e retorna recibo determinístico ou lança `SandboxUnavailableError`."""
         ...
 
 

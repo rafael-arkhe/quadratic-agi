@@ -336,6 +336,10 @@ class LandlockCodeInterpreter:
         if not isinstance(spec, SandboxExecSpec):
             raise LangGraphContractError("FAIL_CLOSED: spec deve ser instância de SandboxExecSpec.")
         backend = self._resolve_isolation_backend(spec)
+        if backend == "firecracker-microvm":
+            raise SandboxUnavailableError(
+                "FAIL_CLOSED: driver real de Firecracker microVM não conectado."
+            )
         apply_landlock = backend == "landlock-lsm"
 
         with tempfile.TemporaryDirectory(prefix="arkhe-code-interpreter-") as td:
@@ -421,8 +425,9 @@ def build_code_interpreter_tool_executor(
 ) -> Callable[[str, Mapping[str, Any]], Mapping[str, Any]]:
     """Cria `tool_executor` compatível com `LangGraphRunner` e `ToolCapabilityPolicy`.
 
-    `default_target_environment` e `default_isolation_backend` são parâmetros de infraestrutura
-    fixados pelo host; tentativas de sobrescrevê-los via `arguments` falham fechado.
+    `default_target_environment` e `default_isolation_backend` são parâmetros de
+    infraestrutura controlados exclusivamente pelo host e nunca podem ser
+    sobrescritos pelos `arguments` da ferramenta.
     """
     executor = interpreter or LandlockCodeInterpreter()
 

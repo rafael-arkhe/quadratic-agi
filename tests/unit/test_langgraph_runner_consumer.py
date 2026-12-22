@@ -1411,6 +1411,16 @@ def test_code_interpreter_rejects_unimplemented_firecracker_and_blocks_target_en
     with pytest.raises(SandboxUnavailableError, match="FAIL_CLOSED"):
         interpreter_fc_only.execute(auto_prod_spec)
 
+    # Em CI com `isolation_backend="landlock-lsm"` explícito sem Landlock ABI >= 4, falha fechado.
+    explicit_landlock_ci_spec = SandboxExecSpec(
+        code="print(1 + 1)",
+        language="python",
+        isolation_backend="landlock-lsm",
+        target_environment="ci",
+    )
+    with pytest.raises(SandboxUnavailableError, match="FAIL_CLOSED"):
+        interpreter_fc_only.execute(explicit_landlock_ci_spec)
+
     # 2. Execução via `LangGraphRunner` com `ToolCapabilityPolicy` e
     # `build_code_interpreter_tool_executor(default_target_environment="production")`.
     policy = ToolCapabilityPolicy(
@@ -1433,26 +1443,36 @@ def test_code_interpreter_rejects_unimplemented_firecracker_and_blocks_target_en
 
         return _handler
 
-    # 2a. Host configurado com `firecracker-microvm` em produção falha fechado via `LangGraphRunner`.
-    fc_tool_executor = build_code_interpreter_tool_executor(
-        interpreter_fc_only,
-        default_target_environment="production",
-        default_isolation_backend="firecracker-microvm",
-    )
-    fc_runner = LangGraphRunner(
-        checkpointer_kind=CheckpointerKind.MEMORY,
-        step_handler=_make_handler({"code": "print(40 + 2)", "language": "python"}),
-        tool_capability_policy=policy,
-        tool_executor=fc_tool_executor,
-    )
-    with pytest.raises(SandboxUnavailableError, match="firecracker-microvm"):
-        fc_runner.invoke(
-            ArkheGraphInput(
-                thread_id="thread-fc-unavailable-001",
-                step_input="executar-em-firecracker",
-                context_hash=SAMPLE_CONTEXT_HASH,
-            )
+    # 2a. Host configurado com `firecracker-microvm` em produção falha fechado via `LangGraphRunner`,
+    # inclusive quando Landlock e Firecracker existem no host.
+    full_caps_interpreter = LandlockCodeInterpreter(
+        capability_probe=lambda: KernelSandboxCapabilities(
+            landlock_abi_version=4,
+            landlock_supported=True,
+            firecracker_available=True,
+            linux_namespaces_supported=True,
         )
+    )
+    for suffix, interp in (("fc-only", interpreter_fc_only), ("full-caps", full_caps_interpreter)):
+        fc_tool_executor = build_code_interpreter_tool_executor(
+            interp,
+            default_target_environment="production",
+            default_isolation_backend="firecracker-microvm",
+        )
+        fc_runner = LangGraphRunner(
+            checkpointer_kind=CheckpointerKind.MEMORY,
+            step_handler=_make_handler({"code": "print(40 + 2)", "language": "python"}),
+            tool_capability_policy=policy,
+            tool_executor=fc_tool_executor,
+        )
+        with pytest.raises(SandboxUnavailableError, match="firecracker-microvm"):
+            fc_runner.invoke(
+                ArkheGraphInput(
+                    thread_id=f"thread-fc-unavailable-{suffix}",
+                    step_input="executar-em-firecracker",
+                    context_hash=SAMPLE_CONTEXT_HASH,
+                )
+            )
 
     # 2b. `arguments` não confiáveis tentando rebaixar `target_environment`, selecionar
     # `isolation_backend`, desabilitar `read_only_fs` ou habilitar `allow_network` são
@@ -1509,7 +1529,7 @@ def test_code_interpreter_rejects_unimplemented_firecracker_and_blocks_target_en
             tool_capability_policy=policy,
             tool_executor=prod_tool_executor,
         )
-        with pytest.raises(LangGraphContractError, match=expected_match):
+        with pytest.raises(LangGraphContractError, match=expected_match) as exc_info:
             runner.invoke(
                 ArkheGraphInput(
                     thread_id=f"thread-args-override-{suffix}",
@@ -1517,6 +1537,7 @@ def test_code_interpreter_rejects_unimplemented_firecracker_and_blocks_target_en
                     context_hash=SAMPLE_CONTEXT_HASH,
                 )
             )
+        assert not isinstance(exc_info.value, SandboxUnavailableError)
     assert spy_calls == []
 
     # 2c. Mesmo sem override em `arguments`, execução em produção sem Landlock falha fechado.

@@ -16,8 +16,12 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tools" / "agievm_verifier" / "src"))
 import verify_formal_bundle  # noqa: E402
 from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
+    ERR_TRUSTED_BASE_AXIOMS_HASH_MISMATCH,
+    ERR_TRUSTED_BASE_BINARY_HASH_MISMATCH,
+    ERR_TRUSTED_BASE_INVALID,
     ERR_TRUSTED_BASE_MISSING_FIELD,
     ERR_TRUSTED_BASE_PROOF_HASH_MISMATCH,
+    ERR_TRUSTED_BASE_SOURCE_HASH_MISMATCH,
     TRUSTED_BASE_MANIFEST_SCHEMA_VERSION,
     TrustedBaseManifest,
 )
@@ -84,28 +88,39 @@ class FormalBundleVerificationTests(unittest.TestCase):
                 verify_formal_bundle.load_and_verify_bundle(lock_dst)
 
     def test_fails_closed_on_missing_trusted_base_identity_or_stale_proof_cache(self) -> None:
-        """Falha fechado se trusted_base ou trusted_base_manifest estiver ausente, inválido ou obsoleto."""
-        # 1. Emissão canônica via --emit-trusted-base-manifest deve produzir JSON canônico válido.
-        stdout_buf = io.StringIO()
-        with contextlib.redirect_stdout(stdout_buf):
+        """Falha fechado em presença de trusted_base legado ou trusted_base_manifest inválido/obsoleto."""
+        # 1. Emissão canônica via --emit-trusted-base-manifest e paridade estrita com stdout padrão.
+        emitted_buf = io.StringIO()
+        with contextlib.redirect_stdout(emitted_buf):
             rc = verify_formal_bundle.main(["--check", "--emit-trusted-base-manifest"])
         self.assertEqual(rc, 0)
-        emitted_raw = stdout_buf.getvalue().strip()
+        emitted_raw = emitted_buf.getvalue().strip()
         emitted_dict = json.loads(emitted_raw)
         canonical_manifest = TrustedBaseManifest.from_dict(emitted_dict)
         self.assertEqual(canonical_manifest.schema_version, TRUSTED_BASE_MANIFEST_SCHEMA_VERSION)
         self.assertEqual(emitted_raw, canonical_manifest.to_canonical_json())
+
+        standard_buf = io.StringIO()
+        with contextlib.redirect_stdout(standard_buf):
+            rc_std = verify_formal_bundle.main(["--check"])
+        self.assertEqual(rc_std, 0)
+        standard_out = standard_buf.getvalue().strip()
+        self.assertIn(f"compiler={canonical_manifest.compiler_version}", standard_out)
+        self.assertIn(f"proof_hash={canonical_manifest.proof_hash[:12]}", standard_out)
+        self.assertIn(
+            f"trusted_base_sha256={canonical_manifest.canonical_sha256()[:12]}",
+            standard_out,
+        )
 
         base_lock = json.loads((ROOT / "formal" / "bundle.lock.json").read_text(encoding="utf-8"))
         self.assertEqual(
             base_lock.get("schema_version"),
             verify_formal_bundle.LOCKFILE_SCHEMA_VERSION,
         )
-        manifest = verify_formal_bundle.TrustedBaseManifest.from_mapping(
-            base_lock.get("trusted_base")
-        )
-        self.assertTrue(manifest.compiler_version)
+        self.assertNotIn("trusted_base", base_lock)
+        manifest = TrustedBaseManifest.from_dict(base_lock["trusted_base_manifest"])
         self.assertEqual(manifest.binary_hash, base_lock["bundle_sha256"])
+        self.assertEqual(manifest, canonical_manifest)
 
         def _write_lock(tmp_root: Path, payload: dict) -> Path:
             vendor_dst = tmp_root / payload["cache_path"]
@@ -116,15 +131,14 @@ class FormalBundleVerificationTests(unittest.TestCase):
             lock_dst.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
             return lock_dst
 
-        # 2. Bloco trusted_base ausente deve falhar fechado.
-        with tempfile.TemporaryDirectory() as tmpdir:
-            missing_tb = json.loads(json.dumps(base_lock))
-            missing_tb.pop("trusted_base", None)
-            lock_dst = _write_lock(Path(tmpdir), missing_tb)
-            with self.assertRaisesRegex(
-                ValueError, verify_formal_bundle.FailClosedCode.MISSING_TRUSTED_BASE
-            ):
-                verify_formal_bundle.load_and_verify_bundle(lock_dst)
+        # 2. Chave legada trusted_base em lockfile v2 deve ser rejeitada fail-closed.
+        for legacy_value in ({"compiler_version": "leanprover/lean4:v4.14.0"}, None):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with_legacy = json.loads(json.dumps(base_lock))
+                with_legacy["trusted_base"] = legacy_value
+                lock_dst = _write_lock(Path(tmpdir), with_legacy)
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED_LEGACY_TRUSTED_BASE_BLOCK"):
+                    verify_formal_bundle.load_and_verify_bundle(lock_dst)
 
         # 3. Schema v1 legado deve ser rejeitado fail-closed.
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -136,32 +150,7 @@ class FormalBundleVerificationTests(unittest.TestCase):
             ):
                 verify_formal_bundle.load_and_verify_bundle(lock_dst)
 
-        # 4. Campos obrigatórios inválidos em trusted_base (compiler_version / declared_scope / residual_risks).
-        for field, bad_value in (
-            ("compiler_version", "unknown"),
-            ("declared_scope", []),
-            ("residual_risks", [""]),
-            ("binary_hash", "not-a-sha256"),
-        ):
-            with tempfile.TemporaryDirectory() as tmpdir:
-                bad_tb = json.loads(json.dumps(base_lock))
-                bad_tb["trusted_base"][field] = bad_value
-                lock_dst = _write_lock(Path(tmpdir), bad_tb)
-                with self.assertRaisesRegex(
-                    ValueError, verify_formal_bundle.FailClosedCode.INVALID_TRUSTED_BASE_FIELD
-                ):
-                    verify_formal_bundle.load_and_verify_bundle(lock_dst)
-
-        # 5. Divergência de identidade em binary_hash ou source_rev.
-        with tempfile.TemporaryDirectory() as tmpdir:
-            bad_binary = json.loads(json.dumps(base_lock))
-            bad_binary["trusted_base"]["binary_hash"] = "f" * 64
-            lock_dst = _write_lock(Path(tmpdir), bad_binary)
-            with self.assertRaisesRegex(
-                ValueError, verify_formal_bundle.FailClosedCode.BINARY_HASH_MISMATCH
-            ):
-                verify_formal_bundle.load_and_verify_bundle(lock_dst)
-
+        # 4. Divergência de identidade entre lockfile e manifest.json (source_rev).
         with tempfile.TemporaryDirectory() as tmpdir:
             diverged_rev = json.loads(json.dumps(base_lock))
             diverged_rev["source_rev"] = "0" * 40
@@ -171,49 +160,49 @@ class FormalBundleVerificationTests(unittest.TestCase):
             ):
                 verify_formal_bundle.load_and_verify_bundle(lock_dst)
 
-        # 6. Cache de prova obsoleto em trusted_base (proof_hash ou axioms_manifest_hash divergentes).
-        with tempfile.TemporaryDirectory() as tmpdir:
-            stale_proof = json.loads(json.dumps(base_lock))
-            stale_proof["trusted_base"]["proof_hash"] = "a" * 64
-            lock_dst = _write_lock(Path(tmpdir), stale_proof)
-            with self.assertRaisesRegex(
-                ValueError, verify_formal_bundle.FailClosedCode.STALE_PROOF_CACHE
-            ):
-                verify_formal_bundle.load_and_verify_bundle(lock_dst)
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            stale_axioms = json.loads(json.dumps(base_lock))
-            stale_axioms["trusted_base"]["axioms_manifest_hash"] = "b" * 64
-            lock_dst = _write_lock(Path(tmpdir), stale_axioms)
-            with self.assertRaisesRegex(
-                ValueError, verify_formal_bundle.FailClosedCode.AXIOMS_MANIFEST_HASH_MISMATCH
-            ):
-                verify_formal_bundle.load_and_verify_bundle(lock_dst)
-
-        # 7. Validação fail-closed do bloco unificado trusted_base_manifest.
+        # 5. Bloco trusted_base_manifest ausente ou com campo obrigatório ausente.
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_root = Path(tmpdir)
             missing_block_lock = json.loads(json.dumps(base_lock))
             missing_block_lock.pop("trusted_base_manifest", None)
-            missing_block_path = _write_lock(tmp_root, missing_block_lock)
-            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED:"):
-                verify_formal_bundle.load_and_verify_bundle(missing_block_path)
+            lock_dst = _write_lock(tmp_root, missing_block_lock)
+            with self.assertRaisesRegex(ValueError, ERR_TRUSTED_BASE_MISSING_FIELD):
+                verify_formal_bundle.load_and_verify_bundle(lock_dst)
 
             incomplete_lock = json.loads(json.dumps(base_lock))
             incomplete_lock["trusted_base_manifest"].pop("compiler_version", None)
-            missing_block_path.write_text(
-                json.dumps(incomplete_lock, indent=2) + "\n", encoding="utf-8"
-            )
+            lock_dst.write_text(json.dumps(incomplete_lock, indent=2) + "\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, ERR_TRUSTED_BASE_MISSING_FIELD):
-                verify_formal_bundle.load_and_verify_bundle(missing_block_path)
+                verify_formal_bundle.load_and_verify_bundle(lock_dst)
 
-            stale_proof_lock = json.loads(json.dumps(base_lock))
-            stale_proof_lock["trusted_base_manifest"]["proof_hash"] = "f" * 64
-            missing_block_path.write_text(
-                json.dumps(stale_proof_lock, indent=2) + "\n", encoding="utf-8"
-            )
-            with self.assertRaisesRegex(ValueError, ERR_TRUSTED_BASE_PROOF_HASH_MISMATCH):
-                verify_formal_bundle.load_and_verify_bundle(missing_block_path)
+        # 6. Campos obrigatórios inválidos em trusted_base_manifest.
+        for field, bad_value in (
+            ("compiler_version", "unknown"),
+            ("declared_scope", ""),
+            ("residual_risks", []),
+            ("residual_risks", [""]),
+            ("binary_hash", "not-a-sha256"),
+        ):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                bad_manifest = json.loads(json.dumps(base_lock))
+                bad_manifest["trusted_base_manifest"][field] = bad_value
+                lock_dst = _write_lock(Path(tmpdir), bad_manifest)
+                with self.assertRaisesRegex(ValueError, ERR_TRUSTED_BASE_INVALID):
+                    verify_formal_bundle.load_and_verify_bundle(lock_dst)
+
+        # 7. Divergências de identidade ou cache de prova obsoleto em trusted_base_manifest.
+        for field, tampered_value, expected_err in (
+            ("binary_hash", "f" * 64, ERR_TRUSTED_BASE_BINARY_HASH_MISMATCH),
+            ("proof_hash", "a" * 64, ERR_TRUSTED_BASE_PROOF_HASH_MISMATCH),
+            ("axioms_manifest_hash", "b" * 64, ERR_TRUSTED_BASE_AXIOMS_HASH_MISMATCH),
+            ("source_hash", "c" * 64, ERR_TRUSTED_BASE_SOURCE_HASH_MISMATCH),
+        ):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tampered_lock = json.loads(json.dumps(base_lock))
+                tampered_lock["trusted_base_manifest"][field] = tampered_value
+                lock_dst = _write_lock(Path(tmpdir), tampered_lock)
+                with self.assertRaisesRegex(ValueError, expected_err):
+                    verify_formal_bundle.load_and_verify_bundle(lock_dst)
 
 
 if __name__ == "__main__":
