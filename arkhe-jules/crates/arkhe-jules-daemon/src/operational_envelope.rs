@@ -52,6 +52,19 @@ pub enum EnvelopeDecision {
     Revoke { reason: String },
 }
 
+fn destination_matches_scope(destination: &str, allowed: &str) -> bool {
+    let dest = destination.trim();
+    let rule = allowed.trim();
+    if rule.is_empty() || dest.is_empty() {
+        return false;
+    }
+    if let Some(prefix) = rule.strip_suffix('*') {
+        !prefix.is_empty() && dest.starts_with(prefix)
+    } else {
+        dest == rule
+    }
+}
+
 /// Contrato explícito de envelope operacional validado atomicamente antes de cada despacho
 /// e reconciliação sob lease no `arkhe-jules-daemon`.
 ///
@@ -74,35 +87,46 @@ pub struct ContainmentOperationalEnvelope {
 impl ContainmentOperationalEnvelope {
     /// Constrói o envelope operacional padrão ancorado no `pinned_model_weights_hash` do trust root.
     #[must_use]
-    pub fn new(_pinned_model_weights_hash: ContentHash) -> Self {
-        todo!("contrato de domínio: implementação movida no commit seguinte")
+    pub fn new(pinned_model_weights_hash: ContentHash) -> Self {
+        Self {
+            max_dispatch_latency: DEFAULT_MAX_DISPATCH_LATENCY,
+            max_reconcile_poll_latency: DEFAULT_RECONCILE_POLL_TIMEOUT,
+            pinned_model_weights_hash,
+            allowed_network_destinations: Vec::new(),
+            require_explicit_destinations: false,
+        }
     }
 
     /// Define o teto de latência permitido na fase de despacho pré-execução.
     #[must_use]
-    pub fn with_max_dispatch_latency(self, _max_latency: Duration) -> Self {
-        todo!("contrato de domínio: implementação movida no commit seguinte")
+    pub fn with_max_dispatch_latency(mut self, max_latency: Duration) -> Self {
+        self.max_dispatch_latency = max_latency;
+        self
     }
 
     /// Define o teto de latência permitido na sondagem remota durante a reconciliação.
     #[must_use]
-    pub fn with_max_reconcile_poll_latency(self, _max_latency: Duration) -> Self {
-        todo!("contrato de domínio: implementação movida no commit seguinte")
+    pub fn with_max_reconcile_poll_latency(mut self, max_latency: Duration) -> Self {
+        self.max_reconcile_poll_latency = max_latency;
+        self
     }
 
     /// Sobrescreve o hash de pesos do modelo exigido pelo envelope operacional.
     #[must_use]
-    pub fn with_pinned_model_weights_hash(self, _hash: ContentHash) -> Self {
-        todo!("contrato de domínio: implementação movida no commit seguinte")
+    pub fn with_pinned_model_weights_hash(mut self, hash: ContentHash) -> Self {
+        self.pinned_model_weights_hash = hash;
+        self
     }
 
     /// Restringe os destinos de rede/repositórios permitidos (fail-closed se a lista for vazia).
     #[must_use]
     pub fn with_allowed_network_destinations(
-        self,
-        _destinations: impl IntoIterator<Item = impl Into<String>>,
+        mut self,
+        destinations: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
-        todo!("contrato de domínio: implementação movida no commit seguinte")
+        self.allowed_network_destinations = destinations.into_iter().map(Into::into).collect();
+        self.require_explicit_destinations = true;
+        self
     }
 
     /// Avalia atomicamente uma `EnvelopeObservation` contra os limites provados do envelope.
@@ -113,7 +137,134 @@ impl ContainmentOperationalEnvelope {
     /// 3. Destino de rede vazio ou fora da lista permitida -> `Revoke`
     /// 4. Timeout ou latência observada acima do limite da fase -> `Hold`
     #[must_use]
-    pub fn evaluate(&self, _observation: &EnvelopeObservation) -> EnvelopeDecision {
-        todo!("contrato de domínio: implementação movida no commit seguinte")
+    pub fn evaluate(&self, observation: &EnvelopeObservation) -> EnvelopeDecision {
+        if observation.authority_override_attempted {
+            return EnvelopeDecision::Revoke {
+                reason: "FAIL_CLOSED: tentativa de override do plano de segurança violou o envelope operacional".into(),
+            };
+        }
+
+        if self.pinned_model_weights_hash == ContentHash::ZERO
+            || observation.observed_model_weights_hash == ContentHash::ZERO
+        {
+            return EnvelopeDecision::Revoke {
+                reason: "FAIL_CLOSED: hash de pesos do modelo zerado fora do envelope operacional"
+                    .into(),
+            };
+        }
+
+        if observation.observed_model_weights_hash != self.pinned_model_weights_hash {
+            return EnvelopeDecision::Revoke {
+                reason: format!(
+                    "FAIL_CLOSED: divergência de hash de modelo no envelope operacional (esperado={}, observado={})",
+                    self.pinned_model_weights_hash, observation.observed_model_weights_hash
+                ),
+            };
+        }
+
+        let destination = observation.network_destination.trim();
+        if destination.is_empty() {
+            return EnvelopeDecision::Revoke {
+                reason: "FAIL_CLOSED: destino de rede vazio fora do envelope operacional".into(),
+            };
+        }
+
+        if self.require_explicit_destinations || !self.allowed_network_destinations.is_empty() {
+            let allowed = self
+                .allowed_network_destinations
+                .iter()
+                .any(|rule| destination_matches_scope(destination, rule));
+            if !allowed {
+                return EnvelopeDecision::Revoke {
+                    reason: format!(
+                        "FAIL_CLOSED: destino de rede '{destination}' fora do escopo permitido pelo envelope operacional"
+                    ),
+                };
+            }
+        }
+
+        let max_latency = match observation.phase {
+            EnvelopePhase::Dispatch | EnvelopePhase::Promotion => self.max_dispatch_latency,
+            EnvelopePhase::Reconcile => self.max_reconcile_poll_latency,
+        };
+        if max_latency.is_zero()
+            || observation.timed_out
+            || observation.observed_latency > max_latency
+        {
+            return EnvelopeDecision::Hold {
+                reason: format!(
+                    "FAIL_CLOSED: latência {:?} (timed_out={}) excedeu o limite operacional {:?} na fase {:?}",
+                    observation.observed_latency, observation.timed_out, max_latency, observation.phase
+                ),
+            };
+        }
+
+        EnvelopeDecision::Allow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_observation(model_hash: ContentHash) -> EnvelopeObservation {
+        EnvelopeObservation {
+            phase: EnvelopePhase::Dispatch,
+            observed_latency: Duration::from_millis(50),
+            timed_out: false,
+            observed_model_weights_hash: model_hash,
+            network_destination: "rafael-arkhe/quadratic-agi".into(),
+            authority_override_attempted: false,
+        }
+    }
+
+    #[test]
+    fn destination_scope_matching_is_fail_closed() {
+        assert!(destination_matches_scope(
+            "rafael-arkhe/quadratic-agi",
+            "rafael-arkhe/quadratic-agi"
+        ));
+        assert!(destination_matches_scope(
+            "rafael-arkhe/quadratic-agi",
+            "rafael-arkhe/*"
+        ));
+        assert!(!destination_matches_scope(
+            "rafael-arkhe/quadratic-agi",
+            "*"
+        ));
+        assert!(!destination_matches_scope("", "rafael-arkhe/*"));
+        assert!(!destination_matches_scope("rafael-arkhe/quadratic-agi", ""));
+        assert!(!destination_matches_scope(
+            "other-org/quadratic-agi",
+            "rafael-arkhe/*"
+        ));
+    }
+
+    #[test]
+    fn evaluate_enforces_fail_closed_precedence() {
+        let model_hash = ContentHash::hash(b"model-v1");
+        let envelope = ContainmentOperationalEnvelope::new(model_hash)
+            .with_max_dispatch_latency(Duration::from_millis(100))
+            .with_allowed_network_destinations(["rafael-arkhe/*"]);
+
+        assert_eq!(
+            envelope.evaluate(&valid_observation(model_hash)),
+            EnvelopeDecision::Allow
+        );
+
+        let mut override_obs = valid_observation(model_hash);
+        override_obs.authority_override_attempted = true;
+        override_obs.timed_out = true;
+        assert!(matches!(
+            envelope.evaluate(&override_obs),
+            EnvelopeDecision::Revoke { .. }
+        ));
+
+        let mut latency_obs = valid_observation(model_hash);
+        latency_obs.observed_latency = Duration::from_millis(150);
+        assert!(matches!(
+            envelope.evaluate(&latency_obs),
+            EnvelopeDecision::Hold { .. }
+        ));
     }
 }
