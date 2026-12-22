@@ -50,6 +50,9 @@ MAX_DELEGATED_TOKEN_IAT_SKEW_SECS = 30
 MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS = MAX_DELEGATED_TOKEN_IAT_SKEW_SECS
 RUNTIME_HANDOFF_ADMITTED_STATUS = "admitted"
 ADMITTED_HANDOFF_STATUS = RUNTIME_HANDOFF_ADMITTED_STATUS
+DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+DEFAULT_MAX_ERROR_BYTES = 64 * 1024
+MAX_VISION_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
 class RuntimeClientError(RuntimeError):
@@ -92,6 +95,33 @@ def _validate_timeout_secs(timeout_secs: float) -> float:
     if not math.isfinite(value) or value <= 0.0:
         raise RuntimeClientError("FAIL_CLOSED: timeout_secs deve ser finito e positivo.")
     return value
+
+
+class _ReadableBytes(Protocol):
+    def read(self, size: int = -1, /) -> bytes: ...
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Contrato de handler HTTP sem redirecionamento (implementado no Commit 2)."""
+
+
+def _validate_outbound_base_url(
+    base_url: str,
+    *,
+    allow_insecure_http: bool = False,
+) -> str:
+    """Contrato de validação SSRF/HTTPS para `base_url` de saída (implementado no Commit 2)."""
+    del allow_insecure_http
+    cleaned = base_url.strip().rstrip("/")
+    if not cleaned or not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+        raise RuntimeClientError("FAIL_CLOSED: base_url deve usar esquema http:// ou https://.")
+    return cleaned
+
+
+def _read_bounded_bytes(resp: _ReadableBytes, max_bytes: int) -> bytes:
+    """Contrato de leitura limitada de corpo HTTP (implementado no Commit 2)."""
+    del max_bytes
+    return resp.read()
 
 
 def _normalize_digest_hex(value: str, *, field_name: str) -> str:
@@ -408,6 +438,9 @@ class HttpRuntimeClient:
         scope: str = RUNTIME_DEFAULT_SCOPE,
         ttl_secs: int = DEFAULT_DELEGATED_TOKEN_TTL_SECS,
         timeout_secs: float = 10.0,
+        allow_insecure_http: bool = False,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+        max_error_bytes: int = DEFAULT_MAX_ERROR_BYTES,
     ) -> None:
         cleaned_url = base_url.strip().rstrip("/")
         if not cleaned_url or not (
@@ -433,6 +466,9 @@ class HttpRuntimeClient:
         self.scope = scope
         self.ttl_secs = ttl_secs
         self.timeout_secs = _validate_timeout_secs(timeout_secs)
+        self.allow_insecure_http = allow_insecure_http
+        self.max_response_bytes = max_response_bytes
+        self.max_error_bytes = max_error_bytes
 
     @classmethod
     def from_env(cls) -> HttpRuntimeClient:
@@ -815,6 +851,9 @@ class VisionGatewayClient:
         timeout_secs: float = 30.0,
         governance_mandate: GovernanceMandate | None = None,
         v1_audit_sink: Callable[[TripwireEvent], None] | None = None,
+        allow_insecure_http: bool = False,
+        max_response_bytes: int = MAX_VISION_RESPONSE_BYTES,
+        max_error_bytes: int = DEFAULT_MAX_ERROR_BYTES,
     ) -> None:
         cleaned = base_url.strip().rstrip("/")
         if not cleaned or not (cleaned.startswith("http://") or cleaned.startswith("https://")):
@@ -832,6 +871,9 @@ class VisionGatewayClient:
         self._timeout_secs = _validate_timeout_secs(timeout_secs)
         self._governance_mandate = governance_mandate
         self._v1_audit_sink = v1_audit_sink
+        self._allow_insecure_http = allow_insecure_http
+        self._max_response_bytes = max_response_bytes
+        self._max_error_bytes = max_error_bytes
 
     def extract_vision_document(
         self,
@@ -1034,6 +1076,8 @@ __all__ = [
     "CognitionHandoffRequest",
     "CognitionHandoffResponse",
     "DEFAULT_DELEGATED_TOKEN_TTL_SECS",
+    "DEFAULT_MAX_ERROR_BYTES",
+    "DEFAULT_MAX_RESPONSE_BYTES",
     "DualEpochHeader",
     "GovernanceMandate",
     "GroundedDocumentResult",
@@ -1043,6 +1087,7 @@ __all__ = [
     "MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS",
     "MAX_DELEGATED_TOKEN_IAT_SKEW_SECS",
     "MAX_DELEGATED_TOKEN_TTL_SECS",
+    "MAX_VISION_RESPONSE_BYTES",
     "MediaProvenanceTag",
     "MultimodalTriageResult",
     "RUNTIME_DEFAULT_ISSUER",
