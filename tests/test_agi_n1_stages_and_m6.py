@@ -27,6 +27,7 @@ from agi_n1_stages.model_registry import (
     APPROVED_F6_ASSURANCE_VERDICT,
     ModelVersionRegistryClient,
     PretrainingPromotionBundle,
+    RefutationClearance,
 )
 from agi_n1_stages.safety import (
     REASON_APPROVED,
@@ -309,20 +310,41 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                 global_agi_validated=False,
             )
 
+        clearance = RefutationClearance(
+            prereg_digest="6" * 64,
+            evaluated_criteria=("acal_negative_control_separation", "safety_veto_invariance"),
+            triggered_count=0,
+        )
+
         reg.register_model("arkhe-agi-n1", "1.0.0", addr_v1)
         reg.bind_model_weights_hash("arkhe-agi-n1", "1.0.0", "a" * 64)
         reg.pin("arkhe-agi-n1", "1.0.0")
-        reg.promote("arkhe-agi-n1", "1.0.0", promotion_bundle=_bundle("1.0.0", "a" * 64))
+        reg.promote(
+            "arkhe-agi-n1",
+            "1.0.0",
+            promotion_bundle=_bundle("1.0.0", "a" * 64),
+            refutation_clearance=clearance,
+        )
 
         reg.register_model("arkhe-agi-n1", "1.1.0", addr_v11)
         reg.bind_model_weights_hash("arkhe-agi-n1", "1.1.0", "b" * 64)
         reg.pin("arkhe-agi-n1", "1.1.0")
-        reg.promote("arkhe-agi-n1", "1.1.0", promotion_bundle=_bundle("1.1.0", "b" * 64))
+        reg.promote(
+            "arkhe-agi-n1",
+            "1.1.0",
+            promotion_bundle=_bundle("1.1.0", "b" * 64),
+            refutation_clearance=clearance,
+        )
 
         reg.register_model("arkhe-agi-n1", "2.0.0", addr_v2)
         reg.bind_model_weights_hash("arkhe-agi-n1", "2.0.0", "c" * 64)
         reg.pin("arkhe-agi-n1", "2.0.0")
-        reg.promote("arkhe-agi-n1", "2.0.0", promotion_bundle=_bundle("2.0.0", "c" * 64))
+        reg.promote(
+            "arkhe-agi-n1",
+            "2.0.0",
+            promotion_bundle=_bundle("2.0.0", "c" * 64),
+            refutation_clearance=clearance,
+        )
         reg.pin("arkhe-agi-n1", "1.1.0")
 
         self.assertEqual(reg.pinned_version_of("arkhe-agi-n1"), "1.1.0")
@@ -1177,6 +1199,11 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     tokenizer_digest="5" * 64,
                     global_agi_validated=False,
                 ),
+                refutation_clearance=RefutationClearance(
+                    prereg_digest="6" * 64,
+                    evaluated_criteria=("acal_negative_control_separation",),
+                    triggered_count=0,
+                ),
             )
 
             runtime_client = HttpRuntimeClient(
@@ -1540,6 +1567,11 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     mup_evidence_digest="4" * 64,
                     tokenizer_digest="5" * 64,
                     global_agi_validated=False,
+                ),
+                refutation_clearance=RefutationClearance(
+                    prereg_digest="6" * 64,
+                    evaluated_criteria=("acal_negative_control_separation",),
+                    triggered_count=0,
                 ),
             )
             ticket = N1TicketRequest(

@@ -206,6 +206,7 @@ def test_model_registry_client_rejects_promotion_without_f2_f6_bundle() -> None:
         ModelVersionRegistryClient,
         PretrainingPromotionBundle,
         PretrainingPromotionRejectedError,
+        RefutationClearance,
     )
 
     reg = ModelVersionRegistryClient()
@@ -284,9 +285,18 @@ def test_model_registry_client_rejects_promotion_without_f2_f6_bundle() -> None:
         reg.promote("arkhe-agi-n1", "3.0.0", promotion_bundle=valid_bundle)
     assert exc_after_unpin.value.reason == "unpinned_model_version_rejected"
 
-    # 7. Com pin ativo + weights_sha256 casando + bundle F1/F4/F2/F6 válido -> promoção liberada
+    # 7. Com pin ativo + weights_sha256 casando + bundle F1/F4/F2/F6 válido + RefutationClearance -> promoção liberada
     reg.pin("arkhe-agi-n1", "3.0.0")
-    promoted = reg.promote("arkhe-agi-n1", "3.0.0", promotion_bundle=valid_bundle)
+    promoted = reg.promote(
+        "arkhe-agi-n1",
+        "3.0.0",
+        promotion_bundle=valid_bundle,
+        refutation_clearance=RefutationClearance(
+            prereg_digest="6" * 64,
+            evaluated_criteria=("acal_negative_control_separation", "safety_veto_invariance"),
+            triggered_count=0,
+        ),
+    )
     assert promoted.promoted is True
     assert promoted.pinned is True
     assert promoted.weights_sha256 == weights_sha256
@@ -302,6 +312,7 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
         ModelVersionRegistryClient,
         PretrainingPromotionBundle,
         PretrainingPromotionRejectedError,
+        RefutationClearance,
         verify_pretraining_promotion_bundle,
     )
 
@@ -406,7 +417,16 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
     assert verified.tokenizer_digest == "c" * 64
     assert verified.global_agi_validated is False
 
-    promoted = reg.promote("arkhe-agi-n1", "3.1.0", promotion_bundle=valid_mapping)
+    promoted = reg.promote(
+        "arkhe-agi-n1",
+        "3.1.0",
+        promotion_bundle=valid_mapping,
+        refutation_clearance=RefutationClearance(
+            prereg_digest="6" * 64,
+            evaluated_criteria=("acal_negative_control_separation", "safety_veto_invariance"),
+            triggered_count=0,
+        ),
+    )
     assert promoted.promoted is True
     assert promoted.weights_sha256 == weights_sha256
     assert reg.active_version_of("arkhe-agi-n1") == "3.1.0"
@@ -421,6 +441,7 @@ def test_model_registry_client_requires_tokenizer_digest_fail_closed() -> None:
         ModelVersionRegistryClient,
         PretrainingPromotionBundle,
         PretrainingPromotionRejectedError,
+        RefutationClearance,
         verify_pretraining_promotion_bundle,
     )
 
@@ -500,7 +521,16 @@ def test_model_registry_client_requires_tokenizer_digest_fail_closed() -> None:
     assert verified_with_tok.tokenizer_digest == tokenizer_digest
     assert verified_with_tok.global_agi_validated is False
 
-    promoted = reg.promote("arkhe-agi-n1", "3.2.0", promotion_bundle=verified_with_tok)
+    promoted = reg.promote(
+        "arkhe-agi-n1",
+        "3.2.0",
+        promotion_bundle=verified_with_tok,
+        refutation_clearance=RefutationClearance(
+            prereg_digest="6" * 64,
+            evaluated_criteria=("acal_negative_control_separation", "safety_veto_invariance"),
+            triggered_count=0,
+        ),
+    )
     assert promoted.promoted is True
     assert reg.active_version_of("arkhe-agi-n1") == "3.2.0"
     assert "agi_core.copilot" not in sys.modules
