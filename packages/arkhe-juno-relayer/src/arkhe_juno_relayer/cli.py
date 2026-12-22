@@ -297,6 +297,14 @@ def _build_arg_parser() -> _CliArgumentParser:
         help=format_operator_message("cli.help.contract"),
     )
     status_parser.add_argument(
+        "--xclock-contract",
+        default=os.environ.get("ARKHE_XCLOCK_CONTRACT"),
+        help=(
+            "Endereço do contrato CosmWasm xclock-heartbeat-supervisor na Juno para "
+            "consulta somente leitura de vivacidade (env: ARKHE_XCLOCK_CONTRACT)."
+        ),
+    )
+    status_parser.add_argument(
         "--lcd-url",
         default=os.environ.get("ARKHE_JUNO_LCD_URL", DEFAULT_LCD_URL),
         help=format_operator_message("cli.help.lcd_url", default=DEFAULT_LCD_URL),
