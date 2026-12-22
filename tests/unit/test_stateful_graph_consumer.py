@@ -301,3 +301,128 @@ def test_stateful_graph_preserves_tcb_isolation_without_importing_copilot() -> N
         check=False,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_vision_gateway_thin_client_verifies_image_sha256_and_grounded_regions() -> None:
+    """Cliente fino `VisionGatewayClient` consome `/v1/serving/vision/extract` e falha fechado em digest divergente ou 503."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from agi_core.runtime_client import (
+        RuntimeClientError,
+        VisionGatewayClient,
+        VisionServingPort,
+    )
+
+    png_bytes = build_minimal_png_bytes()
+    expected_sha256 = hashlib.sha256(png_bytes).hexdigest()
+    mode = {"behavior": "ok"}
+    captured_auth: list[str | None] = []
+
+    class _VisionHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            req_body = json.loads(raw.decode("utf-8"))
+            captured_auth.append(self.headers.get("Authorization"))
+            if self.path != "/v1/serving/vision/extract":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if mode["behavior"] == "503":
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps({"error": "vllm_vision_unavailable", "fail_closed": True}).encode(
+                        "utf-8"
+                    )
+                )
+                return
+
+            returned_sha = expected_sha256 if mode["behavior"] == "ok" else ("0" * 64)
+            resp = {
+                "result": {
+                    "tenant_id": req_body["tenant_id"],
+                    "model": req_body["model"],
+                    "backend": req_body["backend"],
+                    "mime_type": req_body["mime_type"],
+                    "image_sha256": returned_sha,
+                    "width": 1,
+                    "height": 1,
+                    "payload_bytes": len(png_bytes),
+                    "extracted_text": "Documento Arkhe",
+                    "regions": [
+                        {
+                            "region_id": "r-0",
+                            "label": "text",
+                            "text": "Documento Arkhe",
+                            "bbox": [0.0, 0.0, 1.0, 1.0],
+                            "confidence": 0.99,
+                            "image_sha256": returned_sha,
+                        }
+                    ],
+                    "record_digest": "ab" * 32,
+                    "signature": "cd" * 32,
+                    "signature_alg": "hmac-sha256",
+                },
+                "fail_closed": True,
+                "latency_ms": 4.2,
+            }
+            payload_out = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload_out)))
+            self.end_headers()
+            self.wfile.write(payload_out)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _VisionHandler)
+    port = server.server_address[1]
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = VisionGatewayClient(
+            f"http://127.0.0.1:{port}",
+            bearer_token="tok-thin-vision",
+            timeout_secs=5.0,
+        )
+        assert isinstance(client, VisionServingPort)
+
+        # 1) Caminho feliz: retorna GroundedDocumentResult com image_sha256 e regiões verificadas.
+        doc = client.extract_vision_document(
+            tenant_id="tenant-qagi",
+            model="qwen2.5-vl-7b",
+            mime_type="image/png",
+            image_bytes=png_bytes,
+        )
+        assert doc.image_sha256 == expected_sha256
+        assert len(doc.regions) == 1
+        assert doc.regions[0].image_sha256 == expected_sha256
+        assert doc.regions[0].text == "Documento Arkhe"
+        assert captured_auth[-1] == "Bearer tok-thin-vision"
+
+        # 2) Divergência de image_sha256 na resposta -> falha fechada.
+        mode["behavior"] = "tampered_sha"
+        with pytest.raises(RuntimeClientError, match="image_sha256"):
+            client.extract_vision_document(
+                tenant_id="tenant-qagi",
+                model="qwen2.5-vl-7b",
+                mime_type="image/png",
+                image_bytes=png_bytes,
+            )
+
+        # 3) Gateway 503 -> falha fechada.
+        mode["behavior"] = "503"
+        with pytest.raises(RuntimeClientError, match="HTTP 503"):
+            client.extract_vision_document(
+                tenant_id="tenant-qagi",
+                model="qwen2.5-vl-7b",
+                mime_type="image/png",
+                image_bytes=png_bytes,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
