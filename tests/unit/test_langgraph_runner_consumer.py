@@ -15,7 +15,14 @@ import sys
 from pathlib import Path
 
 import pytest
+from agi_core.code_interpreter import (
+    KernelSandboxCapabilities,
+    LandlockCodeInterpreter,
+    build_code_interpreter_tool_executor,
+)
 from agi_core.langgraph_contract import (
+    CODE_INTERPRETER_PYTHON_CAPABILITY,
+    CODE_INTERPRETER_SQL_CAPABILITY,
     LANGGRAPH_CONTRACT_SCHEMA_VERSION,
     ArkheGraphAdapter,
     ArkheGraphInput,
@@ -25,6 +32,9 @@ from agi_core.langgraph_contract import (
     LangGraphContractError,
     MediaModality,
     MultimodalAttachment,
+    SandboxExecReceipt,
+    SandboxExecSpec,
+    SandboxUnavailableError,
     ToolCapabilityPolicy,
     VoiceTurnAdapter,
     VoiceTurnEventKind,
@@ -477,6 +487,191 @@ def test_langgraph_tool_loop_blocks_undeclared_capability_fail_closed() -> None:
             )
         )
     assert len(executed_calls) == 1
+
+
+def test_code_interpreter_landlock_rejects_egress_and_fs_write() -> None:
+    """Teste consumidor obrigatório: isolamento de rede/FS, timeout, memória e fail-closed em produção."""
+    # 1. Fail-closed em produção quando kernel não suporta Landlock (ABI >= 4) nem Firecracker.
+    unavailable_interpreter = LandlockCodeInterpreter(
+        capability_probe=lambda: KernelSandboxCapabilities(
+            landlock_abi_version=None,
+            landlock_supported=False,
+            firecracker_available=False,
+            linux_namespaces_supported=True,
+        )
+    )
+    prod_spec = SandboxExecSpec(
+        code="print(1 + 1)",
+        language="python",
+        target_environment="production",
+    )
+    assert prod_spec.required_capability == CODE_INTERPRETER_PYTHON_CAPABILITY
+    with pytest.raises(SandboxUnavailableError, match="FAIL_CLOSED"):
+        unavailable_interpreter.execute(prod_spec)
+
+    # Contrato rejeita tentativas de habilitar rede ou escrita em filesystem.
+    with pytest.raises(LangGraphContractError, match="allow_network"):
+        SandboxExecSpec(code="print(1)", allow_network=True)
+    with pytest.raises(LangGraphContractError, match="read_only_fs"):
+        SandboxExecSpec(code="print(1)", read_only_fs=False)
+
+    # 2. Exposição via ToolCapabilityPolicy no LangGraphRunner exige `code_interpreter:python`.
+    interpreter = LandlockCodeInterpreter()
+    tool_executor = build_code_interpreter_tool_executor(
+        interpreter,
+        default_target_environment="ci",
+    )
+    policy_without_ci = ToolCapabilityPolicy(
+        allowed_capabilities=frozenset({"tickets:read"}),
+        tool_capabilities=(("code_interpreter", (CODE_INTERPRETER_PYTHON_CAPABILITY,)),),
+    )
+
+    def _make_step_handler(arguments: dict[str, object], caps: list[str] | None = None):
+        def _handler(_state: dict[str, object]) -> dict[str, object]:
+            return {
+                "action": "run_code",
+                "tool_calls": [
+                    {
+                        "tool": "code_interpreter",
+                        "capabilities": caps
+                        if caps is not None
+                        else [CODE_INTERPRETER_PYTHON_CAPABILITY],
+                        "arguments": arguments,
+                    }
+                ],
+            }
+
+        return _handler
+
+    blocked_runner = LangGraphRunner(
+        checkpointer_kind=CheckpointerKind.MEMORY,
+        step_handler=_make_step_handler({"code": "print(2 + 2)", "language": "python"}),
+        tool_capability_policy=policy_without_ci,
+        tool_executor=tool_executor,
+    )
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: capability não autorizada"):
+        blocked_runner.invoke(
+            ArkheGraphInput(
+                thread_id="thread-ci-blocked-001",
+                step_input="executar-sem-capability",
+                context_hash=SAMPLE_CONTEXT_HASH,
+            )
+        )
+
+    # 3. Com `code_interpreter:python` e `code_interpreter:sql` autorizados, executa e emite recibo canônico.
+    allowed_policy = ToolCapabilityPolicy(
+        allowed_capabilities=frozenset(
+            {CODE_INTERPRETER_PYTHON_CAPABILITY, CODE_INTERPRETER_SQL_CAPABILITY}
+        ),
+        tool_capabilities=(("code_interpreter", (CODE_INTERPRETER_PYTHON_CAPABILITY,)),),
+    )
+
+    def _run_via_langgraph(
+        thread_id: str,
+        arguments: dict[str, object],
+        caps: list[str] | None = None,
+    ) -> SandboxExecReceipt:
+        runner = LangGraphRunner(
+            checkpointer_kind=CheckpointerKind.MEMORY,
+            step_handler=_make_step_handler(arguments, caps=caps),
+            tool_capability_policy=allowed_policy,
+            tool_executor=tool_executor,
+        )
+        res = runner.invoke(
+            ArkheGraphInput(
+                thread_id=thread_id,
+                step_input="executar-repl-isolado",
+                context_hash=SAMPLE_CONTEXT_HASH,
+            )
+        )
+        assert res.status == GraphExecutionStatus.COMPLETED
+        assert res.output_payload["authorized_tool_policy_digest"] == (
+            allowed_policy.policy_digest_sha256()
+        )
+        raw_receipt = res.output_payload["tool_results"][0]["result"]
+        return SandboxExecReceipt(**raw_receipt)
+
+    ok_receipt = _run_via_langgraph(
+        "thread-ci-ok-python",
+        {"code": "print(21 * 2)", "language": "python"},
+    )
+    assert ok_receipt.exit_code == 0, ok_receipt.stderr
+    assert ok_receipt.timed_out is False
+    assert ok_receipt.stdout.strip() == "42"
+    assert ok_receipt.code_sha256 == hashlib.sha256(b"print(21 * 2)").hexdigest()
+    assert ok_receipt.stdout_sha256 == hashlib.sha256(ok_receipt.stdout.encode("utf-8")).hexdigest()
+    assert ok_receipt.limits["allow_network"] is False
+    assert ok_receipt.limits["read_only_fs"] is True
+
+    # Execução SQL efêmera in-memory via `code_interpreter:sql`.
+    sql_receipt = _run_via_langgraph(
+        "thread-ci-ok-sql",
+        {
+            "code": "SELECT id, valor FROM eventos ORDER BY id ASC;",
+            "language": "sql",
+            "sql_schema_statements": [
+                "CREATE TABLE eventos (id INTEGER, valor TEXT);",
+                "INSERT INTO eventos VALUES (1, 'ok'), (2, 'isolado');",
+            ],
+        },
+        caps=[CODE_INTERPRETER_PYTHON_CAPABILITY, CODE_INTERPRETER_SQL_CAPABILITY],
+    )
+    assert sql_receipt.exit_code == 0, sql_receipt.stderr
+    assert '"rows": [[1, "ok"], [2, "isolado"]]' in sql_receipt.stdout
+
+    # 4. Egress de rede (TCP/UDP) deve ser bloqueado por CLONE_NEWNET.
+    egress_receipt = _run_via_langgraph(
+        "thread-ci-egress-blocked",
+        {
+            "code": (
+                "import socket\n"
+                "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+                "s.settimeout(1.0)\n"
+                "s.connect(('1.1.1.1', 80))\n"
+            ),
+            "language": "python",
+        },
+    )
+    assert egress_receipt.exit_code != 0
+    assert "OSError" in egress_receipt.stderr
+
+    # 5. Escrita em filesystem (workspace read-only e /tmp remontado ro) deve ser rejeitada.
+    for idx, target_path in enumerate(("'escape.txt'", "'/tmp/arkhe_sandbox_escape.txt'")):
+        fs_receipt = _run_via_langgraph(
+            f"thread-ci-fs-blocked-{idx}",
+            {
+                "code": f"open({target_path}, 'w').write('unauthorized')\n",
+                "language": "python",
+            },
+        )
+        assert fs_receipt.exit_code != 0, f"Escrita em {target_path} deveria falhar"
+        assert "PermissionError" in fs_receipt.stderr or "OSError" in fs_receipt.stderr, (
+            fs_receipt.stderr
+        )
+
+    # 6. Timeout rígido deve encerrar execução bloqueante.
+    timeout_receipt = _run_via_langgraph(
+        "thread-ci-timeout",
+        {
+            "code": "import time\ntime.sleep(5)\n",
+            "language": "python",
+            "timeout_seconds": 0.4,
+        },
+    )
+    assert timeout_receipt.timed_out is True
+    assert timeout_receipt.exit_code != 0
+
+    # 7. Limite de memória RLIMIT_AS deve bloquear alocação excessiva.
+    mem_receipt = _run_via_langgraph(
+        "thread-ci-memory-limit",
+        {
+            "code": "buf = bytearray(256 * 1024 * 1024)\nprint(len(buf))\n",
+            "language": "python",
+            "max_memory_bytes": 128 * 1024 * 1024,
+        },
+    )
+    assert mem_receipt.exit_code != 0
+    assert "MemoryError" in mem_receipt.stderr
 
 
 def test_voice_turn_adapter_streams_and_aborts_on_barge_in() -> None:

@@ -25,6 +25,26 @@ LANGGRAPH_STATE_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:STATE:v1\x00"
 MULTIMODAL_ATTACHMENT_DIGEST_DOMAIN: bytes = b"ARKHE:MULTIMODAL:ATTACHMENT:v1\x00"
 GRAPH_INPUT_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:INPUT:v1\x00"
 TOOL_CAPABILITY_POLICY_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:TOOL_POLICY:v1\x00"
+SANDBOX_RECEIPT_DIGEST_DOMAIN: bytes = b"ARKHE:SANDBOX:EXEC_RECEIPT:v1\x00"
+SANDBOX_EXEC_SPEC_SCHEMA: str = "arkhe-sandbox-exec-spec/v1"
+SANDBOX_EXEC_RECEIPT_SCHEMA: str = "arkhe-sandbox-exec-receipt/v1"
+CODE_INTERPRETER_PYTHON_CAPABILITY: str = "code_interpreter:python"
+CODE_INTERPRETER_SQL_CAPABILITY: str = "code_interpreter:sql"
+MIN_LANDLOCK_ABI_VERSION: int = 4
+_ALLOWED_SANDBOX_LANGUAGES: frozenset[str] = frozenset({"python", "sql"})
+_ALLOWED_SANDBOX_SPEC_BACKENDS: frozenset[str] = frozenset(
+    {"auto", "landlock-lsm", "firecracker-microvm"}
+)
+_ALLOWED_SANDBOX_RECEIPT_BACKENDS: frozenset[str] = frozenset(
+    {"landlock-lsm", "firecracker-microvm", "linux-ns-rlimit-ci"}
+)
+_ALLOWED_SANDBOX_ENVIRONMENTS: frozenset[str] = frozenset({"production", "ci"})
+_SANDBOX_MAX_CODE_BYTES: int = 65_536
+_SANDBOX_MIN_MEMORY_BYTES: int = 32 * 1024 * 1024
+_SANDBOX_MAX_MEMORY_BYTES: int = 1024 * 1024 * 1024
+_SANDBOX_MAX_TIMEOUT_SECONDS: float = 30.0
+_SANDBOX_MAX_CPU_SECONDS: int = 30
+_SANDBOX_MAX_OUTPUT_BYTES: int = 1_048_576
 VOICE_TURN_REQUEST_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:VOICE_TURN:REQUEST:v1\x00"
 DEFAULT_MAX_AUDIO_BYTES: int = 10 * 1024 * 1024
 DEFAULT_MAX_AUDIO_DURATION_MS: int = 60_000
@@ -33,6 +53,10 @@ _FORBIDDEN_CAPABILITY_WILDCARDS: frozenset[str] = frozenset({"*", "all", "any"})
 
 class LangGraphContractError(ValueError):
     """Erro determinístico fail-closed do contrato de orquestração em grafo Arkhe."""
+
+
+class SandboxUnavailableError(LangGraphContractError):
+    """Erro fail-closed quando Landlock/Firecracker não está disponível em produção."""
 
 
 class MediaModality(StrEnum):
@@ -549,6 +573,261 @@ class ToolCapabilityPolicy:
         return hashlib.sha256(TOOL_CAPABILITY_POLICY_DIGEST_DOMAIN + encoded).hexdigest()
 
 
+def compute_sandbox_receipt_digest(payload: Mapping[str, Any]) -> str:
+    """Calcula o digest `SHA-256` com separação de domínio do recibo de execução em sandbox."""
+    encoded = canonical_json_dumps(payload).encode("utf-8")
+    return hashlib.sha256(SANDBOX_RECEIPT_DIGEST_DOMAIN + encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class SandboxExecSpec:
+    """Especificação imutável e fail-closed para execução REPL Python/SQL em sandbox."""
+
+    code: str
+    language: str = "python"
+    timeout_seconds: float = 5.0
+    max_memory_bytes: int = 256 * 1024 * 1024
+    max_cpu_seconds: int = 5
+    max_output_bytes: int = 65_536
+    read_only_fs: bool = True
+    allow_network: bool = False
+    isolation_backend: str = "auto"
+    target_environment: str = "production"
+    sql_schema_statements: tuple[str, ...] = ()
+    schema: str = SANDBOX_EXEC_SPEC_SCHEMA
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.code, str) or not self.code.strip():
+            raise LangGraphContractError("FAIL_CLOSED: campo code deve ser string não vazia.")
+        if len(self.code.encode("utf-8")) > _SANDBOX_MAX_CODE_BYTES:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: campo code excede limite máximo de {_SANDBOX_MAX_CODE_BYTES} bytes."
+            )
+
+        if not isinstance(self.language, str):
+            raise LangGraphContractError("FAIL_CLOSED: campo language deve ser string.")
+        lang = self.language.strip().lower()
+        if lang not in _ALLOWED_SANDBOX_LANGUAGES:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: language inválida {self.language!r}; "
+                f"permitido: {sorted(_ALLOWED_SANDBOX_LANGUAGES)}."
+            )
+        object.__setattr__(self, "language", lang)
+
+        if isinstance(self.timeout_seconds, bool) or not isinstance(
+            self.timeout_seconds, (int, float)
+        ):
+            raise LangGraphContractError("FAIL_CLOSED: campo timeout_seconds deve ser numérico.")
+        timeout = float(self.timeout_seconds)
+        if timeout <= 0.0 or timeout > _SANDBOX_MAX_TIMEOUT_SECONDS:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: timeout_seconds={timeout} fora de (0, {_SANDBOX_MAX_TIMEOUT_SECONDS}]."
+            )
+        object.__setattr__(self, "timeout_seconds", timeout)
+
+        if isinstance(self.max_memory_bytes, bool) or not isinstance(self.max_memory_bytes, int):
+            raise LangGraphContractError("FAIL_CLOSED: campo max_memory_bytes deve ser inteiro.")
+        if not (_SANDBOX_MIN_MEMORY_BYTES <= self.max_memory_bytes <= _SANDBOX_MAX_MEMORY_BYTES):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: max_memory_bytes={self.max_memory_bytes} fora do intervalo permitido."
+            )
+
+        if isinstance(self.max_cpu_seconds, bool) or not isinstance(self.max_cpu_seconds, int):
+            raise LangGraphContractError("FAIL_CLOSED: campo max_cpu_seconds deve ser inteiro.")
+        if not (1 <= self.max_cpu_seconds <= _SANDBOX_MAX_CPU_SECONDS):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: max_cpu_seconds={self.max_cpu_seconds} fora de [1, {_SANDBOX_MAX_CPU_SECONDS}]."
+            )
+
+        if isinstance(self.max_output_bytes, bool) or not isinstance(self.max_output_bytes, int):
+            raise LangGraphContractError("FAIL_CLOSED: campo max_output_bytes deve ser inteiro.")
+        if not (1 <= self.max_output_bytes <= _SANDBOX_MAX_OUTPUT_BYTES):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: max_output_bytes={self.max_output_bytes} fora do intervalo permitido."
+            )
+
+        if self.read_only_fs is not True:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: read_only_fs deve ser True; escrita em filesystem é proibida."
+            )
+        if self.allow_network is not False:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: allow_network deve ser False; egress de rede é proibido."
+            )
+
+        if not isinstance(self.isolation_backend, str):
+            raise LangGraphContractError("FAIL_CLOSED: campo isolation_backend deve ser string.")
+        backend = self.isolation_backend.strip().lower()
+        if backend not in _ALLOWED_SANDBOX_SPEC_BACKENDS:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: isolation_backend inválido {self.isolation_backend!r}; "
+                f"permitido: {sorted(_ALLOWED_SANDBOX_SPEC_BACKENDS)}."
+            )
+        object.__setattr__(self, "isolation_backend", backend)
+
+        if not isinstance(self.target_environment, str):
+            raise LangGraphContractError("FAIL_CLOSED: campo target_environment deve ser string.")
+        env_name = self.target_environment.strip().lower()
+        if env_name not in _ALLOWED_SANDBOX_ENVIRONMENTS:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: target_environment inválido {self.target_environment!r}; "
+                f"permitido: {sorted(_ALLOWED_SANDBOX_ENVIRONMENTS)}."
+            )
+        object.__setattr__(self, "target_environment", env_name)
+
+        raw_stmts = self.sql_schema_statements
+        if isinstance(raw_stmts, (str, bytes)) or not isinstance(raw_stmts, Iterable):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: sql_schema_statements deve ser sequência de strings SQL."
+            )
+        cleaned_stmts = tuple(
+            _validate_non_empty_str(stmt, "sql_schema_statements") for stmt in raw_stmts
+        )
+        object.__setattr__(self, "sql_schema_statements", cleaned_stmts)
+
+        if self.schema != SANDBOX_EXEC_SPEC_SCHEMA:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: schema divergente em SandboxExecSpec: {self.schema!r}."
+            )
+
+    @property
+    def code_sha256(self) -> str:
+        """Digest `SHA-256` determinístico do código submetido."""
+        return hashlib.sha256(self.code.encode("utf-8")).hexdigest()
+
+    @property
+    def required_capability(self) -> str:
+        """Capability mínima exigida na `ToolCapabilityPolicy` para esta execução."""
+        if self.language == "sql":
+            return CODE_INTERPRETER_SQL_CAPABILITY
+        return CODE_INTERPRETER_PYTHON_CAPABILITY
+
+    def limits_dict(self) -> dict[str, Any]:
+        """Retorna mapa canônico de limites aplicados ao subprocesso isolado."""
+        return {
+            "allow_network": False,
+            "max_cpu_seconds": self.max_cpu_seconds,
+            "max_memory_bytes": self.max_memory_bytes,
+            "max_output_bytes": self.max_output_bytes,
+            "read_only_fs": True,
+            "timeout_seconds": self.timeout_seconds,
+        }
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível da especificação de sandbox."""
+        return {
+            "code_sha256": self.code_sha256,
+            "isolation_backend": self.isolation_backend,
+            "language": self.language,
+            "limits": self.limits_dict(),
+            "required_capability": self.required_capability,
+            "schema": self.schema,
+            "sql_schema_count": len(self.sql_schema_statements),
+            "target_environment": self.target_environment,
+        }
+
+
+@dataclass(frozen=True)
+class SandboxExecReceipt:
+    """Recibo imutável e determinístico emitido após execução em sandbox isolada."""
+
+    code_sha256: str
+    stdout_sha256: str
+    stderr_sha256: str
+    limits: dict[str, Any]
+    isolation_backend: str
+    exit_code: int
+    timed_out: bool
+    stdout: str
+    stderr: str
+    policy_digest_sha256: str
+    receipt_digest_sha256: str = ""
+    schema: str = SANDBOX_EXEC_RECEIPT_SCHEMA
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "code_sha256", _validate_sha256_hex(self.code_sha256, "code_sha256")
+        )
+        object.__setattr__(
+            self, "stdout_sha256", _validate_sha256_hex(self.stdout_sha256, "stdout_sha256")
+        )
+        object.__setattr__(
+            self, "stderr_sha256", _validate_sha256_hex(self.stderr_sha256, "stderr_sha256")
+        )
+        object.__setattr__(
+            self,
+            "policy_digest_sha256",
+            _validate_sha256_hex(self.policy_digest_sha256, "policy_digest_sha256"),
+        )
+        if not isinstance(self.limits, Mapping):
+            raise LangGraphContractError("FAIL_CLOSED: campo limits deve ser um Mapping.")
+        normalized_limits = dict(self.limits)
+        canonical_json_dumps(normalized_limits)
+        object.__setattr__(self, "limits", normalized_limits)
+
+        if not isinstance(self.isolation_backend, str):
+            raise LangGraphContractError("FAIL_CLOSED: campo isolation_backend deve ser string.")
+        backend = self.isolation_backend.strip().lower()
+        if backend not in _ALLOWED_SANDBOX_RECEIPT_BACKENDS:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: isolation_backend inválido no recibo: {self.isolation_backend!r}."
+            )
+        object.__setattr__(self, "isolation_backend", backend)
+
+        if isinstance(self.exit_code, bool) or not isinstance(self.exit_code, int):
+            raise LangGraphContractError("FAIL_CLOSED: campo exit_code deve ser inteiro.")
+        object.__setattr__(self, "timed_out", bool(self.timed_out))
+
+        if not isinstance(self.stdout, str) or not isinstance(self.stderr, str):
+            raise LangGraphContractError("FAIL_CLOSED: stdout e stderr devem ser strings.")
+        if hashlib.sha256(self.stdout.encode("utf-8")).hexdigest() != self.stdout_sha256:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: stdout_sha256 diverge do conteúdo de stdout."
+            )
+        if hashlib.sha256(self.stderr.encode("utf-8")).hexdigest() != self.stderr_sha256:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: stderr_sha256 diverge do conteúdo de stderr."
+            )
+
+        if self.schema != SANDBOX_EXEC_RECEIPT_SCHEMA:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: schema divergente em SandboxExecReceipt: {self.schema!r}."
+            )
+
+        expected_digest = compute_sandbox_receipt_digest(self._digest_payload())
+        if not self.receipt_digest_sha256:
+            object.__setattr__(self, "receipt_digest_sha256", expected_digest)
+        else:
+            cleaned = _validate_sha256_hex(self.receipt_digest_sha256, "receipt_digest_sha256")
+            if cleaned != expected_digest:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: receipt_digest_sha256 diverge do payload canônico do recibo."
+                )
+            object.__setattr__(self, "receipt_digest_sha256", cleaned)
+
+    def _digest_payload(self) -> dict[str, Any]:
+        return {
+            "code_sha256": self.code_sha256,
+            "exit_code": self.exit_code,
+            "isolation_backend": self.isolation_backend,
+            "limits": self.limits,
+            "policy_digest_sha256": self.policy_digest_sha256,
+            "schema": self.schema,
+            "stderr_sha256": self.stderr_sha256,
+            "stdout_sha256": self.stdout_sha256,
+            "timed_out": self.timed_out,
+        }
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível do recibo de execução."""
+        return {
+            **self._digest_payload(),
+            "receipt_digest_sha256": self.receipt_digest_sha256,
+            "stderr": self.stderr,
+            "stdout": self.stdout,
+        }
+
+
 def _validate_positive_int(value: Any, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise LangGraphContractError(
@@ -861,6 +1140,15 @@ class VoiceTurnEvent:
 
 
 @runtime_checkable
+class SandboxExecutor(Protocol):
+    """Protocolo de execução efêmera em sandbox isolada."""
+
+    def execute(self, spec: SandboxExecSpec) -> SandboxExecReceipt:
+        """Executa código isolado e retorna recibo determinístico."""
+        ...
+
+
+@runtime_checkable
 class VoiceTurnAdapter(Protocol):
     """Protocolo plugável de turno de voz (STT -> LLM -> TTS) com cancelamento por `barge-in`."""
 
@@ -908,12 +1196,18 @@ class ArkheGraphAdapter(Protocol):
 
 __all__ = [
     "ALLOWED_MIME_TYPES_BY_MODALITY",
+    "CODE_INTERPRETER_PYTHON_CAPABILITY",
+    "CODE_INTERPRETER_SQL_CAPABILITY",
     "DEFAULT_MAX_AUDIO_BYTES",
     "DEFAULT_MAX_AUDIO_DURATION_MS",
     "GRAPH_INPUT_DIGEST_DOMAIN",
     "LANGGRAPH_CONTRACT_SCHEMA_VERSION",
     "LANGGRAPH_STATE_DIGEST_DOMAIN",
+    "MIN_LANDLOCK_ABI_VERSION",
     "MULTIMODAL_ATTACHMENT_DIGEST_DOMAIN",
+    "SANDBOX_EXEC_RECEIPT_SCHEMA",
+    "SANDBOX_EXEC_SPEC_SCHEMA",
+    "SANDBOX_RECEIPT_DIGEST_DOMAIN",
     "TOOL_CAPABILITY_POLICY_DIGEST_DOMAIN",
     "VOICE_TURN_REQUEST_DIGEST_DOMAIN",
     "ArkheGraphAdapter",
@@ -926,6 +1220,10 @@ __all__ = [
     "LangGraphContractError",
     "MediaModality",
     "MultimodalAttachment",
+    "SandboxExecReceipt",
+    "SandboxExecSpec",
+    "SandboxExecutor",
+    "SandboxUnavailableError",
     "ToolCapabilityPolicy",
     "VoiceTurnAdapter",
     "VoiceTurnEvent",
@@ -933,6 +1231,7 @@ __all__ = [
     "VoiceTurnRequest",
     "canonical_json_dumps",
     "compute_canonical_state_digest",
+    "compute_sandbox_receipt_digest",
     "verify_canonical_state_digest",
     "verify_thread_context_binding",
 ]
