@@ -11,13 +11,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import tempfile
 import time
 import urllib.parse
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -96,6 +97,177 @@ DEFAULT_ABI_PATH = DEFAULT_ABI_DIR / "AgiN1GateFacade.json"
 DEFAULT_MANIFEST_PATH = DEFAULT_ABI_DIR / "manifest.json"
 DEFAULT_ABI_MANIFEST_PATH = DEFAULT_MANIFEST_PATH
 EXPECTED_ABI_SCHEMA_VERSION = "agi-n1-abi-v1"
+
+DEFAULT_MAX_P99_MS: float = 100.0
+DEFAULT_RECEIPT_POLL_INTERVAL_MS: float = 2.0
+OPERATIONAL_ENVELOPE_FALLBACK_STATE: str = "REJECTED_INDETERMINATE"
+
+
+def compute_p99_ms(latencies_ms: Sequence[float]) -> float:
+    """Calcula o percentil p99 (nearest-rank) em milissegundos de forma determinística."""
+    if not latencies_ms:
+        return 0.0
+    ordered = sorted(float(value) for value in latencies_ms)
+    rank = max(0, min(len(ordered) - 1, math.ceil(0.99 * len(ordered)) - 1))
+    return ordered[rank]
+
+
+class OperationalEnvelopeError(RuntimeError):
+    """Erro interno fail-closed disparado ao violar o envelope operacional do copiloto N1."""
+
+    def __init__(self, message: str, *, failure_reason: str, stage: str) -> None:
+        super().__init__(message)
+        self.failure_reason = failure_reason
+        self.stage = stage
+
+
+@dataclass(frozen=True)
+class OperationalEnvelopeConfig:
+    """Contrato imutável do envelope operacional AGI-N1 (`p99 <= 100 ms` e `REJECTED_INDETERMINATE`)."""
+
+    max_p99_ms: float = DEFAULT_MAX_P99_MS
+    receipt_poll_interval_ms: float = DEFAULT_RECEIPT_POLL_INTERVAL_MS
+    fallback_decision_code: str = REASON_REJECTED_INDETERMINATE
+    fallback_decision_label: str = OPERATIONAL_ENVELOPE_FALLBACK_STATE
+    enforce_per_request_budget: bool = True
+    window_size: int = 100
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.max_p99_ms, int | float)
+            or isinstance(self.max_p99_ms, bool)
+            or not math.isfinite(float(self.max_p99_ms))
+            or float(self.max_p99_ms) <= 0.0
+        ):
+            raise ValueError(
+                f"FAIL_CLOSED: max_p99_ms deve ser finito e positivo, obtido {self.max_p99_ms!r}"
+            )
+        if float(self.max_p99_ms) > DEFAULT_MAX_P99_MS:
+            raise ValueError(
+                f"FAIL_CLOSED: relaxamento post-hoc proibido: max_p99_ms ({self.max_p99_ms} ms) "
+                f"excede o teto operacional canônico de {DEFAULT_MAX_P99_MS} ms"
+            )
+        if (
+            not isinstance(self.receipt_poll_interval_ms, int | float)
+            or isinstance(self.receipt_poll_interval_ms, bool)
+            or not math.isfinite(float(self.receipt_poll_interval_ms))
+            or float(self.receipt_poll_interval_ms) <= 0.0
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: receipt_poll_interval_ms deve ser finito e positivo, "
+                f"obtido {self.receipt_poll_interval_ms!r}"
+            )
+        if self.fallback_decision_code != REASON_REJECTED_INDETERMINATE:
+            raise ValueError(
+                "FAIL_CLOSED: fallback_decision_code do envelope operacional deve ser "
+                "REASON_REJECTED_INDETERMINATE"
+            )
+        if self.fallback_decision_label != OPERATIONAL_ENVELOPE_FALLBACK_STATE:
+            raise ValueError(
+                "FAIL_CLOSED: fallback_decision_label do envelope operacional deve ser "
+                f"{OPERATIONAL_ENVELOPE_FALLBACK_STATE!r}"
+            )
+        if (
+            not isinstance(self.window_size, int)
+            or isinstance(self.window_size, bool)
+            or self.window_size <= 0
+        ):
+            raise ValueError(
+                f"FAIL_CLOSED: window_size deve ser inteiro positivo, obtido {self.window_size!r}"
+            )
+
+    @property
+    def max_budget_secs(self) -> float:
+        """Retorna o orçamento máximo de latência em segundos derivado de `max_p99_ms`."""
+        return float(self.max_p99_ms) / 1000.0
+
+    @property
+    def receipt_poll_interval_secs(self) -> float:
+        """Retorna o intervalo de sondagem de recibo em segundos."""
+        return float(self.receipt_poll_interval_ms) / 1000.0
+
+
+@dataclass(frozen=True)
+class OperationalEnvelopeResult:
+    """Resultado determinístico da avaliação do envelope operacional por proposta."""
+
+    within_envelope: bool
+    elapsed_ms: float
+    max_p99_ms: float
+    p99_ms: float
+    sample_count: int
+    decision_code: str
+    decision_label: str
+    failure_reason: str | None = None
+    stage: str | None = None
+    fallback_triggered: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.within_envelope:
+            if not self.fallback_triggered:
+                raise ValueError(
+                    "FAIL_CLOSED: resultado fora do envelope operacional exige fallback_triggered=True"
+                )
+            if self.decision_code != REASON_REJECTED_INDETERMINATE:
+                raise ValueError(
+                    "FAIL_CLOSED: resultado fora do envelope operacional exige "
+                    "decision_code=REASON_REJECTED_INDETERMINATE"
+                )
+            if self.decision_label != OPERATIONAL_ENVELOPE_FALLBACK_STATE:
+                raise ValueError(
+                    "FAIL_CLOSED: resultado fora do envelope operacional exige "
+                    f"decision_label={OPERATIONAL_ENVELOPE_FALLBACK_STATE!r}"
+                )
+            if not self.failure_reason or not self.failure_reason.strip():
+                raise ValueError(
+                    "FAIL_CLOSED: resultado fora do envelope operacional exige failure_reason explícito"
+                )
+
+
+@runtime_checkable
+class ProposalVerifierPort(Protocol):
+    """Porta fail-closed para verificação independente do recibo dentro do envelope operacional."""
+
+    def verify_receipt(
+        self,
+        receipt: OnChainReceipt,
+        *,
+        timeout_secs: float | None = None,
+    ) -> bool:
+        """Valida o recibo on-chain dentro do orçamento restante; falhas acionam `REJECTED_INDETERMINATE`."""
+        ...
+
+
+@runtime_checkable
+class OperationalEnvelopePort(Protocol):
+    """Interface de aplicação e medição contínua do envelope operacional (`p99 <= 100 ms`)."""
+
+    @property
+    def config(self) -> OperationalEnvelopeConfig: ...
+
+    @property
+    def p99_ms(self) -> float: ...
+
+    @property
+    def last_result(self) -> OperationalEnvelopeResult | None: ...
+
+    def remaining_budget_secs(
+        self,
+        started_at: float,
+        *,
+        stage: str,
+        cap_secs: float | None = None,
+    ) -> float: ...
+
+    def record_outcome(
+        self,
+        elapsed_ms: float,
+        *,
+        stage: str,
+        decision_code: str,
+        decision_label: str,
+        failure_reason: str | None = None,
+    ) -> OperationalEnvelopeResult: ...
 
 
 @runtime_checkable
