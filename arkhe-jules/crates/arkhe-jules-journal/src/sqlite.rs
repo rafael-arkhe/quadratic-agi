@@ -269,6 +269,13 @@ pub const REDACTED_TTL_EXPIRED_MARKER: &[u8] = b"[REDACTED_TTL_EXPIRED]";
 pub trait OperationPayloadRetention {
     /// Substitui `request_payload` e `response_payload` de operações expiradas
     /// (`updated_at <= now_unix - retention_secs`) por [`REDACTED_TTL_EXPIRED_MARKER`].
+    ///
+    /// # Invariante Fail-Closed
+    /// Apenas operações em estados terminais (`Status::Completed | Status::Failed`) são elegíveis
+    /// à redação por TTL. Operações em estados não terminais (`Status::Admitted`, `Status::Leased`,
+    /// `Status::InFlight`, `Status::AwaitingReview` e `Status::ManualReconciliationRequired`)
+    /// devem preservar intactos seus `request_payload` e `response_payload` para garantir a
+    /// promoção de revisão (`handle_promote`) e a reconciliação ativa (`reconcile_row`).
     fn purge_expired_operation_payloads(
         &self,
         retention_secs: i64,
@@ -3464,6 +3471,12 @@ impl SqliteJournal {
     /// Substitui `request_payload` e `response_payload` expirados na tabela `operations`
     /// pelo marcador determinístico [`REDACTED_TTL_EXPIRED_MARKER`], preservando metadados,
     /// hashes de auditoria e a trilha append-only (`journal_events` e `evidence_records`).
+    ///
+    /// # Invariante Fail-Closed
+    /// Apenas operações em estados terminais (`Status::Completed | Status::Failed`) são elegíveis
+    /// à redação por TTL; operações em estados não terminais (`Status::Admitted`, `Status::Leased`,
+    /// `Status::InFlight`, `Status::AwaitingReview` e `Status::ManualReconciliationRequired`)
+    /// permanecem intactas.
     pub fn purge_expired_operation_payloads(
         &self,
         retention_secs: i64,
@@ -3489,11 +3502,17 @@ impl SqliteJournal {
                         ELSE response_payload \
                     END \
               WHERE updated_at <= ?2 \
+                AND status IN (?3, ?4) \
                 AND ( \
                     (request_payload IS NOT NULL AND request_payload != ?1) \
                     OR (response_payload IS NOT NULL AND response_payload != ?1) \
                 )",
-            params![REDACTED_TTL_EXPIRED_MARKER, cutoff],
+            params![
+                REDACTED_TTL_EXPIRED_MARKER,
+                cutoff,
+                status_to_str(Status::Completed),
+                status_to_str(Status::Failed),
+            ],
         )?;
         tx.commit()?;
         Ok(changed)
@@ -5630,6 +5649,314 @@ mod tests {
         assert!(journal
             .execute_test_sql("DELETE FROM evidence_records;")
             .is_err());
+
+        drop(journal);
+        let _ = fs::remove_file(&sqlite_path);
+        let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", sqlite_path.display()));
+    }
+
+    #[test]
+    fn test_purge_expired_operation_payloads_skips_non_terminal_statuses() {
+        let sqlite_path = temp_path("purge-skips-non-terminal.db");
+        let _ = fs::remove_file(&sqlite_path);
+        let journal = SqliteJournal::open(&sqlite_path).unwrap();
+
+        let policy = ContentHash::hash(b"policy-non-terminal-ttl");
+        let clearance = ContentHash::hash(b"clearance-non-terminal-ttl");
+        let evidence_digest = ContentHash::hash(b"evidence-non-terminal-ttl");
+        let expiry = now_unix_secs() + 300;
+
+        let op_admitted = ContentHash::hash(b"op-ttl-admitted");
+        let op_leased = ContentHash::hash(b"op-ttl-leased");
+        let op_inflight = ContentHash::hash(b"op-ttl-inflight");
+        let op_awaiting = ContentHash::hash(b"op-ttl-awaiting");
+        let op_manual = ContentHash::hash(b"op-ttl-manual");
+        let op_completed = ContentHash::hash(b"op-ttl-completed");
+        let op_failed = ContentHash::hash(b"op-ttl-failed");
+
+        let req_admitted = b"{\"state\":\"admitted\"}".to_vec();
+        let req_leased = b"{\"state\":\"leased\"}".to_vec();
+        let req_inflight = b"{\"state\":\"inflight\"}".to_vec();
+        let req_awaiting = b"{\"state\":\"awaiting\"}".to_vec();
+        let resp_awaiting = b"{\"review\":\"pending\"}".to_vec();
+        let req_manual = b"{\"state\":\"manual\"}".to_vec();
+        let req_completed = b"{\"state\":\"completed\"}".to_vec();
+        let resp_completed = b"{\"result\":\"done\"}".to_vec();
+        let req_failed = b"{\"state\":\"failed\"}".to_vec();
+
+        // 1. Admitted
+        journal
+            .admit_operation_with_payload(
+                op_admitted,
+                ContentHash::hash(b"params-admitted"),
+                req_admitted.clone(),
+                expiry,
+                None,
+                None,
+            )
+            .unwrap();
+
+        // 2. Leased
+        let lease_leased = LeaseToken::from_persisted("lease-ttl-leased").unwrap();
+        let params_leased = ContentHash::hash(b"params-leased");
+        journal
+            .admit_operation_with_payload(
+                op_leased,
+                params_leased,
+                req_leased.clone(),
+                expiry,
+                None,
+                None,
+            )
+            .unwrap();
+        journal
+            .acquire_lease(
+                op_leased,
+                params_leased,
+                &lease_leased,
+                policy,
+                clearance,
+                evidence_digest,
+                expiry,
+            )
+            .unwrap();
+
+        // 3. InFlight
+        let lease_inflight = LeaseToken::from_persisted("lease-ttl-inflight").unwrap();
+        let params_inflight = ContentHash::hash(b"params-inflight");
+        let promo_inflight =
+            SessionPromotionProof::for_test(op_inflight, lease_inflight.clone(), policy, clearance);
+        journal
+            .admit_operation_with_payload(
+                op_inflight,
+                params_inflight,
+                req_inflight.clone(),
+                expiry,
+                None,
+                None,
+            )
+            .unwrap();
+        journal
+            .acquire_lease(
+                op_inflight,
+                params_inflight,
+                &lease_inflight,
+                policy,
+                clearance,
+                evidence_digest,
+                expiry,
+            )
+            .unwrap();
+        journal
+            .record_session(op_inflight, &promo_inflight, "sessions/ttl-inflight", None)
+            .unwrap();
+
+        // 4. AwaitingReview
+        let lease_awaiting = LeaseToken::from_persisted("lease-ttl-awaiting").unwrap();
+        let params_awaiting = ContentHash::hash(b"params-awaiting");
+        let promo_awaiting =
+            SessionPromotionProof::for_test(op_awaiting, lease_awaiting.clone(), policy, clearance);
+        let commit_awaiting = ReconciliationCommitProof::for_test(
+            op_awaiting,
+            lease_awaiting.clone(),
+            policy,
+            clearance,
+        );
+        journal
+            .admit_operation_with_payload(
+                op_awaiting,
+                params_awaiting,
+                req_awaiting.clone(),
+                expiry,
+                None,
+                None,
+            )
+            .unwrap();
+        journal
+            .acquire_lease(
+                op_awaiting,
+                params_awaiting,
+                &lease_awaiting,
+                policy,
+                clearance,
+                evidence_digest,
+                expiry,
+            )
+            .unwrap();
+        journal
+            .record_session(op_awaiting, &promo_awaiting, "sessions/ttl-awaiting", None)
+            .unwrap();
+        journal
+            .mark_awaiting_review(op_awaiting, &commit_awaiting, 0, resp_awaiting.clone())
+            .unwrap();
+
+        // 5. ManualReconciliationRequired
+        let lease_manual = LeaseToken::from_persisted("lease-ttl-manual").unwrap();
+        let params_manual = ContentHash::hash(b"params-manual");
+        let promo_manual =
+            SessionPromotionProof::for_test(op_manual, lease_manual.clone(), policy, clearance);
+        let commit_manual =
+            ReconciliationCommitProof::for_test(op_manual, lease_manual.clone(), policy, clearance);
+        journal
+            .admit_operation_with_payload(
+                op_manual,
+                params_manual,
+                req_manual.clone(),
+                expiry,
+                None,
+                None,
+            )
+            .unwrap();
+        journal
+            .acquire_lease(
+                op_manual,
+                params_manual,
+                &lease_manual,
+                policy,
+                clearance,
+                evidence_digest,
+                expiry,
+            )
+            .unwrap();
+        journal
+            .record_session(op_manual, &promo_manual, "sessions/ttl-manual", None)
+            .unwrap();
+        journal
+            .mark_manual_reconciliation(op_manual, &commit_manual, 0)
+            .unwrap();
+
+        // 6. Completed (terminal)
+        let lease_completed = LeaseToken::from_persisted("lease-ttl-completed").unwrap();
+        let params_completed = ContentHash::hash(b"params-completed");
+        let promo_completed = SessionPromotionProof::for_test(
+            op_completed,
+            lease_completed.clone(),
+            policy,
+            clearance,
+        );
+        let commit_completed = ReconciliationCommitProof::for_test(
+            op_completed,
+            lease_completed.clone(),
+            policy,
+            clearance,
+        );
+        journal
+            .admit_operation_with_payload(
+                op_completed,
+                params_completed,
+                req_completed,
+                expiry,
+                None,
+                None,
+            )
+            .unwrap();
+        journal
+            .acquire_lease(
+                op_completed,
+                params_completed,
+                &lease_completed,
+                policy,
+                clearance,
+                evidence_digest,
+                expiry,
+            )
+            .unwrap();
+        journal
+            .record_session(
+                op_completed,
+                &promo_completed,
+                "sessions/ttl-completed",
+                None,
+            )
+            .unwrap();
+        journal
+            .mark_completed(op_completed, &commit_completed, 0, resp_completed)
+            .unwrap();
+
+        // 7. Failed (terminal)
+        let lease_failed = LeaseToken::from_persisted("lease-ttl-failed").unwrap();
+        let params_failed = ContentHash::hash(b"params-failed");
+        let promo_failed =
+            SessionPromotionProof::for_test(op_failed, lease_failed.clone(), policy, clearance);
+        let commit_failed =
+            ReconciliationCommitProof::for_test(op_failed, lease_failed.clone(), policy, clearance);
+        journal
+            .admit_operation_with_payload(op_failed, params_failed, req_failed, expiry, None, None)
+            .unwrap();
+        journal
+            .acquire_lease(
+                op_failed,
+                params_failed,
+                &lease_failed,
+                policy,
+                clearance,
+                evidence_digest,
+                expiry,
+            )
+            .unwrap();
+        journal
+            .record_session(op_failed, &promo_failed, "sessions/ttl-failed", None)
+            .unwrap();
+        journal.mark_failed(op_failed, &commit_failed, 0).unwrap();
+
+        // Expire all 7 operations.
+        journal
+            .execute_test_sql("UPDATE operations SET updated_at = 1000;")
+            .unwrap();
+
+        // Only the 2 terminal operations (Completed and Failed) may be redacted.
+        let redacted = journal.purge_expired_operation_payloads(0, 10_000).unwrap();
+        assert_eq!(redacted, 2);
+
+        // Idempotent second invocation returns 0.
+        assert_eq!(
+            journal.purge_expired_operation_payloads(0, 10_000).unwrap(),
+            0
+        );
+
+        // Terminal statuses are redacted.
+        assert_eq!(
+            journal
+                .get_request_payload(&op_completed)
+                .unwrap()
+                .as_deref(),
+            Some(REDACTED_TTL_EXPIRED_MARKER)
+        );
+        assert_eq!(
+            journal.get_response(&op_completed).unwrap().as_deref(),
+            Some(REDACTED_TTL_EXPIRED_MARKER)
+        );
+        assert_eq!(
+            journal.get_request_payload(&op_failed).unwrap().as_deref(),
+            Some(REDACTED_TTL_EXPIRED_MARKER)
+        );
+
+        // All 5 non-terminal statuses preserve their payloads intact.
+        assert_eq!(
+            journal.get_request_payload(&op_admitted).unwrap(),
+            Some(req_admitted)
+        );
+        assert_eq!(
+            journal.get_request_payload(&op_leased).unwrap(),
+            Some(req_leased)
+        );
+        assert_eq!(
+            journal.get_request_payload(&op_inflight).unwrap(),
+            Some(req_inflight)
+        );
+        assert_eq!(
+            journal.get_request_payload(&op_awaiting).unwrap(),
+            Some(req_awaiting)
+        );
+        assert_eq!(
+            journal.get_response(&op_awaiting).unwrap(),
+            Some(resp_awaiting)
+        );
+        assert_eq!(
+            journal.get_request_payload(&op_manual).unwrap(),
+            Some(req_manual)
+        );
 
         drop(journal);
         let _ = fs::remove_file(&sqlite_path);
