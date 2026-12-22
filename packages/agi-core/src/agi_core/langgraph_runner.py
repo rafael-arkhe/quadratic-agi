@@ -17,6 +17,8 @@ from contextlib import ExitStack
 from typing import Any, TypedDict
 
 from agi_core.langgraph_contract import (
+    BROWSER_DOM_CAPABILITY,
+    BROWSER_DOM_TOOL_NAME,
     DEFAULT_MAX_AUDIO_BYTES,
     DEFAULT_MAX_AUDIO_DURATION_MS,
     LANGGRAPH_CONTRACT_SCHEMA_VERSION,
@@ -754,6 +756,7 @@ class LangGraphRunner:
         voice_turn_adapter: VoiceTurnAdapter | None = None,
         tool_capability_policy: ToolCapabilityPolicy | None = None,
         tool_executor: Callable[[str, Mapping[str, Any]], Mapping[str, Any]] | None = None,
+        browser_dom_tool: Any | None = None,
         setup_postgres: bool = True,
     ) -> None:
         if isinstance(checkpointer_kind, str) and not isinstance(
@@ -796,6 +799,13 @@ class LangGraphRunner:
             )
         self._tool_capability_policy = tool_capability_policy
         self._tool_executor = tool_executor
+        if browser_dom_tool is not None and not callable(
+            getattr(browser_dom_tool, "execute", None)
+        ):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: browser_dom_tool deve implementar método chamável execute()."
+            )
+        self._browser_dom_tool = browser_dom_tool
 
         if checkpointer is not None:
             self._checkpointer = checkpointer
@@ -914,17 +924,43 @@ class LangGraphRunner:
                     f"FAIL_CLOSED: entrada inválida em tool_calls[{idx}]: esperado Mapping ou str."
                 )
 
+            effective_requested_caps = list(requested_caps)
+            if (
+                tool_name == BROWSER_DOM_TOOL_NAME
+                and BROWSER_DOM_CAPABILITY not in effective_requested_caps
+            ):
+                effective_requested_caps.append(BROWSER_DOM_CAPABILITY)
+
             authorized_caps = self._tool_capability_policy.authorize_tool_call(
                 tool_name,
-                requested_capabilities=requested_caps,
+                requested_capabilities=effective_requested_caps,
             )
+            if tool_name == BROWSER_DOM_TOOL_NAME and BROWSER_DOM_CAPABILITY not in authorized_caps:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: ferramenta {BROWSER_DOM_TOOL_NAME!r} exige capability "
+                    f"{BROWSER_DOM_CAPABILITY!r}."
+                )
             authorized_records.append(
                 {
                     "capabilities": list(authorized_caps),
                     "tool": tool_name,
                 }
             )
-            if self._tool_executor is not None:
+            if tool_name == BROWSER_DOM_TOOL_NAME and self._browser_dom_tool is not None:
+                raw_result = self._browser_dom_tool.execute(tool_args)
+                if not isinstance(raw_result, Mapping):
+                    raise LangGraphContractError(
+                        f"FAIL_CLOSED: browser_dom_tool para {tool_name!r} deve retornar Mapping serializável."
+                    )
+                canonical_result = dict(raw_result)
+                canonical_json_dumps(canonical_result)
+                executed_results.append(
+                    {
+                        "result": canonical_result,
+                        "tool": tool_name,
+                    }
+                )
+            elif self._tool_executor is not None:
                 raw_result = self._tool_executor(tool_name, tool_args)
                 if not isinstance(raw_result, Mapping):
                     raise LangGraphContractError(
@@ -943,7 +979,7 @@ class LangGraphRunner:
         output_payload["authorized_tool_policy_digest"] = (
             self._tool_capability_policy.policy_digest_sha256()
         )
-        if self._tool_executor is not None:
+        if executed_results or self._tool_executor is not None:
             output_payload["tool_results"] = executed_results
 
     def _node_orchestrate_step(self, state: _ArkheGraphState) -> dict[str, Any]:

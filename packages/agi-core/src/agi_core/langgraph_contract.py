@@ -22,12 +22,15 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 LANGGRAPH_CONTRACT_SCHEMA_VERSION: str = "arkhe.langgraph-contract.v1"
 LANGGRAPH_STATE_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:STATE:v1\x00"
 MULTIMODAL_ATTACHMENT_DIGEST_DOMAIN: bytes = b"ARKHE:MULTIMODAL:ATTACHMENT:v1\x00"
 GRAPH_INPUT_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:INPUT:v1\x00"
 TOOL_CAPABILITY_POLICY_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:TOOL_POLICY:v1\x00"
+BROWSER_DOM_TOOL_NAME: str = "browser_dom"
+BROWSER_DOM_CAPABILITY: str = "browser:dom_interact"
 SANDBOX_RECEIPT_DIGEST_DOMAIN: bytes = b"ARKHE:SANDBOX:EXEC_RECEIPT:v1\x00"
 SANDBOX_EXEC_SPEC_SCHEMA: str = "arkhe-sandbox-exec-spec/v1"
 SANDBOX_EXEC_RECEIPT_SCHEMA: str = "arkhe-sandbox-exec-receipt/v1"
@@ -902,6 +905,186 @@ def _validate_positive_int(value: Any, field_name: str) -> int:
             f"FAIL_CLOSED: campo {field_name} deve ser inteiro positivo (> 0)."
         )
     return value
+
+
+class BrowserActionKind(StrEnum):
+    """Ações interativas suportadas pelo contrato `BrowserDomTool`."""
+
+    NAVIGATE = "navigate"
+    CLICK = "click"
+    FILL = "fill"
+    EXTRACT_DOM = "extract_dom"
+
+
+@dataclass(frozen=True)
+class BrowserAction:
+    """Ação tipada e imutável para interação DOM fail-closed."""
+
+    action: BrowserActionKind
+    url: str | None = None
+    selector: str | None = None
+    value: str | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.action, str) and not isinstance(self.action, BrowserActionKind):
+            try:
+                parsed = BrowserActionKind(self.action.strip().lower())
+            except ValueError as exc:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: ação de browser não suportada: {self.action!r}"
+                ) from exc
+            object.__setattr__(self, "action", parsed)
+        elif not isinstance(self.action, BrowserActionKind):
+            raise LangGraphContractError(f"FAIL_CLOSED: ação de browser inválida: {self.action!r}")
+
+        if self.action == BrowserActionKind.NAVIGATE:
+            object.__setattr__(self, "url", _validate_non_empty_str(self.url, "url"))
+        elif self.action == BrowserActionKind.CLICK:
+            object.__setattr__(self, "selector", _validate_non_empty_str(self.selector, "selector"))
+        elif self.action == BrowserActionKind.FILL:
+            object.__setattr__(self, "selector", _validate_non_empty_str(self.selector, "selector"))
+            if not isinstance(self.value, str):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: campo value da ação fill deve ser string."
+                )
+        elif self.action == BrowserActionKind.EXTRACT_DOM and self.selector is not None:
+            object.__setattr__(self, "selector", _validate_non_empty_str(self.selector, "selector"))
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> BrowserAction:
+        """Constrói `BrowserAction` a partir de um dicionário de argumentos."""
+        if not isinstance(raw, Mapping):
+            raise LangGraphContractError("FAIL_CLOSED: ação de browser deve ser um Mapping.")
+        return cls(
+            action=raw.get("action"),  # type: ignore[arg-type]
+            url=raw.get("url"),
+            selector=raw.get("selector"),
+            value=raw.get("value"),
+        )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível da ação de browser."""
+        return {
+            "action": self.action.value,
+            "selector": self.selector,
+            "url": self.url,
+            "value": self.value,
+        }
+
+
+@dataclass(frozen=True)
+class DomainAllowlistPolicy:
+    """Política fail-closed de allowlist de domínios e orçamento do `BrowserDomTool`."""
+
+    allowed_hosts: tuple[str, ...]
+    max_steps: int = 16
+    max_dom_bytes: int = 64 * 1024
+    timeout_ms: int = 10_000
+
+    def __post_init__(self) -> None:
+        raw_hosts = self.allowed_hosts
+        if isinstance(raw_hosts, (str, bytes)) or not isinstance(raw_hosts, Iterable):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: allowed_hosts deve ser coleção iterável de strings."
+            )
+        normalized: list[str] = []
+        for entry in raw_hosts:
+            host = _validate_non_empty_str(entry, "allowed_hosts").lower()
+            if (
+                "*" in host
+                or "/" in host
+                or "\\" in host
+                or "@" in host
+                or "://" in host
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in host)
+            ):
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: host inválido ou wildcard proibido em allowed_hosts: {entry!r}."
+                )
+            normalized.append(host)
+        unique_hosts = tuple(sorted(set(normalized)))
+        if not unique_hosts:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: allowed_hosts não pode ser vazio em DomainAllowlistPolicy."
+            )
+        object.__setattr__(self, "allowed_hosts", unique_hosts)
+        object.__setattr__(self, "max_steps", _validate_positive_int(self.max_steps, "max_steps"))
+        object.__setattr__(
+            self, "max_dom_bytes", _validate_positive_int(self.max_dom_bytes, "max_dom_bytes")
+        )
+        object.__setattr__(
+            self, "timeout_ms", _validate_positive_int(self.timeout_ms, "timeout_ms")
+        )
+
+    def validate_url(self, raw_url: str) -> str:
+        """Valida URL contra anti-SSRF/traversal e allowlist estrita de domínios."""
+        cleaned = _validate_non_empty_str(raw_url, "url")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: URL contém caracteres de controle proibidos."
+            )
+        if "\\" in cleaned or "@" in cleaned:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: URL contém caractere proibido ('\\' ou '@'): {cleaned!r}."
+            )
+        lower = cleaned.lower()
+        if (
+            ".." in cleaned
+            or "%2e%2e" in lower
+            or "%2e." in lower
+            or ".%2e" in lower
+            or "%5c" in lower
+        ):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: URL contém sequência de path traversal proibida: {cleaned!r}."
+            )
+        parsed = urlsplit(cleaned)
+        if parsed.scheme not in ("http", "https"):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: esquema de URL não permitido (somente http/https): {cleaned!r}."
+            )
+        if parsed.username is not None or parsed.password is not None:
+            raise LangGraphContractError(f"FAIL_CLOSED: userinfo proibido na URL: {cleaned!r}.")
+        host = (parsed.hostname or "").lower()
+        if not host:
+            raise LangGraphContractError(f"FAIL_CLOSED: URL sem host válido: {cleaned!r}.")
+        if host not in self.allowed_hosts:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: domínio {host!r} fora da allowlist permitida ({', '.join(self.allowed_hosts)})."
+            )
+        return cleaned
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível da política de domínios."""
+        return {
+            "allowed_hosts": list(self.allowed_hosts),
+            "max_dom_bytes": self.max_dom_bytes,
+            "max_steps": self.max_steps,
+            "timeout_ms": self.timeout_ms,
+        }
+
+
+@dataclass(frozen=True)
+class BrowserObservation:
+    """Observação sanitizada e selada por `SHA-256` emitida pelo `BrowserDomTool`."""
+
+    url: str
+    dom_sha256: str
+    redacted_text: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "url", _validate_non_empty_str(self.url, "url"))
+        object.__setattr__(self, "dom_sha256", _validate_sha256_hex(self.dom_sha256, "dom_sha256"))
+        if not isinstance(self.redacted_text, str):
+            raise LangGraphContractError("FAIL_CLOSED: campo redacted_text deve ser string.")
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível da observação DOM."""
+        return {
+            "dom_sha256": self.dom_sha256,
+            "redacted_text": self.redacted_text,
+            "url": self.url,
+        }
 
 
 class CancellationToken:
@@ -2406,6 +2589,8 @@ class ArkheGraphAdapter(Protocol):
 __all__ = [
     "ALLOWED_MEDIA_PROVENANCE_SOURCES",
     "ALLOWED_MIME_TYPES_BY_MODALITY",
+    "BROWSER_DOM_CAPABILITY",
+    "BROWSER_DOM_TOOL_NAME",
     "C2_DATA_PLANE",
     "CODE_INTERPRETER_PYTHON_CAPABILITY",
     "CODE_INTERPRETER_SQL_CAPABILITY",
@@ -2432,8 +2617,12 @@ __all__ = [
     "ArkheGraphAdapter",
     "ArkheGraphInput",
     "ArkheGraphResult",
+    "BrowserAction",
+    "BrowserActionKind",
+    "BrowserObservation",
     "CancellationToken",
     "CheckpointerKind",
+    "DomainAllowlistPolicy",
     "DualEpochHeader",
     "EscalationLevel",
     "GovernanceMandate",
