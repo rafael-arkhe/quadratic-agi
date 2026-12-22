@@ -9,8 +9,10 @@ Mantém operação estritamente fail-closed:
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
-from typing import Any, Protocol
+from enum import StrEnum
+from typing import Any, Protocol, runtime_checkable
 
 from agi_n1_stages.runtime_client import (
     HttpRuntimeClient,
@@ -20,10 +22,50 @@ from agi_n1_stages.runtime_client import (
 
 REASON_OK = "OK"
 REASON_REJECTED_INDETERMINATE = "REJECTED_INDETERMINATE"
+REASON_RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
+REASON_RECONCILED_ONCHAIN = "RECONCILED_ONCHAIN"
+REASON_INVALID_ANCHOR_REQUEST = "INVALID_ANCHOR_REQUEST"
+
+_BYTES32_HEX_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
+_ZERO_BYTES32 = "0x" + ("0" * 64)
 
 VALID_HUMAN_DECISION_TYPES: frozenset[str] = frozenset(
     {"APPROVE", "EDIT_AND_APPROVE", "ESCALATE", "REJECT"}
 )
+
+
+def _is_valid_nonzero_bytes32(value: str | None) -> bool:
+    """Valida se `value` é um digest hexadecimal `0x` + 64 dígitos diferente de zero."""
+    if not isinstance(value, str):
+        return False
+    return bool(_BYTES32_HEX_RE.match(value)) and value.lower() != _ZERO_BYTES32
+
+
+class AnchorState(StrEnum):
+    """Estados explícitos da máquina de estados de ancoragem episódica (`N1EpisodeAnchor`)."""
+
+    PENDING = "PENDING"
+    SUBMITTED = "SUBMITTED"
+    RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
+    CONFIRMED = "CONFIRMED"
+    FAILED = "FAILED"
+
+    @property
+    def is_terminal(self) -> bool:
+        return self in {AnchorState.CONFIRMED, AnchorState.FAILED}
+
+
+ALLOWED_ANCHOR_TRANSITIONS: dict[AnchorState, frozenset[AnchorState]] = {
+    AnchorState.PENDING: frozenset({AnchorState.SUBMITTED, AnchorState.FAILED}),
+    AnchorState.SUBMITTED: frozenset(
+        {AnchorState.CONFIRMED, AnchorState.RECONCILIATION_REQUIRED, AnchorState.FAILED}
+    ),
+    AnchorState.RECONCILIATION_REQUIRED: frozenset(
+        {AnchorState.CONFIRMED, AnchorState.SUBMITTED, AnchorState.FAILED}
+    ),
+    AnchorState.CONFIRMED: frozenset(),
+    AnchorState.FAILED: frozenset(),
+}
 
 
 @dataclass(frozen=True)
@@ -259,3 +301,132 @@ class HttpN1EpisodicReader:
                 reason_code=REASON_REJECTED_INDETERMINATE,
                 error=str(exc),
             )
+
+
+@dataclass(frozen=True)
+class EpisodeAnchorRequest:
+    """Solicitação de ancoragem episódica N1 para o contrato `N1EpisodeAnchor`."""
+
+    receipt_hash: str
+    proposal_hash: str
+    model_id: str
+    chat_seed: str
+    consent_scope: str
+    human_decision: HumanDecision
+
+    @property
+    def is_valid(self) -> bool:
+        return bool(
+            _is_valid_nonzero_bytes32(self.receipt_hash)
+            and _is_valid_nonzero_bytes32(self.proposal_hash)
+            and _is_valid_nonzero_bytes32(self.model_id)
+            and _is_valid_nonzero_bytes32(self.chat_seed)
+            and bool(self.consent_scope and self.consent_scope.strip())
+            and self.human_decision.is_valid
+            and self.human_decision.proposal_hash.lower() == self.proposal_hash.lower()
+        )
+
+
+@dataclass(frozen=True)
+class OnChainEpisodeReceipt:
+    """Recibo episódico retornado por `N1EpisodeAnchor` (ancoragem ou reconsulta idempotente)."""
+
+    receipt_hash: str
+    finalized: bool
+    sequence: int | None = None
+    mmr_root: str | None = None
+    proposal_hash: str | None = None
+    decision_type: str | None = None
+    evm_tx_hash: str | None = None
+    evm_block_number: int | None = None
+
+    @property
+    def is_verified_finalized(self) -> bool:
+        return bool(
+            self.finalized
+            and _is_valid_nonzero_bytes32(self.receipt_hash)
+            and _is_valid_nonzero_bytes32(self.mmr_root)
+            and _is_valid_nonzero_bytes32(self.proposal_hash)
+            and (self.sequence is None or self.sequence > 0)
+        )
+
+
+@dataclass(frozen=True)
+class AnchorTransition:
+    """Registro auditável de transição explícita da máquina de estados de ancoragem."""
+
+    from_state: AnchorState
+    to_state: AnchorState
+    reason_code: str
+    details: str = ""
+
+
+@dataclass(frozen=True)
+class EpisodeAnchorRecord:
+    """Estado consolidado de uma ancoragem episódica no reconciliador `N1EpisodeAnchor`."""
+
+    receipt_hash: str
+    proposal_hash: str
+    state: AnchorState
+    reason_code: str
+    attempts: int
+    reconciliation_checks: int
+    onchain_receipt: OnChainEpisodeReceipt | None = None
+    transitions: tuple[AnchorTransition, ...] = ()
+    error: str | None = None
+
+
+@runtime_checkable
+class N1EpisodeAnchorTransport(Protocol):
+    """Porta de transporte RPC para submissão e consulta idempotente em `N1EpisodeAnchor`."""
+
+    def submit_anchor_episode(self, request: EpisodeAnchorRequest) -> OnChainEpisodeReceipt: ...
+
+    def query_onchain_receipt(self, receipt_hash: str) -> OnChainEpisodeReceipt | None: ...
+
+
+@runtime_checkable
+class EpisodeAnchorReconciler(Protocol):
+    """Interface da máquina de estados de ancoragem episódica com reconciliação idempotente."""
+
+    def get_state(self, receipt_hash: str) -> AnchorState | None: ...
+
+    def get_record(self, receipt_hash: str) -> EpisodeAnchorRecord | None: ...
+
+    def anchor_episode(self, request: EpisodeAnchorRequest) -> EpisodeAnchorRecord: ...
+
+    def reconcile(
+        self,
+        receipt_hash: str,
+        *,
+        resubmit_if_absent: bool = False,
+    ) -> EpisodeAnchorRecord: ...
+
+
+class N1EpisodeAnchorReconciler:
+    """Implementação da máquina de estados explícita para ancoragem em `N1EpisodeAnchor`.
+
+    Substitui retries cegos por transição explícita para `AnchorState.RECONCILIATION_REQUIRED`
+    em timeouts de RPC e reconsulta idempotente on-chain antes de qualquer reenvio.
+    """
+
+    def __init__(self, transport: N1EpisodeAnchorTransport) -> None:
+        self._transport = transport
+
+    def get_state(self, receipt_hash: str) -> AnchorState | None:
+        raise NotImplementedError("Reconciliação idempotente ainda não implementada.")
+
+    def get_record(self, receipt_hash: str) -> EpisodeAnchorRecord | None:
+        raise NotImplementedError("Reconciliação idempotente ainda não implementada.")
+
+    def anchor_episode(self, request: EpisodeAnchorRequest) -> EpisodeAnchorRecord:
+        raise NotImplementedError("Reconciliação idempotente ainda não implementada.")
+
+    def reconcile(
+        self,
+        receipt_hash: str,
+        *,
+        resubmit_if_absent: bool = False,
+    ) -> EpisodeAnchorRecord:
+        raise NotImplementedError("Reconciliação idempotente ainda não implementada.")
+
