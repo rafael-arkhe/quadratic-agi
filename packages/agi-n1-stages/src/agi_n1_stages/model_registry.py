@@ -341,12 +341,77 @@ class RefutationClearance:
     triggered_count: int
 
 
+def _coerce_refutation_clearance(
+    clearance: RefutationClearance | Mapping[str, Any] | None,
+) -> RefutationClearance:
+    if isinstance(clearance, RefutationClearance):
+        return clearance
+    if isinstance(clearance, Mapping):
+        raw_digest = clearance.get("prereg_digest", "")
+        raw_criteria = clearance.get("evaluated_criteria", ())
+        raw_triggered = clearance.get("triggered_count")
+        return RefutationClearance(
+            prereg_digest=raw_digest if isinstance(raw_digest, str) else "",
+            evaluated_criteria=raw_criteria,  # type: ignore[arg-type]
+            triggered_count=raw_triggered,  # type: ignore[arg-type]
+        )
+    raise RefutationClearanceRejectedError(
+        "Promoção bloqueada em modo fail-closed: RefutationClearance obrigatório.",
+        reason="missing_refutation_clearance",
+    )
+
+
 def verify_refutation_clearance(
     clearance: RefutationClearance | Mapping[str, Any] | None,
 ) -> RefutationClearance:
     """Valida em modo fail-closed o contrato `RefutationClearance` antes da promoção."""
-    raise NotImplementedError(
-        "Validação fail-closed de RefutationClearance ainda não implementada."
+    coerced = _coerce_refutation_clearance(clearance)
+    reasons: list[str] = []
+
+    raw_digest = coerced.prereg_digest
+    if raw_digest is None or (isinstance(raw_digest, str) and not raw_digest.strip()):
+        normalized_digest = None
+        reasons.append("missing_prereg_digest")
+    else:
+        normalized_digest = _normalize_sha256_hex(raw_digest)
+        if normalized_digest is None:
+            reasons.append("invalid_prereg_digest")
+
+    raw_criteria = coerced.evaluated_criteria
+    normalized_criteria: list[str] = []
+    if raw_criteria is None:
+        reasons.append("missing_evaluated_criteria")
+    elif isinstance(raw_criteria, (str, bytes, bytearray)) or not isinstance(
+        raw_criteria, (tuple, list, set, frozenset)
+    ):
+        reasons.append("invalid_evaluated_criteria")
+    elif len(raw_criteria) == 0:
+        reasons.append("missing_evaluated_criteria")
+    else:
+        for item in raw_criteria:
+            if not isinstance(item, str) or not item.strip():
+                reasons.append("invalid_evaluated_criteria")
+                continue
+            normalized_criteria.append(item.strip())
+
+    triggered = coerced.triggered_count
+    if isinstance(triggered, bool) or not isinstance(triggered, int) or triggered < 0:
+        reasons.append("invalid_triggered_count")
+    elif triggered != 0:
+        reasons.append("refutation_criteria_triggered")
+
+    if reasons:
+        dedup = tuple(dict.fromkeys(reasons))
+        raise RefutationClearanceRejectedError(
+            "RefutationClearance rejeitado em modo fail-closed: " + ", ".join(dedup),
+            reason=dedup[0],
+            reasons=dedup,
+        )
+
+    return RefutationClearance(
+        prereg_digest=normalized_digest or "",
+        evaluated_criteria=tuple(dict.fromkeys(normalized_criteria)),
+        triggered_count=0,
     )
 
 
@@ -624,6 +689,7 @@ class ModelVersionRegistryClient:
                     promoted=prev_rec.promoted,
                     pinned=False,
                     weights_sha256=prev_rec.weights_sha256,
+                    refutation_prereg_digest=prev_rec.refutation_prereg_digest,
                 )
 
         updated = ModelVersionRecord(
@@ -634,6 +700,7 @@ class ModelVersionRegistryClient:
             promoted=existing.promoted,
             pinned=True,
             weights_sha256=existing.weights_sha256,
+            refutation_prereg_digest=existing.refutation_prereg_digest,
         )
         self._records[key] = updated
         self._pinned[model_name] = model_version
@@ -669,6 +736,7 @@ class ModelVersionRegistryClient:
             promoted=existing.promoted,
             pinned=existing.pinned,
             weights_sha256=normalized,
+            refutation_prereg_digest=existing.refutation_prereg_digest,
         )
         self._records[key] = updated
         return updated
@@ -697,6 +765,7 @@ class ModelVersionRegistryClient:
                     promoted=prev_rec.promoted,
                     pinned=False,
                     weights_sha256=prev_rec.weights_sha256,
+                    refutation_prereg_digest=prev_rec.refutation_prereg_digest,
                 )
 
     def promote(
@@ -747,6 +816,7 @@ class ModelVersionRegistryClient:
             promotion_bundle,
             expected_weights_sha256=expected_weights,
         )
+        verified_clearance = verify_refutation_clearance(refutation_clearance)
 
         if bound_hash is None:
             self._weights_hashes[existing.model_id] = expected_weights
@@ -759,6 +829,7 @@ class ModelVersionRegistryClient:
             promoted=True,
             pinned=existing.pinned,
             weights_sha256=expected_weights,
+            refutation_prereg_digest=verified_clearance.prereg_digest,
         )
         self._records[key] = updated
         self._active[model_name] = model_version
