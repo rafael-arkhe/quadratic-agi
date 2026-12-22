@@ -831,7 +831,7 @@ def build_minimal_png_bytes(
     *,
     width: int = 1,
     height: int = 1,
-    ocr_text: str | None = "ARKHE_TELEMETRY_FRAME_1X1",
+    ocr_text: str | None = None,
 ) -> bytes:
     """Gera bytes determinísticos de uma imagem PNG válida para fixtures offline de CI."""
     return build_deterministic_png_bytes(width=width, height=height, ocr_text=ocr_text)
