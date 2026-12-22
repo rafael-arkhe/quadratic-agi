@@ -11,6 +11,8 @@ from typing import Any
 from agi_n1_stages.episodic import HumanDecision, InMemoryN1EpisodicReader, N1Episode
 from agi_n1_stages.model_registry import (
     APPROVED_F6_ASSURANCE_VERDICT,
+    AiArtifactPin,
+    AibomDocument,
     ModelVersionRegistryClient,
     PretrainingPromotionBundle,
     RefutationClearance,
@@ -150,6 +152,20 @@ def _build_stage2_environment(
                 "safety_veto_invariance",
             ),
             triggered_count=0,
+        ),
+        aibom_document=AibomDocument(
+            artifacts=(
+                AiArtifactPin(
+                    model_id="arkhe-agi-n1@2.0.0",
+                    hf_commit_sha="fc0ef23de33480a2b0a4e9606562f4ddb438aaf4",
+                    weights_sha256=weights_sha256,
+                    policy_epoch=1,
+                    safety_plane_epoch=1,
+                    signature_ref="sig://h5-v2/arkhe-agi-n1-2.0.0.sig",
+                ),
+            ),
+            v0_formal_anchor_digest="ee" * 32,
+            signature_ref="sig://h5-v2/arkhe-agi-n1-2.0.0.aibom.sig",
         ),
     )
 

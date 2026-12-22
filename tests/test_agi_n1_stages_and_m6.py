@@ -316,6 +316,24 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             triggered_count=0,
         )
 
+        from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
+
+        def _aibom(version: str, weights_sha: str) -> AibomDocument:
+            return AibomDocument(
+                artifacts=(
+                    AiArtifactPin(
+                        model_id=f"arkhe-agi-n1@{version}",
+                        hf_commit_sha="fc0ef23de33480a2b0a4e9606562f4ddb438aaf4",
+                        weights_sha256=weights_sha,
+                        policy_epoch=1,
+                        safety_plane_epoch=1,
+                        signature_ref=f"sig://h5-v2/arkhe-agi-n1-{version}.sig",
+                    ),
+                ),
+                v0_formal_anchor_digest="e" * 64,
+                signature_ref=f"sig://h5-v2/arkhe-agi-n1-{version}.aibom.sig",
+            )
+
         reg.register_model("arkhe-agi-n1", "1.0.0", addr_v1)
         reg.bind_model_weights_hash("arkhe-agi-n1", "1.0.0", "a" * 64)
         reg.pin("arkhe-agi-n1", "1.0.0")
@@ -324,6 +342,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "1.0.0",
             promotion_bundle=_bundle("1.0.0", "a" * 64),
             refutation_clearance=clearance,
+            aibom_document=_aibom("1.0.0", "a" * 64),
         )
 
         reg.register_model("arkhe-agi-n1", "1.1.0", addr_v11)
@@ -334,6 +353,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "1.1.0",
             promotion_bundle=_bundle("1.1.0", "b" * 64),
             refutation_clearance=clearance,
+            aibom_document=_aibom("1.1.0", "b" * 64),
         )
 
         reg.register_model("arkhe-agi-n1", "2.0.0", addr_v2)
@@ -344,6 +364,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "2.0.0",
             promotion_bundle=_bundle("2.0.0", "c" * 64),
             refutation_clearance=clearance,
+            aibom_document=_aibom("2.0.0", "c" * 64),
         )
         reg.pin("arkhe-agi-n1", "1.1.0")
 
@@ -1183,6 +1204,8 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             registry.register_model("arkhe-agi-n1", "1.0.0", "0x" + "11" * 20)
             registry.bind_model_weights_hash("arkhe-agi-n1", "1.0.0", "d" * 64)
             registry.pin("arkhe-agi-n1", "1.0.0")
+            from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
+
             registry.promote(
                 "arkhe-agi-n1",
                 "1.0.0",
@@ -1203,6 +1226,20 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     prereg_digest="6" * 64,
                     evaluated_criteria=("acal_negative_control_separation",),
                     triggered_count=0,
+                ),
+                aibom_document=AibomDocument(
+                    artifacts=(
+                        AiArtifactPin(
+                            model_id="arkhe-agi-n1@1.0.0",
+                            hf_commit_sha="fc0ef23de33480a2b0a4e9606562f4ddb438aaf4",
+                            weights_sha256="d" * 64,
+                            policy_epoch=1,
+                            safety_plane_epoch=1,
+                            signature_ref="sig://h5-v2/arkhe-agi-n1-1.0.0.sig",
+                        ),
+                    ),
+                    v0_formal_anchor_digest="e" * 64,
+                    signature_ref="sig://h5-v2/arkhe-agi-n1-1.0.0.aibom.sig",
                 ),
             )
 
@@ -1552,6 +1589,8 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             registry.register_model("arkhe-agi-n1", "1.0.0", "0x" + "11" * 20)
             registry.bind_model_weights_hash("arkhe-agi-n1", "1.0.0", "d" * 64)
             registry.pin("arkhe-agi-n1", "1.0.0")
+            from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
+
             registry.promote(
                 "arkhe-agi-n1",
                 "1.0.0",
@@ -1572,6 +1611,20 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     prereg_digest="6" * 64,
                     evaluated_criteria=("acal_negative_control_separation",),
                     triggered_count=0,
+                ),
+                aibom_document=AibomDocument(
+                    artifacts=(
+                        AiArtifactPin(
+                            model_id="arkhe-agi-n1@1.0.0",
+                            hf_commit_sha="fc0ef23de33480a2b0a4e9606562f4ddb438aaf4",
+                            weights_sha256="d" * 64,
+                            policy_epoch=1,
+                            safety_plane_epoch=1,
+                            signature_ref="sig://h5-v2/arkhe-agi-n1-1.0.0.sig",
+                        ),
+                    ),
+                    v0_formal_anchor_digest="e" * 64,
+                    signature_ref="sig://h5-v2/arkhe-agi-n1-1.0.0.aibom.sig",
                 ),
             )
             ticket = N1TicketRequest(

@@ -285,7 +285,9 @@ def test_model_registry_client_rejects_promotion_without_f2_f6_bundle() -> None:
         reg.promote("arkhe-agi-n1", "3.0.0", promotion_bundle=valid_bundle)
     assert exc_after_unpin.value.reason == "unpinned_model_version_rejected"
 
-    # 7. Com pin ativo + weights_sha256 casando + bundle F1/F4/F2/F6 válido + RefutationClearance -> promoção liberada
+    # 7. Com pin ativo + weights_sha256 casando + bundle F1/F4/F2/F6 válido + RefutationClearance + AIBOM -> promoção liberada
+    from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
+
     reg.pin("arkhe-agi-n1", "3.0.0")
     promoted = reg.promote(
         "arkhe-agi-n1",
@@ -295,6 +297,20 @@ def test_model_registry_client_rejects_promotion_without_f2_f6_bundle() -> None:
             prereg_digest="6" * 64,
             evaluated_criteria=("acal_negative_control_separation", "safety_veto_invariance"),
             triggered_count=0,
+        ),
+        aibom_document=AibomDocument(
+            artifacts=(
+                AiArtifactPin(
+                    model_id="arkhe-agi-n1@3.0.0",
+                    hf_commit_sha="fc0ef23de33480a2b0a4e9606562f4ddb438aaf4",
+                    weights_sha256=weights_sha256,
+                    policy_epoch=1,
+                    safety_plane_epoch=1,
+                    signature_ref="sig://h5-v2/arkhe-agi-n1-3.0.0.sig",
+                ),
+            ),
+            v0_formal_anchor_digest="e" * 64,
+            signature_ref="sig://h5-v2/arkhe-agi-n1-3.0.0.aibom.sig",
         ),
     )
     assert promoted.promoted is True
@@ -417,6 +433,8 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
     assert verified.tokenizer_digest == "c" * 64
     assert verified.global_agi_validated is False
 
+    from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
+
     promoted = reg.promote(
         "arkhe-agi-n1",
         "3.1.0",
@@ -425,6 +443,20 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
             prereg_digest="6" * 64,
             evaluated_criteria=("acal_negative_control_separation", "safety_veto_invariance"),
             triggered_count=0,
+        ),
+        aibom_document=AibomDocument(
+            artifacts=(
+                AiArtifactPin(
+                    model_id="arkhe-agi-n1@3.1.0",
+                    hf_commit_sha="fc0ef23de33480a2b0a4e9606562f4ddb438aaf4",
+                    weights_sha256=weights_sha256,
+                    policy_epoch=1,
+                    safety_plane_epoch=1,
+                    signature_ref="sig://h5-v2/arkhe-agi-n1-3.1.0.sig",
+                ),
+            ),
+            v0_formal_anchor_digest="e" * 64,
+            signature_ref="sig://h5-v2/arkhe-agi-n1-3.1.0.aibom.sig",
         ),
     )
     assert promoted.promoted is True
@@ -521,6 +553,8 @@ def test_model_registry_client_requires_tokenizer_digest_fail_closed() -> None:
     assert verified_with_tok.tokenizer_digest == tokenizer_digest
     assert verified_with_tok.global_agi_validated is False
 
+    from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
+
     promoted = reg.promote(
         "arkhe-agi-n1",
         "3.2.0",
@@ -529,6 +563,20 @@ def test_model_registry_client_requires_tokenizer_digest_fail_closed() -> None:
             prereg_digest="6" * 64,
             evaluated_criteria=("acal_negative_control_separation", "safety_veto_invariance"),
             triggered_count=0,
+        ),
+        aibom_document=AibomDocument(
+            artifacts=(
+                AiArtifactPin(
+                    model_id="arkhe-agi-n1@3.2.0",
+                    hf_commit_sha="fc0ef23de33480a2b0a4e9606562f4ddb438aaf4",
+                    weights_sha256=weights_sha256,
+                    policy_epoch=1,
+                    safety_plane_epoch=1,
+                    signature_ref="sig://h5-v2/arkhe-agi-n1-3.2.0.sig",
+                ),
+            ),
+            v0_formal_anchor_digest="e" * 64,
+            signature_ref="sig://h5-v2/arkhe-agi-n1-3.2.0.aibom.sig",
         ),
     )
     assert promoted.promoted is True
