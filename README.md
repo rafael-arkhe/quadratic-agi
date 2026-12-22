@@ -34,7 +34,7 @@ Para a matriz de serviços em contêiner vs host e reprodução local de CI, con
 - **`arkhe-t1/`**: Marco selado `T1.json` / `T1.json.bundle` vinculando `T0.json` e a especificação `spec/mmr-profile-v2.md`.
 
 ### 4. Componentes Arquivados (`archive/`)
-Os protótipos históricos de treino RLVR/self-play (`rlvr.py`, `self_play.py`, `env/environment.py`) e os serviços P2P/MCP descontinuados (`omninode`, `hyperspace-node`, `governance-sidecar`, `l4-governance-gateway`, `mcp-server`) foram arquivados e substituídos por [`rafael-arkhe/arkhe-chain/cognition/arkhe-runtime/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/cognition/arkhe-runtime). Consulte [`archive/README.md`](archive/README.md) para detalhes.
+Os protótipos históricos de treino RLVR/self-play (`self_play.py`, `env/environment.py`; com `rlvr.py` aposentado e migrado para [`rafael-arkhe/arkhe-chain/cognition/arkhe-learning/src/dream_rsi.rs`](https://github.com/rafael-arkhe/arkhe-chain/blob/main/cognition/arkhe-learning/src/dream_rsi.rs)) e os serviços P2P/MCP descontinuados (`omninode`, `hyperspace-node`, `governance-sidecar`, `l4-governance-gateway`, `mcp-server`) foram arquivados e substituídos por [`rafael-arkhe/arkhe-chain/cognition/arkhe-runtime/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/cognition/arkhe-runtime). Consulte [`archive/README.md`](archive/README.md) para detalhes.
 
 ---
 

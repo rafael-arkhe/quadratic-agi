@@ -27,18 +27,23 @@ from agi_core.langgraph_contract import (
     ArkheGraphResult,
     CancellationToken,
     CheckpointerKind,
+    GovernanceMandate,
     GraphExecutionStatus,
     GraphStepRecord,
     LangGraphContractError,
     MediaModality,
     MultimodalAttachment,
     ToolCapabilityPolicy,
+    TripwireEvent,
     VoiceTurnAdapter,
     VoiceTurnEvent,
     VoiceTurnEventKind,
     VoiceTurnRequest,
     canonical_json_dumps,
     compute_canonical_state_digest,
+    strip_active_media_metadata,
+    strip_active_metadata_mapping,
+    triage_multimodal_text,
     verify_canonical_state_digest,
     verify_thread_context_binding,
 )
@@ -155,7 +160,7 @@ def _parse_audio_duration_ms(metadata: Mapping[str, str]) -> int | None:
 
 
 class PipelineVoiceTurnAdapter:
-    """Adaptador plugável de turno de voz (STT -> LLM -> TTS) com cancelamento por `barge-in`."""
+    """Adaptador plugável de turno de voz (STT -> C3/C4 -> LLM -> TTS) com cancelamento por `barge-in`."""
 
     def __init__(
         self,
@@ -165,6 +170,8 @@ class PipelineVoiceTurnAdapter:
         tts_synthesizer: Callable[[str, VoiceTurnRequest], Iterable[bytes]],
         max_audio_bytes: int = DEFAULT_MAX_AUDIO_BYTES,
         max_audio_duration_ms: int = DEFAULT_MAX_AUDIO_DURATION_MS,
+        governance_mandate: GovernanceMandate | None = None,
+        v1_audit_sink: Callable[[TripwireEvent], None] | None = None,
     ) -> None:
         if not callable(stt_transcriber):
             raise LangGraphContractError("FAIL_CLOSED: stt_transcriber deve ser chamável.")
@@ -172,6 +179,12 @@ class PipelineVoiceTurnAdapter:
             raise LangGraphContractError("FAIL_CLOSED: llm_responder deve ser chamável.")
         if not callable(tts_synthesizer):
             raise LangGraphContractError("FAIL_CLOSED: tts_synthesizer deve ser chamável.")
+        if governance_mandate is not None and not isinstance(governance_mandate, GovernanceMandate):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: governance_mandate deve ser instância de GovernanceMandate (GOV2)."
+            )
+        if v1_audit_sink is not None and not callable(v1_audit_sink):
+            raise LangGraphContractError("FAIL_CLOSED: v1_audit_sink deve ser chamável.")
         self._stt_transcriber = stt_transcriber
         self._llm_responder = llm_responder
         self._tts_synthesizer = tts_synthesizer
@@ -179,6 +192,8 @@ class PipelineVoiceTurnAdapter:
         self._max_audio_duration_ms = _validate_positive_limit(
             max_audio_duration_ms, "max_audio_duration_ms"
         )
+        self._governance_mandate = governance_mandate
+        self._v1_audit_sink = v1_audit_sink
 
     def stream_turn(
         self,
@@ -186,7 +201,7 @@ class PipelineVoiceTurnAdapter:
         *,
         cancellation_token: CancellationToken | None = None,
     ) -> Iterator[VoiceTurnEvent]:
-        """Executa o pipeline STT -> LLM -> TTS em streaming, abortando imediatamente em `barge-in`."""
+        """Executa o pipeline STT -> C3/C4 -> LLM -> TTS em streaming, abortando em `barge-in` ou injeção."""
         if not isinstance(request, VoiceTurnRequest):
             raise LangGraphContractError(
                 "FAIL_CLOSED: request do turno de voz deve ser instância de VoiceTurnRequest."
@@ -221,13 +236,71 @@ class PipelineVoiceTurnAdapter:
             yield _abort_event()
             return
 
-        # Estágio 1: STT (transcrição real do áudio)
-        raw_transcript = self._stt_transcriber(request)
+        # Estágio 0 (Ring 1): remoção de metadados ativos (ID3/EXIF/XMP/comentários) antes do STT.
+        stripped_fields: list[str] = []
+        sanitized_meta, stripped_meta = strip_active_metadata_mapping(request.metadata)
+        stripped_fields.extend(stripped_meta)
+        sanitized_request = request
+        if request.audio_bytes is not None:
+            sanitized_audio, stripped_audio = strip_active_media_metadata(
+                request.audio_bytes,
+                mime_type=request.audio_mime_type,
+            )
+            stripped_fields.extend(stripped_audio)
+            if stripped_audio or stripped_meta:
+                sanitized_request = VoiceTurnRequest.from_bytes(
+                    turn_id=request.turn_id,
+                    audio_mime_type=request.audio_mime_type,
+                    payload=sanitized_audio,
+                    audio_duration_ms=request.audio_duration_ms,
+                    locale=request.locale,
+                    max_audio_bytes=request.max_audio_bytes,
+                    max_audio_duration_ms=request.max_audio_duration_ms,
+                    storage_uri=request.storage_uri,
+                    metadata=sanitized_meta,
+                )
+        elif stripped_meta:
+            sanitized_request = VoiceTurnRequest(
+                turn_id=request.turn_id,
+                audio_mime_type=request.audio_mime_type,
+                audio_sha256=request.audio_sha256,
+                audio_size_bytes=request.audio_size_bytes,
+                audio_duration_ms=request.audio_duration_ms,
+                audio_bytes=None,
+                locale=request.locale,
+                max_audio_bytes=request.max_audio_bytes,
+                max_audio_duration_ms=request.max_audio_duration_ms,
+                storage_uri=request.storage_uri,
+                metadata=sanitized_meta,
+            )
+
+        # Estágio 1: STT (transcrição real do áudio sanitizado) + C3 Default-Deny Triage + C4 Provenance.
+        raw_transcript = self._stt_transcriber(sanitized_request)
         if not isinstance(raw_transcript, str) or not raw_transcript.strip():
             raise LangGraphContractError(
                 "FAIL_CLOSED: stt_transcriber deve retornar transcrição não vazia."
             )
-        transcript = raw_transcript.strip()
+        triage = triage_multimodal_text(
+            raw_transcript.strip(),
+            source="stt",
+            media_sha256=sanitized_request.audio_sha256,
+            raw_media_sha256=request.audio_sha256,
+            stripped_metadata_fields=tuple(sorted(set(stripped_fields))),
+            mandate=self._governance_mandate,
+        )
+        if self._v1_audit_sink is not None:
+            for tripwire_ev in triage.tripwire_events:
+                self._v1_audit_sink(tripwire_ev)
+        if not triage.allowed:
+            rules = ",".join(triage.matched_rules) or ",".join(
+                ev.code.value for ev in triage.tripwire_events
+            )
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: C3 Default-Deny Context Triage bloqueou transcrição STT: "
+                f"decision={triage.decision.value}, escalation={triage.escalation_level.value}, "
+                f"rules={rules}."
+            )
+        transcript = triage.sanitized_text
         if token.is_cancelled:
             yield _abort_event()
             return
@@ -237,6 +310,13 @@ class PipelineVoiceTurnAdapter:
             sequence=seq,
             kind=VoiceTurnEventKind.STT_FINAL,
             text=transcript,
+            metadata=(
+                ("media_plane", triage.provenance.plane),
+                ("media_provenance_source", triage.provenance.source),
+                ("media_sha256", triage.provenance.media_sha256),
+                ("media_trust_level", triage.provenance.trust_level),
+                ("triage_digest_sha256", triage.triage_digest_sha256),
+            ),
         )
         seq += 1
 
@@ -246,7 +326,7 @@ class PipelineVoiceTurnAdapter:
 
         # Estágio 2: LLM (streaming de tokens)
         llm_parts: list[str] = []
-        for raw_token in self._llm_responder(transcript, request):
+        for raw_token in self._llm_responder(transcript, sanitized_request):
             if token.is_cancelled:
                 yield _abort_event()
                 return
@@ -277,7 +357,7 @@ class PipelineVoiceTurnAdapter:
             return
 
         # Estágio 3: TTS (streaming de chunks de áudio)
-        for raw_chunk in self._tts_synthesizer(full_response, request):
+        for raw_chunk in self._tts_synthesizer(full_response, sanitized_request):
             if token.is_cancelled:
                 yield _abort_event()
                 return
@@ -305,7 +385,7 @@ class PipelineVoiceTurnAdapter:
 
 
 class MultimodalInputBridge:
-    """Bridge determinístico para entradas multimodais (imagem/áudio) e turnos de voz no grafo Arkhe."""
+    """Bridge determinístico Ring 1 (`C1–C4`) para entradas multimodais (imagem/áudio) e turnos de voz."""
 
     def __init__(
         self,
@@ -314,17 +394,27 @@ class MultimodalInputBridge:
         voice_turn_adapter: VoiceTurnAdapter | None = None,
         max_audio_bytes: int = DEFAULT_MAX_AUDIO_BYTES,
         max_audio_duration_ms: int = DEFAULT_MAX_AUDIO_DURATION_MS,
+        governance_mandate: GovernanceMandate | None = None,
+        v1_audit_sink: Callable[[TripwireEvent], None] | None = None,
     ) -> None:
         if voice_turn_adapter is not None and not isinstance(voice_turn_adapter, VoiceTurnAdapter):
             raise LangGraphContractError(
                 "FAIL_CLOSED: voice_turn_adapter deve implementar o protocolo VoiceTurnAdapter."
             )
+        if governance_mandate is not None and not isinstance(governance_mandate, GovernanceMandate):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: governance_mandate deve ser instância de GovernanceMandate (GOV2)."
+            )
+        if v1_audit_sink is not None and not callable(v1_audit_sink):
+            raise LangGraphContractError("FAIL_CLOSED: v1_audit_sink deve ser chamável.")
         self._processor = processor
         self._voice_turn_adapter = voice_turn_adapter
         self._max_audio_bytes = _validate_positive_limit(max_audio_bytes, "max_audio_bytes")
         self._max_audio_duration_ms = _validate_positive_limit(
             max_audio_duration_ms, "max_audio_duration_ms"
         )
+        self._governance_mandate = governance_mandate
+        self._v1_audit_sink = v1_audit_sink
 
     @property
     def voice_turn_adapter(self) -> VoiceTurnAdapter | None:
@@ -386,18 +476,43 @@ class MultimodalInputBridge:
         audio_bytes: bytes | None,
         cancellation_token: CancellationToken | None,
     ) -> dict[str, Any]:
-        meta = dict(item.metadata)
+        sanitized_meta_pairs, stripped_meta = strip_active_metadata_mapping(item.metadata)
+        meta = dict(sanitized_meta_pairs)
         turn_id = meta.get("turn_id") or f"voice-turn-{item.content_sha256[:12]}"
         locale = meta.get("locale") or "pt-BR"
-        request = VoiceTurnRequest.from_attachment(
-            item,
-            turn_id=turn_id,
-            audio_duration_ms=duration_ms,
-            audio_bytes=audio_bytes,
-            locale=locale,
-            max_audio_bytes=self._max_audio_bytes,
-            max_audio_duration_ms=self._max_audio_duration_ms,
-        )
+        stripped_fields: list[str] = list(stripped_meta)
+
+        if audio_bytes is not None:
+            sanitized_audio, stripped_audio = strip_active_media_metadata(
+                audio_bytes,
+                mime_type=item.mime_type,
+            )
+            stripped_fields.extend(stripped_audio)
+            request = VoiceTurnRequest.from_bytes(
+                turn_id=turn_id,
+                audio_mime_type=item.mime_type,
+                payload=sanitized_audio,
+                audio_duration_ms=duration_ms,
+                locale=locale,
+                max_audio_bytes=self._max_audio_bytes,
+                max_audio_duration_ms=self._max_audio_duration_ms,
+                storage_uri=item.storage_uri,
+                metadata=sanitized_meta_pairs,
+            )
+        else:
+            request = VoiceTurnRequest(
+                turn_id=turn_id,
+                audio_mime_type=item.mime_type,
+                audio_sha256=item.content_sha256,
+                audio_size_bytes=item.size_bytes,
+                audio_duration_ms=duration_ms,
+                audio_bytes=None,
+                locale=locale,
+                max_audio_bytes=self._max_audio_bytes,
+                max_audio_duration_ms=self._max_audio_duration_ms,
+                storage_uri=item.storage_uri,
+                metadata=sanitized_meta_pairs,
+            )
         transcript = ""
         llm_parts: list[str] = []
         tts_chunk_digests: list[str] = []
@@ -426,6 +541,33 @@ class MultimodalInputBridge:
                 "FAIL_CLOSED: VoiceTurnAdapter concluiu sem emitir transcrição STT_FINAL."
             )
 
+        provenance_dict: dict[str, Any] | None = None
+        triage_dict: dict[str, Any] | None = None
+        if not aborted:
+            triage = triage_multimodal_text(
+                transcript,
+                source="stt",
+                media_sha256=request.audio_sha256,
+                raw_media_sha256=item.content_sha256,
+                stripped_metadata_fields=tuple(sorted(set(stripped_fields))),
+                mandate=self._governance_mandate,
+            )
+            if self._v1_audit_sink is not None:
+                for tripwire_ev in triage.tripwire_events:
+                    self._v1_audit_sink(tripwire_ev)
+            if not triage.allowed:
+                rules = ",".join(triage.matched_rules) or ",".join(
+                    ev.code.value for ev in triage.tripwire_events
+                )
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: C3 Default-Deny Context Triage bloqueou transcrição STT no bridge: "
+                    f"decision={triage.decision.value}, escalation={triage.escalation_level.value}, "
+                    f"rules={rules}."
+                )
+            transcript = triage.sanitized_text
+            provenance_dict = triage.provenance.to_canonical_dict()
+            triage_dict = triage.to_canonical_dict()
+
         return {
             "aborted": aborted,
             "audio_duration_ms": duration_ms,
@@ -433,9 +575,11 @@ class MultimodalInputBridge:
             "event_kinds": event_kinds,
             "llm_response": "".join(llm_parts).strip(),
             "modality": item.modality.value,
+            "provenance": provenance_dict,
             "request_digest_sha256": request.canonical_digest_sha256(),
             "status": "ABORTED" if aborted else "COMPLETED",
             "transcript": transcript,
+            "triage": triage_dict,
             "tts_chunk_digests": tts_chunk_digests,
             "turn_id": request.turn_id,
         }
@@ -447,14 +591,15 @@ class MultimodalInputBridge:
         cancellation_token: CancellationToken | None = None,
         audio_bytes_by_sha256: Mapping[str, bytes] | None = None,
     ) -> tuple[dict[str, Any], ...]:
-        """Normaliza anexos multimodais em descritores canônicos auditáveis."""
+        """Normaliza anexos multimodais em descritores canônicos auditáveis com strip e triagem `C3`/`C4`."""
         bridged: list[dict[str, Any]] = []
         for item in attachments:
             if not isinstance(item, MultimodalAttachment):
                 raise LangGraphContractError(
                     "FAIL_CLOSED: anexo inválido na ponte multimodal; esperado MultimodalAttachment."
                 )
-            item_meta = dict(item.metadata)
+            sanitized_meta_pairs, stripped_meta = strip_active_metadata_mapping(item.metadata)
+            item_meta = dict(sanitized_meta_pairs)
             duration_ms: int | None = None
             if item.modality == MediaModality.AUDIO:
                 if item.size_bytes > self._max_audio_bytes:
@@ -487,12 +632,50 @@ class MultimodalInputBridge:
                     cancellation_token=cancellation_token,
                 )
             elif self._processor is not None:
-                raw_features = self._processor(item)
+                sanitized_item = (
+                    MultimodalAttachment(
+                        modality=item.modality,
+                        mime_type=item.mime_type,
+                        content_sha256=item.content_sha256,
+                        size_bytes=item.size_bytes,
+                        storage_uri=item.storage_uri,
+                        metadata=sanitized_meta_pairs,
+                    )
+                    if stripped_meta
+                    else item
+                )
+                raw_features = self._processor(sanitized_item)
                 if not isinstance(raw_features, Mapping):
                     raise LangGraphContractError(
                         "FAIL_CLOSED: processador multimodal deve retornar um Mapping serializável."
                     )
                 features = dict(raw_features)
+                media_source = "ocr" if item.modality == MediaModality.IMAGE else "stt"
+                for text_key in ("extracted_text", "ocr_text", "transcript", "text"):
+                    raw_val = features.get(text_key)
+                    if isinstance(raw_val, str) and raw_val.strip():
+                        triage = triage_multimodal_text(
+                            raw_val,
+                            source=media_source,
+                            media_sha256=item.content_sha256,
+                            stripped_metadata_fields=stripped_meta,
+                            mandate=self._governance_mandate,
+                        )
+                        if self._v1_audit_sink is not None:
+                            for tripwire_ev in triage.tripwire_events:
+                                self._v1_audit_sink(tripwire_ev)
+                        if not triage.allowed:
+                            rules = ",".join(triage.matched_rules) or ",".join(
+                                ev.code.value for ev in triage.tripwire_events
+                            )
+                            raise LangGraphContractError(
+                                f"FAIL_CLOSED: C3 Default-Deny Context Triage bloqueou texto "
+                                f"{media_source.upper()} ({text_key}): decision={triage.decision.value}, "
+                                f"escalation={triage.escalation_level.value}, rules={rules}."
+                            )
+                        features[text_key] = triage.sanitized_text
+                        features["provenance"] = triage.provenance.to_canonical_dict()
+                        features["triage"] = triage.to_canonical_dict()
                 # Garante que os atributos retornados são JSON-canônicos antes de entrar no estado.
                 canonical_json_dumps(features)
             else:
