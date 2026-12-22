@@ -44,6 +44,17 @@ impl DesktopAction {
         let bytes = cbor::canonical(self)?;
         Ok(ContentHash::domain(DESKTOP_ACTION_DOMAIN, &[&bytes]))
     }
+
+    /// Serializa a `DesktopAction` no payload CBOR canônico esperado em `WorkIntent::parameters`.
+    pub fn expected_intent_parameters(&self) -> Result<Vec<u8>, ArkheError> {
+        cbor::canonical(self)
+    }
+
+    /// Calcula o digest esperado em `WorkIntent::parameters_digest()` para vincular
+    /// criptograficamente esta `DesktopAction` ao `WorkIntent` aprovado.
+    pub fn expected_intent_parameters_digest(&self) -> Result<ContentHash, ArkheError> {
+        Ok(ContentHash::hash(&self.expected_intent_parameters()?))
+    }
 }
 
 /// Política de janela e controle de taxa para despacho de `DesktopAction`.

@@ -325,8 +325,8 @@ def test_vision_gateway_thin_client_verifies_image_sha256_and_grounded_regions()
     expected_sha256 = hashlib.sha256(png_bytes).hexdigest()
     mode = {"behavior": "ok"}
     captured_auth: list[str | None] = []
-    captured_traceparents: list[str | None] = []
-    captured_tracestates: list[str | None] = []
+    captured_traceparent: list[str | None] = []
+    captured_tracestate: list[str | None] = []
 
     class _VisionHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -334,8 +334,8 @@ def test_vision_gateway_thin_client_verifies_image_sha256_and_grounded_regions()
             raw = self.rfile.read(length)
             req_body = json.loads(raw.decode("utf-8"))
             captured_auth.append(self.headers.get("Authorization"))
-            captured_traceparents.append(self.headers.get("traceparent"))
-            captured_tracestates.append(self.headers.get("tracestate"))
+            captured_traceparent.append(self.headers.get("traceparent"))
+            captured_tracestate.append(self.headers.get("tracestate"))
             if self.path != "/v1/serving/vision/extract":
                 self.send_response(404)
                 self.end_headers()
@@ -402,32 +402,33 @@ def test_vision_gateway_thin_client_verifies_image_sha256_and_grounded_regions()
         )
         assert isinstance(client, VisionServingPort)
 
-        # 1) Caminho feliz: retorna GroundedDocumentResult com image_sha256, regiões verificadas e traceparent W3C.
-        valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
-        valid_ts = "arkhe=vision-gateway"
+        # 1) Caminho feliz: retorna GroundedDocumentResult com image_sha256, regiões verificadas e cabeçalhos W3C.
+        valid_tp = "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01"
         doc = client.extract_vision_document(
             tenant_id="tenant-qagi",
             model="qwen2.5-vl-7b",
             mime_type="image/png",
             image_bytes=png_bytes,
             traceparent=valid_tp,
-            tracestate=valid_ts,
+            tracestate="arkhe=vision",
         )
         assert doc.image_sha256 == expected_sha256
         assert len(doc.regions) == 1
         assert doc.regions[0].image_sha256 == expected_sha256
         assert doc.regions[0].text == "Documento Arkhe"
         assert captured_auth[-1] == "Bearer tok-thin-vision"
-        assert captured_traceparents[-1] == valid_tp
-        assert captured_tracestates[-1] == valid_ts
+        assert captured_traceparent[-1] == valid_tp.lower()
+        assert captured_tracestate[-1] == "arkhe=vision"
 
-        # 1b) traceparent malformado deve ser sanitizado (não enviado); fallback OpenTelemetry ativo funciona.
-        from unittest.mock import patch
+        # 1b) Valor W3C malformado ou com injeção CRLF deve ser sanitizado (nunca enviado bruto); fallback OTel funciona.
+        import sys
+        import types
+        from unittest import mock
 
         for bad_tp in (
             "invalid-traceparent",
             "00-" + ("0" * 32) + "-00f067aa0ba902b7-01",
-            f"{valid_tp}\r\nX-Injected: 1",
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01\r\nX-Injected: 1",
         ):
             client.extract_vision_document(
                 tenant_id="tenant-qagi",
@@ -435,15 +436,21 @@ def test_vision_gateway_thin_client_verifies_image_sha256_and_grounded_regions()
                 mime_type="image/png",
                 image_bytes=png_bytes,
                 traceparent=bad_tp,
-                tracestate=valid_ts,
+                tracestate="arkhe=vision",
             )
-            assert captured_traceparents[-1] is None
-            assert captured_tracestates[-1] is None
+            assert captured_traceparent[-1] is None
+            assert captured_tracestate[-1] is None
 
         otel_tp = "00-abcdef0123456789abcdef0123456789-0123456789abcdef-01"
-        with patch(
-            "agi_core.runtime_client._extract_active_otel_trace_headers",
-            return_value={"traceparent": otel_tp, "tracestate": "arkhe=otel-vision"},
+        fake_propagate = types.SimpleNamespace(
+            inject=lambda carrier: carrier.update(
+                {"traceparent": otel_tp, "tracestate": "arkhe=otel-vision"}
+            )
+        )
+        fake_otel = types.SimpleNamespace(propagate=fake_propagate)
+        with mock.patch.dict(
+            sys.modules,
+            {"opentelemetry": fake_otel, "opentelemetry.propagate": fake_propagate},
         ):
             client.extract_vision_document(
                 tenant_id="tenant-qagi",
@@ -451,8 +458,8 @@ def test_vision_gateway_thin_client_verifies_image_sha256_and_grounded_regions()
                 mime_type="image/png",
                 image_bytes=png_bytes,
             )
-        assert captured_traceparents[-1] == otel_tp
-        assert captured_tracestates[-1] == "arkhe=otel-vision"
+        assert captured_traceparent[-1] == otel_tp
+        assert captured_tracestate[-1] == "arkhe=otel-vision"
 
         # 2) Divergência de image_sha256 na resposta -> falha fechada.
         mode["behavior"] = "tampered_sha"

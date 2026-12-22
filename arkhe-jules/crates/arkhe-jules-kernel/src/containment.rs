@@ -125,6 +125,30 @@ pub trait JournalStore: Send + Sync {
             "pre-dispatch safety clearance lookup not supported by journal store".into(),
         ))
     }
+
+    /// Retorna a época de fencing atual persistida no journal para `operation_id`.
+    fn dispatch_fencing_epoch(
+        &self,
+        _operation_id: &ContentHash,
+    ) -> Result<u64, ContainmentRejection> {
+        Err(ContainmentRejection::JournalError(
+            "dispatch fencing epoch lookup not supported by journal store".into(),
+        ))
+    }
+
+    /// Aborta um lease ativo (`Leased` ou `InFlight`) transicionando-o para `Failed`
+    /// com prova selada `abort_commit_proof` e `expected_fencing_epoch`.
+    fn abort_dispatch_lease(
+        &self,
+        _operation_id: &ContentHash,
+        _proof: &ReconciliationCommitProof,
+        _expected_fencing_epoch: u64,
+        _reason: &str,
+    ) -> Result<(), ContainmentRejection> {
+        Err(ContainmentRejection::JournalError(
+            "dispatch lease abort not supported by journal store".into(),
+        ))
+    }
 }
 
 impl<T: JournalStore + ?Sized> JournalStore for Arc<T> {
@@ -201,6 +225,23 @@ impl<T: JournalStore + ?Sized> JournalStore for Arc<T> {
     ) -> Result<Option<ContentHash>, ContainmentRejection> {
         (**self).pre_dispatch_safety_clearance_hash(operation_id)
     }
+
+    fn dispatch_fencing_epoch(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<u64, ContainmentRejection> {
+        (**self).dispatch_fencing_epoch(operation_id)
+    }
+
+    fn abort_dispatch_lease(
+        &self,
+        operation_id: &ContentHash,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
+        reason: &str,
+    ) -> Result<(), ContainmentRejection> {
+        (**self).abort_dispatch_lease(operation_id, proof, expected_fencing_epoch, reason)
+    }
 }
 
 fn lookup_from_entry(result: Result<Option<JournalEntry>, JournalError>) -> JournalLookup {
@@ -237,6 +278,17 @@ fn pre_dispatch_clearance_from_entry(
         Ok(None) => Err(ContainmentRejection::JournalOperationMissing),
         Ok(Some(entry)) if entry.conflicted => Err(ContainmentRejection::JournalConflict),
         Ok(Some(entry)) => Ok(entry.safety_clearance_hash),
+    }
+}
+
+fn fencing_epoch_from_entry(
+    result: Result<Option<JournalEntry>, JournalError>,
+) -> Result<u64, ContainmentRejection> {
+    match result {
+        Err(err) => Err(ContainmentRejection::JournalError(err.to_string())),
+        Ok(None) => Err(ContainmentRejection::JournalOperationMissing),
+        Ok(Some(entry)) if entry.conflicted => Err(ContainmentRejection::JournalConflict),
+        Ok(Some(entry)) => Ok(entry.fencing_epoch),
     }
 }
 
@@ -458,6 +510,24 @@ impl JournalStore for InMemoryJournal {
     ) -> Result<Option<ContentHash>, ContainmentRejection> {
         pre_dispatch_clearance_from_entry(self.get_entry(operation_id))
     }
+
+    fn dispatch_fencing_epoch(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<u64, ContainmentRejection> {
+        fencing_epoch_from_entry(self.get_entry(operation_id))
+    }
+
+    fn abort_dispatch_lease(
+        &self,
+        operation_id: &ContentHash,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
+        reason: &str,
+    ) -> Result<(), ContainmentRejection> {
+        self.mark_failed_with_reason(*operation_id, proof, expected_fencing_epoch, reason)
+            .map_err(map_journal_lease_error)
+    }
 }
 
 impl JournalStore for FileJournal {
@@ -537,6 +607,24 @@ impl JournalStore for FileJournal {
     ) -> Result<Option<ContentHash>, ContainmentRejection> {
         pre_dispatch_clearance_from_entry(self.get_entry(operation_id))
     }
+
+    fn dispatch_fencing_epoch(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<u64, ContainmentRejection> {
+        fencing_epoch_from_entry(self.get_entry(operation_id))
+    }
+
+    fn abort_dispatch_lease(
+        &self,
+        operation_id: &ContentHash,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
+        reason: &str,
+    ) -> Result<(), ContainmentRejection> {
+        self.mark_failed_with_reason(*operation_id, proof, expected_fencing_epoch, reason)
+            .map_err(map_journal_lease_error)
+    }
 }
 
 impl JournalStore for SqliteJournal {
@@ -615,6 +703,24 @@ impl JournalStore for SqliteJournal {
         operation_id: &ContentHash,
     ) -> Result<Option<ContentHash>, ContainmentRejection> {
         pre_dispatch_clearance_from_entry(self.get_entry(operation_id))
+    }
+
+    fn dispatch_fencing_epoch(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<u64, ContainmentRejection> {
+        fencing_epoch_from_entry(self.get_entry(operation_id))
+    }
+
+    fn abort_dispatch_lease(
+        &self,
+        operation_id: &ContentHash,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
+        reason: &str,
+    ) -> Result<(), ContainmentRejection> {
+        self.mark_failed_with_reason(*operation_id, proof, expected_fencing_epoch, reason)
+            .map_err(map_journal_lease_error)
     }
 }
 
@@ -837,6 +943,13 @@ pub enum ContainmentRejection {
     DesktopRateLimitExceeded {
         max_actions_per_minute: u32,
         observed: usize,
+    },
+    #[error(
+        "ação de desktop não corresponde aos parâmetros do WorkIntent aprovado: esperado {expected}, encontrado {actual}"
+    )]
+    DesktopActionIntentMismatch {
+        expected: ContentHash,
+        actual: ContentHash,
     },
     #[error("falha no driver de desktop: {0}")]
     DesktopDriverError(String),
@@ -1487,9 +1600,13 @@ impl ContainmentGate {
     /// 2. Política de janela configurada e correspondência exata em `allowed_app_ids`.
     /// 3. Para ações mutáveis (`Click`, `TypeText`, `Hotkey`), `require_human_approval == true`,
     ///    `min_signers >= 1` e verificação criptográfica de `Evidence::Approval` via pipeline único.
-    /// 4. Proteção contra override do plano de segurança, `SafetyClearance` válida e estado no `Journal`.
-    /// 5. Rate-limit em janela deslizante de 60 segundos (`max_actions_per_minute`).
-    /// 6. Aquisição atômica de lease no `Journal` antes do despacho ao `DesktopDriver`.
+    /// 4. Proteção contra override do plano de segurança e vínculo criptográfico entre
+    ///    `intent.parameters_digest()` e o payload CBOR canônico da `DesktopAction`
+    ///    (`DesktopActionIntentMismatch`).
+    /// 5. `SafetyClearance` válida e estado no `Journal`.
+    /// 6. Rate-limit em janela deslizante de 60 segundos (`max_actions_per_minute`).
+    /// 7. Aquisição atômica de lease no `Journal` com propagação da época de fencing real
+    ///    (`dispatch_fencing_epoch`) e aborto fail-closed do lease em erro do `DesktopDriver`.
     pub fn execute_desktop_action_at(
         &self,
         intent: &WorkIntent,
@@ -1527,9 +1644,20 @@ impl ContainmentGate {
             return Err(ContainmentRejection::RejectedAuthorityViolation);
         }
 
+        let expected_params_digest = action
+            .expected_intent_parameters_digest()
+            .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
+        let actual_params_digest = intent.parameters_digest();
+        if expected_params_digest != actual_params_digest {
+            return Err(ContainmentRejection::DesktopActionIntentMismatch {
+                expected: expected_params_digest,
+                actual: actual_params_digest,
+            });
+        }
+
         let clearance_key = crate::evidence::safety_clearance_evidence_hash(
             &intent.operation_id(),
-            &intent.parameters_digest(),
+            &actual_params_digest,
             &self.policy_digest,
         );
         let clearance = match self.evidence.get(&clearance_key) {
@@ -1568,19 +1696,19 @@ impl ContainmentGate {
             .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
 
         let op_id = intent.operation_id();
-        let params_digest = intent.parameters_digest();
         let lease_token = LeaseToken::generate();
         let lease_expires_at = Timestamp::from_secs(now.0.saturating_add(DEFAULT_LEASE_TTL_SECS));
 
         self.journal.acquire_dispatch_lease(
             &op_id,
-            &params_digest,
+            &actual_params_digest,
             &lease_token,
             &self.policy_digest,
             &safety_clearance_hash,
             &evidence_digest,
             lease_expires_at,
         )?;
+        let fencing_epoch = self.journal.dispatch_fencing_epoch(&op_id)?;
 
         let session_promotion_proof = mint_session_promotion_proof(
             op_id,
@@ -1597,20 +1725,30 @@ impl ContainmentGate {
 
         let permit = DispatchPermit {
             operation_id: op_id,
-            parameters_digest: params_digest,
+            parameters_digest: actual_params_digest,
             policy_digest: self.policy_digest,
             lease_token,
             safety_clearance_hash,
-            fencing_epoch: 0,
+            fencing_epoch,
             pre_dispatch_evidence_refs: verified.evidence_refs,
             session_promotion_proof: Some(Box::new(session_promotion_proof)),
             reconciliation_commit_proof: None,
             abort_commit_proof: Box::new(abort_commit_proof),
         };
 
-        let outcome = driver
-            .execute(action)
-            .map_err(|err| ContainmentRejection::DesktopDriverError(err.to_string()))?;
+        let outcome = match driver.execute(action) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let reason = format!("desktop driver error: {err}");
+                self.journal.abort_dispatch_lease(
+                    &op_id,
+                    permit.abort_commit_proof(),
+                    permit.fencing_epoch(),
+                    &reason,
+                )?;
+                return Err(ContainmentRejection::DesktopDriverError(err.to_string()));
+            }
+        };
 
         Ok(DesktopExecutionReceipt {
             permit,

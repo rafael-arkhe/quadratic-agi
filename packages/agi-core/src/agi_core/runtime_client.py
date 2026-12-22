@@ -19,7 +19,6 @@ import ipaddress
 import json
 import math
 import os
-import re
 import time
 import urllib.error
 import urllib.parse
@@ -57,7 +56,6 @@ DEFAULT_MAX_ERROR_BYTES = 64 * 1024
 MAX_VISION_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_W3C_TRACEPARENT_BYTES = 128
 MAX_W3C_TRACESTATE_BYTES = 512
-_W3C_TRACEPARENT_RE = re.compile(r"^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$")
 _BLOCKED_METADATA_HOSTS = frozenset(
     {
         "metadata.google.internal",
@@ -119,82 +117,87 @@ def _validate_positive_byte_limit(value: int, *, field_name: str) -> int:
     return value
 
 
-def _normalize_w3c_traceparent(raw: str | None) -> str | None:
-    """Valida e sanitiza cabeçalho W3C `traceparent` (`<ver>-<32hex>-<16hex>-<2hex>`).
+def _contains_ascii_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
-    Retorna `None` para entradas ausentes, excessivas, com caracteres de controle
-    ou malformadas (incluindo versão `ff`, `trace-id` zerado ou `parent-id` zerado).
+
+def _normalize_w3c_traceparent(raw: str | None) -> str | None:
+    """Valida e normaliza cabeçalho W3C `traceparent` (`<2hex>-<32hex>-<16hex>-<2hex>`).
+
+    Retorna `None` para entradas ausentes, com caracteres de controle/CRLF, excedendo
+    `MAX_W3C_TRACEPARENT_BYTES`, versão `ff` ou `trace-id`/`parent-id` nulos.
     """
-    if not isinstance(raw, str):
+    if not isinstance(raw, str) or _contains_ascii_control_chars(raw):
         return None
-    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+    cleaned = raw.strip().lower()
+    if not cleaned or len(cleaned.encode("utf-8")) > MAX_W3C_TRACEPARENT_BYTES:
         return None
-    value = raw.strip()
-    if not value or len(value.encode("utf-8")) > MAX_W3C_TRACEPARENT_BYTES:
+    parts = cleaned.split("-")
+    if len(parts) != 4:
         return None
-    match = _W3C_TRACEPARENT_RE.fullmatch(value)
-    if match is None:
-        return None
-    version, trace_id, parent_id, _flags = match.groups()
+    version, trace_id, parent_id, flags = parts
+    expected_lengths = (
+        (version, 2),
+        (trace_id, 32),
+        (parent_id, 16),
+        (flags, 2),
+    )
+    for part, expected_len in expected_lengths:
+        if len(part) != expected_len or any(ch not in "0123456789abcdef" for ch in part):
+            return None
     if version == "ff" or trace_id == "0" * 32 or parent_id == "0" * 16:
         return None
-    return value
+    return cleaned
 
 
 def _normalize_w3c_tracestate(raw: str | None) -> str | None:
-    """Valida e sanitiza cabeçalho W3C `tracestate` (ASCII imprimível, <= 512 bytes)."""
-    if not isinstance(raw, str):
+    """Valida e sanitiza cabeçalho W3C `tracestate` (ASCII imprimível, não vazio, <= 512 bytes)."""
+    if not isinstance(raw, str) or _contains_ascii_control_chars(raw):
         return None
-    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned.encode("utf-8")) > MAX_W3C_TRACESTATE_BYTES:
         return None
-    value = raw.strip()
-    if not value or len(value.encode("utf-8")) > MAX_W3C_TRACESTATE_BYTES:
+    if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in cleaned):
         return None
-    if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in value):
-        return None
-    return value
+    return cleaned
 
 
-def _extract_active_otel_trace_headers() -> dict[str, str]:
-    """Extrai cabeçalhos W3C do contexto OpenTelemetry ativo quando disponível."""
-    try:
-        from opentelemetry import propagate
-    except ImportError:
-        return {}
-    carrier: dict[str, str] = {}
-    try:
-        propagate.inject(carrier)
-    except Exception:
-        return {}
-    return carrier
-
-
-def _build_w3c_trace_headers(
+def _resolve_w3c_trace_headers(
     *,
     traceparent: str | None = None,
     tracestate: str | None = None,
 ) -> dict[str, str]:
-    """Resolve e sanitiza cabeçalhos W3C `traceparent`/`tracestate` para requisições de saída.
+    """Resolve cabeçalhos W3C sanitizados com fallback opcional para contexto OpenTelemetry ativo."""
+    if traceparent is not None:
+        normalized_tp = _normalize_w3c_traceparent(traceparent)
+        if normalized_tp is None:
+            return {}
+        resolved: dict[str, str] = {"traceparent": normalized_tp}
+        normalized_ts = _normalize_w3c_tracestate(tracestate)
+        if normalized_ts is not None:
+            resolved["tracestate"] = normalized_ts
+        return resolved
 
-    Quando `traceparent` é `None`, tenta extrair do contexto OpenTelemetry ativo.
-    Se `traceparent` explícito for malformado, retorna dicionário vazio sem fallback.
-    """
-    raw_traceparent = traceparent
-    raw_tracestate = tracestate
-    if raw_traceparent is None:
-        otel_headers = _extract_active_otel_trace_headers()
-        raw_traceparent = otel_headers.get("traceparent")
-        if raw_tracestate is None:
-            raw_tracestate = otel_headers.get("tracestate")
+    try:
+        from opentelemetry import propagate as otel_propagate  # type: ignore[import-not-found]
+    except ImportError:
+        return {}
 
-    normalized_tp = _normalize_w3c_traceparent(raw_traceparent)
+    carrier: dict[str, str] = {}
+    try:
+        otel_propagate.inject(carrier)
+    except Exception:
+        return {}
+
+    normalized_tp = _normalize_w3c_traceparent(carrier.get("traceparent"))
     if normalized_tp is None:
         return {}
-    headers: dict[str, str] = {"traceparent": normalized_tp}
+    resolved = {"traceparent": normalized_tp}
+    raw_tracestate = tracestate if tracestate is not None else carrier.get("tracestate")
     normalized_ts = _normalize_w3c_tracestate(raw_tracestate)
     if normalized_ts is not None:
-        headers["tracestate"] = normalized_ts
-    return headers
+        resolved["tracestate"] = normalized_ts
+    return resolved
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -696,8 +699,8 @@ class HttpRuntimeClient:
         headers = {
             "Authorization": f"Bearer {token}",
             "Accept": "application/json",
+            **_resolve_w3c_trace_headers(traceparent=traceparent, tracestate=tracestate),
         }
-        headers.update(_build_w3c_trace_headers(traceparent=traceparent, tracestate=tracestate))
         if payload is not None:
             data = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -800,8 +803,8 @@ class HttpRuntimeClient:
         headers = {
             "Authorization": f"Bearer {token}",
             "Accept": "application/json",
+            **_resolve_w3c_trace_headers(traceparent=traceparent, tracestate=tracestate),
         }
-        headers.update(_build_w3c_trace_headers(traceparent=traceparent, tracestate=tracestate))
         if payload is not None:
             data = json.dumps(dict(payload), separators=(",", ":"), sort_keys=True).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -1133,10 +1136,13 @@ class VisionGatewayClient:
         if prompt is not None:
             payload["prompt"] = prompt
 
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            **_resolve_w3c_trace_headers(traceparent=traceparent, tracestate=tracestate),
+        }
         if self._bearer_token:
             headers["Authorization"] = f"Bearer {self._bearer_token}"
-        headers.update(_build_w3c_trace_headers(traceparent=traceparent, tracestate=tracestate))
 
         effective_timeout = (
             _validate_timeout_secs(timeout_secs) if timeout_secs is not None else self._timeout_secs
