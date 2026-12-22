@@ -244,6 +244,57 @@ class RuntimeEvidenceEnvelope:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class GroundedRegionRecord:
+    """Região visual extraída pelo serving gateway ancorada ao `image_sha256`."""
+
+    region_id: str
+    label: str
+    text: str
+    bbox: tuple[float, float, float, float]
+    confidence: float
+    image_sha256: str
+
+
+@dataclass(frozen=True)
+class GroundedDocumentResult:
+    """Resultado estruturado de `POST /v1/serving/vision/extract` assinado com `image_sha256`."""
+
+    tenant_id: str
+    model: str
+    backend: str
+    mime_type: str
+    image_sha256: str
+    width: int
+    height: int
+    payload_bytes: int
+    extracted_text: str
+    regions: tuple[GroundedRegionRecord, ...]
+    record_digest: str
+    signature: str
+    signature_alg: str
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@runtime_checkable
+class VisionServingPort(Protocol):
+    """Porta fina fail-closed para extração visual/OCR via `POST /v1/serving/vision/extract`."""
+
+    def extract_vision_document(
+        self,
+        *,
+        tenant_id: str,
+        model: str,
+        mime_type: str,
+        image_bytes: bytes,
+        backend: str = "vllm",
+        prompt: str | None = None,
+        timeout_secs: float | None = None,
+    ) -> GroundedDocumentResult:
+        """Envia imagem ao serving gateway e valida fail-closed o `image_sha256` e regiões ancoradas."""
+        ...
+
+
 @runtime_checkable
 class RuntimeEvidencePort(Protocol):
     """Porta fail-closed para leitura de evidências e memória episódica no `arkhe-runtime`."""
@@ -682,11 +733,170 @@ class HttpRuntimeClient:
         return body.get("result")
 
 
+class VisionGatewayClient:
+    """Cliente HTTP fino fail-closed para `POST /v1/serving/vision/extract` no serving gateway."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        bearer_token: str | None = None,
+        timeout_secs: float = 30.0,
+    ) -> None:
+        cleaned = base_url.strip().rstrip("/")
+        if not cleaned or not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+            raise RuntimeClientError(
+                "FAIL_CLOSED: base_url do serving gateway deve usar http:// ou https://."
+            )
+        self._base_url = cleaned
+        self._bearer_token = bearer_token.strip() if isinstance(bearer_token, str) else None
+        self._timeout_secs = _validate_timeout_secs(timeout_secs)
+
+    def extract_vision_document(
+        self,
+        *,
+        tenant_id: str,
+        model: str,
+        mime_type: str,
+        image_bytes: bytes,
+        backend: str = "vllm",
+        prompt: str | None = None,
+        timeout_secs: float | None = None,
+    ) -> GroundedDocumentResult:
+        """Envia imagem ao serving gateway e valida fail-closed `image_sha256` e regiões ancoradas."""
+        if not isinstance(image_bytes, (bytes, bytearray)) or len(image_bytes) == 0:
+            raise RuntimeClientError("FAIL_CLOSED: image_bytes deve conter bytes não vazios.")
+        raw_bytes = bytes(image_bytes)
+        expected_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+        payload: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "model": model,
+            "backend": backend,
+            "mime_type": mime_type,
+            "image_base64": base64.b64encode(raw_bytes).decode("ascii"),
+            "expected_image_sha256": expected_sha256,
+        }
+        if prompt is not None:
+            payload["prompt"] = prompt
+
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if self._bearer_token:
+            headers["Authorization"] = f"Bearer {self._bearer_token}"
+
+        effective_timeout = (
+            _validate_timeout_secs(timeout_secs) if timeout_secs is not None else self._timeout_secs
+        )
+        req = urllib.request.Request(
+            f"{self._base_url}/v1/serving/vision/extract",
+            data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
+                status = getattr(resp, "status", 200)
+                raw_body = resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: /v1/serving/vision/extract retornou HTTP {exc.code}: {detail}"
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: falha de transporte ao chamar /v1/serving/vision/extract: {exc}"
+            ) from exc
+
+        if status != 200:
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: /v1/serving/vision/extract retornou status inesperado {status}."
+            )
+        try:
+            parsed = json.loads(raw_body)
+        except ValueError as exc:
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: resposta JSON malformada de /v1/serving/vision/extract: {exc}"
+            ) from exc
+
+        result_raw = parsed.get("result") if isinstance(parsed, dict) else None
+        if not isinstance(result_raw, dict):
+            raise RuntimeClientError(
+                "FAIL_CLOSED: resposta de /v1/serving/vision/extract sem objeto 'result'."
+            )
+
+        returned_sha256 = _normalize_digest_hex(
+            str(result_raw.get("image_sha256", "")), field_name="image_sha256"
+        )
+        if not hmac.compare_digest(returned_sha256, expected_sha256):
+            raise RuntimeClientError(
+                "FAIL_CLOSED: image_sha256 retornado pelo serving gateway diverge da imagem enviada."
+            )
+
+        regions_raw = result_raw.get("regions")
+        if not isinstance(regions_raw, list) or not regions_raw:
+            raise RuntimeClientError(
+                "FAIL_CLOSED: resposta visual sem regiões ancoradas em 'regions'."
+            )
+        regions: list[GroundedRegionRecord] = []
+        for idx, item in enumerate(regions_raw):
+            if not isinstance(item, dict):
+                raise RuntimeClientError(f"FAIL_CLOSED: região #{idx} inválida na resposta visual.")
+            region_sha = _normalize_digest_hex(
+                str(item.get("image_sha256", "")), field_name=f"regions[{idx}].image_sha256"
+            )
+            if not hmac.compare_digest(region_sha, expected_sha256):
+                raise RuntimeClientError(
+                    f"FAIL_CLOSED: região #{idx} possui image_sha256 divergente da imagem enviada."
+                )
+            bbox = item.get("bbox")
+            if not isinstance(bbox, list) or len(bbox) != 4:
+                raise RuntimeClientError(f"FAIL_CLOSED: região #{idx} sem bbox de 4 coordenadas.")
+            regions.append(
+                GroundedRegionRecord(
+                    region_id=str(item["region_id"]),
+                    label=str(item.get("label", "text")),
+                    text=str(item["text"]),
+                    bbox=(float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])),
+                    confidence=float(item.get("confidence", 1.0)),
+                    image_sha256=region_sha,
+                )
+            )
+
+        record_digest = _normalize_digest_hex(
+            str(result_raw.get("record_digest", "")), field_name="record_digest"
+        )
+        signature = str(result_raw.get("signature", "")).strip()
+        signature_alg = str(result_raw.get("signature_alg", "")).strip()
+        if not signature or not signature_alg:
+            raise RuntimeClientError(
+                "FAIL_CLOSED: resultado visual sem signature ou signature_alg."
+            )
+
+        return GroundedDocumentResult(
+            tenant_id=str(result_raw.get("tenant_id", tenant_id)),
+            model=str(result_raw.get("model", model)),
+            backend=str(result_raw.get("backend", backend)),
+            mime_type=str(result_raw.get("mime_type", mime_type)),
+            image_sha256=returned_sha256,
+            width=int(result_raw["width"]),
+            height=int(result_raw["height"]),
+            payload_bytes=int(result_raw["payload_bytes"]),
+            extracted_text=str(result_raw["extracted_text"]),
+            regions=tuple(regions),
+            record_digest=record_digest,
+            signature=signature,
+            signature_alg=signature_alg,
+            raw=result_raw,
+        )
+
+
 __all__ = [
     "ADMITTED_HANDOFF_STATUS",
     "CognitionHandoffRequest",
     "CognitionHandoffResponse",
     "DEFAULT_DELEGATED_TOKEN_TTL_SECS",
+    "GroundedDocumentResult",
+    "GroundedRegionRecord",
     "HttpRuntimeClient",
     "MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS",
     "MAX_DELEGATED_TOKEN_IAT_SKEW_SECS",
@@ -700,6 +910,8 @@ __all__ = [
     "RuntimeEvidencePort",
     "RuntimeHandoffPort",
     "RuntimeHandoffRejectedError",
+    "VisionGatewayClient",
+    "VisionServingPort",
     "sign_delegated_runtime_token",
     "verify_delegated_runtime_token",
 ]
