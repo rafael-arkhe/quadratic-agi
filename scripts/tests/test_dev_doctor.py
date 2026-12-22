@@ -20,7 +20,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import dev_doctor  # noqa: E402
 
-REQUIRED_CHECK_FIELDS = {"tool", "required", "found", "ok", "hint"}
+REQUIRED_CHECK_FIELDS = {"tool", "required", "found", "ok", "hint", "category"}
 FENCED_BLOCK_RE = re.compile(r"```(?:bash|sh|shell|powershell)\s*\n(.*?)```", re.DOTALL)
 PATH_PREFIXES = (
     "packages/",
@@ -374,8 +374,48 @@ def test_makefile_7_stage_targets() -> None:
         assert "fail-closed" in fail_closed_deploy.stderr.lower()
 
 
+def test_doctor_contract_schema_category_and_cli_flags() -> None:
+    """Contrato v1 preserva retrocompatibilidade, expõe `category` e registra novas flags CLI."""
+    assert dev_doctor.SCHEMA_VERSION == "arkhe.dev_doctor.v1"
+    assert dev_doctor.CHECK_CATEGORIES == ("toolchain", "system", "network")
+
+    default_check = dev_doctor.ToolCheck(
+        tool="python3",
+        required=True,
+        found="3.12.16",
+        ok=True,
+        hint="",
+    )
+    assert default_check.category == "toolchain"
+    assert default_check.to_dict()["category"] == "toolchain"
+
+    parser = dev_doctor.build_parser()
+    parsed_default = parser.parse_args([])
+    assert parsed_default.check_runtime_ports is False
+    assert parsed_default.skip_system_checks is False
+
+    parsed_enabled = parser.parse_args(["--check-runtime-ports", "--skip-system-checks"])
+    assert parsed_enabled.check_runtime_ports is True
+    assert parsed_enabled.skip_system_checks is True
+
+    report = dev_doctor.run_doctor(
+        REPO_ROOT,
+        check_runtime_ports=False,
+        skip_system_checks=True,
+        probe=_make_fake_probe(_healthy_responses()),
+    )
+    payload = report.to_dict()
+    assert payload["schema"] == "arkhe.dev_doctor.v1"
+    for item in payload["checks"]:
+        assert REQUIRED_CHECK_FIELDS.issubset(item.keys())
+        assert item["category"] in dev_doctor.CHECK_CATEGORIES
+
+
 class TestDevDoctor(unittest.TestCase):
     """Integração com `python3 -m unittest discover -s scripts/tests`."""
+
+    def test_doctor_contract_schema_category_and_cli_flags(self) -> None:
+        test_doctor_contract_schema_category_and_cli_flags()
 
     def test_doctor_fails_closed_on_missing_toolchain(self) -> None:
         test_doctor_fails_closed_on_missing_toolchain()

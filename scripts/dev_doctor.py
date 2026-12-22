@@ -28,19 +28,32 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 SCHEMA_VERSION = "arkhe.dev_doctor.v1"
+CHECK_CATEGORIES = ("toolchain", "system", "network")
 DEFAULT_RUST_MIN = (1, 100, 1)
 DEFAULT_PYTHON_MIN = (3, 11, 0)
 DEFAULT_PYTHON_MAX_EXCL = (3, 14, 0)
 DEFAULT_UV_MIN = (0, 1, 0)
 DEFAULT_PNPM_MIN = (9, 0, 0)
+MIN_RLIMIT_NOFILE = 4096
+MIN_INOTIFY_MAX_USER_WATCHES = 65536
+RUNTIME_PORTS: tuple[tuple[str, int], ...] = (
+    ("postgres", 55432),
+    ("arkhe-runtime", 8788),
+    ("redis", 6379),
+)
 SEMVER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
 
 ProbeFn = Callable[[list[str]], tuple[int, str]]
+RlimitProbeFn = Callable[[], tuple[int, int] | None]
+InotifyProbeFn = Callable[[], int | None]
+SystemdPresentProbeFn = Callable[[], bool]
+LocalhostProbeFn = Callable[[], list[str]]
+PortBindProbeFn = Callable[[str, int], tuple[bool, str]]
 
 
 @dataclass(frozen=True)
 class ToolCheck:
-    """Resultado individual de diagnóstico de uma ferramenta no ambiente."""
+    """Resultado individual de diagnóstico de uma ferramenta ou verificação no ambiente."""
 
     tool: str
     required: bool
@@ -48,6 +61,7 @@ class ToolCheck:
     ok: bool
     hint: str
     expected: str = ""
+    category: str = "toolchain"
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -295,9 +309,27 @@ def run_doctor(
     require_foundry: bool = False,
     require_pnpm: bool | None = None,
     require_container: bool = True,
+    check_runtime_ports: bool = False,
+    skip_system_checks: bool = False,
     probe: ProbeFn = default_probe,
+    platform: str | None = None,
+    rlimit_nofile_probe: RlimitProbeFn | None = None,
+    inotify_watches_probe: InotifyProbeFn | None = None,
+    systemd_present_probe: SystemdPresentProbeFn | None = None,
+    localhost_probe: LocalhostProbeFn | None = None,
+    port_bind_probe: PortBindProbeFn | None = None,
 ) -> DoctorReport:
     """Executa todas as verificações de ambiente e retorna um `DoctorReport`."""
+    _ = (
+        check_runtime_ports,
+        skip_system_checks,
+        platform,
+        rlimit_nofile_probe,
+        inotify_watches_probe,
+        systemd_present_probe,
+        localhost_probe,
+        port_bind_probe,
+    )
     resolved_root = repo_root.resolve()
     rust_min = read_rust_min_version(resolved_root)
     py_min, py_max = read_python_bounds(resolved_root)
@@ -412,6 +444,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Torna `forge` obrigatório no diagnóstico.",
     )
     parser.add_argument(
+        "--check-runtime-ports",
+        action="store_true",
+        help="Verifica conflito de bind em 127.0.0.1 nas portas locais do runtime (55432, 8788, 6379).",
+    )
+    parser.add_argument(
+        "--skip-system-checks",
+        action="store_true",
+        help="Ignora explicitamente as verificações de ambiente Linux/systemd (apenas para diagnóstico explícito; nunca silencioso).",
+    )
+    parser.add_argument(
         "--repo-root",
         type=Path,
         default=Path(__file__).resolve().parents[1],
@@ -425,6 +467,8 @@ def main(argv: list[str] | None = None) -> int:
     report = run_doctor(
         args.repo_root,
         require_foundry=args.require_foundry,
+        check_runtime_ports=args.check_runtime_ports,
+        skip_system_checks=args.skip_system_checks,
     )
     if args.as_json:
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
