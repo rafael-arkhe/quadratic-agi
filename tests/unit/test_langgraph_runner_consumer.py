@@ -302,3 +302,27 @@ def test_langgraph_contract_digest_and_context_binding_helpers_fail_closed() -> 
 
     with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: context_hash drift"):
         verify_thread_context_binding(SAMPLE_CONTEXT_HASH, other_context)
+
+
+def test_langgraph_runner_preserves_stateful_graph_tcb_isolation_when_coupled() -> None:
+    """Importar `langgraph_runner` e `stateful_graph` nunca carrega `agi_core.copilot`."""
+    agi_core_src = str(REPO_ROOT / "packages" / "agi-core" / "src")
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{agi_core_src}{os.pathsep}{existing}" if existing else agi_core_src
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, agi_core.stateful_graph, agi_core.langgraph_runner; "
+                "assert 'agi_core.copilot' not in sys.modules"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert probe.returncode == 0, f"STDOUT={probe.stdout}\nSTDERR={probe.stderr}"
+
