@@ -135,7 +135,6 @@ class JunoRelayerConfig:
     from_key: str
     chain_id: str = DEFAULT_CHAIN_ID
     node: str = DEFAULT_NODE
-    fallback_nodes: tuple[str, ...] = ()
     junod_bin: str = DEFAULT_JUNOD_BIN
     gas: str = DEFAULT_GAS
     broadcast_mode: str = DEFAULT_BROADCAST_MODE
@@ -144,6 +143,7 @@ class JunoRelayerConfig:
     retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     normalize_signature: bool = True
+    fallback_nodes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.contract_address, str) or not self.contract_address.strip():
@@ -152,27 +152,33 @@ class JunoRelayerConfig:
             raise ValueError("from_key deve ser uma string não vazia.")
         if not isinstance(self.node, str) or not self.node.strip():
             raise ValueError("node deve ser uma string não vazia.")
-        if isinstance(self.fallback_nodes, (str, bytes)):
-            raise ValueError("fallback_nodes deve ser uma sequência de strings de URL.")
-        primary_node = self.node.strip()
-        normalized_fallbacks: list[str] = []
-        for candidate in self.fallback_nodes:
-            if not isinstance(candidate, str):
-                raise ValueError("fallback_nodes deve conter apenas strings de URL.")
-            cleaned = candidate.strip()
-            if cleaned and cleaned != primary_node and cleaned not in normalized_fallbacks:
-                normalized_fallbacks.append(cleaned)
-        object.__setattr__(self, "fallback_nodes", tuple(normalized_fallbacks))
         if (
             isinstance(self.max_retries, bool)
             or not isinstance(self.max_retries, int)
             or self.max_retries < 0
         ):
             raise ValueError("max_retries deve ser um inteiro >= 0.")
-        if self.retry_backoff_seconds < 0:
+        if isinstance(self.retry_backoff_seconds, bool) or self.retry_backoff_seconds < 0:
             raise ValueError("retry_backoff_seconds deve ser >= 0.")
-        if self.timeout_seconds <= 0:
+        if isinstance(self.timeout_seconds, bool) or self.timeout_seconds <= 0:
             raise ValueError("timeout_seconds deve ser > 0.")
+        if isinstance(self.fallback_nodes, (str, bytes)):
+            raise ValueError("fallback_nodes deve ser uma sequência de strings de URL.")
+        primary_node = self.node.strip()
+        normalized_fallbacks: list[str] = []
+        for fallback in self.fallback_nodes:
+            if not isinstance(fallback, str):
+                raise ValueError("fallback_nodes deve conter apenas strings de URL.")
+            cleaned = fallback.strip()
+            if cleaned and cleaned != primary_node and cleaned not in normalized_fallbacks:
+                normalized_fallbacks.append(cleaned)
+        object.__setattr__(self, "node", primary_node)
+        object.__setattr__(self, "fallback_nodes", tuple(normalized_fallbacks))
+
+    @property
+    def endpoints(self) -> tuple[str, ...]:
+        """Retorna a sequência ordenada de endpoints RPC (`node` primário + `fallback_nodes`)."""
+        return (self.node, *self.fallback_nodes)
 
 
 @dataclass(frozen=True)
