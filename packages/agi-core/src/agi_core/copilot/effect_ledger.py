@@ -17,6 +17,7 @@ from typing import Protocol, runtime_checkable
 
 from agi_core.copilot.schemas import ZERO_BYTES32, HumanDecision, OnChainReceipt
 from agi_core.receipt_kernel import (
+    CANONICAL_EFFECT_TRANSITIONS,
     EFFECT_LEDGER_SCHEMA_VERSION,
     EffectLedgerError,
     EffectLedgerState,
@@ -28,6 +29,10 @@ from agi_core.receipt_kernel import (
 )
 
 COPILOT_IDEMPOTENCY_DOMAIN: bytes = b"ARKHE:COPILOT:EFFECT_LEDGER:IDEMPOTENCY:v1\x00"
+
+ALLOWED_EFFECT_TRANSITIONS: frozenset[tuple[EffectLedgerState, EffectLedgerState]] = frozenset(
+    CANONICAL_EFFECT_TRANSITIONS
+) | {(EffectLedgerState.PREPARE, EffectLedgerState.RECONCILIATION_REQUIRED)}
 
 
 def derive_operation_id(idempotency_key: str) -> str:
@@ -121,8 +126,19 @@ class CopilotEffectLedgerPort(Protocol):
         receipt: OnChainReceipt | None = None,
         human_decision: HumanDecision | None = None,
         forwarded_to_attendant: bool | None = None,
+        expected_fence: int | None = None,
+        expected_from_state: EffectLedgerState | None = None,
     ) -> ProposalEffectRecord:
-        """Executa transição validada contra as 7 arestas canônicas do Effect Ledger v1."""
+        """Executa transição validada contra `ALLOWED_EFFECT_TRANSITIONS` com fencing CAS.
+
+        Contratos fail-closed:
+        - `expected_fence` e `expected_from_state`, quando informados, exigem correspondência
+          atômica (CAS) com o registro persistido antes da atualização.
+        - Transições válidas pertencem a `ALLOWED_EFFECT_TRANSITIONS` (incluindo
+          `Prepare -> RECONCILIATION_REQUIRED` para recuperação de crash pré-`Execute`).
+        - Em `to_state == Commit`, exige-se vínculo estrito do recibo com o registro reservado:
+          `receipt.{proposal_id, proposal_hash, gate_address} == existing.{proposal_id, proposal_hash, gate_address}`.
+        """
         ...
 
     def reconcile(
@@ -382,7 +398,18 @@ class SqliteProposalEffectLedger:
         receipt: OnChainReceipt | None = None,
         human_decision: HumanDecision | None = None,
         forwarded_to_attendant: bool | None = None,
+        expected_fence: int | None = None,
+        expected_from_state: EffectLedgerState | None = None,
     ) -> ProposalEffectRecord:
+        """Executa transição validada contra `ALLOWED_EFFECT_TRANSITIONS` com CAS e vínculo de recibo.
+
+        Invariantes de contrato:
+        - `expected_fence` e `expected_from_state` protegem contra sobrescrita por worker zumbi
+          via CAS (`WHERE idempotency_key = ? AND fence = ?`).
+        - Em `Commit`, `receipt.proposal_id`, `receipt.proposal_hash` e `receipt.gate_address`
+          devem coincidir com `existing.proposal_id`, `existing.proposal_hash` e
+          `existing.gate_address`.
+        """
         if not isinstance(idempotency_key, str) or not idempotency_key.strip():
             raise EffectLedgerError("FAIL_CLOSED: idempotency_key não pode ser vazio")
         normalized_key = idempotency_key.strip()
@@ -545,6 +572,7 @@ class SqliteProposalEffectLedger:
 
 
 __all__ = [
+    "ALLOWED_EFFECT_TRANSITIONS",
     "COPILOT_IDEMPOTENCY_DOMAIN",
     "CopilotEffectLedgerPort",
     "EFFECT_LEDGER_SCHEMA_VERSION",
