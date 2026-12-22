@@ -13,6 +13,7 @@ import logging
 import os
 import time
 import urllib.error
+import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,7 @@ from .transport import (
     DEFAULT_TIMEOUT_SECONDS,
     XCLOCK_DECISION_HEALTHY,
     ZERO_PROOF_HASH,
+    CommandRunner,
     JailRecoveryCapability,
     JunoReceiptAnchorClient,
     LivenessEnvelopeSnapshot,
@@ -34,6 +36,10 @@ from .transport import (
 
 DEFAULT_XCLOCK_LCD_URL = "https://lcd.uni.junonetwork.io"
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15.0
+DEFAULT_CAST_BIN = "cast"
+DEFAULT_EVM_PRIVATE_KEY_ENV = "ARKHE_EVM_PRIVATE_KEY"
+DEFAULT_EVM_MAX_RETRIES = 2
+DEFAULT_EVM_CONFIRMATIONS = 1
 EXPECTED_SAFETY_PLANE_CONTRACT = "SafetyPlane"
 SUPPORTED_SAFETY_PLANE_ABI_SCHEMAS: frozenset[str] = frozenset({"agievm-abi-v1", "agi-n1-abi-v1"})
 RECORD_HEARTBEAT_SIGNATURE = "recordHeartbeat(uint64,uint64,bytes32)"
@@ -162,6 +168,108 @@ class SafetyPlaneHeartbeatSink(Protocol):
     ) -> str:
         """Submete a transação `SafetyPlane.recordHeartbeat` e retorna o `tx_hash`."""
         ...
+
+
+def _validate_http_url(raw_url: str, *, field_name: str) -> str:
+    """Valida em modo fail-closed uma URL HTTP/HTTPS não vazia."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise ValueError(f"{field_name} deve ser uma URL HTTP/HTTPS não vazia.")
+    cleaned = raw_url.strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"{field_name} inválida (esperado http:// ou https://): {raw_url!r}")
+    return cleaned
+
+
+@dataclass(frozen=True)
+class EvmHeartbeatSinkConfig:
+    """Configuração imutável do sink EVM Foundry `cast send` para `SafetyPlane.recordHeartbeat`."""
+
+    rpc_url: str
+    fallback_rpc_urls: tuple[str, ...] = ()
+    cast_bin: str = DEFAULT_CAST_BIN
+    private_key_env: str = DEFAULT_EVM_PRIVATE_KEY_ENV
+    account: str | None = None
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    max_retries: int = DEFAULT_EVM_MAX_RETRIES
+    confirmations: int = DEFAULT_EVM_CONFIRMATIONS
+
+    def __post_init__(self) -> None:
+        primary_rpc = _validate_http_url(self.rpc_url, field_name="rpc_url")
+        if isinstance(self.fallback_rpc_urls, (str, bytes)):
+            raise ValueError("fallback_rpc_urls deve ser uma sequência de URLs HTTP/HTTPS.")
+        normalized_fallbacks: list[str] = []
+        for idx, candidate in enumerate(self.fallback_rpc_urls):
+            validated = _validate_http_url(candidate, field_name=f"fallback_rpc_urls[{idx}]")
+            if validated != primary_rpc and validated not in normalized_fallbacks:
+                normalized_fallbacks.append(validated)
+
+        if not isinstance(self.cast_bin, str) or not self.cast_bin.strip():
+            raise ValueError("cast_bin deve ser uma string não vazia.")
+        if not isinstance(self.private_key_env, str):
+            raise ValueError("private_key_env deve ser uma string.")
+        if self.account is not None and not isinstance(self.account, str):
+            raise ValueError("account deve ser uma string ou None.")
+        normalized_account = (
+            self.account.strip() if isinstance(self.account, str) and self.account.strip() else None
+        )
+        if isinstance(self.timeout_seconds, bool) or self.timeout_seconds <= 0:
+            raise ValueError("timeout_seconds deve ser > 0.")
+        if (
+            isinstance(self.max_retries, bool)
+            or not isinstance(self.max_retries, int)
+            or self.max_retries < 0
+        ):
+            raise ValueError("max_retries deve ser um inteiro >= 0.")
+        if (
+            isinstance(self.confirmations, bool)
+            or not isinstance(self.confirmations, int)
+            or self.confirmations < 1
+        ):
+            raise ValueError("confirmations deve ser um inteiro >= 1.")
+
+        object.__setattr__(self, "rpc_url", primary_rpc)
+        object.__setattr__(self, "fallback_rpc_urls", tuple(normalized_fallbacks))
+        object.__setattr__(self, "cast_bin", self.cast_bin.strip())
+        object.__setattr__(self, "private_key_env", self.private_key_env.strip())
+        object.__setattr__(self, "account", normalized_account)
+
+    @property
+    def rpc_endpoints(self) -> tuple[str, ...]:
+        """Retorna a sequência ordenada de endpoints RPC EVM (`rpc_url` + `fallback_rpc_urls`)."""
+        return (self.rpc_url, *self.fallback_rpc_urls)
+
+
+class CastSafetyPlaneHeartbeatSink:
+    """Sink EVM fail-closed via Foundry `cast send` implementando `SafetyPlaneHeartbeatSink`."""
+
+    def __init__(
+        self,
+        config: EvmHeartbeatSinkConfig,
+        *,
+        runner: CommandRunner | None = None,
+        env: Mapping[str, str] | None = None,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        if not isinstance(config, EvmHeartbeatSinkConfig):
+            raise TypeError("config deve ser uma instância de EvmHeartbeatSinkConfig.")
+        self.config = config
+        self._runner = runner
+        self._env = env
+        self._logger = logger or logging.getLogger("arkhe.juno_relayer.xclock_bridge")
+
+    def record_heartbeat(
+        self,
+        *,
+        safety_plane_address: str,
+        juno_height: int,
+        juno_timestamp: int,
+        proof_hash: str,
+        calldata: str,
+    ) -> str:
+        """Submete `SafetyPlane.recordHeartbeat` via `cast send` e retorna o `tx_hash` validado."""
+        _ = (safety_plane_address, juno_height, juno_timestamp, proof_hash, calldata)
+        raise NotImplementedError("CastSafetyPlaneHeartbeatSink.record_heartbeat pendente.")
 
 
 @dataclass(frozen=True)
@@ -561,6 +669,10 @@ class XClockHeartbeatBridge:
 
 
 __all__ = [
+    "DEFAULT_CAST_BIN",
+    "DEFAULT_EVM_CONFIRMATIONS",
+    "DEFAULT_EVM_MAX_RETRIES",
+    "DEFAULT_EVM_PRIVATE_KEY_ENV",
     "DEFAULT_HEARTBEAT_INTERVAL_SECONDS",
     "DEFAULT_XCLOCK_LCD_URL",
     "EXPECTED_SAFETY_PLANE_CONTRACT",
@@ -570,6 +682,8 @@ __all__ = [
     "SUPPORTED_SAFETY_PLANE_ABI_SCHEMAS",
     "XCLOCK_DECISION_HEALTHY",
     "ZERO_PROOF_HASH",
+    "CastSafetyPlaneHeartbeatSink",
+    "EvmHeartbeatSinkConfig",
     "HeartbeatRelayResult",
     "HttpGetFn",
     "JailRecoveryCapability",

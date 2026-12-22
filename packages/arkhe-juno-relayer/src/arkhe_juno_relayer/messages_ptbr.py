@@ -118,10 +118,41 @@ OPERATOR_MESSAGES_PTBR: Mapping[str, str] = MappingProxyType(
         "cli.help.heartbeat_last_relayed_timestamp": (
             "Último timestamp Juno já submetido ao SafetyPlane para verificação monotônica (padrão: 0)."
         ),
+        "cli.help.heartbeat_evm_rpc_url": (
+            "Endpoint RPC HTTP/HTTPS EVM para submeter SafetyPlane.recordHeartbeat "
+            "(env: ARKHE_EVM_RPC_URL)."
+        ),
+        "cli.help.heartbeat_evm_fallback_rpc": (
+            "Endpoint RPC HTTP/HTTPS EVM secundário para failover (pode ser repetido)."
+        ),
+        "cli.help.heartbeat_evm_private_key_env": (
+            "Nome da variável de ambiente contendo a chave privada EVM para assinatura "
+            "(padrão: {default}; nunca repassada em argv)."
+        ),
+        "cli.help.heartbeat_evm_account": (
+            "Nome da conta no keystore Foundry (--account) alternativa à variável de chave privada "
+            "(env: ARKHE_EVM_ACCOUNT)."
+        ),
+        "cli.help.heartbeat_cast_bin": "Binário CLI Foundry cast (padrão: {default}).",
+        "cli.help.heartbeat_evm_timeout_seconds": (
+            "Tempo limite em segundos para submissão EVM via cast send (padrão: {default})."
+        ),
         # Subcomando `heartbeat`
         "cli.heartbeat.missing_args": "Argumentos obrigatórios ausentes para heartbeat: {flags}.",
         "cli.heartbeat.missing_sink": (
             "Sink EVM de submissão para SafetyPlane.recordHeartbeat não configurado."
+        ),
+        "cli.heartbeat.missing_evm_rpc": (
+            "URL RPC EVM obrigatória ausente para heartbeat: informe --evm-rpc-url ou "
+            "configure a variável de ambiente ARKHE_EVM_RPC_URL."
+        ),
+        "cli.heartbeat.missing_evm_signer": (
+            "Credencial de assinatura EVM ausente para heartbeat: defina a variável de ambiente "
+            "{private_key_env} ou informe --evm-account."
+        ),
+        "cli.heartbeat.ambiguous_evm_signer": (
+            "Configuração ambígua de assinatura EVM para heartbeat: utilize apenas a variável "
+            "{private_key_env} ou --evm-account, nunca ambos simultaneamente."
         ),
         "cli.heartbeat.invalid_config_log": "Configuração inválida para heartbeat: %s",
         "cli.heartbeat.querying_log": (

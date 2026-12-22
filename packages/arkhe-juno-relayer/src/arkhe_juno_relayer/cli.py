@@ -46,7 +46,11 @@ from .transport import (
 )
 from .trust import validate_axelar_trust_declaration
 from .xclock_bridge import (
+    DEFAULT_CAST_BIN,
+    DEFAULT_EVM_PRIVATE_KEY_ENV,
     DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+    CastSafetyPlaneHeartbeatSink,
+    EvmHeartbeatSinkConfig,
     SafetyPlaneHeartbeatAbi,
     SafetyPlaneHeartbeatSink,
     XClockHeartbeatBridge,
@@ -463,6 +467,44 @@ def _build_arg_parser() -> _CliArgumentParser:
         type=int,
         default=0,
         help=format_operator_message("cli.help.heartbeat_last_relayed_timestamp"),
+    )
+    heartbeat_parser.add_argument(
+        "--evm-rpc-url",
+        default=os.environ.get("ARKHE_EVM_RPC_URL"),
+        help=format_operator_message("cli.help.heartbeat_evm_rpc_url"),
+    )
+    heartbeat_parser.add_argument(
+        "--evm-fallback-rpc",
+        dest="evm_fallback_rpcs",
+        action="append",
+        default=[],
+        help=format_operator_message("cli.help.heartbeat_evm_fallback_rpc"),
+    )
+    heartbeat_parser.add_argument(
+        "--evm-private-key-env",
+        default=os.environ.get("ARKHE_EVM_PRIVATE_KEY_ENV", DEFAULT_EVM_PRIVATE_KEY_ENV),
+        help=format_operator_message(
+            "cli.help.heartbeat_evm_private_key_env",
+            default=DEFAULT_EVM_PRIVATE_KEY_ENV,
+        ),
+    )
+    heartbeat_parser.add_argument(
+        "--evm-account",
+        default=os.environ.get("ARKHE_EVM_ACCOUNT"),
+        help=format_operator_message("cli.help.heartbeat_evm_account"),
+    )
+    heartbeat_parser.add_argument(
+        "--cast-bin",
+        default=os.environ.get("ARKHE_CAST_BIN", DEFAULT_CAST_BIN),
+        help=format_operator_message("cli.help.heartbeat_cast_bin", default=DEFAULT_CAST_BIN),
+    )
+    heartbeat_parser.add_argument(
+        "--evm-timeout-seconds",
+        type=float,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help=format_operator_message(
+            "cli.help.heartbeat_evm_timeout_seconds", default=DEFAULT_TIMEOUT_SECONDS
+        ),
     )
 
     return parser
@@ -1013,11 +1055,13 @@ def _handle_heartbeat(
     args: argparse.Namespace,
     *,
     as_json: bool,
+    runner: CommandRunner | None,
     http_get: HttpGetFn | None,
     heartbeat_sink: SafetyPlaneHeartbeatSink | None,
     safety_plane_abi: SafetyPlaneHeartbeatAbi | None,
     logger: logging.Logger,
 ) -> int:
+    _ = (runner, CastSafetyPlaneHeartbeatSink, EvmHeartbeatSinkConfig)
     missing = [
         flag
         for flag, value in (
@@ -1207,6 +1251,7 @@ def run_cli(
         return _handle_heartbeat(
             args,
             as_json=as_json,
+            runner=runner,
             http_get=http_get,
             heartbeat_sink=heartbeat_sink,
             safety_plane_abi=safety_plane_abi,
