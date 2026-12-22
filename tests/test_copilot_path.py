@@ -141,6 +141,16 @@ VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify_proposal_receipt.py"
 VERIFIER_SCRIPT = VERIFY_SCRIPT
 
 
+@pytest.fixture(autouse=True)
+def _enforce_arkhe_runtime_marker(request: pytest.FixtureRequest) -> None:
+    """Falha de modo fail-closed se um teste `requires_arkhe_runtime` rodar sem o pacote instalado."""
+    if request.node.get_closest_marker("requires_arkhe_runtime") and not _HAS_ARKHE_RUNTIME:
+        pytest.fail(
+            "FAIL_CLOSED: teste marcado com @pytest.mark.requires_arkhe_runtime exige "
+            "o pacote 'arkhe_runtime' instalado (sem skip silencioso)."
+        )
+
+
 @pytest.fixture(scope="module")
 def real_anvil_env() -> Iterator[RealAnvilEnvironment]:
     """Sobe um processo `anvil` real com contratos canônicos de `arkhe-chain/contracts/agi-n1`."""
@@ -1318,7 +1328,7 @@ def _wait_for_rpc(rpc_url: str, timeout_secs: float = 10.0) -> None:
     raise RuntimeError(f"Anvil RPC não respondeu em {rpc_url}")
 
 
-@pytest.mark.skipif(not _HAS_ARKHE_RUNTIME, reason="arkhe_runtime não instalado")
+@pytest.mark.requires_arkhe_runtime
 def test_m3_approved_proposal_reaches_human_decision_and_passes_external_verifier(
     tmp_path: Path,
 ) -> None:
@@ -1365,7 +1375,7 @@ def test_m3_approved_proposal_reaches_human_decision_and_passes_external_verifie
         assert verdict["model_version"] == "1.0.0"
 
 
-@pytest.mark.skipif(not _HAS_ARKHE_RUNTIME, reason="arkhe_runtime não instalado")
+@pytest.mark.requires_arkhe_runtime
 def test_m3_rejected_proposals_blocked_before_human_decision_and_receipts_verified(
     tmp_path: Path,
 ) -> None:
@@ -1456,7 +1466,7 @@ def test_m3_rejected_proposals_blocked_before_human_decision_and_receipts_verifi
             assert verdict["decision_code"] == expected_reason
 
 
-@pytest.mark.skipif(not _HAS_ARKHE_RUNTIME, reason="arkhe_runtime não instalado")
+@pytest.mark.requires_arkhe_runtime
 def test_m3_lgpd_blocks_cleartext_pii() -> None:
     backend = MockAgiN1Backend()
     with pytest.raises(PiiExposureError):
@@ -1507,7 +1517,7 @@ def test_verifier_fails_when_copilot_module_present_in_sys_modules() -> None:
     assert "agi_core.copilot" in proc_agi_core.stderr
 
 
-@pytest.mark.skipif(not _HAS_ARKHE_RUNTIME, reason="arkhe_runtime não instalado")
+@pytest.mark.requires_arkhe_runtime
 def test_verifier_detects_tampered_receipt_hash_and_fields(tmp_path: Path) -> None:
     backend = MockAgiN1Backend()
     with MockAnvilRpcServer() as server:
@@ -1531,7 +1541,7 @@ def test_verifier_detects_tampered_receipt_hash_and_fields(tmp_path: Path) -> No
         assert verdict["errors"]
 
 
-@pytest.mark.skipif(not _HAS_ARKHE_RUNTIME, reason="arkhe_runtime não instalado")
+@pytest.mark.requires_arkhe_runtime
 def test_m5_latency_rejection_and_acceptance_thresholds(tmp_path: Path) -> None:
     """Valida os limiares M5: p50/p95/p99 <= 100ms, rejeição entre 0% e 50% e acceptance_rate > 0.5."""
     backend = MockAgiN1Backend()
@@ -1600,7 +1610,7 @@ def test_m5_latency_rejection_and_acceptance_thresholds(tmp_path: Path) -> None:
     assert acceptance_rate > 0.50, f"acceptance_rate <= 0.5: {acceptance_rate:.3f}"
 
 
-@pytest.mark.skipif(not _HAS_ARKHE_RUNTIME, reason="arkhe_runtime não instalado")
+@pytest.mark.requires_arkhe_runtime
 def test_live_anvil_end_to_end_with_external_verifier(tmp_path: Path) -> None:
     """Teste ponta-a-ponta opcional contra Anvil real quando `../arkhe-chain/contracts/agi-n1` está presente."""
     anvil_bin = _find_binary("anvil")
