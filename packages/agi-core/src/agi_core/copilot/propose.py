@@ -16,9 +16,16 @@ import tempfile
 import time
 import urllib.parse
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from agi_core.langgraph_contract import (
+        ArkheGraphAdapter,
+        MultimodalAttachment,
+    )
+    from agi_core.langgraph_runner import LangGraphRunner
 
 from agi_core.copilot.effect_ledger import (
     CopilotEffectLedgerPort,
@@ -650,6 +657,7 @@ class ActionGateCopilotClient:
         runtime_actor: str = "quadratic-agi-n1",
         effect_ledger: CopilotEffectLedgerPort | None = None,
         effect_ledger_path: str | Path | None = None,
+        graph_runner: LangGraphRunner | ArkheGraphAdapter | None = None,
     ) -> None:
         self.rpc_url = rpc_url
         self.gate_address = normalize_address(gate_address, "gate_address")
@@ -701,6 +709,12 @@ class ActionGateCopilotClient:
             effect_ledger=effect_ledger,
             effect_ledger_path=effect_ledger_path,
         )
+        self._graph_runner: LangGraphRunner | ArkheGraphAdapter | None = graph_runner
+
+    @property
+    def graph_runner(self) -> LangGraphRunner | ArkheGraphAdapter | None:
+        """Retorna o executor declarativo de grafo opcional (`LangGraphRunner`) vinculado ao cliente."""
+        return self._graph_runner
 
     @staticmethod
     def _resolve_effect_ledger(
@@ -1088,8 +1102,13 @@ class ActionGateCopilotClient:
         compliance: ComplianceContext | None = None,
         use_compliance_endpoint: bool = True,
         idempotency_key: str | None = None,
+        graph_thread_id: str | None = None,
+        graph_step_input: str | None = None,
+        multimodal_attachments: Sequence[MultimodalAttachment] = (),
+        graph_resume: bool = False,
     ) -> ProposalOutcome:
         """Submete a proposta ao `AgiN1GateFacade` com Effect Ledger idempotente e fail-closed."""
+        _ = (graph_thread_id, graph_step_input, multimodal_attachments, graph_resume)
         start = time.perf_counter()
         resolved_key = derive_proposal_idempotency_key(
             proposal,
