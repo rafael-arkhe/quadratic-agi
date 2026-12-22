@@ -40,6 +40,7 @@ from .transport import (
     CommandRunner,
     JunoReceiptAnchorClient,
     JunoRelayerConfig,
+    build_xclock_heartbeat_payload,
 )
 from .trust import validate_axelar_trust_declaration
 
@@ -297,6 +298,14 @@ def _build_arg_parser() -> _CliArgumentParser:
         help=format_operator_message("cli.help.contract"),
     )
     status_parser.add_argument(
+        "--xclock-contract",
+        default=os.environ.get("ARKHE_XCLOCK_CONTRACT"),
+        help=(
+            "Endereço do contrato CosmWasm xclock-heartbeat-supervisor na Juno para "
+            "consulta somente leitura de vivacidade (env: ARKHE_XCLOCK_CONTRACT)."
+        ),
+    )
+    status_parser.add_argument(
         "--lcd-url",
         default=os.environ.get("ARKHE_JUNO_LCD_URL", DEFAULT_LCD_URL),
         help=format_operator_message("cli.help.lcd_url", default=DEFAULT_LCD_URL),
@@ -430,7 +439,9 @@ def _handle_status(
     http_get: HttpGetFn | None,
     logger: logging.Logger,
 ) -> int:
-    if not args.contract or not str(args.contract).strip():
+    contract_address = args.contract.strip() if isinstance(args.contract, str) else ""
+    xclock_contract = args.xclock_contract.strip() if isinstance(args.xclock_contract, str) else ""
+    if not contract_address and not xclock_contract:
         _emit_cli_output(
             command="status",
             ok=False,
@@ -449,30 +460,55 @@ def _handle_status(
         )
         return resolve_exit_code(REJECTED_INVALID_INPUT)
 
-    logger.info(
-        OPERATOR_MESSAGES_PTBR["cli.status.querying_log"],
-        args.contract,
-        args.lcd_url,
-        args.chain_id,
-    )
+    if contract_address:
+        logger.info(
+            OPERATOR_MESSAGES_PTBR["cli.status.querying_log"],
+            contract_address,
+            args.lcd_url,
+            args.chain_id,
+        )
+    if xclock_contract:
+        logger.info(
+            "Consultando supervisor x/clock v2 (%s) em %s (chain_id=%s).",
+            xclock_contract,
+            args.lcd_url,
+            args.chain_id,
+        )
+
     client = JunoReceiptAnchorClient(
         lcd_url=args.lcd_url,
         rpc_url=args.node,
-        contract_address=args.contract,
+        contract_address=contract_address or xclock_contract,
         chain_id=args.chain_id,
         timeout_secs=args.timeout_seconds,
         http_get=http_get,
         runner=runner,
     )
+    anchor_state: dict[str, Any] | None = None
+    heartbeat_payload: dict[str, Any] | None = None
     try:
-        anchor_state = client.query_anchor_state()
-        result_data: dict[str, Any] = {
-            "contract": args.contract,
-            "chain_id": args.chain_id,
-            "anchor_state": anchor_state,
-        }
-        if args.receipt_hash:
-            result_data["receipt"] = client.query_receipt(args.receipt_hash)
+        result_data: dict[str, Any] = {"chain_id": args.chain_id}
+        if contract_address:
+            anchor_state = client.query_anchor_state()
+            result_data["contract"] = contract_address
+            result_data["anchor_state"] = anchor_state
+            if args.receipt_hash:
+                result_data["receipt"] = client.query_receipt(args.receipt_hash)
+        if xclock_contract:
+            envelope = client.query_liveness_envelope(contract_address=xclock_contract)
+            capability = client.query_jail_recovery_capability(contract_address=xclock_contract)
+            heartbeat_payload = build_xclock_heartbeat_payload(envelope, capability)
+            result_data["xclock_contract"] = xclock_contract
+            result_data["juno_height"] = heartbeat_payload["juno_height"]
+            result_data["juno_timestamp"] = heartbeat_payload["juno_timestamp"]
+            result_data["proof_hash"] = heartbeat_payload["proof_hash"]
+            result_data["decision_code"] = heartbeat_payload["decision_code"]
+            result_data["xclock"] = {
+                "contract": xclock_contract,
+                "liveness_envelope": envelope.to_dict(),
+                "jail_recovery_capability": capability.to_dict(),
+                "heartbeat_payload": heartbeat_payload,
+            }
     except RelayerRejectionError as exc:
         logger.error(
             OPERATOR_MESSAGES_PTBR["cli.status.query_failed_log"],
@@ -508,14 +544,30 @@ def _handle_status(
         )
         return resolve_exit_code(exc)
 
+    if heartbeat_payload is not None and anchor_state is None:
+        text_message = (
+            f"OK: status x/clock ({xclock_contract}): "
+            f"decision_code={heartbeat_payload['decision_code']} "
+            f"juno_height={heartbeat_payload['juno_height']} "
+            f"juno_timestamp={heartbeat_payload['juno_timestamp']} "
+            f"proof_hash={heartbeat_payload['proof_hash']}"
+        )
+    elif heartbeat_payload is not None:
+        text_message = (
+            f"{format_operator_message('cli.status.ok', contract=contract_address, anchor_state=anchor_state)} "
+            f"| x/clock ({xclock_contract}): decision_code={heartbeat_payload['decision_code']}"
+        )
+    else:
+        text_message = format_operator_message(
+            "cli.status.ok", contract=contract_address, anchor_state=anchor_state
+        )
+
     _emit_cli_output(
         command="status",
         ok=True,
         as_json=as_json,
         result=result_data,
-        text_message=format_operator_message(
-            "cli.status.ok", contract=args.contract, anchor_state=anchor_state
-        ),
+        text_message=text_message,
     )
     return EXIT_CODE_OK
 

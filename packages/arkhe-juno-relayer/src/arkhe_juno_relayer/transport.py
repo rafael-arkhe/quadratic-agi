@@ -9,8 +9,10 @@ Alinhado com `contracts/cosmwasm/receipt-anchor/src/msg.rs`:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import subprocess
+import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -38,6 +40,10 @@ VALID_TAU_LABELS: frozenset[str] = frozenset(
     {"CONFIRMADO", "REPORTADO", "DERIVADO", "HIPÓTESE", "NÃO ENCONTRADO"}
 )
 MAX_U32 = 0xFFFFFFFF
+
+XCLOCK_DECISION_HEALTHY = "HEALTHY"
+XCLOCK_DECISION_REJECTED_INDETERMINATE = "REJECTED_INDETERMINATE"
+ZERO_PROOF_HASH = "0x" + ("00" * 32)
 
 
 def _validate_hex32_non_zero(raw: str, *, field_name: str) -> str:
@@ -179,6 +185,256 @@ class JunoRelayerConfig:
     def endpoints(self) -> tuple[str, ...]:
         """Retorna a sequência ordenada de endpoints RPC (`node` primário + `fallback_nodes`)."""
         return (self.node, *self.fallback_nodes)
+
+
+def _parse_non_negative_int(value: Any, *, field_name: str) -> int:
+    """Valida e retorna um inteiro não negativo em modo fail-closed."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field_name} deve ser um inteiro não negativo.")
+    return value
+
+
+def _normalize_xclock_proof_hash(raw_hash: str) -> str:
+    """Normaliza `last_hash` do supervisor `x/clock` para `bytes32` hexadecimal (`0x...`)."""
+    if not isinstance(raw_hash, str):
+        raise ValueError("last_hash deve ser uma string.")
+    stripped = raw_hash.strip()
+    if not stripped:
+        return ZERO_PROOF_HASH
+    normalized = stripped[2:] if stripped.startswith(("0x", "0X")) else stripped
+    if len(normalized) == 64:
+        try:
+            decoded = bytes.fromhex(normalized)
+        except ValueError:
+            decoded = b""
+        if len(decoded) == 32:
+            if all(byte == 0 for byte in decoded):
+                return ZERO_PROOF_HASH
+            return f"0x{normalized.lower()}"
+    return f"0x{hashlib.sha256(stripped.encode('utf-8')).hexdigest()}"
+
+
+@dataclass(frozen=True)
+class LivenessEnvelopeSnapshot:
+    """Snapshot tipado da consulta `QueryMsg::EvaluateLivenessEnvelope` do supervisor `x/clock` v2."""
+
+    decision_code: str
+    evaluated_at_secs: int
+    tick_count: int
+    last_block_height: int
+    last_block_time: int
+    last_hash: str
+    unjail_count: int = 0
+    last_unjail_height: int = 0
+    last_unjail_time: int = 0
+    jailed_since: int | None = None
+    unjail_recovery_pending: bool = False
+    last_ood_drift_secs: int = 0
+    hold_active: bool = False
+    status_reason: str | None = None
+    max_heartbeat_ttl_secs: int | None = None
+    max_ood_drift_secs: int | None = None
+
+    @classmethod
+    def from_query_response(cls, data: Mapping[str, Any]) -> LivenessEnvelopeSnapshot:
+        """Constrói o snapshot a partir da resposta JSON de `EvaluateLivenessEnvelope`."""
+        if not isinstance(data, Mapping):
+            raise ValueError("Resposta de EvaluateLivenessEnvelope deve ser um objeto JSON.")
+
+        raw_status = data.get("status")
+        status_reason: str | None = None
+        if isinstance(raw_status, str) and raw_status.strip().lower() == "healthy":
+            status_reason = None
+        elif isinstance(raw_status, Mapping) and "rejected_indeterminate" in raw_status:
+            rejected = raw_status["rejected_indeterminate"]
+            if isinstance(rejected, Mapping):
+                status_reason = str(rejected.get("reason") or "rejected_indeterminate")
+            else:
+                status_reason = str(rejected or "rejected_indeterminate")
+        else:
+            status_reason = f"status_invalido:{raw_status!r}"
+
+        raw_decision = data.get("decision_code")
+        decision_code = (
+            raw_decision.strip()
+            if isinstance(raw_decision, str) and raw_decision.strip()
+            else XCLOCK_DECISION_REJECTED_INDETERMINATE
+        )
+
+        jailed_raw = data.get("jailed_since")
+        jailed_since = (
+            None
+            if jailed_raw is None
+            else _parse_non_negative_int(jailed_raw, field_name="jailed_since")
+        )
+
+        unjail_recovery_pending = data.get("unjail_recovery_pending", False)
+        if not isinstance(unjail_recovery_pending, bool):
+            raise ValueError("unjail_recovery_pending deve ser booleano.")
+
+        partition_guard = data.get("partition_guard")
+        hold_active = False
+        if isinstance(partition_guard, Mapping):
+            raw_hold = partition_guard.get("hold_active", False)
+            if not isinstance(raw_hold, bool):
+                raise ValueError("partition_guard.hold_active deve ser booleano.")
+            hold_active = raw_hold
+
+        envelope_cfg = data.get("envelope")
+        max_heartbeat_ttl_secs: int | None = None
+        max_ood_drift_secs: int | None = None
+        if isinstance(envelope_cfg, Mapping):
+            if "max_heartbeat_ttl_secs" in envelope_cfg:
+                max_heartbeat_ttl_secs = _parse_non_negative_int(
+                    envelope_cfg["max_heartbeat_ttl_secs"],
+                    field_name="envelope.max_heartbeat_ttl_secs",
+                )
+            if "max_ood_drift_secs" in envelope_cfg:
+                max_ood_drift_secs = _parse_non_negative_int(
+                    envelope_cfg["max_ood_drift_secs"],
+                    field_name="envelope.max_ood_drift_secs",
+                )
+
+        last_hash_raw = data.get("last_hash", "")
+        if not isinstance(last_hash_raw, str):
+            raise ValueError("last_hash deve ser uma string.")
+
+        return cls(
+            decision_code=decision_code,
+            evaluated_at_secs=_parse_non_negative_int(
+                data.get("evaluated_at_secs", 0), field_name="evaluated_at_secs"
+            ),
+            tick_count=_parse_non_negative_int(data.get("tick_count", 0), field_name="tick_count"),
+            last_block_height=_parse_non_negative_int(
+                data.get("last_block_height", 0), field_name="last_block_height"
+            ),
+            last_block_time=_parse_non_negative_int(
+                data.get("last_block_time", 0), field_name="last_block_time"
+            ),
+            last_hash=last_hash_raw,
+            unjail_count=_parse_non_negative_int(
+                data.get("unjail_count", 0), field_name="unjail_count"
+            ),
+            last_unjail_height=_parse_non_negative_int(
+                data.get("last_unjail_height", 0), field_name="last_unjail_height"
+            ),
+            last_unjail_time=_parse_non_negative_int(
+                data.get("last_unjail_time", 0), field_name="last_unjail_time"
+            ),
+            jailed_since=jailed_since,
+            unjail_recovery_pending=unjail_recovery_pending,
+            last_ood_drift_secs=_parse_non_negative_int(
+                data.get("last_ood_drift_secs", 0), field_name="last_ood_drift_secs"
+            ),
+            hold_active=hold_active,
+            status_reason=status_reason,
+            max_heartbeat_ttl_secs=max_heartbeat_ttl_secs,
+            max_ood_drift_secs=max_ood_drift_secs,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o snapshot para JSON estruturado."""
+        return {
+            "decision_code": self.decision_code,
+            "evaluated_at_secs": self.evaluated_at_secs,
+            "tick_count": self.tick_count,
+            "last_block_height": self.last_block_height,
+            "last_block_time": self.last_block_time,
+            "last_hash": self.last_hash,
+            "unjail_count": self.unjail_count,
+            "last_unjail_height": self.last_unjail_height,
+            "last_unjail_time": self.last_unjail_time,
+            "jailed_since": self.jailed_since,
+            "unjail_recovery_pending": self.unjail_recovery_pending,
+            "last_ood_drift_secs": self.last_ood_drift_secs,
+            "hold_active": self.hold_active,
+            "status_reason": self.status_reason,
+            "max_heartbeat_ttl_secs": self.max_heartbeat_ttl_secs,
+            "max_ood_drift_secs": self.max_ood_drift_secs,
+        }
+
+
+@dataclass(frozen=True)
+class JailRecoveryCapability:
+    """Snapshot tipado da consulta `QueryMsg::JailRecoveryCapability` do supervisor `x/clock` v2."""
+
+    sudo_unjail_supported: bool
+    contract_name: str
+    contract_version: str
+    admin: str
+    max_endblocker_gas: int
+    unjail_count: int = 0
+    last_unjail_height: int = 0
+    last_unjail_time: int = 0
+
+    @classmethod
+    def from_query_response(cls, data: Mapping[str, Any]) -> JailRecoveryCapability:
+        """Constrói a capacidade de recuperação a partir da resposta JSON de `JailRecoveryCapability`."""
+        if not isinstance(data, Mapping):
+            raise ValueError("Resposta de JailRecoveryCapability deve ser um objeto JSON.")
+
+        sudo_unjail_supported = data.get("sudo_unjail_supported")
+        if not isinstance(sudo_unjail_supported, bool):
+            raise ValueError("sudo_unjail_supported deve ser booleano.")
+
+        return cls(
+            sudo_unjail_supported=sudo_unjail_supported,
+            contract_name=str(data.get("contract_name", "")),
+            contract_version=str(data.get("contract_version", "")),
+            admin=str(data.get("admin", "")),
+            max_endblocker_gas=_parse_non_negative_int(
+                data.get("max_endblocker_gas", 0), field_name="max_endblocker_gas"
+            ),
+            unjail_count=_parse_non_negative_int(
+                data.get("unjail_count", 0), field_name="unjail_count"
+            ),
+            last_unjail_height=_parse_non_negative_int(
+                data.get("last_unjail_height", 0), field_name="last_unjail_height"
+            ),
+            last_unjail_time=_parse_non_negative_int(
+                data.get("last_unjail_time", 0), field_name="last_unjail_time"
+            ),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa a capacidade de recuperação para JSON estruturado."""
+        return {
+            "sudo_unjail_supported": self.sudo_unjail_supported,
+            "contract_name": self.contract_name,
+            "contract_version": self.contract_version,
+            "admin": self.admin,
+            "max_endblocker_gas": self.max_endblocker_gas,
+            "unjail_count": self.unjail_count,
+            "last_unjail_height": self.last_unjail_height,
+            "last_unjail_time": self.last_unjail_time,
+        }
+
+
+def build_xclock_heartbeat_payload(
+    envelope: LivenessEnvelopeSnapshot,
+    capability: JailRecoveryCapability,
+) -> dict[str, Any]:
+    """Monta em modo fail-closed o payload pronto para `SafetyPlane.recordHeartbeat`."""
+    proof_hash = _normalize_xclock_proof_hash(envelope.last_hash)
+    is_healthy = (
+        envelope.decision_code == XCLOCK_DECISION_HEALTHY
+        and envelope.status_reason is None
+        and envelope.jailed_since is None
+        and not envelope.unjail_recovery_pending
+        and not envelope.hold_active
+        and capability.sudo_unjail_supported is True
+        and envelope.last_block_height > 0
+        and envelope.last_block_time > 0
+        and proof_hash != ZERO_PROOF_HASH
+    )
+    return {
+        "juno_height": envelope.last_block_height,
+        "juno_timestamp": envelope.last_block_time,
+        "proof_hash": proof_hash,
+        "decision_code": (
+            XCLOCK_DECISION_HEALTHY if is_healthy else XCLOCK_DECISION_REJECTED_INDETERMINATE
+        ),
+    }
 
 
 @dataclass(frozen=True)
@@ -597,13 +853,23 @@ class JunoReceiptAnchorClient:
             raise RelayerRejectionError(reason_code, raw_log)
         return str(parsed.get("txhash", ""))
 
-    def smart_query(self, query_msg: dict[str, Any]) -> dict[str, Any]:
+    def smart_query(
+        self,
+        query_msg: dict[str, Any],
+        *,
+        contract_address: str | None = None,
+    ) -> dict[str, Any]:
         """Executa uma consulta smart CosmWasm via Juno LCD REST API."""
+        target_contract = (
+            contract_address.strip()
+            if isinstance(contract_address, str) and contract_address.strip()
+            else self.contract_address
+        )
         encoded = base64.b64encode(
             json.dumps(query_msg, separators=(",", ":")).encode("utf-8")
         ).decode("ascii")
         quoted = urllib.parse.quote(encoded, safe="")
-        url = f"{self.lcd_url}/cosmwasm/wasm/v1/contract/{self.contract_address}/smart/{quoted}"
+        url = f"{self.lcd_url}/cosmwasm/wasm/v1/contract/{target_contract}/smart/{quoted}"
         body = self._http_get(url, self.timeout_secs)
         return dict(body.get("data", body))
 
@@ -613,3 +879,33 @@ class JunoReceiptAnchorClient:
 
     def query_anchor_state(self) -> dict[str, Any]:
         return self.smart_query({"get_anchor_state": {}})
+
+    def query_liveness_envelope(
+        self,
+        *,
+        now_secs: int | None = None,
+        contract_address: str | None = None,
+    ) -> LivenessEnvelopeSnapshot:
+        """Consulta `QueryMsg::EvaluateLivenessEnvelope { now_secs }` no supervisor `x/clock` v2."""
+        evaluated_now = (
+            int(time.time())
+            if now_secs is None
+            else _parse_non_negative_int(now_secs, field_name="now_secs")
+        )
+        data = self.smart_query(
+            {"evaluate_liveness_envelope": {"now_secs": evaluated_now}},
+            contract_address=contract_address,
+        )
+        return LivenessEnvelopeSnapshot.from_query_response(data)
+
+    def query_jail_recovery_capability(
+        self,
+        *,
+        contract_address: str | None = None,
+    ) -> JailRecoveryCapability:
+        """Consulta `QueryMsg::JailRecoveryCapability {}` no supervisor `x/clock` v2."""
+        data = self.smart_query(
+            {"jail_recovery_capability": {}},
+            contract_address=contract_address,
+        )
+        return JailRecoveryCapability.from_query_response(data)
