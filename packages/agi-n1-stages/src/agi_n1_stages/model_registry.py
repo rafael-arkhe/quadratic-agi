@@ -185,6 +185,14 @@ def verify_pretraining_promotion_bundle(
         if mup_digest is None:
             reasons.append("invalid_mup_evidence_digest")
 
+    raw_tokenizer_digest = coerced.tokenizer_digest
+    if raw_tokenizer_digest is None:
+        tokenizer_digest = None
+    else:
+        tokenizer_digest = _normalize_sha256_hex(raw_tokenizer_digest)
+        if tokenizer_digest is None:
+            reasons.append("invalid_tokenizer_digest")
+
     rep_count = coerced.external_replication_count
     if isinstance(rep_count, bool) or not isinstance(rep_count, int) or rep_count < 1:
         reasons.append("insufficient_external_replications")
@@ -238,7 +246,7 @@ def verify_pretraining_promotion_bundle(
         evidence_metrics=dict(coerced.evidence_metrics),
         shard_report_digest=shard_digest,
         mup_evidence_digest=mup_digest,
-        tokenizer_digest=coerced.tokenizer_digest,
+        tokenizer_digest=tokenizer_digest,
         global_agi_validated=False,
     )
 
