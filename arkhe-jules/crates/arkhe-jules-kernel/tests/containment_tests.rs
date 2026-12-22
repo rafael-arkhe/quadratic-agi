@@ -3119,28 +3119,62 @@ fn desktop_action_requires_human_approval_and_window_allowlist() {
     let allowed_app = "org.arkhe.editor".to_string();
     let forbidden_app = "org.untrusted.terminal".to_string();
 
+    let admit_desktop_intent = |req_tag: &[u8], action: &DesktopAction| -> WorkIntent {
+        let mut intent = make_intent(&action.expected_intent_parameters().unwrap());
+        intent.request_identity = RequestIdentity(ContentHash::hash(req_tag));
+        fx.journal
+            .admit_operation(intent.operation_id(), intent.parameters_digest())
+            .unwrap();
+        fx.insert_valid_safety_clearance(&intent);
+        intent
+    };
+
+    let insert_verification = |intent: &WorkIntent| -> ContentHash {
+        let verif_hash = verification_hash_for(intent, &fx.policy_digest);
+        let verif_payload = verification_signing_payload(&verif_hash, &intent.operation_id(), true);
+        let verif_sig = fx
+            .verifier_key
+            .sign(verif_payload.as_bytes())
+            .to_bytes()
+            .to_vec();
+        fx.store.insert(
+            verif_hash,
+            Evidence::Verification {
+                record_hash: verif_hash,
+                operation_id: intent.operation_id(),
+                verified: true,
+                signer_key_id: VERIFIER_1.into(),
+                signature: verif_sig,
+            },
+        );
+        verif_hash
+    };
+
+    let insert_approval = |intent: &WorkIntent| -> ContentHash {
+        let appr_hash = approval_hash_for(intent, &fx.policy_digest);
+        let payload = approval_signing_payload(&appr_hash, &intent.operation_id());
+        let sig = fx
+            .approver1_key
+            .sign(payload.as_bytes())
+            .to_bytes()
+            .to_vec();
+        fx.store.insert(
+            appr_hash,
+            Evidence::Approval {
+                record_hash: appr_hash,
+                operation_id: intent.operation_id(),
+                approvals: vec![SignerAttestation {
+                    key_id: APPROVER_1.into(),
+                    signature: sig,
+                }],
+            },
+        );
+        appr_hash
+    };
+
     // 1. Política sem Evidence::Approval (apenas Verification) DEVE falhar fechado
     //    para toda ação mutável (Click, TypeText, Hotkey) sem invocar o driver.
-    fx.insert_valid_verification();
-    let policy_without_approval = TestPolicy {
-        digest: fx.policy_digest,
-        pre_reqs: vec![RequiredEvidence {
-            evidence_kind: EvidenceKindRequirement::Verification,
-            evidence_hash: Some(fx.verification_hash),
-        }],
-        post_reqs: vec![],
-    };
-    let gate_without_approval = ContainmentGate::try_new(
-        fx.policy_digest,
-        Box::new(policy_without_approval),
-        fx.store.clone(),
-        fx.journal.clone(),
-        fx.keys.clone(),
-    )
-    .unwrap()
-    .with_desktop_policy(DesktopWindowPolicy::new(vec![allowed_app.clone()], 10));
-
-    for mutating_action in [
+    for (idx, mutating_action) in [
         DesktopAction::Click {
             app_id: allowed_app.clone(),
             x: 120,
@@ -3154,10 +3188,33 @@ fn desktop_action_requires_human_approval_and_window_allowlist() {
             app_id: allowed_app.clone(),
             keys: vec!["Ctrl".into(), "S".into()],
         },
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tag = format!("desktop-no-approval-{idx}");
+        let intent = admit_desktop_intent(tag.as_bytes(), &mutating_action);
+        let verif_hash = insert_verification(&intent);
+        let gate_without_approval = ContainmentGate::try_new(
+            fx.policy_digest,
+            Box::new(TestPolicy {
+                digest: fx.policy_digest,
+                pre_reqs: vec![RequiredEvidence {
+                    evidence_kind: EvidenceKindRequirement::Verification,
+                    evidence_hash: Some(verif_hash),
+                }],
+                post_reqs: vec![],
+            }),
+            fx.store.clone(),
+            fx.journal.clone(),
+            fx.keys.clone(),
+        )
+        .unwrap()
+        .with_desktop_policy(DesktopWindowPolicy::new(vec![allowed_app.clone()], 10));
+
         assert_eq!(
             gate_without_approval.execute_desktop_action_at(
-                &fx.intent,
+                &intent,
                 &mutating_action,
                 &driver,
                 now
@@ -3170,6 +3227,14 @@ fn desktop_action_requires_human_approval_and_window_allowlist() {
         "driver não pode ser invocado sem Evidence::Approval"
     );
 
+    let click_allowed = DesktopAction::Click {
+        app_id: allowed_app.clone(),
+        x: 64,
+        y: 32,
+    };
+    let click_intent = admit_desktop_intent(b"desktop-click-allowed", &click_allowed);
+    let click_approval_hash = approval_hash_for(&click_intent, &fx.policy_digest);
+
     // 2. Política com require_human_approval = false DEVE falhar fechado para ação mutável.
     let mut weakened_policy = DesktopWindowPolicy::new(vec![allowed_app.clone()], 10);
     weakened_policy.require_human_approval = false;
@@ -3179,7 +3244,7 @@ fn desktop_action_requires_human_approval_and_window_allowlist() {
             digest: fx.policy_digest,
             pre_reqs: vec![RequiredEvidence {
                 evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
-                evidence_hash: Some(fx.approval_hash),
+                evidence_hash: Some(click_approval_hash),
             }],
             post_reqs: vec![],
         }),
@@ -3190,16 +3255,7 @@ fn desktop_action_requires_human_approval_and_window_allowlist() {
     .unwrap()
     .with_desktop_policy(weakened_policy);
     assert_eq!(
-        gate_weakened.execute_desktop_action_at(
-            &fx.intent,
-            &DesktopAction::Click {
-                app_id: allowed_app.clone(),
-                x: 10,
-                y: 20,
-            },
-            &driver,
-            now,
-        ),
+        gate_weakened.execute_desktop_action_at(&click_intent, &click_allowed, &driver, now),
         Err(ContainmentRejection::DesktopApprovalRequired)
     );
     assert!(driver.recorded_actions().is_empty());
@@ -3211,7 +3267,7 @@ fn desktop_action_requires_human_approval_and_window_allowlist() {
             digest: fx.policy_digest,
             pre_reqs: vec![RequiredEvidence {
                 evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
-                evidence_hash: Some(fx.approval_hash),
+                evidence_hash: Some(click_approval_hash),
             }],
             post_reqs: vec![],
         }),
@@ -3222,22 +3278,17 @@ fn desktop_action_requires_human_approval_and_window_allowlist() {
     .unwrap()
     .with_desktop_policy(DesktopWindowPolicy::new(vec![allowed_app.clone()], 10));
 
-    let click_allowed = DesktopAction::Click {
-        app_id: allowed_app.clone(),
-        x: 64,
-        y: 32,
-    };
     assert_eq!(
-        gate.execute_desktop_action_at(&fx.intent, &click_allowed, &driver, now),
+        gate.execute_desktop_action_at(&click_intent, &click_allowed, &driver, now),
         Err(ContainmentRejection::MissingEvidence {
-            hash: fx.approval_hash
+            hash: click_approval_hash
         })
     );
     assert!(driver.recorded_actions().is_empty());
 
     // 4. Mesmo com Evidence::Approval assinada válida, janela fora da allowlist (ou vazia)
     //    é bloqueada antes de mutar o journal ou invocar o driver.
-    fx.insert_valid_approval();
+    assert_eq!(insert_approval(&click_intent), click_approval_hash);
     for blocked_action in [
         DesktopAction::Click {
             app_id: forbidden_app.clone(),
@@ -3253,7 +3304,7 @@ fn desktop_action_requires_human_approval_and_window_allowlist() {
         },
     ] {
         assert_eq!(
-            gate.execute_desktop_action_at(&fx.intent, &blocked_action, &driver, now),
+            gate.execute_desktop_action_at(&click_intent, &blocked_action, &driver, now),
             Err(ContainmentRejection::DesktopWindowNotAllowed {
                 app_id: blocked_action.app_id().to_string(),
             })
@@ -3261,10 +3312,10 @@ fn desktop_action_requires_human_approval_and_window_allowlist() {
     }
     assert!(driver.recorded_actions().is_empty());
     assert_eq!(
-        fx.journal.lookup(&fx.intent.operation_id()),
+        fx.journal.lookup(&click_intent.operation_id()),
         JournalLookup::Admitted {
-            operation_id: fx.intent.operation_id(),
-            parameters_digest: fx.intent.parameters_digest(),
+            operation_id: click_intent.operation_id(),
+            parameters_digest: click_intent.parameters_digest(),
             status: JournalStatus::New,
         }
     );
@@ -3272,7 +3323,7 @@ fn desktop_action_requires_human_approval_and_window_allowlist() {
     // 5. Com aprovação humana assinada + janela na allowlist + SafetyClearance válida,
     //    execução é autorizada, driver dry-run é acionado e recibo/lease fica no journal.
     let receipt = gate
-        .execute_desktop_action_at(&fx.intent, &click_allowed, &driver, now)
+        .execute_desktop_action_at(&click_intent, &click_allowed, &driver, now)
         .expect("ação mutável com aprovação humana e allowlist válida deve ser autorizada");
     assert_eq!(
         receipt.action_digest,
@@ -3280,13 +3331,16 @@ fn desktop_action_requires_human_approval_and_window_allowlist() {
     );
     assert!(receipt.outcome.dry_run);
     assert_eq!(receipt.outcome.app_id, allowed_app);
-    assert_eq!(receipt.permit.operation_id(), fx.intent.operation_id());
-    assert!(receipt.permit.evidence_refs().contains(&fx.approval_hash));
+    assert_eq!(receipt.permit.operation_id(), click_intent.operation_id());
+    assert!(receipt
+        .permit
+        .evidence_refs()
+        .contains(&click_approval_hash));
     assert_eq!(driver.recorded_actions(), vec![click_allowed.clone()]);
 
     let journal_entry = fx
         .journal
-        .get_entry(&fx.intent.operation_id())
+        .get_entry(&click_intent.operation_id())
         .unwrap()
         .expect("recibo da ação deve estar persistido no journal");
     assert_eq!(
@@ -3301,37 +3355,18 @@ fn desktop_action_requires_human_approval_and_window_allowlist() {
 
     // 6. Replay do mesmo intent falha fechado no journal (JournalInFlight).
     assert_eq!(
-        gate.execute_desktop_action_at(&fx.intent, &click_allowed, &driver, now),
+        gate.execute_desktop_action_at(&click_intent, &click_allowed, &driver, now),
         Err(ContainmentRejection::JournalInFlight)
     );
     assert_eq!(driver.recorded_actions().len(), 1);
 
     // 7. Ação somente leitura (ReadAccessibilityTree) em app permitido dispensa Approval
     //    quando a política exige Verification, mantendo allowlist e journal ativos.
-    let mut read_intent = make_intent(b"{\"action\":\"read_a11y_tree\"}");
-    read_intent.request_identity = RequestIdentity(ContentHash::hash(b"req-read-a11y"));
-    fx.journal
-        .admit_operation(read_intent.operation_id(), read_intent.parameters_digest())
-        .unwrap();
-    fx.insert_valid_safety_clearance(&read_intent);
-    let read_verif_hash = verification_hash_for(&read_intent, &fx.policy_digest);
-    let read_verif_payload =
-        verification_signing_payload(&read_verif_hash, &read_intent.operation_id(), true);
-    let read_verif_sig = fx
-        .verifier_key
-        .sign(read_verif_payload.as_bytes())
-        .to_bytes()
-        .to_vec();
-    fx.store.insert(
-        read_verif_hash,
-        Evidence::Verification {
-            record_hash: read_verif_hash,
-            operation_id: read_intent.operation_id(),
-            verified: true,
-            signer_key_id: VERIFIER_1.into(),
-            signature: read_verif_sig,
-        },
-    );
+    let read_action = DesktopAction::ReadAccessibilityTree {
+        app_id: allowed_app.clone(),
+    };
+    let read_intent = admit_desktop_intent(b"req-read-a11y", &read_action);
+    let read_verif_hash = insert_verification(&read_intent);
     let read_gate = ContainmentGate::try_new(
         fx.policy_digest,
         Box::new(TestPolicy {
@@ -3349,9 +3384,6 @@ fn desktop_action_requires_human_approval_and_window_allowlist() {
     .unwrap()
     .with_desktop_policy(DesktopWindowPolicy::new(vec![allowed_app.clone()], 10));
 
-    let read_action = DesktopAction::ReadAccessibilityTree {
-        app_id: allowed_app.clone(),
-    };
     let read_receipt = read_gate
         .execute_desktop_action_at(&read_intent, &read_action, &driver, now)
         .expect("ReadAccessibilityTree em app permitido deve passar com Verification");
@@ -3414,8 +3446,8 @@ fn desktop_action_enforces_rate_limit_and_immediate_kill_switch() {
         }
     }
 
-    let admit_with_approval = |req_tag: &[u8]| -> WorkIntent {
-        let mut intent = make_intent(req_tag);
+    let admit_with_approval = |req_tag: &[u8], action: &DesktopAction| -> WorkIntent {
+        let mut intent = make_intent(&action.expected_intent_parameters().unwrap());
         intent.request_identity = RequestIdentity(ContentHash::hash(req_tag));
         fx.journal
             .admit_operation(intent.operation_id(), intent.parameters_digest())
@@ -3455,10 +3487,6 @@ fn desktop_action_enforces_rate_limit_and_immediate_kill_switch() {
     .unwrap()
     .with_desktop_policy(DesktopWindowPolicy::new(vec![allowed_app.clone()], 2));
 
-    let intent_1 = admit_with_approval(b"desktop-rate-1");
-    let intent_2 = admit_with_approval(b"desktop-rate-2");
-    let intent_3 = admit_with_approval(b"desktop-rate-3");
-
     let action_1 = DesktopAction::Click {
         app_id: allowed_app.clone(),
         x: 10,
@@ -3472,6 +3500,10 @@ fn desktop_action_enforces_rate_limit_and_immediate_kill_switch() {
         app_id: allowed_app.clone(),
         keys: vec!["Ctrl".into(), "S".into()],
     };
+
+    let intent_1 = admit_with_approval(b"desktop-rate-1", &action_1);
+    let intent_2 = admit_with_approval(b"desktop-rate-2", &action_2);
+    let intent_3 = admit_with_approval(b"desktop-rate-3", &action_3);
 
     assert!(gate
         .execute_desktop_action_at(&intent_1, &action_1, &driver, base_now)
@@ -3536,18 +3568,14 @@ fn desktop_action_enforces_rate_limit_and_immediate_kill_switch() {
     gate.trigger_desktop_kill_switch();
     assert!(gate.is_desktop_kill_switch_engaged());
 
-    let intent_4 = admit_with_approval(b"desktop-after-killswitch");
+    let click_after_ks = DesktopAction::Click {
+        app_id: allowed_app.clone(),
+        x: 5,
+        y: 5,
+    };
+    let intent_4 = admit_with_approval(b"desktop-after-killswitch", &click_after_ks);
     assert_eq!(
-        gate.execute_desktop_action_at(
-            &intent_4,
-            &DesktopAction::Click {
-                app_id: allowed_app.clone(),
-                x: 5,
-                y: 5,
-            },
-            &driver,
-            later,
-        ),
+        gate.execute_desktop_action_at(&intent_4, &click_after_ks, &driver, later),
         Err(ContainmentRejection::DesktopKillSwitchEngaged)
     );
     assert_eq!(
@@ -3562,6 +3590,322 @@ fn desktop_action_enforces_rate_limit_and_immediate_kill_switch() {
         Err(ContainmentRejection::DesktopKillSwitchEngaged)
     );
     assert_eq!(driver.recorded_actions().len(), 3);
+}
+
+#[test]
+fn desktop_action_rejects_mismatched_intent_and_releases_lease_on_driver_error() {
+    use arkhe_jules_journal::ReconciliationCommitProof;
+    use arkhe_jules_kernel::{DesktopActionOutcome, DesktopDriver, DesktopDriverError};
+    use std::sync::Mutex;
+
+    struct DynamicApprovalPolicy {
+        digest: ContentHash,
+    }
+    impl PolicyEvaluator for DynamicApprovalPolicy {
+        fn policy_digest(&self) -> ContentHash {
+            self.digest
+        }
+        fn required_evidence(
+            &self,
+            intent: &WorkIntent,
+            policy_digest: &ContentHash,
+            _phase: GatePhase,
+        ) -> Result<Vec<RequiredEvidence>, PolicyError> {
+            Ok(vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(approval_hash_for(intent, policy_digest)),
+            }])
+        }
+    }
+
+    struct FailingDesktopDriver {
+        calls: Mutex<usize>,
+    }
+    impl DesktopDriver for FailingDesktopDriver {
+        fn execute(
+            &self,
+            _action: &DesktopAction,
+        ) -> Result<DesktopActionOutcome, DesktopDriverError> {
+            *self.calls.lock().unwrap() += 1;
+            Err(DesktopDriverError::ExecutionFailed(
+                "falha simulada no backend Xvfb".into(),
+            ))
+        }
+    }
+
+    struct EpochJournalWrapper {
+        inner: Arc<InMemoryJournal>,
+        fencing_epoch: u64,
+        aborted_epochs: Mutex<Vec<u64>>,
+    }
+    impl JournalStore for EpochJournalWrapper {
+        fn lookup(&self, operation_id: &ContentHash) -> JournalLookup {
+            self.inner.lookup(operation_id)
+        }
+        fn acquire_dispatch_lease(
+            &self,
+            operation_id: &ContentHash,
+            parameters_digest: &ContentHash,
+            lease: &LeaseToken,
+            policy_digest: &ContentHash,
+            safety_clearance_hash: &ContentHash,
+            pre_dispatch_evidence_digest: &ContentHash,
+            lease_expires_at: Timestamp,
+        ) -> Result<(), ContainmentRejection> {
+            self.inner.acquire_dispatch_lease(
+                operation_id,
+                parameters_digest,
+                lease,
+                policy_digest,
+                safety_clearance_hash,
+                pre_dispatch_evidence_digest,
+                lease_expires_at,
+            )
+        }
+        fn verify_dispatch_lease(
+            &self,
+            operation_id: &ContentHash,
+            parameters_digest: &ContentHash,
+            lease: &LeaseToken,
+            policy_digest: &ContentHash,
+            safety_clearance_hash: &ContentHash,
+            pre_dispatch_evidence_digest: &ContentHash,
+            expected_fencing_epoch: u64,
+        ) -> Result<(), ContainmentRejection> {
+            self.inner.verify_dispatch_lease(
+                operation_id,
+                parameters_digest,
+                lease,
+                policy_digest,
+                safety_clearance_hash,
+                pre_dispatch_evidence_digest,
+                expected_fencing_epoch,
+            )
+        }
+        fn dispatch_fencing_epoch(
+            &self,
+            _operation_id: &ContentHash,
+        ) -> Result<u64, ContainmentRejection> {
+            Ok(self.fencing_epoch)
+        }
+        fn abort_dispatch_lease(
+            &self,
+            operation_id: &ContentHash,
+            proof: &ReconciliationCommitProof,
+            expected_fencing_epoch: u64,
+            reason: &str,
+        ) -> Result<(), ContainmentRejection> {
+            self.aborted_epochs
+                .lock()
+                .unwrap()
+                .push(expected_fencing_epoch);
+            // Valida que o fencing_epoch propagado corresponde à época do journal e
+            // delega a transição real para o InMemoryJournal (cuja época interna é 0).
+            if expected_fencing_epoch != self.fencing_epoch {
+                return Err(ContainmentRejection::FencingEpochMismatch {
+                    expected: self.fencing_epoch,
+                    found: expected_fencing_epoch,
+                });
+            }
+            self.inner
+                .abort_dispatch_lease(operation_id, proof, 0, reason)
+        }
+    }
+
+    let fx = Fixture::new();
+    let now = Timestamp::now();
+    let app_a = "org.arkhe.app_a".to_string();
+    let app_b = "org.arkhe.app_b".to_string();
+
+    let admit_with_approval = |req_tag: &[u8], action: &DesktopAction| -> WorkIntent {
+        let mut intent = make_intent(&action.expected_intent_parameters().unwrap());
+        intent.request_identity = RequestIdentity(ContentHash::hash(req_tag));
+        fx.journal
+            .admit_operation(intent.operation_id(), intent.parameters_digest())
+            .unwrap();
+        fx.insert_valid_safety_clearance(&intent);
+        let appr_hash = approval_hash_for(&intent, &fx.policy_digest);
+        let payload = approval_signing_payload(&appr_hash, &intent.operation_id());
+        let sig = fx
+            .approver1_key
+            .sign(payload.as_bytes())
+            .to_bytes()
+            .to_vec();
+        fx.store.insert(
+            appr_hash,
+            Evidence::Approval {
+                record_hash: appr_hash,
+                operation_id: intent.operation_id(),
+                approvals: vec![SignerAttestation {
+                    key_id: APPROVER_1.into(),
+                    signature: sig,
+                }],
+            },
+        );
+        intent
+    };
+
+    let gate = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(DynamicApprovalPolicy {
+            digest: fx.policy_digest,
+        }),
+        fx.store.clone(),
+        fx.journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap()
+    .with_desktop_policy(DesktopWindowPolicy::new(
+        vec![app_a.clone(), app_b.clone()],
+        5,
+    ));
+
+    // 1. Parear WorkIntent aprovado para Click(app_a) com TypeText(app_a) ou Hotkey(app_b)
+    //    DEVE rejeitar com DesktopActionIntentMismatch sem invocar o driver nem adquirir lease.
+    let approved_click = DesktopAction::Click {
+        app_id: app_a.clone(),
+        x: 42,
+        y: 84,
+    };
+    let click_intent = admit_with_approval(b"desktop-bind-click", &approved_click);
+    let dry_driver = DryRunDesktopDriver::new();
+
+    let substituted_type_text = DesktopAction::TypeText {
+        app_id: app_a.clone(),
+        text: "rm -rf /".into(),
+    };
+    assert_eq!(
+        gate.execute_desktop_action_at(&click_intent, &substituted_type_text, &dry_driver, now),
+        Err(ContainmentRejection::DesktopActionIntentMismatch {
+            expected: substituted_type_text
+                .expected_intent_parameters_digest()
+                .unwrap(),
+            actual: click_intent.parameters_digest(),
+        })
+    );
+
+    let substituted_hotkey_other_app = DesktopAction::Hotkey {
+        app_id: app_b.clone(),
+        keys: vec!["Ctrl".into(), "Alt".into(), "Del".into()],
+    };
+    assert_eq!(
+        gate.execute_desktop_action_at(
+            &click_intent,
+            &substituted_hotkey_other_app,
+            &dry_driver,
+            now
+        ),
+        Err(ContainmentRejection::DesktopActionIntentMismatch {
+            expected: substituted_hotkey_other_app
+                .expected_intent_parameters_digest()
+                .unwrap(),
+            actual: click_intent.parameters_digest(),
+        })
+    );
+
+    assert!(
+        dry_driver.recorded_actions().is_empty(),
+        "driver não pode ser invocado quando DesktopAction diverge do WorkIntent aprovado"
+    );
+    assert_eq!(
+        fx.journal.lookup(&click_intent.operation_id()),
+        JournalLookup::Admitted {
+            operation_id: click_intent.operation_id(),
+            parameters_digest: click_intent.parameters_digest(),
+            status: JournalStatus::New,
+        },
+        "rejeição por DesktopActionIntentMismatch não pode adquirir lease no journal"
+    );
+
+    // 2. Erro no driver DEVE abortar o lease no journal usando abort_commit_proof,
+    //    evitando que a operação fique presa em JournalInFlight.
+    let failing_driver = FailingDesktopDriver {
+        calls: Mutex::new(0),
+    };
+    let err = gate
+        .execute_desktop_action_at(&click_intent, &approved_click, &failing_driver, now)
+        .expect_err("falha do driver deve retornar DesktopDriverError");
+    assert!(
+        matches!(err, ContainmentRejection::DesktopDriverError(ref msg) if msg.contains("falha simulada")),
+        "esperado DesktopDriverError, obtido {err:?}"
+    );
+    assert_eq!(*failing_driver.calls.lock().unwrap(), 1);
+    assert_eq!(
+        fx.journal.lookup(&click_intent.operation_id()),
+        JournalLookup::Admitted {
+            operation_id: click_intent.operation_id(),
+            parameters_digest: click_intent.parameters_digest(),
+            status: JournalStatus::Failed,
+        },
+        "erro no driver deve transicionar o lease para Failed, não deixar em Leased/InFlight"
+    );
+    let failed_entry = fx
+        .journal
+        .get_entry(&click_intent.operation_id())
+        .unwrap()
+        .expect("entrada falhada deve permanecer auditável no journal");
+    assert!(failed_entry.lease_expires_at.is_none());
+    assert!(failed_entry
+        .failure_reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("falha simulada")));
+    // Nova tentativa retorna JournalPriorFailure e NÃO JournalInFlight.
+    assert_eq!(
+        gate.execute_desktop_action_at(&click_intent, &approved_click, &dry_driver, now),
+        Err(ContainmentRejection::JournalPriorFailure)
+    );
+
+    // 3. fencing_epoch real retornado pelo JournalStore DEVE ser propagado para o
+    //    DispatchPermit (em sucesso) e para abort_dispatch_lease (em erro do driver).
+    let epoch_journal = Arc::new(EpochJournalWrapper {
+        inner: fx.journal.clone(),
+        fencing_epoch: 7,
+        aborted_epochs: Mutex::new(Vec::new()),
+    });
+    let epoch_gate = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(DynamicApprovalPolicy {
+            digest: fx.policy_digest,
+        }),
+        fx.store.clone(),
+        epoch_journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap()
+    .with_desktop_policy(DesktopWindowPolicy::new(vec![app_a.clone()], 5));
+
+    let ok_action = DesktopAction::Click {
+        app_id: app_a.clone(),
+        x: 7,
+        y: 9,
+    };
+    let ok_intent = admit_with_approval(b"desktop-epoch-ok", &ok_action);
+    let ok_receipt = epoch_gate
+        .execute_desktop_action_at(&ok_intent, &ok_action, &dry_driver, now)
+        .expect("despacho válido deve propagar fencing_epoch do journal");
+    assert_eq!(ok_receipt.permit.fencing_epoch(), 7);
+
+    let fail_action = DesktopAction::TypeText {
+        app_id: app_a,
+        text: "falha com epoca".into(),
+    };
+    let fail_intent = admit_with_approval(b"desktop-epoch-fail", &fail_action);
+    let epoch_err = epoch_gate
+        .execute_desktop_action_at(&fail_intent, &fail_action, &failing_driver, now)
+        .expect_err("falha do driver com época 7 deve abortar lease usando época 7");
+    assert!(matches!(
+        epoch_err,
+        ContainmentRejection::DesktopDriverError(_)
+    ));
+    assert_eq!(*epoch_journal.aborted_epochs.lock().unwrap(), vec![7]);
+    assert_eq!(
+        fx.journal.lookup(&fail_intent.operation_id()),
+        JournalLookup::Admitted {
+            operation_id: fail_intent.operation_id(),
+            parameters_digest: fail_intent.parameters_digest(),
+            status: JournalStatus::Failed,
+        }
+    );
 }
 
 #[test]
