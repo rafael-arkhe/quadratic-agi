@@ -33,7 +33,7 @@ license = "MIT"
 
 [workspace.dependencies]
 # Crates internos
-arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }
+arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc" }
 arkhe-jules-core = { path = "arkhe-jules/crates/arkhe-jules-core" }
 arkhe-jules-client = { path = "arkhe-jules/crates/arkhe-jules-client" }
 arkhe-jules-worker = { path = "arkhe-jules/crates/arkhe-jules-worker" }
@@ -89,4 +89,4 @@ unicode-security = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [patch."https://github.com/rafael-arkhe/arkhe-chain.git"]
-arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }
+arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc" }
