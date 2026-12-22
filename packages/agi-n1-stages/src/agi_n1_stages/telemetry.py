@@ -5,9 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 MIN_ESCALATION_RATE_PCT = 15.0
 MAX_ESCALATION_RATE_PCT = 30.0
@@ -235,12 +235,56 @@ def compute_calibration_evidence_sha256(
     ).hexdigest()
 
 
+EVAL_RUN_RECORD_SCHEMA_VERSION = "arkhe.mlops.eval-run-record.v1"
+DEFAULT_STAGE2_EXPERIMENT_NAME = "agi-n1-stage2-telemetry"
+DEFAULT_STAGE2_MODEL_ID = "agi-n1-stage2-copilot"
+DEFAULT_STAGE2_MODEL_VERSION = "v0.1.0"
+
+
+@runtime_checkable
+class Stage2TelemetryTracker(Protocol):
+    """Protocolo estrutural opcional compatível com `ExperimentTracker` sem acoplar TCB ao runtime."""
+
+    def log_run(self, record: Any) -> str:
+        """Registra um `EvalRunRecord` ou payload canônico compatível e retorna seu digest."""
+        ...
+
+
+def build_stage2_eval_run_payload(
+    summary: Stage2TelemetrySummary,
+    *,
+    run_id: str,
+    experiment_name: str = DEFAULT_STAGE2_EXPERIMENT_NAME,
+    commit_sha: str | None = None,
+    model_id: str = DEFAULT_STAGE2_MODEL_ID,
+    model_version: str = DEFAULT_STAGE2_MODEL_VERSION,
+    dataset_manifest_blake3: str | None = None,
+    weights_sha256: str | None = None,
+    recorded_at: int | None = None,
+    params: Mapping[str, str | int | float | bool] | None = None,
+    tags: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Constrói payload canônico compatível com `arkhe.mlops.eval-run-record.v1`."""
+    raise NotImplementedError("Implementado no commit de implementação")
+
+
 def compute_stage2_telemetry(
     records: list[TicketTelemetryRecord],
     *,
     reactive_baseline_error_rate: float = 0.0,
     reactive_baseline_avg_aht_seconds: float | None = None,
     n_bins: int = 5,
+    tracker: Stage2TelemetryTracker | None = None,
+    drift_envelope: Any | None = None,
+    mlflow_tracking_uri: str | None = None,
+    run_id: str | None = None,
+    experiment_name: str = DEFAULT_STAGE2_EXPERIMENT_NAME,
+    commit_sha: str | None = None,
+    model_id: str = DEFAULT_STAGE2_MODEL_ID,
+    model_version: str = DEFAULT_STAGE2_MODEL_VERSION,
+    dataset_manifest_blake3: str | None = None,
+    weights_sha256: str | None = None,
+    recorded_at: int | None = None,
 ) -> Stage2TelemetrySummary:
     """Calcula e assina determinísticamente escalonamento, AHT e calibração ACAL do Estágio 2."""
     if not records:
