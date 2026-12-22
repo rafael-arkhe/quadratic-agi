@@ -7,12 +7,14 @@ append-only imutável e rejeição estrita de aliases mutáveis, alinhado ao ABI
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 # Resolve o núcleo puro `agi_core.receipt_kernel` sem importar `agi_core.copilot`.
 _AGI_CORE_SRC = Path(__file__).resolve().parents[4] / "packages" / "agi-core" / "src"
@@ -50,6 +52,115 @@ PRETRAINING_ONLY_METRIC_KEYS: frozenset[str] = frozenset(
 )
 
 APPROVED_F6_ASSURANCE_VERDICT = "VERIFIED_IN_PROTOCOL_SCOPE"
+
+REGULATORY_DECISION_APPROVED = "APPROVED"
+REGULATORY_DECISION_SAFETY_VETO = "SAFETY_VETO"
+REGULATORY_DECISION_STALE_RULE_VERSION = "REJECTED_STALE_RULE_VERSION"
+REGULATORY_DECISION_INDETERMINATE = "REJECTED_INDETERMINATE"
+
+
+class RegulatoryRuleShiftRejectedError(ValueError):
+    """Rejeição fail-closed de publicação ou validação de versão de regra regulatória em tempo real."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "regulatory_rule_shift_rejected",
+        reasons: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.reasons = reasons or (reason,)
+
+
+@dataclass(frozen=True)
+class RealtimeRegulatoryRuleVersion:
+    """Contrato imutável de versão em tempo real para regras comerciais, `consent_scope` LGPD e Decreto 13.135/2026."""
+
+    rule_version_id: str
+    sequence: int
+    effective_at: str
+    allowed_consent_scopes: frozenset[str] = field(default_factory=frozenset)
+    revoked_consent_scopes: frozenset[str] = field(default_factory=frozenset)
+    allowed_business_actions: frozenset[str] = field(default_factory=frozenset)
+    blocked_business_actions: frozenset[str] = field(default_factory=frozenset)
+    max_risk_score_bps: int = 8000
+    lgpd_policy_version: str = "lgpd-v1"
+    decreto_13135_version: str = "decreto-13135-2026-v1"
+    human_oversight_mandatory: bool = True
+    raw_pii_allowed_onchain: bool = False
+    business_rules: Mapping[str, Any] = field(default_factory=dict)
+    rule_digest: str = ""
+
+
+@dataclass(frozen=True)
+class RealtimeRuleEnforcementResult:
+    """Resultado determinístico e auditável de resolução sob a versão vigente de regras em tempo real."""
+
+    allowed: bool
+    decision_code: str
+    reason: str | None
+    model_record: ModelVersionRecord | None
+    active_rule_version_id: str | None
+    active_rule_sequence: int | None
+    active_rule_digest: str | None
+    requested_rule_version_id: str | None = None
+
+
+class RealtimeRegulatoryRulePort(Protocol):
+    """Porta de contrato para atualização e enforcement imediato de regras comerciais, LGPD e Decreto 13.135/2026."""
+
+    def publish_regulatory_rule_version(
+        self,
+        rule_version: RealtimeRegulatoryRuleVersion,
+    ) -> RealtimeRegulatoryRuleVersion: ...
+
+    def active_regulatory_rule_version(self) -> RealtimeRegulatoryRuleVersion | None: ...
+
+    def resolve_regulatory_rule_version(
+        self,
+        rule_version_id: str,
+    ) -> RealtimeRegulatoryRuleVersion | None: ...
+
+    def regulatory_rule_history(self) -> tuple[RealtimeRegulatoryRuleVersion, ...]: ...
+
+    def resolve_with_regulatory_rules(
+        self,
+        model_name: str,
+        model_version: str,
+        *,
+        consent_scope: str,
+        action_type: str,
+        risk_score_bps: int = 0,
+        expected_rule_version_id: str | None = None,
+        expected_rule_digest: str | None = None,
+        human_oversight_present: bool = True,
+        raw_pii_present: bool = False,
+    ) -> RealtimeRuleEnforcementResult: ...
+
+
+def compute_rule_version_digest(rule_version: RealtimeRegulatoryRuleVersion) -> str:
+    """Calcula o digest SHA-256 canônico de uma `RealtimeRegulatoryRuleVersion`."""
+    payload = {
+        "rule_version_id": rule_version.rule_version_id.strip(),
+        "sequence": rule_version.sequence,
+        "effective_at": rule_version.effective_at.strip(),
+        "allowed_consent_scopes": sorted(rule_version.allowed_consent_scopes),
+        "revoked_consent_scopes": sorted(rule_version.revoked_consent_scopes),
+        "allowed_business_actions": sorted(rule_version.allowed_business_actions),
+        "blocked_business_actions": sorted(rule_version.blocked_business_actions),
+        "max_risk_score_bps": rule_version.max_risk_score_bps,
+        "lgpd_policy_version": rule_version.lgpd_policy_version.strip(),
+        "decreto_13135_version": rule_version.decreto_13135_version.strip(),
+        "human_oversight_mandatory": rule_version.human_oversight_mandatory,
+        "raw_pii_allowed_onchain": rule_version.raw_pii_allowed_onchain,
+        "business_rules": dict(rule_version.business_rules),
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
 
 
 class PretrainingPromotionRejectedError(ValueError):
@@ -494,3 +605,45 @@ class ModelVersionRegistryClient:
 
     def version_history(self, model_name: str) -> tuple[str, ...]:
         return tuple(self._history.get(model_name, ()))
+
+    def publish_regulatory_rule_version(
+        self,
+        rule_version: RealtimeRegulatoryRuleVersion,
+    ) -> RealtimeRegulatoryRuleVersion:
+        """Publica nova versão monotônica de regras comerciais, LGPD e Decreto 13.135/2026."""
+        raise NotImplementedError(
+            "Enforcement de RealtimeRegulatoryRuleVersion ainda não implementado."
+        )
+
+    def active_regulatory_rule_version(self) -> RealtimeRegulatoryRuleVersion | None:
+        """Retorna a versão vigente de regras regulatórias em tempo real."""
+        return None
+
+    def resolve_regulatory_rule_version(
+        self,
+        rule_version_id: str,
+    ) -> RealtimeRegulatoryRuleVersion | None:
+        """Resolve uma versão histórica específica de regra regulatória sem aceitar aliases mutáveis."""
+        return None
+
+    def regulatory_rule_history(self) -> tuple[RealtimeRegulatoryRuleVersion, ...]:
+        """Retorna o histórico append-only de versões de regras regulatórias publicadas."""
+        return ()
+
+    def resolve_with_regulatory_rules(
+        self,
+        model_name: str,
+        model_version: str,
+        *,
+        consent_scope: str,
+        action_type: str,
+        risk_score_bps: int = 0,
+        expected_rule_version_id: str | None = None,
+        expected_rule_digest: str | None = None,
+        human_oversight_present: bool = True,
+        raw_pii_present: bool = False,
+    ) -> RealtimeRuleEnforcementResult:
+        """Resolve versão de modelo aplicando imediatamente a versão vigente de regras regulatórias."""
+        raise NotImplementedError(
+            "Enforcement de RealtimeRegulatoryRuleVersion ainda não implementado."
+        )
