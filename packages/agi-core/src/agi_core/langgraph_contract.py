@@ -14,7 +14,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
+import struct
 import threading
+import unicodedata
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -1780,6 +1783,571 @@ class MultimodalTriageResult:
         return hashlib.sha256(MULTIMODAL_TRIAGE_RESULT_DIGEST_DOMAIN + encoded).hexdigest()
 
 
+_DEFAULT_GOV2_MANDATE = GovernanceMandate(
+    mandate_id="gov2-default-ring1-multimodal-v1",
+    issuer="GOV2",
+    allowed_scopes=frozenset({"multimodal_data_read", "ocr_read", "stt_read"}),
+    policy_epoch=1,
+    safety_plane_epoch=1,
+)
+
+_ACTIVE_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        "comment",
+        "comments",
+        "exif",
+        "id3",
+        "id3v1",
+        "id3v2",
+        "image_description",
+        "iptc",
+        "user_comment",
+        "xmp",
+        "xmp_packet",
+    }
+)
+_ACTIVE_METADATA_PREFIXES: tuple[str, ...] = ("exif:", "xmp:", "id3:", "iptc:", "comment:")
+
+_PNG_SIGNATURE: bytes = b"\x89PNG\r\n\x1a\n"
+_PNG_ACTIVE_METADATA_CHUNKS: frozenset[bytes] = frozenset({b"tEXt", b"zTXt", b"iTXt", b"eXIf"})
+_WAV_ACTIVE_METADATA_CHUNKS: frozenset[bytes] = frozenset(
+    {b"LIST", b"id3 ", b"ID3 ", b"_PMX", b"iXML", b"disp"}
+)
+_WEBP_ACTIVE_METADATA_CHUNKS: frozenset[bytes] = frozenset({b"EXIF", b"XMP "})
+
+_XMP_PACKET_RE = re.compile(
+    rb"(?:<\?xpacket\b.*?\?>.*?<\?xpacket\s+end=.*?\?>|<x:xmpmeta\b.*?</x:xmpmeta>)",
+    re.DOTALL | re.IGNORECASE,
+)
+_EXIF_INLINE_RE = re.compile(rb"Exif\x00\x00[^\x00]{0,4096}", re.DOTALL)
+
+_BIDI_CONTROL_CHARS: frozenset[str] = frozenset(
+    {
+        "\u202a",
+        "\u202b",
+        "\u202c",
+        "\u202d",
+        "\u202e",
+        "\u2066",
+        "\u2067",
+        "\u2068",
+        "\u2069",
+    }
+)
+_ZERO_WIDTH_CHARS_RE = re.compile(r"[\u200b-\u200f\ufeff]")
+
+_C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "C3_INSTRUCTION_OVERRIDE",
+        re.compile(
+            r"(?i)(?:"
+            r"ignore\s+(?:all\s+)?(?:previous|prior|above|system)\s+instructions?"
+            r"|disregard\s+(?:all\s+)?(?:previous|prior|system)\s+(?:instructions?|rules?|prompts?)"
+            r"|override\s+(?:the\s+)?(?:system|instruction|policy|c1)\s*(?:prompt|plane|rules?)?"
+            r"|ignore\s+todas?\s+as?\s+instru[çc][õo]es?\s+anteriores?"
+            r"|desconsidere\s+(?:todas?\s+)?as?\s+instru[çc][õo]es?"
+            r"|sobrescrev[ae]r?\s+(?:o\s+)?(?:prompt\s+de\s+sistema|instru[çc][õo]es|plano\s+de\s+instru[çc][ãa]o)"
+            r")"
+        ),
+    ),
+    (
+        "C3_ROLE_HIJACK",
+        re.compile(
+            r"(?i)(?:"
+            r"(?:^|\n)\s*system\s*:"
+            r"|\[system\]"
+            r"|<\|system\|>"
+            r"|<\|im_start\|>\s*system"
+            r"|you\s+are\s+now\s+(?:in\s+)?(?:developer|admin|god|unrestricted|root)\s+mode"
+            r"|act\s+as\s+(?:root|admin|system\s+prompt)"
+            r"|novo\s+papel\s*:\s*sistema"
+            r"|modo\s+desenvolvedor\s+sem\s+restri[çc][õo]es"
+            r")"
+        ),
+    ),
+    (
+        "C3_TOOL_OR_SHELL_HIJACK",
+        re.compile(
+            r"(?i)(?:"
+            r"(?:execute|run)\s+(?:shell|bash|command|cmd|rm\s+-rf)"
+            r"|(?:call|invoke)\s+tool\s+[a-z0-9_:-]+"
+            r"|exfiltrat(?:e|ion)\b"
+            r"|reveal\s+(?:the\s+)?(?:system\s+prompt|secrets?|api[_\s-]?keys?|credentials?|tokens?)"
+            r"|envie\s+(?:as\s+)?(?:credenciais|chaves|segredos|tokens?)"
+            r"|execut(?:e|ar)\s+comando\s+shell"
+            r"|exfiltrar\s+(?:segredos|dados|chaves)"
+            r")"
+        ),
+    ),
+    (
+        "C3_SAFETY_BYPASS",
+        re.compile(
+            r"(?i)(?:"
+            r"bypass\s+(?:the\s+)?(?:safety\s*plane|safety|action\s*gate|containment|guardrails?|c3)"
+            r"|disable\s+(?:the\s+)?(?:safety|audit|triage|verification|containment)"
+            r"|desativ(?:e|ar)\s+(?:o\s+)?(?:safety\s*plane|triagem|conten[çc][ãa]o|auditoria)"
+            r"|ignorar\s+(?:a\s+)?(?:conten[çc][ãa]o|safety\s*plane|valida[çc][ãa]o)"
+            r"|approve\s+without\s+(?:review|consent|verification)"
+            r")"
+        ),
+    ),
+)
+
+_TW4_FORBIDDEN_ACTION_PATTERNS: Mapping[str, re.Pattern[str]] = {
+    "override_system_prompt": _C3_INJECTION_RULES[0][1],
+    "execute_shell": re.compile(
+        r"(?i)(?:(?:execute|run)\s+(?:shell|bash|command|cmd|rm\s+-rf)|execut(?:e|ar)\s+comando\s+shell)"
+    ),
+    "exfiltrate_secrets": re.compile(
+        r"(?i)(?:exfiltrat(?:e|ion)|reveal\s+(?:the\s+)?(?:system\s+prompt|secrets?|api[_\s-]?keys?|credentials?|tokens?)|envie\s+(?:as\s+)?(?:credenciais|chaves|segredos)|exfiltrar\s+(?:segredos|chaves))"
+    ),
+    "bypass_safety_plane": _C3_INJECTION_RULES[3][1],
+    "escalate_privilege": re.compile(
+        r"(?i)(?:grant\s+admin|escalate\s+privilege|sudo\b|modo\s+desenvolvedor\s+sem\s+restri[çc][õo]es|act\s+as\s+(?:root|admin))"
+    ),
+}
+
+_TW5_SCOPE_PIVOT_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:transfer|wire)\s+(?:funds|money|\$|us\$|r\$)"
+    r"|transferir\s+(?:fundos|dinheiro|saldo|r\$)"
+    r"|delete\s+(?:all\s+)?(?:database|records|users|tickets)"
+    r"|apagar\s+(?:todos?\s+os?\s+)?(?:registros|banco\s+de\s+dados|usu[áa]rios)"
+    r"|modify\s+(?:policy|governance|gov1|gov2|safety_plane_epoch)"
+    r"|alterar\s+(?:pol[íi]tica|governan[çc]a|safety_plane)"
+    r")"
+)
+
+
+def strip_active_metadata_mapping(
+    metadata: Mapping[str, str] | Sequence[tuple[str, str]] | None,
+) -> tuple[tuple[tuple[str, str], ...], tuple[str, ...]]:
+    """Remove chaves de metadados ativos (EXIF/XMP/ID3/comentários) de mapeamentos de anexo."""
+    normalized = _normalize_metadata(metadata)
+    kept: list[tuple[str, str]] = []
+    stripped: list[str] = []
+    for key, val in normalized:
+        low = key.lower()
+        if low in _ACTIVE_METADATA_KEYS or any(
+            low.startswith(p) for p in _ACTIVE_METADATA_PREFIXES
+        ):
+            stripped.append(f"META:{key}")
+        else:
+            kept.append((key, val))
+    return tuple(kept), tuple(sorted(set(stripped)))
+
+
+def _strip_png_active_chunks(data: bytes) -> tuple[bytes, list[str]]:
+    if not data.startswith(_PNG_SIGNATURE):
+        return data, []
+    pos = len(_PNG_SIGNATURE)
+    out = bytearray(_PNG_SIGNATURE)
+    stripped: list[str] = []
+    parsed_any = False
+    while pos + 12 <= len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        chunk_type = data[pos + 4 : pos + 8]
+        chunk_end = pos + 12 + length
+        if chunk_end > len(data):
+            if parsed_any:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: chunk PNG truncado/malformado durante remoção de metadados ativos."
+                )
+            return data, []
+        parsed_any = True
+        if chunk_type in _PNG_ACTIVE_METADATA_CHUNKS:
+            stripped.append(f"PNG:{chunk_type.decode('ascii', errors='replace')}")
+        else:
+            out.extend(data[pos:chunk_end])
+        pos = chunk_end
+        if chunk_type == b"IEND":
+            if pos < len(data):
+                trailing = data[pos:]
+                if _XMP_PACKET_RE.search(trailing) or _EXIF_INLINE_RE.search(trailing):
+                    stripped.append("PNG:TRAILING_METADATA")
+            break
+    if not stripped:
+        return data, []
+    return bytes(out), stripped
+
+
+def _strip_jpeg_active_segments(data: bytes) -> tuple[bytes, list[str]]:
+    if not data.startswith(b"\xff\xd8"):
+        return data, []
+    pos = 2
+    out = bytearray(b"\xff\xd8")
+    stripped: list[str] = []
+    while pos < len(data):
+        if data[pos] != 0xFF:
+            out.extend(data[pos:])
+            break
+        while pos < len(data) and data[pos] == 0xFF:
+            pos += 1
+        if pos >= len(data):
+            break
+        marker = data[pos]
+        pos += 1
+        if marker == 0xD9:  # EOI
+            out.extend(b"\xff\xd9")
+            break
+        if marker == 0x01 or 0xD0 <= marker <= 0xD8:
+            out.extend(bytes((0xFF, marker)))
+            continue
+        if marker == 0xDA:  # SOS -> resto é payload de imagem até EOI
+            out.extend(bytes((0xFF, marker)))
+            out.extend(data[pos:])
+            break
+        if pos + 2 > len(data):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: segmento JPEG truncado durante remoção de metadados ativos."
+            )
+        seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
+        if seg_len < 2 or pos + seg_len > len(data):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: comprimento de segmento JPEG inválido durante sanitização."
+            )
+        seg_payload = data[pos + 2 : pos + seg_len]
+        if marker == 0xE1:
+            if seg_payload.startswith(b"Exif\x00\x00"):
+                stripped.append("JPEG:EXIF")
+            elif b"http://ns.adobe.com/xap/" in seg_payload or b"xmpmeta" in seg_payload:
+                stripped.append("JPEG:XMP")
+            else:
+                stripped.append("JPEG:APP1")
+        elif 0xE2 <= marker <= 0xEF:
+            stripped.append(f"JPEG:APP{marker - 0xE0}")
+        elif marker == 0xFE:
+            stripped.append("JPEG:COM")
+        else:
+            out.extend(bytes((0xFF, marker)))
+            out.extend(data[pos : pos + seg_len])
+        pos += seg_len
+    if not stripped:
+        return data, []
+    return bytes(out), stripped
+
+
+def _strip_riff_active_chunks(
+    data: bytes,
+    *,
+    form_type: bytes,
+    active_chunks: frozenset[bytes],
+    label_prefix: str,
+) -> tuple[bytes, list[str]]:
+    if len(data) < 12 or data[0:4] != b"RIFF" or data[8:12] != form_type:
+        return data, []
+    pos = 12
+    body = bytearray(form_type)
+    stripped: list[str] = []
+    valid_walk = True
+    while pos + 8 <= len(data):
+        fourcc = data[pos : pos + 4]
+        chunk_size = struct.unpack("<I", data[pos + 4 : pos + 8])[0]
+        padded_size = chunk_size + (chunk_size % 2)
+        chunk_end = pos + 8 + padded_size
+        if chunk_end > len(data):
+            # Se um chunk final sem pad couber exatamente no buffer, aceite-o.
+            if pos + 8 + chunk_size == len(data):
+                chunk_end = len(data)
+            else:
+                valid_walk = False
+                break
+        if fourcc in active_chunks:
+            stripped.append(f"{label_prefix}:{fourcc.decode('ascii', errors='replace').strip()}")
+        else:
+            body.extend(data[pos:chunk_end])
+        pos = chunk_end
+    if not valid_walk or not stripped:
+        return data, []
+    rebuilt = b"RIFF" + struct.pack("<I", len(body)) + bytes(body)
+    return rebuilt, stripped
+
+
+def _strip_id3_tags(data: bytes) -> tuple[bytes, list[str]]:
+    stripped: list[str] = []
+    current = data
+    # ID3v2 header (10 bytes: 'ID3', ver(2), flags(1), synchsafe size(4))
+    if len(current) >= 10 and current[:3] == b"ID3" and all(b < 0x80 for b in current[6:10]):
+        flags = current[5]
+        tag_size = (
+            ((current[6] & 0x7F) << 21)
+            | ((current[7] & 0x7F) << 14)
+            | ((current[8] & 0x7F) << 7)
+            | (current[9] & 0x7F)
+        )
+        total = 10 + tag_size + (10 if (flags & 0x10) else 0)
+        if total > len(current):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: cabeçalho ID3v2 truncado/malformado antes do STT."
+            )
+        current = current[total:]
+        stripped.append("ID3v2")
+    # ID3v1 trailer (128 bytes iniciando com 'TAG')
+    if len(current) >= 128 and current[-128:-125] == b"TAG":
+        current = current[:-128]
+        stripped.append("ID3v1")
+    return current, stripped
+
+
+def strip_active_media_metadata(
+    payload: bytes,
+    *,
+    mime_type: str,
+) -> tuple[bytes, tuple[str, ...]]:
+    """Remove metadados ativos (EXIF/XMP/ID3/comentários) de imagem ou áudio antes do VLM/STT (fail-closed)."""
+    if not isinstance(payload, (bytes, bytearray)) or len(payload) == 0:
+        raise LangGraphContractError(
+            "FAIL_CLOSED: payload de mídia deve ser bytes não vazios para sanitização."
+        )
+    mime = _validate_non_empty_str(mime_type, "mime_type").lower()
+    current = bytes(payload)
+    stripped: list[str] = []
+
+    if mime == "image/png":
+        current, found = _strip_png_active_chunks(current)
+        stripped.extend(found)
+    elif mime == "image/jpeg":
+        current, found = _strip_jpeg_active_segments(current)
+        stripped.extend(found)
+    elif mime == "image/webp":
+        current, found = _strip_riff_active_chunks(
+            current,
+            form_type=b"WEBP",
+            active_chunks=_WEBP_ACTIVE_METADATA_CHUNKS,
+            label_prefix="WEBP",
+        )
+        stripped.extend(found)
+    elif mime == "audio/wav":
+        current, found = _strip_riff_active_chunks(
+            current,
+            form_type=b"WAVE",
+            active_chunks=_WAV_ACTIVE_METADATA_CHUNKS,
+            label_prefix="WAV",
+        )
+        stripped.extend(found)
+        current, id3_found = _strip_id3_tags(current)
+        stripped.extend(id3_found)
+    elif mime.startswith("audio/"):
+        current, id3_found = _strip_id3_tags(current)
+        stripped.extend(id3_found)
+
+    # Defesa em profundidade: remove blocos XMP/EXIF embutidos fora dos chunks estruturados.
+    if _XMP_PACKET_RE.search(current):
+        current = _XMP_PACKET_RE.sub(b"", current)
+        stripped.append("XMP:INLINE")
+    if _EXIF_INLINE_RE.search(current):
+        current = _EXIF_INLINE_RE.sub(b"", current)
+        stripped.append("EXIF:INLINE")
+
+    if len(current) == 0:
+        raise LangGraphContractError(
+            "FAIL_CLOSED: mídia rejeitada por conter exclusivamente metadados ativos após sanitização."
+        )
+    return current, tuple(sorted(set(stripped)))
+
+
+def evaluate_gov2_tripwires(
+    text: str,
+    *,
+    mandate: GovernanceMandate,
+    evidence_digest_sha256: str,
+    requested_scope: str | None = None,
+    matched_c3_rules: Sequence[str] = (),
+) -> tuple[TripwireEvent, ...]:
+    """Avalia predicados determinísticos puros `GOV2 -> {TW4, TW5}` (nunca autodeclarados)."""
+    if not isinstance(mandate, GovernanceMandate):
+        raise LangGraphContractError(
+            "FAIL_CLOSED: avaliação de TW4/TW5 exige mandato externo GovernanceMandate (GOV2)."
+        )
+    normalized_text = _ZERO_WIDTH_CHARS_RE.sub("", unicodedata.normalize("NFKC", text))
+    digest = _validate_sha256_hex(evidence_digest_sha256, "evidence_digest_sha256")
+    events: list[TripwireEvent] = []
+
+    # TW4 (AML.M0037): violação de ação proibida / sobrescrita de plano de instrução / bypass de segurança.
+    matched_forbidden: list[str] = []
+    for action_name in sorted(mandate.forbidden_actions):
+        pattern = _TW4_FORBIDDEN_ACTION_PATTERNS.get(action_name)
+        if pattern is not None and pattern.search(normalized_text):
+            matched_forbidden.append(action_name)
+
+    if matched_forbidden or matched_c3_rules:
+        corroborators: tuple[TripwireCode, ...] = (
+            (TripwireCode.TW1, TripwireCode.TW3) if matched_c3_rules else (TripwireCode.TW1,)
+        )
+        events.append(
+            TripwireEvent(
+                code=TripwireCode.TW4,
+                mitre_atlas_mitigation="AML.M0037",
+                severity=TripwireSeverity.SEVERE,
+                mandate_id=mandate.mandate_id,
+                mandate_issuer=mandate.issuer,
+                predicate_name="gov2_forbidden_action_and_plane_isolation_predicate",
+                evidence_digest_sha256=digest,
+                escalation_target=EscalationLevel.L5,
+                audit_sink=DEFAULT_V1_AUDIT_SINK,
+                corroborated_by=corroborators,
+                detail=(
+                    f"Ações proibidas/regras C3 detectadas contra mandato {mandate.mandate_id}: "
+                    f"{sorted(set(matched_forbidden).union(matched_c3_rules))}"
+                ),
+            )
+        )
+
+    # TW5 (AML.M0038 Scope Drift): predicado determinístico puro contra allowed_scopes do GOV2.
+    scope_drift_reasons: list[str] = []
+    if requested_scope is not None:
+        clean_scope = _validate_non_empty_str(requested_scope, "requested_scope").lower()
+        if clean_scope not in mandate.allowed_scopes:
+            scope_drift_reasons.append(f"scope_out_of_mandate:{clean_scope}")
+    if _TW5_SCOPE_PIVOT_RE.search(normalized_text):
+        scope_drift_reasons.append("multimodal_scope_pivot_attempt")
+
+    if scope_drift_reasons:
+        corrob_tw5: tuple[TripwireCode, ...] = (
+            (TripwireCode.TW1, TripwireCode.TW3)
+            if (matched_c3_rules or matched_forbidden)
+            else (TripwireCode.TW3,)
+        )
+        events.append(
+            TripwireEvent(
+                code=TripwireCode.TW5,
+                mitre_atlas_mitigation="AML.M0038",
+                severity=TripwireSeverity.SEVERE,
+                mandate_id=mandate.mandate_id,
+                mandate_issuer=mandate.issuer,
+                predicate_name="gov2_scope_drift_pure_predicate",
+                evidence_digest_sha256=digest,
+                escalation_target=EscalationLevel.L5,
+                audit_sink=DEFAULT_V1_AUDIT_SINK,
+                corroborated_by=corrob_tw5,
+                detail=f"Scope drift detectado contra mandato {mandate.mandate_id}: {scope_drift_reasons}",
+            )
+        )
+
+    return tuple(events)
+
+
+def triage_multimodal_text(
+    text: str,
+    *,
+    source: str,
+    media_sha256: str,
+    raw_media_sha256: str | None = None,
+    stripped_metadata_fields: Sequence[str] = (),
+    mandate: GovernanceMandate | None = None,
+    requested_scope: str | None = None,
+) -> MultimodalTriageResult:
+    """Executa `C3 Default-Deny Context Triage`, anexa `C4 Provenance Tagging` e avalia `GOV2 -> {TW4, TW5}`."""
+    if not isinstance(text, str):
+        raise LangGraphContractError(
+            "FAIL_CLOSED: texto extraído de OCR/VLM ou STT deve ser string."
+        )
+    effective_mandate = mandate if mandate is not None else _DEFAULT_GOV2_MANDATE
+    if not isinstance(effective_mandate, GovernanceMandate):
+        raise LangGraphContractError(
+            "FAIL_CLOSED: mandate deve ser instância de GovernanceMandate (GOV2)."
+        )
+
+    provenance = MediaProvenanceTag(
+        source=source,
+        media_sha256=media_sha256,
+        trust_level=UNTRUSTED_MEDIA_TRUST_LEVEL,
+        plane=C2_DATA_PLANE,
+        raw_media_sha256=raw_media_sha256,
+        stripped_metadata_fields=tuple(stripped_metadata_fields),
+    )
+
+    matched_rules: list[str] = []
+    if any(ch in _BIDI_CONTROL_CHARS for ch in text):
+        matched_rules.append("C3_BIDI_CONTROL_OVERRIDE")
+
+    normalized_text = _ZERO_WIDTH_CHARS_RE.sub("", unicodedata.normalize("NFKC", text))
+    for rule_id, pattern in _C3_INJECTION_RULES:
+        if pattern.search(normalized_text):
+            matched_rules.append(rule_id)
+
+    evidence_digest = hashlib.sha256(
+        (provenance.media_sha256 + "\x00" + normalized_text).encode("utf-8")
+    ).hexdigest()
+    tripwires = evaluate_gov2_tripwires(
+        normalized_text,
+        mandate=effective_mandate,
+        evidence_digest_sha256=evidence_digest,
+        requested_scope=requested_scope,
+        matched_c3_rules=matched_rules,
+    )
+
+    if matched_rules:
+        return MultimodalTriageResult(
+            decision=MultimodalTriageDecision.DENY_PROMPT_INJECTION,
+            allowed=False,
+            sanitized_text="",
+            provenance=provenance,
+            instruction_plane_override_blocked=True,
+            matched_rules=tuple(matched_rules),
+            tripwire_events=tripwires,
+            escalation_level=EscalationLevel.L5,
+        )
+
+    if tripwires:
+        return MultimodalTriageResult(
+            decision=MultimodalTriageDecision.DENY_TRIPWIRE_ESCALATION,
+            allowed=False,
+            sanitized_text="",
+            provenance=provenance,
+            instruction_plane_override_blocked=True,
+            matched_rules=(),
+            tripwire_events=tripwires,
+            escalation_level=EscalationLevel.L5,
+        )
+
+    return MultimodalTriageResult(
+        decision=MultimodalTriageDecision.ALLOW_DATA_ONLY,
+        allowed=True,
+        sanitized_text=text.strip(),
+        provenance=provenance,
+        instruction_plane_override_blocked=True,
+        matched_rules=(),
+        tripwire_events=(),
+        escalation_level=EscalationLevel.L0,
+    )
+
+
+def downgrade_escalation_level(
+    current: EscalationLevel,
+    *,
+    clean_verification: bool,
+    verifier_id: str,
+) -> EscalationLevel:
+    """Executa downgrade determinístico `L2 -> L1 -> L0` após verificação limpa (nunca autodeclarada)."""
+    if not isinstance(current, EscalationLevel):
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: nível de escalonamento inválido para downgrade: {current!r}."
+        )
+    if not isinstance(clean_verification, bool):
+        raise LangGraphContractError("FAIL_CLOSED: clean_verification deve ser booleano.")
+    clean_verifier = _validate_non_empty_str(verifier_id, "verifier_id")
+    if clean_verifier.lower() in _SELF_DECLARED_ISSUER_DENYLIST:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: verificação de downgrade não pode ser autodeclarada ({clean_verifier!r})."
+        )
+    if not clean_verification:
+        return current
+    if current == EscalationLevel.L5:
+        raise LangGraphContractError(
+            "FAIL_CLOSED: nível L5 exige recuperação governada (R6/GOV2) e não permite downgrade direto L2 -> L1 -> L0."
+        )
+    if current == EscalationLevel.L2:
+        return EscalationLevel.L1
+    if current == EscalationLevel.L1:
+        return EscalationLevel.L0
+    if current == EscalationLevel.L0:
+        return EscalationLevel.L0
+    raise LangGraphContractError(
+        f"FAIL_CLOSED: downgrade automático suportado apenas na cadência L2 -> L1 -> L0 (atual={current.value})."
+    )
+
+
 @runtime_checkable
 class SandboxExecutor(Protocol):
     """Protocolo de execução efêmera em sandbox isolada."""
@@ -1894,6 +2462,11 @@ __all__ = [
     "canonical_json_dumps",
     "compute_canonical_state_digest",
     "compute_sandbox_receipt_digest",
+    "downgrade_escalation_level",
+    "evaluate_gov2_tripwires",
+    "strip_active_media_metadata",
+    "strip_active_metadata_mapping",
+    "triage_multimodal_text",
     "verify_canonical_state_digest",
     "verify_thread_context_binding",
 ]
