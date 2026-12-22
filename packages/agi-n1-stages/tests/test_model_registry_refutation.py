@@ -281,7 +281,9 @@ def test_promote_blocks_missing_or_invalid_aibom_document() -> None:
 
     # 2. hf_commit_sha mutável / curto / zerado -> bloqueado
     for bad_sha in ("main", "0" * 40, "abc123"):
-        bad_pin = dataclasses.replace(valid_aibom.artifacts[0], hf_commit_sha=bad_sha, artifact_uri=None)
+        bad_pin = dataclasses.replace(
+            valid_aibom.artifacts[0], hf_commit_sha=bad_sha, artifact_uri=None
+        )
         bad_doc = dataclasses.replace(valid_aibom, artifacts=(bad_pin,), aibom_digest=None)
         with pytest.raises(AibomVerificationError) as exc_sha:
             reg.promote(

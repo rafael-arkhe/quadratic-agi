@@ -659,9 +659,7 @@ class AibomDocument:
                     allowed_model_ids = {m.strip() for m in expected_model_id if m.strip()}
             matched = False
             for pin in self.artifacts:
-                model_ok = (
-                    allowed_model_ids is None or pin.model_id.strip() in allowed_model_ids
-                )
+                model_ok = allowed_model_ids is None or pin.model_id.strip() in allowed_model_ids
                 weights_ok = (
                     norm_weights is None or pin.weights_sha256.strip().lower() == norm_weights
                 )
