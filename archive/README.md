@@ -13,8 +13,8 @@
 ### `archive/quadratic-agi/`
 Protótipos históricos de ambiente acoplado a sidecar Unix, políticas RLVR e self-play que dependiam do pacote arquivado `agi-core` (`GovernanceSidecarClient` e `RollbackManager`):
 - `env/environment.py`
-- `train/self_play.py`, `train/policy.py` (`train/rlvr.py` foi aposentado e substituído por `VerifiableRewardEnvironment` + GRPO fail-closed em `rafael-arkhe/arkhe-chain/cognition/arkhe-learning/src/dream_rsi.rs`)
-- `tests/test_containment.py`, `tests/test_governance_wiring.py`, `tests/test_rlvr.py`, `tests/test_rlvr_grpo.py`
+- `train/self_play.py`, `train/policy.py` (`train/rlvr.py` aposentado e substituído por `packages/agi-core/src/agi_core/rlvr_env.py` em Python e por `VerifiableRewardEnvironment` + GRPO fail-closed em `rafael-arkhe/arkhe-chain/cognition/arkhe-learning/src/dream_rsi.rs`)
+- `tests/test_containment.py`, `tests/test_governance_wiring.py`, `tests/test_rlvr.py` (`tests/test_rlvr_grpo.py` promovido e substituído por `tests/unit/test_rlvr_grpo_consumer.py`)
 - `archive/tests/test_governance_sidecar_integration.py`
 
 ### `archive/arkhe-agi-p2p/`
