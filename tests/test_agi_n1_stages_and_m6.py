@@ -305,6 +305,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                 evidence_metrics={"ood_score": 0.80, "retention_score": 0.97},
                 shard_report_digest="3" * 64,
                 mup_evidence_digest="4" * 64,
+                tokenizer_digest="5" * 64,
                 global_agi_validated=False,
             )
 
@@ -1173,6 +1174,7 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     evidence_metrics={"ood_score": 0.80, "retention_score": 0.97},
                     shard_report_digest="3" * 64,
                     mup_evidence_digest="4" * 64,
+                    tokenizer_digest="5" * 64,
                     global_agi_validated=False,
                 ),
             )
