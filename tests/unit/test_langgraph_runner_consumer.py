@@ -1374,6 +1374,171 @@ def test_code_interpreter_landlock_rejects_egress_and_fs_write() -> None:
     assert "MemoryError" in mem_receipt.stderr
 
 
+def test_code_interpreter_rejects_unimplemented_firecracker_and_blocks_target_environment_downgrade() -> (
+    None
+):
+    """Teste consumidor obrigatório: fail-closed em firecracker-microvm e bloqueio de downgrade via arguments."""
+    firecracker_only_caps = KernelSandboxCapabilities(
+        landlock_abi_version=None,
+        landlock_supported=False,
+        firecracker_available=True,
+        linux_namespaces_supported=True,
+    )
+    interpreter_fc_only = LandlockCodeInterpreter(
+        capability_probe=lambda: firecracker_only_caps,
+    )
+
+    # 1. Mesmo com `firecracker_available=True`, `LandlockCodeInterpreter` não possui driver
+    # Firecracker/jailer real conectado e DEVE falhar fechado com `SandboxUnavailableError`.
+    for env_name in ("production", "ci"):
+        fc_spec = SandboxExecSpec(
+            code="print(open('/etc/hostname').read())",
+            language="python",
+            isolation_backend="firecracker-microvm",
+            target_environment=env_name,
+        )
+        with pytest.raises(SandboxUnavailableError, match="firecracker-microvm"):
+            interpreter_fc_only.execute(fc_spec)
+
+    # Em produção com `isolation_backend="auto"` e sem Landlock ABI >= 4, não pode cair em
+    # `firecracker-microvm` não implementado nem em `linux-ns-rlimit-ci`.
+    auto_prod_spec = SandboxExecSpec(
+        code="print(1 + 1)",
+        language="python",
+        isolation_backend="auto",
+        target_environment="production",
+    )
+    with pytest.raises(SandboxUnavailableError, match="FAIL_CLOSED"):
+        interpreter_fc_only.execute(auto_prod_spec)
+
+    # 2. Execução via `LangGraphRunner` com `ToolCapabilityPolicy` e
+    # `build_code_interpreter_tool_executor(default_target_environment="production")`.
+    policy = ToolCapabilityPolicy(
+        allowed_capabilities=frozenset({CODE_INTERPRETER_PYTHON_CAPABILITY}),
+        tool_capabilities=((CODE_INTERPRETER_TOOL_NAME, (CODE_INTERPRETER_PYTHON_CAPABILITY,)),),
+    )
+
+    def _make_handler(arguments: dict[str, object]):
+        def _handler(_state: dict[str, object]) -> dict[str, object]:
+            return {
+                "action": "run_code",
+                "tool_calls": [
+                    {
+                        "tool": CODE_INTERPRETER_TOOL_NAME,
+                        "capabilities": [CODE_INTERPRETER_PYTHON_CAPABILITY],
+                        "arguments": arguments,
+                    }
+                ],
+            }
+
+        return _handler
+
+    # 2a. Host configurado com `firecracker-microvm` em produção falha fechado via `LangGraphRunner`.
+    fc_tool_executor = build_code_interpreter_tool_executor(
+        interpreter_fc_only,
+        default_target_environment="production",
+        default_isolation_backend="firecracker-microvm",
+    )
+    fc_runner = LangGraphRunner(
+        checkpointer_kind=CheckpointerKind.MEMORY,
+        step_handler=_make_handler({"code": "print(40 + 2)", "language": "python"}),
+        tool_capability_policy=policy,
+        tool_executor=fc_tool_executor,
+    )
+    with pytest.raises(SandboxUnavailableError, match="firecracker-microvm"):
+        fc_runner.invoke(
+            ArkheGraphInput(
+                thread_id="thread-fc-unavailable-001",
+                step_input="executar-em-firecracker",
+                context_hash=SAMPLE_CONTEXT_HASH,
+            )
+        )
+
+    # 2b. `arguments` não confiáveis tentando rebaixar `target_environment`, selecionar
+    # `isolation_backend`, desabilitar `read_only_fs` ou habilitar `allow_network` são
+    # rejeitados fail-closed (`LangGraphContractError`) ANTES de acionar `executor.execute()`.
+    spy_calls: list[SandboxExecSpec] = []
+
+    class _SpyExecutor:
+        def execute(self, spec: SandboxExecSpec) -> SandboxExecReceipt:
+            spy_calls.append(spec)
+            return interpreter_fc_only.execute(spec)
+
+    prod_tool_executor = build_code_interpreter_tool_executor(
+        _SpyExecutor(),
+        default_target_environment="production",
+    )
+
+    forbidden_payloads: list[tuple[str, dict[str, object], str]] = [
+        (
+            "downgrade-env-ci",
+            {"code": "print(40 + 2)", "target_environment": "ci"},
+            "target_environment",
+        ),
+        (
+            "inject-env-prod",
+            {"code": "print(40 + 2)", "target_environment": "production"},
+            "target_environment",
+        ),
+        (
+            "inject-backend-fc",
+            {"code": "print(40 + 2)", "isolation_backend": "firecracker-microvm"},
+            "isolation_backend",
+        ),
+        (
+            "inject-backend-auto",
+            {"code": "print(40 + 2)", "isolation_backend": "auto"},
+            "isolation_backend",
+        ),
+        (
+            "disable-read-only-fs",
+            {"code": "print(40 + 2)", "read_only_fs": False},
+            "read_only_fs",
+        ),
+        (
+            "enable-network",
+            {"code": "print(40 + 2)", "allow_network": True},
+            "allow_network",
+        ),
+    ]
+
+    for suffix, malicious_args, expected_match in forbidden_payloads:
+        runner = LangGraphRunner(
+            checkpointer_kind=CheckpointerKind.MEMORY,
+            step_handler=_make_handler(malicious_args),
+            tool_capability_policy=policy,
+            tool_executor=prod_tool_executor,
+        )
+        with pytest.raises(LangGraphContractError, match=expected_match):
+            runner.invoke(
+                ArkheGraphInput(
+                    thread_id=f"thread-args-override-{suffix}",
+                    step_input=f"tentativa-{suffix}",
+                    context_hash=SAMPLE_CONTEXT_HASH,
+                )
+            )
+    assert spy_calls == []
+
+    # 2c. Mesmo sem override em `arguments`, execução em produção sem Landlock falha fechado.
+    prod_runner_clean = LangGraphRunner(
+        checkpointer_kind=CheckpointerKind.MEMORY,
+        step_handler=_make_handler({"code": "print(40 + 2)", "language": "python"}),
+        tool_capability_policy=policy,
+        tool_executor=prod_tool_executor,
+    )
+    with pytest.raises(SandboxUnavailableError, match="FAIL_CLOSED"):
+        prod_runner_clean.invoke(
+            ArkheGraphInput(
+                thread_id="thread-prod-no-landlock-001",
+                step_input="executar-prod-sem-landlock",
+                context_hash=SAMPLE_CONTEXT_HASH,
+            )
+        )
+    assert len(spy_calls) == 1
+    assert spy_calls[0].target_environment == "production"
+    assert spy_calls[0].isolation_backend == "auto"
+
+
 def test_voice_turn_adapter_streams_and_aborts_on_barge_in() -> None:
     """Teste consumidor obrigatório: streaming STT->LLM->TTS, transcrição real, limites e `barge-in`."""
     audio_payload = b"RIFF\x24\x00\x00\x00WAVEfmt arkhe-voice-turn-real-audio"

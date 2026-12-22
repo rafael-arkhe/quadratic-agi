@@ -6,7 +6,8 @@ integração direta com `ToolCapabilityPolicy` no `LangGraphRunner`:
 - `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_FSIZE=0`, `RLIMIT_NOFILE` e timeout rígido.
 - Diretório temporário efêmero read-only (`0o500`) destruído ao término.
 - Verificação fail-closed (`SandboxUnavailableError`) quando o kernel não suporta
-  Landlock LSM (ABI >= 4) nem Firecracker (KVM + jailer) em produção.
+  Landlock LSM (ABI >= 4) em produção ou quando `firecracker-microvm` é solicitado
+  sem driver Firecracker/jailer real conectado.
 """
 
 from __future__ import annotations
@@ -297,42 +298,33 @@ class LandlockCodeInterpreter:
         self._python_executable = python_executable or sys.executable
 
     def _resolve_isolation_backend(self, spec: SandboxExecSpec) -> str:
-        caps = self._capability_probe()
-        if spec.target_environment == "production":
-            if spec.isolation_backend == "landlock-lsm":
-                if caps.landlock_supported:
-                    return "landlock-lsm"
-                raise SandboxUnavailableError(
-                    "FAIL_CLOSED: Landlock LSM (ABI >= 4) indisponível no kernel em produção; "
-                    f"ABI detectada={caps.landlock_abi_version!r}; fallback permissivo proibido."
-                )
-            if spec.isolation_backend == "firecracker-microvm":
-                if caps.firecracker_available:
-                    return "firecracker-microvm"
-                raise SandboxUnavailableError(
-                    "FAIL_CLOSED: Firecracker microVM (KVM + jailer) indisponível em produção; "
-                    "fallback permissivo proibido."
-                )
-            if caps.landlock_supported:
-                return "landlock-lsm"
-            if caps.firecracker_available:
-                return "firecracker-microvm"
+        if spec.isolation_backend == "firecracker-microvm":
             raise SandboxUnavailableError(
-                "FAIL_CLOSED: kernel sem suporte qualificado a Landlock LSM (ABI >= 4) ou "
-                "Firecracker microVM (KVM + jailer) em produção; fallback permissivo proibido."
+                "FAIL_CLOSED: backend 'firecracker-microvm' não possui driver Firecracker/jailer "
+                "real conectado em LandlockCodeInterpreter; execução sem isolamento proibida."
             )
 
-        # Ambiente não-produção (`ci`): usa Landlock/Firecracker se disponível; caso contrário,
-        # exige isolamento real por namespaces Linux (CLONE_NEWNET + CLONE_NEWNS) + rlimits.
-        if spec.isolation_backend == "landlock-lsm" and caps.landlock_supported:
-            return "landlock-lsm"
-        if spec.isolation_backend == "firecracker-microvm" and caps.firecracker_available:
-            return "firecracker-microvm"
-        if spec.isolation_backend == "auto":
+        caps = self._capability_probe()
+        if spec.target_environment == "production":
             if caps.landlock_supported:
                 return "landlock-lsm"
-            if caps.firecracker_available:
-                return "firecracker-microvm"
+            raise SandboxUnavailableError(
+                "FAIL_CLOSED: Landlock LSM (ABI >= 4) indisponível no kernel em produção e "
+                "driver Firecracker microVM não conectado; "
+                f"ABI detectada={caps.landlock_abi_version!r}; fallback permissivo proibido."
+            )
+
+        # Ambiente não-produção (`ci`): usa Landlock LSM se suportado; caso contrário,
+        # exige isolamento real por namespaces Linux (CLONE_NEWNET + CLONE_NEWNS) + rlimits.
+        if spec.isolation_backend == "landlock-lsm":
+            if caps.landlock_supported:
+                return "landlock-lsm"
+            raise SandboxUnavailableError(
+                "FAIL_CLOSED: Landlock LSM (ABI >= 4) solicitado explicitamente, mas indisponível; "
+                f"ABI detectada={caps.landlock_abi_version!r}."
+            )
+        if caps.landlock_supported:
+            return "landlock-lsm"
         if caps.linux_namespaces_supported:
             return "linux-ns-rlimit-ci"
         raise SandboxUnavailableError(
@@ -425,8 +417,13 @@ def build_code_interpreter_tool_executor(
     *,
     tool_name: str = "code_interpreter",
     default_target_environment: str = "production",
+    default_isolation_backend: str = "auto",
 ) -> Callable[[str, Mapping[str, Any]], Mapping[str, Any]]:
-    """Cria `tool_executor` compatível com `LangGraphRunner` e `ToolCapabilityPolicy`."""
+    """Cria `tool_executor` compatível com `LangGraphRunner` e `ToolCapabilityPolicy`.
+
+    `default_target_environment` e `default_isolation_backend` são parâmetros de infraestrutura
+    fixados pelo host; tentativas de sobrescrevê-los via `arguments` falham fechado.
+    """
     executor = interpreter or LandlockCodeInterpreter()
 
     def _execute_tool(called_tool: str, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -434,18 +431,10 @@ def build_code_interpreter_tool_executor(
             raise LangGraphContractError(
                 f"FAIL_CLOSED: ferramenta inesperada no executor de sandbox: {called_tool!r}."
             )
-        spec = SandboxExecSpec(
-            code=str(arguments.get("code", "")),
-            language=str(arguments.get("language", "python")),
-            timeout_seconds=float(arguments.get("timeout_seconds", 5.0)),
-            max_memory_bytes=int(arguments.get("max_memory_bytes", 256 * 1024 * 1024)),
-            max_cpu_seconds=int(arguments.get("max_cpu_seconds", 5)),
-            max_output_bytes=int(arguments.get("max_output_bytes", 65_536)),
-            read_only_fs=bool(arguments.get("read_only_fs", True)),
-            allow_network=bool(arguments.get("allow_network", False)),
-            isolation_backend=str(arguments.get("isolation_backend", "auto")),
-            target_environment=str(arguments.get("target_environment", default_target_environment)),
-            sql_schema_statements=tuple(arguments.get("sql_schema_statements", ())),
+        spec = SandboxExecSpec.from_tool_arguments(
+            arguments,
+            target_environment=default_target_environment,
+            isolation_backend=default_isolation_backend,
         )
         receipt = executor.execute(spec)
         return receipt.to_canonical_dict()
