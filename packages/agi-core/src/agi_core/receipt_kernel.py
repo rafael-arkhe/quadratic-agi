@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -1096,30 +1097,287 @@ def verify_human_decision_signature(
     return recovered is not None and recovered == expected_signer
 
 
+# ---------------------------------------------------------------------------
+# Contrato obrigatório de `workload_id` em recibos atestados e guarda de TCB
+# ---------------------------------------------------------------------------
+
+WORKLOAD_ATTESTED_RECEIPT_DOMAIN: str = "AGI_N1_WORKLOAD_ATTESTED_RECEIPT_V1"
+FORBIDDEN_PROPOSAL_GENERATOR_PREFIXES: tuple[str, ...] = (
+    "agi_core.copilot",
+    "agi_n1_copilot",
+    "arkhe_runtime",
+    "arkhe",
+)
+ALLOWED_RECEIPT_KERNEL_MODULES: frozenset[str] = frozenset(
+    {
+        "agi_core",
+        "agi_core.receipt_kernel",
+    }
+)
+ERR_MISSING_WORKLOAD_ID: str = "MISSING_OR_INVALID_WORKLOAD_ID"
+ERR_TCB_ISOLATION_VIOLATION: str = "TCB_ISOLATION_VIOLATION"
+
+
+class ReceiptWorkloadError(ValueError):
+    """Erro determinístico fail-closed para `workload_id` ausente, inválido ou assinatura divergente."""
+
+
+class TcbIsolationError(AssertionError):
+    """Erro determinístico fail-closed quando módulos do gerador de propostas vazam no TCB."""
+
+
+@dataclass(frozen=True)
+class WorkloadAttestedReceipt:
+    """Contrato canônico de recibo atestado com `workload_id` obrigatório e vinculação criptográfica."""
+
+    receipt: AgiN1ReceiptSealed
+    workload_id: str
+    signer: str
+    signature: str
+    signature_scheme: str = SCHEME_ECDSA_SECP256K1
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.receipt, AgiN1ReceiptSealed):
+            raise ReceiptWorkloadError(
+                "FAIL_CLOSED: campo receipt deve ser uma instância de AgiN1ReceiptSealed"
+            )
+        wid = normalize_workload_id(self.workload_id, "workload_id")
+        try:
+            signer_norm = normalize_address(self.signer, "signer")
+        except (TypeError, ValueError) as exc:
+            raise ReceiptWorkloadError(f"FAIL_CLOSED: campo signer inválido: {exc}") from exc
+        if signer_norm == ZERO_ADDRESS:
+            raise ReceiptWorkloadError("FAIL_CLOSED: campo signer não pode ser ZERO_ADDRESS")
+
+        try:
+            scheme_norm = normalize_bytes32(self.signature_scheme, "signature_scheme")
+        except (TypeError, ValueError) as exc:
+            raise ReceiptWorkloadError(
+                f"FAIL_CLOSED: campo signature_scheme inválido: {exc}"
+            ) from exc
+        if scheme_norm != SCHEME_ECDSA_SECP256K1:
+            raise ReceiptWorkloadError(
+                f"FAIL_CLOSED: signature_scheme não suportado: {scheme_norm}"
+            )
+
+        if not isinstance(self.signature, str) or not self.signature.strip():
+            raise ReceiptWorkloadError("FAIL_CLOSED: campo signature obrigatório ausente ou vazio")
+        sig_cleaned = self.signature.strip().lower()
+        sig_hex = sig_cleaned[2:] if sig_cleaned.startswith("0x") else sig_cleaned
+        if len(sig_hex) != 130:
+            raise ReceiptWorkloadError(
+                "FAIL_CLOSED: campo signature inválido (esperados 65 bytes / 130 hex chars)"
+            )
+        try:
+            bytes.fromhex(sig_hex)
+        except ValueError as exc:
+            raise ReceiptWorkloadError(f"FAIL_CLOSED: campo signature malformado: {exc}") from exc
+
+        object.__setattr__(self, "workload_id", wid)
+        object.__setattr__(self, "signer", signer_norm)
+        object.__setattr__(self, "signature", "0x" + sig_hex)
+        object.__setattr__(self, "signature_scheme", scheme_norm)
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> WorkloadAttestedReceipt:
+        """Constrói `WorkloadAttestedReceipt` exigindo `workload_id` obrigatório em modo fail-closed."""
+        if not isinstance(data, Mapping):
+            raise ReceiptWorkloadError(
+                "FAIL_CLOSED: payload do recibo atestado deve ser um mapeamento"
+            )
+        wid = normalize_workload_id(data.get("workload_id"), "workload_id")
+        try:
+            sealed = AgiN1ReceiptSealed.from_mapping(data)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ReceiptWorkloadError(
+                f"FAIL_CLOSED: campos canônicos do recibo selado ausentes ou inválidos: {exc}"
+            ) from exc
+
+        signer = data.get("signer")
+        if not isinstance(signer, str) or not signer.strip():
+            raise ReceiptWorkloadError("FAIL_CLOSED: campo obrigatório ausente ou vazio: signer")
+
+        signature = data.get("signature")
+        if not isinstance(signature, str) or not signature.strip():
+            raise ReceiptWorkloadError("FAIL_CLOSED: campo obrigatório ausente ou vazio: signature")
+
+        signature_scheme = data.get("signature_scheme", SCHEME_ECDSA_SECP256K1)
+        if not isinstance(signature_scheme, str) or not signature_scheme.strip():
+            raise ReceiptWorkloadError(
+                "FAIL_CLOSED: campo signature_scheme inválido no recibo atestado"
+            )
+
+        return cls(
+            receipt=sealed,
+            workload_id=wid,
+            signer=signer,
+            signature=signature,
+            signature_scheme=signature_scheme,
+        )
+
+
+def normalize_workload_id(value: Any, name: str = "workload_id") -> str:
+    """Normaliza e valida `workload_id` como `bytes32` obrigatório e estritamente não-nulo."""
+    if not isinstance(value, str) or not value.strip():
+        raise ReceiptWorkloadError(
+            f"FAIL_CLOSED [{ERR_MISSING_WORKLOAD_ID}]: campo obrigatório {name} ausente ou vazio"
+        )
+    try:
+        normalized = normalize_bytes32(value.strip(), name)
+    except ValueError as exc:
+        raise ReceiptWorkloadError(f"FAIL_CLOSED [{ERR_MISSING_WORKLOAD_ID}]: {exc}") from exc
+    if normalized == ZERO_BYTES32:
+        raise ReceiptWorkloadError(
+            f"FAIL_CLOSED [{ERR_MISSING_WORKLOAD_ID}]: campo {name} não pode ser ZERO_BYTES32"
+        )
+    return normalized
+
+
+def find_forbidden_proposal_generator_modules(
+    loaded_modules: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Retorna módulos carregados do gerador de propostas que violam a fronteira de TCB."""
+    modules = sys.modules if loaded_modules is None else loaded_modules
+    leaked: list[str] = []
+    for mod in sorted(modules.keys()):
+        if any(
+            mod == prefix or mod.startswith(f"{prefix}.")
+            for prefix in FORBIDDEN_PROPOSAL_GENERATOR_PREFIXES
+        ):
+            leaked.append(mod)
+            continue
+        if (mod == "agi_core" or mod.startswith("agi_core.")) and (
+            mod not in ALLOWED_RECEIPT_KERNEL_MODULES
+        ):
+            leaked.append(mod)
+    return tuple(leaked)
+
+
+def assert_receipt_kernel_tcb_isolated(
+    loaded_modules: Mapping[str, Any] | None = None,
+) -> None:
+    """Enforça em modo fail-closed o isolamento de TCB de `receipt_kernel` contra geradores de propostas."""
+    leaked = find_forbidden_proposal_generator_modules(loaded_modules)
+    if leaked:
+        raise TcbIsolationError(
+            f"FAIL_CLOSED [{ERR_TCB_ISOLATION_VIOLATION}]: violação de isolamento de TCB "
+            f"em receipt_kernel; módulos proibidos carregados: {list(leaked)}"
+        )
+
+
+def compute_workload_receipt_digest(
+    receipt: AgiN1ReceiptSealed | Mapping[str, Any],
+    workload_id: str,
+) -> str:
+    """Calcula o digest Keccak-256 com separação de domínio vinculando `receiptHash` e `workload_id`."""
+    normalized_wid = normalize_workload_id(workload_id, "workload_id")
+    receipt_hash = rederive_receipt_hash(receipt)
+    encoded = _abi_encode_fields(
+        [
+            (True, _enc_string(WORKLOAD_ATTESTED_RECEIPT_DOMAIN)),
+            (False, _enc_bytes32(receipt_hash)),
+            (False, _enc_bytes32(normalized_wid)),
+        ]
+    )
+    return keccak256_hex(encoded)
+
+
+def sign_workload_receipt(
+    private_key_hex: str,
+    receipt: AgiN1ReceiptSealed | Mapping[str, Any],
+    workload_id: str,
+) -> str:
+    """Assina em secp256k1 low-s o payload canônico vinculando `receiptHash` e `workload_id`."""
+    digest = compute_workload_receipt_digest(receipt, workload_id)
+    return sign_digest_secp256k1(private_key_hex, digest)
+
+
+def verify_workload_receipt(
+    receipt: WorkloadAttestedReceipt | Mapping[str, Any],
+    *,
+    expected_workload_id: str | None = None,
+    loaded_modules: Mapping[str, Any] | None = None,
+) -> str:
+    """Verifica isolamento de TCB, obrigatoriedade de `workload_id` e assinatura criptográfica do recibo."""
+    assert_receipt_kernel_tcb_isolated(loaded_modules=loaded_modules)
+
+    declared_receipt_hash: Any = None
+    if isinstance(receipt, WorkloadAttestedReceipt):
+        attested = receipt
+    elif isinstance(receipt, Mapping):
+        attested = WorkloadAttestedReceipt.from_mapping(receipt)
+        declared_receipt_hash = receipt.get("receipt_hash")
+    else:
+        raise ReceiptWorkloadError(
+            "FAIL_CLOSED: recibo deve ser WorkloadAttestedReceipt ou mapeamento compatível"
+        )
+
+    if expected_workload_id is not None:
+        pinned_wid = normalize_workload_id(expected_workload_id, "expected_workload_id")
+        if attested.workload_id != pinned_wid:
+            raise ReceiptWorkloadError(
+                "FAIL_CLOSED: divergência de workload_id fixado: "
+                f"esperado={pinned_wid}, recebido={attested.workload_id}"
+            )
+
+    if declared_receipt_hash is not None:
+        try:
+            declared_norm = normalize_bytes32(str(declared_receipt_hash), "receipt_hash")
+        except ValueError as exc:
+            raise ReceiptWorkloadError(
+                f"FAIL_CLOSED: receipt_hash declarado inválido: {exc}"
+            ) from exc
+        rederived = rederive_receipt_hash(attested.receipt)
+        if declared_norm != rederived:
+            raise ReceiptWorkloadError(
+                "FAIL_CLOSED: receipt_hash declarado diverge dos 19 campos selados: "
+                f"declarado={declared_norm}, rederivado={rederived}"
+            )
+
+    digest = compute_workload_receipt_digest(attested.receipt, attested.workload_id)
+    recovered = ecrecover_secp256k1(digest, attested.signature)
+    if recovered is None or recovered != attested.signer:
+        raise ReceiptWorkloadError(
+            "FAIL_CLOSED: assinatura ECDSA secp256k1 low-s inválida ou divergente "
+            f"para workload_id={attested.workload_id}"
+        )
+    return digest
+
+
 __all__ = [
     "AGI_N1_RECEIPT_SEALED_SIGNATURE",
     "AGI_N1_RECEIPT_SEALED_TOPIC0",
+    "ALLOWED_RECEIPT_KERNEL_MODULES",
     "APPROVED_CODE",
     "CANONICAL_EFFECT_STATES",
     "CANONICAL_EFFECT_TRANSITIONS",
     "EFFECT_LEDGER_SCHEMA_DOMAIN",
     "EFFECT_LEDGER_SCHEMA_VERSION",
     "EFFECT_LEDGER_TRANSITION_DOMAIN",
+    "ERR_MISSING_WORKLOAD_ID",
+    "ERR_TCB_ISOLATION_VIOLATION",
     "FORBIDDEN_MODEL_ALIASES",
+    "FORBIDDEN_PROPOSAL_GENERATOR_PREFIXES",
     "HUMAN_DECISION_TYPE_TO_UINT8",
     "SCHEME_ECDSA_SECP256K1",
+    "WORKLOAD_ATTESTED_RECEIPT_DOMAIN",
     "ZERO_ADDRESS",
     "ZERO_BYTES32",
     "AgiN1ReceiptSealed",
     "EffectLedgerError",
     "EffectLedgerState",
     "EffectLedgerTransitionRecord",
+    "ReceiptWorkloadError",
+    "TcbIsolationError",
+    "WorkloadAttestedReceipt",
     "abi_encode_receipt_19_fields",
     "abi_encode_string",
+    "assert_receipt_kernel_tcb_isolated",
     "canonical_effect_ledger_schema_digest",
     "canonical_effect_ledger_schema_json",
     "compute_human_decision_digest",
     "compute_mmr_root",
+    "compute_workload_receipt_digest",
     "decode_agi_n1_receipt_sealed_log",
     "ecrecover_secp256k1",
     "encode_address",
@@ -1128,10 +1386,12 @@ __all__ = [
     "encode_bytes32",
     "encode_bytes32_array",
     "encode_uint256",
+    "find_forbidden_proposal_generator_modules",
     "keccak256",
     "keccak256_hex",
     "normalize_address",
     "normalize_bytes32",
+    "normalize_workload_id",
     "pad32",
     "parse_effect_ledger_transition_json",
     "parse_effect_state",
@@ -1143,8 +1403,10 @@ __all__ = [
     "rederive_receipt_hash",
     "serialize_effect_ledger_transition_json",
     "sign_digest_secp256k1",
+    "sign_workload_receipt",
     "validate_effect_ledger_boundary_payload",
     "validate_effect_transition",
     "verify_effect_ledger_transition_for_receipt",
     "verify_human_decision_signature",
+    "verify_workload_receipt",
 ]

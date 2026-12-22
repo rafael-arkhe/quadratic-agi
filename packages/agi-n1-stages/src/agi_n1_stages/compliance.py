@@ -2,13 +2,29 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import importlib
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-_REPO_DEFAULT_COMPLIANCE_DIR = Path(__file__).resolve().parents[4] / "docs" / "compliance" / "m6"
+from agi_n1_stages.safety import (
+    REASON_REJECTED_INDETERMINATE,
+    REASON_SAFETY_VETO,
+    VETO_ACTION_NOT_ALLOWED,
+    VETO_CONSENT_SCOPE_EXPIRED,
+    VETO_CONSENT_SCOPE_INCOMPATIBLE,
+    VETO_CONSENT_SCOPE_INVALID,
+    VETO_CONSENT_SCOPE_MISSING,
+    VETO_PII_WITHOUT_CONSENT,
+    VETO_RAW_PII_IN_PAYLOAD,
+    VETO_RISK_EXCEEDED,
+)
+
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+_REPO_DEFAULT_COMPLIANCE_DIR = _REPO_ROOT / "docs" / "compliance" / "m6"
 DEFAULT_COMPLIANCE_DIR = (
     _REPO_DEFAULT_COMPLIANCE_DIR
     if _REPO_DEFAULT_COMPLIANCE_DIR.is_dir()
@@ -16,6 +32,9 @@ DEFAULT_COMPLIANCE_DIR = (
 )
 
 REQUIRED_FRAMEWORKS: frozenset[str] = frozenset({"LGPD", "Decreto 13.135/2026"})
+ALLOWED_VALIDATOR_MODULES: frozenset[str] = frozenset(
+    {"agi_n1_stages.compliance", "agi_n1_stages.safety"}
+)
 MAX_RETENTION_DAYS: int = 1825
 VALID_DISPOSAL_ACTIONS: frozenset[str] = frozenset({"anonymize", "purge", "crypto_shred"})
 REQUIRED_STAGE0_RECEIPT_FIELDS: tuple[str, ...] = (
@@ -30,6 +49,459 @@ REQUIRED_STAGE0_RECEIPT_FIELDS: tuple[str, ...] = (
     "decision_code",
     "receipt_hash",
 )
+REQUIRED_ACTIVITY_FIELDS: tuple[str, ...] = (
+    "activity_id",
+    "purpose",
+    "legal_basis_lgpd",
+    "consent_scope_id",
+)
+REQUIRED_CONTROL_FIELDS: tuple[str, ...] = (
+    "legal_reference",
+    "requirement",
+    "evidence_artifacts",
+    "receipt_fields",
+    "automated_check",
+)
+
+
+@dataclass(frozen=True)
+class RegulatoryClauseLink:
+    """Vínculo verificável entre uma cláusula regulatória, seu validador e testes consumidores."""
+
+    clause_id: str
+    framework: str
+    legal_reference: str
+    requirement: str
+    validator_module: str
+    validator_qualname: str
+    rejection_codes: tuple[str, ...]
+    consumer_tests: tuple[str, ...]
+    matrix_control_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.clause_id, str) or not self.clause_id.strip():
+            raise ValueError("clause_id deve ser uma string não vazia")
+        if self.framework not in REQUIRED_FRAMEWORKS:
+            raise ValueError(
+                f"framework inválido para {self.clause_id!r}: "
+                f"esperado um de {sorted(REQUIRED_FRAMEWORKS)}, recebido {self.framework!r}"
+            )
+        if not isinstance(self.legal_reference, str) or not self.legal_reference.strip():
+            raise ValueError(f"legal_reference ausente para {self.clause_id!r}")
+        if not isinstance(self.requirement, str) or not self.requirement.strip():
+            raise ValueError(f"requirement ausente para {self.clause_id!r}")
+        if self.validator_module not in ALLOWED_VALIDATOR_MODULES:
+            raise ValueError(
+                f"validator_module não autorizado para {self.clause_id!r}: "
+                f"esperado um de {sorted(ALLOWED_VALIDATOR_MODULES)}, recebido {self.validator_module!r}"
+            )
+        if not isinstance(self.validator_qualname, str) or not self.validator_qualname.strip():
+            raise ValueError(f"validator_qualname ausente para {self.clause_id!r}")
+        if not isinstance(self.rejection_codes, tuple) or not all(
+            isinstance(code, str) and code.strip() for code in self.rejection_codes
+        ):
+            raise ValueError(f"rejection_codes inválidos para {self.clause_id!r}")
+        if not isinstance(self.consumer_tests, tuple) or not self.consumer_tests:
+            raise ValueError(
+                f"consumer_tests deve declarar ao menos um teste executável para {self.clause_id!r}"
+            )
+        for node_id in self.consumer_tests:
+            if not isinstance(node_id, str) or "::" not in node_id:
+                raise ValueError(
+                    f"consumer_test inválido para {self.clause_id!r}: esperado 'caminho::teste', "
+                    f"recebido {node_id!r}"
+                )
+
+    def resolve_validator(self) -> Any:
+        """Resolve o validador real em `compliance.py` ou `safety.py` sem duplicação."""
+        if self.validator_module not in ALLOWED_VALIDATOR_MODULES:
+            raise LookupError(f"Módulo de validador não autorizado: {self.validator_module!r}")
+        target: Any = importlib.import_module(self.validator_module)
+        for attr in self.validator_qualname.split("."):
+            if not hasattr(target, attr):
+                raise LookupError(
+                    f"Validador {self.validator_module}:{self.validator_qualname} não encontrado "
+                    f"(atributo ausente: {attr!r})"
+                )
+            target = getattr(target, attr)
+        if not callable(target):
+            raise TypeError(
+                f"Validador {self.validator_module}:{self.validator_qualname} não é chamável"
+            )
+        return target
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o vínculo de cláusula em dicionário JSON-compatível."""
+        return asdict(self)
+
+
+def _ast_has_pytest_target(test_file: Path, symbol_parts: list[str]) -> bool:
+    """Verifica via AST se o teste consumidor `func` ou `Classe::metodo` existe no arquivo."""
+    if not test_file.is_file() or not symbol_parts:
+        return False
+    tree = ast.parse(test_file.read_text(encoding="utf-8"), filename=str(test_file))
+    if len(symbol_parts) == 1:
+        func_name = symbol_parts[0]
+        return any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name
+            for node in tree.body
+        )
+    if len(symbol_parts) == 2:
+        class_name, method_name = symbol_parts
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == class_name:
+                return any(
+                    isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and child.name == method_name
+                    for child in node.body
+                )
+    return False
+
+
+@dataclass(frozen=True)
+class RegulatoryTraceabilityCase:
+    """Manifesto verificável de rastreabilidade regulatória (LGPD + Decreto 13.135/2026)."""
+
+    clauses: tuple[RegulatoryClauseLink, ...] = ()
+    schema_version: str = "1.0.0"
+    milestone: str = "M6"
+    required_stage0_receipt_fields: tuple[str, ...] = REQUIRED_STAGE0_RECEIPT_FIELDS
+    required_activity_fields: tuple[str, ...] = REQUIRED_ACTIVITY_FIELDS
+    required_control_fields: tuple[str, ...] = REQUIRED_CONTROL_FIELDS
+
+    def clause_ids(self) -> frozenset[str]:
+        """Retorna o conjunto de identificadores de cláusulas registradas."""
+        return frozenset(clause.clause_id for clause in self.clauses)
+
+    def by_framework(self, framework: str) -> tuple[RegulatoryClauseLink, ...]:
+        """Filtra as cláusulas vinculadas a um framework regulatório específico."""
+        return tuple(clause for clause in self.clauses if clause.framework == framework)
+
+    def get_clause(self, clause_id: str) -> RegulatoryClauseLink:
+        """Retorna o vínculo da cláusula pelo identificador ou falha fechada com KeyError."""
+        for clause in self.clauses:
+            if clause.clause_id == clause_id:
+                return clause
+        raise KeyError(f"Cláusula regulatória não encontrada no manifesto: {clause_id!r}")
+
+    def canonical_sha256(self) -> str:
+        """Calcula o digest SHA-256 canônico e determinístico do manifesto."""
+        return _canonical_sha256(
+            {
+                "schema_version": self.schema_version,
+                "milestone": self.milestone,
+                "required_stage0_receipt_fields": list(self.required_stage0_receipt_fields),
+                "required_activity_fields": list(self.required_activity_fields),
+                "required_control_fields": list(self.required_control_fields),
+                "clauses": [clause.to_dict() for clause in self.clauses],
+            }
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o manifesto completo em dicionário JSON-compatível."""
+        return {
+            "schema_version": self.schema_version,
+            "milestone": self.milestone,
+            "required_stage0_receipt_fields": list(self.required_stage0_receipt_fields),
+            "required_activity_fields": list(self.required_activity_fields),
+            "required_control_fields": list(self.required_control_fields),
+            "clauses": [clause.to_dict() for clause in self.clauses],
+            "manifest_sha256": self.canonical_sha256(),
+        }
+
+    def verify(
+        self,
+        *,
+        repo_root: Path | None = None,
+        compliance_dir: Path | None = None,
+    ) -> tuple[str, ...]:
+        """Verifica de forma fail-closed todos os vínculos de cláusulas, validadores e testes."""
+        root = repo_root or _REPO_ROOT
+        base_compliance_dir = compliance_dir or DEFAULT_COMPLIANCE_DIR
+        errors: list[str] = []
+
+        if not self.clauses:
+            errors.append("RegulatoryTraceabilityCase sem cláusulas regulatórias vinculadas")
+            return tuple(errors)
+
+        seen_ids: set[str] = set()
+        frameworks_seen: set[str] = set()
+        mapped_matrix_controls: dict[str, RegulatoryClauseLink] = {}
+
+        for clause in self.clauses:
+            if clause.clause_id in seen_ids:
+                errors.append(f"clause_id duplicado no manifesto: {clause.clause_id!r}")
+            seen_ids.add(clause.clause_id)
+            frameworks_seen.add(clause.framework)
+
+            if clause.matrix_control_id is not None:
+                mapped_matrix_controls[clause.matrix_control_id] = clause
+
+            try:
+                clause.resolve_validator()
+            except (ImportError, LookupError, TypeError) as exc:
+                errors.append(
+                    f"Falha ao resolver validador da cláusula {clause.clause_id!r}: {exc}"
+                )
+
+            for node_id in clause.consumer_tests:
+                parts = node_id.split("::")
+                test_rel_path = parts[0]
+                symbol_parts = parts[1:]
+                test_file = root / test_rel_path
+                if not _ast_has_pytest_target(test_file, symbol_parts):
+                    errors.append(
+                        f"Teste consumidor inexistente para {clause.clause_id!r}: {node_id!r}"
+                    )
+
+        for required_fw in sorted(REQUIRED_FRAMEWORKS):
+            if required_fw not in frameworks_seen:
+                errors.append(f"Framework obrigatório sem cláusulas no manifesto: {required_fw!r}")
+
+        matrix_path = base_compliance_dir / "matriz-rastreabilidade-m6.json"
+        if matrix_path.is_file():
+            matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+            matrix_controls = matrix.get("controls", [])
+            matrix_by_id: dict[str, dict[str, Any]] = {
+                str(ctrl.get("control_id", "")): ctrl
+                for ctrl in matrix_controls
+                if isinstance(ctrl, dict) and ctrl.get("control_id")
+            }
+            for cid, ctrl in matrix_by_id.items():
+                linked = mapped_matrix_controls.get(cid)
+                if linked is None:
+                    errors.append(
+                        f"Controle da matriz M6 sem vínculo em RegulatoryTraceabilityCase: {cid!r}"
+                    )
+                elif linked.framework != str(ctrl.get("framework", "")):
+                    errors.append(
+                        f"Framework divergente para controle {cid!r}: "
+                        f"manifesto={linked.framework!r}, matriz={ctrl.get('framework')!r}"
+                    )
+            for mapped_cid in sorted(mapped_matrix_controls):
+                if mapped_cid not in matrix_by_id:
+                    errors.append(f"matrix_control_id inexistente na matriz M6: {mapped_cid!r}")
+
+        return tuple(errors)
+
+
+_TRACEABILITY_CONSUMER_TEST = (
+    "packages/agi-n1-stages/tests/test_lgpd_traceability_case.py"
+    "::test_all_lgpd_and_decree_clauses_map_to_executable_guards"
+)
+
+
+def build_regulatory_traceability_case() -> RegulatoryTraceabilityCase:
+    """Retorna o manifesto verificável canônico de rastreabilidade LGPD + Decreto 13.135/2026."""
+    clauses: tuple[RegulatoryClauseLink, ...] = (
+        RegulatoryClauseLink(
+            clause_id="LGPD-ART6-FINALIDADE-MINIMIZACAO",
+            framework="LGPD",
+            legal_reference="Lei 13.709/2018, Art. 6º, I, II e III",
+            requirement=(
+                "Tratamento restrito a finalidades legítimas, explícitas e com minimização "
+                "de dados (nenhum dado pessoal bruto on-chain)."
+            ),
+            validator_module="agi_n1_stages.safety",
+            validator_qualname="detect_raw_pii",
+            rejection_codes=(REASON_SAFETY_VETO, VETO_RAW_PII_IN_PAYLOAD),
+            consumer_tests=(
+                _TRACEABILITY_CONSUMER_TEST,
+                "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage3_safety_plane_blocks_pii_and_invalid_consent",
+            ),
+            matrix_control_id="LGPD-ART6-FINALIDADE-MINIMIZACAO",
+        ),
+        RegulatoryClauseLink(
+            clause_id="LGPD-ART7-BASE-LEGAL-CONSENTIMENTO",
+            framework="LGPD",
+            legal_reference="Lei 13.709/2018, Arts. 7º e 8º",
+            requirement=(
+                "Exigência de base legal documentada e validação obrigatória de "
+                "consent_scope ativo, não expirado e compatível."
+            ),
+            validator_module="agi_n1_stages.safety",
+            validator_qualname="N1SafetyPlaneGuard.evaluate",
+            rejection_codes=(
+                REASON_SAFETY_VETO,
+                VETO_CONSENT_SCOPE_MISSING,
+                VETO_CONSENT_SCOPE_INVALID,
+                VETO_CONSENT_SCOPE_EXPIRED,
+                VETO_CONSENT_SCOPE_INCOMPATIBLE,
+                VETO_PII_WITHOUT_CONSENT,
+            ),
+            consumer_tests=(
+                _TRACEABILITY_CONSUMER_TEST,
+                "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage3_safety_plane_blocks_pii_and_invalid_consent",
+            ),
+            matrix_control_id="LGPD-ART7-BASE-LEGAL-CONSENTIMENTO",
+        ),
+        RegulatoryClauseLink(
+            clause_id="LGPD-ART9-TRANSPARENCIA",
+            framework="LGPD",
+            legal_reference="Lei 13.709/2018, Art. 9º",
+            requirement=(
+                "Acesso claro à versão exata do modelo, política aplicada e escopo de "
+                "consentimento vinculados ao recibo."
+            ),
+            validator_module="agi_n1_stages.compliance",
+            validator_qualname="validate_m6_compliance",
+            rejection_codes=(),
+            consumer_tests=(
+                _TRACEABILITY_CONSUMER_TEST,
+                "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_m6_compliance_matrix_and_audit_export",
+            ),
+            matrix_control_id="LGPD-ART9-TRANSPARENCIA",
+        ),
+        RegulatoryClauseLink(
+            clause_id="LGPD-ART15-16-RETENCAO-ANONIMIZACAO",
+            framework="LGPD",
+            legal_reference="Lei 13.709/2018, Arts. 15 e 16",
+            requirement=(
+                "Definição obrigatória de prazo máximo de retenção (1..1825 dias) e ação "
+                "determinística de descarte (anonymize, purge ou crypto_shred) por atividade."
+            ),
+            validator_module="agi_n1_stages.compliance",
+            validator_qualname="RetentionPolicy",
+            rejection_codes=(),
+            consumer_tests=(
+                _TRACEABILITY_CONSUMER_TEST,
+                "tests/test_agi_n1_stages_and_m6.py::test_m6_rejects_invalid_retention_days_and_executes_lgpd_sweep",
+            ),
+            matrix_control_id=None,
+        ),
+        RegulatoryClauseLink(
+            clause_id="LGPD-ART20-REVISAO-HUMANA",
+            framework="LGPD",
+            legal_reference="Lei 13.709/2018, Art. 20",
+            requirement=(
+                "Garantia de revisão humana de decisões automatizadas com registro auditável "
+                "de HumanDecision e sem autoridade final do copiloto."
+            ),
+            validator_module="agi_n1_stages.compliance",
+            validator_qualname="validate_m6_compliance",
+            rejection_codes=(),
+            consumer_tests=(
+                _TRACEABILITY_CONSUMER_TEST,
+                "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage2_adaptive_modes_escalation_and_aht_reduction",
+            ),
+            matrix_control_id="LGPD-ART20-REVISAO-HUMANA",
+        ),
+        RegulatoryClauseLink(
+            clause_id="LGPD-ART37-REGISTRO-OPERACOES",
+            framework="LGPD",
+            legal_reference="Lei 13.709/2018, Art. 37",
+            requirement=(
+                "Manutenção de registro imutável das operações de tratamento em trilha MMR "
+                "ancorada on-chain e exportável."
+            ),
+            validator_module="agi_n1_stages.compliance",
+            validator_qualname="export_independent_audit_trail",
+            rejection_codes=(),
+            consumer_tests=(
+                _TRACEABILITY_CONSUMER_TEST,
+                "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_m6_compliance_matrix_and_audit_export",
+            ),
+            matrix_control_id="LGPD-ART37-REGISTRO-OPERACOES",
+        ),
+        RegulatoryClauseLink(
+            clause_id="LGPD-ART46-SEGURANCA-FAIL-CLOSED",
+            framework="LGPD",
+            legal_reference="Lei 13.709/2018, Arts. 46 e 50",
+            requirement=(
+                "Medidas técnicas fail-closed contra vazamento de PII e indisponibilidade de "
+                "dependências de segurança ou consentimento."
+            ),
+            validator_module="agi_n1_stages.safety",
+            validator_qualname="N1SafetyPlaneGuard.evaluate",
+            rejection_codes=(
+                REASON_SAFETY_VETO,
+                VETO_RAW_PII_IN_PAYLOAD,
+                REASON_REJECTED_INDETERMINATE,
+            ),
+            consumer_tests=(
+                _TRACEABILITY_CONSUMER_TEST,
+                "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage3_safety_plane_blocks_pii_and_invalid_consent",
+            ),
+            matrix_control_id="LGPD-ART46-SEGURANCA-FAIL-CLOSED",
+        ),
+        RegulatoryClauseLink(
+            clause_id="DEC13135-GOV-MODELO-EXATO",
+            framework="Decreto 13.135/2026",
+            legal_reference="Decreto nº 13.135/2026 — Governança e Versionamento de Modelos de IA",
+            requirement=(
+                "Identificação inequívoca de versão de modelo (sem aliases mutáveis) e ciclo "
+                "auditável pin/promote/resolve preservando replay histórico."
+            ),
+            validator_module="agi_n1_stages.compliance",
+            validator_qualname="validate_m6_compliance",
+            rejection_codes=(),
+            consumer_tests=(
+                _TRACEABILITY_CONSUMER_TEST,
+                "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage3_model_registry_pin_promote_resolve",
+            ),
+            matrix_control_id="DEC13135-GOV-MODELO-EXATO",
+        ),
+        RegulatoryClauseLink(
+            clause_id="DEC13135-SUPERVISAO-HUMANA",
+            framework="Decreto 13.135/2026",
+            legal_reference="Decreto nº 13.135/2026 — Supervisão Humana Significativa",
+            requirement=(
+                "O copiloto nunca executa o efeito final da ação; escalonamento humano "
+                "calibrado entre 15% e 30% e decisão humana assinada ancorada on-chain."
+            ),
+            validator_module="agi_n1_stages.compliance",
+            validator_qualname="validate_m6_compliance",
+            rejection_codes=(),
+            consumer_tests=(
+                _TRACEABILITY_CONSUMER_TEST,
+                "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage2_adaptive_modes_escalation_and_aht_reduction",
+            ),
+            matrix_control_id="DEC13135-SUPERVISAO-HUMANA",
+        ),
+        RegulatoryClauseLink(
+            clause_id="DEC13135-AUDITORIA-INDEPENDENTE",
+            framework="Decreto 13.135/2026",
+            legal_reference=(
+                "Decreto nº 13.135/2026 — Auditabilidade e Verificação Externa Independente"
+            ),
+            requirement=(
+                "Trilha de auditoria exportável e verificador externo independente capaz de "
+                "re-derivar decisões dos Estágios 0 a 3 sem importar agi_core.copilot."
+            ),
+            validator_module="agi_n1_stages.compliance",
+            validator_qualname="export_independent_audit_trail",
+            rejection_codes=(),
+            consumer_tests=(
+                _TRACEABILITY_CONSUMER_TEST,
+                "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_independent_verifier_without_importing_copilot",
+            ),
+            matrix_control_id="DEC13135-AUDITORIA-INDEPENDENTE",
+        ),
+        RegulatoryClauseLink(
+            clause_id="DEC13135-GESTAO-RISCO-CONTENCAO",
+            framework="Decreto 13.135/2026",
+            legal_reference="Decreto nº 13.135/2026 — Gestão de Risco e Contenção Fail-Closed",
+            requirement=(
+                "Plano de segurança independente não sobrescrevível com veto assinado "
+                "verificável (SAFETY_VETO) e falha fechada (REJECTED_INDETERMINATE) diante "
+                "de indisponibilidade."
+            ),
+            validator_module="agi_n1_stages.safety",
+            validator_qualname="N1SafetyPlaneGuard.evaluate",
+            rejection_codes=(
+                REASON_SAFETY_VETO,
+                VETO_RISK_EXCEEDED,
+                VETO_ACTION_NOT_ALLOWED,
+                REASON_REJECTED_INDETERMINATE,
+            ),
+            consumer_tests=(
+                _TRACEABILITY_CONSUMER_TEST,
+                "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage3_safety_plane_blocks_pii_and_invalid_consent",
+            ),
+            matrix_control_id="DEC13135-GESTAO-RISCO-CONTENCAO",
+        ),
+    )
+    return RegulatoryTraceabilityCase(clauses=clauses)
 
 
 @dataclass(frozen=True)
@@ -131,13 +603,14 @@ def validate_m6_compliance(compliance_dir: Path | None = None) -> M6ComplianceRe
             bundle_sha256="",
         )
 
+    case = build_regulatory_traceability_case()
     matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
     registry = json.loads(registry_path.read_text(encoding="utf-8"))
 
-    # Valida vínculo obrigatório aos recibos do Estágio 0.
+    # Valida vínculo obrigatório aos recibos do Estágio 0 via registro tipado.
     binding = matrix.get("stage0_receipt_binding", {})
     bound_fields = set(binding.get("required_fields", ()))
-    missing_fields = [f for f in REQUIRED_STAGE0_RECEIPT_FIELDS if f not in bound_fields]
+    missing_fields = [f for f in case.required_stage0_receipt_fields if f not in bound_fields]
     if missing_fields:
         errors.append(f"Campos de SealedReceipt ausentes no vínculo Estágio 0: {missing_fields}")
 
@@ -157,12 +630,7 @@ def validate_m6_compliance(compliance_dir: Path | None = None) -> M6ComplianceRe
             if not isinstance(act, dict):
                 errors.append("Atividade de tratamento inválida (esperado objeto JSON)")
                 continue
-            for field in (
-                "activity_id",
-                "purpose",
-                "legal_basis_lgpd",
-                "consent_scope_id",
-            ):
+            for field in case.required_activity_fields:
                 if not act.get(field):
                     errors.append(f"Atividade de tratamento sem campo obrigatório {field!r}")
             activity_id = act.get("activity_id")
@@ -219,13 +687,7 @@ def validate_m6_compliance(compliance_dir: Path | None = None) -> M6ComplianceRe
         else:
             errors.append(f"Framework desconhecido no controle {cid}: {framework!r}")
 
-        for req_field in (
-            "legal_reference",
-            "requirement",
-            "evidence_artifacts",
-            "receipt_fields",
-            "automated_check",
-        ):
+        for req_field in case.required_control_fields:
             if not ctrl.get(req_field):
                 errors.append(f"Controle {cid} sem campo obrigatório {req_field!r}")
 
@@ -233,6 +695,9 @@ def validate_m6_compliance(compliance_dir: Path | None = None) -> M6ComplianceRe
             implemented += 1
         else:
             errors.append(f"Controle {cid} não está implementado (status={ctrl.get('status')!r})")
+
+    # Valida rastreabilidade bidirecional entre a matriz M6 e o manifesto tipado.
+    errors.extend(case.verify(compliance_dir=base_dir))
 
     if lgpd_count == 0:
         errors.append("Nenhum controle LGPD mapeado na matriz M6")
@@ -271,8 +736,9 @@ def export_independent_audit_trail(
     if not stage0_receipts:
         raise ValueError("É obrigatório vincular ao menos um recibo do Estágio 0")
 
+    case = build_regulatory_traceability_case()
     for idx, receipt in enumerate(stage0_receipts):
-        missing = [f for f in REQUIRED_STAGE0_RECEIPT_FIELDS if f not in receipt]
+        missing = [f for f in case.required_stage0_receipt_fields if f not in receipt]
         if missing:
             raise ValueError(f"Recibo Estágio 0 #{idx} sem campos obrigatórios: {missing}")
 
@@ -280,8 +746,9 @@ def export_independent_audit_trail(
     payload: dict[str, Any] = {
         "schema_version": "1.0.0",
         "milestone": "M6",
-        "frameworks": ["LGPD", "Decreto 13.135/2026"],
+        "frameworks": sorted(REQUIRED_FRAMEWORKS),
         "compliance_bundle_sha256": report.bundle_sha256,
+        "traceability_case_sha256": case.canonical_sha256(),
         "coverage_pct": report.coverage_pct,
         "total_controls": report.total_controls,
         "lgpd_controls": report.lgpd_controls,

@@ -100,6 +100,19 @@ pub const DEFAULT_ADMITTED_TTL: Duration = Duration::from_secs(DEFAULT_ADMITTED_
 pub const DEFAULT_OWNER_LEASE_TTL: Duration =
     Duration::from_secs(DEFAULT_RECONCILE_LEASE_TTL_SECS as u64);
 
+/// TTL padrão de retenção de payloads operacionais terminais (180 dias), derivado da política
+/// LGPD M6 (`N1-DADOS-SENSIVEIS-CONSENTIMENTO` em `docs/compliance/m6/registro-base-legal-finalidade.json`).
+pub const DEFAULT_PAYLOAD_RETENTION_TTL: Duration = Duration::from_secs(180 * 86_400);
+
+/// Erro fail-closed ao configurar `payload_retention_ttl` no `DaemonService`.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PayloadRetentionConfigError {
+    #[error(
+        "FAIL_CLOSED: payload_retention_ttl=0 requer flag explícita (allow_zero_explicit=true)"
+    )]
+    ZeroTtlRequiresExplicitFlag,
+}
+
 pub const CRASH_RECOVERY_QUARANTINE_REASON: &str =
     "daemon crash recovery: operation was InFlight on startup and quarantined for manual reconciliation";
 
@@ -464,6 +477,8 @@ pub struct DaemonService {
     reconcile_sweep_interval: Duration,
     admitted_ttl: Duration,
     owner_lease_ttl: Duration,
+    payload_retention_ttl: Duration,
+    allow_zero_payload_retention_ttl: bool,
     operational_envelope: ContainmentOperationalEnvelope,
     reconcile_actor: ReconcileActorHandle,
     heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
@@ -653,6 +668,8 @@ impl DaemonService {
             sweep_interval: DEFAULT_RECONCILE_SWEEP_INTERVAL,
             admitted_ttl: DEFAULT_ADMITTED_TTL,
             owner_lease_ttl: DEFAULT_OWNER_LEASE_TTL,
+            payload_retention_ttl: DEFAULT_PAYLOAD_RETENTION_TTL,
+            allow_zero_payload_retention_ttl: false,
             operational_envelope: operational_envelope.clone(),
             heartbeat: Arc::clone(&heartbeat),
             prereg_lock: None,
@@ -697,6 +714,8 @@ impl DaemonService {
             reconcile_sweep_interval: DEFAULT_RECONCILE_SWEEP_INTERVAL,
             admitted_ttl: DEFAULT_ADMITTED_TTL,
             owner_lease_ttl: DEFAULT_OWNER_LEASE_TTL,
+            payload_retention_ttl: DEFAULT_PAYLOAD_RETENTION_TTL,
+            allow_zero_payload_retention_ttl: false,
             operational_envelope,
             reconcile_actor,
             heartbeat,
@@ -828,6 +847,8 @@ impl DaemonService {
             sweep_interval: self.reconcile_sweep_interval,
             admitted_ttl: self.admitted_ttl,
             owner_lease_ttl: self.owner_lease_ttl,
+            payload_retention_ttl: self.payload_retention_ttl,
+            allow_zero_payload_retention_ttl: self.allow_zero_payload_retention_ttl,
             operational_envelope: self.operational_envelope.clone(),
             heartbeat: Arc::clone(&self.heartbeat),
             prereg_lock: self.prereg_lock.clone(),
@@ -1124,6 +1145,32 @@ impl DaemonService {
     pub fn with_admitted_ttl(mut self, ttl: Duration) -> Self {
         let _ = self.try_update_admitted_ttl(ttl);
         self
+    }
+
+    /// Atualiza `payload_retention_ttl` de forma fail-closed: `Duration::ZERO` é rejeitado
+    /// a menos que `allow_zero_explicit` seja explicitamente `true`.
+    pub fn try_update_payload_retention_ttl(
+        &mut self,
+        ttl: Duration,
+        allow_zero_explicit: bool,
+    ) -> Result<(), PayloadRetentionConfigError> {
+        if ttl.is_zero() && !allow_zero_explicit {
+            return Err(PayloadRetentionConfigError::ZeroTtlRequiresExplicitFlag);
+        }
+        self.payload_retention_ttl = ttl;
+        self.allow_zero_payload_retention_ttl = allow_zero_explicit;
+        self.sync_actor_config();
+        Ok(())
+    }
+
+    /// Configura `payload_retention_ttl` de forma fail-closed durante a construção do serviço.
+    pub fn with_payload_retention_ttl(
+        mut self,
+        ttl: Duration,
+        allow_zero_explicit: bool,
+    ) -> Result<Self, PayloadRetentionConfigError> {
+        self.try_update_payload_retention_ttl(ttl, allow_zero_explicit)?;
+        Ok(self)
     }
 
     /// Atualiza `owner_lease_ttl` apenas quando nenhum protocolo pré-registrado estiver travado.
@@ -4849,6 +4896,335 @@ mod tests {
             1,
             "reconcile_row must decode request_payload and poll the remote session"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_actor_expired_sweep_purges_terminal_payloads() {
+        use arkhe_jules_journal::{
+            DeterministicJournalExport, ReconciliationCommitProof, REDACTED_TTL_EXPIRED_MARKER,
+        };
+
+        struct NoopSweepExecutor;
+
+        #[async_trait]
+        impl SessionExecutor for NoopSweepExecutor {
+            async fn create_session(
+                &self,
+                _permit: &DispatchPermit,
+                _prompt: &str,
+                _repo: &str,
+                _branch: &str,
+            ) -> Result<CreatedSession, SessionExecutionError> {
+                unreachable!("not invoked in expired sweep test")
+            }
+
+            async fn wait_for_completion(
+                &self,
+                _session_name: &str,
+            ) -> Result<ExecutedSession, SessionExecutionError> {
+                unreachable!("not invoked in expired sweep test")
+            }
+
+            async fn poll_session(
+                &self,
+                _session_name: &str,
+            ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+                unreachable!("not invoked in expired sweep test")
+            }
+        }
+
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let tmp_dir = std::env::temp_dir().join(format!("arkhe-jules-reconcile-sweep-{unique}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("journal.db");
+        let lease_path = tmp_dir.join("safety_lease.json");
+
+        let root_key = SigningKey::from_bytes(&[0x41; 32]);
+        let worker_key = SigningKey::from_bytes(&[0x42; 32]);
+        let safety_key = SigningKey::from_bytes(&[0x43; 32]);
+        let lease_key = SigningKey::from_bytes(&[0x44; 32]);
+
+        let now = Timestamp::now().0 as u64;
+        let mut lease = SafetyEpochLease {
+            version: SAFETY_EPOCH_LEASE_VERSION,
+            epoch_id: 1,
+            juno_block_height: 201,
+            juno_block_time_secs: now,
+            juno_block_hash: "juno_sweep_purge_test".into(),
+            evm_proof_hash: hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+                201,
+                now,
+                "juno_sweep_purge_test",
+            )),
+            global_estop: false,
+            safety_veto_active: false,
+            local_estop_revoked: false,
+            revocation_reason: None,
+            issued_at_unix_secs: now,
+            ttl_secs: 120,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            threshold: 1,
+            signatures: Vec::new(),
+        };
+        lease.sign_with("lease-sweep-1", &lease_key);
+        let bus = SharedMemoryLeaseBus::new(&lease_path);
+        bus.write_lease(&lease).unwrap();
+        let lease_verifier = Arc::new(
+            SafetyEpochLeaseVerifier::with_single_key("lease-sweep-1", lease_key.verifying_key())
+                .with_bus(bus),
+        );
+        let classifier = PinnedSemanticClassifier::load_default().unwrap();
+        let sidecar = SafetyPlaneSidecar::new(
+            "sp-sweep-purge-test",
+            safety_key.clone(),
+            classifier,
+            60,
+            lease_verifier,
+        );
+        let expected_workload_id = sidecar.workload_id();
+
+        let manifest = TrustRootManifest::sign_with_workload_id(
+            1,
+            Timestamp::now(),
+            vec![
+                TrustRootKeyEntry {
+                    key_id: JULES_MODULE_ID.into(),
+                    role: SignerRole::Worker,
+                    verifying_key_hex: hex::encode(worker_key.verifying_key().as_bytes()),
+                    kms_key_version: Some("v1".into()),
+                },
+                TrustRootKeyEntry {
+                    key_id: "sp-sweep-purge-test".into(),
+                    role: SignerRole::SafetyPlane,
+                    verifying_key_hex: hex::encode(safety_key.verifying_key().as_bytes()),
+                    kms_key_version: None,
+                },
+            ],
+            default_model_weights_hash(),
+            expected_workload_id,
+            &root_key,
+        )
+        .unwrap();
+
+        let policy_digest = ContentHash::hash(b"policy-sweep-purge-test");
+        let journal = Arc::new(AsyncSqliteJournal::open(&db_path).unwrap());
+        let executor: Arc<dyn SessionExecutor> = Arc::new(NoopSweepExecutor);
+        let signer: Arc<dyn WorkerSigner> = Arc::new(CountingSigner {
+            key: worker_key.clone(),
+            sign_calls: AtomicUsize::new(0),
+        });
+        let mut service = DaemonService::try_new(
+            &manifest,
+            &root_key.verifying_key(),
+            policy_digest,
+            journal.clone(),
+            Arc::clone(&signer),
+            Arc::clone(&executor),
+            Some(Arc::new(InProcessSidecarPlane { sidecar })),
+        )
+        .await
+        .expect("initialize DaemonService");
+
+        // 1. Fail-closed: payload_retention_ttl = 0 sem flag explícita deve ser rejeitado.
+        assert_eq!(
+            service.try_update_payload_retention_ttl(Duration::ZERO, false),
+            Err(PayloadRetentionConfigError::ZeroTtlRequiresExplicitFlag)
+        );
+        assert_eq!(service.payload_retention_ttl, DEFAULT_PAYLOAD_RETENTION_TTL);
+
+        // 2. Popula operação terminal (Completed) com request_payload e response_payload sensíveis.
+        let now_secs = Timestamp::now().0;
+        let completed_op_id = ContentHash::hash(b"op-sweep-completed-1");
+        let completed_params = ContentHash::hash(b"params-sweep-completed-1");
+        let completed_lease = LeaseToken::generate();
+        let completed_clearance = ContentHash::hash(b"clearance-sweep-completed-1");
+        let completed_req_payload = b"{\"prompt\":\"CPF 123.456.789-01 segredo\"}".to_vec();
+        let completed_resp_payload = b"{\"diff\":\"dados sensiveis resposta\"}".to_vec();
+
+        journal
+            .admit_operation_with_payload(
+                completed_op_id,
+                completed_params,
+                completed_req_payload.clone(),
+                now_secs + 300,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        journal
+            .acquire_lease(
+                completed_op_id,
+                completed_params,
+                &completed_lease,
+                policy_digest,
+                completed_clearance,
+                ContentHash::hash(b"evidence-sweep-completed"),
+                now_secs + 300,
+            )
+            .await
+            .unwrap();
+        let completed_promo = arkhe_jules_journal::SessionPromotionProof::for_test(
+            completed_op_id,
+            completed_lease.clone(),
+            policy_digest,
+            completed_clearance,
+        );
+        journal
+            .record_session(
+                completed_op_id,
+                &completed_promo,
+                "sessions/sweep-completed",
+                Some("https://jules.test/sessions/sweep-completed"),
+            )
+            .await
+            .unwrap();
+        let completed_commit = ReconciliationCommitProof::for_test(
+            completed_op_id,
+            completed_lease,
+            policy_digest,
+            completed_clearance,
+        );
+        journal
+            .mark_completed(
+                completed_op_id,
+                &completed_commit,
+                0,
+                completed_resp_payload.clone(),
+            )
+            .await
+            .unwrap();
+
+        // 3. Popula operação não terminal (InFlight) que NÃO pode ser redatada.
+        let inflight_op_id = ContentHash::hash(b"op-sweep-inflight-1");
+        let inflight_params = ContentHash::hash(b"params-sweep-inflight-1");
+        let inflight_lease = LeaseToken::generate();
+        let inflight_clearance = ContentHash::hash(b"clearance-sweep-inflight-1");
+        let inflight_req_payload = b"{\"prompt\":\"operacao em voo intacta\"}".to_vec();
+        journal
+            .admit_operation_with_payload(
+                inflight_op_id,
+                inflight_params,
+                inflight_req_payload.clone(),
+                now_secs + 300,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        journal
+            .acquire_lease(
+                inflight_op_id,
+                inflight_params,
+                &inflight_lease,
+                policy_digest,
+                inflight_clearance,
+                ContentHash::hash(b"evidence-sweep-inflight"),
+                now_secs + 300,
+            )
+            .await
+            .unwrap();
+        let inflight_promo = arkhe_jules_journal::SessionPromotionProof::for_test(
+            inflight_op_id,
+            inflight_lease,
+            policy_digest,
+            inflight_clearance,
+        );
+        journal
+            .record_session(
+                inflight_op_id,
+                &inflight_promo,
+                "sessions/sweep-inflight",
+                None,
+            )
+            .await
+            .unwrap();
+
+        let export_before = journal
+            .run_with_writer(|j| j.export_chained_journal())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !export_before.events.is_empty(),
+            "trilha append-only deve registrar eventos antes do sweep"
+        );
+
+        // Constrói um ReconcileActor real para invocar run_expired_sweep() diretamente.
+        let mut actor_config = service.current_actor_config();
+        // 4. Fail-closed no ator: TTL=0 sem flag explícita NÃO expurga payloads.
+        actor_config.payload_retention_ttl = Duration::ZERO;
+        actor_config.allow_zero_payload_retention_ttl = false;
+
+        let (mut actor, _keep_cmd_tx) = ReconcileActor::new_for_test(
+            policy_digest,
+            "daemon-sweep-test".into(),
+            Arc::clone(&journal),
+            Arc::clone(&service.evidence_store),
+            service.keys.clone(),
+            service.trust_root_digest,
+            signer,
+            executor,
+            Arc::clone(&service.safety_plane),
+            actor_config,
+        );
+
+        actor.run_expired_sweep().await;
+        let entry_after_blocked = journal.get_entry(&completed_op_id).await.unwrap().unwrap();
+        assert_eq!(
+            entry_after_blocked.request_payload.as_deref(),
+            Some(completed_req_payload.as_slice()),
+            "FAIL_CLOSED: TTL=0 sem flag explícita não deve expurgar request_payload"
+        );
+
+        // 5. Habilita TTL=0 com flag explícita e invoca run_expired_sweep() diretamente.
+        actor.config_mut().allow_zero_payload_retention_ttl = true;
+        actor.run_expired_sweep().await;
+
+        let completed_after = journal.get_entry(&completed_op_id).await.unwrap().unwrap();
+        assert_eq!(completed_after.status, Status::Completed);
+        assert_eq!(
+            completed_after.request_payload.as_deref(),
+            Some(REDACTED_TTL_EXPIRED_MARKER),
+            "run_expired_sweep() deve redatar request_payload terminal expirado"
+        );
+        let completed_response_after = journal.get_response(&completed_op_id).await.unwrap();
+        assert_eq!(
+            completed_response_after.as_deref(),
+            Some(REDACTED_TTL_EXPIRED_MARKER),
+            "run_expired_sweep() deve redatar response_payload terminal expirado"
+        );
+
+        // Operação não terminal permanece intacta.
+        let inflight_after = journal.get_entry(&inflight_op_id).await.unwrap().unwrap();
+        assert_eq!(inflight_after.status, Status::InFlight);
+        assert_eq!(
+            inflight_after.request_payload.as_deref(),
+            Some(inflight_req_payload.as_slice()),
+            "operação InFlight não terminal deve manter request_payload intacto"
+        );
+
+        // Trilha de auditoria append-only permanece preservada e verificável.
+        let export_after = journal
+            .run_with_writer(|j| j.export_chained_journal())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            export_after.events.len(),
+            export_before.events.len(),
+            "expurgo de payload não pode remover eventos da trilha append-only"
+        );
+        assert_eq!(export_after.chain_head_hash, export_before.chain_head_hash);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

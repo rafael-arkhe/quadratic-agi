@@ -12,6 +12,9 @@ import hashlib
 import os
 import subprocess
 import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -26,14 +29,18 @@ from agi_core.langgraph_contract import (
     CODE_INTERPRETER_SQL_CAPABILITY,
     CODE_INTERPRETER_TOOL_NAME,
     LANGGRAPH_CONTRACT_SCHEMA_VERSION,
+    MCP_BROWSER_TOOL_NAMES,
+    MCP_BROWSER_TOOL_SCHEMAS,
     ArkheGraphAdapter,
     ArkheGraphInput,
+    BrowserSandboxConfig,
     CancellationToken,
     CheckpointerKind,
     CodeInterpreterLimits,
     GraphExecutionStatus,
     GroundedTextRegion,
     LangGraphContractError,
+    McpBrowserSidecarAdapter,
     MediaModality,
     MultimodalAttachment,
     SandboxExecReceipt,
@@ -47,6 +54,7 @@ from agi_core.langgraph_contract import (
     VoiceTurnEventKind,
     VoiceTurnRequest,
     compute_canonical_state_digest,
+    validate_browser_tool_arguments,
     verify_canonical_state_digest,
     verify_thread_context_binding,
 )
@@ -56,6 +64,7 @@ from agi_core.langgraph_runner import (
     PipelineVoiceTurnAdapter,
     VisionOcrGroundingAdapter,
 )
+from agi_core.mcp_browser_sidecar import McpBrowserSidecarClient
 from agi_core.vision_ocr import (
     build_deterministic_jpeg_bytes,
     build_deterministic_png_bytes,
@@ -716,6 +725,243 @@ def test_copilot_vision_ocr_enforces_payload_limits_and_grounding() -> None:
         LangGraphContractError, match="FAIL_CLOSED: image_sha256 da extração visual divergente"
     ):
         tampered_bridge.bridge((png_attachment,))
+
+
+def _start_deterministic_html_server() -> tuple[ThreadingHTTPServer, str]:
+    """Inicia um servidor HTTP local determinístico em `127.0.0.1:0` para testes DOM."""
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 - interface BaseHTTPRequestHandler
+            if self.path == "/redirect-evil":
+                self.send_response(302)
+                self.send_header("Location", "https://evil.example.com/exfil")
+                self.end_headers()
+                return
+            if self.path == "/done":
+                body = (
+                    '<!doctype html><html lang="pt-BR"><head><title>Concluído</title></head>'
+                    '<body><h1 id="status">Fluxo concluído</h1></body></html>'
+                ).encode()
+            else:
+                body = (
+                    '<!doctype html><html lang="pt-BR"><head><title>Portal Local Arkhe</title></head>'
+                    '<body><h1 id="heading">Atendimento N1</h1>'
+                    '<input id="ticket" name="ticket" value="" />'
+                    '<button id="submit-btn">Confirmar</button>'
+                    '<a id="next-link" href="/done">Avançar</a>'
+                    "</body></html>"
+                ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    host, port = server.server_address
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://{host}:{port}"
+
+
+def test_mcp_browser_tool_enforces_allowlist_and_ttl() -> None:
+    """Teste consumidor obrigatório: sidecar MCP sandboxed impõe allowlist, concorrência e TTL."""
+    # 1. Contrato fail-closed: allowlist vazia, wildcards e limites zero são rejeitados.
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: allowed_domains"):
+        BrowserSandboxConfig(allowed_domains=())
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: wildcard proibido"):
+        BrowserSandboxConfig(allowed_domains=("*.example.com",))
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: session_ttl_ms"):
+        BrowserSandboxConfig(allowed_domains=("127.0.0.1",), session_ttl_ms=0)
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: campos desconhecidos"):
+        validate_browser_tool_arguments(
+            "browser.navigate",
+            {"session_id": "s1", "url": "http://127.0.0.1/", "extra": "nao-permitido"},
+        )
+    for name in MCP_BROWSER_TOOL_NAMES:
+        assert MCP_BROWSER_TOOL_SCHEMAS[name]["additionalProperties"] is False
+
+    html_server, base_url = _start_deterministic_html_server()
+    config = BrowserSandboxConfig(
+        allowed_domains=("127.0.0.1",),
+        max_concurrent_sessions=1,
+        session_ttl_ms=250,
+    )
+    policy = ToolCapabilityPolicy(
+        allowed_capabilities=frozenset({"browser:dom"}),
+        tool_capabilities=tuple((name, ("browser:dom",)) for name in MCP_BROWSER_TOOL_NAMES),
+    )
+
+    try:
+        with McpBrowserSidecarClient(config) as sidecar:
+            assert isinstance(sidecar, McpBrowserSidecarAdapter)
+            assert sidecar.pid != os.getpid()
+            listed_tools = sidecar.list_tools()
+            for name in MCP_BROWSER_TOOL_NAMES:
+                assert name in listed_tools
+
+            def browser_step_handler(state: dict[str, object]) -> dict[str, object]:
+                step = str(state["step_input"])
+                if step == "navigate-allowed":
+                    return {
+                        "tool_calls": [
+                            {
+                                "tool": "browser.navigate",
+                                "capabilities": ["browser:dom"],
+                                "arguments": {"session_id": "sess-1", "url": f"{base_url}/"},
+                            }
+                        ]
+                    }
+                if step == "fill-and-click":
+                    return {
+                        "tool_calls": [
+                            {
+                                "tool": "browser.fill",
+                                "capabilities": ["browser:dom"],
+                                "arguments": {
+                                    "session_id": "sess-1",
+                                    "selector": "#ticket",
+                                    "value": "N1-2026",
+                                },
+                            },
+                            {
+                                "tool": "browser.click",
+                                "capabilities": ["browser:dom"],
+                                "arguments": {"session_id": "sess-1", "selector": "#submit-btn"},
+                            },
+                            {
+                                "tool": "browser.extract_dom",
+                                "capabilities": ["browser:dom"],
+                                "arguments": {"session_id": "sess-1", "selector": "#heading"},
+                            },
+                        ]
+                    }
+                if step == "navigate-forbidden-domain":
+                    return {
+                        "tool_calls": [
+                            {
+                                "tool": "browser.navigate",
+                                "capabilities": ["browser:dom"],
+                                "arguments": {
+                                    "session_id": "sess-evil",
+                                    "url": "https://evil.example.com/steal",
+                                },
+                            }
+                        ]
+                    }
+                if step == "navigate-redirect-ssrf":
+                    return {
+                        "tool_calls": [
+                            {
+                                "tool": "browser.navigate",
+                                "capabilities": ["browser:dom"],
+                                "arguments": {
+                                    "session_id": "sess-redir",
+                                    "url": f"{base_url}/redirect-evil",
+                                },
+                            }
+                        ]
+                    }
+                if step == "navigate-second-session":
+                    return {
+                        "tool_calls": [
+                            {
+                                "tool": "browser.navigate",
+                                "capabilities": ["browser:dom"],
+                                "arguments": {"session_id": "sess-2", "url": f"{base_url}/done"},
+                            }
+                        ]
+                    }
+                return {
+                    "tool_calls": [
+                        {
+                            "tool": "browser.extract_dom",
+                            "capabilities": ["browser:dom"],
+                            "arguments": {"session_id": "sess-1"},
+                        }
+                    ]
+                }
+
+            runner = LangGraphRunner(
+                checkpointer_kind=CheckpointerKind.MEMORY,
+                step_handler=browser_step_handler,
+                tool_capability_policy=policy,
+                tool_executor=sidecar.as_tool_executor(),
+            )
+
+            # 2. Domínio fora da allowlist falha fechado no sidecar MCP.
+            with pytest.raises(LangGraphContractError, match="allowlist_or_ssrf_blocked"):
+                runner.invoke(
+                    ArkheGraphInput(
+                        thread_id="thread-browser-blocked",
+                        step_input="navigate-forbidden-domain",
+                        context_hash=SAMPLE_CONTEXT_HASH,
+                    )
+                )
+
+            # 3. Redirecionamento 3xx (anti-SSRF) falha fechado no sidecar MCP.
+            with pytest.raises(LangGraphContractError, match="http_redirect_blocked"):
+                runner.invoke(
+                    ArkheGraphInput(
+                        thread_id="thread-browser-redir",
+                        step_input="navigate-redirect-ssrf",
+                        context_hash=SAMPLE_CONTEXT_HASH,
+                    )
+                )
+
+            # 4. Fluxo DOM completo na página HTML local determinística dentro da allowlist.
+            nav_res = runner.invoke(
+                ArkheGraphInput(
+                    thread_id="thread-browser-ok",
+                    step_input="navigate-allowed",
+                    context_hash=SAMPLE_CONTEXT_HASH,
+                )
+            )
+            assert nav_res.status == GraphExecutionStatus.COMPLETED
+            nav_out = nav_res.output_payload["tool_results"][0]["result"]
+            assert nav_out["ok"] is True
+            assert nav_out["title"] == "Portal Local Arkhe"
+
+            # 5. Limite de sessões concorrentes (max=1) bloqueia segunda sessão simultânea.
+            with pytest.raises(LangGraphContractError, match="max_concurrent_sessions_exceeded"):
+                runner.invoke(
+                    ArkheGraphInput(
+                        thread_id="thread-browser-overflow",
+                        step_input="navigate-second-session",
+                        context_hash=SAMPLE_CONTEXT_HASH,
+                    )
+                )
+
+            dom_res = runner.resume("thread-browser-ok", step_input="fill-and-click")
+            assert dom_res.status == GraphExecutionStatus.COMPLETED
+            tool_results = dom_res.output_payload["tool_results"]
+            assert tool_results[0]["result"]["value"] == "N1-2026"
+            assert tool_results[1]["result"]["click_count"] == 1
+            extracted = tool_results[2]["result"]
+            assert extracted["inputs"]["ticket"] == "N1-2026"
+            assert extracted["selected"]["text"] == "Atendimento N1"
+
+            # 6. Após expiração automática do TTL (250ms), a sessão falha fechado.
+            time.sleep(0.32)
+            with pytest.raises(LangGraphContractError, match="session_expired"):
+                runner.resume("thread-browser-ok", step_input="extract-after-ttl")
+
+            # 7. Slot liberado após expiração do TTL permite abrir nova sessão.
+            renewed = runner.invoke(
+                ArkheGraphInput(
+                    thread_id="thread-browser-renewed",
+                    step_input="navigate-second-session",
+                    context_hash=SAMPLE_CONTEXT_HASH,
+                )
+            )
+            assert renewed.status == GraphExecutionStatus.COMPLETED
+            assert renewed.output_payload["tool_results"][0]["result"]["title"] == "Concluído"
+    finally:
+        html_server.shutdown()
+        html_server.server_close()
 
 
 def test_langgraph_code_interpreter_blocks_undeclared_capability_and_enforces_limits() -> None:

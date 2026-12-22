@@ -23,7 +23,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
-from urllib.parse import urlsplit
+from urllib.parse import urlparse, urlsplit
 
 LANGGRAPH_CONTRACT_SCHEMA_VERSION: str = "arkhe.langgraph-contract.v1"
 LANGGRAPH_STATE_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:STATE:v1\x00"
@@ -35,6 +35,7 @@ VISION_ALLOWED_MIME_TYPES: frozenset[str] = frozenset({"image/png", "image/jpeg"
 DEFAULT_MAX_IMAGE_BYTES: int = 5 * 1024 * 1024
 DEFAULT_MAX_IMAGE_WIDTH: int = 4096
 DEFAULT_MAX_IMAGE_HEIGHT: int = 4096
+BROWSER_SANDBOX_CONFIG_DIGEST_DOMAIN: bytes = b"ARKHE:MCP:BROWSER_SANDBOX:v1\x00"
 BROWSER_DOM_TOOL_NAME: str = "browser_dom"
 BROWSER_DOM_CAPABILITY: str = "browser:dom_interact"
 CODE_INTERPRETER_TOOL_NAME: str = "code_interpreter"
@@ -90,6 +91,56 @@ _UINT64_MAX: int = (1 << 64) - 1
 DEFAULT_MAX_AUDIO_BYTES: int = 10 * 1024 * 1024
 DEFAULT_MAX_AUDIO_DURATION_MS: int = 60_000
 _FORBIDDEN_CAPABILITY_WILDCARDS: frozenset[str] = frozenset({"*", "all", "any"})
+_FORBIDDEN_BROWSER_METADATA_HOSTS: frozenset[str] = frozenset(
+    {"169.254.169.254", "metadata.google.internal", "0.0.0.0", "::", "[::]"}
+)
+
+MCP_BROWSER_TOOL_NAMES: tuple[str, ...] = (
+    "browser.navigate",
+    "browser.click",
+    "browser.fill",
+    "browser.extract_dom",
+)
+
+MCP_BROWSER_TOOL_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
+    "browser.navigate": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["session_id", "url"],
+        "properties": {
+            "session_id": {"type": "string", "minLength": 1},
+            "url": {"type": "string", "minLength": 1},
+        },
+    },
+    "browser.click": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["session_id", "selector"],
+        "properties": {
+            "session_id": {"type": "string", "minLength": 1},
+            "selector": {"type": "string", "minLength": 1},
+        },
+    },
+    "browser.fill": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["session_id", "selector", "value"],
+        "properties": {
+            "session_id": {"type": "string", "minLength": 1},
+            "selector": {"type": "string", "minLength": 1},
+            "value": {"type": "string"},
+        },
+    },
+    "browser.extract_dom": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["session_id"],
+        "properties": {
+            "session_id": {"type": "string", "minLength": 1},
+            "selector": {"type": "string", "minLength": 1},
+        },
+    },
+}
 
 
 class LangGraphContractError(ValueError):
@@ -910,6 +961,215 @@ class ToolCapabilityPolicy:
         """Calcula o digest `SHA-256` determinístico da política de capabilities."""
         encoded = canonical_json_dumps(self.to_canonical_dict()).encode("utf-8")
         return hashlib.sha256(TOOL_CAPABILITY_POLICY_DIGEST_DOMAIN + encoded).hexdigest()
+
+
+def _normalize_allowed_browser_domain(raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise LangGraphContractError(
+            "FAIL_CLOSED: cada entrada em allowed_domains deve ser string."
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise LangGraphContractError(
+            "FAIL_CLOSED: domínio em allowed_domains não pode conter caracteres de controle."
+        )
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        raise LangGraphContractError("FAIL_CLOSED: domínio vazio em allowed_domains.")
+    if "*" in cleaned:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: wildcard proibido em allowed_domains: {cleaned!r}."
+        )
+    if any(token in cleaned for token in ("://", "/", "\\", "@", "?", "#", ":")):
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: entrada inválida em allowed_domains: {cleaned!r} "
+            "(informe apenas o host, sem esquema, porta ou caminho)."
+        )
+    if cleaned in _FORBIDDEN_BROWSER_METADATA_HOSTS:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: host {cleaned!r} bloqueado pela proteção anti-SSRF."
+        )
+    return cleaned
+
+
+@dataclass(frozen=True)
+class BrowserSandboxConfig:
+    """Política fail-closed de sandbox para o sidecar MCP `browser.*`."""
+
+    allowed_domains: tuple[str, ...]
+    max_concurrent_sessions: int = 4
+    session_ttl_ms: int = 30_000
+    max_response_bytes: int = 262_144
+    request_timeout_ms: int = 5_000
+
+    def __post_init__(self) -> None:
+        raw_domains = self.allowed_domains
+        if isinstance(raw_domains, (str, bytes)) or not isinstance(raw_domains, Iterable):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: allowed_domains deve ser coleção iterável de hosts."
+            )
+        normalized_domains = tuple(
+            sorted({_normalize_allowed_browser_domain(item) for item in raw_domains})
+        )
+        if not normalized_domains:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: allowed_domains é obrigatório e não pode estar vazio."
+            )
+        object.__setattr__(self, "allowed_domains", normalized_domains)
+
+        for field_name in (
+            "max_concurrent_sessions",
+            "session_ttl_ms",
+            "max_response_bytes",
+            "request_timeout_ms",
+        ):
+            val = getattr(self, field_name)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise LangGraphContractError(f"FAIL_CLOSED: {field_name} deve ser inteiro > 0.")
+
+    def is_domain_allowed(self, host: str) -> bool:
+        """Retorna True se `host` normalizado constar exatamente em `allowed_domains`."""
+        cleaned = host.strip().lower()
+        if cleaned in _FORBIDDEN_BROWSER_METADATA_HOSTS:
+            return False
+        return cleaned in self.allowed_domains
+
+    def validate_url(self, raw_url: str) -> str:
+        """Valida URL com as regras anti-SSRF de `FetchUrlTool` + allowlist obrigatória."""
+        if not isinstance(raw_url, str):
+            raise LangGraphContractError("FAIL_CLOSED: url deve ser string não vazia.")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_url):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: a URL não pode conter caracteres de controle."
+            )
+        trimmed = raw_url.strip()
+        if not trimmed:
+            raise LangGraphContractError("FAIL_CLOSED: a URL não pode ser vazia.")
+        if "\\" in trimmed:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: URL {trimmed!r} contém barra invertida, não permitida."
+            )
+        if "@" in trimmed:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: URL {trimmed!r} contém '@' (userinfo), não permitido."
+            )
+        lowered = trimmed.lower()
+        if (
+            ".." in trimmed
+            or "%2e%2e" in lowered
+            or "%2e." in lowered
+            or ".%2e" in lowered
+            or "%5c" in lowered
+        ):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: URL {trimmed!r} contém sequência de path traversal, não permitida."
+            )
+
+        parsed = urlparse(trimmed)
+        if parsed.scheme not in ("http", "https"):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: esquema {parsed.scheme!r} não permitido; use apenas 'http' ou 'https'."
+            )
+        if parsed.username is not None or parsed.password is not None:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: credenciais embutidas na URL não são permitidas."
+            )
+        if "//" in (parsed.path or ""):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: caminho {parsed.path!r} contém '//', não permitido."
+            )
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            raise LangGraphContractError(f"FAIL_CLOSED: URL {trimmed!r} sem host.")
+        if host in _FORBIDDEN_BROWSER_METADATA_HOSTS:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: host {host!r} bloqueado pela proteção anti-SSRF."
+            )
+        if not self.is_domain_allowed(host):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: domínio {host!r} fora da allowlist configurada."
+            )
+        return trimmed
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível da política de sandbox DOM."""
+        return {
+            "allowed_domains": list(self.allowed_domains),
+            "max_concurrent_sessions": self.max_concurrent_sessions,
+            "max_response_bytes": self.max_response_bytes,
+            "request_timeout_ms": self.request_timeout_ms,
+            "session_ttl_ms": self.session_ttl_ms,
+        }
+
+    def config_digest_sha256(self) -> str:
+        """Calcula o digest `SHA-256` determinístico da política de sandbox DOM."""
+        encoded = canonical_json_dumps(self.to_canonical_dict()).encode("utf-8")
+        return hashlib.sha256(BROWSER_SANDBOX_CONFIG_DIGEST_DOMAIN + encoded).hexdigest()
+
+
+def validate_browser_tool_arguments(
+    tool_name: str,
+    arguments: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Valida argumentos contra os schemas JSON estritos das 4 tools MCP `browser.*`."""
+    schema = MCP_BROWSER_TOOL_SCHEMAS.get(tool_name)
+    if schema is None:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: ferramenta browser MCP desconhecida: {tool_name!r}."
+        )
+    if not isinstance(arguments, Mapping):
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: argumentos de {tool_name!r} devem ser um Mapping."
+        )
+    properties: Mapping[str, Mapping[str, Any]] = schema["properties"]
+    required: Sequence[str] = schema["required"]
+    unknown = sorted(set(arguments.keys()) - set(properties.keys()))
+    if unknown:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: campos desconhecidos em {tool_name!r}: {', '.join(unknown)}."
+        )
+    normalized: dict[str, Any] = {}
+    for req in required:
+        if req not in arguments:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: campo obrigatório {req!r} ausente em {tool_name!r}."
+            )
+    for key, val in arguments.items():
+        if key == "selector" and tool_name == "browser.extract_dom" and val is None:
+            continue
+        if not isinstance(val, str):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: campo {key!r} em {tool_name!r} deve ser string."
+            )
+        min_length = int(properties[key].get("minLength", 0))
+        cleaned = val.strip() if min_length > 0 else val
+        if len(cleaned) < min_length:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: campo {key!r} em {tool_name!r} deve ser string não vazia."
+            )
+        normalized[key] = cleaned
+    return normalized
+
+
+@runtime_checkable
+class McpBrowserSidecarAdapter(Protocol):
+    """Protocolo do cliente/adaptador MCP para o sidecar DOM sandboxed."""
+
+    @property
+    def config(self) -> BrowserSandboxConfig:
+        """Política de sandbox ativa no sidecar MCP."""
+        ...
+
+    def list_tools(self) -> tuple[str, ...]:
+        """Retorna os nomes das ferramentas expostas pelo servidor MCP sidecar."""
+        ...
+
+    def call_tool(self, tool_name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        """Invoca uma ferramenta `browser.*` no processo sidecar MCP."""
+        ...
+
+    def close(self) -> None:
+        """Encerra o processo sidecar MCP e libera recursos."""
+        ...
 
 
 def compute_sandbox_receipt_digest(payload: Mapping[str, Any]) -> str:
@@ -3126,6 +3386,7 @@ __all__ = [
     "ALLOWED_MIME_TYPES_BY_MODALITY",
     "BROWSER_DOM_CAPABILITY",
     "BROWSER_DOM_TOOL_NAME",
+    "BROWSER_SANDBOX_CONFIG_DIGEST_DOMAIN",
     "C2_DATA_PLANE",
     "CODE_INTERPRETER_EXEC_CAPABILITY",
     "CODE_INTERPRETER_PYTHON_CAPABILITY",
@@ -3148,6 +3409,8 @@ __all__ = [
     "MAX_CODE_INTERPRETER_FUEL",
     "MAX_CODE_INTERPRETER_MEMORY_BYTES",
     "MAX_CODE_INTERPRETER_TIMEOUT_MS",
+    "MCP_BROWSER_TOOL_NAMES",
+    "MCP_BROWSER_TOOL_SCHEMAS",
     "MEDIA_PROVENANCE_TAG_DIGEST_DOMAIN",
     "MIN_LANDLOCK_ABI_VERSION",
     "MULTIMODAL_ATTACHMENT_DIGEST_DOMAIN",
@@ -3169,6 +3432,7 @@ __all__ = [
     "BrowserAction",
     "BrowserActionKind",
     "BrowserObservation",
+    "BrowserSandboxConfig",
     "CancellationToken",
     "CheckpointerKind",
     "CodeInterpreterLimits",
@@ -3183,6 +3447,7 @@ __all__ = [
     "GroundedTextRegion",
     "HandoffLifecycleState",
     "LangGraphContractError",
+    "McpBrowserSidecarAdapter",
     "MediaModality",
     "MediaProvenanceTag",
     "MultimodalAttachment",
@@ -3212,6 +3477,7 @@ __all__ = [
     "strip_active_media_metadata",
     "strip_active_metadata_mapping",
     "triage_multimodal_text",
+    "validate_browser_tool_arguments",
     "verify_canonical_state_digest",
     "verify_thread_context_binding",
 ]

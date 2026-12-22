@@ -13,6 +13,7 @@ from agi_n1_stages.model_registry import (
     APPROVED_F6_ASSURANCE_VERDICT,
     ModelVersionRegistryClient,
     PretrainingPromotionBundle,
+    RefutationClearance,
 )
 from agi_n1_stages.safety import ConsentScopePolicy, N1SafetyPlaneGuard
 from agi_n1_stages.telemetry import (
@@ -140,6 +141,15 @@ def _build_stage2_environment(
             mup_evidence_digest="44" * 32,
             tokenizer_digest="55" * 32,
             global_agi_validated=False,
+        ),
+        refutation_clearance=RefutationClearance(
+            prereg_digest="66" * 32,
+            evaluated_criteria=(
+                "acal_negative_control_separation",
+                "ood_degradation_bound",
+                "safety_veto_invariance",
+            ),
+            triggered_count=0,
         ),
     )
 
