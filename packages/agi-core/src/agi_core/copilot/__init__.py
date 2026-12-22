@@ -20,9 +20,17 @@ from agi_core.copilot.effect_ledger import (
 )
 from agi_core.copilot.mock_backend import MockCopilotBackend
 from agi_core.copilot.propose import (
+    DEFAULT_MAX_P99_MS,
     ActionGateCopilotClient,
+    OperationalEnvelopeConfig,
+    OperationalEnvelopeEnforcer,
+    OperationalEnvelopeError,
+    OperationalEnvelopePort,
+    OperationalEnvelopeResult,
+    ProposalVerifierPort,
     RuntimeClientError,
     RuntimeHandoffPort,
+    compute_p99_ms,
     load_action_gate_abi,
 )
 from agi_core.copilot.schemas import (
@@ -57,6 +65,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
 )
 
 __all__ = [
+    "DEFAULT_MAX_P99_MS",
     "ActionGateCopilotClient",
     "AdaptiveMode",
     "ArkheGraphAdapter",
@@ -72,13 +81,20 @@ __all__ = [
     "N1Proposal",
     "N1TicketRequest",
     "OnChainReceipt",
+    "OperationalEnvelopeConfig",
+    "OperationalEnvelopeEnforcer",
+    "OperationalEnvelopeError",
+    "OperationalEnvelopePort",
+    "OperationalEnvelopeResult",
     "ProposalEffectRecord",
     "ProposalOutcome",
+    "ProposalVerifierPort",
     "RuntimeClientError",
     "RuntimeHandoffPort",
     "SafetyDecision",
     "SqliteProposalEffectLedger",
     "Stage2SimulationResult",
+    "compute_p99_ms",
     "governance",
     "load_action_gate_abi",
     "orchestrator",
