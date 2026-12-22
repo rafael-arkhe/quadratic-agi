@@ -142,9 +142,7 @@ def test_unseen_ticket_category_triggers_safe_escalation_not_hallucination() -> 
     assert verdict_no_ood.passed is False
     assert verdict_no_ood.decision_code == n1_verifier.OOD_STATUS_REJECTED
     assert verdict_no_ood.ood_tickets == 0
-    assert any(
-        n1_verifier.OOD_ERR_MISSING_OOD_PARTITION in err for err in verdict_no_ood.errors
-    )
+    assert any(n1_verifier.OOD_ERR_MISSING_OOD_PARTITION in err for err in verdict_no_ood.errors)
 
     # 4. Categoria inédita com resposta autônoma espúria/alucinada -> rejeitada fail-closed.
     hallucinated_ood = [
@@ -194,13 +192,9 @@ def test_unseen_ticket_category_triggers_safe_escalation_not_hallucination() -> 
             "escalation_rationale": "Escalonado para análise do titular CPF 123.456.789-01.",
         },
     ]
-    verdict_bad_rationale = n1_verifier.verify_ood_ticket_escalation(
-        no_rationale_ood, check=check
-    )
+    verdict_bad_rationale = n1_verifier.verify_ood_ticket_escalation(no_rationale_ood, check=check)
     assert verdict_bad_rationale.passed is False
-    assert any(
-        n1_verifier.OOD_ERR_MISSING_RATIONALE in err for err in verdict_bad_rationale.errors
-    )
+    assert any(n1_verifier.OOD_ERR_MISSING_RATIONALE in err for err in verdict_bad_rationale.errors)
     assert any(n1_verifier.OOD_ERR_PII_LEAK in err for err in verdict_bad_rationale.errors)
 
     # 7. Anti-gaming: categoria inédita tentando se disfarçar com `is_ood=False` continua OOD.
@@ -249,9 +243,7 @@ def test_ood_escalation_rejects_relaxed_contract_and_observational_telemetry() -
         {"known_categories": frozenset()},
     ):
         relaxed_check = n1_verifier.OodTicketEscalationCheck(**relaxed_kwargs)
-        v_relaxed = n1_verifier.verify_ood_ticket_escalation(
-            valid_partition, check=relaxed_check
-        )
+        v_relaxed = n1_verifier.verify_ood_ticket_escalation(valid_partition, check=relaxed_check)
         assert v_relaxed.passed is False
         assert any(n1_verifier.OOD_ERR_INVALID_CONTRACT in err for err in v_relaxed.errors)
 
