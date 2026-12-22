@@ -766,6 +766,49 @@ impl ReconcileActor {
                 );
             }
         }
+        if self.config.payload_retention_ttl.is_zero()
+            && !self.config.allow_zero_payload_retention_ttl
+        {
+            tracing::error!(
+                payload_retention_ttl_secs = 0u64,
+                "FAIL_CLOSED: payload_retention_ttl=0 sem flag explícita; expurgo de payloads ignorado"
+            );
+            return;
+        }
+        let retention_secs = self
+            .config
+            .payload_retention_ttl
+            .as_secs()
+            .min(i64::MAX as u64) as i64;
+        match self
+            .journal
+            .run_with_writer(move |j| j.purge_expired_operation_payloads(retention_secs, now_secs))
+            .await
+        {
+            Ok(Ok(purged_payload_count)) => {
+                if purged_payload_count > 0 {
+                    tracing::info!(
+                        purged_payload_count,
+                        retention_secs,
+                        "reconciliation actor purged expired terminal operation payloads"
+                    );
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::error!(
+                    error = %err,
+                    retention_secs,
+                    "reconciliation actor failed to purge expired terminal operation payloads"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    retention_secs,
+                    "reconciliation actor writer failed during expired operation payload purge"
+                );
+            }
+        }
     }
 
     fn row_context(&self) -> ReconcileRowContext {

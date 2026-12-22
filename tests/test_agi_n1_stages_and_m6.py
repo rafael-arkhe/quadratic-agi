@@ -2321,7 +2321,9 @@ def test_m6_retention_sweep_cli_enforces_registry_disposal(tmp_path: Path) -> No
     }
     assert "cli-expired-purge-03" not in by_id
     assert by_id["cli-expired-anon-02"]["retention_status"] == "anonymized"
-    assert detect_raw_pii_markers(json.dumps(by_id["cli-expired-anon-02"], ensure_ascii=False)) == {}
+    assert (
+        detect_raw_pii_markers(json.dumps(by_id["cli-expired-anon-02"], ensure_ascii=False)) == {}
+    )
     assert by_id["cli-expired-shred-04"]["retention_status"] == "crypto_shredded"
     assert "payload" not in by_id["cli-expired-shred-04"]
 
