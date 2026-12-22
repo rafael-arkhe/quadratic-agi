@@ -688,3 +688,230 @@ def test_operator_messages_are_ptbr_with_stable_error_codes(
     verdict = client.verify_skill_pin("0x" + "11" * 32, "0x" + "22" * 32)
     assert verdict.allowed is False
     assert verdict.reason_code == MCP_REASON_UNPINNED_SKILL
+
+
+def test_cli_status_xclock_returns_rejected_indeterminate_on_jailed_supervisor(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Valida que `status --xclock-contract` retorna `REJECTED_INDETERMINATE` para supervisor em jail."""
+    xclock_contract = "juno1xclocksupervisor"
+    anchor_contract = "juno1anchorcontract"
+    jailed_hash = "ab" * 32
+    healthy_hash = "cd" * 32
+
+    def _decode_lcd_call(url: str) -> tuple[str, dict[str, Any]]:
+        prefix = "/cosmwasm/wasm/v1/contract/"
+        contract_and_query = url.split(prefix, 1)[1]
+        contract_addr, encoded_query = contract_and_query.split("/smart/", 1)
+        decoded = json.loads(base64.b64decode(urllib.parse.unquote(encoded_query)).decode("utf-8"))
+        return contract_addr, decoded
+
+    # 1. Supervisor em jail -> emite payload pronto com `decision_code == REJECTED_INDETERMINATE`.
+    seen_queries: list[tuple[str, dict[str, Any]]] = []
+
+    def jailed_http_get(url: str, timeout_secs: float) -> dict[str, Any]:
+        _ = timeout_secs
+        contract_addr, decoded = _decode_lcd_call(url)
+        seen_queries.append((contract_addr, decoded))
+        if "evaluate_liveness_envelope" in decoded:
+            now_secs = decoded["evaluate_liveness_envelope"]["now_secs"]
+            assert isinstance(now_secs, int) and now_secs > 0
+            return {
+                "data": {
+                    "status": {
+                        "rejected_indeterminate": {
+                            "reason": "contract_jailed: contrato em estado de jail desde 1765000100s"
+                        }
+                    },
+                    "decision_code": "REJECTED_INDETERMINATE",
+                    "evaluated_at_secs": now_secs,
+                    "envelope": {"max_heartbeat_ttl_secs": 30, "max_ood_drift_secs": 15},
+                    "tick_count": 12,
+                    "last_block_height": 42000,
+                    "last_block_time": 1765000070,
+                    "last_hash": jailed_hash,
+                    "unjail_count": 0,
+                    "last_unjail_height": 0,
+                    "last_unjail_time": 0,
+                    "jailed_since": 1765000100,
+                    "unjail_recovery_pending": False,
+                    "last_ood_drift_secs": 40,
+                    "partition_guard": {
+                        "max_block_gap": 100,
+                        "max_time_gap_secs": 600,
+                        "hold_active": False,
+                        "last_settled_hash": jailed_hash,
+                    },
+                }
+            }
+        if "jail_recovery_capability" in decoded:
+            return {
+                "data": {
+                    "sudo_unjail_supported": True,
+                    "contract_name": "crates.io:xclock-heartbeat-supervisor",
+                    "contract_version": "0.1.0",
+                    "admin": "juno1admin",
+                    "max_endblocker_gas": 100000,
+                    "unjail_count": 0,
+                    "last_unjail_height": 0,
+                    "last_unjail_time": 0,
+                }
+            }
+        raise AssertionError(f"Consulta inesperada: {decoded}")
+
+    rc_jailed = run_cli(
+        ["status", "--json", "--xclock-contract", xclock_contract],
+        http_get=jailed_http_get,
+    )
+    captured_jailed = capsys.readouterr()
+    assert rc_jailed == EXIT_CODE_OK == 0
+    payload_jailed = json.loads(captured_jailed.out)
+    assert payload_jailed["ok"] is True
+    assert payload_jailed["command"] == "status"
+    result_jailed = payload_jailed["result"]
+    assert result_jailed["xclock_contract"] == xclock_contract
+    assert result_jailed["juno_height"] == 42000
+    assert result_jailed["juno_timestamp"] == 1765000070
+    assert result_jailed["proof_hash"] == f"0x{jailed_hash}"
+    assert result_jailed["decision_code"] == "REJECTED_INDETERMINATE"
+    assert result_jailed["xclock"]["liveness_envelope"]["jailed_since"] == 1765000100
+    assert result_jailed["xclock"]["jail_recovery_capability"]["sudo_unjail_supported"] is True
+    assert result_jailed["xclock"]["heartbeat_payload"] == {
+        "juno_height": 42000,
+        "juno_timestamp": 1765000070,
+        "proof_hash": f"0x{jailed_hash}",
+        "decision_code": "REJECTED_INDETERMINATE",
+    }
+    assert [addr for addr, _ in seen_queries] == [xclock_contract, xclock_contract]
+    assert "evaluate_liveness_envelope" in seen_queries[0][1]
+    assert "jail_recovery_capability" in seen_queries[1][1]
+    assert "INFO arkhe.juno_relayer:" in captured_jailed.err
+    assert "INFO arkhe.juno_relayer:" not in captured_jailed.out
+
+    # 2. Fail-closed: mesmo se resposta reportar `HEALTHY` com `jailed_since` preenchido, força `REJECTED_INDETERMINATE`.
+    def spoofed_healthy_while_jailed_http_get(url: str, timeout_secs: float) -> dict[str, Any]:
+        _ = timeout_secs
+        _, decoded = _decode_lcd_call(url)
+        if "evaluate_liveness_envelope" in decoded:
+            return {
+                "data": {
+                    "status": "healthy",
+                    "decision_code": "HEALTHY",
+                    "evaluated_at_secs": decoded["evaluate_liveness_envelope"]["now_secs"],
+                    "tick_count": 12,
+                    "last_block_height": 42000,
+                    "last_block_time": 1765000070,
+                    "last_hash": jailed_hash,
+                    "jailed_since": 1765000100,
+                    "unjail_recovery_pending": False,
+                }
+            }
+        if "jail_recovery_capability" in decoded:
+            return {
+                "data": {
+                    "sudo_unjail_supported": True,
+                    "contract_name": "crates.io:xclock-heartbeat-supervisor",
+                    "contract_version": "0.1.0",
+                    "admin": "juno1admin",
+                    "max_endblocker_gas": 100000,
+                }
+            }
+        raise AssertionError(f"Consulta inesperada: {decoded}")
+
+    rc_spoofed = run_cli(
+        ["status", "--json", "--xclock-contract", xclock_contract],
+        http_get=spoofed_healthy_while_jailed_http_get,
+    )
+    payload_spoofed = json.loads(capsys.readouterr().out)
+    assert rc_spoofed == EXIT_CODE_OK
+    assert payload_spoofed["result"]["decision_code"] == "REJECTED_INDETERMINATE"
+
+    # 3. Fail-closed: `sudo_unjail_supported=False` também força `REJECTED_INDETERMINATE`.
+    def unsupported_unjail_http_get(url: str, timeout_secs: float) -> dict[str, Any]:
+        _ = timeout_secs
+        _, decoded = _decode_lcd_call(url)
+        if "evaluate_liveness_envelope" in decoded:
+            return {
+                "data": {
+                    "status": "healthy",
+                    "decision_code": "HEALTHY",
+                    "evaluated_at_secs": decoded["evaluate_liveness_envelope"]["now_secs"],
+                    "tick_count": 13,
+                    "last_block_height": 42001,
+                    "last_block_time": 1765000106,
+                    "last_hash": healthy_hash,
+                    "jailed_since": None,
+                    "unjail_recovery_pending": False,
+                }
+            }
+        if "jail_recovery_capability" in decoded:
+            return {
+                "data": {
+                    "sudo_unjail_supported": False,
+                    "contract_name": "crates.io:xclock-heartbeat-supervisor",
+                    "contract_version": "0.1.0",
+                    "admin": "juno1admin",
+                    "max_endblocker_gas": 100000,
+                }
+            }
+        raise AssertionError(f"Consulta inesperada: {decoded}")
+
+    rc_no_unjail = run_cli(
+        ["status", "--json", "--xclock-contract", xclock_contract],
+        http_get=unsupported_unjail_http_get,
+    )
+    payload_no_unjail = json.loads(capsys.readouterr().out)
+    assert rc_no_unjail == EXIT_CODE_OK
+    assert payload_no_unjail["result"]["decision_code"] == "REJECTED_INDETERMINATE"
+
+    # 4. Supervisor saudável combinado com `--contract` retorna `HEALTHY` e `anchor_state`.
+    def healthy_combined_http_get(url: str, timeout_secs: float) -> dict[str, Any]:
+        _ = timeout_secs
+        contract_addr, decoded = _decode_lcd_call(url)
+        if contract_addr == anchor_contract and "get_anchor_state" in decoded:
+            return {"data": {"sequence": 9, "mmr_root": "0x" + "ef" * 32}}
+        if contract_addr == xclock_contract and "evaluate_liveness_envelope" in decoded:
+            return {
+                "data": {
+                    "status": "healthy",
+                    "decision_code": "HEALTHY",
+                    "evaluated_at_secs": decoded["evaluate_liveness_envelope"]["now_secs"],
+                    "tick_count": 13,
+                    "last_block_height": 42001,
+                    "last_block_time": 1765000106,
+                    "last_hash": healthy_hash,
+                    "jailed_since": None,
+                    "unjail_recovery_pending": False,
+                }
+            }
+        if contract_addr == xclock_contract and "jail_recovery_capability" in decoded:
+            return {
+                "data": {
+                    "sudo_unjail_supported": True,
+                    "contract_name": "crates.io:xclock-heartbeat-supervisor",
+                    "contract_version": "0.1.0",
+                    "admin": "juno1admin",
+                    "max_endblocker_gas": 100000,
+                }
+            }
+        raise AssertionError(f"Consulta inesperada ({contract_addr}): {decoded}")
+
+    rc_healthy = run_cli(
+        [
+            "status",
+            "--json",
+            "--contract",
+            anchor_contract,
+            "--xclock-contract",
+            xclock_contract,
+        ],
+        http_get=healthy_combined_http_get,
+    )
+    payload_healthy = json.loads(capsys.readouterr().out)
+    assert rc_healthy == EXIT_CODE_OK
+    assert payload_healthy["ok"] is True
+    assert payload_healthy["result"]["anchor_state"]["sequence"] == 9
+    assert payload_healthy["result"]["juno_height"] == 42001
+    assert payload_healthy["result"]["juno_timestamp"] == 1765000106
+    assert payload_healthy["result"]["proof_hash"] == f"0x{healthy_hash}"
+    assert payload_healthy["result"]["decision_code"] == "HEALTHY"
