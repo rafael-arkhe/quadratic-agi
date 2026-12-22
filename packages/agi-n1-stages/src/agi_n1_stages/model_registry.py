@@ -59,6 +59,18 @@ REGULATORY_DECISION_SAFETY_VETO = "SAFETY_VETO"
 REGULATORY_DECISION_STALE_RULE_VERSION = "REJECTED_STALE_RULE_VERSION"
 REGULATORY_DECISION_INDETERMINATE = "REJECTED_INDETERMINATE"
 
+AIBOM_SCHEMA_VERSION = "arkhe.aibom.v1"
+AIBOM_BOM_FORMAT = "CycloneDX"
+AIBOM_SPEC_VERSION = "1.5"
+AIBOM_OFFLINE_VERIFIER_PATH = "H5 -> V2"
+ALLOWED_AI_ARTIFACT_KINDS: frozenset[str] = frozenset({"model", "tokenizer", "dataset", "engine"})
+RING0_MTACE_TARGETS: tuple[str, str] = ("H4", "FS")
+RING0_FS_STATES: frozenset[str] = frozenset({"in-flight", "consumed"})
+RING0_FS_ESCALATION_CHAIN: tuple[str, ...] = ("FS", "R6", "H5", "L5", "V1")
+GOV2_TARGETS: tuple[str, str] = ("TW4", "TW5")
+RING6_CANONICAL_ESCALATION_PATH = "L4 -> RING 6 (R1-R9)"
+RING6_REQUIRED_STAGES: tuple[str, ...] = ("R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9")
+
 
 class RegulatoryRuleShiftRejectedError(ValueError):
     """Rejeição fail-closed de publicação ou validação de versão de regra regulatória em tempo real."""
@@ -330,6 +342,96 @@ class RefutationClearanceRejectedError(PretrainingPromotionRejectedError):
         reasons: tuple[str, ...] = (),
     ) -> None:
         super().__init__(message, reason=reason, reasons=reasons)
+
+
+class AibomVerificationError(PretrainingPromotionRejectedError):
+    """Rejeição fail-closed de promoção sem `AibomDocument` (`A1/GOV3/GOV4`) verificado offline (`H5 -> V2`)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "aibom_verification_failed",
+        reasons: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message, reason=reason, reasons=reasons)
+
+
+@dataclass(frozen=True)
+class AiArtifactPin:
+    """Contrato imutável de pinagem de artefato de IA (`A1/A2/GOV1/GOV3`, Ring 0–6 v7)."""
+
+    model_id: str
+    hf_commit_sha: str
+    weights_sha256: str
+    policy_epoch: int
+    safety_plane_epoch: int
+    signature_ref: str
+    artifact_kind: str = "model"
+    artifact_uri: str | None = None
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida em modo fail-closed e serializa o pin de artefato de IA."""
+        raise NotImplementedError("Implementado na etapa de verificação offline A1/GOV3/GOV4.")
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AiArtifactPin:
+        """Desserializa e valida um `AiArtifactPin` a partir de mapeamento JSON."""
+        raise NotImplementedError("Implementado na etapa de verificação offline A1/GOV3/GOV4.")
+
+
+@dataclass(frozen=True)
+class AibomDocument:
+    """Contrato imutável de documento AIBOM (`A1/GOV3/GOV4`) verificável offline por `H5 -> V2`."""
+
+    artifacts: tuple[AiArtifactPin, ...]
+    v0_formal_anchor_digest: str
+    signature_ref: str
+    ring0_fs_state: str = "consumed"
+    ring0_mtace_targets: tuple[str, ...] = RING0_MTACE_TARGETS
+    ring0_fs_escalation_chain: tuple[str, ...] = RING0_FS_ESCALATION_CHAIN
+    gov2_targets: tuple[str, ...] = GOV2_TARGETS
+    canonical_escalation_path: str = RING6_CANONICAL_ESCALATION_PATH
+    ring6_stages: tuple[str, ...] = RING6_REQUIRED_STAGES
+    offline_verifier_path: str = AIBOM_OFFLINE_VERIFIER_PATH
+    bom_format: str = AIBOM_BOM_FORMAT
+    spec_version: str = AIBOM_SPEC_VERSION
+    schema_version: str = AIBOM_SCHEMA_VERSION
+    aibom_digest: str | None = None
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida estruturalmente em modo fail-closed e serializa o `AibomDocument`."""
+        raise NotImplementedError("Implementado na etapa de verificação offline A1/GOV3/GOV4.")
+
+    def compute_aibom_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico determinístico do `AibomDocument`."""
+        raise NotImplementedError("Implementado na etapa de verificação offline A1/GOV3/GOV4.")
+
+    def verify_offline(
+        self,
+        *,
+        expected_model_id: str | None = None,
+        expected_weights_sha256: str | None = None,
+        require_consumed_fs_state: bool = True,
+    ) -> str:
+        """Verifica o AIBOM offline (`H5 -> V2`) sem rede e retorna o digest canônico."""
+        raise NotImplementedError("Implementado na etapa de verificação offline A1/GOV3/GOV4.")
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AibomDocument:
+        """Desserializa e valida um `AibomDocument` a partir de mapeamento JSON."""
+        raise NotImplementedError("Implementado na etapa de verificação offline A1/GOV3/GOV4.")
+
+
+def verify_aibom_document(
+    aibom_document: AibomDocument | Mapping[str, Any] | None,
+    *,
+    expected_model_id: str | None = None,
+    expected_weights_sha256: str | None = None,
+    require_consumed_fs_state: bool = True,
+) -> tuple[AibomDocument, str]:
+    """Contrato de verificação offline (`H5 -> V2`) do `AibomDocument` (`A1/GOV3/GOV4`)."""
+    raise NotImplementedError("Implementado na etapa de verificação offline A1/GOV3/GOV4.")
 
 
 @dataclass(frozen=True)
@@ -618,6 +720,7 @@ class ModelVersionRecord:
     pinned: bool = False
     weights_sha256: str | None = None
     refutation_prereg_digest: str | None = None
+    aibom_digest: str | None = None
 
 
 class ModelVersionRegistryClient:
@@ -776,6 +879,8 @@ class ModelVersionRegistryClient:
         promotion_bundle: PretrainingPromotionBundle | Mapping[str, Any] | None = None,
         refutation_clearance: RefutationClearance | Mapping[str, Any] | None = None,
         weights_sha256: str | None = None,
+        aibom_document: AibomDocument | Mapping[str, Any] | None = None,
+        require_aibom: bool = True,
     ) -> ModelVersionRecord:
         if is_mutable_alias(model_version):
             raise ValueError(f"Alias mutável proibido em promote(): {model_version!r}")
