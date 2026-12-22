@@ -5962,4 +5962,423 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[tokio::test]
+    async fn test_purge_expired_payloads_preserves_awaiting_review_promotion_and_inflight_reconciliation(
+    ) {
+        struct PurgeDiffVerifier {
+            verifier_key: SigningKey,
+        }
+
+        #[async_trait]
+        impl DiffVerifier for PurgeDiffVerifier {
+            async fn verify_diff(
+                &self,
+                req: &VerificationRequest,
+            ) -> Result<arkhe_jules_core::VerificationBundle, arkhe_jules_verifier::VerifierError>
+            {
+                let mut bundle = arkhe_jules_core::VerificationBundle {
+                    operation_id: req.operation_id,
+                    session_id: req.session_id.clone(),
+                    workload_id: ContentHash::hash(b"daemon-verifier-workload-v1"),
+                    diff_digest: ContentHash::hash(req.diff.as_bytes()),
+                    modified_paths: vec!["README.md".into()],
+                    disallowed_paths: vec![],
+                    executed_tests: vec![arkhe_jules_core::ExecutedTestSummary {
+                        command: "cargo test".into(),
+                        exit_code: 0,
+                        stdout_digest: ContentHash::hash(b"stdout"),
+                        stderr_digest: ContentHash::hash(b"stderr"),
+                    }],
+                    passed: true,
+                    verified_at: Timestamp::now(),
+                    signer_key_id: "verifier-purge-1".into(),
+                    signature: vec![],
+                };
+                let payload = bundle.signing_payload().unwrap();
+                bundle.signature = self
+                    .verifier_key
+                    .sign(payload.as_bytes())
+                    .to_bytes()
+                    .to_vec();
+                Ok(bundle)
+            }
+        }
+
+        struct PurgeRegressionExecutor {
+            poll_calls: AtomicUsize,
+            verifier_key: SigningKey,
+        }
+
+        #[async_trait]
+        impl SessionExecutor for PurgeRegressionExecutor {
+            async fn create_session(
+                &self,
+                _permit: &DispatchPermit,
+                _prompt: &str,
+                _repo: &str,
+                _branch: &str,
+            ) -> Result<CreatedSession, SessionExecutionError> {
+                Ok(CreatedSession {
+                    session_name: "sessions/awaiting-review-ttl".into(),
+                    session_url: Some("https://jules.test/sessions/awaiting-review-ttl".into()),
+                })
+            }
+
+            async fn wait_for_completion(
+                &self,
+                session_name: &str,
+            ) -> Result<ExecutedSession, SessionExecutionError> {
+                let diff = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new\n";
+                let mut quote = SessionAttestationQuote {
+                    session_name: session_name.to_string(),
+                    provider: "gcp-confidential-vm".into(),
+                    workload_id: ContentHash::hash(b"daemon-session-workload-v1"),
+                    quote_digest: ContentHash::hash(format!("tee-quote:{session_name}").as_bytes()),
+                    diff_digest: ContentHash::hash(diff.as_bytes()),
+                    issued_at: Timestamp::now(),
+                    signer_key_id: "verifier-purge-1".into(),
+                    signature_hex: String::new(),
+                };
+                let quote_payload = quote.signing_payload().unwrap();
+                quote.signature_hex =
+                    hex::encode(self.verifier_key.sign(quote_payload.as_bytes()).to_bytes());
+                Ok(ExecutedSession {
+                    session_name: session_name.to_string(),
+                    plan: serde_json::json!({"steps": ["update README"]}),
+                    diff: diff.into(),
+                    diff_source: "test".into(),
+                    tests: vec![JulesTestResult {
+                        command: "cargo test".into(),
+                        stdout: "test result: ok".into(),
+                        stderr: String::new(),
+                        exit_code: 0,
+                    }],
+                    vm_attestation: Some(quote.canonical_json().unwrap()),
+                    completed_at: Timestamp::now(),
+                })
+            }
+
+            async fn poll_session(
+                &self,
+                session_name: &str,
+            ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+                self.poll_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(RemoteSessionStatus::Running {
+                    state: format!("RUNNING:{session_name}"),
+                })
+            }
+        }
+
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let tmp_dir = std::env::temp_dir().join(format!("arkhe-daemon-purge-ttl-{unique}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("journal.db");
+        let lease_path = tmp_dir.join("safety_lease.json");
+
+        let root_key = SigningKey::from_bytes(&[0x31u8; 32]);
+        let worker_key = SigningKey::from_bytes(&[0x32u8; 32]);
+        let safety_key = SigningKey::from_bytes(&[0x33u8; 32]);
+        let approver_key = SigningKey::from_bytes(&[0x34u8; 32]);
+        let lease_key = SigningKey::from_bytes(&[0x35u8; 32]);
+        let verifier_key = SigningKey::from_bytes(&[0x36u8; 32]);
+
+        let now = Timestamp::now().0 as u64;
+        let mut lease = SafetyEpochLease {
+            version: SAFETY_EPOCH_LEASE_VERSION,
+            epoch_id: 1,
+            juno_block_height: 200,
+            juno_block_time_secs: now,
+            juno_block_hash: "juno_purge_ttl_test".into(),
+            evm_proof_hash: hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+                200,
+                now,
+                "juno_purge_ttl_test",
+            )),
+            global_estop: false,
+            safety_veto_active: false,
+            local_estop_revoked: false,
+            revocation_reason: None,
+            issued_at_unix_secs: now,
+            ttl_secs: 120,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            threshold: 1,
+            signatures: Vec::new(),
+        };
+        lease.sign_with("lease-purge-1", &lease_key);
+        let bus = SharedMemoryLeaseBus::new(&lease_path);
+        bus.write_lease(&lease).unwrap();
+        let verifier = Arc::new(
+            SafetyEpochLeaseVerifier::with_single_key("lease-purge-1", lease_key.verifying_key())
+                .with_bus(bus),
+        );
+
+        let classifier = PinnedSemanticClassifier::load_default().unwrap();
+        let sidecar = SafetyPlaneSidecar::new(
+            "sp-purge-test",
+            safety_key.clone(),
+            classifier,
+            60,
+            verifier,
+        );
+        let expected_workload_id = sidecar.workload_id();
+
+        let manifest = TrustRootManifest::sign_with_workload_id(
+            1,
+            Timestamp::now(),
+            vec![
+                TrustRootKeyEntry {
+                    key_id: JULES_MODULE_ID.into(),
+                    role: SignerRole::Worker,
+                    verifying_key_hex: hex::encode(worker_key.verifying_key().as_bytes()),
+                    kms_key_version: Some("test-worker-v1".into()),
+                },
+                TrustRootKeyEntry {
+                    key_id: "sp-purge-test".into(),
+                    role: SignerRole::SafetyPlane,
+                    verifying_key_hex: hex::encode(safety_key.verifying_key().as_bytes()),
+                    kms_key_version: None,
+                },
+                TrustRootKeyEntry {
+                    key_id: "approver-purge-1".into(),
+                    role: SignerRole::Approver,
+                    verifying_key_hex: hex::encode(approver_key.verifying_key().as_bytes()),
+                    kms_key_version: None,
+                },
+                TrustRootKeyEntry {
+                    key_id: "verifier-purge-1".into(),
+                    role: SignerRole::Verifier,
+                    verifying_key_hex: hex::encode(verifier_key.verifying_key().as_bytes()),
+                    kms_key_version: None,
+                },
+            ],
+            default_model_weights_hash(),
+            expected_workload_id,
+            &root_key,
+        )
+        .unwrap();
+
+        let policy_digest = ContentHash::hash(b"policy-purge-ttl-test");
+        let journal = Arc::new(AsyncSqliteJournal::open(&db_path).unwrap());
+        let executor = Arc::new(PurgeRegressionExecutor {
+            poll_calls: AtomicUsize::new(0),
+            verifier_key: verifier_key.clone(),
+        });
+        let service = DaemonService::try_new(
+            &manifest,
+            &root_key.verifying_key(),
+            policy_digest,
+            journal.clone(),
+            Arc::new(TestWorkerSigner { key: worker_key }),
+            executor.clone(),
+            Some(Arc::new(InProcessSidecarPlane { sidecar })),
+        )
+        .await
+        .expect("initialize DaemonService")
+        .with_diff_verifier(Arc::new(PurgeDiffVerifier { verifier_key }))
+        .with_review_policy(ReviewPolicy::default());
+
+        // 1. Create an AwaitingReview operation through handle_run_session.
+        let repo = "owner/repo";
+        let branch = "main";
+        let prompt = "Update README documentation";
+        let idem_key = "purge-awaiting-review-1";
+        let pre_dispatch_approval = {
+            let envelope = wrap_untrusted_prompt(prompt);
+            let parameters = canonical_framed_session_parameters(
+                repo,
+                branch,
+                &envelope.framed_prompt,
+                &envelope.envelope_hash,
+            );
+            let request_identity = derive_request_identity(Some(idem_key), &parameters);
+            let intent = WorkIntent {
+                requested_by: Did("did:arkhe:user".into()),
+                intent_type: WorkIntentType::RunJulesSession,
+                target: ContentHash::hash(repo.as_bytes()),
+                parameters,
+                context: vec![],
+                request_identity: RequestIdentity(request_identity),
+                created_at: Timestamp::from_secs(1_700_000_000),
+            };
+            let op_id = intent.operation_id();
+            let approval_hash =
+                approval_evidence_hash(&op_id, &intent.parameters_digest(), &policy_digest);
+            let payload = arkhe_jules_kernel::approval_signing_payload(&approval_hash, &op_id);
+            let sig = approver_key.sign(payload.as_bytes());
+            arkhe_jules_core::ApprovalSubmission {
+                key_id: "approver-purge-1".into(),
+                signature_hex: hex::encode(sig.to_bytes()),
+            }
+        };
+        let run_resp = service
+            .handle_run_session(RunSessionRequest {
+                prompt: prompt.into(),
+                repo: repo.into(),
+                branch: branch.into(),
+                approvals: vec![pre_dispatch_approval],
+                idempotency_key: Some(idem_key.into()),
+            })
+            .await;
+        let awaiting_result = match run_resp {
+            DaemonResponse::Ok(res) => *res,
+            other => panic!("expected Ok (AwaitingReview) from handle_run_session, got {other:?}"),
+        };
+        let awaiting_op_id = awaiting_result
+            .operation_id
+            .expect("awaiting review result must carry operation_id");
+        assert_eq!(
+            journal.get_status(&awaiting_op_id).await.unwrap(),
+            Some(Status::AwaitingReview)
+        );
+
+        // 2. Seed an InFlight operation with a valid StoredDaemonRequest payload.
+        let inflight_req = StoredDaemonRequest {
+            repo: repo.into(),
+            branch: branch.into(),
+            prompt: "Keep monitoring active session".into(),
+            parameters_bytes: b"{\"branch\":\"main\",\"prompt\":\"Keep monitoring active session\",\"repo\":\"owner/repo\"}"
+                .to_vec(),
+            request_identity: ContentHash::hash(b"purge-inflight-1"),
+            policy_digest,
+            created_at_secs: Timestamp::now().0,
+            approvals: vec![],
+        };
+        let inflight_intent = inflight_req.to_intent();
+        let inflight_op_id = inflight_intent.operation_id();
+        let inflight_params = inflight_intent.parameters_digest();
+        let inflight_payload = serde_json::to_vec(&inflight_req).unwrap();
+        let inflight_lease = LeaseToken::generate();
+        let inflight_clearance = ContentHash::hash(b"clearance-inflight-ttl");
+        journal
+            .admit_operation_with_payload(
+                inflight_op_id,
+                inflight_params,
+                inflight_payload,
+                Timestamp::now().0 + 300,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        journal
+            .acquire_lease(
+                inflight_op_id,
+                inflight_params,
+                &inflight_lease,
+                policy_digest,
+                inflight_clearance,
+                ContentHash::hash(b"evidence-inflight-ttl"),
+                Timestamp::now().0 + 300,
+            )
+            .await
+            .unwrap();
+        let inflight_promo = arkhe_jules_journal::SessionPromotionProof::for_test(
+            inflight_op_id,
+            inflight_lease,
+            policy_digest,
+            inflight_clearance,
+        );
+        journal
+            .record_session(
+                inflight_op_id,
+                &inflight_promo,
+                "sessions/inflight-ttl",
+                Some("https://jules.test/sessions/inflight-ttl"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            journal.get_status(&inflight_op_id).await.unwrap(),
+            Some(Status::InFlight)
+        );
+
+        // 3. Purge expired payloads with retention_secs = 0 at a future timestamp so both
+        //    AwaitingReview and InFlight rows satisfy updated_at <= cutoff.
+        let now_after = Timestamp::now().0 + 60;
+        let redacted = journal
+            .run_with_writer(move |j| j.purge_expired_operation_payloads(0, now_after))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            redacted, 0,
+            "non-terminal AwaitingReview and InFlight payloads must not be redacted"
+        );
+
+        // 4. Promote the AwaitingReview operation; fails with journal_corrupt if payload was redacted.
+        let promo_hash = promotion_approval_hash(
+            &awaiting_op_id,
+            &awaiting_result.wer.record_hash,
+            &policy_digest,
+        );
+        let promo_sig = approver_key.sign(
+            arkhe_jules_kernel::approval_signing_payload(&promo_hash, &awaiting_op_id).as_bytes(),
+        );
+        let promote_resp = service
+            .handle_promote(PromoteRequest {
+                operation_id: awaiting_op_id.to_hex(),
+                approvals: vec![arkhe_jules_core::ApprovalSubmission {
+                    key_id: "approver-purge-1".into(),
+                    signature_hex: hex::encode(promo_sig.to_bytes()),
+                }],
+            })
+            .await;
+        match promote_resp {
+            DaemonResponse::Ok(promoted) => {
+                assert_eq!(promoted.operation_id, Some(awaiting_op_id));
+            }
+            other => panic!("expected handle_promote Ok after TTL purge, got {other:?}"),
+        }
+        assert_eq!(
+            journal.get_status(&awaiting_op_id).await.unwrap(),
+            Some(Status::Completed)
+        );
+
+        // 5. Reconcile the InFlight operation; reconcile_row fails with corrupt persisted
+        //    request_payload if payload was redacted.
+        let reconcile_resp = service.handle_reconcile().await;
+        match reconcile_resp {
+            DaemonResponse::Reconciled { outcomes } => {
+                let inflight_hex = inflight_op_id.to_hex();
+                let outcome = outcomes
+                    .iter()
+                    .find(|o| match o {
+                        ReconcileOutcome::StillRunning { operation_id, .. }
+                        | ReconcileOutcome::Completed { operation_id, .. }
+                        | ReconcileOutcome::AwaitingReview { operation_id, .. }
+                        | ReconcileOutcome::Failed { operation_id, .. }
+                        | ReconcileOutcome::RequiresOperatorResolution { operation_id, .. } => {
+                            *operation_id == inflight_hex
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("missing reconcile outcome for {inflight_hex} in {outcomes:?}")
+                    });
+                assert!(
+                    matches!(
+                        outcome,
+                        ReconcileOutcome::StillRunning { session_name, .. }
+                            if session_name == "sessions/inflight-ttl"
+                    ),
+                    "expected StillRunning from reconcile_row after TTL purge, got {outcome:?}"
+                );
+            }
+            other => panic!("expected Reconciled from handle_reconcile, got {other:?}"),
+        }
+        assert_eq!(
+            executor.poll_calls.load(Ordering::SeqCst),
+            1,
+            "reconcile_row must decode request_payload and poll the remote session"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
