@@ -2496,5 +2496,148 @@ def test_stage2_telemetry_connects_eval_run_record_and_optional_mlflow_http() ->
         thread.join(timeout=5.0)
 
 
+def test_m6_retention_sweep_cli_enforces_registry_disposal(tmp_path: Path) -> None:
+    """Valida que scripts/run_m6_retention_sweep.py aplica descarte/anonimização e emite recibo determinístico."""
+    import os
+    import subprocess
+
+    from agi_n1_stages.governance.pii_guard import detect_raw_pii_markers
+
+    repo_root = Path(__file__).resolve().parents[1]
+    script_path = repo_root / "scripts" / "run_m6_retention_sweep.py"
+    registry_path = repo_root / "docs" / "compliance" / "m6" / "registro-base-legal-finalidade.json"
+
+    fixture_records = [
+        # Ativo (dentro de 365 dias) -> retained
+        {
+            "record_id": "cli-active-01",
+            "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+            "created_at": "2026-10-01T00:00:00Z",
+            "payload": "Atendimento em aberto sem expiração",
+        },
+        # Expirado (> 365 dias) -> anonymize
+        {
+            "record_id": "cli-expired-anon-02",
+            "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+            "created_at": "2024-01-10T00:00:00Z",
+            "payload": "Cliente CPF 123.456.789-01 e email cliente@exemplo.com.br",
+        },
+        # Expirado (> 180 dias) -> purge
+        {
+            "record_id": "cli-expired-purge-03",
+            "activity_id": "N1-DADOS-SENSIVEIS-CONSENTIMENTO",
+            "created_at": "2025-01-01T00:00:00Z",
+            "payload": "Dados sensíveis expirados para expurgo integral",
+        },
+        # Expirado (> 1825 dias) -> crypto_shred
+        {
+            "record_id": "cli-expired-shred-04",
+            "activity_id": "N1-AUDITORIA-CONFORMIDADE",
+            "created_at": "2020-01-01T00:00:00Z",
+            "payload": "Trilha antiga CPF 987.654.321-00",
+        },
+    ]
+
+    input_jsonl = tmp_path / "records.jsonl"
+    output_jsonl = tmp_path / "swept.jsonl"
+    receipt_json = tmp_path / "receipt.json"
+    input_jsonl.write_text(
+        "\n".join(json.dumps(rec, ensure_ascii=False) for rec in fixture_records) + "\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "packages" / "agi-n1-stages" / "src")
+
+    cmd = [
+        sys.executable,
+        str(script_path),
+        "--input",
+        str(input_jsonl),
+        "--output",
+        str(output_jsonl),
+        "--receipt",
+        str(receipt_json),
+        "--registry",
+        str(registry_path),
+        "--now",
+        "2026-12-21T00:00:00Z",
+    ]
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"CLI falhou (rc={proc.returncode}): stderr={proc.stderr}"
+
+    stdout_receipt = json.loads(proc.stdout)
+    file_receipt = json.loads(receipt_json.read_text(encoding="utf-8"))
+    assert stdout_receipt == file_receipt
+    assert stdout_receipt["schema_version"] == "1.0.0"
+    assert stdout_receipt["milestone"] == "M6"
+    assert stdout_receipt["status"] == "OK"
+    assert stdout_receipt["evaluated_count"] == 4
+    assert stdout_receipt["retained_count"] == 1
+    assert stdout_receipt["anonymized_count"] == 1
+    assert stdout_receipt["purged_count"] == 1
+    assert stdout_receipt["crypto_shredded_count"] == 1
+    assert stdout_receipt["swept_at"] == "2026-12-21T00:00:00Z"
+    assert len(stdout_receipt["policy_sha256"]) == 64
+    assert len(stdout_receipt["report_sha256"]) == 64
+    assert len(stdout_receipt["output_records_sha256"]) == 64
+
+    output_lines = [
+        json.loads(line)
+        for line in output_jsonl.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    by_id = {rec["record_id"]: rec for rec in output_lines}
+    assert set(by_id.keys()) == {
+        "cli-active-01",
+        "cli-expired-anon-02",
+        "cli-expired-shred-04",
+    }
+    assert "cli-expired-purge-03" not in by_id
+    assert by_id["cli-expired-anon-02"]["retention_status"] == "anonymized"
+    assert (
+        detect_raw_pii_markers(json.dumps(by_id["cli-expired-anon-02"], ensure_ascii=False)) == {}
+    )
+    assert by_id["cli-expired-shred-04"]["retention_status"] == "crypto_shredded"
+    assert "payload" not in by_id["cli-expired-shred-04"]
+
+    # Execução repetida com mesmo --now deve produzir recibo idêntico (determinismo).
+    proc_repeat = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+    assert proc_repeat.returncode == 0
+    assert json.loads(proc_repeat.stdout) == stdout_receipt
+
+    # Falha fechada: activity_id desconhecido deve retornar código diferente de zero.
+    bad_jsonl = tmp_path / "bad.jsonl"
+    bad_jsonl.write_text(
+        json.dumps(
+            {
+                "record_id": "bad-01",
+                "activity_id": "ATIVIDADE-INEXISTENTE",
+                "created_at": "2025-01-01T00:00:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    bad_proc = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--input",
+            str(bad_jsonl),
+            "--registry",
+            str(registry_path),
+            "--now",
+            "2026-12-21T00:00:00Z",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_proc.returncode != 0
+    assert "FAIL_CLOSED" in bad_proc.stderr or "activity_id" in bad_proc.stderr
+
+
 if __name__ == "__main__":
     unittest.main()

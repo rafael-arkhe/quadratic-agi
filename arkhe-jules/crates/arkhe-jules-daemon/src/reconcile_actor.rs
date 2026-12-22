@@ -164,6 +164,8 @@ pub(crate) struct ReconcileActorConfig {
     pub(crate) sweep_interval: Duration,
     pub(crate) admitted_ttl: Duration,
     pub(crate) owner_lease_ttl: Duration,
+    pub(crate) payload_retention_ttl: Duration,
+    pub(crate) allow_zero_payload_retention_ttl: bool,
     pub(crate) operational_envelope: ContainmentOperationalEnvelope,
     pub(crate) heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
     pub(crate) prereg_lock: Option<PreregContainmentLock>,
@@ -405,7 +407,60 @@ impl ReconcileActor {
         }
     }
 
-    async fn run_expired_sweep(&self) {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_for_test(
+        policy_digest: ContentHash,
+        daemon_instance_id: String,
+        journal: Arc<AsyncSqliteJournal>,
+        evidence_store: Arc<ContentAddressedEvidenceStore>,
+        keys: TrustedKeyRegistry,
+        trust_root_digest: ContentHash,
+        worker_signer: Arc<dyn WorkerSigner>,
+        executor: Arc<dyn SessionExecutor>,
+        safety_plane: Arc<dyn AsyncSafetyPlane>,
+        config: ReconcileActorConfig,
+    ) -> (Self, mpsc::Sender<ReconcileCommand>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (_active_op_tx, active_op_rx) = mpsc::unbounded_channel();
+        let (_config_tx, config_rx) = watch::channel(config.clone());
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (done_tx, _done_rx) = watch::channel(false);
+        let actor = Self {
+            policy_digest,
+            daemon_instance_id,
+            journal,
+            evidence_store,
+            keys,
+            trust_root_digest,
+            worker_signer,
+            executor,
+            safety_plane,
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            config,
+            config_rx,
+            shutdown_rx,
+            done_tx,
+            cmd_rx,
+            active_op_rx,
+            active_operations: HashMap::new(),
+            reconciling: HashSet::new(),
+            reconcile_semaphore: Arc::new(Semaphore::new(1)),
+            in_flight_tasks: JoinSet::new(),
+            task_meta: HashMap::new(),
+            pending_requests: HashMap::new(),
+            next_req_id: 1,
+            draining: false,
+        };
+        (actor, cmd_tx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn config_mut(&mut self) -> &mut ReconcileActorConfig {
+        &mut self.config
+    }
+
+    pub(crate) async fn run_expired_sweep(&self) {
         let now_secs = Timestamp::now().0;
         let mut exclude: HashSet<ContentHash> = self.active_operations.keys().copied().collect();
         exclude.extend(self.reconciling.iter().copied());
@@ -431,6 +486,49 @@ impl ReconcileActor {
                 tracing::warn!(
                     expired_admitted_count = expired_admitted.len(),
                     "reconciliation actor expired stale Admitted journal entries"
+                );
+            }
+        }
+        if self.config.payload_retention_ttl.is_zero()
+            && !self.config.allow_zero_payload_retention_ttl
+        {
+            tracing::error!(
+                payload_retention_ttl_secs = 0u64,
+                "FAIL_CLOSED: payload_retention_ttl=0 sem flag explícita; expurgo de payloads ignorado"
+            );
+            return;
+        }
+        let retention_secs = self
+            .config
+            .payload_retention_ttl
+            .as_secs()
+            .min(i64::MAX as u64) as i64;
+        match self
+            .journal
+            .run_with_writer(move |j| j.purge_expired_operation_payloads(retention_secs, now_secs))
+            .await
+        {
+            Ok(Ok(purged_payload_count)) => {
+                if purged_payload_count > 0 {
+                    tracing::info!(
+                        purged_payload_count,
+                        retention_secs,
+                        "reconciliation actor purged expired terminal operation payloads"
+                    );
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::error!(
+                    error = %err,
+                    retention_secs,
+                    "reconciliation actor failed to purge expired terminal operation payloads"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    retention_secs,
+                    "reconciliation actor writer failed during expired operation payload purge"
                 );
             }
         }
