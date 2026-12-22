@@ -16,7 +16,7 @@ import tempfile
 import time
 import urllib.parse
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -60,6 +60,10 @@ from agi_core.copilot.schemas import (
     decode_reason_label,
     normalize_address,
     normalize_bytes32,
+)
+from agi_core.langgraph_contract import (
+    ArkheGraphAdapter,
+    MultimodalAttachment,
 )
 from agi_core.receipt_kernel import (
     abi_encode_string,
@@ -650,7 +654,13 @@ class ActionGateCopilotClient:
         runtime_actor: str = "quadratic-agi-n1",
         effect_ledger: CopilotEffectLedgerPort | None = None,
         effect_ledger_path: str | Path | None = None,
+        graph_runner: ArkheGraphAdapter | None = None,
     ) -> None:
+        if graph_runner is not None and not isinstance(graph_runner, ArkheGraphAdapter):
+            raise TypeError(
+                "FAIL_CLOSED: graph_runner deve implementar o protocolo ArkheGraphAdapter."
+            )
+        self._graph_runner: ArkheGraphAdapter | None = graph_runner
         self.rpc_url = rpc_url
         self.gate_address = normalize_address(gate_address, "gate_address")
         self.private_key = private_key
@@ -724,6 +734,11 @@ class ActionGateCopilotClient:
     def effect_ledger(self) -> CopilotEffectLedgerPort:
         """Retorna o Effect Ledger persistido vinculado ao cliente do copiloto."""
         return self._effect_ledger
+
+    @property
+    def graph_runner(self) -> ArkheGraphAdapter | None:
+        """Retorna o executor de grafo (`ArkheGraphAdapter` / `LangGraphRunner`) acoplado ao copiloto."""
+        return self._graph_runner
 
     def reconcile_proposal_effect(
         self,
@@ -1088,6 +1103,10 @@ class ActionGateCopilotClient:
         compliance: ComplianceContext | None = None,
         use_compliance_endpoint: bool = True,
         idempotency_key: str | None = None,
+        thread_id: str | None = None,
+        step_input: str | None = None,
+        attachments: Sequence[MultimodalAttachment] = (),
+        resume_from_checkpoint: bool = False,
     ) -> ProposalOutcome:
         """Submete a proposta ao `AgiN1GateFacade` com Effect Ledger idempotente e fail-closed."""
         start = time.perf_counter()
