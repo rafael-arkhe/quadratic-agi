@@ -5,13 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from agi_n1_stages.runtime_client import HttpRuntimeClient
 
 MIN_ESCALATION_RATE_PCT = 15.0
 MAX_ESCALATION_RATE_PCT = 30.0
@@ -339,6 +341,48 @@ def build_stage2_eval_run_payload(
     }
 
 
+def _is_loopback_http_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    return parsed.scheme in {"http", "https"} and (parsed.hostname or "").lower() in {
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    }
+
+
+def _resolve_mlflow_runtime_client(
+    base_url: str,
+    *,
+    timeout_seconds: float = 10.0,
+    delegation_key: bytes | str | None = None,
+    actor: str = "quadratic-agi-n1-telemetry",
+) -> HttpRuntimeClient:
+    """Resolve `HttpRuntimeClient` canônico para telemetria MLflow com política fail-closed."""
+    from agi_n1_stages.runtime_client import HttpRuntimeClient, RuntimeClientError
+
+    effective_key: bytes | str
+    if delegation_key is not None:
+        effective_key = delegation_key
+    else:
+        env_key = os.environ.get("ARKHE_RUNTIME_DELEGATION_KEY", "").strip()
+        if env_key:
+            effective_key = env_key
+        elif _is_loopback_http_url(base_url):
+            effective_key = hashlib.sha256(
+                b"arkhe-runtime-telemetry-local-v1:" + base_url.encode("utf-8")
+            ).digest()
+        else:
+            raise RuntimeClientError(
+                "FAIL_CLOSED: ARKHE_RUNTIME_DELEGATION_KEY obrigatório para endpoint MLflow não-loopback."
+            )
+    return HttpRuntimeClient(
+        base_url=base_url,
+        delegation_key=effective_key,
+        actor=actor,
+        timeout_secs=timeout_seconds,
+    )
+
+
 def _mlflow_http_json(
     base_url: str,
     method: str,
@@ -347,28 +391,27 @@ def _mlflow_http_json(
     payload: Mapping[str, Any] | None = None,
     query: Mapping[str, str] | None = None,
     timeout_seconds: float = 10.0,
+    runtime_client: HttpRuntimeClient | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    url = f"{base_url}{path}"
-    if query:
-        url = f"{url}?{urllib.parse.urlencode(query)}"
-    body = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"Accept": "application/json"}
-    if body is not None:
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
-            raw = resp.read().decode("utf-8")
-            return int(resp.status), (json.loads(raw) if raw.strip() else {})
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
-        if exc.code == 404:
-            return 404, {"error_code": "RESOURCE_DOES_NOT_EXIST", "message": err_body}
-        raise RuntimeError(
-            f"MLflow HTTP retornou status {exc.code} em {method} {path}: {err_body}"
-        ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"Falha HTTP ao enviar telemetria para MLflow ({url}): {exc}") from exc
+    client = (
+        runtime_client
+        if runtime_client is not None
+        else _resolve_mlflow_runtime_client(base_url, timeout_seconds=timeout_seconds)
+    )
+    status, body = client.request_json_with_status(
+        method=method,
+        path=path,
+        payload=payload,
+        query=query,
+        timeout_secs=timeout_seconds,
+        allow_status_codes=frozenset({404}),
+    )
+    if status == 404:
+        return 404, {
+            "error_code": body.get("error_code", "RESOURCE_DOES_NOT_EXIST"),
+            "message": body.get("message", ""),
+        }
+    return status, body
 
 
 def _log_stage2_payload_to_mlflow_http(

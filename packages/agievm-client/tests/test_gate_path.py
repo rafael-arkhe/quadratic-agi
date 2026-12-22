@@ -2398,8 +2398,13 @@ def test_safety_plane_client_l7_hold_and_recovery_write_abi() -> None:
         )
         disarm_data = plane.encode_disarm_circuit_breaker(proof=proof)
 
-        assert hold_data[:10] == "0x" + Web3.keccak(text="placeProposalHold(bytes32,bytes32)").hex()[:8]
-        assert approve_data[:10] == "0x" + Web3.keccak(text="approveRecoveryAction(bytes32)").hex()[:8]
+        assert (
+            hold_data[:10]
+            == "0x" + Web3.keccak(text="placeProposalHold(bytes32,bytes32)").hex()[:8]
+        )
+        assert (
+            approve_data[:10] == "0x" + Web3.keccak(text="approveRecoveryAction(bytes32)").hex()[:8]
+        )
         assert (
             release_data[:10]
             == "0x"
