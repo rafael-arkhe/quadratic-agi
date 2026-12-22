@@ -319,6 +319,37 @@ class PretrainingPromotionRejectedError(ValueError):
         self.reasons = reasons or (reason,)
 
 
+class RefutationClearanceRejectedError(PretrainingPromotionRejectedError):
+    """Rejeição fail-closed de promoção sem `RefutationClearance` pré-registrado válido."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "refutation_clearance_rejected",
+        reasons: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message, reason=reason, reasons=reasons)
+
+
+@dataclass(frozen=True)
+class RefutationClearance:
+    """Contrato imutável de liberação de critérios de refutação pré-registrados exigido em `promote()`."""
+
+    prereg_digest: str
+    evaluated_criteria: tuple[str, ...]
+    triggered_count: int
+
+
+def verify_refutation_clearance(
+    clearance: RefutationClearance | Mapping[str, Any] | None,
+) -> RefutationClearance:
+    """Valida em modo fail-closed o contrato `RefutationClearance` antes da promoção."""
+    raise NotImplementedError(
+        "Validação fail-closed de RefutationClearance ainda não implementada."
+    )
+
+
 @dataclass(frozen=True)
 class PretrainingPromotionBundle:
     """Contrato imutável F1/F2/F4/F6 exigido antes de promover versão no `ModelRegistry`."""
@@ -521,6 +552,7 @@ class ModelVersionRecord:
     promoted: bool = False
     pinned: bool = False
     weights_sha256: str | None = None
+    refutation_prereg_digest: str | None = None
 
 
 class ModelVersionRegistryClient:
@@ -673,6 +705,7 @@ class ModelVersionRegistryClient:
         model_version: str,
         *,
         promotion_bundle: PretrainingPromotionBundle | Mapping[str, Any] | None = None,
+        refutation_clearance: RefutationClearance | Mapping[str, Any] | None = None,
         weights_sha256: str | None = None,
     ) -> ModelVersionRecord:
         if is_mutable_alias(model_version):
