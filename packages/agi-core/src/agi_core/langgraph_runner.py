@@ -19,6 +19,8 @@ from typing import Any, TypedDict
 from agi_core.langgraph_contract import (
     BROWSER_DOM_CAPABILITY,
     BROWSER_DOM_TOOL_NAME,
+    CODE_INTERPRETER_EXEC_CAPABILITY,
+    CODE_INTERPRETER_TOOL_NAME,
     DEFAULT_MAX_AUDIO_BYTES,
     DEFAULT_MAX_AUDIO_DURATION_MS,
     LANGGRAPH_CONTRACT_SCHEMA_VERSION,
@@ -27,6 +29,8 @@ from agi_core.langgraph_contract import (
     ArkheGraphResult,
     CancellationToken,
     CheckpointerKind,
+    CodeInterpreterLimits,
+    CodeInterpreterOutput,
     GovernanceMandate,
     GraphExecutionStatus,
     GraphStepRecord,
@@ -940,12 +944,33 @@ class LangGraphRunner:
                     f"FAIL_CLOSED: ferramenta {BROWSER_DOM_TOOL_NAME!r} exige capability "
                     f"{BROWSER_DOM_CAPABILITY!r}."
                 )
-            authorized_records.append(
-                {
-                    "capabilities": list(authorized_caps),
-                    "tool": tool_name,
-                }
+            validated_code_limits: CodeInterpreterLimits | None = None
+            is_wasm_code_interpreter = tool_name == CODE_INTERPRETER_TOOL_NAME and (
+                CODE_INTERPRETER_EXEC_CAPABILITY in authorized_caps
+                or self._tool_capability_policy.code_interpreter_limits is not None
+                or "wasm_wat" in tool_args
+                or "wasm_hex" in tool_args
             )
+            if is_wasm_code_interpreter:
+                if CODE_INTERPRETER_EXEC_CAPABILITY not in authorized_caps:
+                    raise LangGraphContractError(
+                        f"FAIL_CLOSED: ferramenta {CODE_INTERPRETER_TOOL_NAME!r} em modo WASM "
+                        f"exige capability {CODE_INTERPRETER_EXEC_CAPABILITY!r}."
+                    )
+                validated_code_limits = (
+                    self._tool_capability_policy.validate_code_interpreter_arguments(tool_args)
+                )
+                tool_args = {
+                    **tool_args,
+                    "limits": validated_code_limits.to_canonical_dict(),
+                }
+            record_entry: dict[str, Any] = {
+                "capabilities": list(authorized_caps),
+                "tool": tool_name,
+            }
+            if validated_code_limits is not None:
+                record_entry["limits"] = validated_code_limits.to_canonical_dict()
+            authorized_records.append(record_entry)
             if tool_name == BROWSER_DOM_TOOL_NAME and self._browser_dom_tool is not None:
                 raw_result = self._browser_dom_tool.execute(tool_args)
                 if not isinstance(raw_result, Mapping):
@@ -967,6 +992,19 @@ class LangGraphRunner:
                         f"FAIL_CLOSED: tool_executor para {tool_name!r} deve retornar Mapping serializável."
                     )
                 canonical_result = dict(raw_result)
+                if validated_code_limits is not None:
+                    ci_output = CodeInterpreterOutput(
+                        stdout=canonical_result.get("stdout", ""),
+                        stdout_sha256=canonical_result.get("stdout_sha256", ""),
+                        fuel_consumed=canonical_result.get("fuel_consumed", -1),
+                        exit_code=canonical_result.get("exit_code", 1),
+                    )
+                    if ci_output.fuel_consumed > validated_code_limits.max_fuel:
+                        raise LangGraphContractError(
+                            f"FAIL_CLOSED: fuel_consumed ({ci_output.fuel_consumed}) excedeu "
+                            f"max_fuel ({validated_code_limits.max_fuel}) no code_interpreter."
+                        )
+                    canonical_result = ci_output.to_canonical_dict()
                 canonical_json_dumps(canonical_result)
                 executed_results.append(
                     {

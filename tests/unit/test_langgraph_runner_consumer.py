@@ -21,13 +21,16 @@ from agi_core.code_interpreter import (
     build_code_interpreter_tool_executor,
 )
 from agi_core.langgraph_contract import (
+    CODE_INTERPRETER_EXEC_CAPABILITY,
     CODE_INTERPRETER_PYTHON_CAPABILITY,
     CODE_INTERPRETER_SQL_CAPABILITY,
+    CODE_INTERPRETER_TOOL_NAME,
     LANGGRAPH_CONTRACT_SCHEMA_VERSION,
     ArkheGraphAdapter,
     ArkheGraphInput,
     CancellationToken,
     CheckpointerKind,
+    CodeInterpreterLimits,
     GraphExecutionStatus,
     LangGraphContractError,
     MediaModality,
@@ -487,6 +490,206 @@ def test_langgraph_tool_loop_blocks_undeclared_capability_fail_closed() -> None:
             )
         )
     assert len(executed_calls) == 1
+
+
+def test_langgraph_code_interpreter_blocks_undeclared_capability_and_enforces_limits() -> None:
+    """Teste consumidor obrigatório: exige `code_interpreter:exec` fail-closed e impõe limites WASM."""
+    # 1. Declarar `code_interpreter` sem `code_interpreter:exec` na política falha fechado.
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: ferramenta 'code_interpreter'"):
+        ToolCapabilityPolicy(
+            allowed_capabilities=frozenset({"tickets:read"}),
+            tool_capabilities=((CODE_INTERPRETER_TOOL_NAME, ("tickets:read",)),),
+        )
+
+    # 2. `allow_network=True` (egress != 0) falha fechado no contrato de limites.
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: allow_network deve ser False"):
+        CodeInterpreterLimits(
+            max_fuel=100_000,
+            max_memory_bytes=128 * 1024,
+            timeout_ms=2_000,
+            allow_network=True,
+        )
+
+    strict_limits = CodeInterpreterLimits(
+        max_fuel=100_000,
+        max_memory_bytes=256 * 1024,
+        timeout_ms=3_000,
+        allow_network=False,
+    )
+
+    executed_calls: list[tuple[str, dict[str, object]]] = []
+
+    def sandbox_spy_executor(tool_name: str, arguments: dict[str, object]) -> dict[str, object]:
+        executed_calls.append((tool_name, dict(arguments)))
+        if arguments.get("simulate_fuel_overflow"):
+            stdout = "overflow\n"
+            return {
+                "stdout": stdout,
+                "stdout_sha256": hashlib.sha256(stdout.encode("utf-8")).hexdigest(),
+                "fuel_consumed": 250_000,
+                "exit_code": 0,
+            }
+        stdout = "42\n"
+        return {
+            "stdout": stdout,
+            "stdout_sha256": hashlib.sha256(stdout.encode("utf-8")).hexdigest(),
+            "fuel_consumed": 1_250,
+            "exit_code": 0,
+        }
+
+    def code_interpreter_step_handler(state: dict[str, object]) -> dict[str, object]:
+        step_input = str(state["step_input"])
+        if step_input == "exec-ok":
+            return {
+                "tool_calls": [
+                    {
+                        "tool": CODE_INTERPRETER_TOOL_NAME,
+                        "arguments": {
+                            "wasm_wat": "(module)",
+                            "limits": {
+                                "max_fuel": 50_000,
+                                "max_memory_bytes": 131_072,
+                                "timeout_ms": 2_000,
+                                "allow_network": False,
+                            },
+                        },
+                    }
+                ]
+            }
+        if step_input == "exec-egress":
+            return {
+                "tool_calls": [
+                    {
+                        "tool": CODE_INTERPRETER_TOOL_NAME,
+                        "arguments": {
+                            "wasm_wat": "(module)",
+                            "limits": {
+                                "max_fuel": 50_000,
+                                "max_memory_bytes": 131_072,
+                                "timeout_ms": 2_000,
+                                "allow_network": True,
+                            },
+                        },
+                    }
+                ]
+            }
+        if step_input == "exec-memory-overflow":
+            return {
+                "tool_calls": [
+                    {
+                        "tool": CODE_INTERPRETER_TOOL_NAME,
+                        "arguments": {
+                            "wasm_wat": "(module)",
+                            "limits": {
+                                "max_fuel": 50_000,
+                                "max_memory_bytes": 1024 * 1024,
+                                "timeout_ms": 2_000,
+                                "allow_network": False,
+                            },
+                        },
+                    }
+                ]
+            }
+        return {
+            "tool_calls": [
+                {
+                    "tool": CODE_INTERPRETER_TOOL_NAME,
+                    "arguments": {
+                        "wasm_wat": "(module)",
+                        "simulate_fuel_overflow": True,
+                    },
+                }
+            ]
+        }
+
+    # 3. Política sem `code_interpreter:exec` em `allowed_capabilities` bloqueia fail-closed.
+    blocked_policy = ToolCapabilityPolicy(
+        allowed_capabilities=frozenset({"tickets:read"}),
+        tool_capabilities=((CODE_INTERPRETER_TOOL_NAME, (CODE_INTERPRETER_EXEC_CAPABILITY,)),),
+        code_interpreter_limits=strict_limits,
+    )
+    blocked_runner = LangGraphRunner(
+        checkpointer_kind=CheckpointerKind.MEMORY,
+        step_handler=code_interpreter_step_handler,
+        tool_capability_policy=blocked_policy,
+        tool_executor=sandbox_spy_executor,
+    )
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: capability não autorizada"):
+        blocked_runner.invoke(
+            ArkheGraphInput(
+                thread_id="thread-ci-blocked-cap-001",
+                step_input="exec-ok",
+                context_hash=SAMPLE_CONTEXT_HASH,
+            )
+        )
+    assert executed_calls == []
+
+    # 4. Política com `code_interpreter:exec` autorizada permite execução válida e valida saída.
+    allowed_policy = ToolCapabilityPolicy(
+        allowed_capabilities=frozenset({CODE_INTERPRETER_EXEC_CAPABILITY}),
+        tool_capabilities=((CODE_INTERPRETER_TOOL_NAME, (CODE_INTERPRETER_EXEC_CAPABILITY,)),),
+        code_interpreter_limits=strict_limits,
+    )
+    allowed_runner = LangGraphRunner(
+        checkpointer_kind=CheckpointerKind.MEMORY,
+        step_handler=code_interpreter_step_handler,
+        tool_capability_policy=allowed_policy,
+        tool_executor=sandbox_spy_executor,
+    )
+
+    ok_result = allowed_runner.invoke(
+        ArkheGraphInput(
+            thread_id="thread-ci-ok-001",
+            step_input="exec-ok",
+            context_hash=SAMPLE_CONTEXT_HASH,
+        )
+    )
+    assert ok_result.status == GraphExecutionStatus.COMPLETED
+    assert len(executed_calls) == 1
+    assert ok_result.output_payload["tool_results"] == [
+        {
+            "result": {
+                "exit_code": 0,
+                "fuel_consumed": 1_250,
+                "stdout": "42\n",
+                "stdout_sha256": hashlib.sha256(b"42\n").hexdigest(),
+            },
+            "tool": CODE_INTERPRETER_TOOL_NAME,
+        }
+    ]
+
+    # 5. Tentativa de egress (`allow_network=True`) é bloqueada ANTES de invocar `tool_executor`.
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: allow_network deve ser False"):
+        allowed_runner.invoke(
+            ArkheGraphInput(
+                thread_id="thread-ci-egress-001",
+                step_input="exec-egress",
+                context_hash=SAMPLE_CONTEXT_HASH,
+            )
+        )
+    assert len(executed_calls) == 1
+
+    # 6. Limite de memória acima do teto da política é bloqueado ANTES de invocar `tool_executor`.
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: max_memory_bytes solicitado"):
+        allowed_runner.invoke(
+            ArkheGraphInput(
+                thread_id="thread-ci-mem-001",
+                step_input="exec-memory-overflow",
+                context_hash=SAMPLE_CONTEXT_HASH,
+            )
+        )
+    assert len(executed_calls) == 1
+
+    # 7. Se o executor reportar `fuel_consumed > max_fuel`, o runner falha fechado.
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: fuel_consumed"):
+        allowed_runner.invoke(
+            ArkheGraphInput(
+                thread_id="thread-ci-fuel-overflow-001",
+                step_input="exec-fuel-overflow",
+                context_hash=SAMPLE_CONTEXT_HASH,
+            )
+        )
+    assert len(executed_calls) == 2
 
 
 def test_langgraph_browser_dom_blocks_unlisted_domain_and_undeclared_capability() -> None:
