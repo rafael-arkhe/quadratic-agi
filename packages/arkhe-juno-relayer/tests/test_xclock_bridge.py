@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import base64
 import json
+import subprocess
 import urllib.parse
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -15,10 +17,15 @@ from arkhe_juno_relayer.errors import (
     EXIT_CODE_ANCHOR,
     EXIT_CODE_OK,
     EXIT_CODE_USAGE,
+    EXIT_CODE_VALIDATION,
     REJECTED_INDETERMINATE,
+    REJECTED_INVALID_INPUT,
+    RelayerRejectionError,
 )
 from arkhe_juno_relayer.xclock_bridge import (
     RECORD_HEARTBEAT_SIGNATURE,
+    CastSafetyPlaneHeartbeatSink,
+    EvmHeartbeatSinkConfig,
     SafetyPlaneHeartbeatAbi,
     XClockHeartbeatBridge,
     XClockHeartbeatBridgeConfig,
@@ -435,3 +442,324 @@ def test_heartbeat_bridge_lcd_failover_and_cli_subcommand(
     assert rc_usage == EXIT_CODE_USAGE == 2
     assert out_usage["ok"] is False
     assert out_usage["error"]["code"] == "CLI_USAGE_ERROR"
+
+
+def test_cli_heartbeat_default_cast_sink_submits_record_heartbeat_without_injected_sink(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor obrigatório: `run_cli` sem `heartbeat_sink` constrói `CastSafetyPlaneHeartbeatSink`."""
+    secret_pk = "0x" + "5a" * 32
+    expected_tx_hash = "0x" + "7f" * 32
+    evm_rpc = "http://127.0.0.1:8545"
+    monkeypatch.setenv("ARKHE_EVM_RPC_URL", evm_rpc)
+    monkeypatch.setenv("ARKHE_EVM_PRIVATE_KEY", secret_pk)
+    monkeypatch.delenv("ARKHE_EVM_ACCOUNT", raising=False)
+
+    def healthy_http_get(url: str, timeout_secs: float) -> dict[str, Any]:
+        _ = timeout_secs
+        _, _, query = _decode_lcd_smart_query(url)
+        if "jail_recovery_capability" in query:
+            return _make_capability_response(sudo_unjail_supported=True)
+        if "evaluate_liveness_envelope" in query:
+            return _make_envelope_response(
+                last_block_height=61001,
+                last_block_time=1765002000,
+                last_hash=VALID_HASH_1,
+                now_secs=query["evaluate_liveness_envelope"]["now_secs"],
+            )
+        raise AssertionError(f"Consulta inesperada: {query}")
+
+    captured_cmds: list[tuple[list[str], float]] = []
+
+    def fake_cast_runner(
+        cmd: Sequence[str], timeout_seconds: float
+    ) -> subprocess.CompletedProcess[str]:
+        cmd_list = list(cmd)
+        captured_cmds.append((cmd_list, timeout_seconds))
+        return subprocess.CompletedProcess(
+            args=cmd_list,
+            returncode=0,
+            stdout=json.dumps({"status": "0x1", "transactionHash": expected_tx_hash}),
+            stderr="",
+        )
+
+    rc = run_cli(
+        [
+            "heartbeat",
+            "--once",
+            "--json",
+            "--xclock-contract",
+            XCLOCK_CONTRACT,
+            "--safety-plane",
+            SAFETY_PLANE_ADDR,
+            "--safety-plane-abi",
+            str(SAFETY_PLANE_ABI_PATH),
+        ],
+        http_get=healthy_http_get,
+        runner=fake_cast_runner,
+    )
+    out = json.loads(capsys.readouterr().out)
+
+    expected_selector = keccak256(RECORD_HEARTBEAT_SIGNATURE.encode("utf-8"))[:4]
+    expected_calldata = (
+        "0x"
+        + (
+            expected_selector
+            + (61001).to_bytes(32, "big")
+            + (1765002000).to_bytes(32, "big")
+            + bytes.fromhex(VALID_HASH_1)
+        ).hex()
+    )
+
+    assert rc == EXIT_CODE_OK == 0
+    assert out["ok"] is True
+    assert out["command"] == "heartbeat"
+    assert out["result"]["decision_code"] == "HEALTHY"
+    assert out["result"]["relayed"] is True
+    assert out["result"]["tx_hash"] == expected_tx_hash
+    assert out["result"]["calldata"] == expected_calldata
+    assert len(captured_cmds) == 1
+
+    invoked_cmd, invoked_timeout = captured_cmds[0]
+    assert invoked_timeout == 10.0
+    assert invoked_cmd[:4] == ["cast", "send", SAFETY_PLANE_ADDR, expected_calldata]
+    assert "--rpc-url" in invoked_cmd
+    assert evm_rpc in invoked_cmd
+    assert "--json" in invoked_cmd
+    assert "--private-key" not in invoked_cmd
+    assert all(secret_pk not in token for token in invoked_cmd)
+
+    # Modo alternativo `--evm-account` (keystore Foundry) sem `ARKHE_EVM_PRIVATE_KEY`.
+    monkeypatch.delenv("ARKHE_EVM_PRIVATE_KEY", raising=False)
+    captured_cmds.clear()
+    rc_acct = run_cli(
+        [
+            "heartbeat",
+            "--once",
+            "--json",
+            "--xclock-contract",
+            XCLOCK_CONTRACT,
+            "--safety-plane",
+            SAFETY_PLANE_ADDR,
+            "--safety-plane-abi",
+            str(SAFETY_PLANE_ABI_PATH),
+            "--evm-account",
+            "arkhe-relayer-keystore",
+        ],
+        http_get=healthy_http_get,
+        runner=fake_cast_runner,
+    )
+    out_acct = json.loads(capsys.readouterr().out)
+    assert rc_acct == EXIT_CODE_OK == 0
+    assert out_acct["ok"] is True
+    assert len(captured_cmds) == 1
+    assert "--account" in captured_cmds[0][0]
+    assert "arkhe-relayer-keystore" in captured_cmds[0][0]
+
+
+def test_cli_heartbeat_default_sink_fails_closed_when_evm_rpc_or_signer_missing(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Garante EXIT=4 / `REJECTED_INVALID_INPUT` quando RPC EVM ou credencial está ausente ou ambígua."""
+    monkeypatch.delenv("ARKHE_EVM_RPC_URL", raising=False)
+    monkeypatch.delenv("ARKHE_EVM_PRIVATE_KEY", raising=False)
+    monkeypatch.delenv("ARKHE_EVM_ACCOUNT", raising=False)
+
+    lcd_calls = 0
+    runner_calls = 0
+
+    def unexpected_http_get(url: str, timeout_secs: float) -> dict[str, Any]:
+        nonlocal lcd_calls
+        _ = (url, timeout_secs)
+        lcd_calls += 1
+        raise AssertionError("LCD não deve ser consultado quando a configuração do sink EVM falha.")
+
+    def unexpected_runner(
+        cmd: Sequence[str], timeout_seconds: float
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal runner_calls
+        _ = (cmd, timeout_seconds)
+        runner_calls += 1
+        raise AssertionError("cast send não deve ser invocado quando a configuração é inválida.")
+
+    base_args = [
+        "heartbeat",
+        "--once",
+        "--json",
+        "--xclock-contract",
+        XCLOCK_CONTRACT,
+        "--safety-plane",
+        SAFETY_PLANE_ADDR,
+        "--safety-plane-abi",
+        str(SAFETY_PLANE_ABI_PATH),
+    ]
+
+    # 1. Ausência de `--evm-rpc-url` / `ARKHE_EVM_RPC_URL`.
+    rc_no_rpc = run_cli(base_args, http_get=unexpected_http_get, runner=unexpected_runner)
+    out_no_rpc = json.loads(capsys.readouterr().out)
+    assert rc_no_rpc == EXIT_CODE_VALIDATION == 4
+    assert out_no_rpc["ok"] is False
+    assert out_no_rpc["error"]["code"] == REJECTED_INVALID_INPUT
+
+    # 2. RPC válido, mas sem `ARKHE_EVM_PRIVATE_KEY` nem `--evm-account`.
+    rc_no_signer = run_cli(
+        [*base_args, "--evm-rpc-url", "https://sepolia-rollup.arbitrum.io/rpc"],
+        http_get=unexpected_http_get,
+        runner=unexpected_runner,
+    )
+    out_no_signer = json.loads(capsys.readouterr().out)
+    assert rc_no_signer == EXIT_CODE_VALIDATION == 4
+    assert out_no_signer["ok"] is False
+    assert out_no_signer["error"]["code"] == REJECTED_INVALID_INPUT
+
+    # 3. Ambas fontes de assinatura definidas simultaneamente -> falha fechada por ambiguidade.
+    monkeypatch.setenv("ARKHE_EVM_PRIVATE_KEY", "0x" + "11" * 32)
+    rc_ambiguous = run_cli(
+        [
+            *base_args,
+            "--evm-rpc-url",
+            "https://sepolia-rollup.arbitrum.io/rpc",
+            "--evm-account",
+            "dup-account",
+        ],
+        http_get=unexpected_http_get,
+        runner=unexpected_runner,
+    )
+    out_ambiguous = json.loads(capsys.readouterr().out)
+    assert rc_ambiguous == EXIT_CODE_VALIDATION == 4
+    assert out_ambiguous["ok"] is False
+    assert out_ambiguous["error"]["code"] == REJECTED_INVALID_INPUT
+
+    # 4. Esquema de URL RPC EVM inválido (`ws://...`) -> falha fechada.
+    rc_bad_rpc = run_cli(
+        [*base_args, "--evm-rpc-url", "ws://127.0.0.1:8545"],
+        http_get=unexpected_http_get,
+        runner=unexpected_runner,
+    )
+    out_bad_rpc = json.loads(capsys.readouterr().out)
+    assert rc_bad_rpc == EXIT_CODE_VALIDATION == 4
+    assert out_bad_rpc["ok"] is False
+    assert out_bad_rpc["error"]["code"] == REJECTED_INVALID_INPUT
+
+    assert lcd_calls == 0
+    assert runner_calls == 0
+
+
+def test_cast_sink_fails_closed_on_reverted_receipt_and_tries_fallback_rpc() -> None:
+    """Valida failover de RPC EVM e rejeição fail-closed para `status != 0x1` ou `transactionHash` ausente."""
+    primary_rpc = "https://evm-primary.example/rpc"
+    fallback_rpc = "https://evm-fallback.example/rpc"
+    secret_pk = "0x" + "33" * 32
+    abi = SafetyPlaneHeartbeatAbi.from_file(SAFETY_PLANE_ABI_PATH)
+    calldata = abi.encode_record_heartbeat(
+        juno_height=70001,
+        juno_timestamp=1765003000,
+        proof_hash=f"0x{VALID_HASH_1}",
+    )
+
+    # 1. Failover de RPC: primário falha com erro de transporte e fallback confirma `status == 0x1`.
+    seen_rpcs: list[str] = []
+    expected_tx = "0x" + "bc" * 32
+
+    def failover_runner(
+        cmd: Sequence[str], timeout_seconds: float
+    ) -> subprocess.CompletedProcess[str]:
+        _ = timeout_seconds
+        cmd_list = list(cmd)
+        assert all(secret_pk not in token for token in cmd_list)
+        rpc_used = cmd_list[cmd_list.index("--rpc-url") + 1]
+        seen_rpcs.append(rpc_used)
+        if rpc_used == primary_rpc:
+            return subprocess.CompletedProcess(
+                args=cmd_list, returncode=1, stdout="", stderr="connection refused"
+            )
+        return subprocess.CompletedProcess(
+            args=cmd_list,
+            returncode=0,
+            stdout=json.dumps({"status": "0x1", "transactionHash": expected_tx}),
+            stderr="",
+        )
+
+    sink_failover = CastSafetyPlaneHeartbeatSink(
+        EvmHeartbeatSinkConfig(
+            rpc_url=primary_rpc,
+            fallback_rpc_urls=(fallback_rpc,),
+            max_retries=0,
+        ),
+        runner=failover_runner,
+        env={"ARKHE_EVM_PRIVATE_KEY": secret_pk},
+    )
+    tx_hash = sink_failover.record_heartbeat(
+        safety_plane_address=SAFETY_PLANE_ADDR,
+        juno_height=70001,
+        juno_timestamp=1765003000,
+        proof_hash=f"0x{VALID_HASH_1}",
+        calldata=calldata,
+    )
+    assert tx_hash == expected_tx
+    assert seen_rpcs == [primary_rpc, fallback_rpc]
+
+    # 2. Recibo revertido (`status == "0x0"`) -> falha fechada imediata (`REJECTED_INDETERMINATE`).
+    reverted_calls = 0
+
+    def reverted_runner(
+        cmd: Sequence[str], timeout_seconds: float
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal reverted_calls
+        _ = timeout_seconds
+        reverted_calls += 1
+        return subprocess.CompletedProcess(
+            args=list(cmd),
+            returncode=0,
+            stdout=json.dumps({"status": "0x0", "transactionHash": "0x" + "dd" * 32}),
+            stderr="",
+        )
+
+    sink_reverted = CastSafetyPlaneHeartbeatSink(
+        EvmHeartbeatSinkConfig(
+            rpc_url=primary_rpc,
+            fallback_rpc_urls=(fallback_rpc,),
+            max_retries=1,
+        ),
+        runner=reverted_runner,
+        env={"ARKHE_EVM_PRIVATE_KEY": secret_pk},
+    )
+    with pytest.raises(RelayerRejectionError) as reverted_exc:
+        sink_reverted.record_heartbeat(
+            safety_plane_address=SAFETY_PLANE_ADDR,
+            juno_height=70001,
+            juno_timestamp=1765003000,
+            proof_hash=f"0x{VALID_HASH_1}",
+            calldata=calldata,
+        )
+    assert reverted_exc.value.reason_code == REJECTED_INDETERMINATE
+    assert reverted_calls == 1
+
+    # 3. `transactionHash` ausente mesmo com `status == "0x1"` -> falha fechada (`REJECTED_INDETERMINATE`).
+    def missing_tx_runner(
+        cmd: Sequence[str], timeout_seconds: float
+    ) -> subprocess.CompletedProcess[str]:
+        _ = timeout_seconds
+        return subprocess.CompletedProcess(
+            args=list(cmd),
+            returncode=0,
+            stdout=json.dumps({"status": "0x1"}),
+            stderr="",
+        )
+
+    sink_missing_tx = CastSafetyPlaneHeartbeatSink(
+        EvmHeartbeatSinkConfig(rpc_url=primary_rpc, max_retries=0),
+        runner=missing_tx_runner,
+        env={"ARKHE_EVM_PRIVATE_KEY": secret_pk},
+    )
+    with pytest.raises(RelayerRejectionError) as missing_tx_exc:
+        sink_missing_tx.record_heartbeat(
+            safety_plane_address=SAFETY_PLANE_ADDR,
+            juno_height=70001,
+            juno_timestamp=1765003000,
+            proof_hash=f"0x{VALID_HASH_1}",
+            calldata=calldata,
+        )
+    assert missing_tx_exc.value.reason_code == REJECTED_INDETERMINATE

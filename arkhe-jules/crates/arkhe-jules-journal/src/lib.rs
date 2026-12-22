@@ -1,5 +1,7 @@
 pub mod evidence_store;
 pub mod sqlite;
+pub mod sqlite_export;
+pub mod sqlite_legacy;
 pub mod state_machine;
 
 pub use evidence_store::{
@@ -7,13 +9,14 @@ pub use evidence_store::{
     EvidenceChainHead, EvidenceReceipt, EvidenceStoreError, EvidenceVerificationMode,
     EvidenceVerificationPolicy, EVIDENCE_CHAIN_DOMAIN, EVIDENCE_CONTENT_DOMAIN,
 };
-pub use sqlite::{
+pub use sqlite::{SqliteJournal, SqliteJournalReader};
+pub use sqlite_export::{
     compute_chained_event_hash, compute_journal_schema_digest, ChainedJournalEvent,
     ChainedJournalExportBundle, ContainmentOutcome, DeterministicJournalExport, JournalEvent,
-    LegacyImportReport, OperationPayloadRetention, SqliteEvidenceStore, SqliteJournal,
-    SqliteJournalReader, JOURNAL_EXPORT_BUNDLE_DOMAIN, JOURNAL_EXPORT_EVENT_DOMAIN,
+    OperationPayloadRetention, JOURNAL_EXPORT_BUNDLE_DOMAIN, JOURNAL_EXPORT_EVENT_DOMAIN,
     JOURNAL_EXPORT_FORMAT_VERSION, JOURNAL_EXPORT_SCHEMA_DOMAIN, REDACTED_TTL_EXPIRED_MARKER,
 };
+pub use sqlite_legacy::{LegacyImportReport, SqliteEvidenceStore};
 
 use arkhe_jules_core::ContentHash;
 use chrono::Utc;

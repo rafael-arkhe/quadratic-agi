@@ -575,6 +575,76 @@ def test_doctor_contract_schema_category_and_cli_flags() -> None:
         assert item["category"] in dev_doctor.CHECK_CATEGORIES
 
 
+REQUIRED_HARNESS_MLOPS_CONSUMER_SUITES: tuple[tuple[str, str], ...] = (
+    ("agi-core-copilot", "tests/unit/test_langgraph_runner_consumer.py"),
+    ("agi-n1-stages", "packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py"),
+)
+
+
+def _parse_ci_python_matrix_tests(ci_python_text: str) -> dict[str, list[str]]:
+    """Extrai o mapeamento `matrix.name -> lista de testes` do bloco `matrix.include` de `ci-python.yml`."""
+    matrix_tests: dict[str, list[str]] = {}
+    in_include = False
+    include_indent: int | None = None
+    current_name: str | None = None
+
+    for raw_line in ci_python_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if not in_include:
+            if stripped == "include:":
+                in_include = True
+                include_indent = indent
+            continue
+
+        if include_indent is not None and indent <= include_indent:
+            break
+
+        name_match = re.match(r"^-\s+name:\s*(.+)$", stripped)
+        if name_match:
+            current_name = name_match.group(1).strip().strip("'\"")
+            matrix_tests.setdefault(current_name, [])
+            continue
+
+        tests_match = re.match(r"^tests:\s*(.+)$", stripped)
+        if tests_match and current_name is not None:
+            matrix_tests[current_name] = tests_match.group(1).strip().strip("'\"").split()
+
+    return matrix_tests
+
+
+def test_ci_and_makefile_include_harness_and_mlops_consumer_suites() -> None:
+    """Garante que as suítes consumidoras de harness e MLOps permaneçam no CI e no Makefile."""
+    ci_python_path = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
+    assert ci_python_path.is_file(), ".github/workflows/ci-python.yml ausente no repositório"
+    matrix_tests = _parse_ci_python_matrix_tests(ci_python_path.read_text(encoding="utf-8"))
+    assert matrix_tests, "Nenhuma entrada encontrada em `matrix.include` de ci-python.yml"
+
+    assert MAKEFILE_PATH.is_file(), "Makefile ausente na raiz do repositório"
+    _, targets = _parse_makefile(MAKEFILE_PATH.read_text(encoding="utf-8"))
+    assert "test" in targets, "Makefile deve definir o alvo `test:`"
+    _, test_recipe = targets["test"]
+    test_recipe_tokens = set(test_recipe.replace("\\\n", " ").split())
+
+    for matrix_name, suite_path in REQUIRED_HARNESS_MLOPS_CONSUMER_SUITES:
+        assert (REPO_ROOT / suite_path).is_file(), (
+            f"Suíte consumidora obrigatória ausente no repositório: {suite_path}"
+        )
+        assert matrix_name in matrix_tests, (
+            f"Entrada de matriz `{matrix_name}` ausente em .github/workflows/ci-python.yml"
+        )
+        assert suite_path in matrix_tests[matrix_name], (
+            f".github/workflows/ci-python.yml (matriz `{matrix_name}`) deve incluir "
+            f"`{suite_path}` (atual: {matrix_tests[matrix_name]})"
+        )
+        assert suite_path in test_recipe_tokens, (
+            f"Alvo `test:` do Makefile deve incluir `{suite_path}` na execução do pytest"
+        )
+
+
 class TestDevDoctor(unittest.TestCase):
     """Integração com `python3 -m unittest discover -s scripts/tests`."""
 
@@ -601,6 +671,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_makefile_7_stage_targets(self) -> None:
         test_makefile_7_stage_targets()
+
+    def test_ci_and_makefile_include_harness_and_mlops_consumer_suites(self) -> None:
+        test_ci_and_makefile_include_harness_and_mlops_consumer_suites()
 
 
 if __name__ == "__main__":
