@@ -46,7 +46,11 @@ from .transport import (
 )
 from .trust import validate_axelar_trust_declaration
 from .xclock_bridge import (
+    DEFAULT_CAST_BIN,
+    DEFAULT_EVM_PRIVATE_KEY_ENV,
     DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+    CastSafetyPlaneHeartbeatSink,
+    EvmHeartbeatSinkConfig,
     SafetyPlaneHeartbeatAbi,
     SafetyPlaneHeartbeatSink,
     XClockHeartbeatBridge,
@@ -463,6 +467,44 @@ def _build_arg_parser() -> _CliArgumentParser:
         type=int,
         default=0,
         help=format_operator_message("cli.help.heartbeat_last_relayed_timestamp"),
+    )
+    heartbeat_parser.add_argument(
+        "--evm-rpc-url",
+        default=os.environ.get("ARKHE_EVM_RPC_URL"),
+        help=format_operator_message("cli.help.heartbeat_evm_rpc_url"),
+    )
+    heartbeat_parser.add_argument(
+        "--evm-fallback-rpc",
+        dest="evm_fallback_rpcs",
+        action="append",
+        default=[],
+        help=format_operator_message("cli.help.heartbeat_evm_fallback_rpc"),
+    )
+    heartbeat_parser.add_argument(
+        "--evm-private-key-env",
+        default=os.environ.get("ARKHE_EVM_PRIVATE_KEY_ENV", DEFAULT_EVM_PRIVATE_KEY_ENV),
+        help=format_operator_message(
+            "cli.help.heartbeat_evm_private_key_env",
+            default=DEFAULT_EVM_PRIVATE_KEY_ENV,
+        ),
+    )
+    heartbeat_parser.add_argument(
+        "--evm-account",
+        default=os.environ.get("ARKHE_EVM_ACCOUNT"),
+        help=format_operator_message("cli.help.heartbeat_evm_account"),
+    )
+    heartbeat_parser.add_argument(
+        "--cast-bin",
+        default=os.environ.get("ARKHE_CAST_BIN", DEFAULT_CAST_BIN),
+        help=format_operator_message("cli.help.heartbeat_cast_bin", default=DEFAULT_CAST_BIN),
+    )
+    heartbeat_parser.add_argument(
+        "--evm-timeout-seconds",
+        type=float,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help=format_operator_message(
+            "cli.help.heartbeat_evm_timeout_seconds", default=DEFAULT_TIMEOUT_SECONDS
+        ),
     )
 
     return parser
@@ -1013,6 +1055,7 @@ def _handle_heartbeat(
     args: argparse.Namespace,
     *,
     as_json: bool,
+    runner: CommandRunner | None,
     http_get: HttpGetFn | None,
     heartbeat_sink: SafetyPlaneHeartbeatSink | None,
     safety_plane_abi: SafetyPlaneHeartbeatAbi | None,
@@ -1038,15 +1081,44 @@ def _handle_heartbeat(
         )
         return EXIT_CODE_USAGE
 
-    if heartbeat_sink is None:
-        _emit_cli_output(
-            command="heartbeat",
-            ok=False,
-            as_json=as_json,
-            error_code=REJECTED_INVALID_INPUT,
-            error_message=format_operator_message("cli.heartbeat.missing_sink"),
-        )
-        return resolve_exit_code(REJECTED_INVALID_INPUT)
+    resolved_sink: SafetyPlaneHeartbeatSink
+    if heartbeat_sink is not None:
+        resolved_sink = heartbeat_sink
+    else:
+        evm_rpc_url = args.evm_rpc_url.strip() if isinstance(args.evm_rpc_url, str) else ""
+        if not evm_rpc_url:
+            _emit_cli_output(
+                command="heartbeat",
+                ok=False,
+                as_json=as_json,
+                error_code=REJECTED_INVALID_INPUT,
+                error_message=format_operator_message("cli.heartbeat.missing_evm_rpc"),
+            )
+            return resolve_exit_code(REJECTED_INVALID_INPUT)
+        try:
+            evm_sink_config = EvmHeartbeatSinkConfig(
+                rpc_url=evm_rpc_url,
+                fallback_rpc_urls=tuple(args.evm_fallback_rpcs or ()),
+                cast_bin=args.cast_bin,
+                private_key_env=args.evm_private_key_env,
+                account=args.evm_account,
+                timeout_seconds=args.evm_timeout_seconds,
+            )
+            resolved_sink = CastSafetyPlaneHeartbeatSink(
+                evm_sink_config,
+                runner=runner,
+                logger=logger,
+            )
+        except (ValueError, TypeError) as exc:
+            logger.error(OPERATOR_MESSAGES_PTBR["cli.heartbeat.invalid_config_log"], exc)
+            _emit_cli_output(
+                command="heartbeat",
+                ok=False,
+                as_json=as_json,
+                error_code=REJECTED_INVALID_INPUT,
+                error_message=str(exc),
+            )
+            return resolve_exit_code(REJECTED_INVALID_INPUT)
 
     try:
         config = XClockHeartbeatBridgeConfig(
@@ -1061,7 +1133,7 @@ def _handle_heartbeat(
         )
         bridge = XClockHeartbeatBridge(
             config,
-            sink=heartbeat_sink,
+            sink=resolved_sink,
             abi=safety_plane_abi,
             http_get=http_get,
             logger=logger,
@@ -1090,19 +1162,20 @@ def _handle_heartbeat(
             interval_seconds=args.interval_seconds,
         )
     except Exception as exc:
+        code = exc.reason_code if isinstance(exc, RelayerRejectionError) else REJECTED_INDETERMINATE
         logger.error(
             OPERATOR_MESSAGES_PTBR["cli.heartbeat.rejected_log"],
-            REJECTED_INDETERMINATE,
+            code,
             exc,
         )
         _emit_cli_output(
             command="heartbeat",
             ok=False,
             as_json=as_json,
-            error_code=REJECTED_INDETERMINATE,
+            error_code=code,
             error_message=str(exc),
         )
-        return resolve_exit_code(REJECTED_INDETERMINATE)
+        return resolve_exit_code(code)
 
     if result.ok:
         _emit_cli_output(
@@ -1207,6 +1280,7 @@ def run_cli(
         return _handle_heartbeat(
             args,
             as_json=as_json,
+            runner=runner,
             http_get=http_get,
             heartbeat_sink=heartbeat_sink,
             safety_plane_abi=safety_plane_abi,

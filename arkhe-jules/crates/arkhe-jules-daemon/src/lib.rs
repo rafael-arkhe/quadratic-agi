@@ -7,6 +7,8 @@ pub mod l10_quarantine;
 pub mod ood_policy;
 pub mod operational_envelope;
 pub mod policy;
+pub mod prereg_lock;
+pub(crate) mod reconcile_actor;
 pub mod safety_plane;
 pub mod service;
 pub mod shadow_eval;
@@ -26,6 +28,9 @@ pub use l10_quarantine::{
     read_correlated_audit_log, L10BlockError, L10QuarantineGuard, DEFAULT_AUDIT_QUEUE_CAPACITY,
 };
 pub use policy::{approval_evidence_hash, promotion_approval_hash, JulesPolicy};
+pub use prereg_lock::{
+    PreregContainmentLock, PreregInvalidationRecord, PreregLockError, PREREG_RUN_INVALIDATED_CODE,
+};
 pub use safety_plane::{
     serve_safety_plane_connection, AsyncSafetyPlane, UnixSafetyPlaneClient,
     DEFAULT_SAFETY_PLANE_TIMEOUT,
@@ -35,12 +40,11 @@ pub use service::{
     CreatedSession, DaemonInitError, DaemonService, EnvelopeDecision, EnvelopeObservation,
     EnvelopePhase, ExecutedSession, JulesSessionExecutor, OodContainmentAction,
     OodContainmentVerdict, OodExecutionStage, OodFaultClass, OodFaultContainmentPolicy,
-    PreregContainmentLock, PreregInvalidationRecord, PreregLockError, RemoteSessionStatus,
-    SessionExecutionError, SessionExecutor, CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_ADMITTED_TTL,
-    DEFAULT_MAX_DISPATCH_LATENCY, DEFAULT_RECONCILE_BATCH_LIMIT, DEFAULT_RECONCILE_CONCURRENCY,
-    DEFAULT_RECONCILE_POLL_TIMEOUT, DEFAULT_RECONCILE_QUEUE_CAPACITY,
-    DEFAULT_RECONCILE_SWEEP_INTERVAL, ENVELOPE_HOLD_CODE, ENVELOPE_REVOKED_CODE,
-    PREREG_RUN_INVALIDATED_CODE,
+    RemoteSessionStatus, SessionExecutionError, SessionExecutor, CRASH_RECOVERY_QUARANTINE_REASON,
+    DEFAULT_ADMITTED_TTL, DEFAULT_MAX_DISPATCH_LATENCY, DEFAULT_RECONCILE_BATCH_LIMIT,
+    DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_RECONCILE_POLL_TIMEOUT,
+    DEFAULT_RECONCILE_QUEUE_CAPACITY, DEFAULT_RECONCILE_SWEEP_INTERVAL, ENVELOPE_HOLD_CODE,
+    ENVELOPE_REVOKED_CODE,
 };
 pub use shadow_eval::{
     build_shadow_evaluator_from_config, canonical_effect_digest, detect_shadow_divergence,
