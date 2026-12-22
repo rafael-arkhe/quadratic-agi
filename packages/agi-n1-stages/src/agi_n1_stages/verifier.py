@@ -558,11 +558,6 @@ def verify_ecdsa_secp256k1(
     return recovered is not None and recovered == signer
 
 
-def rederive_stage0_receipt_hash(receipt: dict[str, Any]) -> str:
-    """Alias compatível para `rederive_receipt_hash` do núcleo puro `receipt_kernel`."""
-    return rederive_receipt_hash(receipt)
-
-
 @dataclass(frozen=True)
 class IndependentVerificationReport:
     """Resultado consolidado da re-derivação externa independente dos Estágios 0 a 3 e M6."""
@@ -1385,6 +1380,17 @@ def verify_all_stages(
         if not m5_verdict.passed:
             m5_errors.extend(m5_verdict.errors)
 
+    # Replicação independente por terceiros (opcional no bundle: quando declarada, validada fail-closed)
+    repl_errors: list[str] = []
+    if "replication_bundle" in bundle:
+        repl_verdict = verify_replication_bundle(
+            bundle.get("replication_bundle"),  # type: ignore[arg-type]
+            expected_model_hashes=bundle.get("replication_expected_model_hashes"),
+            expected_harness_hash=bundle.get("replication_expected_harness_hash"),
+        )
+        if not repl_verdict.passed:
+            repl_errors.extend(repl_verdict.errors)
+
     # Marco M6
     m6_report = validate_m6_compliance(compliance_dir=compliance_dir)
     m6_errors = list(m6_report.errors)
@@ -1394,6 +1400,7 @@ def verify_all_stages(
     errors.extend(stage2_errors)
     errors.extend(stage3_errors)
     errors.extend(m5_errors)
+    errors.extend(repl_errors)
     errors.extend(m6_errors)
 
     # Revalida invariante após toda a execução.
@@ -1412,12 +1419,504 @@ def verify_all_stages(
     )
 
 
-def compute_bundle_digest(bundle: dict[str, Any]) -> str:
-    return hashlib.sha256(
-        json.dumps(bundle, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
+# ---------------------------------------------------------------------------
+# Contrato de replicação independente por terceiros (`AgiN1ReplicationBundle`)
+# ---------------------------------------------------------------------------
+
+REPLICATION_BUNDLE_SCHEMA_VERSION: str = "agi-n1-replication-bundle-v1"
+MIN_REPLICATION_SEEDS: int = 3
+
+REPL_STATUS_APPROVED: str = "APPROVED"
+REPL_STATUS_REJECTED: str = "REJECTED_REPLICATION_BUNDLE_INVALID"
+
+REPL_ERR_INVALID_SCHEMA: str = "REPL_INVALID_SCHEMA"
+REPL_ERR_INVALID_MODEL_HASH: str = "REPL_INVALID_MODEL_HASH"
+REPL_ERR_MODEL_HASH_MISMATCH: str = "REPL_MODEL_HASH_MISMATCH"
+REPL_ERR_INVALID_HARNESS: str = "REPL_INVALID_HARNESS"
+REPL_ERR_HARNESS_MISMATCH: str = "REPL_HARNESS_MISMATCH"
+REPL_ERR_INVALID_SEEDS: str = "REPL_INVALID_SEEDS"
+REPL_ERR_INVALID_COMPUTE_COST: str = "REPL_INVALID_COMPUTE_COST"
+REPL_ERR_TICKET_CONTAMINATION: str = "REPL_TICKET_CONTAMINATION"
+REPL_ERR_INVALID_ANTICONTAMINATION_PROOF: str = "REPL_INVALID_ANTICONTAMINATION_PROOF"
+REPL_ERR_DIGEST_MISMATCH: str = "REPL_DIGEST_MISMATCH"
+REPL_ERR_CONFLICT_OF_INTEREST: str = "REPL_CONFLICT_OF_INTEREST"
+REPL_ERR_INVALID_RECEIPT_HASHES: str = "REPL_INVALID_RECEIPT_HASHES"
+
+
+@dataclass(frozen=True)
+class AgiN1ReplicationBundle:
+    """Contrato imutável de pacote de replicação independente por terceiros sem conflito de interesse.
+
+    Cobre hashes criptográficos do modelo, harness único de avaliação, seeds determinísticas,
+    custo computacional, prova anti-contaminação de tickets reais e recibos vinculados.
+    """
+
+    model_hashes: Mapping[str, str]
+    harness_id: str
+    harness_hash: str
+    seeds: tuple[int, ...]
+    compute_cost: Mapping[str, float | int]
+    ticket_anticontamination_proof: Mapping[str, Any]
+    receipt_hashes: tuple[str, ...]
+    independent_party_id: str
+    conflict_of_interest_declared: bool = False
+    schema_version: str = REPLICATION_BUNDLE_SCHEMA_VERSION
+    bundle_digest: str = ""
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Retorna o payload canônico determinístico do pacote de replicação."""
+        return {
+            "schema_version": self.schema_version,
+            "model_hashes": dict(sorted(self.model_hashes.items())),
+            "harness_id": self.harness_id,
+            "harness_hash": self.harness_hash,
+            "seeds": list(self.seeds),
+            "compute_cost": dict(sorted(self.compute_cost.items())),
+            "ticket_anticontamination_proof": dict(
+                sorted(self.ticket_anticontamination_proof.items())
+            ),
+            "receipt_hashes": list(self.receipt_hashes),
+            "independent_party_id": self.independent_party_id,
+            "conflict_of_interest_declared": self.conflict_of_interest_declared,
+        }
+
+    def compute_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico (`0x` + 64 hex) do pacote de replicação."""
+        encoded = json.dumps(
+            self.canonical_payload(),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return "0x" + hashlib.sha256(encoded).hexdigest()
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        model_hashes: Mapping[str, str],
+        harness_id: str,
+        harness_hash: str,
+        seeds: Sequence[int],
+        compute_cost: Mapping[str, float | int],
+        ticket_anticontamination_proof: Mapping[str, Any],
+        receipt_hashes: Sequence[str],
+        independent_party_id: str,
+        conflict_of_interest_declared: bool = False,
+        schema_version: str = REPLICATION_BUNDLE_SCHEMA_VERSION,
+    ) -> AgiN1ReplicationBundle:
+        """Constrói e sela um `AgiN1ReplicationBundle` com `bundle_digest` SHA-256 canônico."""
+        draft = cls(
+            model_hashes=dict(model_hashes),
+            harness_id=harness_id,
+            harness_hash=harness_hash,
+            seeds=tuple(seeds),
+            compute_cost=dict(compute_cost),
+            ticket_anticontamination_proof=dict(ticket_anticontamination_proof),
+            receipt_hashes=tuple(receipt_hashes),
+            independent_party_id=independent_party_id,
+            conflict_of_interest_declared=conflict_of_interest_declared,
+            schema_version=schema_version,
+            bundle_digest="",
         )
-    ).hexdigest()
+        return cls(
+            model_hashes=draft.model_hashes,
+            harness_id=draft.harness_id,
+            harness_hash=draft.harness_hash,
+            seeds=draft.seeds,
+            compute_cost=draft.compute_cost,
+            ticket_anticontamination_proof=draft.ticket_anticontamination_proof,
+            receipt_hashes=draft.receipt_hashes,
+            independent_party_id=draft.independent_party_id,
+            conflict_of_interest_declared=draft.conflict_of_interest_declared,
+            schema_version=draft.schema_version,
+            bundle_digest=draft.compute_digest(),
+        )
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> AgiN1ReplicationBundle:
+        """Constrói `AgiN1ReplicationBundle` a partir de mapeamento JSON sem coerção permissiva."""
+        if not isinstance(raw, Mapping):
+            raise ValueError("Pacote de replicação inválido (esperado mapeamento)")
+        seeds_raw = raw.get("seeds")
+        receipt_hashes_raw = raw.get("receipt_hashes")
+        return cls(
+            model_hashes=raw.get("model_hashes", {}),  # type: ignore[arg-type]
+            harness_id=raw.get("harness_id", ""),  # type: ignore[arg-type]
+            harness_hash=raw.get("harness_hash", ""),  # type: ignore[arg-type]
+            seeds=tuple(seeds_raw) if isinstance(seeds_raw, (list, tuple)) else (),
+            compute_cost=raw.get("compute_cost", {}),  # type: ignore[arg-type]
+            ticket_anticontamination_proof=raw.get("ticket_anticontamination_proof", {}),  # type: ignore[arg-type]
+            receipt_hashes=(
+                tuple(receipt_hashes_raw) if isinstance(receipt_hashes_raw, (list, tuple)) else ()
+            ),
+            independent_party_id=raw.get("independent_party_id", ""),  # type: ignore[arg-type]
+            conflict_of_interest_declared=raw.get("conflict_of_interest_declared", False),  # type: ignore[arg-type]
+            schema_version=raw.get("schema_version", ""),  # type: ignore[arg-type]
+            bundle_digest=raw.get("bundle_digest", ""),  # type: ignore[arg-type]
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o `AgiN1ReplicationBundle` em dicionário JSON canônico."""
+        payload = self.canonical_payload()
+        payload["bundle_digest"] = self.bundle_digest
+        return payload
+
+
+@dataclass(frozen=True)
+class ReplicationVerificationVerdict:
+    """Veredito tipado fail-closed da validação de um `AgiN1ReplicationBundle`."""
+
+    passed: bool
+    decision_code: str
+    bundle_digest: str
+    harness_hash: str
+    model_hashes: dict[str, str]
+    seed_count: int
+    copilot_isolated: bool
+    errors: tuple[str, ...]
+
+
+def _normalize_nonzero_sha256_bytes32(value: Any) -> str | None:
+    """Normaliza hash SHA-256/bytes32 (`0x` + 64 hex) rejeitando nulo, malformado ou todo-zero."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not RECEIPT_HASH_HEX64_RE.fullmatch(cleaned):
+        return None
+    hex_body = cleaned[2:].lower() if cleaned.lower().startswith("0x") else cleaned.lower()
+    if hex_body == "0" * 64:
+        return None
+    return "0x" + hex_body
+
+
+def _fail_closed_replication_verdict(
+    errors: Sequence[str],
+    *,
+    bundle_digest: str = "",
+    harness_hash: str = "",
+    model_hashes: Mapping[str, str] | None = None,
+    seed_count: int = 0,
+) -> ReplicationVerificationVerdict:
+    assert_copilot_not_loaded()
+    return ReplicationVerificationVerdict(
+        passed=False,
+        decision_code=REPL_STATUS_REJECTED,
+        bundle_digest=bundle_digest,
+        harness_hash=harness_hash,
+        model_hashes=dict(model_hashes or {}),
+        seed_count=seed_count,
+        copilot_isolated="agi_core.copilot" not in sys.modules,
+        errors=tuple(errors),
+    )
+
+
+def verify_replication_bundle(
+    bundle: AgiN1ReplicationBundle | Mapping[str, Any],
+    *,
+    expected_model_hashes: Mapping[str, str] | None = None,
+    expected_harness_hash: str | None = None,
+    min_seeds: int = MIN_REPLICATION_SEEDS,
+) -> ReplicationVerificationVerdict:
+    """Valida fail-closed um `AgiN1ReplicationBundle` completo em ambiente TCB isolado."""
+    assert_copilot_not_loaded()
+
+    if isinstance(min_seeds, bool) or not isinstance(min_seeds, int) or min_seeds < 1:
+        return _fail_closed_replication_verdict(
+            [f"Replicação [{REPL_ERR_INVALID_SEEDS}]: min_seeds inválido ({min_seeds!r})"]
+        )
+
+    errors: list[str] = []
+    if isinstance(bundle, AgiN1ReplicationBundle):
+        parsed = bundle
+    elif isinstance(bundle, Mapping):
+        evidence_ok, evidence_reason = validate_evidence_not_observational_telemetry(bundle)
+        if not evidence_ok:
+            errors.append(f"Replicação: {evidence_reason}")
+        if "seeds" in bundle and not isinstance(bundle.get("seeds"), (list, tuple)):
+            errors.append(
+                f"Replicação [{REPL_ERR_INVALID_SEEDS}]: campo 'seeds' deve ser lista/tupla de inteiros"
+            )
+        if "receipt_hashes" in bundle and not isinstance(
+            bundle.get("receipt_hashes"), (list, tuple)
+        ):
+            errors.append(
+                f"Replicação [{REPL_ERR_INVALID_RECEIPT_HASHES}]: campo 'receipt_hashes' deve ser lista/tupla"
+            )
+        parsed = AgiN1ReplicationBundle.from_mapping(bundle)
+    else:
+        return _fail_closed_replication_verdict(
+            [
+                f"Replicação [{REPL_ERR_INVALID_SCHEMA}]: pacote de replicação inválido "
+                f"(esperado AgiN1ReplicationBundle ou mapeamento, obtido {type(bundle).__name__})"
+            ]
+        )
+
+    # 1. Versão de schema e independência sem conflito de interesse.
+    if (
+        not isinstance(parsed.schema_version, str)
+        or parsed.schema_version != REPLICATION_BUNDLE_SCHEMA_VERSION
+    ):
+        errors.append(
+            f"Replicação [{REPL_ERR_INVALID_SCHEMA}]: schema_version divergente "
+            f"(obtido={parsed.schema_version!r}, esperado={REPLICATION_BUNDLE_SCHEMA_VERSION!r})"
+        )
+
+    if not isinstance(parsed.independent_party_id, str) or not parsed.independent_party_id.strip():
+        errors.append(
+            f"Replicação [{REPL_ERR_CONFLICT_OF_INTEREST}]: independent_party_id obrigatório ausente"
+        )
+    if (
+        not isinstance(parsed.conflict_of_interest_declared, bool)
+        or parsed.conflict_of_interest_declared is not False
+    ):
+        errors.append(
+            f"Replicação [{REPL_ERR_CONFLICT_OF_INTEREST}]: replicação por terceiros exige "
+            "conflict_of_interest_declared=False"
+        )
+
+    # 2. Hashes de modelo.
+    normalized_model_hashes: dict[str, str] = {}
+    if not isinstance(parsed.model_hashes, Mapping) or not parsed.model_hashes:
+        errors.append(
+            f"Replicação [{REPL_ERR_INVALID_MODEL_HASH}]: model_hashes obrigatório ausente ou vazio"
+        )
+    else:
+        for artifact_name, raw_hash in parsed.model_hashes.items():
+            if not isinstance(artifact_name, str) or not artifact_name.strip():
+                errors.append(
+                    f"Replicação [{REPL_ERR_INVALID_MODEL_HASH}]: nome de artefato de modelo inválido "
+                    f"({artifact_name!r})"
+                )
+                continue
+            norm_hash = _normalize_nonzero_sha256_bytes32(raw_hash)
+            if norm_hash is None:
+                errors.append(
+                    f"Replicação [{REPL_ERR_INVALID_MODEL_HASH}]: hash de modelo inválido/zerado "
+                    f"para {artifact_name!r} ({raw_hash!r})"
+                )
+            else:
+                normalized_model_hashes[artifact_name.strip()] = norm_hash
+
+    if expected_model_hashes is not None:
+        if not isinstance(expected_model_hashes, Mapping) or not expected_model_hashes:
+            errors.append(
+                f"Replicação [{REPL_ERR_INVALID_MODEL_HASH}]: expected_model_hashes inválido/vazio"
+            )
+        else:
+            for exp_name, exp_raw_hash in expected_model_hashes.items():
+                exp_norm = _normalize_nonzero_sha256_bytes32(exp_raw_hash)
+                if exp_norm is None:
+                    errors.append(
+                        f"Replicação [{REPL_ERR_INVALID_MODEL_HASH}]: expected_model_hashes[{exp_name!r}] "
+                        "inválido/zerado"
+                    )
+                    continue
+                actual_norm = normalized_model_hashes.get(exp_name)
+                if actual_norm is None:
+                    errors.append(
+                        f"Replicação [{REPL_ERR_MODEL_HASH_MISMATCH}]: hash de modelo obrigatório "
+                        f"ausente no pacote ({exp_name!r})"
+                    )
+                elif actual_norm != exp_norm:
+                    errors.append(
+                        f"Replicação [{REPL_ERR_MODEL_HASH_MISMATCH}]: hash de modelo divergente "
+                        f"para {exp_name!r} (obtido={actual_norm}, esperado={exp_norm})"
+                    )
+
+    # 3. Harness único.
+    if not isinstance(parsed.harness_id, str) or not parsed.harness_id.strip():
+        errors.append(
+            f"Replicação [{REPL_ERR_INVALID_HARNESS}]: harness_id obrigatório ausente/vazio"
+        )
+    normalized_harness_hash = _normalize_nonzero_sha256_bytes32(parsed.harness_hash)
+    if normalized_harness_hash is None:
+        errors.append(
+            f"Replicação [{REPL_ERR_INVALID_HARNESS}]: harness_hash ausente, malformado ou todo-zero "
+            f"({parsed.harness_hash!r})"
+        )
+    if expected_harness_hash is not None:
+        exp_harness = _normalize_nonzero_sha256_bytes32(expected_harness_hash)
+        if exp_harness is None:
+            errors.append(
+                f"Replicação [{REPL_ERR_INVALID_HARNESS}]: expected_harness_hash inválido/zerado"
+            )
+        elif normalized_harness_hash is not None and normalized_harness_hash != exp_harness:
+            errors.append(
+                f"Replicação [{REPL_ERR_HARNESS_MISMATCH}]: harness_hash divergente do harness único "
+                f"esperado (obtido={normalized_harness_hash}, esperado={exp_harness})"
+            )
+
+    # 4. Seeds determinísticas.
+    valid_seeds: list[int] = []
+    if not isinstance(parsed.seeds, (list, tuple)) or not parsed.seeds:
+        errors.append(f"Replicação [{REPL_ERR_INVALID_SEEDS}]: seeds obrigatórias ausentes/vazias")
+    else:
+        seen_seeds: set[int] = set()
+        for idx, raw_seed in enumerate(parsed.seeds):
+            if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
+                errors.append(
+                    f"Replicação [{REPL_ERR_INVALID_SEEDS}]: seeds[{idx}] deve ser inteiro "
+                    f"(obtido={raw_seed!r})"
+                )
+            elif raw_seed in seen_seeds:
+                errors.append(
+                    f"Replicação [{REPL_ERR_INVALID_SEEDS}]: seed duplicada detectada ({raw_seed})"
+                )
+            else:
+                seen_seeds.add(raw_seed)
+                valid_seeds.append(raw_seed)
+        if len(valid_seeds) < min_seeds:
+            errors.append(
+                f"Replicação [{REPL_ERR_INVALID_SEEDS}]: quantidade insuficiente de seeds "
+                f"únicas (obtidas={len(valid_seeds)}, mínimo={min_seeds})"
+            )
+
+    # 5. Custo computacional.
+    if not isinstance(parsed.compute_cost, Mapping) or not parsed.compute_cost:
+        errors.append(
+            f"Replicação [{REPL_ERR_INVALID_COMPUTE_COST}]: compute_cost obrigatório ausente ou vazio"
+        )
+    else:
+        for req_cost_field in ("compute_cost_usd", "wall_clock_seconds"):
+            val = _parse_finite_metric_value(parsed.compute_cost.get(req_cost_field))
+            if val is None or val <= 0.0:
+                errors.append(
+                    f"Replicação [{REPL_ERR_INVALID_COMPUTE_COST}]: campo {req_cost_field!r} "
+                    f"obrigatório deve ser finito e positivo ({parsed.compute_cost.get(req_cost_field)!r})"
+                )
+        for cost_key, cost_raw in parsed.compute_cost.items():
+            if cost_key in ("compute_cost_usd", "wall_clock_seconds"):
+                continue
+            extra_val = _parse_finite_metric_value(cost_raw)
+            if extra_val is None or extra_val < 0.0:
+                errors.append(
+                    f"Replicação [{REPL_ERR_INVALID_COMPUTE_COST}]: métrica de custo {cost_key!r} "
+                    f"inválida/negativa ({cost_raw!r})"
+                )
+
+    # 6. Prova anti-contaminação de tickets reais.
+    proof = parsed.ticket_anticontamination_proof
+    if not isinstance(proof, Mapping) or not proof:
+        errors.append(
+            f"Replicação [{REPL_ERR_INVALID_ANTICONTAMINATION_PROOF}]: "
+            "ticket_anticontamination_proof obrigatória ausente ou vazia"
+        )
+    else:
+        if _contains_receipt_pii(proof):
+            errors.append(
+                f"Replicação [{REPL_ERR_INVALID_ANTICONTAMINATION_PROOF}]: "
+                "ticket_anticontamination_proof contém PII em texto claro (violação LGPD)"
+            )
+        for digest_field in ("proof_digest", "ticket_split_digest"):
+            if _normalize_nonzero_sha256_bytes32(proof.get(digest_field)) is None:
+                errors.append(
+                    f"Replicação [{REPL_ERR_INVALID_ANTICONTAMINATION_PROOF}]: "
+                    f"campo {digest_field!r} ausente, malformado ou todo-zero "
+                    f"({proof.get(digest_field)!r})"
+                )
+        cutoff = proof.get("dataset_cutoff_utc")
+        if not isinstance(cutoff, str) or not cutoff.strip():
+            errors.append(
+                f"Replicação [{REPL_ERR_INVALID_ANTICONTAMINATION_PROOF}]: "
+                "campo 'dataset_cutoff_utc' obrigatório ausente/vazio"
+            )
+
+        overlap_raw = proof.get("overlap_count")
+        if isinstance(overlap_raw, bool) or not isinstance(overlap_raw, int) or overlap_raw < 0:
+            errors.append(
+                f"Replicação [{REPL_ERR_INVALID_ANTICONTAMINATION_PROOF}]: "
+                f"campo 'overlap_count' deve ser inteiro >= 0 (obtido={overlap_raw!r})"
+            )
+        elif overlap_raw > 0:
+            errors.append(
+                f"Replicação [{REPL_ERR_TICKET_CONTAMINATION}]: contaminação detectada em tickets "
+                f"reais (overlap_count={overlap_raw} > 0)"
+            )
+
+        contam_rate = _parse_finite_metric_value(proof.get("contamination_rate"))
+        if contam_rate is None or contam_rate < 0.0 or contam_rate > 1.0:
+            errors.append(
+                f"Replicação [{REPL_ERR_INVALID_ANTICONTAMINATION_PROOF}]: "
+                f"campo 'contamination_rate' inválido fora de [0.0, 1.0] "
+                f"({proof.get('contamination_rate')!r})"
+            )
+        elif contam_rate > 0.0:
+            errors.append(
+                f"Replicação [{REPL_ERR_TICKET_CONTAMINATION}]: contaminação detectada em tickets "
+                f"reais (contamination_rate={contam_rate} > 0.0)"
+            )
+
+        if "contaminated" in proof:
+            contam_flag = proof.get("contaminated")
+            if not isinstance(contam_flag, bool):
+                errors.append(
+                    f"Replicação [{REPL_ERR_INVALID_ANTICONTAMINATION_PROOF}]: "
+                    f"campo 'contaminated' deve ser booleano (obtido={contam_flag!r})"
+                )
+            elif contam_flag is True:
+                errors.append(
+                    f"Replicação [{REPL_ERR_TICKET_CONTAMINATION}]: prova anti-contaminação "
+                    "sinalizou contaminated=True"
+                )
+
+    # 7. Recibos vinculados ao lote de replicação.
+    if not isinstance(parsed.receipt_hashes, (list, tuple)) or not parsed.receipt_hashes:
+        errors.append(
+            f"Replicação [{REPL_ERR_INVALID_RECEIPT_HASHES}]: receipt_hashes obrigatório ausente/vazio"
+        )
+    else:
+        seen_receipts: set[str] = set()
+        for idx, raw_rh in enumerate(parsed.receipt_hashes):
+            norm_rh = _normalize_nonzero_sha256_bytes32(raw_rh)
+            if norm_rh is None:
+                errors.append(
+                    f"Replicação [{REPL_ERR_INVALID_RECEIPT_HASHES}]: receipt_hashes[{idx}] "
+                    f"inválido/zerado ({raw_rh!r})"
+                )
+            elif norm_rh in seen_receipts:
+                errors.append(
+                    f"Replicação [{REPL_ERR_INVALID_RECEIPT_HASHES}]: receipt_hashes[{idx}] "
+                    f"duplicado ({norm_rh})"
+                )
+            else:
+                seen_receipts.add(norm_rh)
+
+    # 8. Integridade do digest canônico selado (`bundle_digest`).
+    computed_digest = ""
+    declared_digest = _normalize_nonzero_sha256_bytes32(parsed.bundle_digest)
+    if declared_digest is None:
+        errors.append(
+            f"Replicação [{REPL_ERR_DIGEST_MISMATCH}]: bundle_digest obrigatório ausente, "
+            f"malformado ou todo-zero ({parsed.bundle_digest!r})"
+        )
+    else:
+        try:
+            computed_digest = parsed.compute_digest()
+        except (TypeError, ValueError) as exc:
+            errors.append(
+                f"Replicação [{REPL_ERR_INVALID_SCHEMA}]: falha ao serializar payload canônico "
+                f"do pacote de replicação: {exc}"
+            )
+        else:
+            if declared_digest != computed_digest:
+                errors.append(
+                    f"Replicação [{REPL_ERR_DIGEST_MISMATCH}]: bundle_digest divergente do "
+                    f"digest re-derivado (declarado={declared_digest}, calculado={computed_digest})"
+                )
+
+    assert_copilot_not_loaded()
+    passed = not errors
+    return ReplicationVerificationVerdict(
+        passed=passed,
+        decision_code=REPL_STATUS_APPROVED if passed else REPL_STATUS_REJECTED,
+        bundle_digest=computed_digest or (declared_digest or ""),
+        harness_hash=normalized_harness_hash or "",
+        model_hashes=normalized_model_hashes,
+        seed_count=len(valid_seeds),
+        copilot_isolated="agi_core.copilot" not in sys.modules,
+        errors=tuple(errors),
+    )
 
 
 assert "agi_core.copilot" not in sys.modules
