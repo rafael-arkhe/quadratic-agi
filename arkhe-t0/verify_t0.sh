@@ -730,26 +730,282 @@ t0_hermetic_env_init() {
 
 t0_hermetic_env_init
 
-# Check required hash/JSON tools
-if ! command -v jq >/dev/null 2>&1; then
-    echo "❌ jq could not be found. Please install jq to verify $MANIFEST_FILE." >&2
-    exit 1
-fi
-
-if ! command -v sha256sum >/dev/null 2>&1; then
-    echo "❌ sha256sum could not be found. Please install coreutils to verify $MANIFEST_FILE." >&2
-    exit 1
-fi
-
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "❌ python3 não encontrado. Instale python3 para validar o schema de $MANIFEST_FILE." >&2
-    exit 1
-fi
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -n "$EMIT_ENV_REPORT" ]; then
     EMIT_ENV_REPORT="$(canonical_path "$EMIT_ENV_REPORT")"
 fi
+if [ -n "$TOOLCHAIN_ENVELOPE_FILE" ]; then
+    TOOLCHAIN_ENVELOPE_FILE="$(canonical_path "$TOOLCHAIN_ENVELOPE_FILE")"
+else
+    TOOLCHAIN_ENVELOPE_FILE="${SCRIPT_DIR}/toolchain-envelope.json"
+fi
+
+# ==============================================================================
+# Validação Fail-Closed do Envelope Operacional da Toolchain (T0ToolchainEnvelope)
+# ==============================================================================
+t0_validate_toolchain_envelope() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "❌ [${T0_TOOLCHAIN_CONTRACT_NAME}] python3 não encontrado no PATH canônico (${T0_TOOLCHAIN_ERROR_CODE})." >&2
+        exit "$T0_TOOLCHAIN_EXIT_DRIFT"
+    fi
+
+    local has_superseded=0
+    if [ "${#SUPERSEDED_BY_MANIFESTS[@]}" -gt 0 ]; then
+        has_superseded=1
+    fi
+
+    local validation_out
+    if ! validation_out="$(python3 - \
+        "$TOOLCHAIN_ENVELOPE_FILE" \
+        "$T0_TOOLCHAIN_ENVELOPE_SCHEMA" \
+        "$T0_TOOLCHAIN_CONTRACT_NAME" \
+        "$T0_TOOLCHAIN_ERROR_CODE" \
+        "$HASHES_ONLY" \
+        "$has_superseded" \
+        "$COSIGN_BIN_OVERRIDE" \
+        "$T0_HERMETIC_TMPDIR" <<'PY'
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+(
+    envelope_path,
+    expected_schema,
+    contract_name,
+    error_code,
+    hashes_only_raw,
+    has_superseded_raw,
+    cosign_override,
+    hermetic_tmpdir,
+) = sys.argv[1:9]
+
+hashes_only = hashes_only_raw == "1"
+has_superseded = has_superseded_raw == "1"
+
+SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+COSIGN_GIT_VERSION_RE = re.compile(r"GitVersion:\s*v?(\d+)\.(\d+)(?:\.(\d+))?")
+GENERIC_VERSION_RE = re.compile(r"(?:^|[^0-9.])v?(\d+)\.(\d+)(?:\.(\d+))?")
+
+
+def fail(reasons: list[str]) -> None:
+    sys.stderr.write(
+        f"❌ [{contract_name}] Desvio ou falha no envelope da toolchain ({error_code}):\n"
+    )
+    for reason in reasons:
+        sys.stderr.write(f"   - {reason}\n")
+    sys.exit(1)
+
+
+def parse_semver_strict(raw: object, field_name: str) -> tuple[int, int, int] | None:
+    if not isinstance(raw, str):
+        return None
+    match = SEMVER_RE.fullmatch(raw.strip())
+    if match is None:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+try:
+    with open(envelope_path, "rb") as fh:
+        raw_bytes = fh.read()
+except OSError as exc:
+    fail([f"não foi possível ler o manifesto '{envelope_path}': {exc}"])
+
+if not raw_bytes:
+    fail([f"manifesto de envelope vazio: '{envelope_path}'"])
+
+envelope_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+try:
+    doc = json.loads(raw_bytes.decode("utf-8"))
+except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    fail([f"JSON inválido em '{envelope_path}': {exc}"])
+
+schema_errors: list[str] = []
+if not isinstance(doc, dict):
+    schema_errors.append("raiz do envelope deve ser um objeto JSON")
+else:
+    if doc.get("schema_version") != expected_schema:
+        schema_errors.append(
+            f"schema_version inválido: esperado '{expected_schema}', obtido {doc.get('schema_version')!r}"
+        )
+    if doc.get("contract") != contract_name:
+        schema_errors.append(
+            f"contract inválido: esperado '{contract_name}', obtido {doc.get('contract')!r}"
+        )
+    tools = doc.get("tools")
+    if not isinstance(tools, dict) or len(tools) == 0:
+        schema_errors.append("tools deve ser um objeto não vazio")
+    else:
+        for required_tool in ("jq", "sha256sum", "python3", "git", "cosign"):
+            if required_tool not in tools:
+                schema_errors.append(f"tools.{required_tool} ausente no manifesto de envelope")
+        for tool_name, spec in tools.items():
+            if not isinstance(spec, dict):
+                schema_errors.append(f"tools.{tool_name} deve ser um objeto JSON")
+                continue
+            min_v = parse_semver_strict(spec.get("min_version"), f"tools.{tool_name}.min_version")
+            max_v = parse_semver_strict(
+                spec.get("max_version_exclusive"), f"tools.{tool_name}.max_version_exclusive"
+            )
+            if min_v is None:
+                schema_errors.append(f"tools.{tool_name}.min_version deve ser semver X.Y.Z")
+            if max_v is None:
+                schema_errors.append(
+                    f"tools.{tool_name}.max_version_exclusive deve ser semver X.Y.Z"
+                )
+            if min_v is not None and max_v is not None and not (min_v < max_v):
+                schema_errors.append(
+                    f"tools.{tool_name}: min_version ({spec.get('min_version')}) deve ser < max_version_exclusive ({spec.get('max_version_exclusive')})"
+                )
+            v_args = spec.get("version_args")
+            if not isinstance(v_args, list) or len(v_args) == 0 or not all(
+                isinstance(a, str) and len(a) > 0 for a in v_args
+            ):
+                schema_errors.append(
+                    f"tools.{tool_name}.version_args deve ser lista não vazia de strings"
+                )
+
+if schema_errors:
+    fail(schema_errors)
+
+
+def resolve_tool_bin(tool_name: str) -> tuple[str | None, str | None]:
+    if tool_name == "cosign":
+        if cosign_override:
+            if os.path.isfile(cosign_override) and os.access(cosign_override, os.X_OK):
+                return cosign_override, None
+            return None, f"ARKHE_COSIGN_BIN não é executável: '{cosign_override}'"
+        found = shutil.which("cosign")
+        if found:
+            return found, None
+        candidates = sorted(glob.glob("/opt/hostedtoolcache/cosign/*/*/cosign")) + [
+            "/home/runner/.cosign/cosign"
+        ]
+        for cand in candidates:
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand, None
+        return None, None
+    return shutil.which(tool_name), None
+
+
+def is_tool_required(spec: dict) -> bool:
+    if spec.get("required") is True:
+        return True
+    req_when = spec.get("required_when", "")
+    if req_when == "always":
+        return True
+    if req_when == "signatures":
+        return (not hashes_only) or bool(cosign_override)
+    if req_when == "signatures_or_superseded":
+        return (not hashes_only) or has_superseded
+    return False
+
+
+def extract_version(tool_name: str, text: str) -> tuple[int, int, int] | None:
+    if tool_name == "cosign":
+        match = COSIGN_GIT_VERSION_RE.search(text)
+        if match is not None:
+            return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+    match = GENERIC_VERSION_RE.search(text)
+    if match is None:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+
+
+violations: list[str] = []
+detected_versions: dict[str, str | None] = {}
+
+for tool_name in sorted(doc["tools"].keys()):
+    spec = doc["tools"][tool_name]
+    min_raw = spec["min_version"]
+    max_raw = spec["max_version_exclusive"]
+    min_ver = parse_semver_strict(min_raw, "min_version")
+    max_ver = parse_semver_strict(max_raw, "max_version_exclusive")
+    v_args = spec["version_args"]
+
+    bin_path, resolve_err = resolve_tool_bin(tool_name)
+    if resolve_err is not None:
+        violations.append(f"{tool_name}: {resolve_err}")
+        continue
+
+    if bin_path is None:
+        if is_tool_required(spec):
+            violations.append(
+                f"{tool_name}: binário obrigatório ausente (faixa exigida [{min_raw}, {max_raw}))"
+            )
+        else:
+            detected_versions[tool_name] = None
+        continue
+
+    tool_env = dict(os.environ)
+    if tool_name == "cosign" and hermetic_tmpdir:
+        cosign_home = os.path.join(hermetic_tmpdir, "home")
+        tool_env["TMPDIR"] = hermetic_tmpdir
+        tool_env["HOME"] = cosign_home
+        tool_env["XDG_CACHE_HOME"] = os.path.join(cosign_home, ".cache")
+        tool_env["TUF_ROOT"] = os.path.join(cosign_home, ".sigstore", "root")
+
+    try:
+        proc = subprocess.run(
+            [bin_path, *v_args],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=tool_env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        violations.append(f"{tool_name}: falha ao executar '{bin_path} {' '.join(v_args)}': {exc}")
+        continue
+
+    if proc.returncode != 0:
+        violations.append(
+            f"{tool_name}: comando de versão falhou (exit {proc.returncode}): {proc.stderr.strip()}"
+        )
+        continue
+
+    combined_output = f"{proc.stdout}\n{proc.stderr}"
+    actual_ver = extract_version(tool_name, combined_output)
+    if actual_ver is None:
+        violations.append(
+            f"{tool_name}: não foi possível extrair versão semver de '{combined_output.strip()}'"
+        )
+        continue
+
+    ver_str = f"{actual_ver[0]}.{actual_ver[1]}.{actual_ver[2]}"
+    if not (min_ver <= actual_ver < max_ver):
+        violations.append(
+            f"{tool_name}: versão efetiva {ver_str} fora do envelope permitido [{min_raw}, {max_raw})"
+        )
+        continue
+
+    detected_versions[tool_name] = ver_str
+
+if violations:
+    fail(violations)
+
+print(envelope_sha256)
+print(json.dumps(detected_versions, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
+PY
+    )"; then
+        exit "$T0_TOOLCHAIN_EXIT_DRIFT"
+    fi
+
+    T0_TOOLCHAIN_ENVELOPE_SHA256="$(printf '%s\n' "$validation_out" | sed -n '1p')"
+    T0_TOOLCHAIN_VERSIONS_JSON="$(printf '%s\n' "$validation_out" | sed -n '2p')"
+    if [[ ! "$T0_TOOLCHAIN_ENVELOPE_SHA256" =~ ^[0-9a-f]{64}$ ]] || [ -z "$T0_TOOLCHAIN_VERSIONS_JSON" ]; then
+        echo "❌ [${T0_TOOLCHAIN_CONTRACT_NAME}] Saída interna inválida da validação de toolchain (${T0_TOOLCHAIN_ERROR_CODE})." >&2
+        exit "$T0_TOOLCHAIN_EXIT_DRIFT"
+    fi
+}
+
+t0_validate_toolchain_envelope
+
 WORK_DIR="${WORK_DIR:-$SCRIPT_DIR}"
 cd "$WORK_DIR"
 
@@ -779,10 +1035,13 @@ t0_emit_env_report_if_requested() {
         "$T0_HERMETIC_GIT_CONFIG_NOSYSTEM" \
         "$T0_HERMETIC_GIT_CONFIG_GLOBAL" \
         "$T0_HERMETIC_SENTINEL_VAR" \
-        "$allowlist_csv" <<'PY'
+        "$allowlist_csv" \
+        "$T0_TOOLCHAIN_ENVELOPE_SHA256" \
+        "$T0_TOOLCHAIN_VERSIONS_JSON" <<'PY'
 import hashlib
 import json
 import os
+import re
 import sys
 
 (
@@ -797,7 +1056,9 @@ import sys
     canonical_git_global,
     sentinel_var,
     allowlist_csv,
-) = sys.argv[1:12]
+    toolchain_envelope_sha256,
+    toolchain_versions_raw,
+) = sys.argv[1:14]
 
 allowed_propagated = [item for item in allowlist_csv.split(",") if item]
 fixed_keys = {
@@ -843,6 +1104,15 @@ if os.environ.get("GIT_CONFIG_GLOBAL") != canonical_git_global:
     )
 if unexpected_keys:
     violations.append(f"variáveis não permitidas no subambiente: {unexpected_keys}")
+if not re.fullmatch(r"[0-9a-f]{64}", toolchain_envelope_sha256):
+    violations.append(f"toolchain_envelope_sha256 malformado: {toolchain_envelope_sha256!r}")
+try:
+    toolchain_versions = json.loads(toolchain_versions_raw)
+    if not isinstance(toolchain_versions, dict):
+        violations.append("toolchain_versions deve ser objeto JSON")
+except json.JSONDecodeError as exc:
+    violations.append(f"toolchain_versions JSON inválido: {exc}")
+    toolchain_versions = {}
 
 if violations:
     sys.stderr.write(
@@ -863,6 +1133,8 @@ report = {
     "hermetic_reexec_active": True,
     "sanitized_env": sanitized_env,
     "schema_version": schema_version,
+    "toolchain_envelope_sha256": toolchain_envelope_sha256,
+    "toolchain_versions": toolchain_versions,
     "unexpected_env_keys": unexpected_keys,
 }
 
@@ -1310,6 +1582,9 @@ if [ "${#SUPERSEDED_BY_MANIFESTS[@]}" -gt 0 ]; then
         succ_cmd=(env -i "PATH=${PATH}" "T0_DIR=${succ_dir}" "MANIFEST_FILE=${succ_file}")
         if [ -n "$COSIGN_BIN_OVERRIDE" ]; then
             succ_cmd+=("ARKHE_COSIGN_BIN=${COSIGN_BIN_OVERRIDE}")
+        fi
+        if [ -n "$TOOLCHAIN_ENVELOPE_FILE" ]; then
+            succ_cmd+=("ARKHE_TOOLCHAIN_ENVELOPE=${TOOLCHAIN_ENVELOPE_FILE}")
         fi
         succ_cmd+=("${SCRIPT_DIR}/verify_t0.sh")
         for _rm_key in "${!REPO_MAP[@]}"; do
