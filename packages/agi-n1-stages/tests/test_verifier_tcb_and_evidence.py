@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -35,6 +37,7 @@ from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
     ERR_TELEMETRY_AS_PROOF_REJECTED,
     ERR_UNATTESTED_CONFIRMADO_REJECTED,
     FORBIDDEN_PRODUCER_MODULE_PREFIXES,
+    assert_tcb_isolated,
 )
 
 _VERIFIER_TCB_FILES: tuple[Path, ...] = (
@@ -218,3 +221,51 @@ def test_verifier_rejects_unattested_confirmado_in_stage2_telemetry_bundle() -> 
     )
     assert verdict.passed is False
     assert any(ERR_TELEMETRY_AS_PROOF_REJECTED in err for err in verdict.errors)
+
+
+def test_joint_package_test_collection_does_not_leak_runtime_client_to_verifier() -> None:
+    """Garante que a coleta conjunta de `packages/agi-n1-stages/tests` não vaze `agi_core.runtime_client`."""
+    assert_tcb_isolated(allow_receipt_kernel=True)
+
+    tests_dir = REPO_ROOT / "packages" / "agi-n1-stages" / "tests"
+    src_paths = [
+        str(REPO_ROOT / "packages" / "agi-n1-stages" / "src"),
+        str(REPO_ROOT / "packages" / "agi-core" / "src"),
+        str(REPO_ROOT / "tools" / "agievm_verifier" / "src"),
+    ]
+    probe_script = f"""
+import sys
+import pytest
+
+for path in {src_paths!r}:
+    if path not in sys.path:
+        sys.path.insert(0, path)
+
+from agievm_verifier.agi_n1_receipt_canon import find_forbidden_producer_modules
+
+exit_code = pytest.main(["--collect-only", "-q", "-p", "no:cacheprovider", {str(tests_dir)!r}])
+leaked = list(find_forbidden_producer_modules(sys.modules, allow_receipt_kernel=True))
+assert exit_code == 0, (
+    f"Coleta conjunta de packages/agi-n1-stages/tests falhou com código {{exit_code}}; "
+    f"módulos vazados={{leaked}}"
+)
+assert leaked == [], (
+    f"Coleta conjunta vazou módulos proibidos do runtime produtor em sys.modules: {{leaked}}"
+)
+"""
+    env = dict(os.environ)
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join(
+        [*src_paths, *([existing_pythonpath] if existing_pythonpath else [])]
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", probe_script],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert completed.returncode == 0, (
+        "Contrato de isolamento na coleta conjunta de packages/agi-n1-stages/tests falhou:\n"
+        f"STDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
+    )

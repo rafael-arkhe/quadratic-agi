@@ -23,6 +23,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 LANGGRAPH_CONTRACT_SCHEMA_VERSION: str = "arkhe.langgraph-contract.v1"
 LANGGRAPH_STATE_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:STATE:v1\x00"
@@ -34,11 +35,29 @@ VISION_ALLOWED_MIME_TYPES: frozenset[str] = frozenset({"image/png", "image/jpeg"
 DEFAULT_MAX_IMAGE_BYTES: int = 5 * 1024 * 1024
 DEFAULT_MAX_IMAGE_WIDTH: int = 4096
 DEFAULT_MAX_IMAGE_HEIGHT: int = 4096
+BROWSER_DOM_TOOL_NAME: str = "browser_dom"
+BROWSER_DOM_CAPABILITY: str = "browser:dom_interact"
+CODE_INTERPRETER_TOOL_NAME: str = "code_interpreter"
+CODE_INTERPRETER_EXEC_CAPABILITY: str = "code_interpreter:exec"
+WASM_LINEAR_MEMORY_PAGE_BYTES: int = 64 * 1024
+DEFAULT_CODE_INTERPRETER_MAX_FUEL: int = 1_000_000
+MAX_CODE_INTERPRETER_FUEL: int = 50_000_000
+DEFAULT_CODE_INTERPRETER_MAX_MEMORY_BYTES: int = 16 * 1024 * 1024
+MAX_CODE_INTERPRETER_MEMORY_BYTES: int = 64 * 1024 * 1024
+DEFAULT_CODE_INTERPRETER_TIMEOUT_MS: int = 5_000
+MAX_CODE_INTERPRETER_TIMEOUT_MS: int = 30_000
 SANDBOX_RECEIPT_DIGEST_DOMAIN: bytes = b"ARKHE:SANDBOX:EXEC_RECEIPT:v1\x00"
 SANDBOX_EXEC_SPEC_SCHEMA: str = "arkhe-sandbox-exec-spec/v1"
 SANDBOX_EXEC_RECEIPT_SCHEMA: str = "arkhe-sandbox-exec-receipt/v1"
 CODE_INTERPRETER_PYTHON_CAPABILITY: str = "code_interpreter:python"
 CODE_INTERPRETER_SQL_CAPABILITY: str = "code_interpreter:sql"
+_REQUIRED_CODE_INTERPRETER_CAPABILITIES: frozenset[str] = frozenset(
+    {
+        CODE_INTERPRETER_EXEC_CAPABILITY,
+        CODE_INTERPRETER_PYTHON_CAPABILITY,
+        CODE_INTERPRETER_SQL_CAPABILITY,
+    }
+)
 MIN_LANDLOCK_ABI_VERSION: int = 4
 _ALLOWED_SANDBOX_LANGUAGES: frozenset[str] = frozenset({"python", "sql"})
 _ALLOWED_SANDBOX_SPEC_BACKENDS: frozenset[str] = frozenset(
@@ -561,12 +580,181 @@ def _validate_capability_name(value: Any, field_name: str) -> str:
     return cleaned
 
 
+def _validate_strict_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: campo {field_name} deve ser inteiro (não bool): {value!r}."
+        )
+    return value
+
+
+@dataclass(frozen=True)
+class CodeInterpreterLimits:
+    """Limites rígidos fail-closed para execução determinística em sandbox WASM (`egress = 0`)."""
+
+    max_fuel: int = DEFAULT_CODE_INTERPRETER_MAX_FUEL
+    max_memory_bytes: int = DEFAULT_CODE_INTERPRETER_MAX_MEMORY_BYTES
+    timeout_ms: int = DEFAULT_CODE_INTERPRETER_TIMEOUT_MS
+    allow_network: bool = False
+
+    def __post_init__(self) -> None:
+        max_fuel = _validate_strict_int(self.max_fuel, "max_fuel")
+        max_memory_bytes = _validate_strict_int(self.max_memory_bytes, "max_memory_bytes")
+        timeout_ms = _validate_strict_int(self.timeout_ms, "timeout_ms")
+        if not isinstance(self.allow_network, bool) or self.allow_network:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: allow_network deve ser False (egress = 0) no code_interpreter."
+            )
+        if max_fuel <= 0 or max_fuel > MAX_CODE_INTERPRETER_FUEL:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: max_fuel ({max_fuel}) fora do intervalo permitido "
+                f"(1..={MAX_CODE_INTERPRETER_FUEL})."
+            )
+        if (
+            max_memory_bytes < WASM_LINEAR_MEMORY_PAGE_BYTES
+            or max_memory_bytes > MAX_CODE_INTERPRETER_MEMORY_BYTES
+        ):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: max_memory_bytes ({max_memory_bytes}) fora do intervalo permitido "
+                f"({WASM_LINEAR_MEMORY_PAGE_BYTES}..={MAX_CODE_INTERPRETER_MEMORY_BYTES})."
+            )
+        if timeout_ms <= 0 or timeout_ms > MAX_CODE_INTERPRETER_TIMEOUT_MS:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: timeout_ms ({timeout_ms}) fora do intervalo permitido "
+                f"(1..={MAX_CODE_INTERPRETER_TIMEOUT_MS})."
+            )
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> CodeInterpreterLimits:
+        """Constrói `CodeInterpreterLimits` a partir de um dicionário em modo fail-closed."""
+        if not isinstance(raw, Mapping):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: campo 'limits' de code_interpreter deve ser um Mapping."
+            )
+        allowed_keys = frozenset({"max_fuel", "max_memory_bytes", "timeout_ms", "allow_network"})
+        unknown = sorted(set(raw.keys()) - allowed_keys)
+        if unknown:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: chaves desconhecidas em limits de code_interpreter: {', '.join(unknown)}."
+            )
+        return cls(
+            max_fuel=raw.get("max_fuel", DEFAULT_CODE_INTERPRETER_MAX_FUEL),
+            max_memory_bytes=raw.get("max_memory_bytes", DEFAULT_CODE_INTERPRETER_MAX_MEMORY_BYTES),
+            timeout_ms=raw.get("timeout_ms", DEFAULT_CODE_INTERPRETER_TIMEOUT_MS),
+            allow_network=raw.get("allow_network", False),
+        )
+
+    def enforce_within_ceiling(self, ceiling: CodeInterpreterLimits) -> None:
+        """Garante que os limites solicitados não excedam o teto da política (fail-closed)."""
+        if self.max_fuel > ceiling.max_fuel:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: max_fuel solicitado ({self.max_fuel}) excede o teto ({ceiling.max_fuel})."
+            )
+        if self.max_memory_bytes > ceiling.max_memory_bytes:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: max_memory_bytes solicitado ({self.max_memory_bytes}) "
+                f"excede o teto ({ceiling.max_memory_bytes})."
+            )
+        if self.timeout_ms > ceiling.timeout_ms:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: timeout_ms solicitado ({self.timeout_ms}) "
+                f"excede o teto ({ceiling.timeout_ms})."
+            )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível dos limites do sandbox."""
+        return {
+            "allow_network": self.allow_network,
+            "max_fuel": self.max_fuel,
+            "max_memory_bytes": self.max_memory_bytes,
+            "timeout_ms": self.timeout_ms,
+        }
+
+
+@dataclass(frozen=True)
+class CodeInterpreterRequest:
+    """Contrato determinístico de entrada para execução em sandbox WebAssembly (`wasmtime`)."""
+
+    wasm_wat: str | None = None
+    wasm_hex: str | None = None
+    limits: CodeInterpreterLimits = field(default_factory=CodeInterpreterLimits)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.limits, CodeInterpreterLimits):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: limits deve ser instância de CodeInterpreterLimits."
+            )
+        has_wat = self.wasm_wat is not None
+        has_hex = self.wasm_hex is not None
+        if has_wat == has_hex:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: informe exatamente um entre 'wasm_wat' ou 'wasm_hex'."
+            )
+        if self.wasm_wat is not None:
+            object.__setattr__(self, "wasm_wat", _validate_non_empty_str(self.wasm_wat, "wasm_wat"))
+        if self.wasm_hex is not None:
+            cleaned_hex = _validate_non_empty_str(self.wasm_hex, "wasm_hex").lower()
+            try:
+                bytes.fromhex(cleaned_hex)
+            except ValueError as exc:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: wasm_hex deve conter hexadecimal válido."
+                ) from exc
+            object.__setattr__(self, "wasm_hex", cleaned_hex)
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível da requisição de sandbox."""
+        payload: dict[str, Any] = {"limits": self.limits.to_canonical_dict()}
+        if self.wasm_wat is not None:
+            payload["wasm_wat"] = self.wasm_wat
+        if self.wasm_hex is not None:
+            payload["wasm_hex"] = self.wasm_hex
+        return payload
+
+
+@dataclass(frozen=True)
+class CodeInterpreterOutput:
+    """Contrato determinístico de saída de uma execução concluída no sandbox WASM."""
+
+    stdout: str
+    stdout_sha256: str
+    fuel_consumed: int
+    exit_code: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.stdout, str):
+            raise LangGraphContractError("FAIL_CLOSED: stdout deve ser string.")
+        digest = _validate_sha256_hex(self.stdout_sha256, "stdout_sha256")
+        expected_digest = hashlib.sha256(self.stdout.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(digest, expected_digest):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: stdout_sha256 divergente do digest SHA-256 de stdout."
+            )
+        object.__setattr__(self, "stdout_sha256", digest)
+        fuel = _validate_strict_int(self.fuel_consumed, "fuel_consumed")
+        if fuel < 0:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: fuel_consumed não pode ser negativo: {fuel}."
+            )
+        _validate_strict_int(self.exit_code, "exit_code")
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível da saída do sandbox."""
+        return {
+            "exit_code": self.exit_code,
+            "fuel_consumed": self.fuel_consumed,
+            "stdout": self.stdout,
+            "stdout_sha256": self.stdout_sha256,
+        }
+
+
 @dataclass(frozen=True)
 class ToolCapabilityPolicy:
     """Política determinística e fail-closed de capabilities mínimas por ferramenta."""
 
     allowed_capabilities: frozenset[str] = frozenset()
     tool_capabilities: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    code_interpreter_limits: CodeInterpreterLimits | None = None
 
     def __post_init__(self) -> None:
         raw_allowed = self.allowed_capabilities
@@ -609,12 +797,35 @@ class ToolCapabilityPolicy:
                 raise LangGraphContractError(
                     f"FAIL_CLOSED: ferramenta {clean_tool!r} deve declarar ao menos uma capability."
                 )
+            if clean_tool == CODE_INTERPRETER_TOOL_NAME and not (
+                set(clean_caps) & _REQUIRED_CODE_INTERPRETER_CAPABILITIES
+            ):
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: ferramenta {CODE_INTERPRETER_TOOL_NAME!r} exige a capability "
+                    f"obrigatória {CODE_INTERPRETER_EXEC_CAPABILITY!r} (ou capability específica "
+                    f"de sandbox code_interpreter:*)."
+                )
+            if (
+                clean_tool == CODE_INTERPRETER_TOOL_NAME
+                and self.code_interpreter_limits is not None
+                and CODE_INTERPRETER_EXEC_CAPABILITY not in clean_caps
+            ):
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: ferramenta {CODE_INTERPRETER_TOOL_NAME!r} com "
+                    f"code_interpreter_limits exige {CODE_INTERPRETER_EXEC_CAPABILITY!r}."
+                )
             normalized_tools[clean_tool] = clean_caps
         object.__setattr__(
             self,
             "tool_capabilities",
             tuple(sorted(normalized_tools.items(), key=lambda entry: entry[0])),
         )
+        if self.code_interpreter_limits is not None and not isinstance(
+            self.code_interpreter_limits, CodeInterpreterLimits
+        ):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: code_interpreter_limits deve ser instância de CodeInterpreterLimits."
+            )
 
     def is_capability_allowed(self, capability: str) -> bool:
         """Retorna True se a capability informada constar explicitamente em `allowed_capabilities`."""
@@ -649,7 +860,14 @@ class ToolCapabilityPolicy:
             _validate_capability_name(cap, "requested_capabilities")
             for cap in requested_capabilities
         )
-        effective_caps = tuple(sorted(set(declared_caps).union(extra_caps)))
+        required_set = set(declared_caps).union(extra_caps)
+        if clean_tool == CODE_INTERPRETER_TOOL_NAME and not (
+            required_set & _REQUIRED_CODE_INTERPRETER_CAPABILITIES
+        ):
+            required_set.add(CODE_INTERPRETER_EXEC_CAPABILITY)
+        if clean_tool == CODE_INTERPRETER_TOOL_NAME and self.code_interpreter_limits is not None:
+            required_set.add(CODE_INTERPRETER_EXEC_CAPABILITY)
+        effective_caps = tuple(sorted(required_set))
         missing = tuple(cap for cap in effective_caps if cap not in self.allowed_capabilities)
         if missing:
             raise LangGraphContractError(
@@ -658,12 +876,35 @@ class ToolCapabilityPolicy:
             )
         return effective_caps
 
+    def validate_code_interpreter_arguments(
+        self,
+        arguments: Mapping[str, Any],
+    ) -> CodeInterpreterLimits:
+        """Valida argumentos e limites do `code_interpreter` contra o teto da política (fail-closed)."""
+        if not isinstance(arguments, Mapping):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: arguments de code_interpreter deve ser um Mapping."
+            )
+        ceiling = self.code_interpreter_limits or CodeInterpreterLimits()
+        raw_limits = arguments.get("limits")
+        if raw_limits is None:
+            effective_limits = ceiling
+        elif isinstance(raw_limits, CodeInterpreterLimits):
+            effective_limits = raw_limits
+        else:
+            effective_limits = CodeInterpreterLimits.from_mapping(raw_limits)
+        effective_limits.enforce_within_ceiling(ceiling)
+        return effective_limits
+
     def to_canonical_dict(self) -> dict[str, Any]:
         """Retorna projeção canônica JSON-compatível da política de capabilities."""
-        return {
+        payload: dict[str, Any] = {
             "allowed_capabilities": sorted(self.allowed_capabilities),
             "tool_capabilities": {tool: list(caps) for tool, caps in self.tool_capabilities},
         }
+        if self.code_interpreter_limits is not None:
+            payload["code_interpreter_limits"] = self.code_interpreter_limits.to_canonical_dict()
+        return payload
 
     def policy_digest_sha256(self) -> str:
         """Calcula o digest `SHA-256` determinístico da política de capabilities."""
@@ -1199,6 +1440,186 @@ class VisionOcrAdapter(Protocol):
     ) -> VisionDocumentExtraction:
         """Valida payload e extrai regiões textuais ancoradas ao `image_sha256` do anexo."""
         ...
+
+
+class BrowserActionKind(StrEnum):
+    """Ações interativas suportadas pelo contrato `BrowserDomTool`."""
+
+    NAVIGATE = "navigate"
+    CLICK = "click"
+    FILL = "fill"
+    EXTRACT_DOM = "extract_dom"
+
+
+@dataclass(frozen=True)
+class BrowserAction:
+    """Ação tipada e imutável para interação DOM fail-closed."""
+
+    action: BrowserActionKind
+    url: str | None = None
+    selector: str | None = None
+    value: str | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.action, str) and not isinstance(self.action, BrowserActionKind):
+            try:
+                parsed = BrowserActionKind(self.action.strip().lower())
+            except ValueError as exc:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: ação de browser não suportada: {self.action!r}"
+                ) from exc
+            object.__setattr__(self, "action", parsed)
+        elif not isinstance(self.action, BrowserActionKind):
+            raise LangGraphContractError(f"FAIL_CLOSED: ação de browser inválida: {self.action!r}")
+
+        if self.action == BrowserActionKind.NAVIGATE:
+            object.__setattr__(self, "url", _validate_non_empty_str(self.url, "url"))
+        elif self.action == BrowserActionKind.CLICK:
+            object.__setattr__(self, "selector", _validate_non_empty_str(self.selector, "selector"))
+        elif self.action == BrowserActionKind.FILL:
+            object.__setattr__(self, "selector", _validate_non_empty_str(self.selector, "selector"))
+            if not isinstance(self.value, str):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: campo value da ação fill deve ser string."
+                )
+        elif self.action == BrowserActionKind.EXTRACT_DOM and self.selector is not None:
+            object.__setattr__(self, "selector", _validate_non_empty_str(self.selector, "selector"))
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> BrowserAction:
+        """Constrói `BrowserAction` a partir de um dicionário de argumentos."""
+        if not isinstance(raw, Mapping):
+            raise LangGraphContractError("FAIL_CLOSED: ação de browser deve ser um Mapping.")
+        return cls(
+            action=raw.get("action"),  # type: ignore[arg-type]
+            url=raw.get("url"),
+            selector=raw.get("selector"),
+            value=raw.get("value"),
+        )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível da ação de browser."""
+        return {
+            "action": self.action.value,
+            "selector": self.selector,
+            "url": self.url,
+            "value": self.value,
+        }
+
+
+@dataclass(frozen=True)
+class DomainAllowlistPolicy:
+    """Política fail-closed de allowlist de domínios e orçamento do `BrowserDomTool`."""
+
+    allowed_hosts: tuple[str, ...]
+    max_steps: int = 16
+    max_dom_bytes: int = 64 * 1024
+    timeout_ms: int = 10_000
+
+    def __post_init__(self) -> None:
+        raw_hosts = self.allowed_hosts
+        if isinstance(raw_hosts, (str, bytes)) or not isinstance(raw_hosts, Iterable):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: allowed_hosts deve ser coleção iterável de strings."
+            )
+        normalized: list[str] = []
+        for entry in raw_hosts:
+            host = _validate_non_empty_str(entry, "allowed_hosts").lower()
+            if (
+                "*" in host
+                or "/" in host
+                or "\\" in host
+                or "@" in host
+                or "://" in host
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in host)
+            ):
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: host inválido ou wildcard proibido em allowed_hosts: {entry!r}."
+                )
+            normalized.append(host)
+        unique_hosts = tuple(sorted(set(normalized)))
+        if not unique_hosts:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: allowed_hosts não pode ser vazio em DomainAllowlistPolicy."
+            )
+        object.__setattr__(self, "allowed_hosts", unique_hosts)
+        object.__setattr__(self, "max_steps", _validate_positive_int(self.max_steps, "max_steps"))
+        object.__setattr__(
+            self, "max_dom_bytes", _validate_positive_int(self.max_dom_bytes, "max_dom_bytes")
+        )
+        object.__setattr__(
+            self, "timeout_ms", _validate_positive_int(self.timeout_ms, "timeout_ms")
+        )
+
+    def validate_url(self, raw_url: str) -> str:
+        """Valida URL contra anti-SSRF/traversal e allowlist estrita de domínios."""
+        cleaned = _validate_non_empty_str(raw_url, "url")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: URL contém caracteres de controle proibidos."
+            )
+        if "\\" in cleaned or "@" in cleaned:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: URL contém caractere proibido ('\\' ou '@'): {cleaned!r}."
+            )
+        lower = cleaned.lower()
+        if (
+            ".." in cleaned
+            or "%2e%2e" in lower
+            or "%2e." in lower
+            or ".%2e" in lower
+            or "%5c" in lower
+        ):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: URL contém sequência de path traversal proibida: {cleaned!r}."
+            )
+        parsed = urlsplit(cleaned)
+        if parsed.scheme not in ("http", "https"):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: esquema de URL não permitido (somente http/https): {cleaned!r}."
+            )
+        if parsed.username is not None or parsed.password is not None:
+            raise LangGraphContractError(f"FAIL_CLOSED: userinfo proibido na URL: {cleaned!r}.")
+        host = (parsed.hostname or "").lower()
+        if not host:
+            raise LangGraphContractError(f"FAIL_CLOSED: URL sem host válido: {cleaned!r}.")
+        if host not in self.allowed_hosts:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: domínio {host!r} fora da allowlist permitida ({', '.join(self.allowed_hosts)})."
+            )
+        return cleaned
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível da política de domínios."""
+        return {
+            "allowed_hosts": list(self.allowed_hosts),
+            "max_dom_bytes": self.max_dom_bytes,
+            "max_steps": self.max_steps,
+            "timeout_ms": self.timeout_ms,
+        }
+
+
+@dataclass(frozen=True)
+class BrowserObservation:
+    """Observação sanitizada e selada por `SHA-256` emitida pelo `BrowserDomTool`."""
+
+    url: str
+    dom_sha256: str
+    redacted_text: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "url", _validate_non_empty_str(self.url, "url"))
+        object.__setattr__(self, "dom_sha256", _validate_sha256_hex(self.dom_sha256, "dom_sha256"))
+        if not isinstance(self.redacted_text, str):
+            raise LangGraphContractError("FAIL_CLOSED: campo redacted_text deve ser string.")
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível da observação DOM."""
+        return {
+            "dom_sha256": self.dom_sha256,
+            "redacted_text": self.redacted_text,
+            "url": self.url,
+        }
 
 
 class CancellationToken:
@@ -2703,9 +3124,16 @@ class ArkheGraphAdapter(Protocol):
 __all__ = [
     "ALLOWED_MEDIA_PROVENANCE_SOURCES",
     "ALLOWED_MIME_TYPES_BY_MODALITY",
+    "BROWSER_DOM_CAPABILITY",
+    "BROWSER_DOM_TOOL_NAME",
     "C2_DATA_PLANE",
+    "CODE_INTERPRETER_EXEC_CAPABILITY",
     "CODE_INTERPRETER_PYTHON_CAPABILITY",
     "CODE_INTERPRETER_SQL_CAPABILITY",
+    "CODE_INTERPRETER_TOOL_NAME",
+    "DEFAULT_CODE_INTERPRETER_MAX_FUEL",
+    "DEFAULT_CODE_INTERPRETER_MAX_MEMORY_BYTES",
+    "DEFAULT_CODE_INTERPRETER_TIMEOUT_MS",
     "DEFAULT_MAX_AUDIO_BYTES",
     "DEFAULT_MAX_AUDIO_DURATION_MS",
     "DEFAULT_MAX_IMAGE_BYTES",
@@ -2717,6 +3145,9 @@ __all__ = [
     "GRAPH_INPUT_DIGEST_DOMAIN",
     "LANGGRAPH_CONTRACT_SCHEMA_VERSION",
     "LANGGRAPH_STATE_DIGEST_DOMAIN",
+    "MAX_CODE_INTERPRETER_FUEL",
+    "MAX_CODE_INTERPRETER_MEMORY_BYTES",
+    "MAX_CODE_INTERPRETER_TIMEOUT_MS",
     "MEDIA_PROVENANCE_TAG_DIGEST_DOMAIN",
     "MIN_LANDLOCK_ABI_VERSION",
     "MULTIMODAL_ATTACHMENT_DIGEST_DOMAIN",
@@ -2731,11 +3162,19 @@ __all__ = [
     "VISION_ALLOWED_MIME_TYPES",
     "VISION_EXTRACTION_DIGEST_DOMAIN",
     "VOICE_TURN_REQUEST_DIGEST_DOMAIN",
+    "WASM_LINEAR_MEMORY_PAGE_BYTES",
     "ArkheGraphAdapter",
     "ArkheGraphInput",
     "ArkheGraphResult",
+    "BrowserAction",
+    "BrowserActionKind",
+    "BrowserObservation",
     "CancellationToken",
     "CheckpointerKind",
+    "CodeInterpreterLimits",
+    "CodeInterpreterOutput",
+    "CodeInterpreterRequest",
+    "DomainAllowlistPolicy",
     "DualEpochHeader",
     "EscalationLevel",
     "GovernanceMandate",

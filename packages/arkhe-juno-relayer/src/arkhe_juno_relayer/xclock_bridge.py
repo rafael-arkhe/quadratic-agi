@@ -11,9 +11,11 @@ import hashlib
 import json
 import logging
 import os
+import subprocess
 import time
 import urllib.error
-from collections.abc import Callable, Mapping
+import urllib.parse
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, TypeVar, runtime_checkable
@@ -22,11 +24,14 @@ import httpx
 
 from .crypto import keccak256
 from .errors import REJECTED_INDETERMINATE, REJECTED_RPC_UNAVAILABLE, RelayerRejectionError
+from .messages_ptbr import format_operator_message
 from .transport import (
     DEFAULT_NODE,
     DEFAULT_TIMEOUT_SECONDS,
     XCLOCK_DECISION_HEALTHY,
     ZERO_PROOF_HASH,
+    CommandResult,
+    CommandRunner,
     JailRecoveryCapability,
     JunoReceiptAnchorClient,
     LivenessEnvelopeSnapshot,
@@ -34,6 +39,10 @@ from .transport import (
 
 DEFAULT_XCLOCK_LCD_URL = "https://lcd.uni.junonetwork.io"
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15.0
+DEFAULT_CAST_BIN = "cast"
+DEFAULT_EVM_PRIVATE_KEY_ENV = "ARKHE_EVM_PRIVATE_KEY"
+DEFAULT_EVM_MAX_RETRIES = 2
+DEFAULT_EVM_CONFIRMATIONS = 1
 EXPECTED_SAFETY_PLANE_CONTRACT = "SafetyPlane"
 SUPPORTED_SAFETY_PLANE_ABI_SCHEMAS: frozenset[str] = frozenset({"agievm-abi-v1", "agi-n1-abi-v1"})
 RECORD_HEARTBEAT_SIGNATURE = "recordHeartbeat(uint64,uint64,bytes32)"
@@ -162,6 +171,340 @@ class SafetyPlaneHeartbeatSink(Protocol):
     ) -> str:
         """Submete a transação `SafetyPlane.recordHeartbeat` e retorna o `tx_hash`."""
         ...
+
+
+def _validate_http_url(raw_url: str, *, field_name: str) -> str:
+    """Valida em modo fail-closed uma URL HTTP/HTTPS não vazia."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise ValueError(f"{field_name} deve ser uma URL HTTP/HTTPS não vazia.")
+    cleaned = raw_url.strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"{field_name} inválida (esperado http:// ou https://): {raw_url!r}")
+    return cleaned
+
+
+@dataclass(frozen=True)
+class EvmHeartbeatSinkConfig:
+    """Configuração imutável do sink EVM Foundry `cast send` para `SafetyPlane.recordHeartbeat`."""
+
+    rpc_url: str
+    fallback_rpc_urls: tuple[str, ...] = ()
+    cast_bin: str = DEFAULT_CAST_BIN
+    private_key_env: str = DEFAULT_EVM_PRIVATE_KEY_ENV
+    account: str | None = None
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    max_retries: int = DEFAULT_EVM_MAX_RETRIES
+    confirmations: int = DEFAULT_EVM_CONFIRMATIONS
+
+    def __post_init__(self) -> None:
+        primary_rpc = _validate_http_url(self.rpc_url, field_name="rpc_url")
+        if isinstance(self.fallback_rpc_urls, (str, bytes)):
+            raise ValueError("fallback_rpc_urls deve ser uma sequência de URLs HTTP/HTTPS.")
+        normalized_fallbacks: list[str] = []
+        for idx, candidate in enumerate(self.fallback_rpc_urls):
+            validated = _validate_http_url(candidate, field_name=f"fallback_rpc_urls[{idx}]")
+            if validated != primary_rpc and validated not in normalized_fallbacks:
+                normalized_fallbacks.append(validated)
+
+        if not isinstance(self.cast_bin, str) or not self.cast_bin.strip():
+            raise ValueError("cast_bin deve ser uma string não vazia.")
+        if not isinstance(self.private_key_env, str):
+            raise ValueError("private_key_env deve ser uma string.")
+        if self.account is not None and not isinstance(self.account, str):
+            raise ValueError("account deve ser uma string ou None.")
+        normalized_account = (
+            self.account.strip() if isinstance(self.account, str) and self.account.strip() else None
+        )
+        if isinstance(self.timeout_seconds, bool) or self.timeout_seconds <= 0:
+            raise ValueError("timeout_seconds deve ser > 0.")
+        if (
+            isinstance(self.max_retries, bool)
+            or not isinstance(self.max_retries, int)
+            or self.max_retries < 0
+        ):
+            raise ValueError("max_retries deve ser um inteiro >= 0.")
+        if (
+            isinstance(self.confirmations, bool)
+            or not isinstance(self.confirmations, int)
+            or self.confirmations < 1
+        ):
+            raise ValueError("confirmations deve ser um inteiro >= 1.")
+
+        object.__setattr__(self, "rpc_url", primary_rpc)
+        object.__setattr__(self, "fallback_rpc_urls", tuple(normalized_fallbacks))
+        object.__setattr__(self, "cast_bin", self.cast_bin.strip())
+        object.__setattr__(self, "private_key_env", self.private_key_env.strip())
+        object.__setattr__(self, "account", normalized_account)
+
+    @property
+    def rpc_endpoints(self) -> tuple[str, ...]:
+        """Retorna a sequência ordenada de endpoints RPC EVM (`rpc_url` + `fallback_rpc_urls`)."""
+        return (self.rpc_url, *self.fallback_rpc_urls)
+
+
+_REVERT_MARKERS: tuple[str, ...] = (
+    "execution reverted",
+    "revert",
+    "staleheartbeatheight",
+    "staleheartbeattimestamp",
+    "futureheartbeattimestamp",
+)
+
+
+def _normalize_evm_address(raw_addr: str, *, field_name: str = "safety_plane_address") -> str:
+    if not isinstance(raw_addr, str) or not raw_addr.strip():
+        raise ValueError(f"{field_name} deve ser um endereço EVM não vazio.")
+    normalized = raw_addr.strip().lower()
+    if not normalized.startswith("0x") or len(normalized) != 42:
+        raise ValueError(f"{field_name} inválido (esperado 0x + 40 hex): {raw_addr!r}")
+    try:
+        bytes.fromhex(normalized[2:])
+    except ValueError as exc:
+        raise ValueError(f"{field_name} com hexadecimal inválido: {exc}") from exc
+    return normalized
+
+
+def _normalize_calldata(raw_calldata: str) -> str:
+    if not isinstance(raw_calldata, str) or not raw_calldata.strip():
+        raise ValueError("calldata deve ser uma string hexadecimal não vazia.")
+    normalized = raw_calldata.strip().lower()
+    if not normalized.startswith("0x"):
+        raise ValueError("calldata deve iniciar com prefixo 0x.")
+    hex_body = normalized[2:]
+    if len(hex_body) < 8 or len(hex_body) % 2 != 0:
+        raise ValueError(f"calldata com comprimento hexadecimal inválido: {len(hex_body)}.")
+    try:
+        bytes.fromhex(hex_body)
+    except ValueError as exc:
+        raise ValueError(f"calldata hexadecimal inválido: {exc}") from exc
+    return normalized
+
+
+def _decode_process_stream(stream: str | bytes | None) -> str:
+    if isinstance(stream, bytes):
+        return stream.decode("utf-8", errors="replace")
+    return stream or ""
+
+
+def _is_receipt_status_success(raw_status: Any) -> bool:
+    if isinstance(raw_status, bool):
+        return False
+    if isinstance(raw_status, int):
+        return raw_status == 1
+    if isinstance(raw_status, str):
+        cleaned = raw_status.strip().lower()
+        if cleaned.startswith("0x"):
+            try:
+                return int(cleaned, 16) == 1
+            except ValueError:
+                return False
+        return cleaned == "1"
+    return False
+
+
+def _looks_like_revert(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _REVERT_MARKERS)
+
+
+class CastSafetyPlaneHeartbeatSink:
+    """Sink EVM fail-closed via Foundry `cast send` implementando `SafetyPlaneHeartbeatSink`."""
+
+    def __init__(
+        self,
+        config: EvmHeartbeatSinkConfig,
+        *,
+        runner: CommandRunner | None = None,
+        env: Mapping[str, str] | None = None,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        if not isinstance(config, EvmHeartbeatSinkConfig):
+            raise TypeError("config deve ser uma instância de EvmHeartbeatSinkConfig.")
+        self.config = config
+        self._runner = runner
+        self._env = env
+        self._logger = logger or logging.getLogger("arkhe.juno_relayer.xclock_bridge")
+        # Valida credencial de assinatura fail-closed já na construção do sink.
+        self._resolve_signer()
+
+    def _resolve_signer(self) -> tuple[str | None, str | None]:
+        """Valida e retorna exatamente uma fonte de assinatura: `(private_key, account)`."""
+        source_env = self._env if self._env is not None else os.environ
+        env_name = self.config.private_key_env
+        raw_pk = source_env.get(env_name, "") if env_name else ""
+        private_key = raw_pk.strip() if isinstance(raw_pk, str) else ""
+        account = self.config.account
+
+        if private_key and account is not None:
+            raise ValueError(
+                format_operator_message(
+                    "cli.heartbeat.ambiguous_evm_signer",
+                    private_key_env=env_name or DEFAULT_EVM_PRIVATE_KEY_ENV,
+                )
+            )
+        if not private_key and account is None:
+            raise ValueError(
+                format_operator_message(
+                    "cli.heartbeat.missing_evm_signer",
+                    private_key_env=env_name or DEFAULT_EVM_PRIVATE_KEY_ENV,
+                )
+            )
+        if private_key and any(ch in private_key for ch in ("\n", "\r", "\x00")):
+            raise ValueError("Chave privada EVM inválida na variável de ambiente configurada.")
+        return (private_key or None, account)
+
+    def _build_cast_send_cmd(
+        self,
+        *,
+        safety_plane_address: str,
+        calldata: str,
+        rpc_url: str,
+        account: str | None,
+    ) -> list[str]:
+        cmd = [
+            self.config.cast_bin,
+            "send",
+            safety_plane_address,
+            calldata,
+            "--rpc-url",
+            rpc_url,
+            "--confirmations",
+            str(self.config.confirmations),
+            "--json",
+        ]
+        if account is not None:
+            cmd.extend(["--account", account])
+        return cmd
+
+    def _run_cast(
+        self,
+        cmd: Sequence[str],
+        *,
+        private_key: str | None,
+    ) -> CommandResult | subprocess.CompletedProcess[str]:
+        if self._runner is not None:
+            return self._runner(cmd, self.config.timeout_seconds)
+        child_env = dict(self._env if self._env is not None else os.environ)
+        if private_key is not None:
+            child_env["ETH_PRIVATE_KEY"] = private_key
+        else:
+            child_env.pop("ETH_PRIVATE_KEY", None)
+        return subprocess.run(
+            list(cmd),
+            capture_output=True,
+            text=True,
+            timeout=self.config.timeout_seconds,
+            check=False,
+            env=child_env,
+        )
+
+    @staticmethod
+    def _parse_receipt_tx_hash(stdout: str, *, rpc_url: str) -> str:
+        try:
+            parsed = json.loads(stdout)
+        except json.JSONDecodeError as exc:
+            raise RelayerRejectionError(
+                REJECTED_INDETERMINATE,
+                f"Resposta JSON inválida de cast send em {rpc_url}: {exc}",
+            ) from exc
+        if not isinstance(parsed, Mapping):
+            raise RelayerRejectionError(
+                REJECTED_INDETERMINATE,
+                f"Recibo de cast send em {rpc_url} deve ser um objeto JSON.",
+            )
+        raw_status = parsed.get("status")
+        if not _is_receipt_status_success(raw_status):
+            raise RelayerRejectionError(
+                REJECTED_INDETERMINATE,
+                f"Transação SafetyPlane.recordHeartbeat revertida ou com status inválido "
+                f"(status={raw_status!r}) em {rpc_url}.",
+            )
+        raw_tx_hash = parsed.get("transactionHash")
+        if not isinstance(raw_tx_hash, str) or not raw_tx_hash.strip():
+            raise RelayerRejectionError(
+                REJECTED_INDETERMINATE,
+                f"Recibo de cast send sem transactionHash em {rpc_url}.",
+            )
+        try:
+            return decode_non_zero_bytes32(raw_tx_hash, field_name="transactionHash")
+        except ValueError as exc:
+            raise RelayerRejectionError(
+                REJECTED_INDETERMINATE,
+                f"transactionHash inválido no recibo de cast send em {rpc_url}: {exc}",
+            ) from exc
+
+    def record_heartbeat(
+        self,
+        *,
+        safety_plane_address: str,
+        juno_height: int,
+        juno_timestamp: int,
+        proof_hash: str,
+        calldata: str,
+    ) -> str:
+        """Submete `SafetyPlane.recordHeartbeat` via `cast send` e retorna o `tx_hash` validado."""
+        normalized_target = _normalize_evm_address(safety_plane_address)
+        _abi_word_uint64(juno_height, "juno_height")
+        _abi_word_uint64(juno_timestamp, "juno_timestamp")
+        decode_non_zero_bytes32(proof_hash, field_name="proof_hash")
+        normalized_calldata = _normalize_calldata(calldata)
+        private_key, account = self._resolve_signer()
+
+        transport_errors: list[str] = []
+        for _attempt in range(self.config.max_retries + 1):
+            for rpc_url in self.config.rpc_endpoints:
+                cmd = self._build_cast_send_cmd(
+                    safety_plane_address=normalized_target,
+                    calldata=normalized_calldata,
+                    rpc_url=rpc_url,
+                    account=account,
+                )
+                try:
+                    proc = self._run_cast(cmd, private_key=private_key)
+                except FileNotFoundError as exc:
+                    raise RelayerRejectionError(
+                        REJECTED_RPC_UNAVAILABLE,
+                        f"Binário Foundry '{self.config.cast_bin}' não encontrado: {exc}",
+                    ) from exc
+                except (
+                    TimeoutError,
+                    subprocess.TimeoutExpired,
+                    ConnectionError,
+                    OSError,
+                ) as exc:
+                    self._logger.warning(
+                        "Falha de transporte EVM ao invocar cast send em %s: %s",
+                        rpc_url,
+                        exc,
+                    )
+                    transport_errors.append(f"{rpc_url}: {exc}")
+                    continue
+
+                stdout = _decode_process_stream(proc.stdout).strip()
+                stderr = _decode_process_stream(proc.stderr).strip()
+                if proc.returncode == 0:
+                    return self._parse_receipt_tx_hash(stdout, rpc_url=rpc_url)
+
+                combined = f"{stdout}\n{stderr}".strip()
+                if _looks_like_revert(combined):
+                    raise RelayerRejectionError(
+                        REJECTED_INDETERMINATE,
+                        f"Transação SafetyPlane.recordHeartbeat revertida em {rpc_url}: {combined}",
+                    )
+                self._logger.warning(
+                    "Falha ao executar cast send em %s (rc=%s): %s",
+                    rpc_url,
+                    proc.returncode,
+                    combined,
+                )
+                transport_errors.append(f"{rpc_url} (rc={proc.returncode}): {combined}")
+
+        detail = "; ".join(transport_errors) or "nenhum endpoint RPC EVM disponível"
+        raise RelayerRejectionError(
+            REJECTED_RPC_UNAVAILABLE,
+            f"Todos os endpoints RPC EVM falharam ao submeter SafetyPlane.recordHeartbeat: {detail}",
+        )
 
 
 @dataclass(frozen=True)
@@ -561,6 +904,10 @@ class XClockHeartbeatBridge:
 
 
 __all__ = [
+    "DEFAULT_CAST_BIN",
+    "DEFAULT_EVM_CONFIRMATIONS",
+    "DEFAULT_EVM_MAX_RETRIES",
+    "DEFAULT_EVM_PRIVATE_KEY_ENV",
     "DEFAULT_HEARTBEAT_INTERVAL_SECONDS",
     "DEFAULT_XCLOCK_LCD_URL",
     "EXPECTED_SAFETY_PLANE_CONTRACT",
@@ -570,6 +917,8 @@ __all__ = [
     "SUPPORTED_SAFETY_PLANE_ABI_SCHEMAS",
     "XCLOCK_DECISION_HEALTHY",
     "ZERO_PROOF_HASH",
+    "CastSafetyPlaneHeartbeatSink",
+    "EvmHeartbeatSinkConfig",
     "HeartbeatRelayResult",
     "HttpGetFn",
     "JailRecoveryCapability",

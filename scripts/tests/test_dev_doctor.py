@@ -7,6 +7,7 @@ import json
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import dev_doctor  # noqa: E402
 
-REQUIRED_CHECK_FIELDS = {"tool", "required", "found", "ok", "hint"}
+REQUIRED_CHECK_FIELDS = {"tool", "required", "found", "ok", "hint", "category"}
 FENCED_BLOCK_RE = re.compile(r"```(?:bash|sh|shell|powershell)\s*\n(.*?)```", re.DOTALL)
 PATH_PREFIXES = (
     "packages/",
@@ -40,9 +41,14 @@ PATH_PREFIXES = (
 )
 
 
-def _make_fake_probe(responses: dict[str, tuple[int, str]]):
+def _make_fake_probe(
+    responses: dict[str, tuple[int, str]] | dict[tuple[str, ...], tuple[int, str]],
+):
     def _probe(cmd: list[str]) -> tuple[int, str]:
-        return responses.get(cmd[0], (127, ""))
+        cmd_key = tuple(cmd)
+        if cmd_key in responses:
+            return responses[cmd_key]  # type: ignore[index]
+        return responses.get(cmd[0], (127, ""))  # type: ignore[arg-type]
 
     return _probe
 
@@ -54,6 +60,18 @@ def _healthy_responses() -> dict[str, tuple[int, str]]:
         "cargo": (0, "cargo 1.100.1 (3acc79c0c 2026-11-05)"),
         "uv": (0, "uv 0.13.10 (x86_64-unknown-linux-gnu)"),
         "docker": (0, "Docker version 29.10.1, build c48360f"),
+        "systemctl": (0, "running"),
+    }
+
+
+def _healthy_env_kwargs() -> dict[str, object]:
+    return {
+        "platform": "linux",
+        "rlimit_nofile_probe": lambda: (65536, 65536),
+        "inotify_watches_probe": lambda: 524288,
+        "systemd_present_probe": lambda: True,
+        "localhost_probe": lambda: ["127.0.0.1"],
+        "port_bind_probe": lambda _host, _port: (True, ""),
     }
 
 
@@ -107,6 +125,7 @@ def test_doctor_foundry_optional_by_default_and_required_with_flag() -> None:
         REPO_ROOT,
         require_foundry=False,
         probe=_make_fake_probe(responses),
+        **_healthy_env_kwargs(),  # type: ignore[arg-type]
     )
     assert report_default.ok is True
     by_tool = {c.tool: c for c in report_default.checks}
@@ -117,11 +136,156 @@ def test_doctor_foundry_optional_by_default_and_required_with_flag() -> None:
         REPO_ROOT,
         require_foundry=True,
         probe=_make_fake_probe(responses),
+        **_healthy_env_kwargs(),  # type: ignore[arg-type]
     )
     assert report_strict.ok is False
     by_tool_strict = {c.tool: c for c in report_strict.checks}
     assert by_tool_strict["forge"].required is True
     assert by_tool_strict["forge"].ok is False
+
+
+def test_doctor_fails_closed_on_linux_systemd_and_network_checks() -> None:
+    """Falha fail-closed em daemon de contêiner, limites Linux, systemd degradado e portas locais."""
+    # 1. Baseline saudável com todas as categorias (`toolchain`, `system`, `network`) e portas livres
+    healthy = dev_doctor.run_doctor(
+        REPO_ROOT,
+        check_runtime_ports=True,
+        probe=_make_fake_probe(_healthy_responses()),
+        **_healthy_env_kwargs(),  # type: ignore[arg-type]
+    )
+    assert healthy.ok is True
+    by_tool_ok = {c.tool: c for c in healthy.checks}
+    assert by_tool_ok["docker/podman"].category == "toolchain"
+    assert by_tool_ok["linux:nofile"].category == "system"
+    assert by_tool_ok["linux:inotify"].category == "system"
+    assert by_tool_ok["linux:systemd"].category == "system"
+    assert by_tool_ok["net:localhost"].category == "network"
+    assert by_tool_ok["net:port-55432"].ok is True
+    assert by_tool_ok["net:port-8788"].ok is True
+    assert by_tool_ok["net:port-6379"].ok is True
+
+    # 2. Binário `docker --version` presente, mas `docker info` falha (daemon inacessível)
+    daemon_down: dict[object, tuple[int, str]] = dict(_healthy_responses())
+    daemon_down[("docker", "--version")] = (0, "Docker version 29.10.1, build c48360f")
+    daemon_down[("docker", "info")] = (1, "Cannot connect to the Docker daemon")
+    report_daemon = dev_doctor.run_doctor(
+        REPO_ROOT,
+        probe=_make_fake_probe(daemon_down),  # type: ignore[arg-type]
+        **_healthy_env_kwargs(),  # type: ignore[arg-type]
+    )
+    assert report_daemon.ok is False
+    by_tool_daemon = {c.tool: c for c in report_daemon.checks}
+    assert by_tool_daemon["docker/podman"].ok is False
+    assert "daemon inacessível" in (by_tool_daemon["docker/podman"].found or "")
+    assert "docker info" in by_tool_daemon["docker/podman"].hint
+
+    # 3. `RLIMIT_NOFILE` abaixo do mínimo (4096) falha fail-closed
+    low_nofile_kwargs = _healthy_env_kwargs()
+    low_nofile_kwargs["rlimit_nofile_probe"] = lambda: (1024, 4096)
+    report_nofile = dev_doctor.run_doctor(
+        REPO_ROOT,
+        probe=_make_fake_probe(_healthy_responses()),
+        **low_nofile_kwargs,  # type: ignore[arg-type]
+    )
+    assert report_nofile.ok is False
+    by_tool_nofile = {c.tool: c for c in report_nofile.checks}
+    assert by_tool_nofile["linux:nofile"].required is True
+    assert by_tool_nofile["linux:nofile"].ok is False
+
+    # 4. `fs.inotify.max_user_watches` abaixo do mínimo (65536) falha fail-closed
+    low_inotify_kwargs = _healthy_env_kwargs()
+    low_inotify_kwargs["inotify_watches_probe"] = lambda: 8192
+    report_inotify = dev_doctor.run_doctor(
+        REPO_ROOT,
+        probe=_make_fake_probe(_healthy_responses()),
+        **low_inotify_kwargs,  # type: ignore[arg-type]
+    )
+    assert report_inotify.ok is False
+    by_tool_inotify = {c.tool: c for c in report_inotify.checks}
+    assert by_tool_inotify["linux:inotify"].required is True
+    assert by_tool_inotify["linux:inotify"].ok is False
+
+    # 5. `systemd` degradado ou em manutenção falha fail-closed
+    for bad_state in ("degraded", "maintenance"):
+        sys_bad = _healthy_responses()
+        sys_bad["systemctl"] = (1, bad_state)
+        report_sys = dev_doctor.run_doctor(
+            REPO_ROOT,
+            probe=_make_fake_probe(sys_bad),
+            **_healthy_env_kwargs(),  # type: ignore[arg-type]
+        )
+        assert report_sys.ok is False
+        by_tool_sys = {c.tool: c for c in report_sys.checks}
+        assert by_tool_sys["linux:systemd"].required is True
+        assert by_tool_sys["linux:systemd"].ok is False
+        assert by_tool_sys["linux:systemd"].found == bad_state
+
+    # 6. Contêiner sem systemd (`/run/systemd/system` ausente) marca OPCIONAL/container sem falhar
+    container_kwargs = _healthy_env_kwargs()
+    container_kwargs["systemd_present_probe"] = lambda: False
+    report_container = dev_doctor.run_doctor(
+        REPO_ROOT,
+        probe=_make_fake_probe(_healthy_responses()),
+        **container_kwargs,  # type: ignore[arg-type]
+    )
+    assert report_container.ok is True
+    by_tool_container = {c.tool: c for c in report_container.checks}
+    assert by_tool_container["linux:systemd"].required is False
+    assert "OPCIONAL/container" in (by_tool_container["linux:systemd"].found or "")
+
+    # 7. `--skip-system-checks` é explícito no relatório (nunca silencioso)
+    report_skip = dev_doctor.run_doctor(
+        REPO_ROOT,
+        skip_system_checks=True,
+        probe=_make_fake_probe(_healthy_responses()),
+        **low_nofile_kwargs,  # type: ignore[arg-type]
+    )
+    assert report_skip.ok is True
+    by_tool_skip = {c.tool: c for c in report_skip.checks}
+    assert "system-checks" in by_tool_skip
+    assert by_tool_skip["system-checks"].category == "system"
+    assert by_tool_skip["system-checks"].required is False
+    assert "--skip-system-checks" in (by_tool_skip["system-checks"].found or "")
+
+    # 8. `localhost` sem resolução para `127.0.0.1` falha fail-closed
+    bad_localhost_kwargs = _healthy_env_kwargs()
+    bad_localhost_kwargs["localhost_probe"] = lambda: []
+    report_localhost = dev_doctor.run_doctor(
+        REPO_ROOT,
+        probe=_make_fake_probe(_healthy_responses()),
+        **bad_localhost_kwargs,  # type: ignore[arg-type]
+    )
+    assert report_localhost.ok is False
+    by_tool_localhost = {c.tool: c for c in report_localhost.checks}
+    assert by_tool_localhost["net:localhost"].required is True
+    assert by_tool_localhost["net:localhost"].ok is False
+
+    # 9. Conflito de porta loopback sob `--check-runtime-ports` falha fail-closed
+    conflict_kwargs = _healthy_env_kwargs()
+    conflict_kwargs["port_bind_probe"] = lambda _host, port: (
+        (False, "Address already in use") if port == 55432 else (True, "")
+    )
+    report_port = dev_doctor.run_doctor(
+        REPO_ROOT,
+        check_runtime_ports=True,
+        probe=_make_fake_probe(_healthy_responses()),
+        **conflict_kwargs,  # type: ignore[arg-type]
+    )
+    assert report_port.ok is False
+    by_tool_port = {c.tool: c for c in report_port.checks}
+    assert by_tool_port["net:port-55432"].required is True
+    assert by_tool_port["net:port-55432"].ok is False
+    assert by_tool_port["net:port-8788"].ok is True
+    assert by_tool_port["net:port-6379"].ok is True
+
+    # 10. Sonda real `default_port_bind_probe` detecta socket loopback efetivamente ocupado
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen(1)
+        busy_port = occupied.getsockname()[1]
+        available, detail = dev_doctor.default_port_bind_probe("127.0.0.1", busy_port)
+        assert available is False
+        assert detail != ""
 
 
 def _extract_readme_command_paths(readme_text: str) -> list[tuple[Path, str]]:
@@ -374,14 +538,127 @@ def test_makefile_7_stage_targets() -> None:
         assert "fail-closed" in fail_closed_deploy.stderr.lower()
 
 
+def test_doctor_contract_schema_category_and_cli_flags() -> None:
+    """Contrato v1 preserva retrocompatibilidade, expõe `category` e registra novas flags CLI."""
+    assert dev_doctor.SCHEMA_VERSION == "arkhe.dev_doctor.v1"
+    assert dev_doctor.CHECK_CATEGORIES == ("toolchain", "system", "network")
+
+    default_check = dev_doctor.ToolCheck(
+        tool="python3",
+        required=True,
+        found="3.12.16",
+        ok=True,
+        hint="",
+    )
+    assert default_check.category == "toolchain"
+    assert default_check.to_dict()["category"] == "toolchain"
+
+    parser = dev_doctor.build_parser()
+    parsed_default = parser.parse_args([])
+    assert parsed_default.check_runtime_ports is False
+    assert parsed_default.skip_system_checks is False
+
+    parsed_enabled = parser.parse_args(["--check-runtime-ports", "--skip-system-checks"])
+    assert parsed_enabled.check_runtime_ports is True
+    assert parsed_enabled.skip_system_checks is True
+
+    report = dev_doctor.run_doctor(
+        REPO_ROOT,
+        check_runtime_ports=False,
+        skip_system_checks=True,
+        probe=_make_fake_probe(_healthy_responses()),
+    )
+    payload = report.to_dict()
+    assert payload["schema"] == "arkhe.dev_doctor.v1"
+    for item in payload["checks"]:
+        assert REQUIRED_CHECK_FIELDS.issubset(item.keys())
+        assert item["category"] in dev_doctor.CHECK_CATEGORIES
+
+
+REQUIRED_HARNESS_MLOPS_CONSUMER_SUITES: tuple[tuple[str, str], ...] = (
+    ("agi-core-copilot", "tests/unit/test_langgraph_runner_consumer.py"),
+    ("agi-n1-stages", "packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py"),
+)
+
+
+def _parse_ci_python_matrix_tests(ci_python_text: str) -> dict[str, list[str]]:
+    """Extrai o mapeamento `matrix.name -> lista de testes` do bloco `matrix.include` de `ci-python.yml`."""
+    matrix_tests: dict[str, list[str]] = {}
+    in_include = False
+    include_indent: int | None = None
+    current_name: str | None = None
+
+    for raw_line in ci_python_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if not in_include:
+            if stripped == "include:":
+                in_include = True
+                include_indent = indent
+            continue
+
+        if include_indent is not None and indent <= include_indent:
+            break
+
+        name_match = re.match(r"^-\s+name:\s*(.+)$", stripped)
+        if name_match:
+            current_name = name_match.group(1).strip().strip("'\"")
+            matrix_tests.setdefault(current_name, [])
+            continue
+
+        tests_match = re.match(r"^tests:\s*(.+)$", stripped)
+        if tests_match and current_name is not None:
+            matrix_tests[current_name] = tests_match.group(1).strip().strip("'\"").split()
+
+    return matrix_tests
+
+
+def test_ci_and_makefile_include_harness_and_mlops_consumer_suites() -> None:
+    """Garante que as suítes consumidoras de harness e MLOps permaneçam no CI e no Makefile."""
+    ci_python_path = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
+    assert ci_python_path.is_file(), ".github/workflows/ci-python.yml ausente no repositório"
+    matrix_tests = _parse_ci_python_matrix_tests(ci_python_path.read_text(encoding="utf-8"))
+    assert matrix_tests, "Nenhuma entrada encontrada em `matrix.include` de ci-python.yml"
+
+    assert MAKEFILE_PATH.is_file(), "Makefile ausente na raiz do repositório"
+    _, targets = _parse_makefile(MAKEFILE_PATH.read_text(encoding="utf-8"))
+    assert "test" in targets, "Makefile deve definir o alvo `test:`"
+    _, test_recipe = targets["test"]
+    test_recipe_tokens = set(test_recipe.replace("\\\n", " ").split())
+
+    for matrix_name, suite_path in REQUIRED_HARNESS_MLOPS_CONSUMER_SUITES:
+        assert (REPO_ROOT / suite_path).is_file(), (
+            f"Suíte consumidora obrigatória ausente no repositório: {suite_path}"
+        )
+        assert matrix_name in matrix_tests, (
+            f"Entrada de matriz `{matrix_name}` ausente em .github/workflows/ci-python.yml"
+        )
+        assert suite_path in matrix_tests[matrix_name], (
+            f".github/workflows/ci-python.yml (matriz `{matrix_name}`) deve incluir "
+            f"`{suite_path}` (atual: {matrix_tests[matrix_name]})"
+        )
+        assert suite_path in test_recipe_tokens, (
+            f"Alvo `test:` do Makefile deve incluir `{suite_path}` na execução do pytest"
+        )
+
+
 class TestDevDoctor(unittest.TestCase):
     """Integração com `python3 -m unittest discover -s scripts/tests`."""
+
+    def test_doctor_contract_schema_category_and_cli_flags(self) -> None:
+        test_doctor_contract_schema_category_and_cli_flags()
 
     def test_doctor_fails_closed_on_missing_toolchain(self) -> None:
         test_doctor_fails_closed_on_missing_toolchain()
 
     def test_doctor_foundry_optional_by_default_and_required_with_flag(self) -> None:
         test_doctor_foundry_optional_by_default_and_required_with_flag()
+
+    def test_doctor_fails_closed_on_linux_systemd_and_network_checks(self) -> None:
+        test_doctor_fails_closed_on_linux_systemd_and_network_checks()
 
     def test_readme_paths_exist_in_repo(self) -> None:
         test_readme_paths_exist_in_repo()
@@ -394,6 +671,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_makefile_7_stage_targets(self) -> None:
         test_makefile_7_stage_targets()
+
+    def test_ci_and_makefile_include_harness_and_mlops_consumer_suites(self) -> None:
+        test_ci_and_makefile_include_harness_and_mlops_consumer_suites()
 
 
 if __name__ == "__main__":
