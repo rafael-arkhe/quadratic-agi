@@ -12,15 +12,18 @@ fornecendo:
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from typing import Any, TypedDict
 
 from agi_core.langgraph_contract import (
+    DEFAULT_MAX_AUDIO_BYTES,
+    DEFAULT_MAX_AUDIO_DURATION_MS,
     LANGGRAPH_CONTRACT_SCHEMA_VERSION,
     ArkheGraphAdapter,
     ArkheGraphInput,
     ArkheGraphResult,
+    CancellationToken,
     CheckpointerKind,
     GraphExecutionStatus,
     GraphStepRecord,
@@ -31,6 +34,10 @@ from agi_core.langgraph_contract import (
     VisionDocumentExtraction,
     VisionOcrAdapter,
     VisionPayloadLimits,
+    VoiceTurnAdapter,
+    VoiceTurnEvent,
+    VoiceTurnEventKind,
+    VoiceTurnRequest,
     canonical_json_dumps,
     compute_canonical_state_digest,
     verify_canonical_state_digest,
@@ -124,8 +131,183 @@ def _verify_checkpoint_snapshot(values: Mapping[str, Any]) -> str:
     return verify_canonical_state_digest(canonical_projection, raw_digest)
 
 
+def _validate_positive_limit(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: limite {field_name} deve ser inteiro positivo (> 0)."
+        )
+    return value
+
+
+def _parse_audio_duration_ms(metadata: Mapping[str, str]) -> int | None:
+    raw = metadata.get("audio_duration_ms", metadata.get("duration_ms"))
+    if raw is None:
+        return None
+    try:
+        parsed = int(str(raw).strip())
+    except ValueError as exc:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: metadata audio_duration_ms inválida: {raw!r}."
+        ) from exc
+    if parsed <= 0:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: metadata audio_duration_ms deve ser positiva (> 0): {parsed}."
+        )
+    return parsed
+
+
+class PipelineVoiceTurnAdapter:
+    """Adaptador plugável de turno de voz (STT -> LLM -> TTS) com cancelamento por `barge-in`."""
+
+    def __init__(
+        self,
+        *,
+        stt_transcriber: Callable[[VoiceTurnRequest], str],
+        llm_responder: Callable[[str, VoiceTurnRequest], Iterable[str]],
+        tts_synthesizer: Callable[[str, VoiceTurnRequest], Iterable[bytes]],
+        max_audio_bytes: int = DEFAULT_MAX_AUDIO_BYTES,
+        max_audio_duration_ms: int = DEFAULT_MAX_AUDIO_DURATION_MS,
+    ) -> None:
+        if not callable(stt_transcriber):
+            raise LangGraphContractError("FAIL_CLOSED: stt_transcriber deve ser chamável.")
+        if not callable(llm_responder):
+            raise LangGraphContractError("FAIL_CLOSED: llm_responder deve ser chamável.")
+        if not callable(tts_synthesizer):
+            raise LangGraphContractError("FAIL_CLOSED: tts_synthesizer deve ser chamável.")
+        self._stt_transcriber = stt_transcriber
+        self._llm_responder = llm_responder
+        self._tts_synthesizer = tts_synthesizer
+        self._max_audio_bytes = _validate_positive_limit(max_audio_bytes, "max_audio_bytes")
+        self._max_audio_duration_ms = _validate_positive_limit(
+            max_audio_duration_ms, "max_audio_duration_ms"
+        )
+
+    def stream_turn(
+        self,
+        request: VoiceTurnRequest,
+        *,
+        cancellation_token: CancellationToken | None = None,
+    ) -> Iterator[VoiceTurnEvent]:
+        """Executa o pipeline STT -> LLM -> TTS em streaming, abortando imediatamente em `barge-in`."""
+        if not isinstance(request, VoiceTurnRequest):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: request do turno de voz deve ser instância de VoiceTurnRequest."
+            )
+        if request.audio_size_bytes > self._max_audio_bytes:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: tamanho do áudio excede limite configurado no VoiceTurnAdapter "
+                f"({request.audio_size_bytes}B > {self._max_audio_bytes}B)."
+            )
+        if request.audio_duration_ms > self._max_audio_duration_ms:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: duração do áudio excede limite configurado no VoiceTurnAdapter "
+                f"({request.audio_duration_ms}ms > {self._max_audio_duration_ms}ms)."
+            )
+        token = cancellation_token if cancellation_token is not None else CancellationToken()
+        if not isinstance(token, CancellationToken):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: cancellation_token deve ser instância de CancellationToken."
+            )
+
+        seq = 0
+
+        def _abort_event() -> VoiceTurnEvent:
+            return VoiceTurnEvent(
+                turn_id=request.turn_id,
+                sequence=seq,
+                kind=VoiceTurnEventKind.BARGE_IN_ABORTED,
+                cancel_reason=token.reason or "barge_in",
+            )
+
+        if token.is_cancelled:
+            yield _abort_event()
+            return
+
+        # Estágio 1: STT (transcrição real do áudio)
+        raw_transcript = self._stt_transcriber(request)
+        if not isinstance(raw_transcript, str) or not raw_transcript.strip():
+            raise LangGraphContractError(
+                "FAIL_CLOSED: stt_transcriber deve retornar transcrição não vazia."
+            )
+        transcript = raw_transcript.strip()
+        if token.is_cancelled:
+            yield _abort_event()
+            return
+
+        yield VoiceTurnEvent(
+            turn_id=request.turn_id,
+            sequence=seq,
+            kind=VoiceTurnEventKind.STT_FINAL,
+            text=transcript,
+        )
+        seq += 1
+
+        if token.is_cancelled:
+            yield _abort_event()
+            return
+
+        # Estágio 2: LLM (streaming de tokens)
+        llm_parts: list[str] = []
+        for raw_token in self._llm_responder(transcript, request):
+            if token.is_cancelled:
+                yield _abort_event()
+                return
+            if not isinstance(raw_token, str) or not raw_token:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: llm_responder deve emitir tokens de texto não vazios."
+                )
+            llm_parts.append(raw_token)
+            yield VoiceTurnEvent(
+                turn_id=request.turn_id,
+                sequence=seq,
+                kind=VoiceTurnEventKind.LLM_TOKEN,
+                text=raw_token,
+            )
+            seq += 1
+            if token.is_cancelled:
+                yield _abort_event()
+                return
+
+        full_response = "".join(llm_parts).strip()
+        if not full_response:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: llm_responder concluiu sem gerar resposta de texto."
+            )
+
+        if token.is_cancelled:
+            yield _abort_event()
+            return
+
+        # Estágio 3: TTS (streaming de chunks de áudio)
+        for raw_chunk in self._tts_synthesizer(full_response, request):
+            if token.is_cancelled:
+                yield _abort_event()
+                return
+            if not isinstance(raw_chunk, (bytes, bytearray)) or len(raw_chunk) == 0:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: tts_synthesizer deve emitir chunks de áudio não vazios."
+                )
+            yield VoiceTurnEvent(
+                turn_id=request.turn_id,
+                sequence=seq,
+                kind=VoiceTurnEventKind.TTS_AUDIO_CHUNK,
+                audio_chunk=bytes(raw_chunk),
+            )
+            seq += 1
+            if token.is_cancelled:
+                yield _abort_event()
+                return
+
+        yield VoiceTurnEvent(
+            turn_id=request.turn_id,
+            sequence=seq,
+            kind=VoiceTurnEventKind.TURN_COMPLETED,
+            text=full_response,
+        )
+
+
 class MultimodalInputBridge:
-    """Bridge determinístico para entradas multimodais (imagem/áudio) no grafo Arkhe."""
+    """Bridge determinístico para entradas multimodais (imagem/áudio) e turnos de voz no grafo Arkhe."""
 
     def __init__(
         self,
@@ -133,7 +315,14 @@ class MultimodalInputBridge:
         *,
         vision_adapter: VisionOcrAdapter | None = None,
         vision_limits: VisionPayloadLimits | None = None,
+        voice_turn_adapter: VoiceTurnAdapter | None = None,
+        max_audio_bytes: int = DEFAULT_MAX_AUDIO_BYTES,
+        max_audio_duration_ms: int = DEFAULT_MAX_AUDIO_DURATION_MS,
     ) -> None:
+        if voice_turn_adapter is not None and not isinstance(voice_turn_adapter, VoiceTurnAdapter):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: voice_turn_adapter deve implementar o protocolo VoiceTurnAdapter."
+            )
         self._processor = processor
         if vision_adapter is not None:
             if not isinstance(vision_adapter, VisionOcrAdapter):
@@ -143,13 +332,138 @@ class MultimodalInputBridge:
             self._vision_adapter: VisionOcrAdapter = vision_adapter
         else:
             self._vision_adapter = VisionOcrGroundingAdapter(limits=vision_limits)
+        self._voice_turn_adapter = voice_turn_adapter
+        self._max_audio_bytes = _validate_positive_limit(max_audio_bytes, "max_audio_bytes")
+        self._max_audio_duration_ms = _validate_positive_limit(
+            max_audio_duration_ms, "max_audio_duration_ms"
+        )
 
     @property
     def vision_adapter(self) -> VisionOcrAdapter:
         """Retorna o adaptador de visão OCR/grounding acoplado à ponte multimodal."""
         return self._vision_adapter
 
-    def bridge(self, attachments: Sequence[MultimodalAttachment]) -> tuple[dict[str, Any], ...]:
+    @property
+    def voice_turn_adapter(self) -> VoiceTurnAdapter | None:
+        """Adaptador plugável `VoiceTurnAdapter` configurado na ponte multimodal, se houver."""
+        return self._voice_turn_adapter
+
+    @property
+    def max_audio_bytes(self) -> int:
+        """Limite máximo permitido de tamanho do áudio em bytes."""
+        return self._max_audio_bytes
+
+    @property
+    def max_audio_duration_ms(self) -> int:
+        """Limite máximo permitido de duração do áudio em milissegundos."""
+        return self._max_audio_duration_ms
+
+    def stream_voice_turn(
+        self,
+        request: VoiceTurnRequest,
+        *,
+        cancellation_token: CancellationToken | None = None,
+    ) -> Iterator[VoiceTurnEvent]:
+        """Executa um turno de voz em streaming via `VoiceTurnAdapter` com limites e `barge-in`."""
+        if self._voice_turn_adapter is None:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: VoiceTurnAdapter não configurado no MultimodalInputBridge."
+            )
+        if not isinstance(request, VoiceTurnRequest):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: request deve ser instância de VoiceTurnRequest."
+            )
+        if request.audio_size_bytes > self._max_audio_bytes:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: tamanho do áudio excede limite do MultimodalInputBridge "
+                f"({request.audio_size_bytes}B > {self._max_audio_bytes}B)."
+            )
+        if request.audio_duration_ms > self._max_audio_duration_ms:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: duração do áudio excede limite do MultimodalInputBridge "
+                f"({request.audio_duration_ms}ms > {self._max_audio_duration_ms}ms)."
+            )
+        for event in self._voice_turn_adapter.stream_turn(
+            request,
+            cancellation_token=cancellation_token,
+        ):
+            if not isinstance(event, VoiceTurnEvent):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: VoiceTurnAdapter deve emitir apenas instâncias de VoiceTurnEvent."
+                )
+            yield event
+            if event.kind == VoiceTurnEventKind.BARGE_IN_ABORTED:
+                return
+
+    def _run_audio_voice_turn(
+        self,
+        item: MultimodalAttachment,
+        *,
+        duration_ms: int,
+        audio_bytes: bytes | None,
+        cancellation_token: CancellationToken | None,
+    ) -> dict[str, Any]:
+        meta = dict(item.metadata)
+        turn_id = meta.get("turn_id") or f"voice-turn-{item.content_sha256[:12]}"
+        locale = meta.get("locale") or "pt-BR"
+        request = VoiceTurnRequest.from_attachment(
+            item,
+            turn_id=turn_id,
+            audio_duration_ms=duration_ms,
+            audio_bytes=audio_bytes,
+            locale=locale,
+            max_audio_bytes=self._max_audio_bytes,
+            max_audio_duration_ms=self._max_audio_duration_ms,
+        )
+        transcript = ""
+        llm_parts: list[str] = []
+        tts_chunk_digests: list[str] = []
+        event_kinds: list[str] = []
+        aborted = False
+        cancel_reason: str | None = None
+
+        for event in self.stream_voice_turn(request, cancellation_token=cancellation_token):
+            event_kinds.append(event.kind.value)
+            if event.kind == VoiceTurnEventKind.STT_FINAL and event.text is not None:
+                transcript = event.text
+            elif event.kind == VoiceTurnEventKind.LLM_TOKEN and event.text is not None:
+                llm_parts.append(event.text)
+            elif (
+                event.kind == VoiceTurnEventKind.TTS_AUDIO_CHUNK
+                and event.audio_chunk_sha256 is not None
+            ):
+                tts_chunk_digests.append(event.audio_chunk_sha256)
+            elif event.kind == VoiceTurnEventKind.BARGE_IN_ABORTED:
+                aborted = True
+                cancel_reason = event.cancel_reason or "barge_in"
+                break
+
+        if not aborted and not transcript:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: VoiceTurnAdapter concluiu sem emitir transcrição STT_FINAL."
+            )
+
+        return {
+            "aborted": aborted,
+            "audio_duration_ms": duration_ms,
+            "cancel_reason": cancel_reason,
+            "event_kinds": event_kinds,
+            "llm_response": "".join(llm_parts).strip(),
+            "modality": item.modality.value,
+            "request_digest_sha256": request.canonical_digest_sha256(),
+            "status": "ABORTED" if aborted else "COMPLETED",
+            "transcript": transcript,
+            "tts_chunk_digests": tts_chunk_digests,
+            "turn_id": request.turn_id,
+        }
+
+    def bridge(
+        self,
+        attachments: Sequence[MultimodalAttachment],
+        *,
+        cancellation_token: CancellationToken | None = None,
+        audio_bytes_by_sha256: Mapping[str, bytes] | None = None,
+    ) -> tuple[dict[str, Any], ...]:
         """Normaliza anexos multimodais em descritores canônicos auditáveis."""
         bridged: list[dict[str, Any]] = []
         for item in attachments:
@@ -157,6 +471,21 @@ class MultimodalInputBridge:
                 raise LangGraphContractError(
                     "FAIL_CLOSED: anexo inválido na ponte multimodal; esperado MultimodalAttachment."
                 )
+            item_meta = dict(item.metadata)
+            duration_ms: int | None = None
+            if item.modality == MediaModality.AUDIO:
+                if item.size_bytes > self._max_audio_bytes:
+                    raise LangGraphContractError(
+                        "FAIL_CLOSED: tamanho do anexo de áudio excede limite máximo permitido "
+                        f"({item.size_bytes}B > {self._max_audio_bytes}B)."
+                    )
+                duration_ms = _parse_audio_duration_ms(item_meta)
+                if duration_ms is not None and duration_ms > self._max_audio_duration_ms:
+                    raise LangGraphContractError(
+                        "FAIL_CLOSED: duração do anexo de áudio excede limite máximo permitido "
+                        f"({duration_ms}ms > {self._max_audio_duration_ms}ms)."
+                    )
+
             if item.modality == MediaModality.IMAGE:
                 extraction = self._vision_adapter.extract(item)
                 if not isinstance(extraction, VisionDocumentExtraction):
@@ -190,6 +519,23 @@ class MultimodalInputBridge:
                     features = vision_features
                 # Garante que os atributos retornados são JSON-canônicos antes de entrar no estado.
                 canonical_json_dumps(features)
+            elif item.modality == MediaModality.AUDIO and self._voice_turn_adapter is not None:
+                if duration_ms is None:
+                    raise LangGraphContractError(
+                        "FAIL_CLOSED: anexo de áudio com VoiceTurnAdapter exige metadata "
+                        "'audio_duration_ms' positiva."
+                    )
+                raw_audio = (
+                    audio_bytes_by_sha256.get(item.content_sha256)
+                    if audio_bytes_by_sha256 is not None
+                    else None
+                )
+                features = self._run_audio_voice_turn(
+                    item,
+                    duration_ms=duration_ms,
+                    audio_bytes=raw_audio,
+                    cancellation_token=cancellation_token,
+                )
             elif self._processor is not None:
                 raw_features = self._processor(item)
                 if not isinstance(raw_features, Mapping):
@@ -209,7 +555,7 @@ class MultimodalInputBridge:
                     "attachment_digest": item.canonical_digest_sha256(),
                     "bridge_features": features,
                     "content_sha256": item.content_sha256,
-                    "metadata": dict(item.metadata),
+                    "metadata": item_meta,
                     "mime_type": item.mime_type,
                     "modality": item.modality.value,
                     "size_bytes": item.size_bytes,
@@ -287,6 +633,7 @@ class LangGraphRunner:
         checkpointer: Any | None = None,
         step_handler: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
         multimodal_bridge: MultimodalInputBridge | None = None,
+        voice_turn_adapter: VoiceTurnAdapter | None = None,
         tool_capability_policy: ToolCapabilityPolicy | None = None,
         tool_executor: Callable[[str, Mapping[str, Any]], Mapping[str, Any]] | None = None,
         setup_postgres: bool = True,
@@ -307,9 +654,21 @@ class LangGraphRunner:
                 f"FAIL_CLOSED: checkpointer_kind inválido: {checkpointer_kind!r}"
             )
 
+        if voice_turn_adapter is not None and not isinstance(voice_turn_adapter, VoiceTurnAdapter):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: voice_turn_adapter deve implementar o protocolo VoiceTurnAdapter."
+            )
+        if multimodal_bridge is not None and voice_turn_adapter is not None:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: configure voice_turn_adapter diretamente ou dentro de "
+                "multimodal_bridge, não em ambos."
+            )
+
         self._checkpointer_kind = resolved_kind
         self._exit_stack = ExitStack()
-        self._multimodal_bridge = multimodal_bridge or MultimodalInputBridge()
+        self._multimodal_bridge = multimodal_bridge or MultimodalInputBridge(
+            voice_turn_adapter=voice_turn_adapter
+        )
         self._step_handler = step_handler or _default_step_handler
         if tool_capability_policy is not None and not isinstance(
             tool_capability_policy, ToolCapabilityPolicy
@@ -346,6 +705,18 @@ class LangGraphRunner:
     def tool_capability_policy(self) -> ToolCapabilityPolicy | None:
         """Política determinística de capabilities mínimas aplicada ao loop de ferramentas."""
         return self._tool_capability_policy
+
+    def stream_voice_turn(
+        self,
+        request: VoiceTurnRequest,
+        *,
+        cancellation_token: CancellationToken | None = None,
+    ) -> Iterator[VoiceTurnEvent]:
+        """Transmite eventos de um turno de voz (STT -> LLM -> TTS) com suporte a `barge-in`."""
+        return self._multimodal_bridge.stream_voice_turn(
+            request,
+            cancellation_token=cancellation_token,
+        )
 
     def close(self) -> None:
         """Libera recursos gerenciados do checkpointer (ex.: conexão PostgreSQL)."""
@@ -539,8 +910,16 @@ class LangGraphRunner:
         checkpoint_id: str | None,
         prior_values: Mapping[str, Any],
         resumed_from_checkpoint: bool,
+        cancellation_token: CancellationToken | None = None,
+        audio_bytes_by_sha256: Mapping[str, bytes] | None = None,
     ) -> ArkheGraphResult:
-        bridged_items = list(self._multimodal_bridge.bridge(attachments))
+        bridged_items = list(
+            self._multimodal_bridge.bridge(
+                attachments,
+                cancellation_token=cancellation_token,
+                audio_bytes_by_sha256=audio_bytes_by_sha256,
+            )
+        )
         config = self._build_config(thread_id, checkpoint_id=checkpoint_id)
         initial_state: _ArkheGraphState = {
             "context_hash": context_hash,
@@ -587,7 +966,13 @@ class LangGraphRunner:
             schema_version=LANGGRAPH_CONTRACT_SCHEMA_VERSION,
         )
 
-    def invoke(self, request: ArkheGraphInput) -> ArkheGraphResult:
+    def invoke(
+        self,
+        request: ArkheGraphInput,
+        *,
+        cancellation_token: CancellationToken | None = None,
+        audio_bytes_by_sha256: Mapping[str, bytes] | None = None,
+    ) -> ArkheGraphResult:
         """Executa um turno no `StateGraph` e persiste o checkpoint da thread."""
         if not isinstance(request, ArkheGraphInput):
             raise LangGraphContractError(
@@ -611,6 +996,8 @@ class LangGraphRunner:
             checkpoint_id=request.checkpoint_id,
             prior_values=prior_values,
             resumed_from_checkpoint=has_prior,
+            cancellation_token=cancellation_token,
+            audio_bytes_by_sha256=audio_bytes_by_sha256,
         )
 
     def resume(
@@ -619,6 +1006,8 @@ class LangGraphRunner:
         *,
         step_input: str | None = None,
         attachments: Sequence[MultimodalAttachment] = (),
+        cancellation_token: CancellationToken | None = None,
+        audio_bytes_by_sha256: Mapping[str, bytes] | None = None,
     ) -> ArkheGraphResult:
         """Retoma uma thread existente a partir do último checkpoint persistido (fail-closed)."""
         config = self._build_config(thread_id)
@@ -644,6 +1033,8 @@ class LangGraphRunner:
             checkpoint_id=None,
             prior_values=prior_values,
             resumed_from_checkpoint=True,
+            cancellation_token=cancellation_token,
+            audio_bytes_by_sha256=audio_bytes_by_sha256,
         )
 
     def get_state_digest(self, thread_id: str) -> str | None:
@@ -677,5 +1068,7 @@ __all__ = [
     "ArkheGraphAdapter",
     "LangGraphRunner",
     "MultimodalInputBridge",
+    "PipelineVoiceTurnAdapter",
     "VisionOcrGroundingAdapter",
+    "VoiceTurnAdapter",
 ]

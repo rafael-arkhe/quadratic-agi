@@ -35,11 +35,18 @@ from agi_core.graph_contract import (
     validate_sha256_hex,
 )
 from agi_core.langgraph_contract import (
+    DEFAULT_MAX_AUDIO_BYTES,
+    DEFAULT_MAX_AUDIO_DURATION_MS,
+    CancellationToken,
     LangGraphContractError,
     MediaModality,
     MultimodalAttachment,
     VisionOcrAdapter,
     VisionPayloadLimits,
+    VoiceTurnAdapter,
+    VoiceTurnEvent,
+    VoiceTurnEventKind,
+    VoiceTurnRequest,
 )
 from agi_core.vision_ocr import (
     VisionOcrGroundingAdapter,
@@ -391,8 +398,64 @@ class StatefulAgentGraph:
         )
 
 
-def _default_offline_asr_evaluator(item: MultimodalInput) -> dict[str, Any]:
-    """Avaliador ASR->texto determinístico offline para CI (sem chamadas de rede)."""
+def _estimate_wav_duration_ms(payload: bytes) -> int | None:
+    """Estima a duração em milissegundos de um payload WAV RIFF PCM válido."""
+    if len(payload) < 44 or payload[:4] != b"RIFF" or payload[8:12] != b"WAVE":
+        return None
+    byte_rate: int | None = None
+    data_size: int | None = None
+    offset = 12
+    while offset + 8 <= len(payload):
+        chunk_id = payload[offset : offset + 4]
+        chunk_size = struct.unpack_from("<I", payload, offset + 4)[0]
+        chunk_start = offset + 8
+        if chunk_id == b"fmt " and chunk_size >= 16 and chunk_start + 12 <= len(payload):
+            byte_rate = struct.unpack_from("<I", payload, chunk_start + 8)[0]
+        elif chunk_id == b"data":
+            data_size = min(chunk_size, max(0, len(payload) - chunk_start))
+            break
+        offset = chunk_start + chunk_size + (chunk_size % 2)
+    if not byte_rate or byte_rate <= 0 or data_size is None or data_size <= 0:
+        return None
+    return max(1, round((data_size * 1000) / byte_rate))
+
+
+def _parse_positive_metadata_int(metadata: Mapping[str, Any], key: str) -> int | None:
+    if key not in metadata or metadata[key] is None:
+        return None
+    raw = metadata[key]
+    if isinstance(raw, bool):
+        raise GraphContractError(f"FAIL_CLOSED: metadata {key} deve ser inteiro positivo (> 0).")
+    try:
+        parsed = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise GraphContractError(f"FAIL_CLOSED: metadata {key} inválida: {raw!r}.") from exc
+    if parsed <= 0:
+        raise GraphContractError(f"FAIL_CLOSED: metadata {key} deve ser positiva (> 0): {parsed}.")
+    return parsed
+
+
+def _evaluate_test_fixture_asr(
+    item: MultimodalInput,
+    *,
+    audio_bytes: bytes | None,
+    max_audio_bytes: int,
+    max_audio_duration_ms: int,
+) -> dict[str, Any]:
+    """Avaliador determinístico restrito exclusivamente a fixtures de teste (`fixture://`)."""
+    if audio_bytes is not None and len(audio_bytes) > max_audio_bytes:
+        raise GraphContractError(
+            "FAIL_CLOSED: tamanho do áudio excede limite máximo permitido "
+            f"({len(audio_bytes)}B > {max_audio_bytes}B)."
+        )
+    duration_ms = _parse_positive_metadata_int(item.metadata, "audio_duration_ms")
+    if duration_ms is None and audio_bytes is not None:
+        duration_ms = _estimate_wav_duration_ms(audio_bytes)
+    if duration_ms is not None and duration_ms > max_audio_duration_ms:
+        raise GraphContractError(
+            "FAIL_CLOSED: duração do áudio excede limite máximo permitido "
+            f"({duration_ms}ms > {max_audio_duration_ms}ms)."
+        )
     transcript = (item.transcript or "").strip()
     if not transcript:
         raise GraphContractError(
@@ -410,7 +473,7 @@ def _default_offline_asr_evaluator(item: MultimodalInput) -> dict[str, Any]:
 
 
 class MultimodalEvalHarness:
-    """Harness automatizado offline para entradas multimodais (VLM/OCR imagem+texto e áudio ASR->texto)."""
+    """Harness de avaliação multimodal (VLM/OCR imagem+texto e turno de voz plugável via `VoiceTurnAdapter`)."""
 
     def __init__(
         self,
@@ -420,7 +483,30 @@ class MultimodalEvalHarness:
         asr_evaluator: Callable[[MultimodalInput], Mapping[str, Any]] | None = None,
         vision_adapter: VisionOcrAdapter | None = None,
         vision_limits: VisionPayloadLimits | None = None,
+        voice_turn_adapter: VoiceTurnAdapter | None = None,
+        max_audio_bytes: int = DEFAULT_MAX_AUDIO_BYTES,
+        max_audio_duration_ms: int = DEFAULT_MAX_AUDIO_DURATION_MS,
     ) -> None:
+        if voice_turn_adapter is not None and not isinstance(voice_turn_adapter, VoiceTurnAdapter):
+            raise GraphContractError(
+                "FAIL_CLOSED: voice_turn_adapter deve implementar o protocolo VoiceTurnAdapter."
+            )
+        if (
+            isinstance(max_audio_bytes, bool)
+            or not isinstance(max_audio_bytes, int)
+            or max_audio_bytes <= 0
+        ):
+            raise GraphContractError(
+                "FAIL_CLOSED: max_audio_bytes deve ser inteiro positivo (> 0)."
+            )
+        if (
+            isinstance(max_audio_duration_ms, bool)
+            or not isinstance(max_audio_duration_ms, int)
+            or max_audio_duration_ms <= 0
+        ):
+            raise GraphContractError(
+                "FAIL_CLOSED: max_audio_duration_ms deve ser inteiro positivo (> 0)."
+            )
         self._store: CheckpointStore = (
             checkpoint_store if checkpoint_store is not None else JsonlWalCheckpointStore()
         )
@@ -433,8 +519,12 @@ class MultimodalEvalHarness:
         else:
             self._vision_adapter = VisionOcrGroundingAdapter(limits=vision_limits)
         self._vlm_evaluator = vlm_evaluator
-        self._asr_evaluator = asr_evaluator or _default_offline_asr_evaluator
-        self._active_payload_bytes_by_ref: Mapping[str, bytes] = {}
+        self._asr_evaluator = asr_evaluator
+        self._voice_turn_adapter = voice_turn_adapter
+        self._max_audio_bytes = max_audio_bytes
+        self._max_audio_duration_ms = max_audio_duration_ms
+        self._active_payload_bytes: Mapping[str, bytes] | None = None
+        self._active_cancellation_token: CancellationToken | None = None
         self._graph = StatefulAgentGraph(
             nodes=[
                 FunctionGraphNode("ingest_multimodal_inputs", self._node_ingest),
@@ -454,7 +544,11 @@ class MultimodalEvalHarness:
         """Executa o pipeline único `VisionOcrAdapter` sobre o `MultimodalInput` de imagem."""
         if item.image_sha256 is None:
             raise GraphContractError("FAIL_CLOSED: entrada de imagem exige image_sha256 preenchido")
-        raw_bytes = self._active_payload_bytes_by_ref.get(item.payload_ref)
+        raw_bytes = (
+            self._active_payload_bytes.get(item.payload_ref)
+            if self._active_payload_bytes is not None
+            else None
+        )
         if raw_bytes is None:
             raise GraphContractError(
                 "FAIL_CLOSED: bytes da imagem ausentes em payload_bytes_by_ref para "
@@ -526,6 +620,125 @@ class MultimodalEvalHarness:
         }
         return updated
 
+    def _evaluate_audio_item(self, item: MultimodalInput) -> dict[str, Any]:
+        audio_bytes = (
+            self._active_payload_bytes.get(item.payload_ref)
+            if self._active_payload_bytes is not None
+            else None
+        )
+        if self._voice_turn_adapter is not None:
+            size_bytes = (
+                len(audio_bytes)
+                if audio_bytes is not None
+                else _parse_positive_metadata_int(item.metadata, "audio_size_bytes")
+            )
+            if size_bytes is None:
+                raise GraphContractError(
+                    "FAIL_CLOSED: VoiceTurnAdapter exige bytes do áudio ou metadata "
+                    f"'audio_size_bytes' para payload_ref={item.payload_ref!r}."
+                )
+            duration_ms = _parse_positive_metadata_int(item.metadata, "audio_duration_ms")
+            if duration_ms is None and audio_bytes is not None:
+                duration_ms = _estimate_wav_duration_ms(audio_bytes)
+            if duration_ms is None:
+                raise GraphContractError(
+                    "FAIL_CLOSED: VoiceTurnAdapter exige metadata 'audio_duration_ms' positiva "
+                    f"para payload_ref={item.payload_ref!r}."
+                )
+            turn_id = str(
+                item.metadata.get("turn_id") or f"voice-turn-{(item.audio_sha256 or '')[:12]}"
+            )
+            locale = str(item.metadata.get("locale") or "pt-BR")
+            str_metadata = tuple(
+                (str(k), str(v))
+                for k, v in sorted(item.metadata.items(), key=lambda pair: str(pair[0]))
+            )
+            try:
+                request = VoiceTurnRequest(
+                    turn_id=turn_id,
+                    audio_mime_type=item.mime_type,
+                    audio_sha256=item.audio_sha256 or "",
+                    audio_size_bytes=size_bytes,
+                    audio_duration_ms=duration_ms,
+                    audio_bytes=audio_bytes,
+                    locale=locale,
+                    max_audio_bytes=self._max_audio_bytes,
+                    max_audio_duration_ms=self._max_audio_duration_ms,
+                    storage_uri=item.payload_ref,
+                    metadata=str_metadata,
+                )
+            except LangGraphContractError as exc:
+                raise GraphContractError(str(exc)) from exc
+
+            transcript = ""
+            llm_parts: list[str] = []
+            tts_chunk_digests: list[str] = []
+            event_kinds: list[str] = []
+            aborted = False
+            cancel_reason: str | None = None
+            try:
+                for event in self._voice_turn_adapter.stream_turn(
+                    request,
+                    cancellation_token=self._active_cancellation_token,
+                ):
+                    if not isinstance(event, VoiceTurnEvent):
+                        raise GraphContractError(
+                            "FAIL_CLOSED: VoiceTurnAdapter deve emitir instâncias de VoiceTurnEvent."
+                        )
+                    event_kinds.append(event.kind.value)
+                    if event.kind == VoiceTurnEventKind.STT_FINAL and event.text is not None:
+                        transcript = event.text
+                    elif event.kind == VoiceTurnEventKind.LLM_TOKEN and event.text is not None:
+                        llm_parts.append(event.text)
+                    elif (
+                        event.kind == VoiceTurnEventKind.TTS_AUDIO_CHUNK
+                        and event.audio_chunk_sha256 is not None
+                    ):
+                        tts_chunk_digests.append(event.audio_chunk_sha256)
+                    elif event.kind == VoiceTurnEventKind.BARGE_IN_ABORTED:
+                        aborted = True
+                        cancel_reason = event.cancel_reason or "barge_in"
+                        break
+            except LangGraphContractError as exc:
+                raise GraphContractError(str(exc)) from exc
+
+            if not aborted and not transcript:
+                raise GraphContractError(
+                    "FAIL_CLOSED: VoiceTurnAdapter concluiu sem emitir transcrição STT_FINAL."
+                )
+
+            return {
+                "modality": "asr",
+                "mime_type": item.mime_type,
+                "payload_ref": item.payload_ref,
+                "audio_sha256": item.audio_sha256,
+                "audio_duration_ms": duration_ms,
+                "transcript": transcript,
+                "token_count": len(transcript.split()) if transcript else 0,
+                "llm_response": "".join(llm_parts).strip(),
+                "tts_chunk_digests": tts_chunk_digests,
+                "event_kinds": event_kinds,
+                "aborted": aborted,
+                "cancel_reason": cancel_reason,
+                "status": "ABORTED" if aborted else "OK",
+            }
+
+        if self._asr_evaluator is not None:
+            return dict(self._asr_evaluator(item))
+
+        if item.payload_ref.startswith("fixture://"):
+            return _evaluate_test_fixture_asr(
+                item,
+                audio_bytes=audio_bytes,
+                max_audio_bytes=self._max_audio_bytes,
+                max_audio_duration_ms=self._max_audio_duration_ms,
+            )
+
+        raise GraphContractError(
+            "FAIL_CLOSED: avaliação de áudio em runtime exige VoiceTurnAdapter configurado "
+            f"(payload_ref={item.payload_ref!r})."
+        )
+
     def _node_evaluate(self, state: dict[str, Any]) -> dict[str, Any]:
         raw_inputs = state.get("multimodal_inputs")
         if not isinstance(raw_inputs, list) or not raw_inputs:
@@ -540,7 +753,7 @@ class MultimodalEvalHarness:
                 else:
                     result = self._evaluate_image_with_vision_adapter(item)
             elif item.modality == "audio":
-                result = dict(self._asr_evaluator(item))
+                result = self._evaluate_audio_item(item)
             else:
                 raise GraphContractError(
                     f"FAIL_CLOSED: modalidade não suportada pelo harness: {item.mime_type!r}"
@@ -574,8 +787,9 @@ class MultimodalEvalHarness:
         payload_bytes_by_ref: Mapping[str, bytes] | None = None,
         resume_from_digest: str | None = None,
         on_after_checkpoint: Callable[[CheckpointRecord], None] | None = None,
+        cancellation_token: CancellationToken | None = None,
     ) -> GraphExecutionReceipt:
-        """Executa o harness multimodal offline validando digests e propagando-os ao recibo."""
+        """Executa o harness multimodal validando digests, limites de áudio e propagando-os ao recibo."""
         if not inputs:
             raise GraphContractError(
                 "FAIL_CLOSED: MultimodalEvalHarness exige ao menos 1 MultimodalInput"
@@ -599,7 +813,8 @@ class MultimodalEvalHarness:
                     )
             serialized_inputs.append(item.to_dict())
 
-        self._active_payload_bytes_by_ref = dict(payload_bytes_by_ref or {})
+        self._active_payload_bytes = payload_bytes_by_ref
+        self._active_cancellation_token = cancellation_token
         try:
             return self._graph.run(
                 initial_state={"multimodal_inputs": serialized_inputs},
@@ -608,7 +823,8 @@ class MultimodalEvalHarness:
                 on_after_checkpoint=on_after_checkpoint,
             )
         finally:
-            self._active_payload_bytes_by_ref = {}
+            self._active_payload_bytes = None
+            self._active_cancellation_token = None
 
 
 def build_minimal_png_bytes(
