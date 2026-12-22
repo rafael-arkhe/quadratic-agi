@@ -638,9 +638,9 @@ def test_unit_single_source_abi_readers_and_facade_decoder() -> None:
 
 
 def test_copilot_resumes_from_langgraph_checkpoint_with_multimodal_digest(
-    unit_double: tuple[LocalAnvilActionGateNode, str],
+    unit_double: tuple[LocalAnvilActionGateNode, str], tmp_path: Path
 ) -> None:
-    """Copiloto acopla `LangGraphRunner` + `MultimodalInputBridge`, retoma checkpoint e vincula digests multimodais."""
+    """Copiloto acopla `LangGraphRunner` + `MultimodalInputBridge`, retoma checkpoint e vincula digests ao recibo."""
     from agi_core.langgraph_contract import (
         CheckpointerKind,
         LangGraphContractError,
@@ -652,11 +652,15 @@ def test_copilot_resumes_from_langgraph_checkpoint_with_multimodal_digest(
     node, unit_double_rpc = unit_double
     signer_addr = private_key_to_address(UNIT_TEST_PK)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=77)
+    bridged_modalities: list[str] = []
     bridge = MultimodalInputBridge(
-        processor=lambda item: {
-            "modality": item.modality.value,
-            "sha256_prefix": item.content_sha256[:16],
-        }
+        processor=lambda item: (
+            bridged_modalities.append(item.modality.value)
+            or {
+                "modality": item.modality.value,
+                "sha256_prefix": item.content_sha256[:16],
+            }
+        )
     )
     runner = LangGraphRunner(
         checkpointer_kind=CheckpointerKind.MEMORY,
@@ -700,10 +704,18 @@ def test_copilot_resumes_from_langgraph_checkpoint_with_multimodal_digest(
     assert outcome_turn1.receipt.approved is True
     assert outcome_turn1.forwarded_to_attendant is True
     assert outcome_turn1.human_decision is not None
+    assert outcome_turn1.graph_result is not None
     assert outcome_turn1.graph_thread_id == thread_id
     assert outcome_turn1.graph_resumed_from_checkpoint is False
     assert outcome_turn1.graph_checkpoint_id is not None
     assert outcome_turn1.graph_state_digest_sha256 == runner.get_state_digest(thread_id)
+    assert (
+        outcome_turn1.receipt.graph_state_digest == outcome_turn1.graph_result.state_digest_sha256
+    )
+    assert outcome_turn1.receipt.graph_checkpoint_id == outcome_turn1.graph_result.checkpoint_id
+    assert outcome_turn1.receipt.graph_attachment_digests == (
+        image_attachment.canonical_digest_sha256(),
+    )
     assert outcome_turn1.graph_attachment_digests == (image_attachment.canonical_digest_sha256(),)
     assert "0x" + outcome_turn1.graph_state_digest_sha256 in outcome_turn1.proposal.evidence_refs
     assert "0x" + image_attachment.canonical_digest_sha256() in outcome_turn1.proposal.evidence_refs
@@ -727,6 +739,10 @@ def test_copilot_resumes_from_langgraph_checkpoint_with_multimodal_digest(
     assert outcome_turn2.receipt.approved is True
     assert outcome_turn2.forwarded_to_attendant is True
     assert outcome_turn2.human_decision is not None
+    assert outcome_turn2.graph_result is not None
+    assert outcome_turn2.graph_result.resumed_from_checkpoint is True
+    assert outcome_turn2.graph_result.output_payload["turn"] == 2
+    assert outcome_turn2.graph_result.output_payload["modalities"] == ["audio", "image"]
     assert outcome_turn2.graph_thread_id == thread_id
     assert outcome_turn2.graph_resumed_from_checkpoint is True
     assert outcome_turn2.graph_checkpoint_id is not None
@@ -734,14 +750,47 @@ def test_copilot_resumes_from_langgraph_checkpoint_with_multimodal_digest(
     assert outcome_turn2.graph_state_digest_sha256 is not None
     assert outcome_turn2.graph_state_digest_sha256 != outcome_turn1.graph_state_digest_sha256
     assert outcome_turn2.graph_state_digest_sha256 == runner.get_state_digest(thread_id)
+    assert (
+        outcome_turn2.receipt.graph_state_digest == outcome_turn2.graph_result.state_digest_sha256
+    )
+    assert outcome_turn2.receipt.graph_checkpoint_id == outcome_turn2.graph_result.checkpoint_id
+    assert outcome_turn2.receipt.graph_attachment_digests == (
+        image_attachment.canonical_digest_sha256(),
+        audio_attachment.canonical_digest_sha256(),
+    )
     assert outcome_turn2.graph_attachment_digests == (
         image_attachment.canonical_digest_sha256(),
         audio_attachment.canonical_digest_sha256(),
     )
+    assert bridged_modalities == ["image", "audio"]
     assert "0x" + outcome_turn2.graph_state_digest_sha256 in outcome_turn2.proposal.evidence_refs
     assert "0x" + image_attachment.canonical_digest_sha256() in outcome_turn2.proposal.evidence_refs
     assert "0x" + audio_attachment.canonical_digest_sha256() in outcome_turn2.proposal.evidence_refs
     assert len(runner.get_checkpoint_history(thread_id)) >= 2
+
+    # Round-trip de serialização preserva `graph_state_digest` e continua aprovado pelo verificador isolado.
+    receipt_dict = outcome_turn2.receipt.to_dict()
+    assert receipt_dict["graph_state_digest"] == outcome_turn2.graph_result.state_digest_sha256
+    assert OnChainReceipt.from_dict(receipt_dict).graph_state_digest == (
+        outcome_turn2.graph_result.state_digest_sha256
+    )
+    receipt_file = tmp_path / "copilot_langgraph_receipt.json"
+    receipt_file.write_text(json.dumps(receipt_dict, indent=2, sort_keys=True), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(VERIFIER_SCRIPT),
+            "--receipt",
+            str(receipt_file),
+            "--rpc-url",
+            unit_double_rpc,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT={proc.stdout}\nSTDERR={proc.stderr}"
+    assert "agi_core.copilot_loaded=False" in proc.stdout
 
     # Comportamento fail-closed: thread_id sem graph_runner ou retomada de thread inexistente.
     client_without_runner = ActionGateCopilotClient(

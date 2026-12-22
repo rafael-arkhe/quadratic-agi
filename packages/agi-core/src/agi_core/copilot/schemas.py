@@ -10,7 +10,10 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from agi_core.langgraph_contract import ArkheGraphResult
 
 from agi_core.receipt_kernel import (
     FORBIDDEN_MODEL_ALIASES,
@@ -383,6 +386,9 @@ class OnChainReceipt:
     proposal_hash: str = ZERO_BYTES32
     model_id: str = ZERO_BYTES32
     signature_valid: bool = False
+    graph_state_digest: str | None = None
+    graph_checkpoint_id: str | None = None
+    graph_attachment_digests: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -421,9 +427,29 @@ class OnChainReceipt:
             self, "proposal_hash", normalize_bytes32(self.proposal_hash, "proposal_hash")
         )
         object.__setattr__(self, "model_id", normalize_bytes32(self.model_id, "model_id"))
+        if self.graph_state_digest is not None:
+            object.__setattr__(
+                self,
+                "graph_state_digest",
+                normalize_bytes32(self.graph_state_digest, "graph_state_digest")[2:],
+            )
+        if self.graph_checkpoint_id is not None:
+            cleaned_ckpt = str(self.graph_checkpoint_id).strip()
+            if not cleaned_ckpt:
+                raise ValueError("graph_checkpoint_id não pode ser vazio quando informado")
+            object.__setattr__(self, "graph_checkpoint_id", cleaned_ckpt)
+        if self.graph_attachment_digests:
+            object.__setattr__(
+                self,
+                "graph_attachment_digests",
+                tuple(
+                    normalize_bytes32(digest, "graph_attachment_digests")[2:]
+                    for digest in self.graph_attachment_digests
+                ),
+            )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": "agi-n1-receipt-v1",
             "approved": self.approved,
             "decision_code": self.decision_code,
@@ -454,6 +480,13 @@ class OnChainReceipt:
             "signature": self.signature,
             "signature_valid": self.signature_valid,
         }
+        if self.graph_state_digest is not None:
+            payload["graph_state_digest"] = self.graph_state_digest
+        if self.graph_checkpoint_id is not None:
+            payload["graph_checkpoint_id"] = self.graph_checkpoint_id
+        if self.graph_attachment_digests:
+            payload["graph_attachment_digests"] = list(self.graph_attachment_digests)
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> OnChainReceipt:
@@ -486,6 +519,19 @@ class OnChainReceipt:
             proposal_hash=str(data.get("proposal_hash", ZERO_BYTES32)),
             model_id=str(data.get("model_id", ZERO_BYTES32)),
             signature_valid=bool(data.get("signature_valid", False)),
+            graph_state_digest=(
+                str(data["graph_state_digest"])
+                if data.get("graph_state_digest") is not None
+                else None
+            ),
+            graph_checkpoint_id=(
+                str(data["graph_checkpoint_id"])
+                if data.get("graph_checkpoint_id") is not None
+                else None
+            ),
+            graph_attachment_digests=tuple(
+                str(item) for item in (data.get("graph_attachment_digests") or ())
+            ),
         )
 
 
@@ -551,6 +597,7 @@ class ProposalOutcome:
     latency_ms: float
     idempotency_key: str | None = None
     effect_state: EffectLedgerState | None = None
+    graph_result: ArkheGraphResult | None = None
     graph_thread_id: str | None = None
     graph_checkpoint_id: str | None = None
     graph_state_digest_sha256: str | None = None

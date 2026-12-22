@@ -19,7 +19,10 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from agi_core.langgraph_runner import LangGraphRunner
 
 from agi_core.copilot.effect_ledger import (
     CopilotEffectLedgerPort,
@@ -659,13 +662,13 @@ class ActionGateCopilotClient:
         runtime_actor: str = "quadratic-agi-n1",
         effect_ledger: CopilotEffectLedgerPort | None = None,
         effect_ledger_path: str | Path | None = None,
-        graph_runner: ArkheGraphAdapter | None = None,
+        graph_runner: LangGraphRunner | ArkheGraphAdapter | None = None,
     ) -> None:
         if graph_runner is not None and not isinstance(graph_runner, ArkheGraphAdapter):
             raise TypeError(
                 "FAIL_CLOSED: graph_runner deve implementar o protocolo ArkheGraphAdapter."
             )
-        self._graph_runner: ArkheGraphAdapter | None = graph_runner
+        self._graph_runner: LangGraphRunner | ArkheGraphAdapter | None = graph_runner
         self.rpc_url = rpc_url
         self.gate_address = normalize_address(gate_address, "gate_address")
         self.private_key = private_key
@@ -741,7 +744,7 @@ class ActionGateCopilotClient:
         return self._effect_ledger
 
     @property
-    def graph_runner(self) -> ArkheGraphAdapter | None:
+    def graph_runner(self) -> LangGraphRunner | ArkheGraphAdapter | None:
         """Retorna o executor de grafo (`ArkheGraphAdapter` / `LangGraphRunner`) acoplado ao copiloto."""
         return self._graph_runner
 
@@ -1165,6 +1168,20 @@ class ActionGateCopilotClient:
         except Exception:
             return self._fail_closed_indeterminate_receipt(proposal, chain_id=chain_id)
 
+    @staticmethod
+    def _attach_graph_digest_to_receipt(
+        receipt: OnChainReceipt,
+        graph_result: ArkheGraphResult | None,
+    ) -> OnChainReceipt:
+        if graph_result is None:
+            return receipt
+        return replace(
+            receipt,
+            graph_state_digest=graph_result.state_digest_sha256,
+            graph_checkpoint_id=graph_result.checkpoint_id,
+            graph_attachment_digests=graph_result.attachment_digests,
+        )
+
     def propose_and_deliver(
         self,
         proposal: N1Proposal,
@@ -1234,6 +1251,7 @@ class ActionGateCopilotClient:
                     latency_ms=latency_ms,
                     idempotency_key=resolved_key,
                     effect_state=EffectLedgerState.COMMIT,
+                    graph_result=graph_result,
                     **graph_fields,
                 )
             if reservation.status == EffectReservationStatus.REPLAY_COMPENSATED:
@@ -1248,6 +1266,7 @@ class ActionGateCopilotClient:
                     latency_ms=latency_ms,
                     idempotency_key=resolved_key,
                     effect_state=EffectLedgerState.COMPENSATE,
+                    graph_result=graph_result,
                     **graph_fields,
                 )
             if (
@@ -1327,6 +1346,7 @@ class ActionGateCopilotClient:
                 latency_ms=latency_ms,
                 idempotency_key=resolved_key,
                 effect_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                graph_result=graph_result,
                 **graph_fields,
             )
 
@@ -1357,7 +1377,10 @@ class ActionGateCopilotClient:
             )
             raise
         except Exception as exc:
-            indeterminate = self._fail_closed_indeterminate_receipt(effective_proposal, chain_id=0)
+            indeterminate = self._attach_graph_digest_to_receipt(
+                self._fail_closed_indeterminate_receipt(effective_proposal, chain_id=0),
+                graph_result,
+            )
             self._effect_ledger.transition(
                 idempotency_key=resolved_key,
                 to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
@@ -1375,9 +1398,11 @@ class ActionGateCopilotClient:
                 latency_ms=(time.perf_counter() - start) * 1000.0,
                 idempotency_key=resolved_key,
                 effect_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                graph_result=graph_result,
                 **graph_fields,
             )
 
+        receipt = self._attach_graph_digest_to_receipt(receipt, graph_result)
         latency_ms = (time.perf_counter() - start) * 1000.0
 
         # Falha incerta de transporte/timeout ou recibo não selado on-chain -> RECONCILIATION_REQUIRED.
@@ -1402,6 +1427,7 @@ class ActionGateCopilotClient:
                 latency_ms=latency_ms,
                 idempotency_key=resolved_key,
                 effect_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                graph_result=graph_result,
                 **graph_fields,
             )
 
@@ -1437,6 +1463,7 @@ class ActionGateCopilotClient:
                 latency_ms=latency_ms,
                 idempotency_key=resolved_key,
                 effect_state=EffectLedgerState.COMPENSATE,
+                graph_result=graph_result,
                 **graph_fields,
             )
 
@@ -1463,6 +1490,7 @@ class ActionGateCopilotClient:
                     latency_ms=(time.perf_counter() - start) * 1000.0,
                     idempotency_key=resolved_key,
                     effect_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                    graph_result=graph_result,
                     **graph_fields,
                 )
 
@@ -1483,5 +1511,6 @@ class ActionGateCopilotClient:
             latency_ms=(time.perf_counter() - start) * 1000.0,
             idempotency_key=resolved_key,
             effect_state=EffectLedgerState.COMMIT,
+            graph_result=graph_result,
             **graph_fields,
         )
