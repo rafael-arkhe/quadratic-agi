@@ -120,7 +120,7 @@ def _coerce_promotion_bundle(
             evidence_metrics=bundle.get("evidence_metrics", {}),  # type: ignore[arg-type]
             shard_report_digest=bundle.get("shard_report_digest"),  # type: ignore[arg-type]
             mup_evidence_digest=bundle.get("mup_evidence_digest"),  # type: ignore[arg-type]
-            tokenizer_digest=bundle.get("tokenizer_digest"),  # type: ignore[arg-type]
+            tokenizer_digest=bundle.get("tokenizer_digest", ""),  # type: ignore[arg-type]
             global_agi_validated=bool(bundle.get("global_agi_validated", False)),
         )
     raise PretrainingPromotionRejectedError(
@@ -186,8 +186,11 @@ def verify_pretraining_promotion_bundle(
             reasons.append("invalid_mup_evidence_digest")
 
     raw_tokenizer_digest = coerced.tokenizer_digest
-    if raw_tokenizer_digest is None:
+    if raw_tokenizer_digest is None or (
+        isinstance(raw_tokenizer_digest, str) and not raw_tokenizer_digest.strip()
+    ):
         tokenizer_digest = None
+        reasons.append("missing_tokenizer_digest")
     else:
         tokenizer_digest = _normalize_sha256_hex(raw_tokenizer_digest)
         if tokenizer_digest is None:
@@ -246,7 +249,7 @@ def verify_pretraining_promotion_bundle(
         evidence_metrics=dict(coerced.evidence_metrics),
         shard_report_digest=shard_digest,
         mup_evidence_digest=mup_digest,
-        tokenizer_digest=tokenizer_digest,
+        tokenizer_digest=tokenizer_digest or "",
         global_agi_validated=False,
     )
 
