@@ -616,7 +616,9 @@ class LangGraphRunner:
             )
         self._tool_capability_policy = tool_capability_policy
         self._tool_executor = tool_executor
-        if browser_dom_tool is not None and not callable(getattr(browser_dom_tool, "execute", None)):
+        if browser_dom_tool is not None and not callable(
+            getattr(browser_dom_tool, "execute", None)
+        ):
             raise LangGraphContractError(
                 "FAIL_CLOSED: browser_dom_tool deve implementar método chamável execute()."
             )
@@ -740,7 +742,10 @@ class LangGraphRunner:
                 )
 
             effective_requested_caps = list(requested_caps)
-            if tool_name == BROWSER_DOM_TOOL_NAME and BROWSER_DOM_CAPABILITY not in effective_requested_caps:
+            if (
+                tool_name == BROWSER_DOM_TOOL_NAME
+                and BROWSER_DOM_CAPABILITY not in effective_requested_caps
+            ):
                 effective_requested_caps.append(BROWSER_DOM_CAPABILITY)
 
             authorized_caps = self._tool_capability_policy.authorize_tool_call(

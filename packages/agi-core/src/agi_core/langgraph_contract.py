@@ -588,36 +588,26 @@ class BrowserAction:
                 ) from exc
             object.__setattr__(self, "action", parsed)
         elif not isinstance(self.action, BrowserActionKind):
-            raise LangGraphContractError(
-                f"FAIL_CLOSED: ação de browser inválida: {self.action!r}"
-            )
+            raise LangGraphContractError(f"FAIL_CLOSED: ação de browser inválida: {self.action!r}")
 
         if self.action == BrowserActionKind.NAVIGATE:
             object.__setattr__(self, "url", _validate_non_empty_str(self.url, "url"))
         elif self.action == BrowserActionKind.CLICK:
-            object.__setattr__(
-                self, "selector", _validate_non_empty_str(self.selector, "selector")
-            )
+            object.__setattr__(self, "selector", _validate_non_empty_str(self.selector, "selector"))
         elif self.action == BrowserActionKind.FILL:
-            object.__setattr__(
-                self, "selector", _validate_non_empty_str(self.selector, "selector")
-            )
+            object.__setattr__(self, "selector", _validate_non_empty_str(self.selector, "selector"))
             if not isinstance(self.value, str):
                 raise LangGraphContractError(
                     "FAIL_CLOSED: campo value da ação fill deve ser string."
                 )
         elif self.action == BrowserActionKind.EXTRACT_DOM and self.selector is not None:
-            object.__setattr__(
-                self, "selector", _validate_non_empty_str(self.selector, "selector")
-            )
+            object.__setattr__(self, "selector", _validate_non_empty_str(self.selector, "selector"))
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> BrowserAction:
         """Constrói `BrowserAction` a partir de um dicionário de argumentos."""
         if not isinstance(raw, Mapping):
-            raise LangGraphContractError(
-                "FAIL_CLOSED: ação de browser deve ser um Mapping."
-            )
+            raise LangGraphContractError("FAIL_CLOSED: ação de browser deve ser um Mapping.")
         return cls(
             action=raw.get("action"),  # type: ignore[arg-type]
             url=raw.get("url"),
@@ -707,9 +697,7 @@ class DomainAllowlistPolicy:
                 f"FAIL_CLOSED: esquema de URL não permitido (somente http/https): {cleaned!r}."
             )
         if parsed.username is not None or parsed.password is not None:
-            raise LangGraphContractError(
-                f"FAIL_CLOSED: userinfo proibido na URL: {cleaned!r}."
-            )
+            raise LangGraphContractError(f"FAIL_CLOSED: userinfo proibido na URL: {cleaned!r}.")
         host = (parsed.hostname or "").lower()
         if not host:
             raise LangGraphContractError(f"FAIL_CLOSED: URL sem host válido: {cleaned!r}.")
@@ -739,13 +727,9 @@ class BrowserObservation:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "url", _validate_non_empty_str(self.url, "url"))
-        object.__setattr__(
-            self, "dom_sha256", _validate_sha256_hex(self.dom_sha256, "dom_sha256")
-        )
+        object.__setattr__(self, "dom_sha256", _validate_sha256_hex(self.dom_sha256, "dom_sha256"))
         if not isinstance(self.redacted_text, str):
-            raise LangGraphContractError(
-                "FAIL_CLOSED: campo redacted_text deve ser string."
-            )
+            raise LangGraphContractError("FAIL_CLOSED: campo redacted_text deve ser string.")
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Retorna projeção canônica JSON-compatível da observação DOM."""

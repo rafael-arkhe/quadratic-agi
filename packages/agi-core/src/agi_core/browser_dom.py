@@ -206,7 +206,11 @@ class _SimpleDomParser(HTMLParser):
 
     @property
     def visible_text(self) -> str:
-        parts = self._scoped_parts if self._target_id is not None and self._scoped_parts else self._text_parts
+        parts = (
+            self._scoped_parts
+            if self._target_id is not None and self._scoped_parts
+            else self._text_parts
+        )
         return " ".join(" ".join(parts).split())
 
 
@@ -370,9 +374,7 @@ class BrowserDomTool:
                 last_selector = None
             elif act.action == BrowserActionKind.FILL:
                 if self._session.current_url is None:
-                    raise LangGraphContractError(
-                        "FAIL_CLOSED: ação fill requer navegação prévia."
-                    )
+                    raise LangGraphContractError("FAIL_CLOSED: ação fill requer navegação prévia.")
                 assert act.selector is not None and act.value is not None
                 parser = _SimpleDomParser()
                 parser.feed(self._session.raw_dom)
@@ -397,9 +399,7 @@ class BrowserDomTool:
                 last_selector = None
             elif act.action == BrowserActionKind.CLICK:
                 if self._session.current_url is None:
-                    raise LangGraphContractError(
-                        "FAIL_CLOSED: ação click requer navegação prévia."
-                    )
+                    raise LangGraphContractError("FAIL_CLOSED: ação click requer navegação prévia.")
                 assert act.selector is not None
                 parser = _SimpleDomParser()
                 parser.feed(self._session.raw_dom)

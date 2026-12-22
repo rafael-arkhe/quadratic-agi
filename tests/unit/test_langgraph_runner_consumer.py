@@ -587,7 +587,11 @@ def test_langgraph_browser_dom_blocks_unlisted_domain_and_undeclared_capability(
                             "arguments": {
                                 "steps": [
                                     {"action": "navigate", "url": f"{base_url}/"},
-                                    {"action": "fill", "selector": "#note", "value": "PROTOCOLO-42"},
+                                    {
+                                        "action": "fill",
+                                        "selector": "#note",
+                                        "value": "PROTOCOLO-42",
+                                    },
                                     {"action": "click", "selector": "#submit-btn"},
                                     {"action": "extract_dom", "selector": "#status"},
                                 ]
