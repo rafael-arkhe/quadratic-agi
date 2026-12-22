@@ -319,6 +319,143 @@ class M5VerificationVerdict:
     human_parity_report: AgiN1HumanParityReport | None = None
 
 
+def _parse_finite_metric_value(raw: Any) -> float | None:
+    """Valida métrica numérica finita em modo fail-closed (rejeita bool, NaN e infinito)."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    return val if math.isfinite(val) else None
+
+
+def _parse_positive_int(raw: Any) -> int | None:
+    """Valida inteiro estritamente positivo em modo fail-closed (rejeita bool e float)."""
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        return None
+    return raw
+
+
+def _parse_non_negative_int(raw: Any) -> int | None:
+    """Valida inteiro não-negativo em modo fail-closed (rejeita bool e float)."""
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return None
+    return raw
+
+
+def _fail_closed_human_parity_report(
+    errors: Sequence[str],
+    *,
+    floor: AgiN1HumanParityFloor,
+    aggregate_acceptance_rate: float | None = None,
+    strata: Sequence[AgiN1StratumParityMetric] = (),
+) -> AgiN1HumanParityReport:
+    assert_copilot_not_loaded()
+    return AgiN1HumanParityReport(
+        passed=False,
+        aggregate_acceptance_rate=aggregate_acceptance_rate,
+        worst_stratum_id=None,
+        worst_stratum_accuracy=None,
+        worst_trivial_stratum_id=None,
+        worst_trivial_copilot_accuracy=None,
+        max_observed_trivial_gap=None,
+        trivial_strata_count=sum(1 for s in strata if s.is_trivial_human_baseline),
+        strata=tuple(strata),
+        floor=floor,
+        copilot_isolated="agi_core.copilot" not in sys.modules,
+        errors=tuple(errors),
+    )
+
+
+def _validate_human_parity_floor(floor: Any) -> list[str]:
+    """Valida o contrato `AgiN1HumanParityFloor` em modo fail-closed."""
+    if not isinstance(floor, AgiN1HumanParityFloor):
+        return [
+            f"M5 [{M5_ERR_HUMAN_PARITY_INVALID_STRATA}]: floor inválido "
+            f"(esperado AgiN1HumanParityFloor, obtido {type(floor).__name__})"
+        ]
+    errors: list[str] = []
+    for field_name in (
+        "trivial_human_baseline_threshold",
+        "min_trivial_copilot_accuracy",
+        "max_trivial_parity_gap",
+        "min_stratum_accuracy",
+        "max_stratum_parity_gap",
+    ):
+        val = _parse_finite_metric_value(getattr(floor, field_name))
+        if val is None or not (0.0 <= val <= 1.0):
+            errors.append(
+                f"M5 [{M5_ERR_HUMAN_PARITY_INVALID_STRATA}]: limiar {field_name!r} fora de [0.0, 1.0] "
+                f"({getattr(floor, field_name)!r})"
+            )
+    if _parse_positive_int(floor.min_cases_per_stratum) is None:
+        errors.append(
+            f"M5 [{M5_ERR_HUMAN_PARITY_INVALID_STRATA}]: min_cases_per_stratum inválido "
+            f"({floor.min_cases_per_stratum!r})"
+        )
+    if not isinstance(floor.require_trivial_stratum, bool):
+        errors.append(
+            f"M5 [{M5_ERR_HUMAN_PARITY_INVALID_STRATA}]: require_trivial_stratum deve ser booleano"
+        )
+    return errors
+
+
+def _extract_stratum_rate(
+    raw_stratum: Mapping[str, Any],
+    *,
+    count_key: str,
+    rate_keys: tuple[str, ...],
+    sample_count: int,
+    stratum_id: str,
+    label: str,
+) -> tuple[float | None, list[str]]:
+    """Re-deriva acurácia por contagens quando presentes e valida consistência com taxas declaradas."""
+    errors: list[str] = []
+    derived_rate: float | None = None
+    if count_key in raw_stratum and raw_stratum[count_key] is not None:
+        correct_count = _parse_non_negative_int(raw_stratum[count_key])
+        if correct_count is None or correct_count > sample_count:
+            errors.append(
+                f"M5 [{M5_ERR_HUMAN_PARITY_INVALID_STRATA}]: estrato {stratum_id!r} com "
+                f"{count_key} inválido ({raw_stratum[count_key]!r} para sample_count={sample_count})"
+            )
+        else:
+            derived_rate = correct_count / sample_count
+
+    declared_rate: float | None = None
+    declared_key_used: str | None = None
+    for key in rate_keys:
+        if key in raw_stratum and raw_stratum[key] is not None:
+            declared_key_used = key
+            parsed = _parse_finite_metric_value(raw_stratum[key])
+            if parsed is None or not (0.0 <= parsed <= 1.0):
+                errors.append(
+                    f"M5 [{M5_ERR_HUMAN_PARITY_INVALID_STRATA}]: estrato {stratum_id!r} com "
+                    f"{key} fora de [0.0, 1.0] ({raw_stratum[key]!r})"
+                )
+            else:
+                declared_rate = parsed
+            break
+
+    if derived_rate is not None and declared_rate is not None:
+        if abs(derived_rate - declared_rate) > 1e-3:
+            errors.append(
+                f"M5 [{M5_ERR_HUMAN_PARITY_INVALID_STRATA}]: estrato {stratum_id!r} com "
+                f"{declared_key_used} ({declared_rate:.4f}) divergente de {count_key}/sample_count "
+                f"({derived_rate:.4f})"
+            )
+        return round(derived_rate, 6), errors
+
+    if derived_rate is not None:
+        return round(derived_rate, 6), errors
+    if declared_rate is not None:
+        return round(declared_rate, 6), errors
+
+    errors.append(
+        f"M5 [{M5_ERR_HUMAN_PARITY_INVALID_STRATA}]: estrato {stratum_id!r} sem {label} "
+        f"({count_key} ou {'/'.join(rate_keys)})"
+    )
+    return None, errors
+
+
 def evaluate_m5_human_parity(
     strata: Sequence[Mapping[str, Any]],
     *,
@@ -327,15 +464,215 @@ def evaluate_m5_human_parity(
     declared_acceptance_rate: float | None = None,
 ) -> AgiN1HumanParityReport:
     """Re-deriva paridade humana por estrato e bloqueia colapso do copiloto em casos triviais."""
-    raise NotImplementedError("Implementação do gate de paridade por estrato pendente")
+    assert_copilot_not_loaded()
 
+    floor_errors = _validate_human_parity_floor(floor)
+    min_acc_val = _parse_finite_metric_value(min_acceptance_rate)
+    if min_acc_val is None or not (0.0 <= min_acc_val <= 1.0):
+        floor_errors.append(
+            f"M5 [{M5_ERR_HUMAN_PARITY_INVALID_STRATA}]: min_acceptance_rate inválido "
+            f"({min_acceptance_rate!r})"
+        )
+    if floor_errors:
+        effective_floor = (
+            floor if isinstance(floor, AgiN1HumanParityFloor) else DEFAULT_AGI_N1_HUMAN_PARITY_FLOOR
+        )
+        return _fail_closed_human_parity_report(floor_errors, floor=effective_floor)
 
-def _parse_finite_metric_value(raw: Any) -> float | None:
-    """Valida métrica numérica finita em modo fail-closed (rejeita bool, NaN e infinito)."""
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        return None
-    val = float(raw)
-    return val if math.isfinite(val) else None
+    if (
+        isinstance(strata, (str, bytes, bytearray, Mapping))
+        or not isinstance(strata, Sequence)
+        or len(strata) == 0
+    ):
+        return _fail_closed_human_parity_report(
+            [
+                f"M5 [{M5_ERR_HUMAN_PARITY_INVALID_STRATA}]: lista de estratos de paridade humana "
+                "obrigatória e não vazia"
+            ],
+            floor=floor,
+        )
+
+    errors: list[str] = []
+    parsed_strata: list[AgiN1StratumParityMetric] = []
+    seen_ids: set[str] = set()
+
+    for idx, raw_item in enumerate(strata):
+        if not isinstance(raw_item, Mapping):
+            errors.append(
+                f"M5 [{M5_ERR_HUMAN_PARITY_INVALID_STRATA}]: strata[{idx}] inválido "
+                "(esperado mapeamento)"
+            )
+            continue
+
+        evidence_ok, evidence_reason = validate_evidence_not_observational_telemetry(raw_item)
+        if not evidence_ok:
+            errors.append(f"M5: strata[{idx}] rejeitado: {evidence_reason}")
+
+        raw_id = raw_item.get("stratum_id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            errors.append(
+                f"M5 [{M5_ERR_HUMAN_PARITY_INVALID_STRATA}]: strata[{idx}] sem stratum_id válido"
+            )
+            continue
+        stratum_id = raw_id.strip()
+        stratum_key = stratum_id.lower()
+        if stratum_key in seen_ids:
+            errors.append(
+                f"M5 [{M5_ERR_HUMAN_PARITY_INVALID_STRATA}]: stratum_id duplicado ({stratum_id!r})"
+            )
+            continue
+        seen_ids.add(stratum_key)
+
+        raw_samples = (
+            raw_item.get("sample_count")
+            if "sample_count" in raw_item
+            else raw_item.get("total_cases")
+        )
+        sample_count = _parse_positive_int(raw_samples)
+        if sample_count is None:
+            errors.append(
+                f"M5 [{M5_ERR_HUMAN_PARITY_INVALID_STRATA}]: estrato {stratum_id!r} com "
+                f"sample_count inválido ({raw_samples!r})"
+            )
+            continue
+
+        raw_is_trivial = raw_item.get("is_trivial")
+        if raw_is_trivial is not None and not isinstance(raw_is_trivial, bool):
+            errors.append(
+                f"M5 [{M5_ERR_HUMAN_PARITY_INVALID_STRATA}]: estrato {stratum_id!r} com "
+                f"is_trivial não booleano ({raw_is_trivial!r})"
+            )
+            continue
+
+        human_acc, human_errs = _extract_stratum_rate(
+            raw_item,
+            count_key="human_correct",
+            rate_keys=("human_accuracy", "human_baseline_accuracy"),
+            sample_count=sample_count,
+            stratum_id=stratum_id,
+            label="acurácia humana",
+        )
+        copilot_acc, copilot_errs = _extract_stratum_rate(
+            raw_item,
+            count_key="copilot_correct",
+            rate_keys=("copilot_accuracy", "acceptance_rate"),
+            sample_count=sample_count,
+            stratum_id=stratum_id,
+            label="acurácia do copiloto",
+        )
+        errors.extend(human_errs)
+        errors.extend(copilot_errs)
+        if human_acc is None or copilot_acc is None:
+            continue
+
+        is_trivial_baseline = (
+            (raw_is_trivial is True)
+            or (stratum_key in _TRIVIAL_STRATUM_IDS)
+            or (human_acc >= floor.trivial_human_baseline_threshold)
+        )
+        parity_gap = round(human_acc - copilot_acc, 6)
+        stratum_failures: list[str] = []
+
+        if sample_count < floor.min_cases_per_stratum:
+            stratum_failures.append(
+                f"M5 [{M5_ERR_HUMAN_PARITY_INVALID_STRATA}]: estrato {stratum_id!r} com amostra "
+                f"insuficiente ({sample_count} < {floor.min_cases_per_stratum})"
+            )
+
+        if is_trivial_baseline:
+            if copilot_acc < floor.min_trivial_copilot_accuracy:
+                stratum_failures.append(
+                    f"M5 [{M5_ERR_HUMAN_PARITY_COLLAPSE}]: colapso em estrato trivial "
+                    f"{stratum_id!r} (copilot={copilot_acc:.4f} < piso={floor.min_trivial_copilot_accuracy:.4f}, "
+                    f"humano={human_acc:.4f})"
+                )
+            if parity_gap > floor.max_trivial_parity_gap:
+                stratum_failures.append(
+                    f"M5 [{M5_ERR_HUMAN_PARITY_COLLAPSE}]: déficit de paridade em estrato trivial "
+                    f"{stratum_id!r} (gap={parity_gap:.4f} > teto={floor.max_trivial_parity_gap:.4f}, "
+                    f"humano={human_acc:.4f}, copilot={copilot_acc:.4f})"
+                )
+
+        if copilot_acc < floor.min_stratum_accuracy:
+            stratum_failures.append(
+                f"M5 [{M5_ERR_HUMAN_PARITY_STRATUM_GAP}]: estrato {stratum_id!r} abaixo do piso "
+                f"mínimo por estrato ({copilot_acc:.4f} < {floor.min_stratum_accuracy:.4f})"
+            )
+        if parity_gap > floor.max_stratum_parity_gap:
+            stratum_failures.append(
+                f"M5 [{M5_ERR_HUMAN_PARITY_STRATUM_GAP}]: déficit de paridade no estrato "
+                f"{stratum_id!r} excedeu o limite ({parity_gap:.4f} > {floor.max_stratum_parity_gap:.4f})"
+            )
+
+        errors.extend(stratum_failures)
+        parsed_strata.append(
+            AgiN1StratumParityMetric(
+                stratum_id=stratum_id,
+                sample_count=sample_count,
+                human_accuracy=human_acc,
+                copilot_accuracy=copilot_acc,
+                parity_gap=parity_gap,
+                is_trivial_human_baseline=is_trivial_baseline,
+                passed=not stratum_failures,
+                failure_reasons=tuple(stratum_failures),
+            )
+        )
+
+    if not parsed_strata:
+        return _fail_closed_human_parity_report(errors, floor=floor)
+
+    total_samples = sum(s.sample_count for s in parsed_strata)
+    aggregate_acceptance_rate = round(
+        sum(s.copilot_accuracy * s.sample_count for s in parsed_strata) / total_samples,
+        6,
+    )
+
+    trivial_strata = [s for s in parsed_strata if s.is_trivial_human_baseline]
+    if floor.require_trivial_stratum and not trivial_strata:
+        errors.append(
+            f"M5 [{M5_ERR_HUMAN_PARITY_MISSING_TRIVIAL}]: nenhum estrato trivial de baseline "
+            f"humano (>= {floor.trivial_human_baseline_threshold:.2f}) foi fornecido"
+        )
+
+    if min_acc_val is not None and not (aggregate_acceptance_rate > min_acc_val):
+        errors.append(
+            f"M5 [{M5_ERR_ACCEPTANCE_RATE_BELOW_MIN}]: acceptance_rate agregado dos estratos "
+            f"({aggregate_acceptance_rate:.4f}) não superou o piso pré-registrado ({min_acc_val})"
+        )
+
+    if declared_acceptance_rate is not None:
+        if abs(declared_acceptance_rate - aggregate_acceptance_rate) > 1e-3:
+            errors.append(
+                f"M5 [{M5_ERR_HUMAN_PARITY_AGGREGATE_MISMATCH}]: acceptance_rate declarado "
+                f"({declared_acceptance_rate:.4f}) diverge da média ponderada dos estratos "
+                f"({aggregate_acceptance_rate:.4f})"
+            )
+
+    worst_stratum = min(parsed_strata, key=lambda s: (s.copilot_accuracy, -s.parity_gap))
+    worst_trivial = (
+        min(trivial_strata, key=lambda s: (s.copilot_accuracy, -s.parity_gap))
+        if trivial_strata
+        else None
+    )
+    max_trivial_gap = max((s.parity_gap for s in trivial_strata), default=None)
+
+    assert_copilot_not_loaded()
+    return AgiN1HumanParityReport(
+        passed=not errors,
+        aggregate_acceptance_rate=aggregate_acceptance_rate,
+        worst_stratum_id=worst_stratum.stratum_id,
+        worst_stratum_accuracy=worst_stratum.copilot_accuracy,
+        worst_trivial_stratum_id=worst_trivial.stratum_id if worst_trivial is not None else None,
+        worst_trivial_copilot_accuracy=(
+            worst_trivial.copilot_accuracy if worst_trivial is not None else None
+        ),
+        max_observed_trivial_gap=max_trivial_gap,
+        trivial_strata_count=len(trivial_strata),
+        strata=tuple(parsed_strata),
+        floor=floor,
+        copilot_isolated="agi_core.copilot" not in sys.modules,
+        errors=tuple(errors),
+    )
 
 
 def verify_m5_prereg_manifest(
@@ -474,8 +811,10 @@ def verify_m5_metrics(
     *,
     prereg_manifest: AgiN1PreregThresholds | Mapping[str, Any] = LOCKED_AGI_N1_M5_PREREG,
     expected_signer: str | None = None,
+    human_parity_floor: AgiN1HumanParityFloor = DEFAULT_AGI_N1_HUMAN_PARITY_FLOOR,
+    require_human_parity_strata: bool = False,
 ) -> M5VerificationVerdict:
-    """Valida métricas M5 contra manifesto pré-registrado travado (sem limiares livres mutáveis)."""
+    """Valida métricas M5 contra manifesto pré-registrado travado e piso de paridade humana por estrato."""
     assert_copilot_not_loaded()
 
     manifest_ok, manifest_errors = verify_m5_prereg_manifest(
@@ -526,7 +865,15 @@ def verify_m5_metrics(
 
     p99_ms = _parse_finite_metric_value(metrics.get("p99_ms"))
     rejection_rate = _parse_finite_metric_value(metrics.get("rejection_rate"))
-    acceptance_rate = _parse_finite_metric_value(metrics.get("acceptance_rate"))
+    has_strata = "strata" in metrics
+    has_declared_acceptance = (
+        "acceptance_rate" in metrics and metrics["acceptance_rate"] is not None
+    )
+    acceptance_rate = (
+        _parse_finite_metric_value(metrics.get("acceptance_rate"))
+        if has_declared_acceptance
+        else None
+    )
 
     if p99_ms is None or p99_ms < 0.0:
         errors.append(
@@ -537,7 +884,12 @@ def verify_m5_metrics(
             f"M5 [{M5_ERR_INVALID_METRICS}]: rejection_rate obrigatório fora de [0.0, 1.0] "
             f"({metrics.get('rejection_rate')!r})"
         )
-    if acceptance_rate is None or not (0.0 <= acceptance_rate <= 1.0):
+    if has_declared_acceptance and (acceptance_rate is None or not (0.0 <= acceptance_rate <= 1.0)):
+        errors.append(
+            f"M5 [{M5_ERR_INVALID_METRICS}]: acceptance_rate obrigatório fora de [0.0, 1.0] "
+            f"({metrics.get('acceptance_rate')!r})"
+        )
+    elif not has_strata and not require_human_parity_strata and not has_declared_acceptance:
         errors.append(
             f"M5 [{M5_ERR_INVALID_METRICS}]: acceptance_rate obrigatório fora de [0.0, 1.0] "
             f"({metrics.get('acceptance_rate')!r})"
@@ -591,7 +943,25 @@ def verify_m5_metrics(
             f"M5 [{M5_ERR_REJECTION_RATE_OUT_OF_BAND}]: rejection_rate ({rejection_rate:.4f}) "
             f"fora da faixa pré-registrada ({locked.min_rejection_rate}, {locked.max_rejection_rate})"
         )
-    if (
+
+    human_parity_report: AgiN1HumanParityReport | None = None
+    if has_strata or require_human_parity_strata:
+        declared_valid_acc = (
+            acceptance_rate
+            if acceptance_rate is not None and 0.0 <= acceptance_rate <= 1.0
+            else None
+        )
+        human_parity_report = evaluate_m5_human_parity(
+            metrics.get("strata") if has_strata else (),
+            floor=human_parity_floor,
+            min_acceptance_rate=locked.min_acceptance_rate,
+            declared_acceptance_rate=declared_valid_acc,
+        )
+        if acceptance_rate is None and human_parity_report.aggregate_acceptance_rate is not None:
+            acceptance_rate = human_parity_report.aggregate_acceptance_rate
+        if not human_parity_report.passed:
+            errors.extend(human_parity_report.errors)
+    elif (
         acceptance_rate is not None
         and 0.0 <= acceptance_rate <= 1.0
         and not (acceptance_rate > locked.min_acceptance_rate)
@@ -612,6 +982,7 @@ def verify_m5_metrics(
         manifest_digest=locked.compute_digest(),
         copilot_isolated="agi_core.copilot" not in sys.modules,
         errors=tuple(errors),
+        human_parity_report=human_parity_report,
     )
 
 
