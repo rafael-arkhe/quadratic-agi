@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -172,6 +173,9 @@ def test_readme_paths_exist_in_repo() -> None:
 RETIRED_ADR_PREFIXES = ("GLOBAL-", "VERIF-", "P2P-")
 CANONICAL_ADR_ID_RE = re.compile(r"\bADR-\d{3}\b")
 CI_SCRIPTS_TESTS_CMD = "python3 -m unittest discover -s scripts/tests"
+MAKEFILE_PATH = REPO_ROOT / "Makefile"
+SEVEN_STAGE_LOCAL_TARGETS = ("validate", "compile", "test", "package", "verify", "install")
+SEVEN_STAGE_MAKEFILE_TARGETS = (*SEVEN_STAGE_LOCAL_TARGETS, "deploy", "pipeline-local")
 
 
 def test_adr_readme_and_ci_python_conformance() -> None:
@@ -297,6 +301,79 @@ def test_makefile_exposes_7_stage_fail_closed_pipeline() -> None:
     assert dry_run.returncode == 0, f"`make -n pipeline-local` falhou: {dry_run.stderr}"
 
 
+def test_makefile_7_stage_targets() -> None:
+    """Valida o contrato dos 7 estágios e `pipeline-local` no Makefile de quadratic-agi."""
+    assert MAKEFILE_PATH.is_file(), "Makefile ausente na raiz do repositório"
+    content = MAKEFILE_PATH.read_text(encoding="utf-8")
+
+    phony_targets: set[str] = set()
+    for match in re.finditer(r"^\.PHONY\s*:\s*(.+)$", content, re.MULTILINE):
+        phony_targets.update(match.group(1).split())
+
+    defined_targets: dict[str, list[str]] = {}
+    for match in re.finditer(r"^([A-Za-z0-9_.-]+)\s*:(?!=)(.*)$", content, re.MULTILINE):
+        name = match.group(1)
+        if name.startswith("."):
+            continue
+        defined_targets[name] = match.group(2).split()
+
+    for target in SEVEN_STAGE_MAKEFILE_TARGETS:
+        assert target in phony_targets, f"Alvo `{target}` deve constar em .PHONY no Makefile"
+        assert target in defined_targets, (
+            f"Alvo `{target}` deve ser definido explicitamente no Makefile"
+        )
+
+    assert tuple(defined_targets["pipeline-local"]) == SEVEN_STAGE_LOCAL_TARGETS, (
+        "`pipeline-local` deve encadear exatamente os estágios locais 1–6 em ordem canônica"
+    )
+    assert "verify" in defined_targets["deploy"], (
+        "`deploy` deve depender explicitamente do portão `verify`"
+    )
+
+    make_bin = shutil.which("make")
+    if make_bin is not None:
+        dry_local = subprocess.run(
+            [make_bin, "-n", "-f", str(MAKEFILE_PATH), "pipeline-local"],
+            cwd=REPO_ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert dry_local.returncode == 0, f"`make -n pipeline-local` falhou: {dry_local.stderr}"
+        for expected_cmd in (
+            "check_pt_br_locale.py",
+            "cargo build --workspace --locked",
+            "cargo test --workspace --locked",
+            "check_agievm_abi_drift.py",
+            "verify_maturity.py",
+        ):
+            assert expected_cmd in dry_local.stdout, (
+                f"`make -n pipeline-local` deve delegar para `{expected_cmd}`"
+            )
+
+        dry_deploy = subprocess.run(
+            [make_bin, "-n", "-f", str(MAKEFILE_PATH), "deploy"],
+            cwd=REPO_ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert dry_deploy.returncode == 0, f"`make -n deploy` falhou: {dry_deploy.stderr}"
+        assert "check_agievm_abi_drift.py" in dry_deploy.stdout
+
+        fail_closed_deploy = subprocess.run(
+            [make_bin, "-f", str(MAKEFILE_PATH), "-o", "verify", "deploy"],
+            cwd=REPO_ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert fail_closed_deploy.returncode != 0, (
+            "`make deploy` sem DEPLOY_CONFIRM=1 deve falhar em modo fail-closed"
+        )
+        assert "fail-closed" in fail_closed_deploy.stderr.lower()
+
+
 class TestDevDoctor(unittest.TestCase):
     """Integração com `python3 -m unittest discover -s scripts/tests`."""
 
@@ -314,6 +391,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_makefile_exposes_7_stage_fail_closed_pipeline(self) -> None:
         test_makefile_exposes_7_stage_fail_closed_pipeline()
+
+    def test_makefile_7_stage_targets(self) -> None:
+        test_makefile_7_stage_targets()
 
 
 if __name__ == "__main__":

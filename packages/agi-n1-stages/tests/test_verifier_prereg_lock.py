@@ -227,6 +227,7 @@ def test_model_registry_client_rejects_promotion_without_f2_f6_bundle() -> None:
         evidence_metrics={"ood_score": 0.82, "retention_score": 0.98},
         shard_report_digest="3" * 64,
         mup_evidence_digest="4" * 64,
+        tokenizer_digest="5" * 64,
         global_agi_validated=False,
     )
 
@@ -324,6 +325,7 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
         evidence_metrics={"ood_score": 0.84, "retention_score": 0.99},
         shard_report_digest=shard_digest,
         mup_evidence_digest=mup_digest,
+        tokenizer_digest="c" * 64,
         global_agi_validated=False,
     )
 
@@ -374,6 +376,7 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
         reg.promote("arkhe-agi-n1", "3.1.0", promotion_bundle=base_mapping)
     assert "missing_shard_report_digest" in exc_map_missing.value.reasons
     assert "missing_mup_evidence_digest" in exc_map_missing.value.reasons
+    assert "missing_tokenizer_digest" in exc_map_missing.value.reasons
     assert reg.active_version_of("arkhe-agi-n1") is None
 
     bad_type_mapping = {
@@ -392,6 +395,7 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
         **base_mapping,
         "shard_report_digest": "0x" + shard_digest.upper(),
         "mup_evidence_digest": "0x" + mup_digest.upper(),
+        "tokenizer_digest": "0x" + ("c" * 64).upper(),
     }
     verified = verify_pretraining_promotion_bundle(
         valid_mapping,
@@ -399,10 +403,104 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
     )
     assert verified.shard_report_digest == shard_digest
     assert verified.mup_evidence_digest == mup_digest
+    assert verified.tokenizer_digest == "c" * 64
     assert verified.global_agi_validated is False
 
     promoted = reg.promote("arkhe-agi-n1", "3.1.0", promotion_bundle=valid_mapping)
     assert promoted.promoted is True
     assert promoted.weights_sha256 == weights_sha256
     assert reg.active_version_of("arkhe-agi-n1") == "3.1.0"
+    assert "agi_core.copilot" not in sys.modules
+
+
+def test_model_registry_client_requires_tokenizer_digest_fail_closed() -> None:
+    """Garante fail-closed em `promote()` quando `PretrainingPromotionBundle` omite, zera ou invalida `tokenizer_digest`."""
+    assert "agi_core.copilot" not in sys.modules
+    from agi_n1_stages.model_registry import (
+        APPROVED_F6_ASSURANCE_VERDICT,
+        ModelVersionRegistryClient,
+        PretrainingPromotionBundle,
+        PretrainingPromotionRejectedError,
+        verify_pretraining_promotion_bundle,
+    )
+
+    reg = ModelVersionRegistryClient()
+    model_addr = "0x" + "ef" * 20
+    weights_sha256 = "9" * 64
+    shard_digest = "a" * 64
+    mup_digest = "b" * 64
+    tokenizer_digest = "c" * 64
+
+    reg.register_model("arkhe-agi-n1", "3.2.0", model_addr)
+    reg.bind_model_weights_hash("arkhe-agi-n1", "3.2.0", weights_sha256)
+    reg.pin("arkhe-agi-n1", "3.2.0")
+
+    omitted_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash="1" * 64,
+        isoflop_forecast_id="isoflop-f4-003",
+        f2_independent_eval_digest="2" * 64,
+        f6_assurance_verdict=APPROVED_F6_ASSURANCE_VERDICT,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.85, "retention_score": 0.98},
+        shard_report_digest=shard_digest,
+        mup_evidence_digest=mup_digest,
+        global_agi_validated=False,
+    )
+    assert omitted_bundle.tokenizer_digest == ""
+
+    # 1. tokenizer_digest omitido (""), espaços ou None -> missing_tokenizer_digest
+    for missing_val in ("", "   ", None):
+        bad_missing_bundle = dataclasses.replace(omitted_bundle, tokenizer_digest=missing_val)  # type: ignore[arg-type]
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_missing_tok:
+            reg.promote("arkhe-agi-n1", "3.2.0", promotion_bundle=bad_missing_bundle)
+        assert "missing_tokenizer_digest" in exc_missing_tok.value.reasons
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 2. tokenizer_digest zerado ("0"*64), curto, não-hex ou tipo inválido -> invalid_tokenizer_digest
+    for invalid_val in ("0" * 64, "abc123", "z" * 64, "1" * 63, 12345, True):
+        bad_bundle = dataclasses.replace(omitted_bundle, tokenizer_digest=invalid_val)  # type: ignore[arg-type]
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_bad_tok:
+            reg.promote("arkhe-agi-n1", "3.2.0", promotion_bundle=bad_bundle)
+        assert "invalid_tokenizer_digest" in exc_bad_tok.value.reasons
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 3. Mapping omitindo tokenizer_digest ou com digest zerado -> rejeitado fail-closed
+    base_mapping: dict[str, Any] = {
+        "f1_experiment_hash": "1" * 64,
+        "isoflop_forecast_id": "isoflop-f4-003",
+        "f2_independent_eval_digest": "2" * 64,
+        "f6_assurance_verdict": APPROVED_F6_ASSURANCE_VERDICT,
+        "weights_sha256": weights_sha256,
+        "external_replication_count": 1,
+        "evidence_metrics": {"ood_score": 0.85, "retention_score": 0.98},
+        "shard_report_digest": shard_digest,
+        "mup_evidence_digest": mup_digest,
+        "global_agi_validated": False,
+    }
+    with pytest.raises(PretrainingPromotionRejectedError) as exc_map_missing_tok:
+        reg.promote("arkhe-agi-n1", "3.2.0", promotion_bundle=base_mapping)
+    assert "missing_tokenizer_digest" in exc_map_missing_tok.value.reasons
+    assert reg.active_version_of("arkhe-agi-n1") is None
+
+    with pytest.raises(PretrainingPromotionRejectedError) as exc_map_bad_tok:
+        reg.promote(
+            "arkhe-agi-n1",
+            "3.2.0",
+            promotion_bundle={**base_mapping, "tokenizer_digest": "0" * 64},
+        )
+    assert "invalid_tokenizer_digest" in exc_map_bad_tok.value.reasons
+    assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 4. Controle positivo com tokenizer_digest válido (0x / maiúsculas): normaliza e promove
+    verified_with_tok = verify_pretraining_promotion_bundle(
+        {**base_mapping, "tokenizer_digest": "0x" + tokenizer_digest.upper()},
+        expected_weights_sha256=weights_sha256,
+    )
+    assert verified_with_tok.tokenizer_digest == tokenizer_digest
+    assert verified_with_tok.global_agi_validated is False
+
+    promoted = reg.promote("arkhe-agi-n1", "3.2.0", promotion_bundle=verified_with_tok)
+    assert promoted.promoted is True
+    assert reg.active_version_of("arkhe-agi-n1") == "3.2.0"
     assert "agi_core.copilot" not in sys.modules

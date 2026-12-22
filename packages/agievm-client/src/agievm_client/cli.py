@@ -155,7 +155,7 @@ def _build_eval_parser(
     parser.add_argument(
         "--timeout",
         type=float,
-        default=5.0,
+        default=RpcResiliencePolicy.timeout_seconds,
         help="Timeout HTTP em segundos (padrão: 5.0)",
     )
     parser.add_argument(

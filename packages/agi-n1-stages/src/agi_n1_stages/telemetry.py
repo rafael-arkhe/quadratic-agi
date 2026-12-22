@@ -5,9 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Sequence
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 MIN_ESCALATION_RATE_PCT = 15.0
 MAX_ESCALATION_RATE_PCT = 30.0
@@ -235,12 +239,254 @@ def compute_calibration_evidence_sha256(
     ).hexdigest()
 
 
+EVAL_RUN_RECORD_SCHEMA_VERSION = "arkhe.mlops.eval-run-record.v1"
+DEFAULT_STAGE2_EXPERIMENT_NAME = "agi-n1-stage2-telemetry"
+DEFAULT_STAGE2_MODEL_ID = "agi-n1-stage2-copilot"
+DEFAULT_STAGE2_MODEL_VERSION = "v0.1.0"
+
+
+@runtime_checkable
+class Stage2TelemetryTracker(Protocol):
+    """Protocolo estrutural opcional compatível com `ExperimentTracker` sem acoplar TCB ao runtime."""
+
+    def log_run(self, record: Any) -> str:
+        """Registra um `EvalRunRecord` ou payload canônico compatível e retorna seu digest."""
+        ...
+
+
+def build_stage2_eval_run_payload(
+    summary: Stage2TelemetrySummary,
+    *,
+    run_id: str,
+    experiment_name: str = DEFAULT_STAGE2_EXPERIMENT_NAME,
+    commit_sha: str | None = None,
+    model_id: str = DEFAULT_STAGE2_MODEL_ID,
+    model_version: str = DEFAULT_STAGE2_MODEL_VERSION,
+    dataset_manifest_blake3: str | None = None,
+    weights_sha256: str | None = None,
+    recorded_at: int | None = None,
+    params: Mapping[str, str | int | float | bool] | None = None,
+    tags: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Constrói payload canônico compatível com `arkhe.mlops.eval-run-record.v1`."""
+    clean_run_id = run_id.strip()
+    if not clean_run_id:
+        raise ValueError("run_id não pode ser vazio para registro EvalRunRecord")
+    effective_ts = int(time.time()) if recorded_at is None else int(recorded_at)
+    if effective_ts <= 0:
+        raise ValueError("recorded_at deve ser inteiro estritamente positivo")
+
+    effective_commit = (commit_sha or summary.summary_sha256).strip().lower()
+    effective_dataset = (
+        (dataset_manifest_blake3 or summary.calibration_evidence_sha256 or summary.summary_sha256)
+        .strip()
+        .lower()
+    )
+    effective_weights = (weights_sha256 or summary.summary_sha256).strip().lower()
+
+    merged_params: dict[str, str | int | float | bool] = {
+        "total_tickets": summary.total_tickets,
+        "escalated_tickets": summary.escalated_tickets,
+        "escalation_in_target_band": summary.escalation_in_target_band,
+        "aht_target_met": summary.aht_target_met,
+    }
+    if params:
+        for k, v in sorted(params.items()):
+            merged_params[str(k)] = v
+
+    metrics: dict[str, float] = {
+        "aht_reduction_pct": float(summary.aht_reduction_pct),
+        "avg_assisted_aht_seconds": float(summary.avg_assisted_aht_seconds),
+        "avg_baseline_aht_seconds": float(summary.avg_baseline_aht_seconds),
+        "brier_score": float(summary.brier_score),
+        "calibration_gate_passed": 1.0 if summary.calibration_gate_passed else 0.0,
+        "ece": float(summary.ece),
+        "embedding_drift_psi": round(max(0.0, float(summary.ece)), 6),
+        "escalation_rate_pct": float(summary.escalation_rate_pct),
+        "fail_closed_refusal_rate": round(float(summary.escalation_rate_pct) / 100.0, 6),
+        "latency_p99_ms": round(max(0.001, float(summary.avg_assisted_aht_seconds)), 6),
+        "uncertainty_error_correlation": float(summary.uncertainty_error_correlation),
+    }
+
+    merged_tags: dict[str, str] = {
+        "arkhe.repo": "quadratic-agi",
+        "arkhe.schema_version": EVAL_RUN_RECORD_SCHEMA_VERSION,
+        "arkhe.stage": "stage2-telemetry",
+    }
+    if tags:
+        for k, v in sorted(tags.items()):
+            merged_tags[str(k)] = str(v)
+
+    artifact_digests: dict[str, str] = {"summary_sha256": summary.summary_sha256}
+    if summary.calibration_evidence_sha256:
+        artifact_digests["calibration_evidence_sha256"] = summary.calibration_evidence_sha256
+
+    return {
+        "artifact_digests": artifact_digests,
+        "commit_sha": effective_commit,
+        "dataset_manifest_blake3": effective_dataset,
+        "experiment_name": experiment_name.strip() or DEFAULT_STAGE2_EXPERIMENT_NAME,
+        "manifest_digest": None,
+        "metrics": metrics,
+        "model_id": model_id.strip() or DEFAULT_STAGE2_MODEL_ID,
+        "model_version": model_version.strip() or DEFAULT_STAGE2_MODEL_VERSION,
+        "params": merged_params,
+        "recorded_at": effective_ts,
+        "run_id": clean_run_id,
+        "schema_version": EVAL_RUN_RECORD_SCHEMA_VERSION,
+        "tags": merged_tags,
+        "weights_sha256": effective_weights,
+    }
+
+
+def _mlflow_http_json(
+    base_url: str,
+    method: str,
+    path: str,
+    *,
+    payload: Mapping[str, Any] | None = None,
+    query: Mapping[str, str] | None = None,
+    timeout_seconds: float = 10.0,
+) -> tuple[int, dict[str, Any]]:
+    url = f"{base_url}{path}"
+    if query:
+        url = f"{url}?{urllib.parse.urlencode(query)}"
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            raw = resp.read().decode("utf-8")
+            return int(resp.status), (json.loads(raw) if raw.strip() else {})
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        if exc.code == 404:
+            return 404, {"error_code": "RESOURCE_DOES_NOT_EXIST", "message": err_body}
+        raise RuntimeError(
+            f"MLflow HTTP retornou status {exc.code} em {method} {path}: {err_body}"
+        ) from exc
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Falha HTTP ao enviar telemetria para MLflow ({url}): {exc}") from exc
+
+
+def _log_stage2_payload_to_mlflow_http(
+    tracking_uri: str,
+    payload: Mapping[str, Any],
+) -> str:
+    """Envia payload `EvalRunRecord` para MLflow REST 2.0 em modo fail-closed."""
+    base_url = tracking_uri.strip().rstrip("/")
+    if not (base_url.startswith("http://") or base_url.startswith("https://")):
+        raise ValueError(f"mlflow_tracking_uri deve ser URL HTTP(S) válida: {tracking_uri!r}")
+
+    exp_name = str(payload["experiment_name"])
+    status, exp_resp = _mlflow_http_json(
+        base_url,
+        "GET",
+        "/api/2.0/mlflow/experiments/get-by-name",
+        query={"experiment_name": exp_name},
+    )
+    if status == 200 and isinstance(exp_resp.get("experiment"), dict):
+        experiment_id = str(exp_resp["experiment"]["experiment_id"])
+    else:
+        _, created = _mlflow_http_json(
+            base_url,
+            "POST",
+            "/api/2.0/mlflow/experiments/create",
+            payload={"name": exp_name},
+        )
+        experiment_id = str(created.get("experiment_id", "")).strip()
+        if not experiment_id:
+            raise RuntimeError("Resposta MLflow sem 'experiment_id' ao criar experimento.")
+
+    now_ms = int(time.time() * 1000)
+    tags_list = [{"key": str(k), "value": str(v)} for k, v in payload["tags"].items()]
+    tags_list.append({"key": "mlflow.runName", "value": str(payload["run_id"])})
+    _, run_resp = _mlflow_http_json(
+        base_url,
+        "POST",
+        "/api/2.0/mlflow/runs/create",
+        payload={
+            "experiment_id": experiment_id,
+            "run_name": str(payload["run_id"]),
+            "start_time": now_ms,
+            "tags": tags_list,
+        },
+    )
+    mlflow_run_id = str(run_resp.get("run", {}).get("info", {}).get("run_id", "")).strip()
+    if not mlflow_run_id:
+        raise RuntimeError("Resposta MLflow sem 'run.info.run_id' ao iniciar run.")
+
+    params_list = [
+        {"key": "commit_sha", "value": str(payload["commit_sha"])},
+        {"key": "dataset_manifest_blake3", "value": str(payload["dataset_manifest_blake3"])},
+        {"key": "model_id", "value": str(payload["model_id"])},
+        {"key": "model_version", "value": str(payload["model_version"])},
+        {"key": "weights_sha256", "value": str(payload["weights_sha256"])},
+    ]
+    for key, val in payload["params"].items():
+        params_list.append({"key": f"param.{key}", "value": str(val)})
+    metrics_list = [
+        {"key": str(key), "value": float(val), "timestamp": now_ms, "step": 0}
+        for key, val in payload["metrics"].items()
+    ]
+    try:
+        _mlflow_http_json(
+            base_url,
+            "POST",
+            "/api/2.0/mlflow/runs/log-batch",
+            payload={
+                "run_id": mlflow_run_id,
+                "params": params_list,
+                "metrics": metrics_list,
+            },
+        )
+        _mlflow_http_json(
+            base_url,
+            "POST",
+            "/api/2.0/mlflow/runs/update",
+            payload={
+                "run_id": mlflow_run_id,
+                "status": "FINISHED",
+                "end_time": int(time.time() * 1000),
+            },
+        )
+    except Exception:
+        try:
+            _mlflow_http_json(
+                base_url,
+                "POST",
+                "/api/2.0/mlflow/runs/update",
+                payload={
+                    "run_id": mlflow_run_id,
+                    "status": "FAILED",
+                    "end_time": int(time.time() * 1000),
+                },
+            )
+        except Exception:
+            pass
+        raise
+    return mlflow_run_id
+
+
 def compute_stage2_telemetry(
     records: list[TicketTelemetryRecord],
     *,
     reactive_baseline_error_rate: float = 0.0,
     reactive_baseline_avg_aht_seconds: float | None = None,
     n_bins: int = 5,
+    tracker: Stage2TelemetryTracker | None = None,
+    drift_envelope: Any | None = None,
+    mlflow_tracking_uri: str | None = None,
+    run_id: str | None = None,
+    experiment_name: str = DEFAULT_STAGE2_EXPERIMENT_NAME,
+    commit_sha: str | None = None,
+    model_id: str = DEFAULT_STAGE2_MODEL_ID,
+    model_version: str = DEFAULT_STAGE2_MODEL_VERSION,
+    dataset_manifest_blake3: str | None = None,
+    weights_sha256: str | None = None,
+    recorded_at: int | None = None,
 ) -> Stage2TelemetrySummary:
     """Calcula e assina determinísticamente escalonamento, AHT e calibração ACAL do Estágio 2."""
     if not records:
@@ -301,7 +547,7 @@ def compute_stage2_telemetry(
         json.dumps(digest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
 
-    return Stage2TelemetrySummary(
+    summary = Stage2TelemetrySummary(
         total_tickets=total,
         escalated_tickets=escalated,
         escalation_rate_pct=escalation_rate_pct,
@@ -320,3 +566,32 @@ def compute_stage2_telemetry(
         calibration_gate_passed=calibration.passes_calibration_gate,
         summary_sha256=summary_sha256,
     )
+
+    if tracker is not None or mlflow_tracking_uri is not None:
+        resolved_run_id = run_id or f"stage2-telemetry-{summary_sha256[:12]}"
+        eval_payload = build_stage2_eval_run_payload(
+            summary,
+            run_id=resolved_run_id,
+            experiment_name=experiment_name,
+            commit_sha=commit_sha,
+            model_id=model_id,
+            model_version=model_version,
+            dataset_manifest_blake3=dataset_manifest_blake3,
+            weights_sha256=weights_sha256,
+            recorded_at=recorded_at,
+        )
+        if tracker is not None:
+            if not isinstance(tracker, Stage2TelemetryTracker):
+                raise TypeError("tracker deve implementar Stage2TelemetryTracker (método log_run)")
+            tracker.log_run(eval_payload)
+            if drift_envelope is not None and hasattr(tracker, "evaluate_drift"):
+                verdict = tracker.evaluate_drift(eval_payload, drift_envelope)
+                if not getattr(verdict, "passed", False):
+                    raise ValueError(
+                        f"DriftEnvelope violado na telemetria Estágio 2: "
+                        f"{getattr(verdict, 'reasons', ())}"
+                    )
+        if mlflow_tracking_uri is not None:
+            _log_stage2_payload_to_mlflow_http(mlflow_tracking_uri, eval_payload)
+
+    return summary

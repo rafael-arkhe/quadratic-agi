@@ -1,0 +1,43 @@
+{
+  "schema_version": "arkhe-t0-toolchain-envelope-v1",
+  "contract": "T0ToolchainEnvelope",
+  "exit_code": 22,
+  "error_code": "TOOLCHAIN_ENVELOPE_DRIFT",
+  "tools": {
+    "jq": {
+      "required": true,
+      "required_when": "always",
+      "min_version": "1.6.0",
+      "max_version_exclusive": "2.0.0",
+      "version_args": ["--version"]
+    },
+    "sha256sum": {
+      "required": true,
+      "required_when": "always",
+      "min_version": "8.30.0",
+      "max_version_exclusive": "10.0.0",
+      "version_args": ["--version"]
+    },
+    "python3": {
+      "required": true,
+      "required_when": "always",
+      "min_version": "3.10.0",
+      "max_version_exclusive": "4.0.0",
+      "version_args": ["--version"]
+    },
+    "git": {
+      "required": false,
+      "required_when": "signatures_or_superseded",
+      "min_version": "2.34.0",
+      "max_version_exclusive": "3.0.0",
+      "version_args": ["--version"]
+    },
+    "cosign": {
+      "required": false,
+      "required_when": "signatures",
+      "min_version": "2.2.0",
+      "max_version_exclusive": "3.0.0",
+      "version_args": ["version"]
+    }
+  }
+}

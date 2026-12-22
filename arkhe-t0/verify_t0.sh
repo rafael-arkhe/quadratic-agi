@@ -29,6 +29,7 @@ set -euo pipefail
 #     - ARKHE_PREREG_ALLOWED_SIGNERS
 #     - ARKHE_COSIGN_BIN
 #     - ARKHE_STRICT_ENV
+#     - ARKHE_TOOLCHAIN_ENVELOPE
 #
 #   Schema JSON do relatório (--emit-env-report <path>):
 #     - schema_version           : "arkhe-t0-env-report-v1"
@@ -41,11 +42,14 @@ set -euo pipefail
 #     - unexpected_env_keys      : array ordenado (deve ser [] em execução válida)
 #     - canonical_env_sha256     : SHA-256 hex minúsculo (64 chars) do JSON
 #                                  canônico compacto de sanitized_env
+#     - toolchain_versions       : objeto ordenado com versões efetivas (jq, python3, git, sha256sum, cosign)
+#     - toolchain_envelope_sha256: SHA-256 hex minúsculo (64 chars) do manifesto de envelope
 #
-#   Códigos de saída fail-closed (T0HermeticEnvSpec):
+#   Códigos de saída fail-closed (T0HermeticEnvSpec / T0ToolchainEnvelope):
 #     14 = T0_HERMETIC_EXIT_ENV_VIOLATION    (violação de isolamento ou falha ao emitir relatório)
 #     20 = T0_HERMETIC_EXIT_ENV_CONTAMINATED (variável contaminante ou fora da allowlist com --strict-env)
 #     21 = T0_HERMETIC_EXIT_TMPDIR_UNISOLATED (TMPDIR compartilhado, inseguro ou falha ao isolar temporários)
+#     22 = T0_TOOLCHAIN_EXIT_DRIFT           (TOOLCHAIN_ENVELOPE_DRIFT: ferramenta ausente ou fora do envelope)
 # ==============================================================================
 readonly T0_HERMETIC_CONTRACT_NAME="T0HermeticEnvSpec"
 readonly T0_HERMETIC_SPEC_VERSION="arkhe-t0-hermetic-env-v1"
@@ -68,10 +72,15 @@ readonly -a T0_HERMETIC_ALLOWED_ENV_VARS=(
     "ARKHE_PREREG_ALLOWED_SIGNERS"
     "ARKHE_COSIGN_BIN"
     "ARKHE_STRICT_ENV"
+    "ARKHE_TOOLCHAIN_ENVELOPE"
 )
 readonly T0_HERMETIC_EXIT_ENV_VIOLATION=14
 readonly T0_HERMETIC_EXIT_ENV_CONTAMINATED=20
 readonly T0_HERMETIC_EXIT_TMPDIR_UNISOLATED=21
+readonly T0_TOOLCHAIN_CONTRACT_NAME="T0ToolchainEnvelope"
+readonly T0_TOOLCHAIN_ENVELOPE_SCHEMA="arkhe-t0-toolchain-envelope-v1"
+readonly T0_TOOLCHAIN_ERROR_CODE="TOOLCHAIN_ENVELOPE_DRIFT"
+readonly T0_TOOLCHAIN_EXIT_DRIFT=22
 
 t0_hermetic_env_contract() {
     local allowlist_csv
@@ -83,8 +92,22 @@ Schema: ${T0_HERMETIC_ENV_REPORT_SCHEMA}
 PATH canônico: ${T0_HERMETIC_CANONICAL_PATH}
 Ambiente canônico: LC_ALL=${T0_HERMETIC_CANONICAL_LC_ALL}, LANG=${T0_HERMETIC_CANONICAL_LANG}, TZ=${T0_HERMETIC_CANONICAL_TZ}, GIT_CONFIG_NOSYSTEM=${T0_HERMETIC_GIT_CONFIG_NOSYSTEM}, GIT_CONFIG_GLOBAL=${T0_HERMETIC_GIT_CONFIG_GLOBAL}
 Allowlist: ${allowlist_csv}
-Códigos fail-closed: ${T0_HERMETIC_EXIT_ENV_VIOLATION}=ENV_VIOLATION, ${T0_HERMETIC_EXIT_ENV_CONTAMINATED}=ENV_CONTAMINATED, ${T0_HERMETIC_EXIT_TMPDIR_UNISOLATED}=TMPDIR_UNISOLATED
+Códigos fail-closed: ${T0_HERMETIC_EXIT_ENV_VIOLATION}=ENV_VIOLATION, ${T0_HERMETIC_EXIT_ENV_CONTAMINATED}=ENV_CONTAMINATED, ${T0_HERMETIC_EXIT_TMPDIR_UNISOLATED}=TMPDIR_UNISOLATED, ${T0_TOOLCHAIN_EXIT_DRIFT}=${T0_TOOLCHAIN_ERROR_CODE}
 EOF
+}
+
+t0_print_toolchain_envelope() {
+    local envelope_path="${TOOLCHAIN_ENVELOPE_FILE:-}"
+    if [ -z "$envelope_path" ]; then
+        local script_dir
+        script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+        envelope_path="${script_dir}/toolchain-envelope.json"
+    fi
+    if [ ! -f "$envelope_path" ] || [ ! -s "$envelope_path" ]; then
+        echo "❌ [${T0_TOOLCHAIN_CONTRACT_NAME}] Manifesto de envelope ausente ou vazio (${T0_TOOLCHAIN_ERROR_CODE}): '${envelope_path}'." >&2
+        exit "$T0_TOOLCHAIN_EXIT_DRIFT"
+    fi
+    cat "$envelope_path"
 }
 
 t0_resolve_env_bin() {
@@ -329,12 +352,15 @@ PREREG_MANIFEST=""
 PREREG_EXPECTED_DIGEST=""
 PREREG_ALLOWED_SIGNERS_OVERRIDE=""
 COSIGN_BIN_OVERRIDE=""
+TOOLCHAIN_ENVELOPE_FILE=""
+T0_TOOLCHAIN_VERSIONS_JSON="{}"
+T0_TOOLCHAIN_ENVELOPE_SHA256=""
 declare -A REPO_MAP=()
 declare -a SUPERSEDED_BY_MANIFESTS=()
 
 usage() {
     cat <<'EOF'
-Uso: verify_t0.sh [--manifest <arquivo>] [--repo-map <nome>=<dir>]... [--superseded-by <manifesto>]... [--require-prereg] [--prereg <arquivo>] [--prereg-digest <sha256>] [--prereg-allowed-signers <arquivo>] [--emit-env-report <arquivo>] [--strict-env] [--hashes-only] [--print-prereg-contract] [--print-hermetic-env-contract|--print-hermetic-contract] [-h|--help]
+Uso: verify_t0.sh [--manifest <arquivo>] [--repo-map <nome>=<dir>]... [--superseded-by <manifesto>]... [--require-prereg] [--prereg <arquivo>] [--prereg-digest <sha256>] [--prereg-allowed-signers <arquivo>] [--emit-env-report <arquivo>] [--toolchain-envelope <arquivo>] [--strict-env] [--hashes-only] [--print-prereg-contract] [--print-hermetic-env-contract|--print-hermetic-contract] [--print-toolchain-envelope] [-h|--help]
 
 Verifica um manifesto selado Arkhe (padrão: T0.json; sobrescreva via --manifest ou MANIFEST_FILE):
   1. Valida o schema JSON do manifesto, artefatos não vazios, >= 1 entrada normative: true
@@ -358,13 +384,15 @@ Opções:
   --prereg <arquivo>                   Caminho para o manifesto pré-registrado (arkhe-t0-prereg-v1).
   --prereg-digest <sha256>             Digest SHA-256 canônico travado esperado para o pré-registro.
   --prereg-allowed-signers <arquivo>   Arquivo allowed_signers confiável para verificar a assinatura do pré-registro.
-  --emit-env-report <arquivo>          Emite relatório JSON canônico (arkhe-t0-env-report-v1) com digest SHA-256 do ambiente sanitizado.
+  --emit-env-report <arquivo>          Emite relatório JSON canônico (arkhe-t0-env-report-v1) com digest SHA-256 do ambiente sanitizado e versões da toolchain.
+  --toolchain-envelope <arquivo>       Caminho para o manifesto de envelope operacional (arkhe-t0-toolchain-envelope-v1).
   --strict-env                         Falha em modo fail-closed (20=ENV_CONTAMINATED, 21=TMPDIR_UNISOLATED)
                                        diante de variáveis de ambiente contaminantes ou TMPDIR não isolado.
   --hashes-only                        Verifica schema e hashes SHA-256 dos artefatos T0–T4 (pula Cosign/Git com aviso;
                                        NÃO pula T0PreregCheck quando pré-registro é exigido).
   --print-prereg-contract              Exibe o contrato T0PreregCheck e sai com código 0.
   --print-hermetic-env-contract        Exibe o contrato T0HermeticEnvSpec e sai com código 0 (alias: --print-hermetic-contract).
+  --print-toolchain-envelope           Exibe o manifesto declarativo T0ToolchainEnvelope (arkhe-t0-toolchain-envelope-v1) e sai com código 0.
   -h, --help                           Exibe esta mensagem de ajuda e sai.
 
 Variáveis de ambiente (allowlist estrita preservada na re-execução env -i):
@@ -378,6 +406,7 @@ Variáveis de ambiente (allowlist estrita preservada na re-execução env -i):
   ARKHE_PREREG_ALLOWED_SIGNERS         Arquivo allowed_signers confiável para T0PreregCheck.
   ARKHE_COSIGN_BIN                     Caminho explícito para o binário cosign (opcional).
   ARKHE_STRICT_ENV                     Define 1 para exigir T0HermeticEnvSpec em modo fail-closed.
+  ARKHE_TOOLCHAIN_ENVELOPE             Caminho explícito para o manifesto T0ToolchainEnvelope (opcional).
 EOF
 }
 
@@ -425,6 +454,7 @@ t0_load_sanitized_env() {
     PREREG_EXPECTED_DIGEST="${ARKHE_PREREG_DIGEST:-}"
     PREREG_ALLOWED_SIGNERS_OVERRIDE="${ARKHE_PREREG_ALLOWED_SIGNERS:-}"
     COSIGN_BIN_OVERRIDE="${ARKHE_COSIGN_BIN:-}"
+    TOOLCHAIN_ENVELOPE_FILE="${ARKHE_TOOLCHAIN_ENVELOPE:-}"
 
     case "${ARKHE_REQUIRE_PREREG:-0}" in
         1|true|TRUE)
@@ -621,12 +651,34 @@ while [ "$#" -gt 0 ]; do
             fi
             shift
             ;;
+        --toolchain-envelope)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo "❌ [${T0_TOOLCHAIN_CONTRACT_NAME}] --toolchain-envelope exige um caminho de arquivo não vazio (${T0_TOOLCHAIN_ERROR_CODE})." >&2
+                usage >&2
+                exit "$T0_TOOLCHAIN_EXIT_DRIFT"
+            fi
+            TOOLCHAIN_ENVELOPE_FILE="$2"
+            shift 2
+            ;;
+        --toolchain-envelope=*)
+            TOOLCHAIN_ENVELOPE_FILE="${1#*=}"
+            if [ -z "$TOOLCHAIN_ENVELOPE_FILE" ]; then
+                echo "❌ [${T0_TOOLCHAIN_CONTRACT_NAME}] --toolchain-envelope exige um caminho de arquivo não vazio (${T0_TOOLCHAIN_ERROR_CODE})." >&2
+                usage >&2
+                exit "$T0_TOOLCHAIN_EXIT_DRIFT"
+            fi
+            shift
+            ;;
         --print-prereg-contract)
             t0_prereg_check_contract
             exit 0
             ;;
         --print-hermetic-env-contract|--print-hermetic-contract)
             t0_hermetic_env_contract
+            exit 0
+            ;;
+        --print-toolchain-envelope)
+            t0_print_toolchain_envelope
             exit 0
             ;;
         --strict-env)
@@ -678,26 +730,282 @@ t0_hermetic_env_init() {
 
 t0_hermetic_env_init
 
-# Check required hash/JSON tools
-if ! command -v jq >/dev/null 2>&1; then
-    echo "❌ jq could not be found. Please install jq to verify $MANIFEST_FILE." >&2
-    exit 1
-fi
-
-if ! command -v sha256sum >/dev/null 2>&1; then
-    echo "❌ sha256sum could not be found. Please install coreutils to verify $MANIFEST_FILE." >&2
-    exit 1
-fi
-
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "❌ python3 não encontrado. Instale python3 para validar o schema de $MANIFEST_FILE." >&2
-    exit 1
-fi
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -n "$EMIT_ENV_REPORT" ]; then
     EMIT_ENV_REPORT="$(canonical_path "$EMIT_ENV_REPORT")"
 fi
+if [ -n "$TOOLCHAIN_ENVELOPE_FILE" ]; then
+    TOOLCHAIN_ENVELOPE_FILE="$(canonical_path "$TOOLCHAIN_ENVELOPE_FILE")"
+else
+    TOOLCHAIN_ENVELOPE_FILE="${SCRIPT_DIR}/toolchain-envelope.json"
+fi
+
+# ==============================================================================
+# Validação Fail-Closed do Envelope Operacional da Toolchain (T0ToolchainEnvelope)
+# ==============================================================================
+t0_validate_toolchain_envelope() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "❌ [${T0_TOOLCHAIN_CONTRACT_NAME}] python3 não encontrado no PATH canônico (${T0_TOOLCHAIN_ERROR_CODE})." >&2
+        exit "$T0_TOOLCHAIN_EXIT_DRIFT"
+    fi
+
+    local has_superseded=0
+    if [ "${#SUPERSEDED_BY_MANIFESTS[@]}" -gt 0 ]; then
+        has_superseded=1
+    fi
+
+    local validation_out
+    if ! validation_out="$(python3 - \
+        "$TOOLCHAIN_ENVELOPE_FILE" \
+        "$T0_TOOLCHAIN_ENVELOPE_SCHEMA" \
+        "$T0_TOOLCHAIN_CONTRACT_NAME" \
+        "$T0_TOOLCHAIN_ERROR_CODE" \
+        "$HASHES_ONLY" \
+        "$has_superseded" \
+        "$COSIGN_BIN_OVERRIDE" \
+        "$T0_HERMETIC_TMPDIR" <<'PY'
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+(
+    envelope_path,
+    expected_schema,
+    contract_name,
+    error_code,
+    hashes_only_raw,
+    has_superseded_raw,
+    cosign_override,
+    hermetic_tmpdir,
+) = sys.argv[1:9]
+
+hashes_only = hashes_only_raw == "1"
+has_superseded = has_superseded_raw == "1"
+
+SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+COSIGN_GIT_VERSION_RE = re.compile(r"GitVersion:\s*v?(\d+)\.(\d+)(?:\.(\d+))?")
+GENERIC_VERSION_RE = re.compile(r"(?:^|[^0-9.])v?(\d+)\.(\d+)(?:\.(\d+))?")
+
+
+def fail(reasons: list[str]) -> None:
+    sys.stderr.write(
+        f"❌ [{contract_name}] Desvio ou falha no envelope da toolchain ({error_code}):\n"
+    )
+    for reason in reasons:
+        sys.stderr.write(f"   - {reason}\n")
+    sys.exit(1)
+
+
+def parse_semver_strict(raw: object, field_name: str) -> tuple[int, int, int] | None:
+    if not isinstance(raw, str):
+        return None
+    match = SEMVER_RE.fullmatch(raw.strip())
+    if match is None:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+try:
+    with open(envelope_path, "rb") as fh:
+        raw_bytes = fh.read()
+except OSError as exc:
+    fail([f"não foi possível ler o manifesto '{envelope_path}': {exc}"])
+
+if not raw_bytes:
+    fail([f"manifesto de envelope vazio: '{envelope_path}'"])
+
+envelope_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+try:
+    doc = json.loads(raw_bytes.decode("utf-8"))
+except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    fail([f"JSON inválido em '{envelope_path}': {exc}"])
+
+schema_errors: list[str] = []
+if not isinstance(doc, dict):
+    schema_errors.append("raiz do envelope deve ser um objeto JSON")
+else:
+    if doc.get("schema_version") != expected_schema:
+        schema_errors.append(
+            f"schema_version inválido: esperado '{expected_schema}', obtido {doc.get('schema_version')!r}"
+        )
+    if doc.get("contract") != contract_name:
+        schema_errors.append(
+            f"contract inválido: esperado '{contract_name}', obtido {doc.get('contract')!r}"
+        )
+    tools = doc.get("tools")
+    if not isinstance(tools, dict) or len(tools) == 0:
+        schema_errors.append("tools deve ser um objeto não vazio")
+    else:
+        for required_tool in ("jq", "sha256sum", "python3", "git", "cosign"):
+            if required_tool not in tools:
+                schema_errors.append(f"tools.{required_tool} ausente no manifesto de envelope")
+        for tool_name, spec in tools.items():
+            if not isinstance(spec, dict):
+                schema_errors.append(f"tools.{tool_name} deve ser um objeto JSON")
+                continue
+            min_v = parse_semver_strict(spec.get("min_version"), f"tools.{tool_name}.min_version")
+            max_v = parse_semver_strict(
+                spec.get("max_version_exclusive"), f"tools.{tool_name}.max_version_exclusive"
+            )
+            if min_v is None:
+                schema_errors.append(f"tools.{tool_name}.min_version deve ser semver X.Y.Z")
+            if max_v is None:
+                schema_errors.append(
+                    f"tools.{tool_name}.max_version_exclusive deve ser semver X.Y.Z"
+                )
+            if min_v is not None and max_v is not None and not (min_v < max_v):
+                schema_errors.append(
+                    f"tools.{tool_name}: min_version ({spec.get('min_version')}) deve ser < max_version_exclusive ({spec.get('max_version_exclusive')})"
+                )
+            v_args = spec.get("version_args")
+            if not isinstance(v_args, list) or len(v_args) == 0 or not all(
+                isinstance(a, str) and len(a) > 0 for a in v_args
+            ):
+                schema_errors.append(
+                    f"tools.{tool_name}.version_args deve ser lista não vazia de strings"
+                )
+
+if schema_errors:
+    fail(schema_errors)
+
+
+def resolve_tool_bin(tool_name: str) -> tuple[str | None, str | None]:
+    if tool_name == "cosign":
+        if cosign_override:
+            if os.path.isfile(cosign_override) and os.access(cosign_override, os.X_OK):
+                return cosign_override, None
+            return None, f"ARKHE_COSIGN_BIN não é executável: '{cosign_override}'"
+        found = shutil.which("cosign")
+        if found:
+            return found, None
+        candidates = sorted(glob.glob("/opt/hostedtoolcache/cosign/*/*/cosign")) + [
+            "/home/runner/.cosign/cosign"
+        ]
+        for cand in candidates:
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand, None
+        return None, None
+    return shutil.which(tool_name), None
+
+
+def is_tool_required(spec: dict) -> bool:
+    if spec.get("required") is True:
+        return True
+    req_when = spec.get("required_when", "")
+    if req_when == "always":
+        return True
+    if req_when == "signatures":
+        return (not hashes_only) or bool(cosign_override)
+    if req_when == "signatures_or_superseded":
+        return (not hashes_only) or has_superseded
+    return False
+
+
+def extract_version(tool_name: str, text: str) -> tuple[int, int, int] | None:
+    if tool_name == "cosign":
+        match = COSIGN_GIT_VERSION_RE.search(text)
+        if match is not None:
+            return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+    match = GENERIC_VERSION_RE.search(text)
+    if match is None:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+
+
+violations: list[str] = []
+detected_versions: dict[str, str | None] = {}
+
+for tool_name in sorted(doc["tools"].keys()):
+    spec = doc["tools"][tool_name]
+    min_raw = spec["min_version"]
+    max_raw = spec["max_version_exclusive"]
+    min_ver = parse_semver_strict(min_raw, "min_version")
+    max_ver = parse_semver_strict(max_raw, "max_version_exclusive")
+    v_args = spec["version_args"]
+
+    bin_path, resolve_err = resolve_tool_bin(tool_name)
+    if resolve_err is not None:
+        violations.append(f"{tool_name}: {resolve_err}")
+        continue
+
+    if bin_path is None:
+        if is_tool_required(spec):
+            violations.append(
+                f"{tool_name}: binário obrigatório ausente (faixa exigida [{min_raw}, {max_raw}))"
+            )
+        else:
+            detected_versions[tool_name] = None
+        continue
+
+    tool_env = dict(os.environ)
+    if tool_name == "cosign" and hermetic_tmpdir:
+        cosign_home = os.path.join(hermetic_tmpdir, "home")
+        tool_env["TMPDIR"] = hermetic_tmpdir
+        tool_env["HOME"] = cosign_home
+        tool_env["XDG_CACHE_HOME"] = os.path.join(cosign_home, ".cache")
+        tool_env["TUF_ROOT"] = os.path.join(cosign_home, ".sigstore", "root")
+
+    try:
+        proc = subprocess.run(
+            [bin_path, *v_args],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=tool_env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        violations.append(f"{tool_name}: falha ao executar '{bin_path} {' '.join(v_args)}': {exc}")
+        continue
+
+    if proc.returncode != 0:
+        violations.append(
+            f"{tool_name}: comando de versão falhou (exit {proc.returncode}): {proc.stderr.strip()}"
+        )
+        continue
+
+    combined_output = f"{proc.stdout}\n{proc.stderr}"
+    actual_ver = extract_version(tool_name, combined_output)
+    if actual_ver is None:
+        violations.append(
+            f"{tool_name}: não foi possível extrair versão semver de '{combined_output.strip()}'"
+        )
+        continue
+
+    ver_str = f"{actual_ver[0]}.{actual_ver[1]}.{actual_ver[2]}"
+    if not (min_ver <= actual_ver < max_ver):
+        violations.append(
+            f"{tool_name}: versão efetiva {ver_str} fora do envelope permitido [{min_raw}, {max_raw})"
+        )
+        continue
+
+    detected_versions[tool_name] = ver_str
+
+if violations:
+    fail(violations)
+
+print(envelope_sha256)
+print(json.dumps(detected_versions, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
+PY
+    )"; then
+        exit "$T0_TOOLCHAIN_EXIT_DRIFT"
+    fi
+
+    T0_TOOLCHAIN_ENVELOPE_SHA256="$(printf '%s\n' "$validation_out" | sed -n '1p')"
+    T0_TOOLCHAIN_VERSIONS_JSON="$(printf '%s\n' "$validation_out" | sed -n '2p')"
+    if [[ ! "$T0_TOOLCHAIN_ENVELOPE_SHA256" =~ ^[0-9a-f]{64}$ ]] || [ -z "$T0_TOOLCHAIN_VERSIONS_JSON" ]; then
+        echo "❌ [${T0_TOOLCHAIN_CONTRACT_NAME}] Saída interna inválida da validação de toolchain (${T0_TOOLCHAIN_ERROR_CODE})." >&2
+        exit "$T0_TOOLCHAIN_EXIT_DRIFT"
+    fi
+}
+
+t0_validate_toolchain_envelope
+
 WORK_DIR="${WORK_DIR:-$SCRIPT_DIR}"
 cd "$WORK_DIR"
 
@@ -727,10 +1035,13 @@ t0_emit_env_report_if_requested() {
         "$T0_HERMETIC_GIT_CONFIG_NOSYSTEM" \
         "$T0_HERMETIC_GIT_CONFIG_GLOBAL" \
         "$T0_HERMETIC_SENTINEL_VAR" \
-        "$allowlist_csv" <<'PY'
+        "$allowlist_csv" \
+        "$T0_TOOLCHAIN_ENVELOPE_SHA256" \
+        "$T0_TOOLCHAIN_VERSIONS_JSON" <<'PY'
 import hashlib
 import json
 import os
+import re
 import sys
 
 (
@@ -745,7 +1056,9 @@ import sys
     canonical_git_global,
     sentinel_var,
     allowlist_csv,
-) = sys.argv[1:12]
+    toolchain_envelope_sha256,
+    toolchain_versions_raw,
+) = sys.argv[1:14]
 
 allowed_propagated = [item for item in allowlist_csv.split(",") if item]
 fixed_keys = {
@@ -791,6 +1104,15 @@ if os.environ.get("GIT_CONFIG_GLOBAL") != canonical_git_global:
     )
 if unexpected_keys:
     violations.append(f"variáveis não permitidas no subambiente: {unexpected_keys}")
+if not re.fullmatch(r"[0-9a-f]{64}", toolchain_envelope_sha256):
+    violations.append(f"toolchain_envelope_sha256 malformado: {toolchain_envelope_sha256!r}")
+try:
+    toolchain_versions = json.loads(toolchain_versions_raw)
+    if not isinstance(toolchain_versions, dict):
+        violations.append("toolchain_versions deve ser objeto JSON")
+except json.JSONDecodeError as exc:
+    violations.append(f"toolchain_versions JSON inválido: {exc}")
+    toolchain_versions = {}
 
 if violations:
     sys.stderr.write(
@@ -811,6 +1133,8 @@ report = {
     "hermetic_reexec_active": True,
     "sanitized_env": sanitized_env,
     "schema_version": schema_version,
+    "toolchain_envelope_sha256": toolchain_envelope_sha256,
+    "toolchain_versions": toolchain_versions,
     "unexpected_env_keys": unexpected_keys,
 }
 
@@ -1258,6 +1582,9 @@ if [ "${#SUPERSEDED_BY_MANIFESTS[@]}" -gt 0 ]; then
         succ_cmd=(env -i "PATH=${PATH}" "T0_DIR=${succ_dir}" "MANIFEST_FILE=${succ_file}")
         if [ -n "$COSIGN_BIN_OVERRIDE" ]; then
             succ_cmd+=("ARKHE_COSIGN_BIN=${COSIGN_BIN_OVERRIDE}")
+        fi
+        if [ -n "$TOOLCHAIN_ENVELOPE_FILE" ]; then
+            succ_cmd+=("ARKHE_TOOLCHAIN_ENVELOPE=${TOOLCHAIN_ENVELOPE_FILE}")
         fi
         succ_cmd+=("${SCRIPT_DIR}/verify_t0.sh")
         for _rm_key in "${!REPO_MAP[@]}"; do

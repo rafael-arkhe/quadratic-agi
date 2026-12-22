@@ -211,6 +211,7 @@ test_verify_t0_reproduces_identical_digest_in_clean_env() {
         -u ARKHE_PREREG_ALLOWED_SIGNERS \
         -u ARKHE_COSIGN_BIN \
         -u ARKHE_STRICT_ENV \
+        -u ARKHE_TOOLCHAIN_ENVELOPE \
         T0_DIR="$fix_dir" \
         ARBITRARY_SECRET="nao-pode-sobreviver" \
         EVIL_PAYLOAD="1" \
@@ -272,6 +273,7 @@ test_verify_t0_reproduces_identical_digest_in_clean_env() {
         -u ARKHE_PREREG_ALLOWED_SIGNERS \
         -u ARKHE_COSIGN_BIN \
         -u ARKHE_STRICT_ENV \
+        -u ARKHE_TOOLCHAIN_ENVELOPE \
         T0_DIR="$fix_dir" \
         ARKHE_T0_HERMETIC_ACTIVE="1" \
         SPOOFED_LEAK="bypass-tentativa" \
@@ -437,6 +439,9 @@ set -euo pipefail
     printf 'TUF_ROOT=%s\n' "\${TUF_ROOT:-}"
     printf 'ARBITRARY_SECRET=%s\n' "\${ARBITRARY_SECRET:-}"
 } > "${cosign_probe_out}"
+if [ "\${1:-}" = "version" ]; then
+    printf 'GitVersion:    v2.4.1\n'
+fi
 [ -n "\${HOME:-}" ] && [ -d "\${HOME}" ]
 EOF
     chmod +x "$cosign_mock_dir/cosign"
@@ -464,10 +469,147 @@ EOF
     fi
 }
 
+test_verify_t0_rejects_toolchain_envelope_drift_fail_closed() {
+    echo "Executando test_verify_t0_rejects_toolchain_envelope_drift_fail_closed..."
+
+    local envelope_file="${T0_ROOT}/toolchain-envelope.json"
+    local fix_dir="$TMP_ROOT/fixture_toolchain"
+    make_fixture "$fix_dir" "payload deterministico toolchain v1"
+
+    # 1. --print-toolchain-envelope deve expor o manifesto declarativo canônico
+    local printed_envelope
+    if printed_envelope="$("$VERIFY_SCRIPT" --print-toolchain-envelope 2>&1)" \
+        && jq -e '
+            .schema_version == "arkhe-t0-toolchain-envelope-v1" and
+            .contract == "T0ToolchainEnvelope" and
+            .exit_code == 22 and
+            .error_code == "TOOLCHAIN_ENVELOPE_DRIFT" and
+            (.tools | has("jq") and has("sha256sum") and has("python3") and has("git") and has("cosign"))
+        ' <<<"$printed_envelope" >/dev/null 2>&1; then
+        pass_check "--print-toolchain-envelope expõe arkhe-t0-toolchain-envelope-v1 válido"
+    else
+        fail_check "--print-toolchain-envelope não retornou manifesto arkhe-t0-toolchain-envelope-v1 válido"
+    fi
+
+    # Helper para validar exit 22 e diagnóstico TOOLCHAIN_ENVELOPE_DRIFT em stderr
+    assert_toolchain_drift() {
+        local name="$1"
+        shift
+        local stderr_file="$TMP_ROOT/toolchain_drift_stderr.txt"
+        local rc=0
+        "$@" >/dev/null 2>"$stderr_file" || rc=$?
+        if [ "$rc" -eq 22 ] && grep -Fq "TOOLCHAIN_ENVELOPE_DRIFT" "$stderr_file"; then
+            pass_check "${name} (exit 22, TOOLCHAIN_ENVELOPE_DRIFT)"
+        else
+            fail_check "${name} (esperado exit 22 + TOOLCHAIN_ENVELOPE_DRIFT, obtido exit ${rc}, stderr='$(cat "$stderr_file")')"
+        fi
+    }
+
+    # 2. Envelope com faixa mínima impossível para jq deve falhar fail-closed (exit 22)
+    local drift_jq_env="$TMP_ROOT/envelope_drift_jq.json"
+    jq '.tools.jq.min_version = "99.0.0" | .tools.jq.max_version_exclusive = "100.0.0"' \
+        "$envelope_file" > "$drift_jq_env"
+    assert_toolchain_drift \
+        "rejeita drift de versão de jq fora do envelope" \
+        env -i PATH="$PATH" T0_DIR="$fix_dir" \
+            "$VERIFY_SCRIPT" --hashes-only --toolchain-envelope "$drift_jq_env"
+
+    # 3. Envelope com faixa mínima impossível para python3 deve falhar fail-closed (exit 22)
+    local drift_py_env="$TMP_ROOT/envelope_drift_python3.json"
+    jq '.tools.python3.min_version = "99.0.0" | .tools.python3.max_version_exclusive = "100.0.0"' \
+        "$envelope_file" > "$drift_py_env"
+    assert_toolchain_drift \
+        "rejeita drift de versão de python3 fora do envelope" \
+        env -i PATH="$PATH" T0_DIR="$fix_dir" \
+            "$VERIFY_SCRIPT" --hashes-only --toolchain-envelope "$drift_py_env"
+
+    # 4. Mock de cosign abaixo do mínimo permitido (v1.13.1) contra o envelope padrão deve falhar (exit 22)
+    local cosign_old="$TMP_ROOT/cosign_old"
+    cat > "$cosign_old" <<'EOF'
+#!/usr/bin/env bash
+printf 'GitVersion:    v1.13.1\n'
+EOF
+    chmod +x "$cosign_old"
+    assert_toolchain_drift \
+        "rejeita cosign abaixo da faixa permitida no envelope padrão (v1.13.1)" \
+        env -i PATH="$PATH" T0_DIR="$fix_dir" ARKHE_COSIGN_BIN="$cosign_old" \
+            "$VERIFY_SCRIPT" --hashes-only
+
+    # 5. Mock de cosign igual/acima do teto exclusivo (v3.0.0) contra o envelope padrão deve falhar (exit 22)
+    local cosign_new="$TMP_ROOT/cosign_new"
+    cat > "$cosign_new" <<'EOF'
+#!/usr/bin/env bash
+printf 'GitVersion:    v3.0.0\n'
+EOF
+    chmod +x "$cosign_new"
+    assert_toolchain_drift \
+        "rejeita cosign acima do teto exclusivo do envelope padrão (v3.0.0)" \
+        env -i PATH="$PATH" T0_DIR="$fix_dir" ARKHE_COSIGN_BIN="$cosign_new" \
+            "$VERIFY_SCRIPT" --hashes-only
+
+    # 6. Manifesto de envelope ausente ou com schema inválido deve falhar fail-closed (exit 22)
+    assert_toolchain_drift \
+        "rejeita manifesto de envelope inexistente" \
+        env -i PATH="$PATH" T0_DIR="$fix_dir" \
+            "$VERIFY_SCRIPT" --hashes-only --toolchain-envelope "$TMP_ROOT/inexistente.json"
+
+    local bad_schema_env="$TMP_ROOT/envelope_bad_schema.json"
+    jq '.schema_version = "arkhe-t0-toolchain-envelope-v999"' "$envelope_file" > "$bad_schema_env"
+    assert_toolchain_drift \
+        "rejeita manifesto de envelope com schema_version inválido" \
+        env -i PATH="$PATH" T0_DIR="$fix_dir" \
+            "$VERIFY_SCRIPT" --hashes-only --toolchain-envelope "$bad_schema_env"
+
+    # 7. --emit-env-report deve registrar toolchain_versions (jq, python3, git, cosign) e toolchain_envelope_sha256
+    local cosign_ok="$TMP_ROOT/cosign_ok"
+    cat > "$cosign_ok" <<'EOF'
+#!/usr/bin/env bash
+printf 'GitVersion:    v2.4.1\n'
+EOF
+    chmod +x "$cosign_ok"
+
+    local tc_report="$TMP_ROOT/env_report_toolchain.json"
+    local expected_env_sha
+    expected_env_sha="$(sha256_of "$envelope_file")"
+    if env -i \
+        PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+        T0_DIR="$fix_dir" \
+        ARKHE_COSIGN_BIN="$cosign_ok" \
+        "$VERIFY_SCRIPT" --hashes-only --emit-env-report "$tc_report" >/dev/null 2>&1 \
+        && [ -s "$tc_report" ] \
+        && python3 - "$tc_report" "$expected_env_sha" <<'PY'
+import json
+import re
+import sys
+
+report_path, expected_sha = sys.argv[1], sys.argv[2]
+with open(report_path, "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+
+env_sha = doc.get("toolchain_envelope_sha256")
+assert env_sha == expected_sha, f"toolchain_envelope_sha256 divergente: obtido={env_sha}, esperado={expected_sha}"
+
+versions = doc.get("toolchain_versions")
+assert isinstance(versions, dict), f"toolchain_versions ausente ou não-objeto: {versions!r}"
+for tool in ("jq", "python3", "git", "sha256sum", "cosign"):
+    val = versions.get(tool)
+    assert isinstance(val, str) and re.fullmatch(r"\d+\.\d+\.\d+", val), (
+        f"versão efetiva inválida para {tool}: {val!r}"
+    )
+assert versions["cosign"] == "2.4.1", f"versão efetiva de cosign inesperada: {versions['cosign']!r}"
+PY
+    then
+        pass_check "--emit-env-report registra toolchain_versions (jq, python3, git, sha256sum, cosign) e toolchain_envelope_sha256"
+    else
+        fail_check "--emit-env-report não registrou toolchain_versions e toolchain_envelope_sha256 válidos"
+    fi
+}
+
 test_verify_t0_reproduces_identical_digest_in_clean_env
+test_verify_t0_rejects_toolchain_envelope_drift_fail_closed
 
 echo ""
-echo "Resumo dos testes T0HermeticEnvSpec: ${PASS_COUNT} aprovados, ${FAIL_COUNT} falharam."
+echo "Resumo dos testes T0HermeticEnvSpec / T0ToolchainEnvelope: ${PASS_COUNT} aprovados, ${FAIL_COUNT} falharam."
 if [ "$FAIL_COUNT" -ne 0 ]; then
     exit 1
 fi
