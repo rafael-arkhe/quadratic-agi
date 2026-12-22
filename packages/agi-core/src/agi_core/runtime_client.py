@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -53,6 +54,13 @@ ADMITTED_HANDOFF_STATUS = RUNTIME_HANDOFF_ADMITTED_STATUS
 DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 DEFAULT_MAX_ERROR_BYTES = 64 * 1024
 MAX_VISION_RESPONSE_BYTES = 4 * 1024 * 1024
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.internal",
+    }
+)
 
 
 class RuntimeClientError(RuntimeError):
@@ -101,8 +109,42 @@ class _ReadableBytes(Protocol):
     def read(self, size: int = -1, /) -> bytes: ...
 
 
+def _validate_positive_byte_limit(value: int, *, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise RuntimeClientError(f"FAIL_CLOSED: {field_name} deve ser inteiro positivo.")
+    return value
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Contrato de handler HTTP sem redirecionamento (implementado no Commit 2)."""
+    """Bloqueia qualquer redirecionamento HTTP (3xx) em modo fail-closed."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        del req, fp, msg, headers, newurl
+        raise RuntimeClientError(f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {code}).")
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        del req, fp, msg, headers
+        raise RuntimeClientError(f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {code}).")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 def _validate_outbound_base_url(
@@ -110,18 +152,66 @@ def _validate_outbound_base_url(
     *,
     allow_insecure_http: bool = False,
 ) -> str:
-    """Contrato de validação SSRF/HTTPS para `base_url` de saída (implementado no Commit 2)."""
-    del allow_insecure_http
+    """Valida `base_url` contra SSRF, credenciais embutidas, metadata/link-local e HTTP inseguro."""
+    if not isinstance(base_url, str):
+        raise RuntimeClientError("FAIL_CLOSED: base_url deve ser string válida.")
     cleaned = base_url.strip().rstrip("/")
-    if not cleaned or not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+    if not cleaned or any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned):
+        raise RuntimeClientError("FAIL_CLOSED: base_url vazio ou com caracteres inválidos.")
+
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme not in {"http", "https"}:
         raise RuntimeClientError("FAIL_CLOSED: base_url deve usar esquema http:// ou https://.")
+    if parsed.username is not None or parsed.password is not None:
+        raise RuntimeClientError("FAIL_CLOSED: base_url não pode conter credenciais embutidas.")
+    if parsed.query or parsed.fragment:
+        raise RuntimeClientError("FAIL_CLOSED: base_url não pode conter query ou fragment.")
+    if not parsed.hostname:
+        raise RuntimeClientError("FAIL_CLOSED: base_url sem hostname válido.")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise RuntimeClientError("FAIL_CLOSED: porta inválida em base_url.") from exc
+
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if not host or host in _BLOCKED_METADATA_HOSTS:
+        raise RuntimeClientError(
+            f"FAIL_CLOSED: host de destino bloqueado por política SSRF/metadata ({host or 'vazio'})."
+        )
+
+    is_loopback = False
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        is_loopback = host == "localhost"
+    else:
+        effective_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+            ip_obj.ipv4_mapped
+            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+            else ip_obj
+        )
+        if effective_ip.is_link_local or effective_ip.is_unspecified or effective_ip.is_multicast:
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/link-local ({effective_ip})."
+            )
+        is_loopback = effective_ip.is_loopback
+
+    if parsed.scheme == "http" and not is_loopback and not allow_insecure_http:
+        raise RuntimeClientError(
+            "FAIL_CLOSED: base_url não-loopback exige esquema https:// (ou allow_insecure_http=True explícito)."
+        )
     return cleaned
 
 
 def _read_bounded_bytes(resp: _ReadableBytes, max_bytes: int) -> bytes:
-    """Contrato de leitura limitada de corpo HTTP (implementado no Commit 2)."""
-    del max_bytes
-    return resp.read()
+    """Lê no máximo `max_bytes` de `resp` (via `read(max_bytes + 1)`) falhando fechado se exceder."""
+    limit = _validate_positive_byte_limit(max_bytes, field_name="max_bytes")
+    data = resp.read(limit + 1)
+    if len(data) > limit:
+        raise RuntimeClientError(
+            f"FAIL_CLOSED: corpo da resposta HTTP excedeu o limite máximo permitido ({limit} bytes)."
+        )
+    return data
 
 
 def _normalize_digest_hex(value: str, *, field_name: str) -> str:
@@ -208,16 +298,19 @@ def verify_delegated_runtime_token(
     iss = iss_raw.strip() if isinstance(iss_raw, str) else ""
     jti = jti_raw.strip() if isinstance(jti_raw, str) else ""
     has_scope = isinstance(scope_raw, str) and bool(scope_raw.split())
-    valid_iat = isinstance(iat, int) and not isinstance(iat, bool)
-    valid_exp = isinstance(exp, int) and not isinstance(exp, bool)
+    if (
+        not isinstance(iat, int)
+        or isinstance(iat, bool)
+        or not isinstance(exp, int)
+        or isinstance(exp, bool)
+    ):
+        raise RuntimeClientError("FAIL_CLOSED: token delegado expirado ou com claims inválidos.")
     if (
         not tenant
         or not iss
         or not jti
         or not has_scope
         or aud != RUNTIME_TOKEN_AUDIENCE
-        or not valid_iat
-        or not valid_exp
         or exp <= now
         or iat > now + MAX_DELEGATED_TOKEN_IAT_SKEW_SECS
         or exp <= iat
@@ -442,11 +535,10 @@ class HttpRuntimeClient:
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
         max_error_bytes: int = DEFAULT_MAX_ERROR_BYTES,
     ) -> None:
-        cleaned_url = base_url.strip().rstrip("/")
-        if not cleaned_url or not (
-            cleaned_url.startswith("http://") or cleaned_url.startswith("https://")
-        ):
-            raise RuntimeClientError("FAIL_CLOSED: base_url deve usar esquema http:// ou https://.")
+        cleaned_url = _validate_outbound_base_url(
+            base_url,
+            allow_insecure_http=allow_insecure_http,
+        )
         key_bytes = (
             delegation_key.encode("utf-8")
             if isinstance(delegation_key, str)
@@ -466,9 +558,15 @@ class HttpRuntimeClient:
         self.scope = scope
         self.ttl_secs = ttl_secs
         self.timeout_secs = _validate_timeout_secs(timeout_secs)
-        self.allow_insecure_http = allow_insecure_http
-        self.max_response_bytes = max_response_bytes
-        self.max_error_bytes = max_error_bytes
+        self.allow_insecure_http = bool(allow_insecure_http)
+        self.max_response_bytes = _validate_positive_byte_limit(
+            max_response_bytes,
+            field_name="max_response_bytes",
+        )
+        self.max_error_bytes = _validate_positive_byte_limit(
+            max_error_bytes,
+            field_name="max_error_bytes",
+        )
 
     @classmethod
     def from_env(cls) -> HttpRuntimeClient:
@@ -521,10 +619,12 @@ class HttpRuntimeClient:
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
-                raw_body = resp.read().decode("utf-8")
+            with _NO_REDIRECT_OPENER.open(req, timeout=effective_timeout) as resp:
+                raw_body = _read_bounded_bytes(resp, self.max_response_bytes).decode("utf-8")
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
+            detail = _read_bounded_bytes(exc, self.max_error_bytes).decode(
+                "utf-8", errors="replace"
+            )
             if exc.code == 403:
                 try:
                     err_payload = json.loads(detail)
@@ -616,11 +716,13 @@ class HttpRuntimeClient:
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=effective_timeout) as resp:
                 status = int(resp.status)
-                raw_body = resp.read().decode("utf-8")
+                raw_body = _read_bounded_bytes(resp, self.max_response_bytes).decode("utf-8")
         except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
+            err_body = _read_bounded_bytes(exc, self.max_error_bytes).decode(
+                "utf-8", errors="replace"
+            )
             if exc.code in allow_status_codes:
                 try:
                     parsed_err = json.loads(err_body) if err_body.strip() else {}
@@ -855,11 +957,10 @@ class VisionGatewayClient:
         max_response_bytes: int = MAX_VISION_RESPONSE_BYTES,
         max_error_bytes: int = DEFAULT_MAX_ERROR_BYTES,
     ) -> None:
-        cleaned = base_url.strip().rstrip("/")
-        if not cleaned or not (cleaned.startswith("http://") or cleaned.startswith("https://")):
-            raise RuntimeClientError(
-                "FAIL_CLOSED: base_url do serving gateway deve usar http:// ou https://."
-            )
+        cleaned = _validate_outbound_base_url(
+            base_url,
+            allow_insecure_http=allow_insecure_http,
+        )
         if governance_mandate is not None and not isinstance(governance_mandate, GovernanceMandate):
             raise RuntimeClientError(
                 "FAIL_CLOSED: governance_mandate deve ser instância de GovernanceMandate (GOV2)."
@@ -871,9 +972,15 @@ class VisionGatewayClient:
         self._timeout_secs = _validate_timeout_secs(timeout_secs)
         self._governance_mandate = governance_mandate
         self._v1_audit_sink = v1_audit_sink
-        self._allow_insecure_http = allow_insecure_http
-        self._max_response_bytes = max_response_bytes
-        self._max_error_bytes = max_error_bytes
+        self._allow_insecure_http = bool(allow_insecure_http)
+        self._max_response_bytes = _validate_positive_byte_limit(
+            max_response_bytes,
+            field_name="max_response_bytes",
+        )
+        self._max_error_bytes = _validate_positive_byte_limit(
+            max_error_bytes,
+            field_name="max_error_bytes",
+        )
 
     def extract_vision_document(
         self,
@@ -930,11 +1037,13 @@ class VisionGatewayClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=effective_timeout) as resp:
                 status = getattr(resp, "status", 200)
-                raw_body = resp.read().decode("utf-8")
+                raw_body = _read_bounded_bytes(resp, self._max_response_bytes).decode("utf-8")
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
+            detail = _read_bounded_bytes(exc, self._max_error_bytes).decode(
+                "utf-8", errors="replace"
+            )
             raise RuntimeClientError(
                 f"FAIL_CLOSED: /v1/serving/vision/extract retornou HTTP {exc.code}: {detail}"
             ) from exc
