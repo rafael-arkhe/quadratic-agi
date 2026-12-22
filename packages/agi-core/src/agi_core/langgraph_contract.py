@@ -14,8 +14,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
 
@@ -24,6 +25,11 @@ LANGGRAPH_STATE_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:STATE:v1\x00"
 MULTIMODAL_ATTACHMENT_DIGEST_DOMAIN: bytes = b"ARKHE:MULTIMODAL:ATTACHMENT:v1\x00"
 GRAPH_INPUT_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:INPUT:v1\x00"
 TOOL_CAPABILITY_POLICY_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:TOOL_POLICY:v1\x00"
+VISION_EXTRACTION_DIGEST_DOMAIN: bytes = b"ARKHE:VISION:OCR_EXTRACTION:v1\x00"
+VISION_ALLOWED_MIME_TYPES: frozenset[str] = frozenset({"image/png", "image/jpeg", "image/webp"})
+DEFAULT_MAX_IMAGE_BYTES: int = 5 * 1024 * 1024
+DEFAULT_MAX_IMAGE_WIDTH: int = 4096
+DEFAULT_MAX_IMAGE_HEIGHT: int = 4096
 _FORBIDDEN_CAPABILITY_WILDCARDS: frozenset[str] = frozenset({"*", "all", "any"})
 
 
@@ -177,6 +183,7 @@ class MultimodalAttachment:
     size_bytes: int
     storage_uri: str | None = None
     metadata: tuple[tuple[str, str], ...] = ()
+    payload_bytes: bytes | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if isinstance(self.modality, str) and not isinstance(self.modality, MediaModality):
@@ -219,6 +226,28 @@ class MultimodalAttachment:
 
         object.__setattr__(self, "metadata", _normalize_metadata(self.metadata))
 
+        if self.payload_bytes is not None:
+            if (
+                not isinstance(self.payload_bytes, (bytes, bytearray))
+                or len(self.payload_bytes) == 0
+            ):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: payload_bytes do anexo multimodal deve ser bytes não vazios."
+                )
+            raw_bytes = bytes(self.payload_bytes)
+            if len(raw_bytes) != self.size_bytes:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: size_bytes divergente do tamanho real de payload_bytes "
+                    f"(declarado={self.size_bytes}, real={len(raw_bytes)})."
+                )
+            actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+            if not hmac.compare_digest(actual_sha256, self.content_sha256):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: content_sha256 divergente do SHA-256 real de payload_bytes "
+                    f"(declarado={self.content_sha256}, calculado={actual_sha256})."
+                )
+            object.__setattr__(self, "payload_bytes", raw_bytes)
+
     @classmethod
     def from_bytes(
         cls,
@@ -247,6 +276,7 @@ class MultimodalAttachment:
             size_bytes=len(raw),
             storage_uri=storage_uri,
             metadata=_normalize_metadata(metadata),
+            payload_bytes=raw,
         )
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -545,6 +575,281 @@ class ToolCapabilityPolicy:
         return hashlib.sha256(TOOL_CAPABILITY_POLICY_DIGEST_DOMAIN + encoded).hexdigest()
 
 
+def _validate_positive_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: campo {field_name} deve ser inteiro positivo (> 0)."
+        )
+    return value
+
+
+@dataclass(frozen=True)
+class VisionPayloadLimits:
+    """Limites determinísticos fail-closed de payload visual para OCR/VLM."""
+
+    max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES
+    max_width: int = DEFAULT_MAX_IMAGE_WIDTH
+    max_height: int = DEFAULT_MAX_IMAGE_HEIGHT
+    allowed_mime_types: frozenset[str] = VISION_ALLOWED_MIME_TYPES
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "max_image_bytes",
+            _validate_positive_int(self.max_image_bytes, "max_image_bytes"),
+        )
+        object.__setattr__(
+            self,
+            "max_width",
+            _validate_positive_int(self.max_width, "max_width"),
+        )
+        object.__setattr__(
+            self,
+            "max_height",
+            _validate_positive_int(self.max_height, "max_height"),
+        )
+        raw_mimes = self.allowed_mime_types
+        if isinstance(raw_mimes, (str, bytes)) or not isinstance(raw_mimes, Iterable):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: allowed_mime_types deve ser coleção iterável de strings."
+            )
+        normalized = frozenset(
+            _validate_non_empty_str(mime, "allowed_mime_types").lower() for mime in raw_mimes
+        )
+        if not normalized:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: allowed_mime_types de visão não pode ser vazio."
+            )
+        unsupported = normalized - VISION_ALLOWED_MIME_TYPES
+        if unsupported:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: mime_type de visão fora da allowlist canônica "
+                f"({', '.join(sorted(VISION_ALLOWED_MIME_TYPES))}): "
+                f"{', '.join(sorted(unsupported))}."
+            )
+        object.__setattr__(self, "allowed_mime_types", normalized)
+
+    def validate_payload(
+        self,
+        *,
+        mime_type: str,
+        size_bytes: int,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> None:
+        """Valida MIME, tamanho em bytes e dimensões da imagem em modo estritamente fail-closed."""
+        cleaned_mime = _validate_non_empty_str(mime_type, "mime_type").lower()
+        if cleaned_mime not in self.allowed_mime_types:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: mime_type de imagem não permitido: {cleaned_mime!r} "
+                f"(permitidos: {', '.join(sorted(self.allowed_mime_types))})."
+            )
+        validated_size = _validate_positive_int(size_bytes, "size_bytes")
+        if validated_size > self.max_image_bytes:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: payload de imagem excede max_image_bytes "
+                f"({validated_size} > {self.max_image_bytes})."
+            )
+        if width is not None:
+            validated_width = _validate_positive_int(width, "width")
+            if validated_width > self.max_width:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: largura da imagem excede max_width "
+                    f"({validated_width} > {self.max_width})."
+                )
+        if height is not None:
+            validated_height = _validate_positive_int(height, "height")
+            if validated_height > self.max_height:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: altura da imagem excede max_height "
+                    f"({validated_height} > {self.max_height})."
+                )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível dos limites de payload visual."""
+        return {
+            "allowed_mime_types": sorted(self.allowed_mime_types),
+            "max_height": self.max_height,
+            "max_image_bytes": self.max_image_bytes,
+            "max_width": self.max_width,
+        }
+
+
+@dataclass(frozen=True)
+class GroundedTextRegion:
+    """Região textual extraída por OCR/VLM com bounding box `(x, y, w, h)` ancorada ao `image_sha256`."""
+
+    bbox: tuple[int, int, int, int]
+    text: str
+    confidence: float
+    image_sha256: str
+
+    def __post_init__(self) -> None:
+        raw_bbox = self.bbox
+        if (
+            isinstance(raw_bbox, (str, bytes))
+            or not isinstance(raw_bbox, Sequence)
+            or len(raw_bbox) != 4
+        ):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: bbox de GroundedTextRegion deve conter exatamente 4 inteiros (x, y, w, h)."
+            )
+        coords: list[int] = []
+        for idx, value in enumerate(raw_bbox):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: bbox[{idx}] deve ser inteiro não booleano."
+                )
+            coords.append(value)
+        if coords[0] < 0 or coords[1] < 0 or coords[2] <= 0 or coords[3] <= 0:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: bbox inválido {tuple(coords)!r}: esperado x >= 0, y >= 0, w > 0, h > 0."
+            )
+        object.__setattr__(self, "bbox", (coords[0], coords[1], coords[2], coords[3]))
+        object.__setattr__(self, "text", _validate_non_empty_str(self.text, "text"))
+
+        raw_conf = self.confidence
+        if (
+            isinstance(raw_conf, bool)
+            or not isinstance(raw_conf, (int, float))
+            or not math.isfinite(float(raw_conf))
+            or not (0.0 <= float(raw_conf) <= 1.0)
+        ):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: confidence deve ser número finito em [0.0, 1.0], obtido {raw_conf!r}."
+            )
+        object.__setattr__(self, "confidence", float(raw_conf))
+        object.__setattr__(
+            self,
+            "image_sha256",
+            _validate_sha256_hex(self.image_sha256, "image_sha256"),
+        )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível da região textual ancorada."""
+        return {
+            "bbox": list(self.bbox),
+            "confidence": round(self.confidence, 6),
+            "image_sha256": self.image_sha256,
+            "text": self.text,
+        }
+
+
+@dataclass(frozen=True)
+class VisionDocumentExtraction:
+    """Resultado canônico fail-closed da extração visual/OCR ancorado ao `image_sha256`."""
+
+    image_sha256: str
+    mime_type: str
+    size_bytes: int
+    width: int
+    height: int
+    grounded_regions: tuple[GroundedTextRegion, ...]
+    adapter_name: str
+
+    def __post_init__(self) -> None:
+        normalized_sha = _validate_sha256_hex(self.image_sha256, "image_sha256")
+        object.__setattr__(self, "image_sha256", normalized_sha)
+
+        cleaned_mime = _validate_non_empty_str(self.mime_type, "mime_type").lower()
+        if cleaned_mime not in VISION_ALLOWED_MIME_TYPES:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: mime_type não permitido em VisionDocumentExtraction: {cleaned_mime!r}."
+            )
+        object.__setattr__(self, "mime_type", cleaned_mime)
+        object.__setattr__(
+            self, "size_bytes", _validate_positive_int(self.size_bytes, "size_bytes")
+        )
+        validated_width = _validate_positive_int(self.width, "width")
+        validated_height = _validate_positive_int(self.height, "height")
+        object.__setattr__(self, "width", validated_width)
+        object.__setattr__(self, "height", validated_height)
+        object.__setattr__(
+            self, "adapter_name", _validate_non_empty_str(self.adapter_name, "adapter_name")
+        )
+
+        raw_regions = self.grounded_regions
+        if isinstance(raw_regions, (str, bytes)) or not isinstance(raw_regions, Sequence):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: grounded_regions deve ser sequência não vazia de GroundedTextRegion."
+            )
+        regions_tuple = tuple(raw_regions)
+        if not regions_tuple:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: grounded_regions não pode ser vazio em VisionDocumentExtraction."
+            )
+        for idx, region in enumerate(regions_tuple):
+            if not isinstance(region, GroundedTextRegion):
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: grounded_regions[{idx}] deve ser instância de GroundedTextRegion."
+                )
+            if not hmac.compare_digest(region.image_sha256, normalized_sha):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: image_sha256 adulterado ou divergente em "
+                    f"grounded_regions[{idx}] (esperado={normalized_sha}, "
+                    f"recebido={region.image_sha256})."
+                )
+            x, y, w, h = region.bbox
+            if x + w > validated_width or y + h > validated_height:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: bbox {region.bbox!r} em grounded_regions[{idx}] "
+                    f"excede dimensões da imagem ({validated_width}x{validated_height})."
+                )
+        object.__setattr__(self, "grounded_regions", regions_tuple)
+
+    def verify_image_binding(self, expected_image_sha256: str) -> str:
+        """Verifica que a extração e todas as regiões estão ancoradas em `expected_image_sha256`."""
+        normalized_expected = _validate_sha256_hex(expected_image_sha256, "expected_image_sha256")
+        if not hmac.compare_digest(self.image_sha256, normalized_expected):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: image_sha256 da extração visual divergente do anexo "
+                f"(esperado={normalized_expected}, extracao={self.image_sha256})."
+            )
+        for idx, region in enumerate(self.grounded_regions):
+            if not hmac.compare_digest(region.image_sha256, normalized_expected):
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: grounded_regions[{idx}].image_sha256 divergente do anexo "
+                    f"(esperado={normalized_expected}, regiao={region.image_sha256})."
+                )
+        return normalized_expected
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível da extração visual."""
+        return {
+            "adapter_name": self.adapter_name,
+            "grounded_regions": [region.to_canonical_dict() for region in self.grounded_regions],
+            "height": self.height,
+            "image_sha256": self.image_sha256,
+            "mime_type": self.mime_type,
+            "size_bytes": self.size_bytes,
+            "width": self.width,
+        }
+
+    def extraction_digest_sha256(self) -> str:
+        """Calcula o digest `SHA-256` determinístico da extração visual ancorada."""
+        encoded = canonical_json_dumps(self.to_canonical_dict()).encode("utf-8")
+        return hashlib.sha256(VISION_EXTRACTION_DIGEST_DOMAIN + encoded).hexdigest()
+
+
+@runtime_checkable
+class VisionOcrAdapter(Protocol):
+    """Protocolo plugável de OCR/VLM com limites fail-closed e grounding ancorado ao `image_sha256`."""
+
+    @property
+    def limits(self) -> VisionPayloadLimits:
+        """Limites fail-closed de tamanho, resolução e MIME aplicados pelo adaptador."""
+        ...
+
+    def extract(
+        self,
+        attachment: MultimodalAttachment,
+        *,
+        payload_bytes: bytes | None = None,
+    ) -> VisionDocumentExtraction:
+        """Valida payload e extrai regiões textuais ancoradas ao `image_sha256` do anexo."""
+        ...
+
+
 @runtime_checkable
 class ArkheGraphAdapter(Protocol):
     """Protocolo de adaptação que isola o núcleo Arkhe da API externa do LangGraph."""
@@ -579,21 +884,30 @@ class ArkheGraphAdapter(Protocol):
 
 __all__ = [
     "ALLOWED_MIME_TYPES_BY_MODALITY",
+    "DEFAULT_MAX_IMAGE_HEIGHT",
+    "DEFAULT_MAX_IMAGE_BYTES",
+    "DEFAULT_MAX_IMAGE_WIDTH",
     "GRAPH_INPUT_DIGEST_DOMAIN",
     "LANGGRAPH_CONTRACT_SCHEMA_VERSION",
     "LANGGRAPH_STATE_DIGEST_DOMAIN",
     "MULTIMODAL_ATTACHMENT_DIGEST_DOMAIN",
     "TOOL_CAPABILITY_POLICY_DIGEST_DOMAIN",
+    "VISION_ALLOWED_MIME_TYPES",
+    "VISION_EXTRACTION_DIGEST_DOMAIN",
     "ArkheGraphAdapter",
     "ArkheGraphInput",
     "ArkheGraphResult",
     "CheckpointerKind",
     "GraphExecutionStatus",
     "GraphStepRecord",
+    "GroundedTextRegion",
     "LangGraphContractError",
     "MediaModality",
     "MultimodalAttachment",
     "ToolCapabilityPolicy",
+    "VisionDocumentExtraction",
+    "VisionOcrAdapter",
+    "VisionPayloadLimits",
     "canonical_json_dumps",
     "compute_canonical_state_digest",
     "verify_canonical_state_digest",
