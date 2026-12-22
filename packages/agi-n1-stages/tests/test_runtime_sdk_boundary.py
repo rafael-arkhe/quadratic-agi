@@ -431,3 +431,146 @@ except RuntimeClientError:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_stage2_telemetry_mlflow_routes_through_runtime_client_with_hmac_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida que telemetria MLflow de `telemetry.py` usa `HttpRuntimeClient` com HMAC-SHA256 e fail-closed."""
+    from agi_n1_stages.telemetry import (
+        TicketTelemetryRecord,
+        _mlflow_http_json,
+        compute_stage2_telemetry,
+    )
+
+    delegation_key = b"quadratic-agi-telemetry-sdk-secret-32b"
+    captured: list[dict[str, Any]] = []
+    server_mode = {"delay": 0.0}
+
+    class _MlflowAuthHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _check_auth(self) -> dict[str, Any] | None:
+            if server_mode["delay"] > 0:
+                time.sleep(server_mode["delay"])
+            auth = self.headers.get("Authorization", "")
+            if not auth.startswith("Bearer "):
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b'{"code":"AUTH_REQUIRED"}')
+                return None
+            token = auth[len("Bearer ") :].strip()
+            try:
+                return verify_delegated_runtime_token(token, delegation_key)
+            except Exception:
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b'{"code":"AUTH_INVALID"}')
+                return None
+
+        def _send(self, code: int, body: dict[str, Any]) -> None:
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            claims = self._check_auth()
+            if claims is None:
+                return
+            captured.append({"method": "GET", "path": self.path, "actor": claims["tenant_id"]})
+            self._send(404, {"error_code": "RESOURCE_DOES_NOT_EXIST"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            claims = self._check_auth()
+            if claims is None:
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            captured.append({"method": "POST", "path": self.path, "actor": claims["tenant_id"]})
+            if self.path.endswith("/experiments/create"):
+                self._send(200, {"experiment_id": "exp-sdk-1"})
+            elif self.path.endswith("/runs/create"):
+                self._send(200, {"run": {"info": {"run_id": "run-sdk-1"}}})
+            else:
+                self._send(200, {})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MlflowAuthHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    records = [
+        TicketTelemetryRecord(
+            ticket_id="TKT-SDK-1",
+            mode="assisted",
+            escalated=False,
+            baseline_aht_seconds=120.0,
+            assisted_aht_seconds=60.0,
+            receipt_hash=_h("rec-telemetry-sdk-1"),
+            predicted_confidence=0.9,
+            predicted_uncertainty=0.1,
+            outcome_correct=True,
+        ),
+        TicketTelemetryRecord(
+            ticket_id="TKT-SDK-2",
+            mode="escalated",
+            escalated=True,
+            baseline_aht_seconds=120.0,
+            assisted_aht_seconds=80.0,
+            receipt_hash=_h("rec-telemetry-sdk-2"),
+            predicted_confidence=0.8,
+            predicted_uncertainty=0.2,
+            outcome_correct=True,
+        ),
+    ]
+
+    try:
+        # 1. Endpoint não-loopback sem ARKHE_RUNTIME_DELEGATION_KEY deve falhar fechado.
+        monkeypatch.delenv("ARKHE_RUNTIME_DELEGATION_KEY", raising=False)
+        with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+            compute_stage2_telemetry(
+                records,
+                mlflow_tracking_uri="https://mlflow.externo.invalido",
+                run_id="stage2-sdk-remote-fail",
+                recorded_at=1_760_400_000,
+            )
+
+        # 2. Chamada autenticada via ARKHE_RUNTIME_DELEGATION_KEY envia HMAC-SHA256 válido.
+        monkeypatch.setenv("ARKHE_RUNTIME_DELEGATION_KEY", delegation_key.decode("ascii"))
+        compute_stage2_telemetry(
+            records,
+            mlflow_tracking_uri=f"http://127.0.0.1:{port}",
+            run_id="stage2-sdk-ok",
+            recorded_at=1_760_400_001,
+        )
+        assert len(captured) == 5
+        assert all(entry["actor"] == "quadratic-agi-n1-telemetry" for entry in captured)
+
+        # 3. Chave HMAC inválida deve falhar fechado com RuntimeClientError (HTTP 401).
+        monkeypatch.setenv("ARKHE_RUNTIME_DELEGATION_KEY", "chave-incorreta")
+        with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+            compute_stage2_telemetry(
+                records,
+                mlflow_tracking_uri=f"http://127.0.0.1:{port}",
+                run_id="stage2-sdk-bad-auth",
+                recorded_at=1_760_400_002,
+            )
+
+        # 4. Timeout excedido deve falhar fechado com RuntimeClientError.
+        monkeypatch.setenv("ARKHE_RUNTIME_DELEGATION_KEY", delegation_key.decode("ascii"))
+        server_mode["delay"] = 0.25
+        with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+            _mlflow_http_json(
+                f"http://127.0.0.1:{port}",
+                "GET",
+                "/api/2.0/mlflow/experiments/get-by-name",
+                query={"experiment_name": "timeout-probe"},
+                timeout_seconds=0.05,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
