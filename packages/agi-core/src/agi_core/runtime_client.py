@@ -19,6 +19,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -54,6 +55,9 @@ ADMITTED_HANDOFF_STATUS = RUNTIME_HANDOFF_ADMITTED_STATUS
 DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 DEFAULT_MAX_ERROR_BYTES = 64 * 1024
 MAX_VISION_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_W3C_TRACEPARENT_BYTES = 128
+MAX_W3C_TRACESTATE_BYTES = 512
+_W3C_TRACEPARENT_RE = re.compile(r"^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$")
 _BLOCKED_METADATA_HOSTS = frozenset(
     {
         "metadata.google.internal",
@@ -113,6 +117,84 @@ def _validate_positive_byte_limit(value: int, *, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise RuntimeClientError(f"FAIL_CLOSED: {field_name} deve ser inteiro positivo.")
     return value
+
+
+def _normalize_w3c_traceparent(raw: str | None) -> str | None:
+    """Valida e sanitiza cabeçalho W3C `traceparent` (`<ver>-<32hex>-<16hex>-<2hex>`).
+
+    Retorna `None` para entradas ausentes, excessivas, com caracteres de controle
+    ou malformadas (incluindo versão `ff`, `trace-id` zerado ou `parent-id` zerado).
+    """
+    if not isinstance(raw, str):
+        return None
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return None
+    value = raw.strip()
+    if not value or len(value.encode("utf-8")) > MAX_W3C_TRACEPARENT_BYTES:
+        return None
+    match = _W3C_TRACEPARENT_RE.fullmatch(value)
+    if match is None:
+        return None
+    version, trace_id, parent_id, _flags = match.groups()
+    if version == "ff" or trace_id == "0" * 32 or parent_id == "0" * 16:
+        return None
+    return value
+
+
+def _normalize_w3c_tracestate(raw: str | None) -> str | None:
+    """Valida e sanitiza cabeçalho W3C `tracestate` (ASCII imprimível, <= 512 bytes)."""
+    if not isinstance(raw, str):
+        return None
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return None
+    value = raw.strip()
+    if not value or len(value.encode("utf-8")) > MAX_W3C_TRACESTATE_BYTES:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in value):
+        return None
+    return value
+
+
+def _extract_active_otel_trace_headers() -> dict[str, str]:
+    """Extrai cabeçalhos W3C do contexto OpenTelemetry ativo quando disponível."""
+    try:
+        from opentelemetry import propagate
+    except ImportError:
+        return {}
+    carrier: dict[str, str] = {}
+    try:
+        propagate.inject(carrier)
+    except Exception:
+        return {}
+    return carrier
+
+
+def _build_w3c_trace_headers(
+    *,
+    traceparent: str | None = None,
+    tracestate: str | None = None,
+) -> dict[str, str]:
+    """Resolve e sanitiza cabeçalhos W3C `traceparent`/`tracestate` para requisições de saída.
+
+    Quando `traceparent` é `None`, tenta extrair do contexto OpenTelemetry ativo.
+    Se `traceparent` explícito for malformado, retorna dicionário vazio sem fallback.
+    """
+    raw_traceparent = traceparent
+    raw_tracestate = tracestate
+    if raw_traceparent is None:
+        otel_headers = _extract_active_otel_trace_headers()
+        raw_traceparent = otel_headers.get("traceparent")
+        if raw_tracestate is None:
+            raw_tracestate = otel_headers.get("tracestate")
+
+    normalized_tp = _normalize_w3c_traceparent(raw_traceparent)
+    if normalized_tp is None:
+        return {}
+    headers: dict[str, str] = {"traceparent": normalized_tp}
+    normalized_ts = _normalize_w3c_tracestate(raw_tracestate)
+    if normalized_ts is not None:
+        headers["tracestate"] = normalized_ts
+    return headers
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -602,6 +684,8 @@ class HttpRuntimeClient:
         actor: str | None,
         payload: dict[str, Any] | None = None,
         timeout_secs: float | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> Any:
         effective_timeout = (
             self.timeout_secs if timeout_secs is None else _validate_timeout_secs(timeout_secs)
@@ -669,6 +753,8 @@ class HttpRuntimeClient:
         actor: str | None,
         payload: dict[str, Any] | None = None,
         timeout_secs: float | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> dict[str, Any]:
         parsed = self._request_json_raw(
             method=method,
@@ -676,6 +762,8 @@ class HttpRuntimeClient:
             actor=actor,
             payload=payload,
             timeout_secs=timeout_secs,
+            traceparent=traceparent,
+            tracestate=tracestate,
         )
         if not isinstance(parsed, dict):
             raise RuntimeClientError(
@@ -693,6 +781,8 @@ class HttpRuntimeClient:
         actor: str | None = None,
         timeout_secs: float | None = None,
         allow_status_codes: frozenset[int] = frozenset(),
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Executa requisição HTTP JSON autenticada com HMAC-SHA256 e retorna `(status_code, body)`.
 
@@ -759,6 +849,8 @@ class HttpRuntimeClient:
         request: CognitionHandoffRequest,
         *,
         actor: str | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> CognitionHandoffResponse:
         """Submete `WorkerExecutionRecord` a `POST /v1/cognition/handoff` com HMAC-SHA256 delegado."""
         if not request.module_id.strip() or not request.module_version.strip():
@@ -849,6 +941,8 @@ class HttpRuntimeClient:
         digest: str,
         *,
         actor: str | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> RuntimeEvidenceEnvelope:
         """Consulta envelope de evidência em `GET /v1/evidence/{digest}` com HMAC-SHA256 delegado."""
         normalized_digest = _normalize_digest_hex(digest, field_name="digest")
@@ -883,6 +977,8 @@ class HttpRuntimeClient:
         limit: int = 16,
         actor: str | None = None,
         timeout_secs: float | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> list[dict[str, Any]]:
         """Consulta recibos episódicos finalizados em `GET /v1/wormgraph/receipts` com HMAC-SHA256 delegado."""
         params: dict[str, str] = {
@@ -916,6 +1012,8 @@ class HttpRuntimeClient:
         actor: str | None = None,
         path: str = "",
         timeout_secs: float | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> Any:
         """Executa chamada JSON-RPC 2.0 do copiloto com token delegado HMAC-SHA256 e timeout fail-closed."""
         cleaned_method = method.strip() if isinstance(method, str) else ""
@@ -994,6 +1092,8 @@ class VisionGatewayClient:
         timeout_secs: float | None = None,
         governance_mandate: GovernanceMandate | None = None,
         requested_scope: str | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> GroundedDocumentResult:
         """Sanitiza metadados ativos (EXIF/XMP/COM), envia ao gateway e aplica triagem `C3` + etiqueta `C4`."""
         if not isinstance(image_bytes, (bytes, bytearray)) or len(image_bytes) == 0:

@@ -1,10 +1,30 @@
+use arkhe_jules_core::sanitize_w3c_traceparent;
 use arkhe_jules_worker::{SignedDigest, WorkerSigner, WorkerSignerError};
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use reqwest::{Certificate, Client, Identity};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
+
+const MAX_W3C_TRACESTATE_BYTES: usize = 512;
+
+/// Valida e sanitiza um valor W3C `tracestate` (ASCII imprimível, <= 512 bytes, sem CR/LF).
+fn sanitize_w3c_tracestate(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    if raw.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return None;
+    }
+    let value = raw.trim();
+    if value.is_empty() || value.len() > MAX_W3C_TRACESTATE_BYTES {
+        return None;
+    }
+    if value.bytes().any(|b| !(0x20..=0x7E).contains(&b)) {
+        return None;
+    }
+    Some(value.to_string())
+}
 
 #[derive(Debug, Serialize)]
 struct KmsSignRequest<'a> {
@@ -168,12 +188,32 @@ impl HttpKmsSigner {
         })
     }
 
+    /// Aplica cabeçalhos W3C `traceparent`/`tracestate` previamente sanitizados à requisição KMS.
+    fn apply_trace_context(
+        mut req: reqwest::RequestBuilder,
+        trace_context: &HashMap<String, String>,
+    ) -> reqwest::RequestBuilder {
+        let Some(traceparent) =
+            sanitize_w3c_traceparent(trace_context.get("traceparent").map(String::as_str))
+        else {
+            return req;
+        };
+        req = req.header("traceparent", traceparent);
+        if let Some(tracestate) =
+            sanitize_w3c_tracestate(trace_context.get("tracestate").map(String::as_str))
+        {
+            req = req.header("tracestate", tracestate);
+        }
+        req
+    }
+
     fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if let Some(token) = &self.bearer_token {
+        let req = if let Some(token) = &self.bearer_token {
             req.bearer_auth(token)
         } else {
             req
-        }
+        };
+        Self::apply_trace_context(req, &HashMap::new())
     }
 
     fn verify_sign_response(
