@@ -23,9 +23,23 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
+
+from agi_core.langgraph_contract import (
+    DualEpochHeader,
+    EscalationLevel,
+    GovernanceMandate,
+    HandoffLifecycleState,
+    LangGraphContractError,
+    MediaProvenanceTag,
+    MultimodalTriageResult,
+    Ring06HandoffEnvelope,
+    TripwireEvent,
+    strip_active_media_metadata,
+    triage_multimodal_text,
+)
 
 RUNTIME_TOKEN_AUDIENCE = "arkhe-runtime"
 RUNTIME_DEFAULT_ISSUER = "quadratic-agi-n1"
@@ -185,7 +199,7 @@ def verify_delegated_runtime_token(
 
 @dataclass(frozen=True)
 class CognitionHandoffRequest:
-    """Payload canônico de `WorkerExecutionRecord` para `POST /v1/cognition/handoff`."""
+    """Payload canônico de `WorkerExecutionRecord` para `POST /v1/cognition/handoff` alinhado ao Ring 0–6 v7."""
 
     module_id: str
     module_version: str
@@ -195,6 +209,11 @@ class CognitionHandoffRequest:
     execution_id: str
     confidence_bps: int | None = None
     uncertainty_note: str | None = None
+    policy_epoch: int | None = None
+    safety_plane_epoch: int | None = None
+    handoff_state: HandoffLifecycleState | None = None
+    ring06_envelope: Ring06HandoffEnvelope | None = None
+    provenance_tags: tuple[MediaProvenanceTag, ...] = ()
 
     def to_wire_dict(self) -> dict[str, Any]:
         """Serializa no formato JSON esperado por `POST /v1/cognition/handoff`."""
@@ -210,6 +229,24 @@ class CognitionHandoffRequest:
             body["confidence_bps"] = self.confidence_bps
         if self.uncertainty_note is not None:
             body["uncertainty_note"] = self.uncertainty_note
+        if self.ring06_envelope is not None:
+            body["ring06_envelope"] = self.ring06_envelope.to_canonical_dict()
+            body["policy_epoch"] = self.ring06_envelope.epochs.policy_epoch
+            body["safety_plane_epoch"] = self.ring06_envelope.epochs.safety_plane_epoch
+            body["handoff_state"] = self.ring06_envelope.handoff_state.value
+        else:
+            if self.policy_epoch is not None:
+                body["policy_epoch"] = self.policy_epoch
+            if self.safety_plane_epoch is not None:
+                body["safety_plane_epoch"] = self.safety_plane_epoch
+            if self.handoff_state is not None:
+                body["handoff_state"] = (
+                    self.handoff_state.value
+                    if isinstance(self.handoff_state, HandoffLifecycleState)
+                    else str(self.handoff_state)
+                )
+        if self.provenance_tags:
+            body["provenance_tags"] = [tag.to_canonical_dict() for tag in self.provenance_tags]
         return body
 
 
@@ -223,6 +260,8 @@ class CognitionHandoffResponse:
     execution_id: str
     intent_digest: str | None = None
     causal_envelopes: tuple[str, ...] = ()
+    handoff_state: HandoffLifecycleState | None = None
+    epochs: DualEpochHeader | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -246,7 +285,7 @@ class RuntimeEvidenceEnvelope:
 
 @dataclass(frozen=True)
 class GroundedRegionRecord:
-    """Região visual extraída pelo serving gateway ancorada ao `image_sha256`."""
+    """Região visual extraída pelo serving gateway ancorada ao `image_sha256` com proveniência `C4`."""
 
     region_id: str
     label: str
@@ -254,11 +293,12 @@ class GroundedRegionRecord:
     bbox: tuple[float, float, float, float]
     confidence: float
     image_sha256: str
+    provenance: MediaProvenanceTag | None = None
 
 
 @dataclass(frozen=True)
 class GroundedDocumentResult:
-    """Resultado estruturado de `POST /v1/serving/vision/extract` assinado com `image_sha256`."""
+    """Resultado estruturado de `POST /v1/serving/vision/extract` com triagem `C3` e proveniência `C4`."""
 
     tenant_id: str
     model: str
@@ -273,6 +313,10 @@ class GroundedDocumentResult:
     record_digest: str
     signature: str
     signature_alg: str
+    provenance: MediaProvenanceTag | None = None
+    triage_result: MultimodalTriageResult | None = None
+    stripped_metadata_fields: tuple[str, ...] = ()
+    epochs: DualEpochHeader | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -600,6 +644,11 @@ class HttpRuntimeClient:
             execution_id=request.execution_id.strip(),
             confidence_bps=request.confidence_bps,
             uncertainty_note=request.uncertainty_note,
+            policy_epoch=request.policy_epoch,
+            safety_plane_epoch=request.safety_plane_epoch,
+            handoff_state=request.handoff_state,
+            ring06_envelope=request.ring06_envelope,
+            provenance_tags=request.provenance_tags,
         )
 
         body = self._request_json(
@@ -623,6 +672,26 @@ class HttpRuntimeClient:
             )
         causal_raw = body.get("causal_envelopes", [])
         causal = tuple(str(item) for item in causal_raw) if isinstance(causal_raw, list) else ()
+        raw_handoff_state = body.get("handoff_state")
+        parsed_handoff_state: HandoffLifecycleState | None = None
+        if raw_handoff_state is not None:
+            try:
+                parsed_handoff_state = HandoffLifecycleState(str(raw_handoff_state).strip().lower())
+            except ValueError as exc:
+                raise RuntimeClientError(
+                    f"FAIL_CLOSED: handoff_state inválido retornado pelo runtime: {raw_handoff_state!r}."
+                ) from exc
+        parsed_epochs: DualEpochHeader | None = None
+        if "policy_epoch" in body or "safety_plane_epoch" in body:
+            try:
+                parsed_epochs = DualEpochHeader(
+                    policy_epoch=body["policy_epoch"],
+                    safety_plane_epoch=body["safety_plane_epoch"],
+                )
+            except (KeyError, LangGraphContractError) as exc:
+                raise RuntimeClientError(
+                    f"FAIL_CLOSED: cabeçalho dual-epoch inválido retornado pelo runtime: {exc}"
+                ) from exc
         return CognitionHandoffResponse(
             status=status,
             record_hash=record_hash,
@@ -632,6 +701,8 @@ class HttpRuntimeClient:
                 str(body["intent_digest"]) if body.get("intent_digest") is not None else None
             ),
             causal_envelopes=causal,
+            handoff_state=parsed_handoff_state,
+            epochs=parsed_epochs,
             raw=body,
         )
 
@@ -734,7 +805,7 @@ class HttpRuntimeClient:
 
 
 class VisionGatewayClient:
-    """Cliente HTTP fino fail-closed para `POST /v1/serving/vision/extract` no serving gateway."""
+    """Cliente HTTP fino fail-closed para `POST /v1/serving/vision/extract` com Ring 1 (`C3`/`C4`) e `GOV2 -> {TW4, TW5}`."""
 
     def __init__(
         self,
@@ -742,15 +813,25 @@ class VisionGatewayClient:
         *,
         bearer_token: str | None = None,
         timeout_secs: float = 30.0,
+        governance_mandate: GovernanceMandate | None = None,
+        v1_audit_sink: Callable[[TripwireEvent], None] | None = None,
     ) -> None:
         cleaned = base_url.strip().rstrip("/")
         if not cleaned or not (cleaned.startswith("http://") or cleaned.startswith("https://")):
             raise RuntimeClientError(
                 "FAIL_CLOSED: base_url do serving gateway deve usar http:// ou https://."
             )
+        if governance_mandate is not None and not isinstance(governance_mandate, GovernanceMandate):
+            raise RuntimeClientError(
+                "FAIL_CLOSED: governance_mandate deve ser instância de GovernanceMandate (GOV2)."
+            )
+        if v1_audit_sink is not None and not callable(v1_audit_sink):
+            raise RuntimeClientError("FAIL_CLOSED: v1_audit_sink deve ser chamável.")
         self._base_url = cleaned
         self._bearer_token = bearer_token.strip() if isinstance(bearer_token, str) else None
         self._timeout_secs = _validate_timeout_secs(timeout_secs)
+        self._governance_mandate = governance_mandate
+        self._v1_audit_sink = v1_audit_sink
 
     def extract_vision_document(
         self,
@@ -762,19 +843,32 @@ class VisionGatewayClient:
         backend: str = "vllm",
         prompt: str | None = None,
         timeout_secs: float | None = None,
+        governance_mandate: GovernanceMandate | None = None,
+        requested_scope: str | None = None,
     ) -> GroundedDocumentResult:
-        """Envia imagem ao serving gateway e valida fail-closed `image_sha256` e regiões ancoradas."""
+        """Sanitiza metadados ativos (EXIF/XMP/COM), envia ao gateway e aplica triagem `C3` + etiqueta `C4`."""
         if not isinstance(image_bytes, (bytes, bytearray)) or len(image_bytes) == 0:
             raise RuntimeClientError("FAIL_CLOSED: image_bytes deve conter bytes não vazios.")
         raw_bytes = bytes(image_bytes)
-        expected_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        try:
+            sanitized_bytes, stripped_fields = strip_active_media_metadata(
+                raw_bytes,
+                mime_type=mime_type,
+            )
+        except LangGraphContractError as exc:
+            raise RuntimeClientError(str(exc), quarantined=True) from exc
+        expected_sha256 = hashlib.sha256(sanitized_bytes).hexdigest()
+        effective_mandate = (
+            governance_mandate if governance_mandate is not None else self._governance_mandate
+        )
 
         payload: dict[str, Any] = {
             "tenant_id": tenant_id,
             "model": model,
             "backend": backend,
             "mime_type": mime_type,
-            "image_base64": base64.b64encode(raw_bytes).decode("ascii"),
+            "image_base64": base64.b64encode(sanitized_bytes).decode("ascii"),
             "expected_image_sha256": expected_sha256,
         }
         if prompt is not None:
@@ -837,6 +931,42 @@ class VisionGatewayClient:
             raise RuntimeClientError(
                 "FAIL_CLOSED: resposta visual sem regiões ancoradas em 'regions'."
             )
+
+        def _triage_ocr_or_fail(
+            candidate_text: str, *, context_label: str
+        ) -> MultimodalTriageResult:
+            try:
+                triage = triage_multimodal_text(
+                    candidate_text,
+                    source="ocr",
+                    media_sha256=returned_sha256,
+                    raw_media_sha256=raw_sha256,
+                    stripped_metadata_fields=stripped_fields,
+                    mandate=effective_mandate,
+                    requested_scope=requested_scope,
+                )
+            except LangGraphContractError as exc:
+                raise RuntimeClientError(str(exc), quarantined=True) from exc
+            if self._v1_audit_sink is not None:
+                for event in triage.tripwire_events:
+                    self._v1_audit_sink(event)
+            if not triage.allowed:
+                rules = ",".join(triage.matched_rules) or ",".join(
+                    ev.code.value for ev in triage.tripwire_events
+                )
+                raise RuntimeClientError(
+                    f"FAIL_CLOSED: C3 Default-Deny Context Triage bloqueou texto OCR ({context_label}): "
+                    f"decision={triage.decision.value}, escalation={triage.escalation_level.value}, "
+                    f"rules={rules}.",
+                    quarantined=(triage.escalation_level == EscalationLevel.L5),
+                )
+            return triage
+
+        doc_triage = _triage_ocr_or_fail(
+            str(result_raw["extracted_text"]),
+            context_label="extracted_text",
+        )
+
         regions: list[GroundedRegionRecord] = []
         for idx, item in enumerate(regions_raw):
             if not isinstance(item, dict):
@@ -851,14 +981,19 @@ class VisionGatewayClient:
             bbox = item.get("bbox")
             if not isinstance(bbox, list) or len(bbox) != 4:
                 raise RuntimeClientError(f"FAIL_CLOSED: região #{idx} sem bbox de 4 coordenadas.")
+            region_triage = _triage_ocr_or_fail(
+                str(item["text"]),
+                context_label=f"regions[{idx}].text",
+            )
             regions.append(
                 GroundedRegionRecord(
                     region_id=str(item["region_id"]),
                     label=str(item.get("label", "text")),
-                    text=str(item["text"]),
+                    text=region_triage.sanitized_text,
                     bbox=(float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])),
                     confidence=float(item.get("confidence", 1.0)),
                     image_sha256=region_sha,
+                    provenance=region_triage.provenance,
                 )
             )
 
@@ -881,11 +1016,15 @@ class VisionGatewayClient:
             width=int(result_raw["width"]),
             height=int(result_raw["height"]),
             payload_bytes=int(result_raw["payload_bytes"]),
-            extracted_text=str(result_raw["extracted_text"]),
+            extracted_text=doc_triage.sanitized_text,
             regions=tuple(regions),
             record_digest=record_digest,
             signature=signature,
             signature_alg=signature_alg,
+            provenance=doc_triage.provenance,
+            triage_result=doc_triage,
+            stripped_metadata_fields=stripped_fields,
+            epochs=effective_mandate.epochs if effective_mandate is not None else None,
             raw=result_raw,
         )
 
@@ -895,21 +1034,28 @@ __all__ = [
     "CognitionHandoffRequest",
     "CognitionHandoffResponse",
     "DEFAULT_DELEGATED_TOKEN_TTL_SECS",
+    "DualEpochHeader",
+    "GovernanceMandate",
     "GroundedDocumentResult",
     "GroundedRegionRecord",
+    "HandoffLifecycleState",
     "HttpRuntimeClient",
     "MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS",
     "MAX_DELEGATED_TOKEN_IAT_SKEW_SECS",
     "MAX_DELEGATED_TOKEN_TTL_SECS",
+    "MediaProvenanceTag",
+    "MultimodalTriageResult",
     "RUNTIME_DEFAULT_ISSUER",
     "RUNTIME_DEFAULT_SCOPE",
     "RUNTIME_HANDOFF_ADMITTED_STATUS",
     "RUNTIME_TOKEN_AUDIENCE",
+    "Ring06HandoffEnvelope",
     "RuntimeClientError",
     "RuntimeEvidenceEnvelope",
     "RuntimeEvidencePort",
     "RuntimeHandoffPort",
     "RuntimeHandoffRejectedError",
+    "TripwireEvent",
     "VisionGatewayClient",
     "VisionServingPort",
     "sign_delegated_runtime_token",
