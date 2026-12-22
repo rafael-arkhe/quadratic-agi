@@ -9,6 +9,7 @@ from __future__ import annotations
 
 __all__ = [
     "abi_client",
+    "code_interpreter",
     "compliance",
     "copilot",
     "episodic",

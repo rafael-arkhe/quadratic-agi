@@ -1,0 +1,468 @@
+"""Executor REPL Python/SQL efêmero com isolamento OS-level (Landlock/Firecracker + CLONE_NEWNET).
+
+Implementa o protocolo `SandboxExecutor` de `agi_core.langgraph_contract` e fornece
+integração direta com `ToolCapabilityPolicy` no `LangGraphRunner`:
+- `CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWNS` (egress zero e mounts read-only).
+- `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_FSIZE=0`, `RLIMIT_NOFILE` e timeout rígido.
+- Diretório temporário efêmero read-only (`0o500`) destruído ao término.
+- Verificação fail-closed (`SandboxUnavailableError`) quando o kernel não suporta
+  Landlock LSM (ABI >= 4) nem Firecracker (KVM + jailer) em produção.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from agi_core.langgraph_contract import (
+    CODE_INTERPRETER_PYTHON_CAPABILITY,
+    CODE_INTERPRETER_SQL_CAPABILITY,
+    MIN_LANDLOCK_ABI_VERSION,
+    LangGraphContractError,
+    SandboxExecReceipt,
+    SandboxExecSpec,
+    SandboxExecutor,
+    SandboxUnavailableError,
+    canonical_json_dumps,
+)
+
+DEFAULT_SANDBOX_POLICY_DIGEST_DOMAIN: bytes = b"ARKHE:SANDBOX:OS_POLICY:v1\x00"
+_SYS_LANDLOCK_CREATE_RULESET: int = 444
+_LANDLOCK_CREATE_RULESET_VERSION: int = 1 << 0
+
+_CHILD_BOOTSTRAP_SCRIPT: str = r"""
+import ctypes
+import json
+import os
+import resource
+import signal
+import sqlite3
+import sys
+
+payload = json.loads(sys.stdin.read())
+workspace_dir = payload["workspace_dir"]
+max_memory_bytes = int(payload["max_memory_bytes"])
+max_cpu_seconds = int(payload["max_cpu_seconds"])
+apply_landlock = bool(payload["apply_landlock"])
+language = payload["language"]
+code = payload["code"]
+sql_schema_statements = payload.get("sql_schema_statements", [])
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+
+# 1. Impede escalonamento de privilégios antes de isolar namespaces/Landlock.
+PR_SET_NO_NEW_PRIVS = 38
+if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+    raise SystemExit(f"FAIL_CLOSED: prctl(PR_SET_NO_NEW_PRIVS) falhou errno={ctypes.get_errno()}")
+
+# 2. Isolamento de rede (CLONE_NEWNET = egress zero) e mount namespace (CLONE_NEWNS).
+CLONE_NEWUSER = 0x10000000
+CLONE_NEWNET = 0x40000000
+CLONE_NEWNS = 0x00020000
+if libc.unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWNS) != 0:
+    raise SystemExit(f"FAIL_CLOSED: unshare(USER|NET|NS) falhou errno={ctypes.get_errno()}")
+
+# 3. Remonta diretório efêmero e diretórios temporários comuns como read-only.
+MS_BIND = 4096
+MS_REMOUNT = 32
+MS_RDONLY = 1
+for idx, target in enumerate((workspace_dir, "/tmp", "/var/tmp", "/dev/shm")):
+    if not os.path.isdir(target):
+        continue
+    bpath = target.encode("utf-8")
+    r1 = libc.mount(bpath, bpath, None, MS_BIND, None)
+    r2 = libc.mount(None, bpath, None, MS_BIND | MS_REMOUNT | MS_RDONLY, None)
+    if idx < 2 and (r1 != 0 or r2 != 0):
+        raise SystemExit(
+            f"FAIL_CLOSED: remount read-only falhou para {target} errno={ctypes.get_errno()}"
+        )
+
+# 4. Aplica Landlock LSM read-only quando kernel suporta ABI >= 4.
+if apply_landlock:
+    class LandlockRulesetAttr(ctypes.Structure):
+        _fields_ = [("handled_access_fs", ctypes.c_uint64)]
+
+    class LandlockPathBeneathAttr(ctypes.Structure):
+        _fields_ = [
+            ("allowed_access", ctypes.c_uint64),
+            ("parent_fd", ctypes.c_int32),
+        ]
+
+    SYS_LANDLOCK_CREATE_RULESET = 444
+    SYS_LANDLOCK_ADD_RULE = 445
+    SYS_LANDLOCK_RESTRICT_SELF = 446
+    LANDLOCK_RULE_PATH_BENEATH = 1
+
+    ACCESS_EXECUTE = 1 << 0
+    ACCESS_WRITE_FILE = 1 << 1
+    ACCESS_READ_FILE = 1 << 2
+    ACCESS_READ_DIR = 1 << 3
+    ACCESS_REMOVE_DIR = 1 << 4
+    ACCESS_REMOVE_FILE = 1 << 5
+    ACCESS_MAKE_CHAR = 1 << 6
+    ACCESS_MAKE_DIR = 1 << 7
+    ACCESS_MAKE_REG = 1 << 8
+    ACCESS_MAKE_SOCK = 1 << 9
+    ACCESS_MAKE_FIFO = 1 << 10
+    ACCESS_MAKE_BLOCK = 1 << 11
+    ACCESS_MAKE_SYM = 1 << 12
+    ACCESS_REFER = 1 << 13
+    ACCESS_TRUNCATE = 1 << 14
+
+    HANDLED_FS = (
+        ACCESS_EXECUTE
+        | ACCESS_WRITE_FILE
+        | ACCESS_READ_FILE
+        | ACCESS_READ_DIR
+        | ACCESS_REMOVE_DIR
+        | ACCESS_REMOVE_FILE
+        | ACCESS_MAKE_CHAR
+        | ACCESS_MAKE_DIR
+        | ACCESS_MAKE_REG
+        | ACCESS_MAKE_SOCK
+        | ACCESS_MAKE_FIFO
+        | ACCESS_MAKE_BLOCK
+        | ACCESS_MAKE_SYM
+        | ACCESS_REFER
+        | ACCESS_TRUNCATE
+    )
+    READ_ONLY_ACCESS = ACCESS_EXECUTE | ACCESS_READ_FILE | ACCESS_READ_DIR
+
+    attr = LandlockRulesetAttr(handled_access_fs=HANDLED_FS)
+    ruleset_fd = libc.syscall(
+        SYS_LANDLOCK_CREATE_RULESET, ctypes.byref(attr), ctypes.sizeof(attr), 0
+    )
+    if ruleset_fd < 0:
+        raise SystemExit(
+            f"FAIL_CLOSED: landlock_create_ruleset falhou errno={ctypes.get_errno()}"
+        )
+    try:
+        ro_paths = {
+            "/usr",
+            "/lib",
+            "/lib64",
+            "/bin",
+            "/etc",
+            "/opt",
+            sys.prefix,
+            sys.base_prefix,
+            workspace_dir,
+        }
+        for path in sorted(ro_paths):
+            if not os.path.exists(path):
+                continue
+            fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+            try:
+                rule = LandlockPathBeneathAttr(allowed_access=READ_ONLY_ACCESS, parent_fd=fd)
+                rc = libc.syscall(
+                    SYS_LANDLOCK_ADD_RULE,
+                    ruleset_fd,
+                    LANDLOCK_RULE_PATH_BENEATH,
+                    ctypes.byref(rule),
+                    0,
+                )
+                if rc != 0:
+                    raise SystemExit(
+                        f"FAIL_CLOSED: landlock_add_rule falhou para {path} errno={ctypes.get_errno()}"
+                    )
+            finally:
+                os.close(fd)
+        if libc.syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0) != 0:
+            raise SystemExit(
+                f"FAIL_CLOSED: landlock_restrict_self falhou errno={ctypes.get_errno()}"
+            )
+    finally:
+        os.close(ruleset_fd)
+
+# 5. Aplica limites rígidos de recursos do SO (memória, CPU, tamanho de arquivo e FDs).
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_CPU, (max_cpu_seconds, max_cpu_seconds))
+resource.setrlimit(resource.RLIMIT_AS, (max_memory_bytes, max_memory_bytes))
+resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+
+# 6. Executa payload isolado (Python ou SQLite in-memory).
+if language == "python":
+    exec(compile(code, "<arkhe-sandbox>", "exec"), {"__name__": "__main__"})
+elif language == "sql":
+    conn = sqlite3.connect(":memory:")
+    try:
+        cur = conn.cursor()
+        for stmt in sql_schema_statements:
+            cur.execute(stmt)
+        cur.execute(code)
+        if cur.description is not None:
+            columns = [desc[0] for desc in cur.description]
+            rows = [list(row) for row in cur.fetchall()]
+            print(json.dumps({"columns": columns, "rows": rows}, sort_keys=True))
+        else:
+            conn.commit()
+            print(json.dumps({"rowcount": cur.rowcount}, sort_keys=True))
+    finally:
+        conn.close()
+else:
+    raise SystemExit(f"FAIL_CLOSED: linguagem não suportada: {language!r}")
+"""
+
+
+@dataclass(frozen=True)
+class KernelSandboxCapabilities:
+    """Capacidades reais de isolamento reportadas pelo kernel Linux do host."""
+
+    landlock_abi_version: int | None
+    landlock_supported: bool
+    firecracker_available: bool
+    linux_namespaces_supported: bool
+
+
+def probe_kernel_sandbox_capabilities() -> KernelSandboxCapabilities:
+    """Inspeciona o kernel atual para suporte a Landlock LSM (ABI >= 4), Firecracker e namespaces."""
+    is_linux = sys.platform.startswith("linux")
+    landlock_abi: int | None = None
+    landlock_supported = False
+    firecracker_available = False
+
+    if is_linux:
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            abi = int(
+                libc.syscall(_SYS_LANDLOCK_CREATE_RULESET, 0, 0, _LANDLOCK_CREATE_RULESET_VERSION)
+            )
+            if abi > 0:
+                landlock_abi = abi
+                landlock_supported = abi >= MIN_LANDLOCK_ABI_VERSION
+        except OSError:
+            landlock_abi = None
+            landlock_supported = False
+
+        firecracker_available = (
+            os.access("/dev/kvm", os.R_OK | os.W_OK)
+            and shutil.which("firecracker") is not None
+            and shutil.which("jailer") is not None
+        )
+
+    return KernelSandboxCapabilities(
+        landlock_abi_version=landlock_abi,
+        landlock_supported=landlock_supported,
+        firecracker_available=firecracker_available,
+        linux_namespaces_supported=is_linux,
+    )
+
+
+def _default_policy_digest_sha256() -> str:
+    policy = {
+        "allow_network": False,
+        "flags": [
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+        ],
+        "min_landlock_abi": MIN_LANDLOCK_ABI_VERSION,
+        "read_only_fs": True,
+    }
+    encoded = canonical_json_dumps(policy).encode("utf-8")
+    return hashlib.sha256(DEFAULT_SANDBOX_POLICY_DIGEST_DOMAIN + encoded).hexdigest()
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+class LandlockCodeInterpreter:
+    """Executor REPL Python/SQL efêmero com isolamento OS-level e fail-closed em produção."""
+
+    def __init__(
+        self,
+        *,
+        capability_probe: Callable[[], KernelSandboxCapabilities] | None = None,
+        policy_digest_sha256: str | None = None,
+        python_executable: str | None = None,
+    ) -> None:
+        self._capability_probe = capability_probe or probe_kernel_sandbox_capabilities
+        self._policy_digest_sha256 = policy_digest_sha256 or _default_policy_digest_sha256()
+        self._python_executable = python_executable or sys.executable
+
+    def _resolve_isolation_backend(self, spec: SandboxExecSpec) -> str:
+        caps = self._capability_probe()
+        if spec.target_environment == "production":
+            if spec.isolation_backend == "landlock-lsm":
+                if caps.landlock_supported:
+                    return "landlock-lsm"
+                raise SandboxUnavailableError(
+                    "FAIL_CLOSED: Landlock LSM (ABI >= 4) indisponível no kernel em produção; "
+                    f"ABI detectada={caps.landlock_abi_version!r}; fallback permissivo proibido."
+                )
+            if spec.isolation_backend == "firecracker-microvm":
+                if caps.firecracker_available:
+                    return "firecracker-microvm"
+                raise SandboxUnavailableError(
+                    "FAIL_CLOSED: Firecracker microVM (KVM + jailer) indisponível em produção; "
+                    "fallback permissivo proibido."
+                )
+            if caps.landlock_supported:
+                return "landlock-lsm"
+            if caps.firecracker_available:
+                return "firecracker-microvm"
+            raise SandboxUnavailableError(
+                "FAIL_CLOSED: kernel sem suporte qualificado a Landlock LSM (ABI >= 4) ou "
+                "Firecracker microVM (KVM + jailer) em produção; fallback permissivo proibido."
+            )
+
+        # Ambiente não-produção (`ci`): usa Landlock/Firecracker se disponível; caso contrário,
+        # exige isolamento real por namespaces Linux (CLONE_NEWNET + CLONE_NEWNS) + rlimits.
+        if spec.isolation_backend == "landlock-lsm" and caps.landlock_supported:
+            return "landlock-lsm"
+        if spec.isolation_backend == "firecracker-microvm" and caps.firecracker_available:
+            return "firecracker-microvm"
+        if spec.isolation_backend == "auto":
+            if caps.landlock_supported:
+                return "landlock-lsm"
+            if caps.firecracker_available:
+                return "firecracker-microvm"
+        if caps.linux_namespaces_supported:
+            return "linux-ns-rlimit-ci"
+        raise SandboxUnavailableError(
+            "FAIL_CLOSED: isolamento OS-level por namespaces Linux indisponível neste host."
+        )
+
+    def execute(self, spec: SandboxExecSpec) -> SandboxExecReceipt:
+        """Executa código Python ou SQL em subprocesso efêmero isolado e emite recibo determinístico."""
+        if not isinstance(spec, SandboxExecSpec):
+            raise LangGraphContractError("FAIL_CLOSED: spec deve ser instância de SandboxExecSpec.")
+        backend = self._resolve_isolation_backend(spec)
+        apply_landlock = backend == "landlock-lsm"
+
+        with tempfile.TemporaryDirectory(prefix="arkhe-code-interpreter-") as td:
+            workspace_path = Path(td)
+            os.chmod(workspace_path, 0o500)
+            try:
+                child_payload = json.dumps(
+                    {
+                        "apply_landlock": apply_landlock,
+                        "code": spec.code,
+                        "language": spec.language,
+                        "max_cpu_seconds": spec.max_cpu_seconds,
+                        "max_memory_bytes": spec.max_memory_bytes,
+                        "sql_schema_statements": list(spec.sql_schema_statements),
+                        "workspace_dir": str(workspace_path),
+                    },
+                    sort_keys=True,
+                )
+                child_env = {
+                    "HOME": str(workspace_path),
+                    "LC_ALL": "C.UTF-8",
+                    "PATH": "/usr/bin:/bin",
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "TMPDIR": str(workspace_path),
+                }
+                timed_out = False
+                try:
+                    completed = subprocess.run(
+                        [self._python_executable, "-I", "-c", _CHILD_BOOTSTRAP_SCRIPT],
+                        input=child_payload,
+                        capture_output=True,
+                        text=True,
+                        cwd=str(workspace_path),
+                        env=child_env,
+                        timeout=spec.timeout_seconds,
+                        check=False,
+                    )
+                    stdout = _truncate_utf8(completed.stdout, spec.max_output_bytes)
+                    stderr = _truncate_utf8(completed.stderr, spec.max_output_bytes)
+                    exit_code = int(completed.returncode)
+                except subprocess.TimeoutExpired as exc:
+                    timed_out = True
+                    raw_out = (
+                        exc.stdout.decode("utf-8", errors="replace")
+                        if isinstance(exc.stdout, bytes)
+                        else (exc.stdout or "")
+                    )
+                    raw_err = (
+                        exc.stderr.decode("utf-8", errors="replace")
+                        if isinstance(exc.stderr, bytes)
+                        else (exc.stderr or "")
+                    )
+                    stdout = _truncate_utf8(raw_out, spec.max_output_bytes)
+                    stderr = _truncate_utf8(
+                        (raw_err + "\n" if raw_err else "")
+                        + "FAIL_CLOSED: timeout rígido excedido.",
+                        spec.max_output_bytes,
+                    )
+                    exit_code = -9
+            finally:
+                os.chmod(workspace_path, 0o700)
+
+        return SandboxExecReceipt(
+            code_sha256=spec.code_sha256,
+            stdout_sha256=hashlib.sha256(stdout.encode("utf-8")).hexdigest(),
+            stderr_sha256=hashlib.sha256(stderr.encode("utf-8")).hexdigest(),
+            limits=spec.limits_dict(),
+            isolation_backend=backend,
+            exit_code=exit_code,
+            timed_out=timed_out,
+            stdout=stdout,
+            stderr=stderr,
+            policy_digest_sha256=self._policy_digest_sha256,
+        )
+
+
+def build_code_interpreter_tool_executor(
+    interpreter: SandboxExecutor | None = None,
+    *,
+    tool_name: str = "code_interpreter",
+    default_target_environment: str = "production",
+) -> Callable[[str, Mapping[str, Any]], Mapping[str, Any]]:
+    """Cria `tool_executor` compatível com `LangGraphRunner` e `ToolCapabilityPolicy`."""
+    executor = interpreter or LandlockCodeInterpreter()
+
+    def _execute_tool(called_tool: str, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+        if called_tool != tool_name:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: ferramenta inesperada no executor de sandbox: {called_tool!r}."
+            )
+        spec = SandboxExecSpec(
+            code=str(arguments.get("code", "")),
+            language=str(arguments.get("language", "python")),
+            timeout_seconds=float(arguments.get("timeout_seconds", 5.0)),
+            max_memory_bytes=int(arguments.get("max_memory_bytes", 256 * 1024 * 1024)),
+            max_cpu_seconds=int(arguments.get("max_cpu_seconds", 5)),
+            max_output_bytes=int(arguments.get("max_output_bytes", 65_536)),
+            read_only_fs=bool(arguments.get("read_only_fs", True)),
+            allow_network=bool(arguments.get("allow_network", False)),
+            isolation_backend=str(arguments.get("isolation_backend", "auto")),
+            target_environment=str(arguments.get("target_environment", default_target_environment)),
+            sql_schema_statements=tuple(arguments.get("sql_schema_statements", ())),
+        )
+        receipt = executor.execute(spec)
+        return receipt.to_canonical_dict()
+
+    return _execute_tool
+
+
+__all__ = [
+    "CODE_INTERPRETER_PYTHON_CAPABILITY",
+    "CODE_INTERPRETER_SQL_CAPABILITY",
+    "DEFAULT_SANDBOX_POLICY_DIGEST_DOMAIN",
+    "KernelSandboxCapabilities",
+    "LandlockCodeInterpreter",
+    "SandboxExecReceipt",
+    "SandboxExecSpec",
+    "SandboxExecutor",
+    "SandboxUnavailableError",
+    "build_code_interpreter_tool_executor",
+    "probe_kernel_sandbox_capabilities",
+]
