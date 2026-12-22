@@ -129,6 +129,75 @@ M5_ERR_INVALID_METRICS: str = "M5_INVALID_METRICS"
 M5_ERR_P99_EXCEEDED: str = "M5_P99_LATENCY_EXCEEDED"
 M5_ERR_REJECTION_RATE_OUT_OF_BAND: str = "M5_REJECTION_RATE_OUT_OF_BAND"
 M5_ERR_ACCEPTANCE_RATE_BELOW_MIN: str = "M5_ACCEPTANCE_RATE_BELOW_MIN"
+M5_ERR_HUMAN_PARITY_COLLAPSE: str = "M5_HUMAN_PARITY_TRIVIAL_COLLAPSE"
+M5_ERR_HUMAN_PARITY_STRATUM_GAP: str = "M5_HUMAN_PARITY_STRATUM_GAP_EXCEEDED"
+M5_ERR_HUMAN_PARITY_MISSING_TRIVIAL: str = "M5_HUMAN_PARITY_TRIVIAL_STRATUM_MISSING"
+M5_ERR_HUMAN_PARITY_INVALID_STRATA: str = "M5_HUMAN_PARITY_INVALID_STRATA"
+M5_ERR_HUMAN_PARITY_AGGREGATE_MISMATCH: str = "M5_HUMAN_PARITY_AGGREGATE_MISMATCH"
+
+# Contrato de piso de paridade humana por estrato contra colapso em casos triviais (jagged frontier).
+DEFAULT_TRIVIAL_HUMAN_BASELINE_THRESHOLD: float = 0.90
+DEFAULT_MIN_TRIVIAL_COPILOT_ACCURACY: float = 0.85
+DEFAULT_MAX_TRIVIAL_PARITY_GAP: float = 0.05
+DEFAULT_MIN_STRATUM_ACCURACY: float = 0.50
+DEFAULT_MAX_STRATUM_PARITY_GAP: float = 0.15
+DEFAULT_MIN_CASES_PER_STRATUM: int = 5
+_TRIVIAL_STRATUM_IDS: frozenset[str] = frozenset(
+    {
+        "trivial",
+        "trivial_baseline",
+        "n1_trivial",
+        "baseline_trivial",
+    }
+)
+
+
+@dataclass(frozen=True)
+class AgiN1HumanParityFloor:
+    """Contrato fail-closed de piso de paridade humana por estrato contra colapso em casos triviais."""
+
+    trivial_human_baseline_threshold: float = DEFAULT_TRIVIAL_HUMAN_BASELINE_THRESHOLD
+    min_trivial_copilot_accuracy: float = DEFAULT_MIN_TRIVIAL_COPILOT_ACCURACY
+    max_trivial_parity_gap: float = DEFAULT_MAX_TRIVIAL_PARITY_GAP
+    min_stratum_accuracy: float = DEFAULT_MIN_STRATUM_ACCURACY
+    max_stratum_parity_gap: float = DEFAULT_MAX_STRATUM_PARITY_GAP
+    min_cases_per_stratum: int = DEFAULT_MIN_CASES_PER_STRATUM
+    require_trivial_stratum: bool = True
+
+
+DEFAULT_AGI_N1_HUMAN_PARITY_FLOOR: AgiN1HumanParityFloor = AgiN1HumanParityFloor()
+
+
+@dataclass(frozen=True)
+class AgiN1StratumParityMetric:
+    """Métrica re-derivada de paridade copiloto vs baseline humano competente em um estrato."""
+
+    stratum_id: str
+    sample_count: int
+    human_accuracy: float
+    copilot_accuracy: float
+    parity_gap: float
+    is_trivial_human_baseline: bool
+    passed: bool
+    failure_reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class AgiN1HumanParityReport:
+    """Relatório consolidado por estrato do gate de paridade humana e fronteira irregular."""
+
+    passed: bool
+    aggregate_acceptance_rate: float | None
+    worst_stratum_id: str | None
+    worst_stratum_accuracy: float | None
+    worst_trivial_stratum_id: str | None
+    worst_trivial_copilot_accuracy: float | None
+    max_observed_trivial_gap: float | None
+    trivial_strata_count: int
+    strata: tuple[AgiN1StratumParityMetric, ...]
+    floor: AgiN1HumanParityFloor
+    copilot_isolated: bool
+    errors: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -247,6 +316,18 @@ class M5VerificationVerdict:
     manifest_digest: str
     copilot_isolated: bool
     errors: tuple[str, ...]
+    human_parity_report: AgiN1HumanParityReport | None = None
+
+
+def evaluate_m5_human_parity(
+    strata: Sequence[Mapping[str, Any]],
+    *,
+    floor: AgiN1HumanParityFloor = DEFAULT_AGI_N1_HUMAN_PARITY_FLOOR,
+    min_acceptance_rate: float = PREREG_M5_MIN_ACCEPTANCE_RATE,
+    declared_acceptance_rate: float | None = None,
+) -> AgiN1HumanParityReport:
+    """Re-deriva paridade humana por estrato e bloqueia colapso do copiloto em casos triviais."""
+    raise NotImplementedError("Implementação do gate de paridade por estrato pendente")
 
 
 def _parse_finite_metric_value(raw: Any) -> float | None:
