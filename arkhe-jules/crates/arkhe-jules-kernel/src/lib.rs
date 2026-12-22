@@ -9,9 +9,9 @@ pub use arkhe_jules_journal::{
 };
 pub use containment::{
     normalize_intent_text, pre_dispatch_evidence_digest, targets_safety_plane_override,
-    ContainmentGate, ContainmentGateInitError, ContainmentRejection, DispatchPermit, GateDecision,
-    IndependentSafetyPlane, JournalLookup, JournalStatus, JournalStore,
-    PRE_DISPATCH_EVIDENCE_DIGEST_DOMAIN,
+    ContainmentGate, ContainmentGateInitError, ContainmentRejection, DesktopExecutionReceipt,
+    DispatchPermit, GateDecision, IndependentSafetyPlane, JournalLookup, JournalStatus,
+    JournalStore, PRE_DISPATCH_EVIDENCE_DIGEST_DOMAIN,
 };
 pub use desktop::{
     DesktopAction, DesktopActionOutcome, DesktopDriver, DesktopDriverError, DesktopWindowPolicy,
