@@ -80,7 +80,7 @@ class PretrainingPromotionBundle:
     evidence_metrics: Mapping[str, float] = field(default_factory=dict)
     shard_report_digest: str | None = None
     mup_evidence_digest: str | None = None
-    tokenizer_digest: str | None = None
+    tokenizer_digest: str = ""
     global_agi_validated: bool = False
 
 
