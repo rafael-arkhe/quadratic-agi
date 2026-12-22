@@ -17,7 +17,6 @@ import hashlib
 import json
 import os
 import struct
-import zlib
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -34,6 +33,17 @@ from agi_core.graph_contract import (
     compute_checkpoint_digest,
     compute_receipt_digest,
     validate_sha256_hex,
+)
+from agi_core.langgraph_contract import (
+    LangGraphContractError,
+    MediaModality,
+    MultimodalAttachment,
+    VisionOcrAdapter,
+    VisionPayloadLimits,
+)
+from agi_core.vision_ocr import (
+    VisionOcrGroundingAdapter,
+    build_deterministic_png_bytes,
 )
 
 
@@ -381,20 +391,6 @@ class StatefulAgentGraph:
         )
 
 
-def _default_offline_vlm_evaluator(item: MultimodalInput) -> dict[str, Any]:
-    """Avaliador VLM determinístico offline para CI (sem chamadas de rede)."""
-    prompt = (item.text_prompt or "").strip()
-    return {
-        "modality": "vlm",
-        "mime_type": item.mime_type,
-        "payload_ref": item.payload_ref,
-        "image_sha256": item.image_sha256,
-        "prompt_length": len(prompt),
-        "summary": f"vlm_offline_ok:{item.payload_ref}:{(item.image_sha256 or '')[:12]}",
-        "status": "OK",
-    }
-
-
 def _default_offline_asr_evaluator(item: MultimodalInput) -> dict[str, Any]:
     """Avaliador ASR->texto determinístico offline para CI (sem chamadas de rede)."""
     transcript = (item.transcript or "").strip()
@@ -414,7 +410,7 @@ def _default_offline_asr_evaluator(item: MultimodalInput) -> dict[str, Any]:
 
 
 class MultimodalEvalHarness:
-    """Harness automatizado offline para entradas multimodais (VLM imagem+texto e áudio ASR->texto)."""
+    """Harness automatizado offline para entradas multimodais (VLM/OCR imagem+texto e áudio ASR->texto)."""
 
     def __init__(
         self,
@@ -422,12 +418,23 @@ class MultimodalEvalHarness:
         *,
         vlm_evaluator: Callable[[MultimodalInput], Mapping[str, Any]] | None = None,
         asr_evaluator: Callable[[MultimodalInput], Mapping[str, Any]] | None = None,
+        vision_adapter: VisionOcrAdapter | None = None,
+        vision_limits: VisionPayloadLimits | None = None,
     ) -> None:
         self._store: CheckpointStore = (
             checkpoint_store if checkpoint_store is not None else JsonlWalCheckpointStore()
         )
-        self._vlm_evaluator = vlm_evaluator or _default_offline_vlm_evaluator
+        if vision_adapter is not None:
+            if not isinstance(vision_adapter, VisionOcrAdapter):
+                raise GraphContractError(
+                    "FAIL_CLOSED: vision_adapter deve satisfazer o protocolo VisionOcrAdapter"
+                )
+            self._vision_adapter: VisionOcrAdapter = vision_adapter
+        else:
+            self._vision_adapter = VisionOcrGroundingAdapter(limits=vision_limits)
+        self._vlm_evaluator = vlm_evaluator
         self._asr_evaluator = asr_evaluator or _default_offline_asr_evaluator
+        self._active_payload_bytes_by_ref: Mapping[str, bytes] = {}
         self._graph = StatefulAgentGraph(
             nodes=[
                 FunctionGraphNode("ingest_multimodal_inputs", self._node_ingest),
@@ -437,6 +444,52 @@ class MultimodalEvalHarness:
             checkpoint_store=self._store,
             graph_id="agi-core-multimodal-eval-harness",
         )
+
+    @property
+    def vision_adapter(self) -> VisionOcrAdapter:
+        """Retorna o adaptador de visão OCR/grounding acoplado ao harness multimodal."""
+        return self._vision_adapter
+
+    def _evaluate_image_with_vision_adapter(self, item: MultimodalInput) -> dict[str, Any]:
+        """Executa o pipeline único `VisionOcrAdapter` sobre o `MultimodalInput` de imagem."""
+        if item.image_sha256 is None:
+            raise GraphContractError("FAIL_CLOSED: entrada de imagem exige image_sha256 preenchido")
+        raw_bytes = self._active_payload_bytes_by_ref.get(item.payload_ref)
+        if raw_bytes is None:
+            raise GraphContractError(
+                "FAIL_CLOSED: bytes da imagem ausentes em payload_bytes_by_ref para "
+                f"payload_ref={item.payload_ref!r}"
+            )
+        try:
+            attachment = MultimodalAttachment(
+                modality=MediaModality.IMAGE,
+                mime_type=item.mime_type,
+                content_sha256=item.image_sha256,
+                size_bytes=len(raw_bytes),
+                storage_uri=item.payload_ref,
+                payload_bytes=raw_bytes,
+            )
+            extraction = self._vision_adapter.extract(attachment, payload_bytes=raw_bytes)
+            extraction.verify_image_binding(item.image_sha256)
+        except LangGraphContractError as exc:
+            raise GraphContractError(str(exc)) from exc
+
+        prompt = (item.text_prompt or "").strip()
+        return {
+            "adapter_name": extraction.adapter_name,
+            "extraction_digest_sha256": extraction.extraction_digest_sha256(),
+            "grounded_regions": [
+                region.to_canonical_dict() for region in extraction.grounded_regions
+            ],
+            "height": extraction.height,
+            "image_sha256": extraction.image_sha256,
+            "mime_type": item.mime_type,
+            "modality": "vlm",
+            "payload_ref": item.payload_ref,
+            "prompt_length": len(prompt),
+            "status": "OK",
+            "width": extraction.width,
+        }
 
     @property
     def graph(self) -> StatefulAgentGraph:
@@ -482,7 +535,10 @@ class MultimodalEvalHarness:
         for entry in raw_inputs:
             item = MultimodalInput.from_dict(entry)
             if item.modality == "image":
-                result = dict(self._vlm_evaluator(item))
+                if self._vlm_evaluator is not None:
+                    result = dict(self._vlm_evaluator(item))
+                else:
+                    result = self._evaluate_image_with_vision_adapter(item)
             elif item.modality == "audio":
                 result = dict(self._asr_evaluator(item))
             else:
@@ -543,27 +599,26 @@ class MultimodalEvalHarness:
                     )
             serialized_inputs.append(item.to_dict())
 
-        return self._graph.run(
-            initial_state={"multimodal_inputs": serialized_inputs},
-            run_id=run_id,
-            resume_from_digest=resume_from_digest,
-            on_after_checkpoint=on_after_checkpoint,
-        )
+        self._active_payload_bytes_by_ref = dict(payload_bytes_by_ref or {})
+        try:
+            return self._graph.run(
+                initial_state={"multimodal_inputs": serialized_inputs},
+                run_id=run_id,
+                resume_from_digest=resume_from_digest,
+                on_after_checkpoint=on_after_checkpoint,
+            )
+        finally:
+            self._active_payload_bytes_by_ref = {}
 
 
-def build_minimal_png_bytes() -> bytes:
-    """Gera bytes determinísticos de uma imagem PNG 1x1 válida para fixtures offline de CI."""
-
-    def _chunk(chunk_type: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
-        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
-
-    signature = b"\x89PNG\r\n\x1a\n"
-    ihdr = _chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-    raw_scanline = b"\x00\x10\x20\x30"
-    idat = _chunk(b"IDAT", zlib.compress(raw_scanline, level=9))
-    iend = _chunk(b"IEND", b"")
-    return signature + ihdr + idat + iend
+def build_minimal_png_bytes(
+    *,
+    width: int = 1,
+    height: int = 1,
+    ocr_text: str | None = "ARKHE_TELEMETRY_FRAME_1X1",
+) -> bytes:
+    """Gera bytes determinísticos de uma imagem PNG válida para fixtures offline de CI."""
+    return build_deterministic_png_bytes(width=width, height=height, ocr_text=ocr_text)
 
 
 def build_minimal_wav_bytes(

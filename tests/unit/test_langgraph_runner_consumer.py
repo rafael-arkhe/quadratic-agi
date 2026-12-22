@@ -21,15 +21,28 @@ from agi_core.langgraph_contract import (
     ArkheGraphInput,
     CheckpointerKind,
     GraphExecutionStatus,
+    GroundedTextRegion,
     LangGraphContractError,
     MediaModality,
     MultimodalAttachment,
     ToolCapabilityPolicy,
+    VisionDocumentExtraction,
+    VisionOcrAdapter,
+    VisionPayloadLimits,
     compute_canonical_state_digest,
     verify_canonical_state_digest,
     verify_thread_context_binding,
 )
-from agi_core.langgraph_runner import LangGraphRunner, MultimodalInputBridge
+from agi_core.langgraph_runner import (
+    LangGraphRunner,
+    MultimodalInputBridge,
+    VisionOcrGroundingAdapter,
+)
+from agi_core.vision_ocr import (
+    build_deterministic_jpeg_bytes,
+    build_deterministic_png_bytes,
+    build_deterministic_webp_bytes,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SAMPLE_CONTEXT_HASH = hashlib.sha256(b"arkhe-copilot-context-v1").hexdigest()
@@ -44,7 +57,12 @@ def test_langgraph_thread_resumes_with_memory_saver_checkpoint() -> None:
     image_attachment = MultimodalAttachment.from_bytes(
         modality=MediaModality.IMAGE,
         mime_type="image/png",
-        payload=b"\x89PNG\r\n\x1a\narkhe-frame-01",
+        payload=build_deterministic_png_bytes(
+            width=120,
+            height=40,
+            ocr_text="FATURA #9912 R$ 149,90",
+            bbox=(8, 6, 100, 24),
+        ),
         storage_uri="s3://arkhe-evidence/frames/frame-01.png",
         metadata={"source": "camera-front"},
     )
@@ -110,7 +128,11 @@ def test_langgraph_state_digest_is_deterministic_across_independent_runners() ->
     attachment = MultimodalAttachment.from_bytes(
         modality=MediaModality.IMAGE,
         mime_type="image/webp",
-        payload=b"RIFF\x10\x00\x00\x00WEBPVP8 arkhe-deterministic",
+        payload=build_deterministic_webp_bytes(
+            width=64,
+            height=32,
+            ocr_text="ARKHE_DETERMINISTIC_OCR",
+        ),
     )
     request = ArkheGraphInput(
         thread_id="thread-deterministic-01",
@@ -469,3 +491,210 @@ def test_langgraph_tool_loop_blocks_undeclared_capability_fail_closed() -> None:
             )
         )
     assert len(executed_calls) == 1
+
+
+def test_copilot_vision_ocr_enforces_payload_limits_and_grounding() -> None:
+    """Valida limites fail-closed de payload/resolução/MIME, OCR com bbox e ancoragem `image_sha256`."""
+    limits = VisionPayloadLimits(max_image_bytes=2048, max_width=640, max_height=480)
+    adapter = VisionOcrGroundingAdapter(limits=limits)
+    assert isinstance(adapter, VisionOcrAdapter)
+
+    # 1. Extração local determinística de texto + bbox + confiança ancorada ao image_sha256 (PNG/JPEG/WebP).
+    png_bytes = build_deterministic_png_bytes(
+        width=320,
+        height=120,
+        ocr_text="COMPROVANTE PIX R$ 250,00",
+        bbox=(12, 20, 240, 36),
+        confidence=0.97,
+    )
+    png_attachment = MultimodalAttachment.from_bytes(
+        modality=MediaModality.IMAGE,
+        mime_type="image/png",
+        payload=png_bytes,
+        storage_uri="s3://arkhe-evidence/comprovante-pix.png",
+    )
+    jpeg_attachment = MultimodalAttachment.from_bytes(
+        modality=MediaModality.IMAGE,
+        mime_type="image/jpeg",
+        payload=build_deterministic_jpeg_bytes(
+            width=200,
+            height=80,
+            ocr_text="PROTOCOLO 2026-0042",
+            bbox=(10, 10, 150, 30),
+        ),
+    )
+    webp_attachment = MultimodalAttachment.from_bytes(
+        modality=MediaModality.IMAGE,
+        mime_type="image/webp",
+        payload=build_deterministic_webp_bytes(
+            width=180,
+            height=60,
+            ocr_text="STATUS APROVADO",
+            bbox=(4, 8, 120, 24),
+        ),
+    )
+
+    bridge = MultimodalInputBridge(vision_adapter=adapter)
+    runner = LangGraphRunner(
+        checkpointer_kind=CheckpointerKind.MEMORY,
+        multimodal_bridge=bridge,
+    )
+    result = runner.invoke(
+        ArkheGraphInput(
+            thread_id="thread-vision-ocr-limits-001",
+            step_input="extrair comprovantes visuais do ticket",
+            context_hash=SAMPLE_CONTEXT_HASH,
+            attachments=(png_attachment, jpeg_attachment, webp_attachment),
+        )
+    )
+    regions = result.output_payload["grounded_regions"]
+    assert len(regions) == 3
+    assert regions[0] == {
+        "bbox": [12, 20, 240, 36],
+        "confidence": 0.97,
+        "image_sha256": png_attachment.content_sha256,
+        "text": "COMPROVANTE PIX R$ 250,00",
+    }
+    assert regions[1]["image_sha256"] == jpeg_attachment.content_sha256
+    assert regions[1]["text"] == "PROTOCOLO 2026-0042"
+    assert regions[2]["image_sha256"] == webp_attachment.content_sha256
+    assert regions[2]["text"] == "STATUS APROVADO"
+
+    # 2. Modo VLM HTTP compatível com vLLM/Ollama (via transporte determinístico injetado).
+    captured_urls: list[str] = []
+
+    def fake_vllm_transport(
+        url: str,
+        payload: dict[str, object],
+        headers: dict[str, str],
+        timeout_secs: float,
+    ) -> dict[str, object]:
+        captured_urls.append(url)
+        assert headers["Content-Type"] == "application/json"
+        assert timeout_secs > 0
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            '{"grounded_regions":[{"bbox":[10,12,180,28],'
+                            '"text":"BOLETO VENCIDO 2026-12-22","confidence":0.94}]}'
+                        )
+                    }
+                }
+            ]
+        }
+
+    http_adapter = VisionOcrGroundingAdapter(
+        limits=limits,
+        http_endpoint="http://127.0.0.1:8000/v1/chat/completions",
+        model_name="qwen2.5-vl-7b",
+        http_transport=fake_vllm_transport,
+    )
+    http_extraction = http_adapter.extract(png_attachment)
+    assert captured_urls == ["http://127.0.0.1:8000/v1/chat/completions"]
+    assert http_extraction.grounded_regions[0].text == "BOLETO VENCIDO 2026-12-22"
+    assert http_extraction.grounded_regions[0].bbox == (10, 12, 180, 28)
+    assert http_extraction.grounded_regions[0].image_sha256 == png_attachment.content_sha256
+
+    # 3. Rejeição fail-closed de payload acima de max_image_bytes.
+    oversized_png = build_deterministic_png_bytes(
+        width=64,
+        height=64,
+        ocr_text="X" * 2400,
+    )
+    oversized_attachment = MultimodalAttachment.from_bytes(
+        modality=MediaModality.IMAGE,
+        mime_type="image/png",
+        payload=oversized_png,
+    )
+    with pytest.raises(
+        LangGraphContractError, match="FAIL_CLOSED: payload de imagem excede max_image_bytes"
+    ):
+        bridge.bridge((oversized_attachment,))
+
+    # 4. Rejeição fail-closed de largura/altura acima de max_width / max_height.
+    wide_attachment = MultimodalAttachment.from_bytes(
+        modality=MediaModality.IMAGE,
+        mime_type="image/png",
+        payload=build_deterministic_png_bytes(width=1024, height=100, ocr_text="WIDE"),
+    )
+    with pytest.raises(
+        LangGraphContractError, match="FAIL_CLOSED: largura da imagem excede max_width"
+    ):
+        bridge.bridge((wide_attachment,))
+
+    tall_attachment = MultimodalAttachment.from_bytes(
+        modality=MediaModality.IMAGE,
+        mime_type="image/png",
+        payload=build_deterministic_png_bytes(width=100, height=900, ocr_text="TALL"),
+    )
+    with pytest.raises(
+        LangGraphContractError, match="FAIL_CLOSED: altura da imagem excede max_height"
+    ):
+        bridge.bridge((tall_attachment,))
+
+    # 5. Rejeição fail-closed de MIME fora da allowlist e de grounded_regions vazias.
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: mime_type"):
+        MultimodalAttachment.from_bytes(
+            modality=MediaModality.IMAGE,
+            mime_type="image/gif",
+            payload=b"GIF89a\x01\x00\x01\x00\x00\x00\x00;",
+        )
+
+    blank_png_attachment = MultimodalAttachment.from_bytes(
+        modality=MediaModality.IMAGE,
+        mime_type="image/png",
+        payload=build_deterministic_png_bytes(width=64, height=64, ocr_text=None),
+    )
+    with pytest.raises(
+        LangGraphContractError, match="FAIL_CLOSED: nenhuma região textual ancorada"
+    ):
+        bridge.bridge((blank_png_attachment,))
+
+    # 6. Rejeição fail-closed de image_sha256 adulterado (bytes divergentes ou região com SHA trocado).
+    tampered_bytes = build_deterministic_png_bytes(
+        width=320,
+        height=120,
+        ocr_text="COMPROVANTE PIX R$ 999,00",
+        bbox=(12, 20, 240, 36),
+        confidence=0.97,
+    )
+    assert len(tampered_bytes) == len(png_bytes)
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: image_sha256 adulterado"):
+        adapter.extract(png_attachment, payload_bytes=tampered_bytes)
+
+    class _TamperingVisionAdapter:
+        @property
+        def limits(self) -> VisionPayloadLimits:
+            return limits
+
+        def extract(
+            self,
+            attachment: MultimodalAttachment,
+            *,
+            payload_bytes: bytes | None = None,
+        ) -> VisionDocumentExtraction:
+            forged_sha = "f" * 64
+            return VisionDocumentExtraction(
+                image_sha256=forged_sha,
+                mime_type=attachment.mime_type,
+                size_bytes=attachment.size_bytes,
+                width=320,
+                height=120,
+                grounded_regions=(
+                    GroundedTextRegion(
+                        bbox=(0, 0, 100, 20),
+                        text="FORGED",
+                        confidence=0.99,
+                        image_sha256=forged_sha,
+                    ),
+                ),
+                adapter_name="tampered_adapter",
+            )
+
+    tampered_bridge = MultimodalInputBridge(vision_adapter=_TamperingVisionAdapter())
+    with pytest.raises(
+        LangGraphContractError, match="FAIL_CLOSED: image_sha256 da extração visual divergente"
+    ):
+        tampered_bridge.bridge((png_attachment,))

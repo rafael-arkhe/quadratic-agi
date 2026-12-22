@@ -25,13 +25,18 @@ from agi_core.langgraph_contract import (
     GraphExecutionStatus,
     GraphStepRecord,
     LangGraphContractError,
+    MediaModality,
     MultimodalAttachment,
     ToolCapabilityPolicy,
+    VisionDocumentExtraction,
+    VisionOcrAdapter,
+    VisionPayloadLimits,
     canonical_json_dumps,
     compute_canonical_state_digest,
     verify_canonical_state_digest,
     verify_thread_context_binding,
 )
+from agi_core.vision_ocr import VisionOcrGroundingAdapter
 
 try:
     from langgraph.checkpoint.memory import MemorySaver
@@ -125,8 +130,24 @@ class MultimodalInputBridge:
     def __init__(
         self,
         processor: Callable[[MultimodalAttachment], Mapping[str, Any]] | None = None,
+        *,
+        vision_adapter: VisionOcrAdapter | None = None,
+        vision_limits: VisionPayloadLimits | None = None,
     ) -> None:
         self._processor = processor
+        if vision_adapter is not None:
+            if not isinstance(vision_adapter, VisionOcrAdapter):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: vision_adapter deve satisfazer o protocolo VisionOcrAdapter."
+                )
+            self._vision_adapter: VisionOcrAdapter = vision_adapter
+        else:
+            self._vision_adapter = VisionOcrGroundingAdapter(limits=vision_limits)
+
+    @property
+    def vision_adapter(self) -> VisionOcrAdapter:
+        """Retorna o adaptador de visão OCR/grounding acoplado à ponte multimodal."""
+        return self._vision_adapter
 
     def bridge(self, attachments: Sequence[MultimodalAttachment]) -> tuple[dict[str, Any], ...]:
         """Normaliza anexos multimodais em descritores canônicos auditáveis."""
@@ -136,7 +157,40 @@ class MultimodalInputBridge:
                 raise LangGraphContractError(
                     "FAIL_CLOSED: anexo inválido na ponte multimodal; esperado MultimodalAttachment."
                 )
-            if self._processor is not None:
+            if item.modality == MediaModality.IMAGE:
+                extraction = self._vision_adapter.extract(item)
+                if not isinstance(extraction, VisionDocumentExtraction):
+                    raise LangGraphContractError(
+                        "FAIL_CLOSED: vision_adapter deve retornar instância de VisionDocumentExtraction."
+                    )
+                extraction.verify_image_binding(item.content_sha256)
+                if not extraction.grounded_regions:
+                    raise LangGraphContractError(
+                        "FAIL_CLOSED: grounded_regions não pode ser vazio na ponte multimodal."
+                    )
+                vision_features: dict[str, Any] = {
+                    "adapter_name": extraction.adapter_name,
+                    "extraction_digest_sha256": extraction.extraction_digest_sha256(),
+                    "grounded_regions": [
+                        region.to_canonical_dict() for region in extraction.grounded_regions
+                    ],
+                    "height": extraction.height,
+                    "image_sha256": extraction.image_sha256,
+                    "modality": item.modality.value,
+                    "width": extraction.width,
+                }
+                if self._processor is not None:
+                    raw_features = self._processor(item)
+                    if not isinstance(raw_features, Mapping):
+                        raise LangGraphContractError(
+                            "FAIL_CLOSED: processador multimodal deve retornar um Mapping serializável."
+                        )
+                    features = {**dict(raw_features), **vision_features}
+                else:
+                    features = vision_features
+                # Garante que os atributos retornados são JSON-canônicos antes de entrar no estado.
+                canonical_json_dumps(features)
+            elif self._processor is not None:
                 raw_features = self._processor(item)
                 if not isinstance(raw_features, Mapping):
                     raise LangGraphContractError(
@@ -171,7 +225,17 @@ def _default_step_handler(state: Mapping[str, Any]) -> dict[str, Any]:
     multimodal_items = list(state.get("multimodal_items", []))
     previous_history = list(state.get("output_payload", {}).get("history", []))
     previous_history.append(str(state["step_input"]))
-    return {
+    grounded_regions: list[dict[str, Any]] = []
+    for item in multimodal_items:
+        if isinstance(item, Mapping):
+            bridge_features = item.get("bridge_features")
+            if isinstance(bridge_features, Mapping):
+                raw_regions = bridge_features.get("grounded_regions")
+                if isinstance(raw_regions, Sequence) and not isinstance(raw_regions, (str, bytes)):
+                    for region in raw_regions:
+                        if isinstance(region, Mapping):
+                            grounded_regions.append(dict(region))
+    payload: dict[str, Any] = {
         "context_hash": str(state["context_hash"]),
         "history": previous_history,
         "last_step_input": str(state["step_input"]),
@@ -179,6 +243,9 @@ def _default_step_handler(state: Mapping[str, Any]) -> dict[str, Any]:
         "multimodal_count": len(multimodal_items),
         "turn": turn,
     }
+    if grounded_regions:
+        payload["grounded_regions"] = grounded_regions
+    return payload
 
 
 def _create_postgres_checkpointer(
@@ -610,4 +677,5 @@ __all__ = [
     "ArkheGraphAdapter",
     "LangGraphRunner",
     "MultimodalInputBridge",
+    "VisionOcrGroundingAdapter",
 ]
