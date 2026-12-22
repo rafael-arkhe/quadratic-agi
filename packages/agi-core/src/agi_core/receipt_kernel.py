@@ -1096,30 +1096,141 @@ def verify_human_decision_signature(
     return recovered is not None and recovered == expected_signer
 
 
+# ---------------------------------------------------------------------------
+# Contrato obrigatório de `workload_id` em recibos atestados e guarda de TCB
+# ---------------------------------------------------------------------------
+
+WORKLOAD_ATTESTED_RECEIPT_DOMAIN: str = "AGI_N1_WORKLOAD_ATTESTED_RECEIPT_V1"
+FORBIDDEN_PROPOSAL_GENERATOR_PREFIXES: tuple[str, ...] = (
+    "agi_core.copilot",
+    "agi_n1_copilot",
+    "arkhe_runtime",
+    "arkhe",
+)
+ALLOWED_RECEIPT_KERNEL_MODULES: frozenset[str] = frozenset(
+    {
+        "agi_core",
+        "agi_core.receipt_kernel",
+    }
+)
+ERR_MISSING_WORKLOAD_ID: str = "MISSING_OR_INVALID_WORKLOAD_ID"
+ERR_TCB_ISOLATION_VIOLATION: str = "TCB_ISOLATION_VIOLATION"
+
+
+class ReceiptWorkloadError(ValueError):
+    """Erro determinístico fail-closed para `workload_id` ausente, inválido ou assinatura divergente."""
+
+
+class TcbIsolationError(AssertionError):
+    """Erro determinístico fail-closed quando módulos do gerador de propostas vazam no TCB."""
+
+
+@dataclass(frozen=True)
+class WorkloadAttestedReceipt:
+    """Contrato canônico de recibo atestado com `workload_id` obrigatório e vinculação criptográfica."""
+
+    receipt: AgiN1ReceiptSealed
+    workload_id: str
+    signer: str
+    signature: str
+    signature_scheme: str = SCHEME_ECDSA_SECP256K1
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> WorkloadAttestedReceipt:
+        """Constrói `WorkloadAttestedReceipt` exigindo `workload_id` obrigatório em modo fail-closed."""
+        raise NotImplementedError(
+            "WorkloadAttestedReceipt.from_mapping será implementado no commit de implementação"
+        )
+
+
+def normalize_workload_id(value: Any, name: str = "workload_id") -> str:
+    """Normaliza e valida `workload_id` como `bytes32` obrigatório e estritamente não-nulo."""
+    raise NotImplementedError("normalize_workload_id será implementado no commit de implementação")
+
+
+def find_forbidden_proposal_generator_modules(
+    loaded_modules: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Retorna módulos carregados do gerador de propostas que violam a fronteira de TCB."""
+    raise NotImplementedError(
+        "find_forbidden_proposal_generator_modules será implementado no commit de implementação"
+    )
+
+
+def assert_receipt_kernel_tcb_isolated(
+    loaded_modules: Mapping[str, Any] | None = None,
+) -> None:
+    """Enforça em modo fail-closed o isolamento de TCB de `receipt_kernel` contra geradores de propostas."""
+    raise NotImplementedError(
+        "assert_receipt_kernel_tcb_isolated será implementado no commit de implementação"
+    )
+
+
+def compute_workload_receipt_digest(
+    receipt: AgiN1ReceiptSealed | Mapping[str, Any],
+    workload_id: str,
+) -> str:
+    """Calcula o digest Keccak-256 com separação de domínio vinculando `receiptHash` e `workload_id`."""
+    raise NotImplementedError(
+        "compute_workload_receipt_digest será implementado no commit de implementação"
+    )
+
+
+def sign_workload_receipt(
+    private_key_hex: str,
+    receipt: AgiN1ReceiptSealed | Mapping[str, Any],
+    workload_id: str,
+) -> str:
+    """Assina em secp256k1 low-s o payload canônico vinculando `receiptHash` e `workload_id`."""
+    raise NotImplementedError("sign_workload_receipt será implementado no commit de implementação")
+
+
+def verify_workload_receipt(
+    receipt: WorkloadAttestedReceipt | Mapping[str, Any],
+    *,
+    expected_workload_id: str | None = None,
+    loaded_modules: Mapping[str, Any] | None = None,
+) -> str:
+    """Verifica isolamento de TCB, obrigatoriedade de `workload_id` e assinatura criptográfica do recibo."""
+    raise NotImplementedError(
+        "verify_workload_receipt será implementado no commit de implementação"
+    )
+
+
 __all__ = [
     "AGI_N1_RECEIPT_SEALED_SIGNATURE",
     "AGI_N1_RECEIPT_SEALED_TOPIC0",
+    "ALLOWED_RECEIPT_KERNEL_MODULES",
     "APPROVED_CODE",
     "CANONICAL_EFFECT_STATES",
     "CANONICAL_EFFECT_TRANSITIONS",
     "EFFECT_LEDGER_SCHEMA_DOMAIN",
     "EFFECT_LEDGER_SCHEMA_VERSION",
     "EFFECT_LEDGER_TRANSITION_DOMAIN",
+    "ERR_MISSING_WORKLOAD_ID",
+    "ERR_TCB_ISOLATION_VIOLATION",
     "FORBIDDEN_MODEL_ALIASES",
+    "FORBIDDEN_PROPOSAL_GENERATOR_PREFIXES",
     "HUMAN_DECISION_TYPE_TO_UINT8",
     "SCHEME_ECDSA_SECP256K1",
+    "WORKLOAD_ATTESTED_RECEIPT_DOMAIN",
     "ZERO_ADDRESS",
     "ZERO_BYTES32",
     "AgiN1ReceiptSealed",
     "EffectLedgerError",
     "EffectLedgerState",
     "EffectLedgerTransitionRecord",
+    "ReceiptWorkloadError",
+    "TcbIsolationError",
+    "WorkloadAttestedReceipt",
     "abi_encode_receipt_19_fields",
     "abi_encode_string",
+    "assert_receipt_kernel_tcb_isolated",
     "canonical_effect_ledger_schema_digest",
     "canonical_effect_ledger_schema_json",
     "compute_human_decision_digest",
     "compute_mmr_root",
+    "compute_workload_receipt_digest",
     "decode_agi_n1_receipt_sealed_log",
     "ecrecover_secp256k1",
     "encode_address",
@@ -1128,10 +1239,12 @@ __all__ = [
     "encode_bytes32",
     "encode_bytes32_array",
     "encode_uint256",
+    "find_forbidden_proposal_generator_modules",
     "keccak256",
     "keccak256_hex",
     "normalize_address",
     "normalize_bytes32",
+    "normalize_workload_id",
     "pad32",
     "parse_effect_ledger_transition_json",
     "parse_effect_state",
@@ -1143,8 +1256,10 @@ __all__ = [
     "rederive_receipt_hash",
     "serialize_effect_ledger_transition_json",
     "sign_digest_secp256k1",
+    "sign_workload_receipt",
     "validate_effect_ledger_boundary_payload",
     "validate_effect_transition",
     "verify_effect_ledger_transition_for_receipt",
     "verify_human_decision_signature",
+    "verify_workload_receipt",
 ]
