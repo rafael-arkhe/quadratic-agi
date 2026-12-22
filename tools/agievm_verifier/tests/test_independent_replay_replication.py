@@ -375,3 +375,55 @@ def test_trusted_base_manifest_emits_canonical_json_and_rejects_divergent_identi
     assert ERR_TRUSTED_BASE_COMPILER_VERSION_MISMATCH in err_comp_payload["error"]
 
     _assert_runtime_not_in_sys_modules()
+
+
+def test_jcs_canonicalization_matches_shared_rust_python_vectors() -> None:
+    """Valida paridade RFC 8785 (JCS) entre `agievm_verifier` e os vetores compartilhados Rust/Python."""
+    import hashlib
+    import math
+
+    from agievm_verifier.agi_n1_receipt_canon import canonicalize_jcs
+
+    _assert_runtime_not_in_sys_modules()
+
+    repo_root = Path(__file__).resolve().parents[3]
+    index_path = repo_root / "tests" / "vectors" / "index.json"
+    vectors_path = repo_root / "tests" / "vectors" / "jcs_parity_v1.json"
+
+    assert index_path.is_file(), f"Índice federado ausente: {index_path}"
+    assert vectors_path.is_file(), f"Manifesto JCS ausente: {vectors_path}"
+
+    index_doc = json.loads(index_path.read_text(encoding="utf-8"))
+    jcs_entries = [m for m in index_doc.get("manifests", []) if m.get("domain") == "jcs_parity"]
+    assert len(jcs_entries) == 1, "tests/vectors/index.json deve registrar o domínio 'jcs_parity'"
+    jcs_entry = jcs_entries[0]
+    assert jcs_entry["path"] == "tests/vectors/jcs_parity_v1.json"
+    actual_manifest_sha256 = hashlib.sha256(vectors_path.read_bytes()).hexdigest()
+    assert jcs_entry["sha256"] == actual_manifest_sha256
+
+    manifest = json.loads(vectors_path.read_text(encoding="utf-8"))
+    vectors = manifest.get("vectors", [])
+    assert len(vectors) == jcs_entry["vector_count"]
+    assert len(vectors) >= 8
+
+    for vector in vectors:
+        vector_id = vector["id"]
+        canonical = canonicalize_jcs(vector["input"])
+        expected = vector["expected_canonical_json"]
+        assert canonical == expected, (
+            f"Divergência RFC 8785 (JCS) no vetor {vector_id}: "
+            f"esperado {expected!r}, obtido {canonical!r}"
+        )
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        assert digest == vector["expected_sha256_hex"], (
+            f"SHA-256 divergente no vetor {vector_id}: "
+            f"esperado {vector['expected_sha256_hex']}, obtido {digest}"
+        )
+
+    # Rejeição fail-closed de valores fora do perfil RFC 8785 (NaN, Infinity, surrogate isolado).
+    for invalid_value in (math.nan, math.inf, -math.inf, "\ud800", {"\ud800": 1}):
+        with pytest.raises(ValueError):
+            canonicalize_jcs(invalid_value)
+
+    _assert_runtime_not_in_sys_modules()
+

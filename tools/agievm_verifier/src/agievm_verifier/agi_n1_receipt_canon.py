@@ -1463,6 +1463,18 @@ class TrustedBaseManifest:
         return self
 
 
+def canonicalize_jcs(payload: Any) -> str:
+    """Serializa `payload` em JSON canônico conforme RFC 8785 (JCS), stdlib-only.
+
+    Regras normativas:
+    - Chaves de objetos ordenadas por unidades de código UTF-16 (big-endian).
+    - Números IEEE 754 formatados conforme ECMAScript `Number::toString` (`-0.0` -> `0`,
+      `1.0` -> `1`, limiares de notação fixa/científica `1e-6`/`1e-7` e `1e20`/`1e21`).
+    - Rejeição fail-closed para `NaN`, `Infinity`, surrogates isolados e chaves não-string.
+    """
+    raise NotImplementedError("canonicalize_jcs RFC 8785 pendente de implementação")
+
+
 def verify_trusted_base_manifest(
     actual: TrustedBaseManifest | Mapping[str, Any],
     expected: TrustedBaseManifest | Mapping[str, Any],
