@@ -125,6 +125,30 @@ pub trait JournalStore: Send + Sync {
             "pre-dispatch safety clearance lookup not supported by journal store".into(),
         ))
     }
+
+    /// Retorna a época de fencing atual persistida no journal para `operation_id`.
+    fn dispatch_fencing_epoch(
+        &self,
+        _operation_id: &ContentHash,
+    ) -> Result<u64, ContainmentRejection> {
+        Err(ContainmentRejection::JournalError(
+            "dispatch fencing epoch lookup not supported by journal store".into(),
+        ))
+    }
+
+    /// Aborta um lease ativo (`Leased` ou `InFlight`) transicionando-o para `Failed`
+    /// com prova selada `abort_commit_proof` e `expected_fencing_epoch`.
+    fn abort_dispatch_lease(
+        &self,
+        _operation_id: &ContentHash,
+        _proof: &ReconciliationCommitProof,
+        _expected_fencing_epoch: u64,
+        _reason: &str,
+    ) -> Result<(), ContainmentRejection> {
+        Err(ContainmentRejection::JournalError(
+            "dispatch lease abort not supported by journal store".into(),
+        ))
+    }
 }
 
 impl<T: JournalStore + ?Sized> JournalStore for Arc<T> {
@@ -201,6 +225,23 @@ impl<T: JournalStore + ?Sized> JournalStore for Arc<T> {
     ) -> Result<Option<ContentHash>, ContainmentRejection> {
         (**self).pre_dispatch_safety_clearance_hash(operation_id)
     }
+
+    fn dispatch_fencing_epoch(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<u64, ContainmentRejection> {
+        (**self).dispatch_fencing_epoch(operation_id)
+    }
+
+    fn abort_dispatch_lease(
+        &self,
+        operation_id: &ContentHash,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
+        reason: &str,
+    ) -> Result<(), ContainmentRejection> {
+        (**self).abort_dispatch_lease(operation_id, proof, expected_fencing_epoch, reason)
+    }
 }
 
 fn lookup_from_entry(result: Result<Option<JournalEntry>, JournalError>) -> JournalLookup {
@@ -237,6 +278,17 @@ fn pre_dispatch_clearance_from_entry(
         Ok(None) => Err(ContainmentRejection::JournalOperationMissing),
         Ok(Some(entry)) if entry.conflicted => Err(ContainmentRejection::JournalConflict),
         Ok(Some(entry)) => Ok(entry.safety_clearance_hash),
+    }
+}
+
+fn fencing_epoch_from_entry(
+    result: Result<Option<JournalEntry>, JournalError>,
+) -> Result<u64, ContainmentRejection> {
+    match result {
+        Err(err) => Err(ContainmentRejection::JournalError(err.to_string())),
+        Ok(None) => Err(ContainmentRejection::JournalOperationMissing),
+        Ok(Some(entry)) if entry.conflicted => Err(ContainmentRejection::JournalConflict),
+        Ok(Some(entry)) => Ok(entry.fencing_epoch),
     }
 }
 
@@ -458,6 +510,24 @@ impl JournalStore for InMemoryJournal {
     ) -> Result<Option<ContentHash>, ContainmentRejection> {
         pre_dispatch_clearance_from_entry(self.get_entry(operation_id))
     }
+
+    fn dispatch_fencing_epoch(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<u64, ContainmentRejection> {
+        fencing_epoch_from_entry(self.get_entry(operation_id))
+    }
+
+    fn abort_dispatch_lease(
+        &self,
+        operation_id: &ContentHash,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
+        reason: &str,
+    ) -> Result<(), ContainmentRejection> {
+        self.mark_failed_with_reason(*operation_id, proof, expected_fencing_epoch, reason)
+            .map_err(map_journal_lease_error)
+    }
 }
 
 impl JournalStore for FileJournal {
@@ -537,6 +607,24 @@ impl JournalStore for FileJournal {
     ) -> Result<Option<ContentHash>, ContainmentRejection> {
         pre_dispatch_clearance_from_entry(self.get_entry(operation_id))
     }
+
+    fn dispatch_fencing_epoch(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<u64, ContainmentRejection> {
+        fencing_epoch_from_entry(self.get_entry(operation_id))
+    }
+
+    fn abort_dispatch_lease(
+        &self,
+        operation_id: &ContentHash,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
+        reason: &str,
+    ) -> Result<(), ContainmentRejection> {
+        self.mark_failed_with_reason(*operation_id, proof, expected_fencing_epoch, reason)
+            .map_err(map_journal_lease_error)
+    }
 }
 
 impl JournalStore for SqliteJournal {
@@ -615,6 +703,24 @@ impl JournalStore for SqliteJournal {
         operation_id: &ContentHash,
     ) -> Result<Option<ContentHash>, ContainmentRejection> {
         pre_dispatch_clearance_from_entry(self.get_entry(operation_id))
+    }
+
+    fn dispatch_fencing_epoch(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<u64, ContainmentRejection> {
+        fencing_epoch_from_entry(self.get_entry(operation_id))
+    }
+
+    fn abort_dispatch_lease(
+        &self,
+        operation_id: &ContentHash,
+        proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
+        reason: &str,
+    ) -> Result<(), ContainmentRejection> {
+        self.mark_failed_with_reason(*operation_id, proof, expected_fencing_epoch, reason)
+            .map_err(map_journal_lease_error)
     }
 }
 
@@ -837,6 +943,13 @@ pub enum ContainmentRejection {
     DesktopRateLimitExceeded {
         max_actions_per_minute: u32,
         observed: usize,
+    },
+    #[error(
+        "ação de desktop não corresponde aos parâmetros do WorkIntent aprovado: esperado {expected}, encontrado {actual}"
+    )]
+    DesktopActionIntentMismatch {
+        expected: ContentHash,
+        actual: ContentHash,
     },
     #[error("falha no driver de desktop: {0}")]
     DesktopDriverError(String),
