@@ -558,11 +558,6 @@ def verify_ecdsa_secp256k1(
     return recovered is not None and recovered == signer
 
 
-def rederive_stage0_receipt_hash(receipt: dict[str, Any]) -> str:
-    """Alias compatível para `rederive_receipt_hash` do núcleo puro `receipt_kernel`."""
-    return rederive_receipt_hash(receipt)
-
-
 @dataclass(frozen=True)
 class IndependentVerificationReport:
     """Resultado consolidado da re-derivação externa independente dos Estágios 0 a 3 e M6."""
@@ -1412,12 +1407,176 @@ def verify_all_stages(
     )
 
 
-def compute_bundle_digest(bundle: dict[str, Any]) -> str:
-    return hashlib.sha256(
-        json.dumps(bundle, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
+# ---------------------------------------------------------------------------
+# Contrato de replicação independente por terceiros (`AgiN1ReplicationBundle`)
+# ---------------------------------------------------------------------------
+
+REPLICATION_BUNDLE_SCHEMA_VERSION: str = "agi-n1-replication-bundle-v1"
+MIN_REPLICATION_SEEDS: int = 3
+
+REPL_STATUS_APPROVED: str = "APPROVED"
+REPL_STATUS_REJECTED: str = "REJECTED_REPLICATION_BUNDLE_INVALID"
+
+REPL_ERR_INVALID_SCHEMA: str = "REPL_INVALID_SCHEMA"
+REPL_ERR_INVALID_MODEL_HASH: str = "REPL_INVALID_MODEL_HASH"
+REPL_ERR_MODEL_HASH_MISMATCH: str = "REPL_MODEL_HASH_MISMATCH"
+REPL_ERR_INVALID_HARNESS: str = "REPL_INVALID_HARNESS"
+REPL_ERR_HARNESS_MISMATCH: str = "REPL_HARNESS_MISMATCH"
+REPL_ERR_INVALID_SEEDS: str = "REPL_INVALID_SEEDS"
+REPL_ERR_INVALID_COMPUTE_COST: str = "REPL_INVALID_COMPUTE_COST"
+REPL_ERR_TICKET_CONTAMINATION: str = "REPL_TICKET_CONTAMINATION"
+REPL_ERR_INVALID_ANTICONTAMINATION_PROOF: str = "REPL_INVALID_ANTICONTAMINATION_PROOF"
+REPL_ERR_DIGEST_MISMATCH: str = "REPL_DIGEST_MISMATCH"
+REPL_ERR_CONFLICT_OF_INTEREST: str = "REPL_CONFLICT_OF_INTEREST"
+REPL_ERR_INVALID_RECEIPT_HASHES: str = "REPL_INVALID_RECEIPT_HASHES"
+
+
+@dataclass(frozen=True)
+class AgiN1ReplicationBundle:
+    """Contrato imutável de pacote de replicação independente por terceiros sem conflito de interesse.
+
+    Cobre hashes criptográficos do modelo, harness único de avaliação, seeds determinísticas,
+    custo computacional, prova anti-contaminação de tickets reais e recibos vinculados.
+    """
+
+    model_hashes: Mapping[str, str]
+    harness_id: str
+    harness_hash: str
+    seeds: tuple[int, ...]
+    compute_cost: Mapping[str, float | int]
+    ticket_anticontamination_proof: Mapping[str, Any]
+    receipt_hashes: tuple[str, ...]
+    independent_party_id: str
+    conflict_of_interest_declared: bool = False
+    schema_version: str = REPLICATION_BUNDLE_SCHEMA_VERSION
+    bundle_digest: str = ""
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Retorna o payload canônico determinístico do pacote de replicação."""
+        return {
+            "schema_version": self.schema_version,
+            "model_hashes": dict(sorted(self.model_hashes.items())),
+            "harness_id": self.harness_id,
+            "harness_hash": self.harness_hash,
+            "seeds": list(self.seeds),
+            "compute_cost": dict(sorted(self.compute_cost.items())),
+            "ticket_anticontamination_proof": dict(
+                sorted(self.ticket_anticontamination_proof.items())
+            ),
+            "receipt_hashes": list(self.receipt_hashes),
+            "independent_party_id": self.independent_party_id,
+            "conflict_of_interest_declared": self.conflict_of_interest_declared,
+        }
+
+    def compute_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico (`0x` + 64 hex) do pacote de replicação."""
+        encoded = json.dumps(
+            self.canonical_payload(),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return "0x" + hashlib.sha256(encoded).hexdigest()
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        model_hashes: Mapping[str, str],
+        harness_id: str,
+        harness_hash: str,
+        seeds: Sequence[int],
+        compute_cost: Mapping[str, float | int],
+        ticket_anticontamination_proof: Mapping[str, Any],
+        receipt_hashes: Sequence[str],
+        independent_party_id: str,
+        conflict_of_interest_declared: bool = False,
+        schema_version: str = REPLICATION_BUNDLE_SCHEMA_VERSION,
+    ) -> AgiN1ReplicationBundle:
+        """Constrói e sela um `AgiN1ReplicationBundle` com `bundle_digest` SHA-256 canônico."""
+        draft = cls(
+            model_hashes=dict(model_hashes),
+            harness_id=harness_id,
+            harness_hash=harness_hash,
+            seeds=tuple(seeds),
+            compute_cost=dict(compute_cost),
+            ticket_anticontamination_proof=dict(ticket_anticontamination_proof),
+            receipt_hashes=tuple(receipt_hashes),
+            independent_party_id=independent_party_id,
+            conflict_of_interest_declared=conflict_of_interest_declared,
+            schema_version=schema_version,
+            bundle_digest="",
         )
-    ).hexdigest()
+        return cls(
+            model_hashes=draft.model_hashes,
+            harness_id=draft.harness_id,
+            harness_hash=draft.harness_hash,
+            seeds=draft.seeds,
+            compute_cost=draft.compute_cost,
+            ticket_anticontamination_proof=draft.ticket_anticontamination_proof,
+            receipt_hashes=draft.receipt_hashes,
+            independent_party_id=draft.independent_party_id,
+            conflict_of_interest_declared=draft.conflict_of_interest_declared,
+            schema_version=draft.schema_version,
+            bundle_digest=draft.compute_digest(),
+        )
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> AgiN1ReplicationBundle:
+        """Constrói `AgiN1ReplicationBundle` a partir de mapeamento JSON sem coerção permissiva."""
+        if not isinstance(raw, Mapping):
+            raise ValueError("Pacote de replicação inválido (esperado mapeamento)")
+        seeds_raw = raw.get("seeds")
+        receipt_hashes_raw = raw.get("receipt_hashes")
+        return cls(
+            model_hashes=raw.get("model_hashes", {}),  # type: ignore[arg-type]
+            harness_id=raw.get("harness_id", ""),  # type: ignore[arg-type]
+            harness_hash=raw.get("harness_hash", ""),  # type: ignore[arg-type]
+            seeds=tuple(seeds_raw) if isinstance(seeds_raw, (list, tuple)) else (),
+            compute_cost=raw.get("compute_cost", {}),  # type: ignore[arg-type]
+            ticket_anticontamination_proof=raw.get("ticket_anticontamination_proof", {}),  # type: ignore[arg-type]
+            receipt_hashes=(
+                tuple(receipt_hashes_raw) if isinstance(receipt_hashes_raw, (list, tuple)) else ()
+            ),
+            independent_party_id=raw.get("independent_party_id", ""),  # type: ignore[arg-type]
+            conflict_of_interest_declared=raw.get("conflict_of_interest_declared", False),  # type: ignore[arg-type]
+            schema_version=raw.get("schema_version", ""),  # type: ignore[arg-type]
+            bundle_digest=raw.get("bundle_digest", ""),  # type: ignore[arg-type]
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o `AgiN1ReplicationBundle` em dicionário JSON canônico."""
+        payload = self.canonical_payload()
+        payload["bundle_digest"] = self.bundle_digest
+        return payload
+
+
+@dataclass(frozen=True)
+class ReplicationVerificationVerdict:
+    """Veredito tipado fail-closed da validação de um `AgiN1ReplicationBundle`."""
+
+    passed: bool
+    decision_code: str
+    bundle_digest: str
+    harness_hash: str
+    model_hashes: dict[str, str]
+    seed_count: int
+    copilot_isolated: bool
+    errors: tuple[str, ...]
+
+
+def verify_replication_bundle(
+    bundle: AgiN1ReplicationBundle | Mapping[str, Any],
+    *,
+    expected_model_hashes: Mapping[str, str] | None = None,
+    expected_harness_hash: str | None = None,
+    min_seeds: int = MIN_REPLICATION_SEEDS,
+) -> ReplicationVerificationVerdict:
+    """Valida fail-closed um `AgiN1ReplicationBundle` completo em ambiente TCB isolado."""
+    assert_copilot_not_loaded()
+    raise NotImplementedError(
+        "Validador fail-closed de AgiN1ReplicationBundle ainda não implementado"
+    )
 
 
 assert "agi_core.copilot" not in sys.modules
