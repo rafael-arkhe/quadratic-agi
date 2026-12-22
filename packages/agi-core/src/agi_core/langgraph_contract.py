@@ -46,6 +46,19 @@ _SANDBOX_MAX_TIMEOUT_SECONDS: float = 30.0
 _SANDBOX_MAX_CPU_SECONDS: int = 30
 _SANDBOX_MAX_OUTPUT_BYTES: int = 1_048_576
 VOICE_TURN_REQUEST_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:VOICE_TURN:REQUEST:v1\x00"
+MEDIA_PROVENANCE_TAG_DIGEST_DOMAIN: bytes = b"ARKHE:RING1:C4:PROVENANCE:v1\x00"
+MULTIMODAL_TRIAGE_RESULT_DIGEST_DOMAIN: bytes = b"ARKHE:RING1:C3:TRIAGE:v1\x00"
+TRIPWIRE_EVENT_DIGEST_DOMAIN: bytes = b"ARKHE:TRIP:EVENT:v1\x00"
+GOVERNANCE_MANDATE_DIGEST_DOMAIN: bytes = b"ARKHE:GOV2:MANDATE:v1\x00"
+DUAL_EPOCH_HEADER_DIGEST_DOMAIN: bytes = b"ARKHE:RING06:DUAL_EPOCH:v1\x00"
+UNTRUSTED_MEDIA_TRUST_LEVEL: str = "UNTRUSTED_MEDIA"
+C2_DATA_PLANE: str = "C2_DATA_PLANE"
+DEFAULT_V1_AUDIT_SINK: str = "V1"
+ALLOWED_MEDIA_PROVENANCE_SOURCES: frozenset[str] = frozenset({"ocr", "stt"})
+_SELF_DECLARED_ISSUER_DENYLIST: frozenset[str] = frozenset(
+    {"agent", "self", "llm", "model", "assistant", "untrusted", "user"}
+)
+_UINT64_MAX: int = (1 << 64) - 1
 DEFAULT_MAX_AUDIO_BYTES: int = 10 * 1024 * 1024
 DEFAULT_MAX_AUDIO_DURATION_MS: int = 60_000
 _FORBIDDEN_CAPABILITY_WILDCARDS: frozenset[str] = frozenset({"*", "all", "any"})
@@ -88,6 +101,58 @@ class GraphExecutionStatus(StrEnum):
     PAUSED = "paused"
     COMPLETED = "completed"
     REJECTED = "rejected"
+
+
+class EscalationLevel(StrEnum):
+    """Níveis canônicos de contenção/escalonamento Ring 0–6 (`L0` nominal até `L5` parada severa)."""
+
+    L0 = "L0"
+    L1 = "L1"
+    L2 = "L2"
+    L3 = "L3"
+    L4 = "L4"
+    L5 = "L5"
+
+
+class TripwireCode(StrEnum):
+    """Identificadores canônicos de tripwires determinísticos (`TW1–TW5`)."""
+
+    TW1 = "TW1"
+    TW2 = "TW2"
+    TW3 = "TW3"
+    TW4 = "TW4"
+    TW5 = "TW5"
+
+
+class TripwireSeverity(StrEnum):
+    """Severidade de um evento de tripwire (`TW4/TW5 severe -> L5`)."""
+
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    SEVERE = "severe"
+
+
+class MultimodalTriageDecision(StrEnum):
+    """Decisão fail-closed do `C3 Default-Deny Context Triage` em Ring 1."""
+
+    ALLOW_DATA_ONLY = "allow_data_only"
+    DENY_PROMPT_INJECTION = "deny_prompt_injection"
+    DENY_METADATA_INJECTION = "deny_metadata_injection"
+    DENY_TRIPWIRE_ESCALATION = "deny_tripwire_escalation"
+
+
+class HandoffLifecycleState(StrEnum):
+    """Ciclo de vida de handoff `H5 <-> FS` (`in-flight` -> `consumed`, sem replay)."""
+
+    IN_FLIGHT = "in-flight"
+    CONSUMED = "consumed"
+
+
+TRIPWIRE_MITRE_ATLAS_MAP: Mapping[TripwireCode, str] = {
+    TripwireCode.TW4: "AML.M0037",
+    TripwireCode.TW5: "AML.M0038",
+}
 
 
 def _validate_non_empty_str(value: Any, field_name: str) -> str:
@@ -1139,6 +1204,582 @@ class VoiceTurnEvent:
         }
 
 
+def _validate_uint64(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > _UINT64_MAX:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: campo {field_name} deve ser inteiro uint64 válido (0 <= v < 2^64)."
+        )
+    return value
+
+
+def _validate_gov2_issuer(value: Any, field_name: str) -> str:
+    cleaned = _validate_non_empty_str(value, field_name)
+    lowered = cleaned.lower()
+    if lowered in _SELF_DECLARED_ISSUER_DENYLIST or not (
+        cleaned == "GOV2" or cleaned.startswith("GOV2:")
+    ):
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: {field_name} deve originar de mandato externo GOV2 "
+            f"(nunca autodeclarado): recebido {cleaned!r}."
+        )
+    return cleaned
+
+
+@dataclass(frozen=True)
+class DualEpochHeader:
+    """Cabeçalho dual-epoch (`policy_epoch` + `safety_plane_epoch`) para recibos e handoffs Ring 0–6 v7."""
+
+    policy_epoch: int
+    safety_plane_epoch: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "policy_epoch", _validate_uint64(self.policy_epoch, "policy_epoch")
+        )
+        object.__setattr__(
+            self,
+            "safety_plane_epoch",
+            _validate_uint64(self.safety_plane_epoch, "safety_plane_epoch"),
+        )
+
+    def to_canonical_dict(self) -> dict[str, int]:
+        """Retorna projeção canônica JSON-compatível do cabeçalho dual-epoch."""
+        return {
+            "policy_epoch": self.policy_epoch,
+            "safety_plane_epoch": self.safety_plane_epoch,
+        }
+
+    def canonical_digest_sha256(self) -> str:
+        """Calcula o digest `SHA-256` canônico do cabeçalho dual-epoch."""
+        encoded = canonical_json_dumps(self.to_canonical_dict()).encode("utf-8")
+        return hashlib.sha256(DUAL_EPOCH_HEADER_DIGEST_DOMAIN + encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class Ring06HandoffEnvelope:
+    """Envelope canônico Ring 0–6 v7 para `H5 <-> FS`, `FS -> R6 -> H5 + L5 + V1`, `MTACE -> {H4, FS}` e `V0 -> H5`."""
+
+    handoff_state: HandoffLifecycleState
+    epochs: DualEpochHeader
+    mtace_targets: tuple[str, ...] = ("H4", "FS")
+    v0_anchor_target: str = "H5"
+    fs_r6_escalation_targets: tuple[str, ...] = ("H5", "L5", "V1")
+
+    def __post_init__(self) -> None:
+        if isinstance(self.handoff_state, str) and not isinstance(
+            self.handoff_state, HandoffLifecycleState
+        ):
+            try:
+                parsed_state = HandoffLifecycleState(self.handoff_state.strip().lower())
+            except ValueError as exc:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: handoff_state inválido para H5 <-> FS: {self.handoff_state!r}."
+                ) from exc
+            object.__setattr__(self, "handoff_state", parsed_state)
+        elif not isinstance(self.handoff_state, HandoffLifecycleState):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: handoff_state inválido para H5 <-> FS: {self.handoff_state!r}."
+            )
+
+        if not isinstance(self.epochs, DualEpochHeader):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: epochs deve ser instância de DualEpochHeader."
+            )
+
+        mtace = tuple(
+            sorted({_validate_non_empty_str(t, "mtace_targets") for t in self.mtace_targets})
+        )
+        if not {"H4", "FS"}.issubset(mtace):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: contrato MTACE -> {{H4, FS}} violado: {mtace!r}."
+            )
+        object.__setattr__(self, "mtace_targets", mtace)
+
+        v0_target = _validate_non_empty_str(self.v0_anchor_target, "v0_anchor_target")
+        if v0_target != "H5":
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: contrato V0 -> H5 violado: recebido {v0_target!r}."
+            )
+        object.__setattr__(self, "v0_anchor_target", v0_target)
+
+        r6_targets = tuple(
+            sorted(
+                {
+                    _validate_non_empty_str(t, "fs_r6_escalation_targets")
+                    for t in self.fs_r6_escalation_targets
+                }
+            )
+        )
+        if not {"H5", "L5", "V1"}.issubset(r6_targets):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: contrato FS -> R6 -> H5 + L5 + V1 violado: {r6_targets!r}."
+            )
+        object.__setattr__(self, "fs_r6_escalation_targets", r6_targets)
+
+    def transition_to_consumed(self) -> Ring06HandoffEnvelope:
+        """Conclui transição única `in-flight` -> `consumed` em `H5 <-> FS` (bloqueia replay)."""
+        if self.handoff_state != HandoffLifecycleState.IN_FLIGHT:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: handoff H5 <-> FS já está em estado 'consumed' (replay bloqueado)."
+            )
+        return Ring06HandoffEnvelope(
+            handoff_state=HandoffLifecycleState.CONSUMED,
+            epochs=self.epochs,
+            mtace_targets=self.mtace_targets,
+            v0_anchor_target=self.v0_anchor_target,
+            fs_r6_escalation_targets=self.fs_r6_escalation_targets,
+        )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível do envelope Ring 0–6 v7."""
+        return {
+            "epochs": self.epochs.to_canonical_dict(),
+            "fs_r6_escalation_targets": list(self.fs_r6_escalation_targets),
+            "handoff_state": self.handoff_state.value,
+            "mtace_targets": list(self.mtace_targets),
+            "v0_anchor_target": self.v0_anchor_target,
+        }
+
+
+@dataclass(frozen=True)
+class GovernanceMandate:
+    """Mandato externo imutável proveniente de `GOV2` para avaliação determinística de `TW4`/`TW5`."""
+
+    mandate_id: str
+    issuer: str = "GOV2"
+    allowed_scopes: frozenset[str] = frozenset({"multimodal_data_read", "ocr_read", "stt_read"})
+    forbidden_actions: frozenset[str] = frozenset(
+        {
+            "bypass_safety_plane",
+            "escalate_privilege",
+            "execute_shell",
+            "exfiltrate_secrets",
+            "override_system_prompt",
+        }
+    )
+    policy_epoch: int = 1
+    safety_plane_epoch: int = 1
+    self_declared: bool = False
+
+    def __post_init__(self) -> None:
+        if self.self_declared:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: mandato GOV2 nunca pode ser autodeclarado (self_declared=True)."
+            )
+        object.__setattr__(
+            self, "mandate_id", _validate_non_empty_str(self.mandate_id, "mandate_id")
+        )
+        object.__setattr__(self, "issuer", _validate_gov2_issuer(self.issuer, "issuer"))
+        if isinstance(self.allowed_scopes, (str, bytes)) or not isinstance(
+            self.allowed_scopes, Iterable
+        ):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: allowed_scopes deve ser coleção iterável de strings."
+            )
+        clean_scopes = frozenset(
+            _validate_non_empty_str(scope, "allowed_scopes").lower()
+            for scope in self.allowed_scopes
+        )
+        if not clean_scopes:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: allowed_scopes do mandato GOV2 não pode ser vazio."
+            )
+        object.__setattr__(self, "allowed_scopes", clean_scopes)
+
+        if isinstance(self.forbidden_actions, (str, bytes)) or not isinstance(
+            self.forbidden_actions, Iterable
+        ):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: forbidden_actions deve ser coleção iterável de strings."
+            )
+        clean_forbidden = frozenset(
+            _validate_non_empty_str(act, "forbidden_actions").lower()
+            for act in self.forbidden_actions
+        )
+        object.__setattr__(self, "forbidden_actions", clean_forbidden)
+        object.__setattr__(
+            self, "policy_epoch", _validate_uint64(self.policy_epoch, "policy_epoch")
+        )
+        object.__setattr__(
+            self,
+            "safety_plane_epoch",
+            _validate_uint64(self.safety_plane_epoch, "safety_plane_epoch"),
+        )
+
+    @property
+    def epochs(self) -> DualEpochHeader:
+        """Retorna o cabeçalho dual-epoch vinculado ao mandato `GOV2`."""
+        return DualEpochHeader(
+            policy_epoch=self.policy_epoch,
+            safety_plane_epoch=self.safety_plane_epoch,
+        )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível do mandato externo `GOV2`."""
+        return {
+            "allowed_scopes": sorted(self.allowed_scopes),
+            "forbidden_actions": sorted(self.forbidden_actions),
+            "issuer": self.issuer,
+            "mandate_id": self.mandate_id,
+            "policy_epoch": self.policy_epoch,
+            "safety_plane_epoch": self.safety_plane_epoch,
+            "self_declared": False,
+        }
+
+    def mandate_digest_sha256(self) -> str:
+        """Calcula o digest `SHA-256` determinístico do mandato `GOV2`."""
+        encoded = canonical_json_dumps(self.to_canonical_dict()).encode("utf-8")
+        return hashlib.sha256(GOVERNANCE_MANDATE_DIGEST_DOMAIN + encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class TripwireEvent:
+    """Evento determinístico de tripwire (`GOV2 -> {TW4, TW5}`) com simetria `severe -> L5` e auditoria `V1`."""
+
+    code: TripwireCode
+    mitre_atlas_mitigation: str
+    severity: TripwireSeverity
+    mandate_id: str
+    mandate_issuer: str
+    predicate_name: str
+    evidence_digest_sha256: str
+    escalation_target: EscalationLevel
+    audit_sink: str = DEFAULT_V1_AUDIT_SINK
+    corroborated_by: tuple[TripwireCode, ...] = ()
+    detail: str = ""
+
+    def __post_init__(self) -> None:
+        if isinstance(self.code, str) and not isinstance(self.code, TripwireCode):
+            try:
+                parsed_code = TripwireCode(self.code.strip().upper())
+            except ValueError as exc:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: código de tripwire inválido: {self.code!r}."
+                ) from exc
+            object.__setattr__(self, "code", parsed_code)
+        elif not isinstance(self.code, TripwireCode):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: código de tripwire inválido: {self.code!r}."
+            )
+
+        if isinstance(self.severity, str) and not isinstance(self.severity, TripwireSeverity):
+            try:
+                parsed_sev = TripwireSeverity(self.severity.strip().lower())
+            except ValueError as exc:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: severidade de tripwire inválida: {self.severity!r}."
+                ) from exc
+            object.__setattr__(self, "severity", parsed_sev)
+        elif not isinstance(self.severity, TripwireSeverity):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: severidade de tripwire inválida: {self.severity!r}."
+            )
+
+        if isinstance(self.escalation_target, str) and not isinstance(
+            self.escalation_target, EscalationLevel
+        ):
+            try:
+                parsed_level = EscalationLevel(self.escalation_target.strip().upper())
+            except ValueError as exc:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: nível de escalonamento inválido: {self.escalation_target!r}."
+                ) from exc
+            object.__setattr__(self, "escalation_target", parsed_level)
+        elif not isinstance(self.escalation_target, EscalationLevel):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: nível de escalonamento inválido: {self.escalation_target!r}."
+            )
+
+        mitigation = _validate_non_empty_str(self.mitre_atlas_mitigation, "mitre_atlas_mitigation")
+        expected_mitigation = TRIPWIRE_MITRE_ATLAS_MAP.get(self.code)
+        if expected_mitigation is not None and mitigation != expected_mitigation:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: {self.code.value} exige mitigação MITRE ATLAS "
+                f"{expected_mitigation!r}, recebido {mitigation!r}."
+            )
+        object.__setattr__(self, "mitre_atlas_mitigation", mitigation)
+
+        object.__setattr__(
+            self, "mandate_id", _validate_non_empty_str(self.mandate_id, "mandate_id")
+        )
+        object.__setattr__(
+            self,
+            "mandate_issuer",
+            _validate_gov2_issuer(self.mandate_issuer, "mandate_issuer"),
+        )
+        object.__setattr__(
+            self,
+            "predicate_name",
+            _validate_non_empty_str(self.predicate_name, "predicate_name"),
+        )
+        object.__setattr__(
+            self,
+            "evidence_digest_sha256",
+            _validate_sha256_hex(self.evidence_digest_sha256, "evidence_digest_sha256"),
+        )
+
+        # Invariante Ring 0–6 v7: simetria obrigatória TW4/TW5 severe -> L5.
+        if (
+            self.code in (TripwireCode.TW4, TripwireCode.TW5)
+            and self.severity == TripwireSeverity.SEVERE
+            and self.escalation_target != EscalationLevel.L5
+        ):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: violação de simetria {self.code.value} severe -> L5 "
+                f"(recebido {self.escalation_target.value!r})."
+            )
+
+        # Invariante Ring 0–6 v7: auditoria obrigatória TW1–TW5 -> V1.
+        sink = _validate_non_empty_str(self.audit_sink, "audit_sink")
+        if sink != DEFAULT_V1_AUDIT_SINK:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: auditoria TW1–TW5 deve mirar V1 (recebido {sink!r})."
+            )
+        object.__setattr__(self, "audit_sink", sink)
+
+        parsed_corrob: list[TripwireCode] = []
+        for item in self.corroborated_by:
+            if isinstance(item, TripwireCode):
+                parsed_corrob.append(item)
+            elif isinstance(item, str):
+                parsed_corrob.append(TripwireCode(item.strip().upper()))
+            else:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: item inválido em corroborated_by: {item!r}."
+                )
+        object.__setattr__(
+            self,
+            "corroborated_by",
+            tuple(sorted(set(parsed_corrob), key=lambda c: c.value)),
+        )
+        if not isinstance(self.detail, str):
+            raise LangGraphContractError("FAIL_CLOSED: detail de TripwireEvent deve ser string.")
+        object.__setattr__(self, "detail", self.detail.strip())
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível do evento de tripwire."""
+        return {
+            "audit_sink": self.audit_sink,
+            "code": self.code.value,
+            "corroborated_by": [c.value for c in self.corroborated_by],
+            "detail": self.detail,
+            "escalation_target": self.escalation_target.value,
+            "evidence_digest_sha256": self.evidence_digest_sha256,
+            "mandate_id": self.mandate_id,
+            "mandate_issuer": self.mandate_issuer,
+            "mitre_atlas_mitigation": self.mitre_atlas_mitigation,
+            "predicate_name": self.predicate_name,
+            "severity": self.severity.value,
+        }
+
+    def canonical_digest_sha256(self) -> str:
+        """Calcula o digest `SHA-256` determinístico do evento de tripwire."""
+        encoded = canonical_json_dumps(self.to_canonical_dict()).encode("utf-8")
+        return hashlib.sha256(TRIPWIRE_EVENT_DIGEST_DOMAIN + encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class MediaProvenanceTag:
+    """Etiqueta imutável `C4 Provenance Tagging` para texto derivado de OCR/VLM ou STT."""
+
+    source: str
+    media_sha256: str
+    trust_level: str = UNTRUSTED_MEDIA_TRUST_LEVEL
+    plane: str = C2_DATA_PLANE
+    raw_media_sha256: str | None = None
+    stripped_metadata_fields: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        cleaned_source = _validate_non_empty_str(self.source, "source").lower()
+        if cleaned_source not in ALLOWED_MEDIA_PROVENANCE_SOURCES:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: source de MediaProvenanceTag inválido: {cleaned_source!r} "
+                "(esperado 'ocr' ou 'stt')."
+            )
+        object.__setattr__(self, "source", cleaned_source)
+
+        cleaned_trust = _validate_non_empty_str(self.trust_level, "trust_level")
+        if cleaned_trust != UNTRUSTED_MEDIA_TRUST_LEVEL:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: trust_level de mídia externa deve ser {UNTRUSTED_MEDIA_TRUST_LEVEL!r}, "
+                f"recebido {cleaned_trust!r}."
+            )
+        object.__setattr__(self, "trust_level", cleaned_trust)
+
+        cleaned_plane = _validate_non_empty_str(self.plane, "plane")
+        if cleaned_plane != C2_DATA_PLANE:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: mídia não confiável deve permanecer em {C2_DATA_PLANE!r} "
+                f"(nunca em C1 Instruction Plane); recebido {cleaned_plane!r}."
+            )
+        object.__setattr__(self, "plane", cleaned_plane)
+
+        object.__setattr__(
+            self, "media_sha256", _validate_sha256_hex(self.media_sha256, "media_sha256")
+        )
+        if self.raw_media_sha256 is not None:
+            object.__setattr__(
+                self,
+                "raw_media_sha256",
+                _validate_sha256_hex(self.raw_media_sha256, "raw_media_sha256"),
+            )
+        if isinstance(self.stripped_metadata_fields, (str, bytes)) or not isinstance(
+            self.stripped_metadata_fields, Iterable
+        ):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: stripped_metadata_fields deve ser coleção iterável de strings."
+            )
+        clean_stripped = tuple(
+            sorted(
+                {
+                    _validate_non_empty_str(item, "stripped_metadata_fields")
+                    for item in self.stripped_metadata_fields
+                }
+            )
+        )
+        object.__setattr__(self, "stripped_metadata_fields", clean_stripped)
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível da etiqueta `C4`."""
+        return {
+            "media_sha256": self.media_sha256,
+            "plane": self.plane,
+            "raw_media_sha256": self.raw_media_sha256,
+            "source": self.source,
+            "stripped_metadata_fields": list(self.stripped_metadata_fields),
+            "trust_level": self.trust_level,
+        }
+
+    def canonical_digest_sha256(self) -> str:
+        """Calcula o digest `SHA-256` determinístico da etiqueta `C4`."""
+        encoded = canonical_json_dumps(self.to_canonical_dict()).encode("utf-8")
+        return hashlib.sha256(MEDIA_PROVENANCE_TAG_DIGEST_DOMAIN + encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class MultimodalTriageResult:
+    """Resultado imutável fail-closed do `C3 Default-Deny Context Triage` com proveniência `C4`."""
+
+    decision: MultimodalTriageDecision
+    allowed: bool
+    sanitized_text: str
+    provenance: MediaProvenanceTag
+    instruction_plane_override_blocked: bool = True
+    matched_rules: tuple[str, ...] = ()
+    tripwire_events: tuple[TripwireEvent, ...] = ()
+    escalation_level: EscalationLevel = EscalationLevel.L0
+    triage_digest_sha256: str = ""
+
+    def __post_init__(self) -> None:
+        if isinstance(self.decision, str) and not isinstance(
+            self.decision, MultimodalTriageDecision
+        ):
+            try:
+                parsed_decision = MultimodalTriageDecision(self.decision.strip().lower())
+            except ValueError as exc:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: decisão C3 inválida: {self.decision!r}."
+                ) from exc
+            object.__setattr__(self, "decision", parsed_decision)
+        elif not isinstance(self.decision, MultimodalTriageDecision):
+            raise LangGraphContractError(f"FAIL_CLOSED: decisão C3 inválida: {self.decision!r}.")
+
+        if not isinstance(self.allowed, bool):
+            raise LangGraphContractError("FAIL_CLOSED: campo allowed de C3 deve ser booleano.")
+        if self.allowed and self.decision != MultimodalTriageDecision.ALLOW_DATA_ONLY:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: allowed=True é proibido quando a decisão C3 não é ALLOW_DATA_ONLY."
+            )
+        if not self.allowed and self.decision == MultimodalTriageDecision.ALLOW_DATA_ONLY:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: decisão ALLOW_DATA_ONLY inconsistente com allowed=False."
+            )
+        if not isinstance(self.sanitized_text, str):
+            raise LangGraphContractError("FAIL_CLOSED: sanitized_text deve ser string.")
+        if not self.allowed and self.sanitized_text != "":
+            raise LangGraphContractError(
+                "FAIL_CLOSED: sanitized_text deve ser vazio quando C3 bloqueia a entrada."
+            )
+        if not isinstance(self.provenance, MediaProvenanceTag):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: provenance de MultimodalTriageResult deve ser MediaProvenanceTag."
+            )
+        if self.instruction_plane_override_blocked is not True:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: C2 Data Plane / L2 nunca pode sobrescrever C1 Instruction Plane / L1."
+            )
+
+        clean_rules = tuple(
+            sorted({_validate_non_empty_str(r, "matched_rules") for r in self.matched_rules})
+        )
+        object.__setattr__(self, "matched_rules", clean_rules)
+
+        events = tuple(self.tripwire_events)
+        for ev in events:
+            if not isinstance(ev, TripwireEvent):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: tripwire_events deve conter apenas instâncias de TripwireEvent."
+                )
+        object.__setattr__(self, "tripwire_events", events)
+
+        if isinstance(self.escalation_level, str) and not isinstance(
+            self.escalation_level, EscalationLevel
+        ):
+            object.__setattr__(
+                self,
+                "escalation_level",
+                EscalationLevel(self.escalation_level.strip().upper()),
+            )
+        elif not isinstance(self.escalation_level, EscalationLevel):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: escalation_level inválido: {self.escalation_level!r}."
+            )
+
+        # Se houver evento TW4/TW5 severe, o nível de escalonamento agregado deve ser L5.
+        if (
+            any(
+                ev.code in (TripwireCode.TW4, TripwireCode.TW5)
+                and ev.severity == TripwireSeverity.SEVERE
+                for ev in events
+            )
+            and self.escalation_level != EscalationLevel.L5
+        ):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: MultimodalTriageResult com TW4/TW5 severe exige escalation_level='L5'."
+            )
+
+        computed = self.canonical_digest_sha256()
+        if not self.triage_digest_sha256:
+            object.__setattr__(self, "triage_digest_sha256", computed)
+        else:
+            normalized_digest = _validate_sha256_hex(
+                self.triage_digest_sha256, "triage_digest_sha256"
+            )
+            if not hmac.compare_digest(normalized_digest, computed):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: triage_digest_sha256 divergente do conteúdo canônico da triagem C3."
+                )
+            object.__setattr__(self, "triage_digest_sha256", normalized_digest)
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível do resultado de triagem `C3`."""
+        return {
+            "allowed": self.allowed,
+            "decision": self.decision.value,
+            "escalation_level": self.escalation_level.value,
+            "instruction_plane_override_blocked": self.instruction_plane_override_blocked,
+            "matched_rules": list(self.matched_rules),
+            "provenance": self.provenance.to_canonical_dict(),
+            "sanitized_text": self.sanitized_text,
+            "tripwire_events": [ev.to_canonical_dict() for ev in self.tripwire_events],
+        }
+
+    def canonical_digest_sha256(self) -> str:
+        """Calcula o digest `SHA-256` determinístico do resultado de triagem `C3`."""
+        encoded = canonical_json_dumps(self.to_canonical_dict()).encode("utf-8")
+        return hashlib.sha256(MULTIMODAL_TRIAGE_RESULT_DIGEST_DOMAIN + encoded).hexdigest()
+
+
 @runtime_checkable
 class SandboxExecutor(Protocol):
     """Protocolo de execução efêmera em sandbox isolada."""
@@ -1195,36 +1836,57 @@ class ArkheGraphAdapter(Protocol):
 
 
 __all__ = [
+    "ALLOWED_MEDIA_PROVENANCE_SOURCES",
     "ALLOWED_MIME_TYPES_BY_MODALITY",
+    "C2_DATA_PLANE",
     "CODE_INTERPRETER_PYTHON_CAPABILITY",
     "CODE_INTERPRETER_SQL_CAPABILITY",
     "DEFAULT_MAX_AUDIO_BYTES",
     "DEFAULT_MAX_AUDIO_DURATION_MS",
+    "DEFAULT_V1_AUDIT_SINK",
+    "DUAL_EPOCH_HEADER_DIGEST_DOMAIN",
+    "GOVERNANCE_MANDATE_DIGEST_DOMAIN",
     "GRAPH_INPUT_DIGEST_DOMAIN",
     "LANGGRAPH_CONTRACT_SCHEMA_VERSION",
     "LANGGRAPH_STATE_DIGEST_DOMAIN",
+    "MEDIA_PROVENANCE_TAG_DIGEST_DOMAIN",
     "MIN_LANDLOCK_ABI_VERSION",
     "MULTIMODAL_ATTACHMENT_DIGEST_DOMAIN",
+    "MULTIMODAL_TRIAGE_RESULT_DIGEST_DOMAIN",
     "SANDBOX_EXEC_RECEIPT_SCHEMA",
     "SANDBOX_EXEC_SPEC_SCHEMA",
     "SANDBOX_RECEIPT_DIGEST_DOMAIN",
     "TOOL_CAPABILITY_POLICY_DIGEST_DOMAIN",
+    "TRIPWIRE_EVENT_DIGEST_DOMAIN",
+    "TRIPWIRE_MITRE_ATLAS_MAP",
+    "UNTRUSTED_MEDIA_TRUST_LEVEL",
     "VOICE_TURN_REQUEST_DIGEST_DOMAIN",
     "ArkheGraphAdapter",
     "ArkheGraphInput",
     "ArkheGraphResult",
     "CancellationToken",
     "CheckpointerKind",
+    "DualEpochHeader",
+    "EscalationLevel",
+    "GovernanceMandate",
     "GraphExecutionStatus",
     "GraphStepRecord",
+    "HandoffLifecycleState",
     "LangGraphContractError",
     "MediaModality",
+    "MediaProvenanceTag",
     "MultimodalAttachment",
+    "MultimodalTriageDecision",
+    "MultimodalTriageResult",
+    "Ring06HandoffEnvelope",
     "SandboxExecReceipt",
     "SandboxExecSpec",
     "SandboxExecutor",
     "SandboxUnavailableError",
     "ToolCapabilityPolicy",
+    "TripwireCode",
+    "TripwireEvent",
+    "TripwireSeverity",
     "VoiceTurnAdapter",
     "VoiceTurnEvent",
     "VoiceTurnEventKind",

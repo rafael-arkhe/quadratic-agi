@@ -27,6 +27,16 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
+from agi_core.langgraph_contract import (
+    DualEpochHeader,
+    GovernanceMandate,
+    HandoffLifecycleState,
+    MediaProvenanceTag,
+    MultimodalTriageResult,
+    Ring06HandoffEnvelope,
+    TripwireEvent,
+)
+
 RUNTIME_TOKEN_AUDIENCE = "arkhe-runtime"
 RUNTIME_DEFAULT_ISSUER = "quadratic-agi-n1"
 RUNTIME_DEFAULT_SCOPE = "work:submit evidence:read"
@@ -185,7 +195,7 @@ def verify_delegated_runtime_token(
 
 @dataclass(frozen=True)
 class CognitionHandoffRequest:
-    """Payload canônico de `WorkerExecutionRecord` para `POST /v1/cognition/handoff`."""
+    """Payload canônico de `WorkerExecutionRecord` para `POST /v1/cognition/handoff` alinhado ao Ring 0–6 v7."""
 
     module_id: str
     module_version: str
@@ -195,6 +205,11 @@ class CognitionHandoffRequest:
     execution_id: str
     confidence_bps: int | None = None
     uncertainty_note: str | None = None
+    policy_epoch: int | None = None
+    safety_plane_epoch: int | None = None
+    handoff_state: HandoffLifecycleState | None = None
+    ring06_envelope: Ring06HandoffEnvelope | None = None
+    provenance_tags: tuple[MediaProvenanceTag, ...] = ()
 
     def to_wire_dict(self) -> dict[str, Any]:
         """Serializa no formato JSON esperado por `POST /v1/cognition/handoff`."""
@@ -210,6 +225,24 @@ class CognitionHandoffRequest:
             body["confidence_bps"] = self.confidence_bps
         if self.uncertainty_note is not None:
             body["uncertainty_note"] = self.uncertainty_note
+        if self.ring06_envelope is not None:
+            body["ring06_envelope"] = self.ring06_envelope.to_canonical_dict()
+            body["policy_epoch"] = self.ring06_envelope.epochs.policy_epoch
+            body["safety_plane_epoch"] = self.ring06_envelope.epochs.safety_plane_epoch
+            body["handoff_state"] = self.ring06_envelope.handoff_state.value
+        else:
+            if self.policy_epoch is not None:
+                body["policy_epoch"] = self.policy_epoch
+            if self.safety_plane_epoch is not None:
+                body["safety_plane_epoch"] = self.safety_plane_epoch
+            if self.handoff_state is not None:
+                body["handoff_state"] = (
+                    self.handoff_state.value
+                    if isinstance(self.handoff_state, HandoffLifecycleState)
+                    else str(self.handoff_state)
+                )
+        if self.provenance_tags:
+            body["provenance_tags"] = [tag.to_canonical_dict() for tag in self.provenance_tags]
         return body
 
 
@@ -223,6 +256,8 @@ class CognitionHandoffResponse:
     execution_id: str
     intent_digest: str | None = None
     causal_envelopes: tuple[str, ...] = ()
+    handoff_state: HandoffLifecycleState | None = None
+    epochs: DualEpochHeader | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -246,7 +281,7 @@ class RuntimeEvidenceEnvelope:
 
 @dataclass(frozen=True)
 class GroundedRegionRecord:
-    """Região visual extraída pelo serving gateway ancorada ao `image_sha256`."""
+    """Região visual extraída pelo serving gateway ancorada ao `image_sha256` com proveniência `C4`."""
 
     region_id: str
     label: str
@@ -254,11 +289,12 @@ class GroundedRegionRecord:
     bbox: tuple[float, float, float, float]
     confidence: float
     image_sha256: str
+    provenance: MediaProvenanceTag | None = None
 
 
 @dataclass(frozen=True)
 class GroundedDocumentResult:
-    """Resultado estruturado de `POST /v1/serving/vision/extract` assinado com `image_sha256`."""
+    """Resultado estruturado de `POST /v1/serving/vision/extract` com triagem `C3` e proveniência `C4`."""
 
     tenant_id: str
     model: str
@@ -273,6 +309,10 @@ class GroundedDocumentResult:
     record_digest: str
     signature: str
     signature_alg: str
+    provenance: MediaProvenanceTag | None = None
+    triage_result: MultimodalTriageResult | None = None
+    stripped_metadata_fields: tuple[str, ...] = ()
+    epochs: DualEpochHeader | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -895,21 +935,28 @@ __all__ = [
     "CognitionHandoffRequest",
     "CognitionHandoffResponse",
     "DEFAULT_DELEGATED_TOKEN_TTL_SECS",
+    "DualEpochHeader",
+    "GovernanceMandate",
     "GroundedDocumentResult",
     "GroundedRegionRecord",
+    "HandoffLifecycleState",
     "HttpRuntimeClient",
     "MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS",
     "MAX_DELEGATED_TOKEN_IAT_SKEW_SECS",
     "MAX_DELEGATED_TOKEN_TTL_SECS",
+    "MediaProvenanceTag",
+    "MultimodalTriageResult",
     "RUNTIME_DEFAULT_ISSUER",
     "RUNTIME_DEFAULT_SCOPE",
     "RUNTIME_HANDOFF_ADMITTED_STATUS",
     "RUNTIME_TOKEN_AUDIENCE",
+    "Ring06HandoffEnvelope",
     "RuntimeClientError",
     "RuntimeEvidenceEnvelope",
     "RuntimeEvidencePort",
     "RuntimeHandoffPort",
     "RuntimeHandoffRejectedError",
+    "TripwireEvent",
     "VisionGatewayClient",
     "VisionServingPort",
     "sign_delegated_runtime_token",
