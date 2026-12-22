@@ -196,6 +196,107 @@ def test_adr_readme_and_ci_python_conformance() -> None:
     )
 
 
+EXPECTED_PIPELINE_STAGES = (
+    "validate",
+    "compile",
+    "test",
+    "package",
+    "verify",
+    "install",
+    "deploy",
+)
+EXPECTED_LOCAL_STAGES = ["validate", "compile", "test", "package", "verify", "install"]
+
+
+def _parse_makefile(makefile_text: str) -> tuple[set[str], dict[str, tuple[list[str], str]]]:
+    """Extrai alvos `.PHONY`, pré-requisitos e receitas do Makefile raiz."""
+    phony: set[str] = set()
+    targets: dict[str, tuple[list[str], str]] = {}
+    current_target: str | None = None
+    current_prereqs: list[str] = []
+    current_recipe: list[str] = []
+
+    def _flush() -> None:
+        if current_target is not None:
+            targets[current_target] = (current_prereqs, "\n".join(current_recipe))
+
+    for raw_line in makefile_text.splitlines():
+        if raw_line.startswith("\t"):
+            if current_target is not None:
+                current_recipe.append(raw_line[1:])
+            continue
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith(".PHONY:"):
+            phony.update(stripped.split(":", 1)[1].split())
+            continue
+        if "=" in stripped and (":" not in stripped or stripped.index("=") < stripped.index(":")):
+            continue
+        if ":" in raw_line and not raw_line.startswith(" "):
+            _flush()
+            lhs, rhs = raw_line.split(":", 1)
+            current_target = lhs.strip()
+            current_prereqs = rhs.strip().split()
+            current_recipe = []
+
+    _flush()
+    return phony, targets
+
+
+def test_makefile_exposes_7_stage_fail_closed_pipeline() -> None:
+    """Falha imediatamente se algum estágio `validate..deploy` ou `pipeline-local` for removido."""
+    makefile_path = REPO_ROOT / "Makefile"
+    assert makefile_path.is_file(), "Makefile ausente na raiz de quadratic-agi"
+    phony, targets = _parse_makefile(makefile_path.read_text(encoding="utf-8"))
+
+    for stage in (*EXPECTED_PIPELINE_STAGES, "pipeline-local"):
+        assert stage in phony, f"Makefile deve declarar `{stage}` em `.PHONY`"
+        assert stage in targets, f"Makefile deve definir o alvo `{stage}:`"
+
+    validate_prereqs, _ = targets["validate"]
+    assert "lint" in validate_prereqs, "`validate` deve depender de `lint`"
+    assert "check-abi" in validate_prereqs, "`validate` deve depender de `check-abi`"
+
+    expected_chain = (
+        ("compile", "validate"),
+        ("test", "compile"),
+        ("package", "test"),
+        ("verify", "package"),
+        ("install", "verify"),
+        ("deploy", "verify"),
+    )
+    for stage, required_prev in expected_chain:
+        prereqs, _ = targets[stage]
+        assert required_prev in prereqs, (
+            f"Estágio `{stage}` deve encadear fail-closed a partir de `{required_prev}` "
+            f"(pré-requisitos atuais: {prereqs})"
+        )
+
+    _, deploy_recipe = targets["deploy"]
+    assert "RELEASE_LEDGER_VERIFIED" in deploy_recipe, (
+        "Estágio `deploy` deve exigir portão fail-closed `RELEASE_LEDGER_VERIFIED=1`"
+    )
+    assert "FAIL_CLOSED" in deploy_recipe, (
+        "Estágio `deploy` deve emitir diagnóstico `FAIL_CLOSED` quando bloqueado"
+    )
+
+    local_prereqs, _ = targets["pipeline-local"]
+    assert local_prereqs == EXPECTED_LOCAL_STAGES, (
+        f"`pipeline-local` deve executar exatamente os estágios 1–6 em ordem: "
+        f"esperado {EXPECTED_LOCAL_STAGES}, obtido {local_prereqs}"
+    )
+
+    dry_run = subprocess.run(
+        ["make", "-n", "pipeline-local"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dry_run.returncode == 0, f"`make -n pipeline-local` falhou: {dry_run.stderr}"
+
+
 class TestDevDoctor(unittest.TestCase):
     """Integração com `python3 -m unittest discover -s scripts/tests`."""
 
@@ -210,6 +311,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_adr_readme_and_ci_python_conformance(self) -> None:
         test_adr_readme_and_ci_python_conformance()
+
+    def test_makefile_exposes_7_stage_fail_closed_pipeline(self) -> None:
+        test_makefile_exposes_7_stage_fail_closed_pipeline()
 
 
 if __name__ == "__main__":
