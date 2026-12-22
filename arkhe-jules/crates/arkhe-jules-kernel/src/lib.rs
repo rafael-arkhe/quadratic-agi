@@ -1,4 +1,5 @@
 pub mod containment;
+pub mod desktop;
 pub mod evidence;
 pub mod policy;
 pub mod trust_root;
@@ -11,6 +12,10 @@ pub use containment::{
     ContainmentGate, ContainmentGateInitError, ContainmentRejection, DispatchPermit, GateDecision,
     IndependentSafetyPlane, JournalLookup, JournalStatus, JournalStore,
     PRE_DISPATCH_EVIDENCE_DIGEST_DOMAIN,
+};
+pub use desktop::{
+    DesktopAction, DesktopActionOutcome, DesktopDriver, DesktopDriverError, DesktopWindowPolicy,
+    DryRunDesktopDriver, DESKTOP_ACTION_DOMAIN,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use evidence::InMemoryEvidenceStore;
