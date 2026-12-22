@@ -435,6 +435,123 @@ def test_vision_gateway_thin_client_verifies_image_sha256_and_grounded_regions()
         server.server_close()
 
 
+def test_vision_gateway_thin_client_rejects_redirects_ssrf_and_oversized_body() -> None:
+    """Caso negativo irmão: `VisionGatewayClient` rejeita redirect 307, URL remota em texto claro, metadata/SSRF e corpo acima de `MAX_VISION_RESPONSE_BYTES`."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from agi_core.runtime_client import (
+        DEFAULT_MAX_ERROR_BYTES,
+        MAX_VISION_RESPONSE_BYTES,
+        RuntimeClientError,
+        VisionGatewayClient,
+    )
+
+    assert MAX_VISION_RESPONSE_BYTES > 0
+    assert DEFAULT_MAX_ERROR_BYTES > 0
+
+    # 1) Rejeição fail-closed de URL remota em texto claro, link-local/metadata e credenciais embutidas.
+    for bad_url in (
+        "http://vision.example.com",
+        "http://169.254.169.254",
+        "https://169.254.169.254",
+        "https://user:pass@vision.example.com",
+        "http://metadata.google.internal",
+    ):
+        with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+            VisionGatewayClient(bad_url)
+
+    png_bytes = build_minimal_png_bytes()
+    mode = {"behavior": "redirect_307"}
+    redirect_hits: list[str] = []
+
+    class _HardeningVisionHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            if self.path == "/redirected-vision":
+                redirect_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+                return
+            if mode["behavior"] == "redirect_307":
+                self.send_response(307)
+                self.send_header("Location", "/redirected-vision")
+                self.end_headers()
+                return
+            if mode["behavior"] == "oversized_default":
+                oversized = b"{" + (b"a" * (MAX_VISION_RESPONSE_BYTES + 32)) + b"}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(oversized)))
+                self.end_headers()
+                self.wfile.write(oversized)
+                return
+            if mode["behavior"] == "oversized_error":
+                oversized_err = b"E" * 512
+                self.send_response(502)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(oversized_err)))
+                self.end_headers()
+                self.wfile.write(oversized_err)
+                return
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _HardeningVisionHandler)
+    port = server.server_address[1]
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = VisionGatewayClient(
+            f"http://127.0.0.1:{port}",
+            bearer_token="tok-thin-vision",
+            timeout_secs=5.0,
+        )
+
+        # 2) Redirect 307 bloqueado fail-closed (sem seguir Location).
+        mode["behavior"] = "redirect_307"
+        with pytest.raises(RuntimeClientError, match="redirecionamento HTTP bloqueado"):
+            client.extract_vision_document(
+                tenant_id="tenant-qagi",
+                model="qwen2.5-vl-7b",
+                mime_type="image/png",
+                image_bytes=png_bytes,
+            )
+        assert redirect_hits == []
+
+        # 3) Corpo 200 acima de MAX_VISION_RESPONSE_BYTES falha fechado.
+        mode["behavior"] = "oversized_default"
+        with pytest.raises(RuntimeClientError, match="limite"):
+            client.extract_vision_document(
+                tenant_id="tenant-qagi",
+                model="qwen2.5-vl-7b",
+                mime_type="image/png",
+                image_bytes=png_bytes,
+            )
+
+        # 4) Corpo HTTPError acima de max_error_bytes falha fechado.
+        bounded_err_client = VisionGatewayClient(
+            f"http://127.0.0.1:{port}",
+            bearer_token="tok-thin-vision",
+            timeout_secs=5.0,
+            max_error_bytes=128,
+        )
+        mode["behavior"] = "oversized_error"
+        with pytest.raises(RuntimeClientError, match="limite"):
+            bounded_err_client.extract_vision_document(
+                tenant_id="tenant-qagi",
+                model="qwen2.5-vl-7b",
+                mime_type="image/png",
+                image_bytes=png_bytes,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_multimodal_harness_requires_voice_turn_adapter_in_runtime_and_handles_barge_in(
     tmp_path: Path,
 ) -> None:
