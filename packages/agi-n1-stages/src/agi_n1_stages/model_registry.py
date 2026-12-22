@@ -80,6 +80,7 @@ class PretrainingPromotionBundle:
     evidence_metrics: Mapping[str, float] = field(default_factory=dict)
     shard_report_digest: str | None = None
     mup_evidence_digest: str | None = None
+    tokenizer_digest: str | None = None
     global_agi_validated: bool = False
 
 
@@ -119,6 +120,7 @@ def _coerce_promotion_bundle(
             evidence_metrics=bundle.get("evidence_metrics", {}),  # type: ignore[arg-type]
             shard_report_digest=bundle.get("shard_report_digest"),  # type: ignore[arg-type]
             mup_evidence_digest=bundle.get("mup_evidence_digest"),  # type: ignore[arg-type]
+            tokenizer_digest=bundle.get("tokenizer_digest"),  # type: ignore[arg-type]
             global_agi_validated=bool(bundle.get("global_agi_validated", False)),
         )
     raise PretrainingPromotionRejectedError(
@@ -236,6 +238,7 @@ def verify_pretraining_promotion_bundle(
         evidence_metrics=dict(coerced.evidence_metrics),
         shard_report_digest=shard_digest,
         mup_evidence_digest=mup_digest,
+        tokenizer_digest=coerced.tokenizer_digest,
         global_agi_validated=False,
     )
 
