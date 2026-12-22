@@ -17,6 +17,7 @@ from typing import Protocol, runtime_checkable
 
 from agi_core.copilot.schemas import ZERO_BYTES32, HumanDecision, OnChainReceipt
 from agi_core.receipt_kernel import (
+    CANONICAL_EFFECT_TRANSITIONS,
     EFFECT_LEDGER_SCHEMA_VERSION,
     EffectLedgerError,
     EffectLedgerState,
@@ -28,6 +29,10 @@ from agi_core.receipt_kernel import (
 )
 
 COPILOT_IDEMPOTENCY_DOMAIN: bytes = b"ARKHE:COPILOT:EFFECT_LEDGER:IDEMPOTENCY:v1\x00"
+
+ALLOWED_EFFECT_TRANSITIONS: frozenset[tuple[EffectLedgerState, EffectLedgerState]] = frozenset(
+    CANONICAL_EFFECT_TRANSITIONS
+) | {(EffectLedgerState.PREPARE, EffectLedgerState.RECONCILIATION_REQUIRED)}
 
 
 def derive_operation_id(idempotency_key: str) -> str:
@@ -121,8 +126,19 @@ class CopilotEffectLedgerPort(Protocol):
         receipt: OnChainReceipt | None = None,
         human_decision: HumanDecision | None = None,
         forwarded_to_attendant: bool | None = None,
+        expected_fence: int | None = None,
+        expected_from_state: EffectLedgerState | None = None,
     ) -> ProposalEffectRecord:
-        """Executa transição validada contra as 7 arestas canônicas do Effect Ledger v1."""
+        """Executa transição validada contra `ALLOWED_EFFECT_TRANSITIONS` com fencing CAS.
+
+        Contratos fail-closed:
+        - `expected_fence` e `expected_from_state`, quando informados, exigem correspondência
+          atômica (CAS) com o registro persistido antes da atualização.
+        - Transições válidas pertencem a `ALLOWED_EFFECT_TRANSITIONS` (incluindo
+          `Prepare -> RECONCILIATION_REQUIRED` para recuperação de crash pré-`Execute`).
+        - Em `to_state == Commit`, exige-se vínculo estrito do recibo com o registro reservado:
+          `receipt.{proposal_id, proposal_hash, gate_address} == existing.{proposal_id, proposal_hash, gate_address}`.
+        """
         ...
 
     def reconcile(
@@ -382,9 +398,31 @@ class SqliteProposalEffectLedger:
         receipt: OnChainReceipt | None = None,
         human_decision: HumanDecision | None = None,
         forwarded_to_attendant: bool | None = None,
+        expected_fence: int | None = None,
+        expected_from_state: EffectLedgerState | None = None,
     ) -> ProposalEffectRecord:
+        """Executa transição validada contra `ALLOWED_EFFECT_TRANSITIONS` com CAS e vínculo de recibo.
+
+        Invariantes de contrato:
+        - `expected_fence` e `expected_from_state` protegem contra sobrescrita por worker zumbi
+          via CAS (`WHERE idempotency_key = ? AND fence = ?`).
+        - Em `Commit`, `receipt.proposal_id`, `receipt.proposal_hash` e `receipt.gate_address`
+          devem coincidir com `existing.proposal_id`, `existing.proposal_hash` e
+          `existing.gate_address`.
+        """
         if not isinstance(idempotency_key, str) or not idempotency_key.strip():
             raise EffectLedgerError("FAIL_CLOSED: idempotency_key não pode ser vazio")
+        if expected_fence is not None and (
+            isinstance(expected_fence, bool)
+            or not isinstance(expected_fence, int)
+            or expected_fence < 0
+        ):
+            raise EffectLedgerError(
+                "FAIL_CLOSED: expected_fence deve ser inteiro >= 0 no Effect Ledger"
+            )
+        expected_src = (
+            parse_effect_state(expected_from_state) if expected_from_state is not None else None
+        )
         normalized_key = idempotency_key.strip()
 
         conn = self._connect()
@@ -396,8 +434,25 @@ class SqliteProposalEffectLedger:
                     f"FAIL_CLOSED: registro inexistente no Effect Ledger para {normalized_key!r}"
                 )
 
-            src, dst = validate_effect_transition(existing.state, to_state)
-            next_fence = existing.fence + 1
+            if expected_src is not None and existing.state != expected_src:
+                raise EffectLedgerError(
+                    "FAIL_CLOSED: estado divergente no CAS do Effect Ledger para "
+                    f"{normalized_key!r}: esperado {expected_src.value!r}, "
+                    f"atual {existing.state.value!r}"
+                )
+            if expected_fence is not None and existing.fence != expected_fence:
+                raise EffectLedgerError(
+                    "FAIL_CLOSED: fence obsoleto no CAS do Effect Ledger para "
+                    f"{normalized_key!r}: esperado {expected_fence}, atual {existing.fence}"
+                )
+
+            src = parse_effect_state(existing.state)
+            dst = parse_effect_state(to_state)
+            if (src, dst) not in ALLOWED_EFFECT_TRANSITIONS:
+                raise EffectLedgerError(
+                    f"FAIL_CLOSED: transição inválida do Effect Ledger: {src.value} -> {dst.value}"
+                )
+
             effective_receipt = receipt if receipt is not None else existing.receipt
             effective_human_decision = (
                 human_decision if human_decision is not None else existing.human_decision
@@ -418,6 +473,24 @@ class SqliteProposalEffectLedger:
                     raise EffectLedgerError(
                         "FAIL_CLOSED: transição para Commit exige receipt_hash não nulo"
                     )
+                if effective_receipt.proposal_id != existing.proposal_id:
+                    raise EffectLedgerError(
+                        "FAIL_CLOSED: OnChainReceipt divergente no Commit "
+                        f"(proposal_id esperado={existing.proposal_id!r}, "
+                        f"recebido={effective_receipt.proposal_id!r})"
+                    )
+                if effective_receipt.proposal_hash.lower() != existing.proposal_hash.lower():
+                    raise EffectLedgerError(
+                        "FAIL_CLOSED: OnChainReceipt divergente no Commit "
+                        f"(proposal_hash esperado={existing.proposal_hash.lower()!r}, "
+                        f"recebido={effective_receipt.proposal_hash.lower()!r})"
+                    )
+                if effective_receipt.gate_address.lower() != existing.gate_address.lower():
+                    raise EffectLedgerError(
+                        "FAIL_CLOSED: OnChainReceipt divergente no Commit "
+                        f"(gate_address esperado={existing.gate_address.lower()!r}, "
+                        f"recebido={effective_receipt.gate_address.lower()!r})"
+                    )
                 if effective_human_decision is not None:
                     if effective_human_decision.proposal_id != effective_receipt.proposal_id:
                         raise EffectLedgerError(
@@ -432,17 +505,46 @@ class SqliteProposalEffectLedger:
                 effective_forwarded = False
                 effective_human_decision = None
 
-            transition_record = EffectLedgerTransitionRecord(
-                fence=next_fence,
-                from_state=src,
-                operation_id=existing.operation_id,
-                reason=reason,
-                receipt_digest=receipt_digest,
-                schema_version=EFFECT_LEDGER_SCHEMA_VERSION,
-                to_state=dst,
-            )
-            transition_json = serialize_effect_ledger_transition_json(transition_record)
-            transition_digest = transition_record.canonical_digest_sha256()
+            transition_records: list[EffectLedgerTransitionRecord]
+            if (src, dst) == (
+                EffectLedgerState.PREPARE,
+                EffectLedgerState.RECONCILIATION_REQUIRED,
+            ):
+                # Mantém paridade estrita com as 7 arestas canônicas de `arkhe.effect-ledger.v1`
+                # no histórico persistido (`Prepare -> Execute -> RECONCILIATION_REQUIRED`).
+                promote_record = EffectLedgerTransitionRecord(
+                    fence=existing.fence + 1,
+                    from_state=EffectLedgerState.PREPARE,
+                    operation_id=existing.operation_id,
+                    reason="interrupted_prepare_promoted_for_reconciliation",
+                    receipt_digest=None,
+                    schema_version=EFFECT_LEDGER_SCHEMA_VERSION,
+                    to_state=EffectLedgerState.EXECUTE,
+                )
+                reconcile_record = EffectLedgerTransitionRecord(
+                    fence=existing.fence + 2,
+                    from_state=EffectLedgerState.EXECUTE,
+                    operation_id=existing.operation_id,
+                    reason=reason,
+                    receipt_digest=None,
+                    schema_version=EFFECT_LEDGER_SCHEMA_VERSION,
+                    to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                )
+                transition_records = [promote_record, reconcile_record]
+                next_fence = existing.fence + 2
+            else:
+                next_fence = existing.fence + 1
+                transition_records = [
+                    EffectLedgerTransitionRecord(
+                        fence=next_fence,
+                        from_state=src,
+                        operation_id=existing.operation_id,
+                        reason=reason,
+                        receipt_digest=receipt_digest,
+                        schema_version=EFFECT_LEDGER_SCHEMA_VERSION,
+                        to_state=dst,
+                    )
+                ]
 
             receipt_json = (
                 json.dumps(effective_receipt.to_dict(), sort_keys=True, separators=(",", ":"))
@@ -457,7 +559,8 @@ class SqliteProposalEffectLedger:
                 else None
             )
 
-            conn.execute(
+            cas_fence = expected_fence if expected_fence is not None else existing.fence
+            cursor = conn.execute(
                 """
                 UPDATE proposal_effects
                 SET
@@ -467,7 +570,7 @@ class SqliteProposalEffectLedger:
                     receipt_json = ?,
                     human_decision_json = ?,
                     reason = ?
-                WHERE idempotency_key = ?
+                WHERE idempotency_key = ? AND fence = ?
                 """,
                 (
                     dst.value,
@@ -477,19 +580,33 @@ class SqliteProposalEffectLedger:
                     human_decision_json,
                     reason,
                     normalized_key,
+                    cas_fence,
                 ),
             )
-            conn.execute(
-                """
-                INSERT INTO effect_transitions (
-                    idempotency_key,
-                    fence,
-                    transition_json,
-                    transition_digest
-                ) VALUES (?, ?, ?, ?)
-                """,
-                (normalized_key, next_fence, transition_json, transition_digest),
-            )
+            if cursor.rowcount != 1:
+                raise EffectLedgerError(
+                    "FAIL_CLOSED: conflito CAS ao atualizar Effect Ledger para "
+                    f"{normalized_key!r} (expected_fence={cas_fence})"
+                )
+            for transition_record in transition_records:
+                transition_json = serialize_effect_ledger_transition_json(transition_record)
+                transition_digest = transition_record.canonical_digest_sha256()
+                conn.execute(
+                    """
+                    INSERT INTO effect_transitions (
+                        idempotency_key,
+                        fence,
+                        transition_json,
+                        transition_digest
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        normalized_key,
+                        transition_record.fence,
+                        transition_json,
+                        transition_digest,
+                    ),
+                )
             updated = self._load_record_locked(conn, normalized_key)
             if updated is None:
                 raise EffectLedgerError(
@@ -541,10 +658,13 @@ class SqliteProposalEffectLedger:
             receipt=receipt,
             human_decision=human_decision,
             forwarded_to_attendant=effective_forwarded,
+            expected_fence=existing.fence,
+            expected_from_state=EffectLedgerState.RECONCILIATION_REQUIRED,
         )
 
 
 __all__ = [
+    "ALLOWED_EFFECT_TRANSITIONS",
     "COPILOT_IDEMPOTENCY_DOMAIN",
     "CopilotEffectLedgerPort",
     "EFFECT_LEDGER_SCHEMA_VERSION",
