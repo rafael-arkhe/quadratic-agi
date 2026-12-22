@@ -7,6 +7,7 @@ import json
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -40,9 +41,14 @@ PATH_PREFIXES = (
 )
 
 
-def _make_fake_probe(responses: dict[str, tuple[int, str]]):
+def _make_fake_probe(
+    responses: dict[str, tuple[int, str]] | dict[tuple[str, ...], tuple[int, str]],
+):
     def _probe(cmd: list[str]) -> tuple[int, str]:
-        return responses.get(cmd[0], (127, ""))
+        cmd_key = tuple(cmd)
+        if cmd_key in responses:
+            return responses[cmd_key]  # type: ignore[index]
+        return responses.get(cmd[0], (127, ""))  # type: ignore[arg-type]
 
     return _probe
 
@@ -54,6 +60,18 @@ def _healthy_responses() -> dict[str, tuple[int, str]]:
         "cargo": (0, "cargo 1.100.1 (3acc79c0c 2026-11-05)"),
         "uv": (0, "uv 0.13.10 (x86_64-unknown-linux-gnu)"),
         "docker": (0, "Docker version 29.10.1, build c48360f"),
+        "systemctl": (0, "running"),
+    }
+
+
+def _healthy_env_kwargs() -> dict[str, object]:
+    return {
+        "platform": "linux",
+        "rlimit_nofile_probe": lambda: (65536, 65536),
+        "inotify_watches_probe": lambda: 524288,
+        "systemd_present_probe": lambda: True,
+        "localhost_probe": lambda: ["127.0.0.1"],
+        "port_bind_probe": lambda _host, _port: (True, ""),
     }
 
 
@@ -107,6 +125,7 @@ def test_doctor_foundry_optional_by_default_and_required_with_flag() -> None:
         REPO_ROOT,
         require_foundry=False,
         probe=_make_fake_probe(responses),
+        **_healthy_env_kwargs(),  # type: ignore[arg-type]
     )
     assert report_default.ok is True
     by_tool = {c.tool: c for c in report_default.checks}
@@ -117,11 +136,156 @@ def test_doctor_foundry_optional_by_default_and_required_with_flag() -> None:
         REPO_ROOT,
         require_foundry=True,
         probe=_make_fake_probe(responses),
+        **_healthy_env_kwargs(),  # type: ignore[arg-type]
     )
     assert report_strict.ok is False
     by_tool_strict = {c.tool: c for c in report_strict.checks}
     assert by_tool_strict["forge"].required is True
     assert by_tool_strict["forge"].ok is False
+
+
+def test_doctor_fails_closed_on_linux_systemd_and_network_checks() -> None:
+    """Falha fail-closed em daemon de contêiner, limites Linux, systemd degradado e portas locais."""
+    # 1. Baseline saudável com todas as categorias (`toolchain`, `system`, `network`) e portas livres
+    healthy = dev_doctor.run_doctor(
+        REPO_ROOT,
+        check_runtime_ports=True,
+        probe=_make_fake_probe(_healthy_responses()),
+        **_healthy_env_kwargs(),  # type: ignore[arg-type]
+    )
+    assert healthy.ok is True
+    by_tool_ok = {c.tool: c for c in healthy.checks}
+    assert by_tool_ok["docker/podman"].category == "toolchain"
+    assert by_tool_ok["linux:nofile"].category == "system"
+    assert by_tool_ok["linux:inotify"].category == "system"
+    assert by_tool_ok["linux:systemd"].category == "system"
+    assert by_tool_ok["net:localhost"].category == "network"
+    assert by_tool_ok["net:port-55432"].ok is True
+    assert by_tool_ok["net:port-8788"].ok is True
+    assert by_tool_ok["net:port-6379"].ok is True
+
+    # 2. Binário `docker --version` presente, mas `docker info` falha (daemon inacessível)
+    daemon_down: dict[object, tuple[int, str]] = dict(_healthy_responses())
+    daemon_down[("docker", "--version")] = (0, "Docker version 29.10.1, build c48360f")
+    daemon_down[("docker", "info")] = (1, "Cannot connect to the Docker daemon")
+    report_daemon = dev_doctor.run_doctor(
+        REPO_ROOT,
+        probe=_make_fake_probe(daemon_down),  # type: ignore[arg-type]
+        **_healthy_env_kwargs(),  # type: ignore[arg-type]
+    )
+    assert report_daemon.ok is False
+    by_tool_daemon = {c.tool: c for c in report_daemon.checks}
+    assert by_tool_daemon["docker/podman"].ok is False
+    assert "daemon inacessível" in (by_tool_daemon["docker/podman"].found or "")
+    assert "docker info" in by_tool_daemon["docker/podman"].hint
+
+    # 3. `RLIMIT_NOFILE` abaixo do mínimo (4096) falha fail-closed
+    low_nofile_kwargs = _healthy_env_kwargs()
+    low_nofile_kwargs["rlimit_nofile_probe"] = lambda: (1024, 4096)
+    report_nofile = dev_doctor.run_doctor(
+        REPO_ROOT,
+        probe=_make_fake_probe(_healthy_responses()),
+        **low_nofile_kwargs,  # type: ignore[arg-type]
+    )
+    assert report_nofile.ok is False
+    by_tool_nofile = {c.tool: c for c in report_nofile.checks}
+    assert by_tool_nofile["linux:nofile"].required is True
+    assert by_tool_nofile["linux:nofile"].ok is False
+
+    # 4. `fs.inotify.max_user_watches` abaixo do mínimo (65536) falha fail-closed
+    low_inotify_kwargs = _healthy_env_kwargs()
+    low_inotify_kwargs["inotify_watches_probe"] = lambda: 8192
+    report_inotify = dev_doctor.run_doctor(
+        REPO_ROOT,
+        probe=_make_fake_probe(_healthy_responses()),
+        **low_inotify_kwargs,  # type: ignore[arg-type]
+    )
+    assert report_inotify.ok is False
+    by_tool_inotify = {c.tool: c for c in report_inotify.checks}
+    assert by_tool_inotify["linux:inotify"].required is True
+    assert by_tool_inotify["linux:inotify"].ok is False
+
+    # 5. `systemd` degradado ou em manutenção falha fail-closed
+    for bad_state in ("degraded", "maintenance"):
+        sys_bad = _healthy_responses()
+        sys_bad["systemctl"] = (1, bad_state)
+        report_sys = dev_doctor.run_doctor(
+            REPO_ROOT,
+            probe=_make_fake_probe(sys_bad),
+            **_healthy_env_kwargs(),  # type: ignore[arg-type]
+        )
+        assert report_sys.ok is False
+        by_tool_sys = {c.tool: c for c in report_sys.checks}
+        assert by_tool_sys["linux:systemd"].required is True
+        assert by_tool_sys["linux:systemd"].ok is False
+        assert by_tool_sys["linux:systemd"].found == bad_state
+
+    # 6. Contêiner sem systemd (`/run/systemd/system` ausente) marca OPCIONAL/container sem falhar
+    container_kwargs = _healthy_env_kwargs()
+    container_kwargs["systemd_present_probe"] = lambda: False
+    report_container = dev_doctor.run_doctor(
+        REPO_ROOT,
+        probe=_make_fake_probe(_healthy_responses()),
+        **container_kwargs,  # type: ignore[arg-type]
+    )
+    assert report_container.ok is True
+    by_tool_container = {c.tool: c for c in report_container.checks}
+    assert by_tool_container["linux:systemd"].required is False
+    assert "OPCIONAL/container" in (by_tool_container["linux:systemd"].found or "")
+
+    # 7. `--skip-system-checks` é explícito no relatório (nunca silencioso)
+    report_skip = dev_doctor.run_doctor(
+        REPO_ROOT,
+        skip_system_checks=True,
+        probe=_make_fake_probe(_healthy_responses()),
+        **low_nofile_kwargs,  # type: ignore[arg-type]
+    )
+    assert report_skip.ok is True
+    by_tool_skip = {c.tool: c for c in report_skip.checks}
+    assert "system-checks" in by_tool_skip
+    assert by_tool_skip["system-checks"].category == "system"
+    assert by_tool_skip["system-checks"].required is False
+    assert "--skip-system-checks" in (by_tool_skip["system-checks"].found or "")
+
+    # 8. `localhost` sem resolução para `127.0.0.1` falha fail-closed
+    bad_localhost_kwargs = _healthy_env_kwargs()
+    bad_localhost_kwargs["localhost_probe"] = lambda: []
+    report_localhost = dev_doctor.run_doctor(
+        REPO_ROOT,
+        probe=_make_fake_probe(_healthy_responses()),
+        **bad_localhost_kwargs,  # type: ignore[arg-type]
+    )
+    assert report_localhost.ok is False
+    by_tool_localhost = {c.tool: c for c in report_localhost.checks}
+    assert by_tool_localhost["net:localhost"].required is True
+    assert by_tool_localhost["net:localhost"].ok is False
+
+    # 9. Conflito de porta loopback sob `--check-runtime-ports` falha fail-closed
+    conflict_kwargs = _healthy_env_kwargs()
+    conflict_kwargs["port_bind_probe"] = lambda _host, port: (
+        (False, "Address already in use") if port == 55432 else (True, "")
+    )
+    report_port = dev_doctor.run_doctor(
+        REPO_ROOT,
+        check_runtime_ports=True,
+        probe=_make_fake_probe(_healthy_responses()),
+        **conflict_kwargs,  # type: ignore[arg-type]
+    )
+    assert report_port.ok is False
+    by_tool_port = {c.tool: c for c in report_port.checks}
+    assert by_tool_port["net:port-55432"].required is True
+    assert by_tool_port["net:port-55432"].ok is False
+    assert by_tool_port["net:port-8788"].ok is True
+    assert by_tool_port["net:port-6379"].ok is True
+
+    # 10. Sonda real `default_port_bind_probe` detecta socket loopback efetivamente ocupado
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen(1)
+        busy_port = occupied.getsockname()[1]
+        available, detail = dev_doctor.default_port_bind_probe("127.0.0.1", busy_port)
+        assert available is False
+        assert detail != ""
 
 
 def _extract_readme_command_paths(readme_text: str) -> list[tuple[Path, str]]:
@@ -422,6 +586,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_doctor_foundry_optional_by_default_and_required_with_flag(self) -> None:
         test_doctor_foundry_optional_by_default_and_required_with_flag()
+
+    def test_doctor_fails_closed_on_linux_systemd_and_network_checks(self) -> None:
+        test_doctor_fails_closed_on_linux_systemd_and_network_checks()
 
     def test_readme_paths_exist_in_repo(self) -> None:
         test_readme_paths_exist_in_repo()

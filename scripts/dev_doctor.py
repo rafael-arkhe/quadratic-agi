@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Diagnóstico fail-closed de toolchain local (golden path `make doctor`).
+"""Diagnóstico fail-closed de toolchain, sistema e rede local (golden path `make doctor`).
 
-Usa apenas a biblioteca padrão do Python para validar versões mínimas de:
+Usa apenas a biblioteca padrão do Python para validar:
 - python3 (>=3.11,<3.14 ou faixa definida em pyproject.toml)
 - rustc / cargo (alinhados ao canal de rust-toolchain.toml)
 - uv
 - pnpm (obrigatório quando pnpm-lock.yaml existe na raiz do repositório)
-- docker ou podman (motor de contêiner)
+- docker ou podman (binário e acesso real ao daemon via `info`)
 - forge (opcional por padrão; obrigatório com --require-foundry)
+- ambiente Linux/systemd (`RLIMIT_NOFILE`, `fs.inotify.max_user_watches`, `systemctl is-system-running`)
+- rede local (`localhost -> 127.0.0.1` e conflitos de porta loopback sob `--check-runtime-ports`)
 
 Emite saída legível em texto ou JSON estruturado (`DoctorReport`) com `--json`
 e código de saída determinístico (`0` = ok, `1` = falha em requisito obrigatório).
@@ -20,12 +22,18 @@ import errno
 import json
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tomllib
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+try:
+    import resource
+except ImportError:  # pragma: no cover - plataformas sem módulo POSIX resource
+    resource = None  # type: ignore[assignment]
 
 SCHEMA_VERSION = "arkhe.dev_doctor.v1"
 CHECK_CATEGORIES = ("toolchain", "system", "network")
@@ -132,6 +140,52 @@ def default_probe(cmd: list[str]) -> tuple[int, str]:
         return (126, str(exc))
     output = (completed.stdout or "").strip() or (completed.stderr or "").strip()
     return (completed.returncode, output)
+
+
+def default_rlimit_nofile_probe() -> tuple[int, int] | None:
+    """Lê os limites (soft, hard) de `RLIMIT_NOFILE` no processo atual."""
+    if resource is None or not hasattr(resource, "RLIMIT_NOFILE"):
+        return None
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (OSError, ValueError):
+        return None
+    return (int(soft), int(hard))
+
+
+def default_inotify_watches_probe() -> int | None:
+    """Lê `/proc/sys/fs/inotify/max_user_watches` quando presente no host Linux."""
+    inotify_path = Path("/proc/sys/fs/inotify/max_user_watches")
+    if not inotify_path.is_file():
+        return None
+    try:
+        return int(inotify_path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return -1
+
+
+def default_systemd_present_probe() -> bool:
+    """Retorna True quando o host foi inicializado com systemd (`/run/systemd/system`)."""
+    return Path("/run/systemd/system").is_dir()
+
+
+def default_localhost_probe() -> list[str]:
+    """Resolve `localhost` para endereços IPv4 via `socket.getaddrinfo`."""
+    try:
+        infos = socket.getaddrinfo("localhost", None, socket.AF_INET)
+    except OSError:
+        return []
+    return sorted({str(info[4][0]) for info in infos})
+
+
+def default_port_bind_probe(host: str, port: int) -> tuple[bool, str]:
+    """Valida se a porta TCP em `host` está livre tentando `socket.bind`."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind((host, port))
+        return (True, "")
+    except OSError as exc:
+        return (False, exc.strerror or str(exc))
 
 
 def read_rust_min_version(repo_root: Path) -> tuple[int, int, int]:
@@ -280,27 +334,257 @@ def _check_python(
 
 def _check_container_runtime(*, required: bool, probe: ProbeFn) -> ToolCheck:
     install_hint = "Instale Docker (https://docs.docker.com/get-docker/) ou Podman (https://podman.io/docs/installation)."
+    unreachable: tuple[str, str, str] | None = None
     for engine in ("docker", "podman"):
-        rc, output = probe([engine, "--version"])
-        if rc == 0:
-            parsed = parse_version(output)
-            found = f"{engine} {format_version(parsed)}" if parsed else f"{engine} ({output})"
+        rc_ver, out_ver = probe([engine, "--version"])
+        if rc_ver != 0:
+            continue
+        parsed = parse_version(out_ver)
+        found_ver = f"{engine} {format_version(parsed)}" if parsed else f"{engine} ({out_ver})"
+        rc_info, out_info = probe([engine, "info"])
+        if rc_info == 0:
             return ToolCheck(
                 tool="docker/podman",
                 required=required,
-                found=found,
+                found=found_ver,
                 ok=True,
                 hint="",
-                expected="docker ou podman",
+                expected="docker ou podman (daemon acessível)",
+                category="toolchain",
             )
+        if unreachable is None:
+            unreachable = (engine, found_ver, out_info)
+    if unreachable is not None:
+        engine, found_ver, detail = unreachable
+        detail_line = detail.splitlines()[0].strip() if detail.strip() else "sem resposta do daemon"
+        return ToolCheck(
+            tool="docker/podman",
+            required=required,
+            found=f"{found_ver} (daemon inacessível)",
+            ok=False,
+            hint=(
+                f"Binário `{engine}` encontrado, mas `{engine} info` falhou ({detail_line}). "
+                "Inicie o daemon de contêiner ou verifique as permissões do socket."
+            ),
+            expected="docker ou podman (daemon acessível)",
+            category="toolchain",
+        )
     return ToolCheck(
         tool="docker/podman",
         required=required,
         found=None,
         ok=False,
         hint=install_hint,
-        expected="docker ou podman",
+        expected="docker ou podman (daemon acessível)",
+        category="toolchain",
     )
+
+
+def _check_linux_system(
+    *,
+    active_platform: str,
+    skip_system_checks: bool,
+    probe: ProbeFn,
+    rlimit_nofile_probe: RlimitProbeFn,
+    inotify_watches_probe: InotifyProbeFn,
+    systemd_present_probe: SystemdPresentProbeFn,
+) -> list[ToolCheck]:
+    if skip_system_checks:
+        return [
+            ToolCheck(
+                tool="system-checks",
+                required=False,
+                found="ignorado (--skip-system-checks)",
+                ok=False,
+                hint=(
+                    "Verificações Linux/systemd ignoradas explicitamente via "
+                    "--skip-system-checks (apenas para diagnóstico explícito)."
+                ),
+                expected="verificações de sistema ativas",
+                category="system",
+            )
+        ]
+    if not active_platform.startswith("linux"):
+        return []
+
+    checks: list[ToolCheck] = []
+
+    limits = rlimit_nofile_probe()
+    if limits is None:
+        checks.append(
+            ToolCheck(
+                tool="linux:nofile",
+                required=True,
+                found=None,
+                ok=False,
+                hint=f"Não foi possível ler RLIMIT_NOFILE; garanta limite >={MIN_RLIMIT_NOFILE}.",
+                expected=f">={MIN_RLIMIT_NOFILE}",
+                category="system",
+            )
+        )
+    else:
+        soft, hard = limits
+        unlimited = soft < 0 or (resource is not None and soft == resource.RLIM_INFINITY)
+        ok_nofile = unlimited or soft >= MIN_RLIMIT_NOFILE
+        found_nofile = "ilimitado" if unlimited else f"soft={soft}, hard={hard}"
+        hint_nofile = (
+            ""
+            if ok_nofile
+            else (
+                f"Aumente RLIMIT_NOFILE para >={MIN_RLIMIT_NOFILE} "
+                f"(ex.: `ulimit -n {MIN_RLIMIT_NOFILE}` ou `/etc/security/limits.conf`)."
+            )
+        )
+        checks.append(
+            ToolCheck(
+                tool="linux:nofile",
+                required=True,
+                found=found_nofile,
+                ok=ok_nofile,
+                hint=hint_nofile,
+                expected=f">={MIN_RLIMIT_NOFILE}",
+                category="system",
+            )
+        )
+
+    watches = inotify_watches_probe()
+    if watches is None:
+        checks.append(
+            ToolCheck(
+                tool="linux:inotify",
+                required=False,
+                found="indisponível",
+                ok=False,
+                hint="Arquivo /proc/sys/fs/inotify/max_user_watches ausente neste ambiente.",
+                expected=f">={MIN_INOTIFY_MAX_USER_WATCHES}",
+                category="system",
+            )
+        )
+    elif watches < 0:
+        checks.append(
+            ToolCheck(
+                tool="linux:inotify",
+                required=True,
+                found="ilegível",
+                ok=False,
+                hint="Não foi possível interpretar /proc/sys/fs/inotify/max_user_watches.",
+                expected=f">={MIN_INOTIFY_MAX_USER_WATCHES}",
+                category="system",
+            )
+        )
+    else:
+        ok_inotify = watches >= MIN_INOTIFY_MAX_USER_WATCHES
+        hint_inotify = (
+            ""
+            if ok_inotify
+            else (
+                f"Aumente fs.inotify.max_user_watches para >={MIN_INOTIFY_MAX_USER_WATCHES}: "
+                f"`sudo sysctl -w fs.inotify.max_user_watches={MIN_INOTIFY_MAX_USER_WATCHES}`."
+            )
+        )
+        checks.append(
+            ToolCheck(
+                tool="linux:inotify",
+                required=True,
+                found=str(watches),
+                ok=ok_inotify,
+                hint=hint_inotify,
+                expected=f">={MIN_INOTIFY_MAX_USER_WATCHES}",
+                category="system",
+            )
+        )
+
+    if not systemd_present_probe():
+        checks.append(
+            ToolCheck(
+                tool="linux:systemd",
+                required=False,
+                found="OPCIONAL/container (PID 1 sem systemd)",
+                ok=False,
+                hint="systemd não gerencia o PID 1 neste ambiente (contêiner ou init alternativo).",
+                expected="running",
+                category="system",
+            )
+        )
+    else:
+        rc_sys, out_sys = probe(["systemctl", "is-system-running"])
+        state = out_sys.strip().splitlines()[0].strip() if out_sys.strip() else ""
+        ok_sys = rc_sys == 0 and state == "running"
+        found_sys = state or f"erro (rc={rc_sys})"
+        hint_sys = (
+            ""
+            if ok_sys
+            else (
+                "systemd não está em estado saudável (`running`). "
+                "Inspecione unidades com falha via `systemctl --failed`."
+            )
+        )
+        checks.append(
+            ToolCheck(
+                tool="linux:systemd",
+                required=True,
+                found=found_sys,
+                ok=ok_sys,
+                hint=hint_sys,
+                expected="running",
+                category="system",
+            )
+        )
+
+    return checks
+
+
+def _check_network(
+    *,
+    check_runtime_ports: bool,
+    localhost_probe: LocalhostProbeFn,
+    port_bind_probe: PortBindProbeFn,
+) -> list[ToolCheck]:
+    addrs = localhost_probe()
+    ok_localhost = "127.0.0.1" in addrs
+    found_localhost = "127.0.0.1" if ok_localhost else (", ".join(addrs) if addrs else None)
+    hint_localhost = (
+        ""
+        if ok_localhost
+        else "Configure `127.0.0.1 localhost` em `/etc/hosts` para garantir resolução loopback local."
+    )
+    checks: list[ToolCheck] = [
+        ToolCheck(
+            tool="net:localhost",
+            required=True,
+            found=found_localhost,
+            ok=ok_localhost,
+            hint=hint_localhost,
+            expected="127.0.0.1",
+            category="network",
+        )
+    ]
+
+    if check_runtime_ports:
+        for service, port in RUNTIME_PORTS:
+            available, detail = port_bind_probe("127.0.0.1", port)
+            found_port = "livre (127.0.0.1)" if available else f"em uso ({detail or 'conflito'})"
+            hint_port = (
+                ""
+                if available
+                else (
+                    f"Porta local 127.0.0.1:{port} ({service}) já está ocupada. "
+                    "Libere a porta ou ajuste a configuração antes de iniciar o runtime."
+                )
+            )
+            checks.append(
+                ToolCheck(
+                    tool=f"net:port-{port}",
+                    required=True,
+                    found=found_port,
+                    ok=available,
+                    hint=hint_port,
+                    expected=f"127.0.0.1:{port} disponível ({service})",
+                    category="network",
+                )
+            )
+
+    return checks
 
 
 def run_doctor(
@@ -320,16 +604,7 @@ def run_doctor(
     port_bind_probe: PortBindProbeFn | None = None,
 ) -> DoctorReport:
     """Executa todas as verificações de ambiente e retorna um `DoctorReport`."""
-    _ = (
-        check_runtime_ports,
-        skip_system_checks,
-        platform,
-        rlimit_nofile_probe,
-        inotify_watches_probe,
-        systemd_present_probe,
-        localhost_probe,
-        port_bind_probe,
-    )
+    active_platform = sys.platform if platform is None else platform
     resolved_root = repo_root.resolve()
     rust_min = read_rust_min_version(resolved_root)
     py_min, py_max = read_python_bounds(resolved_root)
@@ -396,6 +671,38 @@ def run_doctor(
         )
     )
 
+    checks.extend(
+        _check_linux_system(
+            active_platform=active_platform,
+            skip_system_checks=skip_system_checks,
+            probe=probe,
+            rlimit_nofile_probe=(
+                default_rlimit_nofile_probe if rlimit_nofile_probe is None else rlimit_nofile_probe
+            ),
+            inotify_watches_probe=(
+                default_inotify_watches_probe
+                if inotify_watches_probe is None
+                else inotify_watches_probe
+            ),
+            systemd_present_probe=(
+                default_systemd_present_probe
+                if systemd_present_probe is None
+                else systemd_present_probe
+            ),
+        )
+    )
+    checks.extend(
+        _check_network(
+            check_runtime_ports=check_runtime_ports,
+            localhost_probe=(
+                default_localhost_probe if localhost_probe is None else localhost_probe
+            ),
+            port_bind_probe=(
+                default_port_bind_probe if port_bind_probe is None else port_bind_probe
+            ),
+        )
+    )
+
     overall_ok = all(check.ok for check in checks if check.required)
     return DoctorReport(
         schema=SCHEMA_VERSION,
@@ -417,7 +724,7 @@ def format_text_report(report: DoctorReport) -> str:
             status = "OPCIONAL"
         found_str = check.found if check.found is not None else "ausente"
         req_str = "obrigatório" if check.required else "opcional"
-        line = f"  [{status:8}] {check.tool:14} ({req_str}) encontrado={found_str}"
+        line = f"  [{status:8}] [{check.category:9}] {check.tool:16} ({req_str}) encontrado={found_str}"
         if check.expected:
             line += f" esperado={check.expected}"
         lines.append(line)
