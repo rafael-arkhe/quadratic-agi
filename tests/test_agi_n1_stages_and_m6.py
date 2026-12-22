@@ -1374,6 +1374,248 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             server.shutdown()
             server.server_close()
 
+    def test_http_runtime_client_and_n1_orchestrator_fail_closed_on_ssrf_redirects_and_oversized_body(
+        self,
+    ) -> None:
+        """Valida endurecimento fail-closed de `HttpRuntimeClient` e `N1AdaptiveOrchestrator` contra SSRF, redirect 302 e corpo acima do teto."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        from agi_n1_stages.orchestrator import N1AdaptiveOrchestrator, N1TicketRequest
+        from agi_n1_stages.runtime_client import (
+            DEFAULT_MAX_ERROR_BYTES,
+            DEFAULT_MAX_RESPONSE_BYTES,
+            CognitionHandoffRequest,
+            HttpRuntimeClient,
+            RuntimeClientError,
+        )
+
+        self.assertGreater(DEFAULT_MAX_RESPONSE_BYTES, 0)
+        self.assertGreater(DEFAULT_MAX_ERROR_BYTES, 0)
+
+        delegation_key = b"quadratic-agi-n1-ssrf-test-secret-32b"
+
+        # 1) Validação SSRF / HTTPS obrigatório para hosts não-loopback, credenciais e link-local/metadata.
+        rejected_urls = [
+            "http://runtime.example.com",
+            "http://169.254.169.254",
+            "https://169.254.169.254",
+            "http://[::ffff:169.254.169.254]",
+            "https://user:pass@runtime.example.com",
+            "http://metadata.google.internal",
+            "http://0.0.0.0:8080",
+            "file:///etc/passwd",
+        ]
+        for bad_url in rejected_urls:
+            with self.assertRaises(
+                RuntimeClientError,
+                msg=f"URL insegura/SSRF deveria falhar fechado: {bad_url}",
+            ):
+                HttpRuntimeClient(base_url=bad_url, delegation_key=delegation_key)
+
+        # Mesmo com allow_insecure_http=True, link-local/metadata e credenciais embutidas continuam bloqueados.
+        for still_blocked in (
+            "http://169.254.169.254",
+            "http://[::ffff:169.254.169.254]",
+            "http://user:pass@runtime.example.com",
+        ):
+            with self.assertRaises(
+                RuntimeClientError,
+                msg=f"URL proibida não pode ser liberada por allow_insecure_http=True: {still_blocked}",
+            ):
+                HttpRuntimeClient(
+                    base_url=still_blocked,
+                    delegation_key=delegation_key,
+                    allow_insecure_http=True,
+                )
+
+        # allow_insecure_http=True libera apenas host remoto http:// não-metadata sem credenciais.
+        explicit_http_client = HttpRuntimeClient(
+            base_url="http://runtime.example.com:8080",
+            delegation_key=delegation_key,
+            allow_insecure_http=True,
+        )
+        self.assertEqual(explicit_http_client.base_url, "http://runtime.example.com:8080")
+
+        # 2) Servidor local simulando redirect 302, resposta 200 acima do teto e HTTPError acima do teto.
+        mode = {"kind": "redirect_302"}
+        redirect_target_hits: list[str] = []
+
+        class _HardeningRuntimeHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                redirect_target_hits.append(self.path)
+                body = json.dumps({"status": "admitted", "record_hash": "ab" * 32}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if mode["kind"] == "redirect_302":
+                    self.send_response(302)
+                    self.send_header("Location", "/redirected-secret-target")
+                    self.end_headers()
+                    return
+                if mode["kind"] == "oversized_200":
+                    oversized = json.dumps(
+                        {"status": "admitted", "record_hash": "ab" * 32, "pad": "x" * 1024}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(oversized)))
+                    self.end_headers()
+                    self.wfile.write(oversized)
+                    return
+                if mode["kind"] == "oversized_500":
+                    oversized_err = ("E" * 1024).encode("utf-8")
+                    self.send_response(500)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(oversized_err)))
+                    self.end_headers()
+                    self.wfile.write(oversized_err)
+                    return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _HardeningRuntimeHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            now_ts = 1_760_000_000
+            prop_h = _h("prop-n1-ssrf-ep")
+            episodes = [
+                N1Episode(
+                    record_hash=_h(f"rec-ssrf-{idx}"),
+                    proposal_hash=prop_h,
+                    intent_category="redefinicao_acesso",
+                    consent_scope="consent-n1-atendimento-v1",
+                    mmr_root=_h(f"mmr-ssrf-{idx}"),
+                    evm_tx_hash=_h(f"tx-ssrf-{idx}"),
+                    evm_block_number=4300 + idx,
+                    finalized_onchain=True,
+                    human_decision=HumanDecision(
+                        proposal_hash=prop_h,
+                        decision_type="APPROVE",
+                        operator_id_hash=_h("op-ssrf"),
+                        rationale_hash=_h("rat-ssrf"),
+                        decided_at=now_ts - 10,
+                        signature_verified=True,
+                    ),
+                )
+                for idx in range(2)
+            ]
+            reader = InMemoryN1EpisodicReader(episodes, available=True)
+            guard = N1SafetyPlaneGuard(max_risk_score_bps=8000)
+            guard.register_consent_scope(
+                ConsentScopePolicy(
+                    consent_scope="consent-n1-atendimento-v1",
+                    allowed_actions=frozenset({"N1_TICKET_SUGGESTION"}),
+                    allows_pii=False,
+                    expires_at=now_ts + 3600,
+                    legal_basis_id="LGPD-ART7-V",
+                )
+            )
+            registry = ModelVersionRegistryClient()
+            registry.register_model("arkhe-agi-n1", "1.0.0", "0x" + "11" * 20)
+            registry.bind_model_weights_hash("arkhe-agi-n1", "1.0.0", "d" * 64)
+            registry.pin("arkhe-agi-n1", "1.0.0")
+            registry.promote(
+                "arkhe-agi-n1",
+                "1.0.0",
+                promotion_bundle=PretrainingPromotionBundle(
+                    f1_experiment_hash="1" * 64,
+                    isoflop_forecast_id="isoflop-ssrf-1.0.0",
+                    f2_independent_eval_digest="2" * 64,
+                    f6_assurance_verdict=APPROVED_F6_ASSURANCE_VERDICT,
+                    weights_sha256="d" * 64,
+                    external_replication_count=1,
+                    evidence_metrics={"ood_score": 0.80, "retention_score": 0.97},
+                    shard_report_digest="3" * 64,
+                    mup_evidence_digest="4" * 64,
+                    tokenizer_digest="5" * 64,
+                    global_agi_validated=False,
+                ),
+            )
+            ticket = N1TicketRequest(
+                ticket_id="ticket-n1-ssrf-001",
+                intent_category="redefinicao_acesso",
+                context_hash=_h("ctx-ssrf-001"),
+                sanitized_payload="ticket_ref=n1-ssrf;acao=redefinir_acesso",
+                action_type="N1_TICKET_SUGGESTION",
+                risk_score_bps=1500,
+                evidence_coverage_bps=9400,
+                pii_exposed=False,
+                consent_scope="consent-n1-atendimento-v1",
+                baseline_aht_seconds=180.0,
+                timestamp=now_ts,
+            )
+            sample_req = CognitionHandoffRequest(
+                module_id="arkhe-agi-n1",
+                module_version="1.0.0",
+                input_digest=ticket.context_hash,
+                output_digest=_h("out-ssrf-check"),
+                evidence_refs=(episodes[0].record_hash, episodes[1].record_hash),
+                execution_id=ticket.ticket_id,
+                confidence_bps=9400,
+            )
+
+            runtime_client = HttpRuntimeClient(
+                base_url=f"http://127.0.0.1:{port}",
+                delegation_key=delegation_key,
+                actor="n1-copilot-tenant",
+                max_response_bytes=256,
+                max_error_bytes=256,
+            )
+            orchestrator = N1AdaptiveOrchestrator(
+                episodic_reader=reader,
+                safety_plane=guard,
+                model_registry=registry,
+                runtime_client=runtime_client,
+            )
+
+            # 2a) Redirect 302 nunca pode ser seguido; cliente levanta RuntimeClientError e orquestrador falha fechado.
+            mode["kind"] = "redirect_302"
+            with self.assertRaisesRegex(RuntimeClientError, "redirecionamento HTTP bloqueado"):
+                runtime_client.submit_cognition_handoff(sample_req)
+            self.assertEqual(redirect_target_hits, [])
+
+            redirect_proposal = orchestrator.propose(ticket)
+            self.assertFalse(redirect_proposal.approved_for_human_review)
+            self.assertEqual(redirect_proposal.decision_code, "REJECTED_INDETERMINATE")
+            self.assertFalse(redirect_proposal.can_execute_final_action)
+            self.assertEqual(redirect_target_hits, [])
+
+            # 2b) Corpo 200 acima de max_response_bytes falha fechado.
+            mode["kind"] = "oversized_200"
+            with self.assertRaisesRegex(RuntimeClientError, "limite"):
+                runtime_client.submit_cognition_handoff(sample_req)
+            oversized_proposal = orchestrator.propose(ticket)
+            self.assertFalse(oversized_proposal.approved_for_human_review)
+            self.assertEqual(oversized_proposal.decision_code, "REJECTED_INDETERMINATE")
+            self.assertFalse(oversized_proposal.can_execute_final_action)
+
+            # 2c) Corpo HTTPError acima de max_error_bytes falha fechado.
+            mode["kind"] = "oversized_500"
+            with self.assertRaisesRegex(RuntimeClientError, "limite"):
+                runtime_client.submit_cognition_handoff(sample_req)
+
+            # 2d) request_json_with_status também bloqueia redirect 302 e corpo acima do teto.
+            mode["kind"] = "redirect_302"
+            with self.assertRaisesRegex(RuntimeClientError, "redirecionamento HTTP bloqueado"):
+                runtime_client.request_json_with_status(method="POST", path="/v1/cognition/handoff")
+            mode["kind"] = "oversized_200"
+            with self.assertRaisesRegex(RuntimeClientError, "limite"):
+                runtime_client.request_json_with_status(method="POST", path="/v1/cognition/handoff")
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_stage2_calibration_verifier_contract_and_isolation(self) -> None:
         """Valida contrato da interface `CalibrationVerdict` e `verify_stage2_calibration_report` sem importar copilot."""
         probe = (
