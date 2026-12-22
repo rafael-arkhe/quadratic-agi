@@ -19,11 +19,15 @@ for _src in (
 
 from agi_n1_stages.model_registry import (  # noqa: E402
     APPROVED_F6_ASSURANCE_VERDICT,
+    AiArtifactPin,
+    AibomDocument,
+    AibomVerificationError,
     ModelVersionRegistryClient,
     PretrainingPromotionBundle,
     PretrainingPromotionRejectedError,
     RefutationClearance,
     RefutationClearanceRejectedError,
+    verify_aibom_document,
     verify_refutation_clearance,
 )
 
@@ -53,6 +57,29 @@ def _valid_clearance(prereg_digest: str = "6" * 64) -> RefutationClearance:
             "safety_veto_invariance",
         ),
         triggered_count=0,
+    )
+
+
+def _valid_aibom(
+    model_id: str,
+    weights_sha256: str,
+    *,
+    hf_commit_sha: str = "fc0ef23de33480a2b0a4e9606562f4ddb438aaf4",
+) -> AibomDocument:
+    return AibomDocument(
+        artifacts=(
+            AiArtifactPin(
+                model_id=model_id,
+                hf_commit_sha=hf_commit_sha,
+                weights_sha256=weights_sha256,
+                policy_epoch=1,
+                safety_plane_epoch=1,
+                signature_ref="sig://h5-v2/artifact-pin",
+                artifact_uri=f"https://huggingface.co/arkhe-os/{model_id}/resolve/{hf_commit_sha}/model.safetensors",
+            ),
+        ),
+        v0_formal_anchor_digest="e" * 64,
+        signature_ref="sig://h5-v2/aibom-doc",
     )
 
 
@@ -208,10 +235,163 @@ def test_blocks_promote_without_cleared_refutation_criteria() -> None:
         "4.0.0",
         promotion_bundle=bundle,
         refutation_clearance=valid_mapping,
+        aibom_document=_valid_aibom("arkhe-agi-n1", weights_sha256),
     )
     assert promoted.promoted is True
     assert promoted.pinned is True
     assert promoted.weights_sha256 == weights_sha256
     assert promoted.refutation_prereg_digest == prereg_digest
+    assert promoted.aibom_digest is not None and len(promoted.aibom_digest) == 64
     assert reg.active_version_of("arkhe-agi-n1") == "4.0.0"
+    assert "agi_core.copilot" not in sys.modules
+
+
+def test_promote_blocks_missing_or_invalid_aibom_document() -> None:
+    """Teste consumidor fail-closed: falha se o portão `AibomDocument` (`A1/GOV3/GOV4`, `H5 -> V2`) for removido de `promote()`."""
+    assert "agi_core.copilot" not in sys.modules
+
+    reg = ModelVersionRegistryClient()
+    model_addr = "0x" + "ab" * 20
+    weights_sha256 = "8" * 64
+    hf_sha = "fc0ef23de33480a2b0a4e9606562f4ddb438aaf4"
+
+    reg.register_model("arkhe-agi-n1", "4.1.0", model_addr)
+    reg.bind_model_weights_hash("arkhe-agi-n1", "4.1.0", weights_sha256)
+    reg.pin("arkhe-agi-n1", "4.1.0")
+
+    bundle = _valid_bundle(weights_sha256)
+    clearance = _valid_clearance()
+    valid_doc = _valid_aibom("arkhe-agi-n1", weights_sha256, hf_commit_sha=hf_sha)
+
+    # 1. Ausência de aibom_document com require_aibom=True (padrão) -> bloqueado fail-closed
+    with pytest.raises(AibomVerificationError) as exc_missing:
+        reg.promote(
+            "arkhe-agi-n1",
+            "4.1.0",
+            promotion_bundle=bundle,
+            refutation_clearance=clearance,
+        )
+    assert isinstance(exc_missing.value, PretrainingPromotionRejectedError)
+    assert exc_missing.value.reason == "missing_aibom_document"
+    assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 2. Tipo inválido -> bloqueado
+    with pytest.raises(AibomVerificationError) as exc_type:
+        reg.promote(
+            "arkhe-agi-n1",
+            "4.1.0",
+            promotion_bundle=bundle,
+            refutation_clearance=clearance,
+            aibom_document="not-an-aibom",  # type: ignore[arg-type]
+        )
+    assert exc_type.value.reason == "invalid_aibom_document"
+    assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 3. hf_commit_sha mutável ("main") ou curto -> bloqueado
+    bad_hf_pin = dataclasses.replace(valid_doc.artifacts[0], hf_commit_sha="main")
+    with pytest.raises(AibomVerificationError) as exc_hf:
+        reg.promote(
+            "arkhe-agi-n1",
+            "4.1.0",
+            promotion_bundle=bundle,
+            refutation_clearance=clearance,
+            aibom_document=dataclasses.replace(valid_doc, artifacts=(bad_hf_pin,)),
+        )
+    assert exc_hf.value.reason == "invalid_hf_commit_sha"
+    assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 4. artifact_uri com /resolve/main/ -> bloqueado
+    bad_uri_pin = dataclasses.replace(
+        valid_doc.artifacts[0],
+        artifact_uri="https://huggingface.co/arkhe-os/arkhe-agi-n1/resolve/main/model.safetensors",
+    )
+    with pytest.raises(AibomVerificationError) as exc_uri:
+        reg.promote(
+            "arkhe-agi-n1",
+            "4.1.0",
+            promotion_bundle=bundle,
+            refutation_clearance=clearance,
+            aibom_document=dataclasses.replace(valid_doc, artifacts=(bad_uri_pin,)),
+        )
+    assert exc_uri.value.reason == "mutable_artifact_uri_forbidden"
+
+    # 5. dual-epoch inválido (policy_epoch=0 ou safety_plane_epoch=False) -> bloqueado
+    bad_epoch_pin = dataclasses.replace(valid_doc.artifacts[0], policy_epoch=0)
+    with pytest.raises(AibomVerificationError) as exc_epoch:
+        reg.promote(
+            "arkhe-agi-n1",
+            "4.1.0",
+            promotion_bundle=bundle,
+            refutation_clearance=clearance,
+            aibom_document=dataclasses.replace(valid_doc, artifacts=(bad_epoch_pin,)),
+        )
+    assert exc_epoch.value.reason == "invalid_policy_epoch"
+
+    # 6. Estado FS 'in-flight' (GOV4 exige 'consumed') -> bloqueado
+    with pytest.raises(AibomVerificationError) as exc_fs:
+        reg.promote(
+            "arkhe-agi-n1",
+            "4.1.0",
+            promotion_bundle=bundle,
+            refutation_clearance=clearance,
+            aibom_document=dataclasses.replace(valid_doc, ring0_fs_state="in-flight"),
+        )
+    assert exc_fs.value.reason == "ring0_fs_not_consumed"
+
+    # 7. offline_verifier_path divergente de 'H5 -> V2' -> bloqueado
+    with pytest.raises(AibomVerificationError) as exc_verifier:
+        reg.promote(
+            "arkhe-agi-n1",
+            "4.1.0",
+            promotion_bundle=bundle,
+            refutation_clearance=clearance,
+            aibom_document=dataclasses.replace(valid_doc, offline_verifier_path="ONLINE"),
+        )
+    assert exc_verifier.value.reason == "invalid_offline_verifier_path"
+
+    # 8. weights_sha256 ou model_id divergente no pin -> bloqueado
+    wrong_weights_pin = dataclasses.replace(valid_doc.artifacts[0], weights_sha256="9" * 64)
+    with pytest.raises(AibomVerificationError) as exc_mismatch:
+        reg.promote(
+            "arkhe-agi-n1",
+            "4.1.0",
+            promotion_bundle=bundle,
+            refutation_clearance=clearance,
+            aibom_document=dataclasses.replace(valid_doc, artifacts=(wrong_weights_pin,)),
+        )
+    assert exc_mismatch.value.reason == "aibom_artifact_pin_mismatch"
+
+    # 9. aibom_digest declarado divergente -> bloqueado
+    with pytest.raises(AibomVerificationError) as exc_digest:
+        reg.promote(
+            "arkhe-agi-n1",
+            "4.1.0",
+            promotion_bundle=bundle,
+            refutation_clearance=clearance,
+            aibom_document=dataclasses.replace(valid_doc, aibom_digest="f" * 64),
+        )
+    assert exc_digest.value.reason == "aibom_digest_mismatch"
+    assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 10. Controle positivo com Mapping serializado (incluindo aibom_digest canônico) -> promove
+    expected_digest = valid_doc.compute_aibom_digest()
+    aibom_mapping = {**valid_doc.to_canonical_dict(), "aibom_digest": expected_digest}
+    verified_doc, computed_digest = verify_aibom_document(
+        aibom_mapping,
+        expected_model_id="arkhe-agi-n1",
+        expected_weights_sha256=weights_sha256,
+    )
+    assert computed_digest == expected_digest
+    assert verified_doc.offline_verifier_path == "H5 -> V2"
+
+    promoted = reg.promote(
+        "arkhe-agi-n1",
+        "4.1.0",
+        promotion_bundle=bundle,
+        refutation_clearance=clearance,
+        aibom_document=aibom_mapping,
+    )
+    assert promoted.promoted is True
+    assert promoted.aibom_digest == expected_digest
+    assert reg.active_version_of("arkhe-agi-n1") == "4.1.0"
     assert "agi_core.copilot" not in sys.modules
