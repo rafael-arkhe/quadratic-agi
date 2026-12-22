@@ -93,8 +93,7 @@ OPERATOR_MESSAGES_PTBR: Mapping[str, str] = MappingProxyType(
             "Endpoint LCD REST secundário da Juno para failover (pode ser repetido)."
         ),
         "cli.help.heartbeat_safety_plane_abi": (
-            "Caminho opcional da ABI canônica SafetyPlane.json "
-            "(env: ARKHE_SAFETY_PLANE_ABI_PATH)."
+            "Caminho opcional da ABI canônica SafetyPlane.json (env: ARKHE_SAFETY_PLANE_ABI_PATH)."
         ),
         "cli.help.heartbeat_once": (
             "Executa exatamente um ciclo de avaliação e submissão e encerra imediatamente."

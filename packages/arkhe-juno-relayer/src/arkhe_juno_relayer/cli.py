@@ -192,9 +192,7 @@ def _build_arg_parser() -> _CliArgumentParser:
         description=format_operator_message("cli.help.description"),
     )
     _add_json_option(parser)
-    subparsers = parser.add_subparsers(
-        dest="command", metavar="{relay,status,verify,heartbeat}"
-    )
+    subparsers = parser.add_subparsers(dest="command", metavar="{relay,status,verify,heartbeat}")
 
     # Subcomando `relay`
     relay_parser = subparsers.add_parser(
@@ -778,19 +776,121 @@ def _handle_heartbeat(
     safety_plane_abi: SafetyPlaneHeartbeatAbi | None,
     logger: logging.Logger,
 ) -> int:
-    """Assinatura do handler do subcomando `heartbeat` (implementação no commit seguinte)."""
-    _ = (
-        args,
-        as_json,
-        http_get,
-        heartbeat_sink,
-        safety_plane_abi,
-        logger,
-        REJECTED_INDETERMINATE,
-        XClockHeartbeatBridge,
-        XClockHeartbeatBridgeConfig,
+    missing = [
+        flag
+        for flag, value in (
+            ("--xclock-contract", args.xclock_contract),
+            ("--safety-plane", args.safety_plane),
+        )
+        if value is None or (isinstance(value, str) and not value.strip())
+    ]
+    if missing:
+        _emit_cli_output(
+            command="heartbeat",
+            ok=False,
+            as_json=as_json,
+            error_code=CLI_USAGE_ERROR,
+            error_message=format_operator_message(
+                "cli.heartbeat.missing_args", flags=", ".join(missing)
+            ),
+        )
+        return EXIT_CODE_USAGE
+
+    if heartbeat_sink is None:
+        _emit_cli_output(
+            command="heartbeat",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message=format_operator_message("cli.heartbeat.missing_sink"),
+        )
+        return resolve_exit_code(REJECTED_INVALID_INPUT)
+
+    try:
+        config = XClockHeartbeatBridgeConfig(
+            xclock_contract=args.xclock_contract,
+            safety_plane_address=args.safety_plane,
+            lcd_url=args.lcd_url,
+            fallback_nodes=tuple(args.fallback_nodes or ()),
+            timeout_secs=args.timeout_seconds,
+            safety_plane_abi_path=args.safety_plane_abi,
+            initial_relayed_height=args.last_relayed_height,
+            initial_relayed_timestamp=args.last_relayed_timestamp,
+        )
+        bridge = XClockHeartbeatBridge(
+            config,
+            sink=heartbeat_sink,
+            abi=safety_plane_abi,
+            http_get=http_get,
+            logger=logger,
+        )
+    except (ValueError, TypeError, FileNotFoundError, json.JSONDecodeError) as exc:
+        logger.error(OPERATOR_MESSAGES_PTBR["cli.heartbeat.invalid_config_log"], exc)
+        _emit_cli_output(
+            command="heartbeat",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message=str(exc),
+        )
+        return resolve_exit_code(exc)
+
+    logger.info(
+        OPERATOR_MESSAGES_PTBR["cli.heartbeat.querying_log"],
+        config.xclock_contract,
+        config.safety_plane_address,
+        config.lcd_url,
     )
-    raise NotImplementedError("Subcomando heartbeat implementado no commit seguinte.")
+
+    try:
+        result = bridge.run_loop(
+            once=bool(args.once),
+            interval_seconds=args.interval_seconds,
+        )
+    except Exception as exc:
+        logger.error(
+            OPERATOR_MESSAGES_PTBR["cli.heartbeat.rejected_log"],
+            REJECTED_INDETERMINATE,
+            exc,
+        )
+        _emit_cli_output(
+            command="heartbeat",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INDETERMINATE,
+            error_message=str(exc),
+        )
+        return resolve_exit_code(REJECTED_INDETERMINATE)
+
+    if result.ok:
+        _emit_cli_output(
+            command="heartbeat",
+            ok=True,
+            as_json=as_json,
+            result=result.to_dict(),
+            text_message=format_operator_message(
+                "cli.heartbeat.ok",
+                juno_height=result.juno_height,
+                juno_timestamp=result.juno_timestamp,
+                tx_hash=result.tx_hash or "",
+            ),
+        )
+        return EXIT_CODE_OK
+
+    reason_text = result.reason or "Vivacidade x/clock v2 indeterminada."
+    logger.error(
+        OPERATOR_MESSAGES_PTBR["cli.heartbeat.rejected_log"],
+        result.decision_code,
+        reason_text,
+    )
+    _emit_cli_output(
+        command="heartbeat",
+        ok=False,
+        as_json=as_json,
+        error_code=result.decision_code,
+        error_message=reason_text,
+    )
+    return resolve_exit_code(result.decision_code)
 
 
 def run_cli(
