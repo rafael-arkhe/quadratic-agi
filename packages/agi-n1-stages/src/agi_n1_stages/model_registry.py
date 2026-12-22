@@ -648,9 +648,7 @@ class AibomDocument:
             )
             matched = False
             for pin in self.artifacts:
-                model_ok = (
-                    allowed_model_ids is None or pin.model_id.strip() in allowed_model_ids
-                )
+                model_ok = allowed_model_ids is None or pin.model_id.strip() in allowed_model_ids
                 pin_weights = pin.weights_sha256.strip().lower()
                 if pin_weights.startswith("0x"):
                     pin_weights = pin_weights[2:]
