@@ -1,10 +1,14 @@
+use arkhe_jules_core::sanitize_w3c_traceparent;
 use arkhe_jules_worker::{SignedDigest, WorkerSigner, WorkerSignerError};
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use reqwest::{Certificate, Client, Identity};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
+
+const MAX_W3C_TRACESTATE_BYTES: usize = 512;
 
 #[derive(Debug, Serialize)]
 struct KmsSignRequest<'a> {
@@ -168,12 +172,50 @@ impl HttpKmsSigner {
         })
     }
 
-    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if let Some(token) = &self.bearer_token {
-            req.bearer_auth(token)
+    fn sanitize_w3c_tracestate(raw: Option<&str>) -> Option<String> {
+        let raw = raw?;
+        if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return None;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_W3C_TRACESTATE_BYTES {
+            return None;
+        }
+        Some(trimmed.to_string())
+    }
+
+    /// Aplica cabeçalhos W3C `traceparent` e `tracestate` sanitizados a uma requisição HTTP de saída.
+    fn apply_w3c_trace_headers(
+        req: reqwest::RequestBuilder,
+        context: &HashMap<String, String>,
+    ) -> reqwest::RequestBuilder {
+        let Some(raw_tp) = context.get("traceparent").map(String::as_str) else {
+            return req;
+        };
+        if raw_tp.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return req;
+        }
+        let Some(traceparent) = sanitize_w3c_traceparent(Some(raw_tp)) else {
+            return req;
+        };
+        let req = req.header("traceparent", traceparent);
+        if let Some(tracestate) =
+            Self::sanitize_w3c_tracestate(context.get("tracestate").map(String::as_str))
+        {
+            req.header("tracestate", tracestate)
         } else {
             req
         }
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let req = if let Some(token) = &self.bearer_token {
+            req.bearer_auth(token)
+        } else {
+            req
+        };
+        let trace_context: HashMap<String, String> = HashMap::new();
+        Self::apply_w3c_trace_headers(req, &trace_context)
     }
 
     fn verify_sign_response(

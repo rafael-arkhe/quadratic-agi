@@ -54,6 +54,8 @@ ADMITTED_HANDOFF_STATUS = RUNTIME_HANDOFF_ADMITTED_STATUS
 DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 DEFAULT_MAX_ERROR_BYTES = 64 * 1024
 MAX_VISION_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_W3C_TRACEPARENT_BYTES = 128
+MAX_W3C_TRACESTATE_BYTES = 512
 _BLOCKED_METADATA_HOSTS = frozenset(
     {
         "metadata.google.internal",
@@ -113,6 +115,87 @@ def _validate_positive_byte_limit(value: int, *, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise RuntimeClientError(f"FAIL_CLOSED: {field_name} deve ser inteiro positivo.")
     return value
+
+
+def _contains_ascii_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _normalize_w3c_traceparent(raw: str | None) -> str | None:
+    """Valida e normaliza cabeçalho W3C `traceparent` (`<2hex>-<32hex>-<16hex>-<2hex>`).
+
+    Retorna `None` para entradas ausentes, com caracteres de controle/CRLF, excedendo
+    `MAX_W3C_TRACEPARENT_BYTES`, versão `ff` ou `trace-id`/`parent-id` nulos.
+    """
+    if not isinstance(raw, str) or _contains_ascii_control_chars(raw):
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned or len(cleaned.encode("utf-8")) > MAX_W3C_TRACEPARENT_BYTES:
+        return None
+    parts = cleaned.split("-")
+    if len(parts) != 4:
+        return None
+    version, trace_id, parent_id, flags = parts
+    expected_lengths = (
+        (version, 2),
+        (trace_id, 32),
+        (parent_id, 16),
+        (flags, 2),
+    )
+    for part, expected_len in expected_lengths:
+        if len(part) != expected_len or any(ch not in "0123456789abcdef" for ch in part):
+            return None
+    if version == "ff" or trace_id == "0" * 32 or parent_id == "0" * 16:
+        return None
+    return cleaned
+
+
+def _normalize_w3c_tracestate(raw: str | None) -> str | None:
+    """Valida e sanitiza cabeçalho W3C `tracestate` (não vazio, <= 512 bytes, sem controle/CRLF)."""
+    if not isinstance(raw, str) or _contains_ascii_control_chars(raw):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned.encode("utf-8")) > MAX_W3C_TRACESTATE_BYTES:
+        return None
+    return cleaned
+
+
+def _resolve_w3c_trace_headers(
+    *,
+    traceparent: str | None = None,
+    tracestate: str | None = None,
+) -> dict[str, str]:
+    """Resolve cabeçalhos W3C sanitizados com fallback opcional para contexto OpenTelemetry ativo."""
+    if traceparent is not None:
+        normalized_tp = _normalize_w3c_traceparent(traceparent)
+        if normalized_tp is None:
+            return {}
+        resolved: dict[str, str] = {"traceparent": normalized_tp}
+        normalized_ts = _normalize_w3c_tracestate(tracestate)
+        if normalized_ts is not None:
+            resolved["tracestate"] = normalized_ts
+        return resolved
+
+    try:
+        from opentelemetry import propagate as otel_propagate  # type: ignore[import-not-found]
+    except ImportError:
+        return {}
+
+    carrier: dict[str, str] = {}
+    try:
+        otel_propagate.inject(carrier)
+    except Exception:
+        return {}
+
+    normalized_tp = _normalize_w3c_traceparent(carrier.get("traceparent"))
+    if normalized_tp is None:
+        return {}
+    resolved = {"traceparent": normalized_tp}
+    raw_tracestate = tracestate if tracestate is not None else carrier.get("tracestate")
+    normalized_ts = _normalize_w3c_tracestate(raw_tracestate)
+    if normalized_ts is not None:
+        resolved["tracestate"] = normalized_ts
+    return resolved
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -602,7 +685,10 @@ class HttpRuntimeClient:
         actor: str | None,
         payload: dict[str, Any] | None = None,
         timeout_secs: float | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> Any:
+        del traceparent, tracestate
         effective_timeout = (
             self.timeout_secs if timeout_secs is None else _validate_timeout_secs(timeout_secs)
         )
@@ -669,6 +755,8 @@ class HttpRuntimeClient:
         actor: str | None,
         payload: dict[str, Any] | None = None,
         timeout_secs: float | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> dict[str, Any]:
         parsed = self._request_json_raw(
             method=method,
@@ -676,6 +764,8 @@ class HttpRuntimeClient:
             actor=actor,
             payload=payload,
             timeout_secs=timeout_secs,
+            traceparent=traceparent,
+            tracestate=tracestate,
         )
         if not isinstance(parsed, dict):
             raise RuntimeClientError(
@@ -693,12 +783,15 @@ class HttpRuntimeClient:
         actor: str | None = None,
         timeout_secs: float | None = None,
         allow_status_codes: frozenset[int] = frozenset(),
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Executa requisição HTTP JSON autenticada com HMAC-SHA256 e retorna `(status_code, body)`.
 
         Permite tratar status explicitamente permitidos (ex.: HTTP 404 em consultas de
         existência de experimento) mantendo comportamento fail-closed para qualquer outro erro.
         """
+        del traceparent, tracestate
         effective_timeout = (
             self.timeout_secs if timeout_secs is None else _validate_timeout_secs(timeout_secs)
         )
@@ -759,8 +852,11 @@ class HttpRuntimeClient:
         request: CognitionHandoffRequest,
         *,
         actor: str | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> CognitionHandoffResponse:
         """Submete `WorkerExecutionRecord` a `POST /v1/cognition/handoff` com HMAC-SHA256 delegado."""
+        del traceparent, tracestate
         if not request.module_id.strip() or not request.module_version.strip():
             raise RuntimeClientError("FAIL_CLOSED: module_id e module_version são obrigatórios.")
         if not request.execution_id.strip():
@@ -849,8 +945,11 @@ class HttpRuntimeClient:
         digest: str,
         *,
         actor: str | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> RuntimeEvidenceEnvelope:
         """Consulta envelope de evidência em `GET /v1/evidence/{digest}` com HMAC-SHA256 delegado."""
+        del traceparent, tracestate
         normalized_digest = _normalize_digest_hex(digest, field_name="digest")
         body = self._request_json(
             method="GET",
@@ -883,8 +982,11 @@ class HttpRuntimeClient:
         limit: int = 16,
         actor: str | None = None,
         timeout_secs: float | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> list[dict[str, Any]]:
         """Consulta recibos episódicos finalizados em `GET /v1/wormgraph/receipts` com HMAC-SHA256 delegado."""
+        del traceparent, tracestate
         params: dict[str, str] = {
             "require_onchain_finality": "true",
             "limit": str(max(1, int(limit))),
@@ -916,8 +1018,11 @@ class HttpRuntimeClient:
         actor: str | None = None,
         path: str = "",
         timeout_secs: float | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> Any:
         """Executa chamada JSON-RPC 2.0 do copiloto com token delegado HMAC-SHA256 e timeout fail-closed."""
+        del traceparent, tracestate
         cleaned_method = method.strip() if isinstance(method, str) else ""
         if not cleaned_method:
             raise RuntimeClientError("FAIL_CLOSED: método JSON-RPC vazio.")
@@ -994,8 +1099,11 @@ class VisionGatewayClient:
         timeout_secs: float | None = None,
         governance_mandate: GovernanceMandate | None = None,
         requested_scope: str | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> GroundedDocumentResult:
         """Sanitiza metadados ativos (EXIF/XMP/COM), envia ao gateway e aplica triagem `C3` + etiqueta `C4`."""
+        del traceparent, tracestate
         if not isinstance(image_bytes, (bytes, bytearray)) or len(image_bytes) == 0:
             raise RuntimeClientError("FAIL_CLOSED: image_bytes deve conter bytes não vazios.")
         raw_bytes = bytes(image_bytes)
