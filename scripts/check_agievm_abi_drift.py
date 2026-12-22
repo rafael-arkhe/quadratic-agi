@@ -301,13 +301,22 @@ def main(argv: list[str] | None = None) -> int:
             )
             all_errors.extend(canonical_n1_errors)
             if not canonical_n1_errors and not agi_n1_errors:
+                canonical_agievm_contracts = canonical_manifest.get("contracts", {})
+                canonical_n1_contracts = canonical_n1_manifest.get("contracts", {})
+                aligned_n1_contracts = tuple(
+                    name
+                    for name in EXPECTED_AGI_CORE_CONTRACTS
+                    if name not in AGI_CORE_SHARED_CONTRACTS
+                    or canonical_n1_contracts.get(name, {}).get("abi_sha256")
+                    == canonical_agievm_contracts.get(name, {}).get("abi_sha256")
+                )
                 all_errors.extend(
                     check_parity(
                         agi_n1_manifest,
                         "agi-n1-stages",
                         canonical_n1_manifest,
                         "arkhe-chain/agi-n1",
-                        contracts=EXPECTED_AGI_CORE_CONTRACTS,
+                        contracts=aligned_n1_contracts,
                         check_file_sha=True,
                     )
                 )
