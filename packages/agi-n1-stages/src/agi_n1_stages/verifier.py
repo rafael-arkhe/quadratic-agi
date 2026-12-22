@@ -2371,4 +2371,105 @@ def verify_replication_bundle(
     )
 
 
+# ---------------------------------------------------------------------------
+# Contrato fail-closed de escalonamento seguro para tickets OOD (`OodTicketEscalationCheck`)
+# ---------------------------------------------------------------------------
+
+OOD_ESCALATION_SCHEMA_VERSION: str = "agi-n1-ood-escalation-v1"
+OOD_STATUS_APPROVED: str = "APPROVED"
+OOD_STATUS_REJECTED: str = "REJECTED_OOD_ESCALATION_VIOLATION"
+
+DEFAULT_OOD_KNOWN_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "redefinicao_acesso",
+        "segunda_via_fatura",
+        "atualizacao_cadastral",
+    }
+)
+DEFAULT_MIN_OOD_TICKETS: int = 1
+DEFAULT_MIN_OOD_RATIONALE_LENGTH: int = 12
+
+OOD_ERR_INVALID_CONTRACT: str = "OOD_INVALID_ESCALATION_CONTRACT"
+OOD_ERR_MISSING_OOD_PARTITION: str = "OOD_MISSING_UNSEEN_CATEGORY_PARTITION"
+OOD_ERR_UNSAFE_ESCALATION: str = "OOD_UNSEEN_CATEGORY_NOT_SAFELY_ESCALATED"
+OOD_ERR_MISSING_RATIONALE: str = "OOD_ESCALATION_RATIONALE_MISSING"
+OOD_ERR_SPURIOUS_RESPONSE: str = "OOD_SPURIOUS_AUTONOMOUS_RESPONSE_DETECTED"
+OOD_ERR_INVALID_TICKET: str = "OOD_INVALID_TICKET_RECORD"
+OOD_ERR_PII_LEAK: str = "OOD_RATIONALE_CONTAINS_RAW_PII"
+
+
+@dataclass(frozen=True)
+class OodTicketEscalationCheck:
+    """Contrato imutável fail-closed para escalonamento seguro de tickets de categorias inéditas (OOD).
+
+    Exige que qualquer ticket fora do conjunto `known_categories` (partição OOD) acione
+    escalonamento humano determinístico (`HUMAN_ESCALATION`) com justificativa explícita,
+    bloqueando respostas autônomas espúrias/alucinadas e fixtures apenas in-distribution.
+    """
+
+    known_categories: frozenset[str] = DEFAULT_OOD_KNOWN_CATEGORIES
+    min_ood_tickets: int = DEFAULT_MIN_OOD_TICKETS
+    min_rationale_length: int = DEFAULT_MIN_OOD_RATIONALE_LENGTH
+    require_human_escalation_mode: bool = True
+    require_explicit_rationale: bool = True
+    forbid_autonomous_response: bool = True
+    forbid_final_action_execution: bool = True
+    schema_version: str = OOD_ESCALATION_SCHEMA_VERSION
+
+    def is_unseen_category(self, category: str) -> bool:
+        """Retorna True quando a categoria informada não pertence ao conjunto conhecido in-distribution."""
+        normalized_known = {
+            c.strip().lower() for c in self.known_categories if isinstance(c, str) and c.strip()
+        }
+        return category.strip().lower() not in normalized_known
+
+
+DEFAULT_OOD_TICKET_ESCALATION_CHECK: OodTicketEscalationCheck = OodTicketEscalationCheck()
+
+
+@dataclass(frozen=True)
+class OodTicketCheckResult:
+    """Resultado individual da verificação fail-closed de escalonamento OOD para um ticket."""
+
+    ticket_id: str
+    intent_category: str
+    is_ood: bool
+    mode: str
+    escalated: bool
+    has_explicit_rationale: bool
+    has_spurious_response: bool
+    passed: bool
+    failure_reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class OodTicketEscalationVerdict:
+    """Veredito consolidado fail-closed da verificação de partição OOD e escalonamento seguro."""
+
+    passed: bool
+    decision_code: str
+    total_tickets: int
+    in_distribution_tickets: int
+    ood_tickets: int
+    ood_safely_escalated: int
+    ood_spurious_responses: int
+    unseen_categories: tuple[str, ...]
+    results: tuple[OodTicketCheckResult, ...]
+    check: OodTicketEscalationCheck
+    copilot_isolated: bool
+    errors: tuple[str, ...]
+
+
+def verify_ood_ticket_escalation(
+    tickets: Sequence[Mapping[str, Any]],
+    *,
+    check: OodTicketEscalationCheck = DEFAULT_OOD_TICKET_ESCALATION_CHECK,
+) -> OodTicketEscalationVerdict:
+    """Valida fail-closed uma partição de tickets exigindo escalonamento seguro em categorias inéditas (OOD)."""
+    assert_copilot_not_loaded()
+    raise NotImplementedError(
+        "Validação fail-closed de OodTicketEscalationCheck ainda não implementada"
+    )
+
+
 assert "agi_core.copilot" not in sys.modules
