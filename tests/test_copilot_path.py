@@ -2325,3 +2325,241 @@ def test_live_anvil_end_to_end_with_external_verifier(tmp_path: Path) -> None:
             anvil_proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             anvil_proc.kill()
+
+
+def test_copilot_operational_envelope_enforces_p99_100ms_and_fail_closed_indeterminate(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor: impõe `p99 <= 100 ms` e fallback determinístico `REJECTED_INDETERMINATE` sob falha/timeout de RPC ou verificador."""
+    from agi_core.copilot.propose import (
+        DEFAULT_MAX_P99_MS,
+        OperationalEnvelopeConfig,
+        OperationalEnvelopeResult,
+        ProposalVerifierPort,
+    )
+
+    # 1. Teto canônico de 100 ms não pode ser relaxado post-hoc.
+    default_cfg = OperationalEnvelopeConfig()
+    assert default_cfg.max_p99_ms == DEFAULT_MAX_P99_MS == 100.0
+    assert default_cfg.fallback_decision_code == REASON_REJECTED_INDETERMINATE
+    assert default_cfg.fallback_decision_label == "REJECTED_INDETERMINATE"
+    with pytest.raises(ValueError, match="relaxamento post-hoc proibido"):
+        OperationalEnvelopeConfig(max_p99_ms=100.1)
+
+    gate_address = "0x0000000000000000000000000000000000001099"
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=909)
+
+    class _EnvelopeRpcWrapper:
+        def __init__(
+            self,
+            inner: _EffectLedgerRpcHarness,
+            *,
+            delay_secs: float = 0.0,
+            fail_on_method: str | None = None,
+        ) -> None:
+            self._inner = inner
+            self.delay_secs = delay_secs
+            self.fail_on_method = fail_on_method
+            self.observed_timeouts: list[float | None] = []
+
+        def submit_copilot_rpc(
+            self,
+            method: str,
+            params: list[Any],
+            *,
+            actor: str | None = None,
+            path: str = "",
+            timeout_secs: float | None = None,
+        ) -> Any:
+            self.observed_timeouts.append(timeout_secs)
+            if self.delay_secs > 0.0:
+                time.sleep(self.delay_secs)
+            if self.fail_on_method is not None and method == self.fail_on_method:
+                raise ConnectionError(f"RPC indisponível em {method}")
+            return self._inner.submit_copilot_rpc(
+                method,
+                params,
+                actor=actor,
+                path=path,
+                timeout_secs=timeout_secs,
+            )
+
+    class _ConfigurableVerifier:
+        def __init__(
+            self,
+            *,
+            approve: bool = True,
+            delay_secs: float = 0.0,
+            raise_exc: Exception | None = None,
+        ) -> None:
+            self.approve = approve
+            self.delay_secs = delay_secs
+            self.raise_exc = raise_exc
+            self.calls = 0
+
+        def verify_receipt(
+            self,
+            receipt: OnChainReceipt,
+            *,
+            timeout_secs: float | None = None,
+        ) -> bool:
+            self.calls += 1
+            if self.delay_secs > 0.0:
+                time.sleep(self.delay_secs)
+            if self.raise_exc is not None:
+                raise self.raise_exc
+            return self.approve
+
+    healthy_verifier = _ConfigurableVerifier(approve=True)
+    assert isinstance(healthy_verifier, ProposalVerifierPort)
+
+    def attendant(prop: N1Proposal, rec: OnChainReceipt) -> HumanDecision:
+        return HumanDecision(
+            decision_id=f"hd-env-{prop.proposal_id}",
+            proposal_id=prop.proposal_id,
+            receipt_hash=rec.receipt_hash,
+            attendant_id="attendant-n1-envelope",
+            accepted=True,
+            rationale_code="ENVELOPE_OK",
+        )
+
+    # 2. Fluxo saudável em rajada permanece dentro do orçamento p99 <= 100 ms.
+    first_proposal = backend.generate_proposal("approved")
+    base_rpc = _EffectLedgerRpcHarness(proposal=first_proposal, gate_address=gate_address)
+    healthy_rpc = _EnvelopeRpcWrapper(base_rpc)
+    client = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+        runtime_client=healthy_rpc,
+        verifier=healthy_verifier,
+        effect_ledger_path=tmp_path / "envelope_healthy.sqlite3",
+    )
+    assert client.timeout_secs <= 0.1
+
+    for idx in range(10):
+        prop = backend.generate_proposal("approved")
+        base_rpc.proposal = prop
+        base_rpc.receipt_hash = keccak256_hex(f"receipt:env:{idx}:{prop.proposal_id}".encode())
+        base_rpc.tx_hash = keccak256_hex(f"tx:env:{idx}:{prop.proposal_id}".encode())
+        outcome = client.propose_and_deliver(prop, attendant_callback=attendant)
+        assert outcome.receipt.approved is True
+        assert outcome.forwarded_to_attendant is True
+        assert outcome.human_decision is not None
+        assert isinstance(outcome.operational_envelope, OperationalEnvelopeResult)
+        assert outcome.operational_envelope.within_envelope is True
+        assert outcome.operational_envelope.fallback_triggered is False
+        assert outcome.operational_envelope.p99_ms <= 100.0
+
+    assert client.operational_envelope_p99_ms <= 100.0
+    assert healthy_verifier.calls == 10
+    assert all(t is not None and 0.0 < t <= 0.1 for t in healthy_rpc.observed_timeouts)
+
+    # 3. RPC lento excedendo o teto padrão de 100 ms falha fechado com REJECTED_INDETERMINATE.
+    slow_prop = backend.generate_proposal("approved")
+    slow_rpc = _EnvelopeRpcWrapper(
+        _EffectLedgerRpcHarness(proposal=slow_prop, gate_address=gate_address),
+        delay_secs=0.115,
+    )
+    slow_client = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+        runtime_client=slow_rpc,
+        effect_ledger_path=tmp_path / "envelope_slow_rpc.sqlite3",
+    )
+    attendant_called = False
+
+    def forbidden_attendant(prop: N1Proposal, rec: OnChainReceipt) -> HumanDecision:
+        nonlocal attendant_called
+        attendant_called = True
+        return attendant(prop, rec)
+
+    slow_outcome = slow_client.propose_and_deliver(
+        slow_prop, attendant_callback=forbidden_attendant
+    )
+    assert slow_outcome.receipt.approved is False
+    assert slow_outcome.receipt.decision_code == REASON_REJECTED_INDETERMINATE
+    assert slow_outcome.receipt.decision_label == "REJECTED_INDETERMINATE"
+    assert slow_outcome.forwarded_to_attendant is False
+    assert slow_outcome.human_decision is None
+    assert slow_outcome.effect_state == EffectLedgerState.RECONCILIATION_REQUIRED
+    assert slow_outcome.operational_envelope is not None
+    assert slow_outcome.operational_envelope.within_envelope is False
+    assert slow_outcome.operational_envelope.fallback_triggered is True
+    assert slow_outcome.operational_envelope.failure_reason == "latency_budget_exceeded"
+    assert attendant_called is False
+
+    # 4. Indisponibilidade do RPC aciona fallback determinístico REJECTED_INDETERMINATE.
+    down_prop = backend.generate_proposal("approved")
+    down_rpc = _EnvelopeRpcWrapper(
+        _EffectLedgerRpcHarness(proposal=down_prop, gate_address=gate_address),
+        fail_on_method="eth_call",
+    )
+    down_client = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+        runtime_client=down_rpc,
+        effect_ledger_path=tmp_path / "envelope_rpc_down.sqlite3",
+    )
+    down_outcome = down_client.propose_and_deliver(
+        down_prop, attendant_callback=forbidden_attendant
+    )
+    assert down_outcome.receipt.approved is False
+    assert down_outcome.receipt.decision_code == REASON_REJECTED_INDETERMINATE
+    assert down_outcome.receipt.decision_label == "REJECTED_INDETERMINATE"
+    assert down_outcome.forwarded_to_attendant is False
+    assert down_outcome.human_decision is None
+    assert down_outcome.effect_state == EffectLedgerState.RECONCILIATION_REQUIRED
+    assert down_outcome.operational_envelope is not None
+    assert down_outcome.operational_envelope.within_envelope is False
+    assert down_outcome.operational_envelope.fallback_triggered is True
+    assert down_outcome.operational_envelope.failure_reason == "rpc_unavailable"
+    assert attendant_called is False
+
+    # 5. Verificador indisponível, rejeitando ou excedendo latência -> REJECTED_INDETERMINATE.
+    for label, verifier_cfg, expected_reason in (
+        (
+            "verifier_exception",
+            _ConfigurableVerifier(raise_exc=RuntimeError("verificador offline")),
+            "verifier_unavailable",
+        ),
+        (
+            "verifier_false",
+            _ConfigurableVerifier(approve=False),
+            "verifier_unavailable",
+        ),
+        (
+            "verifier_slow",
+            _ConfigurableVerifier(approve=True, delay_secs=0.04),
+            "latency_budget_exceeded",
+        ),
+    ):
+        v_prop = backend.generate_proposal("approved")
+        v_rpc = _EnvelopeRpcWrapper(
+            _EffectLedgerRpcHarness(proposal=v_prop, gate_address=gate_address)
+        )
+        v_client = ActionGateCopilotClient(
+            rpc_url="http://127.0.0.1:8545",
+            gate_address=gate_address,
+            private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+            operational_envelope=OperationalEnvelopeConfig(max_p99_ms=25.0),
+            runtime_client=v_rpc,
+            verifier=verifier_cfg,
+            effect_ledger_path=tmp_path / f"envelope_{label}.sqlite3",
+        )
+        v_outcome = v_client.propose_and_deliver(v_prop, attendant_callback=forbidden_attendant)
+        assert v_outcome.receipt.approved is False, label
+        assert v_outcome.receipt.decision_code == REASON_REJECTED_INDETERMINATE, label
+        assert v_outcome.receipt.decision_label == "REJECTED_INDETERMINATE", label
+        assert v_outcome.forwarded_to_attendant is False, label
+        assert v_outcome.human_decision is None, label
+        assert v_outcome.effect_state == EffectLedgerState.RECONCILIATION_REQUIRED, label
+        assert v_outcome.operational_envelope is not None, label
+        assert v_outcome.operational_envelope.within_envelope is False, label
+        assert v_outcome.operational_envelope.fallback_triggered is True, label
+        assert v_outcome.operational_envelope.failure_reason == expected_reason, label
+        assert v_outcome.operational_envelope.stage == "verifier_check", label
+        assert attendant_called is False, label
