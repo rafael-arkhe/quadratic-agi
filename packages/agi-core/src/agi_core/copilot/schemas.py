@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from agi_core.copilot.propose import OperationalEnvelopeResult
     from agi_core.langgraph_contract import ArkheGraphResult
 
 from agi_core.receipt_kernel import (
@@ -603,6 +604,7 @@ class ProposalOutcome:
     graph_state_digest_sha256: str | None = None
     graph_attachment_digests: tuple[str, ...] = ()
     graph_resumed_from_checkpoint: bool = False
+    operational_envelope: OperationalEnvelopeResult | None = None
 
     def __post_init__(self) -> None:
         # Invariante fail-closed: proposta rejeitada nunca chega ao atendente nem gera HumanDecision.
@@ -624,6 +626,17 @@ class ProposalOutcome:
                 "Violação de invariante fail-closed: estado RECONCILIATION_REQUIRED bloqueia "
                 "encaminhamento ao atendente e criação de HumanDecision até reconciliação"
             )
+        if self.operational_envelope is not None and not self.operational_envelope.within_envelope:
+            if (
+                self.receipt.approved
+                or self.receipt.decision_code != REASON_REJECTED_INDETERMINATE
+                or self.forwarded_to_attendant
+                or self.human_decision is not None
+            ):
+                raise ValueError(
+                    "Violação de invariante fail-closed: violação do envelope operacional "
+                    "exige fallback determinístico REJECTED_INDETERMINATE sem encaminhamento ao atendente"
+                )
 
 
 __all__ = [
