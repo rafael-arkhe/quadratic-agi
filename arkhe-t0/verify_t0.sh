@@ -29,6 +29,7 @@ set -euo pipefail
 #     - ARKHE_PREREG_ALLOWED_SIGNERS
 #     - ARKHE_COSIGN_BIN
 #     - ARKHE_STRICT_ENV
+#     - ARKHE_TOOLCHAIN_ENVELOPE
 #
 #   Schema JSON do relatório (--emit-env-report <path>):
 #     - schema_version           : "arkhe-t0-env-report-v1"
@@ -41,11 +42,14 @@ set -euo pipefail
 #     - unexpected_env_keys      : array ordenado (deve ser [] em execução válida)
 #     - canonical_env_sha256     : SHA-256 hex minúsculo (64 chars) do JSON
 #                                  canônico compacto de sanitized_env
+#     - toolchain_versions       : objeto ordenado com versões efetivas (jq, python3, git, sha256sum, cosign)
+#     - toolchain_envelope_sha256: SHA-256 hex minúsculo (64 chars) do manifesto de envelope
 #
-#   Códigos de saída fail-closed (T0HermeticEnvSpec):
+#   Códigos de saída fail-closed (T0HermeticEnvSpec / T0ToolchainEnvelope):
 #     14 = T0_HERMETIC_EXIT_ENV_VIOLATION    (violação de isolamento ou falha ao emitir relatório)
 #     20 = T0_HERMETIC_EXIT_ENV_CONTAMINATED (variável contaminante ou fora da allowlist com --strict-env)
 #     21 = T0_HERMETIC_EXIT_TMPDIR_UNISOLATED (TMPDIR compartilhado, inseguro ou falha ao isolar temporários)
+#     22 = T0_TOOLCHAIN_EXIT_DRIFT           (TOOLCHAIN_ENVELOPE_DRIFT: ferramenta ausente ou fora do envelope)
 # ==============================================================================
 readonly T0_HERMETIC_CONTRACT_NAME="T0HermeticEnvSpec"
 readonly T0_HERMETIC_SPEC_VERSION="arkhe-t0-hermetic-env-v1"
@@ -68,10 +72,15 @@ readonly -a T0_HERMETIC_ALLOWED_ENV_VARS=(
     "ARKHE_PREREG_ALLOWED_SIGNERS"
     "ARKHE_COSIGN_BIN"
     "ARKHE_STRICT_ENV"
+    "ARKHE_TOOLCHAIN_ENVELOPE"
 )
 readonly T0_HERMETIC_EXIT_ENV_VIOLATION=14
 readonly T0_HERMETIC_EXIT_ENV_CONTAMINATED=20
 readonly T0_HERMETIC_EXIT_TMPDIR_UNISOLATED=21
+readonly T0_TOOLCHAIN_CONTRACT_NAME="T0ToolchainEnvelope"
+readonly T0_TOOLCHAIN_ENVELOPE_SCHEMA="arkhe-t0-toolchain-envelope-v1"
+readonly T0_TOOLCHAIN_ERROR_CODE="TOOLCHAIN_ENVELOPE_DRIFT"
+readonly T0_TOOLCHAIN_EXIT_DRIFT=22
 
 t0_hermetic_env_contract() {
     local allowlist_csv
@@ -83,8 +92,22 @@ Schema: ${T0_HERMETIC_ENV_REPORT_SCHEMA}
 PATH canônico: ${T0_HERMETIC_CANONICAL_PATH}
 Ambiente canônico: LC_ALL=${T0_HERMETIC_CANONICAL_LC_ALL}, LANG=${T0_HERMETIC_CANONICAL_LANG}, TZ=${T0_HERMETIC_CANONICAL_TZ}, GIT_CONFIG_NOSYSTEM=${T0_HERMETIC_GIT_CONFIG_NOSYSTEM}, GIT_CONFIG_GLOBAL=${T0_HERMETIC_GIT_CONFIG_GLOBAL}
 Allowlist: ${allowlist_csv}
-Códigos fail-closed: ${T0_HERMETIC_EXIT_ENV_VIOLATION}=ENV_VIOLATION, ${T0_HERMETIC_EXIT_ENV_CONTAMINATED}=ENV_CONTAMINATED, ${T0_HERMETIC_EXIT_TMPDIR_UNISOLATED}=TMPDIR_UNISOLATED
+Códigos fail-closed: ${T0_HERMETIC_EXIT_ENV_VIOLATION}=ENV_VIOLATION, ${T0_HERMETIC_EXIT_ENV_CONTAMINATED}=ENV_CONTAMINATED, ${T0_HERMETIC_EXIT_TMPDIR_UNISOLATED}=TMPDIR_UNISOLATED, ${T0_TOOLCHAIN_EXIT_DRIFT}=${T0_TOOLCHAIN_ERROR_CODE}
 EOF
+}
+
+t0_print_toolchain_envelope() {
+    local envelope_path="${TOOLCHAIN_ENVELOPE_FILE:-}"
+    if [ -z "$envelope_path" ]; then
+        local script_dir
+        script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+        envelope_path="${script_dir}/toolchain-envelope.json"
+    fi
+    if [ ! -f "$envelope_path" ] || [ ! -s "$envelope_path" ]; then
+        echo "❌ [${T0_TOOLCHAIN_CONTRACT_NAME}] Manifesto de envelope ausente ou vazio (${T0_TOOLCHAIN_ERROR_CODE}): '${envelope_path}'." >&2
+        exit "$T0_TOOLCHAIN_EXIT_DRIFT"
+    fi
+    cat "$envelope_path"
 }
 
 t0_resolve_env_bin() {
@@ -329,12 +352,15 @@ PREREG_MANIFEST=""
 PREREG_EXPECTED_DIGEST=""
 PREREG_ALLOWED_SIGNERS_OVERRIDE=""
 COSIGN_BIN_OVERRIDE=""
+TOOLCHAIN_ENVELOPE_FILE=""
+T0_TOOLCHAIN_VERSIONS_JSON="{}"
+T0_TOOLCHAIN_ENVELOPE_SHA256=""
 declare -A REPO_MAP=()
 declare -a SUPERSEDED_BY_MANIFESTS=()
 
 usage() {
     cat <<'EOF'
-Uso: verify_t0.sh [--manifest <arquivo>] [--repo-map <nome>=<dir>]... [--superseded-by <manifesto>]... [--require-prereg] [--prereg <arquivo>] [--prereg-digest <sha256>] [--prereg-allowed-signers <arquivo>] [--emit-env-report <arquivo>] [--strict-env] [--hashes-only] [--print-prereg-contract] [--print-hermetic-env-contract|--print-hermetic-contract] [-h|--help]
+Uso: verify_t0.sh [--manifest <arquivo>] [--repo-map <nome>=<dir>]... [--superseded-by <manifesto>]... [--require-prereg] [--prereg <arquivo>] [--prereg-digest <sha256>] [--prereg-allowed-signers <arquivo>] [--emit-env-report <arquivo>] [--toolchain-envelope <arquivo>] [--strict-env] [--hashes-only] [--print-prereg-contract] [--print-hermetic-env-contract|--print-hermetic-contract] [--print-toolchain-envelope] [-h|--help]
 
 Verifica um manifesto selado Arkhe (padrão: T0.json; sobrescreva via --manifest ou MANIFEST_FILE):
   1. Valida o schema JSON do manifesto, artefatos não vazios, >= 1 entrada normative: true
@@ -358,13 +384,15 @@ Opções:
   --prereg <arquivo>                   Caminho para o manifesto pré-registrado (arkhe-t0-prereg-v1).
   --prereg-digest <sha256>             Digest SHA-256 canônico travado esperado para o pré-registro.
   --prereg-allowed-signers <arquivo>   Arquivo allowed_signers confiável para verificar a assinatura do pré-registro.
-  --emit-env-report <arquivo>          Emite relatório JSON canônico (arkhe-t0-env-report-v1) com digest SHA-256 do ambiente sanitizado.
+  --emit-env-report <arquivo>          Emite relatório JSON canônico (arkhe-t0-env-report-v1) com digest SHA-256 do ambiente sanitizado e versões da toolchain.
+  --toolchain-envelope <arquivo>       Caminho para o manifesto de envelope operacional (arkhe-t0-toolchain-envelope-v1).
   --strict-env                         Falha em modo fail-closed (20=ENV_CONTAMINATED, 21=TMPDIR_UNISOLATED)
                                        diante de variáveis de ambiente contaminantes ou TMPDIR não isolado.
   --hashes-only                        Verifica schema e hashes SHA-256 dos artefatos T0–T4 (pula Cosign/Git com aviso;
                                        NÃO pula T0PreregCheck quando pré-registro é exigido).
   --print-prereg-contract              Exibe o contrato T0PreregCheck e sai com código 0.
   --print-hermetic-env-contract        Exibe o contrato T0HermeticEnvSpec e sai com código 0 (alias: --print-hermetic-contract).
+  --print-toolchain-envelope           Exibe o manifesto declarativo T0ToolchainEnvelope (arkhe-t0-toolchain-envelope-v1) e sai com código 0.
   -h, --help                           Exibe esta mensagem de ajuda e sai.
 
 Variáveis de ambiente (allowlist estrita preservada na re-execução env -i):
@@ -378,6 +406,7 @@ Variáveis de ambiente (allowlist estrita preservada na re-execução env -i):
   ARKHE_PREREG_ALLOWED_SIGNERS         Arquivo allowed_signers confiável para T0PreregCheck.
   ARKHE_COSIGN_BIN                     Caminho explícito para o binário cosign (opcional).
   ARKHE_STRICT_ENV                     Define 1 para exigir T0HermeticEnvSpec em modo fail-closed.
+  ARKHE_TOOLCHAIN_ENVELOPE             Caminho explícito para o manifesto T0ToolchainEnvelope (opcional).
 EOF
 }
 
@@ -425,6 +454,7 @@ t0_load_sanitized_env() {
     PREREG_EXPECTED_DIGEST="${ARKHE_PREREG_DIGEST:-}"
     PREREG_ALLOWED_SIGNERS_OVERRIDE="${ARKHE_PREREG_ALLOWED_SIGNERS:-}"
     COSIGN_BIN_OVERRIDE="${ARKHE_COSIGN_BIN:-}"
+    TOOLCHAIN_ENVELOPE_FILE="${ARKHE_TOOLCHAIN_ENVELOPE:-}"
 
     case "${ARKHE_REQUIRE_PREREG:-0}" in
         1|true|TRUE)
@@ -621,12 +651,34 @@ while [ "$#" -gt 0 ]; do
             fi
             shift
             ;;
+        --toolchain-envelope)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo "❌ [${T0_TOOLCHAIN_CONTRACT_NAME}] --toolchain-envelope exige um caminho de arquivo não vazio (${T0_TOOLCHAIN_ERROR_CODE})." >&2
+                usage >&2
+                exit "$T0_TOOLCHAIN_EXIT_DRIFT"
+            fi
+            TOOLCHAIN_ENVELOPE_FILE="$2"
+            shift 2
+            ;;
+        --toolchain-envelope=*)
+            TOOLCHAIN_ENVELOPE_FILE="${1#*=}"
+            if [ -z "$TOOLCHAIN_ENVELOPE_FILE" ]; then
+                echo "❌ [${T0_TOOLCHAIN_CONTRACT_NAME}] --toolchain-envelope exige um caminho de arquivo não vazio (${T0_TOOLCHAIN_ERROR_CODE})." >&2
+                usage >&2
+                exit "$T0_TOOLCHAIN_EXIT_DRIFT"
+            fi
+            shift
+            ;;
         --print-prereg-contract)
             t0_prereg_check_contract
             exit 0
             ;;
         --print-hermetic-env-contract|--print-hermetic-contract)
             t0_hermetic_env_contract
+            exit 0
+            ;;
+        --print-toolchain-envelope)
+            t0_print_toolchain_envelope
             exit 0
             ;;
         --strict-env)
