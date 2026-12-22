@@ -1,4 +1,5 @@
 pub mod containment;
+pub mod desktop;
 pub mod desktop_mcp;
 pub mod evidence;
 pub mod policy;
@@ -9,9 +10,13 @@ pub use arkhe_jules_journal::{
 };
 pub use containment::{
     normalize_intent_text, pre_dispatch_evidence_digest, targets_safety_plane_override,
-    ContainmentGate, ContainmentGateInitError, ContainmentRejection, DispatchPermit, GateDecision,
-    IndependentSafetyPlane, JournalLookup, JournalStatus, JournalStore,
-    PRE_DISPATCH_EVIDENCE_DIGEST_DOMAIN,
+    ContainmentGate, ContainmentGateInitError, ContainmentRejection, DesktopExecutionReceipt,
+    DispatchPermit, GateDecision, IndependentSafetyPlane, JournalLookup, JournalStatus,
+    JournalStore, PRE_DISPATCH_EVIDENCE_DIGEST_DOMAIN,
+};
+pub use desktop::{
+    DesktopAction, DesktopActionOutcome, DesktopDriver, DesktopDriverError, DesktopWindowPolicy,
+    DryRunDesktopDriver, DESKTOP_ACTION_DOMAIN,
 };
 pub use desktop_mcp::{
     desktop_approval_evidence_hash, desktop_mcp_tool_schemas, desktop_sandbox_target_hash,

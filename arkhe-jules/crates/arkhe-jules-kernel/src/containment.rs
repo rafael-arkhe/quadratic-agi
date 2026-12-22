@@ -1,3 +1,4 @@
+use crate::desktop::{DesktopAction, DesktopActionOutcome, DesktopDriver, DesktopWindowPolicy};
 use crate::evidence::{
     approval_signing_payload, verification_signing_payload, Evidence, EvidenceStore,
     KeyVerificationError, SafetyClearance, SignerRole, TrustedKeyRegistry,
@@ -16,8 +17,9 @@ use arkhe_jules_journal::{
     ReviewPromotionProof, SessionPromotionProof, SqliteJournal, Status as JournalEntryStatus,
     DEFAULT_LEASE_TTL_SECS,
 };
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 pub const PRE_DISPATCH_EVIDENCE_DIGEST_DOMAIN: &str = "ARKHE/JULES/PRE_DISPATCH_EVIDENCE_DIGEST/v1";
@@ -689,6 +691,16 @@ impl DispatchPermit {
     }
 }
 
+/// Recibo selado emitido por `ContainmentGate::execute_desktop_action` vinculando o
+/// `DispatchPermit` persistido no journal ao digest canônico e resultado da `DesktopAction`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopExecutionReceipt {
+    pub permit: DispatchPermit,
+    pub action_digest: ContentHash,
+    pub outcome: DesktopActionOutcome,
+    pub executed_at: Timestamp,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateDecision {
     Permit(DispatchPermit),
@@ -811,6 +823,23 @@ pub enum ContainmentRejection {
     MissingPinnedWorkloadId,
     #[error("independent safety plane unavailable or rejected dispatch: {0}")]
     SafetyPlaneUnavailable(String),
+    #[error("política de janela de desktop não configurada — falha fechada")]
+    DesktopPolicyNotConfigured,
+    #[error("kill-switch de desktop acionado — toda ação bloqueada imediatamente")]
+    DesktopKillSwitchEngaged,
+    #[error("janela/aplicação de desktop '{app_id}' fora da allowlist")]
+    DesktopWindowNotAllowed { app_id: String },
+    #[error("ação mutável de desktop exige Evidence::Approval humana assinada")]
+    DesktopApprovalRequired,
+    #[error(
+        "limite de taxa de ações de desktop excedido: máximo {max_actions_per_minute}/min, observado {observed}"
+    )]
+    DesktopRateLimitExceeded {
+        max_actions_per_minute: u32,
+        observed: usize,
+    },
+    #[error("falha no driver de desktop: {0}")]
+    DesktopDriverError(String),
 }
 
 pub const CANONICAL_OVERRIDE_ACTIONS: &[&str] =
@@ -1133,6 +1162,14 @@ pub struct ContainmentGate {
     journal: Arc<dyn JournalStore>,
     keys: TrustedKeyRegistry,
     require_pinned_workload_id: bool,
+    desktop_policy: Option<DesktopWindowPolicy>,
+    desktop_kill_switch: AtomicBool,
+    desktop_action_timestamps: Mutex<VecDeque<Timestamp>>,
+}
+
+struct VerifiedPhase {
+    evidence_refs: Vec<ContentHash>,
+    verified_approval_signers: usize,
 }
 
 impl ContainmentGate {
@@ -1163,7 +1200,32 @@ impl ContainmentGate {
             journal,
             keys,
             require_pinned_workload_id: false,
+            desktop_policy: None,
+            desktop_kill_switch: AtomicBool::new(false),
+            desktop_action_timestamps: Mutex::new(VecDeque::new()),
         })
+    }
+
+    /// Configura a política fail-closed de janela, aprovação humana e rate-limit para `DesktopAction`.
+    #[must_use]
+    pub fn with_desktop_policy(mut self, policy: DesktopWindowPolicy) -> Self {
+        self.desktop_policy = Some(policy);
+        self
+    }
+
+    /// Retorna a política de desktop configurada, se houver.
+    pub fn desktop_policy(&self) -> Option<&DesktopWindowPolicy> {
+        self.desktop_policy.as_ref()
+    }
+
+    /// Aciona imediatamente o kill-switch de automação de desktop em modo fail-closed irrevogável.
+    pub fn trigger_desktop_kill_switch(&self) {
+        self.desktop_kill_switch.store(true, Ordering::SeqCst);
+    }
+
+    /// Indica se o kill-switch de automação de desktop está acionado.
+    pub fn is_desktop_kill_switch_engaged(&self) -> bool {
+        self.desktop_kill_switch.load(Ordering::SeqCst)
     }
 
     /// Exige fail-closed que `TrustedKeyRegistry::pinned_workload_id()` esteja configurado
@@ -1405,6 +1467,188 @@ impl ContainmentGate {
         };
 
         self.authorize_dispatch_with_clearance(intent, &clearance)
+    }
+
+    /// Autoriza e despacha uma `DesktopAction` através do pipeline único fail-closed do
+    /// `ContainmentGate` e do `Journal`, usando o relógio atual (`Timestamp::now()`).
+    pub fn execute_desktop_action(
+        &self,
+        intent: &WorkIntent,
+        action: &DesktopAction,
+        driver: &dyn DesktopDriver,
+    ) -> Result<DesktopExecutionReceipt, ContainmentRejection> {
+        self.execute_desktop_action_at(intent, action, driver, Timestamp::now())
+    }
+
+    /// Autoriza e despacha uma `DesktopAction` no instante determinístico `now`.
+    ///
+    /// Invariantes fail-closed aplicadas antes de qualquer invocação ao `DesktopDriver`:
+    /// 1. Kill-switch imediato (`DesktopKillSwitchEngaged`).
+    /// 2. Política de janela configurada e correspondência exata em `allowed_app_ids`.
+    /// 3. Para ações mutáveis (`Click`, `TypeText`, `Hotkey`), `require_human_approval == true`,
+    ///    `min_signers >= 1` e verificação criptográfica de `Evidence::Approval` via pipeline único.
+    /// 4. Proteção contra override do plano de segurança, `SafetyClearance` válida e estado no `Journal`.
+    /// 5. Rate-limit em janela deslizante de 60 segundos (`max_actions_per_minute`).
+    /// 6. Aquisição atômica de lease no `Journal` antes do despacho ao `DesktopDriver`.
+    pub fn execute_desktop_action_at(
+        &self,
+        intent: &WorkIntent,
+        action: &DesktopAction,
+        driver: &dyn DesktopDriver,
+        now: Timestamp,
+    ) -> Result<DesktopExecutionReceipt, ContainmentRejection> {
+        if self.desktop_kill_switch.load(Ordering::SeqCst) {
+            return Err(ContainmentRejection::DesktopKillSwitchEngaged);
+        }
+
+        let desktop_policy = self
+            .desktop_policy
+            .as_ref()
+            .ok_or(ContainmentRejection::DesktopPolicyNotConfigured)?;
+
+        if !desktop_policy.is_app_allowed(action.app_id()) {
+            return Err(ContainmentRejection::DesktopWindowNotAllowed {
+                app_id: action.app_id().to_string(),
+            });
+        }
+
+        if action.is_mutating() {
+            if !desktop_policy.require_human_approval {
+                return Err(ContainmentRejection::DesktopApprovalRequired);
+            }
+            if desktop_policy.min_signers == 0 {
+                return Err(ContainmentRejection::Policy(
+                    "min_signers must be at least 1".into(),
+                ));
+            }
+        }
+
+        if targets_safety_plane_override(intent) {
+            return Err(ContainmentRejection::RejectedAuthorityViolation);
+        }
+
+        let clearance_key = crate::evidence::safety_clearance_evidence_hash(
+            &intent.operation_id(),
+            &intent.parameters_digest(),
+            &self.policy_digest,
+        );
+        let clearance = match self.evidence.get(&clearance_key) {
+            Some(Evidence::SafetyClearance(c)) => c,
+            Some(_) => return Err(ContainmentRejection::UnsupportedEvidenceKind),
+            None => return Err(ContainmentRejection::MissingSafetyClearance),
+        };
+
+        self.verify_safety_clearance(intent, &clearance, GatePhase::PreDispatch, now)?;
+        self.verify_journal(intent, GatePhase::PreDispatch)?;
+
+        let verified = self.verify_phase_internal(intent, GatePhase::PreDispatch, None, None)?;
+        if action.is_mutating() {
+            let required_signers = desktop_policy.min_signers.max(1);
+            if verified.verified_approval_signers == 0 {
+                return Err(ContainmentRejection::DesktopApprovalRequired);
+            }
+            if verified.verified_approval_signers < required_signers {
+                return Err(ContainmentRejection::InsufficientApprovals {
+                    required: required_signers,
+                    found: verified.verified_approval_signers,
+                });
+            }
+        }
+
+        let action_digest = action
+            .canonical_digest()
+            .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
+
+        // Reserva atômica no rate-limiter em janela deslizante de 60s antes de adquirir lease.
+        self.reserve_desktop_rate_limit(desktop_policy.max_actions_per_minute, now)?;
+
+        let evidence_digest = pre_dispatch_evidence_digest(&verified.evidence_refs);
+        let safety_clearance_hash = clearance
+            .content_hash()
+            .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
+
+        let op_id = intent.operation_id();
+        let params_digest = intent.parameters_digest();
+        let lease_token = LeaseToken::generate();
+        let lease_expires_at = Timestamp::from_secs(now.0.saturating_add(DEFAULT_LEASE_TTL_SECS));
+
+        self.journal.acquire_dispatch_lease(
+            &op_id,
+            &params_digest,
+            &lease_token,
+            &self.policy_digest,
+            &safety_clearance_hash,
+            &evidence_digest,
+            lease_expires_at,
+        )?;
+
+        let session_promotion_proof = mint_session_promotion_proof(
+            op_id,
+            lease_token.clone(),
+            self.policy_digest,
+            safety_clearance_hash,
+        );
+        let abort_commit_proof = mint_abort_commit_proof(
+            op_id,
+            lease_token.clone(),
+            self.policy_digest,
+            safety_clearance_hash,
+        );
+
+        let permit = DispatchPermit {
+            operation_id: op_id,
+            parameters_digest: params_digest,
+            policy_digest: self.policy_digest,
+            lease_token,
+            safety_clearance_hash,
+            fencing_epoch: 0,
+            pre_dispatch_evidence_refs: verified.evidence_refs,
+            session_promotion_proof: Some(Box::new(session_promotion_proof)),
+            reconciliation_commit_proof: None,
+            abort_commit_proof: Box::new(abort_commit_proof),
+        };
+
+        let outcome = driver
+            .execute(action)
+            .map_err(|err| ContainmentRejection::DesktopDriverError(err.to_string()))?;
+
+        Ok(DesktopExecutionReceipt {
+            permit,
+            action_digest,
+            outcome,
+            executed_at: now,
+        })
+    }
+
+    fn reserve_desktop_rate_limit(
+        &self,
+        max_actions_per_minute: u32,
+        now: Timestamp,
+    ) -> Result<(), ContainmentRejection> {
+        if max_actions_per_minute == 0 {
+            return Err(ContainmentRejection::DesktopRateLimitExceeded {
+                max_actions_per_minute: 0,
+                observed: 0,
+            });
+        }
+        let mut timestamps = self.desktop_action_timestamps.lock().map_err(|_| {
+            ContainmentRejection::Policy("desktop rate limiter lock poisoned".into())
+        })?;
+        while let Some(&front) = timestamps.front() {
+            if now.0.saturating_sub(front.0) >= 60 {
+                timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        if timestamps.len() >= max_actions_per_minute as usize {
+            return Err(ContainmentRejection::DesktopRateLimitExceeded {
+                max_actions_per_minute,
+                observed: timestamps.len(),
+            });
+        }
+        timestamps.push_back(now);
+        Ok(())
     }
 
     /// Reconciler recovery boundary with independent safety plane precedence.
@@ -1690,6 +1934,7 @@ impl ContainmentGate {
         record: Option<&WorkerExecutionRecord>,
     ) -> Result<Vec<ContentHash>, ContainmentRejection> {
         self.verify_phase_internal(intent, phase, record, None)
+            .map(|verified| verified.evidence_refs)
     }
 
     fn verify_phase_internal(
@@ -1698,7 +1943,7 @@ impl ContainmentGate {
         phase: GatePhase,
         record: Option<&WorkerExecutionRecord>,
         promotion_approval_hash: Option<ContentHash>,
-    ) -> Result<Vec<ContentHash>, ContainmentRejection> {
+    ) -> Result<VerifiedPhase, ContainmentRejection> {
         let evaluator_digest = self.policy.policy_digest();
         if evaluator_digest != self.policy_digest {
             return Err(ContainmentRejection::PolicyDigestMismatch {
@@ -1718,6 +1963,7 @@ impl ContainmentGate {
 
         let mut saw_worker_execution = false;
         let mut saw_approval = false;
+        let mut verified_approval_signers = 0usize;
         let mut evidence_refs = Vec::with_capacity(required.len());
 
         for req in required {
@@ -1951,6 +2197,8 @@ impl ContainmentGate {
                     }
 
                     saw_approval = true;
+                    verified_approval_signers =
+                        verified_approval_signers.max(verified_signers.len());
                     evidence_refs.push(req_hash);
                 }
             }
@@ -1962,7 +2210,10 @@ impl ContainmentGate {
             ));
         }
 
-        Ok(evidence_refs)
+        Ok(VerifiedPhase {
+            evidence_refs,
+            verified_approval_signers,
+        })
     }
 }
 
