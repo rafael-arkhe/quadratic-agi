@@ -167,9 +167,9 @@ def test_pyproject_and_ci_workflow_enforce_anti_skip_contract() -> None:
         "ci-python.yml deve executar tests/test_no_silent_skips_guard.py."
     )
     assert 'ARKHE_FAIL_ON_SKIP: "1"' in workflow_text, (
-        "ci-python.yml deve ativar ARKHE_FAIL_ON_SKIP: \"1\" nos gates obrigatórios."
+        'ci-python.yml deve ativar ARKHE_FAIL_ON_SKIP: "1" nos gates obrigatórios.'
     )
-    assert 'not anvil_integration and not requires_arkhe_runtime' in workflow_text, (
+    assert "not anvil_integration and not requires_arkhe_runtime" in workflow_text, (
         "Job agi-n1-copilot-verifier deve selecionar explicitamente "
         "'not anvil_integration and not requires_arkhe_runtime'."
     )
