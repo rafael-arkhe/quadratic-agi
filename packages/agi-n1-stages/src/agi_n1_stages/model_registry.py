@@ -54,11 +54,6 @@ PRETRAINING_ONLY_METRIC_KEYS: frozenset[str] = frozenset(
 
 APPROVED_F6_ASSURANCE_VERDICT = "VERIFIED_IN_PROTOCOL_SCOPE"
 
-REGULATORY_DECISION_APPROVED = "APPROVED"
-REGULATORY_DECISION_SAFETY_VETO = "SAFETY_VETO"
-REGULATORY_DECISION_STALE_RULE_VERSION = "REJECTED_STALE_RULE_VERSION"
-REGULATORY_DECISION_INDETERMINATE = "REJECTED_INDETERMINATE"
-
 AIBOM_SCHEMA_VERSION = "arkhe.aibom.v1"
 AIBOM_BOM_FORMAT = "CycloneDX"
 AIBOM_SPEC_VERSION = "1.5"
@@ -70,6 +65,11 @@ RING0_FS_ESCALATION_CHAIN: tuple[str, ...] = ("FS", "R6", "H5", "L5", "V1")
 GOV2_TARGETS: tuple[str, str] = ("TW4", "TW5")
 RING6_CANONICAL_ESCALATION_PATH = "L4 -> RING 6 (R1-R9)"
 RING6_REQUIRED_STAGES: tuple[str, ...] = ("R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9")
+
+REGULATORY_DECISION_APPROVED = "APPROVED"
+REGULATORY_DECISION_SAFETY_VETO = "SAFETY_VETO"
+REGULATORY_DECISION_STALE_RULE_VERSION = "REJECTED_STALE_RULE_VERSION"
+REGULATORY_DECISION_INDETERMINATE = "REJECTED_INDETERMINATE"
 
 
 class RegulatoryRuleShiftRejectedError(ValueError):
@@ -345,77 +345,71 @@ class RefutationClearanceRejectedError(PretrainingPromotionRejectedError):
 
 
 class AibomVerificationError(PretrainingPromotionRejectedError):
-    """Rejeição fail-closed de promoção sem `AibomDocument` (`A1/GOV3/GOV4`) verificado offline (`H5 -> V2`)."""
+    """Rejeição fail-closed na verificação offline de `AibomDocument` (`A1/GOV3/GOV4`, `H5 -> V2`)."""
 
     def __init__(
         self,
         message: str,
         *,
-        reason: str = "aibom_verification_failed",
+        reason: str = "invalid_aibom_document",
         reasons: tuple[str, ...] = (),
     ) -> None:
         super().__init__(message, reason=reason, reasons=reasons)
 
 
-def _require_aibom_non_empty_exact_identifier(value: Any, field_name: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise AibomVerificationError(
-            f"Campo obrigatório '{field_name}' ausente ou vazio no AIBOM.",
-            reason=f"invalid_{field_name}",
-        )
-    cleaned = value.strip()
-    if is_mutable_alias(cleaned.lower()):
-        raise AibomVerificationError(
-            f"Alias mutável proibido em '{field_name}' do AIBOM: {cleaned!r}.",
-            reason=f"mutable_alias_forbidden_{field_name}",
-        )
-    return cleaned
+def _sha256_canonical(payload: Mapping[str, Any]) -> str:
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
 
 
-def _require_aibom_non_zero_hex(value: Any, field_name: str, *, length: int = 64) -> str:
+def _require_non_zero_hex(value: Any, field_name: str, *, length: int) -> str:
     if not isinstance(value, str):
         raise AibomVerificationError(
-            f"Campo '{field_name}' do AIBOM deve ser string hexadecimal de {length} caracteres.",
+            f"Campo '{field_name}' deve ser string hexadecimal de {length} caracteres.",
             reason=f"invalid_{field_name}",
         )
     cleaned = value.strip().lower()
-    if cleaned.startswith("0x") and length == 64:
+    if cleaned.startswith("0x"):
         cleaned = cleaned[2:]
-    if len(cleaned) != length:
+    if len(cleaned) != length or cleaned == "0" * length:
         raise AibomVerificationError(
-            f"Campo '{field_name}' do AIBOM deve ter exatamente {length} dígitos hexadecimais; "
-            f"recebido {len(cleaned)}.",
+            f"Campo '{field_name}' deve ser hexadecimal não nulo de {length} caracteres; recebido {value!r}.",
             reason=f"invalid_{field_name}",
         )
     try:
         bytes.fromhex(cleaned)
     except ValueError as exc:
         raise AibomVerificationError(
-            f"Campo '{field_name}' do AIBOM contém hexadecimal inválido.",
+            f"Campo '{field_name}' contém caracteres não hexadecimais: {value!r}.",
             reason=f"invalid_{field_name}",
         ) from exc
-    if cleaned == "0" * length:
-        raise AibomVerificationError(
-            f"Campo '{field_name}' do AIBOM não pode ser o digest nulo (all-zeros).",
-            reason=f"zero_{field_name}",
-        )
     return cleaned
 
 
-def _require_aibom_strict_pos_int(value: Any, field_name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+def _require_strict_pos_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise AibomVerificationError(
-            f"Campo inteiro '{field_name}' do AIBOM deve ser estritamente positivo: {value!r}.",
+            f"Campo '{field_name}' exige inteiro estritamente positivo (>= 1); recebido {value!r}.",
             reason=f"invalid_{field_name}",
         )
-    return int(value)
+    return value
 
 
-def _canonical_aibom_sha256(payload: Mapping[str, Any]) -> str:
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(encoded).hexdigest()
+def _require_non_empty_exact_identifier(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise AibomVerificationError(
+            f"Campo '{field_name}' deve ser string não vazia.",
+            reason=f"invalid_{field_name}",
+        )
+    cleaned = value.strip()
+    if is_mutable_alias(cleaned.lower()):
+        raise AibomVerificationError(
+            f"Alias mutável proibido em '{field_name}': {value!r}.",
+            reason="mutable_alias_forbidden",
+        )
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -433,15 +427,11 @@ class AiArtifactPin:
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Valida em modo fail-closed e serializa o pin de artefato de IA."""
-        model_id = _require_aibom_non_empty_exact_identifier(self.model_id, "model_id")
-        hf_commit_sha = _require_aibom_non_zero_hex(self.hf_commit_sha, "hf_commit_sha", length=40)
-        weights_sha256 = _require_aibom_non_zero_hex(
-            self.weights_sha256, "weights_sha256", length=64
-        )
-        policy_epoch = _require_aibom_strict_pos_int(self.policy_epoch, "policy_epoch")
-        safety_plane_epoch = _require_aibom_strict_pos_int(
-            self.safety_plane_epoch, "safety_plane_epoch"
-        )
+        model_id = _require_non_empty_exact_identifier(self.model_id, "model_id")
+        hf_commit_sha = _require_non_zero_hex(self.hf_commit_sha, "hf_commit_sha", length=40)
+        weights_sha256 = _require_non_zero_hex(self.weights_sha256, "weights_sha256", length=64)
+        policy_epoch = _require_strict_pos_int(self.policy_epoch, "policy_epoch")
+        safety_plane_epoch = _require_strict_pos_int(self.safety_plane_epoch, "safety_plane_epoch")
         if not isinstance(self.signature_ref, str) or not self.signature_ref.strip():
             raise AibomVerificationError(
                 "Campo obrigatório 'signature_ref' ausente ou vazio para verificação offline H5 -> V2.",
@@ -514,7 +504,7 @@ class AiArtifactPin:
 
 @dataclass(frozen=True)
 class AibomDocument:
-    """Contrato imutável de documento AIBOM (`A1/GOV3/GOV4`) verificável offline por `H5 -> V2`."""
+    """Documento AIBOM (`A1/GOV3`, CycloneDX AI / SPDX) validável offline por `H5 -> V2`."""
 
     artifacts: tuple[AiArtifactPin, ...]
     v0_formal_anchor_digest: str
@@ -553,7 +543,7 @@ class AibomDocument:
                 )
             canonical_artifacts.append(pin.to_canonical_dict())
 
-        v0_anchor = _require_aibom_non_zero_hex(
+        v0_anchor = _require_non_zero_hex(
             self.v0_formal_anchor_digest, "v0_formal_anchor_digest", length=64
         )
         if not isinstance(self.signature_ref, str) or not self.signature_ref.strip():
@@ -620,19 +610,20 @@ class AibomDocument:
 
     def compute_aibom_digest(self) -> str:
         """Calcula o digest SHA-256 canônico determinístico do `AibomDocument`."""
-        return _canonical_aibom_sha256(self.to_canonical_dict())
+        return _sha256_canonical(self.to_canonical_dict())
 
     def verify_offline(
         self,
         *,
-        expected_model_id: str | tuple[str, ...] | None = None,
+        expected_model_id: str | None = None,
+        expected_model_ids: tuple[str, ...] | frozenset[str] | None = None,
         expected_weights_sha256: str | None = None,
         require_consumed_fs_state: bool = True,
     ) -> str:
-        """Verifica o AIBOM offline (`H5 -> V2`) sem rede e retorna o digest canônico."""
+        """Verifica o AIBOM offline (`H5 -> V2`) sem dependência de rede e retorna o digest."""
         computed_digest = self.compute_aibom_digest()
         if self.aibom_digest is not None:
-            declared = _require_aibom_non_zero_hex(self.aibom_digest, "aibom_digest", length=64)
+            declared = _require_non_zero_hex(self.aibom_digest, "aibom_digest", length=64)
             if declared != computed_digest:
                 raise AibomVerificationError(
                     f"aibom_digest declarado ({declared}) diverge do calculado ({computed_digest}).",
@@ -643,32 +634,31 @@ class AibomDocument:
                 "GOV4 exige estado FS 'consumed' no handoff H5 <-> FS antes da promoção.",
                 reason="ring0_fs_not_consumed",
             )
-        if expected_model_id is not None or expected_weights_sha256 is not None:
+        allowed_model_ids: frozenset[str] | None = None
+        if expected_model_ids is not None:
+            allowed_model_ids = frozenset(m.strip() for m in expected_model_ids if m and m.strip())
+        elif expected_model_id is not None:
+            allowed_model_ids = frozenset({expected_model_id.strip()})
+
+        if allowed_model_ids is not None or expected_weights_sha256 is not None:
             norm_weights = (
-                _require_aibom_non_zero_hex(
-                    expected_weights_sha256, "expected_weights_sha256", length=64
-                )
+                _require_non_zero_hex(expected_weights_sha256, "expected_weights_sha256", length=64)
                 if expected_weights_sha256 is not None
                 else None
             )
-            allowed_model_ids: set[str] | None = None
-            if expected_model_id is not None:
-                if isinstance(expected_model_id, str):
-                    allowed_model_ids = {expected_model_id.strip()}
-                else:
-                    allowed_model_ids = {m.strip() for m in expected_model_id if m.strip()}
             matched = False
             for pin in self.artifacts:
                 model_ok = allowed_model_ids is None or pin.model_id.strip() in allowed_model_ids
-                weights_ok = (
-                    norm_weights is None or pin.weights_sha256.strip().lower() == norm_weights
-                )
+                pin_weights = pin.weights_sha256.strip().lower()
+                if pin_weights.startswith("0x"):
+                    pin_weights = pin_weights[2:]
+                weights_ok = norm_weights is None or pin_weights == norm_weights
                 if model_ok and weights_ok:
                     matched = True
                     break
             if not matched:
                 raise AibomVerificationError(
-                    f"AIBOM não contém pin correspondente para model_id={expected_model_id!r} "
+                    f"AIBOM não contém pin correspondente para model_id={expected_model_id or sorted(allowed_model_ids or ())} "
                     f"e weights_sha256={norm_weights!r}.",
                     reason="aibom_artifact_pin_mismatch",
                 )
@@ -676,7 +666,7 @@ class AibomDocument:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AibomDocument:
-        """Desserializa e valida um `AibomDocument` a partir de mapeamento JSON."""
+        """Desserializa um `AibomDocument` emitido por `scripts/generate-sbom.sh` ou registro."""
         if not isinstance(data, Mapping):
             raise AibomVerificationError(
                 "Documento AIBOM deve ser um objeto JSON.",
@@ -696,20 +686,16 @@ class AibomDocument:
             artifacts=pins,
             v0_formal_anchor_digest=data.get("v0_formal_anchor_digest", ""),
             signature_ref=data.get("signature_ref", ""),
-            ring0_fs_state=data.get("ring0_fs_state", "consumed"),
-            ring0_mtace_targets=tuple(data.get("ring0_mtace_targets", RING0_MTACE_TARGETS)),
-            ring0_fs_escalation_chain=tuple(
-                data.get("ring0_fs_escalation_chain", RING0_FS_ESCALATION_CHAIN)
-            ),
-            gov2_targets=tuple(data.get("gov2_targets", GOV2_TARGETS)),
-            canonical_escalation_path=data.get(
-                "canonical_escalation_path", RING6_CANONICAL_ESCALATION_PATH
-            ),
-            ring6_stages=tuple(data.get("ring6_stages", RING6_REQUIRED_STAGES)),
-            offline_verifier_path=data.get("offline_verifier_path", AIBOM_OFFLINE_VERIFIER_PATH),
+            ring0_fs_state=data.get("ring0_fs_state", ""),
+            ring0_mtace_targets=tuple(data.get("ring0_mtace_targets", ())),
+            ring0_fs_escalation_chain=tuple(data.get("ring0_fs_escalation_chain", ())),
+            gov2_targets=tuple(data.get("gov2_targets", ())),
+            canonical_escalation_path=data.get("canonical_escalation_path", ""),
+            ring6_stages=tuple(data.get("ring6_stages", ())),
+            offline_verifier_path=data.get("offline_verifier_path", ""),
             bom_format=data.get("bom_format", AIBOM_BOM_FORMAT),
             spec_version=data.get("spec_version", AIBOM_SPEC_VERSION),
-            schema_version=data.get("schema_version", AIBOM_SCHEMA_VERSION),
+            schema_version=data.get("schema_version", ""),
             aibom_digest=data.get("aibom_digest"),
         )
         doc.to_canonical_dict()
@@ -719,31 +705,33 @@ class AibomDocument:
 def verify_aibom_document(
     aibom_document: AibomDocument | Mapping[str, Any] | None,
     *,
-    expected_model_id: str | tuple[str, ...] | None = None,
+    expected_model_id: str | None = None,
+    expected_model_ids: tuple[str, ...] | frozenset[str] | None = None,
     expected_weights_sha256: str | None = None,
     require_consumed_fs_state: bool = True,
 ) -> tuple[AibomDocument, str]:
-    """Verifica em modo fail-closed o `AibomDocument` offline (`H5 -> V2`) para `A1/GOV3/GOV4`."""
+    """Valida em modo fail-closed o `AibomDocument` offline (`A1/GOV3/GOV4`, `H5 -> V2`)."""
     if aibom_document is None:
         raise AibomVerificationError(
-            "Promoção bloqueada em modo fail-closed: promote exige AibomDocument (A1/GOV3) verificado offline em H5 -> V2.",
+            "INV-ARKHE-09: promote exige AibomDocument (A1/GOV3) verificado offline em H5 -> V2.",
             reason="missing_aibom_document",
         )
     if isinstance(aibom_document, Mapping):
-        doc = AibomDocument.from_dict(aibom_document)
+        coerced = AibomDocument.from_dict(aibom_document)
     elif isinstance(aibom_document, AibomDocument):
-        doc = aibom_document
+        coerced = aibom_document
     else:
         raise AibomVerificationError(
-            "aibom_document deve ser instância válida de AibomDocument ou Mapping.",
+            "INV-ARKHE-09: aibom_document deve ser instância válida de AibomDocument ou Mapping.",
             reason="invalid_aibom_document",
         )
-    digest = doc.verify_offline(
+    digest = coerced.verify_offline(
         expected_model_id=expected_model_id,
+        expected_model_ids=expected_model_ids,
         expected_weights_sha256=expected_weights_sha256,
         require_consumed_fs_state=require_consumed_fs_state,
     )
-    return doc, digest
+    return coerced, digest
 
 
 @dataclass(frozen=True)
@@ -1239,15 +1227,13 @@ class ModelVersionRegistryClient:
         )
         verified_clearance = verify_refutation_clearance(refutation_clearance)
 
-        # Portão A1/GOV3/GOV4 (Ring 0–6 v7, paridade arkhe-chain#1607): exige AIBOM válido,
-        # revisão imutável 40-hex, dual-epoch (policy_epoch + safety_plane_epoch) e verificação offline H5 -> V2.
         verified_aibom_digest: str | None = None
         if require_aibom or aibom_document is not None:
             _, verified_aibom_digest = verify_aibom_document(
                 aibom_document,
-                expected_model_id=(
-                    f"{model_name}@{model_version}",
+                expected_model_ids=(
                     model_name,
+                    f"{model_name}@{model_version}",
                     existing.model_id,
                 ),
                 expected_weights_sha256=expected_weights,

@@ -156,16 +156,16 @@ def _build_stage2_environment(
         aibom_document=AibomDocument(
             artifacts=(
                 AiArtifactPin(
-                    model_id="arkhe-agi-n1@2.0.0",
-                    hf_commit_sha="fc0ef23de33480a2b0a4e9606562f4ddb438aaf4",
+                    model_id="arkhe-agi-n1",
+                    hf_commit_sha="ab" * 20,
                     weights_sha256=weights_sha256,
                     policy_epoch=1,
                     safety_plane_epoch=1,
-                    signature_ref="sig://h5-v2/arkhe-agi-n1-2.0.0.sig",
+                    signature_ref="sig://h5-v2/arkhe-agi-n1-2.0.0",
                 ),
             ),
-            v0_formal_anchor_digest="ee" * 32,
-            signature_ref="sig://h5-v2/arkhe-agi-n1-2.0.0.aibom.sig",
+            v0_formal_anchor_digest="77" * 32,
+            signature_ref="sig://h5-v2/aibom-arkhe-agi-n1-2.0.0",
         ),
     )
 
