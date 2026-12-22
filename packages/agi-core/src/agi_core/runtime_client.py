@@ -244,6 +244,57 @@ class RuntimeEvidenceEnvelope:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class GroundedRegionRecord:
+    """Região visual extraída pelo serving gateway ancorada ao `image_sha256`."""
+
+    region_id: str
+    label: str
+    text: str
+    bbox: tuple[float, float, float, float]
+    confidence: float
+    image_sha256: str
+
+
+@dataclass(frozen=True)
+class GroundedDocumentResult:
+    """Resultado estruturado de `POST /v1/serving/vision/extract` assinado com `image_sha256`."""
+
+    tenant_id: str
+    model: str
+    backend: str
+    mime_type: str
+    image_sha256: str
+    width: int
+    height: int
+    payload_bytes: int
+    extracted_text: str
+    regions: tuple[GroundedRegionRecord, ...]
+    record_digest: str
+    signature: str
+    signature_alg: str
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@runtime_checkable
+class VisionServingPort(Protocol):
+    """Porta fina fail-closed para extração visual/OCR via `POST /v1/serving/vision/extract`."""
+
+    def extract_vision_document(
+        self,
+        *,
+        tenant_id: str,
+        model: str,
+        mime_type: str,
+        image_bytes: bytes,
+        backend: str = "vllm",
+        prompt: str | None = None,
+        timeout_secs: float | None = None,
+    ) -> GroundedDocumentResult:
+        """Envia imagem ao serving gateway e valida fail-closed o `image_sha256` e regiões ancoradas."""
+        ...
+
+
 @runtime_checkable
 class RuntimeEvidencePort(Protocol):
     """Porta fail-closed para leitura de evidências e memória episódica no `arkhe-runtime`."""
@@ -687,6 +738,8 @@ __all__ = [
     "CognitionHandoffRequest",
     "CognitionHandoffResponse",
     "DEFAULT_DELEGATED_TOKEN_TTL_SECS",
+    "GroundedDocumentResult",
+    "GroundedRegionRecord",
     "HttpRuntimeClient",
     "MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS",
     "MAX_DELEGATED_TOKEN_IAT_SKEW_SECS",
@@ -700,6 +753,7 @@ __all__ = [
     "RuntimeEvidencePort",
     "RuntimeHandoffPort",
     "RuntimeHandoffRejectedError",
+    "VisionServingPort",
     "sign_delegated_runtime_token",
     "verify_delegated_runtime_token",
 ]
