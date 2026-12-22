@@ -29,7 +29,9 @@ OPERATOR_MESSAGES_PTBR: Mapping[str, str] = MappingProxyType(
         # Saída geral e uso da CLI
         "cli.ok.default": "OK ({command})",
         "cli.error.line": "ERRO [{error_code}]: {error_message}",
-        "cli.usage.missing_subcommand": "Subcomando obrigatório: utilize relay, status ou verify.",
+        "cli.usage.missing_subcommand": (
+            "Subcomando obrigatório: utilize relay, status, verify ou heartbeat."
+        ),
         "cli.usage.unrecognized_args": "Argumentos não reconhecidos: {args}.",
         "cli.usage.invalid_int": "Argumento {arg}: valor inteiro inválido ({value}).",
         "cli.usage.invalid_float": "Argumento {arg}: valor numérico inválido ({value}).",
@@ -74,6 +76,51 @@ OPERATOR_MESSAGES_PTBR: Mapping[str, str] = MappingProxyType(
         "cli.help.verify": "Valida o manifesto JSON da declaração de confiança Axelar GMP.",
         "cli.help.manifest": (
             "Caminho do manifesto JSON da declaração de confiança Axelar (50 validadores, QV, 2/3)."
+        ),
+        "cli.help.heartbeat": (
+            "Consulta o supervisor x/clock v2 na Juno e submete batimentos monotônicos para "
+            "SafetyPlane.recordHeartbeat em modo fail-closed."
+        ),
+        "cli.help.heartbeat_xclock_contract": (
+            "Endereço do contrato CosmWasm xclock-heartbeat-supervisor na Juno "
+            "(env: ARKHE_XCLOCK_CONTRACT)."
+        ),
+        "cli.help.heartbeat_safety_plane": (
+            "Endereço EVM do contrato SafetyPlane destino de recordHeartbeat "
+            "(env: ARKHE_SAFETY_PLANE_ADDRESS)."
+        ),
+        "cli.help.heartbeat_fallback_node": (
+            "Endpoint LCD REST secundário da Juno para failover (pode ser repetido)."
+        ),
+        "cli.help.heartbeat_safety_plane_abi": (
+            "Caminho opcional da ABI canônica SafetyPlane.json "
+            "(env: ARKHE_SAFETY_PLANE_ABI_PATH)."
+        ),
+        "cli.help.heartbeat_once": (
+            "Executa exatamente um ciclo de avaliação e submissão e encerra imediatamente."
+        ),
+        "cli.help.heartbeat_interval_seconds": (
+            "Intervalo em segundos entre ciclos no modo contínuo (padrão: {default})."
+        ),
+        "cli.help.heartbeat_last_relayed_height": (
+            "Última altura Juno já submetida ao SafetyPlane para verificação monotônica (padrão: 0)."
+        ),
+        "cli.help.heartbeat_last_relayed_timestamp": (
+            "Último timestamp Juno já submetido ao SafetyPlane para verificação monotônica (padrão: 0)."
+        ),
+        # Subcomando `heartbeat`
+        "cli.heartbeat.missing_args": "Argumentos obrigatórios ausentes para heartbeat: {flags}.",
+        "cli.heartbeat.missing_sink": (
+            "Sink EVM de submissão para SafetyPlane.recordHeartbeat não configurado."
+        ),
+        "cli.heartbeat.invalid_config_log": "Configuração inválida para heartbeat: %s",
+        "cli.heartbeat.querying_log": (
+            "Avaliando vivacidade x/clock v2 (%s) para SafetyPlane (%s) via %s."
+        ),
+        "cli.heartbeat.rejected_log": "Heartbeat rejeitado em modo fail-closed (%s): %s",
+        "cli.heartbeat.ok": (
+            "OK: heartbeat x/clock submetido ao SafetyPlane "
+            "(height={juno_height}, timestamp={juno_timestamp}, tx={tx_hash})."
         ),
         # Subcomando `verify`
         "cli.verify.missing_manifest": "--manifest é obrigatório para o subcomando verify.",
