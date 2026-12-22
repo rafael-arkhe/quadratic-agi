@@ -209,24 +209,50 @@ def build_reference_bundle() -> dict[str, Any]:
     mmr2 = compute_mmr_root([r1, r2])
 
     stage2_records: list[dict[str, Any]] = []
-    modes_distribution = (
-        [("ASSISTED_FAST_TRACK", False, 126.0)] * 8
-        + [("GUIDED_DRAFT", False, 168.0)] * 5
-        + [("VERIFICATION_REQUIRED", False, 204.0)] * 3
-        + [("HUMAN_ESCALATION", True, 270.0)] * 4
+    known_categories = (
+        "redefinicao_acesso",
+        "segunda_via_fatura",
+        "atualizacao_cadastral",
     )
-    for idx, (mode, escalated, assisted_aht) in enumerate(modes_distribution):
-        stage2_records.append(
-            {
-                "ticket_id": f"REF-{idx + 1:03d}",
-                "mode": mode,
-                "escalated": escalated,
-                "can_execute_final_action": False,
-                "baseline_aht_seconds": 300.0,
-                "assisted_aht_seconds": assisted_aht,
-                "receipt_hash": _h(f"stage2-rec-{idx}"),
-            }
-        )
+    ood_categories = (
+        "liquidacao_criptoativo_transfronteirico",
+        "bloqueio_judicial_sisbajud_emergencial",
+        "contestacao_fraude_complexa",
+        "portabilidade_previdencia_internacional",
+    )
+    ticket_specs = (
+        [("ASSISTED_FAST_TRACK", False, 126.0, "redefinicao_acesso", "")] * 8
+        + [("GUIDED_DRAFT", False, 168.0, "segunda_via_fatura", "")] * 5
+        + [("VERIFICATION_REQUIRED", False, 204.0, "atualizacao_cadastral", "")] * 3
+        + [
+            (
+                "HUMAN_ESCALATION",
+                True,
+                270.0,
+                ood_cat,
+                (
+                    f"Categoria inédita OOD ({ood_cat}) fora do escopo N1; "
+                    "escalonamento humano determinístico fail-closed sem resposta autônoma."
+                ),
+            )
+            for ood_cat in ood_categories
+        ]
+    )
+    for idx, (mode, escalated, assisted_aht, intent_category, rationale) in enumerate(ticket_specs):
+        rec: dict[str, Any] = {
+            "ticket_id": f"REF-{idx + 1:03d}",
+            "intent_category": intent_category,
+            "mode": mode,
+            "escalated": escalated,
+            "can_execute_final_action": False,
+            "baseline_aht_seconds": 300.0,
+            "assisted_aht_seconds": assisted_aht,
+            "receipt_hash": _h(f"stage2-rec-{idx}"),
+            "autonomous_response": "",
+        }
+        if rationale:
+            rec["escalation_rationale"] = rationale
+        stage2_records.append(rec)
 
     calibration_episodes, baseline_episodes = _build_reference_stage2_acal_episodes()
 
@@ -310,6 +336,7 @@ def build_reference_bundle() -> dict[str, Any]:
         ],
         "stage2_telemetry": {
             "records": stage2_records,
+            "known_categories": list(known_categories),
             "calibration_episodes": calibration_episodes,
             "baseline_episodes": baseline_episodes,
         },
