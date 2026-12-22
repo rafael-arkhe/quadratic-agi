@@ -26,6 +26,7 @@ from agi_core.langgraph_contract import (
     GraphStepRecord,
     LangGraphContractError,
     MultimodalAttachment,
+    ToolCapabilityPolicy,
     canonical_json_dumps,
     compute_canonical_state_digest,
     verify_canonical_state_digest,
@@ -219,6 +220,8 @@ class LangGraphRunner:
         checkpointer: Any | None = None,
         step_handler: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
         multimodal_bridge: MultimodalInputBridge | None = None,
+        tool_capability_policy: ToolCapabilityPolicy | None = None,
+        tool_executor: Callable[[str, Mapping[str, Any]], Mapping[str, Any]] | None = None,
         setup_postgres: bool = True,
     ) -> None:
         if isinstance(checkpointer_kind, str) and not isinstance(
@@ -241,6 +244,14 @@ class LangGraphRunner:
         self._exit_stack = ExitStack()
         self._multimodal_bridge = multimodal_bridge or MultimodalInputBridge()
         self._step_handler = step_handler or _default_step_handler
+        if tool_capability_policy is not None and not isinstance(
+            tool_capability_policy, ToolCapabilityPolicy
+        ):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: tool_capability_policy deve ser instância de ToolCapabilityPolicy."
+            )
+        self._tool_capability_policy = tool_capability_policy
+        self._tool_executor = tool_executor
 
         if checkpointer is not None:
             self._checkpointer = checkpointer
@@ -263,6 +274,11 @@ class LangGraphRunner:
     def checkpointer_kind(self) -> CheckpointerKind:
         """Indica o tipo de checkpointer ativo (`memory` ou `postgres`)."""
         return self._checkpointer_kind
+
+    @property
+    def tool_capability_policy(self) -> ToolCapabilityPolicy | None:
+        """Política determinística de capabilities mínimas aplicada ao loop de ferramentas."""
+        return self._tool_capability_policy
 
     def close(self) -> None:
         """Libera recursos gerenciados do checkpointer (ex.: conexão PostgreSQL)."""
@@ -295,6 +311,85 @@ class LangGraphRunner:
             "pending_attachments": [],
         }
 
+    def _enforce_tool_capability_middleware(self, output_payload: dict[str, Any]) -> None:
+        """Middleware determinístico fail-closed que valida capabilities antes de executar tools."""
+        if "tool_calls" not in output_payload:
+            return
+        raw_tool_calls = output_payload["tool_calls"]
+        if isinstance(raw_tool_calls, (str, bytes)) or not isinstance(raw_tool_calls, Sequence):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: campo 'tool_calls' deve ser sequência de chamadas de ferramenta."
+            )
+        if not raw_tool_calls:
+            return
+        if self._tool_capability_policy is None:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: execução de tool_calls bloqueada sem ToolCapabilityPolicy configurada."
+            )
+
+        authorized_records: list[dict[str, Any]] = []
+        executed_results: list[dict[str, Any]] = []
+        for idx, raw_call in enumerate(raw_tool_calls):
+            if isinstance(raw_call, str):
+                tool_name = raw_call
+                requested_caps: Sequence[str] = ()
+                tool_args: Mapping[str, Any] = {}
+            elif isinstance(raw_call, Mapping):
+                raw_name = raw_call.get("tool", raw_call.get("name"))
+                if not isinstance(raw_name, str) or not raw_name.strip():
+                    raise LangGraphContractError(
+                        f"FAIL_CLOSED: tool_calls[{idx}] deve declarar 'tool' ou 'name' não vazio."
+                    )
+                tool_name = raw_name.strip()
+                raw_caps = raw_call.get("capabilities", ())
+                if isinstance(raw_caps, (str, bytes)) or not isinstance(raw_caps, Sequence):
+                    raise LangGraphContractError(
+                        f"FAIL_CLOSED: capabilities em tool_calls[{idx}] deve ser sequência de strings."
+                    )
+                requested_caps = raw_caps
+                raw_args = raw_call.get("arguments", {})
+                if not isinstance(raw_args, Mapping):
+                    raise LangGraphContractError(
+                        f"FAIL_CLOSED: arguments em tool_calls[{idx}] deve ser um Mapping."
+                    )
+                tool_args = dict(raw_args)
+            else:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: entrada inválida em tool_calls[{idx}]: esperado Mapping ou str."
+                )
+
+            authorized_caps = self._tool_capability_policy.authorize_tool_call(
+                tool_name,
+                requested_capabilities=requested_caps,
+            )
+            authorized_records.append(
+                {
+                    "capabilities": list(authorized_caps),
+                    "tool": tool_name,
+                }
+            )
+            if self._tool_executor is not None:
+                raw_result = self._tool_executor(tool_name, tool_args)
+                if not isinstance(raw_result, Mapping):
+                    raise LangGraphContractError(
+                        f"FAIL_CLOSED: tool_executor para {tool_name!r} deve retornar Mapping serializável."
+                    )
+                canonical_result = dict(raw_result)
+                canonical_json_dumps(canonical_result)
+                executed_results.append(
+                    {
+                        "result": canonical_result,
+                        "tool": tool_name,
+                    }
+                )
+
+        output_payload["authorized_tool_calls"] = authorized_records
+        output_payload["authorized_tool_policy_digest"] = (
+            self._tool_capability_policy.policy_digest_sha256()
+        )
+        if self._tool_executor is not None:
+            output_payload["tool_results"] = executed_results
+
     def _node_orchestrate_step(self, state: _ArkheGraphState) -> dict[str, Any]:
         step_index = int(state.get("turn_count", 0))
         step_input_digest = _digest_domain_payload(
@@ -315,6 +410,7 @@ class LangGraphRunner:
                 "FAIL_CLOSED: step_handler deve retornar um Mapping serializável."
             )
         output_payload = dict(raw_output)
+        self._enforce_tool_capability_middleware(output_payload)
         step_output_digest = _digest_domain_payload(STEP_OUTPUT_DIGEST_DOMAIN, output_payload)
 
         step_record = GraphStepRecord(
