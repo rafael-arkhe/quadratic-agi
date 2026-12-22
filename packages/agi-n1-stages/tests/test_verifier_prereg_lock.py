@@ -227,6 +227,7 @@ def test_model_registry_client_rejects_promotion_without_f2_f6_bundle() -> None:
         evidence_metrics={"ood_score": 0.82, "retention_score": 0.98},
         shard_report_digest="3" * 64,
         mup_evidence_digest="4" * 64,
+        tokenizer_digest="5" * 64,
         global_agi_validated=False,
     )
 
@@ -324,6 +325,7 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
         evidence_metrics={"ood_score": 0.84, "retention_score": 0.99},
         shard_report_digest=shard_digest,
         mup_evidence_digest=mup_digest,
+        tokenizer_digest="c" * 64,
         global_agi_validated=False,
     )
 
@@ -374,6 +376,7 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
         reg.promote("arkhe-agi-n1", "3.1.0", promotion_bundle=base_mapping)
     assert "missing_shard_report_digest" in exc_map_missing.value.reasons
     assert "missing_mup_evidence_digest" in exc_map_missing.value.reasons
+    assert "missing_tokenizer_digest" in exc_map_missing.value.reasons
     assert reg.active_version_of("arkhe-agi-n1") is None
 
     bad_type_mapping = {
@@ -392,6 +395,7 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
         **base_mapping,
         "shard_report_digest": "0x" + shard_digest.upper(),
         "mup_evidence_digest": "0x" + mup_digest.upper(),
+        "tokenizer_digest": "0x" + ("c" * 64).upper(),
     }
     verified = verify_pretraining_promotion_bundle(
         valid_mapping,
@@ -399,6 +403,7 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
     )
     assert verified.shard_report_digest == shard_digest
     assert verified.mup_evidence_digest == mup_digest
+    assert verified.tokenizer_digest == "c" * 64
     assert verified.global_agi_validated is False
 
     promoted = reg.promote("arkhe-agi-n1", "3.1.0", promotion_bundle=valid_mapping)
@@ -408,8 +413,8 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
     assert "agi_core.copilot" not in sys.modules
 
 
-def test_model_registry_client_validates_optional_tokenizer_digest() -> None:
-    """Valida `tokenizer_digest` opcional em `PretrainingPromotionBundle`: permissivo quando None, fail-closed quando presente e inválido."""
+def test_model_registry_client_requires_tokenizer_digest_fail_closed() -> None:
+    """Garante fail-closed em `promote()` quando `PretrainingPromotionBundle` omite, zera ou invalida `tokenizer_digest`."""
     assert "agi_core.copilot" not in sys.modules
     from agi_n1_stages.model_registry import (
         APPROVED_F6_ASSURANCE_VERDICT,
@@ -430,7 +435,7 @@ def test_model_registry_client_validates_optional_tokenizer_digest() -> None:
     reg.bind_model_weights_hash("arkhe-agi-n1", "3.2.0", weights_sha256)
     reg.pin("arkhe-agi-n1", "3.2.0")
 
-    base_bundle = PretrainingPromotionBundle(
+    omitted_bundle = PretrainingPromotionBundle(
         f1_experiment_hash="1" * 64,
         isoflop_forecast_id="isoflop-f4-003",
         f2_independent_eval_digest="2" * 64,
@@ -442,17 +447,25 @@ def test_model_registry_client_validates_optional_tokenizer_digest() -> None:
         mup_evidence_digest=mup_digest,
         global_agi_validated=False,
     )
-    assert base_bundle.tokenizer_digest is None
+    assert omitted_bundle.tokenizer_digest == ""
 
-    # 1. tokenizer_digest presente e inválido (vazio, espaços, all-zero, curto, não-hex, tipo inválido) -> invalid_tokenizer_digest
-    for invalid_val in ("", "   ", "0" * 64, "abc123", "z" * 64, "1" * 63, 12345, True):
-        bad_bundle = dataclasses.replace(base_bundle, tokenizer_digest=invalid_val)  # type: ignore[arg-type]
+    # 1. tokenizer_digest omitido (""), espaços ou None -> missing_tokenizer_digest
+    for missing_val in ("", "   ", None):
+        bad_missing_bundle = dataclasses.replace(omitted_bundle, tokenizer_digest=missing_val)  # type: ignore[arg-type]
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_missing_tok:
+            reg.promote("arkhe-agi-n1", "3.2.0", promotion_bundle=bad_missing_bundle)
+        assert "missing_tokenizer_digest" in exc_missing_tok.value.reasons
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 2. tokenizer_digest zerado ("0"*64), curto, não-hex ou tipo inválido -> invalid_tokenizer_digest
+    for invalid_val in ("0" * 64, "abc123", "z" * 64, "1" * 63, 12345, True):
+        bad_bundle = dataclasses.replace(omitted_bundle, tokenizer_digest=invalid_val)  # type: ignore[arg-type]
         with pytest.raises(PretrainingPromotionRejectedError) as exc_bad_tok:
             reg.promote("arkhe-agi-n1", "3.2.0", promotion_bundle=bad_bundle)
         assert "invalid_tokenizer_digest" in exc_bad_tok.value.reasons
         assert reg.active_version_of("arkhe-agi-n1") is None
 
-    # 2. Mapping com tokenizer_digest inválido -> invalid_tokenizer_digest
+    # 3. Mapping omitindo tokenizer_digest ou com digest zerado -> rejeitado fail-closed
     base_mapping: dict[str, Any] = {
         "f1_experiment_hash": "1" * 64,
         "isoflop_forecast_id": "isoflop-f4-003",
@@ -465,6 +478,11 @@ def test_model_registry_client_validates_optional_tokenizer_digest() -> None:
         "mup_evidence_digest": mup_digest,
         "global_agi_validated": False,
     }
+    with pytest.raises(PretrainingPromotionRejectedError) as exc_map_missing_tok:
+        reg.promote("arkhe-agi-n1", "3.2.0", promotion_bundle=base_mapping)
+    assert "missing_tokenizer_digest" in exc_map_missing_tok.value.reasons
+    assert reg.active_version_of("arkhe-agi-n1") is None
+
     with pytest.raises(PretrainingPromotionRejectedError) as exc_map_bad_tok:
         reg.promote(
             "arkhe-agi-n1",
@@ -473,13 +491,6 @@ def test_model_registry_client_validates_optional_tokenizer_digest() -> None:
         )
     assert "invalid_tokenizer_digest" in exc_map_bad_tok.value.reasons
     assert reg.active_version_of("arkhe-agi-n1") is None
-
-    # 3. Caminho legado permissivo (tokenizer_digest=None) continua aceito
-    verified_legacy = verify_pretraining_promotion_bundle(
-        base_bundle,
-        expected_weights_sha256=weights_sha256,
-    )
-    assert verified_legacy.tokenizer_digest is None
 
     # 4. Controle positivo com tokenizer_digest válido (0x / maiúsculas): normaliza e promove
     verified_with_tok = verify_pretraining_promotion_bundle(

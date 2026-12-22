@@ -32,6 +32,7 @@ from agi_core.copilot.schemas import (
     ProposalOutcome,
     SafetyDecision,
 )
+from agi_core.langgraph_contract import ArkheGraphAdapter
 
 if TYPE_CHECKING:
     from agi_core.copilot.orchestrator import (
@@ -58,6 +59,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
 __all__ = [
     "ActionGateCopilotClient",
     "AdaptiveMode",
+    "ArkheGraphAdapter",
     "CopilotEffectLedgerPort",
     "CopilotProposal",
     "EffectLedgerError",

@@ -28,6 +28,7 @@ const EXPECTED_DOMAINS: &[&str] = &[
     "tee_collateral",
     "rfc0002_conformance",
     "acal_conformance",
+    "jcs_parity",
 ];
 
 fn repo_root() -> PathBuf {
@@ -1175,6 +1176,46 @@ fn verify_acal_conformance_domain(vectors: &[Value], errors: &mut Vec<String>) {
     }
 }
 
+fn verify_jcs_parity_domain(vectors: &[Value], errors: &mut Vec<String>) {
+    for v in vectors {
+        let id = v["id"].as_str().unwrap_or("<sem-id>");
+        let Some(input) = v.get("input") else {
+            errors.push(format!("{id}: campo 'input' ausente"));
+            continue;
+        };
+        let Some(expected_canon) = v["expected_canonical_json"].as_str() else {
+            errors.push(format!("{id}: campo 'expected_canonical_json' ausente"));
+            continue;
+        };
+        let Some(expected_sha256) = v["expected_sha256_hex"].as_str() else {
+            errors.push(format!("{id}: campo 'expected_sha256_hex' ausente"));
+            continue;
+        };
+
+        let canonical = match serde_jcs::to_string(input) {
+            Ok(s) => s,
+            Err(e) => {
+                errors.push(format!(
+                    "{id}: falha ao canonicalizar via RFC 8785 (serde_jcs): {e}"
+                ));
+                continue;
+            }
+        };
+        if canonical != expected_canon {
+            errors.push(format!(
+                "{id}: JSON canônico RFC 8785 divergente (esperado {expected_canon}, obtido {canonical})"
+            ));
+        }
+
+        let actual_sha256 = hex::encode(Sha256::digest(canonical.as_bytes()));
+        if actual_sha256 != expected_sha256 {
+            errors.push(format!(
+                "{id}: SHA-256 canônico RFC 8785 divergente (esperado {expected_sha256}, obtido {actual_sha256})"
+            ));
+        }
+    }
+}
+
 #[test]
 fn unified_index_and_all_domain_manifests_are_consistent_and_valid() {
     let root = repo_root();
@@ -1289,6 +1330,7 @@ fn unified_index_and_all_domain_manifests_are_consistent_and_valid() {
             "tee_collateral" => verify_tee_domain(vectors, domain_errors),
             "rfc0002_conformance" => verify_rfc0002_domain(vectors, domain_errors),
             "acal_conformance" => verify_acal_conformance_domain(vectors, domain_errors),
+            "jcs_parity" => verify_jcs_parity_domain(vectors, domain_errors),
             other => domain_errors.push(format!("domínio não suportado pelo executor: {other}")),
         }
     }

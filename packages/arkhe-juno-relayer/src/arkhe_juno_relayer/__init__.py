@@ -48,6 +48,7 @@ from .errors import (
     REJECTED_EMPTY_ALLOWLIST,
     REJECTED_EMPTY_EMITTER_ALLOWLIST,
     REJECTED_HIGH_S_SIGNATURE,
+    REJECTED_INDETERMINATE,
     REJECTED_INVALID_AXELAR_PAYLOAD,
     REJECTED_INVALID_EMITTER_PUBKEY,
     REJECTED_INVALID_INPUT,
@@ -187,6 +188,20 @@ from .watcher import (
     decode_evm_anchored_receipt_log,
     decode_receipt_anchored_log,
 )
+from .xclock_bridge import (
+    DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+    DEFAULT_XCLOCK_LCD_URL,
+    EXPECTED_SAFETY_PLANE_CONTRACT,
+    RECORD_HEARTBEAT_SIGNATURE,
+    SUPPORTED_SAFETY_PLANE_ABI_SCHEMAS,
+    HeartbeatRelayResult,
+    JailRecoveryCapability,
+    LivenessEnvelopeSnapshot,
+    SafetyPlaneHeartbeatAbi,
+    SafetyPlaneHeartbeatSink,
+    XClockHeartbeatBridge,
+    XClockHeartbeatBridgeConfig,
+)
 
 __version__ = "0.1.0"
 _extract_rejection_code = extract_rejection_reason_code
@@ -227,6 +242,7 @@ __all__ = [
     "REJECTED_EMPTY_ALLOWLIST",
     "REJECTED_EMPTY_EMITTER_ALLOWLIST",
     "REJECTED_HIGH_S_SIGNATURE",
+    "REJECTED_INDETERMINATE",
     "REJECTED_INVALID_AXELAR_PAYLOAD",
     "REJECTED_INVALID_EMITTER_PUBKEY",
     "REJECTED_INVALID_INPUT",
@@ -361,4 +377,16 @@ __all__ = [
     "load_pinned_skill_registry_abi",
     "normalize_bytes32",
     "resolve_default_abi_path",
+    "DEFAULT_HEARTBEAT_INTERVAL_SECONDS",
+    "DEFAULT_XCLOCK_LCD_URL",
+    "EXPECTED_SAFETY_PLANE_CONTRACT",
+    "RECORD_HEARTBEAT_SIGNATURE",
+    "SUPPORTED_SAFETY_PLANE_ABI_SCHEMAS",
+    "HeartbeatRelayResult",
+    "JailRecoveryCapability",
+    "LivenessEnvelopeSnapshot",
+    "SafetyPlaneHeartbeatAbi",
+    "SafetyPlaneHeartbeatSink",
+    "XClockHeartbeatBridge",
+    "XClockHeartbeatBridgeConfig",
 ]
