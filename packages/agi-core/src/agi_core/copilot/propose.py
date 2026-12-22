@@ -22,6 +22,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from agi_core.copilot.effect_ledger import (
     CopilotEffectLedgerPort,
+    EffectLedgerError,
     EffectLedgerState,
     EffectReservationStatus,
     ProposalEffectRecord,
@@ -1134,14 +1135,70 @@ class ActionGateCopilotClient:
                 )
             if (
                 reservation.status == EffectReservationStatus.BLOCKED_IN_FLIGHT
-                and existing.state == EffectLedgerState.EXECUTE
+                and existing.state in (EffectLedgerState.PREPARE, EffectLedgerState.EXECUTE)
             ):
-                existing = self._effect_ledger.transition(
-                    idempotency_key=resolved_key,
-                    to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
-                    reason="interrupted_or_concurrent_execution_requires_reconciliation",
-                    forwarded_to_attendant=False,
+                reason_msg = (
+                    "interrupted_prepare_requires_reconciliation"
+                    if existing.state == EffectLedgerState.PREPARE
+                    else "interrupted_or_concurrent_execution_requires_reconciliation"
                 )
+                try:
+                    existing = self._effect_ledger.transition(
+                        idempotency_key=resolved_key,
+                        to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                        expected_fence=existing.fence,
+                        expected_from_state=existing.state,
+                        reason=reason_msg,
+                        forwarded_to_attendant=False,
+                    )
+                except EffectLedgerError:
+                    reloaded = self._effect_ledger.get(resolved_key)
+                    if reloaded is None:
+                        raise
+                    existing = reloaded
+                    if existing.state == EffectLedgerState.EXECUTE:
+                        try:
+                            existing = self._effect_ledger.transition(
+                                idempotency_key=resolved_key,
+                                to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                                expected_fence=existing.fence,
+                                expected_from_state=EffectLedgerState.EXECUTE,
+                                reason="interrupted_or_concurrent_execution_requires_reconciliation",
+                                forwarded_to_attendant=False,
+                            )
+                        except EffectLedgerError:
+                            reloaded_after = self._effect_ledger.get(resolved_key)
+                            if reloaded_after is None:
+                                raise
+                            existing = reloaded_after
+                    if existing.state == EffectLedgerState.COMMIT:
+                        persisted_receipt = (
+                            existing.receipt
+                            or self._fail_closed_indeterminate_receipt(proposal, chain_id=0)
+                        )
+                        return ProposalOutcome(
+                            proposal=proposal,
+                            receipt=persisted_receipt,
+                            forwarded_to_attendant=existing.forwarded_to_attendant,
+                            human_decision=existing.human_decision,
+                            latency_ms=(time.perf_counter() - start) * 1000.0,
+                            idempotency_key=resolved_key,
+                            effect_state=EffectLedgerState.COMMIT,
+                        )
+                    if existing.state == EffectLedgerState.COMPENSATE:
+                        persisted_receipt = (
+                            existing.receipt
+                            or self._fail_closed_indeterminate_receipt(proposal, chain_id=0)
+                        )
+                        return ProposalOutcome(
+                            proposal=proposal,
+                            receipt=persisted_receipt,
+                            forwarded_to_attendant=False,
+                            human_decision=None,
+                            latency_ms=(time.perf_counter() - start) * 1000.0,
+                            idempotency_key=resolved_key,
+                            effect_state=EffectLedgerState.COMPENSATE,
+                        )
             blocked_receipt = existing.receipt or self._fail_closed_indeterminate_receipt(
                 proposal, chain_id=0
             )
@@ -1155,10 +1212,13 @@ class ActionGateCopilotClient:
                 effect_state=EffectLedgerState.RECONCILIATION_REQUIRED,
             )
 
-        self._effect_ledger.transition(
+        executing_record = self._effect_ledger.transition(
             idempotency_key=resolved_key,
             to_state=EffectLedgerState.EXECUTE,
+            expected_fence=reservation.record.fence,
+            expected_from_state=EffectLedgerState.PREPARE,
         )
+        execute_fence = executing_record.fence
 
         try:
             receipt = self.submit_proposal(
@@ -1172,6 +1232,8 @@ class ActionGateCopilotClient:
             self._effect_ledger.transition(
                 idempotency_key=resolved_key,
                 to_state=EffectLedgerState.COMPENSATE,
+                expected_fence=execute_fence,
+                expected_from_state=EffectLedgerState.EXECUTE,
                 reason="abi_arity_mismatch_before_dispatch",
                 forwarded_to_attendant=False,
             )
@@ -1181,6 +1243,8 @@ class ActionGateCopilotClient:
             self._effect_ledger.transition(
                 idempotency_key=resolved_key,
                 to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                expected_fence=execute_fence,
+                expected_from_state=EffectLedgerState.EXECUTE,
                 reason=f"uncertain_submit_failure:{type(exc).__name__}:{exc}",
                 receipt=indeterminate,
                 forwarded_to_attendant=False,
@@ -1205,6 +1269,8 @@ class ActionGateCopilotClient:
             self._effect_ledger.transition(
                 idempotency_key=resolved_key,
                 to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                expected_fence=execute_fence,
+                expected_from_state=EffectLedgerState.EXECUTE,
                 reason="indeterminate_rpc_or_receipt_timeout",
                 receipt=receipt,
                 forwarded_to_attendant=False,
@@ -1237,6 +1303,8 @@ class ActionGateCopilotClient:
             self._effect_ledger.transition(
                 idempotency_key=resolved_key,
                 to_state=EffectLedgerState.COMPENSATE,
+                expected_fence=execute_fence,
+                expected_from_state=EffectLedgerState.EXECUTE,
                 reason=f"onchain_rejected:{receipt.decision_label}",
                 receipt=receipt,
                 forwarded_to_attendant=False,
@@ -1260,6 +1328,8 @@ class ActionGateCopilotClient:
                 self._effect_ledger.transition(
                     idempotency_key=resolved_key,
                     to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                    expected_fence=execute_fence,
+                    expected_from_state=EffectLedgerState.EXECUTE,
                     reason=f"attendant_delivery_uncertain:{type(exc).__name__}:{exc}",
                     receipt=receipt,
                     forwarded_to_attendant=False,
@@ -1277,6 +1347,8 @@ class ActionGateCopilotClient:
         self._effect_ledger.transition(
             idempotency_key=resolved_key,
             to_state=EffectLedgerState.COMMIT,
+            expected_fence=execute_fence,
+            expected_from_state=EffectLedgerState.EXECUTE,
             receipt=receipt,
             human_decision=human_decision,
             forwarded_to_attendant=True,

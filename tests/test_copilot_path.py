@@ -30,6 +30,7 @@ import threading
 import time
 import urllib.request
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -879,6 +880,215 @@ def test_copilot_effect_ledger_rpc_timeout_enters_reconciliation_and_blocks_retr
     # Modo volátil em memória é proibido em modo fail-closed.
     with pytest.raises(EffectLedgerError, match="FAIL_CLOSED"):
         SqliteProposalEffectLedger(":memory:")
+
+
+def test_zombie_worker_cannot_override_reconciliation_required_on_commit(tmp_path: Path) -> None:
+    """Worker zumbi em `EXECUTE` com fence obsoleto não pode sobrescrever `RECONCILIATION_REQUIRED` no `COMMIT`."""
+    gate_address = "0x0000000000000000000000000000000000001004"
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    proposal = MockCopilotBackend(signer_address=signer_addr, seed=704).generate_proposal(
+        "approved"
+    )
+    ledger_db = tmp_path / "copilot_zombie_cas.sqlite3"
+    rpc = _EffectLedgerRpcHarness(proposal=proposal, gate_address=gate_address)
+    idem_key = "idem-copilot-zombie-cas-001"
+
+    worker_a = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+        runtime_client=rpc,
+        effect_ledger_path=ledger_db,
+    )
+    worker_b = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+        runtime_client=rpc,
+        effect_ledger_path=ledger_db,
+    )
+
+    worker_b_outcome_box: list[Any] = []
+
+    def attendant_with_concurrent_worker_b(prop: N1Proposal, rec: OnChainReceipt) -> HumanDecision:
+        # Enquanto Worker A ainda está em EXECUTE (fence=1), Worker B concorre na mesma chave
+        # e escala o registro para RECONCILIATION_REQUIRED (fence=2).
+        mid_record = SqliteProposalEffectLedger(ledger_db).get(idem_key)
+        assert mid_record is not None
+        assert mid_record.state == EffectLedgerState.EXECUTE
+        assert mid_record.fence == 1
+
+        outcome_b = worker_b.propose_and_deliver(prop, idempotency_key=idem_key)
+        worker_b_outcome_box.append(outcome_b)
+        assert outcome_b.effect_state == EffectLedgerState.RECONCILIATION_REQUIRED
+        assert outcome_b.forwarded_to_attendant is False
+        assert outcome_b.human_decision is None
+
+        escalated = SqliteProposalEffectLedger(ledger_db).get(idem_key)
+        assert escalated is not None
+        assert escalated.state == EffectLedgerState.RECONCILIATION_REQUIRED
+        assert escalated.fence == 2
+
+        return HumanDecision(
+            decision_id="hd-zombie-001",
+            proposal_id=prop.proposal_id,
+            receipt_hash=rec.receipt_hash,
+            attendant_id="attendant-zombie",
+            accepted=True,
+            rationale_code="STALE_WORKER_ATTEMPT",
+        )
+
+    # Worker A tenta COMMIT com fence obsoleto (=1) -> deve falhar fail-closed.
+    with pytest.raises(EffectLedgerError, match="FAIL_CLOSED"):
+        worker_a.propose_and_deliver(
+            proposal,
+            attendant_callback=attendant_with_concurrent_worker_b,
+            idempotency_key=idem_key,
+        )
+
+    assert len(worker_b_outcome_box) == 1
+    assert rpc.send_tx_calls == 1
+
+    persisted = SqliteProposalEffectLedger(ledger_db).get(idem_key)
+    assert persisted is not None
+    assert persisted.state == EffectLedgerState.RECONCILIATION_REQUIRED
+    assert persisted.fence == 2
+    assert persisted.forwarded_to_attendant is False
+    assert persisted.human_decision is None
+
+
+def test_commit_rejects_mismatched_receipt_proposal_or_gate(tmp_path: Path) -> None:
+    """`COMMIT` rejeita fail-closed `OnChainReceipt` pertencente a outro `proposal_id`, `proposal_hash` ou `gate_address`."""
+    gate_address = "0x0000000000000000000000000000000000001005"
+    other_gate_address = "0x0000000000000000000000000000000000009999"
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=705)
+    proposal = backend.generate_proposal("approved")
+    other_proposal = backend.generate_proposal("approved")
+    assert other_proposal.proposal_id != proposal.proposal_id
+    assert other_proposal.proposal_hash != proposal.proposal_hash
+
+    ledger_db = tmp_path / "copilot_receipt_binding.sqlite3"
+    ledger = SqliteProposalEffectLedger(ledger_db)
+    idem_key = "idem-copilot-receipt-binding-001"
+
+    reservation = ledger.reserve(
+        idempotency_key=idem_key,
+        proposal_id=proposal.proposal_id,
+        proposal_hash=proposal.proposal_hash,
+        gate_address=gate_address,
+    )
+    assert reservation.can_dispatch is True
+    exec_rec = ledger.transition(
+        idempotency_key=idem_key,
+        to_state=EffectLedgerState.EXECUTE,
+        expected_fence=reservation.record.fence,
+        expected_from_state=EffectLedgerState.PREPARE,
+    )
+    assert exec_rec.fence == 1
+
+    rpc = _EffectLedgerRpcHarness(proposal=proposal, gate_address=gate_address)
+    client = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+        runtime_client=rpc,
+        effect_ledger_path=tmp_path / "helper_submit.sqlite3",
+    )
+    valid_receipt = client.submit_proposal(proposal)
+    assert valid_receipt.approved is True
+
+    mismatched_receipts = [
+        ("proposal_id", replace(valid_receipt, proposal_id=other_proposal.proposal_id)),
+        ("proposal_hash", replace(valid_receipt, proposal_hash=other_proposal.proposal_hash)),
+        ("gate_address", replace(valid_receipt, gate_address=other_gate_address)),
+    ]
+    for field_name, bad_receipt in mismatched_receipts:
+        with pytest.raises(EffectLedgerError, match=field_name):
+            ledger.transition(
+                idempotency_key=idem_key,
+                to_state=EffectLedgerState.COMMIT,
+                expected_fence=exec_rec.fence,
+                expected_from_state=EffectLedgerState.EXECUTE,
+                receipt=bad_receipt,
+                forwarded_to_attendant=True,
+            )
+        still_exec = ledger.get(idem_key)
+        assert still_exec is not None
+        assert still_exec.state == EffectLedgerState.EXECUTE
+        assert still_exec.fence == 1
+
+    # Recibo exatamente vinculado ao registro reservado conclui COMMIT com sucesso.
+    committed = ledger.transition(
+        idempotency_key=idem_key,
+        to_state=EffectLedgerState.COMMIT,
+        expected_fence=exec_rec.fence,
+        expected_from_state=EffectLedgerState.EXECUTE,
+        receipt=valid_receipt,
+        forwarded_to_attendant=True,
+    )
+    assert committed.state == EffectLedgerState.COMMIT
+    assert committed.fence == 2
+
+
+def test_crash_in_prepare_transitions_to_reconciliation_and_allows_reconcile(
+    tmp_path: Path,
+) -> None:
+    """Crash pós-`reserve()` em `PREPARE` persiste `RECONCILIATION_REQUIRED` na retentativa e permite `ledger.reconcile(...)`."""
+    gate_address = "0x0000000000000000000000000000000000001006"
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    proposal = MockCopilotBackend(signer_address=signer_addr, seed=706).generate_proposal(
+        "approved"
+    )
+    ledger_db = tmp_path / "copilot_crash_prepare.sqlite3"
+    ledger = SqliteProposalEffectLedger(ledger_db)
+    idem_key = "idem-copilot-crash-prepare-001"
+
+    # Simula crash imediatamente após reserve(): registro preso em PREPARE (fence=0).
+    reservation = ledger.reserve(
+        idempotency_key=idem_key,
+        proposal_id=proposal.proposal_id,
+        proposal_hash=proposal.proposal_hash,
+        gate_address=gate_address,
+    )
+    assert reservation.can_dispatch is True
+    assert reservation.record.state == EffectLedgerState.PREPARE
+    assert reservation.record.fence == 0
+
+    rpc = _EffectLedgerRpcHarness(proposal=proposal, gate_address=gate_address)
+    client = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+        runtime_client=rpc,
+        effect_ledger_path=ledger_db,
+    )
+
+    def attendant_must_not_run(prop: N1Proposal, rec: OnChainReceipt) -> HumanDecision:
+        raise AssertionError("attendant_callback não pode executar após crash em PREPARE")
+
+    retry = client.propose_and_deliver(
+        proposal, attendant_callback=attendant_must_not_run, idempotency_key=idem_key
+    )
+    assert retry.effect_state == EffectLedgerState.RECONCILIATION_REQUIRED
+    assert retry.forwarded_to_attendant is False
+    assert retry.human_decision is None
+    assert rpc.send_tx_calls == 0
+
+    persisted = ledger.get(idem_key)
+    assert persisted is not None
+    assert persisted.state == EffectLedgerState.RECONCILIATION_REQUIRED
+    assert persisted.fence >= 1
+
+    # Reconciliação explícita não fica travada em deadlock e conclui em COMPENSATE.
+    reconciled = ledger.reconcile(
+        idempotency_key=idem_key,
+        resolution=EffectLedgerState.COMPENSATE,
+        reason="operator_compensated_after_prepare_crash",
+    )
+    assert reconciled.state == EffectLedgerState.COMPENSATE
+    assert reconciled.forwarded_to_attendant is False
+    assert reconciled.human_decision is None
 
 
 def test_m3_and_m5_do_not_import_local_anvil_double() -> None:
