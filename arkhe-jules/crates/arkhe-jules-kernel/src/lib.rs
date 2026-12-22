@@ -1,5 +1,6 @@
 pub mod containment;
 pub mod desktop;
+pub mod desktop_mcp;
 pub mod evidence;
 pub mod policy;
 pub mod trust_root;
@@ -16,6 +17,15 @@ pub use containment::{
 pub use desktop::{
     DesktopAction, DesktopActionOutcome, DesktopDriver, DesktopDriverError, DesktopWindowPolicy,
     DryRunDesktopDriver, DESKTOP_ACTION_DOMAIN,
+};
+pub use desktop_mcp::{
+    desktop_approval_evidence_hash, desktop_mcp_tool_schemas, desktop_sandbox_target_hash,
+    A11yNode, DesktopActionKind, DesktopDispatchActionRequest, DesktopDispatchActionResponse,
+    DesktopDisplayBackend, DesktopMcpAdapter, DesktopMcpToolSchema, DesktopSandboxBackend,
+    DesktopSandboxContainerSpec, DesktopSandboxError, DesktopSandboxPolicy,
+    DesktopSnapshotA11yRequest, DesktopSnapshotA11yResponse, CANONICAL_SANDBOX_CONTAINERFILE,
+    DESKTOP_APPROVAL_EVIDENCE_DOMAIN, DESKTOP_MCP_SCHEMA_VERSION_V1, DESKTOP_SANDBOX_TARGET_DOMAIN,
+    MCP_TOOL_DESKTOP_DISPATCH_ACTION, MCP_TOOL_DESKTOP_SNAPSHOT_A11Y,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use evidence::InMemoryEvidenceStore;

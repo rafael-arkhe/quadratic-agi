@@ -11,13 +11,15 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import tempfile
 import time
 import urllib.parse
 import uuid
+from collections import deque
 from collections.abc import Callable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -96,6 +98,273 @@ DEFAULT_ABI_PATH = DEFAULT_ABI_DIR / "AgiN1GateFacade.json"
 DEFAULT_MANIFEST_PATH = DEFAULT_ABI_DIR / "manifest.json"
 DEFAULT_ABI_MANIFEST_PATH = DEFAULT_MANIFEST_PATH
 EXPECTED_ABI_SCHEMA_VERSION = "agi-n1-abi-v1"
+
+DEFAULT_MAX_P99_MS: float = 100.0
+DEFAULT_RECEIPT_POLL_INTERVAL_MS: float = 2.0
+OPERATIONAL_ENVELOPE_FALLBACK_STATE: str = "REJECTED_INDETERMINATE"
+
+
+def compute_p99_ms(latencies_ms: Sequence[float]) -> float:
+    """Calcula o percentil p99 (nearest-rank) em milissegundos de forma determinística."""
+    if not latencies_ms:
+        return 0.0
+    ordered = sorted(float(value) for value in latencies_ms)
+    rank = max(0, min(len(ordered) - 1, math.ceil(0.99 * len(ordered)) - 1))
+    return ordered[rank]
+
+
+class OperationalEnvelopeError(RuntimeError):
+    """Erro interno fail-closed disparado ao violar o envelope operacional do copiloto N1."""
+
+    def __init__(self, message: str, *, failure_reason: str, stage: str) -> None:
+        super().__init__(message)
+        self.failure_reason = failure_reason
+        self.stage = stage
+
+
+@dataclass(frozen=True)
+class OperationalEnvelopeConfig:
+    """Contrato imutável do envelope operacional AGI-N1 (`p99 <= 100 ms` e `REJECTED_INDETERMINATE`)."""
+
+    max_p99_ms: float = DEFAULT_MAX_P99_MS
+    receipt_poll_interval_ms: float = DEFAULT_RECEIPT_POLL_INTERVAL_MS
+    fallback_decision_code: str = REASON_REJECTED_INDETERMINATE
+    fallback_decision_label: str = OPERATIONAL_ENVELOPE_FALLBACK_STATE
+    enforce_per_request_budget: bool = True
+    window_size: int = 100
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.max_p99_ms, int | float)
+            or isinstance(self.max_p99_ms, bool)
+            or not math.isfinite(float(self.max_p99_ms))
+            or float(self.max_p99_ms) <= 0.0
+        ):
+            raise ValueError(
+                f"FAIL_CLOSED: max_p99_ms deve ser finito e positivo, obtido {self.max_p99_ms!r}"
+            )
+        if float(self.max_p99_ms) > DEFAULT_MAX_P99_MS:
+            raise ValueError(
+                f"FAIL_CLOSED: relaxamento post-hoc proibido: max_p99_ms ({self.max_p99_ms} ms) "
+                f"excede o teto operacional canônico de {DEFAULT_MAX_P99_MS} ms"
+            )
+        if (
+            not isinstance(self.receipt_poll_interval_ms, int | float)
+            or isinstance(self.receipt_poll_interval_ms, bool)
+            or not math.isfinite(float(self.receipt_poll_interval_ms))
+            or float(self.receipt_poll_interval_ms) <= 0.0
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: receipt_poll_interval_ms deve ser finito e positivo, "
+                f"obtido {self.receipt_poll_interval_ms!r}"
+            )
+        if self.fallback_decision_code != REASON_REJECTED_INDETERMINATE:
+            raise ValueError(
+                "FAIL_CLOSED: fallback_decision_code do envelope operacional deve ser "
+                "REASON_REJECTED_INDETERMINATE"
+            )
+        if self.fallback_decision_label != OPERATIONAL_ENVELOPE_FALLBACK_STATE:
+            raise ValueError(
+                "FAIL_CLOSED: fallback_decision_label do envelope operacional deve ser "
+                f"{OPERATIONAL_ENVELOPE_FALLBACK_STATE!r}"
+            )
+        if (
+            not isinstance(self.window_size, int)
+            or isinstance(self.window_size, bool)
+            or self.window_size <= 0
+        ):
+            raise ValueError(
+                f"FAIL_CLOSED: window_size deve ser inteiro positivo, obtido {self.window_size!r}"
+            )
+
+    @property
+    def max_budget_secs(self) -> float:
+        """Retorna o orçamento máximo de latência em segundos derivado de `max_p99_ms`."""
+        return float(self.max_p99_ms) / 1000.0
+
+    @property
+    def receipt_poll_interval_secs(self) -> float:
+        """Retorna o intervalo de sondagem de recibo em segundos."""
+        return float(self.receipt_poll_interval_ms) / 1000.0
+
+
+@dataclass(frozen=True)
+class OperationalEnvelopeResult:
+    """Resultado determinístico da avaliação do envelope operacional por proposta."""
+
+    within_envelope: bool
+    elapsed_ms: float
+    max_p99_ms: float
+    p99_ms: float
+    sample_count: int
+    decision_code: str
+    decision_label: str
+    failure_reason: str | None = None
+    stage: str | None = None
+    fallback_triggered: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.within_envelope:
+            if not self.fallback_triggered:
+                raise ValueError(
+                    "FAIL_CLOSED: resultado fora do envelope operacional exige fallback_triggered=True"
+                )
+            if self.decision_code != REASON_REJECTED_INDETERMINATE:
+                raise ValueError(
+                    "FAIL_CLOSED: resultado fora do envelope operacional exige "
+                    "decision_code=REASON_REJECTED_INDETERMINATE"
+                )
+            if self.decision_label != OPERATIONAL_ENVELOPE_FALLBACK_STATE:
+                raise ValueError(
+                    "FAIL_CLOSED: resultado fora do envelope operacional exige "
+                    f"decision_label={OPERATIONAL_ENVELOPE_FALLBACK_STATE!r}"
+                )
+            if not self.failure_reason or not self.failure_reason.strip():
+                raise ValueError(
+                    "FAIL_CLOSED: resultado fora do envelope operacional exige failure_reason explícito"
+                )
+
+
+@runtime_checkable
+class ProposalVerifierPort(Protocol):
+    """Porta fail-closed para verificação independente do recibo dentro do envelope operacional."""
+
+    def verify_receipt(
+        self,
+        receipt: OnChainReceipt,
+        *,
+        timeout_secs: float | None = None,
+    ) -> bool:
+        """Valida o recibo on-chain dentro do orçamento restante; falhas acionam `REJECTED_INDETERMINATE`."""
+        ...
+
+
+@runtime_checkable
+class OperationalEnvelopePort(Protocol):
+    """Interface de aplicação e medição contínua do envelope operacional (`p99 <= 100 ms`)."""
+
+    @property
+    def config(self) -> OperationalEnvelopeConfig: ...
+
+    @property
+    def p99_ms(self) -> float: ...
+
+    @property
+    def last_result(self) -> OperationalEnvelopeResult | None: ...
+
+    def remaining_budget_secs(
+        self,
+        started_at: float,
+        *,
+        stage: str,
+        cap_secs: float | None = None,
+    ) -> float: ...
+
+    def record_outcome(
+        self,
+        elapsed_ms: float,
+        *,
+        stage: str,
+        decision_code: str,
+        decision_label: str,
+        failure_reason: str | None = None,
+    ) -> OperationalEnvelopeResult: ...
+
+
+class OperationalEnvelopeEnforcer:
+    """Executor fail-closed do envelope operacional AGI-N1 (`p99 <= 100 ms` e `REJECTED_INDETERMINATE`)."""
+
+    def __init__(self, config: OperationalEnvelopeConfig | None = None) -> None:
+        self._config = config if config is not None else OperationalEnvelopeConfig()
+        self._samples_ms: deque[float] = deque(maxlen=self._config.window_size)
+        self._last_result: OperationalEnvelopeResult | None = None
+
+    @property
+    def config(self) -> OperationalEnvelopeConfig:
+        return self._config
+
+    @property
+    def samples_ms(self) -> tuple[float, ...]:
+        return tuple(self._samples_ms)
+
+    @property
+    def p99_ms(self) -> float:
+        return compute_p99_ms(tuple(self._samples_ms))
+
+    @property
+    def last_result(self) -> OperationalEnvelopeResult | None:
+        return self._last_result
+
+    def remaining_budget_secs(
+        self,
+        started_at: float,
+        *,
+        stage: str,
+        cap_secs: float | None = None,
+    ) -> float:
+        """Retorna o orçamento de tempo restante em segundos ou dispara `OperationalEnvelopeError`."""
+        elapsed_secs = max(0.0, time.monotonic() - started_at)
+        remaining = self._config.max_budget_secs - elapsed_secs
+        if remaining <= 0.0:
+            raise OperationalEnvelopeError(
+                f"FAIL_CLOSED: orçamento de latência ({self._config.max_p99_ms:.2f} ms) "
+                f"excedido na etapa {stage!r} ({elapsed_secs * 1000.0:.2f} ms).",
+                failure_reason="latency_budget_exceeded",
+                stage=stage,
+            )
+        if cap_secs is not None:
+            return min(remaining, float(cap_secs))
+        return remaining
+
+    def record_outcome(
+        self,
+        elapsed_ms: float,
+        *,
+        stage: str,
+        decision_code: str,
+        decision_label: str,
+        failure_reason: str | None = None,
+    ) -> OperationalEnvelopeResult:
+        """Registra a latência observada e decide se a proposta permanece dentro do envelope."""
+        measured_ms = max(0.0, float(elapsed_ms))
+        self._samples_ms.append(measured_ms)
+        current_p99 = self.p99_ms
+
+        effective_failure = failure_reason
+        if effective_failure is None:
+            if self._config.enforce_per_request_budget and measured_ms > self._config.max_p99_ms:
+                effective_failure = "latency_budget_exceeded"
+            elif current_p99 > self._config.max_p99_ms:
+                effective_failure = "p99_budget_exceeded"
+
+        if effective_failure is not None:
+            result = OperationalEnvelopeResult(
+                within_envelope=False,
+                elapsed_ms=measured_ms,
+                max_p99_ms=self._config.max_p99_ms,
+                p99_ms=current_p99,
+                sample_count=len(self._samples_ms),
+                decision_code=self._config.fallback_decision_code,
+                decision_label=self._config.fallback_decision_label,
+                failure_reason=effective_failure,
+                stage=stage,
+                fallback_triggered=True,
+            )
+        else:
+            result = OperationalEnvelopeResult(
+                within_envelope=True,
+                elapsed_ms=measured_ms,
+                max_p99_ms=self._config.max_p99_ms,
+                p99_ms=current_p99,
+                sample_count=len(self._samples_ms),
+                decision_code=decision_code,
+                decision_label=decision_label,
+                failure_reason=None,
+                stage=stage,
+                fallback_triggered=False,
+            )
+        self._last_result = result
+        return result
 
 
 @runtime_checkable
@@ -601,9 +870,9 @@ def _resolve_default_runtime_client(
     delegation_key: bytes | str | None = None,
     private_key: str | None = None,
     actor: str = "quadratic-agi-n1",
-    timeout_secs: float = 10.0,
+    timeout_secs: float = DEFAULT_MAX_P99_MS / 1000.0,
 ) -> HttpRuntimeClient:
-    """Resolve `HttpRuntimeClient` canônico de `agi_core.runtime_client` quando nenhum transporte foi injetado."""
+    """Resolve `HttpRuntimeClient` canônico de `agi_core.runtime_client` limitado pelo envelope operacional."""
     effective_key = _resolve_copilot_delegation_key(
         rpc_url,
         delegation_key=delegation_key,
@@ -621,7 +890,7 @@ def _json_rpc(
     rpc_url: str,
     method: str,
     params: list[Any],
-    timeout_secs: float = 10.0,
+    timeout_secs: float = DEFAULT_MAX_P99_MS / 1000.0,
     *,
     runtime_client: RuntimeHandoffPort | CopilotRpcPort | None = None,
     delegation_key: bytes | str | None = None,
@@ -656,7 +925,9 @@ class ActionGateCopilotClient:
         private_key: str,
         abi_path: str | Path | None = None,
         sender_address: str | None = None,
-        timeout_secs: float = 10.0,
+        timeout_secs: float | None = None,
+        operational_envelope: OperationalEnvelopeConfig | None = None,
+        verifier: ProposalVerifierPort | Callable[[OnChainReceipt], bool] | None = None,
         runtime_client: RuntimeHandoffPort | CopilotRpcPort | None = None,
         delegation_key: bytes | str | None = None,
         runtime_actor: str = "quadratic-agi-n1",
@@ -669,6 +940,15 @@ class ActionGateCopilotClient:
                 "FAIL_CLOSED: graph_runner deve implementar o protocolo ArkheGraphAdapter."
             )
         self._graph_runner: LangGraphRunner | ArkheGraphAdapter | None = graph_runner
+        self._operational_envelope: OperationalEnvelopeConfig = (
+            operational_envelope
+            if operational_envelope is not None
+            else OperationalEnvelopeConfig()
+        )
+        self._envelope_enforcer: OperationalEnvelopeEnforcer = OperationalEnvelopeEnforcer(
+            self._operational_envelope
+        )
+        self._verifier: ProposalVerifierPort | Callable[[OnChainReceipt], bool] | None = verifier
         self.rpc_url = rpc_url
         self.gate_address = normalize_address(gate_address, "gate_address")
         self.private_key = private_key
@@ -678,7 +958,15 @@ class ActionGateCopilotClient:
             if sender_address
             else self.signer_address
         )
-        self.timeout_secs = float(timeout_secs)
+        if timeout_secs is not None:
+            requested_timeout = float(timeout_secs)
+            if not math.isfinite(requested_timeout) or requested_timeout <= 0.0:
+                raise ValueError(
+                    f"FAIL_CLOSED: timeout_secs deve ser finito e positivo, obtido {timeout_secs!r}"
+                )
+            self.timeout_secs = min(requested_timeout, self._operational_envelope.max_budget_secs)
+        else:
+            self.timeout_secs = self._operational_envelope.max_budget_secs
         self.runtime_actor = runtime_actor
         self._delegation_key = delegation_key
         self._runtime_client: RuntimeHandoffPort | CopilotRpcPort = (
@@ -747,6 +1035,26 @@ class ActionGateCopilotClient:
     def graph_runner(self) -> LangGraphRunner | ArkheGraphAdapter | None:
         """Retorna o executor de grafo (`ArkheGraphAdapter` / `LangGraphRunner`) acoplado ao copiloto."""
         return self._graph_runner
+
+    @property
+    def operational_envelope(self) -> OperationalEnvelopeConfig:
+        """Retorna o contrato de envelope operacional (`p99 <= 100 ms`) vinculado ao cliente."""
+        return self._operational_envelope
+
+    @property
+    def last_envelope_result(self) -> OperationalEnvelopeResult | None:
+        """Retorna o último `OperationalEnvelopeResult` registrado pelo cliente."""
+        return self._envelope_enforcer.last_result
+
+    @property
+    def operational_envelope_p99_ms(self) -> float:
+        """Retorna o percentil `p99` em milissegundos observado na janela do envelope operacional."""
+        return self._envelope_enforcer.p99_ms
+
+    @property
+    def operational_envelope_samples_ms(self) -> tuple[float, ...]:
+        """Retorna as amostras de latência em milissegundos registradas no envelope operacional."""
+        return self._envelope_enforcer.samples_ms
 
     def _run_graph_turn(
         self,
@@ -848,33 +1156,113 @@ class ActionGateCopilotClient:
     def _get_runtime_client(self) -> RuntimeHandoffPort | CopilotRpcPort:
         return self._runtime_client
 
-    def _read_policy_metadata(self) -> tuple[str, str]:
+    def _invoke_rpc_within_envelope(
+        self,
+        method: str,
+        params: list[Any],
+        *,
+        started_at: float,
+        stage: str,
+    ) -> Any:
+        """Executa chamada JSON-RPC estritamente dentro do orçamento de latência do envelope operacional."""
+        call_timeout = self._envelope_enforcer.remaining_budget_secs(
+            started_at,
+            stage=stage,
+            cap_secs=self.timeout_secs,
+        )
+        try:
+            result = self._get_runtime_client().submit_copilot_rpc(
+                method,
+                params,
+                actor=self.runtime_actor,
+                timeout_secs=call_timeout,
+            )
+        except OperationalEnvelopeError:
+            raise
+        except AbiArityMismatchError:
+            raise
+        except TimeoutError as exc:
+            raise OperationalEnvelopeError(
+                f"FAIL_CLOSED: timeout RPC em {stage!r}: {exc}",
+                failure_reason="latency_budget_exceeded",
+                stage=stage,
+            ) from exc
+        except Exception as exc:
+            raise OperationalEnvelopeError(
+                f"FAIL_CLOSED: RPC indisponível em {stage!r}: {type(exc).__name__}: {exc}",
+                failure_reason="rpc_unavailable",
+                stage=stage,
+            ) from exc
+        self._envelope_enforcer.remaining_budget_secs(started_at, stage=stage)
+        return result
+
+    def _verify_receipt_within_envelope(
+        self,
+        receipt: OnChainReceipt,
+        *,
+        started_at: float,
+    ) -> None:
+        """Executa o verificador opcional de recibo dentro do orçamento restante do envelope operacional."""
+        if self._verifier is None:
+            return
+        remaining_secs = self._envelope_enforcer.remaining_budget_secs(
+            started_at,
+            stage="verifier_check",
+            cap_secs=self.timeout_secs,
+        )
+        try:
+            if isinstance(self._verifier, ProposalVerifierPort):
+                verified = bool(self._verifier.verify_receipt(receipt, timeout_secs=remaining_secs))
+            else:
+                verified = bool(self._verifier(receipt))
+        except OperationalEnvelopeError:
+            raise
+        except TimeoutError as exc:
+            raise OperationalEnvelopeError(
+                f"FAIL_CLOSED: verificador excedeu o orçamento de latência: {exc}",
+                failure_reason="latency_budget_exceeded",
+                stage="verifier_check",
+            ) from exc
+        except Exception as exc:
+            raise OperationalEnvelopeError(
+                f"FAIL_CLOSED: verificador indisponível: {type(exc).__name__}: {exc}",
+                failure_reason="verifier_unavailable",
+                stage="verifier_check",
+            ) from exc
+        self._envelope_enforcer.remaining_budget_secs(started_at, stage="verifier_check")
+        if not verified:
+            raise OperationalEnvelopeError(
+                "FAIL_CLOSED: verificador rejeitou ou não confirmou o recibo on-chain.",
+                failure_reason="verifier_unavailable",
+                stage="verifier_check",
+            )
+
+    def _read_policy_metadata(self, *, started_at: float) -> tuple[str, str]:
         if self._policy_metadata_cache is not None:
             return self._policy_metadata_cache
         policy_id = ZERO_BYTES32
         policy_version = "0.1.0"
-        runtime_client = self._get_runtime_client()
         if self._policy_id_selector is not None:
-            raw_pid = runtime_client.submit_copilot_rpc(
+            raw_pid = self._invoke_rpc_within_envelope(
                 "eth_call",
                 [
                     {"to": self.gate_address, "data": "0x" + self._policy_id_selector.hex()},
                     "latest",
                 ],
-                actor=self.runtime_actor,
-                timeout_secs=self.timeout_secs,
+                started_at=started_at,
+                stage="policy_id",
             )
             if isinstance(raw_pid, str) and len(raw_pid) >= 66:
                 policy_id = normalize_bytes32(raw_pid[:66], "policy_id")
         if self._policy_version_selector is not None:
-            raw_pver = runtime_client.submit_copilot_rpc(
+            raw_pver = self._invoke_rpc_within_envelope(
                 "eth_call",
                 [
                     {"to": self.gate_address, "data": "0x" + self._policy_version_selector.hex()},
                     "latest",
                 ],
-                actor=self.runtime_actor,
-                timeout_secs=self.timeout_secs,
+                started_at=started_at,
+                stage="policy_version",
             )
             if isinstance(raw_pver, str) and len(raw_pver) >= 130:
                 cleaned = raw_pver[2:] if raw_pver.startswith("0x") else raw_pver
@@ -931,7 +1319,7 @@ class ActionGateCopilotClient:
             signature_valid=False,
         )
 
-    def _resolve_next_nonce(self, proposal: N1Proposal) -> int:
+    def _resolve_next_nonce(self, proposal: N1Proposal, *, started_at: float) -> int:
         if proposal.nonce > 0:
             return int(proposal.nonce)
         if self._last_nonce_selector is None:
@@ -940,11 +1328,11 @@ class ActionGateCopilotClient:
         calldata = encode_last_nonce_calldata(
             signer_key, self._last_nonce_selector, abi_bundle=self.abi_bundle
         )
-        raw = self._get_runtime_client().submit_copilot_rpc(
+        raw = self._invoke_rpc_within_envelope(
             "eth_call",
             [{"to": self.gate_address, "data": calldata}, "latest"],
-            actor=self.runtime_actor,
-            timeout_secs=self.timeout_secs,
+            started_at=started_at,
+            stage="resolve_nonce",
         )
         current_nonce = int(str(raw), 16) if isinstance(raw, str) and raw != "0x" else 0
         return current_nonce + 1
@@ -958,7 +1346,7 @@ class ActionGateCopilotClient:
         compliance: ComplianceContext | None = None,
         use_compliance_endpoint: bool = True,
     ) -> OnChainReceipt:
-        """Assina e submete uma `N1Proposal` ao `AgiN1GateFacade` via JSON-RPC em Anvil."""
+        """Assina e submete uma `N1Proposal` ao `AgiN1GateFacade` sob o envelope operacional fail-closed."""
         # Valida aridade contra a ABI carregada antes de qualquer chamada RPC (`eth_call`).
         validate_abi_function_arity(self.abi_bundle, "computeSigningDigest", 2)
         should_use_compliance = (
@@ -973,19 +1361,21 @@ class ActionGateCopilotClient:
         if proposal.nonce <= 0 and self._last_nonce_selector is not None:
             validate_abi_function_arity(self.abi_bundle, "lastNonce", 1)
 
+        started_at = time.monotonic()
         chain_id = 0
+        signing_digest = ZERO_BYTES32
+        signature_hex = "0x"
         try:
-            runtime_client = self._get_runtime_client()
-            chain_id_hex = runtime_client.submit_copilot_rpc(
+            chain_id_hex = self._invoke_rpc_within_envelope(
                 "eth_chainId",
                 [],
-                actor=self.runtime_actor,
-                timeout_secs=self.timeout_secs,
+                started_at=started_at,
+                stage="eth_chainId",
             )
             chain_id = int(chain_id_hex, 16) if isinstance(chain_id_hex, str) else int(chain_id_hex)
 
-            effective_nonce = self._resolve_next_nonce(proposal)
-            policy_id, policy_version = self._read_policy_metadata()
+            effective_nonce = self._resolve_next_nonce(proposal, started_at=started_at)
+            policy_id, policy_version = self._read_policy_metadata(started_at=started_at)
             facade_proposal, default_compliance = translate_n1_proposal_to_facade(
                 proposal,
                 nonce=effective_nonce,
@@ -1011,11 +1401,11 @@ class ActionGateCopilotClient:
                 self._compute_digest_selector,
                 compliance=effective_compliance,
             )
-            digest_hex = runtime_client.submit_copilot_rpc(
+            digest_hex = self._invoke_rpc_within_envelope(
                 "eth_call",
                 [{"to": self.gate_address, "data": digest_calldata}, "latest"],
-                actor=self.runtime_actor,
-                timeout_secs=self.timeout_secs,
+                started_at=started_at,
+                stage="compute_signing_digest",
             )
             signing_digest = normalize_bytes32(str(digest_hex), "signing_digest")
             signature = (
@@ -1039,18 +1429,18 @@ class ActionGateCopilotClient:
                     self._evaluate_proposal_selector,
                 )
 
-            call_raw = runtime_client.submit_copilot_rpc(
+            call_raw = self._invoke_rpc_within_envelope(
                 "eth_call",
                 [
                     {"from": self.sender_address, "to": self.gate_address, "data": eval_calldata},
                     "latest",
                 ],
-                actor=self.runtime_actor,
-                timeout_secs=self.timeout_secs,
+                started_at=started_at,
+                stage="evaluate_proposal",
             )
             decoded = decode_facade_decision(str(call_raw))
 
-            tx_hash = runtime_client.submit_copilot_rpc(
+            tx_hash = self._invoke_rpc_within_envelope(
                 "eth_sendTransaction",
                 [
                     {
@@ -1060,27 +1450,34 @@ class ActionGateCopilotClient:
                         "gas": "0x2dc6c0",
                     }
                 ],
-                actor=self.runtime_actor,
-                timeout_secs=self.timeout_secs,
+                started_at=started_at,
+                stage="send_transaction",
             )
             tx_receipt = None
-            receipt_deadline = time.monotonic() + min(self.timeout_secs, 5.0)
-            while time.monotonic() < receipt_deadline:
-                tx_receipt = runtime_client.submit_copilot_rpc(
+            poll_interval_secs = self._operational_envelope.receipt_poll_interval_secs
+            while True:
+                remaining_poll = self._envelope_enforcer.remaining_budget_secs(
+                    started_at,
+                    stage="receipt_poll",
+                    cap_secs=self.timeout_secs,
+                )
+                tx_receipt = self._invoke_rpc_within_envelope(
                     "eth_getTransactionReceipt",
                     [tx_hash],
-                    actor=self.runtime_actor,
-                    timeout_secs=self.timeout_secs,
+                    started_at=started_at,
+                    stage="receipt_poll",
                 )
                 if tx_receipt is not None:
                     break
-                time.sleep(0.002)
+                sleep_secs = min(poll_interval_secs, max(0.0, remaining_poll))
+                if sleep_secs > 0.0:
+                    time.sleep(sleep_secs)
+
             if not isinstance(tx_receipt, dict) or tx_receipt.get("status") != "0x1":
-                return self._fail_closed_indeterminate_receipt(
-                    proposal,
-                    chain_id=chain_id,
-                    signing_digest=signing_digest,
-                    signature_hex=signature_hex,
+                raise OperationalEnvelopeError(
+                    "FAIL_CLOSED: recibo on-chain ausente ou com status diferente de 0x1.",
+                    failure_reason="receipt_unsealed",
+                    stage="receipt_poll",
                 )
 
             block_number = int(str(tx_receipt.get("blockNumber", "0x0")), 16)
@@ -1098,15 +1495,14 @@ class ActionGateCopilotClient:
                     break
 
             if not found_sealed_log:
-                return self._fail_closed_indeterminate_receipt(
-                    proposal,
-                    chain_id=chain_id,
-                    signing_digest=signing_digest,
-                    signature_hex=signature_hex,
+                raise OperationalEnvelopeError(
+                    "FAIL_CLOSED: evento AgiN1ReceiptSealed ausente no recibo on-chain.",
+                    failure_reason="receipt_unsealed",
+                    stage="receipt_poll",
                 )
 
             if self._is_facade:
-                return facade_decision_to_onchain_receipt(
+                receipt = facade_decision_to_onchain_receipt(
                     decoded,
                     proposal=proposal,
                     chain_id=chain_id,
@@ -1117,56 +1513,101 @@ class ActionGateCopilotClient:
                     signing_digest=signing_digest,
                     signature_hex=signature_hex,
                 )
+            else:
+                decision_code = decoded["decision_code"]
+                safety_decision: SafetyDecision = decoded["safety_plane_decision"]
+                approved = (
+                    bool(decoded["approved"])
+                    and decision_code == REASON_APPROVED
+                    and safety_decision.approved
+                )
+                signature_valid = decision_code not in {
+                    REASON_REJECTED_INVALID_SIGNATURE,
+                    REASON_REJECTED_UNAUTHORIZED_SIGNER,
+                    REASON_REJECTED_REPLAY_NONCE,
+                    REASON_REJECTED_UNSUPPORTED_SIGNATURE_SCHEME,
+                    REASON_REJECTED_INDETERMINATE,
+                }
 
-            decision_code = decoded["decision_code"]
-            safety_decision: SafetyDecision = decoded["safety_plane_decision"]
-            approved = (
-                bool(decoded["approved"])
-                and decision_code == REASON_APPROVED
-                and safety_decision.approved
-            )
-            signature_valid = decision_code not in {
-                REASON_REJECTED_INVALID_SIGNATURE,
-                REASON_REJECTED_UNAUTHORIZED_SIGNER,
-                REASON_REJECTED_REPLAY_NONCE,
-                REASON_REJECTED_UNSUPPORTED_SIGNATURE_SCHEME,
-                REASON_REJECTED_INDETERMINATE,
-            }
+                receipt = OnChainReceipt(
+                    approved=approved,
+                    decision_code=decision_code,
+                    decision_label=decode_reason_label(decision_code),
+                    receipt_hash=decoded["receipt_hash"],
+                    model_name=decoded["model_name"],
+                    model_version=decoded["model_version"],
+                    policy_id=decoded["policy_id"],
+                    policy_version=decoded["policy_version"],
+                    context_hash=decoded["context_hash"],
+                    evidence_coverage=int(decoded["evidence_coverage"]),
+                    risk_score=int(decoded["risk_score"]),
+                    safety_plane_decision=safety_decision,
+                    chain_id=chain_id,
+                    gate_address=self.gate_address,
+                    tx_hash=str(tx_hash),
+                    block_number=block_number,
+                    log_index=log_index,
+                    proposal_id=proposal.proposal_id,
+                    action_type=proposal.action_type,
+                    signing_digest=signing_digest,
+                    signature=signature_hex,
+                    consent_scope=decoded["consent_scope"],
+                    pii_commitment=decoded["pii_commitment"],
+                    regulatory_trail_hash=decoded["regulatory_trail_hash"],
+                    pinned_model_id=decoded["pinned_model_id"],
+                    proposal_hash=decoded["proposal_hash"],
+                    model_id=decoded["model_id"],
+                    signature_valid=signature_valid,
+                )
 
-            return OnChainReceipt(
-                approved=approved,
-                decision_code=decision_code,
-                decision_label=decode_reason_label(decision_code),
-                receipt_hash=decoded["receipt_hash"],
-                model_name=decoded["model_name"],
-                model_version=decoded["model_version"],
-                policy_id=decoded["policy_id"],
-                policy_version=decoded["policy_version"],
-                context_hash=decoded["context_hash"],
-                evidence_coverage=int(decoded["evidence_coverage"]),
-                risk_score=int(decoded["risk_score"]),
-                safety_plane_decision=safety_decision,
-                chain_id=chain_id,
-                gate_address=self.gate_address,
-                tx_hash=str(tx_hash),
-                block_number=block_number,
-                log_index=log_index,
-                proposal_id=proposal.proposal_id,
-                action_type=proposal.action_type,
-                signing_digest=signing_digest,
-                signature=signature_hex,
-                consent_scope=decoded["consent_scope"],
-                pii_commitment=decoded["pii_commitment"],
-                regulatory_trail_hash=decoded["regulatory_trail_hash"],
-                pinned_model_id=decoded["pinned_model_id"],
-                proposal_hash=decoded["proposal_hash"],
-                model_id=decoded["model_id"],
-                signature_valid=signature_valid,
+            self._verify_receipt_within_envelope(receipt, started_at=started_at)
+            elapsed_ms = (time.monotonic() - started_at) * 1000.0
+            envelope_result = self._envelope_enforcer.record_outcome(
+                elapsed_ms,
+                stage="completed",
+                decision_code=receipt.decision_code,
+                decision_label=receipt.decision_label,
             )
+            if not envelope_result.within_envelope:
+                return self._fail_closed_indeterminate_receipt(
+                    proposal,
+                    chain_id=chain_id,
+                    signing_digest=signing_digest,
+                    signature_hex=signature_hex,
+                )
+            return receipt
         except AbiArityMismatchError:
             raise
+        except OperationalEnvelopeError as exc:
+            elapsed_ms = (time.monotonic() - started_at) * 1000.0
+            self._envelope_enforcer.record_outcome(
+                elapsed_ms,
+                stage=exc.stage,
+                decision_code=self._operational_envelope.fallback_decision_code,
+                decision_label=self._operational_envelope.fallback_decision_label,
+                failure_reason=exc.failure_reason,
+            )
+            return self._fail_closed_indeterminate_receipt(
+                proposal,
+                chain_id=chain_id,
+                signing_digest=signing_digest,
+                signature_hex=signature_hex,
+            )
         except Exception:
-            return self._fail_closed_indeterminate_receipt(proposal, chain_id=chain_id)
+            elapsed_ms = (time.monotonic() - started_at) * 1000.0
+            self._envelope_enforcer.record_outcome(
+                elapsed_ms,
+                stage="submit_proposal",
+                decision_code=self._operational_envelope.fallback_decision_code,
+                decision_label=self._operational_envelope.fallback_decision_label,
+                failure_reason="rpc_unavailable",
+            )
+            return self._fail_closed_indeterminate_receipt(
+                proposal,
+                chain_id=chain_id,
+                signing_digest=signing_digest,
+                signature_hex=signature_hex,
+            )
 
     @staticmethod
     def _attach_graph_digest_to_receipt(
@@ -1403,19 +1844,28 @@ class ActionGateCopilotClient:
             )
 
         receipt = self._attach_graph_digest_to_receipt(receipt, graph_result)
+        envelope_result = self._envelope_enforcer.last_result
         latency_ms = (time.perf_counter() - start) * 1000.0
 
         # Falha incerta de transporte/timeout ou recibo não selado on-chain -> RECONCILIATION_REQUIRED.
-        is_uncertain_failure = receipt.decision_code == REASON_REJECTED_INDETERMINATE and (
-            receipt.tx_hash == ZERO_BYTES32 or receipt.receipt_hash == ZERO_BYTES32
+        is_uncertain_failure = (
+            envelope_result is not None and not envelope_result.within_envelope
+        ) or (
+            receipt.decision_code == REASON_REJECTED_INDETERMINATE
+            and (receipt.tx_hash == ZERO_BYTES32 or receipt.receipt_hash == ZERO_BYTES32)
         )
         if is_uncertain_failure:
+            failure_reason = (
+                f"operational_envelope_violation:{envelope_result.failure_reason}"
+                if envelope_result is not None and not envelope_result.within_envelope
+                else "indeterminate_rpc_or_receipt_timeout"
+            )
             self._effect_ledger.transition(
                 idempotency_key=resolved_key,
                 to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
                 expected_fence=execute_fence,
                 expected_from_state=EffectLedgerState.EXECUTE,
-                reason="indeterminate_rpc_or_receipt_timeout",
+                reason=failure_reason,
                 receipt=receipt,
                 forwarded_to_attendant=False,
             )
@@ -1428,6 +1878,7 @@ class ActionGateCopilotClient:
                 idempotency_key=resolved_key,
                 effect_state=EffectLedgerState.RECONCILIATION_REQUIRED,
                 graph_result=graph_result,
+                operational_envelope=envelope_result,
                 **graph_fields,
             )
 
@@ -1464,6 +1915,7 @@ class ActionGateCopilotClient:
                 idempotency_key=resolved_key,
                 effect_state=EffectLedgerState.COMPENSATE,
                 graph_result=graph_result,
+                operational_envelope=envelope_result,
                 **graph_fields,
             )
 
@@ -1491,6 +1943,7 @@ class ActionGateCopilotClient:
                     idempotency_key=resolved_key,
                     effect_state=EffectLedgerState.RECONCILIATION_REQUIRED,
                     graph_result=graph_result,
+                    operational_envelope=envelope_result,
                     **graph_fields,
                 )
 
@@ -1512,5 +1965,6 @@ class ActionGateCopilotClient:
             idempotency_key=resolved_key,
             effect_state=EffectLedgerState.COMMIT,
             graph_result=graph_result,
+            operational_envelope=envelope_result,
             **graph_fields,
         )

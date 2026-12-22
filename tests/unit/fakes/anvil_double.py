@@ -15,6 +15,7 @@ import json
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -128,6 +129,7 @@ def _point_mul_jac(k: int, point: tuple[int, int]) -> tuple[int, int, int]:
     return result
 
 
+@lru_cache(maxsize=256)
 def _ecrecover_address(digest_hex: str, signature: bytes) -> str | None:
     """Recupera o endereço Ethereum a partir de `(digest, signature_65b)` em secp256k1 (low-s)."""
     if len(signature) != 65:
