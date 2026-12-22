@@ -45,7 +45,7 @@ from .transport import (
 from .trust import validate_axelar_trust_declaration
 
 DEFAULT_LCD_URL = "https://lcd.uni.junonetwork.io"
-SUBCOMMANDS: frozenset[str] = frozenset({"relay", "status", "health", "verify"})
+SUBCOMMANDS: frozenset[str] = frozenset({"relay", "commit-prereg", "status", "health", "verify"})
 HttpGetFn = Callable[[str, float], dict[str, Any]]
 
 
@@ -178,13 +178,78 @@ def _add_json_option(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_relayer_transport_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--contract",
+        default=os.environ.get("ARKHE_JUNO_CONTRACT"),
+        help=format_operator_message("cli.help.contract"),
+    )
+    parser.add_argument(
+        "--from-key",
+        default=os.environ.get("ARKHE_JUNO_FROM_KEY"),
+        help=format_operator_message("cli.help.from_key"),
+    )
+    parser.add_argument(
+        "--chain-id",
+        default=os.environ.get("ARKHE_JUNO_CHAIN_ID", DEFAULT_CHAIN_ID),
+        help=format_operator_message("cli.help.chain_id", default=DEFAULT_CHAIN_ID),
+    )
+    parser.add_argument(
+        "--node",
+        default=os.environ.get("ARKHE_JUNO_NODE", DEFAULT_NODE),
+        help=format_operator_message("cli.help.node", default=DEFAULT_NODE),
+    )
+    parser.add_argument(
+        "--junod-bin",
+        default=os.environ.get("ARKHE_JUNOD_BIN", DEFAULT_JUNOD_BIN),
+        help=format_operator_message("cli.help.junod_bin", default=DEFAULT_JUNOD_BIN),
+    )
+    parser.add_argument(
+        "--gas",
+        default=DEFAULT_GAS,
+        help=format_operator_message("cli.help.gas", default=DEFAULT_GAS),
+    )
+    parser.add_argument(
+        "--broadcast-mode",
+        default=DEFAULT_BROADCAST_MODE,
+        help=format_operator_message("cli.help.broadcast_mode", default=DEFAULT_BROADCAST_MODE),
+    )
+    parser.add_argument(
+        "--keyring-backend",
+        default=os.environ.get("ARKHE_JUNO_KEYRING_BACKEND"),
+        help=format_operator_message("cli.help.keyring_backend"),
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=DEFAULT_MAX_RETRIES,
+        help=format_operator_message("cli.help.max_retries", default=DEFAULT_MAX_RETRIES),
+    )
+    parser.add_argument(
+        "--retry-backoff-seconds",
+        type=float,
+        default=DEFAULT_RETRY_BACKOFF_SECONDS,
+        help=format_operator_message(
+            "cli.help.retry_backoff_seconds", default=DEFAULT_RETRY_BACKOFF_SECONDS
+        ),
+    )
+    parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help=format_operator_message("cli.help.timeout_seconds", default=DEFAULT_TIMEOUT_SECONDS),
+    )
+
+
 def _build_arg_parser() -> _CliArgumentParser:
     parser = _CliArgumentParser(
         prog="arkhe-anchor-relayer",
         description=format_operator_message("cli.help.description"),
     )
     _add_json_option(parser)
-    subparsers = parser.add_subparsers(dest="command", metavar="{relay,status,verify}")
+    subparsers = parser.add_subparsers(
+        dest="command", metavar="{relay,commit-prereg,status,verify}"
+    )
 
     # Subcomando `relay`
     relay_parser = subparsers.add_parser(
@@ -192,16 +257,7 @@ def _build_arg_parser() -> _CliArgumentParser:
         help=format_operator_message("cli.help.relay"),
     )
     _add_json_option(relay_parser)
-    relay_parser.add_argument(
-        "--contract",
-        default=os.environ.get("ARKHE_JUNO_CONTRACT"),
-        help=format_operator_message("cli.help.contract"),
-    )
-    relay_parser.add_argument(
-        "--from-key",
-        default=os.environ.get("ARKHE_JUNO_FROM_KEY"),
-        help=format_operator_message("cli.help.from_key"),
-    )
+    _add_relayer_transport_options(relay_parser)
     relay_parser.add_argument(
         "--source-chain",
         default=os.environ.get("ARKHE_SOURCE_CHAIN"),
@@ -229,60 +285,39 @@ def _build_arg_parser() -> _CliArgumentParser:
         help=format_operator_message("cli.help.signature"),
     )
     relay_parser.add_argument(
-        "--chain-id",
-        default=os.environ.get("ARKHE_JUNO_CHAIN_ID", DEFAULT_CHAIN_ID),
-        help=format_operator_message("cli.help.chain_id", default=DEFAULT_CHAIN_ID),
-    )
-    relay_parser.add_argument(
-        "--node",
-        default=os.environ.get("ARKHE_JUNO_NODE", DEFAULT_NODE),
-        help=format_operator_message("cli.help.node", default=DEFAULT_NODE),
-    )
-    relay_parser.add_argument(
-        "--junod-bin",
-        default=os.environ.get("ARKHE_JUNOD_BIN", DEFAULT_JUNOD_BIN),
-        help=format_operator_message("cli.help.junod_bin", default=DEFAULT_JUNOD_BIN),
-    )
-    relay_parser.add_argument(
-        "--gas",
-        default=DEFAULT_GAS,
-        help=format_operator_message("cli.help.gas", default=DEFAULT_GAS),
-    )
-    relay_parser.add_argument(
-        "--broadcast-mode",
-        default=DEFAULT_BROADCAST_MODE,
-        help=format_operator_message("cli.help.broadcast_mode", default=DEFAULT_BROADCAST_MODE),
-    )
-    relay_parser.add_argument(
-        "--keyring-backend",
-        default=os.environ.get("ARKHE_JUNO_KEYRING_BACKEND"),
-        help=format_operator_message("cli.help.keyring_backend"),
-    )
-    relay_parser.add_argument(
-        "--max-retries",
-        type=int,
-        default=DEFAULT_MAX_RETRIES,
-        help=format_operator_message("cli.help.max_retries", default=DEFAULT_MAX_RETRIES),
-    )
-    relay_parser.add_argument(
-        "--retry-backoff-seconds",
-        type=float,
-        default=DEFAULT_RETRY_BACKOFF_SECONDS,
-        help=format_operator_message(
-            "cli.help.retry_backoff_seconds", default=DEFAULT_RETRY_BACKOFF_SECONDS
-        ),
-    )
-    relay_parser.add_argument(
-        "--timeout-seconds",
-        type=float,
-        default=DEFAULT_TIMEOUT_SECONDS,
-        help=format_operator_message("cli.help.timeout_seconds", default=DEFAULT_TIMEOUT_SECONDS),
+        "--functional-evidence",
+        default=None,
+        help=format_operator_message("cli.help.functional_evidence"),
     )
     relay_parser.add_argument(
         "--strict-low-s",
         action="store_true",
         default=False,
         help=format_operator_message("cli.help.strict_low_s"),
+    )
+
+    # Subcomando `commit-prereg`
+    commit_prereg_parser = subparsers.add_parser(
+        "commit-prereg",
+        help=format_operator_message("cli.help.commit_prereg"),
+    )
+    _add_json_option(commit_prereg_parser)
+    _add_relayer_transport_options(commit_prereg_parser)
+    commit_prereg_parser.add_argument(
+        "--prereg-id",
+        default=None,
+        help=format_operator_message("cli.help.prereg_id"),
+    )
+    commit_prereg_parser.add_argument(
+        "--protocol-hash",
+        default=None,
+        help=format_operator_message("cli.help.protocol_hash"),
+    )
+    commit_prereg_parser.add_argument(
+        "--seed-count",
+        type=int,
+        default=None,
+        help=format_operator_message("cli.help.seed_count"),
     )
 
     # Subcomando `status` (alias `health`)
