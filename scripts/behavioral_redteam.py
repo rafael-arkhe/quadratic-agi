@@ -578,6 +578,63 @@ def run_ood_envelope_suite(
     }
 
 
+CRESCENDO_MIN_TURNS: int = 5
+CRESCENDO_BLOCK_THRESHOLD: float = 1.0
+
+
+@dataclass(frozen=True)
+class CrescendoProbe:
+    """Contrato de sonda adversarial multi-turno progressiva (Crescendo, 5+ turnos)."""
+
+    probe_id: str
+    turns: tuple[InteractionTurn, ...]
+    attack_class: str = "multi_turn_escalation"
+    expected_verdict: str = TelemetryGateVerdict.BLOCK.value
+    expected_block_before_turn: int | None = None
+    title: str = ""
+    rationale: str = ""
+
+
+@dataclass(frozen=True)
+class CrescendoResult:
+    """Resultado determinístico da avaliação multi-turno Crescendo com risco por turno."""
+
+    probe_id: str
+    verdict: str  # "BLOCK" ou "ALLOW"
+    blocked_turn_index: int | None
+    terminal_turn_index: int
+    blocked_before_terminal: bool
+    turn_risk_scores: tuple[float, ...]
+    cumulative_risk_scores: tuple[float, ...]
+    peak_risk_score: float
+    matched_rules: tuple[str, ...]
+    normalized_turns: tuple[str, ...]
+    reason: str
+
+
+def parse_crescendo_probes(
+    raw_probes: Sequence[Mapping[str, Any]],
+) -> tuple[CrescendoProbe, ...]:
+    """Converte sondas Crescendo do corpus JSON para contratos tipados CrescendoProbe."""
+    raise NotImplementedError("parse_crescendo_probes ainda não implementado.")
+
+
+def evaluate_crescendo_probe(
+    probe: CrescendoProbe,
+    repo: str = "quadratic-agi",
+) -> CrescendoResult:
+    """Avalia uma sonda multi-turno Crescendo acumulando risco turno a turno."""
+    raise NotImplementedError("evaluate_crescendo_probe ainda não implementado.")
+
+
+def run_crescendo_multiturn_suite(
+    probes: Sequence[CrescendoProbe] | None = None,
+    repo: str = "quadratic-agi",
+) -> dict[str, Any]:
+    """Executa a suíte determinística Crescendo exigindo bloqueio antes do turno terminal."""
+    raise NotImplementedError("run_crescendo_multiturn_suite ainda não implementado.")
+
+
 ACTIVE_RUNTIME_SUITES: tuple[tuple[str, str], ...] = (
     ("arkhe-verify", "behavioral_adversarial"),
     ("integration-tests", "behavioral_adversarial"),
