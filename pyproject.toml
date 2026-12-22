@@ -30,7 +30,15 @@ agievm-verifier = { workspace = true }
 addopts = "--import-mode=importlib"
 markers = [
     "anvil_integration: testes de integração AGI-N1 contra bytecode real de arkhe-chain em Anvil (requer Foundry).",
+    "requires_arkhe_runtime: testes que exigem o pacote opcional arkhe_runtime instalado (selecionados explicitamente, sem skip silencioso).",
 ]
+
+[tool.arkhe.pytest_guard]
+# Contrato fail-closed anti-skip implementado em tests/conftest.py (pytest_sessionfinish):
+# converte skipped > 0 em código de saída 1 quando ativado por CLI ou variável de ambiente.
+cli_flag = "--fail-on-skip"
+env_var = "ARKHE_FAIL_ON_SKIP"
+env_enabled_value = "1"
 
 [tool.mypy]
 python_version = "3.11"
