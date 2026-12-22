@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
 
@@ -412,15 +413,196 @@ class N1EpisodeAnchorReconciler:
 
     def __init__(self, transport: N1EpisodeAnchorTransport) -> None:
         self._transport = transport
+        self._lock = threading.RLock()
+        self._records: dict[str, EpisodeAnchorRecord] = {}
+        self._requests: dict[str, EpisodeAnchorRequest] = {}
+
+    @staticmethod
+    def _normalize_key(receipt_hash: str) -> str:
+        return receipt_hash.strip().lower()
+
+    @staticmethod
+    def _validate_receipt_matches(
+        receipt: OnChainEpisodeReceipt,
+        *,
+        expected_receipt_hash: str,
+        expected_proposal_hash: str | None,
+    ) -> bool:
+        if not receipt.is_verified_finalized:
+            return False
+        if receipt.receipt_hash.lower() != expected_receipt_hash.lower():
+            return False
+        if expected_proposal_hash and (
+            not receipt.proposal_hash
+            or receipt.proposal_hash.lower() != expected_proposal_hash.lower()
+        ):
+            return False
+        return True
+
+    @staticmethod
+    def _transition(
+        record: EpisodeAnchorRecord,
+        to_state: AnchorState,
+        *,
+        reason_code: str,
+        details: str = "",
+        attempts: int | None = None,
+        reconciliation_checks: int | None = None,
+        onchain_receipt: OnChainEpisodeReceipt | None = None,
+        proposal_hash: str | None = None,
+        error: str | None = None,
+    ) -> EpisodeAnchorRecord:
+        allowed = ALLOWED_ANCHOR_TRANSITIONS[record.state]
+        if to_state not in allowed:
+            raise RuntimeError(
+                f"FAIL_CLOSED: transição de estado inválida {record.state.value} -> {to_state.value}."
+            )
+        transition = AnchorTransition(
+            from_state=record.state,
+            to_state=to_state,
+            reason_code=reason_code,
+            details=details,
+        )
+        return EpisodeAnchorRecord(
+            receipt_hash=record.receipt_hash,
+            proposal_hash=proposal_hash if proposal_hash is not None else record.proposal_hash,
+            state=to_state,
+            reason_code=reason_code,
+            attempts=record.attempts if attempts is None else attempts,
+            reconciliation_checks=(
+                record.reconciliation_checks
+                if reconciliation_checks is None
+                else reconciliation_checks
+            ),
+            onchain_receipt=onchain_receipt,
+            transitions=(*record.transitions, transition),
+            error=error,
+        )
 
     def get_state(self, receipt_hash: str) -> AnchorState | None:
-        raise NotImplementedError("Reconciliação idempotente ainda não implementada.")
+        with self._lock:
+            rec = self._records.get(self._normalize_key(receipt_hash))
+            return None if rec is None else rec.state
 
     def get_record(self, receipt_hash: str) -> EpisodeAnchorRecord | None:
-        raise NotImplementedError("Reconciliação idempotente ainda não implementada.")
+        with self._lock:
+            return self._records.get(self._normalize_key(receipt_hash))
+
+    def _submit_once(
+        self,
+        key: str,
+        submitted_record: EpisodeAnchorRecord,
+        request: EpisodeAnchorRequest,
+    ) -> EpisodeAnchorRecord:
+        next_attempts = submitted_record.attempts + 1
+        try:
+            receipt = self._transport.submit_anchor_episode(request)
+        except (TimeoutError, RuntimeClientError, OSError) as exc:
+            updated = self._transition(
+                submitted_record,
+                AnchorState.RECONCILIATION_REQUIRED,
+                reason_code=REASON_RECONCILIATION_REQUIRED,
+                details="timeout ou erro indeterminado de RPC; reconciliação on-chain obrigatória antes de reenvio",
+                attempts=next_attempts,
+                onchain_receipt=None,
+                error=str(exc),
+            )
+            self._records[key] = updated
+            return updated
+        except Exception as exc:
+            updated = self._transition(
+                submitted_record,
+                AnchorState.FAILED,
+                reason_code=REASON_REJECTED_INDETERMINATE,
+                details="falha determinística antes de confirmação on-chain",
+                attempts=next_attempts,
+                onchain_receipt=None,
+                error=str(exc),
+            )
+            self._records[key] = updated
+            return updated
+
+        if self._validate_receipt_matches(
+            receipt,
+            expected_receipt_hash=request.receipt_hash,
+            expected_proposal_hash=request.proposal_hash,
+        ):
+            confirmed = self._transition(
+                submitted_record,
+                AnchorState.CONFIRMED,
+                reason_code=REASON_OK,
+                details="ancoragem confirmada diretamente pelo RPC",
+                attempts=next_attempts,
+                onchain_receipt=receipt,
+                error=None,
+            )
+            self._records[key] = confirmed
+            return confirmed
+
+        inconclusive = self._transition(
+            submitted_record,
+            AnchorState.RECONCILIATION_REQUIRED,
+            reason_code=REASON_RECONCILIATION_REQUIRED,
+            details="recibo retornado na submissão não é finalizado/consistente; reconciliação obrigatória",
+            attempts=next_attempts,
+            onchain_receipt=None,
+            error="FAIL_CLOSED: recibo retornado na submissão não verificado.",
+        )
+        self._records[key] = inconclusive
+        return inconclusive
 
     def anchor_episode(self, request: EpisodeAnchorRequest) -> EpisodeAnchorRecord:
-        raise NotImplementedError("Reconciliação idempotente ainda não implementada.")
+        with self._lock:
+            key = self._normalize_key(request.receipt_hash)
+            existing = self._records.get(key)
+            if existing is not None:
+                if existing.state.is_terminal:
+                    return existing
+                if existing.state == AnchorState.RECONCILIATION_REQUIRED:
+                    if (
+                        existing.proposal_hash
+                        and existing.proposal_hash.lower() != request.proposal_hash.lower()
+                    ):
+                        return replace(
+                            existing,
+                            error="FAIL_CLOSED: proposal_hash divergente para receipt_hash em reconciliação.",
+                        )
+                    return self.reconcile(request.receipt_hash, resubmit_if_absent=False)
+
+            pending = EpisodeAnchorRecord(
+                receipt_hash=request.receipt_hash,
+                proposal_hash=request.proposal_hash,
+                state=AnchorState.PENDING,
+                reason_code=REASON_OK,
+                attempts=0,
+                reconciliation_checks=0,
+            )
+            if not request.is_valid:
+                failed = self._transition(
+                    pending,
+                    AnchorState.FAILED,
+                    reason_code=REASON_INVALID_ANCHOR_REQUEST,
+                    details="solicitação de ancoragem episódica rejeitada fail-closed antes do RPC",
+                    attempts=0,
+                    onchain_receipt=None,
+                    error="FAIL_CLOSED: solicitação de ancoragem episódica inválida.",
+                )
+                if key:
+                    self._records[key] = failed
+                return failed
+
+            self._requests[key] = request
+            submitted = self._transition(
+                pending,
+                AnchorState.SUBMITTED,
+                reason_code=REASON_OK,
+                details="submissão inicial para N1EpisodeAnchor.anchorN1Episode",
+                attempts=0,
+                onchain_receipt=None,
+                error=None,
+            )
+            self._records[key] = submitted
+            return self._submit_once(key, submitted, request)
 
     def reconcile(
         self,
@@ -428,5 +610,113 @@ class N1EpisodeAnchorReconciler:
         *,
         resubmit_if_absent: bool = False,
     ) -> EpisodeAnchorRecord:
-        raise NotImplementedError("Reconciliação idempotente ainda não implementada.")
+        with self._lock:
+            if not _is_valid_nonzero_bytes32(receipt_hash):
+                return EpisodeAnchorRecord(
+                    receipt_hash=receipt_hash,
+                    proposal_hash="",
+                    state=AnchorState.FAILED,
+                    reason_code=REASON_INVALID_ANCHOR_REQUEST,
+                    attempts=0,
+                    reconciliation_checks=0,
+                    error="FAIL_CLOSED: receipt_hash inválido para reconciliação.",
+                )
 
+            key = self._normalize_key(receipt_hash)
+            existing = self._records.get(key)
+            if existing is not None and existing.state.is_terminal:
+                return existing
+
+            if existing is None:
+                existing = EpisodeAnchorRecord(
+                    receipt_hash=receipt_hash,
+                    proposal_hash="",
+                    state=AnchorState.RECONCILIATION_REQUIRED,
+                    reason_code=REASON_RECONCILIATION_REQUIRED,
+                    attempts=0,
+                    reconciliation_checks=0,
+                )
+
+            next_checks = existing.reconciliation_checks + 1
+            try:
+                onchain_receipt = self._transport.query_onchain_receipt(receipt_hash)
+            except (TimeoutError, RuntimeClientError, OSError) as exc:
+                stayed = replace(
+                    existing,
+                    state=AnchorState.RECONCILIATION_REQUIRED,
+                    reason_code=REASON_RECONCILIATION_REQUIRED,
+                    reconciliation_checks=next_checks,
+                    onchain_receipt=None,
+                    error=str(exc),
+                )
+                self._records[key] = stayed
+                return stayed
+            except Exception as exc:
+                stayed = replace(
+                    existing,
+                    state=AnchorState.RECONCILIATION_REQUIRED,
+                    reason_code=REASON_RECONCILIATION_REQUIRED,
+                    reconciliation_checks=next_checks,
+                    onchain_receipt=None,
+                    error=str(exc),
+                )
+                self._records[key] = stayed
+                return stayed
+
+            if onchain_receipt is not None and onchain_receipt.finalized:
+                expected_proposal = existing.proposal_hash or None
+                if self._validate_receipt_matches(
+                    onchain_receipt,
+                    expected_receipt_hash=receipt_hash,
+                    expected_proposal_hash=expected_proposal,
+                ):
+                    confirmed = self._transition(
+                        existing,
+                        AnchorState.CONFIRMED,
+                        reason_code=REASON_RECONCILED_ONCHAIN,
+                        details="recibo finalizado confirmado via reconsulta idempotente em N1EpisodeAnchor",
+                        reconciliation_checks=next_checks,
+                        onchain_receipt=onchain_receipt,
+                        proposal_hash=existing.proposal_hash
+                        or (onchain_receipt.proposal_hash or ""),
+                        error=None,
+                    )
+                    self._records[key] = confirmed
+                    return confirmed
+
+                mismatched = replace(
+                    existing,
+                    state=AnchorState.RECONCILIATION_REQUIRED,
+                    reason_code=REASON_RECONCILIATION_REQUIRED,
+                    reconciliation_checks=next_checks,
+                    onchain_receipt=None,
+                    error="FAIL_CLOSED: recibo on-chain divergente ou não verificado durante reconciliação.",
+                )
+                self._records[key] = mismatched
+                return mismatched
+
+            # Ausência on-chain confirmada explicitamente pelo contrato N1EpisodeAnchor.
+            absent_record = replace(
+                existing,
+                state=AnchorState.RECONCILIATION_REQUIRED,
+                reason_code=REASON_RECONCILIATION_REQUIRED,
+                reconciliation_checks=next_checks,
+                onchain_receipt=None,
+                error=None,
+            )
+            self._records[key] = absent_record
+
+            if resubmit_if_absent and key in self._requests:
+                resubmitting = self._transition(
+                    absent_record,
+                    AnchorState.SUBMITTED,
+                    reason_code=REASON_OK,
+                    details="ausência on-chain confirmada em N1EpisodeAnchor; reenvio autorizado",
+                    reconciliation_checks=next_checks,
+                    onchain_receipt=None,
+                    error=None,
+                )
+                self._records[key] = resubmitting
+                return self._submit_once(key, resubmitting, self._requests[key])
+
+            return absent_record
