@@ -21,10 +21,13 @@ from arkhe_juno_relayer.errors import (
     EXIT_CODE_USAGE,
     EXIT_CODE_VALIDATION,
     EXIT_CODES,
+    REJECTED_DUPLICATE_PREREG_COMMITMENT,
     REJECTED_DUPLICATE_RECEIPT,
     REJECTED_HIGH_S_SIGNATURE,
     REJECTED_INVALID_INPUT,
+    REJECTED_INVALID_PREREG_COMMITMENT,
     REJECTED_INVALID_TRUST_DECLARATION,
+    REJECTED_MISSING_PREREG_COMMITMENT,
     REJECTED_RPC_UNAVAILABLE,
 )
 
@@ -915,3 +918,305 @@ def test_cli_status_xclock_returns_rejected_indeterminate_on_jailed_supervisor(
     assert payload_healthy["result"]["juno_timestamp"] == 1765000106
     assert payload_healthy["result"]["proof_hash"] == f"0x{healthy_hash}"
     assert payload_healthy["result"]["decision_code"] == "HEALTHY"
+
+
+def test_cli_commit_prereg_and_relay_with_functional_evidence_fail_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Valida `commit-prereg` e `relay --functional-evidence` com rejeição fail-closed."""
+    prereg_id = "acal-prereg-2026-cli-001"
+    protocol_hash = "0x" + ("ab" * 32)
+    evidence_digest = "0x" + ("cd" * 32)
+    receipt_hash = "0x" + ("11" * 32)
+    emitter_hex = "02" + ("aa" * 32)
+    sig_b64 = base64.b64encode(b"\x22" * 64).decode("ascii")
+
+    # 1. `commit-prereg --json` em sucesso: envia ExecuteMsg::CommitPrereg via x/feepay.
+    prereg_runner = MagicMock(
+        return_value=subprocess.CompletedProcess(
+            args=["junod"],
+            returncode=0,
+            stdout=json.dumps({"code": 0, "txhash": "TX_CLI_PREREG_OK"}),
+            stderr="",
+        )
+    )
+    rc_prereg = run_cli(
+        [
+            "commit-prereg",
+            "--json",
+            "--contract",
+            "juno1contract",
+            "--from-key",
+            "arkhe-relayer",
+            "--prereg-id",
+            prereg_id,
+            "--protocol-hash",
+            protocol_hash,
+            "--seed-count",
+            "5",
+            "--retry-backoff-seconds",
+            "0",
+        ],
+        runner=prereg_runner,
+    )
+    captured_prereg = capsys.readouterr()
+    assert rc_prereg == EXIT_CODE_OK == 0
+    payload_prereg = json.loads(captured_prereg.out)
+    assert payload_prereg["ok"] is True
+    assert payload_prereg["command"] == "commit-prereg"
+    assert payload_prereg["result"] == {
+        "status": "COMMITTED",
+        "contract": "juno1contract",
+        "prereg_id": prereg_id,
+        "protocol_hash": protocol_hash,
+        "seed_count": 5,
+        "chain_id": "uni-7",
+        "tx_hash": "TX_CLI_PREREG_OK",
+    }
+    assert prereg_runner.call_count == 1
+    prereg_cmd = prereg_runner.call_args.args[0]
+    assert prereg_cmd[prereg_cmd.index("--fees") + 1] == "0ujuno"
+    assert json.loads(prereg_cmd[5]) == {
+        "commit_prereg": {
+            "prereg_id": prereg_id,
+            "protocol_hash": protocol_hash,
+            "seed_count": 5,
+        }
+    }
+
+    # 2. `commit-prereg --json` com argumentos obrigatórios ausentes -> EXIT_CODE_USAGE (2).
+    rc_prereg_usage = run_cli(
+        ["commit-prereg", "--json", "--contract", "juno1contract", "--prereg-id", prereg_id],
+        runner=prereg_runner,
+    )
+    payload_prereg_usage = json.loads(capsys.readouterr().out)
+    assert rc_prereg_usage == EXIT_CODE_USAGE == 2
+    assert payload_prereg_usage["ok"] is False
+    assert payload_prereg_usage["command"] == "commit-prereg"
+    assert payload_prereg_usage["error"]["code"] == "CLI_USAGE_ERROR"
+
+    # 3. `commit-prereg --json` fail-closed local com seed_count=0 -> EXIT_CODE_VALIDATION (4), sem broadcast.
+    never_called_runner = MagicMock()
+    rc_prereg_bad_seed = run_cli(
+        [
+            "commit-prereg",
+            "--json",
+            "--contract",
+            "juno1contract",
+            "--from-key",
+            "arkhe-relayer",
+            "--prereg-id",
+            prereg_id,
+            "--protocol-hash",
+            protocol_hash,
+            "--seed-count",
+            "0",
+            "--retry-backoff-seconds",
+            "0",
+        ],
+        runner=never_called_runner,
+    )
+    payload_bad_seed = json.loads(capsys.readouterr().out)
+    assert rc_prereg_bad_seed == EXIT_CODE_VALIDATION == 4
+    assert payload_bad_seed["ok"] is False
+    assert payload_bad_seed["command"] == "commit-prereg"
+    assert payload_bad_seed["error"]["code"] == REJECTED_INVALID_PREREG_COMMITMENT
+    never_called_runner.assert_not_called()
+
+    # 4. `commit-prereg --json` com rejeição contratual duplicada -> EXIT_CODE_ANCHOR (5), sem retry.
+    dup_prereg_runner = MagicMock(
+        return_value=subprocess.CompletedProcess(
+            args=["junod"],
+            returncode=1,
+            stdout="",
+            stderr=f"execute wasm failed: {REJECTED_DUPLICATE_PREREG_COMMITMENT}: já registrado",
+        )
+    )
+    rc_prereg_dup = run_cli(
+        [
+            "commit-prereg",
+            "--json",
+            "--contract",
+            "juno1contract",
+            "--from-key",
+            "arkhe-relayer",
+            "--prereg-id",
+            prereg_id,
+            "--protocol-hash",
+            protocol_hash,
+            "--seed-count",
+            "5",
+            "--max-retries",
+            "3",
+            "--retry-backoff-seconds",
+            "0",
+        ],
+        runner=dup_prereg_runner,
+    )
+    payload_dup_prereg = json.loads(capsys.readouterr().out)
+    assert rc_prereg_dup == EXIT_CODE_ANCHOR == 5
+    assert payload_dup_prereg["ok"] is False
+    assert payload_dup_prereg["error"]["code"] == REJECTED_DUPLICATE_PREREG_COMMITMENT
+    assert dup_prereg_runner.call_count == 1
+
+    # 5. `relay --json --functional-evidence <arquivo.json>` com FunctionalEvidencePayload válido -> sucesso.
+    valid_evidence = {
+        "evidence_digest": evidence_digest,
+        "provenance": "hardware_attested",
+        "tau_label": "CONFIRMADO",
+        "prereg_id": prereg_id,
+    }
+    evidence_file = tmp_path / "functional-evidence.json"
+    evidence_file.write_text(json.dumps(valid_evidence), encoding="utf-8")
+
+    relay_ok_runner = MagicMock(
+        return_value=subprocess.CompletedProcess(
+            args=["junod"],
+            returncode=0,
+            stdout=json.dumps({"code": 0, "txhash": "TX_CLI_EVIDENCE_FILE_OK"}),
+            stderr="",
+        )
+    )
+    base_relay_args = [
+        "relay",
+        "--json",
+        "--contract",
+        "juno1contract",
+        "--from-key",
+        "arkhe-relayer",
+        "--source-chain",
+        "arbitrum",
+        "--receipt-hash",
+        receipt_hash,
+        "--timestamp",
+        "1765000200",
+        "--emitter-address",
+        emitter_hex,
+        "--signature",
+        sig_b64,
+        "--retry-backoff-seconds",
+        "0",
+    ]
+    rc_relay_file = run_cli(
+        [*base_relay_args, "--functional-evidence", str(evidence_file)],
+        runner=relay_ok_runner,
+    )
+    payload_relay_file = json.loads(capsys.readouterr().out)
+    assert rc_relay_file == EXIT_CODE_OK == 0
+    assert payload_relay_file["ok"] is True
+    assert payload_relay_file["command"] == "relay"
+    assert payload_relay_file["result"]["tx_hash"] == "TX_CLI_EVIDENCE_FILE_OK"
+    assert payload_relay_file["result"]["functional_evidence"] == valid_evidence
+    sent_relay_msg = json.loads(relay_ok_runner.call_args.args[0][5])
+    assert sent_relay_msg["anchor_receipt"]["functional_evidence"] == valid_evidence
+
+    # 6. `relay --json --functional-evidence <string JSON>` válido -> sucesso.
+    inline_evidence = {
+        "evidence_digest": evidence_digest,
+        "provenance": "in_memory_simulation",
+        "tau_label": "DERIVADO",
+        "prereg_id": prereg_id,
+    }
+    rc_relay_inline = run_cli(
+        [*base_relay_args, "--functional-evidence", json.dumps(inline_evidence)],
+        runner=relay_ok_runner,
+    )
+    payload_relay_inline = json.loads(capsys.readouterr().out)
+    assert rc_relay_inline == EXIT_CODE_OK == 0
+    assert payload_relay_inline["ok"] is True
+    assert payload_relay_inline["result"]["functional_evidence"] == inline_evidence
+    sent_inline_msg = json.loads(relay_ok_runner.call_args.args[0][5])
+    assert sent_inline_msg["anchor_receipt"]["functional_evidence"] == inline_evidence
+
+    # 7. Fail-closed: `tau_label` inválido, violação de disciplina τ e `prereg_id` ausente/vazio rejeitam antes do envio.
+    invalid_evidence_cases = [
+        (
+            "tau_label inválido",
+            json.dumps(
+                {
+                    "evidence_digest": evidence_digest,
+                    "provenance": "hardware_attested",
+                    "tau_label": "SENCIENTE",
+                    "prereg_id": prereg_id,
+                }
+            ),
+        ),
+        (
+            "violação de disciplina τ (CONFIRMADO em simulação)",
+            json.dumps(
+                {
+                    "evidence_digest": evidence_digest,
+                    "provenance": "in_memory_simulation",
+                    "tau_label": "CONFIRMADO",
+                    "prereg_id": prereg_id,
+                }
+            ),
+        ),
+        (
+            "prereg_id ausente",
+            json.dumps(
+                {
+                    "evidence_digest": evidence_digest,
+                    "provenance": "hardware_attested",
+                    "tau_label": "CONFIRMADO",
+                }
+            ),
+        ),
+        (
+            "prereg_id vazio",
+            json.dumps(
+                {
+                    "evidence_digest": evidence_digest,
+                    "provenance": "hardware_attested",
+                    "tau_label": "CONFIRMADO",
+                    "prereg_id": "   ",
+                }
+            ),
+        ),
+        (
+            "arquivo inexistente",
+            str(tmp_path / "evidencia-inexistente.json"),
+        ),
+        (
+            "JSON malformado",
+            "{invalido",
+        ),
+    ]
+    for label, raw_evidence in invalid_evidence_cases:
+        blocked_runner = MagicMock()
+        rc_invalid = run_cli(
+            [*base_relay_args, "--functional-evidence", raw_evidence],
+            runner=blocked_runner,
+        )
+        payload_invalid = json.loads(capsys.readouterr().out)
+        assert rc_invalid == EXIT_CODE_VALIDATION == 4, f"Falha no caso: {label}"
+        assert payload_invalid["ok"] is False, f"Falha no caso: {label}"
+        assert payload_invalid["command"] == "relay", f"Falha no caso: {label}"
+        assert payload_invalid["error"]["code"] == REJECTED_INVALID_INPUT, f"Falha no caso: {label}"
+        blocked_runner.assert_not_called()
+
+    # 8. Rejeição on-chain `REJECTED_MISSING_PREREG_COMMITMENT` -> EXIT_CODE_ANCHOR (5), sem retry.
+    missing_prereg_runner = MagicMock(
+        return_value=subprocess.CompletedProcess(
+            args=["junod"],
+            returncode=1,
+            stdout="",
+            stderr=f"execute wasm failed: {REJECTED_MISSING_PREREG_COMMITMENT}: ausente",
+        )
+    )
+    rc_missing_prereg = run_cli(
+        [
+            *base_relay_args,
+            "--max-retries",
+            "3",
+            "--functional-evidence",
+            json.dumps(valid_evidence),
+        ],
+        runner=missing_prereg_runner,
+    )
+    payload_missing_prereg = json.loads(capsys.readouterr().out)
+    assert rc_missing_prereg == EXIT_CODE_ANCHOR == 5
+    assert payload_missing_prereg["ok"] is False
+    assert payload_missing_prereg["error"]["code"] == REJECTED_MISSING_PREREG_COMMITMENT
+    assert missing_prereg_runner.call_count == 1

@@ -38,6 +38,7 @@ from .transport import (
     DEFAULT_RETRY_BACKOFF_SECONDS,
     DEFAULT_TIMEOUT_SECONDS,
     CommandRunner,
+    FunctionalEvidencePayload,
     JunoReceiptAnchorClient,
     JunoRelayerConfig,
     build_xclock_heartbeat_payload,
@@ -607,6 +608,192 @@ def _handle_status(
     return EXIT_CODE_OK
 
 
+def _parse_functional_evidence_arg(raw_value: str) -> FunctionalEvidencePayload:
+    """Lê e valida `--functional-evidence` (caminho JSON ou string JSON) em modo fail-closed."""
+    stripped = raw_value.strip()
+    if not stripped:
+        raise ValueError(format_operator_message("cli.relay.functional_evidence_empty"))
+
+    parsed: Any
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                format_operator_message(
+                    "cli.relay.functional_evidence_invalid_json",
+                    lineno=exc.lineno,
+                    colno=exc.colno,
+                )
+            ) from exc
+    else:
+        candidate_path = Path(stripped)
+        if candidate_path.is_file():
+            raw_text = candidate_path.read_text(encoding="utf-8")
+            try:
+                parsed = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    format_operator_message(
+                        "cli.relay.functional_evidence_invalid_json",
+                        lineno=exc.lineno,
+                        colno=exc.colno,
+                    )
+                ) from exc
+        else:
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise FileNotFoundError(
+                    format_operator_message(
+                        "cli.relay.functional_evidence_not_found", path=stripped
+                    )
+                ) from exc
+
+    if not isinstance(parsed, Mapping):
+        raise ValueError(format_operator_message("cli.relay.functional_evidence_not_object"))
+
+    allowed_keys = {"evidence_digest", "provenance", "tau_label", "prereg_id"}
+    extra_keys = sorted(set(parsed.keys()) - allowed_keys)
+    if extra_keys:
+        raise ValueError(
+            format_operator_message(
+                "cli.relay.functional_evidence_extra_keys",
+                keys=", ".join(str(key) for key in extra_keys),
+            )
+        )
+    missing_keys = [key for key in sorted(allowed_keys) if key not in parsed]
+    if missing_keys:
+        raise ValueError(
+            format_operator_message(
+                "cli.relay.functional_evidence_missing_keys",
+                keys=", ".join(missing_keys),
+            )
+        )
+
+    return FunctionalEvidencePayload(
+        evidence_digest=parsed["evidence_digest"],
+        provenance=parsed["provenance"],
+        tau_label=parsed["tau_label"],
+        prereg_id=parsed["prereg_id"],
+    )
+
+
+def _handle_commit_prereg(
+    args: argparse.Namespace,
+    *,
+    as_json: bool,
+    runner: CommandRunner | None,
+    logger: logging.Logger,
+) -> int:
+    missing = [
+        flag
+        for flag, value in (
+            ("--contract", args.contract),
+            ("--from-key", args.from_key),
+            ("--prereg-id", args.prereg_id),
+            ("--protocol-hash", args.protocol_hash),
+            ("--seed-count", args.seed_count),
+        )
+        if value is None or (isinstance(value, str) and not value.strip())
+    ]
+    if missing:
+        _emit_cli_output(
+            command="commit-prereg",
+            ok=False,
+            as_json=as_json,
+            error_code=CLI_USAGE_ERROR,
+            error_message=format_operator_message(
+                "cli.commit_prereg.missing_args", flags=", ".join(missing)
+            ),
+        )
+        return EXIT_CODE_USAGE
+
+    try:
+        config = JunoRelayerConfig(
+            contract_address=args.contract,
+            from_key=args.from_key,
+            chain_id=args.chain_id,
+            node=args.node,
+            junod_bin=args.junod_bin,
+            gas=args.gas,
+            broadcast_mode=args.broadcast_mode,
+            keyring_backend=args.keyring_backend,
+            max_retries=args.max_retries,
+            retry_backoff_seconds=args.retry_backoff_seconds,
+            timeout_seconds=args.timeout_seconds,
+        )
+    except ValueError as exc:
+        logger.error(OPERATOR_MESSAGES_PTBR["cli.commit_prereg.invalid_config_log"], exc)
+        _emit_cli_output(
+            command="commit-prereg",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message=str(exc),
+        )
+        return resolve_exit_code(exc)
+
+    relayer = JunoAnchorRelayer(config, runner=runner, logger=logger)
+    try:
+        ok = relayer.commit_prereg(
+            prereg_id=args.prereg_id,
+            protocol_hash=args.protocol_hash,
+            seed_count=args.seed_count,
+        )
+    except Exception as exc:
+        logger.error(OPERATOR_MESSAGES_PTBR["cli.commit_prereg.exception_log"], args.prereg_id, exc)
+        code = (
+            exc.reason_code
+            if isinstance(exc, RelayerRejectionError)
+            else REJECTED_INVALID_INPUT
+            if isinstance(exc, (ValueError, TypeError))
+            else REJECTED_RPC_UNAVAILABLE
+        )
+        _emit_cli_output(
+            command="commit-prereg",
+            ok=False,
+            as_json=as_json,
+            error_code=code,
+            error_message=str(exc),
+        )
+        return resolve_exit_code(exc)
+
+    if ok:
+        prereg_id_clean = args.prereg_id.strip()
+        result_payload: dict[str, Any] = {
+            "status": "COMMITTED",
+            "contract": args.contract,
+            "prereg_id": prereg_id_clean,
+            "protocol_hash": args.protocol_hash.strip(),
+            "seed_count": args.seed_count,
+            "chain_id": args.chain_id,
+        }
+        if relayer.last_tx_hash:
+            result_payload["tx_hash"] = relayer.last_tx_hash
+        _emit_cli_output(
+            command="commit-prereg",
+            ok=True,
+            as_json=as_json,
+            result=result_payload,
+            text_message=format_operator_message(
+                "cli.commit_prereg.ok", prereg_id=prereg_id_clean, chain_id=args.chain_id
+            ),
+        )
+        return EXIT_CODE_OK
+
+    reason_code = relayer.last_rejection_code or REJECTED_RPC_UNAVAILABLE
+    error_detail = relayer.last_error_detail or format_operator_message("cli.commit_prereg.failed")
+    _emit_cli_output(
+        command="commit-prereg",
+        ok=False,
+        as_json=as_json,
+        error_code=reason_code,
+        error_message=error_detail,
+    )
+    return resolve_exit_code(reason_code)
+
+
 def _handle_relay(
     args: argparse.Namespace,
     *,
@@ -663,6 +850,21 @@ def _handle_relay(
         )
         return resolve_exit_code(exc)
 
+    functional_evidence: FunctionalEvidencePayload | None = None
+    if args.functional_evidence is not None:
+        try:
+            functional_evidence = _parse_functional_evidence_arg(args.functional_evidence)
+        except (FileNotFoundError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            logger.error(OPERATOR_MESSAGES_PTBR["cli.relay.functional_evidence_invalid_log"], exc)
+            _emit_cli_output(
+                command="relay",
+                ok=False,
+                as_json=as_json,
+                error_code=REJECTED_INVALID_INPUT,
+                error_message=str(exc),
+            )
+            return resolve_exit_code(exc)
+
     relayer = JunoAnchorRelayer(config, runner=runner, logger=logger)
     try:
         ok = relayer.anchor_receipt(
@@ -671,6 +873,7 @@ def _handle_relay(
             timestamp=args.timestamp,
             emitter_address=args.emitter_address,
             signature=args.signature,
+            functional_evidence=functional_evidence,
         )
     except Exception as exc:
         logger.error(OPERATOR_MESSAGES_PTBR["cli.relay.exception_log"], args.receipt_hash, exc)
@@ -699,6 +902,8 @@ def _handle_relay(
             "timestamp": args.timestamp,
             "chain_id": args.chain_id,
         }
+        if functional_evidence is not None:
+            result_payload["functional_evidence"] = functional_evidence.to_dict()
         if relayer.last_tx_hash:
             result_payload["tx_hash"] = relayer.last_tx_hash
         _emit_cli_output(
@@ -778,6 +983,13 @@ def run_cli(
         )
     if command == "relay":
         return _handle_relay(
+            args,
+            as_json=as_json,
+            runner=runner,
+            logger=logger,
+        )
+    if command == "commit-prereg":
+        return _handle_commit_prereg(
             args,
             as_json=as_json,
             runner=runner,
