@@ -23,6 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -450,6 +451,75 @@ class HttpRuntimeClient:
                 f"FAIL_CLOSED: resposta de {method} {path} deve ser objeto JSON."
             )
         return parsed
+
+    def request_json_with_status(
+        self,
+        *,
+        method: str,
+        path: str,
+        payload: Mapping[str, Any] | None = None,
+        query: Mapping[str, str] | None = None,
+        actor: str | None = None,
+        timeout_secs: float | None = None,
+        allow_status_codes: frozenset[int] = frozenset(),
+    ) -> tuple[int, dict[str, Any]]:
+        """Executa requisição HTTP JSON autenticada com HMAC-SHA256 e retorna `(status_code, body)`.
+
+        Permite tratar status explicitamente permitidos (ex.: HTTP 404 em consultas de
+        existência de experimento) mantendo comportamento fail-closed para qualquer outro erro.
+        """
+        effective_timeout = (
+            self.timeout_secs if timeout_secs is None else _validate_timeout_secs(timeout_secs)
+        )
+        token = self._mint_bearer(actor)
+        full_path = f"{path}?{urllib.parse.urlencode(query)}" if query else path
+        url = f"{self.base_url}{full_path}"
+        data = None
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+        }
+        if payload is not None:
+            data = json.dumps(dict(payload), separators=(",", ":"), sort_keys=True).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
+                status = int(resp.status)
+                raw_body = resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            if exc.code in allow_status_codes:
+                try:
+                    parsed_err = json.loads(err_body) if err_body.strip() else {}
+                except json.JSONDecodeError:
+                    parsed_err = {"message": err_body}
+                if not isinstance(parsed_err, dict):
+                    parsed_err = {"message": err_body}
+                return int(exc.code), parsed_err
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: endpoint HTTP retornou status {exc.code} em {method} {path}: {err_body}"
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: falha HTTP/timeout em {method} {path} ({url}): {reason}"
+            ) from exc
+
+        if not raw_body.strip():
+            return status, {}
+        try:
+            parsed = json.loads(raw_body)
+        except json.JSONDecodeError as exc:
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: resposta JSON inválida de {method} {path}: {exc}"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: resposta de {method} {path} deve ser objeto JSON."
+            )
+        return status, parsed
 
     def submit_cognition_handoff(
         self,

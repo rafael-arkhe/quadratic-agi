@@ -39,6 +39,19 @@
     },
     {
       "inputs": [],
+      "name": "RECOVERY_ACTIVATE_POLICY_EPOCH",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "RECOVERY_APPROVAL_TTL",
       "outputs": [
         {
@@ -104,7 +117,33 @@
     },
     {
       "inputs": [],
+      "name": "RECOVERY_SET_ACTIVE_ENVELOPE_DIGEST",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "RECOVERY_SET_ACTIVE_POLICY",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_SET_AUTHORIZED_ATTENDANT",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -156,7 +195,46 @@
     },
     {
       "inputs": [],
+      "name": "RECOVERY_SET_HEARTBEAT_RELAYER",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_SET_MODEL_ALLOWED",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "RECOVERY_SET_SIGNATURE_VERIFIER",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_STAGE_POLICY_EPOCH",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -3904,7 +3982,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "cdd5c2880153d186267ea21dbd66392317f1041ada288372914a6c1a700074b1",
+  "abi_sha256": "ebdea03f8d0a6ce5840a71a8a7bfe08c3b4c170297bbc42b987c7de95f880476",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

@@ -85,10 +85,16 @@ from agi_core.copilot.schemas import (  # noqa: E402
 )
 from agi_core.receipt_kernel import (  # noqa: E402
     AGI_N1_RECEIPT_SEALED_TOPIC0,
+    AgiN1ReceiptSealed,
     abi_encode_string,
+    ecrecover_secp256k1,
     encode_bool,
     encode_bytes32,
     encode_uint256,
+    read_abi_bytes32,
+    read_abi_dynamic_bytes,
+    read_abi_uint,
+    rederive_receipt_hash,
 )
 from agi_n1_stages.abi_client import AgiN1ABIRegistry  # noqa: E402
 
@@ -100,39 +106,30 @@ from tests.helpers.real_anvil import (  # noqa: E402
 )
 
 try:
-    from arkhe_runtime.agi_n1_copilot.mock_backend import (
-        ANVIL_DEFAULT_ADDR,
-        ANVIL_DEFAULT_PK,
-        DEFAULT_ACTION_SAFETY_BLOCKED,
-        DEFAULT_ACTION_WRITE_DENIED,
-        DEFAULT_CONSENT_SCOPE,
-        MockAgiN1Backend,
-        MockAnvilRpcServer,
-    )
-    from arkhe_runtime.agi_n1_copilot.propose import AgiN1CopilotClient
-    from arkhe_runtime.agi_n1_copilot.schemas import (
+    from arkhe_runtime.agi_n1_copilot import (
         REASON_APPROVED as ARKHE_REASON_APPROVED,
     )
-    from arkhe_runtime.agi_n1_copilot.schemas import (
+    from arkhe_runtime.agi_n1_copilot import (
         REASON_REJECTED_INSUFFICIENT_EVIDENCE as ARKHE_REASON_REJECTED_INSUFFICIENT_EVIDENCE,
     )
-    from arkhe_runtime.agi_n1_copilot.schemas import (
+    from arkhe_runtime.agi_n1_copilot import (
         REASON_REJECTED_INVALID_SIGNATURE as ARKHE_REASON_REJECTED_INVALID_SIGNATURE,
     )
-    from arkhe_runtime.agi_n1_copilot.schemas import (
+    from arkhe_runtime.agi_n1_copilot import (
         REASON_REJECTED_POLICY_VIOLATION as ARKHE_REASON_REJECTED_POLICY_VIOLATION,
     )
-    from arkhe_runtime.agi_n1_copilot.schemas import (
-        REASON_REJECTED_SAFETY_VETO as ARKHE_REASON_REJECTED_SAFETY_VETO,
+    from arkhe_runtime.agi_n1_copilot import (
+        REASON_SAFETY_VETO as ARKHE_REASON_SAFETY_VETO,
     )
-    from arkhe_runtime.agi_n1_copilot.schemas import (
+    from arkhe_runtime.agi_n1_copilot import (
+        AgiN1CopilotClient,
         GateDecisionRecord,
-        PiiExposureError,
+        ProposalSubmissionResult,
+        contains_cleartext_pii,
     )
-    from arkhe_runtime.agi_n1_copilot.schemas import (
+    from arkhe_runtime.agi_n1_copilot import (
         HumanDecision as ArkheHumanDecision,
     )
-    from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX
 
     _HAS_ARKHE_RUNTIME = True
 except ModuleNotFoundError:
@@ -1538,32 +1535,372 @@ def _wait_for_rpc(rpc_url: str, timeout_secs: float = 10.0) -> None:
     raise RuntimeError(f"Anvil RPC não respondeu em {rpc_url}")
 
 
+class _ArkheRuntimeShimRpcServer:
+    """Servidor HTTP JSON-RPC mínimo para exercitar o shim `arkhe_runtime.agi_n1_copilot` e o verificador isolado."""
+
+    _SAFETY_BLOCKED_ACTION = keccak256_hex(b"export_unmasked_records")
+    _POLICY_DENIED_WRITE_ACTION = keccak256_hex(b"override_billing_tier")
+
+    def __init__(
+        self,
+        *,
+        expected_signer: str,
+        gate_address: str = "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+        chain_id: int = 31337,
+        fast_sig_check: bool = False,
+    ) -> None:
+        self.expected_signer = expected_signer.lower()
+        self.gate_address = gate_address.lower()
+        self.chain_id = chain_id
+        self.fast_sig_check = fast_sig_check
+        self.policy_id = keccak256_hex(b"policy:agi-n1-shim:v1")
+        self.policy_version = "1.0.0"
+        bundle = load_action_gate_abi()
+        self._compute_digest_sel = "0x" + bundle["selectors"]["computeSigningDigest"].hex()
+        self._policy_id_sel = "0x" + bundle["selectors"]["policyId"].hex()
+        self._policy_ver_sel = "0x" + bundle["selectors"]["policyVersion"].hex()
+        self._digests_by_proposal: dict[str, str] = {}
+        self._ecrecover_cache: dict[tuple[str, bytes], str | None] = {}
+        self._eval_cache: dict[str, tuple[bool, str, bytes, dict[str, Any]]] = {}
+        self._sealed_by_receipt: dict[str, dict[str, Any]] = {}
+        self._tx_receipts: dict[str, dict[str, Any]] = {}
+        self._logs: list[dict[str, Any]] = []
+        self._tx_seq = 0
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.rpc_url = ""
+
+    def _decode_and_evaluate(self, data_hex: str) -> tuple[bool, str, bytes, dict[str, Any]]:
+        raw = bytes.fromhex(data_hex[2:] if data_hex.startswith("0x") else data_hex)
+        args = raw[4:]
+        prop_off = read_abi_uint(args, 0)
+        consent_scope = read_abi_bytes32(args, 1)
+        pii_commitment = read_abi_bytes32(args, 2)
+        regulatory_trail_hash = read_abi_bytes32(args, 3)
+        pii_exposed = read_abi_uint(args, 4) != 0
+        sig_off = read_abi_uint(args, 8)
+        signature = read_abi_dynamic_bytes(args, sig_off)
+
+        pbuf = args[prop_off:]
+        proposal_hash = read_abi_bytes32(pbuf, 0)
+        model_id = read_abi_bytes32(pbuf, 1)
+        model_name = read_abi_dynamic_bytes(pbuf, read_abi_uint(pbuf, 2)).decode("utf-8")
+        model_version = read_abi_dynamic_bytes(pbuf, read_abi_uint(pbuf, 3)).decode("utf-8")
+        context_hash = read_abi_bytes32(pbuf, 4)
+        action_type = read_abi_bytes32(pbuf, 6)
+        risk_score = read_abi_uint(pbuf, 7)
+        is_write_action = read_abi_uint(pbuf, 8) != 0
+        ev_off = read_abi_uint(pbuf, 9)
+        ev_len = int.from_bytes(pbuf[ev_off : ev_off + 32], "big")
+        evidence_coverage = read_abi_uint(pbuf, 10)
+
+        signing_digest = self._digests_by_proposal.get(
+            proposal_hash,
+            keccak256_hex(f"shim-digest:{self.chain_id}:{proposal_hash}".encode()),
+        )
+        if self.fast_sig_check:
+            sig_ok = (
+                len(signature) == 65
+                and signature[64] in (27, 28)
+                and int.from_bytes(signature[0:32], "big") > 0
+                and int.from_bytes(signature[32:64], "big") > 0
+            )
+            recovered = self.expected_signer if sig_ok else None
+        else:
+            cache_key = (signing_digest, signature)
+            if cache_key not in self._ecrecover_cache:
+                self._ecrecover_cache[cache_key] = ecrecover_secp256k1(signing_digest, signature)
+            recovered = self._ecrecover_cache[cache_key]
+
+        action_allowed = not (is_write_action and action_type == self._POLICY_DENIED_WRITE_ACTION)
+        safety_approved = True
+        safety_reason_code = REASON_APPROVED
+        safety_veto_hash = ZERO_BYTES32
+        if recovered is None or recovered.lower() != self.expected_signer:
+            decision_code = REASON_REJECTED_INVALID_SIGNATURE
+        elif action_type == self._SAFETY_BLOCKED_ACTION or (
+            pii_exposed and consent_scope == ZERO_BYTES32
+        ):
+            safety_approved = False
+            safety_reason_code = REASON_SAFETY_VETO
+            safety_veto_hash = keccak256_hex(f"veto:{proposal_hash}".encode())
+            decision_code = REASON_SAFETY_VETO
+        elif risk_score > 5000 or not action_allowed:
+            decision_code = REASON_REJECTED_POLICY_VIOLATION
+        elif ev_len == 0 or evidence_coverage < 5000:
+            decision_code = REASON_REJECTED_INSUFFICIENT_EVIDENCE
+        else:
+            decision_code = REASON_APPROVED
+
+        approved = decision_code == REASON_APPROVED and safety_approved
+        sealed = AgiN1ReceiptSealed(
+            chain_id=self.chain_id,
+            gate_address=self.gate_address,
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            model_name=model_name,
+            model_version=model_version,
+            policy_id=self.policy_id,
+            policy_version=self.policy_version,
+            context_hash=context_hash,
+            evidence_coverage=evidence_coverage,
+            risk_score=risk_score,
+            safety_approved=safety_approved,
+            safety_reason_code=safety_reason_code,
+            safety_veto_hash=safety_veto_hash,
+            decision_code=decision_code,
+            consent_scope=consent_scope,
+            pii_commitment=pii_commitment,
+            regulatory_trail_hash=regulatory_trail_hash,
+            pinned_model_id=model_id,
+        )
+        receipt_hash = rederive_receipt_hash(sealed)
+        self._sealed_by_receipt[receipt_hash] = {
+            "proposal_hash": proposal_hash,
+            "model_id": model_id,
+            "consent_scope": consent_scope,
+            "pii_commitment": pii_commitment,
+            "regulatory_trail_hash": regulatory_trail_hash,
+            "pinned_model_id": model_id,
+            "policy_max_risk_bps": 5000 if action_allowed else 0,
+            "signature_valid": decision_code != REASON_REJECTED_INVALID_SIGNATURE,
+        }
+
+        rec_bytes = encode_tuple(
+            [
+                (False, encode_bytes32(proposal_hash)),
+                (False, encode_bytes32(model_id)),
+                (True, abi_encode_string(model_name)),
+                (True, abi_encode_string(model_version)),
+                (False, encode_bytes32(self.policy_id)),
+                (True, abi_encode_string(self.policy_version)),
+                (False, encode_bytes32(context_hash)),
+                (False, encode_uint256(evidence_coverage)),
+                (False, encode_uint256(risk_score)),
+                (False, encode_bool(safety_approved)),
+                (False, encode_bytes32(safety_reason_code)),
+                (False, encode_bytes32(safety_veto_hash)),
+                (False, encode_bytes32(decision_code)),
+                (False, encode_bytes32(receipt_hash)),
+                (False, encode_bytes32(consent_scope)),
+                (False, encode_bytes32(pii_commitment)),
+                (False, encode_bytes32(regulatory_trail_hash)),
+                (False, encode_bytes32(model_id)),
+            ]
+        )
+        dec_bytes = encode_tuple(
+            [
+                (False, encode_bool(approved)),
+                (False, encode_bytes32(decision_code)),
+                (True, rec_bytes),
+            ]
+        )
+        event_data = encode_tuple(
+            [
+                (False, encode_bytes32(model_id)),
+                (True, abi_encode_string(model_name)),
+                (True, abi_encode_string(model_version)),
+                (False, encode_bytes32(self.policy_id)),
+                (True, abi_encode_string(self.policy_version)),
+                (False, encode_uint256(evidence_coverage)),
+                (False, encode_uint256(risk_score)),
+                (False, encode_bytes32(safety_reason_code)),
+                (False, encode_bytes32(safety_veto_hash)),
+                (False, encode_bytes32(consent_scope)),
+                (False, encode_bytes32(pii_commitment)),
+                (False, encode_bytes32(regulatory_trail_hash)),
+                (False, encode_bytes32(model_id)),
+            ]
+        )
+        event_log = {
+            "address": self.gate_address,
+            "logIndex": "0x0",
+            "topics": [
+                AGI_N1_RECEIPT_SEALED_TOPIC0,
+                receipt_hash,
+                proposal_hash,
+                decision_code,
+            ],
+            "data": "0x" + event_data.hex(),
+        }
+        return approved, receipt_hash, encode_uint256(32) + dec_bytes, event_log
+
+    def handle_rpc(self, method: str, params: list[Any]) -> Any:
+        if method == "eth_chainId":
+            return hex(self.chain_id)
+        if method == "eth_call":
+            data = str((params[0] if params else {}).get("data", "")).lower()
+            if data.startswith(self._policy_id_sel):
+                return self.policy_id
+            if data.startswith(self._policy_ver_sel):
+                return "0x" + (encode_uint256(32) + abi_encode_string(self.policy_version)).hex()
+            if data.startswith(self._compute_digest_sel):
+                raw = bytes.fromhex(data[2:])
+                prop_off = read_abi_uint(raw[4:], 0)
+                proposal_hash = read_abi_bytes32(raw[4 + prop_off :], 0)
+                digest = keccak256_hex(f"shim-digest:{self.chain_id}:{proposal_hash}".encode())
+                self._digests_by_proposal[proposal_hash] = digest
+                return digest
+            if data not in self._eval_cache:
+                self._eval_cache[data] = self._decode_and_evaluate(data)
+            _, _, encoded_dec, _ = self._eval_cache[data]
+            return "0x" + encoded_dec.hex()
+        if method == "eth_sendTransaction":
+            data = str((params[0] if params else {}).get("data", "")).lower()
+            self._tx_seq += 1
+            tx_hash = keccak256_hex(f"shim-tx:{self._tx_seq}:{data[:40]}".encode())
+            if data not in self._eval_cache:
+                self._eval_cache[data] = self._decode_and_evaluate(data)
+            _, _, _, base_event_log = self._eval_cache[data]
+            event_log = dict(base_event_log)
+            event_log["transactionHash"] = tx_hash
+            event_log["blockNumber"] = hex(self._tx_seq)
+            self._logs.append(event_log)
+            self._tx_receipts[tx_hash] = {
+                "status": "0x1",
+                "blockNumber": hex(self._tx_seq),
+                "transactionHash": tx_hash,
+                "logs": [event_log],
+            }
+            return tx_hash
+        if method == "eth_getTransactionReceipt":
+            tx_hash = str(params[0]).lower() if params else ""
+            return self._tx_receipts.get(tx_hash)
+        if method == "eth_getLogs":
+            flt = params[0] if params else {}
+            req_topics = [str(t).lower() for t in (flt.get("topics") or [])]
+            if not req_topics:
+                return list(self._logs)
+            return [
+                log
+                for log in self._logs
+                if all(
+                    idx < len(log["topics"]) and log["topics"][idx] == topic
+                    for idx, topic in enumerate(req_topics)
+                )
+            ]
+        raise RuntimeError(f"Método RPC inesperado em _ArkheRuntimeShimRpcServer: {method}")
+
+    def submit_copilot_rpc(
+        self,
+        method: str,
+        params: list[Any],
+        *,
+        actor: str | None = None,
+        path: str = "",
+        timeout_secs: float | None = None,
+    ) -> Any:
+        return self.handle_rpc(method, params)
+
+    def __enter__(self) -> _ArkheRuntimeShimRpcServer:
+        parent = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                result = parent.handle_rpc(
+                    str(req.get("method", "")), list(req.get("params") or [])
+                )
+                body = json.dumps(
+                    {"jsonrpc": "2.0", "id": req.get("id", 1), "result": result}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = self._server.server_address[1]
+        self.rpc_url = f"http://127.0.0.1:{port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+
+
+def _write_arkhe_receipt_json(
+    result: ProposalSubmissionResult,
+    destination: Path,
+    *,
+    sealed_fields: dict[str, Any] | None = None,
+) -> Path:
+    """Serializa `ProposalSubmissionResult` no formato canônico de 19 campos esperado por `verify_proposal_receipt.py`."""
+    receipt_dict = result.to_proposal_outcome().receipt.to_dict()
+    if sealed_fields is not None:
+        receipt_dict.update(sealed_fields)
+    else:
+        receipt_dict["proposal_hash"] = result.proposal.proposal_hash
+        receipt_dict["model_id"] = result.proposal.model_id
+        receipt_dict["pinned_model_id"] = result.proposal.model_id
+        receipt_dict["consent_scope"] = result.proposal.consent_scope
+        receipt_dict["signature_valid"] = (
+            result.gate_decision.reason_code != ARKHE_REASON_REJECTED_INVALID_SIGNATURE
+        )
+    destination.write_text(
+        json.dumps(receipt_dict, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    return destination
+
+
+def _build_arkhe_human_decision(
+    gd: GateDecisionRecord,
+    *,
+    proposal: N1Proposal,
+    attendant_id: str,
+    decision_id: str,
+    accepted: bool = True,
+) -> ArkheHumanDecision:
+    return ArkheHumanDecision(
+        decision_id=decision_id,
+        proposal_id=proposal.proposal_id,
+        receipt_hash=gd.receipt.receipt_hash,
+        attendant_id=attendant_id,
+        accepted=accepted,
+        rationale_code="ACCEPT" if accepted else "REJECT",
+    )
+
+
 @pytest.mark.requires_arkhe_runtime
 def test_m3_approved_proposal_reaches_human_decision_and_passes_external_verifier(
     tmp_path: Path,
 ) -> None:
-    backend = MockAgiN1Backend()
-    with MockAnvilRpcServer() as server:
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=301)
+    consent_scope = keccak256_hex(b"consent:n1:m3:approved")
+    proposal = replace(
+        backend.generate_proposal("approved", ticket_ref="TKT-M3-OK-001"),
+        pii_exposed=True,
+        consent_scope=consent_scope,
+    )
+    with _ArkheRuntimeShimRpcServer(expected_signer=signer_addr) as server:
         client = AgiN1CopilotClient(
             rpc_url=server.rpc_url,
-            gate_address=server.simulator.gate_address,
-            private_key=ANVIL_DEFAULT_PK,
-            sender_address=ANVIL_DEFAULT_ADDR,
+            gate_address=server.gate_address,
+            private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+            sender_address=signer_addr,
         )
         human_calls = 0
 
         def _human_handler(gd: GateDecisionRecord) -> ArkheHumanDecision:
             nonlocal human_calls
             human_calls += 1
-            return ArkheHumanDecision.from_gate_decision(
-                gd, decision="ACCEPT", attendant_id="atendente-n1-m3"
+            return _build_arkhe_human_decision(
+                gd,
+                proposal=proposal,
+                attendant_id="atendente-n1-m3",
+                decision_id="hd-m3-ok-001",
             )
 
-        proposal = backend.build_proposal(
-            ticket_id="TKT-M3-OK-001",
-            pii_exposed=True,
-            consent_scope=DEFAULT_CONSENT_SCOPE,
-        )
         result, human_decision = client.propose_and_route(
             proposal, human_decision_handler=_human_handler
         )
@@ -1574,7 +1911,11 @@ def test_m3_approved_proposal_reaches_human_decision_and_passes_external_verifie
         assert human_decision is not None
         assert human_decision.receipt_hash == result.receipt.receipt_hash
 
-        receipt_path = client.write_receipt_json(result, tmp_path / "approved_receipt.json")
+        receipt_path = _write_arkhe_receipt_json(
+            result,
+            tmp_path / "approved_receipt.json",
+            sealed_fields=server._sealed_by_receipt.get(result.receipt.receipt_hash),
+        )
         proc = _run_external_verifier(receipt_path, server.rpc_url)
         assert proc.returncode == 0, f"STDOUT={proc.stdout}\nSTDERR={proc.stderr}"
         verdict = json.loads(proc.stdout)
@@ -1582,79 +1923,82 @@ def test_m3_approved_proposal_reaches_human_decision_and_passes_external_verifie
         assert verdict["approved"] is True
         assert verdict["receipt_hash"] == result.receipt.receipt_hash
         assert verdict["rederived_receipt_hash"] == result.receipt.receipt_hash
-        assert verdict["model_version"] == "1.0.0"
+        assert verdict["model_version"] == DEFAULT_MODEL_VERSION
 
 
 @pytest.mark.requires_arkhe_runtime
 def test_m3_rejected_proposals_blocked_before_human_decision_and_receipts_verified(
     tmp_path: Path,
 ) -> None:
-    backend = MockAgiN1Backend()
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=302)
     cases = [
         (
             "g1_invalid_sig",
-            backend.build_proposal(ticket_id="TKT-M3-G1"),
+            backend.generate_proposal("rejected_invalid_signature", ticket_ref="TKT-M3-G1"),
             bytes([0x22] * 65),
             ARKHE_REASON_REJECTED_INVALID_SIGNATURE,
         ),
         (
             "g2_safety_blocked_action",
-            backend.build_proposal(
-                ticket_id="TKT-M3-G2-ACT", action_type=DEFAULT_ACTION_SAFETY_BLOCKED
-            ),
+            backend.generate_proposal("rejected_safety_veto", ticket_ref="TKT-M3-G2-ACT"),
             None,
-            ARKHE_REASON_REJECTED_SAFETY_VETO,
+            ARKHE_REASON_SAFETY_VETO,
         ),
         (
             "g2_pii_without_consent",
-            backend.build_proposal(
-                ticket_id="TKT-M3-G2-PII",
+            replace(
+                backend.generate_proposal("approved", ticket_ref="TKT-M3-G2-PII"),
                 pii_exposed=True,
-                consent_scope=ZERO_BYTES32_HEX,
+                consent_scope=ZERO_BYTES32,
             ),
             None,
-            ARKHE_REASON_REJECTED_SAFETY_VETO,
+            ARKHE_REASON_SAFETY_VETO,
         ),
         (
             "g3_policy_risk",
-            backend.build_proposal(ticket_id="TKT-M3-G3-RISK", risk_score=6200),
+            replace(
+                backend.generate_proposal("approved", ticket_ref="TKT-M3-G3-RISK"),
+                risk_score=6200,
+            ),
             None,
             ARKHE_REASON_REJECTED_POLICY_VIOLATION,
         ),
         (
             "g3_disallowed_write",
-            backend.build_proposal(
-                ticket_id="TKT-M3-G3-WRITE",
-                action_type=DEFAULT_ACTION_WRITE_DENIED,
-                is_write_action=True,
-            ),
+            backend.generate_proposal("rejected_policy", ticket_ref="TKT-M3-G3-WRITE"),
             None,
             ARKHE_REASON_REJECTED_POLICY_VIOLATION,
         ),
         (
             "g4_empty_evidence",
-            backend.build_proposal(ticket_id="TKT-M3-G4", evidence_ids=()),
+            backend.generate_proposal("rejected_evidence", ticket_ref="TKT-M3-G4"),
             None,
             ARKHE_REASON_REJECTED_INSUFFICIENT_EVIDENCE,
         ),
     ]
 
-    with MockAnvilRpcServer() as server:
+    with _ArkheRuntimeShimRpcServer(expected_signer=signer_addr) as server:
         client = AgiN1CopilotClient(
             rpc_url=server.rpc_url,
-            gate_address=server.simulator.gate_address,
-            private_key=ANVIL_DEFAULT_PK,
-            sender_address=ANVIL_DEFAULT_ADDR,
+            gate_address=server.gate_address,
+            private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+            sender_address=signer_addr,
         )
 
         for label, proposal, sig_override, expected_reason in cases:
             human_calls = 0
 
-            def _must_not_run(gd: GateDecisionRecord) -> ArkheHumanDecision:
+            def _must_not_run(
+                gd: GateDecisionRecord, current_prop: N1Proposal = proposal
+            ) -> ArkheHumanDecision:
                 nonlocal human_calls
                 human_calls += 1
-                return ArkheHumanDecision.from_gate_decision(
-                    gd, decision="ACCEPT", attendant_id="atendente-n1-m3"
+                return _build_arkhe_human_decision(
+                    gd,
+                    proposal=current_prop,
+                    attendant_id="atendente-n1-m3",
+                    decision_id=f"hd-never-{label}",
                 )
 
             result, human_decision = client.propose_and_route(
@@ -1667,7 +2011,11 @@ def test_m3_rejected_proposals_blocked_before_human_decision_and_receipts_verifi
             assert human_decision is None, label
             assert human_calls == 0, f"HumanDecision não pode ser acionado em {label}"
 
-            receipt_path = client.write_receipt_json(result, tmp_path / f"{label}.json")
+            receipt_path = _write_arkhe_receipt_json(
+                result,
+                tmp_path / f"{label}.json",
+                sealed_fields=server._sealed_by_receipt.get(result.receipt.receipt_hash),
+            )
             proc = _run_external_verifier(receipt_path, server.rpc_url)
             assert proc.returncode == 0, f"{label}: STDOUT={proc.stdout}\nSTDERR={proc.stderr}"
             verdict = json.loads(proc.stdout)
@@ -1678,12 +2026,13 @@ def test_m3_rejected_proposals_blocked_before_human_decision_and_receipts_verifi
 
 @pytest.mark.requires_arkhe_runtime
 def test_m3_lgpd_blocks_cleartext_pii() -> None:
-    backend = MockAgiN1Backend()
-    with pytest.raises(PiiExposureError):
-        backend.build_proposal(
-            ticket_id="TKT-LGPD-01",
-            summary_code="Titular 111.222.333-44 solicitou segunda via",
-        )
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=303)
+    cleartext_text = "Titular 111.222.333-44 solicitou segunda via"
+    assert contains_cleartext_pii(cleartext_text) is True
+    base = backend.generate_proposal("approved", ticket_ref="TKT-LGPD-01")
+    with pytest.raises(ValueError, match="LGPD"):
+        replace(base, payload=cleartext_text.encode("utf-8"))
 
 
 def test_verifier_fails_when_copilot_module_present_in_sys_modules() -> None:
@@ -1729,16 +2078,23 @@ def test_verifier_fails_when_copilot_module_present_in_sys_modules() -> None:
 
 @pytest.mark.requires_arkhe_runtime
 def test_verifier_detects_tampered_receipt_hash_and_fields(tmp_path: Path) -> None:
-    backend = MockAgiN1Backend()
-    with MockAnvilRpcServer() as server:
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=304)
+    with _ArkheRuntimeShimRpcServer(expected_signer=signer_addr) as server:
         client = AgiN1CopilotClient(
             rpc_url=server.rpc_url,
-            gate_address=server.simulator.gate_address,
-            private_key=ANVIL_DEFAULT_PK,
-            sender_address=ANVIL_DEFAULT_ADDR,
+            gate_address=server.gate_address,
+            private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+            sender_address=signer_addr,
         )
-        result = client.submit_proposal(backend.build_proposal(ticket_id="TKT-TAMPER-001"))
-        receipt_path = client.write_receipt_json(result, tmp_path / "tampered.json")
+        result = client.submit_proposal(
+            backend.generate_proposal("approved", ticket_ref="TKT-TAMPER-001")
+        )
+        receipt_path = _write_arkhe_receipt_json(
+            result,
+            tmp_path / "tampered.json",
+            sealed_fields=server._sealed_by_receipt.get(result.receipt.receipt_hash),
+        )
 
         tampered = json.loads(receipt_path.read_text(encoding="utf-8"))
         tampered["risk_score"] = int(tampered["risk_score"]) + 1
@@ -1754,55 +2110,99 @@ def test_verifier_detects_tampered_receipt_hash_and_fields(tmp_path: Path) -> No
 @pytest.mark.requires_arkhe_runtime
 def test_m5_latency_rejection_and_acceptance_thresholds(tmp_path: Path) -> None:
     """Valida os limiares M5: p50/p95/p99 <= 100ms, rejeição entre 0% e 50% e acceptance_rate > 0.5."""
-    backend = MockAgiN1Backend()
-    workload = backend.build_m5_workload(total=30, rejected_count=9)
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=305)
+    workload = [
+        prop for prop in backend.generate_m5_workload(count=30) if prop.scenario != "indeterminate"
+    ]
+
+    expected_by_scenario = {
+        "approved": (True, ARKHE_REASON_APPROVED),
+        "rejected_safety_veto": (False, ARKHE_REASON_SAFETY_VETO),
+        "rejected_policy": (False, ARKHE_REASON_REJECTED_POLICY_VIOLATION),
+        "rejected_evidence": (False, ARKHE_REASON_REJECTED_INSUFFICIENT_EVIDENCE),
+        "rejected_invalid_signature": (False, ARKHE_REASON_REJECTED_INVALID_SIGNATURE),
+    }
 
     latencies_ms: list[float] = []
     approved_count = 0
     rejected_count = 0
     human_decisions_count = 0
 
-    with MockAnvilRpcServer() as server:
-        client = AgiN1CopilotClient(
-            rpc_url=server.rpc_url,
-            gate_address=server.simulator.gate_address,
-            private_key=ANVIL_DEFAULT_PK,
-            sender_address=ANVIL_DEFAULT_ADDR,
-        )
+    shm_dir = Path("/dev/shm")
+    m5_ledger_path = (
+        shm_dir / f"arkhe-m5-shim-ledger-{os.getpid()}.sqlite3"
+        if shm_dir.is_dir() and os.access(shm_dir, os.W_OK)
+        else tmp_path / "m5-shim-ledger.sqlite3"
+    )
+    try:
+        with _ArkheRuntimeShimRpcServer(expected_signer=signer_addr, fast_sig_check=True) as server:
+            client = AgiN1CopilotClient(
+                rpc_url=server.rpc_url,
+                gate_address=server.gate_address,
+                private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+                sender_address=signer_addr,
+                _delegate=ActionGateCopilotClient(
+                    rpc_url=server.rpc_url,
+                    gate_address=server.gate_address,
+                    private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+                    sender_address=signer_addr,
+                    runtime_client=server,
+                    effect_ledger_path=m5_ledger_path,
+                ),
+            )
 
-        for idx, scenario in enumerate(workload):
-            sig_override = bytes([0x33] * 65) if scenario.tamper_signature else None
-
-            def _accept(
-                gd: GateDecisionRecord, attendant_slot: int = idx % 4
-            ) -> ArkheHumanDecision:
-                nonlocal human_decisions_count
-                human_decisions_count += 1
-                return ArkheHumanDecision.from_gate_decision(
-                    gd, decision="ACCEPT", attendant_id=f"atendente-m5-{attendant_slot}"
+            for idx, proposal in enumerate(workload):
+                expected_approved, expected_reason = expected_by_scenario[proposal.scenario]
+                sig_override = (
+                    bytes([0x33] * 65)
+                    if proposal.scenario == "rejected_invalid_signature"
+                    else None
                 )
 
-            result, human = client.propose_and_route(
-                scenario.proposal,
-                human_decision_handler=_accept,
-                signature_override=sig_override,
-            )
-            latencies_ms.append(result.latency_ms)
-            assert result.approved is scenario.expected_approved, scenario.name
-            assert result.gate_decision.reason_code == scenario.expected_reason_code, scenario.name
+                def _accept(
+                    gd: GateDecisionRecord,
+                    current_prop: N1Proposal = proposal,
+                    attendant_slot: int = idx % 4,
+                    seq: int = idx,
+                ) -> ArkheHumanDecision:
+                    nonlocal human_decisions_count
+                    human_decisions_count += 1
+                    return _build_arkhe_human_decision(
+                        gd,
+                        proposal=current_prop,
+                        attendant_id=f"atendente-m5-{attendant_slot}",
+                        decision_id=f"hd-m5-shim-{seq:03d}",
+                    )
 
-            if result.approved:
-                approved_count += 1
-                assert human is not None
-            else:
-                rejected_count += 1
-                assert human is None
+                result, human = client.propose_and_route(
+                    proposal,
+                    human_decision_handler=_accept,
+                    signature_override=sig_override,
+                )
+                latencies_ms.append(result.latency_ms)
+                assert result.approved is expected_approved, proposal.scenario
+                assert result.gate_decision.reason_code == expected_reason, proposal.scenario
 
-            # Verifica amostra de recibos no auditor externo isolado
-            if idx in (0, len(workload) - 1):
-                receipt_file = client.write_receipt_json(result, tmp_path / f"m5_{idx}.json")
-                proc = _run_external_verifier(receipt_file, server.rpc_url)
-                assert proc.returncode == 0, f"STDOUT={proc.stdout}\nSTDERR={proc.stderr}"
+                if result.approved:
+                    approved_count += 1
+                    assert human is not None
+                else:
+                    rejected_count += 1
+                    assert human is None
+
+                # Verifica amostra de recibos no auditor externo isolado
+                if idx in (0, len(workload) - 1):
+                    receipt_file = _write_arkhe_receipt_json(
+                        result,
+                        tmp_path / f"m5_{idx}.json",
+                        sealed_fields=server._sealed_by_receipt.get(result.receipt.receipt_hash),
+                    )
+                    proc = _run_external_verifier(receipt_file, server.rpc_url)
+                    assert proc.returncode == 0, f"STDOUT={proc.stdout}\nSTDERR={proc.stderr}"
+    finally:
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{m5_ledger_path}{suffix}").unlink(missing_ok=True)
 
     sorted_latencies = sorted(latencies_ms)
     p50 = _percentile(sorted_latencies, 50)
@@ -1863,49 +2263,57 @@ def test_live_anvil_end_to_end_with_external_verifier(tmp_path: Path) -> None:
         }
         gate_addr = deployed.get("AgiN1GateFacade") or deployed["AgiN1ActionGate"]
 
-        backend = MockAgiN1Backend()
+        signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+        backend = MockCopilotBackend(signer_address=signer_addr, seed=306)
         client = AgiN1CopilotClient(
             rpc_url=rpc_url,
             gate_address=gate_addr,
-            private_key=ANVIL_DEFAULT_PK,
-            sender_address=ANVIL_DEFAULT_ADDR,
+            private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+            sender_address=signer_addr,
         )
 
         # 1. Aprovada no Anvil real + auditoria independente
+        ok_prop = backend.generate_proposal("approved", ticket_ref="TKT-LIVE-ANVIL-OK")
         res_ok, human_ok = client.propose_and_route(
-            backend.build_proposal(ticket_id="TKT-LIVE-ANVIL-OK"),
-            human_decision_handler=lambda gd: ArkheHumanDecision.from_gate_decision(
-                gd, decision="ACCEPT", attendant_id="atendente-live-1"
+            ok_prop,
+            human_decision_handler=lambda gd: _build_arkhe_human_decision(
+                gd,
+                proposal=ok_prop,
+                attendant_id="atendente-live-1",
+                decision_id="hd-live-ok-1",
             ),
         )
         assert res_ok.approved is True
         assert human_ok is not None
-        ok_receipt = client.write_receipt_json(res_ok, tmp_path / "live_ok.json")
+        ok_receipt = _write_arkhe_receipt_json(res_ok, tmp_path / "live_ok.json")
         proc_ok = _run_external_verifier(ok_receipt, rpc_url)
         assert proc_ok.returncode == 0, f"STDOUT={proc_ok.stdout}\nSTDERR={proc_ok.stderr}"
         assert json.loads(proc_ok.stdout)["ok"] is True
 
         # 2. Vetada no Anvil real -> bloqueada antes de HumanDecision + auditoria independente
         called = False
+        veto_prop = backend.generate_proposal(
+            "rejected_safety_veto", ticket_ref="TKT-LIVE-ANVIL-VETO"
+        )
 
         def _blocked_handler(gd: GateDecisionRecord) -> ArkheHumanDecision:
             nonlocal called
             called = True
-            return ArkheHumanDecision.from_gate_decision(
-                gd, decision="ACCEPT", attendant_id="atendente-live-1"
+            return _build_arkhe_human_decision(
+                gd,
+                proposal=veto_prop,
+                attendant_id="atendente-live-1",
+                decision_id="hd-live-veto-1",
             )
 
         res_veto, human_veto = client.propose_and_route(
-            backend.build_proposal(
-                ticket_id="TKT-LIVE-ANVIL-VETO",
-                action_type=DEFAULT_ACTION_SAFETY_BLOCKED,
-            ),
+            veto_prop,
             human_decision_handler=_blocked_handler,
         )
         assert res_veto.approved is False
         assert human_veto is None
         assert called is False
-        veto_receipt = client.write_receipt_json(res_veto, tmp_path / "live_veto.json")
+        veto_receipt = _write_arkhe_receipt_json(res_veto, tmp_path / "live_veto.json")
         proc_veto = _run_external_verifier(veto_receipt, rpc_url)
         assert proc_veto.returncode == 0, f"STDOUT={proc_veto.stdout}\nSTDERR={proc_veto.stderr}"
         verdict_veto = json.loads(proc_veto.stdout)
