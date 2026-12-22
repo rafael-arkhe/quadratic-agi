@@ -8,7 +8,7 @@ sem dependências de terceiros e sem importar `agi_core`, `arkhe_runtime` ou `ag
 from __future__ import annotations
 
 import hashlib
-import json
+import math
 import re
 import sys
 from collections.abc import Mapping, Sequence
@@ -1382,13 +1382,8 @@ class TrustedBaseManifest:
         }
 
     def to_canonical_json(self) -> str:
-        """Emite a representação JSON canônica determinística (chaves ordenadas, compacta)."""
-        return json.dumps(
-            self.to_dict(),
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        )
+        """Emite a representação JSON canônica determinística conforme RFC 8785 (JCS)."""
+        return canonicalize_jcs(self.to_dict())
 
     def canonical_sha256(self) -> str:
         """Calcula o resumo SHA-256 do JSON canônico do manifesto."""
@@ -1463,6 +1458,138 @@ class TrustedBaseManifest:
         return self
 
 
+_JCS_SHORT_ESCAPES: dict[str, str] = {
+    "\b": "\\b",
+    "\t": "\\t",
+    "\n": "\\n",
+    "\f": "\\f",
+    "\r": "\\r",
+    '"': '\\"',
+    "\\": "\\\\",
+}
+
+
+def _jcs_escape_string(value: str) -> str:
+    """Serializa uma string JSON com escape mínimo conforme RFC 8785 §3.2.2.2."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"String contém surrogate Unicode inválido para RFC 8785 (JCS): {exc}"
+        ) from exc
+
+    out: list[str] = ['"']
+    for ch in value:
+        short = _JCS_SHORT_ESCAPES.get(ch)
+        if short is not None:
+            out.append(short)
+        elif ord(ch) < 0x20:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def _jcs_format_float(value: float) -> str:
+    """Formata float IEEE 754 conforme ECMAScript `Number::toString` (RFC 8785 §3.2.2.3)."""
+    if math.isnan(value) or math.isinf(value):
+        raise ValueError(f"Número não finito proibido em RFC 8785 (JCS): {value!r}")
+    if value == 0.0:
+        return "0"
+
+    sign = "-" if value < 0.0 else ""
+    raw = repr(abs(value))
+    if "e" in raw or "E" in raw:
+        mantissa_str, exp_str = raw.lower().split("e", 1)
+        exp_offset = int(exp_str)
+    else:
+        mantissa_str = raw
+        exp_offset = 0
+
+    if "." in mantissa_str:
+        int_part, frac_part = mantissa_str.split(".", 1)
+        raw_digits = int_part + frac_part
+        # Posição do primeiro dígito significativo relativa ao ponto decimal.
+        raw_exp = len(int_part) - 1 + exp_offset
+    else:
+        raw_digits = mantissa_str
+        raw_exp = len(mantissa_str) - 1 + exp_offset
+
+    leading_zeros = len(raw_digits) - len(raw_digits.lstrip("0"))
+    digits = raw_digits[leading_zeros:].rstrip("0")
+    exponent = raw_exp - leading_zeros
+
+    k = len(digits)
+    n = exponent + 1
+
+    if k <= n <= 21:
+        return sign + digits + ("0" * (n - k))
+    if 0 < n <= 21:
+        return f"{sign}{digits[:n]}.{digits[n:]}"
+    if -6 < n <= 0:
+        return f"{sign}0.{'0' * (-n)}{digits}"
+
+    mantissa_out = digits if k == 1 else f"{digits[0]}.{digits[1:]}"
+    exp_sign = "+" if exponent > 0 else "-"
+    return f"{sign}{mantissa_out}e{exp_sign}{abs(exponent)}"
+
+
+def _jcs_utf16_sort_key(key: str) -> bytes:
+    """Retorna chave de ordenação por unidades de código UTF-16 (RFC 8785 §3.2.3)."""
+    try:
+        return key.encode("utf-16-be")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"Chave de objeto contém surrogate Unicode inválido para RFC 8785 (JCS): {exc}"
+        ) from exc
+
+
+def _jcs_serialize(value: Any, parts: list[str]) -> None:
+    if value is None:
+        parts.append("null")
+        return
+    if isinstance(value, bool):
+        parts.append("true" if value else "false")
+        return
+    if isinstance(value, int):
+        parts.append(str(value))
+        return
+    if isinstance(value, float):
+        parts.append(_jcs_format_float(value))
+        return
+    if isinstance(value, str):
+        parts.append(_jcs_escape_string(value))
+        return
+    if isinstance(value, (list, tuple)):
+        parts.append("[")
+        for idx, item in enumerate(value):
+            if idx > 0:
+                parts.append(",")
+            _jcs_serialize(item, parts)
+        parts.append("]")
+        return
+    if isinstance(value, Mapping):
+        items: list[tuple[bytes, str, Any]] = []
+        for raw_key, member_val in value.items():
+            if not isinstance(raw_key, str):
+                raise TypeError(
+                    f"Chave de objeto JSON deve ser str em RFC 8785 (JCS), recebido {type(raw_key).__name__}"
+                )
+            items.append((_jcs_utf16_sort_key(raw_key), raw_key, member_val))
+        items.sort(key=lambda item: item[0])
+        parts.append("{")
+        for idx, (_, key, member_val) in enumerate(items):
+            if idx > 0:
+                parts.append(",")
+            parts.append(_jcs_escape_string(key))
+            parts.append(":")
+            _jcs_serialize(member_val, parts)
+        parts.append("}")
+        return
+    raise TypeError(f"Tipo não suportado em RFC 8785 (JCS): {type(value).__name__}")
+
+
 def canonicalize_jcs(payload: Any) -> str:
     """Serializa `payload` em JSON canônico conforme RFC 8785 (JCS), stdlib-only.
 
@@ -1472,7 +1599,9 @@ def canonicalize_jcs(payload: Any) -> str:
       `1.0` -> `1`, limiares de notação fixa/científica `1e-6`/`1e-7` e `1e20`/`1e21`).
     - Rejeição fail-closed para `NaN`, `Infinity`, surrogates isolados e chaves não-string.
     """
-    raise NotImplementedError("canonicalize_jcs RFC 8785 pendente de implementação")
+    parts: list[str] = []
+    _jcs_serialize(payload, parts)
+    return "".join(parts)
 
 
 def verify_trusted_base_manifest(

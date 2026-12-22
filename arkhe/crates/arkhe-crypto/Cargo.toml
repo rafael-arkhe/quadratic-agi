@@ -21,4 +21,5 @@ arkhe-core.workspace = true
 arkhe-crypto = { path = ".", features = ["test-utils"] }
 arkhe-mmr.workspace = true
 arkhe-verify-primitives.workspace = true
+serde_jcs = "1"
 tempfile = "3"
