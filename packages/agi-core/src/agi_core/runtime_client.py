@@ -688,7 +688,6 @@ class HttpRuntimeClient:
         traceparent: str | None = None,
         tracestate: str | None = None,
     ) -> Any:
-        del traceparent, tracestate
         effective_timeout = (
             self.timeout_secs if timeout_secs is None else _validate_timeout_secs(timeout_secs)
         )
@@ -698,6 +697,7 @@ class HttpRuntimeClient:
         headers = {
             "Authorization": f"Bearer {token}",
             "Accept": "application/json",
+            **_resolve_w3c_trace_headers(traceparent=traceparent, tracestate=tracestate),
         }
         if payload is not None:
             data = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -791,7 +791,6 @@ class HttpRuntimeClient:
         Permite tratar status explicitamente permitidos (ex.: HTTP 404 em consultas de
         existência de experimento) mantendo comportamento fail-closed para qualquer outro erro.
         """
-        del traceparent, tracestate
         effective_timeout = (
             self.timeout_secs if timeout_secs is None else _validate_timeout_secs(timeout_secs)
         )
@@ -802,6 +801,7 @@ class HttpRuntimeClient:
         headers = {
             "Authorization": f"Bearer {token}",
             "Accept": "application/json",
+            **_resolve_w3c_trace_headers(traceparent=traceparent, tracestate=tracestate),
         }
         if payload is not None:
             data = json.dumps(dict(payload), separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -856,7 +856,6 @@ class HttpRuntimeClient:
         tracestate: str | None = None,
     ) -> CognitionHandoffResponse:
         """Submete `WorkerExecutionRecord` a `POST /v1/cognition/handoff` com HMAC-SHA256 delegado."""
-        del traceparent, tracestate
         if not request.module_id.strip() or not request.module_version.strip():
             raise RuntimeClientError("FAIL_CLOSED: module_id e module_version são obrigatórios.")
         if not request.execution_id.strip():
@@ -890,6 +889,8 @@ class HttpRuntimeClient:
             path="/v1/cognition/handoff",
             actor=actor,
             payload=normalized_req.to_wire_dict(),
+            traceparent=traceparent,
+            tracestate=tracestate,
         )
         raw_status = body.get("status")
         status = raw_status.strip() if isinstance(raw_status, str) else ""
@@ -949,12 +950,13 @@ class HttpRuntimeClient:
         tracestate: str | None = None,
     ) -> RuntimeEvidenceEnvelope:
         """Consulta envelope de evidência em `GET /v1/evidence/{digest}` com HMAC-SHA256 delegado."""
-        del traceparent, tracestate
         normalized_digest = _normalize_digest_hex(digest, field_name="digest")
         body = self._request_json(
             method="GET",
             path=f"/v1/evidence/{normalized_digest}",
             actor=actor,
+            traceparent=traceparent,
+            tracestate=tracestate,
         )
         record_hash = str(body.get("record_hash", "")).strip()
         kind = str(body.get("kind", "")).strip()
@@ -986,7 +988,6 @@ class HttpRuntimeClient:
         tracestate: str | None = None,
     ) -> list[dict[str, Any]]:
         """Consulta recibos episódicos finalizados em `GET /v1/wormgraph/receipts` com HMAC-SHA256 delegado."""
-        del traceparent, tracestate
         params: dict[str, str] = {
             "require_onchain_finality": "true",
             "limit": str(max(1, int(limit))),
@@ -999,6 +1000,8 @@ class HttpRuntimeClient:
             path=path,
             actor=actor,
             timeout_secs=timeout_secs,
+            traceparent=traceparent,
+            tracestate=tracestate,
         )
         items = data.get("receipts", data) if isinstance(data, dict) else data
         if not isinstance(items, list):
@@ -1022,7 +1025,6 @@ class HttpRuntimeClient:
         tracestate: str | None = None,
     ) -> Any:
         """Executa chamada JSON-RPC 2.0 do copiloto com token delegado HMAC-SHA256 e timeout fail-closed."""
-        del traceparent, tracestate
         cleaned_method = method.strip() if isinstance(method, str) else ""
         if not cleaned_method:
             raise RuntimeClientError("FAIL_CLOSED: método JSON-RPC vazio.")
@@ -1039,6 +1041,8 @@ class HttpRuntimeClient:
                 "params": params,
             },
             timeout_secs=timeout_secs,
+            traceparent=traceparent,
+            tracestate=tracestate,
         )
         if "error" in body and body["error"] is not None:
             raise RuntimeClientError(
@@ -1103,7 +1107,6 @@ class VisionGatewayClient:
         tracestate: str | None = None,
     ) -> GroundedDocumentResult:
         """Sanitiza metadados ativos (EXIF/XMP/COM), envia ao gateway e aplica triagem `C3` + etiqueta `C4`."""
-        del traceparent, tracestate
         if not isinstance(image_bytes, (bytes, bytearray)) or len(image_bytes) == 0:
             raise RuntimeClientError("FAIL_CLOSED: image_bytes deve conter bytes não vazios.")
         raw_bytes = bytes(image_bytes)
@@ -1131,7 +1134,11 @@ class VisionGatewayClient:
         if prompt is not None:
             payload["prompt"] = prompt
 
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            **_resolve_w3c_trace_headers(traceparent=traceparent, tracestate=tracestate),
+        }
         if self._bearer_token:
             headers["Authorization"] = f"Bearer {self._bearer_token}"
 
