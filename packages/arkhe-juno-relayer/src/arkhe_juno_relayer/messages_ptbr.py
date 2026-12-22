@@ -30,7 +30,7 @@ OPERATOR_MESSAGES_PTBR: Mapping[str, str] = MappingProxyType(
         "cli.ok.default": "OK ({command})",
         "cli.error.line": "ERRO [{error_code}]: {error_message}",
         "cli.usage.missing_subcommand": (
-            "Subcomando obrigatório: utilize relay, status, verify ou heartbeat."
+            "Subcomando obrigatório: utilize relay, commit-prereg, status, verify ou heartbeat."
         ),
         "cli.usage.unrecognized_args": "Argumentos não reconhecidos: {args}.",
         "cli.usage.invalid_int": "Argumento {arg}: valor inteiro inválido ({value}).",
@@ -69,6 +69,17 @@ OPERATOR_MESSAGES_PTBR: Mapping[str, str] = MappingProxyType(
             "Rejeita assinaturas high-S antes do broadcast em vez de normalizá-las "
             "automaticamente para low-S."
         ),
+        "cli.help.functional_evidence": (
+            "Caminho para arquivo JSON ou string JSON contendo evidência funcional ACAL "
+            "({evidence_digest, provenance, tau_label, prereg_id})."
+        ),
+        "cli.help.commit_prereg": (
+            "Submete um compromisso imutável de pré-registro ACAL (ExecuteMsg::CommitPrereg) "
+            "ao contrato ReceiptAnchor na Juno via x/feepay."
+        ),
+        "cli.help.prereg_id": "Identificador único do pré-registro ACAL a comprometer.",
+        "cli.help.protocol_hash": "Hash hexadecimal de 32 bytes (não nulo) do protocolo pré-registrado.",
+        "cli.help.seed_count": "Quantidade de sementes (inteiro >= 1) definida no protocolo pré-registrado.",
         "cli.help.status": "Consulta o estado atual do contrato ReceiptAnchor (e opcionalmente um recibo).",
         "cli.help.lcd_url": "Endpoint LCD REST da Juno (padrão: {default}).",
         "cli.help.status_receipt_hash": "Hash de recibo opcional para consultar via QueryMsg::GetReceipt.",
@@ -145,6 +156,34 @@ OPERATOR_MESSAGES_PTBR: Mapping[str, str] = MappingProxyType(
         "cli.relay.exception_log": "Exceção ao ancorar recibo %s: %s",
         "cli.relay.ok": "OK: recibo {receipt_hash} ancorado na Juno ({chain_id}).",
         "cli.relay.anchor_failed": "Falha ao ancorar recibo na Juno.",
+        "cli.relay.functional_evidence_empty": "--functional-evidence não pode ser vazio.",
+        "cli.relay.functional_evidence_not_found": (
+            "Arquivo de evidência funcional não encontrado: {path}."
+        ),
+        "cli.relay.functional_evidence_invalid_json": (
+            "Evidência funcional com JSON inválido (linha {lineno}, coluna {colno})."
+        ),
+        "cli.relay.functional_evidence_not_object": (
+            "Evidência funcional deve ser um objeto JSON contendo "
+            "evidence_digest, provenance, tau_label e prereg_id."
+        ),
+        "cli.relay.functional_evidence_extra_keys": (
+            "Evidência funcional contém campos adicionais não permitidos: {keys}."
+        ),
+        "cli.relay.functional_evidence_missing_keys": (
+            "Evidência funcional com campos obrigatórios ausentes: {keys}."
+        ),
+        "cli.relay.functional_evidence_invalid_log": (
+            "Evidência funcional inválida em modo fail-closed: %s"
+        ),
+        # Subcomando `commit-prereg`
+        "cli.commit_prereg.missing_args": (
+            "Argumentos obrigatórios ausentes para commit-prereg: {flags}."
+        ),
+        "cli.commit_prereg.invalid_config_log": "Configuração inválida para commit-prereg: %s",
+        "cli.commit_prereg.exception_log": "Exceção ao comprometer pré-registro %s: %s",
+        "cli.commit_prereg.ok": "OK: pré-registro {prereg_id} comprometido na Juno ({chain_id}).",
+        "cli.commit_prereg.failed": "Falha ao comprometer pré-registro na Juno.",
         # Validações e diagnósticos MCP (`juno_skill_mcp.py`)
         "mcp.bytes32.invalid_byte_length": "Valor bytes32 deve possuir exatamente 32 bytes: obtido {length}.",
         "mcp.bytes32.invalid_type": "Valor bytes32 inválido: esperado str ou bytes, recebido {type_name}.",
