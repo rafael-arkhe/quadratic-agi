@@ -355,7 +355,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-crypto",
- "arkhe-mmr 0.2.0",
+ "arkhe-mmr 0.3.0 (git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc)",
  "arkhe-pqc-core 0.2.0",
  "arkhe-verify-primitives 0.2.0",
  "blake3",
@@ -680,7 +680,7 @@ name = "arkhe-jules-wormgraph"
 version = "0.1.0"
 dependencies = [
  "arkhe-jules-core",
- "arkhe-mmr 0.2.0",
+ "arkhe-mmr 0.3.0 (git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc)",
  "hex",
 ]
 
@@ -715,24 +715,14 @@ version = "0.1.0"
 
 [[package]]
 name = "arkhe-mmr"
-version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd#137a0be12491696a2005e636ef8ae7aee22590bd"
-dependencies = [
- "blake3",
- "hex",
- "serde",
- "serde_json",
- "wasm-bindgen",
-]
-
-[[package]]
-name = "arkhe-mmr"
 version = "0.3.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc#19278761d4f84f319fc48601d936894675e31edc"
 dependencies = [
  "blake3",
  "hex",
  "serde",
+ "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -3543,7 +3533,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-kernel",
  "arkhe-l10n",
- "arkhe-mmr 0.2.0",
+ "arkhe-mmr 0.3.0 (git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc)",
  "arkhe-pqc-core 0.2.0",
  "arkhe-rfc0002-attestation",
  "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
