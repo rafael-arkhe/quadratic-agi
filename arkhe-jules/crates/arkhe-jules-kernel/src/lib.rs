@@ -16,7 +16,7 @@ pub use containment::{
 pub use desktop_mcp::{
     desktop_approval_evidence_hash, desktop_mcp_tool_schemas, desktop_sandbox_target_hash,
     A11yNode, DesktopActionKind, DesktopDispatchActionRequest, DesktopDispatchActionResponse,
-    DesktopDisplayBackend, DesktopMcpToolSchema, DesktopSandboxBackend,
+    DesktopDisplayBackend, DesktopMcpAdapter, DesktopMcpToolSchema, DesktopSandboxBackend,
     DesktopSandboxContainerSpec, DesktopSandboxError, DesktopSandboxPolicy,
     DesktopSnapshotA11yRequest, DesktopSnapshotA11yResponse, CANONICAL_SANDBOX_CONTAINERFILE,
     DESKTOP_APPROVAL_EVIDENCE_DOMAIN, DESKTOP_MCP_SCHEMA_VERSION_V1, DESKTOP_SANDBOX_TARGET_DOMAIN,

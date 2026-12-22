@@ -4,13 +4,15 @@
 //! Toda mutação (`desktop.dispatch_action`) exige aprovação humana explícita vinculada ao
 //! `operation_id` do `WorkIntent` e validada pelo `ContainmentGate` canônico.
 
-use crate::containment::{ContainmentRejection, DispatchPermit};
+use crate::containment::{ContainmentGate, ContainmentRejection, DispatchPermit, GateDecision};
+use crate::evidence::SafetyClearance;
 use crate::policy::{
     EvidenceKindRequirement, GatePhase, PolicyError, PolicyEvaluator, RequiredEvidence,
 };
 use arkhe_jules_core::{ContentHash, Did, RequestIdentity, Timestamp, WorkIntent, WorkIntentType};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Nome canônico da ferramenta MCP de leitura da árvore de acessibilidade (somente leitura).
@@ -517,6 +519,156 @@ pub trait DesktopSandboxBackend: Send + Sync {
         request: &DesktopDispatchActionRequest,
         permit: &DispatchPermit,
     ) -> Result<ContentHash, DesktopSandboxError>;
+}
+
+/// Adapter MCP fail-closed que expõe `desktop.snapshot_a11y` e `desktop.dispatch_action`
+/// exclusivamente sobre um container GUI efêmero, reutilizando `ContainmentGate` para exigir
+/// aprovação humana explícita vinculada ao `operation_id` antes de qualquer mutação.
+pub struct DesktopMcpAdapter<B: DesktopSandboxBackend> {
+    gate: Arc<ContainmentGate>,
+    policy: DesktopSandboxPolicy,
+    backend: Arc<B>,
+}
+
+impl<B: DesktopSandboxBackend> DesktopMcpAdapter<B> {
+    /// Constrói o adapter MCP validando fail-closed o isolamento do container efêmero e a
+    /// correspondência exata do `policy_digest` com o `ContainmentGate`.
+    pub fn try_new(
+        gate: Arc<ContainmentGate>,
+        policy: DesktopSandboxPolicy,
+        backend: Arc<B>,
+    ) -> Result<Self, DesktopSandboxError> {
+        policy.container_spec().validate()?;
+        if policy.policy_digest() != gate.policy_digest() {
+            return Err(DesktopSandboxError::InvalidPolicy(
+                "policy_digest de DesktopSandboxPolicy diverge do ContainmentGate".into(),
+            ));
+        }
+        Ok(Self {
+            gate,
+            policy,
+            backend,
+        })
+    }
+
+    pub fn policy(&self) -> &DesktopSandboxPolicy {
+        &self.policy
+    }
+
+    /// Lista os schemas MCP `desktop.*` suportados por este adapter.
+    pub fn list_tools(&self) -> Vec<DesktopMcpToolSchema> {
+        desktop_mcp_tool_schemas()
+    }
+
+    /// Executa `desktop.snapshot_a11y` (somente leitura) após validar a fronteira do sandbox GUI.
+    pub fn snapshot_a11y(
+        &self,
+        request: &DesktopSnapshotA11yRequest,
+    ) -> Result<DesktopSnapshotA11yResponse, DesktopSandboxError> {
+        self.policy.validate_snapshot_request(request)?;
+        self.backend.snapshot_a11y(request)
+    }
+
+    /// Executa `desktop.dispatch_action` de forma fail-closed:
+    /// 1. Bloqueia qualquer alvo ou endpoint fora do sandbox GUI efêmero (escape de host).
+    /// 2. Verifica correspondência exata entre `intent` e `request` (alvo + `parameters_digest`).
+    /// 3. Submete o `intent` ao `ContainmentGate::authorize_dispatch` (exigindo `SafetyClearance`,
+    ///    lease atômico no journal e `Evidence::Approval` humana vinculada ao `operation_id`).
+    /// 4. Só invoca o backend do sandbox GUI mediante `GateDecision::Permit`.
+    pub fn dispatch_action(
+        &self,
+        intent: &WorkIntent,
+        request: &DesktopDispatchActionRequest,
+    ) -> Result<DesktopDispatchActionResponse, DesktopSandboxError> {
+        self.validate_intent_and_request(intent, request)?;
+        let decision = self.gate.authorize_dispatch(intent);
+        self.finish_dispatch(request, decision)
+    }
+
+    /// Variante de `dispatch_action` utilizando `SafetyClearance` fornecido explicitamente.
+    pub fn dispatch_action_with_clearance(
+        &self,
+        intent: &WorkIntent,
+        clearance: &SafetyClearance,
+        request: &DesktopDispatchActionRequest,
+    ) -> Result<DesktopDispatchActionResponse, DesktopSandboxError> {
+        self.validate_intent_and_request(intent, request)?;
+        let decision = self
+            .gate
+            .authorize_dispatch_with_clearance(intent, clearance);
+        self.finish_dispatch(request, decision)
+    }
+
+    /// Roteia uma chamada MCP (`desktop.snapshot_a11y` ou `desktop.dispatch_action`) de forma
+    /// fail-closed, rejeitando ferramentas desconhecidas ou payloads fora do schema estrito.
+    pub fn handle_mcp_tool_call(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+        intent: Option<&WorkIntent>,
+    ) -> Result<Value, DesktopSandboxError> {
+        match tool_name {
+            MCP_TOOL_DESKTOP_SNAPSHOT_A11Y => {
+                let request: DesktopSnapshotA11yRequest = serde_json::from_value(arguments)
+                    .map_err(|e| DesktopSandboxError::InvalidMcpPayload(e.to_string()))?;
+                let response = self.snapshot_a11y(&request)?;
+                serde_json::to_value(response)
+                    .map_err(|e| DesktopSandboxError::InvalidMcpPayload(e.to_string()))
+            }
+            MCP_TOOL_DESKTOP_DISPATCH_ACTION => {
+                let intent = intent.ok_or(DesktopSandboxError::IntentRequestMismatch)?;
+                let request: DesktopDispatchActionRequest = serde_json::from_value(arguments)
+                    .map_err(|e| DesktopSandboxError::InvalidMcpPayload(e.to_string()))?;
+                let response = self.dispatch_action(intent, &request)?;
+                serde_json::to_value(response)
+                    .map_err(|e| DesktopSandboxError::InvalidMcpPayload(e.to_string()))
+            }
+            other => Err(DesktopSandboxError::UnknownMcpTool {
+                tool: other.to_string(),
+            }),
+        }
+    }
+
+    fn validate_intent_and_request(
+        &self,
+        intent: &WorkIntent,
+        request: &DesktopDispatchActionRequest,
+    ) -> Result<(), DesktopSandboxError> {
+        self.policy.validate_dispatch_request(request)?;
+        let expected_target = desktop_sandbox_target_hash(&self.policy.container_spec().sandbox_id);
+        let expected_params_digest = ContentHash::hash(&request.canonical_parameters()?);
+        if intent.target != expected_target || intent.parameters_digest() != expected_params_digest
+        {
+            return Err(DesktopSandboxError::IntentRequestMismatch);
+        }
+        Ok(())
+    }
+
+    fn finish_dispatch(
+        &self,
+        request: &DesktopDispatchActionRequest,
+        decision: GateDecision,
+    ) -> Result<DesktopDispatchActionResponse, DesktopSandboxError> {
+        match decision {
+            GateDecision::Permit(permit) => {
+                let post_action_snapshot_hash = self.backend.dispatch_action(request, &permit)?;
+                Ok(DesktopDispatchActionResponse {
+                    sandbox_id: request.sandbox_id.clone(),
+                    operation_id: permit.operation_id(),
+                    policy_digest: permit.policy_digest(),
+                    evidence_refs: permit.evidence_refs().to_vec(),
+                    executed: true,
+                    post_action_snapshot_hash,
+                })
+            }
+            GateDecision::Reject(rejection) => {
+                Err(DesktopSandboxError::ContainmentRejected(rejection))
+            }
+            GateDecision::Allow { .. } => Err(DesktopSandboxError::ContainmentRejected(
+                ContainmentRejection::InvalidDispatchPermit,
+            )),
+        }
+    }
 }
 
 fn validate_schema_version(version: u32) -> Result<(), DesktopSandboxError> {
