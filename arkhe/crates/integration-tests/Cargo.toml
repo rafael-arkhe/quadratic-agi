@@ -16,7 +16,7 @@ arkhe-evidence-client = { workspace = true, features = ["local-dev-simulator"] }
 arkhe-evidence-service = { workspace = true, features = ["local-dev-simulator"] }
 arkhe-governance.workspace = true
 arkhe-kernel.workspace = true
-arkhe-l10n = { path = "../arkhe-l10n" }
+arkhe-l10n.workspace = true
 arkhe-wormgraph.workspace = true
 arkhe-verify-core.workspace = true
 async-trait = "0.1"
