@@ -1,14 +1,18 @@
-.PHONY: doctor bootstrap test lint check-abi validate compile package verify install deploy pipeline-local
+.PHONY: validate compile test package verify install deploy pipeline-local doctor bootstrap lint check-abi
 DEPLOY_CONFIRM ?= 0
 
-doctor:
-	python3 scripts/dev_doctor.py
+# Pipeline canônico sequencial fail-closed de 7 estágios:
+# 1. validate -> 2. compile -> 3. test -> 4. package -> 5. verify -> 6. install -> 7. deploy
+validate: lint check-abi
+	python3 scripts/check_pt_br_locale.py
+	python3 scripts/check_single_workspace.py --repo-root .
+	python3 scripts/check_cargo_manifests.py
 
-bootstrap: doctor
-	uv sync --frozen
-	cargo fetch --locked
+compile: validate
+	cargo build --workspace --locked
+	python3 -m compileall -q scripts packages tools
 
-test:
+test: compile
 	python3 -m unittest discover -s scripts/tests -v
 	uv run --frozen --no-sync pytest \
 		packages/agievm-client/tests/ \
@@ -21,6 +25,46 @@ test:
 		-v
 	cargo test --workspace --locked
 
+package: test
+	cargo build --workspace --release --locked
+	@tmp_dist="$$(mktemp -d)" && \
+		trap 'rm -rf "$$tmp_dist"' EXIT && \
+		for pkg in packages/agi-core packages/agi-n1-stages packages/agievm-client tools/agievm_verifier; do \
+			uv build --no-sources --out-dir "$$tmp_dist" "$$pkg"; \
+		done
+
+verify: package check-abi
+	python3 -m unittest discover -s scripts/tests -v
+	python3 scripts/verify_maturity.py
+	uv run --frozen --no-sync python scripts/verify_m6_compliance.py
+
+install: verify bootstrap
+
+deploy: verify
+	@if [ "$(DEPLOY_CONFIRM)" != "1" ]; then \
+		echo "FAIL_CLOSED (fail-closed): deploy remoto bloqueado por padrão. Defina DEPLOY_CONFIRM=1 após validar os portões de verify." >&2; \
+		exit 1; \
+	fi
+	@if [ "$${RELEASE_LEDGER_VERIFIED:-0}" != "1" ]; then \
+		echo "FAIL_CLOSED (fail-closed): deploy bloqueado — defina RELEASE_LEDGER_VERIFIED=1 após auditoria do release ledger." >&2; \
+		exit 1; \
+	fi
+	@if [ -z "$${RELEASE_TAG:-}" ] || ! git tag -v "$${RELEASE_TAG}" >/dev/null 2>&1; then \
+		echo "FAIL_CLOSED (fail-closed): deploy bloqueado — informe RELEASE_TAG apontando para uma tag Git assinada e verificável." >&2; \
+		exit 1; \
+	fi
+	@echo "PASS: portões de verify, DEPLOY_CONFIRM=1, RELEASE_LEDGER_VERIFIED=1 e tag assinada $${RELEASE_TAG} aprovados; utilize o workflow de release fixado por SHA-40 para publicação remota."
+
+# Agregador local obrigatório (estágios 1–6) enquanto o billing do GitHub Actions estiver bloqueado.
+pipeline-local: validate compile test package verify install
+
+doctor:
+	python3 scripts/dev_doctor.py
+
+bootstrap: doctor
+	uv sync --frozen
+	cargo fetch --locked
+
 lint:
 	ruff check .
 	ruff format --check .
@@ -28,29 +72,3 @@ lint:
 
 check-abi:
 	python3 scripts/check_agievm_abi_drift.py
-
-# Pipeline canônico local de 7 estágios (camada fina de delegação fail-closed)
-validate: lint
-	python3 scripts/check_pt_br_locale.py
-	python3 scripts/check_single_workspace.py --repo-root .
-	python3 scripts/check_cargo_manifests.py
-
-compile:
-	cargo build --workspace --locked
-
-package:
-	cargo build --workspace --release --locked
-
-verify: check-abi
-	python3 scripts/verify_maturity.py
-
-install: bootstrap
-
-deploy: verify
-	@if [ "$(DEPLOY_CONFIRM)" != "1" ]; then \
-		echo "ERRO (fail-closed): deploy remoto bloqueado por padrão. Defina DEPLOY_CONFIRM=1 após validar os portões de verify." >&2; \
-		exit 1; \
-	fi
-	@echo "Portões de verify aprovados e DEPLOY_CONFIRM=1 confirmado; utilize o workflow de release fixado por SHA-40 para publicação remota."
-
-pipeline-local: validate compile test package verify install
