@@ -14,6 +14,7 @@ from typing import Any
 from .errors import (
     EXIT_CODE_OK,
     EXIT_CODE_USAGE,
+    REJECTED_INDETERMINATE,
     REJECTED_INVALID_INPUT,
     REJECTED_INVALID_TRUST_DECLARATION,
     REJECTED_RPC_UNAVAILABLE,
@@ -43,9 +44,16 @@ from .transport import (
     build_xclock_heartbeat_payload,
 )
 from .trust import validate_axelar_trust_declaration
+from .xclock_bridge import (
+    DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+    SafetyPlaneHeartbeatAbi,
+    SafetyPlaneHeartbeatSink,
+    XClockHeartbeatBridge,
+    XClockHeartbeatBridgeConfig,
+)
 
 DEFAULT_LCD_URL = "https://lcd.uni.junonetwork.io"
-SUBCOMMANDS: frozenset[str] = frozenset({"relay", "status", "health", "verify"})
+SUBCOMMANDS: frozenset[str] = frozenset({"relay", "status", "health", "verify", "heartbeat"})
 HttpGetFn = Callable[[str, float], dict[str, Any]]
 
 
@@ -184,7 +192,7 @@ def _build_arg_parser() -> _CliArgumentParser:
         description=format_operator_message("cli.help.description"),
     )
     _add_json_option(parser)
-    subparsers = parser.add_subparsers(dest="command", metavar="{relay,status,verify}")
+    subparsers = parser.add_subparsers(dest="command", metavar="{relay,status,verify,heartbeat}")
 
     # Subcomando `relay`
     relay_parser = subparsers.add_parser(
@@ -347,6 +355,76 @@ def _build_arg_parser() -> _CliArgumentParser:
         type=Path,
         default=None,
         help=format_operator_message("cli.help.manifest"),
+    )
+
+    # Subcomando `heartbeat`
+    heartbeat_parser = subparsers.add_parser(
+        "heartbeat",
+        help=format_operator_message("cli.help.heartbeat"),
+    )
+    _add_json_option(heartbeat_parser)
+    heartbeat_parser.add_argument(
+        "--xclock-contract",
+        default=os.environ.get("ARKHE_XCLOCK_CONTRACT"),
+        help=format_operator_message("cli.help.heartbeat_xclock_contract"),
+    )
+    heartbeat_parser.add_argument(
+        "--safety-plane",
+        default=os.environ.get("ARKHE_SAFETY_PLANE_ADDRESS"),
+        help=format_operator_message("cli.help.heartbeat_safety_plane"),
+    )
+    heartbeat_parser.add_argument(
+        "--lcd-url",
+        default=os.environ.get("ARKHE_JUNO_LCD_URL", DEFAULT_LCD_URL),
+        help=format_operator_message("cli.help.lcd_url", default=DEFAULT_LCD_URL),
+    )
+    heartbeat_parser.add_argument(
+        "--fallback-node",
+        dest="fallback_nodes",
+        action="append",
+        default=[],
+        help=format_operator_message("cli.help.heartbeat_fallback_node"),
+    )
+    heartbeat_parser.add_argument(
+        "--safety-plane-abi",
+        type=Path,
+        default=None,
+        help=format_operator_message("cli.help.heartbeat_safety_plane_abi"),
+    )
+    heartbeat_parser.add_argument(
+        "--once",
+        action="store_true",
+        default=False,
+        help=format_operator_message("cli.help.heartbeat_once"),
+    )
+    heartbeat_parser.add_argument(
+        "--interval-seconds",
+        type=float,
+        default=DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+        help=format_operator_message(
+            "cli.help.heartbeat_interval_seconds",
+            default=DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+        ),
+    )
+    heartbeat_parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help=format_operator_message(
+            "cli.help.status_timeout_seconds", default=DEFAULT_TIMEOUT_SECONDS
+        ),
+    )
+    heartbeat_parser.add_argument(
+        "--last-relayed-height",
+        type=int,
+        default=0,
+        help=format_operator_message("cli.help.heartbeat_last_relayed_height"),
+    )
+    heartbeat_parser.add_argument(
+        "--last-relayed-timestamp",
+        type=int,
+        default=0,
+        help=format_operator_message("cli.help.heartbeat_last_relayed_timestamp"),
     )
 
     return parser
@@ -689,11 +767,139 @@ def _handle_relay(
     return resolve_exit_code(reason_code)
 
 
+def _handle_heartbeat(
+    args: argparse.Namespace,
+    *,
+    as_json: bool,
+    http_get: HttpGetFn | None,
+    heartbeat_sink: SafetyPlaneHeartbeatSink | None,
+    safety_plane_abi: SafetyPlaneHeartbeatAbi | None,
+    logger: logging.Logger,
+) -> int:
+    missing = [
+        flag
+        for flag, value in (
+            ("--xclock-contract", args.xclock_contract),
+            ("--safety-plane", args.safety_plane),
+        )
+        if value is None or (isinstance(value, str) and not value.strip())
+    ]
+    if missing:
+        _emit_cli_output(
+            command="heartbeat",
+            ok=False,
+            as_json=as_json,
+            error_code=CLI_USAGE_ERROR,
+            error_message=format_operator_message(
+                "cli.heartbeat.missing_args", flags=", ".join(missing)
+            ),
+        )
+        return EXIT_CODE_USAGE
+
+    if heartbeat_sink is None:
+        _emit_cli_output(
+            command="heartbeat",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message=format_operator_message("cli.heartbeat.missing_sink"),
+        )
+        return resolve_exit_code(REJECTED_INVALID_INPUT)
+
+    try:
+        config = XClockHeartbeatBridgeConfig(
+            xclock_contract=args.xclock_contract,
+            safety_plane_address=args.safety_plane,
+            lcd_url=args.lcd_url,
+            fallback_nodes=tuple(args.fallback_nodes or ()),
+            timeout_secs=args.timeout_seconds,
+            safety_plane_abi_path=args.safety_plane_abi,
+            initial_relayed_height=args.last_relayed_height,
+            initial_relayed_timestamp=args.last_relayed_timestamp,
+        )
+        bridge = XClockHeartbeatBridge(
+            config,
+            sink=heartbeat_sink,
+            abi=safety_plane_abi,
+            http_get=http_get,
+            logger=logger,
+        )
+    except (ValueError, TypeError, FileNotFoundError, json.JSONDecodeError) as exc:
+        logger.error(OPERATOR_MESSAGES_PTBR["cli.heartbeat.invalid_config_log"], exc)
+        _emit_cli_output(
+            command="heartbeat",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message=str(exc),
+        )
+        return resolve_exit_code(exc)
+
+    logger.info(
+        OPERATOR_MESSAGES_PTBR["cli.heartbeat.querying_log"],
+        config.xclock_contract,
+        config.safety_plane_address,
+        config.lcd_url,
+    )
+
+    try:
+        result = bridge.run_loop(
+            once=bool(args.once),
+            interval_seconds=args.interval_seconds,
+        )
+    except Exception as exc:
+        logger.error(
+            OPERATOR_MESSAGES_PTBR["cli.heartbeat.rejected_log"],
+            REJECTED_INDETERMINATE,
+            exc,
+        )
+        _emit_cli_output(
+            command="heartbeat",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INDETERMINATE,
+            error_message=str(exc),
+        )
+        return resolve_exit_code(REJECTED_INDETERMINATE)
+
+    if result.ok:
+        _emit_cli_output(
+            command="heartbeat",
+            ok=True,
+            as_json=as_json,
+            result=result.to_dict(),
+            text_message=format_operator_message(
+                "cli.heartbeat.ok",
+                juno_height=result.juno_height,
+                juno_timestamp=result.juno_timestamp,
+                tx_hash=result.tx_hash or "",
+            ),
+        )
+        return EXIT_CODE_OK
+
+    reason_text = result.reason or "Vivacidade x/clock v2 indeterminada."
+    logger.error(
+        OPERATOR_MESSAGES_PTBR["cli.heartbeat.rejected_log"],
+        result.decision_code,
+        reason_text,
+    )
+    _emit_cli_output(
+        command="heartbeat",
+        ok=False,
+        as_json=as_json,
+        error_code=result.decision_code,
+        error_message=reason_text,
+    )
+    return resolve_exit_code(result.decision_code)
+
+
 def run_cli(
     argv: Sequence[str] | None = None,
     *,
     runner: CommandRunner | None = None,
     http_get: HttpGetFn | None = None,
+    heartbeat_sink: SafetyPlaneHeartbeatSink | None = None,
+    safety_plane_abi: SafetyPlaneHeartbeatAbi | None = None,
 ) -> int:
     """Executa a CLI unificada `arkhe-anchor-relayer`."""
     logger = _configure_cli_logger()
@@ -746,6 +952,15 @@ def run_cli(
             args,
             as_json=as_json,
             runner=runner,
+            logger=logger,
+        )
+    if command == "heartbeat":
+        return _handle_heartbeat(
+            args,
+            as_json=as_json,
+            http_get=http_get,
+            heartbeat_sink=heartbeat_sink,
+            safety_plane_abi=safety_plane_abi,
             logger=logger,
         )
 
