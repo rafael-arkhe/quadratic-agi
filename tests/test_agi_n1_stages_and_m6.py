@@ -305,6 +305,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                 evidence_metrics={"ood_score": 0.80, "retention_score": 0.97},
                 shard_report_digest="3" * 64,
                 mup_evidence_digest="4" * 64,
+                tokenizer_digest="5" * 64,
                 global_agi_validated=False,
             )
 
@@ -1173,6 +1174,7 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     evidence_metrics={"ood_score": 0.80, "retention_score": 0.97},
                     shard_report_digest="3" * 64,
                     mup_evidence_digest="4" * 64,
+                    tokenizer_digest="5" * 64,
                     global_agi_validated=False,
                 ),
             )
@@ -2071,6 +2073,153 @@ def test_m6_rejects_invalid_retention_days_and_executes_lgpd_sweep(tmp_path: Pat
         )
 
     assert "agi_core.copilot" not in sys.modules
+
+
+def test_stage2_telemetry_connects_eval_run_record_and_optional_mlflow_http() -> None:
+    """Valida acoplamento opcional de `compute_stage2_telemetry` ao contrato `EvalRunRecord` e MLflow HTTP."""
+    import threading
+    import urllib.parse
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from typing import Any
+
+    from agi_n1_stages.telemetry import (
+        EVAL_RUN_RECORD_SCHEMA_VERSION,
+        Stage2TelemetryTracker,
+        TicketTelemetryRecord,
+        compute_stage2_telemetry,
+    )
+
+    records = [
+        TicketTelemetryRecord(
+            ticket_id=f"TKT-{idx:03d}",
+            mode="assisted" if idx % 5 != 0 else "escalated",
+            escalated=(idx % 5 == 0),
+            baseline_aht_seconds=300.0,
+            assisted_aht_seconds=180.0,
+            receipt_hash="0x" + f"{idx + 1:064x}",
+            predicted_confidence=0.90 if idx % 4 != 0 else 0.30,
+            predicted_uncertainty=0.10 if idx % 4 != 0 else 0.70,
+            outcome_correct=(idx % 4 != 0),
+        )
+        for idx in range(10)
+    ]
+
+    # 1. Caminho via tracker estrutural (compatível com ExperimentTracker / EvalRunRecord)
+    logged_records: list[dict[str, Any]] = []
+
+    class _RecordingTracker:
+        def log_run(self, record: Any) -> str:
+            logged_records.append(dict(record))
+            return "a" * 64
+
+        def evaluate_drift(self, record: Any, envelope: Any) -> Any:
+            class _Verdict:
+                passed = record["metrics"]["embedding_drift_psi"] <= envelope["max_psi"]
+                reasons = () if passed else ("embedding_drift_psi_exceeds_envelope",)
+
+            return _Verdict()
+
+    tracker = _RecordingTracker()
+    assert isinstance(tracker, Stage2TelemetryTracker)
+
+    summary = compute_stage2_telemetry(
+        records,
+        tracker=tracker,
+        drift_envelope={"max_psi": 0.50},
+        run_id="stage2-eval-run-001",
+        commit_sha="a" * 40,
+        recorded_at=1_760_300_000,
+    )
+    assert len(logged_records) == 1
+    payload = logged_records[0]
+    assert payload["schema_version"] == EVAL_RUN_RECORD_SCHEMA_VERSION
+    assert payload["run_id"] == "stage2-eval-run-001"
+    assert payload["commit_sha"] == "a" * 40
+    assert payload["artifact_digests"]["summary_sha256"] == summary.summary_sha256
+    assert payload["metrics"]["brier_score"] == summary.brier_score
+    assert payload["metrics"]["ece"] == summary.ece
+
+    # Regressão de drift -> falha fechada
+    with pytest.raises(ValueError, match="DriftEnvelope violado"):
+        compute_stage2_telemetry(
+            records,
+            tracker=tracker,
+            drift_envelope={"max_psi": -0.01},
+            run_id="stage2-eval-run-002",
+            commit_sha="a" * 40,
+            recorded_at=1_760_300_001,
+        )
+
+    # 2. Caminho opcional MLflow HTTP REST 2.0
+    mlflow_state: dict[str, Any] = {"runs": {}, "seq": 0}
+
+    class _MlflowHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, body: dict[str, Any]) -> None:
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/api/2.0/mlflow/experiments/get-by-name":
+                self._send(404, {"error_code": "RESOURCE_DOES_NOT_EXIST"})
+                return
+            self._send(404, {})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/api/2.0/mlflow/experiments/create":
+                self._send(200, {"experiment_id": "exp-1"})
+                return
+            if parsed.path == "/api/2.0/mlflow/runs/create":
+                mlflow_state["seq"] += 1
+                rid = f"mlflow-run-{mlflow_state['seq']}"
+                mlflow_state["runs"][rid] = {"status": "RUNNING", "params": [], "metrics": []}
+                self._send(200, {"run": {"info": {"run_id": rid}}})
+                return
+            if parsed.path == "/api/2.0/mlflow/runs/log-batch":
+                run = mlflow_state["runs"][body["run_id"]]
+                run["params"].extend(body.get("params", []))
+                run["metrics"].extend(body.get("metrics", []))
+                self._send(200, {})
+                return
+            if parsed.path == "/api/2.0/mlflow/runs/update":
+                mlflow_state["runs"][body["run_id"]]["status"] = body["status"]
+                self._send(200, {})
+                return
+            self._send(404, {})
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _MlflowHandler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = httpd.server_address
+        compute_stage2_telemetry(
+            records,
+            mlflow_tracking_uri=f"http://{host}:{port}",
+            run_id="stage2-mlflow-http-001",
+            commit_sha="b" * 40,
+            recorded_at=1_760_300_002,
+        )
+        assert "mlflow-run-1" in mlflow_state["runs"]
+        run_data = mlflow_state["runs"]["mlflow-run-1"]
+        assert run_data["status"] == "FINISHED"
+        logged_metric_keys = {m["key"] for m in run_data["metrics"]}
+        assert {"brier_score", "ece", "escalation_rate_pct", "aht_reduction_pct"}.issubset(
+            logged_metric_keys
+        )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5.0)
 
 
 if __name__ == "__main__":

@@ -21,18 +21,12 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from agi_core.langgraph_contract import (
-    ArkheGraphAdapter,
-    ArkheGraphInput,
-    ArkheGraphResult,
-    MultimodalAttachment,
-)
-
 if TYPE_CHECKING:
     from agi_core.langgraph_runner import LangGraphRunner
 
 from agi_core.copilot.effect_ledger import (
     CopilotEffectLedgerPort,
+    EffectLedgerError,
     EffectLedgerState,
     EffectReservationStatus,
     ProposalEffectRecord,
@@ -71,6 +65,13 @@ from agi_core.copilot.schemas import (
     decode_reason_label,
     normalize_address,
     normalize_bytes32,
+)
+from agi_core.langgraph_contract import (
+    ArkheGraphAdapter,
+    ArkheGraphInput,
+    ArkheGraphResult,
+    LangGraphContractError,
+    MultimodalAttachment,
 )
 from agi_core.receipt_kernel import (
     abi_encode_string,
@@ -663,6 +664,11 @@ class ActionGateCopilotClient:
         effect_ledger_path: str | Path | None = None,
         graph_runner: LangGraphRunner | ArkheGraphAdapter | None = None,
     ) -> None:
+        if graph_runner is not None and not isinstance(graph_runner, ArkheGraphAdapter):
+            raise TypeError(
+                "FAIL_CLOSED: graph_runner deve implementar o protocolo ArkheGraphAdapter."
+            )
+        self._graph_runner: LangGraphRunner | ArkheGraphAdapter | None = graph_runner
         self.rpc_url = rpc_url
         self.gate_address = normalize_address(gate_address, "gate_address")
         self.private_key = private_key
@@ -713,12 +719,6 @@ class ActionGateCopilotClient:
             effect_ledger=effect_ledger,
             effect_ledger_path=effect_ledger_path,
         )
-        self._graph_runner: LangGraphRunner | ArkheGraphAdapter | None = graph_runner
-
-    @property
-    def graph_runner(self) -> LangGraphRunner | ArkheGraphAdapter | None:
-        """Retorna o executor declarativo de grafo opcional (`LangGraphRunner`) vinculado ao cliente."""
-        return self._graph_runner
 
     @staticmethod
     def _resolve_effect_ledger(
@@ -742,6 +742,78 @@ class ActionGateCopilotClient:
     def effect_ledger(self) -> CopilotEffectLedgerPort:
         """Retorna o Effect Ledger persistido vinculado ao cliente do copiloto."""
         return self._effect_ledger
+
+    @property
+    def graph_runner(self) -> LangGraphRunner | ArkheGraphAdapter | None:
+        """Retorna o executor de grafo (`ArkheGraphAdapter` / `LangGraphRunner`) acoplado ao copiloto."""
+        return self._graph_runner
+
+    def _run_graph_turn(
+        self,
+        proposal: N1Proposal,
+        *,
+        thread_id: str | None,
+        step_input: str | None,
+        attachments: Sequence[MultimodalAttachment],
+        resume_from_checkpoint: bool,
+    ) -> ArkheGraphResult | None:
+        """Executa ou retoma um turno no `ArkheGraphAdapter` com validação estritamente fail-closed."""
+        if thread_id is None:
+            if attachments:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: thread_id é obrigatório ao fornecer anexos multimodais."
+                )
+            if resume_from_checkpoint:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: thread_id é obrigatório quando resume_from_checkpoint=True."
+                )
+            return None
+        if self._graph_runner is None:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: graph_runner é obrigatório quando thread_id é informado."
+            )
+        resolved_input = (
+            step_input.strip()
+            if isinstance(step_input, str) and step_input.strip()
+            else f"{proposal.action_type}:{proposal.proposal_id}"
+        )
+        if resume_from_checkpoint:
+            return self._graph_runner.resume(
+                thread_id,
+                step_input=resolved_input,
+                attachments=tuple(attachments),
+            )
+        context_hex = (
+            proposal.context_hash[2:]
+            if proposal.context_hash.startswith("0x")
+            else proposal.context_hash
+        )
+        return self._graph_runner.invoke(
+            ArkheGraphInput(
+                thread_id=thread_id,
+                step_input=resolved_input,
+                context_hash=context_hex,
+                attachments=tuple(attachments),
+            )
+        )
+
+    @staticmethod
+    def _bind_graph_digests_to_proposal(
+        proposal: N1Proposal,
+        graph_result: ArkheGraphResult,
+    ) -> N1Proposal:
+        """Vincula os digests do checkpoint e anexos multimodais às `evidence_refs` da proposta."""
+        extra_refs = [
+            normalize_bytes32(graph_result.state_digest_sha256, "graph_state_digest_sha256"),
+            *(
+                normalize_bytes32(digest, "graph_attachment_digest")
+                for digest in graph_result.attachment_digests
+            ),
+        ]
+        merged_refs = tuple(dict.fromkeys((*proposal.evidence_refs, *extra_refs)))
+        if merged_refs == proposal.evidence_refs:
+            return proposal
+        return replace(proposal, evidence_refs=merged_refs)
 
     def reconcile_proposal_effect(
         self,
@@ -1110,49 +1182,6 @@ class ActionGateCopilotClient:
             graph_attachment_digests=graph_result.attachment_digests,
         )
 
-    def _execute_graph_step(
-        self,
-        proposal: N1Proposal,
-        *,
-        graph_thread_id: str | None,
-        graph_step_input: str | None,
-        multimodal_attachments: Sequence[MultimodalAttachment],
-        graph_resume: bool,
-    ) -> ArkheGraphResult | None:
-        attachments_tuple = tuple(multimodal_attachments)
-        if self._graph_runner is None:
-            if graph_resume or attachments_tuple:
-                raise ValueError(
-                    "FAIL_CLOSED: graph_runner é obrigatório para retomada de checkpoint "
-                    "ou anexos multimodais."
-                )
-            return None
-
-        resolved_thread_id = (
-            graph_thread_id.strip()
-            if isinstance(graph_thread_id, str) and graph_thread_id.strip()
-            else proposal.ticket_ref
-        )
-        resolved_step_input = (
-            graph_step_input.strip()
-            if isinstance(graph_step_input, str) and graph_step_input.strip()
-            else f"{proposal.action_type}:{proposal.proposal_id}"
-        )
-        if graph_resume:
-            return self._graph_runner.resume(
-                resolved_thread_id,
-                step_input=resolved_step_input,
-                attachments=attachments_tuple,
-            )
-        return self._graph_runner.invoke(
-            ArkheGraphInput(
-                thread_id=resolved_thread_id,
-                step_input=resolved_step_input,
-                context_hash=proposal.context_hash,
-                attachments=attachments_tuple,
-            )
-        )
-
     def propose_and_deliver(
         self,
         proposal: N1Proposal,
@@ -1163,29 +1192,47 @@ class ActionGateCopilotClient:
         compliance: ComplianceContext | None = None,
         use_compliance_endpoint: bool = True,
         idempotency_key: str | None = None,
-        graph_thread_id: str | None = None,
-        graph_step_input: str | None = None,
-        multimodal_attachments: Sequence[MultimodalAttachment] = (),
-        graph_resume: bool = False,
+        thread_id: str | None = None,
+        step_input: str | None = None,
+        attachments: Sequence[MultimodalAttachment] = (),
+        resume_from_checkpoint: bool = False,
     ) -> ProposalOutcome:
         """Submete a proposta ao `AgiN1GateFacade` com Effect Ledger idempotente e fail-closed."""
         start = time.perf_counter()
-        graph_result = self._execute_graph_step(
+        graph_result = self._run_graph_turn(
             proposal,
-            graph_thread_id=graph_thread_id,
-            graph_step_input=graph_step_input,
-            multimodal_attachments=multimodal_attachments,
-            graph_resume=graph_resume,
+            thread_id=thread_id,
+            step_input=step_input,
+            attachments=attachments,
+            resume_from_checkpoint=resume_from_checkpoint,
         )
+        effective_proposal = (
+            self._bind_graph_digests_to_proposal(proposal, graph_result)
+            if graph_result is not None
+            else proposal
+        )
+        graph_fields: dict[str, Any] = {
+            "graph_thread_id": graph_result.thread_id if graph_result is not None else None,
+            "graph_checkpoint_id": graph_result.checkpoint_id if graph_result is not None else None,
+            "graph_state_digest_sha256": (
+                graph_result.state_digest_sha256 if graph_result is not None else None
+            ),
+            "graph_attachment_digests": (
+                graph_result.attachment_digests if graph_result is not None else ()
+            ),
+            "graph_resumed_from_checkpoint": (
+                graph_result.resumed_from_checkpoint if graph_result is not None else False
+            ),
+        }
         resolved_key = derive_proposal_idempotency_key(
-            proposal,
+            effective_proposal,
             gate_address=self.gate_address,
             explicit_key=idempotency_key,
         )
         reservation = self._effect_ledger.reserve(
             idempotency_key=resolved_key,
-            proposal_id=proposal.proposal_id,
-            proposal_hash=proposal.proposal_hash,
+            proposal_id=effective_proposal.proposal_id,
+            proposal_hash=effective_proposal.proposal_hash,
             gate_address=self.gate_address,
         )
 
@@ -1194,10 +1241,10 @@ class ActionGateCopilotClient:
             existing = reservation.record
             if reservation.status == EffectReservationStatus.REPLAY_COMMITTED:
                 persisted_receipt = existing.receipt or self._fail_closed_indeterminate_receipt(
-                    proposal, chain_id=0
+                    effective_proposal, chain_id=0
                 )
                 return ProposalOutcome(
-                    proposal=proposal,
+                    proposal=effective_proposal,
                     receipt=persisted_receipt,
                     forwarded_to_attendant=existing.forwarded_to_attendant,
                     human_decision=existing.human_decision,
@@ -1205,13 +1252,14 @@ class ActionGateCopilotClient:
                     idempotency_key=resolved_key,
                     effect_state=EffectLedgerState.COMMIT,
                     graph_result=graph_result,
+                    **graph_fields,
                 )
             if reservation.status == EffectReservationStatus.REPLAY_COMPENSATED:
                 persisted_receipt = existing.receipt or self._fail_closed_indeterminate_receipt(
-                    proposal, chain_id=0
+                    effective_proposal, chain_id=0
                 )
                 return ProposalOutcome(
-                    proposal=proposal,
+                    proposal=effective_proposal,
                     receipt=persisted_receipt,
                     forwarded_to_attendant=False,
                     human_decision=None,
@@ -1219,22 +1267,79 @@ class ActionGateCopilotClient:
                     idempotency_key=resolved_key,
                     effect_state=EffectLedgerState.COMPENSATE,
                     graph_result=graph_result,
+                    **graph_fields,
                 )
             if (
                 reservation.status == EffectReservationStatus.BLOCKED_IN_FLIGHT
-                and existing.state == EffectLedgerState.EXECUTE
+                and existing.state in (EffectLedgerState.PREPARE, EffectLedgerState.EXECUTE)
             ):
-                existing = self._effect_ledger.transition(
-                    idempotency_key=resolved_key,
-                    to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
-                    reason="interrupted_or_concurrent_execution_requires_reconciliation",
-                    forwarded_to_attendant=False,
+                reason_msg = (
+                    "interrupted_prepare_requires_reconciliation"
+                    if existing.state == EffectLedgerState.PREPARE
+                    else "interrupted_or_concurrent_execution_requires_reconciliation"
                 )
+                try:
+                    existing = self._effect_ledger.transition(
+                        idempotency_key=resolved_key,
+                        to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                        expected_fence=existing.fence,
+                        expected_from_state=existing.state,
+                        reason=reason_msg,
+                        forwarded_to_attendant=False,
+                    )
+                except EffectLedgerError:
+                    reloaded = self._effect_ledger.get(resolved_key)
+                    if reloaded is None:
+                        raise
+                    existing = reloaded
+                    if existing.state == EffectLedgerState.EXECUTE:
+                        try:
+                            existing = self._effect_ledger.transition(
+                                idempotency_key=resolved_key,
+                                to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                                expected_fence=existing.fence,
+                                expected_from_state=EffectLedgerState.EXECUTE,
+                                reason="interrupted_or_concurrent_execution_requires_reconciliation",
+                                forwarded_to_attendant=False,
+                            )
+                        except EffectLedgerError:
+                            reloaded_after = self._effect_ledger.get(resolved_key)
+                            if reloaded_after is None:
+                                raise
+                            existing = reloaded_after
+                    if existing.state == EffectLedgerState.COMMIT:
+                        persisted_receipt = (
+                            existing.receipt
+                            or self._fail_closed_indeterminate_receipt(proposal, chain_id=0)
+                        )
+                        return ProposalOutcome(
+                            proposal=proposal,
+                            receipt=persisted_receipt,
+                            forwarded_to_attendant=existing.forwarded_to_attendant,
+                            human_decision=existing.human_decision,
+                            latency_ms=(time.perf_counter() - start) * 1000.0,
+                            idempotency_key=resolved_key,
+                            effect_state=EffectLedgerState.COMMIT,
+                        )
+                    if existing.state == EffectLedgerState.COMPENSATE:
+                        persisted_receipt = (
+                            existing.receipt
+                            or self._fail_closed_indeterminate_receipt(proposal, chain_id=0)
+                        )
+                        return ProposalOutcome(
+                            proposal=proposal,
+                            receipt=persisted_receipt,
+                            forwarded_to_attendant=False,
+                            human_decision=None,
+                            latency_ms=(time.perf_counter() - start) * 1000.0,
+                            idempotency_key=resolved_key,
+                            effect_state=EffectLedgerState.COMPENSATE,
+                        )
             blocked_receipt = existing.receipt or self._fail_closed_indeterminate_receipt(
-                proposal, chain_id=0
+                effective_proposal, chain_id=0
             )
             return ProposalOutcome(
-                proposal=proposal,
+                proposal=effective_proposal,
                 receipt=blocked_receipt,
                 forwarded_to_attendant=False,
                 human_decision=None,
@@ -1242,16 +1347,20 @@ class ActionGateCopilotClient:
                 idempotency_key=resolved_key,
                 effect_state=EffectLedgerState.RECONCILIATION_REQUIRED,
                 graph_result=graph_result,
+                **graph_fields,
             )
 
-        self._effect_ledger.transition(
+        executing_record = self._effect_ledger.transition(
             idempotency_key=resolved_key,
             to_state=EffectLedgerState.EXECUTE,
+            expected_fence=reservation.record.fence,
+            expected_from_state=EffectLedgerState.PREPARE,
         )
+        execute_fence = executing_record.fence
 
         try:
             receipt = self.submit_proposal(
-                proposal,
+                effective_proposal,
                 override_signature=override_signature,
                 enforce_compliance=enforce_compliance,
                 compliance=compliance,
@@ -1261,24 +1370,28 @@ class ActionGateCopilotClient:
             self._effect_ledger.transition(
                 idempotency_key=resolved_key,
                 to_state=EffectLedgerState.COMPENSATE,
+                expected_fence=execute_fence,
+                expected_from_state=EffectLedgerState.EXECUTE,
                 reason="abi_arity_mismatch_before_dispatch",
                 forwarded_to_attendant=False,
             )
             raise
         except Exception as exc:
             indeterminate = self._attach_graph_digest_to_receipt(
-                self._fail_closed_indeterminate_receipt(proposal, chain_id=0),
+                self._fail_closed_indeterminate_receipt(effective_proposal, chain_id=0),
                 graph_result,
             )
             self._effect_ledger.transition(
                 idempotency_key=resolved_key,
                 to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                expected_fence=execute_fence,
+                expected_from_state=EffectLedgerState.EXECUTE,
                 reason=f"uncertain_submit_failure:{type(exc).__name__}:{exc}",
                 receipt=indeterminate,
                 forwarded_to_attendant=False,
             )
             return ProposalOutcome(
-                proposal=proposal,
+                proposal=effective_proposal,
                 receipt=indeterminate,
                 forwarded_to_attendant=False,
                 human_decision=None,
@@ -1286,6 +1399,7 @@ class ActionGateCopilotClient:
                 idempotency_key=resolved_key,
                 effect_state=EffectLedgerState.RECONCILIATION_REQUIRED,
                 graph_result=graph_result,
+                **graph_fields,
             )
 
         receipt = self._attach_graph_digest_to_receipt(receipt, graph_result)
@@ -1299,12 +1413,14 @@ class ActionGateCopilotClient:
             self._effect_ledger.transition(
                 idempotency_key=resolved_key,
                 to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                expected_fence=execute_fence,
+                expected_from_state=EffectLedgerState.EXECUTE,
                 reason="indeterminate_rpc_or_receipt_timeout",
                 receipt=receipt,
                 forwarded_to_attendant=False,
             )
             return ProposalOutcome(
-                proposal=proposal,
+                proposal=effective_proposal,
                 receipt=receipt,
                 forwarded_to_attendant=False,
                 human_decision=None,
@@ -1312,6 +1428,7 @@ class ActionGateCopilotClient:
                 idempotency_key=resolved_key,
                 effect_state=EffectLedgerState.RECONCILIATION_REQUIRED,
                 graph_result=graph_result,
+                **graph_fields,
             )
 
         # Salvaguarda fail-closed: rejeições, REJECTED_INDETERMINATE, COMPLIANCE_VIOLATION e SAFETY_VETO nunca chegam ao atendente.
@@ -1332,12 +1449,14 @@ class ActionGateCopilotClient:
             self._effect_ledger.transition(
                 idempotency_key=resolved_key,
                 to_state=EffectLedgerState.COMPENSATE,
+                expected_fence=execute_fence,
+                expected_from_state=EffectLedgerState.EXECUTE,
                 reason=f"onchain_rejected:{receipt.decision_label}",
                 receipt=receipt,
                 forwarded_to_attendant=False,
             )
             return ProposalOutcome(
-                proposal=proposal,
+                proposal=effective_proposal,
                 receipt=receipt,
                 forwarded_to_attendant=False,
                 human_decision=None,
@@ -1345,23 +1464,26 @@ class ActionGateCopilotClient:
                 idempotency_key=resolved_key,
                 effect_state=EffectLedgerState.COMPENSATE,
                 graph_result=graph_result,
+                **graph_fields,
             )
 
         human_decision: HumanDecision | None = None
         if attendant_callback is not None:
             try:
-                human_decision = attendant_callback(proposal, receipt)
+                human_decision = attendant_callback(effective_proposal, receipt)
                 validate_human_decision_binding(receipt, human_decision)
             except Exception as exc:
                 self._effect_ledger.transition(
                     idempotency_key=resolved_key,
                     to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                    expected_fence=execute_fence,
+                    expected_from_state=EffectLedgerState.EXECUTE,
                     reason=f"attendant_delivery_uncertain:{type(exc).__name__}:{exc}",
                     receipt=receipt,
                     forwarded_to_attendant=False,
                 )
                 return ProposalOutcome(
-                    proposal=proposal,
+                    proposal=effective_proposal,
                     receipt=receipt,
                     forwarded_to_attendant=False,
                     human_decision=None,
@@ -1369,17 +1491,20 @@ class ActionGateCopilotClient:
                     idempotency_key=resolved_key,
                     effect_state=EffectLedgerState.RECONCILIATION_REQUIRED,
                     graph_result=graph_result,
+                    **graph_fields,
                 )
 
         self._effect_ledger.transition(
             idempotency_key=resolved_key,
             to_state=EffectLedgerState.COMMIT,
+            expected_fence=execute_fence,
+            expected_from_state=EffectLedgerState.EXECUTE,
             receipt=receipt,
             human_decision=human_decision,
             forwarded_to_attendant=True,
         )
         return ProposalOutcome(
-            proposal=proposal,
+            proposal=effective_proposal,
             receipt=receipt,
             forwarded_to_attendant=True,
             human_decision=human_decision,
@@ -1387,4 +1512,5 @@ class ActionGateCopilotClient:
             idempotency_key=resolved_key,
             effect_state=EffectLedgerState.COMMIT,
             graph_result=graph_result,
+            **graph_fields,
         )

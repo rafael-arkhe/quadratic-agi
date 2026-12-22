@@ -598,6 +598,11 @@ class ProposalOutcome:
     idempotency_key: str | None = None
     effect_state: EffectLedgerState | None = None
     graph_result: ArkheGraphResult | None = None
+    graph_thread_id: str | None = None
+    graph_checkpoint_id: str | None = None
+    graph_state_digest_sha256: str | None = None
+    graph_attachment_digests: tuple[str, ...] = ()
+    graph_resumed_from_checkpoint: bool = False
 
     def __post_init__(self) -> None:
         # Invariante fail-closed: proposta rejeitada nunca chega ao atendente nem gera HumanDecision.

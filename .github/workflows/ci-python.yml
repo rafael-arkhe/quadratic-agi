@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      ARKHE_CHAIN_PINNED_REV: "0440bbd8c7f0dfbcafbccce44f9c26a75f31539f"
+      ARKHE_CHAIN_PINNED_REV: "54779c52033e1a3a430e4b30ae2a4b9d5461dc7d"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,7 +96,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      ARKHE_CHAIN_PINNED_REV: "0440bbd8c7f0dfbcafbccce44f9c26a75f31539f"
+      ARKHE_CHAIN_PINNED_REV: "54779c52033e1a3a430e4b30ae2a4b9d5461dc7d"
     strategy:
       fail-fast: false
       matrix:
@@ -147,6 +147,7 @@ jobs:
       - name: Run pytest
         env:
           MATRIX_TESTS: ${{ matrix.tests }}
+          ARKHE_FAIL_ON_SKIP: "1"
         run: |
           read -ra test_paths <<< "${MATRIX_TESTS}"
           python -m pytest "${test_paths[@]}" -v
@@ -168,6 +169,8 @@ jobs:
       - name: Install pytest
         run: python -m pip install --no-cache-dir pytest
       - name: Run unified receipt verifier tests
+        env:
+          ARKHE_FAIL_ON_SKIP: "1"
         run: pytest tests/test_verify_receipt.py -v
       - name: Check agievm-abi-v1 manifest drift
         run: python3 scripts/check_agievm_abi_drift.py
@@ -205,6 +208,8 @@ jobs:
         run: PYTHONPATH=. pytest --collect-only tests/
 
       - name: Run relayer and parity pytest suites
+        env:
+          ARKHE_FAIL_ON_SKIP: "1"
         run: |
           pytest packages/arkhe-juno-relayer/tests/ tests/test_anchor_relayer.py tests/test_anchor_relayer_parity.py tests/test_juno_clients_consumer.py -v
 
@@ -234,8 +239,14 @@ jobs:
         run: uv lock --check
       - name: Sync locked workspace environment via uv.lock
         run: uv sync --frozen --no-install-project --package agi-core --package agi-n1-stages --extra dev
+      - name: Run anti-skip fail-closed guard tests
+        env:
+          ARKHE_FAIL_ON_SKIP: "1"
+        run: uv run --frozen --no-sync pytest tests/test_no_silent_skips_guard.py -v
       - name: Run M3/M5 copilot path and external verifier tests (fast suite)
-        run: uv run --frozen --no-sync pytest tests/test_copilot_path.py -m "not anvil_integration" -v
+        env:
+          ARKHE_FAIL_ON_SKIP: "1"
+        run: uv run --frozen --no-sync pytest tests/test_copilot_path.py -m "not anvil_integration and not requires_arkhe_runtime" -v
 
   agi-n1-anvil-integration:
     name: Python (AGI-N1 Real Anvil Integration)
@@ -244,7 +255,7 @@ jobs:
     permissions:
       contents: read
     env:
-      ARKHE_CHAIN_PINNED_REV: "0440bbd8c7f0dfbcafbccce44f9c26a75f31539f"
+      ARKHE_CHAIN_PINNED_REV: "54779c52033e1a3a430e4b30ae2a4b9d5461dc7d"
       REQUIRE_ANVIL: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -322,6 +333,7 @@ jobs:
       - name: Run AGI-N1 real Anvil integration and parity tests without silent skips
         env:
           ARKHE_CHAIN_DIR: ${{ github.workspace }}/.arkhe-chain
+          ARKHE_FAIL_ON_SKIP: "1"
         run: |
           set -euo pipefail
           python -m pytest tests/test_copilot_path.py tests/test_action_gate_contract_parity.py -m anvil_integration -v -rs --junitxml=/tmp/anvil-integration.xml

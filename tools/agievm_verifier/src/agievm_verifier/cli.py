@@ -31,6 +31,7 @@ from agievm_verifier.abi import (
 from agievm_verifier.agi_n1_receipt_canon import (
     TrustedBaseManifest,
     TrustedBaseManifestError,
+    canonicalize_jcs,
 )
 from agievm_verifier.client import (
     ReceiptReconciliationRecord,
@@ -119,9 +120,7 @@ _VERIFIER_RESIDUAL_RISKS: tuple[str, ...] = (
 
 
 def _sha256_canonical_json(payload: Any) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
-    )
+    encoded = canonicalize_jcs(payload).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 

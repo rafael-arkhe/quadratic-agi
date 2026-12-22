@@ -694,11 +694,12 @@ class JunoAnchorRelayer:
         self._runner = runner or default_command_runner
         self._sleep = sleep_fn
         self._logger = logger or LOGGER
-        self._nodes: tuple[str, ...] = (config.node.strip(), *config.fallback_nodes)
+        self._nodes: tuple[str, ...] = config.endpoints
         self._active_node_index: int = 0
         self.last_rejection_code: str | None = None
         self.last_error_detail: str = ""
         self.last_tx_hash: str | None = None
+        self.last_node_used: str | None = None
 
     def submit_receipt(self, payload: AnchorReceiptPayload) -> bool:
         """Submete `AnchorReceiptPayload` ao `ReceiptAnchor` na Juno em modo fail-closed."""
@@ -770,13 +771,15 @@ class JunoAnchorRelayer:
         action_desc: str,
     ) -> bool:
         """Executa uma `ExecuteMsg` via `junod` com rotação de `fallback_nodes` e fail-closed em `REJECTED_*`."""
+        endpoints = self.config.endpoints
+        num_endpoints = len(endpoints)
         total_attempts = 1 + self.config.max_retries
         last_transient_detail = ""
-        num_nodes = len(self._nodes)
 
         for attempt in range(1, total_attempts + 1):
-            node_idx = (self._active_node_index + (attempt - 1)) % num_nodes
-            target_node = self._nodes[node_idx]
+            endpoint_idx = (self._active_node_index + (attempt - 1)) % num_endpoints
+            target_node = endpoints[endpoint_idx]
+            self.last_node_used = target_node
             cmd = build_junod_execute_cmd(self.config, msg, node=target_node)
             try:
                 result = self._runner(cmd, self.config.timeout_seconds)
@@ -807,7 +810,7 @@ class JunoAnchorRelayer:
             else:
                 outcome, detail = self._evaluate_result(result)
                 if outcome == "ok":
-                    self._active_node_index = node_idx
+                    self._active_node_index = endpoint_idx
                     parsed = _parse_json_object(detail)
                     if parsed is not None:
                         tx_hash = parsed.get("txhash") or parsed.get("tx_hash")
@@ -991,7 +994,6 @@ def anchor_receipt(
     functional_evidence: FunctionalEvidencePayload | None = None,
     chain_id: str = DEFAULT_CHAIN_ID,
     node: str = DEFAULT_NODE,
-    fallback_nodes: tuple[str, ...] = (),
     junod_bin: str = DEFAULT_JUNOD_BIN,
     gas: str = DEFAULT_GAS,
     broadcast_mode: str = DEFAULT_BROADCAST_MODE,
@@ -1000,6 +1002,7 @@ def anchor_receipt(
     retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     normalize_signature: bool = True,
+    fallback_nodes: tuple[str, ...] = (),
     runner: CommandRunner | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> bool:
@@ -1009,7 +1012,6 @@ def anchor_receipt(
         from_key=from_key,
         chain_id=chain_id,
         node=node,
-        fallback_nodes=fallback_nodes,
         junod_bin=junod_bin,
         gas=gas,
         broadcast_mode=broadcast_mode,
@@ -1018,6 +1020,7 @@ def anchor_receipt(
         retry_backoff_seconds=retry_backoff_seconds,
         timeout_seconds=timeout_seconds,
         normalize_signature=normalize_signature,
+        fallback_nodes=fallback_nodes,
     )
     relayer = JunoAnchorRelayer(config, runner=runner, sleep_fn=sleep_fn)
     return relayer.anchor_receipt(

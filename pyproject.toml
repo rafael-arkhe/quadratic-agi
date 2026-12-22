@@ -22,7 +22,7 @@ cpsat = ["arkhe-ecosystem[cpsat]>=0.1.0,<0.2.0"]
 dev = ["pytest>=8.0", "ruff>=0.4"]
 
 [tool.uv.sources]
-arkhe-ecosystem = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "0440bbd8c7f0dfbcafbccce44f9c26a75f31539f" }
+arkhe-ecosystem = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "54779c52033e1a3a430e4b30ae2a4b9d5461dc7d" }
 agi-n1-stages = { workspace = true }
 agievm-verifier = { workspace = true }
 
@@ -30,7 +30,15 @@ agievm-verifier = { workspace = true }
 addopts = "--import-mode=importlib"
 markers = [
     "anvil_integration: testes de integração AGI-N1 contra bytecode real de arkhe-chain em Anvil (requer Foundry).",
+    "requires_arkhe_runtime: testes que exigem o pacote opcional arkhe_runtime instalado (selecionados explicitamente, sem skip silencioso).",
 ]
+
+[tool.arkhe.pytest_guard]
+# Contrato fail-closed anti-skip implementado em tests/conftest.py (pytest_sessionfinish):
+# converte skipped > 0 em código de saída 1 quando ativado por CLI ou variável de ambiente.
+cli_flag = "--fail-on-skip"
+env_var = "ARKHE_FAIL_ON_SKIP"
+env_enabled_value = "1"
 
 [tool.mypy]
 python_version = "3.11"

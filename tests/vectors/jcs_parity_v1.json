@@ -1,0 +1,140 @@
+{
+  "schema_version": 1,
+  "domain": "jcs_parity",
+  "manifest_id": "jcs_parity_v1",
+  "version": "1.0.0",
+  "normative_spec": "RFC 8785 (JSON Canonicalization Scheme - JCS)",
+  "generator": "tests/vectors/jcs_parity_v1.json",
+  "vectors": [
+    {
+      "id": "JCS-001",
+      "normative_source": "RFC 8785 Section 3.2.3 (UTF-16 Code Unit Sorting)",
+      "description": "Ordenação de chaves por unidades de código UTF-16: caractere suplementar U+1F600 precede BMP alto U+E000 e U+FB33.",
+      "input": {
+        "\ufb33": "hebrew_ligature",
+        "😀": "emoji_u1f600",
+        "€": "euro_u20ac",
+        "\r": "cr",
+        "1": "one",
+        "\u0080": "ctrl_80",
+        "\ue000": "pua_e000"
+      },
+      "expected_canonical_json": "{\"\\r\":\"cr\",\"1\":\"one\",\"\u0080\":\"ctrl_80\",\"€\":\"euro_u20ac\",\"😀\":\"emoji_u1f600\",\"\ue000\":\"pua_e000\",\"\ufb33\":\"hebrew_ligature\"}",
+      "expected_sha256_hex": "5c75e73b1fec52f96a53b1d524e569790596b549ddaf765630ca467e646d60f2"
+    },
+    {
+      "id": "JCS-002",
+      "normative_source": "RFC 8785 Section 3.2.3 (Nested UTF-16 Surrogate Ordering)",
+      "description": "Ordenação recursiva de chaves suplementares com desempate por par substituto UTF-16 antes de U+FFFF.",
+      "input": {
+        "a": {
+          "\uffff": 1,
+          "𐐷": 2,
+          "😀": 3,
+          "😁": 4
+        }
+      },
+      "expected_canonical_json": "{\"a\":{\"𐐷\":2,\"😀\":3,\"😁\":4,\"\uffff\":1}}",
+      "expected_sha256_hex": "c15a9b5938fed65901dc771bc4d11098b189c8d3bae46fd0b54c22b49b3e8479"
+    },
+    {
+      "id": "JCS-003",
+      "normative_source": "RFC 8785 Section 3.2.2.3 (ECMAScript Zero and Integer Floats)",
+      "description": "Normalização ECMAScript de -0.0, 0.0, 1.0 e -42.0 para inteiros sem sufixo decimal ou sinal negativo em zero.",
+      "input": {
+        "neg_zero": -0.0,
+        "pos_zero": 0.0,
+        "one_float": 1.0,
+        "neg_int_float": -42.0
+      },
+      "expected_canonical_json": "{\"neg_int_float\":-42,\"neg_zero\":0,\"one_float\":1,\"pos_zero\":0}",
+      "expected_sha256_hex": "3cb68ba654139cd541c227fff4038eb256a12050c05da58dfc3409381ad91359"
+    },
+    {
+      "id": "JCS-004",
+      "normative_source": "RFC 8785 Section 3.2.2.3 (ECMAScript Exponent Thresholds)",
+      "description": "Limiares ECMAScript entre notação fixa e científica: 1e-6 vs 1e-7 e 1e20 vs 1e21 sem zero à esquerda no expoente.",
+      "input": {
+        "e_minus_6": 1e-6,
+        "e_minus_7": 1e-7,
+        "e_plus_20": 1e20,
+        "e_plus_21": 1e21
+      },
+      "expected_canonical_json": "{\"e_minus_6\":0.000001,\"e_minus_7\":1e-7,\"e_plus_20\":100000000000000000000,\"e_plus_21\":1e+21}",
+      "expected_sha256_hex": "992584614964559a8ee8e87459d5bc7a443e7bbd814bb2703fcfd11c9d50eb39"
+    },
+    {
+      "id": "JCS-005",
+      "normative_source": "RFC 8785 Appendix B (IEEE 754 Number Formatting)",
+      "description": "Casos normativos IEEE 754 do Apêndice B da RFC 8785 incluindo subnormal mínimo 5e-324 e máximo finito.",
+      "input": [
+        333333333.33333329,
+        1e30,
+        4.50,
+        2e-3,
+        0.000000000000000000000000001,
+        5e-324,
+        1.7976931348623157e+308
+      ],
+      "expected_canonical_json": "[333333333.3333333,1e+30,4.5,0.002,1e-27,5e-324,1.7976931348623157e+308]",
+      "expected_sha256_hex": "138ab9a15916a4531d700377ea8f9213e12458e3df0345b0359a833fbb2471ff"
+    },
+    {
+      "id": "JCS-006",
+      "normative_source": "RFC 8785 Section 3.2.2.2 (String Escaping)",
+      "description": "Escape mínimo RFC 8785 para controles C0, aspas, barra invertida, mantendo barra normal e UTF-8 literais.",
+      "input": {
+        "controls": "\u0000\b\t\n\u000b\f\r\u001f",
+        "slash": "a/b\\c\"d",
+        "utf8": "café € 😀"
+      },
+      "expected_canonical_json": "{\"controls\":\"\\u0000\\b\\t\\n\\u000b\\f\\r\\u001f\",\"slash\":\"a/b\\\\c\\\"d\",\"utf8\":\"café € 😀\"}",
+      "expected_sha256_hex": "2be363132c798a70a7be8e7e3b9795f78bab25b2e5f18019327620e7c5804815"
+    },
+    {
+      "id": "JCS-007",
+      "normative_source": "RFC 8785 Section 3.2.2 (Primitives and Safe Integers)",
+      "description": "Primitivos booleanos, null, contêineres vazios e limites de inteiros seguros ±(2^53 - 1).",
+      "input": {
+        "zero": 0,
+        "min_safe_int": -9007199254740991,
+        "max_safe_int": 9007199254740991,
+        "flags": [true, false, null],
+        "empty_obj": {},
+        "empty_arr": []
+      },
+      "expected_canonical_json": "{\"empty_arr\":[],\"empty_obj\":{},\"flags\":[true,false,null],\"max_safe_int\":9007199254740991,\"min_safe_int\":-9007199254740991,\"zero\":0}",
+      "expected_sha256_hex": "a19344ea352b65d93ef79eb5fe1aae1226b734ec6e33be3bca09f182024e167f"
+    },
+    {
+      "id": "JCS-008",
+      "normative_source": "RFC 8785 Section 3.2.2.3 (Negative Scientific Floats)",
+      "description": "Números negativos em notação fixa e científica com mantissa fracionária.",
+      "input": {
+        "neg_small": -1.23e-7,
+        "neg_fixed": -0.000015,
+        "neg_large": -9.87654321e21,
+        "half": 0.5
+      },
+      "expected_canonical_json": "{\"half\":0.5,\"neg_fixed\":-0.000015,\"neg_large\":-9.87654321e+21,\"neg_small\":-1.23e-7}",
+      "expected_sha256_hex": "351fc4fe3728417c80ff9ed5f95e7134d38f99463dc21aa6da8911114a2dd623"
+    },
+    {
+      "id": "JCS-009",
+      "normative_source": "Arkhe Verifier TrustedBaseManifest Parity",
+      "description": "Payload representativo de manifesto TCB do verificador AGIEVM com chaves fora de ordem.",
+      "input": {
+        "source_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "schema_version": "arkhe-trusted-base-manifest-v1",
+        "residual_risks": ["risco-1", "risco-2"],
+        "proof_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "declared_scope": "agievm-verifier:s3",
+        "compiler_version": "solc-0.8.28+evm-cancun",
+        "binary_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "axioms_manifest_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "expected_canonical_json": "{\"axioms_manifest_hash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"binary_hash\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"compiler_version\":\"solc-0.8.28+evm-cancun\",\"declared_scope\":\"agievm-verifier:s3\",\"proof_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"residual_risks\":[\"risco-1\",\"risco-2\"],\"schema_version\":\"arkhe-trusted-base-manifest-v1\",\"source_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+      "expected_sha256_hex": "750bfadb296faab2fca03bb9f53b276668c272869decd71ff32476ecfc41fb3f"
+    }
+  ]
+}

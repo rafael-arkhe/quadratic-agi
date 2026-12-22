@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
@@ -23,6 +23,8 @@ LANGGRAPH_CONTRACT_SCHEMA_VERSION: str = "arkhe.langgraph-contract.v1"
 LANGGRAPH_STATE_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:STATE:v1\x00"
 MULTIMODAL_ATTACHMENT_DIGEST_DOMAIN: bytes = b"ARKHE:MULTIMODAL:ATTACHMENT:v1\x00"
 GRAPH_INPUT_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:INPUT:v1\x00"
+TOOL_CAPABILITY_POLICY_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:TOOL_POLICY:v1\x00"
+_FORBIDDEN_CAPABILITY_WILDCARDS: frozenset[str] = frozenset({"*", "all", "any"})
 
 
 class LangGraphContractError(ValueError):
@@ -424,6 +426,125 @@ class ArkheGraphResult:
         return canonical_json_dumps(self.to_canonical_dict())
 
 
+def _validate_capability_name(value: Any, field_name: str) -> str:
+    cleaned = _validate_non_empty_str(value, field_name).lower()
+    if cleaned in _FORBIDDEN_CAPABILITY_WILDCARDS or "*" in cleaned:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: wildcard proibido em {field_name}: {cleaned!r}."
+        )
+    return cleaned
+
+
+@dataclass(frozen=True)
+class ToolCapabilityPolicy:
+    """Política determinística e fail-closed de capabilities mínimas por ferramenta."""
+
+    allowed_capabilities: frozenset[str] = frozenset()
+    tool_capabilities: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+    def __post_init__(self) -> None:
+        raw_allowed = self.allowed_capabilities
+        if isinstance(raw_allowed, (str, bytes)) or not isinstance(raw_allowed, Iterable):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: allowed_capabilities deve ser coleção iterável de strings."
+            )
+        normalized_allowed = frozenset(
+            _validate_capability_name(cap, "allowed_capabilities") for cap in raw_allowed
+        )
+        object.__setattr__(self, "allowed_capabilities", normalized_allowed)
+
+        raw_tools: Any = self.tool_capabilities
+        items = raw_tools.items() if isinstance(raw_tools, Mapping) else raw_tools
+        if isinstance(items, (str, bytes)) or not isinstance(items, Iterable):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: tool_capabilities deve ser mapeamento ou sequência de pares."
+            )
+        normalized_tools: dict[str, tuple[str, ...]] = {}
+        for pair in items:
+            if not isinstance(pair, tuple) or len(pair) != 2:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: cada entrada de tool_capabilities deve ser par (tool, capabilities)."
+                )
+            tool_name, raw_caps = pair
+            clean_tool = _validate_non_empty_str(tool_name, "tool_name")
+            if isinstance(raw_caps, (str, bytes)) or not isinstance(raw_caps, Iterable):
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: capabilities da ferramenta {clean_tool!r} devem ser coleção de strings."
+                )
+            clean_caps = tuple(
+                sorted(
+                    {
+                        _validate_capability_name(cap, f"tool_capabilities[{clean_tool}]")
+                        for cap in raw_caps
+                    }
+                )
+            )
+            if not clean_caps:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: ferramenta {clean_tool!r} deve declarar ao menos uma capability."
+                )
+            normalized_tools[clean_tool] = clean_caps
+        object.__setattr__(
+            self,
+            "tool_capabilities",
+            tuple(sorted(normalized_tools.items(), key=lambda entry: entry[0])),
+        )
+
+    def is_capability_allowed(self, capability: str) -> bool:
+        """Retorna True se a capability informada constar explicitamente em `allowed_capabilities`."""
+        clean_cap = _validate_capability_name(capability, "capability")
+        return clean_cap in self.allowed_capabilities
+
+    def required_capabilities_for_tool(self, tool_name: str) -> tuple[str, ...]:
+        """Retorna as capabilities declaradas para `tool_name` ou falha fechado se não declarada."""
+        clean_tool = _validate_non_empty_str(tool_name, "tool_name")
+        for declared_tool, caps in self.tool_capabilities:
+            if declared_tool == clean_tool:
+                return caps
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: ferramenta não declarada na ToolCapabilityPolicy: {clean_tool!r}."
+        )
+
+    def authorize_tool_call(
+        self,
+        tool_name: str,
+        requested_capabilities: Sequence[str] = (),
+    ) -> tuple[str, ...]:
+        """Autoriza chamada de ferramenta em modo estritamente fail-closed."""
+        clean_tool = _validate_non_empty_str(tool_name, "tool_name")
+        declared_caps = self.required_capabilities_for_tool(clean_tool)
+        if isinstance(requested_capabilities, (str, bytes)) or not isinstance(
+            requested_capabilities, Iterable
+        ):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: requested_capabilities deve ser sequência de strings."
+            )
+        extra_caps = tuple(
+            _validate_capability_name(cap, "requested_capabilities")
+            for cap in requested_capabilities
+        )
+        effective_caps = tuple(sorted(set(declared_caps).union(extra_caps)))
+        missing = tuple(cap for cap in effective_caps if cap not in self.allowed_capabilities)
+        if missing:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: capability não autorizada para ferramenta {clean_tool!r}: "
+                f"{', '.join(missing)}."
+            )
+        return effective_caps
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível da política de capabilities."""
+        return {
+            "allowed_capabilities": sorted(self.allowed_capabilities),
+            "tool_capabilities": {tool: list(caps) for tool, caps in self.tool_capabilities},
+        }
+
+    def policy_digest_sha256(self) -> str:
+        """Calcula o digest `SHA-256` determinístico da política de capabilities."""
+        encoded = canonical_json_dumps(self.to_canonical_dict()).encode("utf-8")
+        return hashlib.sha256(TOOL_CAPABILITY_POLICY_DIGEST_DOMAIN + encoded).hexdigest()
+
+
 @runtime_checkable
 class ArkheGraphAdapter(Protocol):
     """Protocolo de adaptação que isola o núcleo Arkhe da API externa do LangGraph."""
@@ -462,6 +583,7 @@ __all__ = [
     "LANGGRAPH_CONTRACT_SCHEMA_VERSION",
     "LANGGRAPH_STATE_DIGEST_DOMAIN",
     "MULTIMODAL_ATTACHMENT_DIGEST_DOMAIN",
+    "TOOL_CAPABILITY_POLICY_DIGEST_DOMAIN",
     "ArkheGraphAdapter",
     "ArkheGraphInput",
     "ArkheGraphResult",
@@ -471,6 +593,7 @@ __all__ = [
     "LangGraphContractError",
     "MediaModality",
     "MultimodalAttachment",
+    "ToolCapabilityPolicy",
     "canonical_json_dumps",
     "compute_canonical_state_digest",
     "verify_canonical_state_digest",

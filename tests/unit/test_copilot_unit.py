@@ -640,9 +640,10 @@ def test_unit_single_source_abi_readers_and_facade_decoder() -> None:
 def test_copilot_resumes_from_langgraph_checkpoint_with_multimodal_digest(
     unit_double: tuple[LocalAnvilActionGateNode, str], tmp_path: Path
 ) -> None:
-    """Copiloto executa e retoma checkpoint via `LangGraphRunner` + `MultimodalInputBridge`, propagando `state_digest` ao recibo."""
+    """Copiloto acopla `LangGraphRunner` + `MultimodalInputBridge`, retoma checkpoint e vincula digests ao recibo."""
     from agi_core.langgraph_contract import (
         CheckpointerKind,
+        LangGraphContractError,
         MediaModality,
         MultimodalAttachment,
     )
@@ -651,14 +652,13 @@ def test_copilot_resumes_from_langgraph_checkpoint_with_multimodal_digest(
     node, unit_double_rpc = unit_double
     signer_addr = private_key_to_address(UNIT_TEST_PK)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=77)
-
     bridged_modalities: list[str] = []
     bridge = MultimodalInputBridge(
         processor=lambda item: (
             bridged_modalities.append(item.modality.value)
             or {
                 "modality": item.modality.value,
-                "sha256_prefix": item.content_sha256[:12],
+                "sha256_prefix": item.content_sha256[:16],
             }
         )
     )
@@ -675,71 +675,104 @@ def test_copilot_resumes_from_langgraph_checkpoint_with_multimodal_digest(
     )
     assert client.graph_runner is runner
 
-    thread_id = "thread-copilot-multimodal-001"
+    def attendant(prop: N1Proposal, rec: OnChainReceipt) -> HumanDecision:
+        return HumanDecision(
+            decision_id=f"hd-lg-{prop.proposal_id}",
+            proposal_id=prop.proposal_id,
+            receipt_hash=rec.receipt_hash,
+            attendant_id="attendant-langgraph-01",
+            accepted=True,
+            rationale_code="LANGGRAPH_MULTIMODAL_APPROVED",
+        )
+
+    thread_id = "thread-copilot-langgraph-001"
     image_attachment = MultimodalAttachment.from_bytes(
         modality=MediaModality.IMAGE,
         mime_type="image/png",
         payload=b"\x89PNG\r\n\x1a\narkhe-copilot-frame-01",
         storage_uri="s3://arkhe-evidence/copilot/frame-01.png",
+        metadata={"source": "ticket-upload"},
     )
+    proposal_turn1 = backend.generate_proposal("approved")
+    outcome_turn1 = client.propose_and_deliver(
+        proposal_turn1,
+        attendant_callback=attendant,
+        thread_id=thread_id,
+        step_input="triar chamado com comprovante visual",
+        attachments=(image_attachment,),
+    )
+    assert outcome_turn1.receipt.approved is True
+    assert outcome_turn1.forwarded_to_attendant is True
+    assert outcome_turn1.human_decision is not None
+    assert outcome_turn1.graph_result is not None
+    assert outcome_turn1.graph_thread_id == thread_id
+    assert outcome_turn1.graph_resumed_from_checkpoint is False
+    assert outcome_turn1.graph_checkpoint_id is not None
+    assert outcome_turn1.graph_state_digest_sha256 == runner.get_state_digest(thread_id)
+    assert (
+        outcome_turn1.receipt.graph_state_digest == outcome_turn1.graph_result.state_digest_sha256
+    )
+    assert outcome_turn1.receipt.graph_checkpoint_id == outcome_turn1.graph_result.checkpoint_id
+    assert outcome_turn1.receipt.graph_attachment_digests == (
+        image_attachment.canonical_digest_sha256(),
+    )
+    assert outcome_turn1.graph_attachment_digests == (image_attachment.canonical_digest_sha256(),)
+    assert "0x" + outcome_turn1.graph_state_digest_sha256 in outcome_turn1.proposal.evidence_refs
+    assert "0x" + image_attachment.canonical_digest_sha256() in outcome_turn1.proposal.evidence_refs
+
     audio_attachment = MultimodalAttachment.from_bytes(
         modality=MediaModality.AUDIO,
         mime_type="audio/wav",
         payload=b"RIFF\x24\x00\x00\x00WAVEfmt arkhe-copilot-voice-02",
         storage_uri="s3://arkhe-evidence/copilot/voice-02.wav",
+        metadata={"channel": "n1-call"},
     )
-
-    first_proposal = backend.generate_proposal("approved")
-    first_outcome = client.propose_and_deliver(
-        first_proposal,
-        graph_thread_id=thread_id,
-        graph_step_input="triagem inicial de incidente com anexo de imagem",
-        multimodal_attachments=(image_attachment,),
+    proposal_turn2 = backend.generate_proposal("approved")
+    outcome_turn2 = client.propose_and_deliver(
+        proposal_turn2,
+        attendant_callback=attendant,
+        thread_id=thread_id,
+        step_input="confirmar retomada com transcrição de áudio",
+        attachments=(audio_attachment,),
+        resume_from_checkpoint=True,
     )
-    assert first_outcome.receipt.approved is True
-    assert first_outcome.graph_result is not None
-    assert first_outcome.graph_result.resumed_from_checkpoint is False
-    assert first_outcome.receipt.graph_state_digest == first_outcome.graph_result.state_digest_sha256
-    assert first_outcome.receipt.graph_checkpoint_id == first_outcome.graph_result.checkpoint_id
-    assert first_outcome.receipt.graph_attachment_digests == (
+    assert outcome_turn2.receipt.approved is True
+    assert outcome_turn2.forwarded_to_attendant is True
+    assert outcome_turn2.human_decision is not None
+    assert outcome_turn2.graph_result is not None
+    assert outcome_turn2.graph_result.resumed_from_checkpoint is True
+    assert outcome_turn2.graph_result.output_payload["turn"] == 2
+    assert outcome_turn2.graph_result.output_payload["modalities"] == ["audio", "image"]
+    assert outcome_turn2.graph_thread_id == thread_id
+    assert outcome_turn2.graph_resumed_from_checkpoint is True
+    assert outcome_turn2.graph_checkpoint_id is not None
+    assert outcome_turn2.graph_checkpoint_id != outcome_turn1.graph_checkpoint_id
+    assert outcome_turn2.graph_state_digest_sha256 is not None
+    assert outcome_turn2.graph_state_digest_sha256 != outcome_turn1.graph_state_digest_sha256
+    assert outcome_turn2.graph_state_digest_sha256 == runner.get_state_digest(thread_id)
+    assert (
+        outcome_turn2.receipt.graph_state_digest == outcome_turn2.graph_result.state_digest_sha256
+    )
+    assert outcome_turn2.receipt.graph_checkpoint_id == outcome_turn2.graph_result.checkpoint_id
+    assert outcome_turn2.receipt.graph_attachment_digests == (
         image_attachment.canonical_digest_sha256(),
+        audio_attachment.canonical_digest_sha256(),
     )
-    assert runner.get_state_digest(thread_id) == first_outcome.receipt.graph_state_digest
-
-    # Retoma a mesma thread a partir do checkpoint persistido com novo anexo de áudio.
-    second_proposal = backend.generate_proposal("approved")
-    resumed_outcome = client.propose_and_deliver(
-        second_proposal,
-        graph_thread_id=thread_id,
-        graph_step_input="retomada do copiloto com confirmação de áudio",
-        multimodal_attachments=(audio_attachment,),
-        graph_resume=True,
-    )
-    assert resumed_outcome.receipt.approved is True
-    assert resumed_outcome.graph_result is not None
-    assert resumed_outcome.graph_result.resumed_from_checkpoint is True
-    assert resumed_outcome.graph_result.output_payload["turn"] == 2
-    assert resumed_outcome.graph_result.output_payload["modalities"] == ["audio", "image"]
-    assert (
-        resumed_outcome.receipt.graph_state_digest
-        == resumed_outcome.graph_result.state_digest_sha256
-    )
-    assert (
-        resumed_outcome.receipt.graph_state_digest
-        != first_outcome.receipt.graph_state_digest
-    )
-    assert resumed_outcome.receipt.graph_attachment_digests == (
+    assert outcome_turn2.graph_attachment_digests == (
         image_attachment.canonical_digest_sha256(),
         audio_attachment.canonical_digest_sha256(),
     )
     assert bridged_modalities == ["image", "audio"]
-    assert runner.get_state_digest(thread_id) == resumed_outcome.receipt.graph_state_digest
+    assert "0x" + outcome_turn2.graph_state_digest_sha256 in outcome_turn2.proposal.evidence_refs
+    assert "0x" + image_attachment.canonical_digest_sha256() in outcome_turn2.proposal.evidence_refs
+    assert "0x" + audio_attachment.canonical_digest_sha256() in outcome_turn2.proposal.evidence_refs
+    assert len(runner.get_checkpoint_history(thread_id)) >= 2
 
     # Round-trip de serialização preserva `graph_state_digest` e continua aprovado pelo verificador isolado.
-    receipt_dict = resumed_outcome.receipt.to_dict()
-    assert receipt_dict["graph_state_digest"] == resumed_outcome.graph_result.state_digest_sha256
+    receipt_dict = outcome_turn2.receipt.to_dict()
+    assert receipt_dict["graph_state_digest"] == outcome_turn2.graph_result.state_digest_sha256
     assert OnChainReceipt.from_dict(receipt_dict).graph_state_digest == (
-        resumed_outcome.graph_result.state_digest_sha256
+        outcome_turn2.graph_result.state_digest_sha256
     )
     receipt_file = tmp_path / "copilot_langgraph_receipt.json"
     receipt_file.write_text(json.dumps(receipt_dict, indent=2, sort_keys=True), encoding="utf-8")
@@ -759,18 +792,21 @@ def test_copilot_resumes_from_langgraph_checkpoint_with_multimodal_digest(
     assert proc.returncode == 0, f"STDOUT={proc.stdout}\nSTDERR={proc.stderr}"
     assert "agi_core.copilot_loaded=False" in proc.stdout
 
-    # Fail-closed: tentar retomar ou anexar mídia sem `graph_runner` deve falhar fechado.
+    # Comportamento fail-closed: thread_id sem graph_runner ou retomada de thread inexistente.
     client_without_runner = ActionGateCopilotClient(
         rpc_url=unit_double_rpc,
         gate_address=GATE_ADDRESS,
         private_key=UNIT_TEST_PK,
         runtime_client=node,
     )
-    with pytest.raises(ValueError, match="FAIL_CLOSED: graph_runner"):
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: graph_runner"):
         client_without_runner.propose_and_deliver(
             backend.generate_proposal("approved"),
-            graph_thread_id=thread_id,
-            multimodal_attachments=(image_attachment,),
-            graph_resume=True,
+            thread_id="thread-sem-runner",
         )
-
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+        client.propose_and_deliver(
+            backend.generate_proposal("approved"),
+            thread_id="thread-inexistente-checkpoint",
+            resume_from_checkpoint=True,
+        )

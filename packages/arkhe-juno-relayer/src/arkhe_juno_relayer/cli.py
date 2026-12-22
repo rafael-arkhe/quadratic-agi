@@ -14,6 +14,7 @@ from typing import Any
 from .errors import (
     EXIT_CODE_OK,
     EXIT_CODE_USAGE,
+    REJECTED_INDETERMINATE,
     REJECTED_INVALID_INPUT,
     REJECTED_INVALID_TRUST_DECLARATION,
     REJECTED_RPC_UNAVAILABLE,
@@ -40,11 +41,19 @@ from .transport import (
     CommandRunner,
     JunoReceiptAnchorClient,
     JunoRelayerConfig,
+    build_xclock_heartbeat_payload,
 )
 from .trust import validate_axelar_trust_declaration
+from .xclock_bridge import (
+    DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+    SafetyPlaneHeartbeatAbi,
+    SafetyPlaneHeartbeatSink,
+    XClockHeartbeatBridge,
+    XClockHeartbeatBridgeConfig,
+)
 
 DEFAULT_LCD_URL = "https://lcd.uni.junonetwork.io"
-SUBCOMMANDS: frozenset[str] = frozenset({"relay", "status", "health", "verify"})
+SUBCOMMANDS: frozenset[str] = frozenset({"relay", "status", "health", "verify", "heartbeat"})
 HttpGetFn = Callable[[str, float], dict[str, Any]]
 
 
@@ -183,7 +192,7 @@ def _build_arg_parser() -> _CliArgumentParser:
         description=format_operator_message("cli.help.description"),
     )
     _add_json_option(parser)
-    subparsers = parser.add_subparsers(dest="command", metavar="{relay,status,verify}")
+    subparsers = parser.add_subparsers(dest="command", metavar="{relay,status,verify,heartbeat}")
 
     # Subcomando `relay`
     relay_parser = subparsers.add_parser(
@@ -297,6 +306,14 @@ def _build_arg_parser() -> _CliArgumentParser:
         help=format_operator_message("cli.help.contract"),
     )
     status_parser.add_argument(
+        "--xclock-contract",
+        default=os.environ.get("ARKHE_XCLOCK_CONTRACT"),
+        help=(
+            "Endereço do contrato CosmWasm xclock-heartbeat-supervisor na Juno para "
+            "consulta somente leitura de vivacidade (env: ARKHE_XCLOCK_CONTRACT)."
+        ),
+    )
+    status_parser.add_argument(
         "--lcd-url",
         default=os.environ.get("ARKHE_JUNO_LCD_URL", DEFAULT_LCD_URL),
         help=format_operator_message("cli.help.lcd_url", default=DEFAULT_LCD_URL),
@@ -338,6 +355,76 @@ def _build_arg_parser() -> _CliArgumentParser:
         type=Path,
         default=None,
         help=format_operator_message("cli.help.manifest"),
+    )
+
+    # Subcomando `heartbeat`
+    heartbeat_parser = subparsers.add_parser(
+        "heartbeat",
+        help=format_operator_message("cli.help.heartbeat"),
+    )
+    _add_json_option(heartbeat_parser)
+    heartbeat_parser.add_argument(
+        "--xclock-contract",
+        default=os.environ.get("ARKHE_XCLOCK_CONTRACT"),
+        help=format_operator_message("cli.help.heartbeat_xclock_contract"),
+    )
+    heartbeat_parser.add_argument(
+        "--safety-plane",
+        default=os.environ.get("ARKHE_SAFETY_PLANE_ADDRESS"),
+        help=format_operator_message("cli.help.heartbeat_safety_plane"),
+    )
+    heartbeat_parser.add_argument(
+        "--lcd-url",
+        default=os.environ.get("ARKHE_JUNO_LCD_URL", DEFAULT_LCD_URL),
+        help=format_operator_message("cli.help.lcd_url", default=DEFAULT_LCD_URL),
+    )
+    heartbeat_parser.add_argument(
+        "--fallback-node",
+        dest="fallback_nodes",
+        action="append",
+        default=[],
+        help=format_operator_message("cli.help.heartbeat_fallback_node"),
+    )
+    heartbeat_parser.add_argument(
+        "--safety-plane-abi",
+        type=Path,
+        default=None,
+        help=format_operator_message("cli.help.heartbeat_safety_plane_abi"),
+    )
+    heartbeat_parser.add_argument(
+        "--once",
+        action="store_true",
+        default=False,
+        help=format_operator_message("cli.help.heartbeat_once"),
+    )
+    heartbeat_parser.add_argument(
+        "--interval-seconds",
+        type=float,
+        default=DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+        help=format_operator_message(
+            "cli.help.heartbeat_interval_seconds",
+            default=DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+        ),
+    )
+    heartbeat_parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help=format_operator_message(
+            "cli.help.status_timeout_seconds", default=DEFAULT_TIMEOUT_SECONDS
+        ),
+    )
+    heartbeat_parser.add_argument(
+        "--last-relayed-height",
+        type=int,
+        default=0,
+        help=format_operator_message("cli.help.heartbeat_last_relayed_height"),
+    )
+    heartbeat_parser.add_argument(
+        "--last-relayed-timestamp",
+        type=int,
+        default=0,
+        help=format_operator_message("cli.help.heartbeat_last_relayed_timestamp"),
     )
 
     return parser
@@ -430,7 +517,9 @@ def _handle_status(
     http_get: HttpGetFn | None,
     logger: logging.Logger,
 ) -> int:
-    if not args.contract or not str(args.contract).strip():
+    contract_address = args.contract.strip() if isinstance(args.contract, str) else ""
+    xclock_contract = args.xclock_contract.strip() if isinstance(args.xclock_contract, str) else ""
+    if not contract_address and not xclock_contract:
         _emit_cli_output(
             command="status",
             ok=False,
@@ -449,30 +538,55 @@ def _handle_status(
         )
         return resolve_exit_code(REJECTED_INVALID_INPUT)
 
-    logger.info(
-        OPERATOR_MESSAGES_PTBR["cli.status.querying_log"],
-        args.contract,
-        args.lcd_url,
-        args.chain_id,
-    )
+    if contract_address:
+        logger.info(
+            OPERATOR_MESSAGES_PTBR["cli.status.querying_log"],
+            contract_address,
+            args.lcd_url,
+            args.chain_id,
+        )
+    if xclock_contract:
+        logger.info(
+            "Consultando supervisor x/clock v2 (%s) em %s (chain_id=%s).",
+            xclock_contract,
+            args.lcd_url,
+            args.chain_id,
+        )
+
     client = JunoReceiptAnchorClient(
         lcd_url=args.lcd_url,
         rpc_url=args.node,
-        contract_address=args.contract,
+        contract_address=contract_address or xclock_contract,
         chain_id=args.chain_id,
         timeout_secs=args.timeout_seconds,
         http_get=http_get,
         runner=runner,
     )
+    anchor_state: dict[str, Any] | None = None
+    heartbeat_payload: dict[str, Any] | None = None
     try:
-        anchor_state = client.query_anchor_state()
-        result_data: dict[str, Any] = {
-            "contract": args.contract,
-            "chain_id": args.chain_id,
-            "anchor_state": anchor_state,
-        }
-        if args.receipt_hash:
-            result_data["receipt"] = client.query_receipt(args.receipt_hash)
+        result_data: dict[str, Any] = {"chain_id": args.chain_id}
+        if contract_address:
+            anchor_state = client.query_anchor_state()
+            result_data["contract"] = contract_address
+            result_data["anchor_state"] = anchor_state
+            if args.receipt_hash:
+                result_data["receipt"] = client.query_receipt(args.receipt_hash)
+        if xclock_contract:
+            envelope = client.query_liveness_envelope(contract_address=xclock_contract)
+            capability = client.query_jail_recovery_capability(contract_address=xclock_contract)
+            heartbeat_payload = build_xclock_heartbeat_payload(envelope, capability)
+            result_data["xclock_contract"] = xclock_contract
+            result_data["juno_height"] = heartbeat_payload["juno_height"]
+            result_data["juno_timestamp"] = heartbeat_payload["juno_timestamp"]
+            result_data["proof_hash"] = heartbeat_payload["proof_hash"]
+            result_data["decision_code"] = heartbeat_payload["decision_code"]
+            result_data["xclock"] = {
+                "contract": xclock_contract,
+                "liveness_envelope": envelope.to_dict(),
+                "jail_recovery_capability": capability.to_dict(),
+                "heartbeat_payload": heartbeat_payload,
+            }
     except RelayerRejectionError as exc:
         logger.error(
             OPERATOR_MESSAGES_PTBR["cli.status.query_failed_log"],
@@ -508,14 +622,30 @@ def _handle_status(
         )
         return resolve_exit_code(exc)
 
+    if heartbeat_payload is not None and anchor_state is None:
+        text_message = (
+            f"OK: status x/clock ({xclock_contract}): "
+            f"decision_code={heartbeat_payload['decision_code']} "
+            f"juno_height={heartbeat_payload['juno_height']} "
+            f"juno_timestamp={heartbeat_payload['juno_timestamp']} "
+            f"proof_hash={heartbeat_payload['proof_hash']}"
+        )
+    elif heartbeat_payload is not None:
+        text_message = (
+            f"{format_operator_message('cli.status.ok', contract=contract_address, anchor_state=anchor_state)} "
+            f"| x/clock ({xclock_contract}): decision_code={heartbeat_payload['decision_code']}"
+        )
+    else:
+        text_message = format_operator_message(
+            "cli.status.ok", contract=contract_address, anchor_state=anchor_state
+        )
+
     _emit_cli_output(
         command="status",
         ok=True,
         as_json=as_json,
         result=result_data,
-        text_message=format_operator_message(
-            "cli.status.ok", contract=args.contract, anchor_state=anchor_state
-        ),
+        text_message=text_message,
     )
     return EXIT_CODE_OK
 
@@ -637,11 +767,139 @@ def _handle_relay(
     return resolve_exit_code(reason_code)
 
 
+def _handle_heartbeat(
+    args: argparse.Namespace,
+    *,
+    as_json: bool,
+    http_get: HttpGetFn | None,
+    heartbeat_sink: SafetyPlaneHeartbeatSink | None,
+    safety_plane_abi: SafetyPlaneHeartbeatAbi | None,
+    logger: logging.Logger,
+) -> int:
+    missing = [
+        flag
+        for flag, value in (
+            ("--xclock-contract", args.xclock_contract),
+            ("--safety-plane", args.safety_plane),
+        )
+        if value is None or (isinstance(value, str) and not value.strip())
+    ]
+    if missing:
+        _emit_cli_output(
+            command="heartbeat",
+            ok=False,
+            as_json=as_json,
+            error_code=CLI_USAGE_ERROR,
+            error_message=format_operator_message(
+                "cli.heartbeat.missing_args", flags=", ".join(missing)
+            ),
+        )
+        return EXIT_CODE_USAGE
+
+    if heartbeat_sink is None:
+        _emit_cli_output(
+            command="heartbeat",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message=format_operator_message("cli.heartbeat.missing_sink"),
+        )
+        return resolve_exit_code(REJECTED_INVALID_INPUT)
+
+    try:
+        config = XClockHeartbeatBridgeConfig(
+            xclock_contract=args.xclock_contract,
+            safety_plane_address=args.safety_plane,
+            lcd_url=args.lcd_url,
+            fallback_nodes=tuple(args.fallback_nodes or ()),
+            timeout_secs=args.timeout_seconds,
+            safety_plane_abi_path=args.safety_plane_abi,
+            initial_relayed_height=args.last_relayed_height,
+            initial_relayed_timestamp=args.last_relayed_timestamp,
+        )
+        bridge = XClockHeartbeatBridge(
+            config,
+            sink=heartbeat_sink,
+            abi=safety_plane_abi,
+            http_get=http_get,
+            logger=logger,
+        )
+    except (ValueError, TypeError, FileNotFoundError, json.JSONDecodeError) as exc:
+        logger.error(OPERATOR_MESSAGES_PTBR["cli.heartbeat.invalid_config_log"], exc)
+        _emit_cli_output(
+            command="heartbeat",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message=str(exc),
+        )
+        return resolve_exit_code(exc)
+
+    logger.info(
+        OPERATOR_MESSAGES_PTBR["cli.heartbeat.querying_log"],
+        config.xclock_contract,
+        config.safety_plane_address,
+        config.lcd_url,
+    )
+
+    try:
+        result = bridge.run_loop(
+            once=bool(args.once),
+            interval_seconds=args.interval_seconds,
+        )
+    except Exception as exc:
+        logger.error(
+            OPERATOR_MESSAGES_PTBR["cli.heartbeat.rejected_log"],
+            REJECTED_INDETERMINATE,
+            exc,
+        )
+        _emit_cli_output(
+            command="heartbeat",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INDETERMINATE,
+            error_message=str(exc),
+        )
+        return resolve_exit_code(REJECTED_INDETERMINATE)
+
+    if result.ok:
+        _emit_cli_output(
+            command="heartbeat",
+            ok=True,
+            as_json=as_json,
+            result=result.to_dict(),
+            text_message=format_operator_message(
+                "cli.heartbeat.ok",
+                juno_height=result.juno_height,
+                juno_timestamp=result.juno_timestamp,
+                tx_hash=result.tx_hash or "",
+            ),
+        )
+        return EXIT_CODE_OK
+
+    reason_text = result.reason or "Vivacidade x/clock v2 indeterminada."
+    logger.error(
+        OPERATOR_MESSAGES_PTBR["cli.heartbeat.rejected_log"],
+        result.decision_code,
+        reason_text,
+    )
+    _emit_cli_output(
+        command="heartbeat",
+        ok=False,
+        as_json=as_json,
+        error_code=result.decision_code,
+        error_message=reason_text,
+    )
+    return resolve_exit_code(result.decision_code)
+
+
 def run_cli(
     argv: Sequence[str] | None = None,
     *,
     runner: CommandRunner | None = None,
     http_get: HttpGetFn | None = None,
+    heartbeat_sink: SafetyPlaneHeartbeatSink | None = None,
+    safety_plane_abi: SafetyPlaneHeartbeatAbi | None = None,
 ) -> int:
     """Executa a CLI unificada `arkhe-anchor-relayer`."""
     logger = _configure_cli_logger()
@@ -694,6 +952,15 @@ def run_cli(
             args,
             as_json=as_json,
             runner=runner,
+            logger=logger,
+        )
+    if command == "heartbeat":
+        return _handle_heartbeat(
+            args,
+            as_json=as_json,
+            http_get=http_get,
+            heartbeat_sink=heartbeat_sink,
+            safety_plane_abi=safety_plane_abi,
             logger=logger,
         )
 

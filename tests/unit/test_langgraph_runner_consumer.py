@@ -24,6 +24,7 @@ from agi_core.langgraph_contract import (
     LangGraphContractError,
     MediaModality,
     MultimodalAttachment,
+    ToolCapabilityPolicy,
     compute_canonical_state_digest,
     verify_canonical_state_digest,
     verify_thread_context_binding,
@@ -326,3 +327,145 @@ def test_langgraph_runner_preserves_stateful_graph_tcb_isolation_when_coupled() 
     )
     assert probe.returncode == 0, f"STDOUT={probe.stdout}\nSTDERR={probe.stderr}"
 
+
+def test_langgraph_tool_loop_blocks_undeclared_capability_fail_closed() -> None:
+    """Teste consumidor obrigatório: bloqueia capability ou ferramenta não declarada em modo fail-closed."""
+    # 1. Wildcards são proibidos em ToolCapabilityPolicy.
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: wildcard proibido"):
+        ToolCapabilityPolicy(
+            allowed_capabilities=frozenset({"*"}),
+            tool_capabilities=(("read_ticket", ("tickets:read",)),),
+        )
+
+    policy = ToolCapabilityPolicy(
+        allowed_capabilities=frozenset({"tickets:read"}),
+        tool_capabilities=(
+            ("read_ticket", ("tickets:read",)),
+            ("delete_ticket", ("tickets:delete",)),
+        ),
+    )
+
+    executed_calls: list[tuple[str, dict[str, object]]] = []
+
+    def spy_executor(tool_name: str, arguments: dict[str, object]) -> dict[str, object]:
+        executed_calls.append((tool_name, dict(arguments)))
+        return {"ok": True, "tool": tool_name}
+
+    def tool_loop_step_handler(state: dict[str, object]) -> dict[str, object]:
+        step_input = str(state["step_input"])
+        if step_input == "read-ok":
+            return {
+                "action": "read",
+                "tool_calls": [
+                    {
+                        "tool": "read_ticket",
+                        "capabilities": ["tickets:read"],
+                        "arguments": {"ticket_id": "n1-42"},
+                    }
+                ],
+            }
+        if step_input == "undeclared-capability":
+            return {
+                "action": "escalate",
+                "tool_calls": [
+                    {
+                        "tool": "read_ticket",
+                        "capabilities": ["db:write"],
+                        "arguments": {"ticket_id": "n1-42"},
+                    }
+                ],
+            }
+        if step_input == "unauthorized-tool-capability":
+            return {
+                "action": "delete",
+                "tool_calls": [
+                    {
+                        "tool": "delete_ticket",
+                        "arguments": {"ticket_id": "n1-42"},
+                    }
+                ],
+            }
+        return {
+            "action": "shell",
+            "tool_calls": [
+                {
+                    "tool": "exec_shell",
+                    "capabilities": ["tickets:read"],
+                    "arguments": {"cmd": "rm -rf /"},
+                }
+            ],
+        }
+
+    runner = LangGraphRunner(
+        checkpointer_kind=CheckpointerKind.MEMORY,
+        step_handler=tool_loop_step_handler,
+        tool_capability_policy=policy,
+        tool_executor=spy_executor,
+    )
+    thread_id = "thread-capability-middleware-001"
+
+    # 2. Chamada com ferramenta e capability declaradas executa e sela o digest da política.
+    allowed_result = runner.invoke(
+        ArkheGraphInput(
+            thread_id=thread_id,
+            step_input="read-ok",
+            context_hash=SAMPLE_CONTEXT_HASH,
+        )
+    )
+    assert allowed_result.status == GraphExecutionStatus.COMPLETED
+    assert allowed_result.output_payload["authorized_tool_policy_digest"] == (
+        policy.policy_digest_sha256()
+    )
+    assert allowed_result.output_payload["tool_results"] == [
+        {"result": {"ok": True, "tool": "read_ticket"}, "tool": "read_ticket"}
+    ]
+    assert executed_calls == [("read_ticket", {"ticket_id": "n1-42"})]
+
+    # 3. Capability não declarada/não autorizada é bloqueada ANTES de invocar `tool_executor`
+    #    e sem concluir o turno no grafo.
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: capability não autorizada"):
+        runner.resume(thread_id, step_input="undeclared-capability")
+    assert len(executed_calls) == 1
+    snapshot_after_block = runner._compiled.get_state({"configurable": {"thread_id": thread_id}})
+    assert snapshot_after_block.values["turn_count"] == 1
+    assert snapshot_after_block.values["status"] != GraphExecutionStatus.COMPLETED.value
+
+    # 4. Ferramenta declarada cuja capability exigida não está em `allowed_capabilities` falha fechado.
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: capability não autorizada"):
+        runner.invoke(
+            ArkheGraphInput(
+                thread_id="thread-unauthorized-tool-cap-001",
+                step_input="unauthorized-tool-capability",
+                context_hash=SAMPLE_CONTEXT_HASH,
+            )
+        )
+    assert len(executed_calls) == 1
+
+    # 5. Ferramenta não declarada na política falha fechado antes de qualquer efeito colateral.
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: ferramenta não declarada"):
+        runner.invoke(
+            ArkheGraphInput(
+                thread_id="thread-undeclared-tool-001",
+                step_input="undeclared-tool",
+                context_hash=SAMPLE_CONTEXT_HASH,
+            )
+        )
+    assert len(executed_calls) == 1
+
+    # 6. Runner sem `ToolCapabilityPolicy` bloqueia fail-closed qualquer tentativa de `tool_calls`.
+    runner_without_policy = LangGraphRunner(
+        checkpointer_kind=CheckpointerKind.MEMORY,
+        step_handler=tool_loop_step_handler,
+        tool_executor=spy_executor,
+    )
+    with pytest.raises(
+        LangGraphContractError, match="FAIL_CLOSED: execução de tool_calls bloqueada"
+    ):
+        runner_without_policy.invoke(
+            ArkheGraphInput(
+                thread_id="thread-no-policy-001",
+                step_input="read-ok",
+                context_hash=SAMPLE_CONTEXT_HASH,
+            )
+        )
+    assert len(executed_calls) == 1
