@@ -19,17 +19,25 @@ from agi_core.langgraph_contract import (
     LANGGRAPH_CONTRACT_SCHEMA_VERSION,
     ArkheGraphAdapter,
     ArkheGraphInput,
+    CancellationToken,
     CheckpointerKind,
     GraphExecutionStatus,
     LangGraphContractError,
     MediaModality,
     MultimodalAttachment,
     ToolCapabilityPolicy,
+    VoiceTurnAdapter,
+    VoiceTurnEventKind,
+    VoiceTurnRequest,
     compute_canonical_state_digest,
     verify_canonical_state_digest,
     verify_thread_context_binding,
 )
-from agi_core.langgraph_runner import LangGraphRunner, MultimodalInputBridge
+from agi_core.langgraph_runner import (
+    LangGraphRunner,
+    MultimodalInputBridge,
+    PipelineVoiceTurnAdapter,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SAMPLE_CONTEXT_HASH = hashlib.sha256(b"arkhe-copilot-context-v1").hexdigest()
@@ -717,3 +725,162 @@ def test_langgraph_browser_dom_blocks_unlisted_domain_and_undeclared_capability(
         server.shutdown()
         server.server_close()
 
+
+def test_voice_turn_adapter_streams_and_aborts_on_barge_in() -> None:
+    """Teste consumidor obrigatório: streaming STT->LLM->TTS, transcrição real, limites e `barge-in`."""
+    audio_payload = b"RIFF\x24\x00\x00\x00WAVEfmt arkhe-voice-turn-real-audio"
+    stt_calls: list[str] = []
+    llm_tokens_emitted: list[str] = []
+    tts_chunks_emitted: list[bytes] = []
+
+    def real_stt(req: VoiceTurnRequest) -> str:
+        stt_calls.append(req.audio_sha256)
+        assert req.audio_bytes == audio_payload
+        return "verificar fatura duplicada do cliente"
+
+    def stream_llm(transcript: str, _req: VoiceTurnRequest):
+        assert transcript == "verificar fatura duplicada do cliente"
+        for tok in ("Fatura ", "verificada ", "com sucesso."):
+            llm_tokens_emitted.append(tok)
+            yield tok
+
+    def stream_tts(response_text: str, _req: VoiceTurnRequest):
+        assert response_text == "Fatura verificada com sucesso."
+        for chunk in (b"PCM-CHUNK-1", b"PCM-CHUNK-2", b"PCM-CHUNK-3"):
+            tts_chunks_emitted.append(chunk)
+            yield chunk
+
+    adapter = PipelineVoiceTurnAdapter(
+        stt_transcriber=real_stt,
+        llm_responder=stream_llm,
+        tts_synthesizer=stream_tts,
+        max_audio_bytes=1024,
+        max_audio_duration_ms=15_000,
+    )
+    assert isinstance(adapter, VoiceTurnAdapter)
+
+    bridge = MultimodalInputBridge(
+        voice_turn_adapter=adapter,
+        max_audio_bytes=1024,
+        max_audio_duration_ms=15_000,
+    )
+    runner = LangGraphRunner(
+        checkpointer_kind=CheckpointerKind.MEMORY,
+        multimodal_bridge=bridge,
+    )
+
+    # 1. Streaming completo STT -> LLM -> TTS com transcrição real.
+    request = VoiceTurnRequest.from_bytes(
+        turn_id="turn-voice-001",
+        audio_mime_type="audio/wav",
+        payload=audio_payload,
+        audio_duration_ms=2_400,
+        storage_uri="s3://arkhe-voice/turn-001.wav",
+    )
+    completed_events = list(runner.stream_voice_turn(request))
+    assert [ev.kind for ev in completed_events] == [
+        VoiceTurnEventKind.STT_FINAL,
+        VoiceTurnEventKind.LLM_TOKEN,
+        VoiceTurnEventKind.LLM_TOKEN,
+        VoiceTurnEventKind.LLM_TOKEN,
+        VoiceTurnEventKind.TTS_AUDIO_CHUNK,
+        VoiceTurnEventKind.TTS_AUDIO_CHUNK,
+        VoiceTurnEventKind.TTS_AUDIO_CHUNK,
+        VoiceTurnEventKind.TURN_COMPLETED,
+    ]
+    assert completed_events[0].text == "verificar fatura duplicada do cliente"
+    assert completed_events[-1].text == "Fatura verificada com sucesso."
+    assert len(stt_calls) == 1
+    assert len(tts_chunks_emitted) == 3
+
+    # 2. Cancelamento por `barge-in` interrompe imediatamente LLM/TTS e emite BARGE_IN_ABORTED.
+    llm_tokens_emitted.clear()
+    tts_chunks_emitted.clear()
+    barge_in_token = CancellationToken()
+    aborted_events = []
+    for event in runner.stream_voice_turn(request, cancellation_token=barge_in_token):
+        aborted_events.append(event)
+        if event.kind == VoiceTurnEventKind.LLM_TOKEN:
+            barge_in_token.cancel("user_barge_in")
+
+    assert [ev.kind for ev in aborted_events] == [
+        VoiceTurnEventKind.STT_FINAL,
+        VoiceTurnEventKind.LLM_TOKEN,
+        VoiceTurnEventKind.BARGE_IN_ABORTED,
+    ]
+    assert aborted_events[-1].cancel_reason == "user_barge_in"
+    assert len(llm_tokens_emitted) == 1
+    assert len(tts_chunks_emitted) == 0
+
+    # 3. Limites fail-closed de tamanho e duração do áudio.
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: tamanho do áudio excede"):
+        VoiceTurnRequest.from_bytes(
+            turn_id="turn-oversize",
+            audio_mime_type="audio/wav",
+            payload=b"x" * 2048,
+            audio_duration_ms=1_000,
+            max_audio_bytes=1024,
+        )
+
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: duração do áudio excede"):
+        VoiceTurnRequest.from_bytes(
+            turn_id="turn-overduration",
+            audio_mime_type="audio/wav",
+            payload=audio_payload,
+            audio_duration_ms=30_000,
+            max_audio_duration_ms=15_000,
+        )
+
+    # 4. Integração end-to-end no `LangGraphRunner.invoke` via `MultimodalInputBridge`.
+    captured_items: list[dict[str, object]] = []
+
+    def capture_step_handler(state: dict[str, object]) -> dict[str, object]:
+        items = list(state.get("multimodal_items", []))
+        captured_items.extend(items)
+        return {
+            "turn": int(state.get("turn_count", 0)) + 1,
+            "voice_transcript": items[-1]["bridge_features"]["transcript"],
+            "voice_status": items[-1]["bridge_features"]["status"],
+        }
+
+    graph_runner = LangGraphRunner(
+        checkpointer_kind=CheckpointerKind.MEMORY,
+        multimodal_bridge=bridge,
+        step_handler=capture_step_handler,
+    )
+    attachment = MultimodalAttachment.from_bytes(
+        modality=MediaModality.AUDIO,
+        mime_type="audio/wav",
+        payload=audio_payload,
+        storage_uri="s3://arkhe-voice/turn-001.wav",
+        metadata={"audio_duration_ms": "2400", "turn_id": "turn-graph-001"},
+    )
+    graph_result = graph_runner.invoke(
+        ArkheGraphInput(
+            thread_id="thread-voice-adapter-001",
+            step_input="atender chamada de voz",
+            context_hash=SAMPLE_CONTEXT_HASH,
+            attachments=(attachment,),
+        ),
+        audio_bytes_by_sha256={attachment.content_sha256: audio_payload},
+    )
+    assert graph_result.status == GraphExecutionStatus.COMPLETED
+    assert graph_result.output_payload["voice_transcript"] == (
+        "verificar fatura duplicada do cliente"
+    )
+    assert graph_result.output_payload["voice_status"] == "COMPLETED"
+    assert len(captured_items[0]["bridge_features"]["tts_chunk_digests"]) == 3
+
+    # 5. Token já cancelado por `barge-in` no `resume()` aborta o turno de voz sem acionar STT/LLM/TTS.
+    stt_before_cancel = len(stt_calls)
+    pre_cancelled = CancellationToken()
+    pre_cancelled.cancel("barge_in_before_stt")
+    aborted_graph_result = graph_runner.resume(
+        "thread-voice-adapter-001",
+        step_input="turno interrompido por barge-in",
+        attachments=(attachment,),
+        cancellation_token=pre_cancelled,
+        audio_bytes_by_sha256={attachment.content_sha256: audio_payload},
+    )
+    assert aborted_graph_result.output_payload["voice_status"] == "ABORTED"
+    assert len(stt_calls) == stt_before_cancel

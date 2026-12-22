@@ -14,7 +14,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from collections.abc import Iterable, Mapping, Sequence
+import threading
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
@@ -27,6 +28,9 @@ GRAPH_INPUT_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:INPUT:v1\x00"
 TOOL_CAPABILITY_POLICY_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:TOOL_POLICY:v1\x00"
 BROWSER_DOM_TOOL_NAME: str = "browser_dom"
 BROWSER_DOM_CAPABILITY: str = "browser:dom_interact"
+VOICE_TURN_REQUEST_DIGEST_DOMAIN: bytes = b"ARKHE:LANGGRAPH:VOICE_TURN:REQUEST:v1\x00"
+DEFAULT_MAX_AUDIO_BYTES: int = 10 * 1024 * 1024
+DEFAULT_MAX_AUDIO_DURATION_MS: int = 60_000
 _FORBIDDEN_CAPABILITY_WILDCARDS: frozenset[str] = frozenset({"*", "all", "any"})
 
 
@@ -548,6 +552,14 @@ class ToolCapabilityPolicy:
         return hashlib.sha256(TOOL_CAPABILITY_POLICY_DIGEST_DOMAIN + encoded).hexdigest()
 
 
+def _validate_positive_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: campo {field_name} deve ser inteiro positivo (> 0)."
+        )
+    return value
+
+
 class BrowserActionKind(StrEnum):
     """Ações interativas suportadas pelo contrato `BrowserDomTool`."""
 
@@ -621,12 +633,6 @@ class BrowserAction:
             "url": self.url,
             "value": self.value,
         }
-
-
-def _validate_positive_int(value: Any, field_name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise LangGraphContractError(f"FAIL_CLOSED: campo {field_name} deve ser inteiro > 0.")
-    return value
 
 
 @dataclass(frozen=True)
@@ -750,6 +756,323 @@ class BrowserObservation:
         }
 
 
+class CancellationToken:
+    """Token thread-safe de cancelamento por turno para suporte a `barge-in`."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._reason: str | None = None
+
+    def cancel(self, reason: str = "barge_in") -> None:
+        """Sinaliza cancelamento do turno (ex.: interrupção por `barge-in`)."""
+        cleaned_reason = _validate_non_empty_str(reason, "cancel_reason")
+        with self._lock:
+            if not self._event.is_set():
+                self._reason = cleaned_reason
+                self._event.set()
+
+    @property
+    def is_cancelled(self) -> bool:
+        """Retorna `True` se o cancelamento do turno já foi sinalizado."""
+        return self._event.is_set()
+
+    @property
+    def reason(self) -> str | None:
+        """Motivo do cancelamento, quando sinalizado."""
+        with self._lock:
+            return self._reason
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Aguarda a sinalização do cancelamento até `timeout` segundos."""
+        return self._event.wait(timeout=timeout)
+
+
+class VoiceTurnEventKind(StrEnum):
+    """Tipos canônicos de eventos emitidos durante um turno de voz (STT -> LLM -> TTS)."""
+
+    STT_PARTIAL = "stt_partial"
+    STT_FINAL = "stt_final"
+    LLM_TOKEN = "llm_token"
+    TTS_AUDIO_CHUNK = "tts_audio_chunk"
+    BARGE_IN_ABORTED = "barge_in_aborted"
+    TURN_COMPLETED = "turn_completed"
+
+
+@dataclass(frozen=True)
+class VoiceTurnRequest:
+    """Requisição canônica fail-closed de um turno de voz (STT -> LLM -> TTS)."""
+
+    turn_id: str
+    audio_mime_type: str
+    audio_sha256: str
+    audio_size_bytes: int
+    audio_duration_ms: int
+    audio_bytes: bytes | None = None
+    locale: str = "pt-BR"
+    max_audio_bytes: int = DEFAULT_MAX_AUDIO_BYTES
+    max_audio_duration_ms: int = DEFAULT_MAX_AUDIO_DURATION_MS
+    storage_uri: str | None = None
+    metadata: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "turn_id", _validate_non_empty_str(self.turn_id, "turn_id"))
+        mime = _validate_non_empty_str(self.audio_mime_type, "audio_mime_type").lower()
+        if mime not in ALLOWED_MIME_TYPES_BY_MODALITY[MediaModality.AUDIO]:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: audio_mime_type {mime!r} não permitido para turno de voz."
+            )
+        object.__setattr__(self, "audio_mime_type", mime)
+        object.__setattr__(
+            self, "audio_sha256", _validate_sha256_hex(self.audio_sha256, "audio_sha256")
+        )
+        max_bytes = _validate_positive_int(self.max_audio_bytes, "max_audio_bytes")
+        max_duration = _validate_positive_int(self.max_audio_duration_ms, "max_audio_duration_ms")
+        size_bytes = _validate_positive_int(self.audio_size_bytes, "audio_size_bytes")
+        duration_ms = _validate_positive_int(self.audio_duration_ms, "audio_duration_ms")
+        if size_bytes > max_bytes:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: tamanho do áudio excede limite máximo permitido "
+                f"({size_bytes}B > {max_bytes}B)."
+            )
+        if duration_ms > max_duration:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: duração do áudio excede limite máximo permitido "
+                f"({duration_ms}ms > {max_duration}ms)."
+            )
+        object.__setattr__(self, "max_audio_bytes", max_bytes)
+        object.__setattr__(self, "max_audio_duration_ms", max_duration)
+        object.__setattr__(self, "audio_size_bytes", size_bytes)
+        object.__setattr__(self, "audio_duration_ms", duration_ms)
+
+        if self.audio_bytes is not None:
+            if not isinstance(self.audio_bytes, (bytes, bytearray)) or len(self.audio_bytes) == 0:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: audio_bytes do turno de voz deve ser bytes não vazios."
+                )
+            raw_bytes = bytes(self.audio_bytes)
+            if len(raw_bytes) != size_bytes:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: audio_size_bytes divergente do tamanho real de audio_bytes "
+                    f"(declarado={size_bytes}, real={len(raw_bytes)})."
+                )
+            actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+            if not hmac.compare_digest(actual_sha256, self.audio_sha256):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: audio_sha256 divergente do digest real de audio_bytes "
+                    f"(declarado={self.audio_sha256}, real={actual_sha256})."
+                )
+            object.__setattr__(self, "audio_bytes", raw_bytes)
+
+        object.__setattr__(self, "locale", _validate_non_empty_str(self.locale, "locale"))
+        if self.storage_uri is not None:
+            object.__setattr__(
+                self, "storage_uri", _validate_non_empty_str(self.storage_uri, "storage_uri")
+            )
+        object.__setattr__(self, "metadata", _normalize_metadata(self.metadata))
+
+    @classmethod
+    def from_bytes(
+        cls,
+        *,
+        turn_id: str,
+        audio_mime_type: str,
+        payload: bytes,
+        audio_duration_ms: int,
+        locale: str = "pt-BR",
+        max_audio_bytes: int = DEFAULT_MAX_AUDIO_BYTES,
+        max_audio_duration_ms: int = DEFAULT_MAX_AUDIO_DURATION_MS,
+        storage_uri: str | None = None,
+        metadata: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+    ) -> VoiceTurnRequest:
+        """Constrói `VoiceTurnRequest` validando bytes brutos, SHA-256 e limites de áudio."""
+        if not isinstance(payload, (bytes, bytearray)) or len(payload) == 0:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: payload de áudio do turno de voz deve ser bytes não vazios."
+            )
+        raw = bytes(payload)
+        return cls(
+            turn_id=turn_id,
+            audio_mime_type=audio_mime_type,
+            audio_sha256=hashlib.sha256(raw).hexdigest(),
+            audio_size_bytes=len(raw),
+            audio_duration_ms=audio_duration_ms,
+            audio_bytes=raw,
+            locale=locale,
+            max_audio_bytes=max_audio_bytes,
+            max_audio_duration_ms=max_audio_duration_ms,
+            storage_uri=storage_uri,
+            metadata=_normalize_metadata(metadata),
+        )
+
+    @classmethod
+    def from_attachment(
+        cls,
+        attachment: MultimodalAttachment,
+        *,
+        turn_id: str,
+        audio_duration_ms: int,
+        audio_bytes: bytes | None = None,
+        locale: str = "pt-BR",
+        max_audio_bytes: int = DEFAULT_MAX_AUDIO_BYTES,
+        max_audio_duration_ms: int = DEFAULT_MAX_AUDIO_DURATION_MS,
+    ) -> VoiceTurnRequest:
+        """Constrói `VoiceTurnRequest` a partir de um `MultimodalAttachment` de áudio."""
+        if not isinstance(attachment, MultimodalAttachment):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: attachment deve ser instância de MultimodalAttachment."
+            )
+        if attachment.modality != MediaModality.AUDIO:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: VoiceTurnRequest exige anexo com modalidade 'audio', "
+                f"recebido {attachment.modality.value!r}."
+            )
+        return cls(
+            turn_id=turn_id,
+            audio_mime_type=attachment.mime_type,
+            audio_sha256=attachment.content_sha256,
+            audio_size_bytes=attachment.size_bytes,
+            audio_duration_ms=audio_duration_ms,
+            audio_bytes=audio_bytes,
+            locale=locale,
+            max_audio_bytes=max_audio_bytes,
+            max_audio_duration_ms=max_audio_duration_ms,
+            storage_uri=attachment.storage_uri,
+            metadata=attachment.metadata,
+        )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível da requisição (sem bytes brutos)."""
+        return {
+            "audio_duration_ms": self.audio_duration_ms,
+            "audio_mime_type": self.audio_mime_type,
+            "audio_sha256": self.audio_sha256,
+            "audio_size_bytes": self.audio_size_bytes,
+            "locale": self.locale,
+            "max_audio_bytes": self.max_audio_bytes,
+            "max_audio_duration_ms": self.max_audio_duration_ms,
+            "metadata": dict(self.metadata),
+            "storage_uri": self.storage_uri,
+            "turn_id": self.turn_id,
+        }
+
+    def canonical_digest_sha256(self) -> str:
+        """Calcula o digest `SHA-256` canônico da requisição de turno de voz."""
+        encoded = canonical_json_dumps(self.to_canonical_dict()).encode("utf-8")
+        return hashlib.sha256(VOICE_TURN_REQUEST_DIGEST_DOMAIN + encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class VoiceTurnEvent:
+    """Evento imutável emitido em streaming durante um turno de voz (STT -> LLM -> TTS)."""
+
+    turn_id: str
+    sequence: int
+    kind: VoiceTurnEventKind
+    text: str | None = None
+    audio_chunk: bytes | None = None
+    audio_chunk_sha256: str | None = None
+    cancel_reason: str | None = None
+    metadata: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "turn_id", _validate_non_empty_str(self.turn_id, "turn_id"))
+        if (
+            isinstance(self.sequence, bool)
+            or not isinstance(self.sequence, int)
+            or self.sequence < 0
+        ):
+            raise LangGraphContractError("FAIL_CLOSED: sequence deve ser inteiro >= 0.")
+        if isinstance(self.kind, str) and not isinstance(self.kind, VoiceTurnEventKind):
+            try:
+                parsed_kind = VoiceTurnEventKind(self.kind.strip().lower())
+            except ValueError as exc:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: tipo de evento de voz inválido: {self.kind!r}"
+                ) from exc
+            object.__setattr__(self, "kind", parsed_kind)
+        elif not isinstance(self.kind, VoiceTurnEventKind):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: tipo de evento de voz inválido: {self.kind!r}"
+            )
+
+        if self.audio_chunk is not None:
+            if not isinstance(self.audio_chunk, (bytes, bytearray)) or len(self.audio_chunk) == 0:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: audio_chunk deve ser bytes não vazios quando informado."
+                )
+            raw_chunk = bytes(self.audio_chunk)
+            computed_digest = hashlib.sha256(raw_chunk).hexdigest()
+            if self.audio_chunk_sha256 is not None:
+                expected_digest = _validate_sha256_hex(
+                    self.audio_chunk_sha256, "audio_chunk_sha256"
+                )
+                if not hmac.compare_digest(computed_digest, expected_digest):
+                    raise LangGraphContractError(
+                        "FAIL_CLOSED: audio_chunk_sha256 divergente do digest real de audio_chunk."
+                    )
+            object.__setattr__(self, "audio_chunk", raw_chunk)
+            object.__setattr__(self, "audio_chunk_sha256", computed_digest)
+        elif self.audio_chunk_sha256 is not None:
+            object.__setattr__(
+                self,
+                "audio_chunk_sha256",
+                _validate_sha256_hex(self.audio_chunk_sha256, "audio_chunk_sha256"),
+            )
+
+        if self.kind == VoiceTurnEventKind.STT_FINAL:
+            if not isinstance(self.text, str) or not self.text.strip():
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: evento STT_FINAL exige transcrição não vazia em 'text'."
+                )
+        elif self.kind == VoiceTurnEventKind.TTS_AUDIO_CHUNK:
+            if self.audio_chunk is None and self.audio_chunk_sha256 is None:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: evento TTS_AUDIO_CHUNK exige audio_chunk ou audio_chunk_sha256."
+                )
+        elif self.kind == VoiceTurnEventKind.BARGE_IN_ABORTED:
+            resolved_reason = (
+                _validate_non_empty_str(self.cancel_reason, "cancel_reason")
+                if self.cancel_reason is not None
+                else "barge_in"
+            )
+            object.__setattr__(self, "cancel_reason", resolved_reason)
+
+        if self.cancel_reason is not None and self.kind != VoiceTurnEventKind.BARGE_IN_ABORTED:
+            object.__setattr__(
+                self, "cancel_reason", _validate_non_empty_str(self.cancel_reason, "cancel_reason")
+            )
+
+        object.__setattr__(self, "metadata", _normalize_metadata(self.metadata))
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica JSON-compatível do evento de voz (sem bytes brutos)."""
+        return {
+            "audio_chunk_sha256": self.audio_chunk_sha256,
+            "audio_chunk_size_bytes": len(self.audio_chunk) if self.audio_chunk is not None else 0,
+            "cancel_reason": self.cancel_reason,
+            "kind": self.kind.value,
+            "metadata": dict(self.metadata),
+            "sequence": self.sequence,
+            "text": self.text,
+            "turn_id": self.turn_id,
+        }
+
+
+@runtime_checkable
+class VoiceTurnAdapter(Protocol):
+    """Protocolo plugável de turno de voz (STT -> LLM -> TTS) com cancelamento por `barge-in`."""
+
+    def stream_turn(
+        self,
+        request: VoiceTurnRequest,
+        *,
+        cancellation_token: CancellationToken | None = None,
+    ) -> Iterator[VoiceTurnEvent]:
+        """Executa o turno de voz em streaming, abortando imediatamente se o token for cancelado."""
+        ...
+
+
 @runtime_checkable
 class ArkheGraphAdapter(Protocol):
     """Protocolo de adaptação que isola o núcleo Arkhe da API externa do LangGraph."""
@@ -786,17 +1109,21 @@ __all__ = [
     "ALLOWED_MIME_TYPES_BY_MODALITY",
     "BROWSER_DOM_CAPABILITY",
     "BROWSER_DOM_TOOL_NAME",
+    "DEFAULT_MAX_AUDIO_BYTES",
+    "DEFAULT_MAX_AUDIO_DURATION_MS",
     "GRAPH_INPUT_DIGEST_DOMAIN",
     "LANGGRAPH_CONTRACT_SCHEMA_VERSION",
     "LANGGRAPH_STATE_DIGEST_DOMAIN",
     "MULTIMODAL_ATTACHMENT_DIGEST_DOMAIN",
     "TOOL_CAPABILITY_POLICY_DIGEST_DOMAIN",
+    "VOICE_TURN_REQUEST_DIGEST_DOMAIN",
     "ArkheGraphAdapter",
     "ArkheGraphInput",
     "ArkheGraphResult",
     "BrowserAction",
     "BrowserActionKind",
     "BrowserObservation",
+    "CancellationToken",
     "CheckpointerKind",
     "DomainAllowlistPolicy",
     "GraphExecutionStatus",
@@ -805,6 +1132,10 @@ __all__ = [
     "MediaModality",
     "MultimodalAttachment",
     "ToolCapabilityPolicy",
+    "VoiceTurnAdapter",
+    "VoiceTurnEvent",
+    "VoiceTurnEventKind",
+    "VoiceTurnRequest",
     "canonical_json_dumps",
     "compute_canonical_state_digest",
     "verify_canonical_state_digest",
