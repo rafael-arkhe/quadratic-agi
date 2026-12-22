@@ -19,6 +19,7 @@ __all__ = [
     "model_registry",
     "pii_guard",
     "receipt_kernel",
+    "rlvr_env",
     "runtime_client",
     "safety",
     "schema",

@@ -810,3 +810,123 @@ def test_copilot_resumes_from_langgraph_checkpoint_with_multimodal_digest(
             thread_id="thread-inexistente-checkpoint",
             resume_from_checkpoint=True,
         )
+
+
+def test_unit_operational_envelope_contract_and_fail_closed_fallbacks(
+    unit_double: tuple[LocalAnvilActionGateNode, str],
+) -> None:
+    """Valida contrato do envelope operacional (`p99 <= 100 ms`), orçamento RPC e fallback `REJECTED_INDETERMINATE`."""
+    import time
+
+    from agi_core.copilot.propose import (
+        DEFAULT_MAX_P99_MS,
+        OperationalEnvelopeConfig,
+        OperationalEnvelopeResult,
+    )
+    from agi_core.copilot.schemas import ProposalOutcome
+
+    node, unit_double_rpc = unit_double
+    signer_addr = private_key_to_address(UNIT_TEST_PK)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=88)
+
+    # Teto canônico de 100 ms não aceita relaxamento nem valores inválidos.
+    assert OperationalEnvelopeConfig().max_p99_ms == DEFAULT_MAX_P99_MS == 100.0
+    with pytest.raises(ValueError, match="relaxamento post-hoc proibido"):
+        OperationalEnvelopeConfig(max_p99_ms=120.0)
+    with pytest.raises(ValueError, match="finito e positivo"):
+        OperationalEnvelopeConfig(max_p99_ms=0.0)
+
+    # Cliente padrão impõe teto de timeout <= 0.1s (elimina timeout solto de 10s).
+    client = ActionGateCopilotClient(
+        rpc_url=unit_double_rpc,
+        gate_address=GATE_ADDRESS,
+        private_key=UNIT_TEST_PK,
+        runtime_client=node,
+    )
+    assert client.timeout_secs <= 0.1
+    healthy = client.propose_and_deliver(backend.generate_proposal("approved"))
+    assert healthy.receipt.approved is True
+    assert healthy.operational_envelope is not None
+    assert healthy.operational_envelope.within_envelope is True
+    assert healthy.operational_envelope.p99_ms <= 100.0
+    assert client.operational_envelope_p99_ms <= 100.0
+
+    # RPC lento excedendo o orçamento falha fechado com REJECTED_INDETERMINATE.
+    class _SlowNode:
+        def submit_copilot_rpc(
+            self,
+            method: str,
+            params: list[object],
+            *,
+            actor: str | None = None,
+            path: str = "",
+            timeout_secs: float | None = None,
+        ) -> object:
+            time.sleep(0.035)
+            return node.submit_copilot_rpc(
+                method,
+                params,
+                actor=actor,
+                path=path,
+                timeout_secs=timeout_secs,
+            )
+
+    slow_client = ActionGateCopilotClient(
+        rpc_url=unit_double_rpc,
+        gate_address=GATE_ADDRESS,
+        private_key=UNIT_TEST_PK,
+        operational_envelope=OperationalEnvelopeConfig(max_p99_ms=20.0),
+        runtime_client=_SlowNode(),
+    )
+    slow_outcome = slow_client.propose_and_deliver(backend.generate_proposal("approved"))
+    assert slow_outcome.receipt.approved is False
+    assert slow_outcome.receipt.decision_code == REASON_REJECTED_INDETERMINATE
+    assert slow_outcome.forwarded_to_attendant is False
+    assert slow_outcome.human_decision is None
+    assert slow_outcome.operational_envelope is not None
+    assert slow_outcome.operational_envelope.within_envelope is False
+    assert slow_outcome.operational_envelope.fallback_triggered is True
+    assert slow_outcome.operational_envelope.failure_reason == "latency_budget_exceeded"
+
+    # Verificador indisponível falha fechado com REJECTED_INDETERMINATE.
+    def failing_verifier(_receipt: OnChainReceipt) -> bool:
+        raise RuntimeError("verificador indisponível")
+
+    verifier_client = ActionGateCopilotClient(
+        rpc_url=unit_double_rpc,
+        gate_address=GATE_ADDRESS,
+        private_key=UNIT_TEST_PK,
+        runtime_client=node,
+        verifier=failing_verifier,
+    )
+    v_outcome = verifier_client.propose_and_deliver(backend.generate_proposal("approved"))
+    assert v_outcome.receipt.approved is False
+    assert v_outcome.receipt.decision_code == REASON_REJECTED_INDETERMINATE
+    assert v_outcome.forwarded_to_attendant is False
+    assert v_outcome.human_decision is None
+    assert v_outcome.operational_envelope is not None
+    assert v_outcome.operational_envelope.within_envelope is False
+    assert v_outcome.operational_envelope.failure_reason == "verifier_unavailable"
+
+    # Invariante fail-closed em ProposalOutcome: violação de envelope nunca pode coexistir com aprovação.
+    violated_envelope = OperationalEnvelopeResult(
+        within_envelope=False,
+        elapsed_ms=130.0,
+        max_p99_ms=100.0,
+        p99_ms=130.0,
+        sample_count=1,
+        decision_code=REASON_REJECTED_INDETERMINATE,
+        decision_label="REJECTED_INDETERMINATE",
+        failure_reason="latency_budget_exceeded",
+        stage="evaluate_proposal",
+        fallback_triggered=True,
+    )
+    with pytest.raises(ValueError, match="violação do envelope operacional"):
+        ProposalOutcome(
+            proposal=healthy.proposal,
+            receipt=healthy.receipt,
+            forwarded_to_attendant=True,
+            human_decision=None,
+            latency_ms=130.0,
+            operational_envelope=violated_envelope,
+        )

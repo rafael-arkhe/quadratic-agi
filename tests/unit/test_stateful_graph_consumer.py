@@ -18,6 +18,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import agi_core.stateful_graph as stateful_graph_module
 import pytest
 from agi_core.graph_contract import (
     CheckpointRecord,
@@ -25,6 +26,12 @@ from agi_core.graph_contract import (
     GraphContractError,
     GraphNode,
     MultimodalInput,
+)
+from agi_core.langgraph_contract import (
+    CancellationToken,
+    VoiceTurnEvent,
+    VoiceTurnEventKind,
+    VoiceTurnRequest,
 )
 from agi_core.stateful_graph import (
     FunctionGraphNode,
@@ -301,3 +308,123 @@ def test_stateful_graph_preserves_tcb_isolation_without_importing_copilot() -> N
         check=False,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_multimodal_harness_requires_voice_turn_adapter_in_runtime_and_handles_barge_in(
+    tmp_path: Path,
+) -> None:
+    """Caminho de runtime exige `VoiceTurnAdapter` (sem `_default_offline_asr_evaluator`) e respeita `barge-in`."""
+    assert not hasattr(stateful_graph_module, "_default_offline_asr_evaluator")
+
+    wav_bytes = build_minimal_wav_bytes()
+    runtime_audio = MultimodalInput.from_bytes(
+        wav_bytes,
+        mime_type="audio/wav",
+        payload_ref="s3://arkhe-runtime/calls/call-01.wav",
+        metadata={"audio_duration_ms": 1800},
+    )
+
+    # 1. Sem VoiceTurnAdapter, caminho de runtime (não-fixture://) falha fechado.
+    harness_no_adapter = MultimodalEvalHarness(
+        checkpoint_store=JsonlWalCheckpointStore(tmp_path / "no_adapter.wal.jsonl")
+    )
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED: avaliação de áudio em runtime"):
+        harness_no_adapter.evaluate(
+            [runtime_audio],
+            run_id="run-runtime-no-adapter",
+            payload_bytes_by_ref={runtime_audio.payload_ref: wav_bytes},
+        )
+
+    # 2. Com VoiceTurnAdapter plugável, executa STT -> LLM -> TTS e sela transcrição real no recibo.
+    tts_emitted = 0
+
+    class StubVoiceTurnAdapter:
+        def stream_turn(
+            self,
+            request: VoiceTurnRequest,
+            *,
+            cancellation_token: CancellationToken | None = None,
+        ):
+            nonlocal tts_emitted
+            token = cancellation_token or CancellationToken()
+            if token.is_cancelled:
+                yield VoiceTurnEvent(
+                    turn_id=request.turn_id,
+                    sequence=0,
+                    kind=VoiceTurnEventKind.BARGE_IN_ABORTED,
+                    cancel_reason=token.reason or "barge_in",
+                )
+                return
+            yield VoiceTurnEvent(
+                turn_id=request.turn_id,
+                sequence=0,
+                kind=VoiceTurnEventKind.STT_FINAL,
+                text="confirmar protocolo de atendimento",
+            )
+            yield VoiceTurnEvent(
+                turn_id=request.turn_id,
+                sequence=1,
+                kind=VoiceTurnEventKind.LLM_TOKEN,
+                text="Protocolo confirmado.",
+            )
+            tts_emitted += 1
+            yield VoiceTurnEvent(
+                turn_id=request.turn_id,
+                sequence=2,
+                kind=VoiceTurnEventKind.TTS_AUDIO_CHUNK,
+                audio_chunk=b"TTS-PCM-01",
+            )
+            yield VoiceTurnEvent(
+                turn_id=request.turn_id,
+                sequence=3,
+                kind=VoiceTurnEventKind.TURN_COMPLETED,
+                text="Protocolo confirmado.",
+            )
+
+    harness = MultimodalEvalHarness(
+        checkpoint_store=JsonlWalCheckpointStore(tmp_path / "voice_adapter.wal.jsonl"),
+        voice_turn_adapter=StubVoiceTurnAdapter(),
+        max_audio_bytes=4096,
+        max_audio_duration_ms=5000,
+    )
+    receipt = harness.evaluate(
+        [runtime_audio],
+        run_id="run-runtime-voice-ok",
+        payload_bytes_by_ref={runtime_audio.payload_ref: wav_bytes},
+    )
+    assert receipt.status == "COMPLETED"
+    eval_entry = receipt.state["evaluations"][0]
+    assert eval_entry["transcript"] == "confirmar protocolo de atendimento"
+    assert eval_entry["llm_response"] == "Protocolo confirmado."
+    assert eval_entry["aborted"] is False
+    assert len(eval_entry["tts_chunk_digests"]) == 1
+    assert tts_emitted == 1
+
+    # 3. Cancelamento por `barge-in` aborta o turno de voz sem emitir TTS.
+    barge_in = CancellationToken()
+    barge_in.cancel("caller_interrupted")
+    aborted_receipt = harness.evaluate(
+        [runtime_audio],
+        run_id="run-runtime-voice-barge-in",
+        payload_bytes_by_ref={runtime_audio.payload_ref: wav_bytes},
+        cancellation_token=barge_in,
+    )
+    aborted_entry = aborted_receipt.state["evaluations"][0]
+    assert aborted_entry["aborted"] is True
+    assert aborted_entry["cancel_reason"] == "caller_interrupted"
+    assert aborted_entry["status"] == "ABORTED"
+    assert tts_emitted == 1
+
+    # 4. Excesso de duração do áudio falha fechado.
+    over_duration_audio = MultimodalInput.from_bytes(
+        wav_bytes,
+        mime_type="audio/wav",
+        payload_ref="s3://arkhe-runtime/calls/call-too-long.wav",
+        metadata={"audio_duration_ms": 9000},
+    )
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED: duração do áudio excede"):
+        harness.evaluate(
+            [over_duration_audio],
+            run_id="run-runtime-voice-overduration",
+            payload_bytes_by_ref={over_duration_audio.payload_ref: wav_bytes},
+        )

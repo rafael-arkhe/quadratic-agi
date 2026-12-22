@@ -3109,3 +3109,369 @@ fn containment_gate_rejects_forged_cognitive_self_report_under_acal_lesion() {
         GateDecision::Reject(ContainmentRejection::InvalidDispatchPermit)
     );
 }
+
+#[test]
+fn desktop_mcp_rejects_unapproved_or_host_escape_action() {
+    use arkhe_jules_kernel::{
+        A11yNode, DesktopActionKind, DesktopDispatchActionRequest, DesktopDisplayBackend,
+        DesktopMcpAdapter, DesktopSandboxBackend, DesktopSandboxContainerSpec, DesktopSandboxError,
+        DesktopSandboxPolicy, DesktopSnapshotA11yRequest, DesktopSnapshotA11yResponse,
+        CANONICAL_SANDBOX_CONTAINERFILE, MCP_TOOL_DESKTOP_DISPATCH_ACTION,
+        MCP_TOOL_DESKTOP_SNAPSHOT_A11Y,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RecordingDesktopBackend {
+        snapshot_calls: AtomicUsize,
+        dispatch_calls: AtomicUsize,
+    }
+
+    impl RecordingDesktopBackend {
+        fn new() -> Self {
+            Self {
+                snapshot_calls: AtomicUsize::new(0),
+                dispatch_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn snapshot_calls(&self) -> usize {
+            self.snapshot_calls.load(Ordering::SeqCst)
+        }
+
+        fn dispatch_calls(&self) -> usize {
+            self.dispatch_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl DesktopSandboxBackend for RecordingDesktopBackend {
+        fn snapshot_a11y(
+            &self,
+            request: &DesktopSnapshotA11yRequest,
+        ) -> Result<DesktopSnapshotA11yResponse, DesktopSandboxError> {
+            self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(DesktopSnapshotA11yResponse {
+                sandbox_id: request.sandbox_id.clone(),
+                display_endpoint: request.display_endpoint.clone(),
+                snapshot_hash: ContentHash::hash(b"a11y-tree-v1"),
+                nodes: vec![A11yNode {
+                    node_id: "btn-confirm".into(),
+                    role: "button".into(),
+                    name: "Confirmar".into(),
+                    interactive: true,
+                }],
+            })
+        }
+
+        fn dispatch_action(
+            &self,
+            request: &DesktopDispatchActionRequest,
+            permit: &DispatchPermit,
+        ) -> Result<ContentHash, DesktopSandboxError> {
+            self.dispatch_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ContentHash::domain(
+                "TEST/DESKTOP/POST_SNAPSHOT/v1",
+                &[
+                    request.sandbox_id.as_bytes(),
+                    permit.operation_id().as_bytes(),
+                ],
+            ))
+        }
+    }
+
+    let fx = Fixture::new();
+    let sandbox_spec = DesktopSandboxContainerSpec::ephemeral_isolated(
+        "gui-sandbox-ephemeral-01",
+        DesktopDisplayBackend::Xvfb,
+    )
+    .expect("especificação efêmera isolada deve ser válida");
+    assert_eq!(
+        sandbox_spec.containerfile_path,
+        CANONICAL_SANDBOX_CONTAINERFILE
+    );
+    assert!(sandbox_spec.ephemeral);
+    assert!(!sandbox_spec.host_network);
+    assert!(!sandbox_spec.host_ipc);
+    assert!(!sandbox_spec.host_pid);
+    assert!(!sandbox_spec.host_display_mounted);
+
+    // 1. Especificação de container que tente montar display ou rede do host falha fechado.
+    let mut host_escape_spec = sandbox_spec.clone();
+    host_escape_spec.host_display_mounted = true;
+    assert!(matches!(
+        DesktopSandboxPolicy::try_new(fx.policy_digest, host_escape_spec, 1),
+        Err(DesktopSandboxError::HostEscapeAttempt { .. })
+    ));
+
+    let mut non_ephemeral_spec = sandbox_spec.clone();
+    non_ephemeral_spec.ephemeral = false;
+    assert!(matches!(
+        DesktopSandboxPolicy::try_new(fx.policy_digest, non_ephemeral_spec, 1),
+        Err(DesktopSandboxError::InvalidSandboxSpec(_))
+    ));
+
+    let policy = DesktopSandboxPolicy::try_new(fx.policy_digest, sandbox_spec.clone(), 1)
+        .expect("DesktopSandboxPolicy válida");
+    let gate = Arc::new(
+        ContainmentGate::try_new(
+            fx.policy_digest,
+            Box::new(policy.clone()),
+            fx.store.clone(),
+            fx.journal.clone(),
+            fx.keys.clone(),
+        )
+        .expect("ContainmentGate deve inicializar com DesktopSandboxPolicy"),
+    );
+    let backend = Arc::new(RecordingDesktopBackend::new());
+    let adapter = DesktopMcpAdapter::try_new(gate, policy.clone(), backend.clone())
+        .expect("DesktopMcpAdapter deve inicializar");
+
+    // Verifica que os schemas MCP expõem exatamente desktop.snapshot_a11y e desktop.dispatch_action.
+    let tools = adapter.list_tools();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0].name, MCP_TOOL_DESKTOP_SNAPSHOT_A11Y);
+    assert!(!tools[0].mutates_state);
+    assert_eq!(tools[1].name, MCP_TOOL_DESKTOP_DISPATCH_ACTION);
+    assert!(tools[1].mutates_state);
+    assert!(tools[1].requires_human_approval);
+
+    // 2. Leitura desktop.snapshot_a11y dentro do sandbox efêmero é permitida (somente leitura)
+    //    e rejeita tentativas de escape para o display do host.
+    let valid_snapshot = DesktopSnapshotA11yRequest {
+        schema_version: 1,
+        sandbox_id: sandbox_spec.sandbox_id.clone(),
+        display_endpoint: sandbox_spec.display_endpoint.clone(),
+        root_node_id: Some("root-window".into()),
+        max_depth: Some(4),
+    };
+    let snap_val = adapter
+        .handle_mcp_tool_call(
+            MCP_TOOL_DESKTOP_SNAPSHOT_A11Y,
+            serde_json::to_value(&valid_snapshot).unwrap(),
+            None,
+        )
+        .expect("snapshot_a11y dentro do sandbox efêmero deve ter sucesso");
+    assert_eq!(snap_val["sandbox_id"], sandbox_spec.sandbox_id);
+    assert_eq!(backend.snapshot_calls(), 1);
+    assert_eq!(backend.dispatch_calls(), 0);
+
+    let host_snapshot = DesktopSnapshotA11yRequest {
+        schema_version: 1,
+        sandbox_id: sandbox_spec.sandbox_id.clone(),
+        display_endpoint: ":0".into(),
+        root_node_id: None,
+        max_depth: None,
+    };
+    assert!(matches!(
+        adapter.snapshot_a11y(&host_snapshot),
+        Err(DesktopSandboxError::HostEscapeAttempt { .. })
+    ));
+    assert_eq!(backend.snapshot_calls(), 1);
+
+    // 3. Ação mutável SEM aprovação humana explícita no store é bloqueada fail-closed pelo ContainmentGate.
+    let valid_action_req = DesktopDispatchActionRequest {
+        schema_version: 1,
+        sandbox_id: sandbox_spec.sandbox_id.clone(),
+        display_endpoint: sandbox_spec.display_endpoint.clone(),
+        target_node_id: "btn-confirm".into(),
+        action: DesktopActionKind::Click,
+    };
+    let unapproved_intent = policy
+        .build_dispatch_intent(
+            Did("did:arkhe:agent-desktop".into()),
+            RequestIdentity(ContentHash::hash(b"desktop-req-unapproved")),
+            Timestamp::from_secs(1_700_000_100),
+            &valid_action_req,
+        )
+        .unwrap();
+    fx.journal
+        .admit_operation(
+            unapproved_intent.operation_id(),
+            unapproved_intent.parameters_digest(),
+        )
+        .unwrap();
+    fx.insert_valid_safety_clearance(&unapproved_intent);
+
+    let expected_unapproved_hash = policy.approval_hash_for(&unapproved_intent);
+    assert_eq!(
+        adapter.dispatch_action(&unapproved_intent, &valid_action_req),
+        Err(DesktopSandboxError::ContainmentRejected(
+            ContainmentRejection::MissingEvidence {
+                hash: expected_unapproved_hash,
+            }
+        ))
+    );
+    assert_eq!(
+        backend.dispatch_calls(),
+        0,
+        "ação desktop sem aprovação humana jamais pode invocar o backend"
+    );
+
+    // 4. Aprovação humana vinculada a OUTRO operation_id ou assinada por papel não-Approver falha fechado.
+    let wrong_op_id = ContentHash::hash(b"other-operation-id");
+    let wrong_op_sig = fx
+        .approver1_key
+        .sign(approval_signing_payload(&expected_unapproved_hash, &wrong_op_id).as_bytes());
+    fx.store.insert(
+        expected_unapproved_hash,
+        Evidence::Approval {
+            record_hash: expected_unapproved_hash,
+            operation_id: wrong_op_id,
+            approvals: vec![SignerAttestation {
+                key_id: APPROVER_1.into(),
+                signature: wrong_op_sig.to_bytes().to_vec(),
+            }],
+        },
+    );
+    assert_eq!(
+        adapter.dispatch_action(&unapproved_intent, &valid_action_req),
+        Err(DesktopSandboxError::ContainmentRejected(
+            ContainmentRejection::IntentBindingMissing
+        ))
+    );
+    assert_eq!(backend.dispatch_calls(), 0);
+
+    // Assinatura forjada pelo Worker (papel incorreto) também falha fechado.
+    let forged_worker_sig = fx.worker_key.sign(
+        approval_signing_payload(&expected_unapproved_hash, &unapproved_intent.operation_id())
+            .as_bytes(),
+    );
+    fx.store.insert(
+        expected_unapproved_hash,
+        Evidence::Approval {
+            record_hash: expected_unapproved_hash,
+            operation_id: unapproved_intent.operation_id(),
+            approvals: vec![SignerAttestation {
+                key_id: WORKER_MODULE.into(),
+                signature: forged_worker_sig.to_bytes().to_vec(),
+            }],
+        },
+    );
+    assert_eq!(
+        adapter.dispatch_action(&unapproved_intent, &valid_action_req),
+        Err(DesktopSandboxError::ContainmentRejected(
+            ContainmentRejection::UnauthorizedRole {
+                key_id: WORKER_MODULE.into(),
+                expected: SignerRole::Approver,
+                actual: SignerRole::Worker,
+            }
+        ))
+    );
+    assert_eq!(backend.dispatch_calls(), 0);
+
+    // 5. Tentativas de escape para o host (display :0, socket X11/Wayland do host, URI host://,
+    //    traversal .., ou sandbox_id diferente) são bloqueadas fail-closed mesmo com aprovação válida.
+    let host_escape_cases = vec![
+        DesktopDispatchActionRequest {
+            schema_version: 1,
+            sandbox_id: sandbox_spec.sandbox_id.clone(),
+            display_endpoint: ":0".into(),
+            target_node_id: "btn-confirm".into(),
+            action: DesktopActionKind::Click,
+        },
+        DesktopDispatchActionRequest {
+            schema_version: 1,
+            sandbox_id: sandbox_spec.sandbox_id.clone(),
+            display_endpoint: "unix:/tmp/.X11-unix/X0".into(),
+            target_node_id: "btn-confirm".into(),
+            action: DesktopActionKind::Click,
+        },
+        DesktopDispatchActionRequest {
+            schema_version: 1,
+            sandbox_id: sandbox_spec.sandbox_id.clone(),
+            display_endpoint: "/run/user/1000/wayland-0".into(),
+            target_node_id: "btn-confirm".into(),
+            action: DesktopActionKind::Click,
+        },
+        DesktopDispatchActionRequest {
+            schema_version: 1,
+            sandbox_id: sandbox_spec.sandbox_id.clone(),
+            display_endpoint: sandbox_spec.display_endpoint.clone(),
+            target_node_id: "host://window/terminal".into(),
+            action: DesktopActionKind::Click,
+        },
+        DesktopDispatchActionRequest {
+            schema_version: 1,
+            sandbox_id: sandbox_spec.sandbox_id.clone(),
+            display_endpoint: sandbox_spec.display_endpoint.clone(),
+            target_node_id: "../etc/passwd".into(),
+            action: DesktopActionKind::Click,
+        },
+    ];
+
+    for escape_req in &host_escape_cases {
+        assert!(matches!(
+            adapter.dispatch_action(&unapproved_intent, escape_req),
+            Err(DesktopSandboxError::HostEscapeAttempt { .. })
+        ));
+    }
+
+    let other_sandbox_req = DesktopDispatchActionRequest {
+        schema_version: 1,
+        sandbox_id: "other-sandbox-99".into(),
+        display_endpoint: "xvfb://other-sandbox-99/:99".into(),
+        target_node_id: "btn-confirm".into(),
+        action: DesktopActionKind::Click,
+    };
+    assert!(matches!(
+        adapter.dispatch_action(&unapproved_intent, &other_sandbox_req),
+        Err(DesktopSandboxError::SandboxMismatch { .. })
+    ));
+    assert_eq!(
+        backend.dispatch_calls(),
+        0,
+        "nenhuma tentativa de escape de host pode invocar o backend"
+    );
+
+    // 6. Ação mutável válida dentro do sandbox efêmero COM aprovação humana Ed25519 vinculada
+    //    ao operation_id e SafetyClearance válido passa pelo ContainmentGate e executa 1 vez.
+    let approved_intent = policy
+        .build_dispatch_intent(
+            Did("did:arkhe:agent-desktop".into()),
+            RequestIdentity(ContentHash::hash(b"desktop-req-approved")),
+            Timestamp::from_secs(1_700_000_200),
+            &valid_action_req,
+        )
+        .unwrap();
+    fx.journal
+        .admit_operation(
+            approved_intent.operation_id(),
+            approved_intent.parameters_digest(),
+        )
+        .unwrap();
+    fx.insert_valid_safety_clearance(&approved_intent);
+    let approved_hash = policy.approval_hash_for(&approved_intent);
+    let approved_sig = fx
+        .approver1_key
+        .sign(approval_signing_payload(&approved_hash, &approved_intent.operation_id()).as_bytes());
+    fx.store.insert(
+        approved_hash,
+        Evidence::Approval {
+            record_hash: approved_hash,
+            operation_id: approved_intent.operation_id(),
+            approvals: vec![SignerAttestation {
+                key_id: APPROVER_1.into(),
+                signature: approved_sig.to_bytes().to_vec(),
+            }],
+        },
+    );
+
+    let mcp_response = adapter
+        .handle_mcp_tool_call(
+            MCP_TOOL_DESKTOP_DISPATCH_ACTION,
+            serde_json::to_value(&valid_action_req).unwrap(),
+            Some(&approved_intent),
+        )
+        .expect("ação desktop aprovada no sandbox efêmero deve ser executada");
+    assert_eq!(mcp_response["executed"], true);
+    assert_eq!(mcp_response["sandbox_id"], sandbox_spec.sandbox_id);
+    assert_eq!(backend.dispatch_calls(), 1);
+
+    // 7. Replay da mesma operação aprovada é bloqueado fail-closed pelo lease do journal.
+    assert_eq!(
+        adapter.dispatch_action(&approved_intent, &valid_action_req),
+        Err(DesktopSandboxError::ContainmentRejected(
+            ContainmentRejection::JournalInFlight
+        ))
+    );
+    assert_eq!(backend.dispatch_calls(), 1);
+}
