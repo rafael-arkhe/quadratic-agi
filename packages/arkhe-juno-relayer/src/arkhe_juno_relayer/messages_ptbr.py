@@ -139,9 +139,6 @@ OPERATOR_MESSAGES_PTBR: Mapping[str, str] = MappingProxyType(
         ),
         # Subcomando `heartbeat`
         "cli.heartbeat.missing_args": "Argumentos obrigatórios ausentes para heartbeat: {flags}.",
-        "cli.heartbeat.missing_sink": (
-            "Sink EVM de submissão para SafetyPlane.recordHeartbeat não configurado."
-        ),
         "cli.heartbeat.missing_evm_rpc": (
             "URL RPC EVM obrigatória ausente para heartbeat: informe --evm-rpc-url ou "
             "configure a variável de ambiente ARKHE_EVM_RPC_URL."
