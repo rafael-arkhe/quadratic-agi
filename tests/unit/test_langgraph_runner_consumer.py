@@ -1374,6 +1374,127 @@ def test_code_interpreter_landlock_rejects_egress_and_fs_write() -> None:
     assert "MemoryError" in mem_receipt.stderr
 
 
+def test_code_interpreter_rejects_unimplemented_firecracker_and_blocks_target_environment_downgrade() -> (
+    None
+):
+    """Teste consumidor obrigatório: bloqueia `firecracker-microvm` sem driver e downgrade via `arguments`."""
+    firecracker_only_interpreter = LandlockCodeInterpreter(
+        capability_probe=lambda: KernelSandboxCapabilities(
+            landlock_abi_version=None,
+            landlock_supported=False,
+            firecracker_available=True,
+            linux_namespaces_supported=True,
+        )
+    )
+
+    # 1. `firecracker-microvm` sem driver real falha fechado em produção e em CI;
+    #    `auto` em produção sem Landlock ABI >= 4 também falha fechado mesmo com `firecracker_available=True`.
+    for target_env, backend in (
+        ("production", "firecracker-microvm"),
+        ("ci", "firecracker-microvm"),
+        ("production", "auto"),
+    ):
+        with pytest.raises(SandboxUnavailableError, match="FAIL_CLOSED"):
+            firecracker_only_interpreter.execute(
+                SandboxExecSpec(
+                    code="print(40 + 2)",
+                    language="python",
+                    target_environment=target_env,
+                    isolation_backend=backend,
+                )
+            )
+
+    policy = ToolCapabilityPolicy(
+        allowed_capabilities=frozenset({CODE_INTERPRETER_PYTHON_CAPABILITY}),
+        tool_capabilities=(("code_interpreter", (CODE_INTERPRETER_PYTHON_CAPABILITY,)),),
+    )
+
+    def _invoke_with_executor(
+        thread_id: str,
+        arguments: dict[str, object],
+        tool_executor,
+    ):
+        def _handler(_state: dict[str, object]) -> dict[str, object]:
+            return {
+                "action": "run_code",
+                "tool_calls": [
+                    {
+                        "tool": "code_interpreter",
+                        "capabilities": [CODE_INTERPRETER_PYTHON_CAPABILITY],
+                        "arguments": arguments,
+                    }
+                ],
+            }
+
+        runner = LangGraphRunner(
+            checkpointer_kind=CheckpointerKind.MEMORY,
+            step_handler=_handler,
+            tool_capability_policy=policy,
+            tool_executor=tool_executor,
+        )
+        return runner.invoke(
+            ArkheGraphInput(
+                thread_id=thread_id,
+                step_input="executar-codigo-producao",
+                context_hash=SAMPLE_CONTEXT_HASH,
+            )
+        )
+
+    prod_tool_executor = build_code_interpreter_tool_executor(
+        firecracker_only_interpreter,
+        default_target_environment="production",
+    )
+
+    # 2. Tentativa de rebaixar `target_environment` ou injetar `isolation_backend`,
+    #    `read_only_fs=False` ou `allow_network=True` via `arguments` falha fechado (`LangGraphContractError`).
+    for idx, hostile_args in enumerate(
+        (
+            {"code": "print(40 + 2)", "target_environment": "ci"},
+            {"code": "print(40 + 2)", "isolation_backend": "firecracker-microvm"},
+            {"code": "print(40 + 2)", "read_only_fs": False},
+            {"code": "print(40 + 2)", "allow_network": True},
+        )
+    ):
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED") as exc_info:
+            _invoke_with_executor(
+                f"thread-prod-hostile-args-{idx}",
+                hostile_args,
+                prod_tool_executor,
+            )
+        assert not isinstance(exc_info.value, SandboxUnavailableError)
+
+    # 3. Chamada legítima em produção sem Landlock falha fechado com `SandboxUnavailableError`
+    #    mesmo quando `firecracker_available=True`.
+    with pytest.raises(SandboxUnavailableError, match="FAIL_CLOSED"):
+        _invoke_with_executor(
+            "thread-prod-auto-no-landlock",
+            {"code": "print(40 + 2)", "language": "python"},
+            prod_tool_executor,
+        )
+
+    # 4. Configuração explícita do host para `default_isolation_backend="firecracker-microvm"`
+    #    falha fechado com `SandboxUnavailableError` mesmo se Landlock e Firecracker existirem no host.
+    full_caps_interpreter = LandlockCodeInterpreter(
+        capability_probe=lambda: KernelSandboxCapabilities(
+            landlock_abi_version=4,
+            landlock_supported=True,
+            firecracker_available=True,
+            linux_namespaces_supported=True,
+        )
+    )
+    firecracker_tool_executor = build_code_interpreter_tool_executor(
+        full_caps_interpreter,
+        default_target_environment="production",
+        default_isolation_backend="firecracker-microvm",
+    )
+    with pytest.raises(SandboxUnavailableError, match="FAIL_CLOSED"):
+        _invoke_with_executor(
+            "thread-prod-explicit-firecracker",
+            {"code": "print(40 + 2)", "language": "python"},
+            firecracker_tool_executor,
+        )
+
+
 def test_voice_turn_adapter_streams_and_aborts_on_barge_in() -> None:
     """Teste consumidor obrigatório: streaming STT->LLM->TTS, transcrição real, limites e `barge-in`."""
     audio_payload = b"RIFF\x24\x00\x00\x00WAVEfmt arkhe-voice-turn-real-audio"
