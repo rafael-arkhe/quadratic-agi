@@ -697,6 +697,7 @@ class HttpRuntimeClient:
             "Authorization": f"Bearer {token}",
             "Accept": "application/json",
         }
+        headers.update(_build_w3c_trace_headers(traceparent=traceparent, tracestate=tracestate))
         if payload is not None:
             data = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -800,6 +801,7 @@ class HttpRuntimeClient:
             "Authorization": f"Bearer {token}",
             "Accept": "application/json",
         }
+        headers.update(_build_w3c_trace_headers(traceparent=traceparent, tracestate=tracestate))
         if payload is not None:
             data = json.dumps(dict(payload), separators=(",", ":"), sort_keys=True).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -886,6 +888,8 @@ class HttpRuntimeClient:
             path="/v1/cognition/handoff",
             actor=actor,
             payload=normalized_req.to_wire_dict(),
+            traceparent=traceparent,
+            tracestate=tracestate,
         )
         raw_status = body.get("status")
         status = raw_status.strip() if isinstance(raw_status, str) else ""
@@ -950,6 +954,8 @@ class HttpRuntimeClient:
             method="GET",
             path=f"/v1/evidence/{normalized_digest}",
             actor=actor,
+            traceparent=traceparent,
+            tracestate=tracestate,
         )
         record_hash = str(body.get("record_hash", "")).strip()
         kind = str(body.get("kind", "")).strip()
@@ -993,6 +999,8 @@ class HttpRuntimeClient:
             path=path,
             actor=actor,
             timeout_secs=timeout_secs,
+            traceparent=traceparent,
+            tracestate=tracestate,
         )
         items = data.get("receipts", data) if isinstance(data, dict) else data
         if not isinstance(items, list):
@@ -1032,6 +1040,8 @@ class HttpRuntimeClient:
                 "params": params,
             },
             timeout_secs=timeout_secs,
+            traceparent=traceparent,
+            tracestate=tracestate,
         )
         if "error" in body and body["error"] is not None:
             raise RuntimeClientError(
@@ -1126,6 +1136,7 @@ class VisionGatewayClient:
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self._bearer_token:
             headers["Authorization"] = f"Bearer {self._bearer_token}"
+        headers.update(_build_w3c_trace_headers(traceparent=traceparent, tracestate=tracestate))
 
         effective_timeout = (
             _validate_timeout_secs(timeout_secs) if timeout_secs is not None else self._timeout_secs

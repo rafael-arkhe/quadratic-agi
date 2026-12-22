@@ -213,7 +213,31 @@ impl HttpKmsSigner {
         } else {
             req
         };
-        Self::apply_trace_context(req, &HashMap::new())
+        let trace_context = crate::telemetry::capture_context();
+        Self::apply_trace_context(req, &trace_context)
+    }
+
+    #[cfg(test)]
+    fn new_for_loopback_test(
+        endpoint: impl Into<String>,
+        key_version: impl Into<String>,
+        bearer_token: Option<String>,
+    ) -> Self {
+        let endpoint = endpoint.into();
+        assert!(
+            endpoint.starts_with("http://127.0.0.1:"),
+            "construtor de teste aceita apenas loopback 127.0.0.1"
+        );
+        let http = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("client HTTP de teste deve inicializar");
+        Self {
+            http,
+            endpoint: endpoint.trim_end_matches('/').to_string(),
+            key_version: key_version.into(),
+            bearer_token,
+        }
     }
 
     fn verify_sign_response(
@@ -367,5 +391,241 @@ mod tests {
             .unwrap();
         assert_eq!(ok.key_version, "v1");
         assert_eq!(ok.signature.len(), 64);
+    }
+
+    #[test]
+    fn apply_trace_context_sanitizes_malformed_w3c_headers() {
+        let client = Client::new();
+        let valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+        let mut valid_ctx = HashMap::new();
+        valid_ctx.insert("traceparent".to_string(), valid_tp.to_string());
+        valid_ctx.insert("tracestate".to_string(), "arkhe=kms-v1".to_string());
+        let valid_req = HttpKmsSigner::apply_trace_context(
+            client.get("https://kms.internal/v1/public-key"),
+            &valid_ctx,
+        )
+        .build()
+        .unwrap();
+        assert_eq!(
+            valid_req
+                .headers()
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok()),
+            Some(valid_tp)
+        );
+        assert_eq!(
+            valid_req
+                .headers()
+                .get("tracestate")
+                .and_then(|v| v.to_str().ok()),
+            Some("arkhe=kms-v1")
+        );
+
+        for malformed in [
+            "not-a-valid-traceparent",
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+            "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\nX-Injected: 1",
+        ] {
+            let mut bad_ctx = HashMap::new();
+            bad_ctx.insert("traceparent".to_string(), malformed.to_string());
+            bad_ctx.insert(
+                "tracestate".to_string(),
+                "arkhe=should-not-leak".to_string(),
+            );
+            let req = HttpKmsSigner::apply_trace_context(
+                client.get("https://kms.internal/v1/public-key"),
+                &bad_ctx,
+            )
+            .build()
+            .unwrap();
+            assert!(
+                req.headers().get("traceparent").is_none(),
+                "traceparent malformado não pode ser enviado: {malformed:?}"
+            );
+            assert!(
+                req.headers().get("tracestate").is_none(),
+                "tracestate não pode ser enviado sem traceparent válido"
+            );
+        }
+
+        // tracestate malformado (CRLF ou >512 bytes) deve ser descartado mantendo traceparent válido
+        for bad_ts in ["arkhe=ok\r\nX-Evil: 1".to_string(), "a".repeat(513)] {
+            let mut ctx = HashMap::new();
+            ctx.insert("traceparent".to_string(), valid_tp.to_string());
+            ctx.insert("tracestate".to_string(), bad_ts);
+            let req = HttpKmsSigner::apply_trace_context(
+                client.get("https://kms.internal/v1/public-key"),
+                &ctx,
+            )
+            .build()
+            .unwrap();
+            assert_eq!(
+                req.headers()
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok()),
+                Some(valid_tp)
+            );
+            assert!(req.headers().get("tracestate").is_none());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn propagates_w3c_traceparent_on_verifying_key_and_sign_digest() {
+        use ed25519_dalek::SigningKey;
+        use opentelemetry::global;
+        use opentelemetry::trace::TracerProvider as _;
+        use opentelemetry_sdk::propagation::TraceContextPropagator;
+        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tracing::Instrument;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        global::set_text_map_propagator(TraceContextPropagator::new());
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter)
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("kms-w3c-test")));
+        let _sub_guard = tracing::subscriber::set_default(subscriber);
+
+        let verifying_key_hex = hex::encode(
+            SigningKey::from_bytes(&[7u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let verifying_key_hex_srv = verifying_key_hex.clone();
+        let signature_hex = hex::encode([0x5Au8; 64]);
+
+        #[derive(Debug, Clone)]
+        struct CapturedKmsReq {
+            request_line: String,
+            traceparent: Option<String>,
+            tracestate: Option<String>,
+            authorization: Option<String>,
+        }
+
+        let captured: Arc<Mutex<Vec<CapturedKmsReq>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::with_capacity(4096);
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let raw = String::from_utf8_lossy(&buf);
+                let mut lines = raw.split("\r\n");
+                let request_line = lines.next().unwrap_or_default().to_string();
+                let mut traceparent = None;
+                let mut tracestate = None;
+                let mut authorization = None;
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        let key = k.trim().to_ascii_lowercase();
+                        let val = v.trim().to_string();
+                        match key.as_str() {
+                            "traceparent" => traceparent = Some(val),
+                            "tracestate" => tracestate = Some(val),
+                            "authorization" => authorization = Some(val),
+                            _ => {}
+                        }
+                    }
+                }
+                captured_srv.lock().unwrap().push(CapturedKmsReq {
+                    request_line: request_line.clone(),
+                    traceparent,
+                    tracestate,
+                    authorization,
+                });
+
+                let body = if request_line.starts_with("GET /v1/public-key") {
+                    format!(r#"{{"verifying_key_hex":"{verifying_key_hex_srv}"}}"#)
+                } else if request_line.starts_with("POST /v1/sign") {
+                    format!(r#"{{"signature_hex":"{signature_hex}","key_version":"v1"}}"#)
+                } else {
+                    panic!("rota inesperada no servidor KMS loopback: {request_line}");
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let signer = HttpKmsSigner::new_for_loopback_test(
+            format!("http://{addr}"),
+            "v1",
+            Some("kms-test-token".to_string()),
+        );
+
+        let expected_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), "arkhe=kms-loopback".to_string());
+
+        let span = tracing::info_span!("kms.w3c.propagation.test");
+        crate::telemetry::restore_parent(&span, &incoming);
+
+        async {
+            let vk = signer.verifying_key().await.unwrap();
+            assert_eq!(hex::encode(vk.to_bytes()), verifying_key_hex);
+            let signed = signer.sign_digest(b"arkhe-digest").await.unwrap();
+            assert_eq!(signed.key_version, "v1");
+            assert_eq!(signed.signature.len(), 64);
+        }
+        .instrument(span)
+        .await;
+
+        server_task.await.unwrap();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0]
+            .request_line
+            .starts_with("GET /v1/public-key?key_version=v1"));
+        assert!(requests[1].request_line.starts_with("POST /v1/sign"));
+        for req in requests.iter() {
+            assert_eq!(req.authorization.as_deref(), Some("Bearer kms-test-token"));
+            let tp = req
+                .traceparent
+                .as_deref()
+                .expect("cabeçalho W3C traceparent deve ser propagado ao KMS");
+            assert_eq!(
+                sanitize_w3c_traceparent(Some(tp)).as_deref(),
+                Some(tp),
+                "traceparent enviado ao KMS deve ser W3C válido: {tp}"
+            );
+            assert!(
+                tp.starts_with(&format!("00-{expected_trace_id}-")),
+                "trace_id deve corresponder ao span ativo; obtido: {tp}"
+            );
+            assert_eq!(req.tracestate.as_deref(), Some("arkhe=kms-loopback"));
+        }
     }
 }
