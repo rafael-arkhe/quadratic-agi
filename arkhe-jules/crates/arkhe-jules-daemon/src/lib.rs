@@ -4,6 +4,8 @@ pub mod ipc;
 pub mod journal_actor;
 pub mod kms;
 pub mod l10_quarantine;
+pub mod ood_policy;
+pub mod operational_envelope;
 pub mod policy;
 pub mod safety_plane;
 pub mod service;
