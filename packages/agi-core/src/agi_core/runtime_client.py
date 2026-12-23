@@ -76,11 +76,14 @@ class RuntimeClientError(RuntimeError):
         *,
         quarantined: bool = False,
         status_code: int | None = None,
+        http_status: int | None = None,
         error_code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.quarantined = quarantined
-        self.status_code = status_code
+        effective_status = status_code if status_code is not None else http_status
+        self.status_code = effective_status
+        self.http_status = effective_status
         self.error_code = error_code
 
 
@@ -393,7 +396,8 @@ def _read_bounded_bytes(resp: _ReadableBytes, max_bytes: int) -> bytes:
     data = resp.read(limit + 1)
     if len(data) > limit:
         raise RuntimeClientError(
-            f"FAIL_CLOSED: corpo da resposta HTTP excedeu o limite máximo permitido ({limit} bytes)."
+            f"FAIL_CLOSED: corpo da resposta HTTP excedeu o limite máximo permitido ({limit} bytes).",
+            error_code="response_too_large",
         )
     return data
 
@@ -1418,8 +1422,10 @@ def fetch_bounded_http_bytes(
     body: bytes | None = None,
     headers: Mapping[str, str] | None = None,
     timeout_secs: float = 10.0,
+    timeout_sec: float | None = None,
     max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     body_limit_policy: BodyLimitPolicy = "reject",
+    reject_if_exceeds_max_bytes: bool | None = None,
     allow_insecure_http: bool = False,
     traceparent: str | None = None,
     tracestate: str | None = None,
@@ -1435,11 +1441,18 @@ def fetch_bounded_http_bytes(
             f"FAIL_CLOSED: método HTTP inválido ({method!r}).",
             error_code="invalid_request",
         )
-    effective_timeout = _validate_timeout_secs(timeout_secs)
+    effective_timeout = _validate_timeout_secs(
+        timeout_sec if timeout_sec is not None else timeout_secs
+    )
     limit = _validate_positive_byte_limit(max_bytes, field_name="max_bytes")
-    if body_limit_policy not in VALID_BODY_LIMIT_POLICIES:
+    effective_policy: BodyLimitPolicy = (
+        ("reject" if reject_if_exceeds_max_bytes else "truncate")
+        if reject_if_exceeds_max_bytes is not None
+        else body_limit_policy
+    )
+    if effective_policy not in VALID_BODY_LIMIT_POLICIES:
         raise RuntimeClientError(
-            f"FAIL_CLOSED: body_limit_policy inválido ({body_limit_policy!r}); esperado 'truncate' ou 'reject'.",
+            f"FAIL_CLOSED: body_limit_policy inválido ({effective_policy!r}); esperado 'truncate' ou 'reject'.",
             error_code="invalid_request",
         )
     if body is not None and not isinstance(body, (bytes, bytearray)):
@@ -1503,7 +1516,7 @@ def fetch_bounded_http_bytes(
             raw_chunk = resp.read(limit + 1)
             truncated = False
             if len(raw_chunk) > limit:
-                if body_limit_policy == "reject":
+                if effective_policy == "reject":
                     raise RuntimeClientError(
                         f"FAIL_CLOSED: corpo da resposta HTTP excedeu o limite máximo permitido ({limit} bytes).",
                         status_code=status_code,

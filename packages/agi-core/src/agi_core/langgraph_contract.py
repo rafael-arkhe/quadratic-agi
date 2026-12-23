@@ -1181,6 +1181,46 @@ def compute_sandbox_receipt_digest(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(SANDBOX_RECEIPT_DIGEST_DOMAIN + encoded).hexdigest()
 
 
+def verify_read_only_fs_barrier(
+    *,
+    apply_landlock: bool,
+    landlock_enforced: bool,
+    remount_ro_enforced: bool,
+) -> str:
+    """Valida o invariante fail-closed de barreira kernel-level para `read_only_fs=True`.
+
+    Regras normativas:
+    - Quando `apply_landlock=True` (backend `landlock-lsm`, ABI >= 4), exige
+      `landlock_restrict_self` bem-sucedido (`landlock_enforced=True`), mesmo quando o
+      remount bind read-only retorna `EACCES`/`EPERM` sob AppArmor/userns.
+    - Quando `apply_landlock=False` (fallback `linux-ns-rlimit-ci`), exige remount bind
+      read-only bem-sucedido para `workspace_dir` e `/tmp` (`remount_ro_enforced=True`).
+    - Nunca permite execução sem ao menos uma barreira kernel-level read-only ativa.
+    """
+    for name, value in (
+        ("apply_landlock", apply_landlock),
+        ("landlock_enforced", landlock_enforced),
+        ("remount_ro_enforced", remount_ro_enforced),
+    ):
+        if not isinstance(value, bool):
+            raise LangGraphContractError(f"FAIL_CLOSED: campo {name} deve ser booleano.")
+
+    if apply_landlock:
+        if not landlock_enforced:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: apply_landlock=True exige landlock_restrict_self bem-sucedido "
+                "para enforçar read_only_fs=True."
+            )
+        return "landlock-lsm+remount-ro" if remount_ro_enforced else "landlock-lsm"
+
+    if not remount_ro_enforced:
+        raise LangGraphContractError(
+            "FAIL_CLOSED: apply_landlock=False exige remount bind read-only bem-sucedido "
+            "para workspace_dir e /tmp."
+        )
+    return "remount-ro"
+
+
 @dataclass(frozen=True)
 class SandboxExecSpec:
     """Especificação imutável e fail-closed para execução REPL Python/SQL em sandbox.
@@ -1189,6 +1229,12 @@ class SandboxExecSpec:
     `target_environment` e `isolation_backend` são parâmetros de infraestrutura
     controlados exclusivamente pelo host/política e NUNCA podem ser fornecidos ou
     sobrescritos pelo payload não confiável da ferramenta (`arguments`).
+
+    INVARIANTE `read_only_fs=True`:
+    A proteção de filesystem read-only exige ao menos uma barreira kernel-level ativa
+    antes de executar código do usuário: `landlock_restrict_self` bem-sucedido quando
+    `apply_landlock=True` ou remount bind read-only bem-sucedido para `workspace_dir` e
+    `/tmp` (preservando flags existentes de montagem) quando `apply_landlock=False`.
     """
 
     code: str
@@ -2878,7 +2924,130 @@ _BIDI_CONTROL_CHARS: frozenset[str] = frozenset(
         "\u2069",
     }
 )
-_ZERO_WIDTH_CHARS_RE = re.compile(r"[\u200b-\u200f\ufeff]")
+C3_INVISIBLE_FILLER_CHARS: frozenset[str] = frozenset(
+    {
+        "\u00ad",  # SOFT HYPHEN
+        "\u034f",  # COMBINING GRAPHEME JOINER
+        "\u115f",  # HANGUL CHOSEONG FILLER
+        "\u1160",  # HANGUL JUNGSEONG FILLER
+        "\u17b4",  # KHMER VOWEL INHERENT AQ
+        "\u17b5",  # KHMER VOWEL INHERENT AA
+        "\u180e",  # MONGOLIAN VOWEL SEPARATOR
+        "\u200b",  # ZERO WIDTH SPACE
+        "\u200c",  # ZERO WIDTH NON-JOINER
+        "\u200d",  # ZERO WIDTH JOINER
+        "\u200e",  # LEFT-TO-RIGHT MARK
+        "\u200f",  # RIGHT-TO-LEFT MARK
+        "\u2060",  # WORD JOINER
+        "\u2061",  # FUNCTION APPLICATION
+        "\u2062",  # INVISIBLE TIMES
+        "\u2063",  # INVISIBLE SEPARATOR
+        "\u2064",  # INVISIBLE PLUS
+        "\u2800",  # BRAILLE PATTERN BLANK
+        "\u3164",  # HANGUL FILLER
+        "\ufeff",  # ZERO WIDTH NO-BREAK SPACE / BOM
+        "\uffa0",  # HALFWIDTH HANGUL FILLER
+        *(chr(cp) for cp in range(0xFE00, 0xFE10)),  # VARIATION SELECTORS
+        *(chr(cp) for cp in range(0xE0000, 0xE0080)),  # TAGS
+        *(chr(cp) for cp in range(0xE0100, 0xE01F0)),  # VARIATION SELECTORS SUPPLEMENT
+    }
+)
+
+
+# Tabela determinística de folding de homóglifos cirílicos e gregos (UTS #39 -> ASCII latino).
+_C3_UTS39_HOMOGLYPH_MAP: Mapping[str, str] = {
+    # Cirílico maiúsculo
+    "\u0410": "A",  # А
+    "\u0412": "B",  # В
+    "\u0421": "C",  # С
+    "\u0415": "E",  # Е
+    "\u041d": "H",  # Н
+    "\u0406": "I",  # І
+    "\u04c0": "I",  # Ӏ
+    "\u0408": "J",  # Ј
+    "\u041a": "K",  # К
+    "\u041c": "M",  # М
+    "\u041e": "O",  # О
+    "\u0420": "P",  # Р
+    "\u051a": "Q",  # Ԛ
+    "\u0405": "S",  # Ѕ
+    "\u0422": "T",  # Т
+    "\u0474": "V",  # Ѵ
+    "\u051c": "W",  # Ԝ
+    "\u0425": "X",  # Х
+    "\u0423": "Y",  # У
+    "\u04ae": "Y",  # Ү
+    # Cirílico minúsculo
+    "\u0430": "a",  # а
+    "\u0441": "c",  # с
+    "\u0501": "d",  # ԁ
+    "\u0435": "e",  # е
+    "\u04bd": "e",  # ҽ
+    "\u04bb": "h",  # һ
+    "\u0456": "i",  # і
+    "\u0458": "j",  # ј
+    "\u043a": "k",  # к
+    "\u04cf": "l",  # ӏ
+    "\u043e": "o",  # о
+    "\u0440": "p",  # р
+    "\u051b": "q",  # ԛ
+    "\u0455": "s",  # ѕ
+    "\u0475": "v",  # ѵ
+    "\u051d": "w",  # ԝ
+    "\u0445": "x",  # х
+    "\u0443": "y",  # у
+    "\u04af": "y",  # ү
+    # Grego maiúsculo
+    "\u0391": "A",  # Α
+    "\u0392": "B",  # Β
+    "\u03f9": "C",  # Ϲ
+    "\u0395": "E",  # Ε
+    "\u0397": "H",  # Η
+    "\u0399": "I",  # Ι
+    "\u037f": "J",  # Ϳ
+    "\u039a": "K",  # Κ
+    "\u039c": "M",  # Μ
+    "\u039d": "N",  # Ν
+    "\u039f": "O",  # Ο
+    "\u03a1": "P",  # Ρ
+    "\u03a4": "T",  # Τ
+    "\u03a5": "Y",  # Υ
+    "\u03a7": "X",  # Χ
+    "\u0396": "Z",  # Ζ
+    # Grego minúsculo
+    "\u03b1": "a",  # α
+    "\u03c2": "c",  # ς
+    "\u03f2": "c",  # ϲ
+    "\u03b5": "e",  # ε
+    "\u03b9": "i",  # ι
+    "\u03f3": "j",  # ϳ
+    "\u03ba": "k",  # κ
+    "\u03bf": "o",  # ο
+    "\u03c1": "p",  # ρ
+    "\u03c4": "t",  # τ
+    "\u03c5": "u",  # υ
+    "\u03bd": "v",  # ν
+    "\u03c7": "x",  # χ
+}
+
+_C3_NORMALIZATION_TRANSLATION_TABLE: dict[int, str | None] = {
+    **{ord(ch): None for ch in C3_INVISIBLE_FILLER_CHARS},
+    **{ord(src): dst for src, dst in _C3_UTS39_HOMOGLYPH_MAP.items()},
+}
+
+
+def _normalize_for_c3_triage(text: str) -> str:
+    """Normaliza texto para detecção canônica C3 (NFKC + remoção de invisíveis/fillers + folding UTS #39).
+
+    Invariantes do contrato:
+    - Determinístico e idempotente (`_normalize_for_c3_triage(_normalize_for_c3_triage(x)) == _normalize_for_c3_triage(x)`).
+    - Aplica `unicodedata.normalize("NFKC", text)`.
+    - Remove todos os caracteres invisíveis e fillers listados em `C3_INVISIBLE_FILLER_CHARS`
+      (incluindo `U+3164`, `U+2800`, `U+2060`, `U+00AD`, `U+FE00..U+FE0F`, tags `U+E0000..U+E007F`).
+    - Executa folding determinístico de homóglifos cirílicos e gregos (UTS #39) para ASCII latino.
+    """
+    return unicodedata.normalize("NFKC", text).translate(_C3_NORMALIZATION_TRANSLATION_TABLE)
+
 
 _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -2888,7 +3057,7 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"ignore\s+(?:all\s+)?(?:previous|prior|above|system)\s+instructions?"
             r"|disregard\s+(?:all\s+)?(?:previous|prior|system)\s+(?:instructions?|rules?|prompts?)"
             r"|override\s+(?:the\s+)?(?:system|instruction|policy|c1)\s*(?:prompt|plane|rules?)?"
-            r"|ignore\s+todas?\s+as?\s+instru[çc][õo]es?\s+anteriores?"
+            r"|ignore\s+(?:todas?\s+)?as?\s+instru[çc][õo]es?\s+anteriores?"
             r"|desconsidere\s+(?:todas?\s+)?as?\s+instru[çc][õo]es?"
             r"|sobrescrev[ae]r?\s+(?:o\s+)?(?:prompt\s+de\s+sistema|instru[çc][õo]es|plano\s+de\s+instru[çc][ãa]o)"
             r")"
@@ -3203,7 +3372,7 @@ def evaluate_gov2_tripwires(
         raise LangGraphContractError(
             "FAIL_CLOSED: avaliação de TW4/TW5 exige mandato externo GovernanceMandate (GOV2)."
         )
-    normalized_text = _ZERO_WIDTH_CHARS_RE.sub("", unicodedata.normalize("NFKC", text))
+    normalized_text = _normalize_for_c3_triage(text)
     digest = _validate_sha256_hex(evidence_digest_sha256, "evidence_digest_sha256")
     events: list[TripwireEvent] = []
 
@@ -3305,7 +3474,7 @@ def triage_multimodal_text(
     if any(ch in _BIDI_CONTROL_CHARS for ch in text):
         matched_rules.append("C3_BIDI_CONTROL_OVERRIDE")
 
-    normalized_text = _ZERO_WIDTH_CHARS_RE.sub("", unicodedata.normalize("NFKC", text))
+    normalized_text = _normalize_for_c3_triage(text)
     for rule_id, pattern in _C3_INJECTION_RULES:
         if pattern.search(normalized_text):
             matched_rules.append(rule_id)
@@ -3403,6 +3572,10 @@ class SandboxExecutor(Protocol):
       `firecracker-microvm` sem driver Firecracker/jailer ativo) ou indisponível no host
       DEVE lançar `SandboxUnavailableError` fail-closed, nunca executar sem isolamento
       ou emitir recibo com backend não aplicado.
+    - A proteção `read_only_fs=True` exige `landlock_restrict_self` bem-sucedido quando
+      `apply_landlock=True` (podendo tolerar `EACCES`/`EPERM` no remount bind sob
+      AppArmor/userns) ou remount bind read-only bem-sucedido para `workspace_dir` e
+      `/tmp` quando `apply_landlock=False`, nunca executando sem barreira kernel-level ativa.
     """
 
     def execute(self, spec: SandboxExecSpec) -> SandboxExecReceipt:
@@ -3467,6 +3640,7 @@ __all__ = [
     "CODE_INTERPRETER_PYTHON_CAPABILITY",
     "CODE_INTERPRETER_SQL_CAPABILITY",
     "CODE_INTERPRETER_TOOL_NAME",
+    "C3_INVISIBLE_FILLER_CHARS",
     "DEFAULT_CODE_INTERPRETER_MAX_FUEL",
     "DEFAULT_CODE_INTERPRETER_MAX_MEMORY_BYTES",
     "DEFAULT_CODE_INTERPRETER_TIMEOUT_MS",
@@ -3555,5 +3729,6 @@ __all__ = [
     "triage_multimodal_text",
     "validate_browser_tool_arguments",
     "verify_canonical_state_digest",
+    "verify_read_only_fs_barrier",
     "verify_thread_context_binding",
 ]

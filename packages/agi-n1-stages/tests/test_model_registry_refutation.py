@@ -275,6 +275,21 @@ def test_promote_blocks_missing_or_invalid_aibom_document() -> None:
     assert exc_missing.value.reason == "missing_aibom_document"
     assert reg.active_version_of("arkhe-agi-n1") is None
 
+    # 1b. Tentativa de bypass com require_aibom=False -> bloqueado fail-closed com aibom_bypass_forbidden
+    for candidate_doc in (None, valid_doc):
+        with pytest.raises(AibomVerificationError) as exc_bypass:
+            reg.promote(
+                "arkhe-agi-n1",
+                "4.1.0",
+                promotion_bundle=bundle,
+                refutation_clearance=clearance,
+                aibom_document=candidate_doc,
+                require_aibom=False,
+            )
+        assert isinstance(exc_bypass.value, PretrainingPromotionRejectedError)
+        assert exc_bypass.value.reason == "aibom_bypass_forbidden"
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
     # 2. Tipo inválido -> bloqueado
     with pytest.raises(AibomVerificationError) as exc_type:
         reg.promote(

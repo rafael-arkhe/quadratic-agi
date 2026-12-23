@@ -37,7 +37,7 @@ package: test
 
 verify: package check-abi
 	python3 -m unittest discover -s scripts/tests -v
-	python3 scripts/verify_maturity.py
+	python3 scripts/verify_maturity.py --workspace-dir .
 	uv run --frozen --no-sync python scripts/verify_m6_compliance.py
 
 install: verify bootstrap

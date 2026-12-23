@@ -19,6 +19,7 @@ from arkhe_juno_relayer import (
     AnchorRelayerConfig,
     EffectLedger,
     EvmReceiptEvent,
+    RelayerLedgerPurgeReceipt,
     SqliteEffectLedger,
     canonical_receipt_digest,
     compute_idempotency_key,
@@ -389,3 +390,116 @@ def test_idempotency_key_and_removal_of_volatile_memory_tracking(tmp_path: Path)
         )
         assert not hasattr(relayer, "pending_queue")
         assert not hasattr(relayer, "tracked_receipts")
+
+
+def test_relayer_ledger_purges_expired_confirmed_and_preserves_reconciliation(
+    tmp_path: Path,
+) -> None:
+    """Purga TTL do relayer expurga apenas `CONFIRMED` expirados e preserva `PREPARED`, `BROADCASTED` e `RECONCILIATION_REQUIRED`."""
+    db_path = tmp_path / "relayer_ttl_purge.db"
+    now_epoch = 2_000_000.0
+    max_age_seconds = 3_600.0
+    expired_ts = now_epoch - max_age_seconds - 15.0
+    fresh_ts = now_epoch - 30.0
+
+    with SqliteEffectLedger(db_path) as ledger:
+        assert isinstance(ledger, EffectLedger)
+
+        def _reserve_key(seq: int) -> str:
+            ev = _sample_event(seq=seq)
+            digest = canonical_receipt_digest(ev.source_chain, ev.receipt_hash, ev.timestamp)
+            key = compute_idempotency_key(
+                receipt_digest=digest,
+                chain_id="uni-7",
+                contract_addr="juno1receiptanchorcontract",
+            )
+            _, created = ledger.reserve(
+                idempotency_key=key,
+                receipt_hash=ev.receipt_hash,
+                source_chain=ev.source_chain,
+                chain_id="uni-7",
+                contract_addr="juno1receiptanchorcontract",
+            )
+            assert created is True
+            return key
+
+        key_confirmed_old = _reserve_key(601)
+        ledger.mark_broadcasted(key_confirmed_old, tx_hash="TX_OLD_CONFIRMED")
+        ledger.mark_confirmed(
+            key_confirmed_old,
+            tx_hash="TX_OLD_CONFIRMED",
+            juno_sequence=1,
+            juno_mmr_root=ZERO_BYTES32_HEX,
+        )
+
+        key_confirmed_fresh = _reserve_key(602)
+        ledger.mark_broadcasted(key_confirmed_fresh, tx_hash="TX_FRESH_CONFIRMED")
+        ledger.mark_confirmed(
+            key_confirmed_fresh,
+            tx_hash="TX_FRESH_CONFIRMED",
+            juno_sequence=2,
+            juno_mmr_root=ZERO_BYTES32_HEX,
+        )
+
+        key_prepared_old = _reserve_key(603)
+
+        key_broadcasted_old = _reserve_key(604)
+        ledger.mark_broadcasted(key_broadcasted_old, tx_hash="TX_OLD_BROADCASTED")
+
+        key_recon_old = _reserve_key(605)
+        ledger.mark_reconciliation_required(
+            key_recon_old,
+            reason_code=REJECTED_RPC_UNAVAILABLE,
+            details="timeout_on_broadcast",
+        )
+
+        with sqlite3.connect(db_path) as raw_conn:
+            for old_key in (
+                key_confirmed_old,
+                key_prepared_old,
+                key_broadcasted_old,
+                key_recon_old,
+            ):
+                raw_conn.execute(
+                    "UPDATE anchor_effects SET created_at = ?, updated_at = ? WHERE idempotency_key = ?",
+                    (expired_ts, expired_ts, old_key),
+                )
+            raw_conn.execute(
+                "UPDATE anchor_effects SET created_at = ?, updated_at = ? WHERE idempotency_key = ?",
+                (fresh_ts, fresh_ts, key_confirmed_fresh),
+            )
+            raw_conn.commit()
+
+        # Parâmetros inválidos falham fechado.
+        for invalid_ttl in (0.0, -10.0, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="FAIL_CLOSED"):
+                ledger.purge_expired_terminal(max_age_seconds=invalid_ttl, now_epoch=now_epoch)
+
+        receipt = ledger.purge_expired_terminal(
+            max_age_seconds=max_age_seconds,
+            now_epoch=now_epoch,
+        )
+        assert isinstance(receipt, RelayerLedgerPurgeReceipt)
+        assert receipt.purged_effects == 1
+        assert receipt.preserved_non_terminal == 3
+        assert receipt.cutoff_epoch == pytest.approx(now_epoch - max_age_seconds)
+
+        assert ledger.get(key_confirmed_old) is None
+
+        fresh_rec = ledger.get(key_confirmed_fresh)
+        assert fresh_rec is not None
+        assert fresh_rec.state == AnchorEffectState.CONFIRMED
+
+        prep_rec = ledger.get(key_prepared_old)
+        assert prep_rec is not None
+        assert prep_rec.state == AnchorEffectState.PREPARED
+
+        bcast_rec = ledger.get(key_broadcasted_old)
+        assert bcast_rec is not None
+        assert bcast_rec.state == AnchorEffectState.BROADCASTED
+
+        recon_rec = ledger.get(key_recon_old)
+        assert recon_rec is not None
+        assert recon_rec.state == AnchorEffectState.RECONCILIATION_REQUIRED
+        pending = ledger.list_pending_reconciliation()
+        assert [item.idempotency_key for item in pending] == [key_recon_old]
