@@ -543,3 +543,76 @@ def test_juno_relayer_failover_rotates_fallback_nodes_and_enforces_10s_default_t
         assert relayer_fail_closed.last_rejection_code == rejected_code
         assert rejected_nodes == [primary_node]
         assert rejected_sleeps == []
+
+    # Guardrail 1: JunoReceiptAnchorClient rejeita fail-closed SSRF, HTTP 302 e payload > 2 MiB.
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from arkhe_juno_relayer.transport import (
+        MAX_RPC_RESPONSE_BYTES,
+        JunoReceiptAnchorClient,
+    )
+
+    for bad_url in (
+        "file:///etc/passwd",
+        "http://169.254.169.254/latest/meta-data",
+        "http://rpc.uni.junonetwork.io:26657",
+        "https://user:pass@rpc.uni.junonetwork.io:443",
+    ):
+        with pytest.raises(ValueError):
+            JunoReceiptAnchorClient(
+                lcd_url=bad_url,
+                rpc_url="https://rpc.uni.junonetwork.io:443",
+                contract_address="juno1contract",
+            )
+        with pytest.raises(ValueError):
+            JunoReceiptAnchorClient._default_http_get(bad_url, 2.0)
+
+    class _HardenedLcdHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.startswith("/redirect"):
+                self.send_response(302)
+                self.send_header("Location", "/ok")
+                self.end_headers()
+                return
+            if self.path.startswith("/oversize"):
+                payload = b"x" * (MAX_RPC_RESPONSE_BYTES + 1)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            body = json.dumps({"data": {"sequence": 1}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _HardenedLcdHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        client = JunoReceiptAnchorClient(
+            lcd_url=base_url,
+            rpc_url=base_url,
+            contract_address="juno1contract",
+            timeout_secs=5.0,
+        )
+        assert client.query_anchor_state() == {"sequence": 1}
+
+        with pytest.raises(ValueError, match="Redirecionamento HTTP bloqueado"):
+            JunoReceiptAnchorClient._default_http_get(f"{base_url}/redirect", 5.0)
+
+        with pytest.raises(ValueError, match="limite máximo"):
+            JunoReceiptAnchorClient._default_http_get(f"{base_url}/oversize", 5.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

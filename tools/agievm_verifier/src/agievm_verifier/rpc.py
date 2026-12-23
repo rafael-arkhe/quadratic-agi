@@ -197,9 +197,7 @@ class JsonRpcClient:
     """Cliente síncrono JSON-RPC 2.0 sobre HTTP/HTTPS sem dependências externas."""
 
     def __init__(self, rpc_url: str, timeout: float = 15.0) -> None:
-        if not rpc_url or not isinstance(rpc_url, str):
-            raise ValueError("rpc_url deve ser uma string não vazia")
-        self.rpc_url = rpc_url
+        self.rpc_url = _validate_rpc_url(rpc_url)
         self.timeout = timeout
         self._id_counter = itertools.count(1)
 
@@ -223,10 +221,24 @@ class JsonRpcClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                raw_response = response.read()
+            with _NO_REDIRECT_OPENER.open(request, timeout=self.timeout) as response:
+                status = int(getattr(response, "status", 200))
+                if 300 <= status < 400:
+                    raise JsonRpcError(
+                        f"Redirecionamento HTTP bloqueado (HTTP {status})",
+                        code=status,
+                        is_transport=True,
+                    )
+                raw_response = _read_bounded(response, MAX_RPC_RESPONSE_BYTES)
+        except JsonRpcError:
+            raise
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
+            try:
+                error_bytes = _read_bounded(exc, MAX_RPC_RESPONSE_BYTES)
+            except JsonRpcError:
+                detail = f"<corpo de erro excedeu {MAX_RPC_RESPONSE_BYTES} bytes>"
+            else:
+                detail = error_bytes.decode("utf-8", errors="replace")
             raise JsonRpcError(
                 f"HTTP {exc.code} ao chamar {method}: {detail}",
                 code=exc.code,
