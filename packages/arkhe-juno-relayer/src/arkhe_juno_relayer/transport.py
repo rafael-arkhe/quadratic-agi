@@ -888,8 +888,8 @@ class JunoReceiptAnchorClient:
         tx_submitter: Callable[[dict[str, Any]], str] | None = None,
         runner: CommandRunner | None = None,
     ) -> None:
-        self.lcd_url = _validate_rpc_url(lcd_url).rstrip("/")
-        self.rpc_url = _validate_rpc_url(rpc_url).rstrip("/")
+        self.lcd_url = validate_rpc_url(lcd_url).rstrip("/")
+        self.rpc_url = validate_rpc_url(rpc_url).rstrip("/")
         self.contract_address = contract_address
         self.chain_id = chain_id
         self.relayer_key_name = relayer_key_name
@@ -900,7 +900,7 @@ class JunoReceiptAnchorClient:
 
     @staticmethod
     def _default_http_get(url: str, timeout_secs: float) -> dict[str, Any]:
-        validated_url = _validate_rpc_url(url)
+        validated_url = validate_rpc_url(url)
         req = urllib.request.Request(
             validated_url,
             headers={"Accept": "application/json"},

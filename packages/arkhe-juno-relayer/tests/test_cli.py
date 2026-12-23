@@ -1423,13 +1423,19 @@ def test_httpx_transports_enforce_ssrf_no_redirect_and_response_size_limits() ->
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
+    import httpx
     from arkhe_juno_relayer.juno_skill_mcp import (
         HttpEvmRpcTransport,
         HttpMcpTransport,
         JunoSkillMcpError,
     )
     from arkhe_juno_relayer.transport import MAX_RPC_RESPONSE_BYTES
-    from arkhe_juno_relayer.uni7_client import Uni7QueryError, UrllibUni7HttpTransport
+    from arkhe_juno_relayer.uni7_client import (
+        Uni7ClientConfig,
+        Uni7QueryError,
+        Uni7ScopeError,
+        UrllibUni7HttpTransport,
+    )
     from arkhe_juno_relayer.watcher import (
         ActionGateEventWatcher,
         EvmActionGateWatcher,
@@ -1440,9 +1446,12 @@ def test_httpx_transports_enforce_ssrf_no_redirect_and_response_size_limits() ->
     assert MAX_RPC_RESPONSE_BYTES == 2 * 1024 * 1024
 
     blocked_urls = (
+        "file:///etc/passwd",
         "http://169.254.169.254/latest/meta-data/",
         "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "https://metadata.google.internal/computeMetadata/v1/",
         "http://user:pass@127.0.0.1:8545",
+        "https://user:secret@rpc.uni.junonetwork.io",
         "http://rpc.example.invalid/jsonrpc",
     )
 
@@ -1453,12 +1462,30 @@ def test_httpx_transports_enforce_ssrf_no_redirect_and_response_size_limits() ->
                 HttpMcpTransport(blocked_url)
             with pytest.raises(JunoSkillMcpError, match="FAIL_CLOSED"):
                 HttpEvmRpcTransport(blocked_url)
+            with pytest.raises(Uni7ScopeError, match="FAIL_CLOSED"):
+                Uni7ClientConfig(
+                    agent_registry_address="juno1agentregistry",
+                    task_ledger_escrow_address="juno1taskescrow",
+                    rest_endpoint=blocked_url,
+                )
             with pytest.raises(Uni7QueryError, match="FAIL_CLOSED"):
                 uni7_transport.get_json(blocked_url, timeout_secs=2.0)
             with pytest.raises(ValueError, match="FAIL_CLOSED"):
                 _evm_json_rpc(blocked_url, "eth_blockNumber", [], timeout_secs=2.0)
             with pytest.raises(ValueError, match="FAIL_CLOSED"):
                 _evm_json_rpc_batch(blocked_url, [("eth_blockNumber", [])], timeout_secs=2.0)
+            with pytest.raises(ValueError, match="FAIL_CLOSED"):
+                ActionGateEventWatcher(
+                    rpc_url=blocked_url,
+                    source_chain="arbitrum",
+                    anchor_contract_address="0x" + ("11" * 20),
+                )
+            with pytest.raises(ValueError, match="FAIL_CLOSED"):
+                EvmActionGateWatcher(
+                    rpc_url=blocked_url,
+                    anchor_address="0x" + ("11" * 20),
+                    source_chain="arbitrum",
+                )
 
     with ActionGateEventWatcher(
         rpc_url="https://rpc.example.invalid",
@@ -1565,6 +1592,29 @@ def test_httpx_transports_enforce_ssrf_no_redirect_and_response_size_limits() ->
             _evm_json_rpc_batch(redirect_url, [("eth_blockNumber", [])], timeout_secs=5.0)
         with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
             _evm_json_rpc_batch(oversized_url, [("eth_blockNumber", [])], timeout_secs=5.0)
+
+        # 5. Mesmo com httpx.Client injetado com follow_redirects=True, os 3 módulos bloqueiam 302.
+        with httpx.Client(follow_redirects=True, timeout=5.0) as permissive_client:
+            with HttpMcpTransport(redirect_url, client=permissive_client) as mcp_inj:
+                with pytest.raises(JunoSkillMcpError, match="FAIL_CLOSED"):
+                    mcp_inj.call_tool("juno_query_skill_registry", {})
+            with HttpEvmRpcTransport(redirect_url, client=permissive_client) as evm_inj:
+                with pytest.raises(JunoSkillMcpError, match="FAIL_CLOSED"):
+                    evm_inj.eth_call("0x" + ("11" * 20), "0x1234")
+            with UrllibUni7HttpTransport(client=permissive_client) as uni7_inj:
+                with pytest.raises(Uni7QueryError, match="FAIL_CLOSED"):
+                    uni7_inj.get_json(redirect_url, timeout_secs=5.0)
+            with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+                _evm_json_rpc(
+                    redirect_url, "eth_blockNumber", [], timeout_secs=5.0, client=permissive_client
+                )
+            with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+                _evm_json_rpc_batch(
+                    redirect_url,
+                    [("eth_blockNumber", [])],
+                    timeout_secs=5.0,
+                    client=permissive_client,
+                )
 
         assert redirect_target_hits == []
     finally:

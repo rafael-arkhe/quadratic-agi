@@ -264,7 +264,7 @@ class ActionGateEventWatcher:
         rpc_call: Callable[[str, list[Any]], Any] | None = None,
         start_block: int = 0,
     ) -> None:
-        self.rpc_url = rpc_url
+        self.rpc_url = validate_rpc_url(rpc_url)
         self.source_chain = source_chain.strip().lower()
         self.anchor_contract_address = anchor_contract_address.strip().lower()
         self._http_client: httpx.Client | None = (
@@ -351,7 +351,7 @@ class EvmActionGateWatcher:
     ) -> None:
         if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers <= 0:
             raise ValueError(f"max_workers deve ser um inteiro positivo: {max_workers!r}")
-        self.rpc_url = rpc_url
+        self.rpc_url = validate_rpc_url(rpc_url)
         self.anchor_address = anchor_address
         self.source_chain = source_chain
         self.timeout_secs = timeout_secs

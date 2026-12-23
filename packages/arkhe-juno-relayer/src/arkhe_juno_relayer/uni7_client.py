@@ -26,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 
 import httpx
 
@@ -481,9 +481,12 @@ class Uni7ClientConfig:
             raise Uni7ScopeError("escrow_address não pode ser vazio quando informado.")
         if not self.rest_endpoint.strip():
             raise Uni7ScopeError("rest_endpoint não pode ser vazio.")
-        parsed = urlparse(self.rest_endpoint)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise Uni7ScopeError(f"rest_endpoint inválido para Juno uni-7: {self.rest_endpoint!r}.")
+        try:
+            validate_rpc_url(self.rest_endpoint)
+        except ValueError as exc:
+            raise Uni7ScopeError(
+                f"rest_endpoint inválido para Juno uni-7: {self.rest_endpoint!r} ({exc})"
+            ) from exc
         lowered_url = self.rest_endpoint.lower()
         for forbidden in FORBIDDEN_JUNO_CHAIN_IDS:
             if forbidden in lowered_url:

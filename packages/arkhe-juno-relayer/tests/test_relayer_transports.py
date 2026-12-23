@@ -610,3 +610,37 @@ def test_juno_relayer_failover_rotates_fallback_nodes_and_enforces_10s_default_t
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_validate_rpc_url_public_contract_fail_closed() -> None:
+    """Valida a interface pública `validate_rpc_url` contra SSRF, credenciais e HTTP inseguro."""
+    from arkhe_juno_relayer import validate_rpc_url
+    from arkhe_juno_relayer.transport import validate_rpc_url as transport_validate_rpc_url
+
+    assert validate_rpc_url is transport_validate_rpc_url
+    assert validate_rpc_url("  https://rpc.uni.junonetwork.io:443  ") == (
+        "https://rpc.uni.junonetwork.io:443"
+    )
+    assert validate_rpc_url("http://127.0.0.1:8545") == "http://127.0.0.1:8545"
+    assert validate_rpc_url("http://localhost:1317") == "http://localhost:1317"
+
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        validate_rpc_url("http://127.0.0.1:8545", allow_loopback_http=False)
+
+    for blocked_url in (
+        "",
+        "   ",
+        "ftp://rpc.uni.junonetwork.io",
+        "file:///etc/passwd",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://metadata.azure.internal/",
+        "http://0.0.0.0:8545",
+        "https://user:secret@rpc.uni.junonetwork.io",
+        "http://rpc.uni.junonetwork.io",
+        "https://rpc.uni.junonetwork.io\\evil",
+        "https://rpc.uni.junonetwork.io\r\nX-Injected: 1",
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_rpc_url(blocked_url)
