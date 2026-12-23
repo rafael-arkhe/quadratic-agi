@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -674,6 +676,80 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_ci_and_makefile_include_harness_and_mlops_consumer_suites(self) -> None:
         test_ci_and_makefile_include_harness_and_mlops_consumer_suites()
+
+
+EXPECTED_VERIFY_MATURITY_CMD = "python3 scripts/verify_maturity.py --workspace-dir ."
+
+
+def test_verify_target_passes_root_workspace_dir() -> None:
+    """Alvo `verify` no Makefile deve passar `--workspace-dir .` e executar o comando resolvido."""
+    make_bin = shutil.which("make")
+    assert make_bin is not None, "Binário `make` ausente no ambiente"
+
+    dry_verify = subprocess.run(
+        [make_bin, "-n", "-f", str(MAKEFILE_PATH), "verify"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dry_verify.returncode == 0, f"`make -n verify` falhou: {dry_verify.stderr}"
+
+    verify_lines = [
+        line.strip()
+        for line in dry_verify.stdout.splitlines()
+        if "scripts/verify_maturity.py" in line
+    ]
+    assert EXPECTED_VERIFY_MATURITY_CMD in verify_lines, (
+        f"`make -n verify` deve conter `{EXPECTED_VERIFY_MATURITY_CMD}` "
+        f"(alinhado a `.github/workflows/ci.yml`), obtido: {verify_lines}"
+    )
+
+    resolved_argv = shlex.split(EXPECTED_VERIFY_MATURITY_CMD)
+    if resolved_argv[0] == "python3":
+        resolved_argv[0] = sys.executable
+
+    with tempfile.TemporaryDirectory() as fake_bin_dir:
+        fake_cargo = Path(fake_bin_dir) / "cargo"
+        fake_cargo.write_text(
+            "#!/bin/sh\n"
+            'if [ ! -f "Cargo.toml" ]; then\n'
+            '  echo "Cargo.toml ausente em $(pwd)" >&2\n'
+            "  exit 101\n"
+            "fi\n"
+            'for arg in "$@"; do\n'
+            '  if [ "$arg" = "--list" ]; then\n'
+            '    echo "smoke_test: test"\n'
+            "    exit 0\n"
+            "  fi\n"
+            "done\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_cargo.chmod(fake_cargo.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin_dir}{os.pathsep}{env.get('PATH', '')}"
+        executed = subprocess.run(
+            resolved_argv,
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    assert executed.returncode == 0, (
+        f"Comando resolvido `{EXPECTED_VERIFY_MATURITY_CMD}` falhou "
+        f"(exit {executed.returncode}):\nstdout:\n{executed.stdout}\nstderr:\n{executed.stderr}"
+    )
+    assert "Maturity verification PASSED." in executed.stdout
+
+
+class DevDoctorTests(unittest.TestCase):
+    """Contrato fail-closed do alvo `verify` no Makefile raiz."""
+
+    def test_verify_target_passes_root_workspace_dir(self) -> None:
+        test_verify_target_passes_root_workspace_dir()
 
 
 if __name__ == "__main__":
