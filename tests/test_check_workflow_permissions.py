@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import tempfile
 import unittest
@@ -254,6 +255,89 @@ jobs:
                 run_cmd,
                 msg=f"Passo 'uv run' deve manter '--no-sync': {run_cmd!r}",
             )
+
+    def test_agi_core_release_publish_job_enforces_slsa_attestation(self) -> None:
+        workflow_path = REPO_ROOT / ".github" / "workflows" / "agi-core-release.yml"
+        workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+        jobs = workflow.get("jobs", {})
+        self.assertIn("publish-release", jobs)
+
+        publish_job = jobs["publish-release"]
+        permissions = publish_job.get("permissions", {})
+        self.assertIsInstance(permissions, dict)
+        self.assertEqual(permissions.get("contents"), "write")
+        self.assertEqual(
+            permissions.get("id-token"),
+            "write",
+            msg="Job publish-release deve declarar 'id-token: write' para atestação SLSA.",
+        )
+        self.assertEqual(
+            permissions.get("attestations"),
+            "write",
+            msg="Job publish-release deve declarar 'attestations: write' para atestação SLSA.",
+        )
+
+        job_if = publish_job.get("if")
+        self.assertIs(
+            cwp.evaluate_if_for_event(job_if, "pull_request"),
+            False,
+            msg=f"Job publish-release deve excluir explicitamente 'pull_request': {job_if!r}",
+        )
+        self.assertIs(
+            cwp.evaluate_if_for_event(job_if, "pull_request_target"),
+            False,
+            msg=f"Job publish-release deve excluir explicitamente 'pull_request_target': {job_if!r}",
+        )
+
+        steps = publish_job.get("steps", [])
+        pinned_attest_re = re.compile(r"^actions/attest-build-provenance@[0-9a-f]{40}$")
+        attest_entries = [
+            (idx, step)
+            for idx, step in enumerate(steps)
+            if isinstance(step, dict) and pinned_attest_re.match(str(step.get("uses", "")).strip())
+        ]
+        self.assertEqual(
+            len(attest_entries),
+            1,
+            msg="Job publish-release deve conter exatamente um passo 'actions/attest-build-provenance@<40-hex>'.",
+        )
+        attest_idx, attest_step = attest_entries[0]
+
+        attest_if = str(attest_step.get("if", ""))
+        self.assertIn(
+            "github.event.repository.private == false",
+            attest_if,
+            msg=f"Passo de atestação SLSA deve guardar repositórios privados: {attest_if!r}",
+        )
+        self.assertIn(
+            "vars.ARKHE_ATTESTATIONS_ENABLED == 'true'",
+            attest_if,
+            msg=f"Passo de atestação SLSA deve permitir opt-in via ARKHE_ATTESTATIONS_ENABLED: {attest_if!r}",
+        )
+
+        subject_path = str(attest_step.get("with", {}).get("subject-path", ""))
+        subject_lines = [line.strip() for line in subject_path.splitlines() if line.strip()]
+        for required_subject in ("dist/agi-core/*.whl", "dist/agi-core/SHA256SUMS"):
+            self.assertIn(
+                required_subject,
+                subject_lines,
+                msg=f"subject-path da atestação SLSA deve cobrir '{required_subject}': {subject_lines!r}",
+            )
+
+        release_indices = [
+            idx
+            for idx, step in enumerate(steps)
+            if isinstance(step, dict) and "gh release" in str(step.get("run", ""))
+        ]
+        self.assertTrue(
+            release_indices,
+            msg="Job publish-release deve conter o passo de publicação via 'gh release'.",
+        )
+        self.assertLess(
+            attest_idx,
+            release_indices[0],
+            msg="Passo de atestação SLSA deve executar antes de 'gh release create/upload'.",
+        )
 
 
 if __name__ == "__main__":

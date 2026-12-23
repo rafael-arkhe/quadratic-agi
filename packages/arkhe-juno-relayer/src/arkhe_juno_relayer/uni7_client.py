@@ -32,7 +32,11 @@ import httpx
 
 from .crypto import keccak256, keccak256_hex
 from .juno_skill_mcp import EvmRpcTransport, HttpEvmRpcTransport
-from .transport import validate_rpc_url
+from .transport import (
+    MAX_RPC_RESPONSE_BYTES,
+    read_bounded_httpx_response,
+    validate_rpc_url,
+)
 
 PINNED_JUNO_CHAIN_ID = "uni-7"
 PINNED_AGENT_REGISTRY_CODE_ID = 69
@@ -180,14 +184,14 @@ class UrllibUni7HttpTransport:
     def get_json(self, url: str, timeout_secs: float) -> Mapping[str, Any]:
         try:
             validated_url = validate_rpc_url(url)
-            resp = self._client.get(
+            with self._client.stream(
+                "GET",
                 validated_url,
                 timeout=timeout_secs,
                 follow_redirects=False,
-            )
-            resp.raise_for_status()
-            raw = resp.text
-        except (httpx.HTTPError, OSError, TimeoutError, ValueError) as exc:
+            ) as resp:
+                raw = read_bounded_httpx_response(resp, MAX_RPC_RESPONSE_BYTES).decode("utf-8")
+        except (httpx.HTTPError, OSError, TimeoutError, ValueError, RuntimeError) as exc:
             raise Uni7QueryError(f"Falha ao consultar endpoint REST uni-7 '{url}': {exc}") from exc
         try:
             parsed = json.loads(raw)
