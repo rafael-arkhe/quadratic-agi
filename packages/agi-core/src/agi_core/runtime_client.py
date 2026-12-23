@@ -222,7 +222,11 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         newurl: str,
     ) -> urllib.request.Request | None:
         del req, fp, msg, headers, newurl
-        raise RuntimeClientError(f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {code}).")
+        raise RuntimeClientError(
+            f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {code}).",
+            http_status=code,
+            error_code="http_redirect_blocked",
+        )
 
     def http_error_302(
         self,
@@ -233,7 +237,11 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
     ) -> Any:
         del req, fp, msg, headers
-        raise RuntimeClientError(f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {code}).")
+        raise RuntimeClientError(
+            f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {code}).",
+            http_status=code,
+            error_code="http_redirect_blocked",
+        )
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
@@ -303,7 +311,8 @@ def _read_bounded_bytes(resp: _ReadableBytes, max_bytes: int) -> bytes:
     data = resp.read(limit + 1)
     if len(data) > limit:
         raise RuntimeClientError(
-            f"FAIL_CLOSED: corpo da resposta HTTP excedeu o limite máximo permitido ({limit} bytes)."
+            f"FAIL_CLOSED: corpo da resposta HTTP excedeu o limite máximo permitido ({limit} bytes).",
+            error_code="response_too_large",
         )
     return data
 
@@ -334,7 +343,89 @@ def fetch_bounded_http_bytes(
 
     Propagação opcional de cabeçalhos W3C `traceparent`/`tracestate` via `_resolve_w3c_trace_headers`.
     """
-    raise NotImplementedError("Contrato declarado; implementação em commit subsequente.")
+    if not isinstance(url, str):
+        raise RuntimeClientError("FAIL_CLOSED: url deve ser string válida.")
+    cleaned_url = url.strip()
+    if not cleaned_url or any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned_url):
+        raise RuntimeClientError("FAIL_CLOSED: url vazia ou com caracteres inválidos.")
+    parsed_url = urllib.parse.urlsplit(cleaned_url)
+    if parsed_url.scheme not in {"http", "https"} or not parsed_url.hostname:
+        raise RuntimeClientError(
+            "FAIL_CLOSED: url deve usar esquema http:// ou https:// com hostname válido."
+        )
+
+    normalized_method = method.strip().upper() if isinstance(method, str) else ""
+    if not normalized_method or _contains_ascii_control_chars(normalized_method):
+        raise RuntimeClientError("FAIL_CLOSED: método HTTP inválido.")
+
+    effective_timeout = _validate_timeout_secs(timeout_sec)
+    limit = _validate_positive_byte_limit(max_bytes, field_name="max_bytes")
+
+    merged_headers: dict[str, str] = dict(headers) if headers is not None else {}
+    existing_lower = {k.lower() for k in merged_headers}
+    trace_headers = _resolve_w3c_trace_headers(
+        traceparent=traceparent,
+        tracestate=tracestate,
+    )
+    for key, val in trace_headers.items():
+        if traceparent is not None or key.lower() not in existing_lower:
+            merged_headers[key] = val
+
+    req = urllib.request.Request(
+        cleaned_url,
+        data=body,
+        headers=merged_headers,
+        method=normalized_method,
+    )
+    try:
+        with _NO_REDIRECT_OPENER.open(req, timeout=effective_timeout) as resp:
+            status_code = int(getattr(resp, "status", 200))
+            if 300 <= status_code < 400:
+                raise RuntimeClientError(
+                    f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {status_code}).",
+                    http_status=status_code,
+                    error_code="http_redirect_blocked",
+                )
+            if reject_if_exceeds_max_bytes:
+                raw_bytes = _read_bounded_bytes(resp, limit)
+                truncated = False
+            else:
+                chunk = resp.read(limit + 1)
+                truncated = len(chunk) > limit
+                raw_bytes = chunk[:limit] if truncated else chunk
+            resp_headers_obj = getattr(resp, "headers", None)
+            response_headers = (
+                {str(k): str(v) for k, v in resp_headers_obj.items()}
+                if resp_headers_obj is not None and hasattr(resp_headers_obj, "items")
+                else {}
+            )
+    except RuntimeClientError:
+        raise
+    except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {exc.code}).",
+                http_status=int(exc.code),
+                error_code="http_redirect_blocked",
+            ) from exc
+        raise RuntimeClientError(
+            f"FAIL_CLOSED: endpoint HTTP retornou status {exc.code} em {normalized_method} {cleaned_url}.",
+            http_status=int(exc.code),
+            error_code="http_error",
+        ) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise RuntimeClientError(
+            f"FAIL_CLOSED: falha de transporte/timeout em {normalized_method} {cleaned_url}: {reason}",
+            error_code="transport_error",
+        ) from exc
+
+    return BoundedHttpResponse(
+        status_code=status_code,
+        body=raw_bytes,
+        headers=response_headers,
+        truncated=truncated,
+    )
 
 
 def _normalize_digest_hex(value: str, *, field_name: str) -> str:
