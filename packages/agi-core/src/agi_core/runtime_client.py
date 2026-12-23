@@ -299,6 +299,44 @@ def _read_bounded_bytes(resp: _ReadableBytes, max_bytes: int) -> bytes:
     return data
 
 
+def _execute_no_redirect_http_request(
+    url: str,
+    *,
+    method: str = "GET",
+    data: bytes | None = None,
+    headers: Mapping[str, str] | None = None,
+    timeout_secs: float,
+    max_response_bytes: int,
+    truncate_response: bool = False,
+) -> tuple[int, bytes]:
+    """Executa requisição HTTP(S) sem redirecionamentos 3xx e com leitura limitada em bytes.
+
+    Centraliza o transporte `urllib.request` no SDK canônico `runtime_client.py` para
+    módulos auxiliares de `agi_core` (`browser_dom`, `mcp_browser_sidecar`, `vision_ocr`).
+    """
+    effective_timeout = _validate_timeout_secs(timeout_secs)
+    effective_limit = _validate_positive_byte_limit(
+        max_response_bytes, field_name="max_response_bytes"
+    )
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers=dict(headers) if headers is not None else {},
+        method=method,
+    )
+    with _NO_REDIRECT_OPENER.open(req, timeout=effective_timeout) as resp:
+        status = int(getattr(resp, "status", 200))
+        if 300 <= status < 400:
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {status})."
+            )
+        if truncate_response:
+            raw_bytes = resp.read(effective_limit)
+        else:
+            raw_bytes = _read_bounded_bytes(resp, effective_limit)
+        return status, raw_bytes
+
+
 def _normalize_digest_hex(value: str, *, field_name: str) -> str:
     cleaned = value.strip().lower()
     if cleaned.startswith("0x"):

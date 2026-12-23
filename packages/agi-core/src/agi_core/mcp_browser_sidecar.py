@@ -20,7 +20,6 @@ import subprocess
 import sys
 import time
 import urllib.error
-import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -35,32 +34,15 @@ from agi_core.langgraph_contract import (
     LangGraphContractError,
     validate_browser_tool_arguments,
 )
+from agi_core.runtime_client import (
+    RuntimeClientError,
+    _execute_no_redirect_http_request,
+)
 
 _MAX_EXPIRED_TOMBSTONES: int = 256
 _TRACKED_TAGS: frozenset[str] = frozenset(
     {"input", "textarea", "button", "a", "div", "p", "span", "h1", "h2", "h3"}
 )
-
-
-class _RedirectBlockedError(RuntimeError):
-    """Erro interno emitido quando o servidor HTTP responde com redirecionamento 3xx."""
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Bloqueia qualquer redirecionamento HTTP 3xx (alinhado ao `FetchUrlTool`)."""
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        raise _RedirectBlockedError(
-            f"FAIL_CLOSED: redirecionamento HTTP {code} bloqueado pela proteção anti-SSRF."
-        )
 
 
 @dataclass
@@ -178,7 +160,6 @@ class BrowserSandboxSidecarEngine:
         self._config = config
         self._active: dict[str, _BrowserSession] = {}
         self._expired: set[str] = set()
-        self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
     @property
     def config(self) -> BrowserSandboxConfig:
@@ -209,28 +190,26 @@ class BrowserSandboxSidecarEngine:
 
     def _fetch_html(self, validated_url: str) -> tuple[int, str] | dict[str, Any]:
         timeout_sec = self._config.request_timeout_ms / 1000.0
-        request = urllib.request.Request(
-            validated_url,
-            method="GET",
-            headers={"User-Agent": "arkhe-mcp-browser-sidecar/1.0"},
-        )
         try:
-            with self._opener.open(request, timeout=timeout_sec) as response:
-                status_code = int(getattr(response, "status", 200))
-                if 300 <= status_code < 400:
-                    return _browser_error(
-                        "http_redirect_blocked",
-                        f"FAIL_CLOSED: redirecionamento HTTP {status_code} bloqueado pela proteção anti-SSRF.",
-                    )
-                raw = response.read(self._config.max_response_bytes + 1)
-                if len(raw) > self._config.max_response_bytes:
-                    return _browser_error(
-                        "response_too_large",
-                        f"FAIL_CLOSED: corpo HTTP excedeu max_response_bytes ({self._config.max_response_bytes}).",
-                    )
-                return status_code, raw.decode("utf-8", errors="replace")
-        except _RedirectBlockedError as exc:
-            return _browser_error("http_redirect_blocked", str(exc))
+            status_code, raw = _execute_no_redirect_http_request(
+                validated_url,
+                method="GET",
+                headers={"User-Agent": "arkhe-mcp-browser-sidecar/1.0"},
+                timeout_secs=timeout_sec,
+                max_response_bytes=self._config.max_response_bytes,
+                truncate_response=False,
+            )
+            return status_code, raw.decode("utf-8", errors="replace")
+        except RuntimeClientError as exc:
+            msg = str(exc)
+            if "redirecionamento HTTP" in msg:
+                return _browser_error("http_redirect_blocked", msg)
+            if "excedeu o limite máximo" in msg:
+                return _browser_error(
+                    "response_too_large",
+                    f"FAIL_CLOSED: corpo HTTP excedeu max_response_bytes ({self._config.max_response_bytes}).",
+                )
+            return _browser_error("navigation_failed", msg)
         except urllib.error.HTTPError as exc:
             if 300 <= exc.code < 400:
                 return _browser_error(

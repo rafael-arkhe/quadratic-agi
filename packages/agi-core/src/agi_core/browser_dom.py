@@ -20,7 +20,6 @@ from html.parser import HTMLParser
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin
-from urllib.request import HTTPRedirectHandler, OpenerDirector, Request, build_opener
 
 from agi_core.langgraph_contract import (
     BROWSER_DOM_CAPABILITY,
@@ -30,6 +29,10 @@ from agi_core.langgraph_contract import (
     BrowserObservation,
     DomainAllowlistPolicy,
     LangGraphContractError,
+)
+from agi_core.runtime_client import (
+    RuntimeClientError,
+    _execute_no_redirect_http_request,
 )
 
 REDACTED_BROWSER_DOM_NOTICE: str = (
@@ -57,23 +60,6 @@ def sanitize_browser_dom_text(raw_text: str) -> tuple[str, bool]:
             return REDACTED_BROWSER_DOM_NOTICE, False
     collapsed = " ".join(normalized.split())
     return collapsed, True
-
-
-class _NoRedirectHandler(HTTPRedirectHandler):
-    """Handler HTTP que bloqueia qualquer redirecionamento `3xx` em modo fail-closed."""
-
-    def redirect_request(  # type: ignore[override]
-        self,
-        req: Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> Request | None:
-        raise LangGraphContractError(
-            f"FAIL_CLOSED: redirecionamento HTTP {code} bloqueado pelo BrowserDomTool."
-        )
 
 
 @dataclass
@@ -258,7 +244,6 @@ class BrowserDomTool:
             )
         self._policy = policy
         self._use_playwright = bool(use_playwright)
-        self._opener: OpenerDirector = build_opener(_NoRedirectHandler())
         self._session = _BrowserSessionState()
 
     @property
@@ -305,21 +290,32 @@ class BrowserDomTool:
         if post_data is not None:
             encoded_body = urlencode(sorted(post_data.items())).encode("utf-8")
             headers["Content-Type"] = "application/x-www-form-urlencoded"
-        request = Request(validated_url, data=encoded_body, headers=headers)
+        method = "POST" if encoded_body is not None else "GET"
         try:
-            with self._opener.open(request, timeout=timeout_sec) as response:
-                status = getattr(response, "status", 200)
-                if 300 <= status < 400:
-                    raise LangGraphContractError(
-                        f"FAIL_CLOSED: redirecionamento HTTP {status} bloqueado pelo BrowserDomTool."
-                    )
-                if not (200 <= status < 300):
-                    raise LangGraphContractError(
-                        f"FAIL_CLOSED: resposta HTTP {status} inesperada em {validated_url}."
-                    )
-                raw_bytes = response.read(self._policy.max_dom_bytes)
+            status, raw_bytes = _execute_no_redirect_http_request(
+                validated_url,
+                method=method,
+                data=encoded_body,
+                headers=headers,
+                timeout_secs=timeout_sec,
+                max_response_bytes=self._policy.max_dom_bytes,
+                truncate_response=True,
+            )
+            if not (200 <= status < 300):
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: resposta HTTP {status} inesperada em {validated_url}."
+                )
         except LangGraphContractError:
             raise
+        except RuntimeClientError as exc:
+            code_match = re.search(r"HTTP\s+(\d{3})", str(exc))
+            if code_match is not None:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: redirecionamento HTTP {code_match.group(1)} bloqueado pelo BrowserDomTool."
+                ) from exc
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: redirecionamento HTTP bloqueado pelo BrowserDomTool: {exc}"
+            ) from exc
         except HTTPError as exc:
             if 300 <= exc.code < 400:
                 raise LangGraphContractError(
