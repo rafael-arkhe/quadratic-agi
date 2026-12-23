@@ -26,7 +26,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from agi_core.langgraph_contract import (
     DualEpochHeader,
@@ -56,6 +56,8 @@ DEFAULT_MAX_ERROR_BYTES = 64 * 1024
 MAX_VISION_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_W3C_TRACEPARENT_BYTES = 128
 MAX_W3C_TRACESTATE_BYTES = 512
+BodyLimitPolicy = Literal["truncate", "reject"]
+VALID_BODY_LIMIT_POLICIES: frozenset[str] = frozenset({"truncate", "reject"})
 _BLOCKED_METADATA_HOSTS = frozenset(
     {
         "metadata.google.internal",
@@ -68,9 +70,18 @@ _BLOCKED_METADATA_HOSTS = frozenset(
 class RuntimeClientError(RuntimeError):
     """Erro fail-closed em chamadas delegadas ao `arkhe-runtime`."""
 
-    def __init__(self, message: str, *, quarantined: bool = False) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        quarantined: bool = False,
+        status_code: int | None = None,
+        error_code: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.quarantined = quarantined
+        self.status_code = status_code
+        self.error_code = error_code
 
 
 class RuntimeHandoffRejectedError(RuntimeClientError):
@@ -1297,8 +1308,86 @@ class VisionGatewayClient:
         )
 
 
+@dataclass(frozen=True)
+class BoundedHttpResponse:
+    """Resposta HTTP limitada em bytes retornada pelo transporte canônico fail-closed."""
+
+    status_code: int
+    body: bytes
+    headers: Mapping[str, str] = field(default_factory=dict)
+    truncated: bool = False
+    url: str = ""
+
+    def decode_text(self, encoding: str = "utf-8", errors: str = "replace") -> str:
+        """Decodifica o corpo binário limitado como texto."""
+        return self.body.decode(encoding, errors=errors)
+
+
+def fetch_bounded_http_bytes(
+    url: str,
+    *,
+    method: str = "GET",
+    body: bytes | None = None,
+    headers: Mapping[str, str] | None = None,
+    timeout_secs: float = 10.0,
+    max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+    body_limit_policy: BodyLimitPolicy = "reject",
+    allow_insecure_http: bool = False,
+    traceparent: str | None = None,
+    tracestate: str | None = None,
+) -> BoundedHttpResponse:
+    """Executa requisição HTTP fail-closed com anti-SSRF, bloqueio de 3xx, limite de corpo e W3C trace."""
+    raise NotImplementedError("Implementação de fetch_bounded_http_bytes pendente no Commit 2.")
+
+
+class BrowserHttpTransport:
+    """Adaptador de transporte HTTP unificado para ferramentas DOM/MCP com anti-SSRF, no-3xx e W3C trace."""
+
+    def __init__(
+        self,
+        *,
+        timeout_secs: float = 10.0,
+        max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+        body_limit_policy: BodyLimitPolicy = "reject",
+        allow_insecure_http: bool = False,
+        default_headers: Mapping[str, str] | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
+    ) -> None:
+        self.timeout_secs = _validate_timeout_secs(timeout_secs)
+        self.max_bytes = _validate_positive_byte_limit(max_bytes, field_name="max_bytes")
+        if body_limit_policy not in VALID_BODY_LIMIT_POLICIES:
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: body_limit_policy inválido ({body_limit_policy!r}); esperado 'truncate' ou 'reject'."
+            )
+        self.body_limit_policy: BodyLimitPolicy = body_limit_policy
+        self.allow_insecure_http = bool(allow_insecure_http)
+        self.default_headers: dict[str, str] = dict(default_headers or {})
+        self.traceparent = traceparent
+        self.tracestate = tracestate
+
+    def fetch(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        body: bytes | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout_secs: float | None = None,
+        max_bytes: int | None = None,
+        body_limit_policy: BodyLimitPolicy | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
+    ) -> BoundedHttpResponse:
+        """Executa requisição HTTP via transporte canônico com injeção automática de W3C trace."""
+        raise NotImplementedError("Implementação de BrowserHttpTransport.fetch pendente no Commit 2.")
+
+
 __all__ = [
     "ADMITTED_HANDOFF_STATUS",
+    "BodyLimitPolicy",
+    "BoundedHttpResponse",
+    "BrowserHttpTransport",
     "CognitionHandoffRequest",
     "CognitionHandoffResponse",
     "DEFAULT_DELEGATED_TOKEN_TTL_SECS",
@@ -1327,8 +1416,10 @@ __all__ = [
     "RuntimeHandoffPort",
     "RuntimeHandoffRejectedError",
     "TripwireEvent",
+    "VALID_BODY_LIMIT_POLICIES",
     "VisionGatewayClient",
     "VisionServingPort",
+    "fetch_bounded_http_bytes",
     "sign_delegated_runtime_token",
     "verify_delegated_runtime_token",
 ]
