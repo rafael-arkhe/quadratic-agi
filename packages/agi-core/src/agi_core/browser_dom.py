@@ -18,9 +18,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin
-from urllib.request import HTTPRedirectHandler, OpenerDirector, Request, build_opener
 
 from agi_core.langgraph_contract import (
     BROWSER_DOM_CAPABILITY,
@@ -31,6 +29,7 @@ from agi_core.langgraph_contract import (
     DomainAllowlistPolicy,
     LangGraphContractError,
 )
+from agi_core.runtime_client import RuntimeClientError, fetch_bounded_http_bytes
 
 REDACTED_BROWSER_DOM_NOTICE: str = (
     "[tool:browser_dom redacted] Tool output blocked by prompt injection guard."
@@ -57,23 +56,6 @@ def sanitize_browser_dom_text(raw_text: str) -> tuple[str, bool]:
             return REDACTED_BROWSER_DOM_NOTICE, False
     collapsed = " ".join(normalized.split())
     return collapsed, True
-
-
-class _NoRedirectHandler(HTTPRedirectHandler):
-    """Handler HTTP que bloqueia qualquer redirecionamento `3xx` em modo fail-closed."""
-
-    def redirect_request(  # type: ignore[override]
-        self,
-        req: Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> Request | None:
-        raise LangGraphContractError(
-            f"FAIL_CLOSED: redirecionamento HTTP {code} bloqueado pelo BrowserDomTool."
-        )
 
 
 @dataclass
@@ -258,7 +240,6 @@ class BrowserDomTool:
             )
         self._policy = policy
         self._use_playwright = bool(use_playwright)
-        self._opener: OpenerDirector = build_opener(_NoRedirectHandler())
         self._session = _BrowserSessionState()
 
     @property
@@ -305,35 +286,34 @@ class BrowserDomTool:
         if post_data is not None:
             encoded_body = urlencode(sorted(post_data.items())).encode("utf-8")
             headers["Content-Type"] = "application/x-www-form-urlencoded"
-        request = Request(validated_url, data=encoded_body, headers=headers)
         try:
-            with self._opener.open(request, timeout=timeout_sec) as response:
-                status = getattr(response, "status", 200)
-                if 300 <= status < 400:
-                    raise LangGraphContractError(
-                        f"FAIL_CLOSED: redirecionamento HTTP {status} bloqueado pelo BrowserDomTool."
-                    )
-                if not (200 <= status < 300):
-                    raise LangGraphContractError(
-                        f"FAIL_CLOSED: resposta HTTP {status} inesperada em {validated_url}."
-                    )
-                raw_bytes = response.read(self._policy.max_dom_bytes)
-        except LangGraphContractError:
-            raise
-        except HTTPError as exc:
-            if 300 <= exc.code < 400:
+            response = fetch_bounded_http_bytes(
+                validated_url,
+                method="POST" if encoded_body is not None else "GET",
+                body=encoded_body,
+                headers=headers,
+                timeout_sec=timeout_sec,
+                max_bytes=self._policy.max_dom_bytes,
+                reject_if_exceeds_max_bytes=False,
+            )
+        except RuntimeClientError as exc:
+            if exc.error_code == "http_redirect_blocked" and exc.http_status is not None:
                 raise LangGraphContractError(
-                    f"FAIL_CLOSED: redirecionamento HTTP {exc.code} bloqueado pelo BrowserDomTool."
+                    f"FAIL_CLOSED: redirecionamento HTTP {exc.http_status} bloqueado pelo BrowserDomTool."
                 ) from exc
-            raise LangGraphContractError(
-                f"FAIL_CLOSED: resposta HTTP {exc.code} em {validated_url}."
-            ) from exc
-        except (URLError, TimeoutError, OSError) as exc:
+            if exc.http_status is not None:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: resposta HTTP {exc.http_status} em {validated_url}."
+                ) from exc
             raise LangGraphContractError(
                 f"FAIL_CLOSED: falha de transporte ao acessar {validated_url}: {exc}"
             ) from exc
 
-        return raw_bytes.decode("utf-8", errors="replace")
+        if not (200 <= response.status_code < 300):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: resposta HTTP {response.status_code} inesperada em {validated_url}."
+            )
+        return response.body.decode("utf-8", errors="replace")
 
     def _build_observation(
         self,

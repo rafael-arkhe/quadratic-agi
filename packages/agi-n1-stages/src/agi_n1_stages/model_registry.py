@@ -1185,6 +1185,11 @@ class ModelVersionRegistryClient:
         weights_sha256: str | None = None,
         aibom_document: AibomDocument | Mapping[str, Any] | None = None,
     ) -> ModelVersionRecord:
+        """Promove versão pinada em modo fail-closed.
+
+        Contrato (`A1/GOV3/GOV4`, `H5 -> V2`): não existe flag de bypass e a
+        verificação offline via `verify_aibom_document()` é incondicional.
+        """
         if is_mutable_alias(model_version):
             raise ValueError(f"Alias mutável proibido em promote(): {model_version!r}")
         key = (model_name, model_version)

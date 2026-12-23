@@ -56,6 +56,7 @@ from agi_core.langgraph_contract import (
     compute_canonical_state_digest,
     validate_browser_tool_arguments,
     verify_canonical_state_digest,
+    verify_read_only_fs_barrier,
     verify_thread_context_binding,
 )
 from agi_core.langgraph_runner import (
@@ -1441,6 +1442,50 @@ def test_code_interpreter_landlock_rejects_egress_and_fs_write() -> None:
     with pytest.raises(LangGraphContractError, match="read_only_fs"):
         SandboxExecSpec(code="print(1)", read_only_fs=False)
 
+    # Contrato fail-closed de barreira kernel-level para `read_only_fs=True`.
+    assert (
+        verify_read_only_fs_barrier(
+            apply_landlock=True,
+            landlock_enforced=True,
+            remount_ro_enforced=False,
+        )
+        == "landlock-lsm"
+    )
+    assert (
+        verify_read_only_fs_barrier(
+            apply_landlock=True,
+            landlock_enforced=True,
+            remount_ro_enforced=True,
+        )
+        == "landlock-lsm+remount-ro"
+    )
+    assert (
+        verify_read_only_fs_barrier(
+            apply_landlock=False,
+            landlock_enforced=False,
+            remount_ro_enforced=True,
+        )
+        == "remount-ro"
+    )
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: apply_landlock=True"):
+        verify_read_only_fs_barrier(
+            apply_landlock=True,
+            landlock_enforced=False,
+            remount_ro_enforced=False,
+        )
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: apply_landlock=True"):
+        verify_read_only_fs_barrier(
+            apply_landlock=True,
+            landlock_enforced=False,
+            remount_ro_enforced=True,
+        )
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: apply_landlock=False"):
+        verify_read_only_fs_barrier(
+            apply_landlock=False,
+            landlock_enforced=False,
+            remount_ro_enforced=False,
+        )
+
     # 2. Exposição via ToolCapabilityPolicy no LangGraphRunner exige `code_interpreter:python`.
     interpreter = LandlockCodeInterpreter()
     tool_executor = build_code_interpreter_tool_executor(
@@ -1784,6 +1829,233 @@ def test_code_interpreter_rejects_unimplemented_firecracker_and_blocks_target_en
     assert len(spy_calls) == 1
     assert spy_calls[0].target_environment == "production"
     assert spy_calls[0].isolation_backend == "auto"
+
+
+def test_code_interpreter_remount_eacces_requires_landlock_fail_closed(tmp_path: Path) -> None:
+    """Regressão AppArmor/ubuntu-26.04: `mount()` retornando EACCES exige Landlock ativo e falha fechado sem ele."""
+    import json
+
+    from agi_core.code_interpreter import (
+        _CHILD_BOOTSTRAP_SCRIPT,
+        probe_kernel_sandbox_capabilities,
+    )
+
+    workspace = tmp_path / "ro-workspace"
+    workspace.mkdir(mode=0o500)
+
+    def _run_bootstrap_with_mount_harness(
+        *,
+        apply_landlock: bool,
+        code: str,
+        mount_fail_errno: int,
+        fail_on_remount_only: bool = False,
+        mock_landlock_mode: str = "real",
+    ) -> subprocess.CompletedProcess[str]:
+        """Executa `_CHILD_BOOTSTRAP_SCRIPT` em subprocesso isolado interceptando `libc.mount`."""
+        harness = f"""
+import ctypes
+import errno
+import io
+import json
+import os
+import sys
+
+_REAL_CDLL = ctypes.CDLL
+_MOUNT_FAIL_ERRNO = {mount_fail_errno!r}
+_FAIL_ON_REMOUNT_ONLY = {fail_on_remount_only!r}
+_MOCK_LANDLOCK_MODE = {mock_landlock_mode!r}
+_MOUNT_CALLS = []
+_LANDLOCK_CALLS = []
+
+
+class _InterceptedLibc:
+    def __init__(self, real_libc):
+        self._real = real_libc
+
+    def prctl(self, *args):
+        return self._real.prctl(*args)
+
+    def unshare(self, *args):
+        return self._real.unshare(*args)
+
+    def mount(self, source, target, fstype, flags, data):
+        _MOUNT_CALLS.append((source is not None, target.decode("utf-8") if target else None, int(flags)))
+        if _FAIL_ON_REMOUNT_ONLY and source is not None:
+            return 0
+        ctypes.set_errno(_MOUNT_FAIL_ERRNO)
+        return -1
+
+    def syscall(self, number, *args):
+        if _MOCK_LANDLOCK_MODE == "real":
+            return self._real.syscall(number, *args)
+        _LANDLOCK_CALLS.append(int(number))
+        if int(number) == 444:
+            return os.open("/dev/null", os.O_RDONLY | os.O_CLOEXEC)
+        if int(number) == 445:
+            return 0
+        if int(number) == 446:
+            if _MOCK_LANDLOCK_MODE == "fail_restrict":
+                ctypes.set_errno(errno.EPERM)
+                return -1
+            return 0
+        return self._real.syscall(number, *args)
+
+
+def _patched_cdll(name, *args, **kwargs):
+    real = _REAL_CDLL(name, *args, **kwargs)
+    if name == "libc.so.6":
+        return _InterceptedLibc(real)
+    return real
+
+
+ctypes.CDLL = _patched_cdll
+raw_payload = sys.stdin.read()
+sys.stdin = io.StringIO(raw_payload)
+try:
+    exec(compile({_CHILD_BOOTSTRAP_SCRIPT!r}, "<bootstrap-test>", "exec"), {{"__name__": "__main__"}})
+finally:
+    if _MOCK_LANDLOCK_MODE != "real":
+        print(
+            "__HARNESS_TRACE__=" + json.dumps({{"mount_calls": _MOUNT_CALLS, "landlock_calls": _LANDLOCK_CALLS}}),
+            file=sys.stderr,
+        )
+"""
+        payload = json.dumps(
+            {
+                "apply_landlock": apply_landlock,
+                "code": code,
+                "language": "python",
+                "max_cpu_seconds": 5,
+                "max_memory_bytes": 256 * 1024 * 1024,
+                "sql_schema_statements": [],
+                "workspace_dir": str(workspace),
+            },
+            sort_keys=True,
+        )
+        return subprocess.run(
+            [sys.executable, "-I", "-c", harness],
+            input=payload,
+            capture_output=True,
+            text=True,
+            cwd=str(workspace),
+            timeout=10,
+            check=False,
+        )
+
+    try:
+        # 1. Com `apply_landlock=False`, `mount()` retornando EACCES (13) DEVE falhar fechado
+        #    incondicionalmente, sem nunca executar o código do usuário.
+        res_no_landlock = _run_bootstrap_with_mount_harness(
+            apply_landlock=False,
+            code="print('SHOULD_NOT_EXECUTE')",
+            mount_fail_errno=13,
+        )
+        assert res_no_landlock.returncode != 0
+        assert "FAIL_CLOSED: remount read-only falhou" in res_no_landlock.stderr
+        assert "errno=13" in res_no_landlock.stderr
+        assert "SHOULD_NOT_EXECUTE" not in res_no_landlock.stdout
+
+        # 2. Mesmo com `apply_landlock=True`, erro inesperado no `mount()` (ex.: EINVAL=22)
+        #    continua falhando fechado.
+        res_unexpected_errno = _run_bootstrap_with_mount_harness(
+            apply_landlock=True,
+            code="print('SHOULD_NOT_EXECUTE')",
+            mount_fail_errno=22,
+            mock_landlock_mode="success",
+        )
+        assert res_unexpected_errno.returncode != 0
+        assert "FAIL_CLOSED: remount read-only falhou" in res_unexpected_errno.stderr
+        assert "errno=22" in res_unexpected_errno.stderr
+        assert "SHOULD_NOT_EXECUTE" not in res_unexpected_errno.stdout
+
+        # 3. Com `apply_landlock=True` e `mount()` retornando EACCES (13), o passo 3 preserva
+        #    as flags existentes de `statvfs.f_flag` na chamada de remount e prossegue ao passo 4,
+        #    onde `landlock_restrict_self` (446) é obrigatório.
+        res_landlock_mock_ok = _run_bootstrap_with_mount_harness(
+            apply_landlock=True,
+            code="print(21 * 2)",
+            mount_fail_errno=13,
+            fail_on_remount_only=True,
+            mock_landlock_mode="success",
+        )
+        assert res_landlock_mock_ok.returncode == 0, res_landlock_mock_ok.stderr
+        assert res_landlock_mock_ok.stdout.strip() == "42"
+        trace_line = [
+            line
+            for line in res_landlock_mock_ok.stderr.splitlines()
+            if line.startswith("__HARNESS_TRACE__=")
+        ][-1]
+        trace = json.loads(trace_line.split("=", 1)[1])
+        assert 444 in trace["landlock_calls"]
+        assert 445 in trace["landlock_calls"]
+        assert 446 in trace["landlock_calls"]
+
+        # Valida preservação das flags de montagem existentes (`statvfs.f_flag`) no remount.
+        remount_calls = [call for call in trace["mount_calls"] if call[0] is False]
+        assert remount_calls, "Esperada chamada de remount (source=None) para workspace_dir e /tmp"
+        tmp_f_flag = os.statvfs("/tmp").f_flag
+        expected_preserved = tmp_f_flag & (2 | 4 | 8 | 16 | 1024 | 2048)
+        if tmp_f_flag & getattr(os, "ST_RELATIME", 4096):
+            expected_preserved |= 1 << 21
+        tmp_remount_flags = [flags for _has_src, tgt, flags in remount_calls if tgt == "/tmp"]
+        assert tmp_remount_flags
+        assert (tmp_remount_flags[0] & expected_preserved) == expected_preserved
+        assert (tmp_remount_flags[0] & (4096 | 32 | 1)) == (4096 | 32 | 1)
+
+        # 4. Com `apply_landlock=True` e `mount()` retornando EACCES (13), se
+        #    `landlock_restrict_self` falhar, DEVE falhar fechado sem executar o payload.
+        res_landlock_fail = _run_bootstrap_with_mount_harness(
+            apply_landlock=True,
+            code="print('SHOULD_NOT_EXECUTE')",
+            mount_fail_errno=13,
+            mock_landlock_mode="fail_restrict",
+        )
+        assert res_landlock_fail.returncode != 0
+        assert "FAIL_CLOSED: landlock_restrict_self falhou" in res_landlock_fail.stderr
+        assert "SHOULD_NOT_EXECUTE" not in res_landlock_fail.stdout
+
+        # 5. Validação contra o kernel real do host:
+        #    - Se Landlock ABI >= 4 estiver ativo (ex.: ubuntu-26.04), `mount()` EACCES +
+        #      `apply_landlock=True` executa código benigno e bloqueia escrita em `escape.txt`
+        #      e `/tmp/arkhe_sandbox_escape.txt` via Landlock LSM real.
+        #    - Se Landlock não estiver ativo no kernel do host, `apply_landlock=True` falha
+        #      fechado em `landlock_create_ruleset` sem executar o código.
+        caps = probe_kernel_sandbox_capabilities()
+        if caps.landlock_supported:
+            real_ok = _run_bootstrap_with_mount_harness(
+                apply_landlock=True,
+                code="print(21 * 2)",
+                mount_fail_errno=13,
+                mock_landlock_mode="real",
+            )
+            assert real_ok.returncode == 0, real_ok.stderr
+            assert real_ok.stdout.strip() == "42"
+
+            for target_path in ("'escape.txt'", "'/tmp/arkhe_sandbox_escape.txt'"):
+                real_fs = _run_bootstrap_with_mount_harness(
+                    apply_landlock=True,
+                    code=f"open({target_path}, 'w').write('unauthorized')\n",
+                    mount_fail_errno=13,
+                    mock_landlock_mode="real",
+                )
+                assert real_fs.returncode != 0, (
+                    f"Landlock deveria bloquear escrita em {target_path}"
+                )
+                assert "PermissionError" in real_fs.stderr or "OSError" in real_fs.stderr, (
+                    real_fs.stderr
+                )
+        else:
+            real_unavailable = _run_bootstrap_with_mount_harness(
+                apply_landlock=True,
+                code="print('SHOULD_NOT_EXECUTE')",
+                mount_fail_errno=13,
+                mock_landlock_mode="real",
+            )
+            assert real_unavailable.returncode != 0
+            assert "FAIL_CLOSED: landlock_create_ruleset falhou" in real_unavailable.stderr
+            assert "SHOULD_NOT_EXECUTE" not in real_unavailable.stdout
+    finally:
+        os.chmod(workspace, 0o700)
 
 
 def test_voice_turn_adapter_streams_and_aborts_on_barge_in() -> None:
