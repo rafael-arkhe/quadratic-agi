@@ -338,6 +338,19 @@ class CastSafetyPlaneHeartbeatSink:
         env: Mapping[str, str] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
+        """Inicializa o sink EVM fail-closed via `cast send`.
+
+        Contrato de `runner`:
+            - Quando `runner` é `None`, `_run_cast` executa `subprocess.run(..., env=child_env)`
+              com injeção isolada de `ETH_PRIVATE_KEY` (modo chave privada) ou remoção
+              de `ETH_PRIVATE_KEY` residual (modo `--account`).
+            - Quando `runner` implementa `EnvCommandRunner` (aceita `env` ou `**kwargs`),
+              `_run_cast` constrói e sanitiza `child_env` antes do despacho e encaminha
+              `env=child_env`.
+            - Runners legados de 2 argumentos (`CommandRunner`, usados em testes
+              unitários) permanecem suportados por compatibilidade retroativa sem
+              encaminhamento de `env`.
+        """
         if not isinstance(config, EvmHeartbeatSinkConfig):
             raise TypeError("config deve ser uma instância de EvmHeartbeatSinkConfig.")
         self.config = config
