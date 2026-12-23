@@ -286,6 +286,18 @@ jobs:
                 msg=f"Job publish-release deve declarar '{scope}: write' para publicação e atestação SLSA.",
             )
 
+        job_if = publish_job.get("if")
+        self.assertIs(
+            cwp.evaluate_if_for_event(job_if, "pull_request"),
+            False,
+            msg=f"Job publish-release deve excluir explicitamente 'pull_request': {job_if!r}",
+        )
+        self.assertIs(
+            cwp.evaluate_if_for_event(job_if, "pull_request_target"),
+            False,
+            msg=f"Job publish-release deve excluir explicitamente 'pull_request_target': {job_if!r}",
+        )
+
         needs = publish_job.get("needs", [])
         if isinstance(needs, str):
             needs = [needs]

@@ -56,7 +56,7 @@ _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
 )
 
 
-def _validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
+def validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
     """Valida URL HTTP/RPC em modo fail-closed contra SSRF, metadata/link-local e HTTP inseguro."""
     if not isinstance(url, str):
         raise ValueError("FAIL_CLOSED: URL RPC/LCD deve ser string válida.")
@@ -112,6 +112,9 @@ def _validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
     return cleaned
 
 
+_validate_rpc_url = validate_rpc_url
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Bloqueia qualquer redirecionamento HTTP (3xx) em modo fail-closed."""
 
@@ -160,6 +163,43 @@ def _read_bounded(stream: Any, max_bytes: int = MAX_RPC_RESPONSE_BYTES) -> bytes
                 f"FAIL_CLOSED: resposta HTTP/RPC excedeu o limite máximo permitido ({max_bytes} bytes)."
             )
         remaining = (max_bytes + 1) - len(buf)
+    return bytes(buf)
+
+
+def read_bounded_httpx_response(
+    response: Any,
+    max_bytes: int = MAX_RPC_RESPONSE_BYTES,
+) -> bytes:
+    """Valida status no-redirect e lê resposta `httpx` via `iter_bytes()` com limite máximo de bytes."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("FAIL_CLOSED: max_bytes deve ser um inteiro positivo.")
+    status_code = getattr(response, "status_code", None)
+    if status_code is not None and 300 <= int(status_code) < 400:
+        raise RuntimeError(
+            f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {int(status_code)})."
+        )
+    response.raise_for_status()
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        content_length = headers.get("content-length")
+        if content_length is not None:
+            try:
+                declared_len = int(str(content_length).strip())
+            except ValueError:
+                declared_len = -1
+            if declared_len > max_bytes:
+                raise RuntimeError(
+                    f"FAIL_CLOSED: resposta HTTP/RPC excedeu o limite máximo permitido ({max_bytes} bytes)."
+                )
+    buf = bytearray()
+    for chunk in response.iter_bytes():
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise RuntimeError(
+                f"FAIL_CLOSED: resposta HTTP/RPC excedeu o limite máximo permitido ({max_bytes} bytes)."
+            )
     return bytes(buf)
 
 
