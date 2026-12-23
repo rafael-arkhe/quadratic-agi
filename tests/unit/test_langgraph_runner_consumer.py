@@ -56,6 +56,7 @@ from agi_core.langgraph_contract import (
     compute_canonical_state_digest,
     validate_browser_tool_arguments,
     verify_canonical_state_digest,
+    verify_read_only_fs_barrier,
     verify_thread_context_binding,
 )
 from agi_core.langgraph_runner import (
@@ -1440,6 +1441,50 @@ def test_code_interpreter_landlock_rejects_egress_and_fs_write() -> None:
         SandboxExecSpec(code="print(1)", allow_network=True)
     with pytest.raises(LangGraphContractError, match="read_only_fs"):
         SandboxExecSpec(code="print(1)", read_only_fs=False)
+
+    # Contrato fail-closed de barreira kernel-level para `read_only_fs=True`.
+    assert (
+        verify_read_only_fs_barrier(
+            apply_landlock=True,
+            landlock_enforced=True,
+            remount_ro_enforced=False,
+        )
+        == "landlock-lsm"
+    )
+    assert (
+        verify_read_only_fs_barrier(
+            apply_landlock=True,
+            landlock_enforced=True,
+            remount_ro_enforced=True,
+        )
+        == "landlock-lsm+remount-ro"
+    )
+    assert (
+        verify_read_only_fs_barrier(
+            apply_landlock=False,
+            landlock_enforced=False,
+            remount_ro_enforced=True,
+        )
+        == "remount-ro"
+    )
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: apply_landlock=True"):
+        verify_read_only_fs_barrier(
+            apply_landlock=True,
+            landlock_enforced=False,
+            remount_ro_enforced=False,
+        )
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: apply_landlock=True"):
+        verify_read_only_fs_barrier(
+            apply_landlock=True,
+            landlock_enforced=False,
+            remount_ro_enforced=True,
+        )
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED: apply_landlock=False"):
+        verify_read_only_fs_barrier(
+            apply_landlock=False,
+            landlock_enforced=False,
+            remount_ro_enforced=False,
+        )
 
     # 2. Exposição via ToolCapabilityPolicy no LangGraphRunner exige `code_interpreter:python`.
     interpreter = LandlockCodeInterpreter()

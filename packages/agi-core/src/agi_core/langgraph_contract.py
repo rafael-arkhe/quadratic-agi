@@ -1181,6 +1181,46 @@ def compute_sandbox_receipt_digest(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(SANDBOX_RECEIPT_DIGEST_DOMAIN + encoded).hexdigest()
 
 
+def verify_read_only_fs_barrier(
+    *,
+    apply_landlock: bool,
+    landlock_enforced: bool,
+    remount_ro_enforced: bool,
+) -> str:
+    """Valida o invariante fail-closed de barreira kernel-level para `read_only_fs=True`.
+
+    Regras normativas:
+    - Quando `apply_landlock=True` (backend `landlock-lsm`, ABI >= 4), exige
+      `landlock_restrict_self` bem-sucedido (`landlock_enforced=True`), mesmo quando o
+      remount bind read-only retorna `EACCES`/`EPERM` sob AppArmor/userns.
+    - Quando `apply_landlock=False` (fallback `linux-ns-rlimit-ci`), exige remount bind
+      read-only bem-sucedido para `workspace_dir` e `/tmp` (`remount_ro_enforced=True`).
+    - Nunca permite execução sem ao menos uma barreira kernel-level read-only ativa.
+    """
+    for name, value in (
+        ("apply_landlock", apply_landlock),
+        ("landlock_enforced", landlock_enforced),
+        ("remount_ro_enforced", remount_ro_enforced),
+    ):
+        if not isinstance(value, bool):
+            raise LangGraphContractError(f"FAIL_CLOSED: campo {name} deve ser booleano.")
+
+    if apply_landlock:
+        if not landlock_enforced:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: apply_landlock=True exige landlock_restrict_self bem-sucedido "
+                "para enforçar read_only_fs=True."
+            )
+        return "landlock-lsm+remount-ro" if remount_ro_enforced else "landlock-lsm"
+
+    if not remount_ro_enforced:
+        raise LangGraphContractError(
+            "FAIL_CLOSED: apply_landlock=False exige remount bind read-only bem-sucedido "
+            "para workspace_dir e /tmp."
+        )
+    return "remount-ro"
+
+
 @dataclass(frozen=True)
 class SandboxExecSpec:
     """Especificação imutável e fail-closed para execução REPL Python/SQL em sandbox.
@@ -1189,6 +1229,12 @@ class SandboxExecSpec:
     `target_environment` e `isolation_backend` são parâmetros de infraestrutura
     controlados exclusivamente pelo host/política e NUNCA podem ser fornecidos ou
     sobrescritos pelo payload não confiável da ferramenta (`arguments`).
+
+    INVARIANTE `read_only_fs=True`:
+    A proteção de filesystem read-only exige ao menos uma barreira kernel-level ativa
+    antes de executar código do usuário: `landlock_restrict_self` bem-sucedido quando
+    `apply_landlock=True` ou remount bind read-only bem-sucedido para `workspace_dir` e
+    `/tmp` (preservando flags existentes de montagem) quando `apply_landlock=False`.
     """
 
     code: str
@@ -3403,6 +3449,10 @@ class SandboxExecutor(Protocol):
       `firecracker-microvm` sem driver Firecracker/jailer ativo) ou indisponível no host
       DEVE lançar `SandboxUnavailableError` fail-closed, nunca executar sem isolamento
       ou emitir recibo com backend não aplicado.
+    - A proteção `read_only_fs=True` exige `landlock_restrict_self` bem-sucedido quando
+      `apply_landlock=True` (podendo tolerar `EACCES`/`EPERM` no remount bind sob
+      AppArmor/userns) ou remount bind read-only bem-sucedido para `workspace_dir` e
+      `/tmp` quando `apply_landlock=False`, nunca executando sem barreira kernel-level ativa.
     """
 
     def execute(self, spec: SandboxExecSpec) -> SandboxExecReceipt:
@@ -3555,5 +3605,6 @@ __all__ = [
     "triage_multimodal_text",
     "validate_browser_tool_arguments",
     "verify_canonical_state_digest",
+    "verify_read_only_fs_barrier",
     "verify_thread_context_binding",
 ]
