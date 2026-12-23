@@ -8,6 +8,7 @@ RECONCILIATION_REQUIRED`), a derivação determinística da chave de idempotênc
 from __future__ import annotations
 
 import hashlib
+import math
 import sqlite3
 import threading
 import time
@@ -43,6 +44,53 @@ class EffectRecord:
     details: str = ""
     created_at: float = 0.0
     updated_at: float = 0.0
+
+
+@dataclass(frozen=True)
+class RelayerLedgerPurgeReceipt:
+    """Recibo auditável da purga transacional de efeitos `CONFIRMED` expirados no relayer."""
+
+    purged_effects: int
+    cutoff_epoch: float
+    executed_at_epoch: float
+    max_age_seconds: float
+    preserved_non_terminal: int = 0
+
+    def __post_init__(self) -> None:
+        for field_name, value in (
+            ("purged_effects", self.purged_effects),
+            ("preserved_non_terminal", self.preserved_non_terminal),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(
+                    f"FAIL_CLOSED: {field_name} no RelayerLedgerPurgeReceipt deve ser inteiro >= 0"
+                )
+        if (
+            isinstance(self.max_age_seconds, bool)
+            or not isinstance(self.max_age_seconds, (int, float))
+            or not math.isfinite(self.max_age_seconds)
+            or self.max_age_seconds <= 0.0
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: max_age_seconds no RelayerLedgerPurgeReceipt deve ser finito e > 0"
+            )
+        if (
+            isinstance(self.executed_at_epoch, bool)
+            or not isinstance(self.executed_at_epoch, (int, float))
+            or not math.isfinite(self.executed_at_epoch)
+            or self.executed_at_epoch < 0.0
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: executed_at_epoch no RelayerLedgerPurgeReceipt deve ser finito e >= 0"
+            )
+        if (
+            isinstance(self.cutoff_epoch, bool)
+            or not isinstance(self.cutoff_epoch, (int, float))
+            or not math.isfinite(self.cutoff_epoch)
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: cutoff_epoch no RelayerLedgerPurgeReceipt deve ser número finito"
+            )
 
 
 def compute_idempotency_key(
@@ -135,6 +183,15 @@ class EffectLedger(Protocol):
         """Lista todos os efeitos pendentes de reconciliação (`RECONCILIATION_REQUIRED`)."""
         ...
 
+    def purge_expired_terminal(
+        self,
+        *,
+        max_age_seconds: float,
+        now_epoch: float | None = None,
+    ) -> RelayerLedgerPurgeReceipt:
+        """Remove atomicamente efeitos terminais (`CONFIRMED`) expirados preservando estados ativos."""
+        ...
+
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS anchor_effects (
@@ -158,6 +215,8 @@ CREATE INDEX IF NOT EXISTS idx_anchor_effects_state
     ON anchor_effects(state);
 CREATE INDEX IF NOT EXISTS idx_anchor_effects_dest_state
     ON anchor_effects(chain_id, contract_addr, state);
+CREATE INDEX IF NOT EXISTS idx_anchor_effects_state_updated
+    ON anchor_effects(state, updated_at);
 """
 
 _SELECT_COLUMNS = (
@@ -521,3 +580,74 @@ class SqliteEffectLedger:
                 (AnchorEffectState.RECONCILIATION_REQUIRED.value,),
             ).fetchall()
             return [_row_to_record(r) for r in rows]
+
+    def purge_expired_terminal(
+        self,
+        *,
+        max_age_seconds: float,
+        now_epoch: float | None = None,
+    ) -> RelayerLedgerPurgeReceipt:
+        """Expurga atomicamente apenas efeitos `CONFIRMED` expirados (`updated_at <= cutoff`).
+
+        Garantias fail-closed:
+        - Rejeita `max_age_seconds` não finito ou `<= 0` e `now_epoch` não finito ou `< 0`.
+        - Jamais toca registros em `PREPARED`, `BROADCASTED` ou `RECONCILIATION_REQUIRED`.
+        """
+        if (
+            isinstance(max_age_seconds, bool)
+            or not isinstance(max_age_seconds, (int, float))
+            or not math.isfinite(max_age_seconds)
+            or max_age_seconds <= 0.0
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: max_age_seconds deve ser número finito > 0 para purga do ledger"
+            )
+        if now_epoch is None:
+            effective_now = time.time()
+        else:
+            if (
+                isinstance(now_epoch, bool)
+                or not isinstance(now_epoch, (int, float))
+                or not math.isfinite(now_epoch)
+                or now_epoch < 0.0
+            ):
+                raise ValueError(
+                    "FAIL_CLOSED: now_epoch deve ser número finito >= 0 para purga do ledger"
+                )
+            effective_now = float(now_epoch)
+
+        ttl_seconds = float(max_age_seconds)
+        cutoff_epoch = effective_now - ttl_seconds
+
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    """
+                    DELETE FROM anchor_effects
+                    WHERE state = ? AND updated_at <= ?
+                    """,
+                    (AnchorEffectState.CONFIRMED.value, cutoff_epoch),
+                )
+                purged_effects = max(0, int(cur.rowcount))
+                preserved_row = self._conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM anchor_effects
+                    WHERE state != ?
+                    """,
+                    (AnchorEffectState.CONFIRMED.value,),
+                ).fetchone()
+                preserved_non_terminal = int(preserved_row[0]) if preserved_row is not None else 0
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+            return RelayerLedgerPurgeReceipt(
+                purged_effects=purged_effects,
+                cutoff_epoch=cutoff_epoch,
+                executed_at_epoch=effective_now,
+                max_age_seconds=ttl_seconds,
+                preserved_non_terminal=preserved_non_terminal,
+            )

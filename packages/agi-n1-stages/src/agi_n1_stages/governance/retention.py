@@ -13,7 +13,8 @@ import copy
 import hashlib
 import json
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,8 @@ from agi_n1_stages.governance.schema import (
     sha256_hex,
 )
 
+DEFAULT_SWEEP_BATCH_SIZE: int = 4096
+
 _PRESERVED_METADATA_KEYS: frozenset[str] = frozenset(
     {
         "record_id",
@@ -43,6 +46,20 @@ _PRESERVED_METADATA_KEYS: frozenset[str] = frozenset(
         "pii_commitment",
     }
 )
+
+
+@dataclass(frozen=True)
+class RetentionSweepBatch:
+    """Contrato de lote incremental emitido durante varredura LGPD em streaming."""
+
+    batch_index: int
+    records: list[dict[str, Any]]
+    evaluated_count: int
+    retained_count: int
+    anonymized_count: int
+    purged_count: int
+    crypto_shredded_count: int
+    cumulative_report: RetentionSweepReport
 
 
 def _canonical_sha256_hex(payload: dict[str, Any]) -> str:
@@ -271,6 +288,81 @@ class RetentionEngine:
             tombstone["record_id"] = record_id
         return tombstone
 
+    def _build_report(
+        self,
+        *,
+        evaluated_count: int,
+        retained_count: int,
+        anonymized_count: int,
+        purged_count: int,
+        crypto_shredded_count: int,
+        swept_at_iso: str,
+    ) -> RetentionSweepReport:
+        report_body: dict[str, Any] = {
+            "evaluated_count": evaluated_count,
+            "retained_count": retained_count,
+            "anonymized_count": anonymized_count,
+            "purged_count": purged_count,
+            "crypto_shredded_count": crypto_shredded_count,
+            "policy_sha256": self.policy_sha256,
+            "swept_at": swept_at_iso,
+        }
+        return RetentionSweepReport(
+            evaluated_count=evaluated_count,
+            retained_count=retained_count,
+            anonymized_count=anonymized_count,
+            purged_count=purged_count,
+            crypto_shredded_count=crypto_shredded_count,
+            policy_sha256=self.policy_sha256,
+            swept_at=swept_at_iso,
+            report_sha256=_canonical_sha256_hex(report_body),
+        )
+
+    def _evaluate_record(
+        self,
+        record: Mapping[str, Any],
+        *,
+        now_dt: datetime,
+        swept_at_iso: str,
+    ) -> tuple[str, dict[str, Any] | None]:
+        if not isinstance(record, Mapping):
+            raise ValueError("Cada registro avaliado deve ser um mapeamento (dict)")
+        activity_id = record.get("activity_id")
+        if not isinstance(activity_id, str) or activity_id not in self.policies:
+            raise ValueError(
+                f"activity_id ausente ou não registrado na política LGPD: {activity_id!r}"
+            )
+        policy = self.policies[activity_id]
+        created_dt = _parse_utc_timestamp(record.get("created_at"), field_name="created_at")
+        expires_at = created_dt + timedelta(days=policy.retention_days)
+
+        if now_dt < expires_at:
+            return "retained", copy.deepcopy(dict(record))
+
+        if policy.disposal_action == "anonymize":
+            return (
+                "anonymized",
+                self._anonymize_record(
+                    record,
+                    policy=policy,
+                    now_dt=now_dt,
+                    swept_at_iso=swept_at_iso,
+                ),
+            )
+        if policy.disposal_action == "purge":
+            return "purged", None
+        if policy.disposal_action == "crypto_shred":
+            return (
+                "crypto_shredded",
+                self._crypto_shred_record(
+                    record,
+                    policy=policy,
+                    created_dt=created_dt,
+                    swept_at_iso=swept_at_iso,
+                ),
+            )
+        raise ValueError(f"disposal_action não suportada: {policy.disposal_action!r}")
+
     def sweep(
         self,
         records: Iterable[Mapping[str, Any]],
@@ -282,75 +374,122 @@ class RetentionEngine:
         swept_at_iso = _format_utc_iso(now_dt)
 
         output_records: list[dict[str, Any]] = []
-        evaluated_count = 0
-        retained_count = 0
-        anonymized_count = 0
-        purged_count = 0
-        crypto_shredded_count = 0
+        last_report: RetentionSweepReport | None = None
+        for batch in self.sweep_batches(records, batch_size=DEFAULT_SWEEP_BATCH_SIZE, now=now_dt):
+            output_records.extend(batch.records)
+            last_report = batch.cumulative_report
+
+        if last_report is None:
+            last_report = self._build_report(
+                evaluated_count=0,
+                retained_count=0,
+                anonymized_count=0,
+                purged_count=0,
+                crypto_shredded_count=0,
+                swept_at_iso=swept_at_iso,
+            )
+        return output_records, last_report
+
+    def sweep_batches(
+        self,
+        records: Iterable[Mapping[str, Any]],
+        *,
+        batch_size: int = DEFAULT_SWEEP_BATCH_SIZE,
+        now: datetime | int | float | str | None = None,
+    ) -> Iterator[RetentionSweepBatch]:
+        """Executa a varredura de retenção LGPD em streaming, emitindo lotes incrementais."""
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError(f"batch_size deve ser inteiro >= 1, recebido: {batch_size!r}")
+
+        now_dt = datetime.now(UTC) if now is None else _parse_utc_timestamp(now, field_name="now")
+        swept_at_iso = _format_utc_iso(now_dt)
+
+        total_evaluated = 0
+        total_retained = 0
+        total_anonymized = 0
+        total_purged = 0
+        total_crypto_shredded = 0
+
+        batch_index = 0
+        batch_records: list[dict[str, Any]] = []
+        batch_evaluated = 0
+        batch_retained = 0
+        batch_anonymized = 0
+        batch_purged = 0
+        batch_crypto_shredded = 0
 
         for record in records:
-            if not isinstance(record, Mapping):
-                raise ValueError("Cada registro avaliado deve ser um mapeamento (dict)")
-            evaluated_count += 1
-            activity_id = record.get("activity_id")
-            if not isinstance(activity_id, str) or activity_id not in self.policies:
-                raise ValueError(
-                    f"activity_id ausente ou não registrado na política LGPD: {activity_id!r}"
-                )
-            policy = self.policies[activity_id]
-            created_dt = _parse_utc_timestamp(record.get("created_at"), field_name="created_at")
-            expires_at = created_dt + timedelta(days=policy.retention_days)
+            outcome, resulting = self._evaluate_record(
+                record,
+                now_dt=now_dt,
+                swept_at_iso=swept_at_iso,
+            )
+            batch_evaluated += 1
+            total_evaluated += 1
 
-            if now_dt < expires_at:
-                output_records.append(copy.deepcopy(dict(record)))
-                retained_count += 1
-                continue
+            if outcome == "retained":
+                assert resulting is not None
+                batch_records.append(resulting)
+                batch_retained += 1
+                total_retained += 1
+            elif outcome == "anonymized":
+                assert resulting is not None
+                batch_records.append(resulting)
+                batch_anonymized += 1
+                total_anonymized += 1
+            elif outcome == "purged":
+                batch_purged += 1
+                total_purged += 1
+            elif outcome == "crypto_shredded":
+                assert resulting is not None
+                batch_records.append(resulting)
+                batch_crypto_shredded += 1
+                total_crypto_shredded += 1
 
-            if policy.disposal_action == "anonymize":
-                output_records.append(
-                    self._anonymize_record(
-                        record,
-                        policy=policy,
-                        now_dt=now_dt,
+            if batch_evaluated >= batch_size:
+                yield RetentionSweepBatch(
+                    batch_index=batch_index,
+                    records=batch_records,
+                    evaluated_count=batch_evaluated,
+                    retained_count=batch_retained,
+                    anonymized_count=batch_anonymized,
+                    purged_count=batch_purged,
+                    crypto_shredded_count=batch_crypto_shredded,
+                    cumulative_report=self._build_report(
+                        evaluated_count=total_evaluated,
+                        retained_count=total_retained,
+                        anonymized_count=total_anonymized,
+                        purged_count=total_purged,
+                        crypto_shredded_count=total_crypto_shredded,
                         swept_at_iso=swept_at_iso,
-                    )
+                    ),
                 )
-                anonymized_count += 1
-            elif policy.disposal_action == "purge":
-                purged_count += 1
-            elif policy.disposal_action == "crypto_shred":
-                output_records.append(
-                    self._crypto_shred_record(
-                        record,
-                        policy=policy,
-                        created_dt=created_dt,
-                        swept_at_iso=swept_at_iso,
-                    )
-                )
-                crypto_shredded_count += 1
-            else:  # pragma: no cover - protegido por RetentionPolicy.__post_init__
-                raise ValueError(f"disposal_action não suportada: {policy.disposal_action!r}")
+                batch_index += 1
+                batch_records = []
+                batch_evaluated = 0
+                batch_retained = 0
+                batch_anonymized = 0
+                batch_purged = 0
+                batch_crypto_shredded = 0
 
-        report_body: dict[str, Any] = {
-            "evaluated_count": evaluated_count,
-            "retained_count": retained_count,
-            "anonymized_count": anonymized_count,
-            "purged_count": purged_count,
-            "crypto_shredded_count": crypto_shredded_count,
-            "policy_sha256": self.policy_sha256,
-            "swept_at": swept_at_iso,
-        }
-        report = RetentionSweepReport(
-            evaluated_count=evaluated_count,
-            retained_count=retained_count,
-            anonymized_count=anonymized_count,
-            purged_count=purged_count,
-            crypto_shredded_count=crypto_shredded_count,
-            policy_sha256=self.policy_sha256,
-            swept_at=swept_at_iso,
-            report_sha256=_canonical_sha256_hex(report_body),
-        )
-        return output_records, report
+        if batch_evaluated > 0:
+            yield RetentionSweepBatch(
+                batch_index=batch_index,
+                records=batch_records,
+                evaluated_count=batch_evaluated,
+                retained_count=batch_retained,
+                anonymized_count=batch_anonymized,
+                purged_count=batch_purged,
+                crypto_shredded_count=batch_crypto_shredded,
+                cumulative_report=self._build_report(
+                    evaluated_count=total_evaluated,
+                    retained_count=total_retained,
+                    anonymized_count=total_anonymized,
+                    purged_count=total_purged,
+                    crypto_shredded_count=total_crypto_shredded,
+                    swept_at_iso=swept_at_iso,
+                ),
+            )
 
 
 def execute_retention_sweep(
@@ -366,3 +505,21 @@ def execute_retention_sweep(
         anonymization_salt=anonymization_salt,
     )
     return engine.sweep(records, now=now)
+
+
+def iter_retention_sweep_batches(
+    records: Iterable[Mapping[str, Any]],
+    *,
+    batch_size: int = DEFAULT_SWEEP_BATCH_SIZE,
+    registry_path: Path | None = None,
+    now: datetime | int | float | str | None = None,
+    anonymization_salt: str = "lgpd-m6-retention-v1",
+) -> Iterator[RetentionSweepBatch]:
+    """Carrega o registro LGPD canônico e itera lotes incrementais de varredura de retenção."""
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError(f"batch_size deve ser inteiro >= 1, recebido: {batch_size!r}")
+    engine = RetentionEngine.from_registry(
+        registry_path=registry_path,
+        anonymization_salt=anonymization_salt,
+    )
+    return engine.sweep_batches(records, batch_size=batch_size, now=now)

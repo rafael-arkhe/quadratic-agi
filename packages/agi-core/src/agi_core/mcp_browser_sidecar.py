@@ -19,8 +19,6 @@ import os
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -35,32 +33,12 @@ from agi_core.langgraph_contract import (
     LangGraphContractError,
     validate_browser_tool_arguments,
 )
+from agi_core.runtime_client import RuntimeClientError, fetch_bounded_http_bytes
 
 _MAX_EXPIRED_TOMBSTONES: int = 256
 _TRACKED_TAGS: frozenset[str] = frozenset(
     {"input", "textarea", "button", "a", "div", "p", "span", "h1", "h2", "h3"}
 )
-
-
-class _RedirectBlockedError(RuntimeError):
-    """Erro interno emitido quando o servidor HTTP responde com redirecionamento 3xx."""
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Bloqueia qualquer redirecionamento HTTP 3xx (alinhado ao `FetchUrlTool`)."""
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        raise _RedirectBlockedError(
-            f"FAIL_CLOSED: redirecionamento HTTP {code} bloqueado pela proteção anti-SSRF."
-        )
 
 
 @dataclass
@@ -178,7 +156,6 @@ class BrowserSandboxSidecarEngine:
         self._config = config
         self._active: dict[str, _BrowserSession] = {}
         self._expired: set[str] = set()
-        self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
     @property
     def config(self) -> BrowserSandboxConfig:
@@ -209,43 +186,42 @@ class BrowserSandboxSidecarEngine:
 
     def _fetch_html(self, validated_url: str) -> tuple[int, str] | dict[str, Any]:
         timeout_sec = self._config.request_timeout_ms / 1000.0
-        request = urllib.request.Request(
-            validated_url,
-            method="GET",
-            headers={"User-Agent": "arkhe-mcp-browser-sidecar/1.0"},
-        )
         try:
-            with self._opener.open(request, timeout=timeout_sec) as response:
-                status_code = int(getattr(response, "status", 200))
-                if 300 <= status_code < 400:
-                    return _browser_error(
-                        "http_redirect_blocked",
-                        f"FAIL_CLOSED: redirecionamento HTTP {status_code} bloqueado pela proteção anti-SSRF.",
-                    )
-                raw = response.read(self._config.max_response_bytes + 1)
-                if len(raw) > self._config.max_response_bytes:
-                    return _browser_error(
-                        "response_too_large",
-                        f"FAIL_CLOSED: corpo HTTP excedeu max_response_bytes ({self._config.max_response_bytes}).",
-                    )
-                return status_code, raw.decode("utf-8", errors="replace")
-        except _RedirectBlockedError as exc:
-            return _browser_error("http_redirect_blocked", str(exc))
-        except urllib.error.HTTPError as exc:
-            if 300 <= exc.code < 400:
+            response = fetch_bounded_http_bytes(
+                validated_url,
+                method="GET",
+                headers={"User-Agent": "arkhe-mcp-browser-sidecar/1.0"},
+                timeout_sec=timeout_sec,
+                max_bytes=self._config.max_response_bytes,
+                reject_if_exceeds_max_bytes=True,
+            )
+        except RuntimeClientError as exc:
+            if exc.error_code == "http_redirect_blocked":
+                code_str = f" {exc.http_status}" if exc.http_status is not None else ""
                 return _browser_error(
                     "http_redirect_blocked",
-                    f"FAIL_CLOSED: redirecionamento HTTP {exc.code} bloqueado pela proteção anti-SSRF.",
+                    f"FAIL_CLOSED: redirecionamento HTTP{code_str} bloqueado pela proteção anti-SSRF.",
+                )
+            if exc.error_code == "response_too_large":
+                return _browser_error(
+                    "response_too_large",
+                    f"FAIL_CLOSED: corpo HTTP excedeu max_response_bytes ({self._config.max_response_bytes}).",
+                )
+            if exc.http_status is not None:
+                return _browser_error(
+                    "navigation_failed",
+                    f"FAIL_CLOSED: HTTP {exc.http_status} ao buscar {validated_url!r}.",
                 )
             return _browser_error(
                 "navigation_failed",
-                f"FAIL_CLOSED: HTTP {exc.code} ao buscar {validated_url!r}.",
+                f"FAIL_CLOSED: falha ao buscar {validated_url!r}: {exc}",
             )
         except Exception as exc:  # noqa: BLE001 - fronteira fail-closed de rede
             return _browser_error(
                 "navigation_failed",
                 f"FAIL_CLOSED: falha ao buscar {validated_url!r}: {exc}",
             )
+        return response.status_code, response.body.decode("utf-8", errors="replace")
 
     def handle_tool_call(
         self,
