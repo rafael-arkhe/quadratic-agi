@@ -255,6 +255,57 @@ jobs:
                 msg=f"Passo 'uv run' deve manter '--no-sync': {run_cmd!r}",
             )
 
+    def test_agi_core_release_delegates_publish_to_reusable_workflow(self) -> None:
+        workflow_path = REPO_ROOT / ".github" / "workflows" / "agi-core-release.yml"
+        workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+        jobs = workflow.get("jobs", {})
+        self.assertIn("publish-release", jobs)
+
+        publish_job = jobs["publish-release"]
+        uses = str(publish_job.get("uses", ""))
+        self.assertRegex(
+            uses,
+            r"^rafael-arkhe/arkhe/\.github/workflows/reusable-release-publish\.yml@[0-9a-f]{40}$",
+            msg=(
+                "Job publish-release deve delegar publicação ao workflow reutilizável "
+                "canônico rafael-arkhe/arkhe/.github/workflows/reusable-release-publish.yml@<sha-40>."
+            ),
+        )
+        self.assertNotIn(
+            "steps",
+            publish_job,
+            msg="Job publish-release não deve manter passos customizados de publicação inline.",
+        )
+
+        permissions = publish_job.get("permissions", {})
+        self.assertIsInstance(permissions, dict)
+        for scope in ("contents", "id-token", "attestations"):
+            self.assertEqual(
+                permissions.get(scope),
+                "write",
+                msg=f"Job publish-release deve declarar '{scope}: write' para publicação e atestação SLSA.",
+            )
+
+        needs = publish_job.get("needs", [])
+        if isinstance(needs, str):
+            needs = [needs]
+        self.assertIn(
+            "build-and-verify-wheel",
+            needs,
+            msg="Job publish-release deve depender de 'build-and-verify-wheel'.",
+        )
+
+        with_inputs = publish_job.get("with", {})
+        self.assertIsInstance(with_inputs, dict)
+        self.assertTrue(
+            str(with_inputs.get("artifact_pattern", "")).strip(),
+            msg="Job publish-release deve informar 'artifact_pattern' ao workflow reutilizável.",
+        )
+        self.assertTrue(
+            str(with_inputs.get("release_tag", "")).strip(),
+            msg="Job publish-release deve informar 'release_tag' ao workflow reutilizável.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
