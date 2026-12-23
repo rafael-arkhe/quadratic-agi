@@ -1,4 +1,6 @@
 pub mod evidence_store;
+mod file_journal;
+mod in_memory;
 pub mod sqlite;
 pub mod sqlite_export;
 pub mod sqlite_legacy;
@@ -9,6 +11,9 @@ pub use evidence_store::{
     EvidenceChainHead, EvidenceReceipt, EvidenceStoreError, EvidenceVerificationMode,
     EvidenceVerificationPolicy, EVIDENCE_CHAIN_DOMAIN, EVIDENCE_CONTENT_DOMAIN,
 };
+pub use file_journal::FileJournal;
+#[cfg(any(test, feature = "test-utils"))]
+pub use in_memory::InMemoryJournal;
 pub use sqlite::{SqliteJournal, SqliteJournalReader};
 pub use sqlite_export::{
     compute_chained_event_hash, compute_journal_schema_digest, ChainedJournalEvent,
@@ -20,10 +25,12 @@ pub use sqlite_legacy::{LegacyImportReport, SqliteEvidenceStore};
 
 use arkhe_jules_core::ContentHash;
 use chrono::Utc;
+use file_journal::FileLockGuard;
+use in_memory::Entry;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,14 +38,14 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_LEASE_TTL_SECS: i64 = 300;
 pub const DEFAULT_ADMITTED_TTL_SECS: i64 = 300;
 pub const DEFAULT_RECONCILE_LEASE_TTL_SECS: i64 = 120;
 pub const DEFAULT_RECONCILE_BATCH_SIZE: usize = 100;
-const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+pub(crate) const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Typed capability token proving exclusive ownership of an active journal dispatch lease.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -643,63 +650,7 @@ impl JournalEntry {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Entry {
-    parameters_digest: ContentHash,
-    status: Status,
-    #[serde(default)]
-    conflicted: bool,
-    #[serde(default)]
-    response: Option<Vec<u8>>,
-    #[serde(default)]
-    lease_id: Option<String>,
-    #[serde(default)]
-    lease_expires_at: Option<i64>,
-    #[serde(default)]
-    policy_digest: Option<ContentHash>,
-    #[serde(default)]
-    safety_clearance_hash: Option<ContentHash>,
-    #[serde(default)]
-    pre_dispatch_evidence_digest: Option<ContentHash>,
-    #[serde(default)]
-    session_name: Option<String>,
-    #[serde(default)]
-    session_url: Option<String>,
-    #[serde(default)]
-    failure_reason: Option<String>,
-    #[serde(default)]
-    request_payload: Option<Vec<u8>>,
-    #[serde(default)]
-    admitted_expires_at: Option<i64>,
-    #[serde(default)]
-    reconcile_owner_id: Option<String>,
-    #[serde(default)]
-    reconcile_lease_expires_at: Option<i64>,
-    #[serde(default)]
-    fencing_epoch: u64,
-    #[serde(default)]
-    effect_reversibility: EffectReversibility,
-}
-
-impl Entry {
-    fn as_snapshot(&self, operation_id: ContentHash) -> state_machine::EntrySnapshot<'_> {
-        state_machine::EntrySnapshot {
-            operation_id,
-            parameters_digest: self.parameters_digest,
-            status: self.status,
-            conflicted: self.conflicted,
-            lease_id: self.lease_id.as_deref(),
-            lease_expires_at: self.lease_expires_at,
-            policy_digest: self.policy_digest,
-            safety_clearance_hash: self.safety_clearance_hash,
-            pre_dispatch_evidence_digest: self.pre_dispatch_evidence_digest,
-            session_name: self.session_name.as_deref(),
-            effect_reversibility: self.effect_reversibility,
-        }
-    }
-}
-
-fn admit_in_map(
+pub(crate) fn admit_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
     parameters_digest: ContentHash,
@@ -770,7 +721,7 @@ fn admit_in_map(
     }
 }
 
-fn fail_admitted_in_map(
+pub(crate) fn fail_admitted_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
     reason: Option<String>,
@@ -792,7 +743,7 @@ fn fail_admitted_in_map(
     Ok(())
 }
 
-fn set_request_payload_in_map(
+pub(crate) fn set_request_payload_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
     payload: Vec<u8>,
@@ -808,7 +759,7 @@ fn set_request_payload_in_map(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn acquire_lease_in_map(
+pub(crate) fn acquire_lease_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
     parameters_digest: ContentHash,
@@ -842,7 +793,7 @@ fn acquire_lease_in_map(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resume_for_reconciliation_in_map(
+pub(crate) fn resume_for_reconciliation_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
     parameters_digest: ContentHash,
@@ -880,7 +831,7 @@ fn resume_for_reconciliation_in_map(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn transition_in_map(
+pub(crate) fn transition_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
     proof: &ReconciliationCommitProof,
@@ -924,7 +875,7 @@ fn transition_in_map(
     Ok(())
 }
 
-fn record_session_in_map(
+pub(crate) fn record_session_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
     proof: &SessionPromotionProof,
@@ -955,7 +906,7 @@ fn record_session_in_map(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn reconcile_transition_in_map(
+pub(crate) fn reconcile_transition_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
     proof: &ReconciliationCommitProof,
@@ -995,7 +946,7 @@ fn reconcile_transition_in_map(
     Ok(())
 }
 
-fn promote_to_completed_in_map(
+pub(crate) fn promote_to_completed_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
     proof: &ReviewPromotionProof,
@@ -1056,7 +1007,7 @@ fn promote_to_completed_in_map(
     Ok(())
 }
 
-fn expire_stale_leases_in_map(
+pub(crate) fn expire_stale_leases_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     now_unix_secs: i64,
     exclude: &HashSet<ContentHash>,
@@ -1103,7 +1054,7 @@ fn expire_stale_leases_in_map(
     expired
 }
 
-fn get_entry_in_map(
+pub(crate) fn get_entry_in_map(
     map: &HashMap<ContentHash, Entry>,
     operation_id: &ContentHash,
 ) -> Option<JournalEntry> {
@@ -1129,7 +1080,7 @@ fn get_entry_in_map(
     })
 }
 
-fn rollback_in_memory_in_map(
+pub(crate) fn rollback_in_memory_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
     reason: String,
@@ -1147,11 +1098,6 @@ fn rollback_in_memory_in_map(
     entry.reconcile_lease_expires_at = None;
     entry.failure_reason = Some(reason);
     Ok(())
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-pub struct InMemoryJournal {
-    inner: Mutex<HashMap<ContentHash, Entry>>,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -1555,23 +1501,15 @@ impl Default for InMemoryJournal {
     }
 }
 
-fn lock_path_for(path: &Path) -> PathBuf {
+pub(crate) fn lock_path_for(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(".lock");
     PathBuf::from(os)
 }
 
-struct FileLockGuard {
-    file: File,
-}
-
-impl Drop for FileLockGuard {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
-}
-
-fn load_entries_from_disk(path: &Path) -> Result<HashMap<ContentHash, Entry>, JournalError> {
+pub(crate) fn load_entries_from_disk(
+    path: &Path,
+) -> Result<HashMap<ContentHash, Entry>, JournalError> {
     match fs::read(path) {
         Ok(bytes) => {
             let raw: BTreeMap<String, Entry> = serde_json::from_slice(&bytes)?;
@@ -1595,13 +1533,6 @@ fn load_entries_from_disk(path: &Path) -> Result<HashMap<ContentHash, Entry>, Jo
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(HashMap::new()),
         Err(err) => Err(JournalError::Io(err)),
     }
-}
-
-pub struct FileJournal {
-    path: PathBuf,
-    lock_path: PathBuf,
-    lock_timeout: Duration,
-    inner: Mutex<HashMap<ContentHash, Entry>>,
 }
 
 impl FileJournal {
