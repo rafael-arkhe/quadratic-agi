@@ -1234,18 +1234,21 @@ class ModelVersionRegistryClient:
         )
         verified_clearance = verify_refutation_clearance(refutation_clearance)
 
-        verified_aibom_digest: str | None = None
-        if require_aibom or aibom_document is not None:
-            _, verified_aibom_digest = verify_aibom_document(
-                aibom_document,
-                expected_model_ids=(
-                    model_name,
-                    f"{model_name}@{model_version}",
-                    existing.model_id,
-                ),
-                expected_weights_sha256=expected_weights,
-                require_consumed_fs_state=True,
+        if require_aibom is not True:
+            raise AibomVerificationError(
+                "Bypass de AIBOM (require_aibom=False) é proibido em promote().",
+                reason=REASON_AIBOM_BYPASS_FORBIDDEN,
             )
+        _, verified_aibom_digest = verify_aibom_document(
+            aibom_document,
+            expected_model_ids=(
+                model_name,
+                f"{model_name}@{model_version}",
+                existing.model_id,
+            ),
+            expected_weights_sha256=expected_weights,
+            require_consumed_fs_state=True,
+        )
 
         if bound_hash is None:
             self._weights_hashes[existing.model_id] = expected_weights
