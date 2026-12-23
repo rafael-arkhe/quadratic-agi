@@ -739,6 +739,165 @@ def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check() -> None:
     )
 
 
+DEVCONTAINER_POST_CREATE_PATH = REPO_ROOT / ".devcontainer" / "post-create.sh"
+EXPECTED_WORKSPACE_PACKAGES = (
+    "agi-core",
+    "agi-n1-stages",
+    "agievm-client",
+    "agievm-verifier",
+)
+EXPECTED_WORKSPACE_IMPORTS = (
+    "agi_core",
+    "agi_n1_stages",
+    "agievm_client",
+    "agievm_verifier",
+)
+EXPECTED_BOOTSTRAP_UV_SYNC_CMD = (
+    "uv sync --frozen --no-install-project "
+    "--package agi-core --package agi-n1-stages "
+    "--package agievm-client --package agievm-verifier "
+    "--extra dev --group dev"
+)
+
+
+def _extract_uv_sync_lines(text: str) -> list[str]:
+    """Extrai linhas de comando `uv sync ...` ignorando comentários e `echo`."""
+    lines: list[str] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("echo "):
+            continue
+        if stripped.startswith("uv sync "):
+            lines.append(stripped)
+    return lines
+
+
+def test_bootstrap_and_devcontainer_sync_all_workspace_packages_and_dev_tools() -> None:
+    """`make bootstrap` e `.devcontainer/post-create.sh` provisionam os 4 pacotes + pytest + ruff em venv isolado."""
+    assert MAKEFILE_PATH.is_file(), "Makefile ausente na raiz do repositório"
+    assert DEVCONTAINER_POST_CREATE_PATH.is_file(), (
+        ".devcontainer/post-create.sh ausente no repositório"
+    )
+
+    _, targets = _parse_makefile(MAKEFILE_PATH.read_text(encoding="utf-8"))
+    assert "bootstrap" in targets, "Makefile deve definir o alvo `bootstrap:`"
+    _, bootstrap_recipe = targets["bootstrap"]
+    bootstrap_sync_lines = _extract_uv_sync_lines(bootstrap_recipe)
+    assert len(bootstrap_sync_lines) == 1, (
+        f"Alvo `bootstrap` deve possuir exatamente um comando `uv sync`, obtido: {bootstrap_sync_lines}"
+    )
+    bootstrap_sync_cmd = bootstrap_sync_lines[0]
+
+    post_create_sync_lines = _extract_uv_sync_lines(
+        DEVCONTAINER_POST_CREATE_PATH.read_text(encoding="utf-8")
+    )
+    assert len(post_create_sync_lines) == 1, (
+        ".devcontainer/post-create.sh deve possuir exatamente um comando `uv sync`, "
+        f"obtido: {post_create_sync_lines}"
+    )
+    post_create_sync_cmd = post_create_sync_lines[0]
+
+    assert bootstrap_sync_cmd == EXPECTED_BOOTSTRAP_UV_SYNC_CMD, (
+        "Alvo `bootstrap` no Makefile diverge do contrato travado de sincronização do workspace:\n"
+        f"esperado: {EXPECTED_BOOTSTRAP_UV_SYNC_CMD}\n"
+        f"obtido:   {bootstrap_sync_cmd}"
+    )
+    assert post_create_sync_cmd == EXPECTED_BOOTSTRAP_UV_SYNC_CMD, (
+        ".devcontainer/post-create.sh diverge do contrato travado de sincronização do workspace:\n"
+        f"esperado: {EXPECTED_BOOTSTRAP_UV_SYNC_CMD}\n"
+        f"obtido:   {post_create_sync_cmd}"
+    )
+
+    uv_bin = shutil.which("uv")
+    assert uv_bin is not None, "Binário `uv` ausente no ambiente"
+
+    sync_argv = shlex.split(bootstrap_sync_cmd)
+    assert sync_argv[0] == "uv"
+    sync_argv[0] = uv_bin
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-bootstrap-venv-") as tmp_venv:
+        sync_env = dict(os.environ)
+        sync_env["UV_PROJECT_ENVIRONMENT"] = tmp_venv
+        sync_env["GIT_TERMINAL_PROMPT"] = "0"
+        synced = subprocess.run(
+            sync_argv,
+            cwd=REPO_ROOT,
+            env=sync_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert synced.returncode == 0, (
+            f"Falha ao executar `{bootstrap_sync_cmd}` em venv isolado (exit {synced.returncode}):\n"
+            f"stdout:\n{synced.stdout}\nstderr:\n{synced.stderr}"
+        )
+
+        isolated_env = {
+            "PATH": f"{tmp_venv}/bin:/usr/bin:/bin",
+            "UV_PROJECT_ENVIRONMENT": tmp_venv,
+        }
+
+        ruff_check = subprocess.run(
+            [uv_bin, "run", "--frozen", "--no-sync", "ruff", "--version"],
+            cwd=REPO_ROOT,
+            env=isolated_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ruff_check.returncode == 0, (
+            "`uv run --frozen --no-sync ruff --version` falhou no venv isolado "
+            f"(exit {ruff_check.returncode}):\nstdout:\n{ruff_check.stdout}\nstderr:\n{ruff_check.stderr}"
+        )
+
+        pytest_check = subprocess.run(
+            [uv_bin, "run", "--frozen", "--no-sync", "pytest", "--version"],
+            cwd=REPO_ROOT,
+            env=isolated_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert pytest_check.returncode == 0, (
+            "`uv run --frozen --no-sync pytest --version` falhou no venv isolado "
+            f"(exit {pytest_check.returncode}):\nstdout:\n{pytest_check.stdout}\nstderr:\n{pytest_check.stderr}"
+        )
+
+        imports_stmt = "; ".join(f"import {mod}" for mod in EXPECTED_WORKSPACE_IMPORTS)
+        imports_check = subprocess.run(
+            [uv_bin, "run", "--frozen", "--no-sync", "python", "-c", imports_stmt],
+            cwd=REPO_ROOT,
+            env=isolated_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert imports_check.returncode == 0, (
+            f"Importação dos 4 pacotes do workspace ({EXPECTED_WORKSPACE_PACKAGES}) falhou no venv isolado "
+            f"(exit {imports_check.returncode}):\nstdout:\n{imports_check.stdout}\nstderr:\n{imports_check.stderr}"
+        )
+
+        m6_check = subprocess.run(
+            [
+                uv_bin,
+                "run",
+                "--frozen",
+                "--no-sync",
+                "python",
+                "scripts/verify_m6_compliance.py",
+            ],
+            cwd=REPO_ROOT,
+            env=isolated_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert m6_check.returncode == 0, (
+            "`uv run --frozen --no-sync python scripts/verify_m6_compliance.py` falhou no venv isolado "
+            f"(exit {m6_check.returncode}):\nstdout:\n{m6_check.stdout}\nstderr:\n{m6_check.stderr}"
+        )
+
+
 class TestDevDoctor(unittest.TestCase):
     """Integração com `python3 -m unittest discover -s scripts/tests`."""
 
@@ -774,6 +933,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check(self) -> None:
         test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check()
+
+    def test_bootstrap_and_devcontainer_sync_all_workspace_packages_and_dev_tools(self) -> None:
+        test_bootstrap_and_devcontainer_sync_all_workspace_packages_and_dev_tools()
 
 
 EXPECTED_VERIFY_MATURITY_CMD = "python3 scripts/verify_maturity.py --workspace-dir ."
