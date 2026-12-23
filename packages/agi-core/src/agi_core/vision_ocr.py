@@ -20,8 +20,6 @@ import hmac
 import json
 import math
 import struct
-import urllib.error
-import urllib.request
 import zlib
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -34,6 +32,11 @@ from agi_core.langgraph_contract import (
     VisionDocumentExtraction,
     VisionOcrAdapter,
     VisionPayloadLimits,
+)
+from agi_core.runtime_client import (
+    MAX_VISION_RESPONSE_BYTES,
+    RuntimeClientError,
+    fetch_bounded_http_bytes,
 )
 
 HttpVlmTransport = Callable[
@@ -299,16 +302,18 @@ def _default_http_transport(
     timeout_secs: float,
 ) -> Mapping[str, Any]:
     encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=encoded,
-        headers=dict(headers),
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
-            raw_body = resp.read().decode("utf-8")
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        response = fetch_bounded_http_bytes(
+            url,
+            method="POST",
+            body=encoded,
+            headers=dict(headers),
+            timeout_secs=timeout_secs,
+            max_bytes=MAX_VISION_RESPONSE_BYTES,
+            body_limit_policy="reject",
+        )
+        raw_body = response.decode_text(encoding="utf-8", errors="strict")
+    except (RuntimeClientError, UnicodeDecodeError) as exc:
         raise LangGraphContractError(
             f"FAIL_CLOSED: falha de transporte HTTP ao consultar VLM ({url}): {exc}"
         ) from exc

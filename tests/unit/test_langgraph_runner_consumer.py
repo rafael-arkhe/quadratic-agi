@@ -1944,3 +1944,154 @@ def test_voice_turn_adapter_streams_and_aborts_on_barge_in() -> None:
     )
     assert aborted_graph_result.output_payload["voice_status"] == "ABORTED"
     assert len(stt_calls) == stt_before_cancel
+
+
+def test_browser_dom_and_mcp_sidecar_propagate_traceparent_and_block_3xx_via_runtime_client() -> (
+    None
+):
+    """Teste consumidor obrigatório: `BrowserDomTool` e sidecar MCP propagam W3C `traceparent` e bloqueiam `3xx` via `runtime_client.py`."""
+    from agi_core.browser_dom import BrowserDomTool
+    from agi_core.langgraph_contract import DomainAllowlistPolicy
+    from agi_core.mcp_browser_sidecar import BrowserSandboxSidecarEngine
+    from agi_core.runtime_client import BrowserHttpTransport
+
+    captured_requests: list[dict[str, str | None]] = []
+
+    class _TracingBrowserHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            captured_requests.append(
+                {
+                    "path": self.path,
+                    "traceparent": self.headers.get("traceparent"),
+                    "tracestate": self.headers.get("tracestate"),
+                    "user_agent": self.headers.get("User-Agent"),
+                }
+            )
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "https://evil.example/ssrf")
+                self.end_headers()
+                return
+            if self.path == "/oversized":
+                body = (
+                    "<html><head><title>Grande</title></head><body>"
+                    + ("X" * 512)
+                    + "</body></html>"
+                ).encode("utf-8")
+            else:
+                body = (
+                    b'<!doctype html><html lang="pt-BR"><head><title>Portal Rastreado</title></head>'
+                    b'<body><h1 id="status">Rastreio W3C ativo</h1></body></html>'
+                )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _TracingBrowserHandler)
+    port = server.server_address[1]
+    base_url = f"http://127.0.0.1:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    traceparent_dom = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    traceparent_mcp = "00-11112222333344445555666677778888-9999aaaabbbbcccc-01"
+
+    try:
+        # 1. BrowserDomTool usa BrowserHttpTransport canônico (sem _fetch_html ad-hoc), propaga traceparent,
+        #    trunca corpo acima de max_dom_bytes e bloqueia 3xx fail-closed.
+        assert not hasattr(BrowserDomTool, "_fetch_html")
+        dom_policy = DomainAllowlistPolicy(
+            allowed_hosts=("127.0.0.1",),
+            max_steps=8,
+            max_dom_bytes=128,
+            timeout_ms=5_000,
+        )
+        dom_tool = BrowserDomTool(
+            dom_policy,
+            traceparent=traceparent_dom,
+            tracestate="arkhe=browser-dom",
+        )
+        assert isinstance(dom_tool._transport, BrowserHttpTransport)
+        assert dom_tool._transport.body_limit_policy == "truncate"
+
+        dom_obs = dom_tool.execute({"action": "navigate", "url": f"{base_url}/"})
+        assert "Rastreio W3C ativo" in dom_obs["redacted_text"]
+        assert captured_requests[-1]["traceparent"] == traceparent_dom
+        assert captured_requests[-1]["tracestate"] == "arkhe=browser-dom"
+
+        # Política `truncate` em BrowserDomTool limita a leitura sem falhar.
+        trunc_obs = dom_tool.execute({"action": "navigate", "url": f"{base_url}/oversized"})
+        assert len(trunc_obs["dom_sha256"]) == 64
+
+        with pytest.raises(LangGraphContractError, match="redirecionamento HTTP 302 bloqueado"):
+            dom_tool.execute({"action": "navigate", "url": f"{base_url}/redirect"})
+
+        # 2. BrowserSandboxSidecarEngine (servidor MCP) e McpBrowserSidecarClient (stdio) usam
+        #    BrowserHttpTransport (body_limit_policy='reject'), propagam traceparent e bloqueiam 3xx.
+        assert not hasattr(BrowserSandboxSidecarEngine, "_fetch_html")
+        mcp_config = BrowserSandboxConfig(
+            allowed_domains=("127.0.0.1",),
+            max_concurrent_sessions=2,
+            session_ttl_ms=10_000,
+            max_response_bytes=200,
+            request_timeout_ms=5_000,
+        )
+        engine = BrowserSandboxSidecarEngine(
+            mcp_config,
+            traceparent=traceparent_mcp,
+            tracestate="arkhe=mcp-engine",
+        )
+        assert isinstance(engine._transport, BrowserHttpTransport)
+        assert engine._transport.body_limit_policy == "reject"
+
+        is_err, ok_payload = engine.handle_tool_call(
+            "browser.navigate",
+            {"session_id": "s-engine-1", "url": f"{base_url}/"},
+        )
+        assert is_err is False
+        assert ok_payload["title"] == "Portal Rastreado"
+        assert captured_requests[-1]["traceparent"] == traceparent_mcp
+        assert captured_requests[-1]["tracestate"] == "arkhe=mcp-engine"
+
+        # Política `reject` no sidecar MCP falha fechado com `response_too_large`.
+        is_err_large, large_payload = engine.handle_tool_call(
+            "browser.navigate",
+            {"session_id": "s-engine-large", "url": f"{base_url}/oversized"},
+        )
+        assert is_err_large is True
+        assert large_payload["error"] == "response_too_large"
+
+        is_err_redir, redir_payload = engine.handle_tool_call(
+            "browser.navigate",
+            {"session_id": "s-engine-redir", "url": f"{base_url}/redirect"},
+        )
+        assert is_err_redir is True
+        assert redir_payload["error"] == "http_redirect_blocked"
+
+        # 3. Propagação fim-a-fim pelo processo filho stdio do McpBrowserSidecarClient.
+        with McpBrowserSidecarClient(
+            mcp_config,
+            traceparent=traceparent_mcp,
+            tracestate="arkhe=mcp-stdio",
+        ) as sidecar:
+            stdio_ok = sidecar.call_tool(
+                "browser.navigate",
+                {"session_id": "s-stdio-1", "url": f"{base_url}/"},
+            )
+            assert stdio_ok["title"] == "Portal Rastreado"
+            assert captured_requests[-1]["traceparent"] == traceparent_mcp
+            assert captured_requests[-1]["tracestate"] == "arkhe=mcp-stdio"
+
+            with pytest.raises(LangGraphContractError, match="http_redirect_blocked"):
+                sidecar.call_tool(
+                    "browser.navigate",
+                    {"session_id": "s-stdio-redir", "url": f"{base_url}/redirect"},
+                )
+    finally:
+        server.shutdown()
+        server.server_close()
