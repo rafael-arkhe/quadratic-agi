@@ -209,7 +209,12 @@ def collect_sealed_paths(
                 continue
             sp = entry.get("path")
             pm = entry.get("predecessor_manifest")
-            if not isinstance(sp, str) or not sp.strip() or not isinstance(pm, str) or not pm.strip():
+            if (
+                not isinstance(sp, str)
+                or not sp.strip()
+                or not isinstance(pm, str)
+                or not pm.strip()
+            ):
                 continue
             if CROSS_REPO_RE.match(sp.strip()):
                 continue

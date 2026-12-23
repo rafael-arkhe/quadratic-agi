@@ -687,6 +687,58 @@ def test_verify_target_runs_verify_maturity_without_error() -> None:
     assert rc == 0, f"`verify_maturity.main({cli_args!r})` falhou com código de saída {rc}"
 
 
+EXPECTED_LINT_RUFF_CHECK_CMD = "uv run --frozen --no-sync ruff check ."
+EXPECTED_LINT_RUFF_FORMAT_CMD = "uv run --frozen --no-sync ruff format --check ."
+
+
+def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check() -> None:
+    """Alvo `lint` usa `uv run --frozen --no-sync ruff` e `ruff format --check .` retorna 0."""
+    assert MAKEFILE_PATH.is_file(), "Makefile ausente na raiz do repositório"
+    _, targets = _parse_makefile(MAKEFILE_PATH.read_text(encoding="utf-8"))
+    assert "lint" in targets, "Makefile deve definir o alvo `lint:`"
+
+    _, lint_recipe = targets["lint"]
+    recipe_lines = [line.strip() for line in lint_recipe.splitlines() if line.strip()]
+    assert EXPECTED_LINT_RUFF_CHECK_CMD in recipe_lines, (
+        f"Alvo `lint` deve invocar `{EXPECTED_LINT_RUFF_CHECK_CMD}`, obtido: {recipe_lines}"
+    )
+    assert EXPECTED_LINT_RUFF_FORMAT_CMD in recipe_lines, (
+        f"Alvo `lint` deve invocar `{EXPECTED_LINT_RUFF_FORMAT_CMD}`, obtido: {recipe_lines}"
+    )
+    bare_ruff_lines = [line for line in recipe_lines if line.startswith("ruff ")]
+    assert not bare_ruff_lines, (
+        f"Alvo `lint` não deve depender de `ruff` global no PATH: {bare_ruff_lines}"
+    )
+
+    make_bin = shutil.which("make")
+    if make_bin is not None:
+        dry_lint = subprocess.run(
+            [make_bin, "-n", "-f", str(MAKEFILE_PATH), "lint"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert dry_lint.returncode == 0, f"`make -n lint` falhou: {dry_lint.stderr}"
+        assert EXPECTED_LINT_RUFF_CHECK_CMD in dry_lint.stdout
+        assert EXPECTED_LINT_RUFF_FORMAT_CMD in dry_lint.stdout
+
+    uv_bin = shutil.which("uv")
+    assert uv_bin is not None, "Binário `uv` ausente no ambiente"
+    format_check = subprocess.run(
+        [uv_bin, "run", "--frozen", "--no-sync", "ruff", "format", "--check", "."],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert format_check.returncode == 0, (
+        "`uv run --frozen --no-sync ruff format --check .` falhou "
+        f"(exit {format_check.returncode}):\nstdout:\n{format_check.stdout}\n"
+        f"stderr:\n{format_check.stderr}"
+    )
+
+
 class TestDevDoctor(unittest.TestCase):
     """Integração com `python3 -m unittest discover -s scripts/tests`."""
 
@@ -719,6 +771,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_verify_target_runs_verify_maturity_without_error(self) -> None:
         test_verify_target_runs_verify_maturity_without_error()
+
+    def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check(self) -> None:
+        test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check()
 
 
 EXPECTED_VERIFY_MATURITY_CMD = "python3 scripts/verify_maturity.py --workspace-dir ."
