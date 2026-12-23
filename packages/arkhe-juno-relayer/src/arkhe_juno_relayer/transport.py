@@ -68,12 +68,29 @@ def _validate_hex32_non_zero(raw: str, *, field_name: str) -> str:
 class CommandResult(Protocol):
     """Protocolo mínimo compatível com `subprocess.CompletedProcess`."""
 
-    returncode: int
-    stdout: str | bytes | None
-    stderr: str | bytes | None
+    @property
+    def returncode(self) -> int: ...
+
+    @property
+    def stdout(self) -> str | bytes | None: ...
+
+    @property
+    def stderr(self) -> str | bytes | None: ...
 
 
 CommandRunner = Callable[[Sequence[str], float], CommandResult]
+
+
+class EnvCommandRunner(Protocol):
+    """Protocolo de executor de comandos que aceita ambiente isolado (`env`)."""
+
+    def __call__(
+        self,
+        cmd: Sequence[str],
+        timeout_seconds: float,
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> CommandResult: ...
 
 
 class JunoAxelarTransport(Protocol):
@@ -675,9 +692,13 @@ def build_junod_execute_cmd(
 
 
 def default_command_runner(
-    cmd: Sequence[str], timeout_seconds: float
+    cmd: Sequence[str],
+    timeout_seconds: float,
+    *,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Executa um comando `junod` via `subprocess.run` sem shell interativo."""
+    _ = env
     return subprocess.run(
         list(cmd),
         capture_output=True,

@@ -32,6 +32,7 @@ from .transport import (
     ZERO_PROOF_HASH,
     CommandResult,
     CommandRunner,
+    EnvCommandRunner,
     JailRecoveryCapability,
     JunoReceiptAnchorClient,
     LivenessEnvelopeSnapshot,
@@ -315,7 +316,7 @@ class CastSafetyPlaneHeartbeatSink:
         self,
         config: EvmHeartbeatSinkConfig,
         *,
-        runner: CommandRunner | None = None,
+        runner: CommandRunner | EnvCommandRunner | None = None,
         env: Mapping[str, str] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
