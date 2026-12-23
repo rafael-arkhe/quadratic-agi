@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import sqlite3
+import time
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -73,6 +74,8 @@ class ProposalEffectRecord:
     reason: str | None = None
     transitions: tuple[EffectLedgerTransitionRecord, ...] = ()
     schema_version: str = EFFECT_LEDGER_SCHEMA_VERSION
+    created_at_epoch: float = 0.0
+    updated_at_epoch: float = 0.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.idempotency_key, str) or not self.idempotency_key.strip():
@@ -266,8 +269,54 @@ class SqliteProposalEffectLedger:
                     receipt_json TEXT,
                     human_decision_json TEXT,
                     reason TEXT,
-                    schema_version TEXT NOT NULL
+                    schema_version TEXT NOT NULL,
+                    created_at_epoch REAL NOT NULL,
+                    updated_at_epoch REAL NOT NULL
                 )
+                """
+            )
+            existing_columns = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(proposal_effects)").fetchall()
+            }
+            migration_now = time.time()
+            if "created_at_epoch" not in existing_columns:
+                conn.execute(
+                    """
+                    ALTER TABLE proposal_effects
+                    ADD COLUMN created_at_epoch REAL NOT NULL DEFAULT 0.0
+                    """
+                )
+                conn.execute(
+                    """
+                    UPDATE proposal_effects
+                    SET created_at_epoch = ?
+                    WHERE created_at_epoch <= 0.0
+                    """,
+                    (migration_now,),
+                )
+            if "updated_at_epoch" not in existing_columns:
+                conn.execute(
+                    """
+                    ALTER TABLE proposal_effects
+                    ADD COLUMN updated_at_epoch REAL NOT NULL DEFAULT 0.0
+                    """
+                )
+                conn.execute(
+                    """
+                    UPDATE proposal_effects
+                    SET updated_at_epoch = CASE
+                        WHEN created_at_epoch > 0.0 THEN created_at_epoch
+                        ELSE ?
+                    END
+                    WHERE updated_at_epoch <= 0.0
+                    """,
+                    (migration_now,),
+                )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_proposal_effects_state_updated
+                    ON proposal_effects(state, updated_at_epoch)
                 """
             )
             conn.execute(
@@ -284,7 +333,8 @@ class SqliteProposalEffectLedger:
             )
             conn.execute("COMMIT")
         except Exception:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
         finally:
             conn.close()
@@ -306,7 +356,9 @@ class SqliteProposalEffectLedger:
                 receipt_json,
                 human_decision_json,
                 reason,
-                schema_version
+                schema_version,
+                created_at_epoch,
+                updated_at_epoch
             FROM proposal_effects
             WHERE idempotency_key = ?
             """,
@@ -351,6 +403,8 @@ class SqliteProposalEffectLedger:
             reason=str(row["reason"]) if row["reason"] is not None else None,
             transitions=transitions,
             schema_version=str(row["schema_version"]),
+            created_at_epoch=float(row["created_at_epoch"]),
+            updated_at_epoch=float(row["updated_at_epoch"]),
         )
 
     def get(self, idempotency_key: str) -> ProposalEffectRecord | None:
@@ -402,6 +456,7 @@ class SqliteProposalEffectLedger:
                     status = EffectReservationStatus.BLOCKED_IN_FLIGHT
                 return EffectReservation(status=status, record=existing)
 
+            now_epoch = time.time()
             conn.execute(
                 """
                 INSERT INTO proposal_effects (
@@ -416,8 +471,10 @@ class SqliteProposalEffectLedger:
                     receipt_json,
                     human_decision_json,
                     reason,
-                    schema_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    schema_version,
+                    created_at_epoch,
+                    updated_at_epoch
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     normalized_key,
@@ -432,6 +489,8 @@ class SqliteProposalEffectLedger:
                     None,
                     None,
                     EFFECT_LEDGER_SCHEMA_VERSION,
+                    now_epoch,
+                    now_epoch,
                 ),
             )
             created = self._load_record_locked(conn, normalized_key)
@@ -619,6 +678,7 @@ class SqliteProposalEffectLedger:
             )
 
             cas_fence = expected_fence if expected_fence is not None else existing.fence
+            now_epoch = time.time()
             cursor = conn.execute(
                 """
                 UPDATE proposal_effects
@@ -628,7 +688,8 @@ class SqliteProposalEffectLedger:
                     forwarded_to_attendant = ?,
                     receipt_json = ?,
                     human_decision_json = ?,
-                    reason = ?
+                    reason = ?,
+                    updated_at_epoch = ?
                 WHERE idempotency_key = ? AND fence = ?
                 """,
                 (
@@ -638,6 +699,7 @@ class SqliteProposalEffectLedger:
                     receipt_json,
                     human_decision_json,
                     reason,
+                    now_epoch,
                     normalized_key,
                     cas_fence,
                 ),
@@ -720,6 +782,101 @@ class SqliteProposalEffectLedger:
             expected_fence=existing.fence,
             expected_from_state=EffectLedgerState.RECONCILIATION_REQUIRED,
         )
+
+    def purge_expired_terminal(
+        self,
+        *,
+        max_age_seconds: float,
+        now_epoch: float | None = None,
+    ) -> LedgerPurgeReceipt:
+        """Remove atomicamente registros terminais (`Commit`/`Compensate`) expirados e suas transições.
+
+        Garantias fail-closed:
+        - Rejeita `max_age_seconds` não finito ou `<= 0` e `now_epoch` não finito ou `< 0`.
+        - Executa sob `BEGIN IMMEDIATE`, removendo primeiro `effect_transitions` (respeitando
+          `PRAGMA foreign_keys=ON`) e em seguida `proposal_effects` apenas para estados terminais
+          (`Commit` / `Compensate`) com `updated_at_epoch <= cutoff_epoch`.
+        - Preserva integralmente `Prepare`, `Execute` e `RECONCILIATION_REQUIRED`.
+        """
+        if (
+            isinstance(max_age_seconds, bool)
+            or not isinstance(max_age_seconds, (int, float))
+            or not math.isfinite(max_age_seconds)
+            or max_age_seconds <= 0.0
+        ):
+            raise EffectLedgerError(
+                "FAIL_CLOSED: max_age_seconds deve ser número finito > 0 para purga do Effect Ledger"
+            )
+        if now_epoch is None:
+            effective_now = time.time()
+        else:
+            if (
+                isinstance(now_epoch, bool)
+                or not isinstance(now_epoch, (int, float))
+                or not math.isfinite(now_epoch)
+                or now_epoch < 0.0
+            ):
+                raise EffectLedgerError(
+                    "FAIL_CLOSED: now_epoch deve ser número finito >= 0 para purga do Effect Ledger"
+                )
+            effective_now = float(now_epoch)
+
+        ttl_seconds = float(max_age_seconds)
+        cutoff_epoch = effective_now - ttl_seconds
+        terminal_states = (
+            EffectLedgerState.COMMIT.value,
+            EffectLedgerState.COMPENSATE.value,
+        )
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            tr_cursor = conn.execute(
+                """
+                DELETE FROM effect_transitions
+                WHERE idempotency_key IN (
+                    SELECT idempotency_key
+                    FROM proposal_effects
+                    WHERE state IN (?, ?) AND updated_at_epoch <= ?
+                )
+                """,
+                (*terminal_states, cutoff_epoch),
+            )
+            purged_transitions = max(0, int(tr_cursor.rowcount))
+
+            eff_cursor = conn.execute(
+                """
+                DELETE FROM proposal_effects
+                WHERE state IN (?, ?) AND updated_at_epoch <= ?
+                """,
+                (*terminal_states, cutoff_epoch),
+            )
+            purged_effects = max(0, int(eff_cursor.rowcount))
+
+            preserved_row = conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM proposal_effects
+                WHERE state NOT IN (?, ?)
+                """,
+                terminal_states,
+            ).fetchone()
+            preserved_non_terminal = int(preserved_row[0]) if preserved_row is not None else 0
+            conn.execute("COMMIT")
+            return LedgerPurgeReceipt(
+                purged_effects=purged_effects,
+                purged_transitions=purged_transitions,
+                cutoff_epoch=cutoff_epoch,
+                executed_at_epoch=effective_now,
+                max_age_seconds=ttl_seconds,
+                preserved_non_terminal=preserved_non_terminal,
+            )
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
 
 
 __all__ = [
