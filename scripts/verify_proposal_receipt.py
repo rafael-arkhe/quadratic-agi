@@ -223,18 +223,25 @@ def _read_bounded(stream: Any, max_bytes: int = MAX_RPC_RESPONSE_BYTES) -> bytes
 
 
 def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0) -> Any:
+    validated_url = _validate_rpc_url(rpc_url)
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         separators=(",", ":"),
     ).encode("utf-8")
     req = urllib.request.Request(
-        rpc_url,
+        validated_url,
         data=payload,
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+    with _NO_REDIRECT_OPENER.open(req, timeout=timeout_secs) as resp:
+        status = getattr(resp, "status", None)
+        if status is not None and 300 <= int(status) < 400:
+            raise RuntimeError(
+                f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {int(status)})."
+            )
+        raw = _read_bounded(resp, MAX_RPC_RESPONSE_BYTES)
+    body = json.loads(raw.decode("utf-8"))
     if "error" in body and body["error"] is not None:
         raise RuntimeError(f"Erro JSON-RPC em {method}: {body['error']}")
     return body.get("result")

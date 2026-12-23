@@ -403,6 +403,102 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             ["AgiN1GateFacade", "ModelRegistry", "N1EpisodeAnchor", "SafetyPlane"],
         )
 
+    def test_verify_proposal_receipt_json_rpc_hardening_isolated(self) -> None:
+        """Valida em subprocesso isolado que `verify_proposal_receipt._json_rpc` bloqueia SSRF, 302 e corpo > 2 MiB."""
+        script = (
+            "import http.server, json, sys, threading\n"
+            f"sys.path.insert(0, {str(REPO_ROOT / 'scripts')!r})\n"
+            "import verify_proposal_receipt as v\n"
+            "assert 'arkhe_runtime' not in sys.modules\n"
+            "assert 'agi_core.copilot' not in sys.modules\n"
+            "assert v.MAX_RPC_RESPONSE_BYTES == 2 * 1024 * 1024\n"
+            "blocked_urls = [\n"
+            "    'file:///etc/passwd',\n"
+            "    'ftp://127.0.0.1:8545',\n"
+            "    'http://169.254.169.254/latest/meta-data/',\n"
+            "    'http://[::ffff:169.254.169.254]/latest/meta-data/',\n"
+            "    'http://metadata.google.internal/computeMetadata/v1/',\n"
+            "    'http://user:pass@127.0.0.1:8545',\n"
+            "    'http://example.com:8545',\n"
+            "    'http://127.0.0.1:8545/\\r\\nX-Injected: 1',\n"
+            "]\n"
+            "for bad_url in blocked_urls:\n"
+            "    try:\n"
+            "        v._json_rpc(bad_url, 'eth_chainId', [])\n"
+            "    except ValueError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        raise AssertionError(f'URL perigosa não foi bloqueada: {bad_url}')\n"
+            "ok_hits = 0\n"
+            "class _Handler(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, fmt, *args):\n"
+            "        return\n"
+            "    def do_POST(self):\n"
+            "        global ok_hits\n"
+            "        length = int(self.headers.get('Content-Length', '0'))\n"
+            "        _ = self.rfile.read(length)\n"
+            "        if self.path == '/redirect':\n"
+            "            self.send_response(302)\n"
+            "            self.send_header('Location', f'http://127.0.0.1:{self.server.server_port}/ok')\n"
+            "            self.end_headers()\n"
+            "            return\n"
+            "        if self.path == '/oversize':\n"
+            "            body = b'x' * (v.MAX_RPC_RESPONSE_BYTES + 1)\n"
+            "            self.send_response(200)\n"
+            "            self.send_header('Content-Type', 'application/json')\n"
+            "            self.send_header('Content-Length', str(len(body)))\n"
+            "            self.end_headers()\n"
+            "            try:\n"
+            "                self.wfile.write(body)\n"
+            "            except BrokenPipeError:\n"
+            "                pass\n"
+            "            return\n"
+            "        ok_hits += 1\n"
+            "        body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'result': '0x7a69'}).encode('utf-8')\n"
+            "        self.send_response(200)\n"
+            "        self.send_header('Content-Type', 'application/json')\n"
+            "        self.send_header('Content-Length', str(len(body)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(body)\n"
+            "server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Handler)\n"
+            "thread = threading.Thread(target=server.serve_forever, daemon=True)\n"
+            "thread.start()\n"
+            "try:\n"
+            "    base = f'http://127.0.0.1:{server.server_port}'\n"
+            "    try:\n"
+            "        v._json_rpc(f'{base}/redirect', 'eth_chainId', [], timeout_secs=5.0)\n"
+            "    except RuntimeError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        raise AssertionError('Redirecionamento HTTP 302 não foi bloqueado')\n"
+            "    assert ok_hits == 0, f'Redirecionamento seguido indevidamente (ok_hits={ok_hits})'\n"
+            "    try:\n"
+            "        v._json_rpc(f'{base}/oversize', 'eth_chainId', [], timeout_secs=5.0)\n"
+            "    except RuntimeError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        raise AssertionError('Resposta > 2 MiB não foi bloqueada')\n"
+            "    assert v._json_rpc(f'{base}/ok', 'eth_chainId', [], timeout_secs=5.0) == '0x7a69'\n"
+            "    assert ok_hits == 1\n"
+            "finally:\n"
+            "    server.shutdown()\n"
+            "    server.server_close()\n"
+            "    thread.join(timeout=5.0)\n"
+            "assert 'arkhe_runtime' not in sys.modules\n"
+            "assert 'agi_core.copilot' not in sys.modules\n"
+            "print(json.dumps({'ok': True, 'ok_hits': ok_hits}))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["ok_hits"], 1)
+
     def test_receipt_kernel_golden_vectors_parity(self) -> None:
         """Valida paridade de 100% entre `receipt_kernel` e os golden vectors de `AgiN1GateFacade`."""
         from agi_core.receipt_kernel import (
