@@ -698,13 +698,13 @@ def default_command_runner(
     env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Executa um comando `junod` via `subprocess.run` sem shell interativo."""
-    _ = env
     return subprocess.run(
         list(cmd),
         capture_output=True,
         text=True,
         timeout=timeout_seconds,
         check=False,
+        env=env,
     )
 
 

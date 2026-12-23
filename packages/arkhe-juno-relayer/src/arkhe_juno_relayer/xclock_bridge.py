@@ -8,6 +8,7 @@ e à ABI canônica `SafetyPlane.json` (`recordHeartbeat(uint64,uint64,bytes32)`)
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -18,7 +19,7 @@ import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, TypeVar, runtime_checkable
+from typing import Any, Protocol, TypeVar, cast, runtime_checkable
 
 import httpx
 
@@ -309,6 +310,23 @@ def _looks_like_revert(text: str) -> bool:
     return any(marker in lowered for marker in _REVERT_MARKERS)
 
 
+def _runner_accepts_env(runner: CommandRunner | EnvCommandRunner) -> bool:
+    """Verifica se o executor de comandos aceita o parâmetro nomeado `env`."""
+    try:
+        signature = inspect.signature(runner)
+    except (TypeError, ValueError):
+        return False
+    for param in signature.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "env" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 class CastSafetyPlaneHeartbeatSink:
     """Sink EVM fail-closed via Foundry `cast send` implementando `SafetyPlaneHeartbeatSink`."""
 
@@ -384,13 +402,17 @@ class CastSafetyPlaneHeartbeatSink:
         *,
         private_key: str | None,
     ) -> CommandResult | subprocess.CompletedProcess[str]:
-        if self._runner is not None:
-            return self._runner(cmd, self.config.timeout_seconds)
         child_env = dict(self._env if self._env is not None else os.environ)
         if private_key is not None:
             child_env["ETH_PRIVATE_KEY"] = private_key
         else:
             child_env.pop("ETH_PRIVATE_KEY", None)
+        if self._runner is not None:
+            if _runner_accepts_env(self._runner):
+                env_runner = cast(EnvCommandRunner, self._runner)
+                return env_runner(cmd, self.config.timeout_seconds, env=child_env)
+            legacy_runner = cast(CommandRunner, self._runner)
+            return legacy_runner(cmd, self.config.timeout_seconds)
         return subprocess.run(
             list(cmd),
             capture_output=True,

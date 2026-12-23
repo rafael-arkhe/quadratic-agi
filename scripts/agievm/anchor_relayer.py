@@ -70,13 +70,13 @@ def _default_runner(
     *,
     env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    _ = env
     return subprocess.run(
         list(cmd),
         capture_output=True,
         text=True,
         timeout=timeout_seconds,
         check=False,
+        env=env,
     )
 
 
