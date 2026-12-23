@@ -426,4 +426,3 @@ def test_jcs_canonicalization_matches_shared_rust_python_vectors() -> None:
             canonicalize_jcs(invalid_value)
 
     _assert_runtime_not_in_sys_modules()
-
