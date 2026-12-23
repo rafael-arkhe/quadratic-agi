@@ -23,6 +23,8 @@ from agi_n1_stages.governance.schema import canonical_json_bytes
 M6_RETENTION_SWEEP_RECEIPT_SCHEMA_VERSION = "1.0.0"
 DEFAULT_REGISTRY_PATH = DEFAULT_COMPLIANCE_DIR / "registro-base-legal-finalidade.json"
 DEFAULT_ANONYMIZATION_SALT = "lgpd-m6-retention-v1"
+DEFAULT_BATCH_SIZE = 4096
+SUPPORTED_FORMATS: frozenset[str] = frozenset({"json", "jsonl", "parquet"})
 
 
 @dataclass(frozen=True)
@@ -44,6 +46,23 @@ class RetentionSweepCliReceipt:
     swept_at: str
     report_sha256: str
     output_records_sha256: str
+    batch_size: int = DEFAULT_BATCH_SIZE
+
+    def __post_init__(self) -> None:
+        if self.input_format not in SUPPORTED_FORMATS:
+            raise ValueError(
+                f"input_format não suportado no contrato de recibo M6: {self.input_format!r}"
+            )
+        if self.output_format not in SUPPORTED_FORMATS:
+            raise ValueError(
+                f"output_format não suportado no contrato de recibo M6: {self.output_format!r}"
+            )
+        if (
+            isinstance(self.batch_size, bool)
+            or not isinstance(self.batch_size, int)
+            or self.batch_size < 1
+        ):
+            raise ValueError(f"batch_size deve ser inteiro >= 1, recebido: {self.batch_size!r}")
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa o recibo em dicionário JSON-compatível."""

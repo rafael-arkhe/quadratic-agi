@@ -13,7 +13,8 @@ import copy
 import hashlib
 import json
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,8 @@ from agi_n1_stages.governance.schema import (
     sha256_hex,
 )
 
+DEFAULT_SWEEP_BATCH_SIZE: int = 4096
+
 _PRESERVED_METADATA_KEYS: frozenset[str] = frozenset(
     {
         "record_id",
@@ -43,6 +46,20 @@ _PRESERVED_METADATA_KEYS: frozenset[str] = frozenset(
         "pii_commitment",
     }
 )
+
+
+@dataclass(frozen=True)
+class RetentionSweepBatch:
+    """Contrato de lote incremental emitido durante varredura LGPD em streaming."""
+
+    batch_index: int
+    records: list[dict[str, Any]]
+    evaluated_count: int
+    retained_count: int
+    anonymized_count: int
+    purged_count: int
+    crypto_shredded_count: int
+    cumulative_report: RetentionSweepReport
 
 
 def _canonical_sha256_hex(payload: dict[str, Any]) -> str:
@@ -352,6 +369,18 @@ class RetentionEngine:
         )
         return output_records, report
 
+    def sweep_batches(
+        self,
+        records: Iterable[Mapping[str, Any]],
+        *,
+        batch_size: int = DEFAULT_SWEEP_BATCH_SIZE,
+        now: datetime | int | float | str | None = None,
+    ) -> Iterator[RetentionSweepBatch]:
+        """Executa a varredura de retenção LGPD em streaming, emitindo lotes incrementais."""
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError(f"batch_size deve ser inteiro >= 1, recebido: {batch_size!r}")
+        raise NotImplementedError("Contrato de streaming por lotes pendente de implementação")
+
 
 def execute_retention_sweep(
     records: Iterable[Mapping[str, Any]],
@@ -366,3 +395,21 @@ def execute_retention_sweep(
         anonymization_salt=anonymization_salt,
     )
     return engine.sweep(records, now=now)
+
+
+def iter_retention_sweep_batches(
+    records: Iterable[Mapping[str, Any]],
+    *,
+    batch_size: int = DEFAULT_SWEEP_BATCH_SIZE,
+    registry_path: Path | None = None,
+    now: datetime | int | float | str | None = None,
+    anonymization_salt: str = "lgpd-m6-retention-v1",
+) -> Iterator[RetentionSweepBatch]:
+    """Carrega o registro LGPD canônico e itera lotes incrementais de varredura de retenção."""
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError(f"batch_size deve ser inteiro >= 1, recebido: {batch_size!r}")
+    engine = RetentionEngine.from_registry(
+        registry_path=registry_path,
+        anonymization_salt=anonymization_salt,
+    )
+    return engine.sweep_batches(records, batch_size=batch_size, now=now)
