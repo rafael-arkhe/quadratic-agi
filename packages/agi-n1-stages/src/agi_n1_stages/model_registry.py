@@ -58,7 +58,6 @@ AIBOM_SCHEMA_VERSION = "arkhe.aibom.v1"
 AIBOM_BOM_FORMAT = "CycloneDX"
 AIBOM_SPEC_VERSION = "1.5"
 AIBOM_OFFLINE_VERIFIER_PATH = "H5 -> V2"
-REASON_AIBOM_BYPASS_FORBIDDEN = "aibom_bypass_forbidden"
 ALLOWED_AI_ARTIFACT_KINDS: frozenset[str] = frozenset({"model", "tokenizer", "dataset", "engine"})
 RING0_MTACE_TARGETS: tuple[str, str] = ("H4", "FS")
 RING0_FS_STATES: frozenset[str] = frozenset({"in-flight", "consumed"})
@@ -1185,13 +1184,11 @@ class ModelVersionRegistryClient:
         refutation_clearance: RefutationClearance | Mapping[str, Any] | None = None,
         weights_sha256: str | None = None,
         aibom_document: AibomDocument | Mapping[str, Any] | None = None,
-        require_aibom: bool = True,
     ) -> ModelVersionRecord:
         """Promove versão pinada em modo fail-closed.
 
-        Contrato (`A1/GOV3/GOV4`, `H5 -> V2`): `require_aibom=False` é proibido
-        (`AibomVerificationError(reason="aibom_bypass_forbidden")`) e a verificação
-        offline via `verify_aibom_document()` é incondicional.
+        Contrato (`A1/GOV3/GOV4`, `H5 -> V2`): não existe flag de bypass e a
+        verificação offline via `verify_aibom_document()` é incondicional.
         """
         if is_mutable_alias(model_version):
             raise ValueError(f"Alias mutável proibido em promote(): {model_version!r}")
@@ -1234,11 +1231,6 @@ class ModelVersionRegistryClient:
         )
         verified_clearance = verify_refutation_clearance(refutation_clearance)
 
-        if require_aibom is not True:
-            raise AibomVerificationError(
-                "Bypass de AIBOM (require_aibom=False) é proibido em promote().",
-                reason=REASON_AIBOM_BYPASS_FORBIDDEN,
-            )
         _, verified_aibom_digest = verify_aibom_document(
             aibom_document,
             expected_model_ids=(
