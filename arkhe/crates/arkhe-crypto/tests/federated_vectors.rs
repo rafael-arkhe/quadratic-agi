@@ -1435,3 +1435,71 @@ fn fips204_registry_matches_index_and_spec() {
         );
     }
 }
+
+#[test]
+fn verify_acal_conformance_rejects_truncated_and_all_zero_attestation_digest() {
+    let root = repo_root();
+    let manifest_path = root.join("tests/vectors/acal_conformance_v1.json");
+    let manifest: Value = serde_json::from_str(
+        &fs::read_to_string(&manifest_path)
+            .expect("leitura de tests/vectors/acal_conformance_v1.json"),
+    )
+    .expect("parse de acal_conformance_v1.json");
+
+    let mut vectors = manifest["vectors"]
+        .as_array()
+        .expect("array 'vectors' em acal_conformance_v1.json")
+        .clone();
+
+    vectors.push(serde_json::json!({
+        "id": "ACAL-PROV-NEG-TRUNCATED",
+        "kind": "provenance_tau_matrix",
+        "input": {
+            "schema_version": "acal-ipc/v2",
+            "provenance": "hardware_attested",
+            "attestation_digest": "sha256:abcdef0123456789",
+            "tau_status": "CONFIRMADO"
+        },
+        "expected_output": {
+            "valid": false,
+            "error_code": "invalid_provenance_tau"
+        }
+    }));
+
+    vectors.push(serde_json::json!({
+        "id": "ACAL-PROV-NEG-ALL-ZERO",
+        "kind": "provenance_tau_matrix",
+        "input": {
+            "schema_version": "acal-ipc/v2",
+            "provenance": "hardware_attested",
+            "attestation_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "tau_status": "CONFIRMADO"
+        },
+        "expected_output": {
+            "valid": false,
+            "error_code": "invalid_provenance_tau"
+        }
+    }));
+
+    vectors.push(serde_json::json!({
+        "id": "ACAL-PROV-NEG-NON-HEX",
+        "kind": "provenance_tau_matrix",
+        "input": {
+            "schema_version": "acal-ipc/v2",
+            "provenance": "hardware_attested",
+            "attestation_digest": "sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            "tau_status": "DERIVADO"
+        },
+        "expected_output": {
+            "valid": false,
+            "error_code": "invalid_provenance_tau"
+        }
+    }));
+
+    let mut errors = Vec::new();
+    verify_acal_conformance_domain(&vectors, &mut errors);
+    assert!(
+        errors.is_empty(),
+        "validação estrita de attestation_digest (32 bytes hex não-zero) falhou: {errors:?}"
+    );
+}
