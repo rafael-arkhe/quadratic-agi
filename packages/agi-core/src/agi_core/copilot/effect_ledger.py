@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
 from dataclasses import dataclass
 from enum import StrEnum
@@ -29,6 +30,7 @@ from agi_core.receipt_kernel import (
 )
 
 COPILOT_IDEMPOTENCY_DOMAIN: bytes = b"ARKHE:COPILOT:EFFECT_LEDGER:IDEMPOTENCY:v1\x00"
+REDACTED_AFTER_TTL_MARKER: str = "[REDACTED_AFTER_TTL]"
 
 ALLOWED_EFFECT_TRANSITIONS: frozenset[tuple[EffectLedgerState, EffectLedgerState]] = frozenset(
     CANONICAL_EFFECT_TRANSITIONS
@@ -98,6 +100,53 @@ class EffectReservation:
         return self.status == EffectReservationStatus.RESERVED
 
 
+@dataclass(frozen=True)
+class LedgerScrubReceipt:
+    """Recibo determinístico do expurgo de payloads terminais após o prazo de retenção (TTL)."""
+
+    scrubbed_rows: int
+    scrubbed_fields: int
+    cutoff_epoch: float
+    now_epoch: float
+    max_age_seconds: float
+    redacted_marker: str = REDACTED_AFTER_TTL_MARKER
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.scrubbed_rows, bool)
+            or not isinstance(self.scrubbed_rows, int)
+            or self.scrubbed_rows < 0
+        ):
+            raise EffectLedgerError("FAIL_CLOSED: scrubbed_rows deve ser inteiro >= 0")
+        if (
+            isinstance(self.scrubbed_fields, bool)
+            or not isinstance(self.scrubbed_fields, int)
+            or self.scrubbed_fields < 0
+        ):
+            raise EffectLedgerError("FAIL_CLOSED: scrubbed_fields deve ser inteiro >= 0")
+        if (
+            isinstance(self.max_age_seconds, bool)
+            or not isinstance(self.max_age_seconds, (int, float))
+            or not math.isfinite(self.max_age_seconds)
+            or self.max_age_seconds < 0
+        ):
+            raise EffectLedgerError("FAIL_CLOSED: max_age_seconds deve ser finito e >= 0")
+        if (
+            isinstance(self.now_epoch, bool)
+            or not isinstance(self.now_epoch, (int, float))
+            or not math.isfinite(self.now_epoch)
+        ):
+            raise EffectLedgerError("FAIL_CLOSED: now_epoch deve ser finito")
+        if (
+            isinstance(self.cutoff_epoch, bool)
+            or not isinstance(self.cutoff_epoch, (int, float))
+            or not math.isfinite(self.cutoff_epoch)
+        ):
+            raise EffectLedgerError("FAIL_CLOSED: cutoff_epoch deve ser finito")
+        if not isinstance(self.redacted_marker, str) or not self.redacted_marker.strip():
+            raise EffectLedgerError("FAIL_CLOSED: redacted_marker deve ser string não vazia")
+
+
 @runtime_checkable
 class CopilotEffectLedgerPort(Protocol):
     """Contrato fail-closed do Effect Ledger persistido no acoplamento proposta -> HumanDecision."""
@@ -152,6 +201,15 @@ class CopilotEffectLedgerPort(Protocol):
         forwarded_to_attendant: bool | None = None,
     ) -> ProposalEffectRecord:
         """Reconcilia explicitamente um registro em `RECONCILIATION_REQUIRED` para `Commit` ou `Compensate`."""
+        ...
+
+    def scrub_expired_terminal_payloads(
+        self,
+        *,
+        max_age_seconds: float,
+        now_epoch: float | None = None,
+    ) -> LedgerScrubReceipt:
+        """Redata `human_decision_json` e `reason` de registros terminais expirados sem deletar linhas."""
         ...
 
 
@@ -673,7 +731,9 @@ __all__ = [
     "EffectLedgerTransitionRecord",
     "EffectReservation",
     "EffectReservationStatus",
+    "LedgerScrubReceipt",
     "ProposalEffectRecord",
+    "REDACTED_AFTER_TTL_MARKER",
     "SqliteProposalEffectLedger",
     "derive_operation_id",
     "validate_effect_transition",

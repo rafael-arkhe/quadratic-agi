@@ -8,6 +8,7 @@ RECONCILIATION_REQUIRED`), a derivação determinística da chave de idempotênc
 from __future__ import annotations
 
 import hashlib
+import math
 import sqlite3
 import threading
 import time
@@ -15,6 +16,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+
+REDACTED_AFTER_TTL_MARKER: str = "[REDACTED_AFTER_TTL]"
 
 
 class AnchorEffectState(StrEnum):
@@ -43,6 +46,53 @@ class EffectRecord:
     details: str = ""
     created_at: float = 0.0
     updated_at: float = 0.0
+
+
+@dataclass(frozen=True)
+class LedgerScrubReceipt:
+    """Recibo determinístico do expurgo de payloads terminais após o prazo de retenção (TTL)."""
+
+    scrubbed_rows: int
+    scrubbed_fields: int
+    cutoff_epoch: float
+    now_epoch: float
+    max_age_seconds: float
+    redacted_marker: str = REDACTED_AFTER_TTL_MARKER
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.scrubbed_rows, bool)
+            or not isinstance(self.scrubbed_rows, int)
+            or self.scrubbed_rows < 0
+        ):
+            raise ValueError("scrubbed_rows deve ser inteiro >= 0.")
+        if (
+            isinstance(self.scrubbed_fields, bool)
+            or not isinstance(self.scrubbed_fields, int)
+            or self.scrubbed_fields < 0
+        ):
+            raise ValueError("scrubbed_fields deve ser inteiro >= 0.")
+        if (
+            isinstance(self.max_age_seconds, bool)
+            or not isinstance(self.max_age_seconds, (int, float))
+            or not math.isfinite(self.max_age_seconds)
+            or self.max_age_seconds < 0
+        ):
+            raise ValueError("max_age_seconds deve ser finito e >= 0.")
+        if (
+            isinstance(self.now_epoch, bool)
+            or not isinstance(self.now_epoch, (int, float))
+            or not math.isfinite(self.now_epoch)
+        ):
+            raise ValueError("now_epoch deve ser finito.")
+        if (
+            isinstance(self.cutoff_epoch, bool)
+            or not isinstance(self.cutoff_epoch, (int, float))
+            or not math.isfinite(self.cutoff_epoch)
+        ):
+            raise ValueError("cutoff_epoch deve ser finito.")
+        if not isinstance(self.redacted_marker, str) or not self.redacted_marker.strip():
+            raise ValueError("redacted_marker deve ser uma string não vazia.")
 
 
 def compute_idempotency_key(
@@ -133,6 +183,15 @@ class EffectLedger(Protocol):
 
     def list_pending_reconciliation(self) -> list[EffectRecord]:
         """Lista todos os efeitos pendentes de reconciliação (`RECONCILIATION_REQUIRED`)."""
+        ...
+
+    def scrub_expired_terminal_payloads(
+        self,
+        *,
+        max_age_seconds: float,
+        now_epoch: float | None = None,
+    ) -> LedgerScrubReceipt:
+        """Redata `details` de efeitos terminais (`CONFIRMED`) expirados sem remover linhas."""
         ...
 
 
