@@ -756,4 +756,3 @@ def test_relayer_boot_enforces_configured_ledger_retention_ttl(tmp_path: Path) -
         assert isinstance(juno_relayer.last_purge_receipt, RelayerLedgerPurgeReceipt)
         assert juno_relayer.last_purge_receipt.purged_effects == 1
         assert juno_ledger.get("idem-juno-old") is None
-

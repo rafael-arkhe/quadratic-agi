@@ -1333,7 +1333,9 @@ def test_cli_purge_ledger_removes_expired_terminal_and_emits_receipt(
         prep_rec = ledger.get("idem-cli-prepared-old")
         assert prep_rec is not None and prep_rec.state == AnchorEffectState.PREPARED
         recon_rec = ledger.get("idem-cli-recon-old")
-        assert recon_rec is not None and recon_rec.state == AnchorEffectState.RECONCILIATION_REQUIRED
+        assert (
+            recon_rec is not None and recon_rec.state == AnchorEffectState.RECONCILIATION_REQUIRED
+        )
 
     # 2. Execução em modo texto: saída legível contendo contagem e `receipt_digest`.
     rc_text = run_cli(
@@ -1390,4 +1392,3 @@ def test_cli_purge_ledger_removes_expired_terminal_and_emits_receipt(
     assert payload_missing_db["ok"] is False
     assert payload_missing_db["error"]["code"] == REJECTED_INVALID_INPUT
     assert not missing_db.exists()
-

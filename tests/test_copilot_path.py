@@ -3148,4 +3148,3 @@ def test_copilot_propose_enforces_configured_ledger_ttl_purge(
     assert on_demand_receipt.purged_effects == 1
     assert client_env.effect_ledger.get(env_fresh) is None
     assert client_env.effect_ledger.get(env_inflight) is not None
-

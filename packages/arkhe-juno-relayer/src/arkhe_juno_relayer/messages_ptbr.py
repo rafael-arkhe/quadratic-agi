@@ -155,9 +155,7 @@ OPERATOR_MESSAGES_PTBR: Mapping[str, str] = MappingProxyType(
         "cli.purge_ledger.invalid_ledger_path": (
             "Caminho do ledger inválido ou inexistente: {path}."
         ),
-        "cli.purge_ledger.invalid_max_age": (
-            "max_age_seconds deve ser um número finito > 0."
-        ),
+        "cli.purge_ledger.invalid_max_age": ("max_age_seconds deve ser um número finito > 0."),
         "cli.purge_ledger.failed_log": "Falha ao expurgar ledger %s: %s",
         "cli.purge_ledger.ok": (
             "OK: expurgo do ledger concluído ({ledger_path}): "

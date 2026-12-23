@@ -1263,9 +1263,83 @@ def _handle_purge_ledger(
     as_json: bool,
     logger: logging.Logger,
 ) -> int:
-    """Contrato do subcomando `purge-ledger` (wiring em commit dedicado)."""
-    _ = (args, as_json, logger, math.isfinite, SqliteEffectLedger)
-    raise NotImplementedError("Subcomando purge-ledger ainda não conectado ao ledger.")
+    """Executa expurgo transacional de efeitos `CONFIRMED` expirados no ledger SQLite."""
+    missing = [
+        flag
+        for flag, value in (
+            ("--ledger-path", args.ledger_path),
+            ("--max-age-seconds", args.max_age_seconds),
+        )
+        if value is None or (isinstance(value, str) and not value.strip())
+    ]
+    if missing:
+        _emit_cli_output(
+            command="purge-ledger",
+            ok=False,
+            as_json=as_json,
+            error_code=CLI_USAGE_ERROR,
+            error_message=format_operator_message(
+                "cli.purge_ledger.missing_args", flags=", ".join(missing)
+            ),
+        )
+        return EXIT_CODE_USAGE
+
+    raw_path = str(args.ledger_path).strip()
+    ledger_path = Path(raw_path)
+    if raw_path == ":memory:" or not ledger_path.is_file():
+        _emit_cli_output(
+            command="purge-ledger",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message=format_operator_message(
+                "cli.purge_ledger.invalid_ledger_path", path=raw_path
+            ),
+        )
+        return resolve_exit_code(REJECTED_INVALID_INPUT)
+
+    max_age_seconds = args.max_age_seconds
+    if (
+        isinstance(max_age_seconds, bool)
+        or not isinstance(max_age_seconds, (int, float))
+        or not math.isfinite(max_age_seconds)
+        or max_age_seconds <= 0.0
+    ):
+        _emit_cli_output(
+            command="purge-ledger",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message=format_operator_message("cli.purge_ledger.invalid_max_age"),
+        )
+        return resolve_exit_code(REJECTED_INVALID_INPUT)
+
+    try:
+        with SqliteEffectLedger(ledger_path) as ledger:
+            receipt = ledger.purge_expired_terminal(max_age_seconds=float(max_age_seconds))
+    except Exception as exc:
+        logger.error(OPERATOR_MESSAGES_PTBR["cli.purge_ledger.failed_log"], raw_path, exc)
+        _emit_cli_output(
+            command="purge-ledger",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message=str(exc),
+        )
+        return resolve_exit_code(REJECTED_INVALID_INPUT)
+
+    result_payload = build_purge_ledger_receipt_payload(
+        ledger_path=ledger_path,
+        receipt=receipt,
+    )
+    _emit_cli_output(
+        command="purge-ledger",
+        ok=True,
+        as_json=as_json,
+        result=result_payload,
+        text_message=format_operator_message("cli.purge_ledger.ok", **result_payload),
+    )
+    return EXIT_CODE_OK
 
 
 def run_cli(

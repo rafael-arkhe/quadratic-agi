@@ -256,6 +256,10 @@ class AnchorRelayer:
                 contract_addr=self.config.juno_contract_address,
             )
         self.last_purge_receipt: RelayerLedgerPurgeReceipt | None = None
+        if self.config.ledger_retention_seconds is not None:
+            self.last_purge_receipt = self.ledger.purge_expired_terminal(
+                max_age_seconds=self.config.ledger_retention_seconds
+            )
 
     def compute_event_idempotency_key(self, event: EvmReceiptEvent) -> str:
         """Deriva `sha256(receipt_digest || chain_id || contract_addr)` para o evento."""
@@ -708,6 +712,16 @@ class JunoAnchorRelayer:
         self._logger = logger or LOGGER
         self.ledger: EffectLedger | None = ledger
         self.last_purge_receipt: RelayerLedgerPurgeReceipt | None = None
+        if self.ledger is not None:
+            if isinstance(self.ledger, SqliteEffectLedger):
+                self.ledger.mark_incomplete_for_reconciliation(
+                    chain_id=self.config.chain_id,
+                    contract_addr=self.config.contract_address,
+                )
+            if self.config.ledger_retention_seconds is not None:
+                self.last_purge_receipt = self.ledger.purge_expired_terminal(
+                    max_age_seconds=self.config.ledger_retention_seconds
+                )
         self._nodes: tuple[str, ...] = config.endpoints
         self._active_node_index: int = 0
         self.last_rejection_code: str | None = None
