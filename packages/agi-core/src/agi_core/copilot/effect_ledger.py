@@ -31,10 +31,19 @@ from agi_core.receipt_kernel import (
 )
 
 COPILOT_IDEMPOTENCY_DOMAIN: bytes = b"ARKHE:COPILOT:EFFECT_LEDGER:IDEMPOTENCY:v1\x00"
+REDACTED_AFTER_TTL_MARKER: str = "[REDACTED_AFTER_TTL]"
 
 ALLOWED_EFFECT_TRANSITIONS: frozenset[tuple[EffectLedgerState, EffectLedgerState]] = frozenset(
     CANONICAL_EFFECT_TRANSITIONS
 ) | {(EffectLedgerState.PREPARE, EffectLedgerState.RECONCILIATION_REQUIRED)}
+
+
+def _redact_payload_after_ttl(value: str) -> str:
+    """Substitui payload sensível expirado por marcador determinístico + SHA-256."""
+    if value.startswith(REDACTED_AFTER_TTL_MARKER):
+        return value
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return f"{REDACTED_AFTER_TTL_MARKER}:sha256:{digest}"
 
 
 def derive_operation_id(idempotency_key: str) -> str:
@@ -100,6 +109,53 @@ class EffectReservation:
     def can_dispatch(self) -> bool:
         """Indica se o chamador adquiriu reserva exclusiva para despachar o efeito."""
         return self.status == EffectReservationStatus.RESERVED
+
+
+@dataclass(frozen=True)
+class LedgerScrubReceipt:
+    """Recibo determinístico do expurgo de payloads terminais após o prazo de retenção (TTL)."""
+
+    scrubbed_rows: int
+    scrubbed_fields: int
+    cutoff_epoch: float
+    now_epoch: float
+    max_age_seconds: float
+    redacted_marker: str = REDACTED_AFTER_TTL_MARKER
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.scrubbed_rows, bool)
+            or not isinstance(self.scrubbed_rows, int)
+            or self.scrubbed_rows < 0
+        ):
+            raise EffectLedgerError("FAIL_CLOSED: scrubbed_rows deve ser inteiro >= 0")
+        if (
+            isinstance(self.scrubbed_fields, bool)
+            or not isinstance(self.scrubbed_fields, int)
+            or self.scrubbed_fields < 0
+        ):
+            raise EffectLedgerError("FAIL_CLOSED: scrubbed_fields deve ser inteiro >= 0")
+        if (
+            isinstance(self.max_age_seconds, bool)
+            or not isinstance(self.max_age_seconds, (int, float))
+            or not math.isfinite(self.max_age_seconds)
+            or self.max_age_seconds < 0
+        ):
+            raise EffectLedgerError("FAIL_CLOSED: max_age_seconds deve ser finito e >= 0")
+        if (
+            isinstance(self.now_epoch, bool)
+            or not isinstance(self.now_epoch, (int, float))
+            or not math.isfinite(self.now_epoch)
+        ):
+            raise EffectLedgerError("FAIL_CLOSED: now_epoch deve ser finito")
+        if (
+            isinstance(self.cutoff_epoch, bool)
+            or not isinstance(self.cutoff_epoch, (int, float))
+            or not math.isfinite(self.cutoff_epoch)
+        ):
+            raise EffectLedgerError("FAIL_CLOSED: cutoff_epoch deve ser finito")
+        if not isinstance(self.redacted_marker, str) or not self.redacted_marker.strip():
+            raise EffectLedgerError("FAIL_CLOSED: redacted_marker deve ser string não vazia")
 
 
 @dataclass(frozen=True)
@@ -205,6 +261,15 @@ class CopilotEffectLedgerPort(Protocol):
         forwarded_to_attendant: bool | None = None,
     ) -> ProposalEffectRecord:
         """Reconcilia explicitamente um registro em `RECONCILIATION_REQUIRED` para `Commit` ou `Compensate`."""
+        ...
+
+    def scrub_expired_terminal_payloads(
+        self,
+        *,
+        max_age_seconds: float,
+        now_epoch: float | None = None,
+    ) -> LedgerScrubReceipt:
+        """Redata `human_decision_json` e `reason` de registros terminais expirados sem deletar linhas."""
         ...
 
     def purge_expired_terminal(
@@ -384,11 +449,13 @@ class SqliteProposalEffectLedger:
             if row["receipt_json"] is not None
             else None
         )
-        human_decision = (
-            HumanDecision.from_dict(json.loads(str(row["human_decision_json"])))
-            if row["human_decision_json"] is not None
-            else None
-        )
+        raw_human_decision = row["human_decision_json"]
+        if raw_human_decision is None or str(raw_human_decision).startswith(
+            REDACTED_AFTER_TTL_MARKER
+        ):
+            human_decision = None
+        else:
+            human_decision = HumanDecision.from_dict(json.loads(str(raw_human_decision)))
         return ProposalEffectRecord(
             idempotency_key=str(row["idempotency_key"]),
             operation_id=str(row["operation_id"]),
@@ -783,6 +850,97 @@ class SqliteProposalEffectLedger:
             expected_from_state=EffectLedgerState.RECONCILIATION_REQUIRED,
         )
 
+    def scrub_expired_terminal_payloads(
+        self,
+        *,
+        max_age_seconds: float,
+        now_epoch: float | None = None,
+    ) -> LedgerScrubReceipt:
+        """Substitui `human_decision_json` e `reason` expirados em estados terminais preservando a linha."""
+        if (
+            isinstance(max_age_seconds, bool)
+            or not isinstance(max_age_seconds, (int, float))
+            or not math.isfinite(max_age_seconds)
+            or max_age_seconds < 0
+        ):
+            raise EffectLedgerError(
+                "FAIL_CLOSED: max_age_seconds deve ser finito e >= 0 no Effect Ledger"
+            )
+        effective_now = time.time() if now_epoch is None else now_epoch
+        if (
+            isinstance(effective_now, bool)
+            or not isinstance(effective_now, (int, float))
+            or not math.isfinite(effective_now)
+            or effective_now < 0
+        ):
+            raise EffectLedgerError(
+                "FAIL_CLOSED: now_epoch deve ser finito e >= 0 no Effect Ledger"
+            )
+        cutoff_epoch = float(effective_now) - float(max_age_seconds)
+
+        conn = self._connect()
+        scrubbed_rows = 0
+        scrubbed_fields = 0
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """
+                SELECT idempotency_key, human_decision_json, reason
+                FROM proposal_effects
+                WHERE state IN (?, ?) AND updated_at_epoch <= ?
+                """,
+                (
+                    EffectLedgerState.COMMIT.value,
+                    EffectLedgerState.COMPENSATE.value,
+                    cutoff_epoch,
+                ),
+            ).fetchall()
+            for row in rows:
+                raw_hd = row["human_decision_json"]
+                raw_reason = row["reason"]
+                new_hd = raw_hd
+                new_reason = raw_reason
+                row_fields = 0
+
+                if raw_hd is not None:
+                    hd_str = str(raw_hd)
+                    if hd_str and not hd_str.startswith(REDACTED_AFTER_TTL_MARKER):
+                        new_hd = _redact_payload_after_ttl(hd_str)
+                        row_fields += 1
+
+                if raw_reason is not None:
+                    reason_str = str(raw_reason)
+                    if reason_str and not reason_str.startswith(REDACTED_AFTER_TTL_MARKER):
+                        new_reason = _redact_payload_after_ttl(reason_str)
+                        row_fields += 1
+
+                if row_fields > 0:
+                    conn.execute(
+                        """
+                        UPDATE proposal_effects
+                        SET human_decision_json = ?, reason = ?
+                        WHERE idempotency_key = ?
+                        """,
+                        (new_hd, new_reason, str(row["idempotency_key"])),
+                    )
+                    scrubbed_rows += 1
+                    scrubbed_fields += row_fields
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+        return LedgerScrubReceipt(
+            scrubbed_rows=scrubbed_rows,
+            scrubbed_fields=scrubbed_fields,
+            cutoff_epoch=cutoff_epoch,
+            now_epoch=float(effective_now),
+            max_age_seconds=float(max_age_seconds),
+        )
+
     def purge_expired_terminal(
         self,
         *,
@@ -890,7 +1048,9 @@ __all__ = [
     "EffectReservation",
     "EffectReservationStatus",
     "LedgerPurgeReceipt",
+    "LedgerScrubReceipt",
     "ProposalEffectRecord",
+    "REDACTED_AFTER_TTL_MARKER",
     "SqliteProposalEffectLedger",
     "derive_operation_id",
     "validate_effect_transition",
