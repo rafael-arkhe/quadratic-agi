@@ -151,7 +151,7 @@ class LangGraphContractError(ValueError):
 
 
 class SandboxUnavailableError(LangGraphContractError):
-    """Erro fail-closed quando Landlock/Firecracker não está disponível em produção."""
+    """Erro fail-closed quando o backend de isolamento solicitado não está disponível ou sem driver real."""
 
 
 class MediaModality(StrEnum):
@@ -1298,6 +1298,63 @@ class SandboxExecSpec:
                 f"FAIL_CLOSED: schema divergente em SandboxExecSpec: {self.schema!r}."
             )
 
+    @classmethod
+    def from_tool_arguments(
+        cls,
+        arguments: Mapping[str, Any],
+        *,
+        target_environment: str = "production",
+        isolation_backend: str = "auto",
+    ) -> SandboxExecSpec:
+        """Constrói `SandboxExecSpec` a partir de `arguments` não confiáveis em modo fail-closed.
+
+        `target_environment` e `isolation_backend` são fixados exclusivamente pelo host/política;
+        qualquer tentativa de injetá-los ou enfraquecer `read_only_fs`/`allow_network` via
+        `arguments` é rejeitada fail-closed com `LangGraphContractError`.
+        """
+        if not isinstance(arguments, Mapping):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: arguments do code_interpreter deve ser um Mapping."
+            )
+        forbidden_host_fields = sorted(
+            key for key in SANDBOX_HOST_CONTROLLED_FIELDS if key in arguments
+        )
+        if forbidden_host_fields:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: parâmetros de infraestrutura controlados pelo host não podem ser "
+                f"informados via arguments da ferramenta: {', '.join(forbidden_host_fields)}."
+            )
+        if "read_only_fs" in arguments and arguments["read_only_fs"] is not True:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: read_only_fs deve ser True; tentativa de desabilitar "
+                "filesystem read-only via arguments bloqueada."
+            )
+        if "allow_network" in arguments and arguments["allow_network"] is not False:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: allow_network deve ser False; tentativa de habilitar "
+                "egress de rede via arguments bloqueada."
+            )
+
+        raw_sql_stmts = arguments.get("sql_schema_statements", ())
+        if isinstance(raw_sql_stmts, (str, bytes)) or not isinstance(raw_sql_stmts, Iterable):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: sql_schema_statements deve ser sequência de strings SQL."
+            )
+
+        return cls(
+            code=arguments.get("code", ""),
+            language=arguments.get("language", "python"),
+            timeout_seconds=arguments.get("timeout_seconds", 5.0),
+            max_memory_bytes=arguments.get("max_memory_bytes", 256 * 1024 * 1024),
+            max_cpu_seconds=arguments.get("max_cpu_seconds", 5),
+            max_output_bytes=arguments.get("max_output_bytes", 65_536),
+            read_only_fs=True,
+            allow_network=False,
+            isolation_backend=isolation_backend,
+            target_environment=target_environment,
+            sql_schema_statements=tuple(raw_sql_stmts),
+        )
+
     @property
     def code_sha256(self) -> str:
         """Digest `SHA-256` determinístico do código submetido."""
@@ -1333,52 +1390,6 @@ class SandboxExecSpec:
             "sql_schema_count": len(self.sql_schema_statements),
             "target_environment": self.target_environment,
         }
-
-    @classmethod
-    def from_tool_arguments(
-        cls,
-        arguments: Mapping[str, Any],
-        *,
-        target_environment: str = "production",
-        isolation_backend: str = "auto",
-    ) -> SandboxExecSpec:
-        """Constrói `SandboxExecSpec` a partir de `arguments` não confiáveis em modo fail-closed.
-
-        Rejeita explicitamente qualquer tentativa do payload da ferramenta de injetar
-        parâmetros controlados pelo host (`target_environment`, `isolation_backend`) ou
-        relaxar invariantes de isolamento (`read_only_fs=False`, `allow_network=True`).
-        """
-        if not isinstance(arguments, Mapping):
-            raise LangGraphContractError(
-                "FAIL_CLOSED: arguments de code_interpreter deve ser um Mapping."
-            )
-        forbidden_present = sorted(SANDBOX_HOST_CONTROLLED_FIELDS.intersection(arguments.keys()))
-        if forbidden_present:
-            raise LangGraphContractError(
-                "FAIL_CLOSED: parâmetros de infraestrutura controlados pelo host não podem ser "
-                f"injetados via arguments: {', '.join(forbidden_present)}."
-            )
-        if "read_only_fs" in arguments and arguments["read_only_fs"] is not True:
-            raise LangGraphContractError(
-                "FAIL_CLOSED: read_only_fs deve ser True; escrita em filesystem é proibida."
-            )
-        if "allow_network" in arguments and arguments["allow_network"] is not False:
-            raise LangGraphContractError(
-                "FAIL_CLOSED: allow_network deve ser False; egress de rede é proibido."
-            )
-        return cls(
-            code=arguments.get("code", ""),
-            language=arguments.get("language", "python"),
-            timeout_seconds=arguments.get("timeout_seconds", 5.0),
-            max_memory_bytes=arguments.get("max_memory_bytes", 256 * 1024 * 1024),
-            max_cpu_seconds=arguments.get("max_cpu_seconds", 5),
-            max_output_bytes=arguments.get("max_output_bytes", 65_536),
-            read_only_fs=True,
-            allow_network=False,
-            isolation_backend=isolation_backend,
-            target_environment=target_environment,
-            sql_schema_statements=arguments.get("sql_schema_statements", ()),
-        )
 
 
 @dataclass(frozen=True)
@@ -3386,11 +3397,12 @@ class SandboxExecutor(Protocol):
     """Protocolo de execução efêmera em sandbox isolada.
 
     INVARIANTE FAIL-CLOSED:
-    - `spec.target_environment` e `spec.isolation_backend` devem refletir apenas a política
-      de infraestrutura do host (nunca sobrescrita pelo payload da ferramenta).
-    - Qualquer backend solicitado sem driver real de isolamento conectado (por exemplo,
-      `firecracker-microvm` sem driver KVM/jailer implementado) DEVE lançar
-      `SandboxUnavailableError` fail-closed, sem executar código fora do isolamento.
+    - `spec.target_environment` e `spec.isolation_backend` são parâmetros de infraestrutura
+      controlados exclusivamente pelo host/política (nunca pelo payload `arguments`).
+    - Qualquer backend de isolamento solicitado sem driver real conectado (por exemplo,
+      `firecracker-microvm` sem driver Firecracker/jailer ativo) ou indisponível no host
+      DEVE lançar `SandboxUnavailableError` fail-closed, nunca executar sem isolamento
+      ou emitir recibo com backend não aplicado.
     """
 
     def execute(self, spec: SandboxExecSpec) -> SandboxExecReceipt:

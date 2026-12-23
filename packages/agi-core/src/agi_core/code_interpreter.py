@@ -7,7 +7,7 @@ integração direta com `ToolCapabilityPolicy` no `LangGraphRunner`:
 - Diretório temporário efêmero read-only (`0o500`) destruído ao término.
 - Verificação fail-closed (`SandboxUnavailableError`) quando o kernel não suporta
   Landlock LSM (ABI >= 4) em produção ou quando `firecracker-microvm` é solicitado
-  sem driver real KVM/jailer conectado.
+  sem driver Firecracker/jailer real conectado.
 """
 
 from __future__ import annotations
@@ -298,24 +298,31 @@ class LandlockCodeInterpreter:
         self._python_executable = python_executable or sys.executable
 
     def _resolve_isolation_backend(self, spec: SandboxExecSpec) -> str:
-        caps = self._capability_probe()
         if spec.isolation_backend == "firecracker-microvm":
             raise SandboxUnavailableError(
-                "FAIL_CLOSED: backend 'firecracker-microvm' não possui driver real KVM/jailer "
-                "conectado em LandlockCodeInterpreter; execução sem microVM isolada é proibida."
+                "FAIL_CLOSED: backend 'firecracker-microvm' não possui driver Firecracker/jailer "
+                "real conectado em LandlockCodeInterpreter; execução sem isolamento proibida."
             )
 
+        caps = self._capability_probe()
         if spec.target_environment == "production":
             if caps.landlock_supported:
                 return "landlock-lsm"
             raise SandboxUnavailableError(
-                "FAIL_CLOSED: Landlock LSM (ABI >= 4) indisponível no kernel em produção "
-                f"(ABI detectada={caps.landlock_abi_version!r}) e driver real "
-                "firecracker-microvm não conectado; fallback permissivo proibido."
+                "FAIL_CLOSED: Landlock LSM (ABI >= 4) indisponível no kernel em produção e "
+                "driver Firecracker microVM não conectado; "
+                f"ABI detectada={caps.landlock_abi_version!r}; fallback permissivo proibido."
             )
 
-        # Ambiente não-produção (`ci`): usa Landlock se disponível; caso contrário,
+        # Ambiente não-produção (`ci`): usa Landlock LSM se suportado; caso contrário,
         # exige isolamento real por namespaces Linux (CLONE_NEWNET + CLONE_NEWNS) + rlimits.
+        if spec.isolation_backend == "landlock-lsm":
+            if caps.landlock_supported:
+                return "landlock-lsm"
+            raise SandboxUnavailableError(
+                "FAIL_CLOSED: Landlock LSM (ABI >= 4) solicitado explicitamente, mas indisponível; "
+                f"ABI detectada={caps.landlock_abi_version!r}."
+            )
         if caps.landlock_supported:
             return "landlock-lsm"
         if caps.linux_namespaces_supported:
