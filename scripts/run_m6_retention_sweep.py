@@ -23,6 +23,7 @@ from agi_n1_stages.governance.schema import canonical_json_bytes
 M6_RETENTION_SWEEP_RECEIPT_SCHEMA_VERSION = "1.0.0"
 DEFAULT_REGISTRY_PATH = DEFAULT_COMPLIANCE_DIR / "registro-base-legal-finalidade.json"
 DEFAULT_ANONYMIZATION_SALT = "lgpd-m6-retention-v1"
+DEFAULT_BATCH_SIZE = 1000
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,7 @@ class RetentionSweepCliReceipt:
     registry_path: str
     input_format: str
     output_format: str
+    batch_size: int
     evaluated_count: int
     retained_count: int
     anonymized_count: int
@@ -183,6 +185,15 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Formato de serialização do arquivo --output (padrão: auto).",
     )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_BATCH_SIZE,
+        help=(
+            "Tamanho máximo de cada lote processado em streaming para arquivos NDJSON/JSONL "
+            f"(padrão: {DEFAULT_BATCH_SIZE})."
+        ),
+    )
     return parser
 
 
@@ -194,6 +205,10 @@ def main(argv: list[str] | None = None) -> int:
     assert "agi_core.copilot" not in sys.modules
 
     try:
+        if args.batch_size <= 0:
+            raise ValueError(
+                f"--batch-size deve ser um inteiro positivo, recebido {args.batch_size}"
+            )
         records, input_format = _load_records(args.input)
         output_format = _resolve_output_format(
             args.output_format,
@@ -220,6 +235,7 @@ def main(argv: list[str] | None = None) -> int:
             registry_path=str(args.registry),
             input_format=input_format,
             output_format=output_format,
+            batch_size=args.batch_size,
             evaluated_count=report.evaluated_count,
             retained_count=report.retained_count,
             anonymized_count=report.anonymized_count,
