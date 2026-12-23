@@ -15,6 +15,7 @@ from agi_n1_stages.governance.schema import (
     canonical_json_bytes,
     sha256_hex,
 )
+from agi_n1_stages.safety import normalize_for_pii_detection
 
 CPF_PATTERN = re.compile(r"\b\d{3}\.?\d{3}\.?\d{3}-?\d{2}\b")
 CNPJ_PATTERN = re.compile(r"\b\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2}\b")
@@ -44,6 +45,7 @@ class PiiGuardResult:
 
 def detect_raw_pii_markers(text: str) -> dict[str, int]:
     """Identifica ocorrências de identificadores diretos e marcadores sensíveis em texto bruto."""
+    normalized = normalize_for_pii_detection(text)
     counts: dict[str, int] = {}
     checks = (
         ("cpf", CPF_PATTERN),
@@ -54,7 +56,7 @@ def detect_raw_pii_markers(text: str) -> dict[str, int]:
         ("prohibited_sensitive", PROHIBITED_SENSITIVE_PATTERN),
     )
     for label, pattern in checks:
-        matches = pattern.findall(text)
+        matches = pattern.findall(normalized)
         if matches:
             counts[label] = len(matches)
     return counts
