@@ -427,3 +427,89 @@ def test_jcs_canonicalization_matches_shared_rust_python_vectors() -> None:
 
     _assert_runtime_not_in_sys_modules()
 
+
+def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_runtime() -> None:
+    """Garante endurecimento SSRF, bloqueio de redirect 3xx e limite de 2 MiB em `JsonRpcClient` sem importar `arkhe_runtime`."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from agievm_verifier.rpc import MAX_RPC_RESPONSE_BYTES, JsonRpcClient, JsonRpcError
+
+    _assert_runtime_not_in_sys_modules()
+
+    for bad_url in (
+        "file:///etc/passwd",
+        "ftp://rpc.example.com",
+        "http://169.254.169.254/latest/meta-data",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://rpc.example.com:8545",
+        "https://user:pass@rpc.example.com:8545",
+    ):
+        with pytest.raises(ValueError):
+            JsonRpcClient(bad_url)
+
+    class _HardenedRpcHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            content_len = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(content_len)
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/ok")
+                self.end_headers()
+                return
+            if self.path == "/oversize":
+                payload = b"{" + (b" " * MAX_RPC_RESPONSE_BYTES) + b"}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if self.path == "/oversize-error":
+                payload = b"E" * (MAX_RPC_RESPONSE_BYTES + 1)
+                self.send_response(500)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": "0x1"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _HardenedRpcHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        ok_client = JsonRpcClient(f"http://127.0.0.1:{port}/ok", timeout=5.0)
+        assert ok_client.eth_chain_id() == 1
+
+        redirect_client = JsonRpcClient(f"http://127.0.0.1:{port}/redirect", timeout=5.0)
+        with pytest.raises(JsonRpcError, match="Redirecionamento HTTP bloqueado") as exc_redirect:
+            redirect_client.eth_chain_id()
+        assert exc_redirect.value.is_transport is True
+        assert exc_redirect.value.code == 302
+
+        oversize_client = JsonRpcClient(f"http://127.0.0.1:{port}/oversize", timeout=5.0)
+        with pytest.raises(JsonRpcError, match="limite máximo") as exc_oversize:
+            oversize_client.eth_chain_id()
+        assert exc_oversize.value.is_transport is True
+
+        oversize_err_client = JsonRpcClient(f"http://127.0.0.1:{port}/oversize-error", timeout=5.0)
+        with pytest.raises(JsonRpcError, match="excedeu") as exc_oversize_err:
+            oversize_err_client.eth_chain_id()
+        assert exc_oversize_err.value.is_transport is True
+        assert exc_oversize_err.value.code == 500
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    _assert_runtime_not_in_sys_modules()
