@@ -463,17 +463,46 @@ def test_vision_gateway_thin_client_verifies_image_sha256_and_grounded_regions()
         assert captured_traceparent[-1] == valid_tp.lower()
         assert captured_tracestate[-1] == "arkhe=vision"
 
-        # 1b) Valor W3C malformado ou com injeção CRLF deve ser sanitizado (nunca enviado bruto).
-        client.extract_vision_document(
-            tenant_id="tenant-qagi",
-            model="qwen2.5-vl-7b",
-            mime_type="image/png",
-            image_bytes=png_bytes,
-            traceparent="00-00000000000000000000000000000000-00f067aa0ba902b7-01\r\nX-Injected: 1",
-            tracestate="arkhe=vision",
+        # 1b) Valor W3C malformado ou com injeção CRLF deve ser sanitizado (nunca enviado bruto); fallback OTel funciona.
+        import sys
+        import types
+        from unittest import mock
+
+        for bad_tp in (
+            "invalid-traceparent",
+            "00-" + ("0" * 32) + "-00f067aa0ba902b7-01",
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01\r\nX-Injected: 1",
+        ):
+            client.extract_vision_document(
+                tenant_id="tenant-qagi",
+                model="qwen2.5-vl-7b",
+                mime_type="image/png",
+                image_bytes=png_bytes,
+                traceparent=bad_tp,
+                tracestate="arkhe=vision",
+            )
+            assert captured_traceparent[-1] is None
+            assert captured_tracestate[-1] is None
+
+        otel_tp = "00-abcdef0123456789abcdef0123456789-0123456789abcdef-01"
+        fake_propagate = types.SimpleNamespace(
+            inject=lambda carrier: carrier.update(
+                {"traceparent": otel_tp, "tracestate": "arkhe=otel-vision"}
+            )
         )
-        assert captured_traceparent[-1] is None
-        assert captured_tracestate[-1] is None
+        fake_otel = types.SimpleNamespace(propagate=fake_propagate)
+        with mock.patch.dict(
+            sys.modules,
+            {"opentelemetry": fake_otel, "opentelemetry.propagate": fake_propagate},
+        ):
+            client.extract_vision_document(
+                tenant_id="tenant-qagi",
+                model="qwen2.5-vl-7b",
+                mime_type="image/png",
+                image_bytes=png_bytes,
+            )
+        assert captured_traceparent[-1] == otel_tp
+        assert captured_tracestate[-1] == "arkhe=otel-vision"
 
         # 2) Divergência de image_sha256 na resposta -> falha fechada.
         mode["behavior"] = "tampered_sha"

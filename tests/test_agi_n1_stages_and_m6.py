@@ -1485,6 +1485,7 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                 "not-a-valid-traceparent",
                 "00-" + "0" * 32 + "-00f067aa0ba902b7-01",
                 "00-4bf92f3577b34da6a3ce929d0e0e4736-" + "0" * 16 + "-01",
+                "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
                 f"{valid_tp_lower}\r\nX-Injected: 1",
             ):
                 runtime_client.get_evidence(

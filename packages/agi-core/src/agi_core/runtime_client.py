@@ -151,11 +151,13 @@ def _normalize_w3c_traceparent(raw: str | None) -> str | None:
 
 
 def _normalize_w3c_tracestate(raw: str | None) -> str | None:
-    """Valida e sanitiza cabeçalho W3C `tracestate` (não vazio, <= 512 bytes, sem controle/CRLF)."""
+    """Valida e sanitiza cabeçalho W3C `tracestate` (ASCII imprimível, não vazio, <= 512 bytes)."""
     if not isinstance(raw, str) or _contains_ascii_control_chars(raw):
         return None
     cleaned = raw.strip()
     if not cleaned or len(cleaned.encode("utf-8")) > MAX_W3C_TRACESTATE_BYTES:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in cleaned):
         return None
     return cleaned
 

@@ -181,6 +181,9 @@ impl HttpKmsSigner {
         if trimmed.is_empty() || trimmed.len() > MAX_W3C_TRACESTATE_BYTES {
             return None;
         }
+        if trimmed.bytes().any(|b| !(0x20..=0x7E).contains(&b)) {
+            return None;
+        }
         Some(trimmed.to_string())
     }
 
@@ -424,24 +427,25 @@ mod tests {
             );
         }
 
-        let mut bad_ts_ctx = HashMap::new();
-        bad_ts_ctx.insert("traceparent".to_string(), valid_tp.to_string());
-        bad_ts_ctx.insert(
-            "tracestate".to_string(),
-            "arkhe=ok\r\nX-Evil: 1".to_string(),
-        );
-        let req_bad_ts =
-            HttpKmsSigner::apply_w3c_trace_headers(client.get("https://kms.internal"), &bad_ts_ctx)
-                .build()
-                .unwrap();
-        assert_eq!(
-            req_bad_ts
-                .headers()
-                .get("traceparent")
-                .and_then(|v| v.to_str().ok()),
-            Some(valid_tp)
-        );
-        assert!(req_bad_ts.headers().get("tracestate").is_none());
+        for bad_ts in ["arkhe=ok\r\nX-Evil: 1".to_string(), "a".repeat(513)] {
+            let mut bad_ts_ctx = HashMap::new();
+            bad_ts_ctx.insert("traceparent".to_string(), valid_tp.to_string());
+            bad_ts_ctx.insert("tracestate".to_string(), bad_ts);
+            let req_bad_ts = HttpKmsSigner::apply_w3c_trace_headers(
+                client.get("https://kms.internal"),
+                &bad_ts_ctx,
+            )
+            .build()
+            .unwrap();
+            assert_eq!(
+                req_bad_ts
+                    .headers()
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok()),
+                Some(valid_tp)
+            );
+            assert!(req_bad_ts.headers().get("tracestate").is_none());
+        }
     }
 
     #[tokio::test]
