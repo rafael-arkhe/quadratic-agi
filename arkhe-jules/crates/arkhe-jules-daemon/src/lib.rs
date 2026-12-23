@@ -2,6 +2,8 @@
 
 pub mod ipc;
 pub mod journal_actor;
+pub(crate) mod journal_actor_commands;
+pub(crate) mod journal_actor_workers;
 pub mod kms;
 pub mod l10_quarantine;
 pub mod ood_policy;
