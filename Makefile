@@ -64,7 +64,7 @@ doctor:
 	python3 scripts/dev_doctor.py
 
 bootstrap: doctor
-	uv sync --frozen
+	uv sync --frozen --no-install-project --package agi-core --package agi-n1-stages --package agievm-client --package agievm-verifier --extra dev --group dev
 	cargo fetch --locked
 
 lint:

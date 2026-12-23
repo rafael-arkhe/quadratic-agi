@@ -24,6 +24,12 @@ governance = [
     "cryptography>=42.0",
 ]
 
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.4",
+]
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 
