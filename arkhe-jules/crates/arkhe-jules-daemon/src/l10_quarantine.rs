@@ -1821,4 +1821,50 @@ mod tests {
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn persisted_attestation_preserves_and_enforces_workload_identity_binding() {
+        use arkhe_federation_proto::{sign_attestation, verify_attestation, ContractError};
+
+        let hub_key = SigningKey::from_bytes(&[91u8; 32]);
+        let mut att = CrossValidationAttestation {
+            protocol_version: PROTOCOL_VERSION.into(),
+            hub_id: "hub-coord-b".into(),
+            region_id: "eu-west-1".into(),
+            subject_digest: vec![0x11; 32],
+            approved: false,
+            verdict_code: 2,
+            attested_at_unix: 1_700_000_190,
+            canonical_digest: vec![],
+            signer_public_key: vec![],
+            signature: vec![],
+            workload_identity: Some(WorkloadIdentityBinding {
+                workload_id: "arkhe-hub:hub-coord-b".into(),
+                binary_sha256: vec![0x55; 32],
+                trusted_base_manifest_digest: vec![0x66; 32],
+                compiler_version: "rustc-1.100.1".into(),
+            }),
+        };
+        sign_attestation(&mut att, &hub_key);
+
+        let persisted = PersistedCrossValidationAttestation::from(&att);
+        let json = serde_json::to_string(&persisted).unwrap();
+        let parsed: PersistedCrossValidationAttestation = serde_json::from_str(&json).unwrap();
+        let restored = CrossValidationAttestation::try_from(parsed).unwrap();
+        verify_attestation(&restored, &hub_key.verifying_key()).expect(
+            "CrossValidationAttestation restaurada com WorkloadIdentityBinding válido deve passar",
+        );
+
+        // Fail-closed: ausência de WorkloadIdentityBinding deve ser rejeitada.
+        let mut missing_wl = restored.clone();
+        missing_wl.workload_identity = None;
+        sign_attestation(&mut missing_wl, &hub_key);
+        assert!(matches!(
+            verify_attestation(&missing_wl, &hub_key.verifying_key()),
+            Err(ContractError::InvalidWorkloadIdentityBinding {
+                kind: "CrossValidationAttestation",
+                ..
+            })
+        ));
+    }
 }
