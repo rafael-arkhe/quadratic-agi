@@ -893,6 +893,22 @@ fn acal_conservative_two_tailed_p_upper_bound(abs_t: f64, welch_df: f64) -> f64 
     }
 }
 
+fn is_valid_acal_attestation_digest(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let hex_part = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("blake3:"))
+        .or_else(|| trimmed.strip_prefix("0x"))
+        .unwrap_or(trimmed);
+    if hex_part.len() != 64 {
+        return false;
+    }
+    match hex::decode(hex_part) {
+        Ok(bytes) => bytes.len() == 32 && bytes.iter().any(|&b| b != 0),
+        Err(_) => false,
+    }
+}
+
 fn verify_acal_conformance_domain(vectors: &[Value], errors: &mut Vec<String>) {
     const CANONICAL_TAU_LABELS: &[&str] = &[
         "CONFIRMADO",
@@ -957,10 +973,10 @@ fn verify_acal_conformance_domain(vectors: &[Value], errors: &mut Vec<String>) {
                             }
                         }
                         "hardware_attested" => {
-                            if digest.trim().is_empty() {
-                                Err("invalid_provenance_tau")
-                            } else {
+                            if is_valid_acal_attestation_digest(digest) {
                                 Ok(())
+                            } else {
+                                Err("invalid_provenance_tau")
                             }
                         }
                         _ => Err("invalid_provenance_tau"),
