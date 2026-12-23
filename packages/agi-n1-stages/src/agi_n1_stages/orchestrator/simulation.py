@@ -142,6 +142,13 @@ def _build_stage2_environment(
             shard_report_digest="33" * 32,
             mup_evidence_digest="44" * 32,
             tokenizer_digest="55" * 32,
+            algorithm_id="A21",
+            problem_class="modelagem_sequencial_autoregressiva_atendimento_n1",
+            inductive_bias="transformer_causal_gqa_qk_norm_rope",
+            impossibility_bound_kind="PAC",
+            algorithm_card_digest="88" * 32,
+            derived_epistemic_state="EMPIRICALLY_TESTED",
+            epistemic_derivation_digest="99" * 32,
             global_agi_validated=False,
         ),
         refutation_clearance=RefutationClearance(

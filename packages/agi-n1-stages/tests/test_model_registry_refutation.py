@@ -19,6 +19,10 @@ for _src in (
 
 from agi_n1_stages.model_registry import (  # noqa: E402
     APPROVED_F6_ASSURANCE_VERDICT,
+    REASON_INVALID_ALGORITHM_CARD_FIELDS,
+    REASON_INVALID_NEURAL_ALGORITHM_ID,
+    REASON_MISSING_ALGORITHM_CARD_V1,
+    REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
     AiArtifactPin,
     AibomDocument,
     AibomVerificationError,
@@ -44,6 +48,13 @@ def _valid_bundle(weights_sha256: str) -> PretrainingPromotionBundle:
         shard_report_digest="3" * 64,
         mup_evidence_digest="4" * 64,
         tokenizer_digest="5" * 64,
+        algorithm_id="A21",
+        problem_class="modelagem_sequencial_autoregressiva_atendimento_n1",
+        inductive_bias="transformer_causal_gqa_qk_norm_rope",
+        impossibility_bound_kind="PAC",
+        algorithm_card_digest="a" * 64,
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest="b" * 64,
         global_agi_validated=False,
     )
 
@@ -466,4 +477,154 @@ def test_model_registry_promote_requires_aibom_without_bypass() -> None:
         )
     assert exc_missing.value.reason == "missing_aibom_document"
     assert reg.active_version_of("arkhe-agi-n1") is None
+    assert "agi_core.copilot" not in sys.modules
+
+
+def test_promote_rejects_missing_aaca_algorithm_card_or_hypothesis_state() -> None:
+    """Teste consumidor obrigatório: promote() rejeita fail-closed AlgorithmCard v1 ausente/inválido, não-neural ou epistemic_state HYPOTHESIS/UNVERIFIED/auto-declarado."""
+    import inspect
+
+    assert "agi_core.copilot" not in sys.modules
+
+    sig = inspect.signature(ModelVersionRegistryClient.promote)
+    assert "require_algorithm_card" not in sig.parameters
+    assert "skip_algorithm_card" not in sig.parameters
+    assert "allow_self_declared_epistemic_state" not in sig.parameters
+
+    reg = ModelVersionRegistryClient()
+    model_addr = "0x" + "ef" * 20
+    weights_sha256 = "7" * 64
+
+    reg.register_model("arkhe-agi-n1", "4.3.0", model_addr)
+    reg.bind_model_weights_hash("arkhe-agi-n1", "4.3.0", weights_sha256)
+    reg.pin("arkhe-agi-n1", "4.3.0")
+
+    valid_bundle = _valid_bundle(weights_sha256)
+    clearance = _valid_clearance()
+    aibom = _valid_aibom("arkhe-agi-n1", weights_sha256)
+
+    # 1. Ausência de algorithm_card_digest ou algorithm_id -> bloqueado fail-closed
+    for missing_bundle in (
+        dataclasses.replace(valid_bundle, algorithm_card_digest=None),
+        dataclasses.replace(valid_bundle, algorithm_card_digest="0" * 64),
+        dataclasses.replace(valid_bundle, algorithm_id=None),
+        dataclasses.replace(valid_bundle, algorithm_id="  "),
+    ):
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_missing:
+            reg.promote(
+                "arkhe-agi-n1",
+                "4.3.0",
+                promotion_bundle=missing_bundle,
+                refutation_clearance=clearance,
+                aibom_document=aibom,
+            )
+        assert REASON_MISSING_ALGORITHM_CARD_V1 in exc_missing.value.reasons
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 2. algorithm_id fora da família neural F6 (A19-A22) -> bloqueado fail-closed
+    for non_neural_id in ("A3", "A18", "A23"):
+        bad_algo_bundle = dataclasses.replace(valid_bundle, algorithm_id=non_neural_id)
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_algo:
+            reg.promote(
+                "arkhe-agi-n1",
+                "4.3.0",
+                promotion_bundle=bad_algo_bundle,
+                refutation_clearance=clearance,
+                aibom_document=aibom,
+            )
+        assert REASON_INVALID_NEURAL_ALGORITHM_ID in exc_algo.value.reasons
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 3. problem_class, inductive_bias vazios ou impossibility_bound_kind inválido -> bloqueado fail-closed
+    for bad_fields_bundle in (
+        dataclasses.replace(valid_bundle, problem_class="  "),
+        dataclasses.replace(valid_bundle, inductive_bias=""),
+        dataclasses.replace(valid_bundle, impossibility_bound_kind="INVALID"),
+        dataclasses.replace(valid_bundle, impossibility_bound_kind=None),
+    ):
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_fields:
+            reg.promote(
+                "arkhe-agi-n1",
+                "4.3.0",
+                promotion_bundle=bad_fields_bundle,
+                refutation_clearance=clearance,
+                aibom_document=aibom,
+            )
+        assert REASON_INVALID_ALGORITHM_CARD_FIELDS in exc_fields.value.reasons
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 4. derived_epistemic_state HYPOTHESIS, UNVERIFIED, auto-declarado ou sem derivation_digest -> bloqueado
+    for bad_state in ("HYPOTHESIS", "UNVERIFIED", "SELF_DECLARED", "", None):
+        bad_state_bundle = dataclasses.replace(valid_bundle, derived_epistemic_state=bad_state)
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_state:
+            reg.promote(
+                "arkhe-agi-n1",
+                "4.3.0",
+                promotion_bundle=bad_state_bundle,
+                refutation_clearance=clearance,
+                aibom_document=aibom,
+            )
+        assert REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE in exc_state.value.reasons
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    for bad_deriv in (None, "", "0" * 64, "not-a-digest"):
+        bad_deriv_bundle = dataclasses.replace(valid_bundle, epistemic_derivation_digest=bad_deriv)
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_deriv:
+            reg.promote(
+                "arkhe-agi-n1",
+                "4.3.0",
+                promotion_bundle=bad_deriv_bundle,
+                refutation_clearance=clearance,
+                aibom_document=aibom,
+            )
+        assert REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE in exc_deriv.value.reasons
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 5. Mapping com epistemic_state auto-declarado -> bloqueado fail-closed imediatamente
+    base_mapping: dict[str, Any] = {
+        "f1_experiment_hash": "1" * 64,
+        "isoflop_forecast_id": "isoflop-refutation-001",
+        "f2_independent_eval_digest": "2" * 64,
+        "f6_assurance_verdict": APPROVED_F6_ASSURANCE_VERDICT,
+        "weights_sha256": weights_sha256,
+        "external_replication_count": 1,
+        "evidence_metrics": {"ood_score": 0.85, "retention_score": 0.98},
+        "shard_report_digest": "3" * 64,
+        "mup_evidence_digest": "4" * 64,
+        "tokenizer_digest": "5" * 64,
+        "algorithm_id": "A21",
+        "problem_class": "modelagem_sequencial_autoregressiva",
+        "inductive_bias": "transformer_causal_gqa_qk_norm_rope",
+        "impossibility_bound_kind": "PAC",
+        "algorithm_card_digest": "a" * 64,
+        "derived_epistemic_state": "EMPIRICALLY_TESTED",
+        "epistemic_derivation_digest": "b" * 64,
+        "global_agi_validated": False,
+    }
+    for self_declared_key in ("epistemic_state", "self_declared_epistemic_state"):
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_self:
+            reg.promote(
+                "arkhe-agi-n1",
+                "4.3.0",
+                promotion_bundle={**base_mapping, self_declared_key: "FORMALLY_VERIFIED"},
+                refutation_clearance=clearance,
+                aibom_document=aibom,
+            )
+        assert exc_self.value.reason == REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 6. Controle positivo: AlgorithmCard v1 neural (A21) + epistemic_state derivado -> promove e registra auditoria
+    promoted = reg.promote(
+        "arkhe-agi-n1",
+        "4.3.0",
+        promotion_bundle=valid_bundle,
+        refutation_clearance=clearance,
+        aibom_document=aibom,
+    )
+    assert promoted.promoted is True
+    assert promoted.algorithm_id == "A21"
+    assert promoted.algorithm_card_digest == "a" * 64
+    assert promoted.derived_epistemic_state == "EMPIRICALLY_TESTED"
+    assert promoted.epistemic_derivation_digest == "b" * 64
+    assert reg.active_version_of("arkhe-agi-n1") == "4.3.0"
     assert "agi_core.copilot" not in sys.modules
