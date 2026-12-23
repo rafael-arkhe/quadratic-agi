@@ -2773,8 +2773,10 @@ def test_m6_retention_sweep_cli_enforces_registry_disposal(tmp_path: Path) -> No
 
 def test_m6_retention_sweep_cli_streams_ndjson_and_parquet_batches(tmp_path: Path) -> None:
     """Valida streaming por lotes (--batch-size 2) e suporte colunar Parquet/Arrow no CLI M6."""
+    import importlib.metadata
     import os
     import subprocess
+    import tomllib
 
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -2787,6 +2789,38 @@ def test_m6_retention_sweep_cli_streams_ndjson_and_parquet_batches(tmp_path: Pat
     assert "agi_core.copilot" not in sys.modules
 
     repo_root = Path(__file__).resolve().parents[1]
+
+    # Contrato de empacotamento: extra `parquet` deve declarar `pyarrow` sem inchar dependências base.
+    stages_pyproject = tomllib.loads(
+        (repo_root / "packages" / "agi-n1-stages" / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    base_deps = stages_pyproject["project"].get("dependencies", [])
+    assert not any(dep.lower().startswith("pyarrow") for dep in base_deps), (
+        f"Pacote base agi-n1-stages não deve exigir pyarrow diretamente: {base_deps!r}"
+    )
+    opt_deps = stages_pyproject["project"].get("optional-dependencies", {})
+    assert "parquet" in opt_deps, (
+        "Extra obrigatório 'parquet' ausente em agi-n1-stages/pyproject.toml"
+    )
+    assert any(dep.lower().startswith("pyarrow") for dep in opt_deps["parquet"]), (
+        f"Extra 'parquet' de agi-n1-stages deve declarar pyarrow: {opt_deps['parquet']!r}"
+    )
+    assert any(dep.lower().startswith("pyarrow") for dep in opt_deps.get("dev", [])), (
+        f"Extra 'dev' de agi-n1-stages deve declarar pyarrow: {opt_deps.get('dev', [])!r}"
+    )
+
+    stages_dist = importlib.metadata.distribution("agi-n1-stages")
+    provides_extras = stages_dist.metadata.get_all("Provides-Extra") or []
+    assert "parquet" in provides_extras, (
+        f"Metadados instalados de agi-n1-stages devem expor extra 'parquet': {provides_extras!r}"
+    )
+    requires_dist = stages_dist.requires or []
+    assert any(
+        "pyarrow" in req.lower() and "extra ==" in req and "parquet" in req for req in requires_dist
+    ), (
+        f"Metadados instalados de agi-n1-stages devem vincular pyarrow ao extra 'parquet': {requires_dist!r}"
+    )
+
     script_path = repo_root / "scripts" / "run_m6_retention_sweep.py"
     registry_path = repo_root / "docs" / "compliance" / "m6" / "registro-base-legal-finalidade.json"
     now_iso = "2026-12-21T00:00:00Z"
