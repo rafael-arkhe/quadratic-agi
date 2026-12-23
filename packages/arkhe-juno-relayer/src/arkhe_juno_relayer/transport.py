@@ -167,6 +167,7 @@ class JunoRelayerConfig:
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     normalize_signature: bool = True
     fallback_nodes: tuple[str, ...] = ()
+    ledger_retention_seconds: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.contract_address, str) or not self.contract_address.strip():
@@ -185,6 +186,12 @@ class JunoRelayerConfig:
             raise ValueError("retry_backoff_seconds deve ser >= 0.")
         if isinstance(self.timeout_seconds, bool) or self.timeout_seconds <= 0:
             raise ValueError("timeout_seconds deve ser > 0.")
+        if self.ledger_retention_seconds is not None and (
+            isinstance(self.ledger_retention_seconds, bool)
+            or not isinstance(self.ledger_retention_seconds, int)
+            or self.ledger_retention_seconds <= 0
+        ):
+            raise ValueError("FAIL_CLOSED: ledger_retention_seconds deve ser um inteiro > 0.")
         if isinstance(self.fallback_nodes, (str, bytes)):
             raise ValueError("fallback_nodes deve ser uma sequência de strings de URL.")
         primary_node = self.node.strip()

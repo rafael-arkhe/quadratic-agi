@@ -31,6 +31,7 @@ from agi_core.copilot.effect_ledger import (
     EffectLedgerError,
     EffectLedgerState,
     EffectReservationStatus,
+    LedgerPurgeReceipt,
     ProposalEffectRecord,
     SqliteProposalEffectLedger,
 )
@@ -98,6 +99,7 @@ DEFAULT_ABI_DIR = Path(__file__).resolve().parent.parent / "abi"
 DEFAULT_ABI_PATH = DEFAULT_ABI_DIR / "AgiN1GateFacade.json"
 DEFAULT_MANIFEST_PATH = DEFAULT_ABI_DIR / "manifest.json"
 DEFAULT_ABI_MANIFEST_PATH = DEFAULT_MANIFEST_PATH
+COPILOT_LEDGER_TTL_ENV = "ARKHE_COPILOT_LEDGER_TTL_SECONDS"
 EXPECTED_ABI_SCHEMA_VERSION = "agi-n1-abi-v1"
 
 DEFAULT_MAX_P99_MS: float = 100.0
@@ -934,6 +936,7 @@ class ActionGateCopilotClient:
         runtime_actor: str = "quadratic-agi-n1",
         effect_ledger: CopilotEffectLedgerPort | None = None,
         effect_ledger_path: str | Path | None = None,
+        ledger_retention_seconds: int | None = None,
         graph_runner: LangGraphRunner | ArkheGraphAdapter | None = None,
     ) -> None:
         if graph_runner is not None and not isinstance(graph_runner, ArkheGraphAdapter):
@@ -1004,9 +1007,48 @@ class ActionGateCopilotClient:
             "policyVersion"
         )
         self._receipt_sealed_topic0: str = self.abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
+        self._ledger_retention_seconds: int | None = self._resolve_ledger_retention_seconds(
+            ledger_retention_seconds
+        )
+        self._last_ledger_purge_receipt: LedgerPurgeReceipt | None = None
         self._effect_ledger: CopilotEffectLedgerPort = self._resolve_effect_ledger(
             effect_ledger=effect_ledger,
             effect_ledger_path=effect_ledger_path,
+        )
+
+    @staticmethod
+    def _validate_positive_retention_seconds(value: int, *, source: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"FAIL_CLOSED: {source} deve ser um inteiro > 0, obtido {value!r}")
+        return value
+
+    @classmethod
+    def _resolve_ledger_retention_seconds(
+        cls,
+        ledger_retention_seconds: int | None,
+    ) -> int | None:
+        if ledger_retention_seconds is not None:
+            return cls._validate_positive_retention_seconds(
+                ledger_retention_seconds,
+                source="ledger_retention_seconds",
+            )
+        raw_env = os.environ.get(COPILOT_LEDGER_TTL_ENV)
+        if raw_env is None or raw_env == "":
+            return None
+        stripped = raw_env.strip()
+        if not stripped:
+            raise ValueError(
+                f"FAIL_CLOSED: {COPILOT_LEDGER_TTL_ENV} deve ser um inteiro > 0, obtido {raw_env!r}"
+            )
+        try:
+            parsed = int(stripped, 10)
+        except ValueError as exc:
+            raise ValueError(
+                f"FAIL_CLOSED: {COPILOT_LEDGER_TTL_ENV} deve ser um inteiro > 0, obtido {raw_env!r}"
+            ) from exc
+        return cls._validate_positive_retention_seconds(
+            parsed,
+            source=COPILOT_LEDGER_TTL_ENV,
         )
 
     @staticmethod
@@ -1031,6 +1073,26 @@ class ActionGateCopilotClient:
     def effect_ledger(self) -> CopilotEffectLedgerPort:
         """Retorna o Effect Ledger persistido vinculado ao cliente do copiloto."""
         return self._effect_ledger
+
+    @property
+    def ledger_retention_seconds(self) -> int | None:
+        """Retorna o TTL de retenção do Effect Ledger em segundos, se configurado."""
+        return self._ledger_retention_seconds
+
+    @property
+    def last_ledger_purge_receipt(self) -> LedgerPurgeReceipt | None:
+        """Retorna o último `LedgerPurgeReceipt` emitido pelo cliente, se houver."""
+        return self._last_ledger_purge_receipt
+
+    def purge_expired_ledger_records(
+        self,
+        *,
+        max_age_seconds: int | None = None,
+        now_epoch: float | None = None,
+    ) -> LedgerPurgeReceipt | None:
+        """Expurga registros terminais expirados no Effect Ledger conforme TTL configurado."""
+        _ = (max_age_seconds, now_epoch)
+        raise NotImplementedError("purge_expired_ledger_records ainda não conectado ao ledger.")
 
     @property
     def graph_runner(self) -> LangGraphRunner | ArkheGraphAdapter | None:
