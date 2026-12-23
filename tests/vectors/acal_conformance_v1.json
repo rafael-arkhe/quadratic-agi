@@ -231,7 +231,7 @@
       "input": {
         "schema_version": "acal-ipc/v2",
         "provenance": "hardware_attested",
-        "attestation_digest": "sha256:abcdef0123456789",
+        "attestation_digest": "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
         "tau_status": "CONFIRMADO"
       },
       "expected_output": {
@@ -245,7 +245,7 @@
       "input": {
         "schema_version": "acal-ipc/v2",
         "provenance": "hardware_attested",
-        "attestation_digest": "sha256:0123456789abcdef",
+        "attestation_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "tau_status": "DERIVADO"
       },
       "expected_output": {

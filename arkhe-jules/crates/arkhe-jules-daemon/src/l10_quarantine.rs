@@ -984,7 +984,7 @@ impl TryFrom<PersistedWorkloadIdentityBinding> for WorkloadIdentityBinding {
         let decode = |field: &str, raw: &str| {
             hex::decode(raw).map_err(|e| {
                 format!(
-                    "FAIL_CLOSED: invalid hex field '{field}' in persisted workload identity: {e}"
+                    "FAIL_CLOSED: invalid hex field '{field}' in persisted workload_identity: {e}"
                 )
             })
         };
@@ -1067,10 +1067,6 @@ impl TryFrom<PersistedCrossValidationAttestation> for CrossValidationAttestation
                 format!("FAIL_CLOSED: invalid hex field '{field}' in persisted attestation: {e}")
             })
         };
-        let workload_identity = att
-            .workload_identity
-            .map(WorkloadIdentityBinding::try_from)
-            .transpose()?;
         Ok(Self {
             protocol_version: att.protocol_version,
             hub_id: att.hub_id,
@@ -1082,7 +1078,10 @@ impl TryFrom<PersistedCrossValidationAttestation> for CrossValidationAttestation
             canonical_digest: decode("canonical_digest_hex", &att.canonical_digest_hex)?,
             signer_public_key: decode("signer_public_key_hex", &att.signer_public_key_hex)?,
             signature: decode("signature_hex", &att.signature_hex)?,
-            workload_identity,
+            workload_identity: att
+                .workload_identity
+                .map(WorkloadIdentityBinding::try_from)
+                .transpose()?,
         })
     }
 }
@@ -1323,7 +1322,7 @@ mod tests {
                 signer_public_key: vec![0x33; 32],
                 signature: vec![0x44; 64],
                 workload_identity: Some(WorkloadIdentityBinding {
-                    workload_id: "arkhe-hub:hub-coord-b".into(),
+                    workload_id: "arkhe-verifier:hub-coord-b".into(),
                     binary_sha256: vec![0x55; 32],
                     trusted_base_manifest_digest: vec![0x66; 32],
                     compiler_version: "rustc-1.100.1".into(),
@@ -1507,6 +1506,16 @@ mod tests {
             restored.attestations[0].workload_identity,
             order.attestations[0].workload_identity
         );
+        assert!(arkhe_federation_proto::validate_workload_identity_binding(
+            "CrossValidationAttestation",
+            restored.attestations[0].workload_identity.as_ref(),
+        )
+        .is_ok());
+        assert!(arkhe_federation_proto::validate_workload_identity_binding(
+            "CrossValidationAttestation",
+            None,
+        )
+        .is_err());
 
         let err = restarted
             .check_dispatch_allowed("run_session", "corr-post-restart", &[0x02; 32])

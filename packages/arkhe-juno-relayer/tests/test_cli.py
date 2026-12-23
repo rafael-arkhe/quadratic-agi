@@ -1220,3 +1220,175 @@ def test_cli_commit_prereg_and_relay_with_functional_evidence_fail_closed(
     assert payload_missing_prereg["ok"] is False
     assert payload_missing_prereg["error"]["code"] == REJECTED_MISSING_PREREG_COMMITMENT
     assert missing_prereg_runner.call_count == 1
+
+
+def test_cli_purge_ledger_removes_expired_terminal_and_emits_receipt(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Subcomando `purge-ledger` expurga apenas `CONFIRMED` expirados, emite recibo SHA-256 e falha fechado em entradas inválidas."""
+    import hashlib
+    import sqlite3
+    import time
+
+    from arkhe_juno_relayer.ledger import AnchorEffectState, SqliteEffectLedger
+
+    db_path = tmp_path / "relayer_cli_purge.sqlite3"
+    now_epoch = time.time()
+    expired_ts = now_epoch - 7_200.0
+    fresh_ts = now_epoch - 30.0
+
+    with SqliteEffectLedger(db_path) as ledger:
+        for key, receipt_hash in (
+            ("idem-cli-confirmed-old", "0x" + "11" * 32),
+            ("idem-cli-confirmed-fresh", "0x" + "22" * 32),
+            ("idem-cli-prepared-old", "0x" + "33" * 32),
+            ("idem-cli-recon-old", "0x" + "44" * 32),
+        ):
+            _, created = ledger.reserve(
+                idempotency_key=key,
+                receipt_hash=receipt_hash,
+                source_chain="arbitrum",
+                chain_id="uni-7",
+                contract_addr="juno1contract",
+            )
+            assert created is True
+
+        ledger.mark_broadcasted("idem-cli-confirmed-old", tx_hash="TX_OLD")
+        ledger.mark_confirmed(
+            "idem-cli-confirmed-old",
+            tx_hash="TX_OLD",
+            juno_sequence=1,
+            juno_mmr_root="0x" + "aa" * 32,
+        )
+        ledger.mark_broadcasted("idem-cli-confirmed-fresh", tx_hash="TX_FRESH")
+        ledger.mark_confirmed(
+            "idem-cli-confirmed-fresh",
+            tx_hash="TX_FRESH",
+            juno_sequence=2,
+            juno_mmr_root="0x" + "bb" * 32,
+        )
+        ledger.mark_reconciliation_required(
+            "idem-cli-recon-old",
+            reason_code=REJECTED_RPC_UNAVAILABLE,
+            details="timeout_pendente",
+        )
+
+    with sqlite3.connect(db_path) as raw_conn:
+        for old_key in ("idem-cli-confirmed-old", "idem-cli-prepared-old", "idem-cli-recon-old"):
+            raw_conn.execute(
+                "UPDATE anchor_effects SET created_at = ?, updated_at = ? WHERE idempotency_key = ?",
+                (expired_ts, expired_ts, old_key),
+            )
+        raw_conn.execute(
+            "UPDATE anchor_effects SET created_at = ?, updated_at = ? WHERE idempotency_key = ?",
+            (fresh_ts, fresh_ts, "idem-cli-confirmed-fresh"),
+        )
+        raw_conn.commit()
+
+    # 1. Execução `--json`: expurga apenas `CONFIRMED` expirado e emite recibo com SHA-256 verificável.
+    rc_json = run_cli(
+        [
+            "purge-ledger",
+            "--json",
+            "--ledger-path",
+            str(db_path),
+            "--max-age-seconds",
+            "3600",
+        ]
+    )
+    captured_json = capsys.readouterr()
+    assert rc_json == EXIT_CODE_OK == 0
+    payload = json.loads(captured_json.out)
+    assert payload["ok"] is True
+    assert payload["command"] == "purge-ledger"
+    result = payload["result"]
+    assert result["purged_count"] == 1
+    assert result["preserved_non_terminal"] == 2
+    assert isinstance(result["cutoff_epoch"], float)
+    assert len(result["receipt_digest"]) == 64
+
+    canonical_body = {
+        "ledger_path": result["ledger_path"],
+        "purged_count": result["purged_count"],
+        "preserved_non_terminal": result["preserved_non_terminal"],
+        "cutoff_epoch": result["cutoff_epoch"],
+        "executed_at_epoch": result["executed_at_epoch"],
+        "max_age_seconds": result["max_age_seconds"],
+    }
+    expected_digest = hashlib.sha256(
+        json.dumps(
+            canonical_body,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    assert result["receipt_digest"] == expected_digest
+
+    with SqliteEffectLedger(db_path) as ledger:
+        assert ledger.get("idem-cli-confirmed-old") is None
+        fresh_rec = ledger.get("idem-cli-confirmed-fresh")
+        assert fresh_rec is not None and fresh_rec.state == AnchorEffectState.CONFIRMED
+        prep_rec = ledger.get("idem-cli-prepared-old")
+        assert prep_rec is not None and prep_rec.state == AnchorEffectState.PREPARED
+        recon_rec = ledger.get("idem-cli-recon-old")
+        assert (
+            recon_rec is not None and recon_rec.state == AnchorEffectState.RECONCILIATION_REQUIRED
+        )
+
+    # 2. Execução em modo texto: saída legível contendo contagem e `receipt_digest`.
+    rc_text = run_cli(
+        [
+            "purge-ledger",
+            "--ledger-path",
+            str(db_path),
+            "--max-age-seconds",
+            "3600",
+        ]
+    )
+    captured_text = capsys.readouterr()
+    assert rc_text == EXIT_CODE_OK == 0
+    assert "purged_count=0" in captured_text.out
+    assert "receipt_digest=" in captured_text.out
+
+    # 3. Fail-closed: argumentos ausentes -> EXIT_CODE_USAGE (2).
+    rc_missing = run_cli(["purge-ledger", "--json", "--ledger-path", str(db_path)])
+    payload_missing = json.loads(capsys.readouterr().out)
+    assert rc_missing == EXIT_CODE_USAGE == 2
+    assert payload_missing["ok"] is False
+    assert payload_missing["error"]["code"] == "CLI_USAGE_ERROR"
+
+    # 4. Fail-closed: `--max-age-seconds <= 0` -> EXIT_CODE_VALIDATION (4).
+    rc_bad_ttl = run_cli(
+        [
+            "purge-ledger",
+            "--json",
+            "--ledger-path",
+            str(db_path),
+            "--max-age-seconds",
+            "0",
+        ]
+    )
+    payload_bad_ttl = json.loads(capsys.readouterr().out)
+    assert rc_bad_ttl == EXIT_CODE_VALIDATION == 4
+    assert payload_bad_ttl["ok"] is False
+    assert payload_bad_ttl["error"]["code"] == REJECTED_INVALID_INPUT
+
+    # 5. Fail-closed: caminho de ledger inexistente -> EXIT_CODE_VALIDATION (4) sem criar arquivo.
+    missing_db = tmp_path / "does_not_exist.sqlite3"
+    rc_missing_db = run_cli(
+        [
+            "purge-ledger",
+            "--json",
+            "--ledger-path",
+            str(missing_db),
+            "--max-age-seconds",
+            "60",
+        ]
+    )
+    payload_missing_db = json.loads(capsys.readouterr().out)
+    assert rc_missing_db == EXIT_CODE_VALIDATION == 4
+    assert payload_missing_db["ok"] is False
+    assert payload_missing_db["error"]["code"] == REJECTED_INVALID_INPUT
+    assert not missing_db.exists()
