@@ -543,3 +543,70 @@ def test_juno_relayer_failover_rotates_fallback_nodes_and_enforces_10s_default_t
         assert relayer_fail_closed.last_rejection_code == rejected_code
         assert rejected_nodes == [primary_node]
         assert rejected_sleeps == []
+
+    # Guardrail 1 — Endurecimento fail-closed do transporte HTTP (`JunoReceiptAnchorClient`):
+    # rejeição de `file://`, metadata/link-local `169.254.169.254`, HTTP 302 e resposta > 2 MiB.
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from arkhe_juno_relayer.transport import MAX_RPC_RESPONSE_BYTES, JunoReceiptAnchorClient
+
+    assert MAX_RPC_RESPONSE_BYTES == 2 * 1024 * 1024
+
+    for blocked_url in (
+        "file:///etc/passwd",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://user:secret@127.0.0.1:1317",
+        "http://lcd.uni.junonetwork.io",
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            JunoReceiptAnchorClient._default_http_get(blocked_url, 2.0)
+
+    redirect_target_hits: list[str] = []
+
+    class _HardeningHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path.startswith("/redirect"):
+                self.send_response(302)
+                self.send_header("Location", "/target")
+                self.end_headers()
+                return
+            if self.path.startswith("/target"):
+                redirect_target_hits.append(self.path)
+                payload = b'{"data":{"ok":true}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if self.path.startswith("/oversized"):
+                oversized = b'{"data":"' + (b"a" * MAX_RPC_RESPONSE_BYTES) + b'"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(oversized)))
+                self.end_headers()
+                self.wfile.write(oversized)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+    server = HTTPServer(("127.0.0.1", 0), _HardeningHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+            JunoReceiptAnchorClient._default_http_get(f"{base_url}/redirect", 5.0)
+        assert redirect_target_hits == []
+
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+            JunoReceiptAnchorClient._default_http_get(f"{base_url}/oversized", 5.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

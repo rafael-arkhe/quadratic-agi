@@ -427,3 +427,93 @@ def test_jcs_canonicalization_matches_shared_rust_python_vectors() -> None:
 
     _assert_runtime_not_in_sys_modules()
 
+
+def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_runtime() -> None:
+    """Regressão fail-closed em `JsonRpcClient`: rejeita URL inválida, 3xx e payload > 2 MiB sem `arkhe_runtime`."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from typing import Any
+
+    from agievm_verifier.rpc import MAX_RPC_RESPONSE_BYTES, JsonRpcClient, JsonRpcError
+
+    _assert_runtime_not_in_sys_modules()
+    assert MAX_RPC_RESPONSE_BYTES == 2 * 1024 * 1024
+
+    for invalid_url in (
+        "file:///etc/passwd",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://user:secret@127.0.0.1:8545",
+        "http://rpc.example.com",
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            JsonRpcClient(invalid_url, timeout=2.0)
+
+    redirect_target_hits: list[str] = []
+
+    class _RpcHardeningHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if content_length > 0:
+                self.rfile.read(content_length)
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/target")
+                self.end_headers()
+                return
+            if self.path == "/target":
+                redirect_target_hits.append(self.path)
+                body = b'{"jsonrpc":"2.0","id":1,"result":"0x1"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/oversized":
+                body = b'{"jsonrpc":"2.0","id":1,"result":"' + (b"a" * MAX_RPC_RESPONSE_BYTES) + b'"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/oversized-error":
+                body = b"E" * (MAX_RPC_RESPONSE_BYTES + 16)
+                self.send_response(500)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+    server = HTTPServer(("127.0.0.1", 0), _RpcHardeningHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+
+        redirect_client = JsonRpcClient(f"{base_url}/redirect", timeout=5.0)
+        with pytest.raises(JsonRpcError, match="FAIL_CLOSED"):
+            redirect_client.call("eth_chainId")
+        assert redirect_target_hits == []
+
+        oversized_client = JsonRpcClient(f"{base_url}/oversized", timeout=5.0)
+        with pytest.raises(JsonRpcError, match="FAIL_CLOSED"):
+            oversized_client.call("eth_chainId")
+
+        oversized_err_client = JsonRpcClient(f"{base_url}/oversized-error", timeout=5.0)
+        with pytest.raises(JsonRpcError, match="FAIL_CLOSED"):
+            oversized_err_client.call("eth_chainId")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    _assert_runtime_not_in_sys_modules()
+
