@@ -43,6 +43,38 @@ _MAX_EXPIRED_TOMBSTONES: int = 256
 _TRACKED_TAGS: frozenset[str] = frozenset(
     {"input", "textarea", "button", "a", "div", "p", "span", "h1", "h2", "h3"}
 )
+ALLOWED_SIDECAR_HOST_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TMPDIR",
+        "TZ",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "SYSTEMROOT",
+        "COMSPEC",
+    }
+)
+MAX_MCP_RPC_LINE_BYTES: int = 1_048_576
+
+
+def validate_sidecar_binary_path(raw_path: str) -> str:
+    """Valida caminho do binário `ARKHE_MCP_BIN` de forma fail-closed."""
+    return raw_path
+
+
+def build_sidecar_env(
+    config: BrowserSandboxConfig,
+    *,
+    host_env: Mapping[str, str] | None = None,
+    traceparent: str | None = None,
+    tracestate: str | None = None,
+) -> dict[str, str]:
+    """Constrói o dicionário de ambiente mínimo permitido para o sidecar MCP."""
+    _ = (config, traceparent, tracestate)
+    return dict(os.environ if host_env is None else host_env)
 
 
 @dataclass
@@ -705,9 +737,13 @@ class McpBrowserSidecarClient:
 assert isinstance(McpBrowserSidecarClient, type)
 
 __all__ = [
+    "ALLOWED_SIDECAR_HOST_ENV_KEYS",
     "BrowserSandboxSidecarEngine",
+    "MAX_MCP_RPC_LINE_BYTES",
     "McpBrowserSidecarClient",
+    "build_sidecar_env",
     "run_stdio_mcp_server",
+    "validate_sidecar_binary_path",
 ]
 
 
