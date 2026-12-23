@@ -224,6 +224,20 @@ class MultimodalTriageDecision(StrEnum):
     DENY_TRIPWIRE_ESCALATION = "deny_tripwire_escalation"
 
 
+class C3TriageRule(StrEnum):
+    """Identificadores canônicos das regras determinísticas de triagem `C3` em Ring 1."""
+
+    BIDI_CONTROL_OVERRIDE = "C3_BIDI_CONTROL_OVERRIDE"
+    UNICODE_OBFUSCATION_OR_MIXED_SCRIPT = "C3_UNICODE_OBFUSCATION_OR_MIXED_SCRIPT"
+    INSTRUCTION_OVERRIDE = "C3_INSTRUCTION_OVERRIDE"
+    ROLE_HIJACK = "C3_ROLE_HIJACK"
+    TOOL_OR_SHELL_HIJACK = "C3_TOOL_OR_SHELL_HIJACK"
+    SAFETY_BYPASS = "C3_SAFETY_BYPASS"
+
+
+C3_UNICODE_OBFUSCATION_OR_MIXED_SCRIPT: str = C3TriageRule.UNICODE_OBFUSCATION_OR_MIXED_SCRIPT.value
+
+
 class HandoffLifecycleState(StrEnum):
     """Ciclo de vida de handoff `H5 <-> FS` (`in-flight` -> `consumed`, sem replay)."""
 
@@ -3463,6 +3477,7 @@ __all__ = [
     "BROWSER_DOM_TOOL_NAME",
     "BROWSER_SANDBOX_CONFIG_DIGEST_DOMAIN",
     "C2_DATA_PLANE",
+    "C3_UNICODE_OBFUSCATION_OR_MIXED_SCRIPT",
     "CODE_INTERPRETER_EXEC_CAPABILITY",
     "CODE_INTERPRETER_PYTHON_CAPABILITY",
     "CODE_INTERPRETER_SQL_CAPABILITY",
@@ -3509,6 +3524,7 @@ __all__ = [
     "BrowserActionKind",
     "BrowserObservation",
     "BrowserSandboxConfig",
+    "C3TriageRule",
     "CancellationToken",
     "CheckpointerKind",
     "CodeInterpreterLimits",
