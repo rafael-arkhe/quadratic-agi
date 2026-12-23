@@ -90,6 +90,14 @@ def test_all_lgpd_and_decree_clauses_map_to_executable_guards() -> None:
     assert "email" in findings
     assert VETO_RAW_PII_IN_PAYLOAD in pii_clause.rejection_codes
 
+    # Regressão fail-closed contra ofuscação Unicode (NFKC fullwidth, invisíveis/fillers e homóglifos UTS #39).
+    assert "cpf_formatado" in pii_detector(
+        "CPF \uff11\uff12\uff13\uff0e\uff14\uff15\uff16\uff0e\uff17\uff18\uff19\uff0d\uff10\uff10"
+    )
+    assert "cpf_formatado" in pii_detector("CPF 123\u200b.456\u2060.789\u00ad-00")
+    assert "email" in pii_detector("Contato t\u0435st\u0435@\u0435x\u0435mpl\u043e.c\u043em")
+    assert "marcador_pii" in pii_detector("\u0441\u0440f=sigiloso")
+
     # Validação fail-closed de consent_scope e containment (LGPD Art. 7º/8º + Decreto 13.135/2026).
     consent_clause = case.get_clause("LGPD-ART7-BASE-LEGAL-CONSENTIMENTO")
     assert VETO_CONSENT_SCOPE_MISSING in consent_clause.rejection_codes
