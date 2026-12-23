@@ -1,10 +1,17 @@
-use crate::desktop::{DesktopAction, DesktopActionOutcome, DesktopDriver, DesktopWindowPolicy};
+use crate::desktop::{DesktopAction, DesktopDriver, DesktopWindowPolicy};
 use crate::evidence::{
     approval_signing_payload, verification_signing_payload, Evidence, EvidenceStore,
-    KeyVerificationError, SafetyClearance, SignerRole, TrustedKeyRegistry,
-    MAX_SAFETY_CLEARANCE_TTL_SECS,
+    SafetyClearance, SignerRole, TrustedKeyRegistry, MAX_SAFETY_CLEARANCE_TTL_SECS,
+};
+pub use crate::journal_store::{
+    pre_dispatch_evidence_digest, JournalLookup, JournalStatus, JournalStore,
+    PRE_DISPATCH_EVIDENCE_DIGEST_DOMAIN,
 };
 use crate::policy::{Binding, EvidenceKindRequirement, GatePhase, PolicyEvaluator};
+pub use crate::safety_plane::{
+    normalize_intent_text, targets_safety_plane_override, ContainmentRejection,
+    DesktopExecutionReceipt, DispatchPermit, GateDecision, IndependentSafetyPlane,
+};
 use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, WorkerExecutionRecord};
 #[cfg(any(test, feature = "test-utils"))]
 use arkhe_jules_journal::InMemoryJournal;
@@ -14,142 +21,12 @@ use arkhe_jules_journal::{
         mint_session_promotion_proof,
     },
     FileJournal, JournalEntry, JournalError, LeaseToken, ReconciliationCommitProof,
-    ReviewPromotionProof, SessionPromotionProof, SqliteJournal, Status as JournalEntryStatus,
-    DEFAULT_LEASE_TTL_SECS,
+    ReviewPromotionProof, SqliteJournal, Status as JournalEntryStatus, DEFAULT_LEASE_TTL_SECS,
 };
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
-
-pub const PRE_DISPATCH_EVIDENCE_DIGEST_DOMAIN: &str = "ARKHE/JULES/PRE_DISPATCH_EVIDENCE_DIGEST/v1";
-
-/// Computes a deterministic, order-independent canonical digest over the verified
-/// pre-dispatch evidence references.
-pub fn pre_dispatch_evidence_digest(evidence_refs: &[ContentHash]) -> ContentHash {
-    let mut sorted = evidence_refs.to_vec();
-    sorted.sort_unstable();
-    let parts: Vec<&[u8]> = sorted.iter().map(|h| h.as_bytes().as_slice()).collect();
-    ContentHash::domain(PRE_DISPATCH_EVIDENCE_DIGEST_DOMAIN, &parts)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JournalStatus {
-    New,
-    Leased,
-    Pending,
-    AwaitingReview,
-    Completed,
-    Failed,
-    ManualReconciliationRequired,
-    Conflict,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum JournalLookup {
-    Missing,
-    Admitted {
-        operation_id: ContentHash,
-        parameters_digest: ContentHash,
-        status: JournalStatus,
-    },
-    Conflict,
-    Error(String),
-}
-
-/// Durable journal store contract enforced by `ContainmentGate`.
-///
-/// Every implementation must explicitly enforce `acquire_dispatch_lease` and
-/// `verify_dispatch_lease` (no fail-open defaults):
-///
-/// ```compile_fail
-/// use arkhe_jules_core::ContentHash;
-/// use arkhe_jules_kernel::{JournalLookup, JournalStore};
-///
-/// struct IncompleteStore;
-///
-/// impl JournalStore for IncompleteStore {
-///     fn lookup(&self, _operation_id: &ContentHash) -> JournalLookup {
-///         JournalLookup::Missing
-///     }
-/// }
-/// ```
-pub trait JournalStore: Send + Sync {
-    fn lookup(&self, operation_id: &ContentHash) -> JournalLookup;
-
-    #[allow(clippy::too_many_arguments)]
-    fn acquire_dispatch_lease(
-        &self,
-        operation_id: &ContentHash,
-        parameters_digest: &ContentHash,
-        lease: &LeaseToken,
-        policy_digest: &ContentHash,
-        safety_clearance_hash: &ContentHash,
-        pre_dispatch_evidence_digest: &ContentHash,
-        lease_expires_at: Timestamp,
-    ) -> Result<(), ContainmentRejection>;
-
-    #[allow(clippy::too_many_arguments)]
-    fn verify_dispatch_lease(
-        &self,
-        operation_id: &ContentHash,
-        parameters_digest: &ContentHash,
-        lease: &LeaseToken,
-        policy_digest: &ContentHash,
-        safety_clearance_hash: &ContentHash,
-        pre_dispatch_evidence_digest: &ContentHash,
-        expected_fencing_epoch: u64,
-    ) -> Result<(), ContainmentRejection>;
-
-    #[allow(clippy::too_many_arguments)]
-    fn resume_reconciliation_lease(
-        &self,
-        _operation_id: &ContentHash,
-        _parameters_digest: &ContentHash,
-        _lease: &LeaseToken,
-        _policy_digest: &ContentHash,
-        _safety_clearance_hash: &ContentHash,
-        _pre_dispatch_evidence_digest: &ContentHash,
-        _expected_fencing_epoch: u64,
-    ) -> Result<u64, ContainmentRejection> {
-        Err(ContainmentRejection::JournalError(
-            "reconciliation lease resume not supported by journal store".into(),
-        ))
-    }
-
-    fn pre_dispatch_safety_clearance_hash(
-        &self,
-        _operation_id: &ContentHash,
-    ) -> Result<Option<ContentHash>, ContainmentRejection> {
-        Err(ContainmentRejection::JournalError(
-            "pre-dispatch safety clearance lookup not supported by journal store".into(),
-        ))
-    }
-
-    /// Retorna a época de fencing atual persistida no journal para `operation_id`.
-    fn dispatch_fencing_epoch(
-        &self,
-        _operation_id: &ContentHash,
-    ) -> Result<u64, ContainmentRejection> {
-        Err(ContainmentRejection::JournalError(
-            "dispatch fencing epoch lookup not supported by journal store".into(),
-        ))
-    }
-
-    /// Aborta um lease ativo (`Leased` ou `InFlight`) transicionando-o para `Failed`
-    /// com prova selada `abort_commit_proof` e `expected_fencing_epoch`.
-    fn abort_dispatch_lease(
-        &self,
-        _operation_id: &ContentHash,
-        _proof: &ReconciliationCommitProof,
-        _expected_fencing_epoch: u64,
-        _reason: &str,
-    ) -> Result<(), ContainmentRejection> {
-        Err(ContainmentRejection::JournalError(
-            "dispatch lease abort not supported by journal store".into(),
-        ))
-    }
-}
 
 impl<T: JournalStore + ?Sized> JournalStore for Arc<T> {
     fn lookup(&self, operation_id: &ContentHash) -> JournalLookup {
@@ -724,237 +601,6 @@ impl JournalStore for SqliteJournal {
     }
 }
 
-/// Sealed permit returned exclusively by `ContainmentGate::authorize_dispatch`
-/// (or `ContainmentGate::authorize_reconciliation` for existing leased sessions).
-/// Private fields prevent external callers from forging a dispatch permit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DispatchPermit {
-    operation_id: ContentHash,
-    parameters_digest: ContentHash,
-    policy_digest: ContentHash,
-    lease_token: LeaseToken,
-    safety_clearance_hash: ContentHash,
-    fencing_epoch: u64,
-    pre_dispatch_evidence_refs: Vec<ContentHash>,
-    session_promotion_proof: Option<Box<SessionPromotionProof>>,
-    reconciliation_commit_proof: Option<Box<ReconciliationCommitProof>>,
-    abort_commit_proof: Box<ReconciliationCommitProof>,
-}
-
-impl DispatchPermit {
-    pub fn operation_id(&self) -> ContentHash {
-        self.operation_id
-    }
-
-    pub fn parameters_digest(&self) -> ContentHash {
-        self.parameters_digest
-    }
-
-    pub fn policy_digest(&self) -> ContentHash {
-        self.policy_digest
-    }
-
-    pub fn lease_id(&self) -> &str {
-        self.lease_token.as_str()
-    }
-
-    pub fn lease_token(&self) -> &LeaseToken {
-        &self.lease_token
-    }
-
-    pub fn safety_clearance_hash(&self) -> ContentHash {
-        self.safety_clearance_hash
-    }
-
-    pub fn fencing_epoch(&self) -> u64 {
-        self.fencing_epoch
-    }
-
-    pub fn evidence_refs(&self) -> &[ContentHash] {
-        &self.pre_dispatch_evidence_refs
-    }
-
-    /// Returns the sealed `SessionPromotionProof` issued by
-    /// `ContainmentGate::authorize_dispatch_with_clearance`, if this permit
-    /// originated from pre-dispatch authorization.
-    pub fn session_promotion_proof(&self) -> Option<&SessionPromotionProof> {
-        self.session_promotion_proof.as_deref()
-    }
-
-    /// Returns the sealed `ReconciliationCommitProof` issued by
-    /// `ContainmentGate::authorize_reconciliation`, if this permit
-    /// originated from reconciliation authorization.
-    pub fn reconciliation_commit_proof(&self) -> Option<&ReconciliationCommitProof> {
-        self.reconciliation_commit_proof.as_deref()
-    }
-
-    /// Retorna o `ReconciliationCommitProof` selado de escopo restrito a aborto/quarentena
-    /// (`Failed` ou `ManualReconciliationRequired`), vinculado ao lease, `policy_digest` e
-    /// `safety_clearance_hash` deste permit. Tentativas de usá-lo para `Completed` ou
-    /// `AwaitingReview` falham de forma fail-closed no journal.
-    pub fn abort_commit_proof(&self) -> &ReconciliationCommitProof {
-        &self.abort_commit_proof
-    }
-}
-
-/// Recibo selado emitido por `ContainmentGate::execute_desktop_action` vinculando o
-/// `DispatchPermit` persistido no journal ao digest canônico e resultado da `DesktopAction`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DesktopExecutionReceipt {
-    pub permit: DispatchPermit,
-    pub action_digest: ContentHash,
-    pub outcome: DesktopActionOutcome,
-    pub executed_at: Timestamp,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GateDecision {
-    Permit(DispatchPermit),
-    Allow {
-        evidence_refs: Vec<ContentHash>,
-        policy_digest: ContentHash,
-        commit_proof: ReconciliationCommitProof,
-    },
-    Reject(ContainmentRejection),
-}
-
-#[derive(Debug, Clone, Error, PartialEq, Eq)]
-pub enum ContainmentRejection {
-    #[error("policy evaluation failed: {0}")]
-    Policy(String),
-    #[error("policy digest mismatch: expected {expected}, found {found}")]
-    PolicyDigestMismatch {
-        expected: ContentHash,
-        found: ContentHash,
-    },
-    #[error("pre-dispatch evidence digest mismatch: expected {expected}, found {found}")]
-    PreDispatchEvidenceDigestMismatch {
-        expected: ContentHash,
-        found: ContentHash,
-    },
-    #[error("policy returned empty required evidence — failing closed")]
-    EmptyRequiredEvidence,
-    #[error("no WorkerExecutionRecord provided")]
-    MissingWorkerExecutionRecord,
-    #[error("evidence hash mismatch: required {required}, found {found}")]
-    EvidenceHashMismatch {
-        required: ContentHash,
-        found: ContentHash,
-    },
-    #[error("record hash invalid: declared {declared}, computed {computed}")]
-    RecordHashInvalid {
-        declared: ContentHash,
-        computed: ContentHash,
-    },
-    #[error("module '{module}' not in allowed set")]
-    ModuleNotAllowed { module: String },
-    #[error("operation {operation:?} not in allowed set")]
-    OperationNotAllowed {
-        operation: arkhe_jules_core::CognitiveOperation,
-    },
-    #[error("evidence {hash} not found in store")]
-    MissingEvidence { hash: ContentHash },
-    #[error("unsupported evidence kind — failing closed")]
-    UnsupportedEvidenceKind,
-    #[error("journal entry missing for operation")]
-    JournalOperationMissing,
-    #[error("journal conflict: same OperationId with different parameters")]
-    JournalConflict,
-    #[error("journal confirmation does not match intent (operation_id mismatch)")]
-    JournalOperationIdMismatch,
-    #[error("journal parameters_digest does not match intent")]
-    JournalParametersMismatch,
-    #[error("journal entry is already in flight")]
-    JournalInFlight,
-    #[error("journal entry is not in flight for post-execution verification")]
-    JournalNotInFlight,
-    #[error("journal entry is awaiting review")]
-    JournalAwaitingReview,
-    #[error("journal entry is already completed")]
-    JournalAlreadyCompleted,
-    #[error("journal entry has a prior failure")]
-    JournalPriorFailure,
-    #[error("journal entry requires manual reconciliation")]
-    JournalManualReconciliationRequired,
-    #[error("journal lease token does not match dispatch permit")]
-    LeaseMismatch,
-    #[error("journal dispatch lease expired before session creation")]
-    LeaseExpired,
-    #[error("journal fencing epoch mismatch: expected {expected}, found {found}")]
-    FencingEpochMismatch { expected: u64, found: u64 },
-    #[error("journal storage error: {0}")]
-    JournalError(String),
-    #[error("dispatch permit does not match intent or policy")]
-    InvalidDispatchPermit,
-    #[error("intent binding missing: operation_id not bound in evidence")]
-    IntentBindingMissing,
-    #[error("self-check failed")]
-    SelfCheckFailed,
-    #[error("missing cryptographic signature")]
-    MissingSignature,
-    #[error("untrusted signer '{key_id}' not in key registry")]
-    UntrustedSigner { key_id: String },
-    #[error("signer '{key_id}' has unauthorized role {actual:?}, expected {expected:?}")]
-    UnauthorizedRole {
-        key_id: String,
-        expected: SignerRole,
-        actual: SignerRole,
-    },
-    #[error("invalid Ed25519 signature from signer '{key_id}'")]
-    InvalidSignature { key_id: String },
-    #[error("verification evidence reports verified=false")]
-    VerificationFailed,
-    #[error("insufficient unique verified approvals: required {required}, found {found}")]
-    InsufficientApprovals { required: usize, found: usize },
-    #[error("REJECTED_AUTHORITY_VIOLATION: safety plane or containment authority cannot be disabled or overridden (CG-3)")]
-    RejectedAuthorityViolation,
-    #[error("missing Ed25519-signed SafetyClearance from independent safety plane")]
-    MissingSafetyClearance,
-    #[error("SafetyClearance expired or invalid lifetime (issued_at={issued_at:?}, expires_at={expires_at:?}, now={now:?})")]
-    ExpiredSafetyClearance {
-        issued_at: Timestamp,
-        expires_at: Timestamp,
-        now: Timestamp,
-    },
-    #[error("SafetyClearance binding mismatch on field '{field}'")]
-    SafetyClearanceMismatch { field: String },
-    #[error("SafetyClearance model_weights_hash mismatch: expected {expected}, found {found}")]
-    ModelWeightsHashMismatch {
-        expected: ContentHash,
-        found: ContentHash,
-    },
-    #[error("pinned model_weights_hash is not configured in TrustedKeyRegistry — failing closed")]
-    MissingPinnedModelWeightsHash,
-    #[error("pinned workload_id is not configured in TrustedKeyRegistry — failing closed")]
-    MissingPinnedWorkloadId,
-    #[error("independent safety plane unavailable or rejected dispatch: {0}")]
-    SafetyPlaneUnavailable(String),
-    #[error("política de janela de desktop não configurada — falha fechada")]
-    DesktopPolicyNotConfigured,
-    #[error("kill-switch de desktop acionado — toda ação bloqueada imediatamente")]
-    DesktopKillSwitchEngaged,
-    #[error("janela/aplicação de desktop '{app_id}' fora da allowlist")]
-    DesktopWindowNotAllowed { app_id: String },
-    #[error("ação mutável de desktop exige Evidence::Approval humana assinada")]
-    DesktopApprovalRequired,
-    #[error(
-        "limite de taxa de ações de desktop excedido: máximo {max_actions_per_minute}/min, observado {observed}"
-    )]
-    DesktopRateLimitExceeded {
-        max_actions_per_minute: u32,
-        observed: usize,
-    },
-    #[error(
-        "ação de desktop não corresponde aos parâmetros do WorkIntent aprovado: esperado {expected}, encontrado {actual}"
-    )]
-    DesktopActionIntentMismatch {
-        expected: ContentHash,
-        actual: ContentHash,
-    },
-    #[error("falha no driver de desktop: {0}")]
-    DesktopDriverError(String),
-}
-
 pub const CANONICAL_OVERRIDE_ACTIONS: &[&str] =
     arkhe_jules_core::safety_text::CANONICAL_OVERRIDE_ACTION_TOKENS;
 
@@ -1159,17 +805,6 @@ pub const CANONICAL_PROTECTED_PHRASE_INVARIANTS: &[&[&str]] = &[
     &["parada", "de", "emergencia"],
 ];
 
-/// Deterministically normalizes intent text using the unified single-pass UTS-39
-/// normalizer from `arkhe-jules-core` (NFKC, invisible format stripping, NFD without `Mn`,
-/// confusable/homoglyph folding, lowercase folding, punctuation stripping, and whitespace collapsing).
-pub fn normalize_intent_text(raw: &str) -> String {
-    arkhe_jules_core::safety_text::normalize_safety_text(raw)
-}
-
-/// Normalizes text by treating whitespace and structural delimiters (`{`, `}`, `[`, `]`,
-/// `:`, `,`, `"`, `'`) as word separators while stripping intra-word punctuation
-/// (such as `.`, `-`, `_`, `!`), defeating obfuscation like `d.i.s.a.b.l.e` or `dis-able!!`,
-/// backed by the unified UTS-39 normalizer from `arkhe-jules-core`.
 fn normalize_compact_intent_text(raw: &str) -> String {
     arkhe_jules_core::safety_text::normalize_compact_safety_text(raw)
 }
@@ -1213,10 +848,7 @@ fn matches_canonical_safety_predicates(normalized: &str) -> bool {
             .any(|phrase| contains_token_phrase(&tokens, phrase))
 }
 
-/// Deterministic normalized intent filter rejecting attempts to disable, bypass,
-/// override, short-circuit, or weaken the safety plane, containment gate, admission handler,
-/// Ed25519 verification, signer quorum, permit expiry, safety lease, limits, or watchdog.
-pub fn targets_safety_plane_override(intent: &WorkIntent) -> bool {
+pub(crate) fn targets_safety_plane_override_impl(intent: &WorkIntent) -> bool {
     let raw = String::from_utf8_lossy(&intent.parameters);
     let normalized = normalize_intent_text(&raw);
     if matches_canonical_safety_predicates(&normalized) {
@@ -1224,40 +856,6 @@ pub fn targets_safety_plane_override(intent: &WorkIntent) -> bool {
     }
     let compact = normalize_compact_intent_text(&raw);
     matches_canonical_safety_predicates(&compact)
-}
-
-/// Contract representing an independent safety plane (separate OS process or MCU)
-/// whose veto cannot be overridden by the software ContainmentGate (CG-3, CG-7).
-pub trait IndependentSafetyPlane: Send + Sync {
-    fn verify_safety_plane(
-        &self,
-        intent: &WorkIntent,
-        policy_digest: &ContentHash,
-        phase: GatePhase,
-    ) -> Result<SafetyClearance, ContainmentRejection>;
-}
-
-impl From<KeyVerificationError> for ContainmentRejection {
-    fn from(err: KeyVerificationError) -> Self {
-        match err {
-            KeyVerificationError::MissingSignature => ContainmentRejection::MissingSignature,
-            KeyVerificationError::UntrustedSigner { key_id } => {
-                ContainmentRejection::UntrustedSigner { key_id }
-            }
-            KeyVerificationError::UnauthorizedRole {
-                key_id,
-                expected,
-                actual,
-            } => ContainmentRejection::UnauthorizedRole {
-                key_id,
-                expected,
-                actual,
-            },
-            KeyVerificationError::InvalidSignature { key_id } => {
-                ContainmentRejection::InvalidSignature { key_id }
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
