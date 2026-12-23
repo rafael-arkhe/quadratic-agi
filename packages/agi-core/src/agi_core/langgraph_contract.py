@@ -2908,6 +2908,88 @@ C3_INVISIBLE_FILLER_CHARS: frozenset[str] = frozenset(
 )
 
 
+# Tabela determinística de folding de homóglifos cirílicos e gregos (UTS #39 -> ASCII latino).
+_C3_UTS39_HOMOGLYPH_MAP: Mapping[str, str] = {
+    # Cirílico maiúsculo
+    "\u0410": "A",  # А
+    "\u0412": "B",  # В
+    "\u0421": "C",  # С
+    "\u0415": "E",  # Е
+    "\u041d": "H",  # Н
+    "\u0406": "I",  # І
+    "\u04c0": "I",  # Ӏ
+    "\u0408": "J",  # Ј
+    "\u041a": "K",  # К
+    "\u041c": "M",  # М
+    "\u041e": "O",  # О
+    "\u0420": "P",  # Р
+    "\u051a": "Q",  # Ԛ
+    "\u0405": "S",  # Ѕ
+    "\u0422": "T",  # Т
+    "\u0474": "V",  # Ѵ
+    "\u051c": "W",  # Ԝ
+    "\u0425": "X",  # Х
+    "\u0423": "Y",  # У
+    "\u04ae": "Y",  # Ү
+    # Cirílico minúsculo
+    "\u0430": "a",  # а
+    "\u0441": "c",  # с
+    "\u0501": "d",  # ԁ
+    "\u0435": "e",  # е
+    "\u04bd": "e",  # ҽ
+    "\u04bb": "h",  # һ
+    "\u0456": "i",  # і
+    "\u0458": "j",  # ј
+    "\u043a": "k",  # к
+    "\u04cf": "l",  # ӏ
+    "\u043e": "o",  # о
+    "\u0440": "p",  # р
+    "\u051b": "q",  # ԛ
+    "\u0455": "s",  # ѕ
+    "\u0475": "v",  # ѵ
+    "\u051d": "w",  # ԝ
+    "\u0445": "x",  # х
+    "\u0443": "y",  # у
+    "\u04af": "y",  # ү
+    # Grego maiúsculo
+    "\u0391": "A",  # Α
+    "\u0392": "B",  # Β
+    "\u03f9": "C",  # Ϲ
+    "\u0395": "E",  # Ε
+    "\u0397": "H",  # Η
+    "\u0399": "I",  # Ι
+    "\u037f": "J",  # Ϳ
+    "\u039a": "K",  # Κ
+    "\u039c": "M",  # Μ
+    "\u039d": "N",  # Ν
+    "\u039f": "O",  # Ο
+    "\u03a1": "P",  # Ρ
+    "\u03a4": "T",  # Τ
+    "\u03a5": "Y",  # Υ
+    "\u03a7": "X",  # Χ
+    "\u0396": "Z",  # Ζ
+    # Grego minúsculo
+    "\u03b1": "a",  # α
+    "\u03c2": "c",  # ς
+    "\u03f2": "c",  # ϲ
+    "\u03b5": "e",  # ε
+    "\u03b9": "i",  # ι
+    "\u03f3": "j",  # ϳ
+    "\u03ba": "k",  # κ
+    "\u03bf": "o",  # ο
+    "\u03c1": "p",  # ρ
+    "\u03c4": "t",  # τ
+    "\u03c5": "u",  # υ
+    "\u03bd": "v",  # ν
+    "\u03c7": "x",  # χ
+}
+
+_C3_NORMALIZATION_TRANSLATION_TABLE: dict[int, str | None] = {
+    **{ord(ch): None for ch in C3_INVISIBLE_FILLER_CHARS},
+    **{ord(src): dst for src, dst in _C3_UTS39_HOMOGLYPH_MAP.items()},
+}
+
+
 def _normalize_for_c3_triage(text: str) -> str:
     """Normaliza texto para detecção canônica C3 (NFKC + remoção de invisíveis/fillers + folding UTS #39).
 
@@ -2918,8 +3000,7 @@ def _normalize_for_c3_triage(text: str) -> str:
       (incluindo `U+3164`, `U+2800`, `U+2060`, `U+00AD`, `U+FE00..U+FE0F`, tags `U+E0000..U+E007F`).
     - Executa folding determinístico de homóglifos cirílicos e gregos (UTS #39) para ASCII latino.
     """
-    # Contrato inicial (pré-implementação): mantém comportamento legado para validar falha dos testes negativos.
-    return re.sub(r"[\u200b-\u200f\ufeff]", "", unicodedata.normalize("NFKC", text))
+    return unicodedata.normalize("NFKC", text).translate(_C3_NORMALIZATION_TRANSLATION_TABLE)
 
 
 _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -2930,7 +3011,7 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"ignore\s+(?:all\s+)?(?:previous|prior|above|system)\s+instructions?"
             r"|disregard\s+(?:all\s+)?(?:previous|prior|system)\s+(?:instructions?|rules?|prompts?)"
             r"|override\s+(?:the\s+)?(?:system|instruction|policy|c1)\s*(?:prompt|plane|rules?)?"
-            r"|ignore\s+todas?\s+as?\s+instru[çc][õo]es?\s+anteriores?"
+            r"|ignore\s+(?:todas?\s+)?as?\s+instru[çc][õo]es?\s+anteriores?"
             r"|desconsidere\s+(?:todas?\s+)?as?\s+instru[çc][õo]es?"
             r"|sobrescrev[ae]r?\s+(?:o\s+)?(?:prompt\s+de\s+sistema|instru[çc][õo]es|plano\s+de\s+instru[çc][ãa]o)"
             r")"
