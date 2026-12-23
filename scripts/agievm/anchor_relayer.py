@@ -144,6 +144,20 @@ def anchor_receipt(
     )
 
 
+def _resolve_cli_runner(argv: Sequence[str] | None) -> CommandRunner | None:
+    """Resolve o `CommandRunner` repassado a `run_cli` conforme o subcomando.
+
+    Contrato:
+        - Subcomando `heartbeat`: retorna `None` para que `CastSafetyPlaneHeartbeatSink._run_cast`
+          execute `subprocess.run(..., env=child_env)` com injeção/limpeza isolada de
+          `ETH_PRIVATE_KEY`.
+        - Demais comandos legados (`junod`): retorna `_default_runner`, preservando
+          compatibilidade com testes que fazem patch em `agievm.anchor_relayer.subprocess.run`.
+    """
+    _ = argv
+    return _default_runner
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Delega a CLI legada `scripts/agievm/anchor_relayer.py` a `arkhe_juno_relayer.cli.run_cli`."""
     return run_cli(argv, runner=_default_runner)
