@@ -27,9 +27,7 @@ COMPILED_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
 
 STRING_LITERAL_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
 
-DEFAULT_TARGETS: tuple[str, ...] = (
-    "arkhe/crates/arkhe-core/src/registry/mod.rs",
-)
+DEFAULT_TARGETS: tuple[str, ...] = ("arkhe/crates/arkhe-core/src/registry/mod.rs",)
 
 
 def is_comment_line(line: str) -> bool:
