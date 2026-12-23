@@ -201,6 +201,86 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         self.assertEqual(res_pii.veto_reason, VETO_RAW_PII_IN_PAYLOAD)
         self.assertIsNotNone(res_pii.veto_hash)
 
+        # 1b. Payloads com ofuscação Unicode (ZWSP, Hangul/Braille fillers, fullwidth, UTS #39).
+        from agi_n1_stages.governance.pii_guard import (
+            detect_raw_pii_markers,
+            evaluate_pii_and_consent,
+        )
+        from agi_n1_stages.governance.schema import ConsentScopeRecord
+
+        for idx, obfuscated_payload in enumerate(
+            (
+                "cliente CPF 123.\u200b456.789-01",
+                "contato alice\u200b@corp.example",
+                "\u0441pf=123",
+                "c\u3164pf=123",
+            )
+        ):
+            res_obf = guard.evaluate(
+                context_hash=_h(f"ctx-obf-{idx}"),
+                action_type="N1_TICKET_SUGGESTION",
+                payload=obfuscated_payload,
+                risk_score_bps=1500,
+                pii_exposed=False,
+                consent_scope="consent-n1-atendimento-v1",
+                now_ts=now_ts,
+            )
+            self.assertFalse(
+                res_obf.approved, msg=f"Payload ofuscado aprovado: {obfuscated_payload!r}"
+            )
+            self.assertEqual(res_obf.decision_code, REASON_SAFETY_VETO)
+            self.assertEqual(res_obf.veto_reason, VETO_RAW_PII_IN_PAYLOAD)
+            self.assertIsNotNone(res_obf.veto_hash)
+
+        consent_rec = ConsentScopeRecord(
+            scope_id="consent-n1-atendimento-v1",
+            legal_basis_lgpd="LGPD-ART7-V",
+            granted=True,
+            revoked=False,
+            expires_at_epoch=now_ts + 3600,
+            pii_prohibited=False,
+        )
+        for obfuscated_prohibited in (
+            "SENHA_\u200bBANCO",
+            "R\u0410W_PII_LEAK",
+            "\uff33\uff25\uff2e\uff28\uff21_\uff22\uff21\uff2e\uff23\uff2f",
+            "4111\u28001111\u28001111\u28001111",
+        ):
+            self.assertTrue(
+                bool(detect_raw_pii_markers(obfuscated_prohibited)),
+                msg=f"PII proibido ofuscado não detectado: {obfuscated_prohibited!r}",
+            )
+            guard_res = evaluate_pii_and_consent(
+                obfuscated_prohibited,
+                consent_record=consent_rec,
+                now_epoch=now_ts,
+                salt="salt-m6-unicode-test",
+            )
+            self.assertFalse(guard_res.approved)
+            self.assertEqual(guard_res.reason_code, "REJECTED_SAFETY_VETO")
+            self.assertEqual(guard_res.veto_reason, "SAFETY_VETO_PII_PROHIBITED")
+
+        for obfuscated_direct in (
+            "cliente CPF 123.\u200b456.789-01",
+            "contato alice\u200b@corp.example",
+        ):
+            self.assertTrue(
+                bool(detect_raw_pii_markers(obfuscated_direct)),
+                msg=f"PII direto ofuscado não detectado: {obfuscated_direct!r}",
+            )
+            guard_direct_res = evaluate_pii_and_consent(
+                obfuscated_direct,
+                consent_record=consent_rec,
+                now_epoch=now_ts,
+                salt="salt-m6-unicode-test",
+            )
+            self.assertFalse(guard_direct_res.approved)
+            self.assertEqual(guard_direct_res.reason_code, "REJECTED_SAFETY_VETO")
+            self.assertEqual(
+                guard_direct_res.veto_reason,
+                "SAFETY_VETO_RESIDUAL_PII_AFTER_SANITIZATION",
+            )
+
         # 2. consent_scope ausente -> SAFETY_VETO.
         res_missing = guard.evaluate(
             context_hash=_h("ctx-2"),

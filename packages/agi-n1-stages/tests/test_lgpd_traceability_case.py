@@ -124,6 +124,82 @@ def test_all_lgpd_and_decree_clauses_map_to_executable_guards() -> None:
     assert res_pii.veto_reason == VETO_RAW_PII_IN_PAYLOAD
     assert res_pii.veto_hash is not None
 
+    # 1b. Vetores de ofuscação Unicode (invisíveis, fillers, fullwidth e homóglifos UTS #39)
+    # devem ser bloqueados fail-closed em safety.py e governance/pii_guard.py.
+    from agi_n1_stages.governance.pii_guard import (
+        detect_raw_pii_markers,
+        evaluate_pii_and_consent,
+    )
+    from agi_n1_stages.governance.schema import ConsentScopeRecord
+
+    for obfuscated_safety_payload in (
+        "CPF 123.\u200b456.789-01",
+        "Contato alice\u200b@corp.example",
+        "\u0441pf=123",
+        "c\u3164pf=123",
+    ):
+        assert pii_detector(obfuscated_safety_payload), (
+            f"detect_raw_pii não bloqueou payload ofuscado: {obfuscated_safety_payload!r}"
+        )
+        res_obf = guard.evaluate(
+            context_hash="0x" + "12" * 32,
+            action_type="N1_TICKET_SUGGESTION",
+            payload=obfuscated_safety_payload,
+            risk_score_bps=1000,
+            pii_exposed=False,
+            consent_scope="consent-n1-atendimento-v1",
+            now_ts=1_900_000_000,
+        )
+        assert not res_obf.approved, (
+            f"N1SafetyPlaneGuard aprovou payload ofuscado: {obfuscated_safety_payload!r}"
+        )
+        assert res_obf.decision_code == REASON_SAFETY_VETO
+        assert res_obf.veto_reason == VETO_RAW_PII_IN_PAYLOAD
+
+    active_consent = ConsentScopeRecord(
+        scope_id="consent-n1-atendimento-v1",
+        legal_basis_lgpd="LGPD-ART7-V",
+        granted=True,
+        revoked=False,
+        expires_at_epoch=2_000_000_000,
+        pii_prohibited=False,
+    )
+    for obfuscated_prohibited in (
+        "SENHA_\u200bBANCO",
+        "R\u0410W_PII_LEAK",
+        "\uff33\uff25\uff2e\uff28\uff21_\uff22\uff21\uff2e\uff23\uff2f",
+        "4111\u28001111\u28001111\u28001111",
+    ):
+        assert detect_raw_pii_markers(obfuscated_prohibited), (
+            f"detect_raw_pii_markers não detectou PII proibido ofuscado: {obfuscated_prohibited!r}"
+        )
+        res_guard_prohibited = evaluate_pii_and_consent(
+            obfuscated_prohibited,
+            consent_record=active_consent,
+            now_epoch=1_900_000_000,
+            salt="salt-lgpd-unicode-test",
+        )
+        assert not res_guard_prohibited.approved
+        assert res_guard_prohibited.reason_code == "REJECTED_SAFETY_VETO"
+        assert res_guard_prohibited.veto_reason == "SAFETY_VETO_PII_PROHIBITED"
+
+    for obfuscated_direct_pii in (
+        "Cliente CPF 123.\u200b456.789-01",
+        "Contato alice\u200b@corp.example",
+    ):
+        assert detect_raw_pii_markers(obfuscated_direct_pii), (
+            f"detect_raw_pii_markers não detectou PII direto ofuscado: {obfuscated_direct_pii!r}"
+        )
+        res_guard_direct = evaluate_pii_and_consent(
+            obfuscated_direct_pii,
+            consent_record=active_consent,
+            now_epoch=1_900_000_000,
+            salt="salt-lgpd-unicode-test",
+        )
+        assert not res_guard_direct.approved
+        assert res_guard_direct.reason_code == "REJECTED_SAFETY_VETO"
+        assert res_guard_direct.veto_reason == "SAFETY_VETO_RESIDUAL_PII_AFTER_SANITIZATION"
+
     # 2. consent_scope ausente -> SAFETY_VETO_CONSENT_SCOPE_MISSING
     res_missing = guard.evaluate(
         context_hash="0x" + "22" * 32,
