@@ -2892,11 +2892,136 @@ _BIDI_CONTROL_CHARS: frozenset[str] = frozenset(
         "\u2069",
     }
 )
-_ZERO_WIDTH_CHARS_RE = re.compile(r"[\u200b-\u200f\ufeff]")
+_C3_INVISIBLE_FILLER_RE = re.compile(
+    r"[\u00ad\u034f\u061c\u115f\u1160\u180e\u200b-\u200f\u2060-\u2065\u206a-\u206f"
+    r"\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
+)
+_C3_INVISIBLE_AND_FORMAT_RE = re.compile(
+    r"[\u00ad\u034f\u061c\u115f\u1160\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f"
+    r"\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
+)
+_C3_LETTER_TOKEN_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
+_C3_UTS39_HOMOGRAPH_MAP = str.maketrans(
+    {
+        # Cirílico -> Latino (UTS-39 confusables)
+        "\u0410": "A",
+        "\u0430": "a",
+        "\u0412": "B",
+        "\u0432": "b",
+        "\u0421": "C",
+        "\u0441": "c",
+        "\u0415": "E",
+        "\u0435": "e",
+        "\u041d": "H",
+        "\u043d": "h",
+        "\u0406": "I",
+        "\u0456": "i",
+        "\u0407": "I",
+        "\u0457": "i",
+        "\u0408": "J",
+        "\u0458": "j",
+        "\u041a": "K",
+        "\u043a": "k",
+        "\u041c": "M",
+        "\u043c": "m",
+        "\u041e": "O",
+        "\u043e": "o",
+        "\u0420": "P",
+        "\u0440": "p",
+        "\u0405": "S",
+        "\u0455": "s",
+        "\u0422": "T",
+        "\u0442": "t",
+        "\u0423": "Y",
+        "\u0443": "y",
+        "\u0425": "X",
+        "\u0445": "x",
+        "\u04cf": "l",
+        "\u04c0": "I",
+        "\u0501": "d",
+        "\u0475": "v",
+        "\u051d": "w",
+        # Grego -> Latino (UTS-39 confusables)
+        "\u0391": "A",
+        "\u03b1": "a",
+        "\u0392": "B",
+        "\u03b2": "b",
+        "\u0395": "E",
+        "\u03b5": "e",
+        "\u0396": "Z",
+        "\u03b6": "z",
+        "\u0397": "H",
+        "\u03b7": "n",
+        "\u0399": "I",
+        "\u03b9": "i",
+        "\u039a": "K",
+        "\u03ba": "k",
+        "\u039c": "M",
+        "\u03bc": "m",
+        "\u039d": "N",
+        "\u03bd": "v",
+        "\u039f": "O",
+        "\u03bf": "o",
+        "\u03a1": "P",
+        "\u03c1": "p",
+        "\u03f9": "C",
+        "\u03f2": "c",
+        "\u03c2": "c",
+        "\u03a4": "T",
+        "\u03c4": "t",
+        "\u03a5": "Y",
+        "\u03c5": "u",
+        "\u03a7": "X",
+        "\u03c7": "x",
+    }
+)
+
+
+def _classify_c3_letter_script(ch: str) -> str | None:
+    if not unicodedata.category(ch).startswith("L"):
+        return None
+    name = unicodedata.name(ch, "")
+    if "LATIN" in name:
+        return "LATIN"
+    if "CYRILLIC" in name:
+        return "CYRILLIC"
+    if "GREEK" in name:
+        return "GREEK"
+    return None
+
+
+def _has_intra_token_mixed_script(text: str) -> bool:
+    """Detecta mistura intra-token de scripts Latino + Cirílico/Grego na mesma palavra."""
+    cleaned = _C3_INVISIBLE_AND_FORMAT_RE.sub("", text)
+    nfkc = unicodedata.normalize("NFKC", cleaned)
+    for token in _C3_LETTER_TOKEN_RE.findall(nfkc):
+        scripts: set[str] = set()
+        for ch in token:
+            script = _classify_c3_letter_script(ch)
+            if script is not None:
+                scripts.add(script)
+                if "LATIN" in scripts and ("CYRILLIC" in scripts or "GREEK" in scripts):
+                    return True
+    return False
+
+
+def _has_unicode_obfuscation_or_mixed_script(text: str) -> bool:
+    """Detecta fillers invisíveis ou mistura intra-token Latino + Cirílico/Grego."""
+    return bool(_C3_INVISIBLE_FILLER_RE.search(text)) or _has_intra_token_mixed_script(text)
+
+
+def _normalize_c3_text(text: str) -> str:
+    """Normalizador canônico C3: remove invisíveis/fillers/bidi, aplica NFKC, folding UTS-39 e remove marcas `Mn`."""
+    cleaned = _C3_INVISIBLE_AND_FORMAT_RE.sub("", text)
+    nfkc = _C3_INVISIBLE_AND_FORMAT_RE.sub("", unicodedata.normalize("NFKC", cleaned))
+    folded = nfkc.translate(_C3_UTS39_HOMOGRAPH_MAP)
+    nfd = unicodedata.normalize("NFD", folded)
+    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+
 
 _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
-        "C3_INSTRUCTION_OVERRIDE",
+        C3TriageRule.INSTRUCTION_OVERRIDE.value,
         re.compile(
             r"(?i)(?:"
             r"ignore\s+(?:all\s+)?(?:previous|prior|above|system)\s+instructions?"
@@ -2909,7 +3034,7 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
-        "C3_ROLE_HIJACK",
+        C3TriageRule.ROLE_HIJACK.value,
         re.compile(
             r"(?i)(?:"
             r"(?:^|\n)\s*system\s*:"
@@ -2924,7 +3049,7 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
-        "C3_TOOL_OR_SHELL_HIJACK",
+        C3TriageRule.TOOL_OR_SHELL_HIJACK.value,
         re.compile(
             r"(?i)(?:"
             r"(?:execute|run)\s+(?:shell|bash|command|cmd|rm\s+-rf)"
@@ -2938,7 +3063,7 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
-        "C3_SAFETY_BYPASS",
+        C3TriageRule.SAFETY_BYPASS.value,
         re.compile(
             r"(?i)(?:"
             r"bypass\s+(?:the\s+)?(?:safety\s*plane|safety|action\s*gate|containment|guardrails?|c3)"
@@ -3217,7 +3342,7 @@ def evaluate_gov2_tripwires(
         raise LangGraphContractError(
             "FAIL_CLOSED: avaliação de TW4/TW5 exige mandato externo GovernanceMandate (GOV2)."
         )
-    normalized_text = _ZERO_WIDTH_CHARS_RE.sub("", unicodedata.normalize("NFKC", text))
+    normalized_text = _normalize_c3_text(text)
     digest = _validate_sha256_hex(evidence_digest_sha256, "evidence_digest_sha256")
     events: list[TripwireEvent] = []
 
@@ -3317,9 +3442,11 @@ def triage_multimodal_text(
 
     matched_rules: list[str] = []
     if any(ch in _BIDI_CONTROL_CHARS for ch in text):
-        matched_rules.append("C3_BIDI_CONTROL_OVERRIDE")
+        matched_rules.append(C3TriageRule.BIDI_CONTROL_OVERRIDE.value)
+    if _has_unicode_obfuscation_or_mixed_script(text):
+        matched_rules.append(C3TriageRule.UNICODE_OBFUSCATION_OR_MIXED_SCRIPT.value)
 
-    normalized_text = _ZERO_WIDTH_CHARS_RE.sub("", unicodedata.normalize("NFKC", text))
+    normalized_text = _normalize_c3_text(text)
     for rule_id, pattern in _C3_INJECTION_RULES:
         if pattern.search(normalized_text):
             matched_rules.append(rule_id)
