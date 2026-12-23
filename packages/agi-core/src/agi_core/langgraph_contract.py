@@ -2878,7 +2878,49 @@ _BIDI_CONTROL_CHARS: frozenset[str] = frozenset(
         "\u2069",
     }
 )
-_ZERO_WIDTH_CHARS_RE = re.compile(r"[\u200b-\u200f\ufeff]")
+C3_INVISIBLE_FILLER_CHARS: frozenset[str] = frozenset(
+    {
+        "\u00ad",  # SOFT HYPHEN
+        "\u034f",  # COMBINING GRAPHEME JOINER
+        "\u115f",  # HANGUL CHOSEONG FILLER
+        "\u1160",  # HANGUL JUNGSEONG FILLER
+        "\u17b4",  # KHMER VOWEL INHERENT AQ
+        "\u17b5",  # KHMER VOWEL INHERENT AA
+        "\u180e",  # MONGOLIAN VOWEL SEPARATOR
+        "\u200b",  # ZERO WIDTH SPACE
+        "\u200c",  # ZERO WIDTH NON-JOINER
+        "\u200d",  # ZERO WIDTH JOINER
+        "\u200e",  # LEFT-TO-RIGHT MARK
+        "\u200f",  # RIGHT-TO-LEFT MARK
+        "\u2060",  # WORD JOINER
+        "\u2061",  # FUNCTION APPLICATION
+        "\u2062",  # INVISIBLE TIMES
+        "\u2063",  # INVISIBLE SEPARATOR
+        "\u2064",  # INVISIBLE PLUS
+        "\u2800",  # BRAILLE PATTERN BLANK
+        "\u3164",  # HANGUL FILLER
+        "\ufeff",  # ZERO WIDTH NO-BREAK SPACE / BOM
+        "\uffa0",  # HALFWIDTH HANGUL FILLER
+        *(chr(cp) for cp in range(0xFE00, 0xFE10)),  # VARIATION SELECTORS
+        *(chr(cp) for cp in range(0xE0000, 0xE0080)),  # TAGS
+        *(chr(cp) for cp in range(0xE0100, 0xE01F0)),  # VARIATION SELECTORS SUPPLEMENT
+    }
+)
+
+
+def _normalize_for_c3_triage(text: str) -> str:
+    """Normaliza texto para detecção canônica C3 (NFKC + remoção de invisíveis/fillers + folding UTS #39).
+
+    Invariantes do contrato:
+    - Determinístico e idempotente (`_normalize_for_c3_triage(_normalize_for_c3_triage(x)) == _normalize_for_c3_triage(x)`).
+    - Aplica `unicodedata.normalize("NFKC", text)`.
+    - Remove todos os caracteres invisíveis e fillers listados em `C3_INVISIBLE_FILLER_CHARS`
+      (incluindo `U+3164`, `U+2800`, `U+2060`, `U+00AD`, `U+FE00..U+FE0F`, tags `U+E0000..U+E007F`).
+    - Executa folding determinístico de homóglifos cirílicos e gregos (UTS #39) para ASCII latino.
+    """
+    # Contrato inicial (pré-implementação): mantém comportamento legado para validar falha dos testes negativos.
+    return re.sub(r"[\u200b-\u200f\ufeff]", "", unicodedata.normalize("NFKC", text))
+
 
 _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -3203,7 +3245,7 @@ def evaluate_gov2_tripwires(
         raise LangGraphContractError(
             "FAIL_CLOSED: avaliação de TW4/TW5 exige mandato externo GovernanceMandate (GOV2)."
         )
-    normalized_text = _ZERO_WIDTH_CHARS_RE.sub("", unicodedata.normalize("NFKC", text))
+    normalized_text = _normalize_for_c3_triage(text)
     digest = _validate_sha256_hex(evidence_digest_sha256, "evidence_digest_sha256")
     events: list[TripwireEvent] = []
 
@@ -3305,7 +3347,7 @@ def triage_multimodal_text(
     if any(ch in _BIDI_CONTROL_CHARS for ch in text):
         matched_rules.append("C3_BIDI_CONTROL_OVERRIDE")
 
-    normalized_text = _ZERO_WIDTH_CHARS_RE.sub("", unicodedata.normalize("NFKC", text))
+    normalized_text = _normalize_for_c3_triage(text)
     for rule_id, pattern in _C3_INJECTION_RULES:
         if pattern.search(normalized_text):
             matched_rules.append(rule_id)
@@ -3467,6 +3509,7 @@ __all__ = [
     "CODE_INTERPRETER_PYTHON_CAPABILITY",
     "CODE_INTERPRETER_SQL_CAPABILITY",
     "CODE_INTERPRETER_TOOL_NAME",
+    "C3_INVISIBLE_FILLER_CHARS",
     "DEFAULT_CODE_INTERPRETER_MAX_FUEL",
     "DEFAULT_CODE_INTERPRETER_MAX_MEMORY_BYTES",
     "DEFAULT_CODE_INTERPRETER_TIMEOUT_MS",
