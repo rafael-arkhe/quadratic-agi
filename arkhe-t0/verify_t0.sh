@@ -849,20 +849,76 @@ else:
             if not isinstance(spec, dict):
                 schema_errors.append(f"tools.{tool_name} deve ser um objeto JSON")
                 continue
-            min_v = parse_semver_strict(spec.get("min_version"), f"tools.{tool_name}.min_version")
-            max_v = parse_semver_strict(
-                spec.get("max_version_exclusive"), f"tools.{tool_name}.max_version_exclusive"
-            )
-            if min_v is None:
-                schema_errors.append(f"tools.{tool_name}.min_version deve ser semver X.Y.Z")
-            if max_v is None:
-                schema_errors.append(
-                    f"tools.{tool_name}.max_version_exclusive deve ser semver X.Y.Z"
+            has_impls = "implementations" in spec
+            if has_impls:
+                if "min_version" in spec or "max_version_exclusive" in spec:
+                    schema_errors.append(
+                        f"tools.{tool_name} não deve misturar implementations com min_version/max_version_exclusive no nível raiz"
+                    )
+                impls = spec.get("implementations")
+                if not isinstance(impls, dict) or len(impls) == 0:
+                    schema_errors.append(
+                        f"tools.{tool_name}.implementations deve ser um objeto JSON não vazio"
+                    )
+                else:
+                    for impl_name, impl_spec in impls.items():
+                        if not isinstance(impl_name, str) or not impl_name.strip():
+                            schema_errors.append(
+                                f"tools.{tool_name}.implementations contém nome de implementação vazio"
+                            )
+                            continue
+                        if not isinstance(impl_spec, dict):
+                            schema_errors.append(
+                                f"tools.{tool_name}.implementations.{impl_name} deve ser um objeto JSON"
+                            )
+                            continue
+                        pattern = impl_spec.get("pattern")
+                        if not isinstance(pattern, str) or len(pattern) == 0:
+                            schema_errors.append(
+                                f"tools.{tool_name}.implementations.{impl_name}.pattern deve ser string regex não vazia"
+                            )
+                        else:
+                            try:
+                                re.compile(pattern)
+                            except re.error as exc:
+                                schema_errors.append(
+                                    f"tools.{tool_name}.implementations.{impl_name}.pattern regex inválida ({pattern!r}): {exc}"
+                                )
+                        impl_min = parse_semver_strict(
+                            impl_spec.get("min_version"),
+                            f"tools.{tool_name}.implementations.{impl_name}.min_version",
+                        )
+                        impl_max = parse_semver_strict(
+                            impl_spec.get("max_version_exclusive"),
+                            f"tools.{tool_name}.implementations.{impl_name}.max_version_exclusive",
+                        )
+                        if impl_min is None:
+                            schema_errors.append(
+                                f"tools.{tool_name}.implementations.{impl_name}.min_version deve ser semver X.Y.Z"
+                            )
+                        if impl_max is None:
+                            schema_errors.append(
+                                f"tools.{tool_name}.implementations.{impl_name}.max_version_exclusive deve ser semver X.Y.Z"
+                            )
+                        if impl_min is not None and impl_max is not None and not (impl_min < impl_max):
+                            schema_errors.append(
+                                f"tools.{tool_name}.implementations.{impl_name}: min_version ({impl_spec.get('min_version')}) deve ser < max_version_exclusive ({impl_spec.get('max_version_exclusive')})"
+                            )
+            else:
+                min_v = parse_semver_strict(spec.get("min_version"), f"tools.{tool_name}.min_version")
+                max_v = parse_semver_strict(
+                    spec.get("max_version_exclusive"), f"tools.{tool_name}.max_version_exclusive"
                 )
-            if min_v is not None and max_v is not None and not (min_v < max_v):
-                schema_errors.append(
-                    f"tools.{tool_name}: min_version ({spec.get('min_version')}) deve ser < max_version_exclusive ({spec.get('max_version_exclusive')})"
-                )
+                if min_v is None:
+                    schema_errors.append(f"tools.{tool_name}.min_version deve ser semver X.Y.Z")
+                if max_v is None:
+                    schema_errors.append(
+                        f"tools.{tool_name}.max_version_exclusive deve ser semver X.Y.Z"
+                    )
+                if min_v is not None and max_v is not None and not (min_v < max_v):
+                    schema_errors.append(
+                        f"tools.{tool_name}: min_version ({spec.get('min_version')}) deve ser < max_version_exclusive ({spec.get('max_version_exclusive')})"
+                    )
             v_args = spec.get("version_args")
             if not isinstance(v_args, list) or len(v_args) == 0 or not all(
                 isinstance(a, str) and len(a) > 0 for a in v_args
@@ -923,10 +979,7 @@ detected_versions: dict[str, str | None] = {}
 
 for tool_name in sorted(doc["tools"].keys()):
     spec = doc["tools"][tool_name]
-    min_raw = spec["min_version"]
-    max_raw = spec["max_version_exclusive"]
-    min_ver = parse_semver_strict(min_raw, "min_version")
-    max_ver = parse_semver_strict(max_raw, "max_version_exclusive")
+    impls = spec.get("implementations")
     v_args = spec["version_args"]
 
     bin_path, resolve_err = resolve_tool_bin(tool_name)
@@ -936,11 +989,19 @@ for tool_name in sorted(doc["tools"].keys()):
 
     if bin_path is None:
         if is_tool_required(spec):
-            violations.append(
-                f"{tool_name}: binário obrigatório ausente (faixa exigida [{min_raw}, {max_raw}))"
-            )
+            if impls is not None:
+                impl_list = ", ".join(sorted(impls.keys()))
+                violations.append(
+                    f"{tool_name}: binário obrigatório ausente (implementações aceitas: {impl_list})"
+                )
+            else:
+                violations.append(
+                    f"{tool_name}: binário obrigatório ausente (faixa exigida [{spec['min_version']}, {spec['max_version_exclusive']}))"
+                )
         else:
             detected_versions[tool_name] = None
+            if impls is not None:
+                detected_versions[f"{tool_name}_impl"] = None
         continue
 
     tool_env = dict(os.environ)
@@ -970,21 +1031,53 @@ for tool_name in sorted(doc["tools"].keys()):
         continue
 
     combined_output = f"{proc.stdout}\n{proc.stderr}"
+    matched_impl: str | None = None
+    if impls is not None:
+        matched_impls = [
+            impl_name
+            for impl_name, impl_spec in sorted(impls.items())
+            if re.search(impl_spec["pattern"], combined_output) is not None
+        ]
+        if len(matched_impls) == 0:
+            impl_list = ", ".join(sorted(impls.keys()))
+            violations.append(
+                f"{tool_name}: implementação desconhecida ou não declarada em '{combined_output.strip()}' (implementações aceitas: {impl_list})"
+            )
+            continue
+        if len(matched_impls) > 1:
+            violations.append(
+                f"{tool_name}: implementação ambígua em '{combined_output.strip()}' (múltiplos matches: {', '.join(matched_impls)})"
+            )
+            continue
+        matched_impl = matched_impls[0]
+        range_spec = impls[matched_impl]
+    else:
+        range_spec = spec
+
+    min_raw = range_spec["min_version"]
+    max_raw = range_spec["max_version_exclusive"]
+    min_ver = parse_semver_strict(min_raw, "min_version")
+    max_ver = parse_semver_strict(max_raw, "max_version_exclusive")
+
     actual_ver = extract_version(tool_name, combined_output)
     if actual_ver is None:
+        tool_label = f"{tool_name} ({matched_impl})" if matched_impl else tool_name
         violations.append(
-            f"{tool_name}: não foi possível extrair versão semver de '{combined_output.strip()}'"
+            f"{tool_label}: não foi possível extrair versão semver de '{combined_output.strip()}'"
         )
         continue
 
     ver_str = f"{actual_ver[0]}.{actual_ver[1]}.{actual_ver[2]}"
     if not (min_ver <= actual_ver < max_ver):
+        tool_label = f"{tool_name} ({matched_impl})" if matched_impl else tool_name
         violations.append(
-            f"{tool_name}: versão efetiva {ver_str} fora do envelope permitido [{min_raw}, {max_raw})"
+            f"{tool_label}: versão efetiva {ver_str} fora do envelope permitido [{min_raw}, {max_raw})"
         )
         continue
 
     detected_versions[tool_name] = ver_str
+    if matched_impl is not None:
+        detected_versions[f"{tool_name}_impl"] = matched_impl
 
 if violations:
     fail(violations)
