@@ -37,7 +37,7 @@ if [[ "${ARKHE_DEVCONTAINER_SKIP_SYNC:-0}" != "1" ]]; then
   uv lock --check
 
   echo "==> Sincronizando ambiente Python travado do workspace (uv sync --frozen)..."
-  uv sync --frozen --no-install-project --package agi-core --package agi-n1-stages --extra dev
+  uv sync --frozen --no-install-project --package agi-core --package agi-n1-stages --package agievm-client --package agievm-verifier --extra dev --group dev
 else
   echo "==> ARKHE_DEVCONTAINER_SKIP_SYNC=1: sincronização de pacotes ignorada."
 fi
