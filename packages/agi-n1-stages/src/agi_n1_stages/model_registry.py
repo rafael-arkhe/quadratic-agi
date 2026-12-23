@@ -54,6 +54,23 @@ PRETRAINING_ONLY_METRIC_KEYS: frozenset[str] = frozenset(
 
 APPROVED_F6_ASSURANCE_VERDICT = "VERIFIED_IN_PROTOCOL_SCOPE"
 
+ALLOWED_NEURAL_PROMOTION_ALGORITHM_IDS: frozenset[str] = frozenset({"A19", "A20", "A21", "A22"})
+ALLOWED_IMPOSSIBILITY_BOUND_KINDS: frozenset[str] = frozenset(
+    {"VC", "PAC", "IDENTIFIABILITY", "NFL"}
+)
+ALLOWED_PROMOTION_DERIVED_EPISTEMIC_STATES: frozenset[str] = frozenset(
+    {
+        "EMPIRICALLY_TESTED",
+        "CALIBRATED_UNDER_SHIFT",
+        "FORMALLY_VERIFIED",
+        "PRODUCTION_CONTAINED",
+    }
+)
+REASON_MISSING_ALGORITHM_CARD_V1 = "missing_algorithm_card_v1"
+REASON_INVALID_NEURAL_ALGORITHM_ID = "invalid_neural_algorithm_id"
+REASON_INVALID_ALGORITHM_CARD_FIELDS = "invalid_algorithm_card_fields"
+REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE = "unverified_or_self_declared_epistemic_state"
+
 AIBOM_SCHEMA_VERSION = "arkhe.aibom.v1"
 AIBOM_BOM_FORMAT = "CycloneDX"
 AIBOM_SPEC_VERSION = "1.5"
@@ -819,7 +836,7 @@ def verify_refutation_clearance(
 
 @dataclass(frozen=True)
 class PretrainingPromotionBundle:
-    """Contrato imutável F1/F2/F4/F6 exigido antes de promover versão no `ModelRegistry`."""
+    """Contrato imutável F1/F2/F4/F6 + AACA exigido antes de promover versão no `ModelRegistry`."""
 
     f1_experiment_hash: str
     isoflop_forecast_id: str
@@ -831,6 +848,13 @@ class PretrainingPromotionBundle:
     shard_report_digest: str | None = None
     mup_evidence_digest: str | None = None
     tokenizer_digest: str = ""
+    algorithm_id: str | None = None
+    problem_class: str | None = None
+    inductive_bias: str | None = None
+    impossibility_bound_kind: str | None = None
+    algorithm_card_digest: str | None = None
+    derived_epistemic_state: str | None = None
+    epistemic_derivation_digest: str | None = None
     global_agi_validated: bool = False
 
 
@@ -1021,6 +1045,10 @@ class ModelVersionRecord:
     weights_sha256: str | None = None
     refutation_prereg_digest: str | None = None
     aibom_digest: str | None = None
+    algorithm_id: str | None = None
+    algorithm_card_digest: str | None = None
+    derived_epistemic_state: str | None = None
+    epistemic_derivation_digest: str | None = None
 
 
 class ModelVersionRegistryClient:
