@@ -11,13 +11,6 @@
       "max_version_exclusive": "2.0.0",
       "version_args": ["--version"]
     },
-    "sha256sum": {
-      "required": true,
-      "required_when": "always",
-      "min_version": "8.30.0",
-      "max_version_exclusive": "10.0.0",
-      "version_args": ["--version"]
-    },
     "python3": {
       "required": true,
       "required_when": "always",
