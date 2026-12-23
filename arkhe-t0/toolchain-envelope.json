@@ -14,9 +14,19 @@
     "sha256sum": {
       "required": true,
       "required_when": "always",
-      "min_version": "8.30.0",
-      "max_version_exclusive": "10.0.0",
-      "version_args": ["--version"]
+      "version_args": ["--version"],
+      "implementations": {
+        "gnu-coreutils": {
+          "pattern": "GNU coreutils",
+          "min_version": "8.30.0",
+          "max_version_exclusive": "10.0.0"
+        },
+        "uutils-coreutils": {
+          "pattern": "uutils coreutils",
+          "min_version": "0.0.24",
+          "max_version_exclusive": "1.0.0"
+        }
+      }
     },
     "python3": {
       "required": true,
