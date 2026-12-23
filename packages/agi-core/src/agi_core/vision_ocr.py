@@ -307,18 +307,19 @@ def _default_http_transport(
             url,
             method="POST",
             body=encoded,
-            headers=headers,
-            timeout_sec=timeout_secs,
+            headers=dict(headers),
+            timeout_secs=timeout_secs,
             max_bytes=MAX_VISION_RESPONSE_BYTES,
-            reject_if_exceeds_max_bytes=True,
+            body_limit_policy="reject",
         )
-    except RuntimeClientError as exc:
+        raw_body = response.decode_text(encoding="utf-8", errors="strict")
+    except (RuntimeClientError, UnicodeDecodeError) as exc:
         raise LangGraphContractError(
             f"FAIL_CLOSED: falha de transporte HTTP ao consultar VLM ({url}): {exc}"
         ) from exc
     try:
-        parsed = json.loads(response.body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parsed = json.loads(raw_body)
+    except json.JSONDecodeError as exc:
         raise LangGraphContractError(
             f"FAIL_CLOSED: resposta HTTP do VLM não é JSON válido: {exc}"
         ) from exc
