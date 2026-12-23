@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 # Resolve o núcleo puro `agi_core.receipt_kernel` sem importar `agi_core.copilot`.
 _AGI_CORE_SRC = Path(__file__).resolve().parents[4] / "packages" / "agi-core" / "src"
@@ -70,6 +70,89 @@ REGULATORY_DECISION_APPROVED = "APPROVED"
 REGULATORY_DECISION_SAFETY_VETO = "SAFETY_VETO"
 REGULATORY_DECISION_STALE_RULE_VERSION = "REJECTED_STALE_RULE_VERSION"
 REGULATORY_DECISION_INDETERMINATE = "REJECTED_INDETERMINATE"
+
+AACA_ALGORITHM_CARD_SCHEMA_VERSION = "arkhe.aaca.algorithm-card.v1"
+REASON_UNTESTED_MECHANISM = "REJECTED_UNTESTED_MECHANISM"
+REASON_UNLABELED_CLAIM = "REJECTED_UNLABELED_CLAIM"
+REASON_GATE_INFERENCE = "REJECTED_GATE_INFERENCE"
+REASON_COVERAGE_EROSION = "REJECTED_COVERAGE_EROSION"
+
+EPISTEMIC_STATE_UNVERIFIED = "UNVERIFIED"
+EPISTEMIC_STATE_EMPIRICALLY_VALIDATED = "EMPIRICALLY_VALIDATED"
+EPISTEMIC_STATE_FORMALLY_VERIFIED = "FORMALLY_VERIFIED"
+
+VALID_EPISTEMIC_STATES: frozenset[str] = frozenset(
+    {
+        EPISTEMIC_STATE_UNVERIFIED,
+        EPISTEMIC_STATE_EMPIRICALLY_VALIDATED,
+        EPISTEMIC_STATE_FORMALLY_VERIFIED,
+    }
+)
+
+VALID_IMPOSSIBILITY_BOUND_KINDS: frozenset[str] = frozenset(
+    {
+        "VC",
+        "PAC",
+        "IDENTIFIABILITY",
+        "NFL",
+    }
+)
+
+CANONICAL_ALGORITHM_FAMILIES: Mapping[str, str] = MappingProxyType(
+    {
+        "A1": "F1",
+        "A2": "F1",
+        "A3": "F1",
+        "A4": "F2",
+        "A5": "F2",
+        "A6": "F1",
+        "A7": "F1",
+        "A8": "F3",
+        "A9": "F3",
+        "A10": "F4",
+        "A11": "F3",
+        "A12": "F3",
+        "A13": "F5",
+        "A14": "F5",
+        "A15": "F5",
+        "A16": "F5",
+        "A17": "F2",
+        "A18": "F2",
+        "A19": "F6",
+        "A20": "F6",
+        "A21": "F6",
+        "A22": "F6",
+        "A23": "F7",
+    }
+)
+
+CANONICAL_ALGORITHM_GATES: Mapping[str, str] = MappingProxyType(
+    {
+        "A1": "A-G1",
+        "A2": "A-G1",
+        "A3": "A-G2",
+        "A4": "A-G3",
+        "A5": "A-G3",
+        "A6": "A-G1",
+        "A7": "A-G1",
+        "A8": "A-G5",
+        "A9": "A-G5",
+        "A10": "A-G6",
+        "A11": "A-G5",
+        "A12": "A-G5",
+        "A13": "A-G7",
+        "A14": "A-G7",
+        "A15": "A-G7",
+        "A16": "A-G7",
+        "A17": "A-G4",
+        "A18": "A-G4",
+        "A19": "A-G8",
+        "A20": "A-G8",
+        "A21": "A-G8",
+        "A22": "A-G8",
+        "A23": "A-G8",
+    }
+)
 
 
 class RegulatoryRuleShiftRejectedError(ValueError):
@@ -355,6 +438,107 @@ class AibomVerificationError(PretrainingPromotionRejectedError):
         reasons: tuple[str, ...] = (),
     ) -> None:
         super().__init__(message, reason=reason, reasons=reasons)
+
+
+class AlgorithmCardRejectedError(PretrainingPromotionRejectedError):
+    """Rejeição fail-closed na validação do contrato `AlgorithmCard v1` (Seams S1/S4)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "invalid_algorithm_card",
+        reasons: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message, reason=reason, reasons=reasons)
+
+
+class ConformalShiftRejectedError(PretrainingPromotionRejectedError):
+    """Rejeição fail-closed por violação de calibração ECE ou erosão conformal sob shift (Seam S3)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = REASON_COVERAGE_EROSION,
+        reasons: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message, reason=reason, reasons=reasons)
+
+
+@dataclass(frozen=True)
+class AacaAlgorithmCardRef:
+    """Contrato imutável `AlgorithmCard v1` (`arkhe.aaca.algorithm-card.v1`) para admissão AACA (Seam S4)."""
+
+    algorithm_id: str
+    family: str
+    invariant_derivation: str
+    adversarial_mechanism_removed: str
+    impossibility_bound: str
+    problem_class: str
+    inductive_bias: str
+    gate_id: str
+    derived_epistemic_state: str = ""
+    card_digest: str = ""
+    schema_version: str = AACA_ALGORITHM_CARD_SCHEMA_VERSION
+    formal_proof: str | None = None
+    evidence_digests: tuple[str, ...] = ()
+    claimed_epistemic_state: str | None = None
+
+    def derive_epistemic_state(self) -> str:
+        """Deriva `epistemic_state` exclusivamente dos artefatos verificáveis presentes (Seam S4 / AACA-I9)."""
+        if self.formal_proof is not None and _normalize_sha256_hex(self.formal_proof) is not None:
+            return EPISTEMIC_STATE_FORMALLY_VERIFIED
+        if self.evidence_digests and all(
+            _normalize_sha256_hex(d) is not None for d in self.evidence_digests
+        ):
+            return EPISTEMIC_STATE_EMPIRICALLY_VALIDATED
+        return EPISTEMIC_STATE_UNVERIFIED
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa os campos canônicos (excluindo `card_digest` e `claimed_epistemic_state`) para hashing."""
+        normalized_formal = (
+            _normalize_sha256_hex(self.formal_proof) if self.formal_proof is not None else None
+        )
+        normalized_evidence = sorted(
+            d
+            for d in (_normalize_sha256_hex(item) for item in self.evidence_digests)
+            if d is not None
+        )
+        payload: dict[str, Any] = {
+            "adversarial_mechanism_removed": self.adversarial_mechanism_removed.strip(),
+            "algorithm_id": self.algorithm_id.strip(),
+            "derived_epistemic_state": self.derive_epistemic_state(),
+            "evidence_digests": normalized_evidence,
+            "family": self.family.strip(),
+            "gate_id": self.gate_id.strip(),
+            "impossibility_bound": self.impossibility_bound.strip(),
+            "inductive_bias": self.inductive_bias.strip(),
+            "invariant_derivation": self.invariant_derivation.strip(),
+            "problem_class": self.problem_class.strip(),
+            "schema_version": self.schema_version,
+        }
+        if normalized_formal is not None:
+            payload["formal_proof"] = normalized_formal
+        return payload
+
+    def compute_card_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico do `AlgorithmCard v1`."""
+        return _sha256_canonical(self.to_canonical_dict())
+
+
+@runtime_checkable
+class AacaAlgorithmCardValidator(Protocol):
+    """Protocolo estrutural de validação fail-closed para `AacaAlgorithmCardRef` (Seams S1/S4)."""
+
+    def verify_algorithm_card(
+        self,
+        card: AacaAlgorithmCardRef | Mapping[str, Any] | None,
+        *,
+        require_verified_evidence: bool = True,
+    ) -> AacaAlgorithmCardRef:
+        """Valida em modo fail-closed o `AlgorithmCard v1` e deriva seu estado epistêmico."""
+        ...
 
 
 def _sha256_canonical(payload: Mapping[str, Any]) -> str:

@@ -21,6 +21,141 @@ MIN_AHT_REDUCTION_PCT = 30.0
 MAX_BRIER_SCORE = 0.15
 MAX_ECE = 0.10
 
+AACA_CONFORMAL_SHIFT_SCHEMA_VERSION = "arkhe.aaca.calibration-conformal.v1"
+DEFAULT_CONFORMAL_ALPHA = 0.10
+DEFAULT_CONFORMAL_COVERAGE_MARGIN = 0.02
+DEFAULT_MIN_CONFORMAL_SAMPLES = 5
+DEFAULT_MAX_CONFORMAL_WEIGHT_RATIO = 100.0
+
+VALID_SHIFT_KINDS: frozenset[str] = frozenset(
+    {
+        "none",
+        "covariate_shift",
+        "label_shift",
+        "ood_shift",
+    }
+)
+
+CONFORMAL_STATUS_PASS = "PASS"
+CONFORMAL_STATUS_REJECTED_COVERAGE_EROSION = "REJECTED_COVERAGE_EROSION"
+CONFORMAL_STATUS_REJECTED_UNCALIBRATED_ECE = "REJECTED_UNCALIBRATED_ECE"
+CONFORMAL_STATUS_REJECTED_INVALID_INPUT = "REJECTED_INVALID_INPUT"
+
+VALID_CONFORMAL_STATUSES: frozenset[str] = frozenset(
+    {
+        CONFORMAL_STATUS_PASS,
+        CONFORMAL_STATUS_REJECTED_COVERAGE_EROSION,
+        CONFORMAL_STATUS_REJECTED_UNCALIBRATED_ECE,
+        CONFORMAL_STATUS_REJECTED_INVALID_INPUT,
+    }
+)
+
+
+class ConformalShiftCalibrationError(ValueError):
+    """Erro fail-closed na avaliação ou validação de calibração conformal sob shift (Seam S3)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = CONFORMAL_STATUS_REJECTED_INVALID_INPUT,
+        reasons: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.reasons = reasons or (reason,)
+
+
+@dataclass(frozen=True)
+class ConformalShiftCalibrationReport:
+    """Contrato imutável de relatório determinístico de ECE e cobertura conformal sob shift (Seam S3)."""
+
+    shift_kind: str
+    alpha: float
+    empirical_coverage: float
+    ece: float
+    status: str
+    report_digest: str
+    coverage_margin: float = DEFAULT_CONFORMAL_COVERAGE_MARGIN
+    max_ece: float = MAX_ECE
+    quantile_threshold: float = 0.0
+    calibration_count: int = 0
+    eval_count: int = 0
+    schema_version: str = AACA_CONFORMAL_SHIFT_SCHEMA_VERSION
+    reasons: tuple[str, ...] = ()
+
+    @property
+    def min_required_coverage(self) -> float:
+        """Retorna o piso mínimo de cobertura conformal exigido sob shift (`1 - alpha - margin`)."""
+        return round(max(0.0, 1.0 - float(self.alpha) - float(self.coverage_margin)), 6)
+
+    @property
+    def passed(self) -> bool:
+        """Indica se o relatório passou em modo fail-closed sem erosão de cobertura nem ECE excessivo."""
+        return (
+            self.status == CONFORMAL_STATUS_PASS
+            and self.empirical_coverage + 1e-12 >= self.min_required_coverage
+            and self.ece <= self.max_ece + 1e-12
+        )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa o payload canônico determinístico (excluindo `report_digest`) para hashing."""
+        return {
+            "alpha": round(float(self.alpha), 6),
+            "calibration_count": int(self.calibration_count),
+            "coverage_margin": round(float(self.coverage_margin), 6),
+            "ece": round(float(self.ece), 6),
+            "empirical_coverage": round(float(self.empirical_coverage), 6),
+            "eval_count": int(self.eval_count),
+            "max_ece": round(float(self.max_ece), 6),
+            "min_required_coverage": self.min_required_coverage,
+            "quantile_threshold": round(float(self.quantile_threshold), 6),
+            "reasons": list(self.reasons),
+            "schema_version": self.schema_version,
+            "shift_kind": self.shift_kind.strip().lower(),
+            "status": self.status,
+        }
+
+    def compute_report_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico do relatório conformal sob shift."""
+        encoded = json.dumps(
+            self.to_canonical_dict(),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+
+@runtime_checkable
+class ConformalShiftCalibrationEvaluator(Protocol):
+    """Protocolo estrutural para avaliação e validação fail-closed de ECE + conformal sob shift."""
+
+    def evaluate_conformal_shift(
+        self,
+        predicted_confidences: Sequence[float],
+        actual_outcomes: Sequence[bool | int | float],
+        calibration_scores: Sequence[float],
+        eval_scores: Sequence[float],
+        *,
+        shift_kind: str = "covariate_shift",
+        alpha: float = DEFAULT_CONFORMAL_ALPHA,
+        coverage_margin: float = DEFAULT_CONFORMAL_COVERAGE_MARGIN,
+        max_ece: float = MAX_ECE,
+        n_bins: int = 5,
+        calibration_weights: Sequence[float] | None = None,
+        eval_weights: Sequence[float] | None = None,
+    ) -> ConformalShiftCalibrationReport:
+        """Calcula ECE determinístico e cobertura conformal sob shift em modo fail-closed."""
+        ...
+
+    def verify_conformal_shift_report(
+        self,
+        report: ConformalShiftCalibrationReport | Mapping[str, Any] | None,
+    ) -> ConformalShiftCalibrationReport:
+        """Valida em modo fail-closed um `ConformalShiftCalibrationReport` pré-emitido."""
+        ...
+
 
 @dataclass(frozen=True)
 class CalibrationMetrics:
