@@ -68,8 +68,8 @@ bootstrap: doctor
 	cargo fetch --locked
 
 lint:
-	ruff check .
-	ruff format --check .
+	uv run --frozen --no-sync ruff check .
+	uv run --frozen --no-sync ruff format --check .
 	cargo fmt --all --check
 
 check-abi:
