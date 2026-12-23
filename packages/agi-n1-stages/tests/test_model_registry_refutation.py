@@ -23,6 +23,7 @@ from agi_n1_stages.model_registry import (  # noqa: E402
     REASON_INVALID_NEURAL_ALGORITHM_ID,
     REASON_MISSING_ALGORITHM_CARD_V1,
     REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
+    AacaAlgorithmCardRef,
     AiArtifactPin,
     AibomDocument,
     AibomVerificationError,
@@ -33,6 +34,10 @@ from agi_n1_stages.model_registry import (  # noqa: E402
     RefutationClearanceRejectedError,
     verify_aibom_document,
     verify_refutation_clearance,
+)
+from agi_n1_stages.telemetry import (  # noqa: E402
+    ConformalShiftCalibrationReport,
+    evaluate_conformal_shift_calibration,
 )
 
 
@@ -91,6 +96,32 @@ def _valid_aibom(
         ),
         v0_formal_anchor_digest="e" * 64,
         signature_ref="sig://h5-v2/aibom-doc",
+    )
+
+
+def _valid_algorithm_card() -> AacaAlgorithmCardRef:
+    return AacaAlgorithmCardRef(
+        algorithm_id="A3",
+        family="F1",
+        invariant_derivation="Equações de escore X^T(y-p)=0 com regularização L2.",
+        adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
+        impossibility_bound="VC: d+1 sob amostra finita",
+        problem_class="classificacao_calibrada_n1",
+        inductive_bias="fronteira_linear_calibrada",
+        gate_id="A-G2",
+        evidence_digests=("d" * 64,),
+    )
+
+
+def _valid_conformal_report() -> ConformalShiftCalibrationReport:
+    return evaluate_conformal_shift_calibration(
+        predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
+        actual_outcomes=(True, True, True, False, False),
+        calibration_scores=(0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.22, 0.25, 0.30),
+        eval_scores=(0.06, 0.09, 0.11, 0.14, 0.17, 0.19, 0.21, 0.24, 0.27, 0.29),
+        shift_kind="covariate_shift",
+        alpha=0.10,
+        coverage_margin=0.02,
     )
 
 
@@ -247,6 +278,8 @@ def test_blocks_promote_without_cleared_refutation_criteria() -> None:
         promotion_bundle=bundle,
         refutation_clearance=valid_mapping,
         aibom_document=_valid_aibom("arkhe-agi-n1", weights_sha256),
+        algorithm_card=_valid_algorithm_card(),
+        conformal_shift_report=_valid_conformal_report(),
     )
     assert promoted.promoted is True
     assert promoted.pinned is True
@@ -427,6 +460,8 @@ def test_promote_blocks_missing_or_invalid_aibom_document() -> None:
         promotion_bundle=bundle,
         refutation_clearance=clearance,
         aibom_document=aibom_mapping,
+        algorithm_card=_valid_algorithm_card(),
+        conformal_shift_report=_valid_conformal_report(),
     )
     assert promoted.promoted is True
     assert promoted.aibom_digest == expected_digest
@@ -614,17 +649,22 @@ def test_promote_rejects_missing_aaca_algorithm_card_or_hypothesis_state() -> No
         assert reg.active_version_of("arkhe-agi-n1") is None
 
     # 6. Controle positivo: AlgorithmCard v1 neural (A21) + epistemic_state derivado -> promove e registra auditoria
+    card = _valid_algorithm_card()
+    conformal_report = _valid_conformal_report()
     promoted = reg.promote(
         "arkhe-agi-n1",
         "4.3.0",
         promotion_bundle=valid_bundle,
         refutation_clearance=clearance,
         aibom_document=aibom,
+        algorithm_card=card,
+        conformal_shift_report=conformal_report,
     )
     assert promoted.promoted is True
     assert promoted.algorithm_id == "A21"
-    assert promoted.algorithm_card_digest == "a" * 64
-    assert promoted.derived_epistemic_state == "EMPIRICALLY_TESTED"
+    assert promoted.algorithm_card_digest == card.compute_card_digest()
+    assert promoted.derived_epistemic_state == card.derive_epistemic_state()
     assert promoted.epistemic_derivation_digest == "b" * 64
+    assert promoted.conformal_shift_report_digest == conformal_report.report_digest
     assert reg.active_version_of("arkhe-agi-n1") == "4.3.0"
     assert "agi_core.copilot" not in sys.modules

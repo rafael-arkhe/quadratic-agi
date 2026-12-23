@@ -11,6 +11,7 @@ from typing import Any
 from agi_n1_stages.episodic import HumanDecision, InMemoryN1EpisodicReader, N1Episode
 from agi_n1_stages.model_registry import (
     APPROVED_F6_ASSURANCE_VERDICT,
+    AacaAlgorithmCardRef,
     AiArtifactPin,
     AibomDocument,
     ModelVersionRegistryClient,
@@ -24,6 +25,7 @@ from agi_n1_stages.telemetry import (
     TicketTelemetryRecord,
     compute_calibration_evidence_sha256,
     compute_stage2_telemetry,
+    evaluate_conformal_shift_calibration,
 )
 
 from .core import AdaptiveMode, CopilotProposal, N1AdaptiveOrchestrator, N1TicketRequest
@@ -173,6 +175,26 @@ def _build_stage2_environment(
             ),
             v0_formal_anchor_digest="77" * 32,
             signature_ref="sig://h5-v2/aibom-arkhe-agi-n1-2.0.0",
+        ),
+        algorithm_card=AacaAlgorithmCardRef(
+            algorithm_id="A3",
+            family="F1",
+            invariant_derivation="Equações de escore X^T(y-p)=0 e convexidade estrita sob regularização L2.",
+            adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
+            impossibility_bound="VC: d+1 com cobertura amostral verificada para classificação N1",
+            problem_class="classificacao_calibrada_atendimento_n1",
+            inductive_bias="fronteira_linear_calibrada_com_regularizacao_l2",
+            gate_id="A-G2",
+            evidence_digests=("88" * 32,),
+        ),
+        conformal_shift_report=evaluate_conformal_shift_calibration(
+            predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
+            actual_outcomes=(True, True, True, False, False),
+            calibration_scores=(0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.22, 0.25, 0.30),
+            eval_scores=(0.06, 0.09, 0.11, 0.14, 0.17, 0.19, 0.21, 0.24, 0.27, 0.29),
+            shift_kind="covariate_shift",
+            alpha=0.10,
+            coverage_margin=0.02,
         ),
     )
 

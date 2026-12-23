@@ -5,15 +5,17 @@ pub mod session;
 use activity::{Activity, Artifact, TestResult};
 use arkhe_jules_core::{
     canonical_framed_session_parameters_digest, canonical_session_parameters_digest,
-    is_framed_prompt, prompt_envelope_hash,
+    is_framed_prompt, prompt_envelope_hash, sanitize_w3c_traceparent,
 };
 use arkhe_jules_kernel::DispatchPermit;
 use error::JulesError;
 use reqwest::Client;
 use session::{CreateSessionRequest, Session, SessionOutput};
+use std::collections::HashMap;
 use std::time::Duration;
 
 const BASE_URL: &str = "https://jules.googleapis.com/v1alpha";
+const MAX_W3C_TRACESTATE_BYTES: usize = 512;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -74,6 +76,48 @@ impl JulesClient {
         self.request_timeout
     }
 
+    fn sanitize_w3c_tracestate(raw: Option<&str>) -> Option<String> {
+        let raw = raw?;
+        if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return None;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_W3C_TRACESTATE_BYTES {
+            return None;
+        }
+        if trimmed.bytes().any(|b| !(0x20..=0x7E).contains(&b)) {
+            return None;
+        }
+        Some(trimmed.to_string())
+    }
+
+    /// Aplica cabeçalhos W3C `traceparent` e `tracestate` sanitizados a uma requisição HTTP de saída.
+    ///
+    /// Descarta valores ausentes, com caracteres de controle/CRLF, fora de ASCII imprimível ou
+    /// `tracestate` acima de 512 bytes. `tracestate` nunca é propagado sem um `traceparent` válido.
+    pub fn apply_w3c_trace_headers(
+        req: reqwest::RequestBuilder,
+        trace_context: &HashMap<String, String>,
+    ) -> reqwest::RequestBuilder {
+        let Some(raw_tp) = trace_context.get("traceparent").map(String::as_str) else {
+            return req;
+        };
+        if raw_tp.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return req;
+        }
+        let Some(traceparent) = sanitize_w3c_traceparent(Some(raw_tp)) else {
+            return req;
+        };
+        let req = req.header("traceparent", traceparent);
+        if let Some(tracestate) =
+            Self::sanitize_w3c_tracestate(trace_context.get("tracestate").map(String::as_str))
+        {
+            req.header("tracestate", tracestate)
+        } else {
+            req
+        }
+    }
+
     /// Creates a remote Jules session in patch-only mode (`automation_mode: None`).
     ///
     /// Requires a sealed [`DispatchPermit`] whose `parameters_digest()` matches the
@@ -92,6 +136,19 @@ impl JulesClient {
         repo: &str,
         branch: &str,
     ) -> Result<Session, JulesError> {
+        self.create_session_with_trace_context(permit, prompt, repo, branch, &HashMap::new())
+            .await
+    }
+
+    /// Cria uma sessão remota Jules em modo somente patch propagando cabeçalhos W3C sanitizados.
+    pub async fn create_session_with_trace_context(
+        &self,
+        permit: &DispatchPermit,
+        prompt: &str,
+        repo: &str,
+        branch: &str,
+        trace_context: &HashMap<String, String>,
+    ) -> Result<Session, JulesError> {
         let actual_digest = if is_framed_prompt(prompt) {
             let envelope_hash = prompt_envelope_hash(prompt);
             canonical_framed_session_parameters_digest(repo, branch, prompt, &envelope_hash)
@@ -106,10 +163,13 @@ impl JulesClient {
         }
 
         let req = CreateSessionRequest::new(prompt, repo, branch);
-        let resp = self
-            .http
-            .post(format!("{}/sessions", self.base_url))
-            .header("x-goog-api-key", &self.api_key)
+        let builder = Self::apply_w3c_trace_headers(
+            self.http
+                .post(format!("{}/sessions", self.base_url))
+                .header("x-goog-api-key", &self.api_key),
+            trace_context,
+        );
+        let resp = builder
             .json(&req)
             .send()
             .await?
@@ -120,10 +180,23 @@ impl JulesClient {
     }
 
     pub async fn get_session(&self, session_name: &str) -> Result<Session, JulesError> {
-        let session = self
-            .http
-            .get(format!("{}/{}", self.base_url, session_name))
-            .header("x-goog-api-key", &self.api_key)
+        self.get_session_with_trace_context(session_name, &HashMap::new())
+            .await
+    }
+
+    /// Consulta o estado de uma sessão remota propagando cabeçalhos W3C sanitizados.
+    pub async fn get_session_with_trace_context(
+        &self,
+        session_name: &str,
+        trace_context: &HashMap<String, String>,
+    ) -> Result<Session, JulesError> {
+        let builder = Self::apply_w3c_trace_headers(
+            self.http
+                .get(format!("{}/{}", self.base_url, session_name))
+                .header("x-goog-api-key", &self.api_key),
+            trace_context,
+        );
+        let session = builder
             .send()
             .await?
             .error_for_status()?
@@ -137,8 +210,21 @@ impl JulesClient {
         session_name: &str,
         max_polls: u32,
     ) -> Result<Session, JulesError> {
+        self.wait_for_completion_with_trace_context(session_name, max_polls, &HashMap::new())
+            .await
+    }
+
+    /// Aguarda a conclusão de uma sessão remota propagando cabeçalhos W3C sanitizados em cada consulta.
+    pub async fn wait_for_completion_with_trace_context(
+        &self,
+        session_name: &str,
+        max_polls: u32,
+        trace_context: &HashMap<String, String>,
+    ) -> Result<Session, JulesError> {
         for _ in 0..max_polls {
-            let s = self.get_session(session_name).await?;
+            let s = self
+                .get_session_with_trace_context(session_name, trace_context)
+                .await?;
             match s.state.as_str() {
                 "COMPLETED" => return Ok(s),
                 "FAILED" => return Err(JulesError::SessionFailed(s.state)),
@@ -183,24 +269,45 @@ impl JulesClient {
         session: &Session,
         session_name: &str,
     ) -> Result<(String, &'static str), JulesError> {
+        self.extract_diff_with_trace_context(session, session_name, &HashMap::new())
+            .await
+    }
+
+    /// Extrai o diff da sessão ou das atividades remotas propagando cabeçalhos W3C sanitizados.
+    pub async fn extract_diff_with_trace_context(
+        &self,
+        session: &Session,
+        session_name: &str,
+        trace_context: &HashMap<String, String>,
+    ) -> Result<(String, &'static str), JulesError> {
         if let Ok(found) = Self::extract_diff_from_session_and_activities(session, &[]) {
             return Ok(found);
         }
 
-        let activities = self.get_activities(session_name).await?;
+        let activities = self
+            .get_activities_with_trace_context(session_name, trace_context)
+            .await?;
         Self::extract_diff_from_session_and_activities(session, &activities)
     }
 
     pub async fn get_activities(&self, session_name: &str) -> Result<Vec<Activity>, JulesError> {
-        let body: serde_json::Value = self
-            .http
-            .get(format!("{}/{}/activities", self.base_url, session_name))
-            .header("x-goog-api-key", &self.api_key)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        self.get_activities_with_trace_context(session_name, &HashMap::new())
+            .await
+    }
+
+    /// Lista as atividades de uma sessão remota propagando cabeçalhos W3C sanitizados.
+    pub async fn get_activities_with_trace_context(
+        &self,
+        session_name: &str,
+        trace_context: &HashMap<String, String>,
+    ) -> Result<Vec<Activity>, JulesError> {
+        let builder = Self::apply_w3c_trace_headers(
+            self.http
+                .get(format!("{}/{}/activities", self.base_url, session_name))
+                .header("x-goog-api-key", &self.api_key),
+            trace_context,
+        );
+        let body: serde_json::Value = builder.send().await?.error_for_status()?.json().await?;
         let arr = body.get("activities").cloned().unwrap_or(body);
         let activities: Vec<Activity> = serde_json::from_value(arr)?;
         Ok(activities)
@@ -464,6 +571,19 @@ mod tests {
         assert!(!err.is_ambiguous_dispatch_failure());
     }
 
+    fn parse_http_headers(raw_request: &str) -> HashMap<String, String> {
+        let mut headers = HashMap::new();
+        for line in raw_request.split("\r\n").skip(1) {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        headers
+    }
+
     #[tokio::test]
     async fn create_session_omits_auto_create_pr_flag() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -487,8 +607,13 @@ mod tests {
 
         let permit = issue_permit_for("owner/repo", "main", "fix bug");
         let client = JulesClient::with_base_url("test-key".into(), format!("http://{addr}"));
+        let valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let mut trace_ctx = HashMap::new();
+        trace_ctx.insert("traceparent".to_string(), valid_tp.to_string());
+        trace_ctx.insert("tracestate".to_string(), "arkhe=client".to_string());
+
         let session = client
-            .create_session(&permit, "fix bug", "owner/repo", "main")
+            .create_session_with_trace_context(&permit, "fix bug", "owner/repo", "main", &trace_ctx)
             .await
             .unwrap();
         assert_eq!(session.name, "sessions/42");
@@ -506,6 +631,155 @@ mod tests {
             !captured.contains("automationMode"),
             "request must omit automationMode when None: {captured}"
         );
+        let headers = parse_http_headers(&captured);
+        assert_eq!(
+            headers.get("traceparent").map(String::as_str),
+            Some(valid_tp),
+            "create_session deve propagar traceparent W3C válido: {captured}"
+        );
+        assert_eq!(
+            headers.get("tracestate").map(String::as_str),
+            Some("arkhe=client"),
+            "create_session deve propagar tracestate W3C válido: {captured}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_session_and_get_activities_propagate_valid_w3c_headers_and_drop_malformed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for _ in 0..6 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let req_line = req_text.lines().next().unwrap_or_default().to_string();
+                let headers = parse_http_headers(&req_text);
+                let body = if req_line.contains("/activities") {
+                    r#"{"activities":[{"name":"sessions/7/activities/1","artifacts":[]}]}"#
+                } else {
+                    r#"{"name":"sessions/7","state":"COMPLETED"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+                captured.push((req_line, headers));
+            }
+            captured
+        });
+
+        let client = JulesClient::with_base_url("test-key".into(), format!("http://{addr}"));
+        let valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+        let mut valid_ctx = HashMap::new();
+        valid_ctx.insert("traceparent".to_string(), valid_tp.to_string());
+        valid_ctx.insert("tracestate".to_string(), "arkhe=poll".to_string());
+
+        let s1 = client
+            .get_session_with_trace_context("sessions/7", &valid_ctx)
+            .await
+            .unwrap();
+        assert_eq!(s1.state, "COMPLETED");
+
+        let a1 = client
+            .get_activities_with_trace_context("sessions/7", &valid_ctx)
+            .await
+            .unwrap();
+        assert_eq!(a1.len(), 1);
+
+        // traceparent com injeção CRLF deve ser descartado junto com tracestate.
+        let mut crlf_tp_ctx = HashMap::new();
+        crlf_tp_ctx.insert(
+            "traceparent".to_string(),
+            format!("{valid_tp}\r\nX-Injected: 1"),
+        );
+        crlf_tp_ctx.insert("tracestate".to_string(), "arkhe=should-drop".to_string());
+        let _ = client
+            .get_session_with_trace_context("sessions/7", &crlf_tp_ctx)
+            .await
+            .unwrap();
+
+        // traceparent malformado (trace_id zerado) deve ser descartado junto com tracestate.
+        let mut zero_tp_ctx = HashMap::new();
+        zero_tp_ctx.insert(
+            "traceparent".to_string(),
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01".to_string(),
+        );
+        zero_tp_ctx.insert("tracestate".to_string(), "arkhe=should-drop".to_string());
+        let _ = client
+            .get_activities_with_trace_context("sessions/7", &zero_tp_ctx)
+            .await
+            .unwrap();
+
+        // tracestate com CRLF deve ser descartado preservando traceparent válido.
+        let mut crlf_ts_ctx = HashMap::new();
+        crlf_ts_ctx.insert("traceparent".to_string(), valid_tp.to_string());
+        crlf_ts_ctx.insert(
+            "tracestate".to_string(),
+            "arkhe=ok\r\nX-Evil: 1".to_string(),
+        );
+        let _ = client
+            .get_session_with_trace_context("sessions/7", &crlf_ts_ctx)
+            .await
+            .unwrap();
+
+        // tracestate > 512 bytes deve ser descartado preservando traceparent válido.
+        let mut oversize_ts_ctx = HashMap::new();
+        oversize_ts_ctx.insert("traceparent".to_string(), valid_tp.to_string());
+        oversize_ts_ctx.insert("tracestate".to_string(), "a".repeat(513));
+        let _ = client
+            .get_activities_with_trace_context("sessions/7", &oversize_ts_ctx)
+            .await
+            .unwrap();
+
+        let captured = server.await.unwrap();
+        assert_eq!(captured.len(), 6);
+
+        assert!(captured[0].0.starts_with("GET /sessions/7 "));
+        assert_eq!(
+            captured[0].1.get("traceparent").map(String::as_str),
+            Some(valid_tp)
+        );
+        assert_eq!(
+            captured[0].1.get("tracestate").map(String::as_str),
+            Some("arkhe=poll")
+        );
+
+        assert!(captured[1].0.starts_with("GET /sessions/7/activities "));
+        assert_eq!(
+            captured[1].1.get("traceparent").map(String::as_str),
+            Some(valid_tp)
+        );
+        assert_eq!(
+            captured[1].1.get("tracestate").map(String::as_str),
+            Some("arkhe=poll")
+        );
+
+        assert!(!captured[2].1.contains_key("traceparent"));
+        assert!(!captured[2].1.contains_key("tracestate"));
+        assert!(!captured[2].1.contains_key("x-injected"));
+
+        assert!(!captured[3].1.contains_key("traceparent"));
+        assert!(!captured[3].1.contains_key("tracestate"));
+
+        assert_eq!(
+            captured[4].1.get("traceparent").map(String::as_str),
+            Some(valid_tp)
+        );
+        assert!(!captured[4].1.contains_key("tracestate"));
+        assert!(!captured[4].1.contains_key("x-evil"));
+
+        assert_eq!(
+            captured[5].1.get("traceparent").map(String::as_str),
+            Some(valid_tp)
+        );
+        assert!(!captured[5].1.contains_key("tracestate"));
     }
 
     #[tokio::test]

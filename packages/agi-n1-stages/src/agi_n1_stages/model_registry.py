@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 # Resolve o núcleo puro `agi_core.receipt_kernel` sem importar `agi_core.copilot`.
 _AGI_CORE_SRC = Path(__file__).resolve().parents[4] / "packages" / "agi-core" / "src"
@@ -26,6 +26,12 @@ from agi_core.receipt_kernel import (  # noqa: E402
     abi_encode_string,
     encode_uint256,
     keccak256,
+)
+
+from agi_n1_stages.telemetry import (  # noqa: E402
+    ConformalShiftCalibrationError,
+    ConformalShiftCalibrationReport,
+    verify_conformal_shift_calibration_report,
 )
 
 FORBIDDEN_ALIASES: frozenset[str] = frozenset(
@@ -61,6 +67,7 @@ ALLOWED_IMPOSSIBILITY_BOUND_KINDS: frozenset[str] = frozenset(
 ALLOWED_PROMOTION_DERIVED_EPISTEMIC_STATES: frozenset[str] = frozenset(
     {
         "EMPIRICALLY_TESTED",
+        "EMPIRICALLY_VALIDATED",
         "CALIBRATED_UNDER_SHIFT",
         "FORMALLY_VERIFIED",
         "PRODUCTION_CONTAINED",
@@ -87,6 +94,89 @@ REGULATORY_DECISION_APPROVED = "APPROVED"
 REGULATORY_DECISION_SAFETY_VETO = "SAFETY_VETO"
 REGULATORY_DECISION_STALE_RULE_VERSION = "REJECTED_STALE_RULE_VERSION"
 REGULATORY_DECISION_INDETERMINATE = "REJECTED_INDETERMINATE"
+
+AACA_ALGORITHM_CARD_SCHEMA_VERSION = "arkhe.aaca.algorithm-card.v1"
+REASON_UNTESTED_MECHANISM = "REJECTED_UNTESTED_MECHANISM"
+REASON_UNLABELED_CLAIM = "REJECTED_UNLABELED_CLAIM"
+REASON_GATE_INFERENCE = "REJECTED_GATE_INFERENCE"
+REASON_COVERAGE_EROSION = "REJECTED_COVERAGE_EROSION"
+
+EPISTEMIC_STATE_UNVERIFIED = "UNVERIFIED"
+EPISTEMIC_STATE_EMPIRICALLY_VALIDATED = "EMPIRICALLY_VALIDATED"
+EPISTEMIC_STATE_FORMALLY_VERIFIED = "FORMALLY_VERIFIED"
+
+VALID_EPISTEMIC_STATES: frozenset[str] = frozenset(
+    {
+        EPISTEMIC_STATE_UNVERIFIED,
+        EPISTEMIC_STATE_EMPIRICALLY_VALIDATED,
+        EPISTEMIC_STATE_FORMALLY_VERIFIED,
+    }
+)
+
+VALID_IMPOSSIBILITY_BOUND_KINDS: frozenset[str] = frozenset(
+    {
+        "VC",
+        "PAC",
+        "IDENTIFIABILITY",
+        "NFL",
+    }
+)
+
+CANONICAL_ALGORITHM_FAMILIES: Mapping[str, str] = MappingProxyType(
+    {
+        "A1": "F1",
+        "A2": "F1",
+        "A3": "F1",
+        "A4": "F2",
+        "A5": "F2",
+        "A6": "F1",
+        "A7": "F1",
+        "A8": "F3",
+        "A9": "F3",
+        "A10": "F4",
+        "A11": "F3",
+        "A12": "F3",
+        "A13": "F5",
+        "A14": "F5",
+        "A15": "F5",
+        "A16": "F5",
+        "A17": "F2",
+        "A18": "F2",
+        "A19": "F6",
+        "A20": "F6",
+        "A21": "F6",
+        "A22": "F6",
+        "A23": "F7",
+    }
+)
+
+CANONICAL_ALGORITHM_GATES: Mapping[str, str] = MappingProxyType(
+    {
+        "A1": "A-G1",
+        "A2": "A-G1",
+        "A3": "A-G2",
+        "A4": "A-G3",
+        "A5": "A-G3",
+        "A6": "A-G1",
+        "A7": "A-G1",
+        "A8": "A-G5",
+        "A9": "A-G5",
+        "A10": "A-G6",
+        "A11": "A-G5",
+        "A12": "A-G5",
+        "A13": "A-G7",
+        "A14": "A-G7",
+        "A15": "A-G7",
+        "A16": "A-G7",
+        "A17": "A-G4",
+        "A18": "A-G4",
+        "A19": "A-G8",
+        "A20": "A-G8",
+        "A21": "A-G8",
+        "A22": "A-G8",
+        "A23": "A-G8",
+    }
+)
 
 
 class RegulatoryRuleShiftRejectedError(ValueError):
@@ -372,6 +462,344 @@ class AibomVerificationError(PretrainingPromotionRejectedError):
         reasons: tuple[str, ...] = (),
     ) -> None:
         super().__init__(message, reason=reason, reasons=reasons)
+
+
+class AlgorithmCardRejectedError(PretrainingPromotionRejectedError):
+    """Rejeição fail-closed na validação do contrato `AlgorithmCard v1` (Seams S1/S4)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "invalid_algorithm_card",
+        reasons: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message, reason=reason, reasons=reasons)
+
+
+class ConformalShiftRejectedError(PretrainingPromotionRejectedError):
+    """Rejeição fail-closed por violação de calibração ECE ou erosão conformal sob shift (Seam S3)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = REASON_COVERAGE_EROSION,
+        reasons: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message, reason=reason, reasons=reasons)
+
+
+@dataclass(frozen=True)
+class AacaAlgorithmCardRef:
+    """Contrato imutável `AlgorithmCard v1` (`arkhe.aaca.algorithm-card.v1`) para admissão AACA (Seam S4)."""
+
+    algorithm_id: str
+    family: str
+    invariant_derivation: str
+    adversarial_mechanism_removed: str
+    impossibility_bound: str
+    problem_class: str
+    inductive_bias: str
+    gate_id: str
+    derived_epistemic_state: str = ""
+    card_digest: str = ""
+    schema_version: str = AACA_ALGORITHM_CARD_SCHEMA_VERSION
+    formal_proof: str | None = None
+    evidence_digests: tuple[str, ...] = ()
+    claimed_epistemic_state: str | None = None
+
+    def derive_epistemic_state(self) -> str:
+        """Deriva `epistemic_state` exclusivamente dos artefatos verificáveis presentes (Seam S4 / AACA-I9)."""
+        if self.formal_proof is not None and _normalize_sha256_hex(self.formal_proof) is not None:
+            return EPISTEMIC_STATE_FORMALLY_VERIFIED
+        if self.evidence_digests and all(
+            _normalize_sha256_hex(d) is not None for d in self.evidence_digests
+        ):
+            return EPISTEMIC_STATE_EMPIRICALLY_VALIDATED
+        return EPISTEMIC_STATE_UNVERIFIED
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa os campos canônicos (excluindo `card_digest` e `claimed_epistemic_state`) para hashing."""
+        normalized_formal = (
+            _normalize_sha256_hex(self.formal_proof) if self.formal_proof is not None else None
+        )
+        normalized_evidence = sorted(
+            d
+            for d in (_normalize_sha256_hex(item) for item in self.evidence_digests)
+            if d is not None
+        )
+        payload: dict[str, Any] = {
+            "adversarial_mechanism_removed": self.adversarial_mechanism_removed.strip(),
+            "algorithm_id": self.algorithm_id.strip(),
+            "derived_epistemic_state": self.derive_epistemic_state(),
+            "evidence_digests": normalized_evidence,
+            "family": self.family.strip(),
+            "gate_id": self.gate_id.strip(),
+            "impossibility_bound": self.impossibility_bound.strip(),
+            "inductive_bias": self.inductive_bias.strip(),
+            "invariant_derivation": self.invariant_derivation.strip(),
+            "problem_class": self.problem_class.strip(),
+            "schema_version": self.schema_version,
+        }
+        if normalized_formal is not None:
+            payload["formal_proof"] = normalized_formal
+        return payload
+
+    def compute_card_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico do `AlgorithmCard v1`."""
+        return _sha256_canonical(self.to_canonical_dict())
+
+
+@runtime_checkable
+class AacaAlgorithmCardValidator(Protocol):
+    """Protocolo estrutural de validação fail-closed para `AacaAlgorithmCardRef` (Seams S1/S4)."""
+
+    def verify_algorithm_card(
+        self,
+        card: AacaAlgorithmCardRef | Mapping[str, Any] | None,
+        *,
+        require_verified_evidence: bool = True,
+    ) -> AacaAlgorithmCardRef:
+        """Valida em modo fail-closed o `AlgorithmCard v1` e deriva seu estado epistêmico."""
+        ...
+
+
+def _has_valid_impossibility_bound(bound: str) -> bool:
+    upper = bound.strip().upper()
+    if not upper:
+        return False
+    return any(
+        upper == kind
+        or upper.startswith(f"{kind}:")
+        or upper.startswith(f"{kind} ")
+        or f"({kind})" in upper
+        or f" {kind} " in f" {upper} "
+        for kind in VALID_IMPOSSIBILITY_BOUND_KINDS
+    )
+
+
+def _coerce_aaca_algorithm_card(
+    card: AacaAlgorithmCardRef | Mapping[str, Any] | None,
+) -> AacaAlgorithmCardRef:
+    if card is None:
+        raise AlgorithmCardRejectedError(
+            "Promoção bloqueada em modo fail-closed: AlgorithmCard v1 obrigatório (Seam S4).",
+            reason="missing_algorithm_card",
+        )
+    if isinstance(card, AacaAlgorithmCardRef):
+        return card
+    if isinstance(card, Mapping):
+        raw_formal = card.get("formal_proof")
+        if raw_formal is None and "formal_proof_digest" in card:
+            raw_formal = card.get("formal_proof_digest")
+        raw_evidence = card.get("evidence_digests", ())
+        if isinstance(raw_evidence, (list, tuple)):
+            evidence_tuple = tuple(raw_evidence)
+        else:
+            evidence_tuple = raw_evidence  # type: ignore[assignment]
+        raw_derived = card.get("derived_epistemic_state")
+        if raw_derived is None and "epistemic_state" in card:
+            raw_derived = card.get("epistemic_state")
+        raw_gate = card.get("gate_id")
+        if raw_gate is None and "admission_gate" in card:
+            raw_gate = card.get("admission_gate")
+        raw_claimed = card.get("claimed_epistemic_state")
+        return AacaAlgorithmCardRef(
+            algorithm_id=str(card.get("algorithm_id", "")),
+            family=str(card.get("family", "")),
+            invariant_derivation=str(card.get("invariant_derivation", "")),
+            adversarial_mechanism_removed=str(card.get("adversarial_mechanism_removed", "")),
+            impossibility_bound=str(card.get("impossibility_bound", "")),
+            problem_class=str(card.get("problem_class", "")),
+            inductive_bias=str(card.get("inductive_bias", "")),
+            gate_id=str(raw_gate if raw_gate is not None else ""),
+            derived_epistemic_state=str(raw_derived if raw_derived is not None else ""),
+            card_digest=str(card.get("card_digest", "")),
+            schema_version=str(card.get("schema_version", "")),
+            formal_proof=raw_formal
+            if raw_formal is None or isinstance(raw_formal, str)
+            else str(raw_formal),
+            evidence_digests=evidence_tuple,
+            claimed_epistemic_state=(None if raw_claimed is None else str(raw_claimed)),
+        )
+    raise AlgorithmCardRejectedError(
+        f"AlgorithmCard v1 inválido: esperado AacaAlgorithmCardRef ou Mapping, obtido {type(card).__name__}.",
+        reason="invalid_algorithm_card",
+    )
+
+
+def verify_aaca_algorithm_card(
+    card: AacaAlgorithmCardRef | Mapping[str, Any] | None,
+    *,
+    require_verified_evidence: bool = True,
+) -> AacaAlgorithmCardRef:
+    """Valida em modo fail-closed o `AlgorithmCard v1` e deriva `epistemic_state` (Seams S1/S4)."""
+    coerced = _coerce_aaca_algorithm_card(card)
+    reasons: list[str] = []
+
+    if coerced.schema_version != AACA_ALGORITHM_CARD_SCHEMA_VERSION:
+        reasons.append("unsupported_algorithm_card_schema_version")
+
+    algo_id = coerced.algorithm_id.strip() if isinstance(coerced.algorithm_id, str) else ""
+    if algo_id not in CANONICAL_ALGORITHM_FAMILIES:
+        reasons.append("unknown_algorithm_id")
+
+    family = coerced.family.strip() if isinstance(coerced.family, str) else ""
+    if algo_id in CANONICAL_ALGORITHM_FAMILIES and family != CANONICAL_ALGORITHM_FAMILIES[algo_id]:
+        reasons.append("algorithm_family_mismatch")
+    elif not family:
+        reasons.append("missing_algorithm_family")
+
+    gate_id = coerced.gate_id.strip() if isinstance(coerced.gate_id, str) else ""
+    if algo_id in CANONICAL_ALGORITHM_GATES and gate_id != CANONICAL_ALGORITHM_GATES[algo_id]:
+        reasons.append(REASON_GATE_INFERENCE)
+    elif not gate_id:
+        reasons.append(REASON_GATE_INFERENCE)
+
+    invariant_derivation = (
+        coerced.invariant_derivation.strip()
+        if isinstance(coerced.invariant_derivation, str)
+        else ""
+    )
+    if not invariant_derivation:
+        reasons.append("missing_invariant_derivation")
+
+    mechanism_removed = (
+        coerced.adversarial_mechanism_removed.strip()
+        if isinstance(coerced.adversarial_mechanism_removed, str)
+        else ""
+    )
+    if not mechanism_removed:
+        reasons.append(REASON_UNTESTED_MECHANISM)
+
+    impossibility_bound = (
+        coerced.impossibility_bound.strip() if isinstance(coerced.impossibility_bound, str) else ""
+    )
+    if not _has_valid_impossibility_bound(impossibility_bound):
+        reasons.append("invalid_impossibility_bound")
+
+    problem_class = coerced.problem_class.strip() if isinstance(coerced.problem_class, str) else ""
+    if not problem_class:
+        reasons.append("missing_problem_class")
+
+    inductive_bias = (
+        coerced.inductive_bias.strip() if isinstance(coerced.inductive_bias, str) else ""
+    )
+    if not inductive_bias:
+        reasons.append("missing_inductive_bias")
+
+    normalized_formal: str | None = None
+    if coerced.formal_proof is not None:
+        normalized_formal = _normalize_sha256_hex(coerced.formal_proof)
+        if normalized_formal is None:
+            reasons.append("invalid_formal_proof")
+
+    normalized_evidence: list[str] = []
+    if isinstance(coerced.evidence_digests, (str, bytes, bytearray)) or not isinstance(
+        coerced.evidence_digests, (tuple, list)
+    ):
+        reasons.append("invalid_evidence_digests")
+    else:
+        for digest in coerced.evidence_digests:
+            norm = _normalize_sha256_hex(digest)
+            if norm is None:
+                reasons.append("invalid_evidence_digests")
+                continue
+            normalized_evidence.append(norm)
+
+    if normalized_formal is not None:
+        computed_state = EPISTEMIC_STATE_FORMALLY_VERIFIED
+    elif normalized_evidence:
+        computed_state = EPISTEMIC_STATE_EMPIRICALLY_VALIDATED
+    else:
+        computed_state = EPISTEMIC_STATE_UNVERIFIED
+
+    declared_derived = (
+        coerced.derived_epistemic_state.strip()
+        if isinstance(coerced.derived_epistemic_state, str)
+        else ""
+    )
+    if declared_derived:
+        if declared_derived not in VALID_EPISTEMIC_STATES or declared_derived != computed_state:
+            reasons.append(REASON_UNLABELED_CLAIM)
+
+    if coerced.claimed_epistemic_state is not None:
+        claimed_clean = coerced.claimed_epistemic_state.strip()
+        if claimed_clean not in VALID_EPISTEMIC_STATES or claimed_clean != computed_state:
+            reasons.append(REASON_UNLABELED_CLAIM)
+
+    if require_verified_evidence and computed_state == EPISTEMIC_STATE_UNVERIFIED:
+        reasons.append(REASON_UNLABELED_CLAIM)
+
+    normalized_card = AacaAlgorithmCardRef(
+        algorithm_id=algo_id,
+        family=family,
+        invariant_derivation=invariant_derivation,
+        adversarial_mechanism_removed=mechanism_removed,
+        impossibility_bound=impossibility_bound,
+        problem_class=problem_class,
+        inductive_bias=inductive_bias,
+        gate_id=gate_id,
+        derived_epistemic_state=computed_state,
+        card_digest="",
+        schema_version=coerced.schema_version,
+        formal_proof=normalized_formal,
+        evidence_digests=tuple(dict.fromkeys(sorted(normalized_evidence))),
+    )
+    computed_digest = normalized_card.compute_card_digest()
+
+    if isinstance(coerced.card_digest, str) and coerced.card_digest.strip():
+        declared_card_digest = _normalize_sha256_hex(coerced.card_digest)
+        if declared_card_digest is None or declared_card_digest != computed_digest:
+            reasons.append("card_digest_mismatch")
+
+    if reasons:
+        dedup = tuple(dict.fromkeys(reasons))
+        primary = dedup[0]
+        for canonical_code in (
+            REASON_UNLABELED_CLAIM,
+            REASON_UNTESTED_MECHANISM,
+            REASON_GATE_INFERENCE,
+        ):
+            if canonical_code in dedup:
+                primary = canonical_code
+                break
+        raise AlgorithmCardRejectedError(
+            "AlgorithmCard v1 rejeitado em modo fail-closed: " + ", ".join(dedup),
+            reason=primary,
+            reasons=dedup,
+        )
+
+    return AacaAlgorithmCardRef(
+        algorithm_id=normalized_card.algorithm_id,
+        family=normalized_card.family,
+        invariant_derivation=normalized_card.invariant_derivation,
+        adversarial_mechanism_removed=normalized_card.adversarial_mechanism_removed,
+        impossibility_bound=normalized_card.impossibility_bound,
+        problem_class=normalized_card.problem_class,
+        inductive_bias=normalized_card.inductive_bias,
+        gate_id=normalized_card.gate_id,
+        derived_epistemic_state=computed_state,
+        card_digest=computed_digest,
+        schema_version=normalized_card.schema_version,
+        formal_proof=normalized_card.formal_proof,
+        evidence_digests=normalized_card.evidence_digests,
+    )
+
+
+def verify_promotion_conformal_shift_report(
+    report: ConformalShiftCalibrationReport | Mapping[str, Any] | None,
+) -> ConformalShiftCalibrationReport:
+    """Valida em modo fail-closed o relatório conformal sob shift exigido em `promote()` (Seam S3)."""
+    try:
+        return verify_conformal_shift_calibration_report(report, require_pass=True)
+    except ConformalShiftCalibrationError as exc:
+        raise ConformalShiftRejectedError(
+            str(exc),
+            reason=exc.reason,
+            reasons=exc.reasons,
+        ) from exc
 
 
 def _sha256_canonical(payload: Mapping[str, Any]) -> str:
@@ -1128,6 +1556,7 @@ class ModelVersionRecord:
     algorithm_card_digest: str | None = None
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
+    conformal_shift_report_digest: str | None = None
 
 
 class ModelVersionRegistryClient:
@@ -1205,6 +1634,7 @@ class ModelVersionRegistryClient:
                     algorithm_card_digest=prev_rec.algorithm_card_digest,
                     derived_epistemic_state=prev_rec.derived_epistemic_state,
                     epistemic_derivation_digest=prev_rec.epistemic_derivation_digest,
+                    conformal_shift_report_digest=prev_rec.conformal_shift_report_digest,
                 )
 
         updated = ModelVersionRecord(
@@ -1221,6 +1651,7 @@ class ModelVersionRegistryClient:
             algorithm_card_digest=existing.algorithm_card_digest,
             derived_epistemic_state=existing.derived_epistemic_state,
             epistemic_derivation_digest=existing.epistemic_derivation_digest,
+            conformal_shift_report_digest=existing.conformal_shift_report_digest,
         )
         self._records[key] = updated
         self._pinned[model_name] = model_version
@@ -1262,6 +1693,7 @@ class ModelVersionRegistryClient:
             algorithm_card_digest=existing.algorithm_card_digest,
             derived_epistemic_state=existing.derived_epistemic_state,
             epistemic_derivation_digest=existing.epistemic_derivation_digest,
+            conformal_shift_report_digest=existing.conformal_shift_report_digest,
         )
         self._records[key] = updated
         return updated
@@ -1296,6 +1728,7 @@ class ModelVersionRegistryClient:
                     algorithm_card_digest=prev_rec.algorithm_card_digest,
                     derived_epistemic_state=prev_rec.derived_epistemic_state,
                     epistemic_derivation_digest=prev_rec.epistemic_derivation_digest,
+                    conformal_shift_report_digest=prev_rec.conformal_shift_report_digest,
                 )
 
     def promote(
@@ -1307,11 +1740,14 @@ class ModelVersionRegistryClient:
         refutation_clearance: RefutationClearance | Mapping[str, Any] | None = None,
         weights_sha256: str | None = None,
         aibom_document: AibomDocument | Mapping[str, Any] | None = None,
+        algorithm_card: AacaAlgorithmCardRef | Mapping[str, Any] | None = None,
+        conformal_shift_report: ConformalShiftCalibrationReport | Mapping[str, Any] | None = None,
     ) -> ModelVersionRecord:
-        """Promove versão pinada em modo fail-closed.
+        """Promove versão pinada em modo fail-closed com AIBOM, AlgorithmCard v1 e Conformal Shift.
 
-        Contrato (`A1/GOV3/GOV4`, `H5 -> V2`): não existe flag de bypass e a
-        verificação offline via `verify_aibom_document()` é incondicional.
+        Contrato (`A1/GOV3/GOV4`, `H5 -> V2`, Seams `S3`/`S4`): não existe flag de bypass;
+        a verificação offline de `AibomDocument`, `AacaAlgorithmCardRef` (`arkhe.aaca.algorithm-card.v1`)
+        e `ConformalShiftCalibrationReport` é incondicional.
         """
         if is_mutable_alias(model_version):
             raise ValueError(f"Alias mutável proibido em promote(): {model_version!r}")
@@ -1365,6 +1801,12 @@ class ModelVersionRegistryClient:
             require_consumed_fs_state=True,
         )
 
+        verified_card = verify_aaca_algorithm_card(
+            algorithm_card,
+            require_verified_evidence=True,
+        )
+        verified_conformal = verify_promotion_conformal_shift_report(conformal_shift_report)
+
         if bound_hash is None:
             self._weights_hashes[existing.model_id] = expected_weights
 
@@ -1379,9 +1821,10 @@ class ModelVersionRegistryClient:
             refutation_prereg_digest=verified_clearance.prereg_digest,
             aibom_digest=verified_aibom_digest,
             algorithm_id=verified_bundle.algorithm_id,
-            algorithm_card_digest=verified_bundle.algorithm_card_digest,
-            derived_epistemic_state=verified_bundle.derived_epistemic_state,
+            algorithm_card_digest=verified_card.card_digest,
+            derived_epistemic_state=verified_card.derived_epistemic_state,
             epistemic_derivation_digest=verified_bundle.epistemic_derivation_digest,
+            conformal_shift_report_digest=verified_conformal.report_digest,
         )
         self._records[key] = updated
         self._active[model_name] = model_version
