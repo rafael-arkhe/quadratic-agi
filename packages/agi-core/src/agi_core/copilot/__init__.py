@@ -15,6 +15,7 @@ from agi_core.copilot.effect_ledger import (
     EffectLedgerState,
     EffectReservation,
     EffectReservationStatus,
+    LedgerPurgeReceipt,
     ProposalEffectRecord,
     SqliteProposalEffectLedger,
 )
@@ -76,6 +77,7 @@ __all__ = [
     "EffectReservation",
     "EffectReservationStatus",
     "HumanDecision",
+    "LedgerPurgeReceipt",
     "MockCopilotBackend",
     "N1AdaptiveOrchestrator",
     "N1Proposal",

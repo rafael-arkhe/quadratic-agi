@@ -43,6 +43,7 @@ _LANDLOCK_CREATE_RULESET_VERSION: int = 1 << 0
 
 _CHILD_BOOTSTRAP_SCRIPT: str = r"""
 import ctypes
+import errno
 import json
 import os
 import resource
@@ -73,22 +74,59 @@ CLONE_NEWNS = 0x00020000
 if libc.unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWNS) != 0:
     raise SystemExit(f"FAIL_CLOSED: unshare(USER|NET|NS) falhou errno={ctypes.get_errno()}")
 
-# 3. Remonta diretório efêmero e diretórios temporários comuns como read-only.
-MS_BIND = 4096
-MS_REMOUNT = 32
+# 3. Remonta diretório efêmero e diretórios temporários comuns como read-only,
+# preservando as flags de montagem existentes (`statvfs.f_flag`).
+# Sob AppArmor/userns (ex.: runners ubuntu-26.04), `mount()` pode retornar EACCES/EPERM:
+# somente quando `apply_landlock=True` prosseguimos para o passo 4 (`landlock_restrict_self`
+# obrigatório, fail-closed se falhar); quando `apply_landlock=False`, falha fechado aqui.
 MS_RDONLY = 1
+MS_NOSUID = 2
+MS_NODEV = 4
+MS_NOEXEC = 8
+MS_SYNCHRONOUS = 16
+MS_REMOUNT = 32
+MS_NOATIME = 1024
+MS_NODIRATIME = 2048
+MS_BIND = 4096
+MS_RELATIME = 1 << 21
+ST_RELATIME = getattr(os, "ST_RELATIME", 4096)
+_PRESERVED_MOUNT_MASK = (
+    MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_SYNCHRONOUS | MS_NOATIME | MS_NODIRATIME
+)
+remount_ro_enforced = True
 for idx, target in enumerate((workspace_dir, "/tmp", "/var/tmp", "/dev/shm")):
     if not os.path.isdir(target):
         continue
+    existing_f_flag = os.statvfs(target).f_flag
+    preserved_flags = existing_f_flag & _PRESERVED_MOUNT_MASK
+    if existing_f_flag & ST_RELATIME:
+        preserved_flags |= MS_RELATIME
     bpath = target.encode("utf-8")
+    ctypes.set_errno(0)
+    remount_errno = 0
     r1 = libc.mount(bpath, bpath, None, MS_BIND, None)
-    r2 = libc.mount(None, bpath, None, MS_BIND | MS_REMOUNT | MS_RDONLY, None)
-    if idx < 2 and (r1 != 0 or r2 != 0):
-        raise SystemExit(
-            f"FAIL_CLOSED: remount read-only falhou para {target} errno={ctypes.get_errno()}"
+    if r1 != 0:
+        remount_errno = ctypes.get_errno()
+    else:
+        ctypes.set_errno(0)
+        r2 = libc.mount(
+            None,
+            bpath,
+            None,
+            MS_BIND | MS_REMOUNT | MS_RDONLY | preserved_flags,
+            None,
         )
+        if r2 != 0:
+            remount_errno = ctypes.get_errno()
+    if idx < 2 and remount_errno != 0:
+        remount_ro_enforced = False
+        if not apply_landlock or remount_errno not in (errno.EACCES, errno.EPERM):
+            raise SystemExit(
+                f"FAIL_CLOSED: remount read-only falhou para {target} errno={remount_errno}"
+            )
 
 # 4. Aplica Landlock LSM read-only quando kernel suporta ABI >= 4.
+landlock_ro_enforced = False
 if apply_landlock:
     class LandlockRulesetAttr(ctypes.Structure):
         _fields_ = [("handled_access_fs", ctypes.c_uint64)]
@@ -182,8 +220,16 @@ if apply_landlock:
             raise SystemExit(
                 f"FAIL_CLOSED: landlock_restrict_self falhou errno={ctypes.get_errno()}"
             )
+        landlock_ro_enforced = True
     finally:
         os.close(ruleset_fd)
+
+if (apply_landlock and not landlock_ro_enforced) or not (
+    remount_ro_enforced or landlock_ro_enforced
+):
+    raise SystemExit(
+        "FAIL_CLOSED: nenhuma barreira kernel-level read-only (Landlock LSM ou remount bind ro) ativa."
+    )
 
 # 5. Aplica limites rígidos de recursos do SO (memória, CPU, tamanho de arquivo e FDs).
 signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
