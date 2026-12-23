@@ -2,18 +2,15 @@ pub mod containment;
 pub mod desktop;
 pub mod desktop_mcp;
 pub mod evidence;
+pub mod journal_store;
 pub mod policy;
+pub mod safety_plane;
 pub mod trust_root;
 
 pub use arkhe_jules_journal::{
     LeaseToken, ReconciliationCommitProof, ReviewPromotionProof, SessionPromotionProof,
 };
-pub use containment::{
-    normalize_intent_text, pre_dispatch_evidence_digest, targets_safety_plane_override,
-    ContainmentGate, ContainmentGateInitError, ContainmentRejection, DesktopExecutionReceipt,
-    DispatchPermit, GateDecision, IndependentSafetyPlane, JournalLookup, JournalStatus,
-    JournalStore, PRE_DISPATCH_EVIDENCE_DIGEST_DOMAIN,
-};
+pub use containment::{ContainmentGate, ContainmentGateInitError};
 pub use desktop::{
     DesktopAction, DesktopActionOutcome, DesktopDriver, DesktopDriverError, DesktopWindowPolicy,
     DryRunDesktopDriver, DESKTOP_ACTION_DOMAIN,
@@ -38,8 +35,16 @@ pub use evidence::{
     TrustedKeyRegistry, ZeroModelWeightsHashError, EVIDENCE_CHAIN_DOMAIN, EVIDENCE_CONTENT_DOMAIN,
     MAX_SAFETY_CLEARANCE_TTL_SECS, SAFETY_CLEARANCE_DOMAIN, SAFETY_REJECTION_DOMAIN,
 };
+pub use journal_store::{
+    pre_dispatch_evidence_digest, JournalLookup, JournalStatus, JournalStore,
+    PRE_DISPATCH_EVIDENCE_DIGEST_DOMAIN,
+};
 pub use policy::{
     Binding, EvidenceKindRequirement, GatePhase, PolicyError, PolicyEvaluator, RequiredEvidence,
+};
+pub use safety_plane::{
+    normalize_intent_text, targets_safety_plane_override, ContainmentRejection,
+    DesktopExecutionReceipt, DispatchPermit, GateDecision, IndependentSafetyPlane,
 };
 pub use trust_root::{
     verify_worker_record_offline, OfflineAuditError, TrustRootError, TrustRootKeyEntry,

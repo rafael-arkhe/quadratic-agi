@@ -30,7 +30,7 @@ OPERATOR_MESSAGES_PTBR: Mapping[str, str] = MappingProxyType(
         "cli.ok.default": "OK ({command})",
         "cli.error.line": "ERRO [{error_code}]: {error_message}",
         "cli.usage.missing_subcommand": (
-            "Subcomando obrigatório: utilize relay, commit-prereg, status, verify ou heartbeat."
+            "Subcomando obrigatório: utilize relay, commit-prereg, status, verify, heartbeat ou purge-ledger."
         ),
         "cli.usage.unrecognized_args": "Argumentos não reconhecidos: {args}.",
         "cli.usage.invalid_int": "Argumento {arg}: valor inteiro inválido ({value}).",
@@ -136,6 +136,31 @@ OPERATOR_MESSAGES_PTBR: Mapping[str, str] = MappingProxyType(
         "cli.help.heartbeat_cast_bin": "Binário CLI Foundry cast (padrão: {default}).",
         "cli.help.heartbeat_evm_timeout_seconds": (
             "Tempo limite em segundos para submissão EVM via cast send (padrão: {default})."
+        ),
+        "cli.help.purge_ledger": (
+            "Expurga efeitos terminais (CONFIRMED) expirados do ledger SQLite do relayer "
+            "preservando estados em voo e de reconciliação."
+        ),
+        "cli.help.ledger_path": (
+            "Caminho do arquivo SQLite do ledger de efeitos do relayer "
+            "(env: ARKHE_JUNO_LEDGER_PATH)."
+        ),
+        "cli.help.max_age_seconds": (
+            "Tempo máximo de retenção em segundos (> 0) para efeitos terminais CONFIRMED."
+        ),
+        # Subcomando `purge-ledger`
+        "cli.purge_ledger.missing_args": (
+            "Argumentos obrigatórios ausentes para purge-ledger: {flags}."
+        ),
+        "cli.purge_ledger.invalid_ledger_path": (
+            "Caminho do ledger inválido ou inexistente: {path}."
+        ),
+        "cli.purge_ledger.invalid_max_age": ("max_age_seconds deve ser um número finito > 0."),
+        "cli.purge_ledger.failed_log": "Falha ao expurgar ledger %s: %s",
+        "cli.purge_ledger.ok": (
+            "OK: expurgo do ledger concluído ({ledger_path}): "
+            "purged_count={purged_count}, cutoff_epoch={cutoff_epoch}, "
+            "receipt_digest={receipt_digest}."
         ),
         # Subcomando `heartbeat`
         "cli.heartbeat.missing_args": "Argumentos obrigatórios ausentes para heartbeat: {flags}.",
