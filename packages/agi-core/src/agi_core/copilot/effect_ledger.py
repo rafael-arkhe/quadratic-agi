@@ -847,7 +847,10 @@ class SqliteProposalEffectLedger:
                     reason TEXT,
                     schema_version TEXT NOT NULL,
                     created_at_epoch REAL NOT NULL,
-                    updated_at_epoch REAL NOT NULL
+                    updated_at_epoch REAL NOT NULL,
+                    algorithm_card_digest TEXT,
+                    gate_verdicts_digest TEXT,
+                    aaca_reconciliation_json TEXT
                 )
                 """
             )
@@ -889,6 +892,27 @@ class SqliteProposalEffectLedger:
                     """,
                     (migration_now,),
                 )
+            if "algorithm_card_digest" not in existing_columns:
+                conn.execute(
+                    """
+                    ALTER TABLE proposal_effects
+                    ADD COLUMN algorithm_card_digest TEXT
+                    """
+                )
+            if "gate_verdicts_digest" not in existing_columns:
+                conn.execute(
+                    """
+                    ALTER TABLE proposal_effects
+                    ADD COLUMN gate_verdicts_digest TEXT
+                    """
+                )
+            if "aaca_reconciliation_json" not in existing_columns:
+                conn.execute(
+                    """
+                    ALTER TABLE proposal_effects
+                    ADD COLUMN aaca_reconciliation_json TEXT
+                    """
+                )
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_proposal_effects_state_updated
@@ -903,6 +927,24 @@ class SqliteProposalEffectLedger:
                     transition_json TEXT NOT NULL,
                     transition_digest TEXT NOT NULL,
                     PRIMARY KEY (idempotency_key, fence),
+                    FOREIGN KEY (idempotency_key) REFERENCES proposal_effects(idempotency_key)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS aaca_reconciliations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    idempotency_key TEXT NOT NULL,
+                    operation_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    reconciled INTEGER NOT NULL,
+                    requires_hold INTEGER NOT NULL,
+                    requires_reaudit INTEGER NOT NULL,
+                    recommended_ledger_state TEXT NOT NULL,
+                    reason_code TEXT NOT NULL,
+                    reconciliation_json TEXT NOT NULL,
+                    recorded_at_epoch REAL NOT NULL,
                     FOREIGN KEY (idempotency_key) REFERENCES proposal_effects(idempotency_key)
                 )
                 """
@@ -934,7 +976,10 @@ class SqliteProposalEffectLedger:
                 reason,
                 schema_version,
                 created_at_epoch,
-                updated_at_epoch
+                updated_at_epoch,
+                algorithm_card_digest,
+                gate_verdicts_digest,
+                aaca_reconciliation_json
             FROM proposal_effects
             WHERE idempotency_key = ?
             """,
@@ -967,6 +1012,12 @@ class SqliteProposalEffectLedger:
             human_decision = None
         else:
             human_decision = HumanDecision.from_dict(json.loads(str(raw_human_decision)))
+        raw_aaca_reconciliation = row["aaca_reconciliation_json"]
+        aaca_reconciliation = (
+            AacaReconciliationRecord.from_dict(json.loads(str(raw_aaca_reconciliation)))
+            if raw_aaca_reconciliation is not None
+            else None
+        )
         return ProposalEffectRecord(
             idempotency_key=str(row["idempotency_key"]),
             operation_id=str(row["operation_id"]),
@@ -983,6 +1034,17 @@ class SqliteProposalEffectLedger:
             schema_version=str(row["schema_version"]),
             created_at_epoch=float(row["created_at_epoch"]),
             updated_at_epoch=float(row["updated_at_epoch"]),
+            algorithm_card_digest=(
+                str(row["algorithm_card_digest"])
+                if row["algorithm_card_digest"] is not None
+                else None
+            ),
+            gate_verdicts_digest=(
+                str(row["gate_verdicts_digest"])
+                if row["gate_verdicts_digest"] is not None
+                else None
+            ),
+            aaca_reconciliation=aaca_reconciliation,
         )
 
     def get(self, idempotency_key: str) -> ProposalEffectRecord | None:
@@ -1002,9 +1064,29 @@ class SqliteProposalEffectLedger:
         proposal_id: str,
         proposal_hash: str,
         gate_address: str,
+        algorithm_card_digest: str | None = None,
+        gate_verdicts_digest: str | None = None,
     ) -> EffectReservation:
         if not isinstance(idempotency_key, str) or not idempotency_key.strip():
             raise EffectLedgerError("FAIL_CLOSED: idempotency_key não pode ser vazio")
+        validated_card_digest = (
+            validate_aaca_digest_hex(
+                algorithm_card_digest,
+                field_name="algorithm_card_digest",
+                invariant="AACA-S6",
+            )
+            if algorithm_card_digest is not None
+            else None
+        )
+        validated_verdicts_digest = (
+            validate_aaca_digest_hex(
+                gate_verdicts_digest,
+                field_name="gate_verdicts_digest",
+                invariant="AACA-S6",
+            )
+            if gate_verdicts_digest is not None
+            else None
+        )
         normalized_key = idempotency_key.strip()
         operation_id = derive_operation_id(normalized_key)
         norm_proposal_hash = proposal_hash.lower()
@@ -1022,6 +1104,19 @@ class SqliteProposalEffectLedger:
                     raise EffectLedgerError(
                         "FAIL_CLOSED: conflito de idempotency_key no Effect Ledger "
                         f"para {normalized_key!r}: proposta ou gate divergente"
+                    )
+                if (
+                    validated_card_digest is not None
+                    and existing.algorithm_card_digest is not None
+                    and existing.algorithm_card_digest != validated_card_digest
+                ) or (
+                    validated_verdicts_digest is not None
+                    and existing.gate_verdicts_digest is not None
+                    and existing.gate_verdicts_digest != validated_verdicts_digest
+                ):
+                    raise EffectLedgerError(
+                        "FAIL_CLOSED: conflito de idempotency_key no Effect Ledger "
+                        f"para {normalized_key!r}: digest AACA divergente no replay"
                     )
                 conn.execute("COMMIT")
                 if existing.state == EffectLedgerState.COMMIT:
@@ -1051,8 +1146,11 @@ class SqliteProposalEffectLedger:
                     reason,
                     schema_version,
                     created_at_epoch,
-                    updated_at_epoch
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    updated_at_epoch,
+                    algorithm_card_digest,
+                    gate_verdicts_digest,
+                    aaca_reconciliation_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     normalized_key,
@@ -1069,6 +1167,9 @@ class SqliteProposalEffectLedger:
                     EFFECT_LEDGER_SCHEMA_VERSION,
                     now_epoch,
                     now_epoch,
+                    validated_card_digest,
+                    validated_verdicts_digest,
+                    None,
                 ),
             )
             created = self._load_record_locked(conn, normalized_key)
@@ -1096,6 +1197,7 @@ class SqliteProposalEffectLedger:
         forwarded_to_attendant: bool | None = None,
         expected_fence: int | None = None,
         expected_from_state: EffectLedgerState | None = None,
+        aaca_reconciliation: AacaReconciliationRecord | None = None,
     ) -> ProposalEffectRecord:
         """Executa transição validada contra `ALLOWED_EFFECT_TRANSITIONS` com CAS e vínculo de recibo.
 
@@ -1255,6 +1357,25 @@ class SqliteProposalEffectLedger:
                 else None
             )
 
+            effective_reconciliation = (
+                aaca_reconciliation
+                if aaca_reconciliation is not None
+                else existing.aaca_reconciliation
+            )
+            if aaca_reconciliation is not None and not isinstance(
+                aaca_reconciliation, AacaReconciliationRecord
+            ):
+                raise EffectLedgerError(
+                    "FAIL_CLOSED: aaca_reconciliation deve ser instância de AacaReconciliationRecord"
+                )
+            reconciliation_json = (
+                json.dumps(
+                    effective_reconciliation.to_dict(), sort_keys=True, separators=(",", ":")
+                )
+                if effective_reconciliation is not None
+                else None
+            )
+
             cas_fence = expected_fence if expected_fence is not None else existing.fence
             now_epoch = time.time()
             cursor = conn.execute(
@@ -1267,7 +1388,8 @@ class SqliteProposalEffectLedger:
                     receipt_json = ?,
                     human_decision_json = ?,
                     reason = ?,
-                    updated_at_epoch = ?
+                    updated_at_epoch = ?,
+                    aaca_reconciliation_json = ?
                 WHERE idempotency_key = ? AND fence = ?
                 """,
                 (
@@ -1278,6 +1400,7 @@ class SqliteProposalEffectLedger:
                     human_decision_json,
                     reason,
                     now_epoch,
+                    reconciliation_json,
                     normalized_key,
                     cas_fence,
                 ),
@@ -1287,6 +1410,8 @@ class SqliteProposalEffectLedger:
                     "FAIL_CLOSED: conflito CAS ao atualizar Effect Ledger para "
                     f"{normalized_key!r} (expected_fence={cas_fence})"
                 )
+            if aaca_reconciliation is not None:
+                self._insert_aaca_reconciliation_locked(conn, aaca_reconciliation, now_epoch)
             for transition_record in transition_records:
                 transition_json = serialize_effect_ledger_transition_json(transition_record)
                 transition_digest = transition_record.canonical_digest_sha256()
@@ -1310,6 +1435,261 @@ class SqliteProposalEffectLedger:
             if updated is None:
                 raise EffectLedgerError(
                     "FAIL_CLOSED: falha ao recarregar registro após transição no Effect Ledger"
+                )
+            conn.execute("COMMIT")
+            return updated
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _insert_aaca_reconciliation_locked(
+        conn: sqlite3.Connection,
+        record: AacaReconciliationRecord,
+        recorded_at_epoch: float,
+    ) -> None:
+        effective_epoch = (
+            record.recorded_at_epoch if record.recorded_at_epoch > 0.0 else recorded_at_epoch
+        )
+        payload_json = json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":"))
+        conn.execute(
+            """
+            INSERT INTO aaca_reconciliations (
+                idempotency_key,
+                operation_id,
+                status,
+                reconciled,
+                requires_hold,
+                requires_reaudit,
+                recommended_ledger_state,
+                reason_code,
+                reconciliation_json,
+                recorded_at_epoch
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record.idempotency_key,
+                record.operation_id,
+                record.status.value,
+                1 if record.reconciled else 0,
+                1 if record.requires_hold else 0,
+                1 if record.requires_reaudit else 0,
+                record.recommended_ledger_state,
+                record.reason_code,
+                payload_json,
+                effective_epoch,
+            ),
+        )
+
+    def list_aaca_reconciliations(
+        self, idempotency_key: str
+    ) -> tuple[AacaReconciliationRecord, ...]:
+        """Retorna o histórico ordenado de `AacaReconciliationRecord` persistidos no Seam S6."""
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise EffectLedgerError("FAIL_CLOSED: idempotency_key não pode ser vazio")
+        normalized_key = idempotency_key.strip()
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT reconciliation_json
+                FROM aaca_reconciliations
+                WHERE idempotency_key = ?
+                ORDER BY id ASC
+                """,
+                (normalized_key,),
+            ).fetchall()
+            return tuple(
+                AacaReconciliationRecord.from_dict(json.loads(str(item["reconciliation_json"])))
+                for item in rows
+            )
+        finally:
+            conn.close()
+
+    def record_aaca_reconciliation(
+        self,
+        *,
+        idempotency_key: str,
+        observed_algorithm_card_digest: str | None = None,
+        observed_gate_verdicts_digest: str | None = None,
+        effect_failed: bool = False,
+        algorithm_card_invalidated: bool = False,
+        failure_detail: str | None = None,
+        expected_fence: int | None = None,
+        expected_from_state: EffectLedgerState | None = None,
+        receipt: OnChainReceipt | None = None,
+    ) -> ProposalEffectRecord:
+        """Avalia e persiste `AacaReconciliationRecord` no Seam S6 (`E -> B`).
+
+        Em qualquer falha de efeito, invalidação do cartão algorítmico ou divergência de
+        digest pós-despacho, emite `AacaReconciliationRecord` com `RECONCILIATION_REQUIRED`,
+        `requires_hold=True`, `requires_reaudit=True` e `reason_code=REJECTED_UNRECONCILED_FAILURE`.
+        """
+        existing = self.get(idempotency_key)
+        if existing is None:
+            raise EffectLedgerError(
+                f"FAIL_CLOSED: registro inexistente no Effect Ledger para Seam S6: {idempotency_key!r}"
+            )
+        now_epoch = time.time()
+        expected_card = existing.algorithm_card_digest
+        expected_verdicts = existing.gate_verdicts_digest
+
+        norm_obs_card = (
+            observed_algorithm_card_digest.strip().lower()
+            if isinstance(observed_algorithm_card_digest, str)
+            else observed_algorithm_card_digest
+        )
+        norm_obs_verdicts = (
+            observed_gate_verdicts_digest.strip().lower()
+            if isinstance(observed_gate_verdicts_digest, str)
+            else observed_gate_verdicts_digest
+        )
+
+        if expected_card is None or expected_verdicts is None:
+            rec_record = AacaReconciliationRecord(
+                operation_id=existing.operation_id,
+                idempotency_key=existing.idempotency_key,
+                status=AacaReconciliationStatus.MISSING_RECEIPT,
+                reconciled=False,
+                requires_hold=True,
+                requires_reaudit=True,
+                recommended_ledger_state="RECONCILIATION_REQUIRED",
+                reason_code=REASON_REJECTED_UNRECONCILED_FAILURE,
+                reason=f"{REASON_REJECTED_UNRECONCILED_FAILURE}:missing_persisted_aaca_digests",
+                algorithm_card_digest=expected_card,
+                gate_verdicts_digest=expected_verdicts,
+                observed_algorithm_card_digest=norm_obs_card,
+                observed_gate_verdicts_digest=norm_obs_verdicts,
+                recorded_at_epoch=now_epoch,
+            )
+        elif algorithm_card_invalidated:
+            rec_record = AacaReconciliationRecord(
+                operation_id=existing.operation_id,
+                idempotency_key=existing.idempotency_key,
+                status=AacaReconciliationStatus.CARD_INVALIDATED,
+                reconciled=False,
+                requires_hold=True,
+                requires_reaudit=True,
+                recommended_ledger_state="RECONCILIATION_REQUIRED",
+                reason_code=REASON_REJECTED_UNRECONCILED_FAILURE,
+                reason=f"{REASON_REJECTED_UNRECONCILED_FAILURE}:algorithm_card_invalidated",
+                algorithm_card_digest=expected_card,
+                gate_verdicts_digest=expected_verdicts,
+                observed_algorithm_card_digest=norm_obs_card,
+                observed_gate_verdicts_digest=norm_obs_verdicts,
+                recorded_at_epoch=now_epoch,
+            )
+        else:
+            card_diverged = norm_obs_card is not None and norm_obs_card != expected_card
+            verdicts_diverged = (
+                norm_obs_verdicts is not None and norm_obs_verdicts != expected_verdicts
+            )
+            if card_diverged or verdicts_diverged:
+                parts: list[str] = []
+                if card_diverged:
+                    parts.append("algorithm_card_digest_mismatch")
+                if verdicts_diverged:
+                    parts.append("gate_verdicts_digest_mismatch")
+                rec_record = AacaReconciliationRecord(
+                    operation_id=existing.operation_id,
+                    idempotency_key=existing.idempotency_key,
+                    status=AacaReconciliationStatus.DIGEST_DIVERGENCE,
+                    reconciled=False,
+                    requires_hold=True,
+                    requires_reaudit=True,
+                    recommended_ledger_state="RECONCILIATION_REQUIRED",
+                    reason_code=REASON_REJECTED_UNRECONCILED_FAILURE,
+                    reason=f"{REASON_REJECTED_UNRECONCILED_FAILURE}:{','.join(parts)}",
+                    algorithm_card_digest=expected_card,
+                    gate_verdicts_digest=expected_verdicts,
+                    observed_algorithm_card_digest=norm_obs_card,
+                    observed_gate_verdicts_digest=norm_obs_verdicts,
+                    recorded_at_epoch=now_epoch,
+                )
+            elif effect_failed:
+                detail = (
+                    failure_detail.strip()
+                    if isinstance(failure_detail, str) and failure_detail.strip()
+                    else "effect_dispatch_failure"
+                )
+                rec_record = AacaReconciliationRecord(
+                    operation_id=existing.operation_id,
+                    idempotency_key=existing.idempotency_key,
+                    status=AacaReconciliationStatus.EFFECT_FAILURE,
+                    reconciled=False,
+                    requires_hold=True,
+                    requires_reaudit=True,
+                    recommended_ledger_state="RECONCILIATION_REQUIRED",
+                    reason_code=REASON_REJECTED_UNRECONCILED_FAILURE,
+                    reason=f"{REASON_REJECTED_UNRECONCILED_FAILURE}:{detail}",
+                    algorithm_card_digest=expected_card,
+                    gate_verdicts_digest=expected_verdicts,
+                    observed_algorithm_card_digest=norm_obs_card or expected_card,
+                    observed_gate_verdicts_digest=norm_obs_verdicts or expected_verdicts,
+                    recorded_at_epoch=now_epoch,
+                )
+            else:
+                rec_record = AacaReconciliationRecord(
+                    operation_id=existing.operation_id,
+                    idempotency_key=existing.idempotency_key,
+                    status=AacaReconciliationStatus.RECONCILED,
+                    reconciled=True,
+                    requires_hold=False,
+                    requires_reaudit=False,
+                    recommended_ledger_state="Commit",
+                    reason_code="ADMITTED_AACA_SEAM_S6",
+                    reason="aaca_seam_s6_reconciled",
+                    algorithm_card_digest=expected_card,
+                    gate_verdicts_digest=expected_verdicts,
+                    observed_algorithm_card_digest=norm_obs_card or expected_card,
+                    observed_gate_verdicts_digest=norm_obs_verdicts or expected_verdicts,
+                    recorded_at_epoch=now_epoch,
+                )
+
+        if not rec_record.reconciled and existing.state in (
+            EffectLedgerState.PREPARE,
+            EffectLedgerState.EXECUTE,
+        ):
+            return self.transition(
+                idempotency_key=existing.idempotency_key,
+                to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                reason=rec_record.reason,
+                receipt=receipt,
+                forwarded_to_attendant=False,
+                expected_fence=expected_fence if expected_fence is not None else existing.fence,
+                expected_from_state=(
+                    expected_from_state if expected_from_state is not None else existing.state
+                ),
+                aaca_reconciliation=rec_record,
+            )
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            reloaded = self._load_record_locked(conn, existing.idempotency_key)
+            if reloaded is None:
+                raise EffectLedgerError(
+                    "FAIL_CLOSED: registro desapareceu durante gravação de reconciliação AACA"
+                )
+            reconciliation_json = json.dumps(
+                rec_record.to_dict(), sort_keys=True, separators=(",", ":")
+            )
+            conn.execute(
+                """
+                UPDATE proposal_effects
+                SET aaca_reconciliation_json = ?, updated_at_epoch = ?
+                WHERE idempotency_key = ?
+                """,
+                (reconciliation_json, now_epoch, existing.idempotency_key),
+            )
+            self._insert_aaca_reconciliation_locked(conn, rec_record, now_epoch)
+            updated = self._load_record_locked(conn, existing.idempotency_key)
+            if updated is None:
+                raise EffectLedgerError(
+                    "FAIL_CLOSED: falha ao recarregar registro após reconciliação AACA"
                 )
             conn.execute("COMMIT")
             return updated
@@ -1500,6 +1880,17 @@ class SqliteProposalEffectLedger:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                DELETE FROM aaca_reconciliations
+                WHERE idempotency_key IN (
+                    SELECT idempotency_key
+                    FROM proposal_effects
+                    WHERE state IN (?, ?) AND updated_at_epoch <= ?
+                )
+                """,
+                (*terminal_states, cutoff_epoch),
+            )
             tr_cursor = conn.execute(
                 """
                 DELETE FROM effect_transitions
