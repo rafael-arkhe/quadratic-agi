@@ -19,8 +19,11 @@ from .pii_guard import (
     evaluate_pii_and_consent,
 )
 from .retention import (
+    DEFAULT_SWEEP_BATCH_SIZE,
     RetentionEngine,
+    RetentionSweepBatch,
     execute_retention_sweep,
+    iter_retention_sweep_batches,
     load_retention_policies,
 )
 from .schema import (
@@ -39,6 +42,7 @@ from .schema import (
 
 __all__ = [
     "COPILOT_FINAL_AUTHORITY",
+    "DEFAULT_SWEEP_BATCH_SIZE",
     "MUTABLE_VERSION_ALIASES",
     "SCHEMA_VERSION",
     "AdaptiveMode",
@@ -54,6 +58,7 @@ __all__ = [
     "OrchestrationOutcome",
     "PiiGuardResult",
     "RetentionEngine",
+    "RetentionSweepBatch",
     "SafetyDecisionRecord",
     "WormGraphAnchorProof",
     "canonical_json_bytes",
@@ -62,6 +67,7 @@ __all__ = [
     "evaluate_pii_and_consent",
     "execute_retention_sweep",
     "is_mutable_version_alias",
+    "iter_retention_sweep_batches",
     "load_retention_policies",
     "sha256_hex",
 ]

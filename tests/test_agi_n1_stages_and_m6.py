@@ -2771,6 +2771,306 @@ def test_m6_retention_sweep_cli_enforces_registry_disposal(tmp_path: Path) -> No
     assert "FAIL_CLOSED" in bad_proc.stderr or "activity_id" in bad_proc.stderr
 
 
+def test_m6_retention_sweep_cli_streams_ndjson_and_parquet_batches(tmp_path: Path) -> None:
+    """Valida streaming por lotes (--batch-size 2) e suporte colunar Parquet/Arrow no CLI M6."""
+    import os
+    import subprocess
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from agi_n1_stages.governance.pii_guard import detect_raw_pii_markers
+    from agi_n1_stages.governance.retention import (
+        execute_retention_sweep,
+        iter_retention_sweep_batches,
+    )
+
+    assert "agi_core.copilot" not in sys.modules
+
+    repo_root = Path(__file__).resolve().parents[1]
+    script_path = repo_root / "scripts" / "run_m6_retention_sweep.py"
+    registry_path = repo_root / "docs" / "compliance" / "m6" / "registro-base-legal-finalidade.json"
+    now_iso = "2026-12-21T00:00:00Z"
+
+    fixture_records = [
+        # Lote 1: ativo + expirado para anonimização
+        {
+            "record_id": "stream-active-01",
+            "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+            "created_at": "2026-10-01T00:00:00Z",
+            "payload": "Atendimento em aberto lote 1",
+        },
+        {
+            "record_id": "stream-expired-anon-02",
+            "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+            "created_at": "2024-01-10T00:00:00Z",
+            "payload": "Cliente CPF 123.456.789-01 e email cliente@exemplo.com.br",
+        },
+        # Lote 2: expirado para expurgo + expirado para crypto_shred
+        {
+            "record_id": "stream-expired-purge-03",
+            "activity_id": "N1-DADOS-SENSIVEIS-CONSENTIMENTO",
+            "created_at": "2025-01-01T00:00:00Z",
+            "payload": "Dados sensíveis expirados para expurgo",
+        },
+        {
+            "record_id": "stream-expired-shred-04",
+            "activity_id": "N1-AUDITORIA-CONFORMIDADE",
+            "created_at": "2020-01-01T00:00:00Z",
+            "payload": "Trilha antiga CPF 987.654.321-00",
+        },
+        # Lote 3: ativo + expirado para anonimização
+        {
+            "record_id": "stream-active-05",
+            "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+            "created_at": "2026-11-15T00:00:00Z",
+            "payload": "Atendimento ativo lote 3",
+        },
+        {
+            "record_id": "stream-expired-anon-06",
+            "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+            "created_at": "2023-06-01T00:00:00Z",
+            "payload": "Contato telefone 1198765-4321",
+        },
+    ]
+
+    # 1. Contrato de streaming em biblioteca: 6 registros com batch_size=2 -> 3 lotes.
+    batches = list(
+        iter_retention_sweep_batches(
+            fixture_records,
+            batch_size=2,
+            registry_path=registry_path,
+            now=now_iso,
+        )
+    )
+    assert len(batches) == 3
+    assert [b.batch_index for b in batches] == [0, 1, 2]
+    assert [b.evaluated_count for b in batches] == [2, 2, 2]
+    full_records, full_report = execute_retention_sweep(
+        fixture_records,
+        registry_path=registry_path,
+        now=now_iso,
+    )
+    streamed_records = [rec for b in batches for rec in b.records]
+    assert streamed_records == full_records
+    assert batches[-1].cumulative_report == full_report
+
+    # 2. Preparar entradas NDJSON, Parquet e JSON array legado com os mesmos registros.
+    input_ndjson = tmp_path / "records.ndjson"
+    input_ndjson.write_text(
+        "\n".join(json.dumps(rec, ensure_ascii=False) for rec in fixture_records) + "\n",
+        encoding="utf-8",
+    )
+
+    input_parquet = tmp_path / "records.parquet"
+    pq.write_table(pa.Table.from_pylist(fixture_records), input_parquet)
+
+    input_json = tmp_path / "records.json"
+    input_json.write_text(
+        json.dumps(fixture_records, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "packages" / "agi-n1-stages" / "src")
+
+    # 3. CLI streaming NDJSON -> NDJSON com --batch-size 2.
+    out_ndjson = tmp_path / "swept.ndjson"
+    proc_ndjson = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--input",
+            str(input_ndjson),
+            "--output",
+            str(out_ndjson),
+            "--registry",
+            str(registry_path),
+            "--now",
+            now_iso,
+            "--batch-size",
+            "2",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ndjson.returncode == 0, f"NDJSON CLI falhou: {proc_ndjson.stderr}"
+    receipt_ndjson = json.loads(proc_ndjson.stdout)
+    assert receipt_ndjson["input_format"] == "jsonl"
+    assert receipt_ndjson["output_format"] == "jsonl"
+    assert receipt_ndjson["batch_size"] == 2
+    assert receipt_ndjson["evaluated_count"] == 6
+    assert receipt_ndjson["retained_count"] == 2
+    assert receipt_ndjson["anonymized_count"] == 2
+    assert receipt_ndjson["purged_count"] == 1
+    assert receipt_ndjson["crypto_shredded_count"] == 1
+
+    # 4. CLI streaming Parquet -> Parquet com --batch-size 2.
+    out_parquet = tmp_path / "swept.parquet"
+    proc_parquet = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--input",
+            str(input_parquet),
+            "--output",
+            str(out_parquet),
+            "--registry",
+            str(registry_path),
+            "--now",
+            now_iso,
+            "--batch-size",
+            "2",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_parquet.returncode == 0, f"Parquet CLI falhou: {proc_parquet.stderr}"
+    receipt_parquet = json.loads(proc_parquet.stdout)
+    assert receipt_parquet["input_format"] == "parquet"
+    assert receipt_parquet["output_format"] == "parquet"
+    assert receipt_parquet["batch_size"] == 2
+    assert receipt_parquet["evaluated_count"] == 6
+    assert receipt_parquet["retained_count"] == 2
+    assert receipt_parquet["anonymized_count"] == 2
+    assert receipt_parquet["purged_count"] == 1
+    assert receipt_parquet["crypto_shredded_count"] == 1
+
+    # Determinismo estrito: mesmo conjunto lógico deve produzir SHA-256 idêntico entre NDJSON e Parquet.
+    assert receipt_parquet["output_records_sha256"] == receipt_ndjson["output_records_sha256"]
+    assert receipt_parquet["report_sha256"] == receipt_ndjson["report_sha256"]
+
+    # Validar schema Arrow e conteúdo do Parquet de saída.
+    out_table = pq.read_table(out_parquet)
+    expected_columns = [
+        "record_id",
+        "activity_id",
+        "created_at",
+        "payload",
+        "retention_status",
+        "anonymized_at",
+        "pii_commitment",
+        "shredded_at",
+        "shred_commitment",
+        "extra_json",
+    ]
+    assert out_table.schema.names == expected_columns
+    assert out_table.num_rows == 5
+    rows_by_id = {row["record_id"]: row for row in out_table.to_pylist()}
+    assert "stream-expired-purge-03" not in rows_by_id
+    assert rows_by_id["stream-active-01"]["retention_status"] is None
+    assert rows_by_id["stream-expired-anon-02"]["retention_status"] == "anonymized"
+    assert detect_raw_pii_markers(rows_by_id["stream-expired-anon-02"]["payload"] or "") == {}
+    assert rows_by_id["stream-expired-anon-06"]["retention_status"] == "anonymized"
+    assert detect_raw_pii_markers(rows_by_id["stream-expired-anon-06"]["payload"] or "") == {}
+    assert rows_by_id["stream-expired-shred-04"]["retention_status"] == "crypto_shredded"
+    assert rows_by_id["stream-expired-shred-04"]["payload"] is None
+    assert (rows_by_id["stream-expired-shred-04"]["shred_commitment"] or "").startswith("0x")
+
+    # 5. Compatibilidade com --input JSON array legado + batch-size diferente (4096) -> mesmo SHA-256.
+    out_json = tmp_path / "swept.json"
+    proc_json = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--input",
+            str(input_json),
+            "--output",
+            str(out_json),
+            "--registry",
+            str(registry_path),
+            "--now",
+            now_iso,
+            "--batch-size",
+            "4096",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_json.returncode == 0, f"JSON legado CLI falhou: {proc_json.stderr}"
+    receipt_json_legacy = json.loads(proc_json.stdout)
+    assert receipt_json_legacy["input_format"] == "json"
+    assert receipt_json_legacy["output_format"] == "json"
+    assert receipt_json_legacy["output_records_sha256"] == receipt_ndjson["output_records_sha256"]
+    assert len(json.loads(out_json.read_text(encoding="utf-8"))) == 5
+
+    # 6. Casos negativos fail-closed: schema Parquet inválido e --batch-size inválido.
+    bad_schema_parquet = tmp_path / "bad_schema.parquet"
+    pq.write_table(
+        pa.Table.from_pylist([{"record_id": "x", "created_at": "2026-01-01T00:00:00Z"}]),
+        bad_schema_parquet,
+    )
+    proc_bad_schema = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--input",
+            str(bad_schema_parquet),
+            "--registry",
+            str(registry_path),
+            "--now",
+            now_iso,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bad_schema.returncode != 0
+    assert "FAIL_CLOSED" in proc_bad_schema.stderr
+    assert "activity_id" in proc_bad_schema.stderr
+
+    bad_type_parquet = tmp_path / "bad_type.parquet"
+    pq.write_table(
+        pa.Table.from_pylist([{"activity_id": 123, "created_at": "2026-01-01T00:00:00Z"}]),
+        bad_type_parquet,
+    )
+    proc_bad_type = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--input",
+            str(bad_type_parquet),
+            "--registry",
+            str(registry_path),
+            "--now",
+            now_iso,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bad_type.returncode != 0
+    assert "FAIL_CLOSED" in proc_bad_type.stderr
+
+    proc_bad_batch = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--input",
+            str(input_ndjson),
+            "--registry",
+            str(registry_path),
+            "--now",
+            now_iso,
+            "--batch-size",
+            "0",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bad_batch.returncode != 0
+    assert "FAIL_CLOSED" in proc_bad_batch.stderr
+
+
 def test_m6_retention_sweep_cli_streams_ndjson_without_full_read(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2853,21 +3153,27 @@ def test_m6_retention_sweep_cli_streams_ndjson_without_full_read(
 
     monkeypatch.setattr(Path, "read_text", _guarded_read_text)
 
-    # Espião nos lotes recebidos por RetentionEngine.sweep para comprovar múltiplos lotes.
+    # Espião nos lotes emitidos por RetentionEngine.sweep_batches para comprovar múltiplos lotes.
     observed_batch_sizes: list[int] = []
-    original_sweep = RetentionEngine.sweep
+    original_sweep_batches = RetentionEngine.sweep_batches
 
-    def _spied_sweep(
+    def _spied_sweep_batches(
         self: RetentionEngine,
         records: object,
         *,
+        batch_size: int = 1000,
         now: object = None,
     ) -> object:
-        batch_list = list(records)  # type: ignore[call-overload]
-        observed_batch_sizes.append(len(batch_list))
-        return original_sweep(self, batch_list, now=now)  # type: ignore[arg-type]
+        for batch in original_sweep_batches(
+            self,
+            records,  # type: ignore[arg-type]
+            batch_size=batch_size,
+            now=now,  # type: ignore[arg-type]
+        ):
+            observed_batch_sizes.append(batch.evaluated_count)
+            yield batch
 
-    monkeypatch.setattr(RetentionEngine, "sweep", _spied_sweep)
+    monkeypatch.setattr(RetentionEngine, "sweep_batches", _spied_sweep_batches)
 
     out_b2 = tmp_path / "swept_b2.jsonl"
     receipt_b2_path = tmp_path / "receipt_b2.json"
@@ -2960,7 +3266,7 @@ def test_m6_retention_sweep_cli_streams_ndjson_without_full_read(
     assert rc_invalid_batch != 0
     assert "FAIL_CLOSED" in captured_invalid.err
 
-    # Fail-closed: erro em lote posterior não pode deixar arquivo --output parcial.
+    # Fail-closed atômico: erro em lote posterior não cria --output parcial nem corrompe arquivo existente.
     bad_midstream = tmp_path / "bad_midstream.jsonl"
     bad_midstream.write_text(
         "\n".join(
@@ -2999,6 +3305,29 @@ def test_m6_retention_sweep_cli_streams_ndjson_without_full_read(
     assert rc_midstream != 0
     assert "FAIL_CLOSED" in captured_midstream.err
     assert not partial_out.exists()
+
+    # Atomicidade: arquivo --output pré-existente deve permanecer intacto em erro no meio do stream.
+    existing_out = tmp_path / "existing_output.jsonl"
+    existing_out.write_text('{"sentinel":"preserve"}\n', encoding="utf-8")
+    rc_preserve = cli_module.main(
+        [
+            "--input",
+            str(bad_midstream),
+            "--output",
+            str(existing_out),
+            "--registry",
+            str(registry_path),
+            "--now",
+            "2026-12-21T00:00:00Z",
+            "--batch-size",
+            "2",
+        ]
+    )
+    captured_preserve = capsys.readouterr()
+    assert rc_preserve != 0
+    assert "FAIL_CLOSED" in captured_preserve.err
+    with existing_out.open("r", encoding="utf-8") as fh:
+        assert fh.read() == '{"sentinel":"preserve"}\n'
 
 
 if __name__ == "__main__":

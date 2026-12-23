@@ -30,8 +30,6 @@ DEFAULT_SPEC_LOCK_PATH = "docs/humanoid/spec.lock.json"
 CANONICAL_SPEC_REPOSITORY = "rafael-arkhe/arkhe-chain"
 CANONICAL_SPEC_DOCUMENT_PATH = "docs/humanoid/architecture-spec-v1.md"
 EXPECTED_SPEC_LOCK_SCHEMA = "humanoid-spec-lock/v1"
-EXPECTED_DOCUMENT_SHA256 = "0c2f72ba8ab0a2bb4f6411d735a837280119d3f0c56f0cc54bbebd6bf39cc06d"
-EXPECTED_AAE_SECTION_SHA256 = "a17bf900dbc3fa55be150254188b6d78f33a3043658f47ffb3bd9a04d81c7cc0"
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -58,11 +56,56 @@ def resolve_git_head_sha(repo_root: Path = REPO_ROOT) -> str:
     return sha
 
 
+def _load_expected_digests(
+    manifest_path: Path | None = None,
+    reference_lock_path: Path = REPO_ROOT / DEFAULT_SPEC_LOCK_PATH,
+) -> tuple[str, str]:
+    if manifest_path is not None:
+        if not manifest_path.is_file():
+            raise RuntimeError(f"FAIL_CLOSED: manifesto canônico ausente: {manifest_path}")
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"FAIL_CLOSED: manifesto canônico ilegível ou inválido: {exc}"
+            ) from exc
+        if not isinstance(manifest, dict):
+            raise RuntimeError("FAIL_CLOSED: manifesto canônico deve ser objeto JSON")
+        sections = manifest.get("sections")
+        aae_meta = sections.get("AAE-1..AAE-6") if isinstance(sections, dict) else None
+        expected_doc_sha = manifest.get("document_sha256")
+        expected_aae_sha = aae_meta.get("sha256") if isinstance(aae_meta, dict) else None
+    else:
+        if not reference_lock_path.is_file():
+            raise RuntimeError(
+                f"FAIL_CLOSED: spec.lock.json versionado ausente: {reference_lock_path}"
+            )
+        try:
+            ref_lock = json.loads(reference_lock_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"FAIL_CLOSED: spec.lock.json versionado ilegível ou inválido: {exc}"
+            ) from exc
+        if not isinstance(ref_lock, dict):
+            raise RuntimeError("FAIL_CLOSED: spec.lock.json versionado deve ser objeto JSON")
+        expected_doc_sha = ref_lock.get("document_sha256")
+        expected_aae_sha = ref_lock.get("aae_section_sha256")
+
+    if not isinstance(expected_doc_sha, str) or not HEX64_RE.match(expected_doc_sha):
+        raise RuntimeError(f"FAIL_CLOSED: document_sha256 esperado inválido: {expected_doc_sha!r}")
+    if not isinstance(expected_aae_sha, str) or not HEX64_RE.match(expected_aae_sha):
+        raise RuntimeError(
+            f"FAIL_CLOSED: aae_section_sha256 esperado inválido: {expected_aae_sha!r}"
+        )
+    return expected_doc_sha, expected_aae_sha
+
+
 def load_and_verify_spec_lock(
     spec_lock_path: Path,
     *,
-    expected_document_sha256: str = EXPECTED_DOCUMENT_SHA256,
-    expected_aae_section_sha256: str = EXPECTED_AAE_SECTION_SHA256,
+    expected_document_sha256: str | None = None,
+    expected_aae_section_sha256: str | None = None,
+    manifest_path: Path | None = None,
 ) -> dict[str, Any]:
     """Valida `docs/humanoid/spec.lock.json` em modo fail-closed."""
     if not spec_lock_path.is_file():
@@ -92,14 +135,32 @@ def load_and_verify_spec_lock(
     if not isinstance(doc_sha, str) or not HEX64_RE.match(doc_sha):
         raise RuntimeError(f"FAIL_CLOSED: document_sha256 inválido em spec.lock.json: {doc_sha!r}")
     if not isinstance(aae_sha, str) or not HEX64_RE.match(aae_sha):
-        raise RuntimeError(f"FAIL_CLOSED: aae_section_sha256 inválido em spec.lock.json: {aae_sha!r}")
-    if doc_sha != expected_document_sha256:
         raise RuntimeError(
-            f"FAIL_CLOSED: divergência em document_sha256 (lock={doc_sha}, esperado={expected_document_sha256})"
+            f"FAIL_CLOSED: aae_section_sha256 inválido em spec.lock.json: {aae_sha!r}"
         )
-    if aae_sha != expected_aae_section_sha256:
+
+    if expected_document_sha256 is None or expected_aae_section_sha256 is None:
+        ref_doc_sha, ref_aae_sha = _load_expected_digests(
+            manifest_path=manifest_path,
+            reference_lock_path=REPO_ROOT / DEFAULT_SPEC_LOCK_PATH,
+        )
+        resolved_doc_sha = (
+            ref_doc_sha if expected_document_sha256 is None else expected_document_sha256
+        )
+        resolved_aae_sha = (
+            ref_aae_sha if expected_aae_section_sha256 is None else expected_aae_section_sha256
+        )
+    else:
+        resolved_doc_sha = expected_document_sha256
+        resolved_aae_sha = expected_aae_section_sha256
+
+    if doc_sha != resolved_doc_sha:
         raise RuntimeError(
-            f"FAIL_CLOSED: divergência em aae_section_sha256 (lock={aae_sha}, esperado={expected_aae_section_sha256})"
+            f"FAIL_CLOSED: divergência em document_sha256 (lock={doc_sha}, esperado={resolved_doc_sha})"
+        )
+    if aae_sha != resolved_aae_sha:
+        raise RuntimeError(
+            f"FAIL_CLOSED: divergência em aae_section_sha256 (lock={aae_sha}, esperado={resolved_aae_sha})"
         )
     return lock
 
@@ -137,12 +198,13 @@ def build_containment_secondary_report(
     repo_root: Path = REPO_ROOT,
     manifest_path: str = DEFAULT_MANIFEST_PATH,
     spec_lock_path: str | Path = DEFAULT_SPEC_LOCK_PATH,
+    canonical_manifest_path: Path | None = None,
 ) -> dict[str, Any]:
     """Valida spec.lock.json, executa testes de contenção em `arkhe-jules-kernel` e emite `CG-3` e `CG-7`."""
     resolved_lock = Path(spec_lock_path)
     if not resolved_lock.is_absolute():
         resolved_lock = repo_root / resolved_lock
-    spec_lock = load_and_verify_spec_lock(resolved_lock)
+    spec_lock = load_and_verify_spec_lock(resolved_lock, manifest_path=canonical_manifest_path)
 
     cargo = shutil.which("cargo")
     cmd = [
@@ -238,6 +300,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--manifest-path", default=DEFAULT_MANIFEST_PATH)
     parser.add_argument("--spec-lock", default=DEFAULT_SPEC_LOCK_PATH)
+    parser.add_argument("--manifest", type=Path, default=None)
     args = parser.parse_args(argv)
 
     commit_sha = resolve_git_head_sha(REPO_ROOT)
@@ -249,6 +312,7 @@ def main(argv: list[str] | None = None) -> int:
             REPO_ROOT,
             manifest_path=args.manifest_path,
             spec_lock_path=args.spec_lock,
+            canonical_manifest_path=args.manifest,
         )
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)

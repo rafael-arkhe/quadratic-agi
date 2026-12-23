@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """CLI determinístico de varredura de retenção, anonimização e expurgo LGPD (Marco M6).
 
-Lê registros em NDJSON (`.jsonl`/`.ndjson`) ou JSON (lista de objetos), aplica
-`execute_retention_sweep()` contra `docs/compliance/m6/registro-base-legal-finalidade.json`
-e emite um recibo determinístico de descarte/anonimização sem importar `agi_core.copilot`.
+Lê registros em streaming por lotes de NDJSON (`.jsonl`/`.ndjson`), Parquet (`.parquet`)
+ou JSON legado (lista de objetos), aplica `iter_retention_sweep_batches()` contra
+`docs/compliance/m6/registro-base-legal-finalidade.json` e emite recibo determinístico
+de descarte/anonimização sem importar `agi_core.copilot`.
 """
 
 from __future__ import annotations
@@ -14,20 +15,37 @@ import json
 import os
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
 
-from agi_n1_stages.compliance import DEFAULT_COMPLIANCE_DIR
-from agi_n1_stages.governance.retention import RetentionEngine
+from agi_n1_stages.compliance import DEFAULT_COMPLIANCE_DIR, RetentionSweepReport
+from agi_n1_stages.governance.retention import (
+    DEFAULT_SWEEP_BATCH_SIZE,
+    RetentionEngine,
+    iter_retention_sweep_batches,
+)
 from agi_n1_stages.governance.schema import canonical_json_bytes
 
 M6_RETENTION_SWEEP_RECEIPT_SCHEMA_VERSION = "1.0.0"
 DEFAULT_REGISTRY_PATH = DEFAULT_COMPLIANCE_DIR / "registro-base-legal-finalidade.json"
 DEFAULT_ANONYMIZATION_SALT = "lgpd-m6-retention-v1"
-DEFAULT_BATCH_SIZE = 1000
+DEFAULT_BATCH_SIZE = DEFAULT_SWEEP_BATCH_SIZE
+SUPPORTED_FORMATS: frozenset[str] = frozenset({"json", "jsonl", "parquet"})
+PARQUET_REQUIRED_COLUMNS: tuple[str, ...] = ("activity_id", "created_at")
+PARQUET_STANDARD_FIELDS: tuple[str, ...] = (
+    "record_id",
+    "activity_id",
+    "created_at",
+    "payload",
+    "retention_status",
+    "anonymized_at",
+    "pii_commitment",
+    "shredded_at",
+    "shred_commitment",
+)
 
 
 @dataclass(frozen=True)
@@ -40,7 +58,6 @@ class RetentionSweepCliReceipt:
     registry_path: str
     input_format: str
     output_format: str
-    batch_size: int
     evaluated_count: int
     retained_count: int
     anonymized_count: int
@@ -50,99 +67,179 @@ class RetentionSweepCliReceipt:
     swept_at: str
     report_sha256: str
     output_records_sha256: str
+    batch_size: int = DEFAULT_BATCH_SIZE
+
+    def __post_init__(self) -> None:
+        if self.input_format not in SUPPORTED_FORMATS:
+            raise ValueError(
+                f"input_format não suportado no contrato de recibo M6: {self.input_format!r}"
+            )
+        if self.output_format not in SUPPORTED_FORMATS:
+            raise ValueError(
+                f"output_format não suportado no contrato de recibo M6: {self.output_format!r}"
+            )
+        if (
+            isinstance(self.batch_size, bool)
+            or not isinstance(self.batch_size, int)
+            or self.batch_size < 1
+        ):
+            raise ValueError(f"batch_size deve ser inteiro >= 1, recebido: {self.batch_size!r}")
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa o recibo em dicionário JSON-compatível."""
         return asdict(self)
 
 
+def _import_pyarrow() -> tuple[Any, Any]:
+    """Importa `pyarrow` e `pyarrow.parquet` sob demanda de forma fail-closed."""
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ImportError as exc:
+        raise ValueError(
+            "Suporte colunar Parquet requer o pacote 'pyarrow' instalado no ambiente"
+        ) from exc
+    return pa, pq
+
+
+def _normalize_parquet_value(value: Any) -> Any:
+    """Normaliza valores Arrow/Python para tipos JSON-canônicos determinísticos."""
+    if isinstance(value, datetime):
+        dt = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        return dt.isoformat().replace("+00:00", "Z")
+    if isinstance(value, list):
+        return [_normalize_parquet_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _normalize_parquet_value(v) for k, v in value.items()}
+    return value
+
+
+def _validate_parquet_input_schema(schema: Any, *, pa: Any, input_path: Path) -> None:
+    """Valida fail-closed o schema Arrow de entrada antes de ler lotes Parquet."""
+    column_names = set(schema.names)
+    missing = [col for col in PARQUET_REQUIRED_COLUMNS if col not in column_names]
+    if missing:
+        raise ValueError(
+            f"Schema Parquet inválido em {input_path}: colunas obrigatórias ausentes: "
+            f"{', '.join(missing)}"
+        )
+
+    activity_type = schema.field("activity_id").type
+    if pa.types.is_dictionary(activity_type):
+        activity_type = activity_type.value_type
+    if not (
+        pa.types.is_string(activity_type)
+        or pa.types.is_large_string(activity_type)
+        or (hasattr(pa.types, "is_string_view") and pa.types.is_string_view(activity_type))
+    ):
+        raise ValueError(
+            f"Schema Parquet inválido em {input_path}: coluna 'activity_id' deve ser string, "
+            f"recebido {schema.field('activity_id').type}"
+        )
+
+    created_type = schema.field("created_at").type
+    if pa.types.is_dictionary(created_type):
+        created_type = created_type.value_type
+    created_supported = (
+        pa.types.is_string(created_type)
+        or pa.types.is_large_string(created_type)
+        or (hasattr(pa.types, "is_string_view") and pa.types.is_string_view(created_type))
+        or pa.types.is_timestamp(created_type)
+        or pa.types.is_integer(created_type)
+        or pa.types.is_floating(created_type)
+    )
+    if not created_supported:
+        raise ValueError(
+            f"Schema Parquet inválido em {input_path}: coluna 'created_at' deve ser "
+            f"string, timestamp ou numérico, recebido {schema.field('created_at').type}"
+        )
+
+
 def _detect_input_format(input_path: Path) -> str:
-    """Valida existência e determina o formato de entrada (`jsonl` ou `json`)."""
+    """Detecta o formato de entrada de forma determinística e fail-closed."""
     if not input_path.is_file():
         raise ValueError(f"Arquivo de entrada ausente: {input_path}")
+
     suffix = input_path.suffix.lower()
     if suffix in {".jsonl", ".ndjson"}:
         return "jsonl"
+    if suffix in {".parquet", ".pq"}:
+        return "parquet"
     return "json"
 
 
-def _iter_ndjson_batches(
-    input_path: Path,
-    *,
-    batch_size: int,
-) -> Iterator[list[dict[str, Any]]]:
-    """Lê NDJSON/JSONL em streaming linha a linha via `input_path.open(...)` em lotes."""
-    if batch_size <= 0:
-        raise ValueError(f"--batch-size deve ser um inteiro positivo, recebido {batch_size}")
-
+def _iter_jsonl_records(input_path: Path) -> Iterator[dict[str, Any]]:
+    """Itera registros NDJSON/JSONL linha a linha sem carregar o arquivo inteiro em RAM."""
     seen_any = False
-    batch: list[dict[str, Any]] = []
-    with input_path.open("r", encoding="utf-8") as handle:
-        for line_no, raw_line in enumerate(handle, start=1):
+    with input_path.open("r", encoding="utf-8") as fh:
+        for line_no, raw_line in enumerate(fh, start=1):
             line = raw_line.strip()
             if not line:
                 continue
             item = json.loads(line)
             if not isinstance(item, dict):
                 raise ValueError(
-                    f"Linha {line_no} de {input_path} deve conter um objeto JSON, recebido {type(item).__name__}"
+                    f"Linha {line_no} de {input_path} deve conter um objeto JSON, "
+                    f"recebido {type(item).__name__}"
                 )
             seen_any = True
-            batch.append(item)
-            if len(batch) >= batch_size:
-                yield batch
-                batch = []
-    if batch:
-        yield batch
+            yield item
     if not seen_any:
         raise ValueError(f"Arquivo de entrada vazio: {input_path}")
 
 
-def _iter_json_batches(
-    input_path: Path,
-    *,
-    batch_size: int,
-) -> Iterator[list[dict[str, Any]]]:
-    """Lê arquivo JSON (array de objetos) via `input_path.open(...)` e emite lotes."""
-    if batch_size <= 0:
-        raise ValueError(f"--batch-size deve ser um inteiro positivo, recebido {batch_size}")
+def _iter_parquet_records(input_path: Path, *, batch_size: int) -> Iterator[dict[str, Any]]:
+    """Itera registros de arquivo Parquet em lotes via PyArrow com validação fail-closed."""
+    pa, pq = _import_pyarrow()
+    try:
+        parquet_file = pq.ParquetFile(input_path)
+    except Exception as exc:  # noqa: BLE001 - falha fechada em Parquet corrompido
+        raise ValueError(f"Arquivo Parquet inválido {input_path}: {exc}") from exc
 
-    with input_path.open("r", encoding="utf-8") as handle:
-        stripped = handle.read().strip()
-    if not stripped:
+    _validate_parquet_input_schema(parquet_file.schema_arrow, pa=pa, input_path=input_path)
+    if parquet_file.metadata is None or parquet_file.metadata.num_rows == 0:
         raise ValueError(f"Arquivo de entrada vazio: {input_path}")
 
-    parsed = json.loads(stripped)
+    for record_batch in parquet_file.iter_batches(batch_size=batch_size):
+        for row in record_batch.to_pylist():
+            yield {str(k): _normalize_parquet_value(v) for k, v in row.items()}
+
+
+def _iter_json_array_records(input_path: Path) -> Iterator[dict[str, Any]]:
+    """Itera registros de arquivo JSON array legado sem usar `read_text()`."""
+    with input_path.open("r", encoding="utf-8") as fh:
+        first_chunk = fh.read(1)
+        if not first_chunk:
+            raise ValueError(f"Arquivo de entrada vazio: {input_path}")
+        fh.seek(0)
+        parsed = json.load(fh)
+
     if not isinstance(parsed, list):
         raise ValueError(
-            f"Arquivo JSON {input_path} deve conter uma lista de objetos, recebido {type(parsed).__name__}"
+            f"Arquivo JSON {input_path} deve conter uma lista de objetos, "
+            f"recebido {type(parsed).__name__}"
         )
-
-    batch: list[dict[str, Any]] = []
     for idx, item in enumerate(parsed):
         if not isinstance(item, dict):
             raise ValueError(
-                f"Elemento {idx} de {input_path} deve ser um objeto JSON, recebido {type(item).__name__}"
+                f"Elemento {idx} de {input_path} deve ser um objeto JSON, "
+                f"recebido {type(item).__name__}"
             )
-        batch.append(item)
-        if len(batch) >= batch_size:
-            yield batch
-            batch = []
-    if batch:
-        yield batch
+        yield item
 
 
-def _iter_record_batches(
+def _iter_input_records(
     input_path: Path,
     *,
-    input_format: str,
     batch_size: int,
-) -> Iterator[list[dict[str, Any]]]:
-    """Itera lotes de registros no formato detectado sem carregar NDJSON inteiro em RAM."""
+) -> tuple[Iterator[dict[str, Any]], str]:
+    """Retorna iterador streaming de registros e o formato de entrada detectado."""
+    input_format = _detect_input_format(input_path)
     if input_format == "jsonl":
-        yield from _iter_ndjson_batches(input_path, batch_size=batch_size)
-        return
-    yield from _iter_json_batches(input_path, batch_size=batch_size)
+        return _iter_jsonl_records(input_path), input_format
+    if input_format == "parquet":
+        return _iter_parquet_records(input_path, batch_size=batch_size), input_format
+    return _iter_json_array_records(input_path), input_format
 
 
 def _resolve_output_format(
@@ -151,31 +248,129 @@ def _resolve_output_format(
     input_format: str,
     output_path: Path | None,
 ) -> str:
-    if requested in {"json", "jsonl"}:
+    if requested in SUPPORTED_FORMATS:
         return requested
     if output_path is not None:
         suffix = output_path.suffix.lower()
         if suffix in {".jsonl", ".ndjson"}:
             return "jsonl"
+        if suffix in {".parquet", ".pq"}:
+            return "parquet"
         if suffix == ".json":
             return "json"
     return input_format
 
 
-class _StreamingOutputWriter:
-    """Escritor incremental e atômico (fail-closed) para saída NDJSON ou JSON."""
+def _build_parquet_output_schema(pa: Any) -> Any:
+    """Retorna o schema Arrow canônico explícito de saída para arquivos Parquet M6."""
+    return pa.schema(
+        [
+            pa.field("record_id", pa.string(), nullable=True),
+            pa.field("activity_id", pa.string(), nullable=False),
+            pa.field("created_at", pa.string(), nullable=False),
+            pa.field("payload", pa.string(), nullable=True),
+            pa.field("retention_status", pa.string(), nullable=True),
+            pa.field("anonymized_at", pa.string(), nullable=True),
+            pa.field("pii_commitment", pa.string(), nullable=True),
+            pa.field("shredded_at", pa.string(), nullable=True),
+            pa.field("shred_commitment", pa.string(), nullable=True),
+            pa.field("extra_json", pa.string(), nullable=True),
+        ]
+    )
 
-    def __init__(self, output_path: Path | None, *, output_format: str) -> None:
+
+def _stringify_optional_field(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _project_record_to_parquet_row(record: Mapping[str, Any]) -> dict[str, str | None]:
+    """Projeta um registro resultante para o schema Arrow canônico de saída."""
+    row: dict[str, str | None] = {
+        "record_id": _stringify_optional_field(record.get("record_id")),
+        "activity_id": str(record["activity_id"]),
+        "created_at": str(record["created_at"]),
+        "payload": _stringify_optional_field(record.get("payload")),
+        "retention_status": _stringify_optional_field(record.get("retention_status")),
+        "anonymized_at": _stringify_optional_field(record.get("anonymized_at")),
+        "pii_commitment": _stringify_optional_field(record.get("pii_commitment")),
+        "shredded_at": _stringify_optional_field(record.get("shredded_at")),
+        "shred_commitment": _stringify_optional_field(record.get("shred_commitment")),
+        "extra_json": None,
+    }
+    standard_set = set(PARQUET_STANDARD_FIELDS)
+    extras = {k: v for k, v in record.items() if k not in standard_set}
+    if extras:
+        row["extra_json"] = json.dumps(
+            extras,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    return row
+
+
+class _IncrementalCanonicalRecordsHasher:
+    """Calcula SHA-256 canônico incremental de registros sem manter lista completa em RAM."""
+
+    def __init__(self) -> None:
+        self._hasher = hashlib.sha256(b'{"records":[')
+        self._count = 0
+
+    def update(self, record: Mapping[str, Any]) -> None:
+        if self._count > 0:
+            self._hasher.update(b",")
+        self._hasher.update(canonical_json_bytes(dict(record)))
+        self._count += 1
+
+    def hexdigest(self) -> str:
+        final_hasher = self._hasher.copy()
+        final_hasher.update(b"]}")
+        return final_hasher.hexdigest()
+
+
+class _IncrementalRecordWriter:
+    """Escritor incremental e atômico (fail-closed) para NDJSON, Parquet (Arrow) e JSON legado."""
+
+    def __init__(self, *, output_path: Path, output_format: str) -> None:
+        if output_format not in SUPPORTED_FORMATS:
+            raise ValueError(f"output_format não suportado: {output_format!r}")
         self._output_path = output_path
         self._output_format = output_format
         self._tmp_path: Path | None = None
-        self._handle: IO[str] | None = None
-        self._count = 0
+        self._file: IO[str] | None = None
+        self._parquet_writer: Any = None
+        self._parquet_schema: Any = None
+        self._pa: Any = None
+        self._written_count = 0
 
-    def __enter__(self) -> _StreamingOutputWriter:
-        if self._output_path is not None:
-            self._output_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_file = tempfile.NamedTemporaryFile(
+    def __enter__(self) -> _IncrementalRecordWriter:
+        self._output_path.parent.mkdir(parents=True, exist_ok=True)
+        if self._output_format == "parquet":
+            pa, pq = _import_pyarrow()
+            self._pa = pa
+            self._parquet_schema = _build_parquet_output_schema(pa)
+            with tempfile.NamedTemporaryFile(
+                dir=self._output_path.parent,
+                prefix=f".{self._output_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                self._tmp_path = Path(tmp_file.name)
+            try:
+                self._parquet_writer = pq.ParquetWriter(
+                    self._tmp_path,
+                    self._parquet_schema,
+                )
+            except Exception:
+                self._tmp_path.unlink(missing_ok=True)
+                self._tmp_path = None
+                raise
+        else:
+            tmp_text = tempfile.NamedTemporaryFile(
                 mode="w",
                 encoding="utf-8",
                 dir=self._output_path.parent,
@@ -183,62 +378,93 @@ class _StreamingOutputWriter:
                 suffix=".tmp",
                 delete=False,
             )
-            self._tmp_path = Path(tmp_file.name)
-            self._handle = tmp_file
+            self._tmp_path = Path(tmp_text.name)
+            self._file = tmp_text
         return self
 
-    def write_record(self, record: dict[str, Any], canonical_line: str) -> None:
-        if self._handle is None:
+    def write_batch(self, records: list[dict[str, Any]]) -> None:
+        if not records:
             return
         if self._output_format == "jsonl":
-            self._handle.write(canonical_line + "\n")
-        else:
-            if self._count == 0:
-                self._handle.write("[\n")
-            else:
-                self._handle.write(",\n")
-            formatted = json.dumps(record, ensure_ascii=False, sort_keys=True, indent=2)
-            indented = "\n".join(f"  {line}" for line in formatted.splitlines())
-            self._handle.write(indented)
-        self._count += 1
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: object,
-    ) -> None:
-        if self._handle is None or self._tmp_path is None or self._output_path is None:
+            assert self._file is not None
+            for rec in records:
+                self._file.write(
+                    json.dumps(rec, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                    + "\n"
+                )
+                self._written_count += 1
             return
+        if self._output_format == "json":
+            assert self._file is not None
+            for rec in records:
+                if self._written_count == 0:
+                    self._file.write("[\n")
+                else:
+                    self._file.write(",\n")
+                serialized = json.dumps(rec, ensure_ascii=False, sort_keys=True, indent=2)
+                indented = "\n".join(f"  {line}" for line in serialized.splitlines())
+                self._file.write(indented)
+                self._written_count += 1
+            return
+        if self._output_format == "parquet":
+            assert self._parquet_writer is not None
+            assert self._pa is not None
+            rows = [_project_record_to_parquet_row(rec) for rec in records]
+            table = self._pa.Table.from_pylist(rows, schema=self._parquet_schema)
+            self._parquet_writer.write_table(table)
+            self._written_count += len(rows)
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        committed = False
         try:
             if exc_type is None:
-                if self._output_format == "json":
-                    self._handle.write("[]\n" if self._count == 0 else "\n]\n")
-                self._handle.flush()
-                self._handle.close()
-                os.replace(self._tmp_path, self._output_path)
-            else:
-                self._handle.close()
+                if self._output_format == "json" and self._file is not None:
+                    if self._written_count == 0:
+                        self._file.write("[]\n")
+                    else:
+                        self._file.write("\n]\n")
+                elif self._output_format == "parquet" and self._parquet_writer is not None:
+                    if self._written_count == 0:
+                        empty_table = self._pa.Table.from_pylist([], schema=self._parquet_schema)
+                        self._parquet_writer.write_table(empty_table)
+                if self._file is not None:
+                    self._file.flush()
+                    self._file.close()
+                    self._file = None
+                if self._parquet_writer is not None:
+                    self._parquet_writer.close()
+                    self._parquet_writer = None
+                if self._tmp_path is not None:
+                    os.replace(self._tmp_path, self._output_path)
+                    committed = True
+        finally:
+            if self._file is not None:
+                self._file.close()
+                self._file = None
+            if self._parquet_writer is not None:
+                self._parquet_writer.close()
+                self._parquet_writer = None
+            if not committed and self._tmp_path is not None:
                 self._tmp_path.unlink(missing_ok=True)
-        except Exception:
-            self._handle.close()
-            self._tmp_path.unlink(missing_ok=True)
-            raise
+            self._tmp_path = None
 
 
 def build_parser() -> argparse.ArgumentParser:
     """Constrói o parser CLI para a varredura de retenção LGPD M6."""
     parser = argparse.ArgumentParser(
         description=(
-            "Executa varredura determinística de retenção, anonimização e expurgo LGPD (Marco M6) "
-            "contra docs/compliance/m6/registro-base-legal-finalidade.json."
+            "Executa varredura determinística em streaming de retenção, anonimização e expurgo "
+            "LGPD (Marco M6) contra docs/compliance/m6/registro-base-legal-finalidade.json."
         )
     )
     parser.add_argument(
         "--input",
         required=True,
         type=Path,
-        help="Caminho do arquivo de entrada em formato JSON (array) ou NDJSON/JSONL.",
+        help=(
+            "Caminho do arquivo de entrada em formato NDJSON/JSONL (`.jsonl`/`.ndjson`), "
+            "Parquet (`.parquet`) ou JSON array legado (`.json`)."
+        ),
     )
     parser.add_argument(
         "--output",
@@ -272,7 +498,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--output-format",
-        choices=("auto", "json", "jsonl"),
+        choices=("auto", "json", "jsonl", "parquet"),
         default="auto",
         help="Formato de serialização do arquivo --output (padrão: auto).",
     )
@@ -280,10 +506,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--batch-size",
         type=int,
         default=DEFAULT_BATCH_SIZE,
-        help=(
-            "Tamanho máximo de cada lote processado em streaming para arquivos NDJSON/JSONL "
-            f"(padrão: {DEFAULT_BATCH_SIZE})."
-        ),
+        help=f"Quantidade de registros processados por lote em streaming (padrão: {DEFAULT_BATCH_SIZE}).",
     )
     return parser
 
@@ -296,76 +519,51 @@ def main(argv: list[str] | None = None) -> int:
     assert "agi_core.copilot" not in sys.modules
 
     try:
-        if args.batch_size <= 0:
-            raise ValueError(
-                f"--batch-size deve ser um inteiro positivo, recebido {args.batch_size}"
-            )
-        input_format = _detect_input_format(args.input)
+        if isinstance(args.batch_size, bool) or args.batch_size < 1:
+            raise ValueError(f"--batch-size deve ser inteiro >= 1, recebido: {args.batch_size!r}")
+
+        records_iter, input_format = _iter_input_records(
+            args.input,
+            batch_size=args.batch_size,
+        )
         output_format = _resolve_output_format(
             args.output_format,
             input_format=input_format,
             output_path=args.output,
         )
-        engine = RetentionEngine.from_registry(
+
+        hasher = _IncrementalCanonicalRecordsHasher()
+        report: RetentionSweepReport | None = None
+
+        batches = iter_retention_sweep_batches(
+            records_iter,
+            batch_size=args.batch_size,
             registry_path=args.registry,
+            now=args.now,
             anonymization_salt=args.salt,
         )
-        sweep_now: datetime | str = datetime.now(UTC) if args.now is None else args.now
 
-        evaluated_count = 0
-        retained_count = 0
-        anonymized_count = 0
-        purged_count = 0
-        crypto_shredded_count = 0
-        swept_at: str | None = None
+        if args.output is not None:
+            with _IncrementalRecordWriter(
+                output_path=args.output,
+                output_format=output_format,
+            ) as writer:
+                for batch in batches:
+                    for rec in batch.records:
+                        hasher.update(rec)
+                    writer.write_batch(batch.records)
+                    report = batch.cumulative_report
+        else:
+            for batch in batches:
+                for rec in batch.records:
+                    hasher.update(rec)
+                report = batch.cumulative_report
 
-        records_hasher = hashlib.sha256()
-        records_hasher.update(b'{"records":[')
-        emitted_records = 0
-
-        with _StreamingOutputWriter(args.output, output_format=output_format) as writer:
-            for batch in _iter_record_batches(
-                args.input,
-                input_format=input_format,
-                batch_size=args.batch_size,
-            ):
-                batch_resulting, batch_report = engine.sweep(batch, now=sweep_now)
-                if swept_at is None:
-                    swept_at = batch_report.swept_at
-                evaluated_count += batch_report.evaluated_count
-                retained_count += batch_report.retained_count
-                anonymized_count += batch_report.anonymized_count
-                purged_count += batch_report.purged_count
-                crypto_shredded_count += batch_report.crypto_shredded_count
-
-                for rec in batch_resulting:
-                    canonical_line = json.dumps(
-                        rec,
-                        ensure_ascii=False,
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    )
-                    if emitted_records > 0:
-                        records_hasher.update(b",")
-                    records_hasher.update(canonical_line.encode("utf-8"))
-                    writer.write_record(rec, canonical_line)
-                    emitted_records += 1
-
-        records_hasher.update(b"]}")
-        if swept_at is None:
-            _, empty_report = engine.sweep([], now=sweep_now)
-            swept_at = empty_report.swept_at
-
-        report_body: dict[str, Any] = {
-            "evaluated_count": evaluated_count,
-            "retained_count": retained_count,
-            "anonymized_count": anonymized_count,
-            "purged_count": purged_count,
-            "crypto_shredded_count": crypto_shredded_count,
-            "policy_sha256": engine.policy_sha256,
-            "swept_at": swept_at,
-        }
-        report_sha256 = hashlib.sha256(canonical_json_bytes(report_body)).hexdigest()
+        if report is None:
+            _, report = RetentionEngine.from_registry(
+                registry_path=args.registry,
+                anonymization_salt=args.salt,
+            ).sweep([], now=args.now)
 
         receipt = RetentionSweepCliReceipt(
             schema_version=M6_RETENTION_SWEEP_RECEIPT_SCHEMA_VERSION,
@@ -374,16 +572,16 @@ def main(argv: list[str] | None = None) -> int:
             registry_path=str(args.registry),
             input_format=input_format,
             output_format=output_format,
+            evaluated_count=report.evaluated_count,
+            retained_count=report.retained_count,
+            anonymized_count=report.anonymized_count,
+            purged_count=report.purged_count,
+            crypto_shredded_count=report.crypto_shredded_count,
+            policy_sha256=report.policy_sha256,
+            swept_at=report.swept_at,
+            report_sha256=report.report_sha256,
+            output_records_sha256=hasher.hexdigest(),
             batch_size=args.batch_size,
-            evaluated_count=evaluated_count,
-            retained_count=retained_count,
-            anonymized_count=anonymized_count,
-            purged_count=purged_count,
-            crypto_shredded_count=crypto_shredded_count,
-            policy_sha256=engine.policy_sha256,
-            swept_at=swept_at,
-            report_sha256=report_sha256,
-            output_records_sha256=records_hasher.hexdigest(),
         )
         serialized_receipt = json.dumps(receipt.to_dict(), ensure_ascii=False, sort_keys=True)
         if args.receipt is not None:
