@@ -91,6 +91,19 @@
     },
     {
       "inputs": [],
+      "name": "RECOVERY_REGISTER_CONSENT_SCOPE",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "RECOVERY_RELEASE_HOLD",
       "outputs": [
         {
@@ -169,6 +182,32 @@
     },
     {
       "inputs": [],
+      "name": "RECOVERY_SET_CONSENT_SCOPE",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_SET_DEFAULT_MAX_GAS",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "RECOVERY_SET_GUARDIAN_AI",
       "outputs": [
         {
@@ -221,7 +260,72 @@
     },
     {
       "inputs": [],
+      "name": "RECOVERY_SET_MODEL_MAX_GAS",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_SET_MODEL_WINDOW_BUDGET",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_SET_PROHIBITED_PII_SCOPE",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "RECOVERY_SET_SIGNATURE_VERIFIER",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_SET_STRICT_CONSENT_REGISTRY",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_SET_WINDOW_CONFIG",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -3982,7 +4086,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "ebdea03f8d0a6ce5840a71a8a7bfe08c3b4c170297bbc42b987c7de95f880476",
+  "abi_sha256": "1e365d16ada5ece286fc3617f064341c1d2da5c9aa3951673b0d5adff9031012",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agi-n1-abi-v1",
