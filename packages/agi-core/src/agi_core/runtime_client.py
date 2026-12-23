@@ -68,9 +68,18 @@ _BLOCKED_METADATA_HOSTS = frozenset(
 class RuntimeClientError(RuntimeError):
     """Erro fail-closed em chamadas delegadas ao `arkhe-runtime`."""
 
-    def __init__(self, message: str, *, quarantined: bool = False) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        quarantined: bool = False,
+        http_status: int | None = None,
+        error_code: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.quarantined = quarantined
+        self.http_status = http_status
+        self.error_code = error_code
 
 
 class RuntimeHandoffRejectedError(RuntimeClientError):
@@ -297,6 +306,35 @@ def _read_bounded_bytes(resp: _ReadableBytes, max_bytes: int) -> bytes:
             f"FAIL_CLOSED: corpo da resposta HTTP excedeu o limite máximo permitido ({limit} bytes)."
         )
     return data
+
+
+@dataclass(frozen=True)
+class BoundedHttpResponse:
+    """Resposta HTTP limitada em bytes retornada pelo transporte fail-closed sem redirecionamentos."""
+
+    status_code: int
+    body: bytes
+    headers: Mapping[str, str] = field(default_factory=dict)
+    truncated: bool = False
+
+
+def fetch_bounded_http_bytes(
+    url: str,
+    *,
+    method: str = "GET",
+    body: bytes | None = None,
+    headers: Mapping[str, str] | None = None,
+    timeout_sec: float = 5.0,
+    max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+    reject_if_exceeds_max_bytes: bool = False,
+    traceparent: str | None = None,
+    tracestate: str | None = None,
+) -> BoundedHttpResponse:
+    """Executa requisição HTTP fail-closed sem redirecionamentos 3xx e com leitura limitada em bytes.
+
+    Propagação opcional de cabeçalhos W3C `traceparent`/`tracestate` via `_resolve_w3c_trace_headers`.
+    """
+    raise NotImplementedError("Contrato declarado; implementação em commit subsequente.")
 
 
 def _normalize_digest_hex(value: str, *, field_name: str) -> str:
@@ -1299,6 +1337,7 @@ class VisionGatewayClient:
 
 __all__ = [
     "ADMITTED_HANDOFF_STATUS",
+    "BoundedHttpResponse",
     "CognitionHandoffRequest",
     "CognitionHandoffResponse",
     "DEFAULT_DELEGATED_TOKEN_TTL_SECS",
@@ -1329,6 +1368,7 @@ __all__ = [
     "TripwireEvent",
     "VisionGatewayClient",
     "VisionServingPort",
+    "fetch_bounded_http_bytes",
     "sign_delegated_runtime_token",
     "verify_delegated_runtime_token",
 ]
