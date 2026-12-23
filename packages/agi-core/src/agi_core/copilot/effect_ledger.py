@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import sqlite3
+import time
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -35,6 +36,14 @@ REDACTED_AFTER_TTL_MARKER: str = "[REDACTED_AFTER_TTL]"
 ALLOWED_EFFECT_TRANSITIONS: frozenset[tuple[EffectLedgerState, EffectLedgerState]] = frozenset(
     CANONICAL_EFFECT_TRANSITIONS
 ) | {(EffectLedgerState.PREPARE, EffectLedgerState.RECONCILIATION_REQUIRED)}
+
+
+def _redact_payload_after_ttl(value: str) -> str:
+    """Substitui payload sensível expirado por marcador determinístico + SHA-256."""
+    if value.startswith(REDACTED_AFTER_TTL_MARKER):
+        return value
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return f"{REDACTED_AFTER_TTL_MARKER}:sha256:{digest}"
 
 
 def derive_operation_id(idempotency_key: str) -> str:
@@ -265,10 +274,23 @@ class SqliteProposalEffectLedger:
                     receipt_json TEXT,
                     human_decision_json TEXT,
                     reason TEXT,
-                    schema_version TEXT NOT NULL
+                    schema_version TEXT NOT NULL,
+                    updated_at REAL NOT NULL DEFAULT 0.0
                 )
                 """
             )
+            existing_cols = {
+                str(col["name"])
+                for col in conn.execute("PRAGMA table_info(proposal_effects)").fetchall()
+            }
+            if "updated_at" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE proposal_effects ADD COLUMN updated_at REAL NOT NULL DEFAULT 0.0"
+                )
+                conn.execute(
+                    "UPDATE proposal_effects SET updated_at = ? WHERE updated_at = 0.0",
+                    (time.time(),),
+                )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS effect_transitions (
@@ -331,11 +353,13 @@ class SqliteProposalEffectLedger:
             if row["receipt_json"] is not None
             else None
         )
-        human_decision = (
-            HumanDecision.from_dict(json.loads(str(row["human_decision_json"])))
-            if row["human_decision_json"] is not None
-            else None
-        )
+        raw_human_decision = row["human_decision_json"]
+        if raw_human_decision is None or str(raw_human_decision).startswith(
+            REDACTED_AFTER_TTL_MARKER
+        ):
+            human_decision = None
+        else:
+            human_decision = HumanDecision.from_dict(json.loads(str(raw_human_decision)))
         return ProposalEffectRecord(
             idempotency_key=str(row["idempotency_key"]),
             operation_id=str(row["operation_id"]),
@@ -415,8 +439,9 @@ class SqliteProposalEffectLedger:
                     receipt_json,
                     human_decision_json,
                     reason,
-                    schema_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    schema_version,
+                    updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     normalized_key,
@@ -431,6 +456,7 @@ class SqliteProposalEffectLedger:
                     None,
                     None,
                     EFFECT_LEDGER_SCHEMA_VERSION,
+                    time.time(),
                 ),
             )
             created = self._load_record_locked(conn, normalized_key)
@@ -627,7 +653,8 @@ class SqliteProposalEffectLedger:
                     forwarded_to_attendant = ?,
                     receipt_json = ?,
                     human_decision_json = ?,
-                    reason = ?
+                    reason = ?,
+                    updated_at = ?
                 WHERE idempotency_key = ? AND fence = ?
                 """,
                 (
@@ -637,6 +664,7 @@ class SqliteProposalEffectLedger:
                     receipt_json,
                     human_decision_json,
                     reason,
+                    time.time(),
                     normalized_key,
                     cas_fence,
                 ),
@@ -718,6 +746,97 @@ class SqliteProposalEffectLedger:
             forwarded_to_attendant=effective_forwarded,
             expected_fence=existing.fence,
             expected_from_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+        )
+
+    def scrub_expired_terminal_payloads(
+        self,
+        *,
+        max_age_seconds: float,
+        now_epoch: float | None = None,
+    ) -> LedgerScrubReceipt:
+        """Substitui `human_decision_json` e `reason` expirados em estados terminais preservando a linha."""
+        if (
+            isinstance(max_age_seconds, bool)
+            or not isinstance(max_age_seconds, (int, float))
+            or not math.isfinite(max_age_seconds)
+            or max_age_seconds < 0
+        ):
+            raise EffectLedgerError(
+                "FAIL_CLOSED: max_age_seconds deve ser finito e >= 0 no Effect Ledger"
+            )
+        effective_now = time.time() if now_epoch is None else now_epoch
+        if (
+            isinstance(effective_now, bool)
+            or not isinstance(effective_now, (int, float))
+            or not math.isfinite(effective_now)
+            or effective_now < 0
+        ):
+            raise EffectLedgerError(
+                "FAIL_CLOSED: now_epoch deve ser finito e >= 0 no Effect Ledger"
+            )
+        cutoff_epoch = float(effective_now) - float(max_age_seconds)
+
+        conn = self._connect()
+        scrubbed_rows = 0
+        scrubbed_fields = 0
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """
+                SELECT idempotency_key, human_decision_json, reason
+                FROM proposal_effects
+                WHERE state IN (?, ?) AND updated_at <= ?
+                """,
+                (
+                    EffectLedgerState.COMMIT.value,
+                    EffectLedgerState.COMPENSATE.value,
+                    cutoff_epoch,
+                ),
+            ).fetchall()
+            for row in rows:
+                raw_hd = row["human_decision_json"]
+                raw_reason = row["reason"]
+                new_hd = raw_hd
+                new_reason = raw_reason
+                row_fields = 0
+
+                if raw_hd is not None:
+                    hd_str = str(raw_hd)
+                    if hd_str and not hd_str.startswith(REDACTED_AFTER_TTL_MARKER):
+                        new_hd = _redact_payload_after_ttl(hd_str)
+                        row_fields += 1
+
+                if raw_reason is not None:
+                    reason_str = str(raw_reason)
+                    if reason_str and not reason_str.startswith(REDACTED_AFTER_TTL_MARKER):
+                        new_reason = _redact_payload_after_ttl(reason_str)
+                        row_fields += 1
+
+                if row_fields > 0:
+                    conn.execute(
+                        """
+                        UPDATE proposal_effects
+                        SET human_decision_json = ?, reason = ?
+                        WHERE idempotency_key = ?
+                        """,
+                        (new_hd, new_reason, str(row["idempotency_key"])),
+                    )
+                    scrubbed_rows += 1
+                    scrubbed_fields += row_fields
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+        return LedgerScrubReceipt(
+            scrubbed_rows=scrubbed_rows,
+            scrubbed_fields=scrubbed_fields,
+            cutoff_epoch=cutoff_epoch,
+            now_epoch=float(effective_now),
+            max_age_seconds=float(max_age_seconds),
         )
 
 

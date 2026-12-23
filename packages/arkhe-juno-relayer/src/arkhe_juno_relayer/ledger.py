@@ -20,6 +20,14 @@ from typing import Any, Protocol, runtime_checkable
 REDACTED_AFTER_TTL_MARKER: str = "[REDACTED_AFTER_TTL]"
 
 
+def _redact_payload_after_ttl(value: str) -> str:
+    """Substitui payload sensível expirado por marcador determinístico + SHA-256."""
+    if value.startswith(REDACTED_AFTER_TTL_MARKER):
+        return value
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return f"{REDACTED_AFTER_TTL_MARKER}:sha256:{digest}"
+
+
 class AnchorEffectState(StrEnum):
     """Estados canônicos do ciclo de vida de uma ancoragem no ledger de efeitos."""
 
@@ -580,3 +588,64 @@ class SqliteEffectLedger:
                 (AnchorEffectState.RECONCILIATION_REQUIRED.value,),
             ).fetchall()
             return [_row_to_record(r) for r in rows]
+
+    def scrub_expired_terminal_payloads(
+        self,
+        *,
+        max_age_seconds: float,
+        now_epoch: float | None = None,
+    ) -> LedgerScrubReceipt:
+        """Redata `details` de efeitos `CONFIRMED` expirados sem deletar linhas de idempotência."""
+        if (
+            isinstance(max_age_seconds, bool)
+            or not isinstance(max_age_seconds, (int, float))
+            or not math.isfinite(max_age_seconds)
+            or max_age_seconds < 0
+        ):
+            raise ValueError("max_age_seconds deve ser finito e >= 0.")
+        effective_now = time.time() if now_epoch is None else now_epoch
+        if (
+            isinstance(effective_now, bool)
+            or not isinstance(effective_now, (int, float))
+            or not math.isfinite(effective_now)
+            or effective_now < 0
+        ):
+            raise ValueError("now_epoch deve ser finito e >= 0.")
+        cutoff_epoch = float(effective_now) - float(max_age_seconds)
+
+        scrubbed_rows = 0
+        scrubbed_fields = 0
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._conn.execute(
+                    """
+                    SELECT idempotency_key, details
+                    FROM anchor_effects
+                    WHERE state = ? AND updated_at <= ?
+                    """,
+                    (AnchorEffectState.CONFIRMED.value, cutoff_epoch),
+                ).fetchall()
+                for row in rows:
+                    key = str(row[0])
+                    raw_details = str(row[1]) if row[1] is not None else ""
+                    if raw_details and not raw_details.startswith(REDACTED_AFTER_TTL_MARKER):
+                        redacted = _redact_payload_after_ttl(raw_details)
+                        self._conn.execute(
+                            "UPDATE anchor_effects SET details = ? WHERE idempotency_key = ?",
+                            (redacted, key),
+                        )
+                        scrubbed_rows += 1
+                        scrubbed_fields += 1
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+        return LedgerScrubReceipt(
+            scrubbed_rows=scrubbed_rows,
+            scrubbed_fields=scrubbed_fields,
+            cutoff_epoch=cutoff_epoch,
+            now_epoch=float(effective_now),
+            max_age_seconds=float(max_age_seconds),
+        )
