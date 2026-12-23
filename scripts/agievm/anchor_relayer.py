@@ -154,13 +154,16 @@ def _resolve_cli_runner(argv: Sequence[str] | None) -> CommandRunner | None:
         - Demais comandos legados (`junod`): retorna `_default_runner`, preservando
           compatibilidade com testes que fazem patch em `agievm.anchor_relayer.subprocess.run`.
     """
-    _ = argv
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    first_non_json = next((tok for tok in raw_argv if tok != "--json"), None)
+    if first_non_json == "heartbeat":
+        return None
     return _default_runner
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Delega a CLI legada `scripts/agievm/anchor_relayer.py` a `arkhe_juno_relayer.cli.run_cli`."""
-    return run_cli(argv, runner=_default_runner)
+    return run_cli(argv, runner=_resolve_cli_runner(argv))
 
 
 __all__ = [
