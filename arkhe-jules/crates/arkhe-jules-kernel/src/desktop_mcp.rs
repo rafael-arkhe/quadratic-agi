@@ -580,6 +580,11 @@ impl<B: DesktopSandboxBackend> DesktopMcpAdapter<B> {
         intent: &WorkIntent,
         request: &DesktopDispatchActionRequest,
     ) -> Result<DesktopDispatchActionResponse, DesktopSandboxError> {
+        if self.gate.is_desktop_kill_switch_engaged() {
+            return Err(DesktopSandboxError::ContainmentRejected(
+                ContainmentRejection::DesktopKillSwitchEngaged,
+            ));
+        }
         self.validate_intent_and_request(intent, request)?;
         let decision = self.gate.authorize_dispatch(intent);
         self.finish_dispatch(request, decision)
@@ -592,6 +597,11 @@ impl<B: DesktopSandboxBackend> DesktopMcpAdapter<B> {
         clearance: &SafetyClearance,
         request: &DesktopDispatchActionRequest,
     ) -> Result<DesktopDispatchActionResponse, DesktopSandboxError> {
+        if self.gate.is_desktop_kill_switch_engaged() {
+            return Err(DesktopSandboxError::ContainmentRejected(
+                ContainmentRejection::DesktopKillSwitchEngaged,
+            ));
+        }
         self.validate_intent_and_request(intent, request)?;
         let decision = self
             .gate
@@ -651,7 +661,17 @@ impl<B: DesktopSandboxBackend> DesktopMcpAdapter<B> {
     ) -> Result<DesktopDispatchActionResponse, DesktopSandboxError> {
         match decision {
             GateDecision::Permit(permit) => {
-                let post_action_snapshot_hash = self.backend.dispatch_action(request, &permit)?;
+                let post_action_snapshot_hash = match self.backend.dispatch_action(request, &permit)
+                {
+                    Ok(hash) => hash,
+                    Err(err) => {
+                        let reason = format!("desktop mcp backend error: {err}");
+                        self.gate
+                            .abort_dispatch_permit(&permit, &reason)
+                            .map_err(DesktopSandboxError::ContainmentRejected)?;
+                        return Err(err);
+                    }
+                };
                 Ok(DesktopDispatchActionResponse {
                     sandbox_id: request.sandbox_id.clone(),
                     operation_id: permit.operation_id(),

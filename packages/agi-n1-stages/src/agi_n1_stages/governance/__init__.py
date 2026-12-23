@@ -17,6 +17,7 @@ from .pii_guard import (
     PiiGuardResult,
     detect_raw_pii_markers,
     evaluate_pii_and_consent,
+    normalize_pii_scan_text,
 )
 from .retention import (
     DEFAULT_SWEEP_BATCH_SIZE,
@@ -69,5 +70,6 @@ __all__ = [
     "is_mutable_version_alias",
     "iter_retention_sweep_batches",
     "load_retention_policies",
+    "normalize_pii_scan_text",
     "sha256_hex",
 ]

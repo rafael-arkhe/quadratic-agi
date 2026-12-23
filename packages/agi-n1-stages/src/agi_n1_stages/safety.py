@@ -185,11 +185,11 @@ _PII_NORMALIZATION_TRANSLATION_TABLE: dict[int, str | None] = {
 
 
 def normalize_for_pii_detection(text: str) -> str:
-    """Normaliza texto somente para leitura na detecção de PII (invisíveis/fillers/bidi + NFKC + UTS #39 + strip `Mn`)."""
+    """Normaliza texto somente para leitura na detecção de PII (invisíveis/fillers/bidi/Cf + NFKC + UTS #39 + strip `Mn`)."""
     cleaned = text.translate(_PII_INVISIBLE_TRANSLATION_TABLE)
     folded = unicodedata.normalize("NFKC", cleaned).translate(_PII_NORMALIZATION_TRANSLATION_TABLE)
     nfd = unicodedata.normalize("NFD", folded)
-    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    return "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Cf"))
 
 
 _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -203,7 +203,12 @@ _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 def detect_raw_pii(payload: str) -> tuple[str, ...]:
-    """Retorna os identificadores de padrões de PII bruto detectados no payload."""
+    """Retorna os identificadores de padrões de PII bruto detectados no payload.
+
+    Aplica ``normalize_for_pii_detection`` (remoção de invisíveis/fillers/bidi/``Cf``,
+    ``NFKC``, dobramento de homóglifos UTS #39 e remoção de diacríticos combinantes ``Mn``)
+    somente para leitura antes da avaliação dos padrões.
+    """
     normalized = normalize_for_pii_detection(payload)
     findings: list[str] = []
     for label, pattern in _PII_PATTERNS:
@@ -303,6 +308,7 @@ class N1SafetyPlaneGuard:
         consent_scope: str,
         now_ts: int,
     ) -> SafetyEvaluation:
+        """Avalia o payload em modo fail-closed aplicando ``detect_raw_pii`` normalizado."""
         if not self.available or not self.consent_registry_available:
             return SafetyEvaluation(
                 approved=False,

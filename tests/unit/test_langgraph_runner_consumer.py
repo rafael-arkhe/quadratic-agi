@@ -65,7 +65,10 @@ from agi_core.langgraph_runner import (
     PipelineVoiceTurnAdapter,
     VisionOcrGroundingAdapter,
 )
-from agi_core.mcp_browser_sidecar import McpBrowserSidecarClient
+from agi_core.mcp_browser_sidecar import (
+    MAX_MCP_RPC_LINE_BYTES,
+    McpBrowserSidecarClient,
+)
 from agi_core.vision_ocr import (
     build_deterministic_jpeg_bytes,
     build_deterministic_png_bytes,
@@ -963,6 +966,132 @@ def test_mcp_browser_tool_enforces_allowlist_and_ttl() -> None:
     finally:
         html_server.shutdown()
         html_server.server_close()
+
+
+def test_mcp_browser_sidecar_strips_host_env_and_enforces_rpc_timeout_and_id(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor obrigatório: remove segredos do host, valida ARKHE_MCP_BIN e endurece _rpc()."""
+    # (a) Segredos do processo pai não podem vazar para /proc/<pid>/environ do sidecar.
+    monkeypatch.setenv("ARKHE_TEST_SECRET_TOKEN", "super-secret-leak-123")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret-leak-456")
+    monkeypatch.delenv("ARKHE_MCP_BIN", raising=False)
+
+    base_config = BrowserSandboxConfig(
+        allowed_domains=("127.0.0.1",),
+        request_timeout_ms=2_000,
+    )
+    with McpBrowserSidecarClient(base_config) as sidecar:
+        proc_environ_path = Path(f"/proc/{sidecar.pid}/environ")
+        if proc_environ_path.exists():
+            raw_entries = proc_environ_path.read_bytes().split(b"\x00")
+            child_env: dict[str, str] = {}
+            for entry in raw_entries:
+                if b"=" in entry:
+                    key_b, val_b = entry.split(b"=", 1)
+                    child_env[key_b.decode("utf-8", errors="replace")] = val_b.decode(
+                        "utf-8", errors="replace"
+                    )
+            assert "ARKHE_TEST_SECRET_TOKEN" not in child_env
+            assert "AWS_SECRET_ACCESS_KEY" not in child_env
+            assert child_env.get("PYTHONNOUSERSITE") == "1"
+            assert child_env.get("ARKHE_MCP_BROWSER_ALLOWED_DOMAINS") == "127.0.0.1"
+
+    # (c) ARKHE_MCP_BIN relativo, inexistente, diretório ou não executável falha fechado.
+    non_exec_file = tmp_path / "not_executable_bin"
+    non_exec_file.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    non_exec_file.chmod(0o644)
+
+    for invalid_bin in (
+        "relative/arkhe-mcp",
+        "./arkhe-mcp",
+        str(tmp_path / "does-not-exist-bin"),
+        str(tmp_path),
+        str(non_exec_file),
+    ):
+        monkeypatch.setenv("ARKHE_MCP_BIN", invalid_bin)
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+            McpBrowserSidecarClient(base_config)
+    monkeypatch.delenv("ARKHE_MCP_BIN", raising=False)
+
+    # (b) Sidecar simulado via LangGraphRunner: id incorreto, linha acima do teto e timeout.
+    policy = ToolCapabilityPolicy(
+        allowed_capabilities=frozenset({"browser:dom"}),
+        tool_capabilities=tuple((name, ("browser:dom",)) for name in MCP_BROWSER_TOOL_NAMES),
+    )
+
+    def _single_nav_step(_state: dict[str, object]) -> dict[str, object]:
+        return {
+            "tool_calls": [
+                {
+                    "tool": "browser.navigate",
+                    "capabilities": ["browser:dom"],
+                    "arguments": {"session_id": "sess-sec", "url": "http://127.0.0.1/"},
+                }
+            ]
+        }
+
+    def _make_fake_sidecar_cmd(mode: str) -> list[str]:
+        script = f"""
+import json, sys, time
+mode = {mode!r}
+max_bytes = {MAX_MCP_RPC_LINE_BYTES}
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get("method")
+    req_id = req.get("id")
+    if method == "notifications/initialized" or req_id is None:
+        continue
+    if method == "initialize":
+        resp = {{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": "2024-11-05"}}}}
+    elif mode == "wrong_id":
+        resp = {{"jsonrpc": "2.0", "id": req_id + 99, "result": {{"structuredContent": {{"ok": True}}}}}}
+    elif mode == "bad_jsonrpc":
+        resp = {{"jsonrpc": "1.0", "id": req_id, "result": {{"structuredContent": {{"ok": True}}}}}}
+    elif mode == "oversized_line":
+        resp = {{"jsonrpc": "2.0", "id": req_id, "result": {{"blob": "x" * (max_bytes + 128)}}}}
+    elif mode == "timeout":
+        time.sleep(5.0)
+        resp = {{"jsonrpc": "2.0", "id": req_id, "result": {{"structuredContent": {{"ok": True}}}}}}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": req_id, "result": {{}}}}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+"""
+        return [sys.executable, "-u", "-c", script]
+
+    for mode, timeout_ms in (
+        ("wrong_id", 2_000),
+        ("bad_jsonrpc", 2_000),
+        ("oversized_line", 2_000),
+        ("timeout", 250),
+    ):
+        cfg = BrowserSandboxConfig(
+            allowed_domains=("127.0.0.1",),
+            request_timeout_ms=timeout_ms,
+        )
+        sidecar = McpBrowserSidecarClient(cfg, server_command=_make_fake_sidecar_cmd(mode))
+        try:
+            runner = LangGraphRunner(
+                checkpointer_kind=CheckpointerKind.MEMORY,
+                step_handler=_single_nav_step,
+                tool_capability_policy=policy,
+                tool_executor=sidecar.as_tool_executor(),
+            )
+            with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+                runner.invoke(
+                    ArkheGraphInput(
+                        thread_id=f"thread-rpc-{mode}",
+                        step_input="navigate",
+                        context_hash=SAMPLE_CONTEXT_HASH,
+                    )
+                )
+            assert sidecar._proc.poll() is not None, (
+                f"Subprocesso sidecar deveria ser encerrado em modo {mode!r}."
+            )
+        finally:
+            sidecar.close()
 
 
 def test_langgraph_code_interpreter_blocks_undeclared_capability_and_enforces_limits() -> None:
