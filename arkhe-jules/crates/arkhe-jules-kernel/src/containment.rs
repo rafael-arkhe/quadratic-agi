@@ -1530,6 +1530,11 @@ impl ContainmentGate {
             return GateDecision::Reject(rejection);
         }
 
+        let fencing_epoch = match self.journal.dispatch_fencing_epoch(&op_id) {
+            Ok(epoch) => epoch,
+            Err(rejection) => return GateDecision::Reject(rejection),
+        };
+
         let session_promotion_proof = mint_session_promotion_proof(
             op_id,
             lease_token.clone(),
@@ -1549,7 +1554,7 @@ impl ContainmentGate {
             policy_digest: self.policy_digest,
             lease_token,
             safety_clearance_hash,
-            fencing_epoch: 0,
+            fencing_epoch,
             pre_dispatch_evidence_refs: evidence_refs,
             session_promotion_proof: Some(Box::new(session_promotion_proof)),
             reconciliation_commit_proof: None,
@@ -1586,12 +1591,18 @@ impl ContainmentGate {
     /// para `Failed` com `abort_commit_proof` e `fencing_epoch` propagados de forma fail-closed.
     pub fn abort_dispatch_permit(
         &self,
-        _permit: &DispatchPermit,
-        _reason: &str,
+        permit: &DispatchPermit,
+        reason: &str,
     ) -> Result<(), ContainmentRejection> {
-        Err(ContainmentRejection::JournalError(
-            "abort_dispatch_permit ainda não implementado".into(),
-        ))
+        if permit.policy_digest != self.policy_digest {
+            return Err(ContainmentRejection::InvalidDispatchPermit);
+        }
+        self.journal.abort_dispatch_lease(
+            &permit.operation_id,
+            permit.abort_commit_proof(),
+            permit.fencing_epoch(),
+            reason,
+        )
     }
 
     /// Autoriza e despacha uma `DesktopAction` através do pipeline único fail-closed do
