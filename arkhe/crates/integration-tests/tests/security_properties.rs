@@ -1362,9 +1362,9 @@ fn verify_l9_formal_verdict_authority_token_and_quorum_commit<R: PolicyResolver>
         advance_logical_clock, canonical_commit_certificate_digest, logical_clock_lt,
         sign_authority_token, sign_prepare_vote, sign_proposal, sign_verdict, sign_work_intent,
         verify_authority_token, verify_commit_certificate, verify_verdict, AgiVerdictCode,
-        AuthorityToken, CognitiveProposal, CommitCertificate, FormalVerdict, LogicalClock,
-        PrepareVote, VectorClockEntry, WorkIntent as ProtoWorkIntent, PROTOCOL_VERSION,
-        REQUIRED_LEAN_KERNEL_MODE,
+        AuthorityToken, CognitiveProposal, CommitCertificate, ContractError, FormalVerdict,
+        LogicalClock, PrepareVote, VectorClockEntry, WorkIntent as ProtoWorkIntent,
+        WorkloadIdentityBinding, PROTOCOL_VERSION, REQUIRED_LEAN_KERNEL_MODE,
     };
     use sha2::{Digest as _, Sha256};
 
@@ -1477,6 +1477,12 @@ fn verify_l9_formal_verdict_authority_token_and_quorum_commit<R: PolicyResolver>
         commit_clock: Some(commit_clock.clone()),
         votes: votes.clone(),
         canonical_digest: vec![],
+        workload_identity: Some(WorkloadIdentityBinding {
+            workload_id: "arkhe-verifier:l9-quorum".into(),
+            binary_sha256: vec![0x11; 32],
+            trusted_base_manifest_digest: vec![0x22; 32],
+            compiler_version: "rustc-1.100.1".into(),
+        }),
     };
     let cert_digest = canonical_commit_certificate_digest(&cert);
     cert.canonical_digest = cert_digest.to_vec();
@@ -1497,6 +1503,36 @@ fn verify_l9_formal_verdict_authority_token_and_quorum_commit<R: PolicyResolver>
     short_cert.votes = vec![votes[0].clone()];
     short_cert.canonical_digest = canonical_commit_certificate_digest(&short_cert).to_vec();
     assert!(verify_commit_certificate(&short_cert, &quorum_vks, 2).is_err());
+
+    // 3c. Fail-closed: WorkloadIdentityBinding ausente deve falhar.
+    let mut missing_binding_cert = cert.clone();
+    missing_binding_cert.workload_identity = None;
+    missing_binding_cert.canonical_digest =
+        canonical_commit_certificate_digest(&missing_binding_cert).to_vec();
+    assert!(matches!(
+        verify_commit_certificate(&missing_binding_cert, &quorum_vks, 2),
+        Err(ContractError::InvalidWorkloadIdentityBinding {
+            kind: "CommitCertificate",
+            ..
+        })
+    ));
+
+    // 3d. Fail-closed: binary_sha256 zerado em WorkloadIdentityBinding deve falhar.
+    let mut zero_digest_cert = cert.clone();
+    zero_digest_cert
+        .workload_identity
+        .as_mut()
+        .unwrap()
+        .binary_sha256 = vec![0u8; 32];
+    zero_digest_cert.canonical_digest =
+        canonical_commit_certificate_digest(&zero_digest_cert).to_vec();
+    assert!(matches!(
+        verify_commit_certificate(&zero_digest_cert, &quorum_vks, 2),
+        Err(ContractError::InvalidWorkloadIdentityBinding {
+            kind: "CommitCertificate",
+            ..
+        })
+    ));
 
     // 4. FormalVerdict (lean4-ffi) -> AuthorityToken assinado vinculado a policy_digest.
     let mut verdict = FormalVerdict {
