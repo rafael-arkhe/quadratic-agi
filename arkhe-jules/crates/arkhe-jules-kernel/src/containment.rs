@@ -1582,6 +1582,18 @@ impl ContainmentGate {
         self.authorize_dispatch_with_clearance(intent, &clearance)
     }
 
+    /// Aborta um lease ativo associado a `permit` no `Journal`, transicionando a operação
+    /// para `Failed` com `abort_commit_proof` e `fencing_epoch` propagados de forma fail-closed.
+    pub fn abort_dispatch_permit(
+        &self,
+        _permit: &DispatchPermit,
+        _reason: &str,
+    ) -> Result<(), ContainmentRejection> {
+        Err(ContainmentRejection::JournalError(
+            "abort_dispatch_permit ainda não implementado".into(),
+        ))
+    }
+
     /// Autoriza e despacha uma `DesktopAction` através do pipeline único fail-closed do
     /// `ContainmentGate` e do `Journal`, usando o relógio atual (`Timestamp::now()`).
     pub fn execute_desktop_action(

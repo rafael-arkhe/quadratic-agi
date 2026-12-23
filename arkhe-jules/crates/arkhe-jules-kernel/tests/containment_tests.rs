@@ -4273,3 +4273,356 @@ fn desktop_mcp_rejects_unapproved_or_host_escape_action() {
     );
     assert_eq!(backend.dispatch_calls(), 1);
 }
+
+#[test]
+fn desktop_mcp_adapter_respects_kill_switch_aborts_lease_on_backend_error_and_propagates_fencing_epoch(
+) {
+    use arkhe_jules_journal::{ReconciliationCommitProof, Status};
+    use arkhe_jules_kernel::{
+        DesktopActionKind, DesktopDispatchActionRequest, DesktopDisplayBackend, DesktopMcpAdapter,
+        DesktopSandboxBackend, DesktopSandboxContainerSpec, DesktopSandboxError,
+        DesktopSandboxPolicy, DesktopSnapshotA11yRequest, DesktopSnapshotA11yResponse,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    struct ControllableDesktopBackend {
+        dispatch_calls: AtomicUsize,
+        should_fail: AtomicBool,
+        observed_epochs: Mutex<Vec<u64>>,
+    }
+
+    impl ControllableDesktopBackend {
+        fn new(should_fail: bool) -> Self {
+            Self {
+                dispatch_calls: AtomicUsize::new(0),
+                should_fail: AtomicBool::new(should_fail),
+                observed_epochs: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn dispatch_calls(&self) -> usize {
+            self.dispatch_calls.load(Ordering::SeqCst)
+        }
+
+        fn observed_epochs(&self) -> Vec<u64> {
+            self.observed_epochs.lock().unwrap().clone()
+        }
+    }
+
+    impl DesktopSandboxBackend for ControllableDesktopBackend {
+        fn snapshot_a11y(
+            &self,
+            request: &DesktopSnapshotA11yRequest,
+        ) -> Result<DesktopSnapshotA11yResponse, DesktopSandboxError> {
+            Ok(DesktopSnapshotA11yResponse {
+                sandbox_id: request.sandbox_id.clone(),
+                display_endpoint: request.display_endpoint.clone(),
+                snapshot_hash: ContentHash::hash(b"a11y-tree-control"),
+                nodes: vec![],
+            })
+        }
+
+        fn dispatch_action(
+            &self,
+            request: &DesktopDispatchActionRequest,
+            permit: &DispatchPermit,
+        ) -> Result<ContentHash, DesktopSandboxError> {
+            self.dispatch_calls.fetch_add(1, Ordering::SeqCst);
+            self.observed_epochs
+                .lock()
+                .unwrap()
+                .push(permit.fencing_epoch());
+            if self.should_fail.load(Ordering::SeqCst) {
+                return Err(DesktopSandboxError::BackendFailure(
+                    "falha simulada no backend MCP".into(),
+                ));
+            }
+            Ok(ContentHash::domain(
+                "TEST/DESKTOP_MCP/POST_SNAPSHOT/v1",
+                &[
+                    request.sandbox_id.as_bytes(),
+                    permit.operation_id().as_bytes(),
+                ],
+            ))
+        }
+    }
+
+    struct EpochJournalWrapper {
+        inner: Arc<InMemoryJournal>,
+        fencing_epoch: u64,
+        aborted_epochs: Mutex<Vec<u64>>,
+    }
+
+    impl JournalStore for EpochJournalWrapper {
+        fn lookup(&self, operation_id: &ContentHash) -> JournalLookup {
+            self.inner.lookup(operation_id)
+        }
+
+        fn acquire_dispatch_lease(
+            &self,
+            operation_id: &ContentHash,
+            parameters_digest: &ContentHash,
+            lease: &LeaseToken,
+            policy_digest: &ContentHash,
+            safety_clearance_hash: &ContentHash,
+            pre_dispatch_evidence_digest: &ContentHash,
+            lease_expires_at: Timestamp,
+        ) -> Result<(), ContainmentRejection> {
+            self.inner.acquire_dispatch_lease(
+                operation_id,
+                parameters_digest,
+                lease,
+                policy_digest,
+                safety_clearance_hash,
+                pre_dispatch_evidence_digest,
+                lease_expires_at,
+            )
+        }
+
+        fn verify_dispatch_lease(
+            &self,
+            operation_id: &ContentHash,
+            parameters_digest: &ContentHash,
+            lease: &LeaseToken,
+            policy_digest: &ContentHash,
+            safety_clearance_hash: &ContentHash,
+            pre_dispatch_evidence_digest: &ContentHash,
+            expected_fencing_epoch: u64,
+        ) -> Result<(), ContainmentRejection> {
+            self.inner.verify_dispatch_lease(
+                operation_id,
+                parameters_digest,
+                lease,
+                policy_digest,
+                safety_clearance_hash,
+                pre_dispatch_evidence_digest,
+                expected_fencing_epoch,
+            )
+        }
+
+        fn dispatch_fencing_epoch(
+            &self,
+            _operation_id: &ContentHash,
+        ) -> Result<u64, ContainmentRejection> {
+            Ok(self.fencing_epoch)
+        }
+
+        fn abort_dispatch_lease(
+            &self,
+            operation_id: &ContentHash,
+            proof: &ReconciliationCommitProof,
+            expected_fencing_epoch: u64,
+            reason: &str,
+        ) -> Result<(), ContainmentRejection> {
+            self.aborted_epochs
+                .lock()
+                .unwrap()
+                .push(expected_fencing_epoch);
+            if expected_fencing_epoch != self.fencing_epoch {
+                return Err(ContainmentRejection::FencingEpochMismatch {
+                    expected: self.fencing_epoch,
+                    found: expected_fencing_epoch,
+                });
+            }
+            self.inner
+                .abort_dispatch_lease(operation_id, proof, 0, reason)
+        }
+    }
+
+    let fx = Fixture::new();
+    let sandbox_spec = DesktopSandboxContainerSpec::ephemeral_isolated(
+        "gui-sandbox-parity-01",
+        DesktopDisplayBackend::Xvfb,
+    )
+    .expect("especificação efêmera isolada deve ser válida");
+    let policy = DesktopSandboxPolicy::try_new(fx.policy_digest, sandbox_spec.clone(), 1)
+        .expect("DesktopSandboxPolicy válida");
+    let action_req = DesktopDispatchActionRequest {
+        schema_version: 1,
+        sandbox_id: sandbox_spec.sandbox_id.clone(),
+        display_endpoint: sandbox_spec.display_endpoint.clone(),
+        target_node_id: "btn-submit".into(),
+        action: DesktopActionKind::Click,
+    };
+
+    let prepare_approved_intent = |req_tag: &[u8]| -> (WorkIntent, SafetyClearance) {
+        let intent = policy
+            .build_dispatch_intent(
+                Did("did:arkhe:agent-desktop-mcp".into()),
+                RequestIdentity(ContentHash::hash(req_tag)),
+                Timestamp::from_secs(1_700_001_000),
+                &action_req,
+            )
+            .unwrap();
+        fx.journal
+            .admit_operation(intent.operation_id(), intent.parameters_digest())
+            .unwrap();
+        let clearance = fx.sign_safety_clearance(&intent);
+        fx.insert_valid_safety_clearance(&intent);
+        let appr_hash = policy.approval_hash_for(&intent);
+        let sig = fx
+            .approver1_key
+            .sign(approval_signing_payload(&appr_hash, &intent.operation_id()).as_bytes());
+        fx.store.insert(
+            appr_hash,
+            Evidence::Approval {
+                record_hash: appr_hash,
+                operation_id: intent.operation_id(),
+                approvals: vec![SignerAttestation {
+                    key_id: APPROVER_1.into(),
+                    signature: sig.to_bytes().to_vec(),
+                }],
+            },
+        );
+        (intent, clearance)
+    };
+
+    // (a) Kill-switch acionado bloqueia imediatamente dispatch_action e
+    //     dispatch_action_with_clearance sem invocar o backend nem adquirir lease.
+    let kill_gate = Arc::new(
+        ContainmentGate::try_new(
+            fx.policy_digest,
+            Box::new(policy.clone()),
+            fx.store.clone(),
+            fx.journal.clone(),
+            fx.keys.clone(),
+        )
+        .expect("ContainmentGate deve inicializar"),
+    );
+    let kill_backend = Arc::new(ControllableDesktopBackend::new(false));
+    let kill_adapter =
+        DesktopMcpAdapter::try_new(kill_gate.clone(), policy.clone(), kill_backend.clone())
+            .expect("DesktopMcpAdapter deve inicializar");
+
+    kill_gate.trigger_desktop_kill_switch();
+    let (ks_intent, ks_clearance) = prepare_approved_intent(b"mcp-kill-switch-req");
+
+    assert_eq!(
+        kill_adapter.dispatch_action(&ks_intent, &action_req),
+        Err(DesktopSandboxError::ContainmentRejected(
+            ContainmentRejection::DesktopKillSwitchEngaged
+        ))
+    );
+    assert_eq!(
+        kill_adapter.dispatch_action_with_clearance(&ks_intent, &ks_clearance, &action_req),
+        Err(DesktopSandboxError::ContainmentRejected(
+            ContainmentRejection::DesktopKillSwitchEngaged
+        ))
+    );
+    assert_eq!(
+        kill_backend.dispatch_calls(),
+        0,
+        "backend MCP jamais pode ser invocado com kill-switch acionado"
+    );
+    assert_eq!(
+        fx.journal.lookup(&ks_intent.operation_id()),
+        JournalLookup::Admitted {
+            operation_id: ks_intent.operation_id(),
+            parameters_digest: ks_intent.parameters_digest(),
+            status: JournalStatus::New,
+        },
+        "rejeição por kill-switch não pode adquirir lease no journal"
+    );
+
+    // (b) Erro no backend MCP aborta o lease via abort_dispatch_permit e transiciona a operação
+    //     para OperationState::Failed (sem vazar OperationState::Leased).
+    let fail_gate = Arc::new(
+        ContainmentGate::try_new(
+            fx.policy_digest,
+            Box::new(policy.clone()),
+            fx.store.clone(),
+            fx.journal.clone(),
+            fx.keys.clone(),
+        )
+        .expect("ContainmentGate deve inicializar"),
+    );
+    let fail_backend = Arc::new(ControllableDesktopBackend::new(true));
+    let fail_adapter =
+        DesktopMcpAdapter::try_new(fail_gate.clone(), policy.clone(), fail_backend.clone())
+            .expect("DesktopMcpAdapter deve inicializar");
+
+    let (fail_intent, _) = prepare_approved_intent(b"mcp-backend-fail-req");
+    let err = fail_adapter
+        .dispatch_action(&fail_intent, &action_req)
+        .expect_err("erro no backend MCP deve propagar erro fail-closed");
+    assert!(
+        matches!(err, DesktopSandboxError::BackendFailure(ref msg) if msg.contains("falha simulada no backend MCP")),
+        "esperado BackendFailure, obtido {err:?}"
+    );
+    assert_eq!(fail_backend.dispatch_calls(), 1);
+    let failed_entry = fx
+        .journal
+        .get_entry(&fail_intent.operation_id())
+        .unwrap()
+        .expect("entrada falhada deve permanecer registrada no journal");
+    assert_eq!(
+        failed_entry.status,
+        Status::Failed,
+        "erro no backend MCP deve transicionar o lease para Status::Failed"
+    );
+    assert!(failed_entry.lease_expires_at.is_none());
+    assert!(failed_entry
+        .failure_reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("desktop mcp backend error")));
+    // Reenvio da mesma operação falha com JournalPriorFailure e NÃO JournalInFlight.
+    assert_eq!(
+        fail_adapter.dispatch_action(&fail_intent, &action_req),
+        Err(DesktopSandboxError::ContainmentRejected(
+            ContainmentRejection::JournalPriorFailure
+        ))
+    );
+
+    // (c) authorize_dispatch_with_clearance propaga o fencing_epoch real do JournalStore
+    //     para DispatchPermit (em sucesso e no aborto de lease em erro do backend).
+    let epoch_journal = Arc::new(EpochJournalWrapper {
+        inner: fx.journal.clone(),
+        fencing_epoch: 11,
+        aborted_epochs: Mutex::new(Vec::new()),
+    });
+    let epoch_gate = Arc::new(
+        ContainmentGate::try_new(
+            fx.policy_digest,
+            Box::new(policy.clone()),
+            fx.store.clone(),
+            epoch_journal.clone(),
+            fx.keys.clone(),
+        )
+        .expect("ContainmentGate com EpochJournalWrapper deve inicializar"),
+    );
+
+    let (direct_intent, direct_clearance) = prepare_approved_intent(b"mcp-epoch-direct-req");
+    let direct_permit =
+        match epoch_gate.authorize_dispatch_with_clearance(&direct_intent, &direct_clearance) {
+            GateDecision::Permit(permit) => permit,
+            other => panic!("esperado GateDecision::Permit, obtido {other:?}"),
+        };
+    assert_eq!(
+        direct_permit.fencing_epoch(),
+        11,
+        "authorize_dispatch_with_clearance deve propagar o fencing_epoch real do Journal"
+    );
+    epoch_gate
+        .abort_dispatch_permit(&direct_permit, "aborto explícito de teste")
+        .expect("abort_dispatch_permit deve abortar lease usando a época real propagada");
+    assert_eq!(*epoch_journal.aborted_epochs.lock().unwrap(), vec![11]);
+
+    let epoch_backend = Arc::new(ControllableDesktopBackend::new(true));
+    let epoch_adapter =
+        DesktopMcpAdapter::try_new(epoch_gate, policy.clone(), epoch_backend.clone())
+            .expect("DesktopMcpAdapter com EpochJournalWrapper deve inicializar");
+    let (mcp_epoch_intent, mcp_epoch_clearance) = prepare_approved_intent(b"mcp-epoch-fail-req");
+    let epoch_err = epoch_adapter
+        .dispatch_action_with_clearance(&mcp_epoch_intent, &mcp_epoch_clearance, &action_req)
+        .expect_err("falha do backend MCP com época 11 deve abortar lease usando época 11");
+    assert!(matches!(epoch_err, DesktopSandboxError::BackendFailure(_)));
+    assert_eq!(epoch_backend.observed_epochs(), vec![11]);
+    assert_eq!(*epoch_journal.aborted_epochs.lock().unwrap(), vec![11, 11]);
+    let epoch_failed_entry = fx
+        .journal
+        .get_entry(&mcp_epoch_intent.operation_id())
+        .unwrap()
+        .expect("entrada abortada com época 11 deve existir no journal");
+    assert_eq!(epoch_failed_entry.status, Status::Failed);
+}
