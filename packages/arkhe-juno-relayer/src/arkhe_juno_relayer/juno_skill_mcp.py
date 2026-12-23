@@ -31,6 +31,11 @@ from .messages_ptbr import (
     MCP_REASON_UNPINNED_SKILL,
     format_operator_message,
 )
+from .transport import (
+    MAX_RPC_RESPONSE_BYTES,
+    read_bounded_httpx_response,
+    validate_rpc_url,
+)
 
 JUNO_MAINNET_CHAIN_ID = "juno-1"
 JUNO_SKILL_REGISTRY_CODE_ID = 5145
@@ -411,15 +416,15 @@ class HttpMcpTransport:
         max_keepalive_connections: int = 8,
         client: httpx.Client | None = None,
     ) -> None:
-        if not endpoint_url or not endpoint_url.startswith(("http://", "https://")):
+        try:
+            validated_url = validate_rpc_url(endpoint_url)
+        except ValueError as exc:
             raise JunoSkillMcpError(
-                format_operator_message(
-                    "mcp.transport.invalid_mcp_endpoint", endpoint_url=endpoint_url
-                )
-            )
+                f"{format_operator_message('mcp.transport.invalid_mcp_endpoint', endpoint_url=endpoint_url)} ({exc})"
+            ) from exc
         if isinstance(timeout_secs, bool) or timeout_secs <= 0:
             raise JunoSkillMcpError(format_operator_message("mcp.transport.invalid_timeout"))
-        self.endpoint_url = endpoint_url
+        self.endpoint_url = validated_url
         self.timeout_secs = timeout_secs
         self._req_id = 0
         self._req_id_lock = threading.Lock()
@@ -434,6 +439,7 @@ class HttpMcpTransport:
                     max_keepalive_connections=max_keepalive_connections,
                 ),
                 timeout=timeout_secs,
+                follow_redirects=False,
             )
             self._owns_client = True
 
@@ -460,15 +466,16 @@ class HttpMcpTransport:
         }
         body = json.dumps(envelope, sort_keys=True).encode("utf-8")
         try:
-            resp = self._client.post(
+            with self._client.stream(
+                "POST",
                 self.endpoint_url,
                 content=body,
                 headers={"Content-Type": "application/json"},
                 timeout=self.timeout_secs,
-            )
-            resp.raise_for_status()
-            raw = resp.text
-        except (httpx.HTTPError, OSError) as exc:
+                follow_redirects=False,
+            ) as resp:
+                raw = read_bounded_httpx_response(resp, MAX_RPC_RESPONSE_BYTES).decode("utf-8")
+        except (httpx.HTTPError, OSError, RuntimeError, UnicodeDecodeError) as exc:
             raise JunoSkillMcpError(
                 format_operator_message(
                     "mcp.transport.mcp_call_failed",
@@ -512,13 +519,15 @@ class HttpEvmRpcTransport:
         max_keepalive_connections: int = 8,
         client: httpx.Client | None = None,
     ) -> None:
-        if not rpc_url or not rpc_url.startswith(("http://", "https://")):
+        try:
+            validated_url = validate_rpc_url(rpc_url)
+        except ValueError as exc:
             raise JunoSkillMcpError(
-                format_operator_message("mcp.transport.invalid_rpc_url", rpc_url=rpc_url)
-            )
+                f"{format_operator_message('mcp.transport.invalid_rpc_url', rpc_url=rpc_url)} ({exc})"
+            ) from exc
         if isinstance(timeout_secs, bool) or timeout_secs <= 0:
             raise JunoSkillMcpError(format_operator_message("mcp.transport.invalid_timeout"))
-        self.rpc_url = rpc_url
+        self.rpc_url = validated_url
         self.timeout_secs = timeout_secs
         self._req_id = 0
         self._req_id_lock = threading.Lock()
@@ -533,6 +542,7 @@ class HttpEvmRpcTransport:
                     max_keepalive_connections=max_keepalive_connections,
                 ),
                 timeout=timeout_secs,
+                follow_redirects=False,
             )
             self._owns_client = True
 
@@ -561,15 +571,16 @@ class HttpEvmRpcTransport:
         }
         body = json.dumps(envelope, sort_keys=True).encode("utf-8")
         try:
-            resp = self._client.post(
+            with self._client.stream(
+                "POST",
                 self.rpc_url,
                 content=body,
                 headers={"Content-Type": "application/json"},
                 timeout=self.timeout_secs,
-            )
-            resp.raise_for_status()
-            raw = resp.text
-        except (httpx.HTTPError, OSError) as exc:
+                follow_redirects=False,
+            ) as resp:
+                raw = read_bounded_httpx_response(resp, MAX_RPC_RESPONSE_BYTES).decode("utf-8")
+        except (httpx.HTTPError, OSError, RuntimeError, UnicodeDecodeError) as exc:
             raise JunoSkillMcpError(
                 format_operator_message(
                     "mcp.transport.eth_call_failed", rpc_url=self.rpc_url, detail=exc
@@ -623,15 +634,16 @@ class HttpEvmRpcTransport:
                 )
             body = json.dumps(envelopes, sort_keys=True).encode("utf-8")
             try:
-                resp = self._client.post(
+                with self._client.stream(
+                    "POST",
                     self.rpc_url,
                     content=body,
                     headers={"Content-Type": "application/json"},
                     timeout=self.timeout_secs,
-                )
-                resp.raise_for_status()
-                raw = resp.text
-            except (httpx.HTTPError, OSError) as exc:
+                    follow_redirects=False,
+                ) as resp:
+                    raw = read_bounded_httpx_response(resp, MAX_RPC_RESPONSE_BYTES).decode("utf-8")
+            except (httpx.HTTPError, OSError, RuntimeError, UnicodeDecodeError) as exc:
                 raise JunoSkillMcpError(
                     format_operator_message(
                         "mcp.transport.eth_call_batch_failed",
