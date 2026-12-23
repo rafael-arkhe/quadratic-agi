@@ -2771,5 +2771,235 @@ def test_m6_retention_sweep_cli_enforces_registry_disposal(tmp_path: Path) -> No
     assert "FAIL_CLOSED" in bad_proc.stderr or "activity_id" in bad_proc.stderr
 
 
+def test_m6_retention_sweep_cli_streams_ndjson_without_full_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Valida que o CLI M6 processa NDJSON em streaming por lotes sem chamar Path.read_text."""
+    import importlib.util
+
+    from agi_n1_stages.governance.retention import RetentionEngine
+
+    repo_root = Path(__file__).resolve().parents[1]
+    script_path = repo_root / "scripts" / "run_m6_retention_sweep.py"
+    registry_path = repo_root / "docs" / "compliance" / "m6" / "registro-base-legal-finalidade.json"
+
+    spec = importlib.util.spec_from_file_location("run_m6_retention_sweep_cli", script_path)
+    assert spec is not None and spec.loader is not None
+    cli_module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = cli_module
+    spec.loader.exec_module(cli_module)
+
+    fixture_records = [
+        {
+            "record_id": "stream-active-01",
+            "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+            "created_at": "2026-10-01T00:00:00Z",
+            "payload": "Atendimento ativo 01",
+        },
+        {
+            "record_id": "stream-anon-02",
+            "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+            "created_at": "2024-01-10T00:00:00Z",
+            "payload": "Cliente CPF 123.456.789-01 e email cliente@exemplo.com.br",
+        },
+        {
+            "record_id": "stream-purge-03",
+            "activity_id": "N1-DADOS-SENSIVEIS-CONSENTIMENTO",
+            "created_at": "2025-01-01T00:00:00Z",
+            "payload": "Registro sensível expirado para expurgo",
+        },
+        {
+            "record_id": "stream-shred-04",
+            "activity_id": "N1-AUDITORIA-CONFORMIDADE",
+            "created_at": "2020-01-01T00:00:00Z",
+            "payload": "Auditoria antiga CPF 987.654.321-00",
+        },
+        {
+            "record_id": "stream-active-05",
+            "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+            "created_at": "2026-11-15T00:00:00Z",
+            "payload": "Atendimento ativo 05",
+        },
+        {
+            "record_id": "stream-anon-06",
+            "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+            "created_at": "2023-06-01T00:00:00Z",
+            "payload": "Outro CPF 111.222.333-44 expirado",
+        },
+        {
+            "record_id": "stream-purge-07",
+            "activity_id": "N1-DADOS-SENSIVEIS-CONSENTIMENTO",
+            "created_at": "2024-02-02T00:00:00Z",
+            "payload": "Segundo registro sensível expirado",
+        },
+    ]
+
+    input_jsonl = tmp_path / "streaming_records.jsonl"
+    raw_lines = [json.dumps(rec, ensure_ascii=False) for rec in fixture_records]
+    # Inclui linha em branco intermediária para validar o filtro streaming linha a linha.
+    input_jsonl.write_text("\n".join(raw_lines[:3] + [""] + raw_lines[3:]) + "\n", encoding="utf-8")
+
+    # Guarda fail-closed: qualquer chamada a Path.read_text() em .jsonl/.ndjson deve falhar.
+    original_read_text = Path.read_text
+
+    def _guarded_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self.suffix.lower() in {".jsonl", ".ndjson"}:
+            raise AssertionError(
+                f"Path.read_text() não pode ser chamado para leitura streaming NDJSON: {self}"
+            )
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _guarded_read_text)
+
+    # Espião nos lotes recebidos por RetentionEngine.sweep para comprovar múltiplos lotes.
+    observed_batch_sizes: list[int] = []
+    original_sweep = RetentionEngine.sweep
+
+    def _spied_sweep(
+        self: RetentionEngine,
+        records: object,
+        *,
+        now: object = None,
+    ) -> object:
+        batch_list = list(records)  # type: ignore[call-overload]
+        observed_batch_sizes.append(len(batch_list))
+        return original_sweep(self, batch_list, now=now)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(RetentionEngine, "sweep", _spied_sweep)
+
+    out_b2 = tmp_path / "swept_b2.jsonl"
+    receipt_b2_path = tmp_path / "receipt_b2.json"
+    rc_b2 = cli_module.main(
+        [
+            "--input",
+            str(input_jsonl),
+            "--output",
+            str(out_b2),
+            "--receipt",
+            str(receipt_b2_path),
+            "--registry",
+            str(registry_path),
+            "--now",
+            "2026-12-21T00:00:00Z",
+            "--batch-size",
+            "2",
+        ]
+    )
+    captured_b2 = capsys.readouterr()
+    assert rc_b2 == 0, f"CLI streaming falhou: stderr={captured_b2.err}"
+    assert observed_batch_sizes == [2, 2, 2, 1]
+
+    receipt_b2 = json.loads(captured_b2.out)
+    assert receipt_b2 == json.loads(receipt_b2_path.read_text(encoding="utf-8"))
+    assert receipt_b2["batch_size"] == 2
+    assert receipt_b2["input_format"] == "jsonl"
+    assert receipt_b2["output_format"] == "jsonl"
+    assert receipt_b2["evaluated_count"] == 7
+    assert receipt_b2["retained_count"] == 2
+    assert receipt_b2["anonymized_count"] == 2
+    assert receipt_b2["purged_count"] == 2
+    assert receipt_b2["crypto_shredded_count"] == 1
+
+    # Execução com --batch-size diferente deve gerar os mesmos hashes e saída idêntica.
+    observed_batch_sizes.clear()
+    out_b5 = tmp_path / "swept_b5.jsonl"
+    rc_b5 = cli_module.main(
+        [
+            "--input",
+            str(input_jsonl),
+            "--output",
+            str(out_b5),
+            "--registry",
+            str(registry_path),
+            "--now",
+            "2026-12-21T00:00:00Z",
+            "--batch-size",
+            "5",
+        ]
+    )
+    captured_b5 = capsys.readouterr()
+    assert rc_b5 == 0, f"CLI streaming (batch=5) falhou: stderr={captured_b5.err}"
+    assert observed_batch_sizes == [5, 2]
+
+    receipt_b5 = json.loads(captured_b5.out)
+    assert receipt_b5["batch_size"] == 5
+    assert receipt_b5["report_sha256"] == receipt_b2["report_sha256"]
+    assert receipt_b5["output_records_sha256"] == receipt_b2["output_records_sha256"]
+
+    with out_b2.open("r", encoding="utf-8") as h2, out_b5.open("r", encoding="utf-8") as h5:
+        content_b2 = h2.read()
+        content_b5 = h5.read()
+    assert content_b2 == content_b5
+    emitted_ids = [
+        json.loads(line)["record_id"] for line in content_b2.splitlines() if line.strip()
+    ]
+    assert emitted_ids == [
+        "stream-active-01",
+        "stream-anon-02",
+        "stream-shred-04",
+        "stream-active-05",
+        "stream-anon-06",
+    ]
+
+    # Fail-closed: --batch-size <= 0 deve ser rejeitado.
+    rc_invalid_batch = cli_module.main(
+        [
+            "--input",
+            str(input_jsonl),
+            "--registry",
+            str(registry_path),
+            "--now",
+            "2026-12-21T00:00:00Z",
+            "--batch-size",
+            "0",
+        ]
+    )
+    captured_invalid = capsys.readouterr()
+    assert rc_invalid_batch != 0
+    assert "FAIL_CLOSED" in captured_invalid.err
+
+    # Fail-closed: erro em lote posterior não pode deixar arquivo --output parcial.
+    bad_midstream = tmp_path / "bad_midstream.jsonl"
+    bad_midstream.write_text(
+        "\n".join(
+            [
+                json.dumps(fixture_records[0], ensure_ascii=False),
+                json.dumps(fixture_records[1], ensure_ascii=False),
+                json.dumps(
+                    {
+                        "record_id": "bad-batch-2",
+                        "activity_id": "ATIVIDADE-DESCONHECIDA",
+                        "created_at": "2025-01-01T00:00:00Z",
+                    },
+                    ensure_ascii=False,
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    partial_out = tmp_path / "should_not_exist.jsonl"
+    rc_midstream = cli_module.main(
+        [
+            "--input",
+            str(bad_midstream),
+            "--output",
+            str(partial_out),
+            "--registry",
+            str(registry_path),
+            "--now",
+            "2026-12-21T00:00:00Z",
+            "--batch-size",
+            "2",
+        ]
+    )
+    captured_midstream = capsys.readouterr()
+    assert rc_midstream != 0
+    assert "FAIL_CLOSED" in captured_midstream.err
+    assert not partial_out.exists()
+
+
 if __name__ == "__main__":
     unittest.main()
