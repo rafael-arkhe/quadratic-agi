@@ -42,7 +42,7 @@ set -euo pipefail
 #     - unexpected_env_keys      : array ordenado (deve ser [] em execução válida)
 #     - canonical_env_sha256     : SHA-256 hex minúsculo (64 chars) do JSON
 #                                  canônico compacto de sanitized_env
-#     - toolchain_versions       : objeto ordenado com versões efetivas (jq, python3, git, sha256sum, cosign)
+#     - toolchain_versions       : objeto ordenado com versões efetivas (jq, python3, git, cosign)
 #     - toolchain_envelope_sha256: SHA-256 hex minúsculo (64 chars) do manifesto de envelope
 #
 #   Códigos de saída fail-closed (T0HermeticEnvSpec / T0ToolchainEnvelope):
@@ -842,7 +842,7 @@ else:
     if not isinstance(tools, dict) or len(tools) == 0:
         schema_errors.append("tools deve ser um objeto não vazio")
     else:
-        for required_tool in ("jq", "sha256sum", "python3", "git", "cosign"):
+        for required_tool in ("jq", "python3", "git", "cosign"):
             if required_tool not in tools:
                 schema_errors.append(f"tools.{required_tool} ausente no manifesto de envelope")
         for tool_name, spec in tools.items():
@@ -1098,6 +1098,28 @@ PY
 }
 
 t0_validate_toolchain_envelope
+
+t0_sha256_file() {
+    python3 -c '
+import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as fh:
+    for chunk in iter(lambda: fh.read(65536), b""):
+        h.update(chunk)
+print(h.hexdigest())
+' "$1"
+}
+
+t0_sha256_stdin() {
+    python3 -c '
+import hashlib, sys
+h = hashlib.sha256()
+stream = sys.stdin.buffer
+for chunk in iter(lambda: stream.read(65536), b""):
+    h.update(chunk)
+print(h.hexdigest())
+'
+}
 
 WORK_DIR="${WORK_DIR:-$SCRIPT_DIR}"
 cd "$WORK_DIR"
@@ -1572,7 +1594,7 @@ t0_prereg_check() {
     fi
 
     local actual_prereg_sha256 declared_prereg_sha256
-    actual_prereg_sha256="$(sha256sum -- "$payload_tmp" | awk '{print $1}')"
+    actual_prereg_sha256="$(t0_sha256_file "$payload_tmp")"
     declared_prereg_sha256="$(jq -er '.canonical_sha256' "$prereg_path")"
 
     if [ "$actual_prereg_sha256" != "$declared_prereg_sha256" ]; then
@@ -1818,7 +1840,7 @@ while IFS= read -r -d '' path && IFS= read -r -d '' expected_sha256; do
                 continue
             fi
 
-            ACTUAL_HASH="$(git cat-file -p "${HIST_COMMIT}:${REPO_REL_PATH}" | sha256sum | awk '{print $1}')"
+            ACTUAL_HASH="$(git cat-file -p "${HIST_COMMIT}:${REPO_REL_PATH}" | t0_sha256_stdin)"
             if [ "$ACTUAL_HASH" = "$expected_sha256" ]; then
                 echo "✅ OK (superseded by $SUP_BY; verified historical blob at ${HIST_COMMIT:0:12}): $path"
                 T0_VERIFIED_ARTIFACT_RECORDS+=("${path}"$'\t'"${ACTUAL_HASH}")
@@ -1838,7 +1860,7 @@ while IFS= read -r -d '' path && IFS= read -r -d '' expected_sha256; do
         fi
     fi
 
-    ACTUAL_HASH="$(sha256sum -- "$TARGET_PATH" | awk '{print $1}')"
+    ACTUAL_HASH="$(t0_sha256_file "$TARGET_PATH")"
 
     if [ "$ACTUAL_HASH" = "$expected_sha256" ]; then
         echo "✅ OK: $path"
@@ -1864,7 +1886,7 @@ fi
 t0_emit_verification_digest() {
     local verified_git_commit="${1:-}"
     local manifest_sha256 manifest_basename digest
-    manifest_sha256="$(sha256sum -- "$MANIFEST_FILE" | awk '{print $1}')"
+    manifest_sha256="$(t0_sha256_file "$MANIFEST_FILE")"
     manifest_basename="$(basename "$MANIFEST_FILE")"
 
     digest="$(python3 - \
