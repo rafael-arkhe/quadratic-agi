@@ -56,7 +56,7 @@ _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
 )
 
 
-def _validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
+def validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
     """Valida URL HTTP/RPC em modo fail-closed contra SSRF, metadata/link-local e HTTP inseguro."""
     if not isinstance(url, str):
         raise ValueError("FAIL_CLOSED: URL RPC/LCD deve ser string válida.")
@@ -110,6 +110,9 @@ def _validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
             else "FAIL_CLOSED: HTTP em loopback desabilitado (exige https://)."
         )
     return cleaned
+
+
+_validate_rpc_url = validate_rpc_url
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -848,8 +851,8 @@ class JunoReceiptAnchorClient:
         tx_submitter: Callable[[dict[str, Any]], str] | None = None,
         runner: CommandRunner | None = None,
     ) -> None:
-        self.lcd_url = _validate_rpc_url(lcd_url).rstrip("/")
-        self.rpc_url = _validate_rpc_url(rpc_url).rstrip("/")
+        self.lcd_url = validate_rpc_url(lcd_url).rstrip("/")
+        self.rpc_url = validate_rpc_url(rpc_url).rstrip("/")
         self.contract_address = contract_address
         self.chain_id = chain_id
         self.relayer_key_name = relayer_key_name
@@ -860,7 +863,7 @@ class JunoReceiptAnchorClient:
 
     @staticmethod
     def _default_http_get(url: str, timeout_secs: float) -> dict[str, Any]:
-        validated_url = _validate_rpc_url(url)
+        validated_url = validate_rpc_url(url)
         req = urllib.request.Request(
             validated_url,
             headers={"Accept": "application/json"},
