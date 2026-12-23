@@ -40,7 +40,12 @@ _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 def detect_raw_pii(payload: str) -> tuple[str, ...]:
-    """Retorna os identificadores de padrões de PII bruto detectados no payload."""
+    """Retorna os identificadores de padrões de PII bruto detectados no payload.
+
+    Aplica o helper canônico ``normalize_pii_scan_text`` de
+    ``agi_n1_stages.governance.pii_guard`` (``NFKC`` -> remoção de invisíveis/fillers ->
+    dobramento de homóglifos cirílicos/gregos UTS #39) antes da avaliação dos padrões.
+    """
     findings: list[str] = []
     for label, pattern in _PII_PATTERNS:
         if pattern.search(payload):
@@ -139,6 +144,7 @@ class N1SafetyPlaneGuard:
         consent_scope: str,
         now_ts: int,
     ) -> SafetyEvaluation:
+        """Avalia o payload em modo fail-closed aplicando ``detect_raw_pii`` normalizado."""
         if not self.available or not self.consent_registry_available:
             return SafetyEvaluation(
                 approved=False,

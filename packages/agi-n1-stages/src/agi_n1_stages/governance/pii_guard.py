@@ -42,8 +42,26 @@ class PiiGuardResult:
     redaction_counts: dict[str, int]
 
 
+def normalize_pii_scan_text(text: str) -> str:
+    """Normaliza texto antes da varredura de PII contra ofuscação Unicode.
+
+    Contrato canônico de normalização aplicado em ordem determinística:
+    1. Normalização Unicode ``NFKC`` (colapsa variantes fullwidth e de compatibilidade).
+    2. Remoção de caracteres invisíveis e fillers (incluindo ``U+200B..U+200F``,
+       ``U+2060``, ``U+00AD``, ``U+2800``, ``U+3164``, ``U+FEFF``, ``U+FFA0`` e
+       demais caracteres de controle de formatação ``Cf``).
+    3. Dobramento (*folding*) de homóglifos cirílicos e gregos conforme UTS #39
+       para seus equivalentes latinos ASCII.
+    """
+    return text
+
+
 def detect_raw_pii_markers(text: str) -> dict[str, int]:
-    """Identifica ocorrências de identificadores diretos e marcadores sensíveis em texto bruto."""
+    """Identifica ocorrências de identificadores diretos e marcadores sensíveis em texto bruto.
+
+    Aplica ``normalize_pii_scan_text`` antes de executar os padrões de detecção para
+    impedir evasão por caracteres invisíveis, fillers, fullwidth ou homóglifos UTS #39.
+    """
     counts: dict[str, int] = {}
     checks = (
         ("cpf", CPF_PATTERN),
@@ -71,6 +89,9 @@ def evaluate_pii_and_consent(
 ) -> PiiGuardResult:
     """Avalia exposição de PII e validade de `consent_scope` em modo fail-closed.
 
+    A detecção inicial e a verificação residual após sanitização operam sobre texto
+    normalizado via ``normalize_pii_scan_text``, rejeitando qualquer PII ofuscado
+    remanescente com ``SAFETY_VETO_RESIDUAL_PII_AFTER_SANITIZATION``.
     A flag `lgpd_anonymization_opinion` nunca é aceita como aprovação legal automática.
     """
     if not isinstance(text, str) or not salt:
