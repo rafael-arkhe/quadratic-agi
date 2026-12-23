@@ -105,6 +105,7 @@ from .ledger import (
     AnchorEffectState,
     EffectLedger,
     EffectRecord,
+    RelayerLedgerPurgeReceipt,
     SqliteEffectLedger,
     compute_idempotency_key,
 )
@@ -297,6 +298,7 @@ __all__ = [
     "RejectionEvent",
     "RelaySubmissionResult",
     "RelayVerificationResult",
+    "RelayerLedgerPurgeReceipt",
     "RelayerRejectionError",
     "RelayerTelemetry",
     "SqliteEffectLedger",

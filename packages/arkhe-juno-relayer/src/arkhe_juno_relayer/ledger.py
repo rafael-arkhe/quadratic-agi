@@ -8,6 +8,7 @@ RECONCILIATION_REQUIRED`), a derivação determinística da chave de idempotênc
 from __future__ import annotations
 
 import hashlib
+import math
 import sqlite3
 import threading
 import time
@@ -43,6 +44,53 @@ class EffectRecord:
     details: str = ""
     created_at: float = 0.0
     updated_at: float = 0.0
+
+
+@dataclass(frozen=True)
+class RelayerLedgerPurgeReceipt:
+    """Recibo auditável da purga transacional de efeitos `CONFIRMED` expirados no relayer."""
+
+    purged_effects: int
+    cutoff_epoch: float
+    executed_at_epoch: float
+    max_age_seconds: float
+    preserved_non_terminal: int = 0
+
+    def __post_init__(self) -> None:
+        for field_name, value in (
+            ("purged_effects", self.purged_effects),
+            ("preserved_non_terminal", self.preserved_non_terminal),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(
+                    f"FAIL_CLOSED: {field_name} no RelayerLedgerPurgeReceipt deve ser inteiro >= 0"
+                )
+        if (
+            isinstance(self.max_age_seconds, bool)
+            or not isinstance(self.max_age_seconds, (int, float))
+            or not math.isfinite(self.max_age_seconds)
+            or self.max_age_seconds <= 0.0
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: max_age_seconds no RelayerLedgerPurgeReceipt deve ser finito e > 0"
+            )
+        if (
+            isinstance(self.executed_at_epoch, bool)
+            or not isinstance(self.executed_at_epoch, (int, float))
+            or not math.isfinite(self.executed_at_epoch)
+            or self.executed_at_epoch < 0.0
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: executed_at_epoch no RelayerLedgerPurgeReceipt deve ser finito e >= 0"
+            )
+        if (
+            isinstance(self.cutoff_epoch, bool)
+            or not isinstance(self.cutoff_epoch, (int, float))
+            or not math.isfinite(self.cutoff_epoch)
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: cutoff_epoch no RelayerLedgerPurgeReceipt deve ser número finito"
+            )
 
 
 def compute_idempotency_key(
@@ -133,6 +181,15 @@ class EffectLedger(Protocol):
 
     def list_pending_reconciliation(self) -> list[EffectRecord]:
         """Lista todos os efeitos pendentes de reconciliação (`RECONCILIATION_REQUIRED`)."""
+        ...
+
+    def purge_expired_terminal(
+        self,
+        *,
+        max_age_seconds: float,
+        now_epoch: float | None = None,
+    ) -> RelayerLedgerPurgeReceipt:
+        """Remove atomicamente efeitos terminais (`CONFIRMED`) expirados preservando estados ativos."""
         ...
 
 

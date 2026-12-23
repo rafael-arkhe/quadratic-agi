@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
 from dataclasses import dataclass
 from enum import StrEnum
@@ -98,6 +99,55 @@ class EffectReservation:
         return self.status == EffectReservationStatus.RESERVED
 
 
+@dataclass(frozen=True)
+class LedgerPurgeReceipt:
+    """Recibo auditável da purga transacional de registros terminais expirados no Effect Ledger."""
+
+    purged_effects: int
+    purged_transitions: int
+    cutoff_epoch: float
+    executed_at_epoch: float
+    max_age_seconds: float
+    preserved_non_terminal: int = 0
+
+    def __post_init__(self) -> None:
+        for field_name, value in (
+            ("purged_effects", self.purged_effects),
+            ("purged_transitions", self.purged_transitions),
+            ("preserved_non_terminal", self.preserved_non_terminal),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise EffectLedgerError(
+                    f"FAIL_CLOSED: {field_name} no LedgerPurgeReceipt deve ser inteiro >= 0"
+                )
+        if (
+            isinstance(self.max_age_seconds, bool)
+            or not isinstance(self.max_age_seconds, (int, float))
+            or not math.isfinite(self.max_age_seconds)
+            or self.max_age_seconds <= 0.0
+        ):
+            raise EffectLedgerError(
+                "FAIL_CLOSED: max_age_seconds no LedgerPurgeReceipt deve ser finito e > 0"
+            )
+        if (
+            isinstance(self.executed_at_epoch, bool)
+            or not isinstance(self.executed_at_epoch, (int, float))
+            or not math.isfinite(self.executed_at_epoch)
+            or self.executed_at_epoch < 0.0
+        ):
+            raise EffectLedgerError(
+                "FAIL_CLOSED: executed_at_epoch no LedgerPurgeReceipt deve ser finito e >= 0"
+            )
+        if (
+            isinstance(self.cutoff_epoch, bool)
+            or not isinstance(self.cutoff_epoch, (int, float))
+            or not math.isfinite(self.cutoff_epoch)
+        ):
+            raise EffectLedgerError(
+                "FAIL_CLOSED: cutoff_epoch no LedgerPurgeReceipt deve ser número finito"
+            )
+
+
 @runtime_checkable
 class CopilotEffectLedgerPort(Protocol):
     """Contrato fail-closed do Effect Ledger persistido no acoplamento proposta -> HumanDecision."""
@@ -152,6 +202,15 @@ class CopilotEffectLedgerPort(Protocol):
         forwarded_to_attendant: bool | None = None,
     ) -> ProposalEffectRecord:
         """Reconcilia explicitamente um registro em `RECONCILIATION_REQUIRED` para `Commit` ou `Compensate`."""
+        ...
+
+    def purge_expired_terminal(
+        self,
+        *,
+        max_age_seconds: float,
+        now_epoch: float | None = None,
+    ) -> LedgerPurgeReceipt:
+        """Remove atomicamente registros terminais (`Commit`/`Compensate`) expirados e suas transições."""
         ...
 
 
@@ -673,6 +732,7 @@ __all__ = [
     "EffectLedgerTransitionRecord",
     "EffectReservation",
     "EffectReservationStatus",
+    "LedgerPurgeReceipt",
     "ProposalEffectRecord",
     "SqliteProposalEffectLedger",
     "derive_operation_id",
