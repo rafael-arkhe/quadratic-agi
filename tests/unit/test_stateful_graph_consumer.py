@@ -170,7 +170,7 @@ def test_graph_resumes_after_node2_exception_without_reexecuting_node1(tmp_path:
 
 def test_multimodal_harness_propagates_media_digests_to_output(tmp_path: Path) -> None:
     """Harness multimodal offline valida fixtures VLM (imagem) e Áudio (ASR->texto) preservando digests."""
-    png_bytes = build_minimal_png_bytes()
+    png_bytes = build_minimal_png_bytes(ocr_text="ARKHE_TELEMETRY_FRAME_1X1")
     wav_bytes = build_minimal_wav_bytes()
     expected_image_sha256 = hashlib.sha256(png_bytes).hexdigest()
     expected_audio_sha256 = hashlib.sha256(wav_bytes).hexdigest()
@@ -218,6 +218,11 @@ def test_multimodal_harness_propagates_media_digests_to_output(tmp_path: Path) -
     evaluations = receipt.state["evaluations"]
     assert evaluations[0]["modality"] == "vlm"
     assert evaluations[0]["image_sha256"] == expected_image_sha256
+    assert "vlm_offline_ok" not in json.dumps(evaluations[0])
+    assert len(evaluations[0]["grounded_regions"]) == 1
+    assert evaluations[0]["grounded_regions"][0]["image_sha256"] == expected_image_sha256
+    assert evaluations[0]["grounded_regions"][0]["text"] == "ARKHE_TELEMETRY_FRAME_1X1"
+    assert evaluations[0]["grounded_regions"][0]["bbox"] == [0, 0, 1, 1]
     assert evaluations[1]["modality"] == "asr"
     assert evaluations[1]["audio_sha256"] == expected_audio_sha256
     assert evaluations[1]["transcript"] == "confirmar status operacional do protocolo arkhe"
@@ -308,6 +313,44 @@ def test_stateful_graph_preserves_tcb_isolation_without_importing_copilot() -> N
         check=False,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_multimodal_harness_enforces_vision_payload_limits_and_grounding_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """MultimodalEvalHarness aplica limites fail-closed de visão OCR e rejeita ausência de grounding."""
+    from agi_core.langgraph_contract import VisionPayloadLimits
+
+    harness = MultimodalEvalHarness(
+        checkpoint_store=JsonlWalCheckpointStore(tmp_path / "vision_limits.wal.jsonl"),
+        vision_limits=VisionPayloadLimits(max_image_bytes=512, max_width=64, max_height=64),
+    )
+
+    wide_png = build_minimal_png_bytes(width=128, height=32, ocr_text="OVER_WIDTH")
+    wide_input = MultimodalInput.from_bytes(
+        wide_png,
+        mime_type="image/png",
+        payload_ref="fixture://ci/wide.png",
+    )
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED: largura da imagem excede max_width"):
+        harness.evaluate(
+            [wide_input],
+            run_id="run-vision-wide-fail",
+            payload_bytes_by_ref={wide_input.payload_ref: wide_png},
+        )
+
+    blank_png = build_minimal_png_bytes(width=16, height=16, ocr_text=None)
+    blank_input = MultimodalInput.from_bytes(
+        blank_png,
+        mime_type="image/png",
+        payload_ref="fixture://ci/blank.png",
+    )
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED: nenhuma região textual ancorada"):
+        harness.evaluate(
+            [blank_input],
+            run_id="run-vision-blank-fail",
+            payload_bytes_by_ref={blank_input.payload_ref: blank_png},
+        )
 
 
 def test_vision_gateway_thin_client_verifies_image_sha256_and_grounded_regions() -> None:

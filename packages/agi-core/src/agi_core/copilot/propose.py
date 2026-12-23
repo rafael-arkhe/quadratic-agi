@@ -73,6 +73,7 @@ from agi_core.langgraph_contract import (
     ArkheGraphInput,
     ArkheGraphResult,
     LangGraphContractError,
+    MediaModality,
     MultimodalAttachment,
 )
 from agi_core.receipt_kernel import (
@@ -1086,24 +1087,73 @@ class ActionGateCopilotClient:
             else f"{proposal.action_type}:{proposal.proposal_id}"
         )
         if resume_from_checkpoint:
-            return self._graph_runner.resume(
+            graph_result = self._graph_runner.resume(
                 thread_id,
                 step_input=resolved_input,
                 attachments=tuple(attachments),
             )
-        context_hex = (
-            proposal.context_hash[2:]
-            if proposal.context_hash.startswith("0x")
-            else proposal.context_hash
-        )
-        return self._graph_runner.invoke(
-            ArkheGraphInput(
-                thread_id=thread_id,
-                step_input=resolved_input,
-                context_hash=context_hex,
-                attachments=tuple(attachments),
+        else:
+            context_hex = (
+                proposal.context_hash[2:]
+                if proposal.context_hash.startswith("0x")
+                else proposal.context_hash
             )
-        )
+            graph_result = self._graph_runner.invoke(
+                ArkheGraphInput(
+                    thread_id=thread_id,
+                    step_input=resolved_input,
+                    context_hash=context_hex,
+                    attachments=tuple(attachments),
+                )
+            )
+        self._verify_image_grounding_in_result(attachments, graph_result)
+        return graph_result
+
+    @staticmethod
+    def _verify_image_grounding_in_result(
+        attachments: Sequence[MultimodalAttachment],
+        graph_result: ArkheGraphResult,
+    ) -> None:
+        """Exige `grounded_regions` não vazias e ancoradas ao `image_sha256` para anexos de imagem."""
+        image_attachments = [item for item in attachments if item.modality == MediaModality.IMAGE]
+        if not image_attachments:
+            return
+        raw_regions = graph_result.output_payload.get("grounded_regions")
+        if (
+            isinstance(raw_regions, (str, bytes))
+            or not isinstance(raw_regions, Sequence)
+            or not raw_regions
+        ):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: grounded_regions ausente ou vazio no resultado do grafo para anexo de imagem."
+            )
+        anchored_hashes: set[str] = set()
+        for idx, region in enumerate(raw_regions):
+            if not isinstance(region, dict):
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: grounded_regions[{idx}] inválido no resultado do copiloto."
+                )
+            region_sha = region.get("image_sha256")
+            region_text = region.get("text")
+            region_bbox = region.get("bbox")
+            if (
+                not isinstance(region_sha, str)
+                or len(region_sha) != 64
+                or not isinstance(region_text, str)
+                or not region_text.strip()
+                or not isinstance(region_bbox, (list, tuple))
+                or len(region_bbox) != 4
+            ):
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: grounded_regions[{idx}] sem ancoragem completa (bbox/text/image_sha256)."
+                )
+            anchored_hashes.add(region_sha.lower())
+        for img in image_attachments:
+            if not any(hmac.compare_digest(sha, img.content_sha256) for sha in anchored_hashes):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: anexo de imagem sem região OCR ancorada ao image_sha256 "
+                    f"{img.content_sha256}."
+                )
 
     @staticmethod
     def _bind_graph_digests_to_proposal(

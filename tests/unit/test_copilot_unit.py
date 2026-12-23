@@ -648,6 +648,7 @@ def test_copilot_resumes_from_langgraph_checkpoint_with_multimodal_digest(
         MultimodalAttachment,
     )
     from agi_core.langgraph_runner import LangGraphRunner, MultimodalInputBridge
+    from agi_core.vision_ocr import build_deterministic_png_bytes
 
     node, unit_double_rpc = unit_double
     signer_addr = private_key_to_address(UNIT_TEST_PK)
@@ -689,7 +690,13 @@ def test_copilot_resumes_from_langgraph_checkpoint_with_multimodal_digest(
     image_attachment = MultimodalAttachment.from_bytes(
         modality=MediaModality.IMAGE,
         mime_type="image/png",
-        payload=b"\x89PNG\r\n\x1a\narkhe-copilot-frame-01",
+        payload=build_deterministic_png_bytes(
+            width=240,
+            height=90,
+            ocr_text="COMPROVANTE N1 #7701",
+            bbox=(10, 12, 180, 28),
+            confidence=0.96,
+        ),
         storage_uri="s3://arkhe-evidence/copilot/frame-01.png",
         metadata={"source": "ticket-upload"},
     )
@@ -705,6 +712,14 @@ def test_copilot_resumes_from_langgraph_checkpoint_with_multimodal_digest(
     assert outcome_turn1.forwarded_to_attendant is True
     assert outcome_turn1.human_decision is not None
     assert outcome_turn1.graph_result is not None
+    assert outcome_turn1.graph_result.output_payload["grounded_regions"] == [
+        {
+            "bbox": [10, 12, 180, 28],
+            "confidence": 0.96,
+            "image_sha256": image_attachment.content_sha256,
+            "text": "COMPROVANTE N1 #7701",
+        }
+    ]
     assert outcome_turn1.graph_thread_id == thread_id
     assert outcome_turn1.graph_resumed_from_checkpoint is False
     assert outcome_turn1.graph_checkpoint_id is not None
@@ -929,4 +944,169 @@ def test_unit_operational_envelope_contract_and_fail_closed_fallbacks(
             human_decision=None,
             latency_ms=130.0,
             operational_envelope=violated_envelope,
+        )
+
+
+def test_copilot_vision_ocr_enforces_payload_limits_and_grounding(
+    unit_double: tuple[LocalAnvilActionGateNode, str],
+) -> None:
+    """Copiloto impõe limites de payload/resolução/MIME e exige `grounded_regions` ancoradas ao `image_sha256`."""
+    from agi_core.langgraph_contract import (
+        CheckpointerKind,
+        GroundedTextRegion,
+        LangGraphContractError,
+        MediaModality,
+        MultimodalAttachment,
+        VisionDocumentExtraction,
+        VisionPayloadLimits,
+    )
+    from agi_core.langgraph_runner import (
+        LangGraphRunner,
+        MultimodalInputBridge,
+        VisionOcrGroundingAdapter,
+    )
+    from agi_core.vision_ocr import build_deterministic_png_bytes
+
+    node, unit_double_rpc = unit_double
+    signer_addr = private_key_to_address(UNIT_TEST_PK)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=91)
+
+    limits = VisionPayloadLimits(max_image_bytes=1024, max_width=512, max_height=512)
+    adapter = VisionOcrGroundingAdapter(limits=limits)
+    runner = LangGraphRunner(
+        checkpointer_kind=CheckpointerKind.MEMORY,
+        multimodal_bridge=MultimodalInputBridge(vision_adapter=adapter),
+    )
+    client = ActionGateCopilotClient(
+        rpc_url=unit_double_rpc,
+        gate_address=GATE_ADDRESS,
+        private_key=UNIT_TEST_PK,
+        runtime_client=node,
+        graph_runner=runner,
+    )
+
+    # 1. Caminho feliz: imagem dentro dos limites com texto ancorado ao image_sha256.
+    valid_attachment = MultimodalAttachment.from_bytes(
+        modality=MediaModality.IMAGE,
+        mime_type="image/png",
+        payload=build_deterministic_png_bytes(
+            width=256,
+            height=128,
+            ocr_text="NOTA FISCAL 2026-8841",
+            bbox=(16, 24, 180, 32),
+            confidence=0.98,
+        ),
+        storage_uri="s3://arkhe-evidence/copilot/nf-8841.png",
+    )
+    outcome = client.propose_and_deliver(
+        backend.generate_proposal("approved"),
+        thread_id="thread-copilot-vision-ok-001",
+        step_input="validar nota fiscal anexada",
+        attachments=(valid_attachment,),
+    )
+    assert outcome.receipt.approved is True
+    assert outcome.graph_result is not None
+    grounded = outcome.graph_result.output_payload["grounded_regions"]
+    assert len(grounded) == 1
+    assert grounded[0]["text"] == "NOTA FISCAL 2026-8841"
+    assert grounded[0]["bbox"] == [16, 24, 180, 32]
+    assert grounded[0]["image_sha256"] == valid_attachment.content_sha256
+
+    # 2. Rejeição fail-closed de payload acima de max_image_bytes antes de acionar o ActionGate.
+    oversized_attachment = MultimodalAttachment.from_bytes(
+        modality=MediaModality.IMAGE,
+        mime_type="image/png",
+        payload=build_deterministic_png_bytes(width=128, height=128, ocr_text="A" * 1500),
+    )
+    with pytest.raises(
+        LangGraphContractError, match="FAIL_CLOSED: payload de imagem excede max_image_bytes"
+    ):
+        client.propose_and_deliver(
+            backend.generate_proposal("approved"),
+            thread_id="thread-copilot-vision-oversize-001",
+            step_input="tentativa-oversize",
+            attachments=(oversized_attachment,),
+        )
+
+    # 3. Rejeição fail-closed de resolução acima de max_width/max_height.
+    oversized_res_attachment = MultimodalAttachment.from_bytes(
+        modality=MediaModality.IMAGE,
+        mime_type="image/png",
+        payload=build_deterministic_png_bytes(width=1024, height=128, ocr_text="LARGE"),
+    )
+    with pytest.raises(
+        LangGraphContractError, match="FAIL_CLOSED: largura da imagem excede max_width"
+    ):
+        client.propose_and_deliver(
+            backend.generate_proposal("approved"),
+            thread_id="thread-copilot-vision-res-001",
+            step_input="tentativa-resolucao",
+            attachments=(oversized_res_attachment,),
+        )
+
+    # 4. Rejeição fail-closed quando grounded_regions estiver vazio (imagem sem texto OCR).
+    empty_ocr_attachment = MultimodalAttachment.from_bytes(
+        modality=MediaModality.IMAGE,
+        mime_type="image/png",
+        payload=build_deterministic_png_bytes(width=64, height=64, ocr_text=None),
+    )
+    with pytest.raises(
+        LangGraphContractError, match="FAIL_CLOSED: nenhuma região textual ancorada"
+    ):
+        client.propose_and_deliver(
+            backend.generate_proposal("approved"),
+            thread_id="thread-copilot-vision-empty-001",
+            step_input="tentativa-sem-ocr",
+            attachments=(empty_ocr_attachment,),
+        )
+
+    # 5. Rejeição fail-closed de image_sha256 adulterado no adaptador visual.
+    class _ForgedShaAdapter:
+        @property
+        def limits(self) -> VisionPayloadLimits:
+            return limits
+
+        def extract(
+            self,
+            attachment: MultimodalAttachment,
+            *,
+            payload_bytes: bytes | None = None,
+        ) -> VisionDocumentExtraction:
+            forged = "e" * 64
+            return VisionDocumentExtraction(
+                image_sha256=forged,
+                mime_type=attachment.mime_type,
+                size_bytes=attachment.size_bytes,
+                width=256,
+                height=128,
+                grounded_regions=(
+                    GroundedTextRegion(
+                        bbox=(0, 0, 50, 20),
+                        text="FORGED_OCR",
+                        confidence=0.95,
+                        image_sha256=forged,
+                    ),
+                ),
+                adapter_name="forged_sha_adapter",
+            )
+
+    forged_runner = LangGraphRunner(
+        checkpointer_kind=CheckpointerKind.MEMORY,
+        multimodal_bridge=MultimodalInputBridge(vision_adapter=_ForgedShaAdapter()),
+    )
+    forged_client = ActionGateCopilotClient(
+        rpc_url=unit_double_rpc,
+        gate_address=GATE_ADDRESS,
+        private_key=UNIT_TEST_PK,
+        runtime_client=node,
+        graph_runner=forged_runner,
+    )
+    with pytest.raises(
+        LangGraphContractError, match="FAIL_CLOSED: image_sha256 da extração visual divergente"
+    ):
+        forged_client.propose_and_deliver(
+            backend.generate_proposal("approved"),
+            thread_id="thread-copilot-vision-tampered-001",
+            step_input="tentativa-sha-adulterado",
+            attachments=(valid_attachment,),
         )

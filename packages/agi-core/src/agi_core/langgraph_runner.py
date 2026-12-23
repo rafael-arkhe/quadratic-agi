@@ -39,6 +39,9 @@ from agi_core.langgraph_contract import (
     MultimodalAttachment,
     ToolCapabilityPolicy,
     TripwireEvent,
+    VisionDocumentExtraction,
+    VisionOcrAdapter,
+    VisionPayloadLimits,
     VoiceTurnAdapter,
     VoiceTurnEvent,
     VoiceTurnEventKind,
@@ -51,6 +54,7 @@ from agi_core.langgraph_contract import (
     verify_canonical_state_digest,
     verify_thread_context_binding,
 )
+from agi_core.vision_ocr import VisionOcrGroundingAdapter
 
 try:
     from langgraph.checkpoint.memory import MemorySaver
@@ -395,6 +399,8 @@ class MultimodalInputBridge:
         self,
         processor: Callable[[MultimodalAttachment], Mapping[str, Any]] | None = None,
         *,
+        vision_adapter: VisionOcrAdapter | None = None,
+        vision_limits: VisionPayloadLimits | None = None,
         voice_turn_adapter: VoiceTurnAdapter | None = None,
         max_audio_bytes: int = DEFAULT_MAX_AUDIO_BYTES,
         max_audio_duration_ms: int = DEFAULT_MAX_AUDIO_DURATION_MS,
@@ -412,6 +418,14 @@ class MultimodalInputBridge:
         if v1_audit_sink is not None and not callable(v1_audit_sink):
             raise LangGraphContractError("FAIL_CLOSED: v1_audit_sink deve ser chamável.")
         self._processor = processor
+        if vision_adapter is not None:
+            if not isinstance(vision_adapter, VisionOcrAdapter):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: vision_adapter deve satisfazer o protocolo VisionOcrAdapter."
+                )
+            self._vision_adapter: VisionOcrAdapter = vision_adapter
+        else:
+            self._vision_adapter = VisionOcrGroundingAdapter(limits=vision_limits)
         self._voice_turn_adapter = voice_turn_adapter
         self._max_audio_bytes = _validate_positive_limit(max_audio_bytes, "max_audio_bytes")
         self._max_audio_duration_ms = _validate_positive_limit(
@@ -419,6 +433,11 @@ class MultimodalInputBridge:
         )
         self._governance_mandate = governance_mandate
         self._v1_audit_sink = v1_audit_sink
+
+    @property
+    def vision_adapter(self) -> VisionOcrAdapter:
+        """Retorna o adaptador de visão OCR/grounding acoplado à ponte multimodal."""
+        return self._vision_adapter
 
     @property
     def voice_turn_adapter(self) -> VoiceTurnAdapter | None:
@@ -618,7 +637,101 @@ class MultimodalInputBridge:
                         f"({duration_ms}ms > {self._max_audio_duration_ms}ms)."
                     )
 
-            if item.modality == MediaModality.AUDIO and self._voice_turn_adapter is not None:
+            if item.modality == MediaModality.IMAGE:
+                sanitized_item = (
+                    MultimodalAttachment(
+                        modality=item.modality,
+                        mime_type=item.mime_type,
+                        content_sha256=item.content_sha256,
+                        size_bytes=item.size_bytes,
+                        storage_uri=item.storage_uri,
+                        metadata=sanitized_meta_pairs,
+                        payload_bytes=item.payload_bytes,
+                    )
+                    if stripped_meta
+                    else item
+                )
+                processor_features: dict[str, Any] = {}
+                if self._processor is not None:
+                    raw_features = self._processor(sanitized_item)
+                    if not isinstance(raw_features, Mapping):
+                        raise LangGraphContractError(
+                            "FAIL_CLOSED: processador multimodal deve retornar um Mapping serializável."
+                        )
+                    processor_features = dict(raw_features)
+                    for text_key in ("extracted_text", "ocr_text", "transcript", "text"):
+                        raw_val = processor_features.get(text_key)
+                        if isinstance(raw_val, str) and raw_val.strip():
+                            triage = triage_multimodal_text(
+                                raw_val,
+                                source="ocr",
+                                media_sha256=item.content_sha256,
+                                stripped_metadata_fields=stripped_meta,
+                                mandate=self._governance_mandate,
+                            )
+                            if self._v1_audit_sink is not None:
+                                for tripwire_ev in triage.tripwire_events:
+                                    self._v1_audit_sink(tripwire_ev)
+                            if not triage.allowed:
+                                rules = ",".join(triage.matched_rules) or ",".join(
+                                    ev.code.value for ev in triage.tripwire_events
+                                )
+                                raise LangGraphContractError(
+                                    f"FAIL_CLOSED: C3 Default-Deny Context Triage bloqueou texto "
+                                    f"OCR ({text_key}): decision={triage.decision.value}, "
+                                    f"escalation={triage.escalation_level.value}, rules={rules}."
+                                )
+                            processor_features[text_key] = triage.sanitized_text
+                            processor_features["provenance"] = triage.provenance.to_canonical_dict()
+                            processor_features["triage"] = triage.to_canonical_dict()
+
+                extraction = self._vision_adapter.extract(sanitized_item)
+                if not isinstance(extraction, VisionDocumentExtraction):
+                    raise LangGraphContractError(
+                        "FAIL_CLOSED: vision_adapter deve retornar instância de VisionDocumentExtraction."
+                    )
+                extraction.verify_image_binding(item.content_sha256)
+                if not extraction.grounded_regions:
+                    raise LangGraphContractError(
+                        "FAIL_CLOSED: grounded_regions não pode ser vazio na ponte multimodal."
+                    )
+                joined_ocr_text = "\n".join(region.text for region in extraction.grounded_regions)
+                ocr_triage = triage_multimodal_text(
+                    joined_ocr_text,
+                    source="ocr",
+                    media_sha256=extraction.image_sha256,
+                    stripped_metadata_fields=stripped_meta,
+                    mandate=self._governance_mandate,
+                )
+                if self._v1_audit_sink is not None:
+                    for tripwire_ev in ocr_triage.tripwire_events:
+                        self._v1_audit_sink(tripwire_ev)
+                if not ocr_triage.allowed:
+                    rules = ",".join(ocr_triage.matched_rules) or ",".join(
+                        ev.code.value for ev in ocr_triage.tripwire_events
+                    )
+                    raise LangGraphContractError(
+                        f"FAIL_CLOSED: C3 Default-Deny Context Triage bloqueou texto OCR "
+                        f"(grounded_regions): decision={ocr_triage.decision.value}, "
+                        f"escalation={ocr_triage.escalation_level.value}, rules={rules}."
+                    )
+                vision_features: dict[str, Any] = {
+                    "adapter_name": extraction.adapter_name,
+                    "extraction_digest_sha256": extraction.extraction_digest_sha256(),
+                    "grounded_regions": [
+                        region.to_canonical_dict() for region in extraction.grounded_regions
+                    ],
+                    "height": extraction.height,
+                    "image_sha256": extraction.image_sha256,
+                    "modality": item.modality.value,
+                    "provenance": ocr_triage.provenance.to_canonical_dict(),
+                    "triage": ocr_triage.to_canonical_dict(),
+                    "width": extraction.width,
+                }
+                features = {**processor_features, **vision_features}
+                # Garante que os atributos retornados são JSON-canônicos antes de entrar no estado.
+                canonical_json_dumps(features)
+            elif item.modality == MediaModality.AUDIO and self._voice_turn_adapter is not None:
                 if duration_ms is None:
                     raise LangGraphContractError(
                         "FAIL_CLOSED: anexo de áudio com VoiceTurnAdapter exige metadata "
@@ -708,7 +821,17 @@ def _default_step_handler(state: Mapping[str, Any]) -> dict[str, Any]:
     multimodal_items = list(state.get("multimodal_items", []))
     previous_history = list(state.get("output_payload", {}).get("history", []))
     previous_history.append(str(state["step_input"]))
-    return {
+    grounded_regions: list[dict[str, Any]] = []
+    for item in multimodal_items:
+        if isinstance(item, Mapping):
+            bridge_features = item.get("bridge_features")
+            if isinstance(bridge_features, Mapping):
+                raw_regions = bridge_features.get("grounded_regions")
+                if isinstance(raw_regions, Sequence) and not isinstance(raw_regions, (str, bytes)):
+                    for region in raw_regions:
+                        if isinstance(region, Mapping):
+                            grounded_regions.append(dict(region))
+    payload: dict[str, Any] = {
         "context_hash": str(state["context_hash"]),
         "history": previous_history,
         "last_step_input": str(state["step_input"]),
@@ -716,6 +839,9 @@ def _default_step_handler(state: Mapping[str, Any]) -> dict[str, Any]:
         "multimodal_count": len(multimodal_items),
         "turn": turn,
     }
+    if grounded_regions:
+        payload["grounded_regions"] = grounded_regions
+    return payload
 
 
 def _create_postgres_checkpointer(
@@ -1261,5 +1387,6 @@ __all__ = [
     "LangGraphRunner",
     "MultimodalInputBridge",
     "PipelineVoiceTurnAdapter",
+    "VisionOcrGroundingAdapter",
     "VoiceTurnAdapter",
 ]
