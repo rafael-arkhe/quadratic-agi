@@ -61,10 +61,20 @@ def resolve_git_head_sha(repo_root: Path = REPO_ROOT) -> str:
 def load_and_verify_spec_lock(
     spec_lock_path: Path,
     *,
-    expected_document_sha256: str = EXPECTED_DOCUMENT_SHA256,
-    expected_aae_section_sha256: str = EXPECTED_AAE_SECTION_SHA256,
+    expected_document_sha256: str | None = None,
+    expected_aae_section_sha256: str | None = None,
+    manifest_path: Path | None = None,
 ) -> dict[str, Any]:
     """Valida `docs/humanoid/spec.lock.json` em modo fail-closed."""
+    _ = manifest_path
+    resolved_doc_sha = (
+        EXPECTED_DOCUMENT_SHA256 if expected_document_sha256 is None else expected_document_sha256
+    )
+    resolved_aae_sha = (
+        EXPECTED_AAE_SECTION_SHA256
+        if expected_aae_section_sha256 is None
+        else expected_aae_section_sha256
+    )
     if not spec_lock_path.is_file():
         raise RuntimeError(f"FAIL_CLOSED: spec.lock.json ausente: {spec_lock_path}")
     try:
@@ -93,13 +103,13 @@ def load_and_verify_spec_lock(
         raise RuntimeError(f"FAIL_CLOSED: document_sha256 inválido em spec.lock.json: {doc_sha!r}")
     if not isinstance(aae_sha, str) or not HEX64_RE.match(aae_sha):
         raise RuntimeError(f"FAIL_CLOSED: aae_section_sha256 inválido em spec.lock.json: {aae_sha!r}")
-    if doc_sha != expected_document_sha256:
+    if doc_sha != resolved_doc_sha:
         raise RuntimeError(
-            f"FAIL_CLOSED: divergência em document_sha256 (lock={doc_sha}, esperado={expected_document_sha256})"
+            f"FAIL_CLOSED: divergência em document_sha256 (lock={doc_sha}, esperado={resolved_doc_sha})"
         )
-    if aae_sha != expected_aae_section_sha256:
+    if aae_sha != resolved_aae_sha:
         raise RuntimeError(
-            f"FAIL_CLOSED: divergência em aae_section_sha256 (lock={aae_sha}, esperado={expected_aae_section_sha256})"
+            f"FAIL_CLOSED: divergência em aae_section_sha256 (lock={aae_sha}, esperado={resolved_aae_sha})"
         )
     return lock
 

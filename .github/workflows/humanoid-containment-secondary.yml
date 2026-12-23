@@ -33,7 +33,7 @@ jobs:
     # O workflow reutilizável declara id-token: write e attestations: write para atestação OIDC.
     # Excluir eventos de pull_request garante privilégio mínimo em PRs.
     if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
-    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-secondary-containment-oidc.yml@2e60e086bb2e7820f6434f903aa715e4a665b647
+    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-secondary-containment-oidc.yml@d812a90d8a0f2b1975fdb37800d84686ebec2fa6
     permissions:
       contents: read
       id-token: write
@@ -44,4 +44,4 @@ jobs:
       audit_script: scripts/generate_containment_secondary_audit.py
       audit_test_pattern: test_containment_secondary_audit.py
       artifact_prefix: humanoid-attestations-quadratic-agi
-      canonical_ref: 2e60e086bb2e7820f6434f903aa715e4a665b647
+      canonical_ref: d812a90d8a0f2b1975fdb37800d84686ebec2fa6
