@@ -57,14 +57,22 @@ class ContainmentSecondaryAuditTests(unittest.TestCase):
                 report["specification"]["document_path"], "docs/humanoid/architecture-spec-v1.md"
             )
             self.assertEqual(report["specification"]["document_status"], "LOCK_VERIFIED")
+            versioned_lock = json.loads(
+                (REPO_ROOT / "docs/humanoid/spec.lock.json").read_text(encoding="utf-8")
+            )
+            self.assertFalse(hasattr(cg_sec, "EXPECTED_DOCUMENT_SHA256"))
+            self.assertFalse(hasattr(cg_sec, "EXPECTED_AAE_SECTION_SHA256"))
             self.assertEqual(
-                report["specification"]["document_sha256"], cg_sec.EXPECTED_DOCUMENT_SHA256
+                report["specification"]["document_sha256"], versioned_lock["document_sha256"]
             )
             self.assertEqual(
-                report["specification"]["aae_section_sha256"], cg_sec.EXPECTED_AAE_SECTION_SHA256
+                report["specification"]["aae_section_sha256"], versioned_lock["aae_section_sha256"]
             )
 
     def test_fails_closed_when_spec_lock_is_missing_or_divergent(self) -> None:
+        versioned_lock = json.loads(
+            (REPO_ROOT / "docs/humanoid/spec.lock.json").read_text(encoding="utf-8")
+        )
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "out"
             missing_lock = Path(tmp) / "missing-spec.lock.json"
@@ -81,7 +89,7 @@ class ContainmentSecondaryAuditTests(unittest.TestCase):
                         "canonical_repository": "rafael-arkhe/arkhe-chain",
                         "canonical_document_path": "docs/humanoid/architecture-spec-v1.md",
                         "document_sha256": "0" * 64,
-                        "aae_section_sha256": cg_sec.EXPECTED_AAE_SECTION_SHA256,
+                        "aae_section_sha256": versioned_lock["aae_section_sha256"],
                     }
                 ),
                 encoding="utf-8",
@@ -90,6 +98,67 @@ class ContainmentSecondaryAuditTests(unittest.TestCase):
                 rc = cg_sec.main(["--output-dir", str(out_dir), "--spec-lock", str(bad_lock)])
             self.assertEqual(rc, 1)
             self.assertFalse((out_dir / "containment_secondary_conformance_report.json").exists())
+
+    def test_validates_against_canonical_manifest_and_fails_closed_on_divergence(self) -> None:
+        versioned_lock = json.loads(
+            (REPO_ROOT / "docs/humanoid/spec.lock.json").read_text(encoding="utf-8")
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            matching_manifest = Path(tmp) / "humanoid-invariants-v1.json"
+            matching_manifest.write_text(
+                json.dumps(
+                    {
+                        "document_sha256": versioned_lock["document_sha256"],
+                        "sections": {
+                            "AAE-1..AAE-6": {"sha256": versioned_lock["aae_section_sha256"]}
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(cg_sec, "_run_cmd", return_value=(True, "test result: ok.")):
+                rc = cg_sec.main(
+                    [
+                        "--output-dir",
+                        str(out_dir),
+                        "--manifest-path",
+                        "Cargo.toml",
+                        "--manifest",
+                        str(matching_manifest),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue((out_dir / "containment_secondary_conformance_report.json").is_file())
+
+            divergent_out_dir = Path(tmp) / "divergent_out"
+            divergent_manifest = Path(tmp) / "divergent-manifest.json"
+            divergent_manifest.write_text(
+                json.dumps(
+                    {
+                        "document_sha256": "f" * 64,
+                        "sections": {
+                            "AAE-1..AAE-6": {"sha256": versioned_lock["aae_section_sha256"]}
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(cg_sec, "_run_cmd", return_value=(True, "test result: ok.")):
+                rc = cg_sec.main(
+                    ["--output-dir", str(divergent_out_dir), "--manifest", str(divergent_manifest)]
+                )
+            self.assertEqual(rc, 1)
+            self.assertFalse(
+                (divergent_out_dir / "containment_secondary_conformance_report.json").exists()
+            )
+
+            missing_manifest = Path(tmp) / "missing-manifest.json"
+            with mock.patch.object(cg_sec, "_run_cmd", return_value=(True, "test result: ok.")):
+                rc = cg_sec.main(
+                    ["--output-dir", str(divergent_out_dir), "--manifest", str(missing_manifest)]
+                )
+            self.assertEqual(rc, 1)
 
     def test_fails_closed_when_containment_tests_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
