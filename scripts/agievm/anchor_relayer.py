@@ -7,7 +7,7 @@ import logging
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 _RELAYER_SRC = Path(__file__).resolve().parents[2] / "packages" / "arkhe-juno-relayer" / "src"
@@ -42,6 +42,7 @@ from arkhe_juno_relayer import (  # noqa: E402
     AnchorReceiptPayload,
     CommandResult,
     CommandRunner,
+    EnvCommandRunner,
     JunoRelayerConfig,
     build_anchor_receipt_msg,
     build_junod_execute_cmd,
@@ -63,13 +64,19 @@ from arkhe_juno_relayer import (  # noqa: E402
 )
 
 
-def _default_runner(cmd: Sequence[str], timeout_seconds: float) -> subprocess.CompletedProcess[str]:
+def _default_runner(
+    cmd: Sequence[str],
+    timeout_seconds: float,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         list(cmd),
         capture_output=True,
         text=True,
         timeout=timeout_seconds,
         check=False,
+        env=env,
     )
 
 
@@ -194,6 +201,7 @@ __all__ = [
     "AnchorReceiptPayload",
     "CommandResult",
     "CommandRunner",
+    "EnvCommandRunner",
     "JunoAnchorRelayer",
     "JunoRelayerConfig",
     "anchor_receipt",
