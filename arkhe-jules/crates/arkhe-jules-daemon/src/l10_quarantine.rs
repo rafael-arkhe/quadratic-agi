@@ -4,7 +4,7 @@
 use arkhe_federation_proto::{
     ensure_protocol_version, sign_correlated_audit_record, sign_quarantine_ack,
     verify_quarantine_order_any_trusted, CorrelatedAuditRecord, CrossValidationAttestation,
-    NetworkQuarantineOrder, OodHoldState, QuarantineAck, PROTOCOL_VERSION,
+    NetworkQuarantineOrder, OodHoldState, QuarantineAck, WorkloadIdentityBinding, PROTOCOL_VERSION,
 };
 use chrono::Utc;
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -959,6 +959,49 @@ pub fn read_correlated_audit_log(path: &Path) -> Result<Vec<CorrelatedAuditRecor
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PersistedWorkloadIdentityBinding {
+    workload_id: String,
+    binary_sha256_hex: String,
+    trusted_base_manifest_digest_hex: String,
+    compiler_version: String,
+}
+
+impl From<&WorkloadIdentityBinding> for PersistedWorkloadIdentityBinding {
+    fn from(binding: &WorkloadIdentityBinding) -> Self {
+        Self {
+            workload_id: binding.workload_id.clone(),
+            binary_sha256_hex: hex::encode(&binding.binary_sha256),
+            trusted_base_manifest_digest_hex: hex::encode(&binding.trusted_base_manifest_digest),
+            compiler_version: binding.compiler_version.clone(),
+        }
+    }
+}
+
+impl TryFrom<PersistedWorkloadIdentityBinding> for WorkloadIdentityBinding {
+    type Error = String;
+
+    fn try_from(binding: PersistedWorkloadIdentityBinding) -> Result<Self, Self::Error> {
+        let decode = |field: &str, raw: &str| {
+            hex::decode(raw).map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: invalid hex field '{field}' in persisted workload identity: {e}"
+                )
+            })
+        };
+        Ok(Self {
+            workload_id: binding.workload_id,
+            binary_sha256: decode("binary_sha256_hex", &binding.binary_sha256_hex)?,
+            trusted_base_manifest_digest: decode(
+                "trusted_base_manifest_digest_hex",
+                &binding.trusted_base_manifest_digest_hex,
+            )?,
+            compiler_version: binding.compiler_version,
+        })
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PersistedCrossValidationAttestation {
     protocol_version: String,
     hub_id: String,
@@ -970,6 +1013,8 @@ struct PersistedCrossValidationAttestation {
     canonical_digest_hex: String,
     signer_public_key_hex: String,
     signature_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workload_identity: Option<PersistedWorkloadIdentityBinding>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1005,6 +1050,10 @@ impl From<&CrossValidationAttestation> for PersistedCrossValidationAttestation {
             canonical_digest_hex: hex::encode(&att.canonical_digest),
             signer_public_key_hex: hex::encode(&att.signer_public_key),
             signature_hex: hex::encode(&att.signature),
+            workload_identity: att
+                .workload_identity
+                .as_ref()
+                .map(PersistedWorkloadIdentityBinding::from),
         }
     }
 }
@@ -1018,6 +1067,10 @@ impl TryFrom<PersistedCrossValidationAttestation> for CrossValidationAttestation
                 format!("FAIL_CLOSED: invalid hex field '{field}' in persisted attestation: {e}")
             })
         };
+        let workload_identity = att
+            .workload_identity
+            .map(WorkloadIdentityBinding::try_from)
+            .transpose()?;
         Ok(Self {
             protocol_version: att.protocol_version,
             hub_id: att.hub_id,
@@ -1029,6 +1082,7 @@ impl TryFrom<PersistedCrossValidationAttestation> for CrossValidationAttestation
             canonical_digest: decode("canonical_digest_hex", &att.canonical_digest_hex)?,
             signer_public_key: decode("signer_public_key_hex", &att.signer_public_key_hex)?,
             signature: decode("signature_hex", &att.signature_hex)?,
+            workload_identity,
         })
     }
 }
@@ -1268,6 +1322,12 @@ mod tests {
                 canonical_digest: vec![0x22; 32],
                 signer_public_key: vec![0x33; 32],
                 signature: vec![0x44; 64],
+                workload_identity: Some(WorkloadIdentityBinding {
+                    workload_id: "arkhe-hub:hub-coord-b".into(),
+                    binary_sha256: vec![0x55; 32],
+                    trusted_base_manifest_digest: vec![0x66; 32],
+                    compiler_version: "rustc-1.100.1".into(),
+                }),
             }],
             ood_hold_state: OodHoldState::Quarantined as i32,
             ..Default::default()
@@ -1443,6 +1503,10 @@ mod tests {
         assert_eq!(restored.canonical_digest, order.canonical_digest);
         assert_eq!(restored.signature, order.signature);
         assert_eq!(restored.attestations.len(), 1);
+        assert_eq!(
+            restored.attestations[0].workload_identity,
+            order.attestations[0].workload_identity
+        );
 
         let err = restarted
             .check_dispatch_allowed("run_session", "corr-post-restart", &[0x02; 32])
@@ -1747,5 +1811,51 @@ mod tests {
 
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_attestation_preserves_and_enforces_workload_identity_binding() {
+        use arkhe_federation_proto::{sign_attestation, verify_attestation, ContractError};
+
+        let hub_key = SigningKey::from_bytes(&[91u8; 32]);
+        let mut att = CrossValidationAttestation {
+            protocol_version: PROTOCOL_VERSION.into(),
+            hub_id: "hub-coord-b".into(),
+            region_id: "eu-west-1".into(),
+            subject_digest: vec![0x11; 32],
+            approved: false,
+            verdict_code: 2,
+            attested_at_unix: 1_700_000_190,
+            canonical_digest: vec![],
+            signer_public_key: vec![],
+            signature: vec![],
+            workload_identity: Some(WorkloadIdentityBinding {
+                workload_id: "arkhe-hub:hub-coord-b".into(),
+                binary_sha256: vec![0x55; 32],
+                trusted_base_manifest_digest: vec![0x66; 32],
+                compiler_version: "rustc-1.100.1".into(),
+            }),
+        };
+        sign_attestation(&mut att, &hub_key);
+
+        let persisted = PersistedCrossValidationAttestation::from(&att);
+        let json = serde_json::to_string(&persisted).unwrap();
+        let parsed: PersistedCrossValidationAttestation = serde_json::from_str(&json).unwrap();
+        let restored = CrossValidationAttestation::try_from(parsed).unwrap();
+        verify_attestation(&restored, &hub_key.verifying_key()).expect(
+            "CrossValidationAttestation restaurada com WorkloadIdentityBinding válido deve passar",
+        );
+
+        // Fail-closed: ausência de WorkloadIdentityBinding deve ser rejeitada.
+        let mut missing_wl = restored.clone();
+        missing_wl.workload_identity = None;
+        sign_attestation(&mut missing_wl, &hub_key);
+        assert!(matches!(
+            verify_attestation(&missing_wl, &hub_key.verifying_key()),
+            Err(ContractError::InvalidWorkloadIdentityBinding {
+                kind: "CrossValidationAttestation",
+                ..
+            })
+        ));
     }
 }
