@@ -46,9 +46,12 @@ def detect_raw_pii(payload: str) -> tuple[str, ...]:
     ``agi_n1_stages.governance.pii_guard`` (``NFKC`` -> remoção de invisíveis/fillers ->
     dobramento de homóglifos cirílicos/gregos UTS #39) antes da avaliação dos padrões.
     """
+    from agi_n1_stages.governance.pii_guard import normalize_pii_scan_text
+
+    scan_payload = normalize_pii_scan_text(payload)
     findings: list[str] = []
     for label, pattern in _PII_PATTERNS:
-        if pattern.search(payload):
+        if pattern.search(scan_payload):
             findings.append(label)
     return tuple(findings)
 
