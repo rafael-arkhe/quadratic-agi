@@ -8,7 +8,6 @@ antes que ela chegue ao atendente humano.
 from __future__ import annotations
 
 import re
-import unicodedata
 from dataclasses import dataclass
 
 from agi_n1_stages.governance.schema import (
@@ -16,6 +15,7 @@ from agi_n1_stages.governance.schema import (
     canonical_json_bytes,
     sha256_hex,
 )
+from agi_n1_stages.safety import normalize_for_pii_detection
 
 CPF_PATTERN = re.compile(r"\b\d{3}\.?\d{3}\.?\d{3}-?\d{2}\b")
 CNPJ_PATTERN = re.compile(r"\b\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2}\b")
@@ -25,84 +25,6 @@ CARD_PATTERN = re.compile(r"\b(?:\d[ -]*?){13,16}\b")
 PROHIBITED_SENSITIVE_PATTERN = re.compile(
     r"\b(?:SENHA_BANCO|BIOMETRIA_BRUTA|PRONTUARIO_SIGILOSO|CPF_PROIBIDO|RAW_PII_LEAK)\b",
     re.IGNORECASE,
-)
-
-# Caracteres invisíveis, controles bidi e fillers usados para fragmentar padrões de PII.
-_INVISIBLE_OR_FILLER_PATTERN = re.compile(
-    r"[\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180e"
-    r"\u200b-\u200f\u202a-\u202e\u2060-\u206f"
-    r"\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0]"
-)
-
-# Tabela canônica UTS #39 de homóglifos cirílicos e gregos mapeados para ASCII latino.
-_UTS39_HOMOGLYPH_TABLE: dict[int, str] = str.maketrans(
-    {
-        # Cirílico maiúsculo -> latino maiúsculo
-        "\u0410": "A",  # А
-        "\u0412": "B",  # В
-        "\u0421": "C",  # С
-        "\u0415": "E",  # Е
-        "\u041d": "H",  # Н
-        "\u0406": "I",  # І
-        "\u0408": "J",  # Ј
-        "\u041a": "K",  # К
-        "\u041c": "M",  # М
-        "\u041e": "O",  # О
-        "\u0420": "P",  # Р
-        "\u0405": "S",  # Ѕ
-        "\u0422": "T",  # Т
-        "\u0425": "X",  # Х
-        "\u04ae": "Y",  # Ү
-        "\u04c0": "I",  # Ӏ
-        "\u0474": "V",  # Ѵ
-        # Cirílico minúsculo -> latino minúsculo
-        "\u0430": "a",  # а
-        "\u0441": "c",  # с
-        "\u0435": "e",  # е
-        "\u04bb": "h",  # һ
-        "\u0456": "i",  # і
-        "\u0458": "j",  # ј
-        "\u043a": "k",  # к
-        "\u04cf": "l",  # ӏ
-        "\u043c": "m",  # м
-        "\u043e": "o",  # о
-        "\u0440": "p",  # р
-        "\u051b": "q",  # ԛ
-        "\u0455": "s",  # ѕ
-        "\u0475": "v",  # ѵ
-        "\u051d": "w",  # ԝ
-        "\u0445": "x",  # х
-        "\u0443": "y",  # у
-        # Grego maiúsculo -> latino maiúsculo
-        "\u0391": "A",  # Α
-        "\u0392": "B",  # Β
-        "\u03f9": "C",  # Ϲ
-        "\u0395": "E",  # Ε
-        "\u0397": "H",  # Η
-        "\u0399": "I",  # Ι
-        "\u037f": "J",  # Ϳ
-        "\u039a": "K",  # Κ
-        "\u039c": "M",  # Μ
-        "\u039d": "N",  # Ν
-        "\u039f": "O",  # Ο
-        "\u03a1": "P",  # Ρ
-        "\u03a4": "T",  # Τ
-        "\u03a5": "Y",  # Υ
-        "\u03a7": "X",  # Χ
-        "\u0396": "Z",  # Ζ
-        # Grego minúsculo -> latino minúsculo
-        "\u03b1": "a",  # α
-        "\u03f2": "c",  # ϲ
-        "\u03b5": "e",  # ε
-        "\u03b9": "i",  # ι
-        "\u03f3": "j",  # ϳ
-        "\u03ba": "k",  # κ
-        "\u03bf": "o",  # ο
-        "\u03c1": "p",  # ρ
-        "\u03c5": "u",  # υ
-        "\u03bd": "v",  # ν
-        "\u03c7": "x",  # χ
-    }
 )
 
 
@@ -122,20 +44,14 @@ class PiiGuardResult:
 
 
 def normalize_pii_scan_text(text: str) -> str:
-    """Normaliza texto antes da varredura de PII contra ofuscação Unicode.
+    """Normaliza texto somente para leitura antes da varredura de PII contra ofuscação Unicode.
 
-    Contrato canônico de normalização aplicado em ordem determinística:
-    1. Normalização Unicode ``NFKC`` (colapsa variantes fullwidth e de compatibilidade).
-    2. Remoção de caracteres invisíveis e fillers (incluindo ``U+200B..U+200F``,
-       ``U+2060``, ``U+00AD``, ``U+2800``, ``U+3164``, ``U+FEFF``, ``U+FFA0`` e
-       demais caracteres de controle de formatação ``Cf``).
-    3. Dobramento (*folding*) de homóglifos cirílicos e gregos conforme UTS #39
-       para seus equivalentes latinos ASCII.
+    Delega ao normalizador canônico ``normalize_for_pii_detection`` de
+    ``agi_n1_stages.safety`` (remoção de invisíveis/fillers/bidi/``Cf``,
+    ``NFKC``, dobramento UTS #39 de homóglifos e pontuação confusável, e
+    remoção de marcas combinantes ``Mn`` via ``NFD``).
     """
-    normalized = unicodedata.normalize("NFKC", text)
-    normalized = _INVISIBLE_OR_FILLER_PATTERN.sub("", normalized)
-    normalized = "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
-    return normalized.translate(_UTS39_HOMOGLYPH_TABLE)
+    return normalize_for_pii_detection(text)
 
 
 def detect_raw_pii_markers(text: str) -> dict[str, int]:

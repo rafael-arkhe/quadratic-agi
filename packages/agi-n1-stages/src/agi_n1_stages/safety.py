@@ -14,6 +14,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 REASON_APPROVED = "APPROVED"
@@ -29,6 +31,167 @@ VETO_CONSENT_SCOPE_EXPIRED = "SAFETY_VETO_CONSENT_SCOPE_EXPIRED"
 VETO_CONSENT_SCOPE_INCOMPATIBLE = "SAFETY_VETO_CONSENT_SCOPE_INCOMPATIBLE"
 VETO_PII_WITHOUT_CONSENT = "SAFETY_VETO_PII_WITHOUT_CONSENT"
 
+_PII_INVISIBLE_AND_BIDI_CHARS: frozenset[str] = frozenset(
+    {
+        "\u00ad",  # SOFT HYPHEN
+        "\u034f",  # COMBINING GRAPHEME JOINER
+        "\u061c",  # ARABIC LETTER MARK
+        "\u115f",  # HANGUL CHOSEONG FILLER
+        "\u1160",  # HANGUL JUNGSEONG FILLER
+        "\u17b4",  # KHMER VOWEL INHERENT AQ
+        "\u17b5",  # KHMER VOWEL INHERENT AA
+        "\u180e",  # MONGOLIAN VOWEL SEPARATOR
+        "\u200b",  # ZERO WIDTH SPACE
+        "\u200c",  # ZERO WIDTH NON-JOINER
+        "\u200d",  # ZERO WIDTH JOINER
+        "\u200e",  # LEFT-TO-RIGHT MARK
+        "\u200f",  # RIGHT-TO-LEFT MARK
+        "\u202a",  # LEFT-TO-RIGHT EMBEDDING
+        "\u202b",  # RIGHT-TO-LEFT EMBEDDING
+        "\u202c",  # POP DIRECTIONAL FORMATTING
+        "\u202d",  # LEFT-TO-RIGHT OVERRIDE
+        "\u202e",  # RIGHT-TO-LEFT OVERRIDE
+        "\u2060",  # WORD JOINER
+        "\u2061",  # FUNCTION APPLICATION
+        "\u2062",  # INVISIBLE TIMES
+        "\u2063",  # INVISIBLE SEPARATOR
+        "\u2064",  # INVISIBLE PLUS
+        "\u2065",  # UNASSIGNED INVISIBLE FORMAT
+        "\u2066",  # LEFT-TO-RIGHT ISOLATE
+        "\u2067",  # RIGHT-TO-LEFT ISOLATE
+        "\u2068",  # FIRST STRONG ISOLATE
+        "\u2069",  # POP DIRECTIONAL ISOLATE
+        "\u206a",  # INHIBIT SYMMETRIC SWAPPING
+        "\u206b",  # ACTIVATE SYMMETRIC SWAPPING
+        "\u206c",  # INHIBIT ARABIC FORM SHAPING
+        "\u206d",  # ACTIVATE ARABIC FORM SHAPING
+        "\u206e",  # NATIONAL DIGIT SHAPES
+        "\u206f",  # NOMINAL DIGIT SHAPES
+        "\u2800",  # BRAILLE PATTERN BLANK
+        "\u3164",  # HANGUL FILLER
+        "\ufeff",  # ZERO WIDTH NO-BREAK SPACE / BOM
+        "\uffa0",  # HALFWIDTH HANGUL FILLER
+        *(chr(cp) for cp in range(0xFE00, 0xFE10)),  # VARIATION SELECTORS
+        *(chr(cp) for cp in range(0xE0000, 0xE0080)),  # TAGS
+        *(chr(cp) for cp in range(0xE0100, 0xE01F0)),  # VARIATION SELECTORS SUPPLEMENT
+    }
+)
+
+# Tabela determinística de folding de homóglifos UTS #39 (cirílico, grego e pontuação confusável -> ASCII).
+_PII_UTS39_HOMOGLYPH_MAP: Mapping[str, str] = {
+    # Cirílico maiúsculo
+    "\u0410": "A",
+    "\u0412": "B",
+    "\u0421": "C",
+    "\u0415": "E",
+    "\u041d": "H",
+    "\u0406": "I",
+    "\u0407": "I",
+    "\u04c0": "I",
+    "\u0408": "J",
+    "\u041a": "K",
+    "\u041c": "M",
+    "\u041e": "O",
+    "\u0420": "P",
+    "\u051a": "Q",
+    "\u0405": "S",
+    "\u0422": "T",
+    "\u0474": "V",
+    "\u051c": "W",
+    "\u0425": "X",
+    "\u0423": "Y",
+    "\u04ae": "Y",
+    # Cirílico minúsculo
+    "\u0430": "a",
+    "\u0432": "b",
+    "\u0441": "c",
+    "\u0501": "d",
+    "\u0435": "e",
+    "\u04bd": "e",
+    "\u043d": "h",
+    "\u04bb": "h",
+    "\u0456": "i",
+    "\u0457": "i",
+    "\u0458": "j",
+    "\u043a": "k",
+    "\u04cf": "l",
+    "\u043c": "m",
+    "\u043e": "o",
+    "\u0440": "p",
+    "\u051b": "q",
+    "\u0455": "s",
+    "\u0442": "t",
+    "\u0475": "v",
+    "\u051d": "w",
+    "\u0445": "x",
+    "\u0443": "y",
+    "\u04af": "y",
+    # Grego maiúsculo
+    "\u0391": "A",
+    "\u0392": "B",
+    "\u03f9": "C",
+    "\u0395": "E",
+    "\u0397": "H",
+    "\u0399": "I",
+    "\u037f": "J",
+    "\u039a": "K",
+    "\u039c": "M",
+    "\u039d": "N",
+    "\u039f": "O",
+    "\u03a1": "P",
+    "\u03a4": "T",
+    "\u03a5": "Y",
+    "\u03a7": "X",
+    "\u0396": "Z",
+    # Grego minúsculo
+    "\u03b1": "a",
+    "\u03b2": "b",
+    "\u03c2": "c",
+    "\u03f2": "c",
+    "\u03b5": "e",
+    "\u03b9": "i",
+    "\u03f3": "j",
+    "\u03ba": "k",
+    "\u03bc": "m",
+    "\u03b7": "n",
+    "\u03bf": "o",
+    "\u03c1": "p",
+    "\u03c4": "t",
+    "\u03c5": "u",
+    "\u03bd": "v",
+    "\u03c7": "x",
+    "\u03b6": "z",
+    # Pontuação confusável (UTS #39 -> ASCII)
+    "\u2010": "-",
+    "\u2011": "-",
+    "\u2012": "-",
+    "\u2013": "-",
+    "\u2014": "-",
+    "\u2212": "-",
+    "\u2024": ".",
+    "\u3002": ".",
+    "\u2044": "/",
+    "\u2215": "/",
+}
+
+_PII_INVISIBLE_TRANSLATION_TABLE: dict[int, None] = {
+    ord(ch): None for ch in _PII_INVISIBLE_AND_BIDI_CHARS
+}
+
+_PII_NORMALIZATION_TRANSLATION_TABLE: dict[int, str | None] = {
+    **_PII_INVISIBLE_TRANSLATION_TABLE,
+    **{ord(src): dst for src, dst in _PII_UTS39_HOMOGLYPH_MAP.items()},
+}
+
+
+def normalize_for_pii_detection(text: str) -> str:
+    """Normaliza texto somente para leitura na detecção de PII (invisíveis/fillers/bidi/Cf + NFKC + UTS #39 + strip `Mn`)."""
+    cleaned = text.translate(_PII_INVISIBLE_TRANSLATION_TABLE)
+    folded = unicodedata.normalize("NFKC", cleaned).translate(_PII_NORMALIZATION_TRANSLATION_TABLE)
+    nfd = unicodedata.normalize("NFD", folded)
+    return "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Cf"))
+
+
 _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("cpf_formatado", re.compile(r"\b\d{3}\.\d{3}\.\d{3}-\d{2}\b")),
     ("cnpj_formatado", re.compile(r"\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b")),
@@ -42,16 +205,14 @@ _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 def detect_raw_pii(payload: str) -> tuple[str, ...]:
     """Retorna os identificadores de padrões de PII bruto detectados no payload.
 
-    Aplica o helper canônico ``normalize_pii_scan_text`` de
-    ``agi_n1_stages.governance.pii_guard`` (``NFKC`` -> remoção de invisíveis/fillers ->
-    dobramento de homóglifos cirílicos/gregos UTS #39) antes da avaliação dos padrões.
+    Aplica ``normalize_for_pii_detection`` (remoção de invisíveis/fillers/bidi/``Cf``,
+    ``NFKC``, dobramento de homóglifos UTS #39 e remoção de diacríticos combinantes ``Mn``)
+    somente para leitura antes da avaliação dos padrões.
     """
-    from agi_n1_stages.governance.pii_guard import normalize_pii_scan_text
-
-    scan_payload = normalize_pii_scan_text(payload)
+    normalized = normalize_for_pii_detection(payload)
     findings: list[str] = []
     for label, pattern in _PII_PATTERNS:
-        if pattern.search(scan_payload):
+        if pattern.search(normalized):
             findings.append(label)
     return tuple(findings)
 

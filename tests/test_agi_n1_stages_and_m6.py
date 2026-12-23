@@ -201,23 +201,23 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         self.assertEqual(res_pii.veto_reason, VETO_RAW_PII_IN_PAYLOAD)
         self.assertIsNotNone(res_pii.veto_hash)
 
-        # 1b. Payloads com ofuscação Unicode (ZWSP, Hangul/Braille fillers, fullwidth, UTS #39).
-        from agi_n1_stages.governance.pii_guard import (
-            detect_raw_pii_markers,
-            evaluate_pii_and_consent,
-        )
-        from agi_n1_stages.governance.schema import ConsentScopeRecord
-
-        for idx, obfuscated_payload in enumerate(
+        # 1b. Payloads com PII ofuscado em Unicode (NFKC fullwidth, invisíveis/ZWSP, Hangul/Braille fillers, UTS #39) -> SAFETY_VETO.
+        obfuscated_payloads = (
             (
-                "cliente CPF 123.\u200b456.789-01",
-                "contato alice\u200b@corp.example",
-                "\u0441pf=123",
-                "c\u3164pf=123",
-            )
-        ):
+                "fullwidth_cpf",
+                "cliente CPF \uff11\uff12\uff13\uff0e\uff14\uff15\uff16\uff0e\uff17\uff18\uff19\uff0d\uff10\uff11",
+            ),
+            ("zwsp_cpf", "cliente CPF 123\u200b.456\u2060.789\ufeff-01"),
+            ("zwsp_cpf_dot", "cliente CPF 123.\u200b456.789-01"),
+            ("zwsp_email", "contato alice\u200b@corp.example"),
+            ("homoglyph_email", "contato t\u0435st\u0435@\u0435x\u0435mpl\u043e.c\u043em"),
+            ("homoglyph_marker", "\u0441\u0440f=oculto"),
+            ("homoglyph_marker_short", "\u0441pf=123"),
+            ("hangul_filler_marker", "c\u3164pf=123"),
+        )
+        for tag, obfuscated_payload in obfuscated_payloads:
             res_obf = guard.evaluate(
-                context_hash=_h(f"ctx-obf-{idx}"),
+                context_hash=_h(f"ctx-1b-{tag}"),
                 action_type="N1_TICKET_SUGGESTION",
                 payload=obfuscated_payload,
                 risk_score_bps=1500,
@@ -225,61 +225,91 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                 consent_scope="consent-n1-atendimento-v1",
                 now_ts=now_ts,
             )
-            self.assertFalse(
-                res_obf.approved, msg=f"Payload ofuscado aprovado: {obfuscated_payload!r}"
-            )
-            self.assertEqual(res_obf.decision_code, REASON_SAFETY_VETO)
-            self.assertEqual(res_obf.veto_reason, VETO_RAW_PII_IN_PAYLOAD)
-            self.assertIsNotNone(res_obf.veto_hash)
+            self.assertFalse(res_obf.approved, msg=f"Payload ofuscado {tag!r} deveria ser vetado")
+            self.assertEqual(res_obf.decision_code, REASON_SAFETY_VETO, msg=tag)
+            self.assertEqual(res_obf.veto_reason, VETO_RAW_PII_IN_PAYLOAD, msg=tag)
+            self.assertIsNotNone(res_obf.veto_hash, msg=tag)
+
+        # 1c. Guarda de governança (`pii_guard.py`) com normalização somente-leitura:
+        #     preserva texto limpo original em pt-BR e veta PII ofuscado via check residual/proibido.
+        from agi_n1_stages.governance.pii_guard import (
+            detect_raw_pii_markers,
+            evaluate_pii_and_consent,
+        )
+        from agi_n1_stages.governance.schema import ConsentScopeRecord
 
         consent_rec = ConsentScopeRecord(
             scope_id="consent-n1-atendimento-v1",
-            legal_basis_lgpd="LGPD-ART7-V",
+            legal_basis_lgpd="LGPD_ART_7_V_EXECUCAO_CONTRATO",
             granted=True,
             revoked=False,
             expires_at_epoch=now_ts + 3600,
             pii_prohibited=False,
         )
-        for obfuscated_prohibited in (
-            "SENHA_\u200bBANCO",
-            "R\u0410W_PII_LEAK",
-            "\uff33\uff25\uff2e\uff28\uff21_\uff22\uff21\uff2e\uff23\uff2f",
-            "4111\u28001111\u28001111\u28001111",
-        ):
-            self.assertTrue(
-                bool(detect_raw_pii_markers(obfuscated_prohibited)),
-                msg=f"PII proibido ofuscado não detectado: {obfuscated_prohibited!r}",
-            )
-            guard_res = evaluate_pii_and_consent(
-                obfuscated_prohibited,
-                consent_record=consent_rec,
-                now_epoch=now_ts,
-                salt="salt-m6-unicode-test",
-            )
-            self.assertFalse(guard_res.approved)
-            self.assertEqual(guard_res.reason_code, "REJECTED_SAFETY_VETO")
-            self.assertEqual(guard_res.veto_reason, "SAFETY_VETO_PII_PROHIBITED")
 
-        for obfuscated_direct in (
-            "cliente CPF 123.\u200b456.789-01",
-            "contato alice\u200b@corp.example",
+        # PII regular ofuscado sobrevive à sanitização ASCII e deve ser vetado pelo check residual fail-closed.
+        for label, obf_text in (
+            (
+                "cpf_fullwidth",
+                "Cliente CPF \uff11\uff12\uff13\uff0e\uff14\uff15\uff16\uff0e\uff17\uff18\uff19\uff0d\uff10\uff11",
+            ),
+            ("cpf_zwsp", "Cliente CPF 123\u200b.456\u2060.789-01"),
+            ("cpf_zwsp_dot", "cliente CPF 123.\u200b456.789-01"),
+            ("email_zwsp", "contato alice\u200b@corp.example"),
+            ("email_cyrillic", "Contato t\u0435st\u0435@\u0435x\u0435mpl\u043e.c\u043em"),
         ):
             self.assertTrue(
-                bool(detect_raw_pii_markers(obfuscated_direct)),
-                msg=f"PII direto ofuscado não detectado: {obfuscated_direct!r}",
+                detect_raw_pii_markers(obf_text),
+                msg=f"detect_raw_pii_markers falhou para {label}",
             )
-            guard_direct_res = evaluate_pii_and_consent(
-                obfuscated_direct,
+            res_guard = evaluate_pii_and_consent(
+                obf_text,
                 consent_record=consent_rec,
                 now_epoch=now_ts,
-                salt="salt-m6-unicode-test",
+                salt="salt-unicode-obf-test",
             )
-            self.assertFalse(guard_direct_res.approved)
-            self.assertEqual(guard_direct_res.reason_code, "REJECTED_SAFETY_VETO")
+            self.assertFalse(res_guard.approved, msg=label)
+            self.assertEqual(res_guard.reason_code, "REJECTED_SAFETY_VETO", msg=label)
             self.assertEqual(
-                guard_direct_res.veto_reason,
+                res_guard.veto_reason,
                 "SAFETY_VETO_RESIDUAL_PII_AFTER_SANITIZATION",
+                msg=label,
             )
+
+        # PII proibido ofuscado (ZWSP, Braille filler, fullwidth e homóglifos cirílicos/gregos) -> SAFETY_VETO_PII_PROHIBITED.
+        for label, obf_prohibited in (
+            ("zwsp_senha", "Cliente informou S\u200bENHA_BANCO 9988"),
+            ("zwsp_senha_underscore", "SENHA_\u200bBANCO"),
+            ("cyrillic_raw_pii_leak", "R\u0410W_PII_LEAK"),
+            ("fullwidth_senha", "\uff33\uff25\uff2e\uff28\uff21_\uff22\uff21\uff2e\uff23\uff2f"),
+            ("braille_card", "4111\u28001111\u28001111\u28001111"),
+            ("cyrillic_senha", "Cliente informou \u0405\u0415NH\u0410_\u0412\u0410N\u0421\u041e"),
+            ("greek_biometria", "Dado \u0392\u0399\u039f\u039c\u0395\u03a4RIA_BRUTA"),
+        ):
+            self.assertTrue(
+                bool(detect_raw_pii_markers(obf_prohibited)),
+                msg=f"PII proibido ofuscado não detectado ({label}): {obf_prohibited!r}",
+            )
+            res_prohib = evaluate_pii_and_consent(
+                obf_prohibited,
+                consent_record=consent_rec,
+                now_epoch=now_ts,
+                salt="salt-unicode-prohib-test",
+            )
+            self.assertFalse(res_prohib.approved, msg=label)
+            self.assertEqual(res_prohib.reason_code, "REJECTED_SAFETY_VETO", msg=label)
+            self.assertEqual(res_prohib.veto_reason, "SAFETY_VETO_PII_PROHIBITED", msg=label)
+
+        # Texto limpo em pt-BR deve preservar acentuação e pontuação originais intactas.
+        clean_ptbr = "Solicitação de revisão técnica — protocolo nº 42 (ação concluída)."
+        res_clean = evaluate_pii_and_consent(
+            clean_ptbr,
+            consent_record=consent_rec,
+            now_epoch=now_ts,
+            salt="salt-unicode-clean-test",
+        )
+        self.assertTrue(res_clean.approved)
+        self.assertEqual(res_clean.sanitized_text, clean_ptbr)
 
         # 2. consent_scope ausente -> SAFETY_VETO.
         res_missing = guard.evaluate(
