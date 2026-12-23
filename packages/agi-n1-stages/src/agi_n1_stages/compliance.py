@@ -216,7 +216,7 @@ class RegulatoryTraceabilityCase:
         compliance_dir: Path | None = None,
     ) -> tuple[str, ...]:
         """Verifica de forma fail-closed todos os vínculos de cláusulas, validadores e testes."""
-        root = repo_root or _REPO_ROOT
+        root = repo_root or (_REPO_ROOT if _REPO_DEFAULT_COMPLIANCE_DIR.is_dir() else Path.cwd())
         base_compliance_dir = compliance_dir or DEFAULT_COMPLIANCE_DIR
         errors: list[str] = []
 
