@@ -31,6 +31,7 @@ from .messages_ptbr import (
     MCP_REASON_UNPINNED_SKILL,
     format_operator_message,
 )
+from .transport import validate_rpc_url
 
 JUNO_MAINNET_CHAIN_ID = "juno-1"
 JUNO_SKILL_REGISTRY_CODE_ID = 5145
@@ -411,15 +412,15 @@ class HttpMcpTransport:
         max_keepalive_connections: int = 8,
         client: httpx.Client | None = None,
     ) -> None:
-        if not endpoint_url or not endpoint_url.startswith(("http://", "https://")):
+        try:
+            validated_endpoint_url = validate_rpc_url(endpoint_url)
+        except ValueError as exc:
             raise JunoSkillMcpError(
-                format_operator_message(
-                    "mcp.transport.invalid_mcp_endpoint", endpoint_url=endpoint_url
-                )
-            )
+                f"{format_operator_message('mcp.transport.invalid_mcp_endpoint', endpoint_url=endpoint_url)} ({exc})"
+            ) from exc
         if isinstance(timeout_secs, bool) or timeout_secs <= 0:
             raise JunoSkillMcpError(format_operator_message("mcp.transport.invalid_timeout"))
-        self.endpoint_url = endpoint_url
+        self.endpoint_url = validated_endpoint_url
         self.timeout_secs = timeout_secs
         self._req_id = 0
         self._req_id_lock = threading.Lock()
@@ -434,6 +435,7 @@ class HttpMcpTransport:
                     max_keepalive_connections=max_keepalive_connections,
                 ),
                 timeout=timeout_secs,
+                follow_redirects=False,
             )
             self._owns_client = True
 
@@ -465,6 +467,7 @@ class HttpMcpTransport:
                 content=body,
                 headers={"Content-Type": "application/json"},
                 timeout=self.timeout_secs,
+                follow_redirects=False,
             )
             resp.raise_for_status()
             raw = resp.text
@@ -512,13 +515,15 @@ class HttpEvmRpcTransport:
         max_keepalive_connections: int = 8,
         client: httpx.Client | None = None,
     ) -> None:
-        if not rpc_url or not rpc_url.startswith(("http://", "https://")):
+        try:
+            validated_rpc_url = validate_rpc_url(rpc_url)
+        except ValueError as exc:
             raise JunoSkillMcpError(
-                format_operator_message("mcp.transport.invalid_rpc_url", rpc_url=rpc_url)
-            )
+                f"{format_operator_message('mcp.transport.invalid_rpc_url', rpc_url=rpc_url)} ({exc})"
+            ) from exc
         if isinstance(timeout_secs, bool) or timeout_secs <= 0:
             raise JunoSkillMcpError(format_operator_message("mcp.transport.invalid_timeout"))
-        self.rpc_url = rpc_url
+        self.rpc_url = validated_rpc_url
         self.timeout_secs = timeout_secs
         self._req_id = 0
         self._req_id_lock = threading.Lock()
@@ -533,6 +538,7 @@ class HttpEvmRpcTransport:
                     max_keepalive_connections=max_keepalive_connections,
                 ),
                 timeout=timeout_secs,
+                follow_redirects=False,
             )
             self._owns_client = True
 
@@ -566,6 +572,7 @@ class HttpEvmRpcTransport:
                 content=body,
                 headers={"Content-Type": "application/json"},
                 timeout=self.timeout_secs,
+                follow_redirects=False,
             )
             resp.raise_for_status()
             raw = resp.text
@@ -628,6 +635,7 @@ class HttpEvmRpcTransport:
                     content=body,
                     headers={"Content-Type": "application/json"},
                     timeout=self.timeout_secs,
+                    follow_redirects=False,
                 )
                 resp.raise_for_status()
                 raw = resp.text

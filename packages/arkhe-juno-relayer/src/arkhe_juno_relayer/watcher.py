@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 
 from .crypto import RECEIPT_ANCHORED_TOPIC0
+from .transport import validate_rpc_url
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,7 @@ def _evm_json_rpc(
     *,
     client: httpx.Client | None = None,
 ) -> Any:
+    validated_url = validate_rpc_url(rpc_url)
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         separators=(",", ":"),
@@ -68,20 +70,22 @@ def _evm_json_rpc(
     try:
         if client is not None:
             resp = client.post(
-                rpc_url,
+                validated_url,
                 content=payload,
                 headers={"Content-Type": "application/json"},
                 timeout=timeout_secs,
+                follow_redirects=False,
             )
             resp.raise_for_status()
             body = resp.json()
         else:
-            with httpx.Client(timeout=timeout_secs) as transient_client:
+            with httpx.Client(timeout=timeout_secs, follow_redirects=False) as transient_client:
                 resp = transient_client.post(
-                    rpc_url,
+                    validated_url,
                     content=payload,
                     headers={"Content-Type": "application/json"},
                     timeout=timeout_secs,
+                    follow_redirects=False,
                 )
                 resp.raise_for_status()
                 body = resp.json()
@@ -102,6 +106,7 @@ def _evm_json_rpc_batch(
     client: httpx.Client | None = None,
 ) -> list[Any]:
     """Executa múltiplas chamadas JSON-RPC 2.0 em um único POST em lote."""
+    validated_url = validate_rpc_url(rpc_url)
     if not calls:
         return []
     batch_payload = [
@@ -112,20 +117,22 @@ def _evm_json_rpc_batch(
     try:
         if client is not None:
             resp = client.post(
-                rpc_url,
+                validated_url,
                 content=payload,
                 headers={"Content-Type": "application/json"},
                 timeout=timeout_secs,
+                follow_redirects=False,
             )
             resp.raise_for_status()
             raw_text = resp.text
         else:
-            with httpx.Client(timeout=timeout_secs) as transient_client:
+            with httpx.Client(timeout=timeout_secs, follow_redirects=False) as transient_client:
                 resp = transient_client.post(
-                    rpc_url,
+                    validated_url,
                     content=payload,
                     headers={"Content-Type": "application/json"},
                     timeout=timeout_secs,
+                    follow_redirects=False,
                 )
                 resp.raise_for_status()
                 raw_text = resp.text
@@ -251,7 +258,7 @@ class ActionGateEventWatcher:
         rpc_call: Callable[[str, list[Any]], Any] | None = None,
         start_block: int = 0,
     ) -> None:
-        self.rpc_url = rpc_url
+        self.rpc_url = validate_rpc_url(rpc_url)
         self.source_chain = source_chain.strip().lower()
         self.anchor_contract_address = anchor_contract_address.strip().lower()
         self._http_client: httpx.Client | None = (
@@ -259,6 +266,7 @@ class ActionGateEventWatcher:
                 headers={"Content-Type": "application/json"},
                 limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
                 timeout=15.0,
+                follow_redirects=False,
             )
             if rpc_call is None
             else None
@@ -337,7 +345,7 @@ class EvmActionGateWatcher:
     ) -> None:
         if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers <= 0:
             raise ValueError(f"max_workers deve ser um inteiro positivo: {max_workers!r}")
-        self.rpc_url = rpc_url
+        self.rpc_url = validate_rpc_url(rpc_url)
         self.anchor_address = anchor_address
         self.source_chain = source_chain
         self.timeout_secs = timeout_secs
@@ -358,6 +366,7 @@ class EvmActionGateWatcher:
                         max_keepalive_connections=max(8, max_workers),
                     ),
                     timeout=timeout_secs,
+                    follow_redirects=False,
                 )
                 self._owns_http_client = True
             self._rpc_caller = self._pooled_json_rpc

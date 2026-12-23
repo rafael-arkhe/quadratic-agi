@@ -623,7 +623,11 @@ def test_operator_messages_are_ptbr_with_stable_error_codes(
         ("mcp missing abi", lambda: load_pinned_skill_registry_abi(tmp_path / "missing-abi.json")),
         ("mcp bad json abi", lambda: load_pinned_skill_registry_abi(broken_json)),
         ("mcp invalid endpoint", lambda: HttpMcpTransport("ftp://invalid")),
+        ("mcp ssrf endpoint", lambda: HttpMcpTransport("http://169.254.169.254/latest/meta-data/")),
+        ("mcp non-loopback http endpoint", lambda: HttpMcpTransport("http://mcp.example.com")),
         ("mcp invalid rpc", lambda: HttpEvmRpcTransport("ftp://invalid")),
+        ("mcp ssrf rpc", lambda: HttpEvmRpcTransport("http://169.254.169.254/latest/meta-data/")),
+        ("mcp non-loopback http rpc", lambda: HttpEvmRpcTransport("http://rpc.example.com")),
     ]
     for label, fn in mcp_calls:
         with pytest.raises((JunoSkillMcpError, AbiLoadError)) as exc_info:
@@ -1392,3 +1396,177 @@ def test_cli_purge_ledger_removes_expired_terminal_and_emits_receipt(
     assert payload_missing_db["ok"] is False
     assert payload_missing_db["error"]["code"] == REJECTED_INVALID_INPUT
     assert not missing_db.exists()
+
+
+def test_juno_relayer_http_transports_enforce_anti_ssrf_and_no_redirects() -> None:
+    """Valida bloqueio anti-SSRF e `follow_redirects=False` em juno_skill_mcp, uni7_client e watcher."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    import httpx
+    from arkhe_juno_relayer.juno_skill_mcp import (
+        HttpEvmRpcTransport,
+        HttpMcpTransport,
+        JunoSkillMcpError,
+    )
+    from arkhe_juno_relayer.uni7_client import (
+        Uni7ClientConfig,
+        Uni7QueryError,
+        Uni7ScopeError,
+        UrllibUni7HttpTransport,
+    )
+    from arkhe_juno_relayer.watcher import (
+        ActionGateEventWatcher,
+        EvmActionGateWatcher,
+        _evm_json_rpc,
+        _evm_json_rpc_batch,
+        _JsonRpcBatchRejectedError,
+    )
+
+    blocked_urls = (
+        "file:///etc/passwd",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://user:secret@rpc.uni.junonetwork.io",
+        "http://rpc.uni.junonetwork.io",
+    )
+
+    for bad_url in blocked_urls:
+        with pytest.raises(JunoSkillMcpError, match="FAIL_CLOSED"):
+            HttpMcpTransport(bad_url)
+        with pytest.raises(JunoSkillMcpError, match="FAIL_CLOSED"):
+            HttpEvmRpcTransport(bad_url)
+        with pytest.raises(Uni7ScopeError, match="FAIL_CLOSED"):
+            Uni7ClientConfig(
+                agent_registry_address="juno1agentregistry",
+                task_ledger_escrow_address="juno1taskescrow",
+                rest_endpoint=bad_url,
+            )
+        with UrllibUni7HttpTransport() as uni7_transport:
+            with pytest.raises(Uni7QueryError, match="FAIL_CLOSED"):
+                uni7_transport.get_json(bad_url, timeout_secs=2.0)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            _evm_json_rpc(bad_url, "eth_blockNumber", [])
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            _evm_json_rpc_batch(bad_url, [("eth_blockNumber", [])])
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            ActionGateEventWatcher(
+                rpc_url=bad_url,
+                source_chain="arbitrum",
+                anchor_contract_address="0x" + ("11" * 20),
+            )
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            EvmActionGateWatcher(
+                rpc_url=bad_url,
+                anchor_address="0x" + ("11" * 20),
+                source_chain="arbitrum",
+            )
+
+    redirect_target_hits: list[str] = []
+
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        def _handle(self) -> None:
+            content_len = int(self.headers.get("Content-Length", "0"))
+            if content_len > 0:
+                self.rfile.read(content_len)
+            if self.path.startswith("/redirect"):
+                self.send_response(302)
+                self.send_header("Location", "/target")
+                self.end_headers()
+                return
+            if self.path.startswith("/target"):
+                redirect_target_hits.append(self.path)
+                payload = b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            self._handle()
+
+        def do_POST(self) -> None:
+            self._handle()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+    server = HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        redirect_url = f"http://127.0.0.1:{server.server_port}/redirect"
+
+        # Default owned clients nunca seguem 302.
+        with HttpMcpTransport(redirect_url, timeout_secs=5.0) as mcp_transport:
+            assert mcp_transport._client.follow_redirects is False
+            with pytest.raises(JunoSkillMcpError):
+                mcp_transport.call_tool("juno_query_skill_registry", {})
+
+        with HttpEvmRpcTransport(redirect_url, timeout_secs=5.0) as evm_transport:
+            assert evm_transport._client.follow_redirects is False
+            with pytest.raises(JunoSkillMcpError):
+                evm_transport.eth_call("0x" + ("11" * 20), "0x1234")
+            with pytest.raises(JunoSkillMcpError):
+                evm_transport.eth_call_batch([("0x" + ("11" * 20), "0x1234")])
+
+        with UrllibUni7HttpTransport(timeout_secs=5.0) as uni7_transport:
+            assert uni7_transport._client.follow_redirects is False
+            with pytest.raises(Uni7QueryError):
+                uni7_transport.get_json(redirect_url, timeout_secs=5.0)
+
+        with pytest.raises(RuntimeError, match="erro HTTP JSON-RPC EVM"):
+            _evm_json_rpc(redirect_url, "eth_blockNumber", [], timeout_secs=5.0)
+
+        with pytest.raises(_JsonRpcBatchRejectedError, match="HTTP 302"):
+            _evm_json_rpc_batch(redirect_url, [("eth_blockNumber", [])], timeout_secs=5.0)
+
+        with ActionGateEventWatcher(
+            rpc_url=redirect_url,
+            source_chain="arbitrum",
+            anchor_contract_address="0x" + ("11" * 20),
+        ) as ag_watcher:
+            assert ag_watcher._http_client is not None
+            assert ag_watcher._http_client.follow_redirects is False
+
+        with EvmActionGateWatcher(
+            rpc_url=redirect_url,
+            anchor_address="0x" + ("11" * 20),
+            source_chain="arbitrum",
+        ) as evm_watcher:
+            assert evm_watcher._http_client is not None
+            assert evm_watcher._http_client.follow_redirects is False
+
+        # Mesmo com httpx.Client injetado com follow_redirects=True, os 3 módulos bloqueiam 302.
+        with httpx.Client(follow_redirects=True, timeout=5.0) as permissive_client:
+            with HttpMcpTransport(redirect_url, client=permissive_client) as mcp_inj:
+                with pytest.raises(JunoSkillMcpError):
+                    mcp_inj.call_tool("juno_query_skill_registry", {})
+            with HttpEvmRpcTransport(redirect_url, client=permissive_client) as evm_inj:
+                with pytest.raises(JunoSkillMcpError):
+                    evm_inj.eth_call("0x" + ("11" * 20), "0x1234")
+            with UrllibUni7HttpTransport(client=permissive_client) as uni7_inj:
+                with pytest.raises(Uni7QueryError):
+                    uni7_inj.get_json(redirect_url, timeout_secs=5.0)
+            with pytest.raises(RuntimeError, match="erro HTTP JSON-RPC EVM"):
+                _evm_json_rpc(
+                    redirect_url, "eth_blockNumber", [], timeout_secs=5.0, client=permissive_client
+                )
+            with pytest.raises(_JsonRpcBatchRejectedError, match="HTTP 302"):
+                _evm_json_rpc_batch(
+                    redirect_url,
+                    [("eth_blockNumber", [])],
+                    timeout_secs=5.0,
+                    client=permissive_client,
+                )
+
+        assert redirect_target_hits == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
