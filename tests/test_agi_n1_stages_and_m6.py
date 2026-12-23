@@ -2773,8 +2773,10 @@ def test_m6_retention_sweep_cli_enforces_registry_disposal(tmp_path: Path) -> No
 
 def test_m6_retention_sweep_cli_streams_ndjson_and_parquet_batches(tmp_path: Path) -> None:
     """Valida streaming por lotes (--batch-size 2) e suporte colunar Parquet/Arrow no CLI M6."""
+    import importlib.metadata
     import os
     import subprocess
+    import tomllib
 
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -2787,6 +2789,24 @@ def test_m6_retention_sweep_cli_streams_ndjson_and_parquet_batches(tmp_path: Pat
     assert "agi_core.copilot" not in sys.modules
 
     repo_root = Path(__file__).resolve().parents[1]
+    stages_pyproject = tomllib.loads(
+        (repo_root / "packages" / "agi-n1-stages" / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    base_deps = stages_pyproject["project"].get("dependencies", [])
+    assert not any(dep.lower().startswith("pyarrow") for dep in base_deps), (
+        "Pacote base agi-n1-stages deve permanecer leve sem pyarrow obrigatório"
+    )
+    optional_deps = stages_pyproject["project"].get("optional-dependencies", {})
+    assert "parquet" in optional_deps
+    assert any(dep.lower().startswith("pyarrow") for dep in optional_deps["parquet"])
+    assert any(dep.lower().startswith("pyarrow") for dep in optional_deps.get("dev", []))
+
+    installed_reqs = importlib.metadata.requires("agi-n1-stages") or []
+    assert any(
+        req.lower().startswith("pyarrow") and "extra ==" in req and "parquet" in req
+        for req in installed_reqs
+    ), f"Metadados de agi-n1-stages devem declarar pyarrow no extra parquet: {installed_reqs!r}"
+
     script_path = repo_root / "scripts" / "run_m6_retention_sweep.py"
     registry_path = repo_root / "docs" / "compliance" / "m6" / "registro-base-legal-finalidade.json"
     now_iso = "2026-12-21T00:00:00Z"
