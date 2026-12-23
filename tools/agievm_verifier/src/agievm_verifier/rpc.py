@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import itertools
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from typing import Any
@@ -14,6 +16,61 @@ from .abi import bytes_to_hex, hex_to_bytes
 
 # Variáveis de ambiente suportadas como fallback de RPC (paridade com Foundry `cast`).
 RPC_URL_ENV_VARS: tuple[str, ...] = ("AGIEVM_RPC_URL", "ETH_RPC_URL")
+MAX_RPC_RESPONSE_BYTES = 2 * 1024 * 1024
+_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.internal",
+    }
+)
+
+
+def _validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
+    """Valida URL JSON-RPC contra SSRF, credenciais embutidas, link-local e HTTP não-loopback."""
+    if not isinstance(url, str):
+        raise ValueError("rpc_url deve ser uma string não vazia")
+    cleaned = url.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError("rpc_url vazia ou com caracteres inválidos")
+
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError("rpc_url deve usar esquema http:// ou https://")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("rpc_url não pode conter credenciais embutidas")
+    if not parsed.hostname:
+        raise ValueError("rpc_url sem hostname válido")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("Porta inválida em rpc_url") from exc
+
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if not host or host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(
+            f"Host de destino bloqueado por política SSRF/metadata ({host or 'vazio'})"
+        )
+
+    is_loopback = False
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        is_loopback = host == "localhost"
+    else:
+        effective_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+            ip_obj.ipv4_mapped
+            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+            else ip_obj
+        )
+        if effective_ip.is_link_local or effective_ip.is_unspecified or effective_ip.is_multicast:
+            raise ValueError(f"Endereço IP bloqueado por política SSRF/link-local ({effective_ip})")
+        is_loopback = effective_ip.is_loopback
+
+    if scheme == "http" and not (allow_loopback_http and is_loopback):
+        raise ValueError("rpc_url não-loopback exige esquema https://")
+    return cleaned
 
 
 def resolve_rpc_url(
@@ -73,6 +130,67 @@ class JsonRpcError(RuntimeError):
         self.data = data
         self.is_transport = is_transport
         self.is_timeout = is_timeout
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Bloqueia qualquer redirecionamento HTTP (3xx) em modo fail-closed."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        del req, fp, msg, headers, newurl
+        raise JsonRpcError(
+            f"Redirecionamento HTTP bloqueado (HTTP {code})",
+            code=code,
+            is_transport=True,
+        )
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        del req, fp, msg, headers
+        raise JsonRpcError(
+            f"Redirecionamento HTTP bloqueado (HTTP {code})",
+            code=code,
+            is_transport=True,
+        )
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _read_bounded(stream: Any, max_bytes: int = MAX_RPC_RESPONSE_BYTES) -> bytes:
+    """Lê no máximo `max_bytes` de `stream`, rejeitando em modo fail-closed se exceder."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("max_bytes deve ser um inteiro positivo")
+    remaining = max_bytes + 1
+    chunks: list[bytes] = []
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    data = b"".join(chunks)
+    if len(data) > max_bytes:
+        raise JsonRpcError(
+            f"Resposta JSON-RPC excedeu o limite máximo permitido ({max_bytes} bytes)",
+            is_transport=True,
+        )
+    return data
 
 
 class JsonRpcClient:
