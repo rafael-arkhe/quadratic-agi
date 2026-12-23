@@ -287,18 +287,19 @@ def test_promote_blocks_missing_or_invalid_aibom_document() -> None:
     assert exc_type.value.reason == "invalid_aibom_document"
     assert reg.active_version_of("arkhe-agi-n1") is None
 
-    # 3. hf_commit_sha mutável ("main") ou curto -> bloqueado
-    bad_hf_pin = dataclasses.replace(valid_doc.artifacts[0], hf_commit_sha="main")
-    with pytest.raises(AibomVerificationError) as exc_hf:
-        reg.promote(
-            "arkhe-agi-n1",
-            "4.1.0",
-            promotion_bundle=bundle,
-            refutation_clearance=clearance,
-            aibom_document=dataclasses.replace(valid_doc, artifacts=(bad_hf_pin,)),
-        )
-    assert exc_hf.value.reason == "invalid_hf_commit_sha"
-    assert reg.active_version_of("arkhe-agi-n1") is None
+    # 3. hf_commit_sha mutável ("main"), zerado ou curto -> bloqueado
+    for bad_sha in ("main", "0" * 40, "abc123"):
+        bad_hf_pin = dataclasses.replace(valid_doc.artifacts[0], hf_commit_sha=bad_sha)
+        with pytest.raises(AibomVerificationError) as exc_hf:
+            reg.promote(
+                "arkhe-agi-n1",
+                "4.1.0",
+                promotion_bundle=bundle,
+                refutation_clearance=clearance,
+                aibom_document=dataclasses.replace(valid_doc, artifacts=(bad_hf_pin,)),
+            )
+        assert exc_hf.value.reason == "invalid_hf_commit_sha"
+        assert reg.active_version_of("arkhe-agi-n1") is None
 
     # 4. artifact_uri com /resolve/main/ -> bloqueado
     bad_uri_pin = dataclasses.replace(
@@ -315,7 +316,7 @@ def test_promote_blocks_missing_or_invalid_aibom_document() -> None:
         )
     assert exc_uri.value.reason == "mutable_artifact_uri_forbidden"
 
-    # 5. dual-epoch inválido (policy_epoch=0 ou safety_plane_epoch=False) -> bloqueado
+    # 5. dual-epoch inválido (policy_epoch=0 ou safety_plane_epoch=0) -> bloqueado
     bad_epoch_pin = dataclasses.replace(valid_doc.artifacts[0], policy_epoch=0)
     with pytest.raises(AibomVerificationError) as exc_epoch:
         reg.promote(
@@ -326,6 +327,18 @@ def test_promote_blocks_missing_or_invalid_aibom_document() -> None:
             aibom_document=dataclasses.replace(valid_doc, artifacts=(bad_epoch_pin,)),
         )
     assert exc_epoch.value.reason == "invalid_policy_epoch"
+
+    bad_safety_epoch_pin = dataclasses.replace(valid_doc.artifacts[0], safety_plane_epoch=0)
+    with pytest.raises(AibomVerificationError) as exc_safety_epoch:
+        reg.promote(
+            "arkhe-agi-n1",
+            "4.1.0",
+            promotion_bundle=bundle,
+            refutation_clearance=clearance,
+            aibom_document=dataclasses.replace(valid_doc, artifacts=(bad_safety_epoch_pin,)),
+        )
+    assert exc_safety_epoch.value.reason == "invalid_safety_plane_epoch"
+    assert reg.active_version_of("arkhe-agi-n1") is None
 
     # 6. Estado FS 'in-flight' (GOV4 exige 'consumed') -> bloqueado
     with pytest.raises(AibomVerificationError) as exc_fs:
