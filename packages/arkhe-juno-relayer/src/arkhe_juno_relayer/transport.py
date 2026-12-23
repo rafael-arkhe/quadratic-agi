@@ -848,8 +848,8 @@ class JunoReceiptAnchorClient:
         tx_submitter: Callable[[dict[str, Any]], str] | None = None,
         runner: CommandRunner | None = None,
     ) -> None:
-        self.lcd_url = lcd_url.rstrip("/")
-        self.rpc_url = rpc_url.rstrip("/")
+        self.lcd_url = _validate_rpc_url(lcd_url).rstrip("/")
+        self.rpc_url = _validate_rpc_url(rpc_url).rstrip("/")
         self.contract_address = contract_address
         self.chain_id = chain_id
         self.relayer_key_name = relayer_key_name
@@ -860,9 +860,20 @@ class JunoReceiptAnchorClient:
 
     @staticmethod
     def _default_http_get(url: str, timeout_secs: float) -> dict[str, Any]:
-        req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        validated_url = _validate_rpc_url(url)
+        req = urllib.request.Request(
+            validated_url,
+            headers={"Accept": "application/json"},
+            method="GET",
+        )
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout_secs) as resp:
+            status = getattr(resp, "status", None)
+            if status is not None and 300 <= int(status) < 400:
+                raise RuntimeError(
+                    f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {int(status)})."
+                )
+            raw = _read_bounded(resp, MAX_RPC_RESPONSE_BYTES)
+        return json.loads(raw.decode("utf-8"))
 
     @staticmethod
     def build_anchor_receipt_msg(

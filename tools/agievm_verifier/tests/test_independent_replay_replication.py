@@ -471,7 +471,9 @@ def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_r
                 self.wfile.write(body)
                 return
             if self.path == "/oversized":
-                body = b'{"jsonrpc":"2.0","id":1,"result":"' + (b"a" * MAX_RPC_RESPONSE_BYTES) + b'"}'
+                body = (
+                    b'{"jsonrpc":"2.0","id":1,"result":"' + (b"a" * MAX_RPC_RESPONSE_BYTES) + b'"}'
+                )
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -516,4 +518,3 @@ def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_r
         thread.join(timeout=2.0)
 
     _assert_runtime_not_in_sys_modules()
-

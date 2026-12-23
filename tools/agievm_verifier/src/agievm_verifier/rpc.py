@@ -197,14 +197,13 @@ class JsonRpcClient:
     """Cliente síncrono JSON-RPC 2.0 sobre HTTP/HTTPS sem dependências externas."""
 
     def __init__(self, rpc_url: str, timeout: float = 15.0) -> None:
-        if not rpc_url or not isinstance(rpc_url, str):
-            raise ValueError("rpc_url deve ser uma string não vazia")
-        self.rpc_url = rpc_url
+        self.rpc_url = _validate_rpc_url(rpc_url)
         self.timeout = timeout
         self._id_counter = itertools.count(1)
 
     def call(self, method: str, params: list[Any] | None = None) -> Any:
         """Executa uma chamada JSON-RPC 2.0 e retorna o campo `result`."""
+        validated_url = _validate_rpc_url(self.rpc_url)
         req_id = next(self._id_counter)
         payload = {
             "jsonrpc": "2.0",
@@ -214,7 +213,7 @@ class JsonRpcClient:
         }
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         request = urllib.request.Request(
-            self.rpc_url,
+            validated_url,
             data=body,
             headers={
                 "Content-Type": "application/json",
@@ -223,15 +222,39 @@ class JsonRpcClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                raw_response = response.read()
+            with _NO_REDIRECT_OPENER.open(request, timeout=self.timeout) as response:
+                status = getattr(response, "status", None)
+                if status is not None and 300 <= int(status) < 400:
+                    raise JsonRpcError(
+                        f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {int(status)}) ao chamar {method}",
+                        code=int(status),
+                        is_transport=True,
+                    )
+                raw_response = _read_bounded(response, MAX_RPC_RESPONSE_BYTES)
+        except JsonRpcError:
+            raise
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
+            try:
+                detail = _read_bounded(exc, MAX_RPC_RESPONSE_BYTES).decode(
+                    "utf-8", errors="replace"
+                )
+            except RuntimeError as bound_exc:
+                raise JsonRpcError(
+                    f"HTTP {exc.code} ao chamar {method}: {bound_exc}",
+                    code=exc.code,
+                    is_transport=True,
+                    is_timeout=exc.code in {408, 504},
+                ) from bound_exc
             raise JsonRpcError(
                 f"HTTP {exc.code} ao chamar {method}: {detail}",
                 code=exc.code,
                 is_transport=True,
                 is_timeout=exc.code in {408, 504},
+            ) from exc
+        except RuntimeError as exc:
+            raise JsonRpcError(
+                f"Falha de política de transporte ao chamar {method}: {exc}",
+                is_transport=True,
             ) from exc
         except urllib.error.URLError as exc:
             raise JsonRpcError(
