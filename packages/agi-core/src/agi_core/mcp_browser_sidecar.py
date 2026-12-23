@@ -19,7 +19,6 @@ import os
 import subprocess
 import sys
 import time
-import urllib.error
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -35,8 +34,9 @@ from agi_core.langgraph_contract import (
     validate_browser_tool_arguments,
 )
 from agi_core.runtime_client import (
+    BrowserHttpTransport,
     RuntimeClientError,
-    _execute_no_redirect_http_request,
+    _resolve_w3c_trace_headers,
 )
 
 _MAX_EXPIRED_TOMBSTONES: int = 256
@@ -152,7 +152,14 @@ def _browser_error(code: str, message: str) -> dict[str, Any]:
 class BrowserSandboxSidecarEngine:
     """Motor determinístico de sessões DOM sandboxed com allowlist, concorrência e TTL."""
 
-    def __init__(self, config: BrowserSandboxConfig) -> None:
+    def __init__(
+        self,
+        config: BrowserSandboxConfig,
+        *,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
+        transport: BrowserHttpTransport | None = None,
+    ) -> None:
         if not isinstance(config, BrowserSandboxConfig):
             raise LangGraphContractError(
                 "FAIL_CLOSED: config deve ser instância de BrowserSandboxConfig."
@@ -160,6 +167,14 @@ class BrowserSandboxSidecarEngine:
         self._config = config
         self._active: dict[str, _BrowserSession] = {}
         self._expired: set[str] = set()
+        self._transport = transport or BrowserHttpTransport(
+            timeout_secs=config.request_timeout_ms / 1000.0,
+            max_bytes=config.max_response_bytes,
+            body_limit_policy="reject",
+            default_headers={"User-Agent": "arkhe-mcp-browser-sidecar/1.0"},
+            traceparent=traceparent,
+            tracestate=tracestate,
+        )
 
     @property
     def config(self) -> BrowserSandboxConfig:
@@ -188,37 +203,24 @@ class BrowserSandboxSidecarEngine:
             f"FAIL_CLOSED: sessão {session_id!r} inexistente.",
         )
 
-    def _fetch_html(self, validated_url: str) -> tuple[int, str] | dict[str, Any]:
-        timeout_sec = self._config.request_timeout_ms / 1000.0
+    def _fetch_via_transport(self, validated_url: str) -> tuple[int, str] | dict[str, Any]:
         try:
-            status_code, raw = _execute_no_redirect_http_request(
+            response = self._transport.fetch(
                 validated_url,
                 method="GET",
-                headers={"User-Agent": "arkhe-mcp-browser-sidecar/1.0"},
-                timeout_secs=timeout_sec,
-                max_response_bytes=self._config.max_response_bytes,
-                truncate_response=False,
+                timeout_secs=self._config.request_timeout_ms / 1000.0,
+                max_bytes=self._config.max_response_bytes,
+                body_limit_policy="reject",
             )
-            return status_code, raw.decode("utf-8", errors="replace")
+            return response.status_code, response.decode_text(encoding="utf-8", errors="replace")
         except RuntimeClientError as exc:
-            msg = str(exc)
-            if "redirecionamento HTTP" in msg:
-                return _browser_error("http_redirect_blocked", msg)
-            if "excedeu o limite máximo" in msg:
-                return _browser_error(
-                    "response_too_large",
-                    f"FAIL_CLOSED: corpo HTTP excedeu max_response_bytes ({self._config.max_response_bytes}).",
-                )
-            return _browser_error("navigation_failed", msg)
-        except urllib.error.HTTPError as exc:
-            if 300 <= exc.code < 400:
-                return _browser_error(
-                    "http_redirect_blocked",
-                    f"FAIL_CLOSED: redirecionamento HTTP {exc.code} bloqueado pela proteção anti-SSRF.",
-                )
+            if exc.error_code == "http_redirect_blocked":
+                return _browser_error("http_redirect_blocked", str(exc))
+            if exc.error_code == "response_too_large":
+                return _browser_error("response_too_large", str(exc))
             return _browser_error(
                 "navigation_failed",
-                f"FAIL_CLOSED: HTTP {exc.code} ao buscar {validated_url!r}.",
+                f"FAIL_CLOSED: falha ao buscar {validated_url!r}: {exc}",
             )
         except Exception as exc:  # noqa: BLE001 - fronteira fail-closed de rede
             return _browser_error(
@@ -266,7 +268,7 @@ class BrowserSandboxSidecarEngine:
                 f"FAIL_CLOSED: limite de sessões concorrentes atingido ({self._config.max_concurrent_sessions}).",
             )
 
-        fetched = self._fetch_html(validated_url)
+        fetched = self._fetch_via_transport(validated_url)
         if isinstance(fetched, dict):
             return True, fetched
         status_code, html = fetched
@@ -351,7 +353,7 @@ class BrowserSandboxSidecarEngine:
                 validated_url = self._config.validate_url(resolved)
             except LangGraphContractError as exc:
                 return True, _browser_error("allowlist_or_ssrf_blocked", str(exc))
-            fetched = self._fetch_html(validated_url)
+            fetched = self._fetch_via_transport(validated_url)
             if isinstance(fetched, dict):
                 return True, fetched
             _, html = fetched
@@ -439,9 +441,28 @@ def _config_from_env() -> BrowserSandboxConfig:
     )
 
 
-def run_stdio_mcp_server(config: BrowserSandboxConfig) -> None:
+def run_stdio_mcp_server(
+    config: BrowserSandboxConfig,
+    *,
+    traceparent: str | None = None,
+    tracestate: str | None = None,
+) -> None:
     """Executa o loop JSON-RPC 2.0 MCP sobre `stdin`/`stdout` no processo sidecar."""
-    engine = BrowserSandboxSidecarEngine(config)
+    effective_traceparent = (
+        traceparent
+        if traceparent is not None
+        else (os.environ.get("ARKHE_MCP_BROWSER_TRACEPARENT") or os.environ.get("TRACEPARENT"))
+    )
+    effective_tracestate = (
+        tracestate
+        if tracestate is not None
+        else (os.environ.get("ARKHE_MCP_BROWSER_TRACESTATE") or os.environ.get("TRACESTATE"))
+    )
+    engine = BrowserSandboxSidecarEngine(
+        config,
+        traceparent=effective_traceparent,
+        tracestate=effective_tracestate,
+    )
     tools_payload = [
         {
             "name": name,
@@ -523,6 +544,8 @@ class McpBrowserSidecarClient:
         config: BrowserSandboxConfig,
         *,
         server_command: Sequence[str] | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> None:
         if not isinstance(config, BrowserSandboxConfig):
             raise LangGraphContractError(
@@ -538,6 +561,19 @@ class McpBrowserSidecarClient:
         env["ARKHE_MCP_BROWSER_TTL_MS"] = str(config.session_ttl_ms)
         env["ARKHE_MCP_BROWSER_MAX_BYTES"] = str(config.max_response_bytes)
         env["ARKHE_MCP_BROWSER_TIMEOUT_MS"] = str(config.request_timeout_ms)
+        trace_headers = _resolve_w3c_trace_headers(
+            traceparent=traceparent,
+            tracestate=tracestate,
+        )
+        if "traceparent" in trace_headers:
+            env["ARKHE_MCP_BROWSER_TRACEPARENT"] = trace_headers["traceparent"]
+            if "tracestate" in trace_headers:
+                env["ARKHE_MCP_BROWSER_TRACESTATE"] = trace_headers["tracestate"]
+            else:
+                env.pop("ARKHE_MCP_BROWSER_TRACESTATE", None)
+        elif traceparent is not None:
+            env.pop("ARKHE_MCP_BROWSER_TRACEPARENT", None)
+            env.pop("ARKHE_MCP_BROWSER_TRACESTATE", None)
 
         src_dir = str(Path(__file__).resolve().parents[1])
         existing_pypath = env.get("PYTHONPATH", "")

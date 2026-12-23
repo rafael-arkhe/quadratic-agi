@@ -1184,8 +1184,12 @@ class ModelVersionRegistryClient:
         refutation_clearance: RefutationClearance | Mapping[str, Any] | None = None,
         weights_sha256: str | None = None,
         aibom_document: AibomDocument | Mapping[str, Any] | None = None,
-        require_aibom: bool = True,
     ) -> ModelVersionRecord:
+        """Promove versão pinada em modo fail-closed.
+
+        Contrato (`A1/GOV3/GOV4`, `H5 -> V2`): não existe flag de bypass e a
+        verificação offline via `verify_aibom_document()` é incondicional.
+        """
         if is_mutable_alias(model_version):
             raise ValueError(f"Alias mutável proibido em promote(): {model_version!r}")
         key = (model_name, model_version)
@@ -1227,18 +1231,16 @@ class ModelVersionRegistryClient:
         )
         verified_clearance = verify_refutation_clearance(refutation_clearance)
 
-        verified_aibom_digest: str | None = None
-        if require_aibom or aibom_document is not None:
-            _, verified_aibom_digest = verify_aibom_document(
-                aibom_document,
-                expected_model_ids=(
-                    model_name,
-                    f"{model_name}@{model_version}",
-                    existing.model_id,
-                ),
-                expected_weights_sha256=expected_weights,
-                require_consumed_fs_state=True,
-            )
+        _, verified_aibom_digest = verify_aibom_document(
+            aibom_document,
+            expected_model_ids=(
+                model_name,
+                f"{model_name}@{model_version}",
+                existing.model_id,
+            ),
+            expected_weights_sha256=expected_weights,
+            require_consumed_fs_state=True,
+        )
 
         if bound_hash is None:
             self._weights_hashes[existing.model_id] = expected_weights

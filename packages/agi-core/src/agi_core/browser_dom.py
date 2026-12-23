@@ -18,7 +18,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin
 
 from agi_core.langgraph_contract import (
@@ -30,10 +29,7 @@ from agi_core.langgraph_contract import (
     DomainAllowlistPolicy,
     LangGraphContractError,
 )
-from agi_core.runtime_client import (
-    RuntimeClientError,
-    _execute_no_redirect_http_request,
-)
+from agi_core.runtime_client import BrowserHttpTransport, RuntimeClientError
 
 REDACTED_BROWSER_DOM_NOTICE: str = (
     "[tool:browser_dom redacted] Tool output blocked by prompt injection guard."
@@ -237,6 +233,9 @@ class BrowserDomTool:
         policy: DomainAllowlistPolicy,
         *,
         use_playwright: bool = False,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
+        transport: BrowserHttpTransport | None = None,
     ) -> None:
         if not isinstance(policy, DomainAllowlistPolicy):
             raise LangGraphContractError(
@@ -244,6 +243,14 @@ class BrowserDomTool:
             )
         self._policy = policy
         self._use_playwright = bool(use_playwright)
+        self._transport = transport or BrowserHttpTransport(
+            timeout_secs=policy.timeout_ms / 1000.0,
+            max_bytes=policy.max_dom_bytes,
+            body_limit_policy="truncate",
+            default_headers={"User-Agent": "Arkhe-BrowserDomTool/1.0"},
+            traceparent=traceparent,
+            tracestate=tracestate,
+        )
         self._session = _BrowserSessionState()
 
     @property
@@ -282,54 +289,45 @@ class BrowserDomTool:
             return tuple(BrowserAction.from_mapping(step) for step in raw_steps)
         return (BrowserAction.from_mapping(arguments),)
 
-    def _fetch_html(self, url: str, *, post_data: Mapping[str, str] | None = None) -> str:
+    def _fetch_dom_document(
+        self,
+        url: str,
+        *,
+        post_data: Mapping[str, str] | None = None,
+    ) -> str:
         validated_url = self._policy.validate_url(url)
-        timeout_sec = self._policy.timeout_ms / 1000.0
+        method = "GET"
         encoded_body: bytes | None = None
-        headers = {"User-Agent": "Arkhe-BrowserDomTool/1.0"}
+        headers: dict[str, str] | None = None
         if post_data is not None:
+            method = "POST"
             encoded_body = urlencode(sorted(post_data.items())).encode("utf-8")
-            headers["Content-Type"] = "application/x-www-form-urlencoded"
-        method = "POST" if encoded_body is not None else "GET"
+            headers = {"Content-Type": "application/x-www-form-urlencoded"}
         try:
-            status, raw_bytes = _execute_no_redirect_http_request(
+            response = self._transport.fetch(
                 validated_url,
                 method=method,
-                data=encoded_body,
+                body=encoded_body,
                 headers=headers,
-                timeout_secs=timeout_sec,
-                max_response_bytes=self._policy.max_dom_bytes,
-                truncate_response=True,
+                timeout_secs=self._policy.timeout_ms / 1000.0,
+                max_bytes=self._policy.max_dom_bytes,
+                body_limit_policy="truncate",
             )
-            if not (200 <= status < 300):
-                raise LangGraphContractError(
-                    f"FAIL_CLOSED: resposta HTTP {status} inesperada em {validated_url}."
-                )
-        except LangGraphContractError:
-            raise
         except RuntimeClientError as exc:
-            code_match = re.search(r"HTTP\s+(\d{3})", str(exc))
-            if code_match is not None:
+            if exc.error_code == "http_redirect_blocked":
+                code = exc.status_code if exc.status_code is not None else 302
                 raise LangGraphContractError(
-                    f"FAIL_CLOSED: redirecionamento HTTP {code_match.group(1)} bloqueado pelo BrowserDomTool."
+                    f"FAIL_CLOSED: redirecionamento HTTP {code} bloqueado pelo BrowserDomTool."
                 ) from exc
-            raise LangGraphContractError(
-                f"FAIL_CLOSED: redirecionamento HTTP bloqueado pelo BrowserDomTool: {exc}"
-            ) from exc
-        except HTTPError as exc:
-            if 300 <= exc.code < 400:
+            if exc.error_code == "http_status_error" and exc.status_code is not None:
                 raise LangGraphContractError(
-                    f"FAIL_CLOSED: redirecionamento HTTP {exc.code} bloqueado pelo BrowserDomTool."
+                    f"FAIL_CLOSED: resposta HTTP {exc.status_code} em {validated_url}."
                 ) from exc
-            raise LangGraphContractError(
-                f"FAIL_CLOSED: resposta HTTP {exc.code} em {validated_url}."
-            ) from exc
-        except (URLError, TimeoutError, OSError) as exc:
             raise LangGraphContractError(
                 f"FAIL_CLOSED: falha de transporte ao acessar {validated_url}: {exc}"
             ) from exc
 
-        return raw_bytes.decode("utf-8", errors="replace")
+        return response.decode_text(encoding="utf-8", errors="replace")
 
     def _build_observation(
         self,
@@ -364,7 +362,7 @@ class BrowserDomTool:
             if act.action == BrowserActionKind.NAVIGATE:
                 assert act.url is not None
                 validated = self._policy.validate_url(act.url)
-                self._session.raw_dom = self._fetch_html(validated)
+                self._session.raw_dom = self._fetch_dom_document(validated)
                 self._session.current_url = validated
                 self._session.form_values.clear()
                 last_selector = None
@@ -416,7 +414,7 @@ class BrowserDomTool:
                     target_url = self._policy.validate_url(
                         urljoin(self._session.current_url, matched_link.href)
                     )
-                    self._session.raw_dom = self._fetch_html(target_url)
+                    self._session.raw_dom = self._fetch_dom_document(target_url)
                     self._session.current_url = target_url
                     self._session.form_values.clear()
                     last_selector = None
@@ -443,7 +441,7 @@ class BrowserDomTool:
                     urljoin(self._session.current_url, matched_button.form.action)
                 )
                 if matched_button.form.method.upper() == "POST":
-                    self._session.raw_dom = self._fetch_html(
+                    self._session.raw_dom = self._fetch_dom_document(
                         target_url,
                         post_data=self._session.form_values,
                     )
@@ -452,7 +450,7 @@ class BrowserDomTool:
                     query = urlencode(sorted(self._session.form_values.items()))
                     full_url = f"{target_url}?{query}" if query else target_url
                     validated_full = self._policy.validate_url(full_url)
-                    self._session.raw_dom = self._fetch_html(validated_full)
+                    self._session.raw_dom = self._fetch_dom_document(validated_full)
                     self._session.current_url = validated_full
                 self._session.form_values.clear()
                 last_selector = None

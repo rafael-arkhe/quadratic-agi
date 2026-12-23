@@ -1371,3 +1371,155 @@ def test_cli_heartbeat_shim_uses_isolated_eth_private_key_env(
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_cli_heartbeat_shim_propagates_and_scrubs_eth_private_key(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida que `run_cli(['heartbeat', ...], runner=_default_runner)` propaga e limpa `ETH_PRIVATE_KEY`."""
+    from agievm.anchor_relayer import _default_runner, run_cli
+
+    expected_pk = "0x" + "5c" * 32
+    residual_pk = "0x" + "8d" * 32
+    expected_tx_hash = "0x" + "7e" * 32
+    evm_rpc = "http://127.0.0.1:8545"
+    xclock_contract = "juno1xclocksupervisor000000000000000000000000000000"
+    safety_plane_addr = "0x" + "22" * 20
+    safety_plane_abi = (
+        ROOT / "packages" / "agievm-client" / "src" / "agievm_client" / "abi" / "SafetyPlane.json"
+    )
+    valid_hash = "ab" * 32
+
+    class _XClockLcdHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            from urllib.parse import unquote
+
+            encoded_query = unquote(self.path.rsplit("/smart/", 1)[-1].split("?", 1)[0])
+            query = json.loads(base64.b64decode(encoded_query).decode("utf-8"))
+            if "jail_recovery_capability" in query:
+                payload: dict[str, Any] = {
+                    "data": {
+                        "sudo_unjail_supported": True,
+                        "contract_name": "arkhe-xclock-heartbeat-supervisor",
+                        "contract_version": "0.2.0",
+                        "admin": "juno1admin",
+                        "max_endblocker_gas": 500000,
+                        "unjail_count": 0,
+                        "last_unjail_height": 0,
+                        "last_unjail_time": 0,
+                    }
+                }
+            elif "evaluate_liveness_envelope" in query:
+                now_secs = int(query["evaluate_liveness_envelope"]["now_secs"])
+                payload = {
+                    "data": {
+                        "status": "healthy",
+                        "decision_code": "HEALTHY",
+                        "evaluated_at_secs": now_secs,
+                        "tick_count": 42,
+                        "last_block_height": 81001,
+                        "last_block_time": max(1, now_secs - 5),
+                        "last_hash": valid_hash,
+                        "unjail_count": 0,
+                        "last_unjail_height": 0,
+                        "last_unjail_time": 0,
+                        "jailed_since": None,
+                        "unjail_recovery_pending": False,
+                        "last_ood_drift_secs": 0,
+                        "partition_guard": {"hold_active": False},
+                        "envelope": {"max_heartbeat_ttl_secs": 60, "max_ood_drift_secs": 30},
+                    }
+                }
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _XClockLcdHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    base_argv = [
+        "heartbeat",
+        "--once",
+        "--json",
+        "--xclock-contract",
+        xclock_contract,
+        "--safety-plane",
+        safety_plane_addr,
+        "--lcd-url",
+        f"http://127.0.0.1:{port}",
+        "--safety-plane-abi",
+        str(safety_plane_abi),
+    ]
+    cast_ok_proc = subprocess.CompletedProcess(
+        args=["cast", "send"],
+        returncode=0,
+        stdout=json.dumps({"status": "0x1", "transactionHash": expected_tx_hash}),
+        stderr="",
+    )
+
+    try:
+        # 1. Modo chave privada: `ARKHE_EVM_PRIVATE_KEY` -> `kwargs["env"]["ETH_PRIVATE_KEY"]`.
+        monkeypatch.setenv("ARKHE_EVM_RPC_URL", evm_rpc)
+        monkeypatch.setenv("ARKHE_EVM_PRIVATE_KEY", expected_pk)
+        monkeypatch.delenv("ARKHE_EVM_ACCOUNT", raising=False)
+        monkeypatch.delenv("ETH_PRIVATE_KEY", raising=False)
+
+        with patch("agievm.anchor_relayer.subprocess.run", return_value=cast_ok_proc) as run_mock:
+            rc_pk = run_cli(base_argv, runner=_default_runner)
+
+        captured_pk = capsys.readouterr()
+        out_pk = json.loads(captured_pk.out)
+        assert rc_pk == 0
+        assert out_pk["ok"] is True
+        assert out_pk["result"]["tx_hash"] == expected_tx_hash
+        assert expected_pk not in captured_pk.out
+        assert expected_pk not in captured_pk.err
+        assert run_mock.call_count == 1
+        pk_cmd = run_mock.call_args.args[0]
+        pk_kwargs = run_mock.call_args.kwargs
+        assert pk_kwargs["env"]["ETH_PRIVATE_KEY"] == expected_pk
+        assert "--private-key" not in pk_cmd
+        assert all(expected_pk not in token for token in pk_cmd)
+
+        # 2. Modo `--evm-account`: remove `ETH_PRIVATE_KEY` residual de `kwargs["env"]`.
+        monkeypatch.delenv("ARKHE_EVM_PRIVATE_KEY", raising=False)
+        monkeypatch.setenv("ETH_PRIVATE_KEY", residual_pk)
+
+        with patch("agievm.anchor_relayer.subprocess.run", return_value=cast_ok_proc) as run_mock:
+            rc_acct = run_cli(
+                [*base_argv, "--evm-account", "arkhe-relayer-keystore"],
+                runner=_default_runner,
+            )
+
+        captured_acct = capsys.readouterr()
+        out_acct = json.loads(captured_acct.out)
+        assert rc_acct == 0
+        assert out_acct["ok"] is True
+        assert out_acct["result"]["tx_hash"] == expected_tx_hash
+        assert residual_pk not in captured_acct.out
+        assert residual_pk not in captured_acct.err
+        assert run_mock.call_count == 1
+        acct_cmd = run_mock.call_args.args[0]
+        acct_kwargs = run_mock.call_args.kwargs
+        assert "ETH_PRIVATE_KEY" not in acct_kwargs["env"]
+        assert "--account" in acct_cmd
+        assert "arkhe-relayer-keystore" in acct_cmd
+        assert all(residual_pk not in token for token in acct_cmd)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

@@ -28,7 +28,7 @@ def parse_maturity_table(maturity_path: Path) -> list[tuple[str, str]]:
 
 
 def load_workspace_crates(workspace_dir: Path) -> set[str]:
-    """Read workspace member package names from arkhe-jules/Cargo.toml."""
+    """Read workspace member package names from `<workspace_dir>/Cargo.toml`."""
     manifest = tomllib.loads((workspace_dir / "Cargo.toml").read_text(encoding="utf-8"))
     members = manifest.get("workspace", {}).get("members", [])
     crates: set[str] = set()
@@ -90,7 +90,7 @@ def run_crate_tests(workspace_dir: Path, crate_name: str) -> bool:
     return True
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Verify MATURITY.md THEOREM claims against CI and tests."
     )
@@ -103,8 +103,8 @@ def main() -> int:
     parser.add_argument(
         "--workspace-dir",
         type=Path,
-        default=Path("arkhe-jules"),
-        help="Path to arkhe-jules Cargo workspace",
+        default=Path("."),
+        help="Path to root Cargo workspace",
     )
     parser.add_argument(
         "--ci-workflow",
@@ -117,7 +117,12 @@ def main() -> int:
         action="store_true",
         help="Only count tests without executing them (for fast dry checks).",
     )
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
 
     claims = parse_maturity_table(args.maturity_file)
     if not claims:
