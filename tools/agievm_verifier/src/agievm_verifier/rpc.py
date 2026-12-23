@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import itertools
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from typing import Any
@@ -14,6 +16,122 @@ from .abi import bytes_to_hex, hex_to_bytes
 
 # Variáveis de ambiente suportadas como fallback de RPC (paridade com Foundry `cast`).
 RPC_URL_ENV_VARS: tuple[str, ...] = ("AGIEVM_RPC_URL", "ETH_RPC_URL")
+
+MAX_RPC_RESPONSE_BYTES = 2 * 1024 * 1024
+_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.internal",
+    }
+)
+
+
+def _validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
+    """Valida a URL JSON-RPC em modo fail-closed contra SSRF, metadata/link-local e HTTP inseguro."""
+    if not isinstance(url, str):
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC deve ser string válida.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC contém caracteres de controle inválidos.")
+    cleaned = url.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC vazia ou com espaços inválidos.")
+    if "\\" in cleaned:
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC não pode conter barra invertida.")
+
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC deve usar esquema http:// ou https://.")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC não pode conter credenciais embutidas.")
+    if not parsed.hostname:
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC sem hostname válido.")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("FAIL_CLOSED: porta inválida na URL JSON-RPC.") from exc
+
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if not host or host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(
+            f"FAIL_CLOSED: host de destino bloqueado por política SSRF/metadata ({host or 'vazio'})."
+        )
+
+    is_loopback = False
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        is_loopback = host == "localhost"
+    else:
+        effective_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+            ip_obj.ipv4_mapped
+            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+            else ip_obj
+        )
+        if effective_ip.is_link_local or effective_ip.is_unspecified or effective_ip.is_multicast:
+            raise ValueError(
+                f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/link-local ({effective_ip})."
+            )
+        is_loopback = effective_ip.is_loopback
+
+    if parsed.scheme == "http" and (not is_loopback or not allow_loopback_http):
+        raise ValueError(
+            "FAIL_CLOSED: URL JSON-RPC não-loopback exige esquema https://."
+            if not is_loopback
+            else "FAIL_CLOSED: HTTP em loopback desabilitado (exige https://)."
+        )
+    return cleaned
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Bloqueia qualquer redirecionamento HTTP (3xx) em modo fail-closed."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        del req, fp, msg, headers, newurl
+        raise RuntimeError(f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {code}).")
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        del req, fp, msg, headers
+        raise RuntimeError(f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {code}).")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _read_bounded(stream: Any, max_bytes: int = MAX_RPC_RESPONSE_BYTES) -> bytes:
+    """Lê no máximo `max_bytes` bytes de `stream`, falhando fechado se o limite for excedido."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("FAIL_CLOSED: max_bytes deve ser um inteiro positivo.")
+    buf = bytearray()
+    remaining = max_bytes + 1
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise RuntimeError(
+                f"FAIL_CLOSED: resposta JSON-RPC excedeu o limite máximo permitido ({max_bytes} bytes)."
+            )
+        remaining = (max_bytes + 1) - len(buf)
+    return bytes(buf)
 
 
 def resolve_rpc_url(
@@ -79,14 +197,13 @@ class JsonRpcClient:
     """Cliente síncrono JSON-RPC 2.0 sobre HTTP/HTTPS sem dependências externas."""
 
     def __init__(self, rpc_url: str, timeout: float = 15.0) -> None:
-        if not rpc_url or not isinstance(rpc_url, str):
-            raise ValueError("rpc_url deve ser uma string não vazia")
-        self.rpc_url = rpc_url
+        self.rpc_url = _validate_rpc_url(rpc_url)
         self.timeout = timeout
         self._id_counter = itertools.count(1)
 
     def call(self, method: str, params: list[Any] | None = None) -> Any:
         """Executa uma chamada JSON-RPC 2.0 e retorna o campo `result`."""
+        validated_url = _validate_rpc_url(self.rpc_url)
         req_id = next(self._id_counter)
         payload = {
             "jsonrpc": "2.0",
@@ -96,7 +213,7 @@ class JsonRpcClient:
         }
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         request = urllib.request.Request(
-            self.rpc_url,
+            validated_url,
             data=body,
             headers={
                 "Content-Type": "application/json",
@@ -105,15 +222,39 @@ class JsonRpcClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                raw_response = response.read()
+            with _NO_REDIRECT_OPENER.open(request, timeout=self.timeout) as response:
+                status = getattr(response, "status", None)
+                if status is not None and 300 <= int(status) < 400:
+                    raise JsonRpcError(
+                        f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {int(status)}) ao chamar {method}",
+                        code=int(status),
+                        is_transport=True,
+                    )
+                raw_response = _read_bounded(response, MAX_RPC_RESPONSE_BYTES)
+        except JsonRpcError:
+            raise
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
+            try:
+                detail = _read_bounded(exc, MAX_RPC_RESPONSE_BYTES).decode(
+                    "utf-8", errors="replace"
+                )
+            except RuntimeError as bound_exc:
+                raise JsonRpcError(
+                    f"HTTP {exc.code} ao chamar {method}: {bound_exc}",
+                    code=exc.code,
+                    is_transport=True,
+                    is_timeout=exc.code in {408, 504},
+                ) from bound_exc
             raise JsonRpcError(
                 f"HTTP {exc.code} ao chamar {method}: {detail}",
                 code=exc.code,
                 is_transport=True,
                 is_timeout=exc.code in {408, 504},
+            ) from exc
+        except RuntimeError as exc:
+            raise JsonRpcError(
+                f"Falha de política de transporte ao chamar {method}: {exc}",
+                is_transport=True,
             ) from exc
         except urllib.error.URLError as exc:
             raise JsonRpcError(
