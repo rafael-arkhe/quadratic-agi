@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -89,6 +91,30 @@ class TestVerifyMaturity(unittest.TestCase):
             claims = verify_maturity.parse_maturity_table(maturity_file)
 
         self.assertEqual(claims, [])
+
+    def test_verify_maturity_default_workspace_dir_succeeds_without_flags(self) -> None:
+        parser = verify_maturity.build_parser()
+        args = parser.parse_args([])
+        self.assertEqual(
+            args.workspace_dir,
+            pathlib.Path("."),
+            "Default de `--workspace-dir` deve apontar para o workspace raiz `.`",
+        )
+
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "verify_maturity.py")],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"`python3 scripts/verify_maturity.py` sem flags falhou (exit {proc.returncode}):\n"
+            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+        )
+        self.assertIn("Maturity verification PASSED.", proc.stdout)
 
 
 if __name__ == "__main__":
