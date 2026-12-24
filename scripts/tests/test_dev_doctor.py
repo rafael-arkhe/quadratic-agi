@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -712,10 +713,82 @@ def test_verify_target_runs_verify_maturity_without_error() -> None:
 
 EXPECTED_LINT_RUFF_CHECK_CMD = "uv run --frozen --no-sync ruff check ."
 EXPECTED_LINT_RUFF_FORMAT_CMD = "uv run --frozen --no-sync ruff format --check ."
+UV_LOCK_PATH = REPO_ROOT / "uv.lock"
+CI_PYTHON_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
+
+
+def _extract_uv_lock_package_version(uv_lock_text: str, package_name: str) -> str:
+    """Extrai a versão travada de um pacote específico em `uv.lock`."""
+    data = tomllib.loads(uv_lock_text)
+    versions = sorted(
+        {
+            str(pkg["version"])
+            for pkg in data.get("package", [])
+            if pkg.get("name") == package_name and pkg.get("version")
+        }
+    )
+    assert len(versions) == 1, (
+        f"Pacote `{package_name}` deve possuir exatamente uma versão travada em `uv.lock`, "
+        f"obtido: {versions}"
+    )
+    return versions[0]
+
+
+def _extract_ci_python_lint_run_lines(ci_python_text: str) -> list[str]:
+    """Extrai linhas de comando executadas em blocos `run:` do job `lint` de `ci-python.yml`."""
+    in_jobs = False
+    jobs_indent: int | None = None
+    in_lint_job = False
+    lint_indent: int | None = None
+    in_run_block = False
+    run_block_indent: int | None = None
+    run_lines: list[str] = []
+
+    for raw_line in ci_python_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if not in_jobs:
+            if stripped == "jobs:":
+                in_jobs = True
+                jobs_indent = indent
+            continue
+
+        if jobs_indent is not None and indent <= jobs_indent:
+            break
+
+        if not in_lint_job:
+            if stripped == "lint:":
+                in_lint_job = True
+                lint_indent = indent
+            continue
+
+        if lint_indent is not None and indent <= lint_indent:
+            break
+
+        if in_run_block:
+            if run_block_indent is not None and indent > run_block_indent:
+                run_lines.append(stripped)
+                continue
+            in_run_block = False
+            run_block_indent = None
+
+        run_match = re.match(r"^run:\s*(.*)$", stripped)
+        if run_match:
+            remainder = run_match.group(1).strip()
+            if remainder in {"|", "|-", "|+", ">", ">-", ">+"}:
+                in_run_block = True
+                run_block_indent = indent
+            elif remainder:
+                run_lines.append(remainder)
+
+    return run_lines
 
 
 def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check() -> None:
-    """Alvo `lint` usa `uv run --frozen --no-sync ruff` e `ruff format --check .` retorna 0."""
+    """Alvo `lint`, `uv.lock` e `ci-python.yml` mantêm paridade de versão `ruff` e `ruff format --check .`."""
     assert MAKEFILE_PATH.is_file(), "Makefile ausente na raiz do repositório"
     _, targets = _parse_makefile(MAKEFILE_PATH.read_text(encoding="utf-8"))
     assert "lint" in targets, "Makefile deve definir o alvo `lint:`"
@@ -731,6 +804,40 @@ def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check() -> None:
     bare_ruff_lines = [line for line in recipe_lines if line.startswith("ruff ")]
     assert not bare_ruff_lines, (
         f"Alvo `lint` não deve depender de `ruff` global no PATH: {bare_ruff_lines}"
+    )
+
+    assert UV_LOCK_PATH.is_file(), "Arquivo `uv.lock` ausente na raiz do repositório"
+    locked_ruff_version = _extract_uv_lock_package_version(
+        UV_LOCK_PATH.read_text(encoding="utf-8"),
+        "ruff",
+    )
+
+    assert CI_PYTHON_WORKFLOW_PATH.is_file(), (
+        ".github/workflows/ci-python.yml ausente no repositório"
+    )
+    ci_lint_run_lines = _extract_ci_python_lint_run_lines(
+        CI_PYTHON_WORKFLOW_PATH.read_text(encoding="utf-8")
+    )
+    assert ci_lint_run_lines, (
+        "Nenhum comando `run:` encontrado no job `lint` de `.github/workflows/ci-python.yml`"
+    )
+
+    ci_ruff_pins = [
+        match.group(1)
+        for line in ci_lint_run_lines
+        for match in re.finditer(r"\bruff==([^\s\"']+)", line)
+    ]
+    assert ci_ruff_pins == [locked_ruff_version], (
+        "Job `lint` de `.github/workflows/ci-python.yml` deve travar `ruff=="
+        f"{locked_ruff_version}` em paridade com `uv.lock`, obtido: {ci_ruff_pins}"
+    )
+    assert "ruff check ." in ci_lint_run_lines, (
+        "Job `lint` de `.github/workflows/ci-python.yml` deve executar `ruff check .`, "
+        f"obtido: {ci_lint_run_lines}"
+    )
+    assert "ruff format --check ." in ci_lint_run_lines, (
+        "Job `lint` de `.github/workflows/ci-python.yml` deve executar `ruff format --check .` "
+        f"em paridade com o Makefile, obtido: {ci_lint_run_lines}"
     )
 
     make_bin = shutil.which("make")
