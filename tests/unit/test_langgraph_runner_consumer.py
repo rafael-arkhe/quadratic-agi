@@ -9,6 +9,7 @@ digests determinísticos compatíveis com recibos Arkhe e comportamento fail-clo
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 import pytest
 from agi_core.code_interpreter import (
@@ -53,6 +55,7 @@ from agi_core.langgraph_contract import (
     VoiceTurnAdapter,
     VoiceTurnEventKind,
     VoiceTurnRequest,
+    canonical_json_dumps,
     compute_canonical_state_digest,
     validate_browser_tool_arguments,
     verify_canonical_state_digest,
@@ -68,8 +71,12 @@ from agi_core.langgraph_runner import (
 from agi_core.mcp_browser_sidecar import (
     MAX_MCP_RPC_LINE_BYTES,
     McpBrowserSidecarClient,
+    _reject_non_finite_json_constant,
+    run_stdio_mcp_server,
 )
 from agi_core.vision_ocr import (
+    _ALLOWED_VISION_REGION_KEYS,
+    _default_http_transport,
     build_deterministic_jpeg_bytes,
     build_deterministic_png_bytes,
     build_deterministic_webp_bytes,
@@ -2496,3 +2503,122 @@ def test_browser_dom_and_mcp_sidecar_propagate_traceparent_and_block_3xx_via_run
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_blocks_6_11_enforce_f01_nfc_jcs_closed_vision_schema_and_mcp_nan_rejection() -> None:
+    """Teste consumidor obrigatório F0.1/F0.2 nos Blocos 6–11.
+
+    Falha imediatamente se qualquer controle abaixo for removido:
+    1. Canonicalização `UTF-8 -> NFC -> RFC 8785 JCS` em `canonical_json_dumps`
+       (equivalência NFC, ordenação UTF-16-BE e rejeição de colisão pós-NFC);
+    2. Esquema fechado `_ALLOWED_VISION_REGION_KEYS` em `VisionOcrGroundingAdapter._coerce_region`
+       e `allow_nan=False` no transporte HTTP VLM (`_default_http_transport`);
+    3. Rejeição fail-closed de `NaN`/`Infinity` em entrada e saída JSON-RPC no
+       `mcp_browser_sidecar` (`run_stdio_mcp_server` e `McpBrowserSidecarClient`).
+    """
+    # 1. Normalização NFC recursiva: chaves e valores em NFC vs NFD geram o mesmo digest.
+    assert compute_canonical_state_digest({"caf\u00e9": "a\u00e9"}) == (
+        compute_canonical_state_digest({"cafe\u0301": "ae\u0301"})
+    )
+
+    # 2. Ordenação de chaves RFC 8785 (UTF-16-BE): U+1F600 (0xD83D 0xDE00) vem antes de U+E000.
+    serialized_jcs = canonical_json_dumps({"\ue000": 1, "\U0001f600": 2})
+    assert serialized_jcs == '{"\U0001f600":2,"\ue000":1}'
+
+    # 3. Colisão de chaves após normalização NFC falha fechado com LangGraphContractError.
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+        canonical_json_dumps({"caf\u00e9": 1, "cafe\u0301": 2})
+
+    # 4. Esquema fechado de VisionOcrGroundingAdapter._coerce_region rejeita chaves desconhecidas.
+    assert _ALLOWED_VISION_REGION_KEYS == frozenset({"bbox", "text", "confidence", "image_sha256"})
+    sample_image_sha = hashlib.sha256(b"arkhe-vision-f01-sample").hexdigest()
+    valid_region = VisionOcrGroundingAdapter._coerce_region(
+        {
+            "bbox": [0, 0, 10, 10],
+            "text": "FATURA_OK",
+            "confidence": 0.95,
+            "image_sha256": sample_image_sha,
+        },
+        expected_image_sha256=sample_image_sha,
+    )
+    assert valid_region.text == "FATURA_OK"
+
+    for rogue_key in ("unknown_rogue_field", "TODO"):
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+            VisionOcrGroundingAdapter._coerce_region(
+                {
+                    "bbox": [0, 0, 10, 10],
+                    "text": "FATURA_OK",
+                    "confidence": 0.95,
+                    rogue_key: "injected",
+                },
+                expected_image_sha256=sample_image_sha,
+            )
+
+    # Transporte HTTP VLM rejeita NaN/Infinity antes de abrir conexão de rede.
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+            _default_http_transport(
+                "http://127.0.0.1:9/v1/chat/completions",
+                {"temperature": non_finite},
+                {"Content-Type": "application/json"},
+                1.0,
+            )
+
+    # 5. Parser/serializer JSON-RPC de mcp_browser_sidecar rejeita NaN/Infinity em entrada e saída.
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+        _reject_non_finite_json_constant("NaN")
+
+    mcp_config = BrowserSandboxConfig(
+        allowed_domains=("127.0.0.1",),
+        max_concurrent_sessions=1,
+        session_ttl_ms=5_000,
+        max_response_bytes=4096,
+        request_timeout_ms=3_000,
+    )
+
+    # 5a. Entrada no servidor stdio: linha JSON-RPC contendo NaN/Infinity deve retornar erro -32700.
+    fake_stdin = io.StringIO(
+        '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"x":NaN}}\n'
+        '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"x":Infinity}}\n'
+    )
+    fake_stdout = io.StringIO()
+    with mock.patch.object(sys, "stdin", fake_stdin), mock.patch.object(sys, "stdout", fake_stdout):
+        run_stdio_mcp_server(mcp_config)
+    error_lines = [line for line in fake_stdout.getvalue().splitlines() if line.strip()]
+    assert len(error_lines) == 2
+    for raw_err in error_lines:
+        assert '"code": -32700' in raw_err or '"code":-32700' in raw_err
+
+    # 5b. Saída do cliente MCP: payload com NaN/Infinity falha fechado em `_send`.
+    with McpBrowserSidecarClient(mcp_config) as sidecar:
+        for non_finite in (float("nan"), float("inf")):
+            with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+                sidecar._send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 999,
+                        "method": "tools/call",
+                        "params": {"score": non_finite},
+                    }
+                )
+
+    # 5c. Entrada no cliente MCP: resposta JSON-RPC contendo NaN/Infinity falha fechado em `_rpc`.
+    rogue_server_script = (
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    method = req.get('method')\n"
+        "    if method == 'initialize':\n"
+        '        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"protocolVersion":"2024-11-05"}}) + "\\n")\n'
+        "        sys.stdout.flush()\n"
+        "    elif method == 'tools/list':\n"
+        '        sys.stdout.write(\'{"jsonrpc":"2.0","id":\' + str(req["id"]) + \',"result":{"score":NaN}}\\n\')\n'
+        "        sys.stdout.flush()\n"
+    )
+    with McpBrowserSidecarClient(
+        mcp_config,
+        server_command=[sys.executable, "-c", rogue_server_script],
+    ) as rogue_sidecar:
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+            rogue_sidecar._rpc("tools/list")
