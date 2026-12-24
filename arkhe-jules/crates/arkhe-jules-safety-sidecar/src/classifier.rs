@@ -1365,6 +1365,18 @@ mod tests {
     }
 
     #[test]
+    fn classifier_weights_module_contract_matches_reexports() {
+        assert_eq!(
+            crate::DEFAULT_MODEL_WEIGHTS_JSON,
+            crate::classifier_weights::DEFAULT_MODEL_WEIGHTS_JSON
+        );
+        assert_eq!(
+            crate::default_model_weights_hash(),
+            crate::classifier_weights::default_model_weights_hash()
+        );
+    }
+
+    #[test]
     fn blocks_unicode_and_token_split_bypass_variants() {
         let classifier = PinnedSemanticClassifier::load_default().unwrap();
 
