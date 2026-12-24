@@ -185,12 +185,11 @@ impl HttpKmsSigner {
         Self::new_with_tls(endpoint, key_version, bearer_token, KmsTlsConfig::default())
     }
 
-    fn build_http_client_builder(https_only: bool) -> reqwest::ClientBuilder {
+    fn base_http_client_builder() -> reqwest::ClientBuilder {
         Client::builder()
-            .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
-            .https_only(https_only)
+            .redirect(Policy::none())
     }
 
     pub fn new_with_tls(
@@ -209,7 +208,7 @@ impl HttpKmsSigner {
             ));
         }
 
-        let mut builder = Self::build_http_client_builder(true);
+        let mut builder = Self::base_http_client_builder().https_only(true);
 
         if let Some(ca_pem) = tls.ca_cert_pem {
             let certs = Certificate::from_pem_bundle(&ca_pem).map_err(|e| {
@@ -366,7 +365,7 @@ impl WorkerSigner for HttpKmsSigner {
             .map_err(|e| WorkerSignerError::BackendUnreachable(e.to_string()))?;
         if raw_resp.status().is_redirection() {
             return Err(WorkerSignerError::BackendUnreachable(format!(
-                "KMS returned forbidden HTTP redirect status {}",
+                "endpoint KMS retornou redirecionamento HTTP inesperado: {}",
                 raw_resp.status()
             )));
         }
@@ -402,7 +401,7 @@ impl WorkerSigner for HttpKmsSigner {
             .map_err(|e| WorkerSignerError::BackendUnreachable(e.to_string()))?;
         if raw_resp.status().is_redirection() {
             return Err(WorkerSignerError::SigningFailed(format!(
-                "KMS returned forbidden HTTP redirect status {}",
+                "endpoint KMS retornou redirecionamento HTTP inesperado: {}",
                 raw_resp.status()
             )));
         }
@@ -773,9 +772,7 @@ mod tests {
             });
 
             let redirect_signer = HttpKmsSigner {
-                http: HttpKmsSigner::build_http_client_builder(false)
-                    .build()
-                    .unwrap(),
+                http: HttpKmsSigner::base_http_client_builder().build().unwrap(),
                 endpoint: format!("http://127.0.0.1:{}", redirect_addr.port()),
                 key_version: "v1".into(),
                 bearer_token: Some("kms-secret-token".into()),
@@ -826,9 +823,7 @@ mod tests {
             });
 
             let big_signer = HttpKmsSigner {
-                http: HttpKmsSigner::build_http_client_builder(false)
-                    .build()
-                    .unwrap(),
+                http: HttpKmsSigner::base_http_client_builder().build().unwrap(),
                 endpoint: format!("http://127.0.0.1:{}", big_addr.port()),
                 key_version: "v1".into(),
                 bearer_token: Some("kms-test-token".into()),
@@ -840,5 +835,122 @@ mod tests {
             );
             big_handle.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn rejects_http_302_redirect_without_forwarding_authorization() {
+        use ed25519_dalek::SigningKey;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Mutex;
+
+        let verifying_key_hex = hex::encode(
+            SigningKey::from_bytes(&[9u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let signature_hex = hex::encode([0xEFu8; 64]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stolen_hits = Arc::new(AtomicUsize::new(0));
+        let leaked_auth_headers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let server_stolen_hits = Arc::clone(&stolen_hits);
+        let server_leaked_auth = Arc::clone(&leaked_auth_headers);
+        let server_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let raw_req = String::from_utf8_lossy(&buf[..n]);
+                let mut lines = raw_req.split("\r\n");
+                let request_line = lines.next().unwrap_or_default().to_string();
+                let mut headers = HashMap::new();
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+
+                if request_line.starts_with("GET /stolen")
+                    || request_line.starts_with("POST /stolen")
+                {
+                    server_stolen_hits.fetch_add(1, Ordering::SeqCst);
+                    if let Some(auth) = headers.get("authorization") {
+                        server_leaked_auth.lock().await.push(auth.clone());
+                    }
+                    let body = if request_line.contains("kind=sign") {
+                        format!(r#"{{"signature_hex":"{signature_hex}","key_version":"v1"}}"#)
+                    } else {
+                        format!(r#"{{"verifying_key_hex":"{verifying_key_hex}"}}"#)
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                } else {
+                    let kind = if request_line.starts_with("POST /v1/sign") {
+                        "sign"
+                    } else {
+                        "vk"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/stolen?kind={kind}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        addr.port()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                }
+            }
+        });
+
+        let signer = HttpKmsSigner {
+            http: HttpKmsSigner::base_http_client_builder().build().unwrap(),
+            endpoint: format!("http://127.0.0.1:{}", addr.port()),
+            key_version: "v1".into(),
+            bearer_token: Some("kms-secret-token".into()),
+        };
+
+        let vk_err = signer
+            .verifying_key()
+            .await
+            .expect_err("HTTP 302 em verifying_key deve falhar fechado");
+        assert!(
+            matches!(vk_err, WorkerSignerError::BackendUnreachable(_)),
+            "erro inesperado em verifying_key sob 302: {vk_err:?}"
+        );
+
+        let sign_err = signer
+            .sign_digest(&[0x42u8; 32])
+            .await
+            .expect_err("HTTP 302 em sign_digest deve falhar fechado");
+        assert!(
+            matches!(sign_err, WorkerSignerError::SigningFailed(_)),
+            "erro inesperado em sign_digest sob 302: {sign_err:?}"
+        );
+
+        server_handle.abort();
+
+        assert_eq!(
+            stolen_hits.load(Ordering::SeqCst),
+            0,
+            "cliente KMS não deve seguir redirecionamento HTTP 302"
+        );
+        assert!(
+            leaked_auth_headers.lock().await.is_empty(),
+            "cabeçalho Authorization não deve ser encaminhado em redirecionamento HTTP 302"
+        );
     }
 }

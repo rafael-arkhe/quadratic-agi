@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import sys
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from .errors import (
     RelayerRejectionError,
     resolve_exit_code,
 )
+from .juno_skill_mcp import canonical_jcs_bytes
 from .ledger import RelayerLedgerPurgeReceipt, SqliteEffectLedger
 from .messages_ptbr import (
     CLI_USAGE_ERROR,
@@ -86,19 +88,14 @@ def build_purge_ledger_receipt_payload(
 ) -> dict[str, Any]:
     """Monta o payload determinístico do recibo de expurgo com `receipt_digest` SHA-256."""
     body: dict[str, Any] = {
-        "ledger_path": str(ledger_path),
+        "ledger_path": unicodedata.normalize("NFC", str(ledger_path)),
         "purged_count": receipt.purged_effects,
         "preserved_non_terminal": receipt.preserved_non_terminal,
         "cutoff_epoch": receipt.cutoff_epoch,
         "executed_at_epoch": receipt.executed_at_epoch,
         "max_age_seconds": receipt.max_age_seconds,
     }
-    canonical = json.dumps(
-        body,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
+    canonical = canonical_jcs_bytes(body)
     receipt_digest = hashlib.sha256(canonical).hexdigest()
     return {
         **body,
@@ -149,7 +146,7 @@ def format_cli_output(
             error_code=error_code,
             error_message=error_message,
         )
-        return json.dumps(envelope, ensure_ascii=False)
+        return json.dumps(envelope, ensure_ascii=False, allow_nan=False)
     if ok:
         return text_message or format_operator_message("cli.ok.default", command=command)
     return format_operator_message(

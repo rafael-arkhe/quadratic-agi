@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import pickletools
 import threading
+import unicodedata
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -122,20 +125,105 @@ def normalize_bytes32(value: str | bytes) -> str:
     return "0x" + raw
 
 
+def _serialize_jcs_value(value: Any) -> str:
+    """Serializa recursivamente um valor JSON segundo RFC 8785 (JCS) com normalização Unicode NFC."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(
+                "Valores NaN/Infinity não são permitidos na serialização JCS canônica."
+            )
+        if value == 0.0 and math.copysign(1.0, value) < 0:
+            return "0"
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    if isinstance(value, str):
+        normalized = unicodedata.normalize("NFC", value)
+        return json.dumps(normalized, ensure_ascii=False, allow_nan=False)
+    if isinstance(value, Mapping):
+        normalized_items: list[tuple[str, Any]] = []
+        seen_nfc_keys: dict[str, str] = {}
+        for raw_key, item_value in value.items():
+            if not isinstance(raw_key, str):
+                raise ValueError(
+                    f"Chaves de objeto JCS devem ser strings; obtido {type(raw_key).__name__}."
+                )
+            nfc_key = unicodedata.normalize("NFC", raw_key)
+            if nfc_key in seen_nfc_keys:
+                raise ValueError(f"Colisão de chaves após normalização Unicode NFC: {nfc_key!r}.")
+            seen_nfc_keys[nfc_key] = raw_key
+            normalized_items.append((nfc_key, item_value))
+        normalized_items.sort(key=lambda pair: pair[0].encode("utf-16-be"))
+        encoded_pairs = [
+            f"{json.dumps(k, ensure_ascii=False, allow_nan=False)}:{_serialize_jcs_value(v)}"
+            for k, v in normalized_items
+        ]
+        return "{" + ",".join(encoded_pairs) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_serialize_jcs_value(item) for item in value) + "]"
+    raise TypeError(f"Tipo não serializável em JCS canônico: {type(value).__name__}")
+
+
+def canonical_jcs_bytes(payload: Any) -> bytes:
+    """Serializa `payload` em bytes UTF-8 canônicos RFC 8785 (JCS) com normalização NFC.
+
+    Contrato normativo AACA/F0.1:
+    UTF-8 -> normalização Unicode NFC -> detecção fail-closed de colisão de chaves NFC
+    -> ordenação de chaves por UTF-16-BE -> RFC 8785 JCS com `allow_nan=False`.
+    """
+    return _serialize_jcs_value(payload).encode("utf-8")
+
+
+def _assert_not_pickle_bytes(
+    raw: bytes,
+    *,
+    source_name: str = "",
+    error_cls: type[JunoSkillMcpError] = JunoSkillMcpError,
+) -> None:
+    """Rejeita fail-closed extensões `.pkl`/`.pickle` e magic bytes pickle (protocolos 0–5)."""
+    try:
+        from agi_core.artifact_guard import ArtifactGuardError, assert_not_pickle
+    except ImportError:
+        suffixes = tuple(s.lower() for s in Path(source_name).suffixes) if source_name else ()
+        if any(s in {".pkl", ".pickle", ".dill", ".joblib"} for s in suffixes):
+            raise error_cls(f"FAIL_CLOSED: extensão pickle proibida rejeitada: {source_name!r}")
+        if len(raw) >= 2 and raw[:2] in (b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05"):
+            raise error_cls(
+                f"FAIL_CLOSED: magic bytes de pickle detectados em {source_name or '<payload>'!r}"
+            )
+        if len(raw) >= 2 and raw[-1] == 0x2E:
+            try:
+                ops = [op.name for op, _arg, _pos in pickletools.genops(raw)]
+            except (ValueError, KeyError, IndexError, EOFError):
+                ops = []
+            if len(ops) >= 2 and ops[-1] == "STOP":
+                raise error_cls(
+                    f"FAIL_CLOSED: stream pickle protocolo 0/1 detectado em {source_name or '<payload>'!r}"
+                )
+        return
+
+    try:
+        assert_not_pickle(raw, source_name=source_name)
+    except ArtifactGuardError as exc:
+        raise error_cls(str(exc)) from exc
+
+
 def canonical_skill_payload_bytes(payload: bytes | str | Mapping[str, Any]) -> bytes:
     """Converte o conteúdo de um skill para bytes UTF-8 canônicos determinísticos."""
     if isinstance(payload, (bytes, bytearray)):
-        return bytes(payload)
+        raw = bytes(payload)
+        _assert_not_pickle_bytes(raw, source_name="skill_payload")
+        return raw
     if isinstance(payload, str):
-        return payload.encode("utf-8")
+        raw = unicodedata.normalize("NFC", payload).encode("utf-8")
+        _assert_not_pickle_bytes(raw, source_name="skill_payload")
+        return raw
     if isinstance(payload, Mapping):
-        return json.dumps(
-            dict(payload),
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-        ).encode("utf-8")
+        return canonical_jcs_bytes(payload)
     raise JunoSkillMcpError(
         format_operator_message(
             "mcp.skill.unsupported_payload_type", type_name=type(payload).__name__
@@ -144,10 +232,11 @@ def canonical_skill_payload_bytes(payload: bytes | str | Mapping[str, Any]) -> b
 
 
 def compute_skill_id(skill_name: str) -> str:
-    """Calcula o `skillId` canônico `keccak256(bytes(skill_name))` compatível com `AegisPolicyRegistry`."""
+    """Calcula o `skillId` canônico `keccak256(bytes(NFC(skill_name)))` compatível com `AegisPolicyRegistry`."""
     if not isinstance(skill_name, str) or not skill_name.strip():
         raise JunoSkillMcpError(format_operator_message("mcp.skill.empty_name"))
-    return keccak256_hex(skill_name.encode("utf-8"))
+    normalized_name = unicodedata.normalize("NFC", skill_name)
+    return keccak256_hex(normalized_name.encode("utf-8"))
 
 
 def compute_skill_hash(payload: bytes | str | Mapping[str, Any]) -> str:
@@ -298,7 +387,11 @@ def load_pinned_skill_registry_abi(
         if not path.is_file():
             raise AbiLoadError(format_operator_message("mcp.abi.file_not_found", path=path))
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            raw_bytes = path.read_bytes()
+            _assert_not_pickle_bytes(raw_bytes, source_name=str(path), error_cls=AbiLoadError)
+            payload = json.loads(raw_bytes.decode("utf-8"))
+        except AbiLoadError:
+            raise
         except json.JSONDecodeError as exc:
             raise AbiLoadError(
                 format_operator_message(
