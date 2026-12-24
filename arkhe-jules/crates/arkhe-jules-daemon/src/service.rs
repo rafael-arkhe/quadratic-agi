@@ -677,6 +677,7 @@ impl DaemonService {
             operational_envelope: operational_envelope.clone(),
             heartbeat: Arc::clone(&heartbeat),
             prereg_lock: None,
+            l10_quarantine: None,
         };
         let daemon_instance_id = format!("daemon-{}", LeaseToken::generate().as_str());
         let reconcile_actor = ReconcileActor::spawn(
@@ -856,6 +857,7 @@ impl DaemonService {
             operational_envelope: self.operational_envelope.clone(),
             heartbeat: Arc::clone(&self.heartbeat),
             prereg_lock: self.prereg_lock.clone(),
+            l10_quarantine: self.l10_quarantine.clone(),
         }
     }
 
@@ -938,6 +940,7 @@ impl DaemonService {
     /// Conecta a guarda L10 de quarentena em rede e trilha de auditoria correlacionada.
     pub fn with_l10_quarantine(mut self, guard: Arc<L10QuarantineGuard>) -> Self {
         self.l10_quarantine = Some(guard);
+        self.sync_actor_config();
         self
     }
 
@@ -2962,6 +2965,7 @@ pub(crate) struct ReconcileRowContext {
     pub(crate) reconcile_sweep_interval: Duration,
     pub(crate) operational_envelope: ContainmentOperationalEnvelope,
     pub(crate) prereg_lock: Option<PreregContainmentLock>,
+    pub(crate) l10_quarantine: Option<Arc<L10QuarantineGuard>>,
 }
 
 impl ReconcileRowContext {

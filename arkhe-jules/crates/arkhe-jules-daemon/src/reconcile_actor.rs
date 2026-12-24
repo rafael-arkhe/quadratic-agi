@@ -1,6 +1,7 @@
 //! Ator dedicado de reconciliação de operações do `arkhe-jules-daemon`.
 
 use crate::journal_actor::AsyncSqliteJournal;
+use crate::l10_quarantine::L10QuarantineGuard;
 use crate::operational_envelope::ContainmentOperationalEnvelope;
 use crate::prereg_lock::{PreregContainmentLock, PreregLockError, PREREG_RUN_INVALIDATED_CODE};
 use crate::service::{ReconcileRowContext, SessionExecutor};
@@ -169,6 +170,7 @@ pub(crate) struct ReconcileActorConfig {
     pub(crate) operational_envelope: ContainmentOperationalEnvelope,
     pub(crate) heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
     pub(crate) prereg_lock: Option<PreregContainmentLock>,
+    pub(crate) l10_quarantine: Option<Arc<L10QuarantineGuard>>,
 }
 
 struct PendingReconcileRequest {
@@ -553,6 +555,7 @@ impl ReconcileActor {
             reconcile_sweep_interval: self.config.sweep_interval,
             operational_envelope: self.config.operational_envelope.clone(),
             prereg_lock: self.config.prereg_lock.clone(),
+            l10_quarantine: self.config.l10_quarantine.clone(),
         }
     }
 
