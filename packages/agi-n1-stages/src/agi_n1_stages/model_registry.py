@@ -8,7 +8,6 @@ append-only imutável e rejeição estrita de aliases mutáveis, alinhado ao ABI
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import sys
 import unicodedata
@@ -32,6 +31,7 @@ from agi_core.receipt_kernel import (  # noqa: E402
 from agi_n1_stages.telemetry import (  # noqa: E402
     ConformalShiftCalibrationError,
     ConformalShiftCalibrationReport,
+    _canonical_nfc_jcs_bytes,
     verify_conformal_shift_calibration_report,
 )
 
@@ -151,6 +151,7 @@ def _is_placeholder_narrative(value: str) -> bool:
         if prefix in AACA_PLACEHOLDER_DENYLIST:
             return True
     return False
+
 
 CANONICAL_ALGORITHM_FAMILIES: Mapping[str, str] = MappingProxyType(
     {
@@ -307,10 +308,7 @@ def compute_rule_version_digest(rule_version: RealtimeRegulatoryRuleVersion) -> 
         "raw_pii_allowed_onchain": rule_version.raw_pii_allowed_onchain,
         "business_rules": dict(rule_version.business_rules),
     }
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(encoded).hexdigest()
+    return hashlib.sha256(_canonical_nfc_jcs_bytes(payload)).hexdigest()
 
 
 def _normalize_non_empty_str_set(
@@ -560,17 +558,19 @@ class AacaAlgorithmCardRef:
             if d is not None
         )
         payload: dict[str, Any] = {
-            "adversarial_mechanism_removed": self.adversarial_mechanism_removed.strip(),
-            "algorithm_id": self.algorithm_id.strip(),
+            "adversarial_mechanism_removed": unicodedata.normalize(
+                "NFC", self.adversarial_mechanism_removed
+            ).strip(),
+            "algorithm_id": unicodedata.normalize("NFC", self.algorithm_id).strip(),
             "derived_epistemic_state": self.derive_epistemic_state(),
             "evidence_digests": normalized_evidence,
-            "family": self.family.strip(),
-            "gate_id": self.gate_id.strip(),
-            "impossibility_bound": self.impossibility_bound.strip(),
-            "inductive_bias": self.inductive_bias.strip(),
-            "invariant_derivation": self.invariant_derivation.strip(),
-            "problem_class": self.problem_class.strip(),
-            "schema_version": self.schema_version,
+            "family": unicodedata.normalize("NFC", self.family).strip(),
+            "gate_id": unicodedata.normalize("NFC", self.gate_id).strip(),
+            "impossibility_bound": unicodedata.normalize("NFC", self.impossibility_bound).strip(),
+            "inductive_bias": unicodedata.normalize("NFC", self.inductive_bias).strip(),
+            "invariant_derivation": unicodedata.normalize("NFC", self.invariant_derivation).strip(),
+            "problem_class": unicodedata.normalize("NFC", self.problem_class).strip(),
+            "schema_version": unicodedata.normalize("NFC", self.schema_version),
         }
         if normalized_formal is not None:
             payload["formal_proof"] = normalized_formal
@@ -620,6 +620,19 @@ def _coerce_aaca_algorithm_card(
     if isinstance(card, AacaAlgorithmCardRef):
         return card
     if isinstance(card, Mapping):
+        unknown_fields = sorted(
+            unicodedata.normalize("NFC", str(key))
+            for key in card.keys()
+            if not isinstance(key, str)
+            or unicodedata.normalize("NFC", key) not in ALLOWED_AACA_CARD_FIELDS
+        )
+        if unknown_fields:
+            raise AlgorithmCardRejectedError(
+                "AlgorithmCard v1 rejeitado em modo fail-closed: chaves desconhecidas: "
+                + ", ".join(unknown_fields),
+                reason="unknown_algorithm_card_fields",
+                reasons=("unknown_algorithm_card_fields",),
+            )
         raw_formal = card.get("formal_proof")
         if raw_formal is None and "formal_proof_digest" in card:
             raw_formal = card.get("formal_proof_digest")
@@ -671,53 +684,83 @@ def verify_aaca_algorithm_card(
     if coerced.schema_version != AACA_ALGORITHM_CARD_SCHEMA_VERSION:
         reasons.append("unsupported_algorithm_card_schema_version")
 
-    algo_id = coerced.algorithm_id.strip() if isinstance(coerced.algorithm_id, str) else ""
+    algo_id = (
+        unicodedata.normalize("NFC", coerced.algorithm_id).strip()
+        if isinstance(coerced.algorithm_id, str)
+        else ""
+    )
     if algo_id not in CANONICAL_ALGORITHM_FAMILIES:
         reasons.append("unknown_algorithm_id")
 
-    family = coerced.family.strip() if isinstance(coerced.family, str) else ""
+    family = (
+        unicodedata.normalize("NFC", coerced.family).strip()
+        if isinstance(coerced.family, str)
+        else ""
+    )
     if algo_id in CANONICAL_ALGORITHM_FAMILIES and family != CANONICAL_ALGORITHM_FAMILIES[algo_id]:
         reasons.append("algorithm_family_mismatch")
     elif not family:
         reasons.append("missing_algorithm_family")
 
-    gate_id = coerced.gate_id.strip() if isinstance(coerced.gate_id, str) else ""
+    gate_id = (
+        unicodedata.normalize("NFC", coerced.gate_id).strip()
+        if isinstance(coerced.gate_id, str)
+        else ""
+    )
     if algo_id in CANONICAL_ALGORITHM_GATES and gate_id != CANONICAL_ALGORITHM_GATES[algo_id]:
         reasons.append(REASON_GATE_INFERENCE)
     elif not gate_id:
         reasons.append(REASON_GATE_INFERENCE)
 
     invariant_derivation = (
-        coerced.invariant_derivation.strip()
+        unicodedata.normalize("NFC", coerced.invariant_derivation).strip()
         if isinstance(coerced.invariant_derivation, str)
         else ""
     )
     if not invariant_derivation:
         reasons.append("missing_invariant_derivation")
+    elif _is_placeholder_narrative(invariant_derivation):
+        reasons.append("placeholder_field_value")
 
     mechanism_removed = (
-        coerced.adversarial_mechanism_removed.strip()
+        unicodedata.normalize("NFC", coerced.adversarial_mechanism_removed).strip()
         if isinstance(coerced.adversarial_mechanism_removed, str)
         else ""
     )
     if not mechanism_removed:
         reasons.append(REASON_UNTESTED_MECHANISM)
+    elif _is_placeholder_narrative(mechanism_removed):
+        reasons.append("placeholder_field_value")
 
     impossibility_bound = (
-        coerced.impossibility_bound.strip() if isinstance(coerced.impossibility_bound, str) else ""
+        unicodedata.normalize("NFC", coerced.impossibility_bound).strip()
+        if isinstance(coerced.impossibility_bound, str)
+        else ""
     )
     if not _has_valid_impossibility_bound(impossibility_bound):
         reasons.append("invalid_impossibility_bound")
+    if _is_placeholder_narrative(impossibility_bound):
+        reasons.append("placeholder_field_value")
 
-    problem_class = coerced.problem_class.strip() if isinstance(coerced.problem_class, str) else ""
+    problem_class = (
+        unicodedata.normalize("NFC", coerced.problem_class).strip()
+        if isinstance(coerced.problem_class, str)
+        else ""
+    )
     if not problem_class:
         reasons.append("missing_problem_class")
+    elif _is_placeholder_narrative(problem_class):
+        reasons.append("placeholder_field_value")
 
     inductive_bias = (
-        coerced.inductive_bias.strip() if isinstance(coerced.inductive_bias, str) else ""
+        unicodedata.normalize("NFC", coerced.inductive_bias).strip()
+        if isinstance(coerced.inductive_bias, str)
+        else ""
     )
     if not inductive_bias:
         reasons.append("missing_inductive_bias")
+    elif _is_placeholder_narrative(inductive_bias):
+        reasons.append("placeholder_field_value")
 
     normalized_formal: str | None = None
     if coerced.formal_proof is not None:
@@ -833,10 +876,7 @@ def verify_promotion_conformal_shift_report(
 
 
 def _sha256_canonical(payload: Mapping[str, Any]) -> str:
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(encoded).hexdigest()
+    return hashlib.sha256(_canonical_nfc_jcs_bytes(payload)).hexdigest()
 
 
 def _require_non_zero_hex(value: Any, field_name: str, *, length: int) -> str:

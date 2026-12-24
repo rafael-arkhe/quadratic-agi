@@ -383,12 +383,7 @@ class AacaCompetenceReceiptRef:
 
     def receipt_ref_digest(self) -> str:
         """Calcula o digest SHA-256 canônico desta referência de recibo AACA."""
-        encoded = json.dumps(
-            self.canonical_payload(),
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8")
+        encoded = _canonical_nfc_jcs_bytes(self.canonical_payload())
         return hashlib.sha256(AACA_RECEIPT_REF_DOMAIN + encoded).hexdigest()
 
     def satisfies_containment_level(self, requested_level: ContainmentLevel | None = None) -> bool:
@@ -456,6 +451,39 @@ class AacaReconciliationRecord:
                 reason=REASON_REJECTED_UNRECONCILED_FAILURE,
                 invariant="AACA-S6",
             )
+        if (
+            isinstance(self.recorded_at_epoch, bool)
+            or not isinstance(self.recorded_at_epoch, (int, float))
+            or not math.isfinite(float(self.recorded_at_epoch))
+        ):
+            raise AacaOperationalSeamError(
+                "FAIL_CLOSED: recorded_at_epoch deve ser finito em AacaReconciliationRecord: "
+                f"{self.recorded_at_epoch!r}.",
+                reason=REASON_REJECTED_UNRECONCILED_FAILURE,
+                invariant="AACA-S6",
+            )
+        object.__setattr__(self, "recorded_at_epoch", float(self.recorded_at_epoch))
+        object.__setattr__(self, "operation_id", unicodedata.normalize("NFC", self.operation_id))
+        object.__setattr__(
+            self, "idempotency_key", unicodedata.normalize("NFC", self.idempotency_key)
+        )
+        if isinstance(self.reason_code, str):
+            object.__setattr__(self, "reason_code", unicodedata.normalize("NFC", self.reason_code))
+        if isinstance(self.reason, str):
+            object.__setattr__(self, "reason", unicodedata.normalize("NFC", self.reason))
+        if isinstance(self.schema_version, str):
+            object.__setattr__(
+                self, "schema_version", unicodedata.normalize("NFC", self.schema_version)
+            )
+        for digest_field in (
+            "algorithm_card_digest",
+            "gate_verdicts_digest",
+            "observed_algorithm_card_digest",
+            "observed_gate_verdicts_digest",
+        ):
+            val = getattr(self, digest_field)
+            if isinstance(val, str):
+                object.__setattr__(self, digest_field, unicodedata.normalize("NFC", val))
         if self.schema_version != AACA_OPERATIONAL_SEAMS_VERSION:
             raise AacaOperationalSeamError(
                 "FAIL_CLOSED: schema_version divergente em AacaReconciliationRecord: "
@@ -521,7 +549,37 @@ class AacaReconciliationRecord:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AacaReconciliationRecord:
         """Desserializa `AacaReconciliationRecord` validando invariantes fail-closed."""
-        recommended = str(data["recommended_ledger_state"])
+        if not isinstance(data, Mapping):
+            raise AacaOperationalSeamError(
+                f"FAIL_CLOSED: AacaReconciliationRecord inválido (esperado Mapping, obtido {type(data).__name__}).",
+                reason=REASON_REJECTED_UNRECONCILED_FAILURE,
+                invariant="AACA-S6",
+            )
+        unknown_fields = sorted(
+            unicodedata.normalize("NFC", str(key))
+            for key in data.keys()
+            if not isinstance(key, str)
+            or unicodedata.normalize("NFC", key) not in ALLOWED_RECONCILIATION_FIELDS
+        )
+        if unknown_fields:
+            raise AacaOperationalSeamError(
+                "FAIL_CLOSED: chaves desconhecidas em AacaReconciliationRecord: "
+                + ", ".join(unknown_fields),
+                reason=REASON_REJECTED_UNRECONCILED_FAILURE,
+                invariant="AACA-S6",
+            )
+        raw_epoch = data.get("recorded_at_epoch", 0.0)
+        if (
+            isinstance(raw_epoch, bool)
+            or not isinstance(raw_epoch, (int, float))
+            or not math.isfinite(float(raw_epoch))
+        ):
+            raise AacaOperationalSeamError(
+                f"FAIL_CLOSED: recorded_at_epoch deve ser finito em AacaReconciliationRecord: {raw_epoch!r}.",
+                reason=REASON_REJECTED_UNRECONCILED_FAILURE,
+                invariant="AACA-S6",
+            )
+        recommended = unicodedata.normalize("NFC", str(data["recommended_ledger_state"]))
         if recommended not in ("Commit", "Compensate", "RECONCILIATION_REQUIRED"):
             raise AacaOperationalSeamError(
                 f"FAIL_CLOSED: recommended_ledger_state inválido: {recommended!r}.",
@@ -529,37 +587,39 @@ class AacaReconciliationRecord:
                 invariant="AACA-S6",
             )
         return cls(
-            operation_id=str(data["operation_id"]),
-            idempotency_key=str(data["idempotency_key"]),
-            status=AacaReconciliationStatus(str(data["status"])),
+            operation_id=unicodedata.normalize("NFC", str(data["operation_id"])),
+            idempotency_key=unicodedata.normalize("NFC", str(data["idempotency_key"])),
+            status=AacaReconciliationStatus(unicodedata.normalize("NFC", str(data["status"]))),
             reconciled=bool(data["reconciled"]),
             requires_hold=bool(data["requires_hold"]),
             requires_reaudit=bool(data["requires_reaudit"]),
             recommended_ledger_state=recommended,  # type: ignore[arg-type]
-            reason_code=str(data["reason_code"]),
-            reason=str(data["reason"]),
+            reason_code=unicodedata.normalize("NFC", str(data["reason_code"])),
+            reason=unicodedata.normalize("NFC", str(data["reason"])),
             algorithm_card_digest=(
-                str(data["algorithm_card_digest"])
+                unicodedata.normalize("NFC", str(data["algorithm_card_digest"]))
                 if data.get("algorithm_card_digest") is not None
                 else None
             ),
             gate_verdicts_digest=(
-                str(data["gate_verdicts_digest"])
+                unicodedata.normalize("NFC", str(data["gate_verdicts_digest"]))
                 if data.get("gate_verdicts_digest") is not None
                 else None
             ),
             observed_algorithm_card_digest=(
-                str(data["observed_algorithm_card_digest"])
+                unicodedata.normalize("NFC", str(data["observed_algorithm_card_digest"]))
                 if data.get("observed_algorithm_card_digest") is not None
                 else None
             ),
             observed_gate_verdicts_digest=(
-                str(data["observed_gate_verdicts_digest"])
+                unicodedata.normalize("NFC", str(data["observed_gate_verdicts_digest"]))
                 if data.get("observed_gate_verdicts_digest") is not None
                 else None
             ),
-            recorded_at_epoch=float(data.get("recorded_at_epoch", 0.0)),
-            schema_version=str(data.get("schema_version", AACA_OPERATIONAL_SEAMS_VERSION)),
+            recorded_at_epoch=float(raw_epoch),
+            schema_version=unicodedata.normalize(
+                "NFC", str(data.get("schema_version", AACA_OPERATIONAL_SEAMS_VERSION))
+            ),
         )
 
 
@@ -1399,14 +1459,12 @@ class SqliteProposalEffectLedger:
                 ]
 
             receipt_json = (
-                json.dumps(effective_receipt.to_dict(), sort_keys=True, separators=(",", ":"))
+                _canonical_nfc_jcs_bytes(effective_receipt.to_dict()).decode("utf-8")
                 if effective_receipt is not None
                 else None
             )
             human_decision_json = (
-                json.dumps(
-                    effective_human_decision.to_dict(), sort_keys=True, separators=(",", ":")
-                )
+                _canonical_nfc_jcs_bytes(effective_human_decision.to_dict()).decode("utf-8")
                 if effective_human_decision is not None
                 else None
             )
@@ -1423,9 +1481,7 @@ class SqliteProposalEffectLedger:
                     "FAIL_CLOSED: aaca_reconciliation deve ser instância de AacaReconciliationRecord"
                 )
             reconciliation_json = (
-                json.dumps(
-                    effective_reconciliation.to_dict(), sort_keys=True, separators=(",", ":")
-                )
+                _canonical_nfc_jcs_bytes(effective_reconciliation.to_dict()).decode("utf-8")
                 if effective_reconciliation is not None
                 else None
             )
@@ -1508,7 +1564,7 @@ class SqliteProposalEffectLedger:
         effective_epoch = (
             record.recorded_at_epoch if record.recorded_at_epoch > 0.0 else recorded_at_epoch
         )
-        payload_json = json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":"))
+        payload_json = _canonical_nfc_jcs_bytes(record.to_dict()).decode("utf-8")
         conn.execute(
             """
             INSERT INTO aaca_reconciliations (
@@ -1728,9 +1784,7 @@ class SqliteProposalEffectLedger:
                 raise EffectLedgerError(
                     "FAIL_CLOSED: registro desapareceu durante gravação de reconciliação AACA"
                 )
-            reconciliation_json = json.dumps(
-                rec_record.to_dict(), sort_keys=True, separators=(",", ":")
-            )
+            reconciliation_json = _canonical_nfc_jcs_bytes(rec_record.to_dict()).decode("utf-8")
             conn.execute(
                 """
                 UPDATE proposal_effects

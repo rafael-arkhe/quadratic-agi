@@ -153,31 +153,47 @@ class ConformalShiftCalibrationReport:
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o payload canônico determinístico (excluindo `report_digest`) para hashing."""
+
+        def _finite_rounded(value: Any, field_name: str) -> float:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ConformalShiftCalibrationError(
+                    f"Campo numérico '{field_name}' inválido em ConformalShiftCalibrationReport: {value!r}",
+                    reason=f"invalid_{field_name}",
+                )
+            fval = float(value)
+            if not math.isfinite(fval):
+                raise ConformalShiftCalibrationError(
+                    f"Campo numérico '{field_name}' deve ser finito em ConformalShiftCalibrationReport: {value!r}",
+                    reason=f"invalid_{field_name}",
+                )
+            return round(fval, 6)
+
+        alpha_val = _finite_rounded(self.alpha, "alpha")
+        margin_val = _finite_rounded(self.coverage_margin, "coverage_margin")
+        ece_val = _finite_rounded(self.ece, "ece")
+        emp_cov = _finite_rounded(self.empirical_coverage, "empirical_coverage")
+        max_ece_val = _finite_rounded(self.max_ece, "max_ece")
+        quantile_val = _finite_rounded(self.quantile_threshold, "quantile_threshold")
+        min_req = round(max(0.0, 1.0 - alpha_val - margin_val), 6)
         return {
-            "alpha": round(float(self.alpha), 6),
+            "alpha": alpha_val,
             "calibration_count": int(self.calibration_count),
-            "coverage_margin": round(float(self.coverage_margin), 6),
-            "ece": round(float(self.ece), 6),
-            "empirical_coverage": round(float(self.empirical_coverage), 6),
+            "coverage_margin": margin_val,
+            "ece": ece_val,
+            "empirical_coverage": emp_cov,
             "eval_count": int(self.eval_count),
-            "max_ece": round(float(self.max_ece), 6),
-            "min_required_coverage": self.min_required_coverage,
-            "quantile_threshold": round(float(self.quantile_threshold), 6),
-            "reasons": list(self.reasons),
-            "schema_version": self.schema_version,
-            "shift_kind": self.shift_kind.strip().lower(),
-            "status": self.status,
+            "max_ece": max_ece_val,
+            "min_required_coverage": min_req,
+            "quantile_threshold": quantile_val,
+            "reasons": [unicodedata.normalize("NFC", str(item)) for item in self.reasons],
+            "schema_version": unicodedata.normalize("NFC", str(self.schema_version)),
+            "shift_kind": unicodedata.normalize("NFC", str(self.shift_kind)).strip().lower(),
+            "status": unicodedata.normalize("NFC", str(self.status)),
         }
 
     def compute_report_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico do relatório conformal sob shift."""
-        encoded = json.dumps(
-            self.to_canonical_dict(),
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
+        """Calcula o digest SHA-256 canônico (UTF-8 -> NFC -> JCS) do relatório conformal sob shift."""
+        return hashlib.sha256(_canonical_nfc_jcs_bytes(self.to_canonical_dict())).hexdigest()
 
 
 @runtime_checkable
@@ -603,24 +619,40 @@ def verify_conformal_shift_calibration_report(
     if isinstance(report, ConformalShiftCalibrationReport):
         coerced = report
     elif isinstance(report, Mapping):
+        unknown_fields = sorted(
+            unicodedata.normalize("NFC", str(key))
+            for key in report.keys()
+            if not isinstance(key, str)
+            or unicodedata.normalize("NFC", key) not in ALLOWED_CONFORMAL_REPORT_FIELDS
+        )
+        if unknown_fields:
+            raise ConformalShiftCalibrationError(
+                "Chaves desconhecidas em ConformalShiftCalibrationReport: "
+                + ", ".join(unknown_fields),
+                reason="unknown_conformal_report_fields",
+            )
+        if "min_required_coverage" in report:
+            _require_finite_unit_float(report["min_required_coverage"], "min_required_coverage")
         raw_reasons = report.get("reasons", ())
         if isinstance(raw_reasons, (list, tuple)):
-            reasons_tuple = tuple(str(item) for item in raw_reasons)
+            reasons_tuple = tuple(unicodedata.normalize("NFC", str(item)) for item in raw_reasons)
         else:
             reasons_tuple = ()
         coerced = ConformalShiftCalibrationReport(
-            shift_kind=str(report.get("shift_kind", "")),
+            shift_kind=unicodedata.normalize("NFC", str(report.get("shift_kind", ""))),
             alpha=report.get("alpha", -1.0),  # type: ignore[arg-type]
             empirical_coverage=report.get("empirical_coverage", -1.0),  # type: ignore[arg-type]
             ece=report.get("ece", -1.0),  # type: ignore[arg-type]
-            status=str(report.get("status", "")),
-            report_digest=str(report.get("report_digest", "")),
+            status=unicodedata.normalize("NFC", str(report.get("status", ""))),
+            report_digest=unicodedata.normalize("NFC", str(report.get("report_digest", ""))),
             coverage_margin=report.get("coverage_margin", DEFAULT_CONFORMAL_COVERAGE_MARGIN),  # type: ignore[arg-type]
             max_ece=report.get("max_ece", MAX_ECE),  # type: ignore[arg-type]
             quantile_threshold=report.get("quantile_threshold", 0.0),  # type: ignore[arg-type]
             calibration_count=report.get("calibration_count", 0),  # type: ignore[arg-type]
             eval_count=report.get("eval_count", 0),  # type: ignore[arg-type]
-            schema_version=str(report.get("schema_version", AACA_CONFORMAL_SHIFT_SCHEMA_VERSION)),
+            schema_version=unicodedata.normalize(
+                "NFC", str(report.get("schema_version", AACA_CONFORMAL_SHIFT_SCHEMA_VERSION))
+            ),
             reasons=reasons_tuple,
         )
     else:
@@ -663,20 +695,30 @@ def verify_conformal_shift_calibration_report(
             reason="invalid_conformal_status",
         )
 
+    if (
+        isinstance(coerced.quantile_threshold, bool)
+        or not isinstance(coerced.quantile_threshold, (int, float))
+        or not math.isfinite(float(coerced.quantile_threshold))
+    ):
+        raise ConformalShiftCalibrationError(
+            f"Campo numérico 'quantile_threshold' deve ser finito: {coerced.quantile_threshold!r}",
+            reason="invalid_quantile_threshold",
+        )
+
     normalized = ConformalShiftCalibrationReport(
-        shift_kind=coerced.shift_kind.strip().lower(),
+        shift_kind=unicodedata.normalize("NFC", coerced.shift_kind).strip().lower(),
         alpha=round(alpha_val, 6),
         empirical_coverage=round(emp_cov, 6),
         ece=round(ece_val, 6),
-        status=coerced.status,
+        status=unicodedata.normalize("NFC", coerced.status),
         report_digest=coerced.report_digest,
         coverage_margin=round(margin_val, 6),
         max_ece=round(max_ece_val, 6),
         quantile_threshold=round(float(coerced.quantile_threshold), 6),
         calibration_count=int(coerced.calibration_count),
         eval_count=int(coerced.eval_count),
-        schema_version=coerced.schema_version,
-        reasons=tuple(coerced.reasons),
+        schema_version=unicodedata.normalize("NFC", coerced.schema_version),
+        reasons=tuple(unicodedata.normalize("NFC", str(item)) for item in coerced.reasons),
     )
 
     declared_digest = _normalize_sha256_digest(coerced.report_digest)
@@ -939,9 +981,7 @@ def compute_calibration_evidence_sha256(
     serialized = [
         ep.to_dict() if isinstance(ep, CalibrationEpisodeRecord) else ep for ep in episodes
     ]
-    return hashlib.sha256(
-        json.dumps(serialized, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    return hashlib.sha256(_canonical_nfc_jcs_bytes(serialized)).hexdigest()
 
 
 EVAL_RUN_RECORD_SCHEMA_VERSION = "arkhe.mlops.eval-run-record.v1"
@@ -1289,9 +1329,7 @@ def compute_stage2_telemetry(
         "calibration_gate_passed": calibration.passes_calibration_gate,
         "ticket_hashes": [r.receipt_hash for r in records],
     }
-    summary_sha256 = hashlib.sha256(
-        json.dumps(digest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    summary_sha256 = hashlib.sha256(_canonical_nfc_jcs_bytes(digest_payload)).hexdigest()
 
     summary = Stage2TelemetrySummary(
         total_tickets=total,

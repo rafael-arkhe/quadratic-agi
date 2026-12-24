@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -404,3 +405,91 @@ def test_seam_s6_migrates_legacy_sqlite_schema_and_handles_card_invalidation(
     assert invalidated.aaca_reconciliation.requires_hold is True
     assert invalidated.aaca_reconciliation.requires_reaudit is True
     assert invalidated.aaca_reconciliation.reason_code == REASON_REJECTED_UNRECONCILED_FAILURE
+
+
+def test_reconciliation_record_enforces_nfc_closed_schema_and_finite_epoch(tmp_path: Path) -> None:
+    """Teste consumidor obrigatório: falha se NFC, semântica fechada ou finitude de epoch for removida."""
+    card_digest = _sha256_hex("card:A3:nfc")
+    verdicts_digest = _sha256_hex("verdicts:A3:A-G2:nfc")
+    reason_nfc = unicodedata.normalize("NFC", "Divergência de digest após despacho")
+    reason_nfd = unicodedata.normalize("NFD", reason_nfc)
+    assert reason_nfd != reason_nfc
+
+    op_id_nfd = unicodedata.normalize("NFD", "op-reconciliação-01")
+    idem_nfd = unicodedata.normalize("NFD", "chave-reconciliação-01")
+
+    rec = AacaReconciliationRecord(
+        operation_id=op_id_nfd,
+        idempotency_key=idem_nfd,
+        status=AacaReconciliationStatus.DIGEST_DIVERGENCE,
+        reconciled=False,
+        requires_hold=True,
+        requires_reaudit=True,
+        recommended_ledger_state="RECONCILIATION_REQUIRED",
+        reason_code=REASON_REJECTED_UNRECONCILED_FAILURE,
+        reason=reason_nfd,
+        algorithm_card_digest=card_digest,
+        gate_verdicts_digest=verdicts_digest,
+        recorded_at_epoch=1735000000.25,
+    )
+    assert rec.reason == reason_nfc
+    assert unicodedata.is_normalized("NFC", rec.operation_id)
+    assert unicodedata.is_normalized("NFC", rec.idempotency_key)
+    assert unicodedata.is_normalized("NFC", rec.reason)
+
+    serialized = rec.to_dict()
+    assert serialized["reason"] == reason_nfc
+    roundtrip = AacaReconciliationRecord.from_dict(serialized)
+    assert roundtrip == rec
+
+    # Persistência em SQLite via SqliteProposalEffectLedger preserva NFC e semântica fechada.
+    ledger = SqliteProposalEffectLedger(tmp_path / "nfc_reconciliation.sqlite3")
+    ledger.reserve(
+        idempotency_key=rec.idempotency_key,
+        proposal_id="prop-nfc-01",
+        proposal_hash="0x" + ("cd" * 32),
+        gate_address=GATE_ADDRESS,
+        algorithm_card_digest=card_digest,
+        gate_verdicts_digest=verdicts_digest,
+    )
+    persisted = ledger.transition(
+        idempotency_key=rec.idempotency_key,
+        to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+        reason=reason_nfd,
+        expected_fence=0,
+        expected_from_state=EffectLedgerState.PREPARE,
+        aaca_reconciliation=rec,
+    )
+    assert persisted.aaca_reconciliation is not None
+    assert persisted.aaca_reconciliation.reason == reason_nfc
+
+    # Semântica fechada em from_dict(): chave desconhecida rejeitada fail-closed.
+    bad_payload = dict(serialized)
+    bad_payload["unexpected_extra_key"] = "bypass"
+    with pytest.raises(AacaOperationalSeamError) as exc_unknown:
+        AacaReconciliationRecord.from_dict(bad_payload)
+    assert exc_unknown.value.reason == REASON_REJECTED_UNRECONCILED_FAILURE
+    assert exc_unknown.value.invariant == "AACA-S6"
+
+    # recorded_at_epoch não-finito ou booleano rejeitado fail-closed em __post_init__ e from_dict().
+    for bad_epoch in (float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(AacaOperationalSeamError) as exc_init:
+            AacaReconciliationRecord(
+                operation_id="op-epoch-bad",
+                idempotency_key="key-epoch-bad",
+                status=AacaReconciliationStatus.EFFECT_FAILURE,
+                reconciled=False,
+                requires_hold=True,
+                requires_reaudit=True,
+                recommended_ledger_state="RECONCILIATION_REQUIRED",
+                reason_code=REASON_REJECTED_UNRECONCILED_FAILURE,
+                reason="falha de efeito",
+                recorded_at_epoch=bad_epoch,  # type: ignore[arg-type]
+            )
+        assert exc_init.value.reason == REASON_REJECTED_UNRECONCILED_FAILURE
+
+        bad_epoch_dict = dict(serialized)
+        bad_epoch_dict["recorded_at_epoch"] = bad_epoch
+        with pytest.raises(AacaOperationalSeamError) as exc_from_dict:
+            AacaReconciliationRecord.from_dict(bad_epoch_dict)
+        assert exc_from_dict.value.reason == REASON_REJECTED_UNRECONCILED_FAILURE
