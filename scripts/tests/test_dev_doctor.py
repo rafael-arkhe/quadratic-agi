@@ -340,6 +340,7 @@ def test_readme_paths_exist_in_repo() -> None:
 
 RETIRED_ADR_PREFIXES = ("GLOBAL-", "VERIF-", "P2P-")
 CANONICAL_ADR_ID_RE = re.compile(r"\bADR-\d{3}\b")
+MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 CI_SCRIPTS_TESTS_CMD = "python3 -m unittest discover -s scripts/tests"
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
 SEVEN_STAGE_LOCAL_TARGETS = ("validate", "compile", "test", "package", "verify", "install")
@@ -347,7 +348,7 @@ SEVEN_STAGE_MAKEFILE_TARGETS = (*SEVEN_STAGE_LOCAL_TARGETS, "deploy", "pipeline-
 
 
 def test_adr_readme_and_ci_python_conformance() -> None:
-    """`docs/adr/README.md` usa numeração global `ADR-XXX` e `ci-python.yml` executa `scripts/tests`."""
+    """`docs/adr/README.md` usa numeração global `ADR-XXX`, links relativos válidos e `ci-python.yml` executa `scripts/tests`."""
     adr_readme_path = REPO_ROOT / "docs" / "adr" / "README.md"
     assert adr_readme_path.is_file(), "docs/adr/README.md ausente no repositório"
     adr_readme_text = adr_readme_path.read_text(encoding="utf-8")
@@ -358,6 +359,28 @@ def test_adr_readme_and_ci_python_conformance() -> None:
     )
     assert CANONICAL_ADR_ID_RE.search(adr_readme_text), (
         "docs/adr/README.md deve referenciar identificadores globais canônicos no formato ADR-XXX"
+    )
+
+    relative_links: list[str] = []
+    broken_links: list[str] = []
+    for raw_target in MARKDOWN_LINK_RE.findall(adr_readme_text):
+        target = raw_target.strip()
+        if target.startswith("<") and target.endswith(">"):
+            target = target[1:-1].strip()
+        else:
+            target = target.split()[0] if target else ""
+        if not target or target.startswith(("http://", "https://", "mailto:", "#")):
+            continue
+        target_path = target.split("#", 1)[0].split("?", 1)[0]
+        if not target_path:
+            continue
+        relative_links.append(target)
+        resolved = (adr_readme_path.parent / target_path).resolve()
+        if not resolved.exists():
+            broken_links.append(f"{target} (resolvido em {resolved})")
+    assert relative_links, "docs/adr/README.md deve conter ao menos um link Markdown relativo local"
+    assert not broken_links, (
+        f"docs/adr/README.md contém links Markdown relativos quebrados: {broken_links}"
     )
 
     ci_python_path = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
