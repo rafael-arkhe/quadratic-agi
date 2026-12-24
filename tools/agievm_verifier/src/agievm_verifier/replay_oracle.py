@@ -29,6 +29,38 @@ from .agi_n1_receipt_canon import assert_tcb_isolated
 REPLAY_ORACLE_SCHEMA_VERSION: str = "agievm-replay-oracle-v1"
 REPLAY_ORACLE_DOMAIN_SEPARATOR: str = "ARKHE_AGIEVM_REPLAY_ORACLE_V1"
 REPLAY_ORACLE_DOMAIN_TAG: bytes = keccak256(REPLAY_ORACLE_DOMAIN_SEPARATOR.encode("utf-8"))
+REPLAY_ORACLE_SUITE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "domain_separator",
+        "domain_tag",
+        "source_contract",
+        "reference_model",
+        "replay_signature",
+        "replay_selector",
+        "model_card",
+        "seed_salt_label",
+        "seed_salt",
+        "default_reply_hex",
+        "vectors",
+    }
+)
+REPLAY_ORACLE_VECTOR_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "case_id",
+        "description",
+        "prompt_hex",
+        "prompt_hash",
+        "seed",
+        "expected_read_hex",
+        "expected_read_hash",
+        "expected_reply_hex",
+        "expected_reply_hash",
+        "replay_calldata",
+        "answer_abi_encoded",
+        "transcript_hash",
+    }
+)
 
 ERR_REPLAY_TRANSCRIPT_MISMATCH: str = "REPLAY_TRANSCRIPT_MISMATCH"
 ERR_REPLAY_SEED_MISMATCH: str = "REPLAY_SEED_MISMATCH"

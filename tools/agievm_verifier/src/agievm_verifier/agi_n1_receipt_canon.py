@@ -8,6 +8,7 @@ sem dependências de terceiros e sem importar `agi_core`, `arkhe_runtime` ou `ag
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 import sys
@@ -760,6 +761,17 @@ INDEPENDENT_REPLAY_FORBIDDEN_MODULE_PREFIXES: tuple[str, ...] = (
     "agi_core",
     "agi_n1_stages",
 )
+INDEPENDENT_REPLAY_BUNDLE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "chat_seed",
+        "model_id",
+        "gas_cost",
+        "harness_hash",
+        "canonical_payload",
+        "receipt_digest",
+    }
+)
 
 ERR_REPLAY_BUNDLE_INVALID: str = "REPLAY_BUNDLE_INVALID"
 ERR_REPLAY_BUNDLE_DIGEST_MISMATCH: str = "REPLAY_BUNDLE_DIGEST_MISMATCH"
@@ -1171,6 +1183,18 @@ def verify_independent_replay_bundle(
 # ---------------------------------------------------------------------------
 
 TRUSTED_BASE_MANIFEST_SCHEMA_VERSION: str = "arkhe-trusted-base-manifest-v1"
+TRUSTED_BASE_MANIFEST_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "source_hash",
+        "binary_hash",
+        "proof_hash",
+        "compiler_version",
+        "axioms_manifest_hash",
+        "declared_scope",
+        "residual_risks",
+    }
+)
 
 ERR_TRUSTED_BASE_INVALID: str = "TRUSTED_BASE_INVALID"
 ERR_TRUSTED_BASE_MISSING_FIELD: str = "TRUSTED_BASE_MISSING_FIELD"
@@ -1183,6 +1207,19 @@ ERR_TRUSTED_BASE_AXIOMS_HASH_MISMATCH: str = "TRUSTED_BASE_AXIOMS_HASH_MISMATCH"
 ERR_TRUSTED_BASE_SCOPE_MISMATCH: str = "TRUSTED_BASE_SCOPE_MISMATCH"
 ERR_TRUSTED_BASE_RESIDUAL_RISKS_MISMATCH: str = "TRUSTED_BASE_RESIDUAL_RISKS_MISMATCH"
 
+_FORBIDDEN_PLACEHOLDER_VALUES: frozenset[str] = frozenset(
+    {
+        "todo",
+        "tbd",
+        "n/a",
+        "na",
+        "placeholder",
+        "fixme",
+        "none",
+        "null",
+        "unknown",
+    }
+)
 _FORBIDDEN_COMPILER_VERSIONS: frozenset[str] = frozenset(
     {
         "",
@@ -1196,6 +1233,20 @@ _FORBIDDEN_COMPILER_VERSIONS: frozenset[str] = frozenset(
     }
 )
 _SHA256_HEX_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não finita proibida pela disciplina AACA/F0.1: {token!r}"
+    )
+
+
+def _loads_strict_json_object(raw_text: str, *, context: str = "JSON") -> dict[str, Any]:
+    """Desserializa um objeto JSON em modo estrito (rejeita `NaN`/`Infinity` fail-closed)."""
+    parsed = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"FAIL_CLOSED: {context} deve conter um objeto JSON")
+    return parsed
 
 
 class TrustedBaseManifestError(ValueError):
