@@ -14,17 +14,11 @@ compile: validate
 
 test: compile
 	python3 -m unittest discover -s scripts/tests -v
-	uv run --frozen --no-sync pytest \
-		packages/agievm-client/tests/ \
-		tools/agievm_verifier/tests/ \
-		tests/unit/test_copilot_unit.py \
-		tests/unit/test_stateful_graph_consumer.py \
-		tests/unit/test_langgraph_runner_consumer.py \
-		tests/test_agi_n1_stages_and_m6.py \
-		tests/test_agi_n1_governance_compliance.py \
-		packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py \
-		tests/test_verify_receipt.py \
-		-v
+	uv run --frozen --no-sync pytest tools/agievm_verifier/tests/ -v
+	uv run --frozen --no-sync pytest packages/agievm-client/tests/ -v
+	uv run --frozen --no-sync pytest tests/test_verify_receipt.py -v
+	uv run --frozen --no-sync pytest tests/unit/test_copilot_unit.py tests/unit/test_stateful_graph_consumer.py tests/unit/test_langgraph_runner_consumer.py -v
+	uv run --frozen --no-sync pytest tests/test_agi_n1_stages_and_m6.py tests/test_agi_n1_governance_compliance.py packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py -v
 	cargo test --workspace --locked
 
 package: test
