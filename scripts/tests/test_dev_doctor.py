@@ -921,6 +921,179 @@ def test_bootstrap_and_devcontainer_sync_all_workspace_packages_and_dev_tools() 
         )
 
 
+TCB_VERIFIER_PYTEST_SUITES: frozenset[str] = frozenset(
+    {
+        "tools/agievm_verifier/tests/",
+        "packages/agievm-client/tests/",
+        "tests/test_verify_receipt.py",
+    }
+)
+TCB_PRODUCER_PYTEST_SUITES: frozenset[str] = frozenset(
+    {
+        "tests/unit/test_copilot_unit.py",
+        "tests/unit/test_stateful_graph_consumer.py",
+        "tests/unit/test_langgraph_runner_consumer.py",
+        "tests/test_agi_n1_stages_and_m6.py",
+        "tests/test_agi_n1_governance_compliance.py",
+        "packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py",
+    }
+)
+TCB_ISOLATED_PYTEST_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("tools/agievm_verifier/tests/",),
+    ("packages/agievm-client/tests/",),
+    ("tests/test_verify_receipt.py",),
+    (
+        "tests/unit/test_copilot_unit.py",
+        "tests/unit/test_stateful_graph_consumer.py",
+        "tests/unit/test_langgraph_runner_consumer.py",
+    ),
+    (
+        "tests/test_agi_n1_stages_and_m6.py",
+        "tests/test_agi_n1_governance_compliance.py",
+        "packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py",
+    ),
+)
+_PYTEST_VALUE_FLAGS = frozenset({"-k", "-m", "-o", "-c", "--rootdir", "--junitxml"})
+_EXPECTED_UV_PYTEST_PREFIX = ("uv", "run", "--frozen", "--no-sync", "pytest")
+
+
+def _extract_pytest_invocations(recipe_text: str) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
+    """Extrai `(prefixo_tokens, alvos_teste)` de cada invocação `pytest` em uma receita."""
+    unwrapped = re.sub(r"\\\s*\n\s*", " ", recipe_text)
+    invocations: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+    for raw_line in unwrapped.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            tokens = shlex.split(line)
+        except ValueError:
+            tokens = line.split()
+        if "pytest" not in tokens:
+            continue
+        pytest_idx = tokens.index("pytest")
+        prefix = tuple(tokens[: pytest_idx + 1])
+        targets: list[str] = []
+        skip_next = False
+        for token in tokens[pytest_idx + 1 :]:
+            if skip_next:
+                skip_next = False
+                continue
+            if token in _PYTEST_VALUE_FLAGS:
+                skip_next = True
+                continue
+            if token.startswith("-"):
+                continue
+            targets.append(token)
+        invocations.append((prefix, tuple(targets)))
+    return invocations
+
+
+def _validate_tcb_pytest_isolation(
+    invocations: list[tuple[tuple[str, ...], tuple[str, ...]]],
+) -> list[str]:
+    """Valida que suítes verificadoras nunca compartilham processo `pytest` com produtoras."""
+    violations: list[str] = []
+    if not invocations:
+        return ["Nenhuma invocação `pytest` encontrada na receita do alvo `test:`."]
+
+    for idx, (prefix, targets) in enumerate(invocations, start=1):
+        if prefix != _EXPECTED_UV_PYTEST_PREFIX:
+            violations.append(
+                f"Invocação pytest #{idx} deve usar `uv run --frozen --no-sync pytest`, "
+                f"obtido: {' '.join(prefix)!r}"
+            )
+        target_set = set(targets)
+        verifiers = sorted(target_set & TCB_VERIFIER_PYTEST_SUITES)
+        producers = sorted(target_set & TCB_PRODUCER_PYTEST_SUITES)
+        if verifiers and producers:
+            violations.append(
+                f"[TCB_ISOLATION_VIOLATION] Invocação pytest #{idx} mistura suítes verificadoras "
+                f"{verifiers} com suítes produtoras {producers} no mesmo processo."
+            )
+        if verifiers and len(target_set) > 1:
+            violations.append(
+                f"[TCB_ISOLATION_VIOLATION] Suíte verificadora {verifiers} na invocação #{idx} "
+                f"deve executar em processo pytest isolado (alvos atuais: {list(targets)})."
+            )
+
+    observed_groups = tuple(targets for _, targets in invocations)
+    if observed_groups != TCB_ISOLATED_PYTEST_GROUPS:
+        violations.append(
+            "Grupos isolados de pytest no alvo `test:` divergem do contrato "
+            f"`TCB_ISOLATED_PYTEST_GROUPS`:\n"
+            f"  esperado: {TCB_ISOLATED_PYTEST_GROUPS}\n"
+            f"  obtido:   {observed_groups}"
+        )
+
+    return violations
+
+
+def test_makefile_test_target_isolates_tcb_pytest_processes() -> None:
+    """Alvo `test:` do Makefile deve isolar processos `pytest` por fronteira TCB em paridade com `ci-python.yml`."""
+    # 1. Teste negativo: comando único misturando verificador e produtor deve ser rejeitado fail-closed
+    mixed_recipe = (
+        "uv run --frozen --no-sync pytest "
+        "tools/agievm_verifier/tests/ tests/unit/test_copilot_unit.py -v"
+    )
+    mixed_violations = _validate_tcb_pytest_isolation(_extract_pytest_invocations(mixed_recipe))
+    assert any("TCB_ISOLATION_VIOLATION" in msg for msg in mixed_violations), (
+        "Validador TCB deve rejeitar invocação `pytest` misturando `agievm_verifier` e "
+        f"`test_copilot_unit.py`, obtido: {mixed_violations}"
+    )
+
+    # 2. Paridade contratual com `.github/workflows/ci-python.yml`
+    ci_python_path = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
+    assert ci_python_path.is_file(), ".github/workflows/ci-python.yml ausente no repositório"
+    ci_python_text = ci_python_path.read_text(encoding="utf-8")
+    matrix_tests = _parse_ci_python_matrix_tests(ci_python_text)
+    expected_ci_groups = {
+        tuple(matrix_tests["agievm-verifier"]),
+        tuple(matrix_tests["agievm-client"]),
+        ("tests/test_verify_receipt.py",),
+        tuple(matrix_tests["agi-core-copilot"]),
+        tuple(matrix_tests["agi-n1-stages"]),
+    }
+    assert "pytest tests/test_verify_receipt.py" in ci_python_text, (
+        ".github/workflows/ci-python.yml deve executar `tests/test_verify_receipt.py` em job isolado"
+    )
+    assert set(TCB_ISOLATED_PYTEST_GROUPS) == expected_ci_groups, (
+        "`TCB_ISOLATED_PYTEST_GROUPS` deve espelhar exatamente os grupos isolados de "
+        f"`.github/workflows/ci-python.yml`:\n"
+        f"  contrato: {set(TCB_ISOLATED_PYTEST_GROUPS)}\n"
+        f"  ci-python: {expected_ci_groups}"
+    )
+
+    # 3. Contrato real no alvo `test:` do Makefile
+    assert MAKEFILE_PATH.is_file(), "Makefile ausente na raiz do repositório"
+    _, targets = _parse_makefile(MAKEFILE_PATH.read_text(encoding="utf-8"))
+    assert "test" in targets, "Makefile deve definir o alvo `test:`"
+    _, test_recipe = targets["test"]
+    invocations = _extract_pytest_invocations(test_recipe)
+    violations = _validate_tcb_pytest_isolation(invocations)
+    assert not violations, "Violações de isolamento TCB no alvo `test:` do Makefile:\n- " + (
+        "\n- ".join(violations)
+    )
+
+    # 4. Dry-run via `make -n test` confirma as 5 invocações isoladas
+    make_bin = shutil.which("make")
+    if make_bin is not None:
+        dry_test = subprocess.run(
+            [make_bin, "-n", "-f", str(MAKEFILE_PATH), "test"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert dry_test.returncode == 0, f"`make -n test` falhou: {dry_test.stderr}"
+        dry_invocations = _extract_pytest_invocations(dry_test.stdout)
+        dry_violations = _validate_tcb_pytest_isolation(dry_invocations)
+        assert not dry_violations, (
+            "`make -n test` violou isolamento TCB entre processos `pytest`:\n- "
+            + "\n- ".join(dry_violations)
+        )
+
+
 class TestDevDoctor(unittest.TestCase):
     """Integração com `python3 -m unittest discover -s scripts/tests`."""
 
@@ -959,6 +1132,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_bootstrap_and_devcontainer_sync_all_workspace_packages_and_dev_tools(self) -> None:
         test_bootstrap_and_devcontainer_sync_all_workspace_packages_and_dev_tools()
+
+    def test_makefile_test_target_isolates_tcb_pytest_processes(self) -> None:
+        test_makefile_test_target_isolates_tcb_pytest_processes()
 
 
 EXPECTED_VERIFY_MATURITY_CMD = "python3 scripts/verify_maturity.py --workspace-dir ."
