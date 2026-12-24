@@ -13,6 +13,40 @@ DEFAULT_AXELAR_VALIDATOR_SET_SIZE = 50
 DEFAULT_TESTNET_CHAIN_ID = "uni-7"
 DEFAULT_MAINNET_CHAIN_ID = "juno-1"
 
+ALLOWED_ROOT_KEYS: frozenset[str] = frozenset(
+    {
+        "$schema",
+        "schema_version",
+        "contract",
+        "target_network",
+        "transport_mode",
+        "direct_relayer_trust_assumption",
+        "axelar_gmp_profile",
+        "reason_codes",
+    }
+)
+ALLOWED_GMP_PROFILE_KEYS: frozenset[str] = frozenset(
+    {
+        "status",
+        "validator_set_size",
+        "voting_mechanism",
+        "threshold",
+        "activation_procedure",
+    }
+)
+ALLOWED_THRESHOLD_KEYS: frozenset[str] = frozenset({"numerator", "denominator"})
+ALLOWED_TARGET_NETWORK_KEYS: frozenset[str] = frozenset(
+    {"testnet_chain_id", "mainnet_chain_id", "feepay_wallet_limit"}
+)
+ALLOWED_TRUST_STATUSES: frozenset[str] = frozenset(
+    {"inactive_until_governance_activation", "active"}
+)
+FORBIDDEN_PLACEHOLDER_MARKERS: tuple[str, ...] = (
+    "PLACEHOLDER_TODO",
+    "TODO",
+    "TBD",
+)
+
 
 @dataclass(frozen=True)
 class TrustDeclarationValidationResult:

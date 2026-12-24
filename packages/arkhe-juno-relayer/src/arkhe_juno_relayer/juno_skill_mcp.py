@@ -122,6 +122,16 @@ def normalize_bytes32(value: str | bytes) -> str:
     return "0x" + raw
 
 
+def canonical_jcs_bytes(payload: Any) -> bytes:
+    """Serializa `payload` em bytes UTF-8 canônicos RFC 8785 (JCS) com normalização NFC.
+
+    Contrato normativo AACA/F0.1:
+    UTF-8 -> normalização Unicode NFC -> detecção fail-closed de colisão de chaves NFC
+    -> ordenação de chaves por UTF-16-BE -> RFC 8785 JCS com `allow_nan=False`.
+    """
+    raise NotImplementedError("canonical_jcs_bytes será implementado no commit de implementação")
+
+
 def canonical_skill_payload_bytes(payload: bytes | str | Mapping[str, Any]) -> bytes:
     """Converte o conteúdo de um skill para bytes UTF-8 canônicos determinísticos."""
     if isinstance(payload, (bytes, bytearray)):

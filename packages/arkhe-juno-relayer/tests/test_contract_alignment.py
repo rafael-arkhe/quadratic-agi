@@ -645,3 +645,162 @@ def test_uni7_client_rejects_elevated_trust_without_anchored_evidence() -> None:
     )
     with pytest.raises(Uni7QueryError, match="evidence_digest"):
         adapter.encode_trust_attestation("0x" + ("11" * 32), unverified_record)
+
+
+def test_f01_nfc_jcs_closed_trust_schema_and_nan_rejection_fail_closed() -> None:
+    """Teste consumidor AACA/F0.1: paridade NFC/JCS, schema fechado de confiança e rejeição fail-closed de NaN/Inf."""
+    from arkhe_juno_relayer.cli import build_purge_ledger_receipt_payload
+    from arkhe_juno_relayer.juno_skill_mcp import (
+        canonical_jcs_bytes,
+        compute_skill_hash,
+        compute_skill_id,
+    )
+    from arkhe_juno_relayer.ledger import RelayerLedgerPurgeReceipt
+    from arkhe_juno_relayer.transport import JunoReceiptAnchorClient
+    from arkhe_juno_relayer.trust import (
+        ALLOWED_GMP_PROFILE_KEYS,
+        ALLOWED_ROOT_KEYS,
+        ALLOWED_TARGET_NETWORK_KEYS,
+        ALLOWED_THRESHOLD_KEYS,
+        ALLOWED_TRUST_STATUSES,
+        FORBIDDEN_PLACEHOLDER_MARKERS,
+    )
+
+    # (a) Paridade NFC vs NFD em compute_skill_id, compute_skill_hash e build_purge_ledger_receipt_payload,
+    #     ordenação UTF-16-BE em canonical_jcs_bytes e rejeição fail-closed de colisão de chaves NFC.
+    nfc = "caf\u00e9"
+    nfd = "cafe\u0301"
+    assert nfc != nfd
+
+    assert compute_skill_id(nfc) == compute_skill_id(nfd)
+    assert compute_skill_hash(nfc) == compute_skill_hash(nfd)
+    assert compute_skill_hash({"chave": nfc, nfc: 1}) == compute_skill_hash({"chave": nfd, nfd: 1})
+
+    # Ordenação UTF-16-BE (RFC 8785 §3.2.3): U+10000 (0xD800 0xDC00) precede U+E000 (0xE000).
+    utf16_bytes = canonical_jcs_bytes({"\ue000": 1, "\U00010000": 2})
+    assert utf16_bytes.index("\U00010000".encode()) < utf16_bytes.index("\ue000".encode())
+
+    # Colisão de chaves após normalização NFC deve falhar fechado.
+    with pytest.raises(ValueError, match="NFC"):
+        canonical_jcs_bytes({nfc: 1, nfd: 2})
+    with pytest.raises(ValueError, match="NFC"):
+        compute_skill_hash({nfc: 1, nfd: 2})
+
+    purge_receipt = RelayerLedgerPurgeReceipt(
+        purged_effects=3,
+        preserved_non_terminal=1,
+        cutoff_epoch=1_765_000_000.0,
+        executed_at_epoch=1_765_003_600.0,
+        max_age_seconds=3600.0,
+    )
+    purge_nfc = build_purge_ledger_receipt_payload(
+        ledger_path=f"/tmp/{nfc}.db",
+        receipt=purge_receipt,
+    )
+    purge_nfd = build_purge_ledger_receipt_payload(
+        ledger_path=f"/tmp/{nfd}.db",
+        receipt=purge_receipt,
+    )
+    assert purge_nfc["receipt_digest"] == purge_nfd["receipt_digest"]
+
+    # (b) Validação fail-closed do schema fechado em validate_trust_declaration.
+    schema_path = _resolve_arkhe_chain_receipt_anchor_dir() / "axelar-trust-declaration.schema.json"
+    trust_schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    assert ALLOWED_ROOT_KEYS == frozenset(trust_schema["properties"].keys())
+    assert ALLOWED_GMP_PROFILE_KEYS == frozenset(
+        trust_schema["properties"]["axelar_gmp_profile"]["properties"].keys()
+    )
+    assert ALLOWED_THRESHOLD_KEYS == frozenset(
+        trust_schema["properties"]["axelar_gmp_profile"]["properties"]["threshold"][
+            "properties"
+        ].keys()
+    )
+    assert ALLOWED_TARGET_NETWORK_KEYS == frozenset(
+        trust_schema["properties"]["target_network"]["properties"].keys()
+    )
+    assert ALLOWED_TRUST_STATUSES == frozenset(
+        trust_schema["properties"]["axelar_gmp_profile"]["properties"]["status"]["enum"]
+    )
+    assert set(FORBIDDEN_PLACEHOLDER_MARKERS) >= {"PLACEHOLDER_TODO", "TODO", "TBD"}
+
+    base_manifest = _load_canonical_axelar_manifest()
+
+    # Chaves desconhecidas em raiz / axelar_gmp_profile / threshold / target_network.
+    for mutator in (
+        lambda m: m.__setitem__("unexpected_root_key", "x"),
+        lambda m: m["axelar_gmp_profile"].__setitem__("unexpected_profile_key", "x"),
+        lambda m: m["axelar_gmp_profile"]["threshold"].__setitem__("unexpected_threshold_key", 1),
+        lambda m: m["target_network"].__setitem__("unexpected_target_key", "x"),
+        # Ausência de testnet_chain_id e mainnet_chain_id.
+        lambda m: m["target_network"].pop("testnet_chain_id"),
+        lambda m: m["target_network"].pop("mainnet_chain_id"),
+        # status fora de {"inactive_until_governance_activation", "active"}.
+        lambda m: m["axelar_gmp_profile"].__setitem__("status", "pending_review"),
+        lambda m: m["axelar_gmp_profile"].__setitem__("status", ""),
+        lambda m: m["axelar_gmp_profile"].__setitem__("status", None),
+        # Placeholders proibidos (PLACEHOLDER_TODO, TODO, TBD).
+        lambda m: m.__setitem__(
+            "direct_relayer_trust_assumption",
+            "Assunção temporária PLACEHOLDER_TODO aguardando auditoria.",
+        ),
+        lambda m: m.__setitem__(
+            "direct_relayer_trust_assumption",
+            "Assunção temporária TODO aguardando auditoria final.",
+        ),
+        lambda m: m["axelar_gmp_profile"]["activation_procedure"].__setitem__(
+            0, "TBD: definir endereço do contrato receptor Axelar GMP"
+        ),
+    ):
+        mutated = copy.deepcopy(base_manifest)
+        mutator(mutated)
+        res = validate_trust_declaration(mutated)
+        assert res.valid is False
+        assert res.reason_code == REJECTED_INVALID_TRUST_DECLARATION
+
+    # (c) Rejeição fail-closed (ValueError) para NaN e Inf nas fronteiras de serialização JSON.
+    cfg = JunoRelayerConfig(contract_address="juno1contract", from_key="arkhe-relayer")
+    client = JunoReceiptAnchorClient(
+        lcd_url="https://lcd.uni.junonetwork.io",
+        rpc_url="https://rpc.uni.junonetwork.io",
+        contract_address="juno1contract",
+        runner=MagicMock(),
+        http_get=MagicMock(),
+    )
+    sig_bytes = b"\x22" * 64
+
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            canonical_jcs_bytes({"metric": non_finite})
+
+        with pytest.raises(ValueError):
+            build_axelar_gmp_execute_msg(
+                source_chain="arbitrum",
+                source_address="0x1234567890abcdef1234567890abcdef12345678",
+                receipt_hash="0x" + ("11" * 32),
+                timestamp=1_765_000_000,
+                emitter_address="02" + ("aa" * 32),
+                signature=sig_bytes,
+                model_id=non_finite,  # type: ignore[arg-type]
+            )
+
+        with pytest.raises(ValueError):
+            build_junod_execute_cmd(cfg, {"anchor_receipt": {"score": non_finite}})
+
+        with pytest.raises(ValueError):
+            build_purge_ledger_receipt_payload(
+                ledger_path="/tmp/relayer.db",
+                receipt=RelayerLedgerPurgeReceipt(
+                    purged_effects=1,
+                    preserved_non_terminal=0,
+                    cutoff_epoch=non_finite,
+                    executed_at_epoch=1_765_003_600.0,
+                    max_age_seconds=3600.0,
+                ),
+            )
+
+        with pytest.raises(ValueError):
+            client._submit_via_junod({"anchor_receipt": {"score": non_finite}})
+
+        with pytest.raises(ValueError):
+            client.smart_query({"get_receipt": {"score": non_finite}})
+
