@@ -1,5 +1,5 @@
 use crate::journal_actor::AsyncSqliteJournal;
-use crate::l10_quarantine::L10QuarantineGuard;
+use crate::l10_quarantine::{L10BlockError, L10QuarantineGuard};
 pub use crate::ood_policy::{
     OodContainmentAction, OodContainmentVerdict, OodExecutionStage, OodFaultClass,
     OodFaultContainmentPolicy,
@@ -677,6 +677,7 @@ impl DaemonService {
             operational_envelope: operational_envelope.clone(),
             heartbeat: Arc::clone(&heartbeat),
             prereg_lock: None,
+            l10_quarantine: None,
         };
         let daemon_instance_id = format!("daemon-{}", LeaseToken::generate().as_str());
         let reconcile_actor = ReconcileActor::spawn(
@@ -856,6 +857,7 @@ impl DaemonService {
             operational_envelope: self.operational_envelope.clone(),
             heartbeat: Arc::clone(&self.heartbeat),
             prereg_lock: self.prereg_lock.clone(),
+            l10_quarantine: self.l10_quarantine.clone(),
         }
     }
 
@@ -938,6 +940,7 @@ impl DaemonService {
     /// Conecta a guarda L10 de quarentena em rede e trilha de auditoria correlacionada.
     pub fn with_l10_quarantine(mut self, guard: Arc<L10QuarantineGuard>) -> Self {
         self.l10_quarantine = Some(guard);
+        self.sync_actor_config();
         self
     }
 
@@ -2426,6 +2429,22 @@ impl DaemonService {
                 .await;
         }
 
+        if let Some(q) = &self.l10_quarantine {
+            let op_hex = op_id.to_hex();
+            if let Err(err) = q
+                .check_dispatch_allowed_async("finalize", &op_hex, op_id.as_bytes())
+                .await
+            {
+                self.metrics.record_l10_quarantine_block();
+                let code = l10_block_error_code(&err);
+                let msg = err.to_string();
+                let verdict = OodFaultContainmentPolicy::classify_post_execution_fault(&msg, false);
+                return self
+                    .enforce_in_flight_verdict(op_id, permit, verdict, Some(code))
+                    .await;
+            }
+        }
+
         let journal_res = match review_decision {
             ReviewDecision::ReviewRequired => {
                 self.journal
@@ -2481,6 +2500,23 @@ impl DaemonService {
             };
         }
 
+        if let Some(q) = &self.l10_quarantine {
+            if let Err(err) = q
+                .check_dispatch_allowed_async(
+                    "reconcile",
+                    "reconcile_batch",
+                    self.policy_digest.as_bytes(),
+                )
+                .await
+            {
+                self.metrics.record_l10_quarantine_block();
+                return DaemonResponse::Error {
+                    code: l10_block_error_code(&err).into(),
+                    message: err.to_string(),
+                };
+            }
+        }
+
         let (respond_to, response_rx) = oneshot::channel();
         match self
             .reconcile_actor
@@ -2503,7 +2539,14 @@ impl DaemonService {
         }
 
         match response_rx.await {
-            Ok(resp) => resp,
+            Ok(resp) => {
+                if let DaemonResponse::Error { ref code, .. } = resp {
+                    if code == "network_quarantined" || code == "audit_sink_failed" {
+                        self.metrics.record_l10_quarantine_block();
+                    }
+                }
+                resp
+            }
             Err(_) => DaemonResponse::Error {
                 code: "shutting_down".into(),
                 message: "reconciliation actor stopped before responding".into(),
@@ -2553,8 +2596,9 @@ impl DaemonService {
                 .check_dispatch_allowed_async("promote", req.operation_id.trim(), &op_bytes)
                 .await
             {
+                self.metrics.record_l10_quarantine_block();
                 return DaemonResponse::Error {
-                    code: "network_quarantined".into(),
+                    code: l10_block_error_code(&err).into(),
                     message: err.to_string(),
                 };
             }
@@ -2943,6 +2987,13 @@ impl DaemonService {
     }
 }
 
+fn l10_block_error_code(err: &L10BlockError) -> &'static str {
+    match err {
+        L10BlockError::NetworkQuarantined { .. } => "network_quarantined",
+        L10BlockError::AuditSinkFailed(_) => "audit_sink_failed",
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ReconcileRowContext {
     pub(crate) policy_digest: ContentHash,
@@ -2962,6 +3013,7 @@ pub(crate) struct ReconcileRowContext {
     pub(crate) reconcile_sweep_interval: Duration,
     pub(crate) operational_envelope: ContainmentOperationalEnvelope,
     pub(crate) prereg_lock: Option<PreregContainmentLock>,
+    pub(crate) l10_quarantine: Option<Arc<L10QuarantineGuard>>,
 }
 
 impl ReconcileRowContext {
@@ -3129,6 +3181,18 @@ impl ReconcileRowContext {
                 operation_id: op_hex,
                 reason: err.to_string(),
             };
+        }
+
+        if let Some(q) = &self.l10_quarantine {
+            if let Err(err) = q
+                .check_dispatch_allowed_async("reconcile_row", &op_hex, op_id.as_bytes())
+                .await
+            {
+                return ReconcileOutcome::RequiresOperatorResolution {
+                    operation_id: op_hex,
+                    reason: err.to_string(),
+                };
+            }
         }
 
         let owner_id = format!(
@@ -3505,6 +3569,26 @@ impl ReconcileRowContext {
                         operation_id: op_hex,
                         reason,
                     };
+                }
+                if let Some(q) = &self.l10_quarantine {
+                    if let Err(err) = q
+                        .check_dispatch_allowed_async("reconcile_row", &op_hex, op_id.as_bytes())
+                        .await
+                    {
+                        let reason = err.to_string();
+                        self.quarantine_resumed_row(
+                            op_id,
+                            &op_hex,
+                            &permit,
+                            &mut owner_guard,
+                            &reason,
+                        )
+                        .await;
+                        return ReconcileOutcome::RequiresOperatorResolution {
+                            operation_id: op_hex,
+                            reason,
+                        };
+                    }
                 }
                 match self
                     .finalize_reconciled_completed(

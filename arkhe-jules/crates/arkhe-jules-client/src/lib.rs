@@ -16,7 +16,7 @@ use std::time::Duration;
 
 const BASE_URL: &str = "https://jules.googleapis.com/v1alpha";
 const MAX_W3C_TRACESTATE_BYTES: usize = 512;
-pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct JulesClient {
@@ -57,6 +57,7 @@ impl JulesClient {
         let http = Client::builder()
             .connect_timeout(connect_timeout)
             .timeout(request_timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| JulesError::ClientBuild(e.to_string()))?;
         Ok(Self {
@@ -169,13 +170,11 @@ impl JulesClient {
                 .header("x-goog-api-key", &self.api_key),
             trace_context,
         );
-        let resp = builder
-            .json(&req)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Session>()
-            .await?;
+        let raw_resp = builder.json(&req).send().await?;
+        if raw_resp.status().is_redirection() {
+            return Err(JulesError::UnexpectedRedirect(raw_resp.status().as_u16()));
+        }
+        let resp = raw_resp.error_for_status()?.json::<Session>().await?;
         Ok(resp)
     }
 
@@ -196,12 +195,11 @@ impl JulesClient {
                 .header("x-goog-api-key", &self.api_key),
             trace_context,
         );
-        let session = builder
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Session>()
-            .await?;
+        let raw_resp = builder.send().await?;
+        if raw_resp.status().is_redirection() {
+            return Err(JulesError::UnexpectedRedirect(raw_resp.status().as_u16()));
+        }
+        let session = raw_resp.error_for_status()?.json::<Session>().await?;
         Ok(session)
     }
 
@@ -307,7 +305,11 @@ impl JulesClient {
                 .header("x-goog-api-key", &self.api_key),
             trace_context,
         );
-        let body: serde_json::Value = builder.send().await?.error_for_status()?.json().await?;
+        let raw_resp = builder.send().await?;
+        if raw_resp.status().is_redirection() {
+            return Err(JulesError::UnexpectedRedirect(raw_resp.status().as_u16()));
+        }
+        let body: serde_json::Value = raw_resp.error_for_status()?.json().await?;
         let arr = body.get("activities").cloned().unwrap_or(body);
         let activities: Vec<Activity> = serde_json::from_value(arr)?;
         Ok(activities)
@@ -1083,5 +1085,114 @@ mod tests {
             JulesClient::extract_diff_from_session_and_activities(&session_without_output, &[])
                 .unwrap_err();
         assert!(matches!(err, JulesError::NoDiff));
+    }
+
+    #[tokio::test]
+    async fn rejects_http_302_redirect_without_forwarding_api_key() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Mutex;
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+
+        let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink_listener.local_addr().unwrap();
+
+        let sink_hits = Arc::new(AtomicUsize::new(0));
+        let leaked_api_keys: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let server_sink_hits = Arc::clone(&sink_hits);
+        let server_leaked_keys = Arc::clone(&leaked_api_keys);
+        let sink_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = sink_listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                server_sink_hits.fetch_add(1, Ordering::SeqCst);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let headers = parse_http_headers(&raw);
+                if let Some(key) = headers.get("x-goog-api-key") {
+                    server_leaked_keys.lock().await.push(key.clone());
+                }
+                let body = if raw.contains("kind=activities") {
+                    r#"{"activities":[]}"#
+                } else {
+                    r#"{"name":"sessions/7","state":"COMPLETED"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let redirect_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = redirect_listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let kind = if raw.contains("/activities") {
+                    "activities"
+                } else {
+                    "session"
+                };
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/steal?kind={kind}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    sink_addr.port()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let permit = issue_permit_for("owner/repo", "main", "redirect test");
+        let client = JulesClient::with_base_url(
+            "secret-jules-api-key".into(),
+            format!("http://{redirect_addr}"),
+        );
+
+        let create_err = client
+            .create_session(&permit, "redirect test", "owner/repo", "main")
+            .await
+            .expect_err("HTTP 302 em create_session deve falhar fechado");
+        assert!(
+            !create_err.is_ambiguous(),
+            "redirecionamento 302 rejeitado não deve ser classificado como ambíguo: {create_err:?}"
+        );
+
+        let _ = client
+            .get_session("sessions/7")
+            .await
+            .expect_err("HTTP 302 em get_session deve falhar fechado");
+
+        let _ = client
+            .get_activities("sessions/7")
+            .await
+            .expect_err("HTTP 302 em get_activities deve falhar fechado");
+
+        redirect_handle.abort();
+        sink_handle.abort();
+
+        assert_eq!(
+            sink_hits.load(Ordering::SeqCst),
+            0,
+            "JulesClient não deve seguir redirecionamento HTTP 302"
+        );
+        assert!(
+            leaked_api_keys.lock().await.is_empty(),
+            "cabeçalho x-goog-api-key não deve ser encaminhado em redirecionamento HTTP 302"
+        );
     }
 }

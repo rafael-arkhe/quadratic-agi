@@ -1,0 +1,392 @@
+"""Testes negativos consumidores e de integração da guarda fail-closed anti-pickle e formatos portáteis.
+
+Valida:
+- Contrato `ArtifactGuardPort` e rejeição determinística de `.pkl`/`.pickle` (extensão,
+  magic bytes de protocolos 0–5 e ZIP com pickle embutido, inclusive disfarçados com outra extensão).
+- Integração fail-closed nos carregadores reais de `quadratic-agi` (`JsonlWalCheckpointStore`,
+  `load_action_gate_abi`, `AiArtifactPin`, `AgiN1ABIRegistry`, `juno_skill_mcp` e
+  `verify_formal_bundle`).
+- Validação de formatos portáteis (`.jinja`/`.j2` anti-SSTI, `.prompt`/`.mdc`,
+  `.mtok`/`merges.txt`/`vocab.json`, `.tflite`/`.keras`/`.mlmodel`, `.safetensors`, `.gguf`).
+- Manifesto local de release com verificação SHA-256 e smoke tests de SDKs/CLI/MCP.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import io
+import json
+import pickle
+import struct
+import sys
+import tarfile
+import types
+import zipfile
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+for _src in (
+    REPO_ROOT / "packages" / "agi-core" / "src",
+    REPO_ROOT / "packages" / "agi-n1-stages" / "src",
+    REPO_ROOT / "packages" / "arkhe-juno-relayer" / "src",
+    REPO_ROOT / "tools" / "agievm_verifier" / "src",
+    REPO_ROOT / "scripts",
+):
+    if _src.is_dir() and str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+
+import verify_formal_bundle  # noqa: E402
+from agi_core.artifact_guard import (  # noqa: E402
+    ArtifactFormat,
+    ArtifactGuardError,
+    ArtifactGuardPort,
+    ArtifactRejectionCode,
+    FailClosedArtifactGuard,
+    assert_not_pickle,
+    build_local_release_manifest,
+    validate_artifact_bytes,
+    validate_artifact_file,
+    validate_jinja_template,
+    verify_local_release_manifest,
+)
+from agi_core.copilot.propose import load_action_gate_abi  # noqa: E402
+from agi_core.stateful_graph import JsonlWalCheckpointStore  # noqa: E402
+from agi_n1_stages.abi_client import AgiN1ABIRegistry  # noqa: E402
+from agi_n1_stages.model_registry import AiArtifactPin, AibomVerificationError  # noqa: E402
+
+
+def _load_juno_skill_mcp_module() -> types.ModuleType:
+    """Carrega `arkhe_juno_relayer.juno_skill_mcp` mesmo em ambiente pytest sem `httpx`/`cryptography`."""
+    if (
+        importlib.util.find_spec("httpx") is not None
+        and importlib.util.find_spec("cryptography") is not None
+    ):
+        import arkhe_juno_relayer.juno_skill_mcp as mod
+
+        return mod
+
+    if "httpx" not in sys.modules:
+        sys.modules["httpx"] = types.ModuleType("httpx")
+    if "arkhe_juno_relayer" not in sys.modules:
+        pkg = types.ModuleType("arkhe_juno_relayer")
+        pkg.__path__ = [
+            str(REPO_ROOT / "packages" / "arkhe-juno-relayer" / "src" / "arkhe_juno_relayer")
+        ]
+        sys.modules["arkhe_juno_relayer"] = pkg
+    if "arkhe_juno_relayer.crypto" not in sys.modules:
+        crypto_stub = types.ModuleType("arkhe_juno_relayer.crypto")
+        from agi_core.receipt_kernel import keccak256, keccak256_hex
+
+        crypto_stub.keccak256 = keccak256  # type: ignore[attr-defined]
+        crypto_stub.keccak256_hex = keccak256_hex  # type: ignore[attr-defined]
+        sys.modules["arkhe_juno_relayer.crypto"] = crypto_stub
+    import arkhe_juno_relayer.juno_skill_mcp as mod
+
+    return mod
+
+
+def _make_zip_bytes(members: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in members.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def _make_safetensors_bytes(header: dict[str, object], body: bytes = b"\x00\x01\x02\x03") -> bytes:
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    return struct.pack("<Q", len(header_bytes)) + header_bytes + body
+
+
+def test_fail_closed_guard_implements_artifact_guard_port() -> None:
+    guard = FailClosedArtifactGuard()
+    assert isinstance(guard, ArtifactGuardPort)
+
+
+@pytest.mark.parametrize("protocol", [0, 1, 2, 3, 4, 5])
+@pytest.mark.parametrize(
+    "disguised_name",
+    [
+        "checkpoint.jsonl",
+        "model.safetensors",
+        "vocab.json",
+        "merges.txt",
+        "tokenizer.mtok",
+        "system.prompt",
+        "template.jinja",
+        "model.tflite",
+        "model.mlmodel",
+    ],
+)
+def test_disguised_pickle_protocols_0_to_5_rejected_fail_closed(
+    protocol: int,
+    disguised_name: str,
+) -> None:
+    """Payloads pickle (protocolos 0–5) disfarçados com outra extensão devem ser rejeitados."""
+    payload = pickle.dumps({"weights": [1, 2, 3], "proto": protocol}, protocol=protocol)
+    with pytest.raises(ArtifactGuardError) as exc_info:
+        validate_artifact_bytes(payload, source_name=disguised_name)
+    assert exc_info.value.code == ArtifactRejectionCode.PICKLE_MAGIC_BYTES_DETECTED
+
+
+def test_pickle_protocol_0_global_rce_payload_rejected_even_without_stop() -> None:
+    rce_payload = b"cos\nsystem\n(S'id'\ntR."
+    with pytest.raises(ArtifactGuardError) as exc_info:
+        assert_not_pickle(rce_payload, source_name="weights.json")
+    assert exc_info.value.code == ArtifactRejectionCode.PICKLE_MAGIC_BYTES_DETECTED
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "model.pkl",
+        "weights.pickle",
+        "archive.pkl.gz",
+        "legacy.dill",
+        "estimator.joblib",
+        "https://huggingface.co/org/repo/resolve/deadbeef/model.pkl?download=1",
+    ],
+)
+def test_forbidden_pickle_extensions_rejected_fail_closed(bad_name: str) -> None:
+    with pytest.raises(ArtifactGuardError) as exc_info:
+        assert_not_pickle(b'{"innocent": true}', source_name=bad_name)
+    assert exc_info.value.code == ArtifactRejectionCode.PICKLE_EXTENSION_FORBIDDEN
+
+
+def test_zip_wrapped_pytorch_or_keras_pickle_rejected_fail_closed() -> None:
+    """Arquivo ZIP contendo `data.pkl` ou membro com magic bytes pickle é rejeitado fail-closed."""
+    pytorch_zip = _make_zip_bytes(
+        {
+            "archive/data.pkl": pickle.dumps({"layer": 1}, protocol=4),
+            "archive/version": b"3\n",
+        }
+    )
+    with pytest.raises(ArtifactGuardError) as exc_info:
+        validate_artifact_bytes(pytorch_zip, source_name="weights.safetensors")
+    assert exc_info.value.code == ArtifactRejectionCode.PICKLE_EMBEDDED_IN_ARCHIVE
+
+    disguised_keras = _make_zip_bytes(
+        {
+            "config.json": b'{"class_name": "Sequential"}',
+            "metadata.bin": pickle.dumps({"evil": True}, protocol=5),
+        }
+    )
+    with pytest.raises(ArtifactGuardError) as exc_info_keras:
+        validate_artifact_bytes(disguised_keras, source_name="model.keras")
+    assert exc_info_keras.value.code == ArtifactRejectionCode.PICKLE_EMBEDDED_IN_ARCHIVE
+
+
+def test_consumer_loaders_reject_pickle_and_disguised_payloads_fail_closed(tmp_path: Path) -> None:
+    """Teste negativo consumidor: TODOS os loaders de `quadratic-agi` rejeitam `.pkl`/`.pickle` (direto e disfarçado)."""
+    pickle_proto4 = pickle.dumps({"evil": "payload"}, protocol=4)
+    pickle_proto0 = b"cos\nsystem\n(S'echo pwned'\ntR."
+
+    # 1. JsonlWalCheckpointStore (agi-core): rejeita extensão .pkl e payload pickle disfarçado de .jsonl
+    with pytest.raises(ArtifactGuardError) as wal_ext_exc:
+        JsonlWalCheckpointStore(wal_path=tmp_path / "checkpoint.pkl")
+    assert wal_ext_exc.value.code == ArtifactRejectionCode.PICKLE_EXTENSION_FORBIDDEN
+
+    disguised_wal = tmp_path / "checkpoint.jsonl"
+    disguised_wal.write_bytes(pickle_proto4)
+    with pytest.raises(ArtifactGuardError) as wal_magic_exc:
+        JsonlWalCheckpointStore(wal_path=disguised_wal)
+    assert wal_magic_exc.value.code == ArtifactRejectionCode.PICKLE_MAGIC_BYTES_DETECTED
+
+    # 2. load_action_gate_abi (agi-core copilot): rejeita ABI com payload pickle disfarçado de .json
+    abi_dir = tmp_path / "copilot_abi"
+    abi_dir.mkdir()
+    fake_abi = abi_dir / "AgiN1GateFacade.json"
+    fake_manifest = abi_dir / "manifest.json"
+    fake_abi.write_bytes(pickle_proto4)
+    fake_manifest.write_text("{}", encoding="utf-8")
+    with pytest.raises(ArtifactGuardError) as abi_exc:
+        load_action_gate_abi(abi_path=fake_abi, manifest_path=fake_manifest)
+    assert abi_exc.value.code == ArtifactRejectionCode.PICKLE_MAGIC_BYTES_DETECTED
+
+    # 3. AiArtifactPin (agi-n1-stages model_registry): rejeita artifact_uri apontando para .pkl/.pickle
+    pin = AiArtifactPin(
+        model_id="arkhe-model-v1",
+        hf_commit_sha="a" * 40,
+        weights_sha256="b" * 64,
+        policy_epoch=1,
+        safety_plane_epoch=1,
+        signature_ref="sigstore://bundle/1",
+        artifact_kind="model",
+        artifact_uri=f"https://huggingface.co/arkhe/m/resolve/{'a' * 40}/weights.pkl",
+    )
+    with pytest.raises(AibomVerificationError) as pin_exc:
+        pin.to_canonical_dict()
+    assert pin_exc.value.reason == "pickle_artifact_forbidden"
+
+    # 4. AgiN1ABIRegistry (agi-n1-stages abi_client): rejeita manifest.json com payload pickle disfarçado
+    stages_abi_dir = tmp_path / "stages_abi"
+    stages_abi_dir.mkdir()
+    (stages_abi_dir / "manifest.json").write_bytes(pickle_proto4)
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        AgiN1ABIRegistry(abi_dir=stages_abi_dir)
+
+    # 5. juno_skill_mcp (arkhe-juno-relayer): rejeita skill payload pickle (proto 4 e proto 0) e ABI .pkl
+    juno_mcp = _load_juno_skill_mcp_module()
+    with pytest.raises(juno_mcp.JunoSkillMcpError, match="FAIL_CLOSED"):
+        juno_mcp.compute_skill_hash(pickle_proto4)
+    with pytest.raises(juno_mcp.JunoSkillMcpError, match="FAIL_CLOSED"):
+        juno_mcp.compute_skill_hash(pickle_proto0.decode("ascii"))
+    pkl_abi = tmp_path / "AegisPolicyRegistry.pkl"
+    pkl_abi.write_text("{}", encoding="utf-8")
+    with pytest.raises(juno_mcp.AbiLoadError, match="FAIL_CLOSED"):
+        juno_mcp.load_pinned_skill_registry_abi(pkl_abi)
+
+    # 6. verify_formal_bundle (scripts): rejeita tarball formal contendo membro .pkl ou magic bytes pickle
+    fake_repo = tmp_path / "formal_repo"
+    (fake_repo / "formal" / "vendor").mkdir(parents=True)
+    tar_path = fake_repo / "formal" / "vendor" / "bundle.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        info = tarfile.TarInfo(name="disguised.json")
+        info.size = len(pickle_proto4)
+        tf.addfile(info, io.BytesIO(pickle_proto4))
+    tar_sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+    lock_path = fake_repo / "formal" / "bundle.lock.json"
+    lock_path.write_text(
+        json.dumps(
+            {
+                "schema_version": verify_formal_bundle.LOCKFILE_SCHEMA_VERSION,
+                "bundle_sha256": tar_sha,
+                "cache_path": "formal/vendor/bundle.tar.gz",
+                "files": {"disguised.json": {"sha256": hashlib.sha256(pickle_proto4).hexdigest()}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        verify_formal_bundle.load_and_verify_bundle(lock_path)
+
+
+@pytest.mark.parametrize(
+    "ssti_payload",
+    [
+        "{{ ''.__class__.__mro__[1].__subclasses__() }}",
+        "{{ cycler.__init__.__globals__.os.popen('id').read() }}",
+        "{% import os %}{{ os.system('id') }}",
+        "{{ request.application.__globals__.__builtins__.__import__('os') }}",
+        "{{ ()|attr('__class__') }}",
+        "{{ lipsum.__globals__['os'].popen('whoami').read() }}",
+    ],
+)
+def test_jinja_templates_reject_ssti_fail_closed(ssti_payload: str) -> None:
+    with pytest.raises(ArtifactGuardError) as exc_info:
+        validate_jinja_template(ssti_payload, source_name="chat.jinja")
+    assert exc_info.value.code == ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED
+
+
+def test_portable_formats_valid_and_invalid_cases(tmp_path: Path) -> None:
+    # .jinja / .j2 válido
+    res_j2 = validate_artifact_bytes(
+        b"Sistema: {{ system_role }}\nUsuario: {{ user_input }}\n",
+        source_name="assistant.j2",
+    )
+    assert res_j2.detected_format == ArtifactFormat.JINJA
+    assert res_j2.safe is True
+
+    # .prompt e .mdc válidos
+    res_mdc = validate_artifact_bytes(
+        b"---\ndescription: Regra de seguranca\nalwaysApply: true\n---\nSempre validar hashes.\n",
+        source_name="security.mdc",
+    )
+    assert res_mdc.detected_format == ArtifactFormat.PROMPT
+
+    with pytest.raises(ArtifactGuardError) as unclosed_fm:
+        validate_artifact_bytes(b"---\ndescription: Sem fechamento\n", source_name="broken.prompt")
+    assert unclosed_fm.value.code == ArtifactRejectionCode.INVALID_PROMPT_ARTIFACT
+
+    # vocab.json, merges.txt, .mtok válidos e inválidos
+    res_vocab = validate_artifact_bytes(
+        b'{"<pad>": 0, "<bos>": 1, "arkhe": 2}',
+        source_name="vocab.json",
+    )
+    assert res_vocab.detected_format == ArtifactFormat.TOKENIZER_VOCAB
+
+    with pytest.raises(ArtifactGuardError) as bad_vocab:
+        validate_artifact_bytes(b'{"tok": true}', source_name="vocab.json")
+    assert bad_vocab.value.code == ArtifactRejectionCode.INVALID_TOKENIZER_ARTIFACT
+
+    res_merges = validate_artifact_bytes(
+        b"#version: 0.2\na r\nk h\n",
+        source_name="merges.txt",
+    )
+    assert res_merges.detected_format == ArtifactFormat.TOKENIZER_MERGES
+
+    res_mtok = validate_artifact_bytes(b"MTOK\x00\x01\x02\x03", source_name="model.mtok")
+    assert res_mtok.detected_format == ArtifactFormat.TOKENIZER_MTOK
+
+    with pytest.raises(ArtifactGuardError) as bad_mtok:
+        validate_artifact_bytes(b"\x00\x00\x00\x00", source_name="zero.mtok")
+    assert bad_mtok.value.code == ArtifactRejectionCode.INVALID_TOKENIZER_ARTIFACT
+
+    # .tflite (FlatBuffer magic TFL3), .keras (ZIP com config.json), .mlmodel (Protobuf), .safetensors, .gguf
+    tflite_bytes = b"\x1c\x00\x00\x00TFL3\x00\x00\x00\x00"
+    res_tflite = validate_artifact_bytes(tflite_bytes, source_name="edge.tflite")
+    assert res_tflite.detected_format == ArtifactFormat.TFLITE
+
+    with pytest.raises(ArtifactGuardError) as bad_tflite:
+        validate_artifact_bytes(b"\x00\x00\x00\x00NOPE\x00\x00", source_name="edge.tflite")
+    assert bad_tflite.value.code == ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT
+
+    keras_bytes = _make_zip_bytes(
+        {
+            "config.json": b'{"class_name": "Functional", "config": {}}',
+            "metadata.json": b'{"keras_version": "3.0.0"}',
+        }
+    )
+    res_keras = validate_artifact_bytes(keras_bytes, source_name="classifier.keras")
+    assert res_keras.detected_format == ArtifactFormat.KERAS
+
+    keras_no_cfg = _make_zip_bytes({"metadata.json": b"{}"})
+    with pytest.raises(ArtifactGuardError) as bad_keras:
+        validate_artifact_bytes(keras_no_cfg, source_name="broken.keras")
+    assert bad_keras.value.code == ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT
+
+    # CoreML .mlmodel (tag 0x08 = field 1 specificationVersion, varint 8)
+    mlmodel_bytes = b"\x08\x08\x12\x04test"
+    res_mlmodel = validate_artifact_bytes(mlmodel_bytes, source_name="vision.mlmodel")
+    assert res_mlmodel.detected_format == ArtifactFormat.MLMODEL
+
+    st_file = tmp_path / "weights.safetensors"
+    st_bytes = _make_safetensors_bytes(
+        {"w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}
+    )
+    st_file.write_bytes(st_bytes)
+    res_st = validate_artifact_file(st_file, expected_sha256=hashlib.sha256(st_bytes).hexdigest())
+    assert res_st.detected_format == ArtifactFormat.SAFETENSORS
+
+    res_gguf = validate_artifact_bytes(b"GGUF\x03\x00\x00\x00", source_name="local.gguf")
+    assert res_gguf.detected_format == ArtifactFormat.GGUF
+
+
+def test_local_release_manifest_sha256_and_sdk_cli_mcp_smoke_checks(tmp_path: Path) -> None:
+    """Manifesto local de release valida SHA-256, smoke tests SDK/CLI/MCP e detecta adulteração."""
+    manifest = build_local_release_manifest(REPO_ROOT, run_smoke_tests=True)
+    assert len(manifest.entries) >= 10
+    surfaces = {c.surface for c in manifest.smoke_checks}
+    assert surfaces == {"sdk", "cli", "mcp"}
+    assert all(c.passed for c in manifest.smoke_checks)
+
+    manifest_file = tmp_path / "release-manifest.json"
+    manifest_file.write_text(
+        json.dumps(manifest.to_dict(), indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    verified = verify_local_release_manifest(manifest_file, repo_root=REPO_ROOT)
+    assert verified.manifest_sha256 == manifest.manifest_sha256
+
+    # Adulteração de SHA-256 deve falhar fechado (CHECKSUM_MISMATCH)
+    tampered = manifest.to_dict()
+    tampered["entries"][0]["sha256"] = "0" * 64
+    tampered_file = tmp_path / "tampered-manifest.json"
+    tampered_file.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(ArtifactGuardError) as exc_info:
+        verify_local_release_manifest(tampered_file, repo_root=REPO_ROOT)
+    assert exc_info.value.code == ArtifactRejectionCode.CHECKSUM_MISMATCH
