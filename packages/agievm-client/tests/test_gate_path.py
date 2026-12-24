@@ -243,8 +243,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "967eb134f3c4aa1bbcc5eb39dabeb579fbc2bc15ae03cd4271044f3c984dea51",
         ),
         "ModelRegistry": (
-            "83277a6ac73600ccde66087c5ebf029cd8efc3b297b45b0f54418a34d0c0b78c",
-            "323d9bce654d1f36bd3117979e1c59af6421e0ccf629d12f0d054de4d993ccd7",
+            "284960b192931793232132699b673b9bfe04953fc412302085fe71a1d1a93be4",
+            "d3a465d91b879ad24594929f7986212262500f892b80f247fb830fe591b20594",
         ),
         "PqStarkVerifierAdapter": (
             "1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7",
