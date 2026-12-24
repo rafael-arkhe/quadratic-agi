@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -46,6 +47,47 @@ FORBIDDEN_PLACEHOLDER_MARKERS: tuple[str, ...] = (
     "TODO",
     "TBD",
 )
+_REQUIRED_REASON_CODES: frozenset[str] = frozenset(
+    {
+        "REJECTED_HIGH_S_SIGNATURE",
+        "REJECTED_RATE_LIMIT_EXCEEDED",
+        "REJECTED_UNAUTHORIZED_RELAYER",
+        "REJECTED_SPONSOR_EXHAUSTED",
+        "REJECTED_AXELAR_NOT_CONFIGURED",
+    }
+)
+_PLACEHOLDER_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])("
+    + "|".join(re.escape(m) for m in FORBIDDEN_PLACEHOLDER_MARKERS)
+    + r")(?![A-Za-z0-9])"
+)
+
+
+def _find_forbidden_placeholder(node: Any, path: str = "$") -> str | None:
+    """Inspeciona recursivamente strings em busca de marcadores placeholder proibidos."""
+    if isinstance(node, str):
+        if "PLACEHOLDER_TODO" in node.upper():
+            return f"{path} (PLACEHOLDER_TODO)"
+        match = _PLACEHOLDER_TOKEN_RE.search(node)
+        if match is not None:
+            return f"{path} ({match.group(1)})"
+        return None
+    if isinstance(node, Mapping):
+        for key, value in node.items():
+            if isinstance(key, str):
+                key_hit = _find_forbidden_placeholder(key, f"{path}.<key:{key}>")
+                if key_hit is not None:
+                    return key_hit
+            value_hit = _find_forbidden_placeholder(value, f"{path}.{key}")
+            if value_hit is not None:
+                return value_hit
+        return None
+    if isinstance(node, (list, tuple)):
+        for idx, item in enumerate(node):
+            item_hit = _find_forbidden_placeholder(item, f"{path}[{idx}]")
+            if item_hit is not None:
+                return item_hit
+    return None
 
 
 @dataclass(frozen=True)
@@ -66,15 +108,81 @@ def _reject(details: str) -> TrustDeclarationValidationResult:
 
 
 def _validate_canonical_v1(declaration: Mapping[str, Any]) -> TrustDeclarationValidationResult:
-    """Valida o esquema canônico `axelar-trust-declaration.v1.json` de `arkhe-chain`."""
+    """Valida o esquema canônico fechado `axelar-trust-declaration.v1.json` de `arkhe-chain`."""
+    unknown_root = set(declaration.keys()) - ALLOWED_ROOT_KEYS
+    if unknown_root:
+        return _reject(f"chaves desconhecidas na raiz do manifesto: {sorted(unknown_root)}")
+
+    placeholder_hit = _find_forbidden_placeholder(declaration)
+    if placeholder_hit is not None:
+        return _reject(f"marcador placeholder proibido detectado no manifesto: {placeholder_hit}")
+
+    if "$schema" in declaration:
+        schema_ref = declaration["$schema"]
+        if not isinstance(schema_ref, str) or not schema_ref.strip():
+            return _reject("$schema deve ser uma string não vazia")
+
+    if "schema_version" in declaration and declaration["schema_version"] != "1.0.0":
+        return _reject(f"schema_version deve ser '1.0.0'; obtido {declaration['schema_version']!r}")
+
+    if "contract" in declaration and declaration["contract"] != "contracts/cosmwasm/receipt-anchor":
+        return _reject(
+            "contract deve ser 'contracts/cosmwasm/receipt-anchor'; "
+            f"obtido {declaration['contract']!r}"
+        )
+
+    if (
+        "transport_mode" in declaration
+        and declaration["transport_mode"] != "direct_relayer_with_staged_axelar_gmp"
+    ):
+        return _reject(
+            "transport_mode deve ser 'direct_relayer_with_staged_axelar_gmp'; "
+            f"obtido {declaration['transport_mode']!r}"
+        )
+
+    if "direct_relayer_trust_assumption" in declaration:
+        assumption = declaration["direct_relayer_trust_assumption"]
+        if not isinstance(assumption, str) or len(assumption.strip()) < 20:
+            return _reject(
+                "direct_relayer_trust_assumption deve ser string com ao menos 20 caracteres"
+            )
+
+    if "reason_codes" in declaration:
+        reason_codes = declaration["reason_codes"]
+        if (
+            not isinstance(reason_codes, list)
+            or len(reason_codes) < 5
+            or not all(isinstance(code, str) and code.strip() for code in reason_codes)
+            or not _REQUIRED_REASON_CODES.issubset(set(reason_codes))
+        ):
+            return _reject(
+                "reason_codes deve conter ao menos os 5 códigos normativos obrigatórios do schema"
+            )
+
     profile = declaration.get("axelar_gmp_profile")
     if not isinstance(profile, Mapping):
         return _reject("bloco axelar_gmp_profile ausente ou inválido")
 
-    if profile.get("validator_set_size") != DEFAULT_AXELAR_VALIDATOR_SET_SIZE:
+    unknown_profile = set(profile.keys()) - ALLOWED_GMP_PROFILE_KEYS
+    if unknown_profile:
+        return _reject(f"chaves desconhecidas em axelar_gmp_profile: {sorted(unknown_profile)}")
+
+    if "status" in profile:
+        status = profile["status"]
+        if not isinstance(status, str) or status not in ALLOWED_TRUST_STATUSES:
+            return _reject(
+                f"status deve estar em {sorted(ALLOWED_TRUST_STATUSES)}; obtido {status!r}"
+            )
+
+    validator_set_size = profile.get("validator_set_size")
+    if (
+        isinstance(validator_set_size, bool)
+        or not isinstance(validator_set_size, int)
+        or validator_set_size != DEFAULT_AXELAR_VALIDATOR_SET_SIZE
+    ):
         return _reject(
             f"validator_set_size deve ser {DEFAULT_AXELAR_VALIDATOR_SET_SIZE}; "
-            f"obtido {profile.get('validator_set_size')}"
+            f"obtido {validator_set_size!r}"
         )
 
     if profile.get("voting_mechanism") != "quadratic_voting":
@@ -83,33 +191,64 @@ def _validate_canonical_v1(declaration: Mapping[str, Any]) -> TrustDeclarationVa
         )
 
     threshold = profile.get("threshold")
+    if not isinstance(threshold, Mapping):
+        return _reject(f"threshold deve ser 2/3; obtido {threshold!r}")
+
+    unknown_threshold = set(threshold.keys()) - ALLOWED_THRESHOLD_KEYS
+    if unknown_threshold:
+        return _reject(f"chaves desconhecidas em threshold: {sorted(unknown_threshold)}")
+
+    numerator = threshold.get("numerator")
+    denominator = threshold.get("denominator")
     if (
-        not isinstance(threshold, Mapping)
-        or threshold.get("numerator") != 2
-        or threshold.get("denominator") != 3
+        isinstance(numerator, bool)
+        or isinstance(denominator, bool)
+        or numerator != 2
+        or denominator != 3
     ):
         return _reject(f"threshold deve ser 2/3; obtido {threshold!r}")
+
+    if "activation_procedure" in profile:
+        procedure = profile["activation_procedure"]
+        if (
+            not isinstance(procedure, list)
+            or len(procedure) < 2
+            or not all(isinstance(step, str) and step.strip() for step in procedure)
+        ):
+            return _reject(
+                "activation_procedure deve ser uma lista com ao menos 2 etapas não vazias"
+            )
 
     target = declaration.get("target_network")
     if not isinstance(target, Mapping):
         return _reject("bloco target_network ausente ou inválido")
 
-    if target.get("feepay_wallet_limit") != DEFAULT_FEEPAY_WALLET_LIMIT:
+    unknown_target = set(target.keys()) - ALLOWED_TARGET_NETWORK_KEYS
+    if unknown_target:
+        return _reject(f"chaves desconhecidas em target_network: {sorted(unknown_target)}")
+
+    feepay_limit = target.get("feepay_wallet_limit")
+    if (
+        isinstance(feepay_limit, bool)
+        or not isinstance(feepay_limit, int)
+        or feepay_limit != DEFAULT_FEEPAY_WALLET_LIMIT
+    ):
         return _reject(
-            f"feepay_wallet_limit deve ser {DEFAULT_FEEPAY_WALLET_LIMIT}; "
-            f"obtido {target.get('feepay_wallet_limit')!r}"
+            f"feepay_wallet_limit deve ser {DEFAULT_FEEPAY_WALLET_LIMIT}; obtido {feepay_limit!r}"
         )
 
     testnet_chain_id = target.get("testnet_chain_id")
-    if testnet_chain_id is not None and testnet_chain_id != DEFAULT_TESTNET_CHAIN_ID:
+    if testnet_chain_id != DEFAULT_TESTNET_CHAIN_ID:
         return _reject(
-            f"testnet_chain_id deve ser {DEFAULT_TESTNET_CHAIN_ID!r}; obtido {testnet_chain_id!r}"
+            f"testnet_chain_id obrigatório deve ser {DEFAULT_TESTNET_CHAIN_ID!r}; "
+            f"obtido {testnet_chain_id!r}"
         )
 
     mainnet_chain_id = target.get("mainnet_chain_id")
-    if mainnet_chain_id is not None and mainnet_chain_id != DEFAULT_MAINNET_CHAIN_ID:
+    if mainnet_chain_id != DEFAULT_MAINNET_CHAIN_ID:
         return _reject(
-            f"mainnet_chain_id deve ser {DEFAULT_MAINNET_CHAIN_ID!r}; obtido {mainnet_chain_id!r}"
+            f"mainnet_chain_id obrigatório deve ser {DEFAULT_MAINNET_CHAIN_ID!r}; "
+            f"obtido {mainnet_chain_id!r}"
         )
 
     return TrustDeclarationValidationResult(valid=True, details="ok")

@@ -803,4 +803,3 @@ def test_f01_nfc_jcs_closed_trust_schema_and_nan_rejection_fail_closed() -> None
 
         with pytest.raises(ValueError):
             client.smart_query({"get_receipt": {"score": non_finite}})
-

@@ -808,7 +808,12 @@ def build_axelar_gmp_execute_msg(
     if functional_evidence is not None:
         inner_payload["functional_evidence"] = _serialize_functional_evidence(functional_evidence)
 
-    payload_bytes = json.dumps(inner_payload, separators=(",", ":")).encode("utf-8")
+    payload_bytes = json.dumps(
+        inner_payload,
+        separators=(",", ":"),
+        sort_keys=True,
+        allow_nan=False,
+    ).encode("utf-8")
     return {
         "execute_axelar_gmp": {
             "source_chain": source_chain,
@@ -825,7 +830,7 @@ def build_junod_execute_cmd(
     node: str | None = None,
 ) -> list[str]:
     """Monta o comando `junod tx wasm execute` com `--fees 0ujuno` (`x/feepay`)."""
-    encoded_msg = json.dumps(msg, separators=(",", ":"), sort_keys=True)
+    encoded_msg = json.dumps(msg, separators=(",", ":"), sort_keys=True, allow_nan=False)
     target_node = node.strip() if isinstance(node, str) and node.strip() else config.node
     cmd = [
         config.junod_bin,
@@ -1011,7 +1016,7 @@ class JunoReceiptAnchorClient:
             "wasm",
             "execute",
             self.contract_address,
-            json.dumps(msg, separators=(",", ":")),
+            json.dumps(msg, separators=(",", ":"), sort_keys=True, allow_nan=False),
             "--from",
             self.relayer_key_name,
             "--chain-id",
@@ -1062,7 +1067,12 @@ class JunoReceiptAnchorClient:
             else self.contract_address
         )
         encoded = base64.b64encode(
-            json.dumps(query_msg, separators=(",", ":")).encode("utf-8")
+            json.dumps(
+                query_msg,
+                separators=(",", ":"),
+                sort_keys=True,
+                allow_nan=False,
+            ).encode("utf-8")
         ).decode("ascii")
         quoted = urllib.parse.quote(encoded, safe="")
         url = f"{self.lcd_url}/cosmwasm/wasm/v1/contract/{target_contract}/smart/{quoted}"
