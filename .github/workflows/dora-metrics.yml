@@ -20,11 +20,11 @@ permissions:
 jobs:
   dora-metrics:
     name: Collect DORA Metrics (quadratic-agi)
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-dora-metrics.yml@a8a37a1e5bd755e86a57718c1fe74a01d7db9f4d # main
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-dora-metrics.yml@8c9a8a21d849eb4d67f1127fbc646dcda368e24c # main
     with:
       repositories: rafael-arkhe/quadratic-agi
       windows: ${{ inputs.windows || '7 30' }}
-      hub_ref: a8a37a1e5bd755e86a57718c1fe74a01d7db9f4d
+      hub_ref: 8c9a8a21d849eb4d67f1127fbc646dcda368e24c
       artifact_name: dora-report-quadratic-agi.v1
     secrets:
       DORA_METRICS_READ_TOKEN: ${{ secrets.DORA_METRICS_READ_TOKEN }}
