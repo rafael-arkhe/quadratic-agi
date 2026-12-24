@@ -1,7 +1,7 @@
 //! Ator dedicado de reconciliação de operações do `arkhe-jules-daemon`.
 
 use crate::journal_actor::AsyncSqliteJournal;
-use crate::l10_quarantine::L10QuarantineGuard;
+use crate::l10_quarantine::{L10BlockError, L10QuarantineGuard};
 use crate::operational_envelope::ContainmentOperationalEnvelope;
 use crate::prereg_lock::{PreregContainmentLock, PreregLockError, PREREG_RUN_INVALIDATED_CODE};
 use crate::service::{ReconcileRowContext, SessionExecutor};
@@ -756,6 +756,27 @@ impl ReconcileActor {
                 message: err.to_string(),
             });
             return;
+        }
+
+        if let Some(q) = self.config.l10_quarantine.as_ref() {
+            if let Err(err) = q
+                .check_dispatch_allowed_async(
+                    "reconcile",
+                    "reconcile_batch",
+                    self.policy_digest.as_bytes(),
+                )
+                .await
+            {
+                let code = match err {
+                    L10BlockError::NetworkQuarantined { .. } => "network_quarantined",
+                    L10BlockError::AuditSinkFailed(_) => "audit_sink_failed",
+                };
+                let _ = respond_to.send(DaemonResponse::Error {
+                    code: code.into(),
+                    message: err.to_string(),
+                });
+                return;
+            }
         }
 
         self.run_expired_sweep().await;
