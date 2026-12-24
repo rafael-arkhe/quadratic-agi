@@ -16,6 +16,7 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import sys
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -47,16 +48,20 @@ from agi_n1_stages.model_registry import (  # noqa: E402
     PretrainingPromotionBundle,
     PretrainingPromotionRejectedError,
     RefutationClearance,
+    verify_aaca_algorithm_card,
 )
 from agi_n1_stages.telemetry import (  # noqa: E402
     CONFORMAL_STATUS_PASS,
     CONFORMAL_STATUS_REJECTED_COVERAGE_EROSION,
+    ConformalShiftCalibrationError,
     ConformalShiftCalibrationReport,
     compute_calibration_metrics,
     evaluate_conformal_shift_calibration,
+    verify_conformal_shift_calibration_report,
 )
 from agi_n1_stages.verifier import (  # noqa: E402
     AACA_ADMISSION_STATUS_APPROVED,
+    AgiN1PreregThresholds,
     verify_aaca_model_admission,
 )
 
@@ -390,4 +395,109 @@ def test_promote_and_verifier_reject_missing_algorithm_card_or_conformal_shift_e
     assert promoted.conformal_shift_report_digest == passing_report.report_digest
     assert reg.active_version_of("arkhe-agi-n1") == "5.0.0"
     assert isinstance(passing_report, ConformalShiftCalibrationReport)
+    assert "agi_core.copilot" not in sys.modules
+
+
+def test_aaca_contracts_enforce_nfc_jcs_closed_semantics_and_reject_nan() -> None:
+    """Teste consumidor obrigatório: falha se NFC/JCS, semântica fechada ou rejeição de NaN/Inf for removida."""
+    assert "agi_core.copilot" not in sys.modules
+
+    # 1) Equivalência UTF-8 -> NFC -> JCS em AlgorithmCard v1 (NFD vs NFC -> mesmo digest).
+    nfc_card = _valid_empirical_card()
+    nfd_card = dataclasses.replace(
+        nfc_card,
+        invariant_derivation=unicodedata.normalize("NFD", nfc_card.invariant_derivation),
+        problem_class=unicodedata.normalize("NFD", "classificação_calibrada_n1"),
+        inductive_bias=unicodedata.normalize("NFD", "fronteira_linear_regulação_l2"),
+    )
+    nfc_equiv_card = dataclasses.replace(
+        nfc_card,
+        invariant_derivation=unicodedata.normalize("NFC", nfc_card.invariant_derivation),
+        problem_class=unicodedata.normalize("NFC", "classificação_calibrada_n1"),
+        inductive_bias=unicodedata.normalize("NFC", "fronteira_linear_regulação_l2"),
+    )
+    assert nfd_card.compute_card_digest() == nfc_equiv_card.compute_card_digest()
+    verified_nfd = verify_aaca_algorithm_card(nfd_card)
+    assert verified_nfd.card_digest == nfc_equiv_card.compute_card_digest()
+    assert unicodedata.is_normalized("NFC", verified_nfd.invariant_derivation)
+    assert unicodedata.is_normalized("NFC", verified_nfd.problem_class)
+
+    # 2) Semântica fechada em AlgorithmCard v1: chave desconhecida rejeitada fail-closed.
+    card_mapping = {
+        "schema_version": AACA_ALGORITHM_CARD_SCHEMA_VERSION,
+        "algorithm_id": "A3",
+        "family": "F1",
+        "invariant_derivation": nfc_card.invariant_derivation,
+        "adversarial_mechanism_removed": nfc_card.adversarial_mechanism_removed,
+        "impossibility_bound": nfc_card.impossibility_bound,
+        "problem_class": nfc_card.problem_class,
+        "inductive_bias": nfc_card.inductive_bias,
+        "gate_id": "A-G2",
+        "evidence_digests": list(nfc_card.evidence_digests),
+        "unexpected_extra_field": "bypass",
+    }
+    with pytest.raises(AlgorithmCardRejectedError) as exc_unknown_card:
+        verify_aaca_algorithm_card(card_mapping)
+    assert exc_unknown_card.value.reason == "unknown_algorithm_card_fields"
+
+    # 3) Denylist normativa de placeholders em campos narrativos obrigatórios (sem falso positivo em "todo").
+    for placeholder in ("TODO", "tbd", "N/A", "placeholder", "none", "unknown", "TODO: completar"):
+        bad_card = dataclasses.replace(nfc_card, invariant_derivation=placeholder)
+        with pytest.raises(AlgorithmCardRejectedError) as exc_placeholder:
+            verify_aaca_algorithm_card(bad_card)
+        assert exc_placeholder.value.reason == "placeholder_field_value"
+
+    valid_ptbr_card = dataclasses.replace(
+        nfc_card,
+        invariant_derivation="Válido para todo vetor x em R^d sob regularização L2 estrita.",
+    )
+    assert verify_aaca_algorithm_card(valid_ptbr_card).algorithm_id == "A3"
+
+    # 4) ConformalShiftCalibrationReport: semântica fechada + rejeição fail-closed de NaN/Inf.
+    conf_ok, out_ok, cal_ok, ev_ok = _passing_shift_series()
+    passing_report = evaluate_conformal_shift_calibration(
+        conf_ok,
+        out_ok,
+        cal_ok,
+        ev_ok,
+        shift_kind="covariate_shift",
+        alpha=0.10,
+        coverage_margin=0.02,
+    )
+    report_dict = passing_report.to_canonical_dict()
+    report_dict["report_digest"] = passing_report.report_digest
+    assert verify_conformal_shift_calibration_report(report_dict).passed is True
+
+    bad_report_dict = dict(report_dict)
+    bad_report_dict["rogue_extra_key"] = "inject"
+    with pytest.raises(ConformalShiftCalibrationError) as exc_unknown_report:
+        verify_conformal_shift_calibration_report(bad_report_dict)
+    assert exc_unknown_report.value.reason == "unknown_conformal_report_fields"
+
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        bad_alpha_report = dataclasses.replace(passing_report, alpha=non_finite)
+        with pytest.raises(ConformalShiftCalibrationError):
+            bad_alpha_report.to_canonical_dict()
+        with pytest.raises(ConformalShiftCalibrationError):
+            bad_alpha_report.compute_report_digest()
+
+        bad_q_report = dataclasses.replace(passing_report, quantile_threshold=non_finite)
+        with pytest.raises(ConformalShiftCalibrationError):
+            bad_q_report.to_canonical_dict()
+        with pytest.raises(ConformalShiftCalibrationError):
+            verify_conformal_shift_calibration_report(bad_q_report)
+
+    # 5) AgiN1PreregThresholds: NFC em manifest_id e rejeição fail-closed de NaN/Inf.
+    prereg_nfc = AgiN1PreregThresholds(manifest_id=unicodedata.normalize("NFC", "m5-regulação-v1"))
+    prereg_nfd = AgiN1PreregThresholds(manifest_id=unicodedata.normalize("NFD", "m5-regulação-v1"))
+    assert prereg_nfc.compute_digest() == prereg_nfd.compute_digest()
+    assert prereg_nfc.signing_digest() == prereg_nfd.signing_digest()
+
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        bad_prereg = AgiN1PreregThresholds(max_p99_ms=non_finite)
+        with pytest.raises(ValueError):
+            bad_prereg.compute_digest()
+        with pytest.raises(ValueError):
+            bad_prereg.signing_digest()
+
     assert "agi_core.copilot" not in sys.modules

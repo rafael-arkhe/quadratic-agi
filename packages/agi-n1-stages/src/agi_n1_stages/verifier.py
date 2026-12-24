@@ -88,6 +88,7 @@ from agi_n1_stages.telemetry import (  # noqa: E402
     CalibrationVerdict,
     ConformalShiftCalibrationError,
     ConformalShiftCalibrationReport,
+    _canonical_nfc_jcs_bytes,
     evaluate_conformal_shift_calibration,
     verify_conformal_shift_calibration_report,
 )
@@ -240,23 +241,13 @@ class AgiN1PreregThresholds:
         }
 
     def compute_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico (0x + 64 hex) dos limiares pré-registrados."""
-        encoded = json.dumps(
-            self.canonical_payload(),
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
+        """Calcula o digest SHA-256 canônico (UTF-8 -> NFC -> JCS, 0x + 64 hex) dos limiares pré-registrados."""
+        encoded = _canonical_nfc_jcs_bytes(self.canonical_payload())
         return "0x" + hashlib.sha256(encoded).hexdigest()
 
     def signing_digest(self) -> str:
         """Calcula o digest keccak256 com separação de domínio para assinatura ECDSA secp256k1."""
-        encoded = json.dumps(
-            self.canonical_payload(),
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
+        encoded = _canonical_nfc_jcs_bytes(self.canonical_payload())
         return keccak256_hex(PREREG_M5_SIGNING_DOMAIN + encoded)
 
     @classmethod
