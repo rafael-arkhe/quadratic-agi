@@ -278,8 +278,9 @@ def rederive_receipt_hash(
 
 
 def _check_cleartext_pii(raw_text: str) -> str | None:
+    normalized = _normalize_for_pii_scan(raw_text)
     for label, pattern in _PII_PATTERNS:
-        if pattern.search(raw_text):
+        if pattern.search(normalized):
             return label
     return None
 
@@ -335,7 +336,12 @@ def verify_receipt(
     _assert_isolation()
     errors: list[str] = []
 
-    serialized = json.dumps(receipt, sort_keys=True, ensure_ascii=False)
+    try:
+        serialized = json.dumps(receipt, sort_keys=True, ensure_ascii=False, allow_nan=False)
+    except ValueError:
+        errors.append("Valor numérico não-finito (NaN/Infinity) proibido no recibo (F0.1/F0.2)")
+        _assert_isolation()
+        return {"ok": False, "errors": errors, "isolation_status": _isolation_status()}
     pii_label = _check_cleartext_pii(serialized)
     if pii_label is not None:
         errors.append(
@@ -631,7 +637,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        receipt_data = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt_data = json.loads(
+            receipt_path.read_text(encoding="utf-8"),
+            parse_constant=_reject_non_finite_json_constant,
+        )
     except Exception as exc:
         verdict = {
             "ok": False,

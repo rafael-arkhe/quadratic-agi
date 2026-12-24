@@ -3457,7 +3457,7 @@ def test_verify_proposal_receipt_blocks_unicode_obfuscated_pii_and_non_finite_js
         "assert rc_clean == 0, f'main() rejeitou recibo limpo: rc={rc_clean}, out={buf_clean.getvalue()}'\n"
         "for token in ('NaN', 'Infinity', '-Infinity'):\n"
         "    bad_file = tmp_dir / f'bad_{token}.json'\n"
-        '    raw_json = json.dumps(base)[:-1] + f\', "extra_metric": {token}}}\'\n'
+        "    raw_json = json.dumps(base)[:-1] + f', \"extra_metric\": {token}}}'\n"
         "    bad_file.write_text(raw_json, encoding='utf-8')\n"
         "    buf = io.StringIO()\n"
         "    with contextlib.redirect_stdout(buf):\n"
