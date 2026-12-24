@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import struct
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -59,18 +60,74 @@ from agi_core.vision_ocr import (
     build_deterministic_png_bytes,
 )
 
+try:
+    from agi_n1_stages.anti_pickle_guard import (
+        UnsafePickleArtifactError as UnsafePickleArtifactError,
+    )
+    from agi_n1_stages.anti_pickle_guard import (
+        assert_not_pickle_artifact,
+        assert_not_pickle_file,
+    )
+except ModuleNotFoundError:  # pragma: no cover - fallback para execução direta do repositório
+    _parents = Path(__file__).resolve().parents
+    if len(_parents) > 3:
+        _agi_n1_stages_src = _parents[3] / "agi-n1-stages" / "src"
+        if _agi_n1_stages_src.is_dir() and str(_agi_n1_stages_src) not in sys.path:
+            sys.path.insert(0, str(_agi_n1_stages_src))
+    from agi_n1_stages.anti_pickle_guard import (
+        UnsafePickleArtifactError as UnsafePickleArtifactError,
+    )
+    from agi_n1_stages.anti_pickle_guard import (
+        assert_not_pickle_artifact,
+        assert_not_pickle_file,
+    )
+
+
+class _WalUnsafePickleError(ArtifactGuardError, UnsafePickleArtifactError):
+    """Rejeição fail-closed unificada (`ArtifactGuardError` + `UnsafePickleArtifactError`) para WAL."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: ArtifactRejectionCode,
+        source_name: str = "",
+        reason: str = "unsafe_pickle_artifact",
+        detail: str = "",
+    ) -> None:
+        ArtifactGuardError.__init__(
+            self,
+            message,
+            code=code,
+            source_name=source_name,
+            detail=detail,
+        )
+        self.reason = reason
+        self.artifact_path = source_name
+
 
 class JsonlWalCheckpointStore:
     """Store fail-closed de checkpoints em formato WAL/JSONL indexado por `checkpoint_digest`."""
 
     def __init__(self, wal_path: Path | str | None = None, *, fsync: bool = False) -> None:
         self._wal_path: Path | None = Path(wal_path) if wal_path is not None else None
-        if self._wal_path is not None and has_forbidden_pickle_extension(str(self._wal_path)):
-            raise ArtifactGuardError(
-                f"FAIL_CLOSED: extensão pickle proibida para WAL de checkpoint: {self._wal_path}",
-                code=ArtifactRejectionCode.PICKLE_EXTENSION_FORBIDDEN,
-                source_name=str(self._wal_path),
-            )
+        if self._wal_path is not None:
+            if has_forbidden_pickle_extension(str(self._wal_path)):
+                raise _WalUnsafePickleError(
+                    f"FAIL_CLOSED: extensão pickle proibida para WAL de checkpoint: {self._wal_path}",
+                    code=ArtifactRejectionCode.PICKLE_EXTENSION_FORBIDDEN,
+                    source_name=str(self._wal_path),
+                    reason="pickle_extension_forbidden",
+                )
+            try:
+                assert_not_pickle_artifact(self._wal_path, b"")
+            except UnsafePickleArtifactError as exc:
+                raise _WalUnsafePickleError(
+                    str(exc),
+                    code=ArtifactRejectionCode.PICKLE_EXTENSION_FORBIDDEN,
+                    source_name=str(self._wal_path),
+                    reason=exc.reason,
+                ) from exc
         self._fsync = bool(fsync)
         self._records: dict[str, CheckpointRecord] = {}
         self._order: list[str] = []
@@ -96,11 +153,34 @@ class JsonlWalCheckpointStore:
 
     def _load_from_wal(self) -> None:
         assert self._wal_path is not None
+        try:
+            assert_not_pickle_file(self._wal_path)
+        except UnsafePickleArtifactError as exc:
+            code = (
+                ArtifactRejectionCode.PICKLE_EXTENSION_FORBIDDEN
+                if "extension" in exc.reason
+                else ArtifactRejectionCode.PICKLE_MAGIC_BYTES_DETECTED
+            )
+            raise _WalUnsafePickleError(
+                str(exc),
+                code=code,
+                source_name=str(self._wal_path),
+                reason=exc.reason,
+            ) from exc
         loaded: dict[str, CheckpointRecord] = {}
         order: list[str] = []
         last_digest = ""
         raw_bytes = self._wal_path.read_bytes()
-        assert_not_pickle(raw_bytes, source_name=str(self._wal_path))
+        try:
+            assert_not_pickle(raw_bytes, source_name=str(self._wal_path))
+        except ArtifactGuardError as exc:
+            raise _WalUnsafePickleError(
+                str(exc),
+                code=exc.code,
+                source_name=exc.source_name,
+                reason=str(exc.code),
+                detail=exc.detail,
+            ) from exc
         try:
             raw_text = raw_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -886,6 +966,9 @@ __all__ = [
     "JsonlWalCheckpointStore",
     "MultimodalEvalHarness",
     "StatefulAgentGraph",
+    "UnsafePickleArtifactError",
+    "assert_not_pickle_artifact",
+    "assert_not_pickle_file",
     "build_minimal_png_bytes",
     "build_minimal_wav_bytes",
 ]

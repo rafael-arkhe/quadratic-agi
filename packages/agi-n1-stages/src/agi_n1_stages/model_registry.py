@@ -28,6 +28,13 @@ from agi_core.receipt_kernel import (  # noqa: E402
     keccak256,
 )
 
+from agi_n1_stages.anti_pickle_guard import (  # noqa: E402
+    UnsafePickleArtifactError as UnsafePickleArtifactError,
+)
+from agi_n1_stages.anti_pickle_guard import (  # noqa: E402
+    assert_not_pickle_artifact,
+    assert_not_pickle_file,
+)
 from agi_n1_stages.telemetry import (  # noqa: E402
     ConformalShiftCalibrationError,
     ConformalShiftCalibrationReport,
@@ -444,6 +451,25 @@ class AibomVerificationError(PretrainingPromotionRejectedError):
         reasons: tuple[str, ...] = (),
     ) -> None:
         super().__init__(message, reason=reason, reasons=reasons)
+
+
+class _AibomUnsafePickleError(AibomVerificationError, UnsafePickleArtifactError):
+    """Rejeição fail-closed unificada (`AibomVerificationError` + `UnsafePickleArtifactError`)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        artifact_path: str = "",
+        reason: str = "pickle_artifact_forbidden",
+    ) -> None:
+        AibomVerificationError.__init__(
+            self,
+            message,
+            reason=reason,
+            reasons=(reason,),
+        )
+        self.artifact_path = artifact_path
 
 
 class AlgorithmCardRejectedError(PretrainingPromotionRejectedError):
@@ -891,14 +917,23 @@ class AiArtifactPin:
                     reason="invalid_artifact_uri",
                 )
             uri = self.artifact_uri.strip()
+            try:
+                assert_not_pickle_artifact(uri, b"")
+            except UnsafePickleArtifactError as exc:
+                raise _AibomUnsafePickleError(
+                    str(exc),
+                    artifact_path=uri,
+                    reason="pickle_artifact_forbidden",
+                ) from exc
             uri_lower = uri.lower()
             clean_uri_path = uri_lower.split("?", 1)[0].split("#", 1)[0]
             if any(
                 suffix in {".pkl", ".pickle", ".dill", ".joblib"}
                 for suffix in Path(clean_uri_path).suffixes
             ):
-                raise AibomVerificationError(
+                raise _AibomUnsafePickleError(
                     f"FAIL_CLOSED: artifact_uri com extensão pickle proibida rejeitada: {uri!r}.",
+                    artifact_path=uri,
                     reason="pickle_artifact_forbidden",
                 )
             if "/resolve/" in uri_lower:
@@ -1890,3 +1925,16 @@ class ModelVersionRegistryClient:
             active_rule_digest=active_rule.rule_digest,
             requested_rule_version_id=expected_rule_version_id,
         )
+
+
+def compute_model_weights_sha256(artifact_path: str | Path) -> str:
+    """Valida em modo fail-closed (anti-pickle) e calcula o SHA-256 de um artefato de pesos."""
+    resolved = Path(artifact_path)
+    assert_not_pickle_file(resolved)
+    if not resolved.is_file():
+        raise FileNotFoundError(f"FAIL_CLOSED: artefato de modelo inexistente: {resolved}")
+    hasher = hashlib.sha256()
+    with resolved.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            hasher.update(chunk)
+    return hasher.hexdigest()
