@@ -1,5 +1,5 @@
 use crate::journal_actor::AsyncSqliteJournal;
-use crate::l10_quarantine::L10QuarantineGuard;
+use crate::l10_quarantine::{L10BlockError, L10QuarantineGuard};
 pub use crate::ood_policy::{
     OodContainmentAction, OodContainmentVerdict, OodExecutionStage, OodFaultClass,
     OodFaultContainmentPolicy,
@@ -203,9 +203,10 @@ impl JulesSessionExecutor {
         completed: Session,
         session_name: &str,
     ) -> Result<ExecutedSession, SessionExecutionError> {
+        let trace_context = crate::telemetry::capture_context();
         let activities = self
             .client
-            .get_activities(session_name)
+            .get_activities_with_trace_context(session_name, &trace_context)
             .await
             .map_err(|e| SessionExecutionError::PostDispatchFailed(e.to_string()))?;
         let (diff, diff_source) =
@@ -259,9 +260,10 @@ impl SessionExecutor for JulesSessionExecutor {
             lease_id = %permit.lease_id(),
             "dispatching permitted Jules session"
         );
+        let trace_context = crate::telemetry::capture_context();
         let session = self
             .client
-            .create_session(permit, prompt, repo, branch)
+            .create_session_with_trace_context(permit, prompt, repo, branch, &trace_context)
             .await
             .map_err(|e| {
                 if e.is_ambiguous_dispatch_failure() {
@@ -282,9 +284,10 @@ impl SessionExecutor for JulesSessionExecutor {
         &self,
         session_name: &str,
     ) -> Result<ExecutedSession, SessionExecutionError> {
+        let trace_context = crate::telemetry::capture_context();
         let completed = self
             .client
-            .wait_for_completion(session_name, 120)
+            .wait_for_completion_with_trace_context(session_name, 120, &trace_context)
             .await
             .map_err(|e| SessionExecutionError::PostDispatchFailed(e.to_string()))?;
         self.fetch_completed_artifacts(completed, session_name)
@@ -295,9 +298,10 @@ impl SessionExecutor for JulesSessionExecutor {
         &self,
         session_name: &str,
     ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        let trace_context = crate::telemetry::capture_context();
         let session = self
             .client
-            .get_session(session_name)
+            .get_session_with_trace_context(session_name, &trace_context)
             .await
             .map_err(|e| SessionExecutionError::PostDispatchFailed(e.to_string()))?;
 
@@ -673,6 +677,7 @@ impl DaemonService {
             operational_envelope: operational_envelope.clone(),
             heartbeat: Arc::clone(&heartbeat),
             prereg_lock: None,
+            l10_quarantine: None,
         };
         let daemon_instance_id = format!("daemon-{}", LeaseToken::generate().as_str());
         let reconcile_actor = ReconcileActor::spawn(
@@ -852,6 +857,7 @@ impl DaemonService {
             operational_envelope: self.operational_envelope.clone(),
             heartbeat: Arc::clone(&self.heartbeat),
             prereg_lock: self.prereg_lock.clone(),
+            l10_quarantine: self.l10_quarantine.clone(),
         }
     }
 
@@ -934,6 +940,7 @@ impl DaemonService {
     /// Conecta a guarda L10 de quarentena em rede e trilha de auditoria correlacionada.
     pub fn with_l10_quarantine(mut self, guard: Arc<L10QuarantineGuard>) -> Self {
         self.l10_quarantine = Some(guard);
+        self.sync_actor_config();
         self
     }
 
@@ -2422,6 +2429,22 @@ impl DaemonService {
                 .await;
         }
 
+        if let Some(q) = &self.l10_quarantine {
+            let op_hex = op_id.to_hex();
+            if let Err(err) = q
+                .check_dispatch_allowed_async("finalize", &op_hex, op_id.as_bytes())
+                .await
+            {
+                self.metrics.record_l10_quarantine_block();
+                let code = l10_block_error_code(&err);
+                let msg = err.to_string();
+                let verdict = OodFaultContainmentPolicy::classify_post_execution_fault(&msg, false);
+                return self
+                    .enforce_in_flight_verdict(op_id, permit, verdict, Some(code))
+                    .await;
+            }
+        }
+
         let journal_res = match review_decision {
             ReviewDecision::ReviewRequired => {
                 self.journal
@@ -2477,6 +2500,23 @@ impl DaemonService {
             };
         }
 
+        if let Some(q) = &self.l10_quarantine {
+            if let Err(err) = q
+                .check_dispatch_allowed_async(
+                    "reconcile",
+                    "reconcile_batch",
+                    self.policy_digest.as_bytes(),
+                )
+                .await
+            {
+                self.metrics.record_l10_quarantine_block();
+                return DaemonResponse::Error {
+                    code: l10_block_error_code(&err).into(),
+                    message: err.to_string(),
+                };
+            }
+        }
+
         let (respond_to, response_rx) = oneshot::channel();
         match self
             .reconcile_actor
@@ -2499,7 +2539,14 @@ impl DaemonService {
         }
 
         match response_rx.await {
-            Ok(resp) => resp,
+            Ok(resp) => {
+                if let DaemonResponse::Error { ref code, .. } = resp {
+                    if code == "network_quarantined" || code == "audit_sink_failed" {
+                        self.metrics.record_l10_quarantine_block();
+                    }
+                }
+                resp
+            }
             Err(_) => DaemonResponse::Error {
                 code: "shutting_down".into(),
                 message: "reconciliation actor stopped before responding".into(),
@@ -2549,8 +2596,9 @@ impl DaemonService {
                 .check_dispatch_allowed_async("promote", req.operation_id.trim(), &op_bytes)
                 .await
             {
+                self.metrics.record_l10_quarantine_block();
                 return DaemonResponse::Error {
-                    code: "network_quarantined".into(),
+                    code: l10_block_error_code(&err).into(),
                     message: err.to_string(),
                 };
             }
@@ -2939,6 +2987,13 @@ impl DaemonService {
     }
 }
 
+fn l10_block_error_code(err: &L10BlockError) -> &'static str {
+    match err {
+        L10BlockError::NetworkQuarantined { .. } => "network_quarantined",
+        L10BlockError::AuditSinkFailed(_) => "audit_sink_failed",
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ReconcileRowContext {
     pub(crate) policy_digest: ContentHash,
@@ -2958,6 +3013,7 @@ pub(crate) struct ReconcileRowContext {
     pub(crate) reconcile_sweep_interval: Duration,
     pub(crate) operational_envelope: ContainmentOperationalEnvelope,
     pub(crate) prereg_lock: Option<PreregContainmentLock>,
+    pub(crate) l10_quarantine: Option<Arc<L10QuarantineGuard>>,
 }
 
 impl ReconcileRowContext {
@@ -3125,6 +3181,18 @@ impl ReconcileRowContext {
                 operation_id: op_hex,
                 reason: err.to_string(),
             };
+        }
+
+        if let Some(q) = &self.l10_quarantine {
+            if let Err(err) = q
+                .check_dispatch_allowed_async("reconcile_row", &op_hex, op_id.as_bytes())
+                .await
+            {
+                return ReconcileOutcome::RequiresOperatorResolution {
+                    operation_id: op_hex,
+                    reason: err.to_string(),
+                };
+            }
         }
 
         let owner_id = format!(
@@ -3501,6 +3569,26 @@ impl ReconcileRowContext {
                         operation_id: op_hex,
                         reason,
                     };
+                }
+                if let Some(q) = &self.l10_quarantine {
+                    if let Err(err) = q
+                        .check_dispatch_allowed_async("reconcile_row", &op_hex, op_id.as_bytes())
+                        .await
+                    {
+                        let reason = err.to_string();
+                        self.quarantine_resumed_row(
+                            op_id,
+                            &op_hex,
+                            &permit,
+                            &mut owner_guard,
+                            &reason,
+                        )
+                        .await;
+                        return ReconcileOutcome::RequiresOperatorResolution {
+                            operation_id: op_hex,
+                            reason,
+                        };
+                    }
                 }
                 match self
                     .finalize_reconciled_completed(
@@ -5225,6 +5313,306 @@ mod tests {
             "expurgo de payload não pode remover eventos da trilha append-only"
         );
         assert_eq!(export_after.chain_head_hash, export_before.chain_head_hash);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn jules_session_executor_propagates_w3c_trace_context_across_lifecycle() {
+        use arkhe_jules_core::{
+            canonical_session_parameters, canonical_session_parameters_digest,
+            sanitize_w3c_traceparent,
+        };
+        use arkhe_jules_journal::SqliteJournal;
+        use arkhe_jules_kernel::{
+            approval_signing_payload, EvidenceKindRequirement, PolicyError, PolicyEvaluator,
+            RequiredEvidence,
+        };
+        use opentelemetry::{global, trace::TracerProvider};
+        use opentelemetry_sdk::{
+            propagation::TraceContextPropagator,
+            trace::{InMemorySpanExporter, SdkTracerProvider},
+        };
+        use std::collections::HashMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tracing::Instrument;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        struct SingleApprovalPolicy {
+            digest: ContentHash,
+            approval_hash: ContentHash,
+        }
+
+        impl PolicyEvaluator for SingleApprovalPolicy {
+            fn policy_digest(&self) -> ContentHash {
+                self.digest
+            }
+
+            fn required_evidence(
+                &self,
+                _intent: &WorkIntent,
+                policy_digest: &ContentHash,
+                phase: GatePhase,
+            ) -> Result<Vec<RequiredEvidence>, PolicyError> {
+                if policy_digest != &self.digest {
+                    return Err(PolicyError::DigestMismatch);
+                }
+                match phase {
+                    GatePhase::PreDispatch => Ok(vec![RequiredEvidence {
+                        evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                        evidence_hash: Some(self.approval_hash),
+                    }]),
+                    GatePhase::PostExecution => Ok(vec![]),
+                    GatePhase::Promotion => Err(PolicyError::UnmappedIntent),
+                }
+            }
+        }
+
+        global::set_text_map_propagator(TraceContextPropagator::new());
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter)
+            .build();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_opentelemetry::layer().with_tracer(provider.tracer("jules-executor-test")),
+        );
+
+        let repo = "owner/repo";
+        let branch = "main";
+        let prompt = "propagação w3c no executor";
+        let policy_digest = ContentHash::hash(b"executor-w3c-policy");
+        let intent = WorkIntent {
+            requested_by: Did("did:arkhe:test".into()),
+            intent_type: WorkIntentType::RunJulesSession,
+            target: ContentHash::hash(repo.as_bytes()),
+            parameters: canonical_session_parameters(repo, branch, prompt),
+            context: vec![],
+            request_identity: RequestIdentity(canonical_session_parameters_digest(
+                repo, branch, prompt,
+            )),
+            created_at: Timestamp::from_secs(1_700_000_000),
+        };
+        let op_id = intent.operation_id();
+        let approval_hash = ContentHash::hash(b"executor-w3c-approval");
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("arkhe-jules-executor-w3c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let journal = Arc::new(SqliteJournal::open(tmp_dir.join("journal.db")).unwrap());
+        journal
+            .admit_operation(op_id, intent.parameters_digest())
+            .unwrap();
+
+        let approver = SigningKey::from_bytes(&[31u8; 32]);
+        let safety_key = SigningKey::from_bytes(&[32u8; 32]);
+        let weights_hash = ContentHash::hash(b"executor-w3c-weights");
+        let mut keys = TrustedKeyRegistry::try_new(weights_hash).unwrap();
+        keys.register("op", SignerRole::Approver, approver.verifying_key());
+        keys.register(
+            "safety-plane-1",
+            SignerRole::SafetyPlane,
+            safety_key.verifying_key(),
+        );
+
+        let store =
+            Arc::new(ContentAddressedEvidenceStore::open(tmp_dir.join("evidence.db")).unwrap());
+        let sig = approver.sign(approval_signing_payload(&approval_hash, &op_id).as_bytes());
+        put_evidence(
+            store.as_ref(),
+            approval_hash,
+            &Evidence::Approval {
+                record_hash: approval_hash,
+                operation_id: op_id,
+                approvals: vec![SignerAttestation {
+                    key_id: "op".into(),
+                    signature: sig.to_bytes().to_vec(),
+                }],
+            },
+        )
+        .unwrap();
+        let now = Timestamp::now();
+        let mut clearance = SafetyClearance {
+            operation_id: op_id,
+            parameters_digest: intent.parameters_digest(),
+            policy_digest,
+            model_weights_hash: weights_hash,
+            workload_id: ContentHash::hash(b"executor-w3c-workload"),
+            phase: GatePhase::PreDispatch,
+            issued_at: now,
+            expires_at: Timestamp::from_secs(now.0 + 60),
+            signer_key_id: "safety-plane-1".into(),
+            signature: vec![],
+        };
+        let clearance_payload = clearance.signing_payload().unwrap();
+        clearance.signature = safety_key
+            .sign(clearance_payload.as_bytes())
+            .to_bytes()
+            .to_vec();
+
+        let gate = ContainmentGate::try_new(
+            policy_digest,
+            Box::new(SingleApprovalPolicy {
+                digest: policy_digest,
+                approval_hash,
+            }),
+            store,
+            journal,
+            keys,
+        )
+        .unwrap();
+        let permit = match gate.authorize_dispatch_with_clearance(&intent, &clearance) {
+            GateDecision::Permit(p) => p,
+            other => panic!("esperado Permit, obtido {other:?}"),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut captured: Vec<(String, HashMap<String, String>)> = Vec::new();
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let mut read_len = 0usize;
+                loop {
+                    let n = stream.read(&mut buf[read_len..]).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    read_len += n;
+                    if let Some(header_end) =
+                        buf[..read_len].windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let headers_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let content_len = headers_str
+                            .lines()
+                            .skip(1)
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if read_len >= header_end + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let raw_req = String::from_utf8_lossy(&buf[..read_len]);
+                let mut lines = raw_req.split("\r\n");
+                let req_line = lines.next().unwrap_or_default().to_string();
+                let mut headers = HashMap::new();
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                let body = if req_line.starts_with("POST /sessions ") {
+                    r#"{"name":"sessions/trace-1","state":"IN_PROGRESS"}"#.to_string()
+                } else if req_line.contains("/activities") {
+                    serde_json::json!({
+                        "activities": [
+                            {
+                                "name": "sessions/trace-1/activities/1",
+                                "artifacts": [
+                                    {
+                                        "changeSet": {
+                                            "source": "sources/github/owner/repo",
+                                            "gitPatch": {
+                                                "unidiffPatch": "diff --git a/a.rs b/a.rs\n+ok\n"
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        ]
+                    })
+                    .to_string()
+                } else {
+                    r#"{"name":"sessions/trace-1","state":"COMPLETED"}"#.to_string()
+                };
+                captured.push((req_line, headers));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            captured
+        });
+
+        let executor =
+            JulesSessionExecutor::with_base_url("test-key".into(), format!("http://{addr}"));
+        let expected_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let _default_guard = tracing::subscriber::set_default(subscriber);
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), "arkhe=daemon-jules".to_string());
+        let span = tracing::info_span!("jules.session.executor");
+        crate::telemetry::restore_parent(&span, &incoming);
+
+        async {
+            let created = executor
+                .create_session(&permit, prompt, repo, branch)
+                .await
+                .unwrap();
+            assert_eq!(created.session_name, "sessions/trace-1");
+
+            let waited = executor
+                .wait_for_completion("sessions/trace-1")
+                .await
+                .unwrap();
+            assert_eq!(waited.session_name, "sessions/trace-1");
+
+            let polled = executor.poll_session("sessions/trace-1").await.unwrap();
+            assert!(matches!(polled, RemoteSessionStatus::Completed(_)));
+        }
+        .instrument(span)
+        .await;
+
+        let captured = server.await.unwrap();
+        assert_eq!(captured.len(), 5);
+        assert!(captured[0].0.starts_with("POST /sessions "));
+        assert!(captured[1].0.starts_with("GET /sessions/trace-1 "));
+        assert!(captured[2]
+            .0
+            .starts_with("GET /sessions/trace-1/activities "));
+        assert!(captured[3].0.starts_with("GET /sessions/trace-1 "));
+        assert!(captured[4]
+            .0
+            .starts_with("GET /sessions/trace-1/activities "));
+
+        for (req_line, headers) in &captured {
+            let tp = headers
+                .get("traceparent")
+                .unwrap_or_else(|| panic!("cabeçalho W3C traceparent ausente em {req_line}"));
+            assert_eq!(
+                sanitize_w3c_traceparent(Some(tp)).as_deref(),
+                Some(tp.as_str()),
+                "traceparent inválido propagado em {req_line}: {tp}"
+            );
+            assert!(
+                tp.starts_with(&format!("00-{expected_trace_id}-")),
+                "trace_id divergente em {req_line}: {tp}"
+            );
+            assert_eq!(
+                headers.get("tracestate").map(String::as_str),
+                Some("arkhe=daemon-jules"),
+                "tracestate divergente em {req_line}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

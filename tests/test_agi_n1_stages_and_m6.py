@@ -444,6 +444,30 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                 signature_ref="sig://h5-v2/aibom-arkhe-agi-n1",
             )
 
+        from agi_n1_stages.model_registry import AacaAlgorithmCardRef
+        from agi_n1_stages.telemetry import evaluate_conformal_shift_calibration
+
+        card = AacaAlgorithmCardRef(
+            algorithm_id="A3",
+            family="F1",
+            invariant_derivation="Equações de escore X^T(y-p)=0 com regularização L2.",
+            adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
+            impossibility_bound="VC: d+1",
+            problem_class="classificacao_calibrada_n1",
+            inductive_bias="fronteira_linear_calibrada",
+            gate_id="A-G2",
+            evidence_digests=("d" * 64,),
+        )
+        conformal_report = evaluate_conformal_shift_calibration(
+            predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
+            actual_outcomes=(True, True, True, False, False),
+            calibration_scores=(0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.22, 0.25, 0.30),
+            eval_scores=(0.06, 0.09, 0.11, 0.14, 0.17, 0.19, 0.21, 0.24, 0.27, 0.29),
+            shift_kind="covariate_shift",
+            alpha=0.10,
+            coverage_margin=0.02,
+        )
+
         reg.register_model("arkhe-agi-n1", "1.0.0", addr_v1)
         reg.bind_model_weights_hash("arkhe-agi-n1", "1.0.0", "a" * 64)
         reg.pin("arkhe-agi-n1", "1.0.0")
@@ -453,6 +477,8 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             promotion_bundle=_bundle("1.0.0", "a" * 64),
             refutation_clearance=clearance,
             aibom_document=_aibom("a" * 64),
+            algorithm_card=card,
+            conformal_shift_report=conformal_report,
         )
 
         reg.register_model("arkhe-agi-n1", "1.1.0", addr_v11)
@@ -464,6 +490,8 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             promotion_bundle=_bundle("1.1.0", "b" * 64),
             refutation_clearance=clearance,
             aibom_document=_aibom("b" * 64),
+            algorithm_card=card,
+            conformal_shift_report=conformal_report,
         )
 
         reg.register_model("arkhe-agi-n1", "2.0.0", addr_v2)
@@ -475,6 +503,8 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             promotion_bundle=_bundle("2.0.0", "c" * 64),
             refutation_clearance=clearance,
             aibom_document=_aibom("c" * 64),
+            algorithm_card=card,
+            conformal_shift_report=conformal_report,
         )
         reg.pin("arkhe-agi-n1", "1.1.0")
 
@@ -1423,7 +1453,12 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             registry.register_model("arkhe-agi-n1", "1.0.0", "0x" + "11" * 20)
             registry.bind_model_weights_hash("arkhe-agi-n1", "1.0.0", "d" * 64)
             registry.pin("arkhe-agi-n1", "1.0.0")
-            from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
+            from agi_n1_stages.model_registry import (
+                AacaAlgorithmCardRef,
+                AiArtifactPin,
+                AibomDocument,
+            )
+            from agi_n1_stages.telemetry import evaluate_conformal_shift_calibration
 
             registry.promote(
                 "arkhe-agi-n1",
@@ -1459,6 +1494,26 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     ),
                     v0_formal_anchor_digest="e" * 64,
                     signature_ref="sig://h5-v2/aibom-handoff",
+                ),
+                algorithm_card=AacaAlgorithmCardRef(
+                    algorithm_id="A3",
+                    family="F1",
+                    invariant_derivation="Equações de escore X^T(y-p)=0 com regularização L2.",
+                    adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
+                    impossibility_bound="VC: d+1",
+                    problem_class="classificacao_calibrada_n1",
+                    inductive_bias="fronteira_linear_calibrada",
+                    gate_id="A-G2",
+                    evidence_digests=("d" * 64,),
+                ),
+                conformal_shift_report=evaluate_conformal_shift_calibration(
+                    predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
+                    actual_outcomes=(True, True, True, False, False),
+                    calibration_scores=(0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.22, 0.25, 0.30),
+                    eval_scores=(0.06, 0.09, 0.11, 0.14, 0.17, 0.19, 0.21, 0.24, 0.27, 0.29),
+                    shift_kind="covariate_shift",
+                    alpha=0.10,
+                    coverage_margin=0.02,
                 ),
             )
 
@@ -1874,7 +1929,12 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             registry.register_model("arkhe-agi-n1", "1.0.0", "0x" + "11" * 20)
             registry.bind_model_weights_hash("arkhe-agi-n1", "1.0.0", "d" * 64)
             registry.pin("arkhe-agi-n1", "1.0.0")
-            from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
+            from agi_n1_stages.model_registry import (
+                AacaAlgorithmCardRef,
+                AiArtifactPin,
+                AibomDocument,
+            )
+            from agi_n1_stages.telemetry import evaluate_conformal_shift_calibration
 
             registry.promote(
                 "arkhe-agi-n1",
@@ -1910,6 +1970,26 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     ),
                     v0_formal_anchor_digest="e" * 64,
                     signature_ref="sig://h5-v2/aibom-ssrf",
+                ),
+                algorithm_card=AacaAlgorithmCardRef(
+                    algorithm_id="A3",
+                    family="F1",
+                    invariant_derivation="Equações de escore X^T(y-p)=0 com regularização L2.",
+                    adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
+                    impossibility_bound="VC: d+1",
+                    problem_class="classificacao_calibrada_n1",
+                    inductive_bias="fronteira_linear_calibrada",
+                    gate_id="A-G2",
+                    evidence_digests=("d" * 64,),
+                ),
+                conformal_shift_report=evaluate_conformal_shift_calibration(
+                    predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
+                    actual_outcomes=(True, True, True, False, False),
+                    calibration_scores=(0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.22, 0.25, 0.30),
+                    eval_scores=(0.06, 0.09, 0.11, 0.14, 0.17, 0.19, 0.21, 0.24, 0.27, 0.29),
+                    shift_kind="covariate_shift",
+                    alpha=0.10,
+                    coverage_margin=0.02,
                 ),
             )
             ticket = N1TicketRequest(

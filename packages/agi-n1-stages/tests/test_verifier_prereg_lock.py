@@ -285,8 +285,9 @@ def test_model_registry_client_rejects_promotion_without_f2_f6_bundle() -> None:
         reg.promote("arkhe-agi-n1", "3.0.0", promotion_bundle=valid_bundle)
     assert exc_after_unpin.value.reason == "unpinned_model_version_rejected"
 
-    # 7. Com pin ativo + weights_sha256 casando + bundle F1/F4/F2/F6 válido + RefutationClearance + AibomDocument -> promoção liberada
-    from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
+    # 7. Com pin ativo + weights_sha256 casando + bundle F1/F4/F2/F6 válido + RefutationClearance + AibomDocument + AACA -> promoção liberada
+    from agi_n1_stages.model_registry import AacaAlgorithmCardRef, AiArtifactPin, AibomDocument
+    from agi_n1_stages.telemetry import evaluate_conformal_shift_calibration
 
     reg.pin("arkhe-agi-n1", "3.0.0")
     promoted = reg.promote(
@@ -311,6 +312,26 @@ def test_model_registry_client_rejects_promotion_without_f2_f6_bundle() -> None:
             ),
             v0_formal_anchor_digest="e" * 64,
             signature_ref="sig://h5-v2/aibom-3.0.0",
+        ),
+        algorithm_card=AacaAlgorithmCardRef(
+            algorithm_id="A3",
+            family="F1",
+            invariant_derivation="Equações de escore X^T(y-p)=0 com regularização L2.",
+            adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
+            impossibility_bound="VC: d+1",
+            problem_class="classificacao_calibrada_n1",
+            inductive_bias="fronteira_linear_calibrada",
+            gate_id="A-G2",
+            evidence_digests=("d" * 64,),
+        ),
+        conformal_shift_report=evaluate_conformal_shift_calibration(
+            predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
+            actual_outcomes=(True, True, True, False, False),
+            calibration_scores=(0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.22, 0.25, 0.30),
+            eval_scores=(0.06, 0.09, 0.11, 0.14, 0.17, 0.19, 0.21, 0.24, 0.27, 0.29),
+            shift_kind="covariate_shift",
+            alpha=0.10,
+            coverage_margin=0.02,
         ),
     )
     assert promoted.promoted is True
@@ -433,7 +454,8 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
     assert verified.tokenizer_digest == "c" * 64
     assert verified.global_agi_validated is False
 
-    from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
+    from agi_n1_stages.model_registry import AacaAlgorithmCardRef, AiArtifactPin, AibomDocument
+    from agi_n1_stages.telemetry import evaluate_conformal_shift_calibration
 
     promoted = reg.promote(
         "arkhe-agi-n1",
@@ -457,6 +479,26 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
             ),
             v0_formal_anchor_digest="e" * 64,
             signature_ref="sig://h5-v2/aibom-3.1.0",
+        ),
+        algorithm_card=AacaAlgorithmCardRef(
+            algorithm_id="A3",
+            family="F1",
+            invariant_derivation="Equações de escore X^T(y-p)=0 com regularização L2.",
+            adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
+            impossibility_bound="VC: d+1",
+            problem_class="classificacao_calibrada_n1",
+            inductive_bias="fronteira_linear_calibrada",
+            gate_id="A-G2",
+            evidence_digests=("d" * 64,),
+        ),
+        conformal_shift_report=evaluate_conformal_shift_calibration(
+            predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
+            actual_outcomes=(True, True, True, False, False),
+            calibration_scores=(0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.22, 0.25, 0.30),
+            eval_scores=(0.06, 0.09, 0.11, 0.14, 0.17, 0.19, 0.21, 0.24, 0.27, 0.29),
+            shift_kind="covariate_shift",
+            alpha=0.10,
+            coverage_margin=0.02,
         ),
     )
     assert promoted.promoted is True
@@ -553,7 +595,8 @@ def test_model_registry_client_requires_tokenizer_digest_fail_closed() -> None:
     assert verified_with_tok.tokenizer_digest == tokenizer_digest
     assert verified_with_tok.global_agi_validated is False
 
-    from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
+    from agi_n1_stages.model_registry import AacaAlgorithmCardRef, AiArtifactPin, AibomDocument
+    from agi_n1_stages.telemetry import evaluate_conformal_shift_calibration
 
     promoted = reg.promote(
         "arkhe-agi-n1",
@@ -577,6 +620,26 @@ def test_model_registry_client_requires_tokenizer_digest_fail_closed() -> None:
             ),
             v0_formal_anchor_digest="e" * 64,
             signature_ref="sig://h5-v2/aibom-3.2.0",
+        ),
+        algorithm_card=AacaAlgorithmCardRef(
+            algorithm_id="A3",
+            family="F1",
+            invariant_derivation="Equações de escore X^T(y-p)=0 com regularização L2.",
+            adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
+            impossibility_bound="VC: d+1",
+            problem_class="classificacao_calibrada_n1",
+            inductive_bias="fronteira_linear_calibrada",
+            gate_id="A-G2",
+            evidence_digests=("d" * 64,),
+        ),
+        conformal_shift_report=evaluate_conformal_shift_calibration(
+            predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
+            actual_outcomes=(True, True, True, False, False),
+            calibration_scores=(0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.22, 0.25, 0.30),
+            eval_scores=(0.06, 0.09, 0.11, 0.14, 0.17, 0.19, 0.21, 0.24, 0.27, 0.29),
+            shift_kind="covariate_shift",
+            alpha=0.10,
+            coverage_margin=0.02,
         ),
     )
     assert promoted.promoted is True

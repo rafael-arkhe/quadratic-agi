@@ -10,6 +10,18 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 from agi_core.copilot.effect_ledger import (
+    AACA_OPERATIONAL_SEAMS_VERSION,
+    MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL,
+    REASON_REJECTED_ALGORITHM_MISMATCH,
+    REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE,
+    REASON_REJECTED_NO_ADMISSION,
+    REASON_REJECTED_UNRECONCILED_FAILURE,
+    AacaCompetenceReceiptRef,
+    AacaEpistemicState,
+    AacaOperationalSeamError,
+    AacaReconciliationRecord,
+    AacaReconciliationStatus,
+    ContainmentLevel,
     CopilotEffectLedgerPort,
     EffectLedgerError,
     EffectLedgerState,
@@ -17,6 +29,7 @@ from agi_core.copilot.effect_ledger import (
     EffectReservationStatus,
     LedgerPurgeReceipt,
     ProposalEffectRecord,
+    SeamS5BindingVerdict,
     SqliteProposalEffectLedger,
 )
 from agi_core.copilot.mock_backend import MockCopilotBackend
@@ -66,10 +79,22 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
 )
 
 __all__ = [
+    "AACA_OPERATIONAL_SEAMS_VERSION",
     "DEFAULT_MAX_P99_MS",
+    "MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL",
+    "REASON_REJECTED_ALGORITHM_MISMATCH",
+    "REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE",
+    "REASON_REJECTED_NO_ADMISSION",
+    "REASON_REJECTED_UNRECONCILED_FAILURE",
+    "AacaCompetenceReceiptRef",
+    "AacaEpistemicState",
+    "AacaOperationalSeamError",
+    "AacaReconciliationRecord",
+    "AacaReconciliationStatus",
     "ActionGateCopilotClient",
     "AdaptiveMode",
     "ArkheGraphAdapter",
+    "ContainmentLevel",
     "CopilotEffectLedgerPort",
     "CopilotProposal",
     "EffectLedgerError",
@@ -94,6 +119,7 @@ __all__ = [
     "RuntimeClientError",
     "RuntimeHandoffPort",
     "SafetyDecision",
+    "SeamS5BindingVerdict",
     "SqliteProposalEffectLedger",
     "Stage2SimulationResult",
     "compute_p99_ms",

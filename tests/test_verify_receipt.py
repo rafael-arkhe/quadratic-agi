@@ -1044,6 +1044,47 @@ class VerifyReceiptTests(unittest.TestCase):
         self.assertFalse(ok_bad)
         self.assertTrue(any("mmr_root_mismatch" in err for err in bad_errors))
 
+    def test_non_loopback_http_rpc_url_fails_closed(self) -> None:
+        """Fixa contrato: transport injetado usa placeholder RFC 2606 e HTTP externo falha fechado."""
+        called: list[tuple[str, list[Any]]] = []
+
+        def fake_transport(method: str, params: list[Any]) -> Any:
+            called.append((method, params))
+            return "0x1"
+
+        client = verify_receipt._build_rpc_client(transport=fake_transport)
+        self.assertEqual(client.rpc_url, "https://transport.invalid")
+        self.assertFalse(client.rpc_url.startswith("http://"))
+        self.assertFalse(client.rpc_url.endswith(".local"))
+        self.assertEqual(client.call("eth_chainId", []), "0x1")
+        self.assertEqual(called, [("eth_chainId", [])])
+
+        loopback_client = verify_receipt._build_rpc_client(rpc_url="http://127.0.0.1:8545")
+        self.assertEqual(loopback_client.rpc_url, "http://127.0.0.1:8545")
+
+        external_http_url = "http://rpc.example.com"
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+            verify_receipt._build_rpc_client(rpc_url=external_http_url)
+
+        tx_hash = verify_receipt.keccak256_hex(b"tx-external-http")
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+            verify_receipt.verify_stage0_tx_receipt(
+                tx_hash=tx_hash,
+                prompt=b"prompt",
+                rpc_url=external_http_url,
+            )
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+            verify_receipt.fetch_and_verify_receipts(
+                rpc_url=external_http_url,
+                anchor_address="0x000000000000000000000000000000000000a11c",
+            )
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+            verify_receipt.verify_stage3_tx_receipt(
+                tx_hash=tx_hash,
+                prompt=b"prompt",
+                rpc_url=external_http_url,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -318,6 +318,61 @@ jobs:
             msg="Job publish-release deve informar 'release_tag' ao workflow reutilizável.",
         )
 
+    def test_all_workflow_checkouts_disable_persist_credentials(self) -> None:
+        workflows_dir = REPO_ROOT / ".github" / "workflows"
+        self.assertTrue(workflows_dir.is_dir(), ".github/workflows ausente.")
+        workflow_files = sorted(
+            p for p in workflows_dir.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"}
+        )
+        self.assertTrue(workflow_files, "Nenhum workflow encontrado em .github/workflows.")
+
+        total_checkouts = 0
+        violations: list[str] = []
+
+        for wf in workflow_files:
+            rel = wf.relative_to(REPO_ROOT).as_posix()
+            data = yaml.safe_load(wf.read_text(encoding="utf-8"))
+            self.assertIsInstance(data, dict, f"Workflow inválido: {rel}")
+            jobs = data.get("jobs") or {}
+            self.assertIsInstance(jobs, dict, f"Seção 'jobs' inválida em {rel}")
+            for job_id, job in jobs.items():
+                if not isinstance(job, dict):
+                    continue
+                for step_idx, step in enumerate(job.get("steps") or [], start=1):
+                    if not isinstance(step, dict):
+                        continue
+                    uses = str(step.get("uses", "")).strip()
+                    if not (uses == "actions/checkout" or uses.startswith("actions/checkout@")):
+                        continue
+                    total_checkouts += 1
+                    self.assertRegex(
+                        uses,
+                        r"^actions/checkout@[0-9a-f]{40}$",
+                        msg=f"{rel} job={job_id} step={step_idx}: '{uses}' deve ser fixado em SHA-40.",
+                    )
+                    with_cfg = step.get("with")
+                    persist = (
+                        with_cfg.get("persist-credentials") if isinstance(with_cfg, dict) else None
+                    )
+                    if persist is not False:
+                        violations.append(
+                            f"{rel} job={job_id} step={step_idx} ({uses}): persist-credentials={persist!r}"
+                        )
+
+        self.assertGreater(
+            total_checkouts,
+            0,
+            "Nenhum passo actions/checkout encontrado nos workflows.",
+        )
+        self.assertEqual(
+            violations,
+            [],
+            msg=(
+                f"{len(violations)} passo(s) actions/checkout sem 'persist-credentials: false':\n"
+                + "\n".join(violations)
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
