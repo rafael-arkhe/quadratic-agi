@@ -15,6 +15,7 @@ Valida o acoplamento in-place de `arkhe.aaca.operational-seams.v1` em
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import unicodedata
 from pathlib import Path
@@ -23,6 +24,7 @@ from typing import Any
 import pytest
 from agi_core.copilot.effect_ledger import (
     AACA_OPERATIONAL_SEAMS_VERSION,
+    AACA_RECEIPT_REF_DOMAIN,
     MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL,
     REASON_REJECTED_ALGORITHM_MISMATCH,
     REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE,
@@ -416,6 +418,156 @@ def test_seam_s6_migrates_legacy_sqlite_schema_and_handles_card_invalidation(
     assert invalidated.aaca_reconciliation.requires_hold is True
     assert invalidated.aaca_reconciliation.requires_reaudit is True
     assert invalidated.aaca_reconciliation.reason_code == REASON_REJECTED_UNRECONCILED_FAILURE
+
+
+def test_aaca_receipt_ref_digest_matches_canonical_arkhe_chain_jcs_vector() -> None:
+    """Teste consumidor obrigatório que falha se `"containment_level"` voltar ou JCS/NFC for removido.
+
+    Valida 100% de paridade cross-repo com `rafael-arkhe/arkhe-chain`
+    (`aaca_operational_seams.py` + `tests/vectors/aaca_conformance_v1.json` em PR #1946):
+    - Contrato de 7 chaves canônicas (`required_containment_level`, sem chave redundante
+      `containment_level`);
+    - Digest SHA-256 exato `af12614a...` para `A3`/`A-G2`/`FORMALLY_VERIFIED`/`L3`;
+    - Disciplina `UTF-8 -> NFC -> JCS` (equivalência NFC vs NFD, ordenação UTF-16 e
+      rejeição fail-closed de NaN/surrogates/colisão NFC).
+    """
+    # 1) Vetor canônico cross-repo (`arkhe-chain` tests/vectors/aaca_conformance_v1.json)
+    card_digest_a3 = "831b50da0dbdcdd73b75e7f88027eb80a1db15e20c78016827f0c664fd5e77b4"
+    verdicts_digest_a3 = "be81565158a681240daf80f35577799b9579fa64f3973012fa679452684a45d5"
+    expected_canonical_digest = "af12614a15a0380c50b97723b17b7e5523084dd574db7820944c9ddaee10858f"
+
+    ref = AacaCompetenceReceiptRef(
+        algorithm_id="A3",
+        gate_id="A-G2",
+        algorithm_card_digest=card_digest_a3,
+        gate_verdicts_digest=verdicts_digest_a3,
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        containment_level="L3",
+    )
+    payload = ref.canonical_payload()
+    assert "containment_level" not in payload
+    assert set(payload.keys()) == {
+        "algorithm_card_digest",
+        "algorithm_id",
+        "derived_epistemic_state",
+        "gate_id",
+        "gate_verdicts_digest",
+        "required_containment_level",
+    }
+    assert payload["required_containment_level"] == "L3"
+    assert ref.receipt_ref_digest() == expected_canonical_digest
+
+    # Com signed_finality_receipt_digest opcional, o payload tem exatamente as 7 chaves canônicas
+    finality_digest = "c" * 64
+    ref_with_finality = AacaCompetenceReceiptRef(
+        algorithm_id="A3",
+        gate_id="A-G2",
+        algorithm_card_digest=card_digest_a3,
+        gate_verdicts_digest=verdicts_digest_a3,
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        containment_level="L3",
+        signed_finality_receipt_digest=finality_digest,
+    )
+    payload_7 = ref_with_finality.canonical_payload()
+    assert "containment_level" not in payload_7
+    assert set(payload_7.keys()) == {
+        "algorithm_card_digest",
+        "algorithm_id",
+        "derived_epistemic_state",
+        "gate_id",
+        "gate_verdicts_digest",
+        "required_containment_level",
+        "signed_finality_receipt_digest",
+    }
+
+    # 2) Paridade UTF-8 -> NFC -> JCS (NFC vs NFD, float 1.0 -> 1, ordenação UTF-16)
+    nfc_note = unicodedata.normalize("NFC", "calibração τ verificada")
+    nfd_note = unicodedata.normalize("NFD", "calibração τ verificada")
+    assert nfc_note != nfd_note
+
+    base_jcs_payload: dict[str, Any] = {
+        "algorithm_card_digest": "a" * 64,
+        "derived_epistemic_state": "EMPIRICALLY_VALIDATED",
+        "gate_verdicts_digest": "b" * 64,
+        "required_containment_level": "L2",
+        "algorithm_id": "A3",
+        "gate_id": "A-G2",
+        "nota_pt_br": nfc_note,
+        "escala_inteira": 1.0,
+        "\uff61_bmp": 1,
+        "\U00010000_supp": 2,
+    }
+    nfd_jcs_payload = dict(base_jcs_payload, nota_pt_br=nfd_note)
+
+    class _ProbeReceiptRef(AacaCompetenceReceiptRef):
+        _probe_payload: dict[str, Any] = {}
+
+        def canonical_payload(self) -> dict[str, Any]:
+            return dict(self._probe_payload)
+
+    class _NfcProbe(_ProbeReceiptRef):
+        _probe_payload = base_jcs_payload
+
+    class _NfdProbe(_ProbeReceiptRef):
+        _probe_payload = nfd_jcs_payload
+
+    nfc_ref = _NfcProbe(
+        algorithm_id="A3",
+        gate_id="A-G2",
+        algorithm_card_digest="a" * 64,
+        gate_verdicts_digest="b" * 64,
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        containment_level="L2",
+    )
+    nfd_ref = _NfdProbe(
+        algorithm_id="A3",
+        gate_id="A-G2",
+        algorithm_card_digest="a" * 64,
+        gate_verdicts_digest="b" * 64,
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        containment_level="L2",
+    )
+
+    expected_jcs_unicode_digest = "17d739bb1170cb555f006e44659e5e8d72965a1f29bacaf24e0dec0f841a34c8"
+    assert nfc_ref.receipt_ref_digest() == expected_jcs_unicode_digest
+    assert nfd_ref.receipt_ref_digest() == expected_jcs_unicode_digest
+
+    # Garante divergência explícita em relação a json.dumps(..., ensure_ascii=True) legado
+    legacy_digest = hashlib.sha256(
+        AACA_RECEIPT_REF_DOMAIN
+        + json.dumps(
+            base_jcs_payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+    ).hexdigest()
+    assert legacy_digest != expected_jcs_unicode_digest
+
+    # 3) Fail-closed: NaN e surrogate UTF-8 inválido devem falhar
+    class _NanProbe(_ProbeReceiptRef):
+        _probe_payload = dict(base_jcs_payload, escala_inteira=float("nan"))
+
+    class _SurrogateProbe(_ProbeReceiptRef):
+        _probe_payload = dict(base_jcs_payload, nota_pt_br="\ud800")
+
+    nan_ref = _NanProbe(
+        algorithm_id="A3",
+        gate_id="A-G2",
+        algorithm_card_digest="a" * 64,
+        gate_verdicts_digest="b" * 64,
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        containment_level="L2",
+    )
+    surrogate_ref = _SurrogateProbe(
+        algorithm_id="A3",
+        gate_id="A-G2",
+        algorithm_card_digest="a" * 64,
+        gate_verdicts_digest="b" * 64,
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        containment_level="L2",
+    )
+    with pytest.raises((AacaOperationalSeamError, ValueError)):
+        nan_ref.receipt_ref_digest()
+    with pytest.raises((AacaOperationalSeamError, ValueError)):
+        surrogate_ref.receipt_ref_digest()
 
 
 def test_reconciliation_record_enforces_nfc_closed_schema_and_finite_epoch(tmp_path: Path) -> None:

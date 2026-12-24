@@ -7,6 +7,7 @@ de estado paralelas.
 
 from __future__ import annotations
 
+import decimal
 import hashlib
 import json
 import math
@@ -68,8 +69,118 @@ CONTAINMENT_LEVEL_ORDER: Mapping[ContainmentLevel, int] = MappingProxyType(
 )
 
 _ZERO_SHA256_HEX = "0" * 64
+_JCS_MAX_SAFE_INT = (1 << 53) - 1
 _AACA_ALGORITHM_ID_RE = re.compile(r"^A(?:[1-9]|1[0-9]|2[0-3])$")
 _AACA_GATE_ID_RE = re.compile(r"^A-G[0-8]$")
+
+
+def _jcs_encode_number(value: int | float) -> str:
+    """Serializa número JSON segundo ECMAScript `Number::toString` (RFC 8785 §3.2.2.3)."""
+    if isinstance(value, bool):
+        raise AacaOperationalSeamError(
+            f"FAIL_CLOSED: booleano não é número JCS válido: {value!r}.",
+            reason=REASON_REJECTED_NO_ADMISSION,
+            invariant="AACA-S5",
+        )
+    if isinstance(value, int):
+        if abs(value) > _JCS_MAX_SAFE_INT:
+            raise AacaOperationalSeamError(
+                f"FAIL_CLOSED: inteiro fora da faixa segura IEEE-754 (±{_JCS_MAX_SAFE_INT}) em JCS: {value!r}.",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant="AACA-S5",
+            )
+        return str(value)
+    if not math.isfinite(value):
+        raise AacaOperationalSeamError(
+            f"FAIL_CLOSED: valor numérico não finito (NaN/Inf) proibido em JCS (RFC 8785): {value!r}.",
+            reason=REASON_REJECTED_NO_ADMISSION,
+            invariant="AACA-S5",
+        )
+    if value == 0.0:
+        return "0"
+    sign = "-" if value < 0.0 else ""
+    _, digit_tuple, exp = decimal.Decimal(repr(abs(value))).as_tuple()
+    if not isinstance(exp, int):
+        raise AacaOperationalSeamError(
+            f"FAIL_CLOSED: valor numérico não finito proibido em JCS (RFC 8785): {value!r}.",
+            reason=REASON_REJECTED_NO_ADMISSION,
+            invariant="AACA-S5",
+        )
+    raw_digits = "".join(str(d) for d in digit_tuple)
+    digits = raw_digits.rstrip("0")
+    exp += len(raw_digits) - len(digits)
+    k = len(digits)
+    n = k + exp
+    if k <= n <= 21:
+        return sign + digits + ("0" * (n - k))
+    if 0 < n <= 21:
+        return sign + digits[:n] + "." + digits[n:]
+    if -6 < n <= 0:
+        return sign + "0." + ("0" * (-n)) + digits
+    e = n - 1
+    mantissa = digits if k == 1 else f"{digits[0]}.{digits[1:]}"
+    return f"{sign}{mantissa}e{'+' if e > 0 else '-'}{abs(e)}"
+
+
+def _jcs_normalize_utf8_nfc(text: str) -> str:
+    """Valida codificação UTF-8 estrita e normaliza string em Unicode NFC (`UTF-8 -> NFC -> JCS`)."""
+    try:
+        text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise AacaOperationalSeamError(
+            f"FAIL_CLOSED: string inválida em UTF-8 proibida em JCS (RFC 8785): {text!r}.",
+            reason=REASON_REJECTED_NO_ADMISSION,
+            invariant="AACA-S5",
+        ) from exc
+    return unicodedata.normalize("NFC", text)
+
+
+def _jcs_encode_value(value: Any) -> str:
+    """Serializa valor JSON sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785) fail-closed."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return _jcs_encode_number(value)
+    if isinstance(value, str):
+        return json.dumps(_jcs_normalize_utf8_nfc(value), ensure_ascii=False, allow_nan=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_jcs_encode_value(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        normalized_items: dict[str, Any] = {}
+        for key, item_value in value.items():
+            if not isinstance(key, str):
+                raise AacaOperationalSeamError(
+                    f"FAIL_CLOSED: chave de objeto JCS deve ser string: {key!r}.",
+                    reason=REASON_REJECTED_NO_ADMISSION,
+                    invariant="AACA-S5",
+                )
+            normalized_key = _jcs_normalize_utf8_nfc(key)
+            if normalized_key in normalized_items:
+                raise AacaOperationalSeamError(
+                    f"FAIL_CLOSED: colisão de chaves após normalização NFC em JCS: {normalized_key!r}.",
+                    reason=REASON_REJECTED_NO_ADMISSION,
+                    invariant="AACA-S5",
+                )
+            normalized_items[normalized_key] = item_value
+        sorted_keys = sorted(normalized_items, key=lambda k: k.encode("utf-16-be"))
+        members = [
+            f"{json.dumps(k, ensure_ascii=False, allow_nan=False)}:{_jcs_encode_value(normalized_items[k])}"
+            for k in sorted_keys
+        ]
+        return "{" + ",".join(members) + "}"
+    raise AacaOperationalSeamError(
+        f"FAIL_CLOSED: tipo não suportado para serialização JCS (RFC 8785): {type(value).__name__}.",
+        reason=REASON_REJECTED_NO_ADMISSION,
+        invariant="AACA-S5",
+    )
+
+
+def _jcs_canonical_bytes(payload: Any) -> bytes:
+    """Serializa payload em bytes UTF-8 canônicos sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785)."""
+    return _jcs_encode_value(payload).encode("utf-8")
+
 
 ALLOWED_EFFECT_TRANSITIONS: frozenset[tuple[EffectLedgerState, EffectLedgerState]] = frozenset(
     CANONICAL_EFFECT_TRANSITIONS
@@ -370,12 +481,11 @@ class AacaCompetenceReceiptRef:
         return self.containment_level
 
     def canonical_payload(self) -> dict[str, Any]:
-        """Retorna representação dicionário determinística do recibo AACA."""
+        """Retorna representação dicionário determinística do recibo AACA (7 chaves canônicas)."""
         state = AacaEpistemicState.parse(self.derived_epistemic_state)
         payload: dict[str, Any] = {
             "algorithm_card_digest": self.algorithm_card_digest,
             "algorithm_id": self.algorithm_id,
-            "containment_level": self.containment_level,
             "derived_epistemic_state": state.value,
             "gate_id": self.gate_id,
             "gate_verdicts_digest": self.gate_verdicts_digest,
@@ -386,8 +496,8 @@ class AacaCompetenceReceiptRef:
         return payload
 
     def receipt_ref_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico desta referência de recibo AACA."""
-        encoded = _canonical_nfc_jcs_bytes(self.canonical_payload())
+        """Calcula o digest SHA-256 canônico (`UTF-8 -> NFC -> JCS`, RFC 8785) desta referência de recibo AACA."""
+        encoded = _jcs_canonical_bytes(self.canonical_payload())
         return hashlib.sha256(AACA_RECEIPT_REF_DOMAIN + encoded).hexdigest()
 
     def satisfies_containment_level(self, requested_level: ContainmentLevel | None = None) -> bool:
