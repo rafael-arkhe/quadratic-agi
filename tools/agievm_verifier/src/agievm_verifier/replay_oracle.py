@@ -8,7 +8,6 @@ Python `agievm_verifier` em `rafael-arkhe/quadratic-agi`, sem dependências de
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -24,7 +23,7 @@ from .abi import (
     hex_to_bytes,
     keccak256,
 )
-from .agi_n1_receipt_canon import assert_tcb_isolated
+from .agi_n1_receipt_canon import _loads_strict_json_object, assert_tcb_isolated
 
 REPLAY_ORACLE_SCHEMA_VERSION: str = "agievm-replay-oracle-v1"
 REPLAY_ORACLE_DOMAIN_SEPARATOR: str = "ARKHE_AGIEVM_REPLAY_ORACLE_V1"
@@ -178,6 +177,14 @@ class ReplayDifferentialOracle(Protocol):
 def _parse_vector_entry(entry: dict[str, Any]) -> ReplayOracleVector:
     if not isinstance(entry, dict):
         raise ReplayOracleError("Entrada de vetor canônico inválida (esperado objeto JSON)")
+    unknown_vector_keys = sorted(
+        str(key) for key in entry.keys() if key not in REPLAY_ORACLE_VECTOR_ALLOWED_KEYS
+    )
+    if unknown_vector_keys:
+        raise ReplayOracleError(
+            f"FAIL_CLOSED: chaves desconhecidas em item de vectors[]: "
+            f"{', '.join(unknown_vector_keys)}"
+        )
     try:
         return ReplayOracleVector(
             case_id=str(entry["case_id"]),
@@ -209,12 +216,18 @@ def load_canonical_replay_suite(path: Path | None = None) -> ReplayOracleSuite:
             .read_text(encoding="utf-8")
         )
     try:
-        doc = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+        doc = _loads_strict_json_object(raw_text, context="vetor canônico de replay")
+    except ValueError as exc:
         raise ReplayOracleError(f"JSON inválido no vetor canônico de replay: {exc}") from exc
 
-    if not isinstance(doc, dict):
-        raise ReplayOracleError("Vetor canônico de replay deve ser um objeto JSON")
+    unknown_root_keys = sorted(
+        str(key) for key in doc.keys() if key not in REPLAY_ORACLE_SUITE_ALLOWED_KEYS
+    )
+    if unknown_root_keys:
+        raise ReplayOracleError(
+            f"FAIL_CLOSED: chaves desconhecidas no vetor canônico de replay: "
+            f"{', '.join(unknown_root_keys)}"
+        )
 
     schema_version = doc.get("schema_version")
     if schema_version != REPLAY_ORACLE_SCHEMA_VERSION:

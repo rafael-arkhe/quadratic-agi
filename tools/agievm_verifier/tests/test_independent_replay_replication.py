@@ -408,7 +408,7 @@ def test_jcs_canonicalization_matches_shared_rust_python_vectors() -> None:
 
     for vector in vectors:
         vector_id = vector["id"]
-        canonical = canonicalize_jcs(vector["input"])
+        canonical = canonicalize_jcs(vector["input"], normalize_nfc=False)
         expected = vector["expected_canonical_json"]
         assert canonical == expected, (
             f"Divergência RFC 8785 (JCS) no vetor {vector_id}: "
