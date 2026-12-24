@@ -13,7 +13,9 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import sys
+import tempfile
 import unicodedata
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
@@ -370,7 +372,7 @@ class _IncrementalCanonicalRecordsHasher:
 
 
 class _IncrementalRecordWriter:
-    """Escritor incremental em disco para NDJSON, Parquet (Arrow) e JSON array legado."""
+    """Escritor incremental e atômico (fail-closed) para NDJSON, Parquet (Arrow) e JSON legado."""
 
     def __init__(
         self,
@@ -383,6 +385,7 @@ class _IncrementalRecordWriter:
             raise ValueError(f"output_format não suportado: {output_format!r}")
         self._output_path = output_path
         self._output_format = output_format
+        self._tmp_path: Path | None = None
         self._strict_schema = strict_schema
         self._file: IO[str] | None = None
         self._parquet_writer: Any = None
@@ -396,12 +399,33 @@ class _IncrementalRecordWriter:
             pa, pq = _import_pyarrow()
             self._pa = pa
             self._parquet_schema = _build_parquet_output_schema(pa)
-            self._parquet_writer = pq.ParquetWriter(
-                self._output_path,
-                self._parquet_schema,
-            )
+            with tempfile.NamedTemporaryFile(
+                dir=self._output_path.parent,
+                prefix=f".{self._output_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                self._tmp_path = Path(tmp_file.name)
+            try:
+                self._parquet_writer = pq.ParquetWriter(
+                    self._tmp_path,
+                    self._parquet_schema,
+                )
+            except Exception:
+                self._tmp_path.unlink(missing_ok=True)
+                self._tmp_path = None
+                raise
         else:
-            self._file = self._output_path.open("w", encoding="utf-8")
+            tmp_text = tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self._output_path.parent,
+                prefix=f".{self._output_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            )
+            self._tmp_path = Path(tmp_text.name)
+            self._file = tmp_text
         return self
 
     def write_batch(self, records: list[dict[str, Any]]) -> None:
@@ -445,6 +469,7 @@ class _IncrementalRecordWriter:
             self._written_count += len(rows)
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        committed = False
         try:
             if exc_type is None:
                 if self._output_format == "json" and self._file is not None:
@@ -456,6 +481,16 @@ class _IncrementalRecordWriter:
                     if self._written_count == 0:
                         empty_table = self._pa.Table.from_pylist([], schema=self._parquet_schema)
                         self._parquet_writer.write_table(empty_table)
+                if self._file is not None:
+                    self._file.flush()
+                    self._file.close()
+                    self._file = None
+                if self._parquet_writer is not None:
+                    self._parquet_writer.close()
+                    self._parquet_writer = None
+                if self._tmp_path is not None:
+                    os.replace(self._tmp_path, self._output_path)
+                    committed = True
         finally:
             if self._file is not None:
                 self._file.close()
@@ -463,8 +498,9 @@ class _IncrementalRecordWriter:
             if self._parquet_writer is not None:
                 self._parquet_writer.close()
                 self._parquet_writer = None
-            if exc_type is not None:
-                self._output_path.unlink(missing_ok=True)
+            if not committed and self._tmp_path is not None:
+                self._tmp_path.unlink(missing_ok=True)
+            self._tmp_path = None
 
 
 def build_parser() -> argparse.ArgumentParser:
