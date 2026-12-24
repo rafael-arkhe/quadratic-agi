@@ -17,15 +17,11 @@ import hashlib
 import json
 import os
 import struct
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from agi_core.anti_pickle_guard import (
-    UnsafePickleArtifactError,
-    assert_not_pickle_artifact,
-    assert_not_pickle_file,
-)
 from agi_core.graph_contract import (
     GRAPH_CONTRACT_SCHEMA_VERSION,
     CheckpointRecord,
@@ -57,6 +53,28 @@ from agi_core.vision_ocr import (
     VisionOcrGroundingAdapter,
     build_deterministic_png_bytes,
 )
+
+try:
+    from agi_n1_stages.anti_pickle_guard import (
+        UnsafePickleArtifactError as UnsafePickleArtifactError,
+    )
+    from agi_n1_stages.anti_pickle_guard import (
+        assert_not_pickle_artifact,
+        assert_not_pickle_file,
+    )
+except ModuleNotFoundError:  # pragma: no cover - fallback para execução direta do repositório
+    _parents = Path(__file__).resolve().parents
+    if len(_parents) > 3:
+        _agi_n1_stages_src = _parents[3] / "agi-n1-stages" / "src"
+        if _agi_n1_stages_src.is_dir() and str(_agi_n1_stages_src) not in sys.path:
+            sys.path.insert(0, str(_agi_n1_stages_src))
+    from agi_n1_stages.anti_pickle_guard import (
+        UnsafePickleArtifactError as UnsafePickleArtifactError,
+    )
+    from agi_n1_stages.anti_pickle_guard import (
+        assert_not_pickle_artifact,
+        assert_not_pickle_file,
+    )
 
 
 class JsonlWalCheckpointStore:

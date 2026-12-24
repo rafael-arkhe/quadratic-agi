@@ -22,19 +22,19 @@ _AGI_CORE_SRC = Path(__file__).resolve().parents[4] / "packages" / "agi-core" / 
 if _AGI_CORE_SRC.is_dir() and str(_AGI_CORE_SRC) not in sys.path:
     sys.path.insert(0, str(_AGI_CORE_SRC))
 
-from agi_core.anti_pickle_guard import (  # noqa: E402
-    UnsafePickleArtifactError as UnsafePickleArtifactError,
-)
-from agi_core.anti_pickle_guard import (  # noqa: E402
-    assert_not_pickle_artifact,
-    assert_not_pickle_file,
-)
 from agi_core.receipt_kernel import (  # noqa: E402
     abi_encode_string,
     encode_uint256,
     keccak256,
 )
 
+from agi_n1_stages.anti_pickle_guard import (  # noqa: E402
+    UnsafePickleArtifactError as UnsafePickleArtifactError,
+)
+from agi_n1_stages.anti_pickle_guard import (  # noqa: E402
+    assert_not_pickle_artifact,
+    assert_not_pickle_file,
+)
 from agi_n1_stages.telemetry import (  # noqa: E402
     ConformalShiftCalibrationError,
     ConformalShiftCalibrationReport,
