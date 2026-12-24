@@ -16,6 +16,7 @@ import pytest
 from agievm_verifier.abi import (
     ACTION_RECEIPT_ANCHORED_TOPIC,
     ACTION_RECEIPT_V2_ANCHORED_TOPIC,
+    ACTION_TYPE_STATE_TRANSITION,
     RECEIPT_ANCHORED_SIGNATURE,
     RECEIPT_ANCHORED_TOPIC,
     SELECTOR_CARD,
@@ -1259,11 +1260,32 @@ def test_s3_mode_stage3_skill_bound_and_typed_actions_and_cli(tmp_path: Path) ->
         gate_version=GATE_VERSION,
         policy_id=POLICY_ID,
         signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
-        action_type=3,
+        action_type=ACTION_TYPE_STATE_TRANSITION,
         dapp_name="uniswap-v4-router",
         skill_hash=skill_hash,
     )
     typed_event = ActionReceiptAnchoredEvent(
+        receipt_hash=typed_receipt_hash,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        action_type=ACTION_TYPE_STATE_TRANSITION,
+        dapp_name="uniswap-v4-router",
+        skill_hash=skill_hash,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        emitter=GATE_ADDR,
+    )
+    typed_log = encode_action_receipt_anchored_log(typed_event, GATE_ADDR)
+    decoded_typed = decode_action_receipt_anchored_log(typed_log)
+    assert decoded_typed.dapp_name == "uniswap-v4-router"
+    assert decoded_typed.action_type == ACTION_TYPE_STATE_TRANSITION
+    assert decoded_typed.skill_hash == skill_hash
+
+    # Caso negativo: actionType fora do enum fechado ActionGate.ActionType (0, 1, 2) deve falhar fechado
+    invalid_typed_event = ActionReceiptAnchoredEvent(
         receipt_hash=typed_receipt_hash,
         proposal_hash=PROPOSAL_HASH,
         model_id=MODEL_ID,
@@ -1277,11 +1299,10 @@ def test_s3_mode_stage3_skill_bound_and_typed_actions_and_cli(tmp_path: Path) ->
         signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
         emitter=GATE_ADDR,
     )
-    typed_log = encode_action_receipt_anchored_log(typed_event, GATE_ADDR)
-    decoded_typed = decode_action_receipt_anchored_log(typed_log)
-    assert decoded_typed.dapp_name == "uniswap-v4-router"
-    assert decoded_typed.action_type == 3
-    assert decoded_typed.skill_hash == skill_hash
+    invalid_typed_log = encode_action_receipt_anchored_log(invalid_typed_event, GATE_ADDR)
+    with pytest.raises(AbiDecodingError, match="actionType fora do enum"):
+        decode_action_receipt_anchored_log(invalid_typed_log)
+
     tx_typed = bytes_to_hex(keccak256(b"tx-stage3-typed"))
 
     with MockJsonRpcServer(
