@@ -12,9 +12,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -27,7 +29,11 @@ from agi_n1_stages.governance.retention import (
     RetentionEngine,
     iter_retention_sweep_batches,
 )
-from agi_n1_stages.governance.schema import canonical_json_bytes
+from agi_n1_stages.governance.schema import (
+    canonical_json_bytes,
+    canonical_json_text,
+    canonicalize_json_value,
+)
 
 M6_RETENTION_SWEEP_RECEIPT_SCHEMA_VERSION = "1.0.0"
 DEFAULT_REGISTRY_PATH = DEFAULT_COMPLIANCE_DIR / "registro-base-legal-finalidade.json"
@@ -46,6 +52,7 @@ PARQUET_STANDARD_FIELDS: tuple[str, ...] = (
     "shredded_at",
     "shred_commitment",
 )
+ALLOWED_RECORD_FIELDS: frozenset[str] = frozenset(PARQUET_STANDARD_FIELDS)
 
 
 @dataclass(frozen=True)
@@ -102,16 +109,49 @@ def _import_pyarrow() -> tuple[Any, Any]:
     return pa, pq
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Constante JSON não finita proibida no CLI M6: {token!r}")
+
+
 def _normalize_parquet_value(value: Any) -> Any:
-    """Normaliza valores Arrow/Python para tipos JSON-canônicos determinísticos."""
+    """Normaliza valores Arrow/Python para tipos JSON-canônicos determinísticos (UTF-8 -> NFC)."""
     if isinstance(value, datetime):
         dt = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
         return dt.isoformat().replace("+00:00", "Z")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Valor float não finito proibido em entrada Parquet M6: {value!r}")
+        return 0.0 if value == 0.0 else value
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"String UTF-8 inválida em entrada Parquet M6: {exc}") from exc
+        return unicodedata.normalize("NFC", value)
     if isinstance(value, list):
         return [_normalize_parquet_value(item) for item in value]
     if isinstance(value, dict):
-        return {str(k): _normalize_parquet_value(v) for k, v in value.items()}
+        normalized: dict[str, Any] = {}
+        for raw_k, raw_v in value.items():
+            norm_k = _normalize_parquet_value(str(raw_k))
+            if norm_k in normalized:
+                raise ValueError(f"Colisão de chave após normalização NFC em Parquet: {norm_k!r}")
+            normalized[norm_k] = _normalize_parquet_value(raw_v)
+        return normalized
     return value
+
+
+def _validate_record_schema(record: Mapping[str, Any], *, strict_schema: bool) -> dict[str, Any]:
+    """Valida canonicalidade (UTF-8 -> NFC -> JCS, sem NaN) e semântica fechada quando strict_schema=True."""
+    normalized = canonicalize_json_value(dict(record))
+    assert isinstance(normalized, dict)
+    if strict_schema:
+        unknown_keys = sorted(set(normalized.keys()) - ALLOWED_RECORD_FIELDS)
+        if unknown_keys:
+            raise ValueError(
+                f"Chaves não declaradas no schema M6 (--strict-schema ativo): {unknown_keys}"
+            )
+    return normalized
 
 
 def _validate_parquet_input_schema(schema: Any, *, pa: Any, input_path: Path) -> None:
@@ -176,7 +216,7 @@ def _iter_jsonl_records(input_path: Path) -> Iterator[dict[str, Any]]:
             line = raw_line.strip()
             if not line:
                 continue
-            item = json.loads(line)
+            item = json.loads(line, parse_constant=_reject_non_finite_json_constant)
             if not isinstance(item, dict):
                 raise ValueError(
                     f"Linha {line_no} de {input_path} deve conter um objeto JSON, "
@@ -212,7 +252,7 @@ def _iter_json_array_records(input_path: Path) -> Iterator[dict[str, Any]]:
         if not first_chunk:
             raise ValueError(f"Arquivo de entrada vazio: {input_path}")
         fh.seek(0)
-        parsed = json.load(fh)
+        parsed = json.load(fh, parse_constant=_reject_non_finite_json_constant)
 
     if not isinstance(parsed, list):
         raise ValueError(
@@ -283,33 +323,32 @@ def _stringify_optional_field(value: Any) -> str | None:
     if value is None:
         return None
     if isinstance(value, str):
-        return value
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return str(canonicalize_json_value(value))
+    return canonical_json_text(value)
 
 
-def _project_record_to_parquet_row(record: Mapping[str, Any]) -> dict[str, str | None]:
+def _project_record_to_parquet_row(
+    record: Mapping[str, Any],
+    *,
+    strict_schema: bool = True,
+) -> dict[str, str | None]:
     """Projeta um registro resultante para o schema Arrow canônico de saída."""
+    normalized = _validate_record_schema(record, strict_schema=strict_schema)
     row: dict[str, str | None] = {
-        "record_id": _stringify_optional_field(record.get("record_id")),
-        "activity_id": str(record["activity_id"]),
-        "created_at": str(record["created_at"]),
-        "payload": _stringify_optional_field(record.get("payload")),
-        "retention_status": _stringify_optional_field(record.get("retention_status")),
-        "anonymized_at": _stringify_optional_field(record.get("anonymized_at")),
-        "pii_commitment": _stringify_optional_field(record.get("pii_commitment")),
-        "shredded_at": _stringify_optional_field(record.get("shredded_at")),
-        "shred_commitment": _stringify_optional_field(record.get("shred_commitment")),
+        "record_id": _stringify_optional_field(normalized.get("record_id")),
+        "activity_id": str(normalized["activity_id"]),
+        "created_at": str(normalized["created_at"]),
+        "payload": _stringify_optional_field(normalized.get("payload")),
+        "retention_status": _stringify_optional_field(normalized.get("retention_status")),
+        "anonymized_at": _stringify_optional_field(normalized.get("anonymized_at")),
+        "pii_commitment": _stringify_optional_field(normalized.get("pii_commitment")),
+        "shredded_at": _stringify_optional_field(normalized.get("shredded_at")),
+        "shred_commitment": _stringify_optional_field(normalized.get("shred_commitment")),
         "extra_json": None,
     }
-    standard_set = set(PARQUET_STANDARD_FIELDS)
-    extras = {k: v for k, v in record.items() if k not in standard_set}
+    extras = {k: v for k, v in normalized.items() if k not in ALLOWED_RECORD_FIELDS}
     if extras:
-        row["extra_json"] = json.dumps(
-            extras,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+        row["extra_json"] = canonical_json_text(extras)
     return row
 
 
@@ -335,12 +374,19 @@ class _IncrementalCanonicalRecordsHasher:
 class _IncrementalRecordWriter:
     """Escritor incremental e atômico (fail-closed) para NDJSON, Parquet (Arrow) e JSON legado."""
 
-    def __init__(self, *, output_path: Path, output_format: str) -> None:
+    def __init__(
+        self,
+        *,
+        output_path: Path,
+        output_format: str,
+        strict_schema: bool = True,
+    ) -> None:
         if output_format not in SUPPORTED_FORMATS:
             raise ValueError(f"output_format não suportado: {output_format!r}")
         self._output_path = output_path
         self._output_format = output_format
         self._tmp_path: Path | None = None
+        self._strict_schema = strict_schema
         self._file: IO[str] | None = None
         self._parquet_writer: Any = None
         self._parquet_schema: Any = None
@@ -388,20 +434,25 @@ class _IncrementalRecordWriter:
         if self._output_format == "jsonl":
             assert self._file is not None
             for rec in records:
-                self._file.write(
-                    json.dumps(rec, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-                    + "\n"
-                )
+                validated = _validate_record_schema(rec, strict_schema=self._strict_schema)
+                self._file.write(canonical_json_text(validated) + "\n")
                 self._written_count += 1
             return
         if self._output_format == "json":
             assert self._file is not None
             for rec in records:
+                validated = _validate_record_schema(rec, strict_schema=self._strict_schema)
                 if self._written_count == 0:
                     self._file.write("[\n")
                 else:
                     self._file.write(",\n")
-                serialized = json.dumps(rec, ensure_ascii=False, sort_keys=True, indent=2)
+                serialized = json.dumps(
+                    validated,
+                    ensure_ascii=False,
+                    sort_keys=False,
+                    indent=2,
+                    allow_nan=False,
+                )
                 indented = "\n".join(f"  {line}" for line in serialized.splitlines())
                 self._file.write(indented)
                 self._written_count += 1
@@ -409,7 +460,10 @@ class _IncrementalRecordWriter:
         if self._output_format == "parquet":
             assert self._parquet_writer is not None
             assert self._pa is not None
-            rows = [_project_record_to_parquet_row(rec) for rec in records]
+            rows = [
+                _project_record_to_parquet_row(rec, strict_schema=self._strict_schema)
+                for rec in records
+            ]
             table = self._pa.Table.from_pylist(rows, schema=self._parquet_schema)
             self._parquet_writer.write_table(table)
             self._written_count += len(rows)
@@ -508,6 +562,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_BATCH_SIZE,
         help=f"Quantidade de registros processados por lote em streaming (padrão: {DEFAULT_BATCH_SIZE}).",
     )
+    parser.add_argument(
+        "--strict-schema",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Rejeita em modo fail-closed chaves não declaradas no schema M6 "
+            "na ingestão e projeção Parquet/NDJSON/JSON (padrão: ativo)."
+        ),
+    )
     return parser
 
 
@@ -526,6 +589,9 @@ def main(argv: list[str] | None = None) -> int:
             args.input,
             batch_size=args.batch_size,
         )
+        validated_records_iter = (
+            _validate_record_schema(rec, strict_schema=args.strict_schema) for rec in records_iter
+        )
         output_format = _resolve_output_format(
             args.output_format,
             input_format=input_format,
@@ -536,7 +602,7 @@ def main(argv: list[str] | None = None) -> int:
         report: RetentionSweepReport | None = None
 
         batches = iter_retention_sweep_batches(
-            records_iter,
+            validated_records_iter,
             batch_size=args.batch_size,
             registry_path=args.registry,
             now=args.now,
@@ -547,6 +613,7 @@ def main(argv: list[str] | None = None) -> int:
             with _IncrementalRecordWriter(
                 output_path=args.output,
                 output_format=output_format,
+                strict_schema=args.strict_schema,
             ) as writer:
                 for batch in batches:
                     for rec in batch.records:
@@ -583,7 +650,7 @@ def main(argv: list[str] | None = None) -> int:
             output_records_sha256=hasher.hexdigest(),
             batch_size=args.batch_size,
         )
-        serialized_receipt = json.dumps(receipt.to_dict(), ensure_ascii=False, sort_keys=True)
+        serialized_receipt = canonical_json_text(receipt.to_dict())
         if args.receipt is not None:
             args.receipt.parent.mkdir(parents=True, exist_ok=True)
             args.receipt.write_text(serialized_receipt + "\n", encoding="utf-8")

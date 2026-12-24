@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from agievm_verifier.abi import (
+    ACTION_TYPE_NAMES,
     ActionReceiptAnchoredEvent,
     ActionReceiptV2AnchoredEvent,
     bytes_to_hex,
@@ -647,6 +648,7 @@ def _run_stage3(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
         payload["gas_used"] = res.event.gas_used
         payload["capability_flags"] = res.event.capability_flags
         payload["action_type"] = res.event.action_type
+        payload["action_type_name"] = ACTION_TYPE_NAMES.get(res.event.action_type, "UNKNOWN")
         payload["dapp_name"] = res.event.dapp_name
         payload["skill_id"] = bytes_to_hex(res.event.skill_id)
         payload["skill_hash"] = bytes_to_hex(res.event.skill_hash)
@@ -656,6 +658,7 @@ def _run_stage3(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
         payload["quorum_digest"] = bytes_to_hex(res.event.quorum_digest)
     elif isinstance(res.event, ActionReceiptAnchoredEvent):
         payload["action_type"] = res.event.action_type
+        payload["action_type_name"] = ACTION_TYPE_NAMES.get(res.event.action_type, "UNKNOWN")
         payload["dapp_name"] = res.event.dapp_name
         payload["skill_hash"] = bytes_to_hex(res.event.skill_hash)
     return payload

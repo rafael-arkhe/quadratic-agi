@@ -1085,6 +1085,65 @@ class VerifyReceiptTests(unittest.TestCase):
                 rpc_url=external_http_url,
             )
 
+    def test_stage3_v2_state_transition_decoding_and_unknown_action_type_fails_closed(self) -> None:
+        """Verifica paridade de ActionType.STATE_TRANSITION (2) e bloqueio fail-closed para valores desconhecidos."""
+        from agievm_verifier.abi import (
+            ACTION_TYPE_NAMES,
+            ACTION_TYPE_STATE_TRANSITION,
+            AbiDecodingError,
+            ActionReceiptV2AnchoredEvent,
+            decode_action_receipt_v2_anchored_log,
+            encode_action_receipt_v2_anchored_log,
+            hex_to_bytes,
+        )
+
+        gate_addr = "0x000000000000000000000000000000000000bb01"
+        zero32 = b"\x00" * 32
+
+        def _make_event(action_type: int, nonce: int) -> ActionReceiptV2AnchoredEvent:
+            return ActionReceiptV2AnchoredEvent(
+                receipt_hash=hex_to_bytes(verify_receipt.keccak256_hex(b"asm-state-transition-receipt"), expected_len=32),
+                proposal_hash=hex_to_bytes(verify_receipt.keccak256_hex(b"asm-state-transition-proposal"), expected_len=32),
+                model_id=hex_to_bytes(verify_receipt.keccak256_hex(b"chatevm-asm-v1"), expected_len=32),
+                nonce=nonce,
+                chat_seed=hex_to_bytes(verify_receipt.keccak256_hex(b"asm-seed"), expected_len=32),
+                gas_used=42_000,
+                reply_hash=hex_to_bytes(verify_receipt.keccak256_hex(b"asm-reply"), expected_len=32),
+                gate_version=hex_to_bytes(verify_receipt.keccak256_hex(b"agievm-v2"), expected_len=32),
+                policy_id=hex_to_bytes(verify_receipt.keccak256_hex(b"policy-asm"), expected_len=32),
+                signature_scheme=hex_to_bytes(verify_receipt.keccak256_hex(b"ecdsa-secp256k1"), expected_len=32),
+                capability_flags=3,
+                action_type=action_type,
+                dapp_name="arkhe-asm-runtime",
+                skill_id=hex_to_bytes(verify_receipt.keccak256_hex(b"skill:asm:working-memory"), expected_len=32),
+                skill_hash=hex_to_bytes(verify_receipt.keccak256_hex(b"skill-hash:v1"), expected_len=32),
+                proof_scheme_id=zero32,
+                proof_digest=zero32,
+                plan_id=zero32,
+                step_index=0,
+                parent_receipt_hash=zero32,
+                constitutional_root=zero32,
+                quorum_digest=zero32,
+                emitter=gate_addr,
+            )
+
+        valid_log = encode_action_receipt_v2_anchored_log(
+            _make_event(ACTION_TYPE_STATE_TRANSITION, 7),
+            gate_addr,
+        )
+        decoded = decode_action_receipt_v2_anchored_log(valid_log)
+        self.assertEqual(decoded.action_type, ACTION_TYPE_STATE_TRANSITION)
+        self.assertEqual(decoded.action_type, 2)
+        self.assertEqual(ACTION_TYPE_NAMES[decoded.action_type], "STATE_TRANSITION")
+        self.assertEqual(decoded.dapp_name, "arkhe-asm-runtime")
+
+        invalid_log = encode_action_receipt_v2_anchored_log(
+            _make_event(3, 8),
+            gate_addr,
+        )
+        with self.assertRaisesRegex(AbiDecodingError, "actionType fora do enum"):
+            decode_action_receipt_v2_anchored_log(invalid_log)
+
 
 if __name__ == "__main__":
     unittest.main()

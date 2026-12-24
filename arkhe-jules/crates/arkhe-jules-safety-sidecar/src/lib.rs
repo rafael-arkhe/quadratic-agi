@@ -1,4 +1,5 @@
 pub mod classifier;
+mod classifier_weights;
 pub mod ipc;
 pub mod policy_ast;
 
@@ -43,7 +44,7 @@ pub use arkhe_safety_lease_core::{
 pub use arkhe_supervisor::ShutdownToken;
 pub use classifier::{
     default_model_weights_hash, ClassificationOutcome, ObfuscationAnomalyPolicy,
-    SemanticModelWeights,
+    SemanticModelWeights, DEFAULT_MODEL_WEIGHTS_JSON,
 };
 pub use ipc::{
     bind_loopback_metrics_listener, bind_sidecar_unix_listener, build_sidecar_health_registry,

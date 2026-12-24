@@ -218,11 +218,11 @@
       "action_budget_window"
     ],
     "schema_version": "agievm-seams-v1",
-    "seams_sha256": "b8609db703993118a03a63993569fab8357a9d9d364c6e6cebfde805ec62c636",
+    "seams_sha256": "82f78d2ffa54c149f5e5a06536b5853c34173d797296e6cd15e09d669c193361",
     "sources": {
       "ActionGate.sol": {
         "path": "contracts/agievm/src/ActionGate.sol",
-        "sha256": "27f895814c26649461a8f93d8fb20e89909b0595fc1de9b645f33466a59fd5e0"
+        "sha256": "cab7d84eb84199b5d3ea3ff0c041484289f3a3fc78a8b1443b2e00ee37af98c8"
       },
       "IChatModel.sol": {
         "path": "contracts/agievm/src/IChatModel.sol",
