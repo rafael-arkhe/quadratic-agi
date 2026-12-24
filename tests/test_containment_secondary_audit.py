@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -173,6 +174,100 @@ class ContainmentSecondaryAuditTests(unittest.TestCase):
             )
             self.assertEqual(report["overall_status"], "FAIL")
             self.assertEqual(report["passed_invariants"], 0)
+
+    def test_report_serialization_is_nfc_jcs_canonical_and_rejects_nan_or_duplicate_keys(
+        self,
+    ) -> None:
+        # 1. Equivalência estrita NFC vs NFD, ordenação UTF-16-BE (RFC 8785) e -0.0 -> 0.
+        nfc_text = unicodedata.normalize("NFC", "Verificação: revisão — café")
+        nfd_text = unicodedata.normalize("NFD", nfc_text)
+        self.assertNotEqual(nfc_text, nfd_text)
+
+        nfc_key = unicodedata.normalize("NFC", "descrição")
+        nfd_key = unicodedata.normalize("NFD", nfc_key)
+        self.assertNotEqual(nfc_key, nfd_key)
+
+        canon_nfc = cg_sec.canonicalize_jcs_nfc({"b": -0.0, nfc_key: nfc_text, "a": [1, nfc_text]})
+        canon_nfd = cg_sec.canonicalize_jcs_nfc({"a": [1, nfd_text], nfd_key: nfd_text, "b": 0})
+        self.assertEqual(canon_nfc, canon_nfd)
+        self.assertIn(nfc_text, canon_nfc)
+        self.assertNotIn("-0.0", canon_nfc)
+        self.assertNotIn("\n", canon_nfc)
+
+        # RFC 8785 Section 3.2.3: U+10000 (0xD800 0xDC00) ordena antes de U+E000 em UTF-16-BE.
+        jcs_utf16 = cg_sec.canonicalize_jcs_nfc({"\ue000": "bmp", "\U00010000": "supp"})
+        self.assertLess(jcs_utf16.index("\U00010000"), jcs_utf16.index("\ue000"))
+
+        # 2. Rejeição fail-closed de NaN/Infinity e colisão de chaves pós-NFC na serialização.
+        for non_finite in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError) as ctx:
+                cg_sec.canonicalize_jcs_nfc({"metric": non_finite})
+            self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+        with self.assertRaises(ValueError) as coll_ctx:
+            cg_sec.canonicalize_jcs_nfc({nfc_key: 1, nfd_key: 2})
+        self.assertIn("FAIL_CLOSED", str(coll_ctx.exception))
+
+        # 3. Parser estrito rejeita chaves duplicadas, colisão pós-NFC e NaN/Infinity.
+        with self.assertRaises(ValueError):
+            cg_sec.load_strict_json('{"k": 1, "k": 2}')
+        with self.assertRaises(ValueError):
+            cg_sec.load_strict_json('{"caf\\u00e9": 1, "cafe\\u0301": 2}')
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.assertRaises(ValueError):
+                cg_sec.load_strict_json(f'{{"v": {token}}}')
+
+        # 4. Relatório gravado por main() é exatamente JCS/NFC canônico e rejeita chaves desconhecidas/duplicadas.
+        versioned_lock = cg_sec.load_strict_json(
+            (REPO_ROOT / "docs/humanoid/spec.lock.json").read_text(encoding="utf-8")
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            out_dir = tmp_dir / "out"
+            with mock.patch.object(cg_sec, "_run_cmd", return_value=(True, f"ok {nfd_text}")):
+                rc = cg_sec.main(["--output-dir", str(out_dir)])
+            self.assertEqual(rc, 0)
+            raw_written = (out_dir / "containment_secondary_conformance_report.json").read_text(
+                encoding="utf-8"
+            )
+            self.assertTrue(raw_written.endswith("\n"))
+            body = raw_written[:-1]
+            self.assertNotIn("\n", body)
+            parsed = cg_sec.load_strict_json(body)
+            self.assertEqual(body, cg_sec.canonicalize_jcs_nfc(parsed))
+            self.assertIn(nfc_text, body)
+
+            # Chave desconhecida em spec.lock.json deve falhar fechado.
+            unknown_lock = tmp_dir / "unknown-spec.lock.json"
+            bad_lock = dict(versioned_lock)
+            bad_lock["rogue_key"] = "forbidden"
+            unknown_lock.write_text(json.dumps(bad_lock), encoding="utf-8")
+            with mock.patch.object(cg_sec, "_run_cmd", return_value=(True, "ok")):
+                rc_unknown = cg_sec.main(
+                    ["--output-dir", str(tmp_dir / "out2"), "--spec-lock", str(unknown_lock)]
+                )
+            self.assertEqual(rc_unknown, 1)
+
+            # Chave duplicada em spec.lock.json deve falhar fechado.
+            dup_lock = tmp_dir / "dup-spec.lock.json"
+            dup_lock.write_text(
+                (
+                    "{"
+                    '"schema_version":"humanoid-spec-lock/v1",'
+                    '"schema_version":"humanoid-spec-lock/v1",'
+                    f'"canonical_repository":"{versioned_lock["canonical_repository"]}",'
+                    f'"canonical_document_path":"{versioned_lock["canonical_document_path"]}",'
+                    f'"document_sha256":"{versioned_lock["document_sha256"]}",'
+                    f'"aae_section_sha256":"{versioned_lock["aae_section_sha256"]}"'
+                    "}"
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(cg_sec, "_run_cmd", return_value=(True, "ok")):
+                rc_dup = cg_sec.main(
+                    ["--output-dir", str(tmp_dir / "out3"), "--spec-lock", str(dup_lock)]
+                )
+            self.assertEqual(rc_dup, 1)
 
 
 if __name__ == "__main__":
