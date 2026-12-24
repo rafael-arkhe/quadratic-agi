@@ -21,6 +21,12 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from agi_core.artifact_guard import (
+    ArtifactGuardError,
+    ArtifactRejectionCode,
+    assert_not_pickle,
+    has_forbidden_pickle_extension,
+)
 from agi_core.graph_contract import (
     GRAPH_CONTRACT_SCHEMA_VERSION,
     CheckpointRecord,
@@ -59,6 +65,12 @@ class JsonlWalCheckpointStore:
 
     def __init__(self, wal_path: Path | str | None = None, *, fsync: bool = False) -> None:
         self._wal_path: Path | None = Path(wal_path) if wal_path is not None else None
+        if self._wal_path is not None and has_forbidden_pickle_extension(str(self._wal_path)):
+            raise ArtifactGuardError(
+                f"FAIL_CLOSED: extensão pickle proibida para WAL de checkpoint: {self._wal_path}",
+                code=ArtifactRejectionCode.PICKLE_EXTENSION_FORBIDDEN,
+                source_name=str(self._wal_path),
+            )
         self._fsync = bool(fsync)
         self._records: dict[str, CheckpointRecord] = {}
         self._order: list[str] = []
@@ -87,7 +99,14 @@ class JsonlWalCheckpointStore:
         loaded: dict[str, CheckpointRecord] = {}
         order: list[str] = []
         last_digest = ""
-        raw_text = self._wal_path.read_text(encoding="utf-8")
+        raw_bytes = self._wal_path.read_bytes()
+        assert_not_pickle(raw_bytes, source_name=str(self._wal_path))
+        try:
+            raw_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise GraphContractError(
+                f"FAIL_CLOSED: WAL JSONL não contém UTF-8 válido: {exc}"
+            ) from exc
         for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
             stripped = raw_line.strip()
             if not stripped:

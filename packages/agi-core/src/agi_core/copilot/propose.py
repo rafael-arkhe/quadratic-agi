@@ -560,7 +560,10 @@ def load_action_gate_abi(
     if not resolved_manifest.is_file():
         raise FileNotFoundError(f"Manifesto ABI ausente: {resolved_manifest}")
 
+    from agi_core.artifact_guard import assert_not_pickle
+
     raw_bytes = target.read_bytes()
+    assert_not_pickle(raw_bytes, source_name=str(target))
     actual_file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     raw = json.loads(raw_bytes.decode("utf-8"))
     if raw.get("schema_version") != EXPECTED_ABI_SCHEMA_VERSION:
@@ -578,7 +581,9 @@ def load_action_gate_abi(
             f"Deriva de integridade na ABI {target.name}: esperado {expected_abi_sha256}, obtido {actual_abi_sha256}"
         )
 
-    manifest = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+    manifest_bytes = resolved_manifest.read_bytes()
+    assert_not_pickle(manifest_bytes, source_name=str(resolved_manifest))
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
     if manifest.get("schema_version") != EXPECTED_ABI_SCHEMA_VERSION:
         raise ValueError(
             f"schema_version inesperado em manifest.json: {manifest.get('schema_version')!r}"
