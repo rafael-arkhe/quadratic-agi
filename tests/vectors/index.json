@@ -189,5 +189,15 @@
       "vector_count": 9,
       "sha256": "e0286a466ca5ffd15ffe3990e7a35c3a1c177faadac32e367d88c322852b2418"
     }
+  ],
+  "federated_conformance_catalogs": [
+    {
+      "domain": "aaca_conformance",
+      "schema_version": "arkhe.aaca.conformance-golden-vectors.v1",
+      "standard": "RFC 8785 (JCS) + SHA-256",
+      "path": "tests/vectors/aaca_conformance_v1.json",
+      "canonical_source": "rafael-arkhe/arkhe-chain:tests/vectors/aaca_conformance_v1.json",
+      "sha256": "a227c0db96068222d48919333341bb1fef8b3d6adc8325ec162cef9de76c9e7b"
+    }
   ]
 }

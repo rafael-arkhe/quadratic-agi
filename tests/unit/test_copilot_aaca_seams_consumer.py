@@ -421,28 +421,57 @@ def test_seam_s6_migrates_legacy_sqlite_schema_and_handles_card_invalidation(
 
 
 def test_aaca_receipt_ref_digest_matches_canonical_arkhe_chain_jcs_vector() -> None:
-    """Teste consumidor obrigatório que falha se `"containment_level"` voltar ou JCS/NFC for removido.
+    """Teste consumidor obrigatório que falha se `"containment_level"` voltar, JCS/NFC for removido ou o espelho AACA divergir.
 
     Valida 100% de paridade cross-repo com `rafael-arkhe/arkhe-chain`
-    (`aaca_operational_seams.py` + `tests/vectors/aaca_conformance_v1.json` em PR #1946):
+    lendo diretamente o espelho versionado `tests/vectors/aaca_conformance_v1.json`
+    (indexado em `tests/vectors/index.json`):
     - Contrato de 7 chaves canônicas (`required_containment_level`, sem chave redundante
       `containment_level`);
-    - Digest SHA-256 exato `af12614a...` para `A3`/`A-G2`/`FORMALLY_VERIFIED`/`L3`;
+    - Digest SHA-256 exato do vetor canônico para `A3`/`A-G2`/`FORMALLY_VERIFIED`/`L3`;
     - Disciplina `UTF-8 -> NFC -> JCS` (equivalência NFC vs NFD, ordenação UTF-16 e
       rejeição fail-closed de NaN/surrogates/colisão NFC).
     """
-    # 1) Vetor canônico cross-repo (`arkhe-chain` tests/vectors/aaca_conformance_v1.json)
-    card_digest_a3 = "831b50da0dbdcdd73b75e7f88027eb80a1db15e20c78016827f0c664fd5e77b4"
-    verdicts_digest_a3 = "be81565158a681240daf80f35577799b9579fa64f3973012fa679452684a45d5"
-    expected_canonical_digest = "af12614a15a0380c50b97723b17b7e5523084dd574db7820944c9ddaee10858f"
+    repo_root = Path(__file__).resolve().parents[2]
+    vectors_path = repo_root / "tests" / "vectors" / "aaca_conformance_v1.json"
+    index_path = repo_root / "tests" / "vectors" / "index.json"
+
+    assert vectors_path.is_file(), f"Espelho federado AACA ausente em quadratic-agi: {vectors_path}"
+    assert index_path.is_file(), f"Índice federado de vetores ausente: {index_path}"
+
+    index_doc = json.loads(index_path.read_text(encoding="utf-8"))
+    aaca_entries = [
+        entry
+        for entry in index_doc.get("federated_conformance_catalogs", [])
+        if entry.get("domain") == "aaca_conformance"
+    ]
+    assert len(aaca_entries) == 1, (
+        "tests/vectors/index.json deve registrar o catálogo federado 'aaca_conformance'"
+    )
+    assert aaca_entries[0]["path"] == "tests/vectors/aaca_conformance_v1.json"
+    actual_catalog_sha256 = hashlib.sha256(vectors_path.read_bytes()).hexdigest()
+    assert aaca_entries[0]["sha256"] == actual_catalog_sha256
+
+    catalog = json.loads(vectors_path.read_text(encoding="utf-8"))
+    assert catalog["schema_version"] == "arkhe.aaca.conformance-golden-vectors.v1"
+
+    # 1) Vetor canônico cross-repo lido diretamente do espelho `tests/vectors/aaca_conformance_v1.json`
+    algorithm_card = catalog["algorithm_card_v1"]
+    derivation_formal = catalog["epistemic_state_derivation_aaca_i9"]["with_formal_proof"]
+    algorithm_id = algorithm_card["algorithm_id"]
+    card_digest_a3 = algorithm_card["a3_canonical_digest"]
+    verdicts_digest_a3 = derivation_formal["expected_derivation_digest"]
+    required_containment_level = derivation_formal["required_containment_level"]
+    expected_epistemic_state = AacaEpistemicState(derivation_formal["expected_epistemic_state"])
+    expected_canonical_digest = derivation_formal["expected_receipt_ref_digest"]
 
     ref = AacaCompetenceReceiptRef(
-        algorithm_id="A3",
+        algorithm_id=algorithm_id,
         gate_id="A-G2",
         algorithm_card_digest=card_digest_a3,
         gate_verdicts_digest=verdicts_digest_a3,
-        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
-        containment_level="L3",
+        derived_epistemic_state=expected_epistemic_state,
+        containment_level=required_containment_level,
     )
     payload = ref.canonical_payload()
     assert "containment_level" not in payload
@@ -454,18 +483,18 @@ def test_aaca_receipt_ref_digest_matches_canonical_arkhe_chain_jcs_vector() -> N
         "gate_verdicts_digest",
         "required_containment_level",
     }
-    assert payload["required_containment_level"] == "L3"
+    assert payload["required_containment_level"] == required_containment_level
     assert ref.receipt_ref_digest() == expected_canonical_digest
 
     # Com signed_finality_receipt_digest opcional, o payload tem exatamente as 7 chaves canônicas
     finality_digest = "c" * 64
     ref_with_finality = AacaCompetenceReceiptRef(
-        algorithm_id="A3",
+        algorithm_id=algorithm_id,
         gate_id="A-G2",
         algorithm_card_digest=card_digest_a3,
         gate_verdicts_digest=verdicts_digest_a3,
-        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
-        containment_level="L3",
+        derived_epistemic_state=expected_epistemic_state,
+        containment_level=required_containment_level,
         signed_finality_receipt_digest=finality_digest,
     )
     payload_7 = ref_with_finality.canonical_payload()
@@ -481,22 +510,12 @@ def test_aaca_receipt_ref_digest_matches_canonical_arkhe_chain_jcs_vector() -> N
     }
 
     # 2) Paridade UTF-8 -> NFC -> JCS (NFC vs NFD, float 1.0 -> 1, ordenação UTF-16)
-    nfc_note = unicodedata.normalize("NFC", "calibração τ verificada")
-    nfd_note = unicodedata.normalize("NFD", "calibração τ verificada")
+    jcs_seams_vector = catalog["jcs_unicode_parity"]["aaca_operational_seams"]
+    base_jcs_payload: dict[str, Any] = dict(jcs_seams_vector["payload"])
+    nfc_note = unicodedata.normalize("NFC", base_jcs_payload["nota_pt_br"])
+    nfd_note = unicodedata.normalize("NFD", base_jcs_payload["nota_pt_br"])
     assert nfc_note != nfd_note
-
-    base_jcs_payload: dict[str, Any] = {
-        "algorithm_card_digest": "a" * 64,
-        "derived_epistemic_state": "EMPIRICALLY_VALIDATED",
-        "gate_verdicts_digest": "b" * 64,
-        "required_containment_level": "L2",
-        "algorithm_id": "A3",
-        "gate_id": "A-G2",
-        "nota_pt_br": nfc_note,
-        "escala_inteira": 1.0,
-        "\uff61_bmp": 1,
-        "\U00010000_supp": 2,
-    }
+    base_jcs_payload["nota_pt_br"] = nfc_note
     nfd_jcs_payload = dict(base_jcs_payload, nota_pt_br=nfd_note)
 
     class _ProbeReceiptRef(AacaCompetenceReceiptRef):
@@ -512,23 +531,23 @@ def test_aaca_receipt_ref_digest_matches_canonical_arkhe_chain_jcs_vector() -> N
         _probe_payload = nfd_jcs_payload
 
     nfc_ref = _NfcProbe(
-        algorithm_id="A3",
-        gate_id="A-G2",
-        algorithm_card_digest="a" * 64,
-        gate_verdicts_digest="b" * 64,
+        algorithm_id=base_jcs_payload["algorithm_id"],
+        gate_id=base_jcs_payload["gate_id"],
+        algorithm_card_digest=base_jcs_payload["algorithm_card_digest"],
+        gate_verdicts_digest=base_jcs_payload["gate_verdicts_digest"],
         derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
-        containment_level="L2",
+        containment_level=base_jcs_payload["required_containment_level"],
     )
     nfd_ref = _NfdProbe(
-        algorithm_id="A3",
-        gate_id="A-G2",
-        algorithm_card_digest="a" * 64,
-        gate_verdicts_digest="b" * 64,
+        algorithm_id=base_jcs_payload["algorithm_id"],
+        gate_id=base_jcs_payload["gate_id"],
+        algorithm_card_digest=base_jcs_payload["algorithm_card_digest"],
+        gate_verdicts_digest=base_jcs_payload["gate_verdicts_digest"],
         derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
-        containment_level="L2",
+        containment_level=base_jcs_payload["required_containment_level"],
     )
 
-    expected_jcs_unicode_digest = "17d739bb1170cb555f006e44659e5e8d72965a1f29bacaf24e0dec0f841a34c8"
+    expected_jcs_unicode_digest = jcs_seams_vector["sha256_hex"]
     assert nfc_ref.receipt_ref_digest() == expected_jcs_unicode_digest
     assert nfd_ref.receipt_ref_digest() == expected_jcs_unicode_digest
 
