@@ -1867,4 +1867,26 @@ mod tests {
             })
         ));
     }
+
+    #[test]
+    fn public_l10_contract_reexports_are_frozen() {
+        assert_eq!(
+            crate::DEFAULT_AUDIT_QUEUE_CAPACITY,
+            crate::l10_quarantine::DEFAULT_AUDIT_QUEUE_CAPACITY
+        );
+        let root_reader: fn(&Path) -> Result<Vec<CorrelatedAuditRecord>, String> =
+            crate::read_correlated_audit_log;
+        let mod_reader: fn(&Path) -> Result<Vec<CorrelatedAuditRecord>, String> =
+            crate::l10_quarantine::read_correlated_audit_log;
+        let missing = unique_test_dir("contract-reexport").join("absent.ndjson");
+        assert!(root_reader(&missing).unwrap().is_empty());
+        assert!(mod_reader(&missing).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(missing.parent().unwrap());
+        let _: std::marker::PhantomData<(
+            crate::L10QuarantineGuard,
+            crate::l10_quarantine::L10QuarantineGuard,
+            crate::L10BlockError,
+            crate::l10_quarantine::L10BlockError,
+        )> = std::marker::PhantomData;
+    }
 }
