@@ -49,6 +49,9 @@ LocalOcrCallable = Callable[
 ]
 
 _PNG_SIGNATURE: bytes = b"\x89PNG\r\n\x1a\n"
+_ALLOWED_VISION_REGION_KEYS: frozenset[str] = frozenset(
+    {"bbox", "text", "confidence", "image_sha256"}
+)
 _JPEG_SOF_MARKERS: frozenset[int] = frozenset(
     {
         0xC0,

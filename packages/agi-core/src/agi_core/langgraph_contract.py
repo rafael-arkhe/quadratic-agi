@@ -299,7 +299,14 @@ def _normalize_metadata(
 
 
 def canonical_json_dumps(payload: Mapping[str, Any]) -> str:
-    """Serializa um mapeamento em JSON compacto determinístico com chaves ordenadas."""
+    """Serializa um mapeamento segundo o contrato `UTF-8 -> NFC -> RFC 8785 JCS`.
+
+    Contrato normativo F0.1:
+    - Rejeita entradas não-UTF-8 e constantes numéricas não-finitas (`NaN`/`Infinity`).
+    - Normaliza recursivamente chaves e strings para Unicode NFC.
+    - Falha fechado (`LangGraphContractError`) em colisões de chaves pós-NFC.
+    - Ordena chaves em ordem de unidades de código UTF-16-BE (RFC 8785 JCS).
+    """
     try:
         return json.dumps(
             payload,

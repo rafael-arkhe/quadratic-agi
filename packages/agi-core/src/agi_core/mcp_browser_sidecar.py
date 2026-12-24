@@ -26,7 +26,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import urljoin
 
 from agi_core.langgraph_contract import (
@@ -61,6 +61,13 @@ ALLOWED_SIDECAR_HOST_ENV_KEYS: frozenset[str] = frozenset(
     }
 )
 MAX_MCP_RPC_LINE_BYTES: int = 1_048_576
+
+
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise LangGraphContractError(
+        f"FAIL_CLOSED: constante JSON não-finita proibida no transporte MCP JSON-RPC: {token!r}."
+    )
 
 
 def validate_sidecar_binary_path(raw_path: str) -> str:
