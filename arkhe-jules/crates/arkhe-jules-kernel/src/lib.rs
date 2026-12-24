@@ -1,4 +1,5 @@
 pub mod containment;
+mod containment_desktop;
 pub mod desktop;
 pub mod desktop_mcp;
 pub mod evidence;
