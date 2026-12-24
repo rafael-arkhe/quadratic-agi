@@ -8,9 +8,11 @@ sem dependências de terceiros e sem importar `agi_core`, `arkhe_runtime` ou `ag
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 import sys
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -760,6 +762,17 @@ INDEPENDENT_REPLAY_FORBIDDEN_MODULE_PREFIXES: tuple[str, ...] = (
     "agi_core",
     "agi_n1_stages",
 )
+INDEPENDENT_REPLAY_BUNDLE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "chat_seed",
+        "model_id",
+        "gas_cost",
+        "harness_hash",
+        "canonical_payload",
+        "receipt_digest",
+    }
+)
 
 ERR_REPLAY_BUNDLE_INVALID: str = "REPLAY_BUNDLE_INVALID"
 ERR_REPLAY_BUNDLE_DIGEST_MISMATCH: str = "REPLAY_BUNDLE_DIGEST_MISMATCH"
@@ -993,6 +1006,28 @@ class IndependentReplayBundle:
                 error_code=ERR_TELEMETRY_AS_PROOF_REJECTED,
                 reason_code=ERR_TELEMETRY_AS_PROOF_REJECTED,
             )
+        unknown_keys = sorted(
+            str(key) for key in data.keys() if key not in INDEPENDENT_REPLAY_BUNDLE_ALLOWED_KEYS
+        )
+        if unknown_keys:
+            raise IndependentReplayVerificationError(
+                f"[{ERR_REPLAY_BUNDLE_INVALID}] chaves desconhecidas não permitidas no bundle "
+                f"de replay: {', '.join(unknown_keys)}",
+                error_code=ERR_REPLAY_BUNDLE_INVALID,
+                reason_code=ERR_REPLAY_BUNDLE_INVALID,
+            )
+        for field_name, raw_value in data.items():
+            if (
+                isinstance(raw_value, str)
+                and unicodedata.normalize("NFC", raw_value).strip().lower()
+                in _FORBIDDEN_PLACEHOLDER_VALUES
+            ):
+                raise IndependentReplayVerificationError(
+                    f"[{ERR_REPLAY_BUNDLE_INVALID}] campo {field_name} contém placeholder "
+                    f"proibido pela disciplina AACA/F0.1: {raw_value!r}",
+                    error_code=ERR_REPLAY_BUNDLE_INVALID,
+                    reason_code=ERR_REPLAY_BUNDLE_INVALID,
+                )
         required_keys = ("chat_seed", "model_id", "gas_cost", "harness_hash", "receipt_digest")
         missing = [key for key in required_keys if data.get(key) is None]
         if missing:
@@ -1171,6 +1206,18 @@ def verify_independent_replay_bundle(
 # ---------------------------------------------------------------------------
 
 TRUSTED_BASE_MANIFEST_SCHEMA_VERSION: str = "arkhe-trusted-base-manifest-v1"
+TRUSTED_BASE_MANIFEST_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "source_hash",
+        "binary_hash",
+        "proof_hash",
+        "compiler_version",
+        "axioms_manifest_hash",
+        "declared_scope",
+        "residual_risks",
+    }
+)
 
 ERR_TRUSTED_BASE_INVALID: str = "TRUSTED_BASE_INVALID"
 ERR_TRUSTED_BASE_MISSING_FIELD: str = "TRUSTED_BASE_MISSING_FIELD"
@@ -1183,6 +1230,19 @@ ERR_TRUSTED_BASE_AXIOMS_HASH_MISMATCH: str = "TRUSTED_BASE_AXIOMS_HASH_MISMATCH"
 ERR_TRUSTED_BASE_SCOPE_MISMATCH: str = "TRUSTED_BASE_SCOPE_MISMATCH"
 ERR_TRUSTED_BASE_RESIDUAL_RISKS_MISMATCH: str = "TRUSTED_BASE_RESIDUAL_RISKS_MISMATCH"
 
+_FORBIDDEN_PLACEHOLDER_VALUES: frozenset[str] = frozenset(
+    {
+        "todo",
+        "tbd",
+        "n/a",
+        "na",
+        "placeholder",
+        "fixme",
+        "none",
+        "null",
+        "unknown",
+    }
+)
 _FORBIDDEN_COMPILER_VERSIONS: frozenset[str] = frozenset(
     {
         "",
@@ -1196,6 +1256,20 @@ _FORBIDDEN_COMPILER_VERSIONS: frozenset[str] = frozenset(
     }
 )
 _SHA256_HEX_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não finita proibida pela disciplina AACA/F0.1: {token!r}"
+    )
+
+
+def _loads_strict_json_object(raw_text: str, *, context: str = "JSON") -> dict[str, Any]:
+    """Desserializa um objeto JSON em modo estrito (rejeita `NaN`/`Infinity` fail-closed)."""
+    parsed = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"FAIL_CLOSED: {context} deve conter um objeto JSON")
+    return parsed
 
 
 class TrustedBaseManifestError(ValueError):
@@ -1242,7 +1316,13 @@ def _normalize_non_empty_text(value: Any, field_name: str) -> str:
             f"campo {field_name} deve ser texto não vazio: {value!r}",
             error_code=ERR_TRUSTED_BASE_INVALID,
         )
-    return value.strip()
+    cleaned = unicodedata.normalize("NFC", value).strip()
+    if cleaned.lower() in _FORBIDDEN_PLACEHOLDER_VALUES:
+        raise TrustedBaseManifestError(
+            f"campo {field_name} contém placeholder proibido pela disciplina AACA/F0.1: {value!r}",
+            error_code=ERR_TRUSTED_BASE_INVALID,
+        )
+    return cleaned
 
 
 def _normalize_residual_risks(value: Any) -> tuple[str, ...]:
@@ -1258,7 +1338,14 @@ def _normalize_residual_risks(value: Any) -> tuple[str, ...]:
                 f"entrada inválida em residual_risks: {item!r}",
                 error_code=ERR_TRUSTED_BASE_INVALID,
             )
-        normalized.append(item.strip())
+        cleaned = unicodedata.normalize("NFC", item).strip()
+        if cleaned.lower() in _FORBIDDEN_PLACEHOLDER_VALUES:
+            raise TrustedBaseManifestError(
+                f"entrada em residual_risks contém placeholder proibido pela disciplina AACA/F0.1: "
+                f"{item!r}",
+                error_code=ERR_TRUSTED_BASE_INVALID,
+            )
+        normalized.append(cleaned)
     if not normalized:
         raise TrustedBaseManifestError(
             "campo residual_risks não pode ser vazio (exige declaração explícita de riscos residuais)",
@@ -1332,6 +1419,16 @@ class TrustedBaseManifest:
             raise TrustedBaseManifestError(
                 evidence_reason,
                 error_code=ERR_TELEMETRY_AS_PROOF_REJECTED,
+            )
+
+        unknown_keys = sorted(
+            str(key) for key in data.keys() if key not in TRUSTED_BASE_MANIFEST_ALLOWED_KEYS
+        )
+        if unknown_keys:
+            raise TrustedBaseManifestError(
+                f"chaves desconhecidas não permitidas em TrustedBaseManifest: "
+                f"{', '.join(unknown_keys)}",
+                error_code=ERR_TRUSTED_BASE_INVALID,
             )
 
         required_fields = (
@@ -1469,8 +1566,8 @@ _JCS_SHORT_ESCAPES: dict[str, str] = {
 }
 
 
-def _jcs_escape_string(value: str) -> str:
-    """Serializa uma string JSON com escape mínimo conforme RFC 8785 §3.2.2.2."""
+def _jcs_escape_string(value: str, *, normalize_nfc: bool = True) -> str:
+    """Serializa uma string JSON com normalização NFC (AACA/F0.1) e escape mínimo RFC 8785 §3.2.2.2."""
     try:
         value.encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -1478,8 +1575,10 @@ def _jcs_escape_string(value: str) -> str:
             f"String contém surrogate Unicode inválido para RFC 8785 (JCS): {exc}"
         ) from exc
 
+    normalized = unicodedata.normalize("NFC", value) if normalize_nfc else value
+
     out: list[str] = ['"']
-    for ch in value:
+    for ch in normalized:
         short = _JCS_SHORT_ESCAPES.get(ch)
         if short is not None:
             out.append(short)
@@ -1545,7 +1644,7 @@ def _jcs_utf16_sort_key(key: str) -> bytes:
         ) from exc
 
 
-def _jcs_serialize(value: Any, parts: list[str]) -> None:
+def _jcs_serialize(value: Any, parts: list[str], *, normalize_nfc: bool = True) -> None:
     if value is None:
         parts.append("null")
         return
@@ -1559,48 +1658,64 @@ def _jcs_serialize(value: Any, parts: list[str]) -> None:
         parts.append(_jcs_format_float(value))
         return
     if isinstance(value, str):
-        parts.append(_jcs_escape_string(value))
+        parts.append(_jcs_escape_string(value, normalize_nfc=normalize_nfc))
         return
     if isinstance(value, (list, tuple)):
         parts.append("[")
         for idx, item in enumerate(value):
             if idx > 0:
                 parts.append(",")
-            _jcs_serialize(item, parts)
+            _jcs_serialize(item, parts, normalize_nfc=normalize_nfc)
         parts.append("]")
         return
     if isinstance(value, Mapping):
         items: list[tuple[bytes, str, Any]] = []
+        seen_keys: set[str] = set()
         for raw_key, member_val in value.items():
             if not isinstance(raw_key, str):
                 raise TypeError(
                     f"Chave de objeto JSON deve ser str em RFC 8785 (JCS), recebido {type(raw_key).__name__}"
                 )
-            items.append((_jcs_utf16_sort_key(raw_key), raw_key, member_val))
+            try:
+                raw_key.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    f"Chave de objeto contém surrogate Unicode inválido para RFC 8785 (JCS): {exc}"
+                ) from exc
+            norm_key = unicodedata.normalize("NFC", raw_key) if normalize_nfc else raw_key
+            if norm_key in seen_keys:
+                raise ValueError(
+                    f"FAIL_CLOSED: colisão de chave JSON após normalização NFC (AACA/F0.1): "
+                    f"{norm_key!r}"
+                )
+            seen_keys.add(norm_key)
+            items.append((_jcs_utf16_sort_key(norm_key), norm_key, member_val))
         items.sort(key=lambda item: item[0])
         parts.append("{")
         for idx, (_, key, member_val) in enumerate(items):
             if idx > 0:
                 parts.append(",")
-            parts.append(_jcs_escape_string(key))
+            parts.append(_jcs_escape_string(key, normalize_nfc=normalize_nfc))
             parts.append(":")
-            _jcs_serialize(member_val, parts)
+            _jcs_serialize(member_val, parts, normalize_nfc=normalize_nfc)
         parts.append("}")
         return
     raise TypeError(f"Tipo não suportado em RFC 8785 (JCS): {type(value).__name__}")
 
 
-def canonicalize_jcs(payload: Any) -> str:
-    """Serializa `payload` em JSON canônico conforme RFC 8785 (JCS), stdlib-only.
+def canonicalize_jcs(payload: Any, *, normalize_nfc: bool = True) -> str:
+    """Serializa `payload` em JSON canônico conforme AACA/F0.1 (`UTF-8 -> NFC -> RFC 8785 JCS`), stdlib-only.
 
     Regras normativas:
+    - Normalização Unicode NFC antes da ordenação e emissão de strings/chaves (rejeitando
+      colisões de chaves pós-NFC em modo fail-closed quando `normalize_nfc=True`).
     - Chaves de objetos ordenadas por unidades de código UTF-16 (big-endian).
     - Números IEEE 754 formatados conforme ECMAScript `Number::toString` (`-0.0` -> `0`,
       `1.0` -> `1`, limiares de notação fixa/científica `1e-6`/`1e-7` e `1e20`/`1e21`).
     - Rejeição fail-closed para `NaN`, `Infinity`, surrogates isolados e chaves não-string.
     """
     parts: list[str] = []
-    _jcs_serialize(payload, parts)
+    _jcs_serialize(payload, parts, normalize_nfc=normalize_nfc)
     return "".join(parts)
 
 
