@@ -34,6 +34,15 @@ DOMAIN_MANIFESTS = [
     ("jcs_parity", "tests/vectors/jcs_parity_v1.json"),
 ]
 
+FEDERATED_CONFORMANCE_CATALOGS = [
+    (
+        "aaca_conformance",
+        "tests/vectors/aaca_conformance_v1.json",
+        "arkhe.aaca.conformance-golden-vectors.v1",
+        "rafael-arkhe/arkhe-chain:tests/vectors/aaca_conformance_v1.json",
+    ),
+]
+
 
 def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -62,6 +71,36 @@ def build_index() -> dict:
                 "path": rel_path,
                 "generator": data["generator"],
                 "vector_count": len(data.get("vectors", [])),
+                "sha256": _sha256_file(full_path),
+            }
+        )
+
+    federated_conformance_catalogs = []
+    for (
+        expected_domain,
+        rel_path,
+        expected_schema_version,
+        canonical_source,
+    ) in FEDERATED_CONFORMANCE_CATALOGS:
+        full_path = REPO_ROOT / rel_path
+        if not full_path.exists():
+            raise FileNotFoundError(
+                f"Catálogo de conformidade federado ausente: {rel_path}. "
+                f"Espelhe byte-a-byte a partir de `{canonical_source}` antes de regenerar o índice."
+            )
+        data = json.loads(full_path.read_text(encoding="utf-8"))
+        if data.get("schema_version") != expected_schema_version:
+            raise ValueError(
+                f"schema_version inesperado em {rel_path}: esperado '{expected_schema_version}', "
+                f"encontrado '{data.get('schema_version')}'"
+            )
+        federated_conformance_catalogs.append(
+            {
+                "domain": expected_domain,
+                "schema_version": data["schema_version"],
+                "standard": data["standard"],
+                "path": rel_path,
+                "canonical_source": canonical_source,
                 "sha256": _sha256_file(full_path),
             }
         )
@@ -171,6 +210,7 @@ def build_index() -> dict:
             },
         ],
         "manifests": manifests,
+        "federated_conformance_catalogs": federated_conformance_catalogs,
     }
 
 
