@@ -9,9 +9,11 @@ use arkhe_jules_core::{
 };
 use arkhe_jules_kernel::DispatchPermit;
 use error::JulesError;
-use reqwest::Client;
+use reqwest::{redirect::Policy, Client, Url};
+use serde::de::DeserializeOwned;
 use session::{CreateSessionRequest, Session, SessionOutput};
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
 const BASE_URL: &str = "https://jules.googleapis.com/v1alpha";
@@ -21,9 +23,91 @@ pub const MAX_JULES_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn is_loopback_host(host: &str) -> bool {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    unbracketed
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case("localhost")
+}
+
+fn is_forbidden_jules_host(host: &str) -> bool {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            IpAddr::V6(v6) => {
+                v6.is_unspecified()
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
+            }
+        };
+    }
+
+    let normalized = unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    normalized.is_empty()
+        || matches!(
+            normalized.as_str(),
+            "metadata.google.internal"
+                | "metadata.goog"
+                | "metadata"
+                | "instance-data"
+                | "instance-data.ec2.internal"
+        )
+}
+
 /// Valida e normaliza a URL base do cliente HTTP da API Jules.
+///
+/// Aceita `https://` ou `http://` exclusivamente para hosts de loopback (`127.0.0.1`, `::1`,
+/// `localhost`), rejeitando credenciais embutidas, query/fragment, endereços link-local/unspecified
+/// e hosts de metadados em nuvem.
 pub fn validate_jules_base_url(base_url: &str) -> Result<String, JulesError> {
-    Ok(base_url.trim().trim_end_matches('/').to_owned())
+    let trimmed = base_url.trim();
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| JulesError::ClientBuild(format!("invalid Jules base_url '{trimmed}': {e}")))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(JulesError::ClientBuild(
+            "Jules base_url must not contain embedded credentials".into(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(JulesError::ClientBuild(
+            "Jules base_url must not contain query or fragment".into(),
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(JulesError::ClientBuild(format!(
+            "Jules base_url must contain a valid host: '{trimmed}'"
+        )));
+    };
+    if is_forbidden_jules_host(host) {
+        return Err(JulesError::ClientBuild(format!(
+            "Jules base_url host '{host}' is forbidden (link-local, unspecified, or metadata target)"
+        )));
+    }
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback_host(host) => {}
+        scheme => {
+            return Err(JulesError::ClientBuild(format!(
+                "Jules base_url must use https:// (or http:// loopback only), got '{scheme}://{host}'"
+            )));
+        }
+    }
+
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
 pub struct JulesClient {
@@ -61,7 +145,9 @@ impl JulesClient {
         connect_timeout: Duration,
         request_timeout: Duration,
     ) -> Result<Self, JulesError> {
+        let base_url = validate_jules_base_url(&base_url.into())?;
         let http = Client::builder()
+            .redirect(Policy::none())
             .connect_timeout(connect_timeout)
             .timeout(request_timeout)
             .build()
@@ -69,10 +155,40 @@ impl JulesClient {
         Ok(Self {
             http,
             api_key,
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            base_url,
             connect_timeout,
             request_timeout,
         })
+    }
+
+    async fn read_bounded_json<T: DeserializeOwned>(
+        resp: reqwest::Response,
+        max_bytes: usize,
+    ) -> Result<T, JulesError> {
+        if resp.status().is_redirection() {
+            return Err(JulesError::SessionFailed(format!(
+                "Jules API returned forbidden HTTP redirect status {}",
+                resp.status()
+            )));
+        }
+        let mut resp = resp.error_for_status()?;
+        if let Some(len) = resp.content_length() {
+            if len > max_bytes as u64 {
+                return Err(JulesError::SessionFailed(format!(
+                    "Jules API response body exceeded maximum allowed size of {max_bytes} bytes"
+                )));
+            }
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(JulesError::SessionFailed(format!(
+                    "Jules API response body exceeded maximum allowed size of {max_bytes} bytes"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(serde_json::from_slice(&buf)?)
     }
 
     pub fn connect_timeout(&self) -> Duration {
@@ -176,13 +292,8 @@ impl JulesClient {
                 .header("x-goog-api-key", &self.api_key),
             trace_context,
         );
-        let resp = builder
-            .json(&req)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Session>()
-            .await?;
+        let raw_resp = builder.json(&req).send().await?;
+        let resp: Session = Self::read_bounded_json(raw_resp, MAX_JULES_RESPONSE_BYTES).await?;
         Ok(resp)
     }
 
@@ -203,12 +314,8 @@ impl JulesClient {
                 .header("x-goog-api-key", &self.api_key),
             trace_context,
         );
-        let session = builder
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Session>()
-            .await?;
+        let raw_resp = builder.send().await?;
+        let session: Session = Self::read_bounded_json(raw_resp, MAX_JULES_RESPONSE_BYTES).await?;
         Ok(session)
     }
 
@@ -314,7 +421,9 @@ impl JulesClient {
                 .header("x-goog-api-key", &self.api_key),
             trace_context,
         );
-        let body: serde_json::Value = builder.send().await?.error_for_status()?.json().await?;
+        let raw_resp = builder.send().await?;
+        let body: serde_json::Value =
+            Self::read_bounded_json(raw_resp, MAX_JULES_RESPONSE_BYTES).await?;
         let arr = body.get("activities").cloned().unwrap_or(body);
         let activities: Vec<Activity> = serde_json::from_value(arr)?;
         Ok(activities)

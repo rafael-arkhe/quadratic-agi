@@ -2,9 +2,10 @@ use arkhe_jules_core::sanitize_w3c_traceparent;
 use arkhe_jules_worker::{SignedDigest, WorkerSigner, WorkerSignerError};
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
-use reqwest::{Certificate, Client, Identity};
-use serde::{Deserialize, Serialize};
+use reqwest::{redirect::Policy, Certificate, Client, Identity, Url};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
 use std::time::Duration;
 
@@ -12,15 +13,77 @@ const MAX_W3C_TRACESTATE_BYTES: usize = 512;
 /// Limite máximo de bytes aceito em respostas HTTP do serviço KMS (512 KiB).
 pub const MAX_KMS_RESPONSE_BYTES: usize = 512 * 1024;
 
+fn is_forbidden_kms_host(host: &str) -> bool {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            IpAddr::V6(v6) => {
+                v6.is_unspecified()
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
+            }
+        };
+    }
+
+    let normalized = unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    normalized.is_empty()
+        || matches!(
+            normalized.as_str(),
+            "metadata.google.internal"
+                | "metadata.goog"
+                | "metadata"
+                | "instance-data"
+                | "instance-data.ec2.internal"
+        )
+}
+
 /// Valida e normaliza a URL base do endpoint KMS.
+///
+/// Rejeita esquemas diferentes de `https://`, credenciais embutidas (`user:pass@`),
+/// query/fragment, faixas link-local/unspecified (`169.254.0.0/16`, `fe80::/10`, `0.0.0.0`, `::`)
+/// e hosts de metadados em nuvem.
 pub fn validate_kms_endpoint_url(endpoint: &str) -> Result<String, WorkerSignerError> {
-    let trimmed = endpoint.trim().trim_end_matches('/');
-    if !trimmed.starts_with("https://") || trimmed.len() <= "https://".len() {
+    let trimmed = endpoint.trim();
+    let parsed = Url::parse(trimmed).map_err(|e| {
+        WorkerSignerError::BackendUnreachable(format!(
+            "invalid KMS endpoint URL (must use https://): '{trimmed}': {e}"
+        ))
+    })?;
+
+    if parsed.scheme() != "https" {
         return Err(WorkerSignerError::BackendUnreachable(format!(
             "KMS endpoint must use https:// (plaintext HTTP is forbidden): '{trimmed}'"
         )));
     }
-    Ok(trimmed.to_string())
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(WorkerSignerError::BackendUnreachable(
+            "KMS endpoint URL must not contain embedded credentials".into(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(WorkerSignerError::BackendUnreachable(
+            "KMS endpoint URL must not contain query or fragment".into(),
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(WorkerSignerError::BackendUnreachable(format!(
+            "KMS endpoint URL must contain a valid host: '{trimmed}'"
+        )));
+    };
+    if is_forbidden_kms_host(host) {
+        return Err(WorkerSignerError::BackendUnreachable(format!(
+            "KMS endpoint host '{host}' is forbidden (link-local, unspecified, or metadata target)"
+        )));
+    }
+
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 #[derive(Debug, Serialize)]
@@ -124,6 +187,8 @@ impl HttpKmsSigner {
 
     fn build_http_client_builder(https_only: bool) -> reqwest::ClientBuilder {
         Client::builder()
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
             .https_only(https_only)
     }
@@ -135,12 +200,7 @@ impl HttpKmsSigner {
         tls: KmsTlsConfig,
     ) -> Result<Self, WorkerSignerError> {
         let raw_endpoint = endpoint.into();
-        let trimmed = raw_endpoint.trim().trim_end_matches('/');
-        if !trimmed.starts_with("https://") || trimmed.len() <= "https://".len() {
-            return Err(WorkerSignerError::BackendUnreachable(format!(
-                "KMS endpoint must use https:// (plaintext HTTP is forbidden): '{trimmed}'"
-            )));
-        }
+        let validated_endpoint = validate_kms_endpoint_url(&raw_endpoint)?;
 
         let key_version = key_version.into();
         if key_version.trim().is_empty() {
@@ -183,10 +243,33 @@ impl HttpKmsSigner {
 
         Ok(Self {
             http,
-            endpoint: trimmed.to_string(),
+            endpoint: validated_endpoint,
             key_version,
             bearer_token,
         })
+    }
+
+    async fn read_bounded_json<T: DeserializeOwned>(
+        mut resp: reqwest::Response,
+        max_bytes: usize,
+    ) -> Result<T, String> {
+        if let Some(len) = resp.content_length() {
+            if len > max_bytes as u64 {
+                return Err(format!(
+                    "KMS response body exceeded maximum allowed size of {max_bytes} bytes"
+                ));
+            }
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(format!(
+                    "KMS response body exceeded maximum allowed size of {max_bytes} bytes"
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&buf).map_err(|e| e.to_string())
     }
 
     fn sanitize_w3c_tracestate(raw: Option<&str>) -> Option<String> {
@@ -276,16 +359,23 @@ impl WorkerSigner for HttpKmsSigner {
             "{}/v1/public-key?key_version={}",
             self.endpoint, self.key_version
         );
-        let resp = self
+        let raw_resp = self
             .apply_auth(self.http.get(url))
             .send()
             .await
-            .map_err(|e| WorkerSignerError::BackendUnreachable(e.to_string()))?
+            .map_err(|e| WorkerSignerError::BackendUnreachable(e.to_string()))?;
+        if raw_resp.status().is_redirection() {
+            return Err(WorkerSignerError::BackendUnreachable(format!(
+                "KMS returned forbidden HTTP redirect status {}",
+                raw_resp.status()
+            )));
+        }
+        let ok_resp = raw_resp
             .error_for_status()
-            .map_err(|e| WorkerSignerError::BackendUnreachable(e.to_string()))?
-            .json::<KmsPublicKeyResponse>()
+            .map_err(|e| WorkerSignerError::BackendUnreachable(e.to_string()))?;
+        let resp: KmsPublicKeyResponse = Self::read_bounded_json(ok_resp, MAX_KMS_RESPONSE_BYTES)
             .await
-            .map_err(|e| WorkerSignerError::InvalidPublicKey(e.to_string()))?;
+            .map_err(WorkerSignerError::InvalidPublicKey)?;
 
         let bytes = hex::decode(&resp.verifying_key_hex)
             .map_err(|e| WorkerSignerError::InvalidPublicKey(e.to_string()))?;
@@ -305,16 +395,23 @@ impl WorkerSigner for HttpKmsSigner {
             key_version: &self.key_version,
             digest_hex: hex::encode(digest),
         };
-        let resp = self
+        let raw_resp = self
             .apply_auth(self.http.post(url).json(&body))
             .send()
             .await
-            .map_err(|e| WorkerSignerError::BackendUnreachable(e.to_string()))?
+            .map_err(|e| WorkerSignerError::BackendUnreachable(e.to_string()))?;
+        if raw_resp.status().is_redirection() {
+            return Err(WorkerSignerError::SigningFailed(format!(
+                "KMS returned forbidden HTTP redirect status {}",
+                raw_resp.status()
+            )));
+        }
+        let ok_resp = raw_resp
             .error_for_status()
-            .map_err(|e| WorkerSignerError::SigningFailed(e.to_string()))?
-            .json::<KmsSignResponse>()
+            .map_err(|e| WorkerSignerError::SigningFailed(e.to_string()))?;
+        let resp: KmsSignResponse = Self::read_bounded_json(ok_resp, MAX_KMS_RESPONSE_BYTES)
             .await
-            .map_err(|e| WorkerSignerError::InvalidSignature(e.to_string()))?;
+            .map_err(WorkerSignerError::InvalidSignature)?;
 
         self.verify_sign_response(resp)
     }
