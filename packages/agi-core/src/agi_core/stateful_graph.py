@@ -21,6 +21,11 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from agi_core.anti_pickle_guard import (
+    UnsafePickleArtifactError,
+    assert_not_pickle_artifact,
+    assert_not_pickle_file,
+)
 from agi_core.graph_contract import (
     GRAPH_CONTRACT_SCHEMA_VERSION,
     CheckpointRecord,
@@ -59,6 +64,8 @@ class JsonlWalCheckpointStore:
 
     def __init__(self, wal_path: Path | str | None = None, *, fsync: bool = False) -> None:
         self._wal_path: Path | None = Path(wal_path) if wal_path is not None else None
+        if self._wal_path is not None:
+            assert_not_pickle_artifact(self._wal_path, b"")
         self._fsync = bool(fsync)
         self._records: dict[str, CheckpointRecord] = {}
         self._order: list[str] = []
@@ -84,6 +91,7 @@ class JsonlWalCheckpointStore:
 
     def _load_from_wal(self) -> None:
         assert self._wal_path is not None
+        assert_not_pickle_file(self._wal_path)
         loaded: dict[str, CheckpointRecord] = {}
         order: list[str] = []
         last_digest = ""
@@ -867,6 +875,9 @@ __all__ = [
     "JsonlWalCheckpointStore",
     "MultimodalEvalHarness",
     "StatefulAgentGraph",
+    "UnsafePickleArtifactError",
+    "assert_not_pickle_artifact",
+    "assert_not_pickle_file",
     "build_minimal_png_bytes",
     "build_minimal_wav_bytes",
 ]

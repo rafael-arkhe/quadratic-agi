@@ -22,6 +22,13 @@ _AGI_CORE_SRC = Path(__file__).resolve().parents[4] / "packages" / "agi-core" / 
 if _AGI_CORE_SRC.is_dir() and str(_AGI_CORE_SRC) not in sys.path:
     sys.path.insert(0, str(_AGI_CORE_SRC))
 
+from agi_core.anti_pickle_guard import (  # noqa: E402
+    UnsafePickleArtifactError as UnsafePickleArtifactError,
+)
+from agi_core.anti_pickle_guard import (  # noqa: E402
+    assert_not_pickle_artifact,
+    assert_not_pickle_file,
+)
 from agi_core.receipt_kernel import (  # noqa: E402
     abi_encode_string,
     encode_uint256,
@@ -891,6 +898,7 @@ class AiArtifactPin:
                     reason="invalid_artifact_uri",
                 )
             uri = self.artifact_uri.strip()
+            assert_not_pickle_artifact(uri, b"")
             uri_lower = uri.lower()
             if "/resolve/" in uri_lower:
                 if (
@@ -1881,3 +1889,16 @@ class ModelVersionRegistryClient:
             active_rule_digest=active_rule.rule_digest,
             requested_rule_version_id=expected_rule_version_id,
         )
+
+
+def compute_model_weights_sha256(artifact_path: str | Path) -> str:
+    """Valida em modo fail-closed (anti-pickle) e calcula o SHA-256 de um artefato de pesos."""
+    resolved = Path(artifact_path)
+    assert_not_pickle_file(resolved)
+    if not resolved.is_file():
+        raise FileNotFoundError(f"FAIL_CLOSED: artefato de modelo inexistente: {resolved}")
+    hasher = hashlib.sha256()
+    with resolved.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            hasher.update(chunk)
+    return hasher.hexdigest()
