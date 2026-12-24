@@ -1255,6 +1255,39 @@ mod tests {
     }
 
     #[test]
+    fn quarantine_fanout_retry_policy_contract_enforces_fail_closed_bounds() {
+        use arkhe_federation_proto::{
+            ContractError, MtlsServerResilienceConfig, QuarantineFanoutRetryPolicy,
+        };
+        use std::time::Duration;
+
+        let resilience = MtlsServerResilienceConfig::default();
+        assert!(resilience.validate().is_ok());
+        assert!(matches!(
+            MtlsServerResilienceConfig {
+                concurrency_limit_per_connection: 0,
+                ..resilience
+            }
+            .validate(),
+            Err(ContractError::Transport(_))
+        ));
+
+        let policy = QuarantineFanoutRetryPolicy::default();
+        assert_eq!(policy.max_retries, 2);
+        assert_eq!(policy.backoff_for_retry(0), Duration::from_millis(20));
+        assert_eq!(policy.backoff_for_retry(1), Duration::from_millis(40));
+        assert!(policy.validate().is_ok());
+        assert!(matches!(
+            QuarantineFanoutRetryPolicy {
+                max_retries: 2,
+                base_backoff: Duration::ZERO,
+            }
+            .validate(),
+            Err(ContractError::Transport(_))
+        ));
+    }
+
+    #[test]
     fn public_l10_contract_reexports_are_frozen() {
         assert_eq!(
             crate::DEFAULT_AUDIT_QUEUE_CAPACITY,
