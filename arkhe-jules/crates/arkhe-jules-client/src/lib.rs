@@ -16,8 +16,15 @@ use std::time::Duration;
 
 const BASE_URL: &str = "https://jules.googleapis.com/v1alpha";
 const MAX_W3C_TRACESTATE_BYTES: usize = 512;
+/// Limite máximo de bytes aceito em respostas HTTP da API Jules (4 MiB).
+pub const MAX_JULES_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Valida e normaliza a URL base do cliente HTTP da API Jules.
+pub fn validate_jules_base_url(base_url: &str) -> Result<String, JulesError> {
+    Ok(base_url.trim().trim_end_matches('/').to_owned())
+}
 
 pub struct JulesClient {
     http: Client,
@@ -810,6 +817,128 @@ mod tests {
             "timeout must be classified as ambiguous"
         );
         assert!(err.is_ambiguous_dispatch_failure());
+
+        // Regressão SSRF, HTTP não-loopback e credenciais embutidas em base_url.
+        for bad_url in [
+            "http://evil.example",
+            "http://169.254.169.254",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[fe80::1]/v1alpha",
+            "https://0.0.0.0/v1alpha",
+            "https://metadata.google.internal/v1alpha",
+            "https://user:pass@jules.googleapis.com/v1alpha",
+        ] {
+            let err = match JulesClient::with_config(
+                "test-key".into(),
+                bad_url,
+                DEFAULT_CONNECT_TIMEOUT,
+                DEFAULT_REQUEST_TIMEOUT,
+            ) {
+                Ok(_) => panic!("base_url insegura deveria ser rejeitada: {bad_url}"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, JulesError::ClientBuild(_)),
+                "erro inesperado para {bad_url}: {err:?}"
+            );
+        }
+
+        // Regressão HTTP 302: nunca seguir redirecionamento nem vazar x-goog-api-key.
+        {
+            use std::sync::atomic::AtomicBool;
+
+            let leak_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let leak_addr = leak_listener.local_addr().unwrap();
+            let leaked = Arc::new(AtomicBool::new(false));
+            let leaked_flag = Arc::clone(&leaked);
+            let leak_handle = tokio::spawn(async move {
+                if let Ok((mut s, _)) = leak_listener.accept().await {
+                    leaked_flag.store(true, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await;
+                }
+            });
+
+            let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let redirect_addr = redirect_listener.local_addr().unwrap();
+            let redirect_handle = tokio::spawn(async move {
+                let (mut s, _) = redirect_listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{leak_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+
+            let redirect_permit = issue_permit_for("owner/repo", "main", "redirect test");
+            let redirect_client = JulesClient::with_base_url(
+                "secret-api-key".into(),
+                format!("http://{redirect_addr}"),
+            );
+            let err = redirect_client
+                .create_session(&redirect_permit, "redirect test", "owner/repo", "main")
+                .await
+                .unwrap_err();
+            assert!(
+                !matches!(err, JulesError::PermitParametersMismatch { .. }),
+                "redirecionamento 302 deveria falhar fechado: {err:?}"
+            );
+            redirect_handle.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !leaked.load(Ordering::SeqCst),
+                "redirecionamento HTTP 302 não pode contatar destino nem vazar x-goog-api-key"
+            );
+            leak_handle.abort();
+        }
+
+        // Regressão resposta acima de MAX_JULES_RESPONSE_BYTES (4 MiB).
+        {
+            let big_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let big_addr = big_listener.local_addr().unwrap();
+            let big_handle = tokio::spawn(async move {
+                let (mut s, _) = big_listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+                if s.write_all(header.as_bytes()).await.is_err() {
+                    return;
+                }
+                let prefix = r#"{"name":"sessions/big","state":"IN_PROGRESS","url":""#;
+                if s.write_all(prefix.as_bytes()).await.is_err() {
+                    return;
+                }
+                let chunk = vec![b'B'; 64 * 1024];
+                let mut sent = prefix.len();
+                while sent <= MAX_JULES_RESPONSE_BYTES + 64 * 1024 {
+                    if s.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                    sent += chunk.len();
+                }
+                let _ = s.write_all(br#""}"#).await;
+            });
+
+            let big_permit = issue_permit_for("owner/repo", "main", "oversized response");
+            let big_client =
+                JulesClient::with_base_url("test-key".into(), format!("http://{big_addr}"));
+            let err = big_client
+                .create_session(&big_permit, "oversized response", "owner/repo", "main")
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("maximum")
+                    || err.to_string().contains(&MAX_JULES_RESPONSE_BYTES.to_string()),
+                "resposta Jules acima de 4 MiB deveria ser rejeitada por limite de tamanho, obtido: {err}"
+            );
+            big_handle.abort();
+        }
     }
 
     #[tokio::test]

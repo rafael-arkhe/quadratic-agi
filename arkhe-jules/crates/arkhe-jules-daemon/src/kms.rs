@@ -9,6 +9,19 @@ use std::path::Path;
 use std::time::Duration;
 
 const MAX_W3C_TRACESTATE_BYTES: usize = 512;
+/// Limite máximo de bytes aceito em respostas HTTP do serviço KMS (512 KiB).
+pub const MAX_KMS_RESPONSE_BYTES: usize = 512 * 1024;
+
+/// Valida e normaliza a URL base do endpoint KMS.
+pub fn validate_kms_endpoint_url(endpoint: &str) -> Result<String, WorkerSignerError> {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    if !trimmed.starts_with("https://") || trimmed.len() <= "https://".len() {
+        return Err(WorkerSignerError::BackendUnreachable(format!(
+            "KMS endpoint must use https:// (plaintext HTTP is forbidden): '{trimmed}'"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
 
 #[derive(Debug, Serialize)]
 struct KmsSignRequest<'a> {
@@ -109,6 +122,12 @@ impl HttpKmsSigner {
         Self::new_with_tls(endpoint, key_version, bearer_token, KmsTlsConfig::default())
     }
 
+    fn build_http_client_builder(https_only: bool) -> reqwest::ClientBuilder {
+        Client::builder()
+            .timeout(Duration::from_secs(15))
+            .https_only(https_only)
+    }
+
     pub fn new_with_tls(
         endpoint: impl Into<String>,
         key_version: impl Into<String>,
@@ -130,9 +149,7 @@ impl HttpKmsSigner {
             ));
         }
 
-        let mut builder = Client::builder()
-            .timeout(Duration::from_secs(15))
-            .https_only(true);
+        let mut builder = Self::build_http_client_builder(true);
 
         if let Some(ca_pem) = tls.ca_cert_pem {
             let certs = Certificate::from_pem_bundle(&ca_pem).map_err(|e| {
@@ -600,6 +617,131 @@ mod tests {
                 Some("arkhe=kms"),
                 "tracestate divergente em {req_line}"
             );
+        }
+
+        // Regressão SSRF e credenciais embutidas no endpoint KMS.
+        for bad_endpoint in [
+            "https://169.254.169.254",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[fe80::1]:8443",
+            "https://0.0.0.0:8443",
+            "https://[::]:8443",
+            "https://metadata.google.internal",
+            "https://user:pass@kms.internal:8443",
+        ] {
+            let err = match HttpKmsSigner::new(bad_endpoint, "v1", None) {
+                Ok(_) => panic!("endpoint KMS inseguro deveria ser rejeitado: {bad_endpoint}"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, WorkerSignerError::BackendUnreachable(_)),
+                "erro inesperado para {bad_endpoint}: {err:?}"
+            );
+        }
+
+        // Regressão HTTP 302: nunca seguir redirecionamento nem vazar Authorization.
+        {
+            use std::sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc,
+            };
+
+            let leak_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let leak_addr = leak_listener.local_addr().unwrap();
+            let leaked = Arc::new(AtomicBool::new(false));
+            let leaked_flag = Arc::clone(&leaked);
+            let leak_handle = tokio::spawn(async move {
+                if let Ok((mut s, _)) = leak_listener.accept().await {
+                    leaked_flag.store(true, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await;
+                }
+            });
+
+            let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let redirect_addr = redirect_listener.local_addr().unwrap();
+            let redirect_handle = tokio::spawn(async move {
+                let (mut s, _) = redirect_listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{leak_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+
+            let redirect_signer = HttpKmsSigner {
+                http: HttpKmsSigner::build_http_client_builder(false)
+                    .build()
+                    .unwrap(),
+                endpoint: format!("http://127.0.0.1:{}", redirect_addr.port()),
+                key_version: "v1".into(),
+                bearer_token: Some("kms-secret-token".into()),
+            };
+            let err = redirect_signer.verifying_key().await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    WorkerSignerError::BackendUnreachable(_)
+                        | WorkerSignerError::InvalidPublicKey(_)
+                ),
+                "redirecionamento 302 deveria falhar fechado: {err:?}"
+            );
+            redirect_handle.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !leaked.load(Ordering::SeqCst),
+                "redirecionamento HTTP 302 não pode contatar destino nem vazar Authorization"
+            );
+            leak_handle.abort();
+        }
+
+        // Regressão payload > MAX_KMS_RESPONSE_BYTES (512 KiB).
+        {
+            let big_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let big_addr = big_listener.local_addr().unwrap();
+            let big_handle = tokio::spawn(async move {
+                let (mut s, _) = big_listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+                if s.write_all(header.as_bytes()).await.is_err() {
+                    return;
+                }
+                let prefix = format!(r#"{{"verifying_key_hex":"{verifying_key_hex}","pad":""#);
+                if s.write_all(prefix.as_bytes()).await.is_err() {
+                    return;
+                }
+                let chunk = vec![b'A'; 16 * 1024];
+                let mut sent = prefix.len();
+                while sent <= MAX_KMS_RESPONSE_BYTES + 16 * 1024 {
+                    if s.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                    sent += chunk.len();
+                }
+                let _ = s.write_all(br#""}"#).await;
+            });
+
+            let big_signer = HttpKmsSigner {
+                http: HttpKmsSigner::build_http_client_builder(false)
+                    .build()
+                    .unwrap(),
+                endpoint: format!("http://127.0.0.1:{}", big_addr.port()),
+                key_version: "v1".into(),
+                bearer_token: Some("kms-test-token".into()),
+            };
+            let err = big_signer.verifying_key().await.unwrap_err();
+            assert!(
+                err.to_string().contains("maximum") || err.to_string().contains("524288"),
+                "payload KMS acima de 512 KiB deveria ser rejeitado por limite de tamanho, obtido: {err}"
+            );
+            big_handle.abort();
         }
     }
 }
