@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import unicodedata
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 MUTABLE_VERSION_ALIASES: frozenset[str] = frozenset(
     {
@@ -29,11 +32,79 @@ MUTABLE_VERSION_ALIASES: frozenset[str] = frozenset(
 )
 
 
-def canonical_json_bytes(payload: dict[str, Any]) -> bytes:
-    """Serializa um dicionário em JSON determinístico UTF-8 (chaves ordenadas, sem espaços)."""
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
-    )
+CANONICAL_JSON_ENCODING: str = "utf-8"
+CANONICAL_UNICODE_NORMALIZATION: Literal["NFC"] = "NFC"
+CANONICAL_JSON_STANDARD: str = "RFC 8785 (JCS)"
+
+
+def _normalize_utf8_nfc(text: str) -> str:
+    """Valida UTF-8 estrito e normaliza texto para Unicode NFC."""
+    try:
+        text.encode(CANONICAL_JSON_ENCODING)
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"String inválida em UTF-8 para JSON canônico: {exc}") from exc
+    return unicodedata.normalize(CANONICAL_UNICODE_NORMALIZATION, text)
+
+
+def canonicalize_json_value(value: Any) -> Any:
+    """Contrato F0.1/F0.2: normaliza recursivamente `value` para UTF-8 -> NFC -> JCS.
+
+    Rejeita em modo fail-closed:
+    - `float` não finito (`NaN`, `+Inf`, `-Inf`);
+    - chaves de objeto não-string ou colisões de chave após normalização NFC;
+    - strings inválidas em UTF-8 ou tipos não serializáveis em JSON canônico.
+    """
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Valor float não finito proibido em JSON canônico (JCS): {value!r}")
+        return 0.0 if value == 0.0 else value
+    if isinstance(value, str):
+        return _normalize_utf8_nfc(value)
+    if isinstance(value, Mapping):
+        normalized_items: dict[str, Any] = {}
+        for raw_key, raw_val in value.items():
+            if not isinstance(raw_key, str):
+                raise ValueError(
+                    f"Chave não-string proibida em JSON canônico (JCS): {type(raw_key).__name__}"
+                )
+            norm_key = _normalize_utf8_nfc(raw_key)
+            if norm_key in normalized_items:
+                raise ValueError(
+                    f"Colisão de chave após normalização NFC em JSON canônico: {norm_key!r}"
+                )
+            normalized_items[norm_key] = canonicalize_json_value(raw_val)
+        return dict(sorted(normalized_items.items(), key=lambda item: item[0].encode("utf-16-be")))
+    if isinstance(value, (list, tuple)):
+        return [canonicalize_json_value(item) for item in value]
+    raise ValueError(f"Tipo não suportado em JSON canônico (JCS): {type(value).__name__}")
+
+
+def canonical_json_bytes(payload: Any) -> bytes:
+    """Serializa `payload` em JSON canônico determinístico (`UTF-8 -> NFC -> JCS`).
+
+    Contrato normativo F0.1/F0.2:
+    - normalização recursiva UTF-8 -> NFC em chaves e valores textuais;
+    - ordenação determinística de chaves conforme RFC 8785 (JCS), sem espaços;
+    - `allow_nan=False` com rejeição explícita de `NaN`/`±Inf`;
+    - erro explícito (`ValueError`) em colisão de chaves após normalização NFC.
+    """
+    normalized = canonicalize_json_value(payload)
+    return json.dumps(
+        normalized,
+        sort_keys=False,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode(CANONICAL_JSON_ENCODING)
+
+
+def canonical_json_text(payload: Any) -> str:
+    """Retorna a representação textual UTF-8 canônica (`UTF-8 -> NFC -> JCS`) de `payload`."""
+    return canonical_json_bytes(payload).decode(CANONICAL_JSON_ENCODING)
 
 
 def sha256_hex(data: bytes) -> str:
