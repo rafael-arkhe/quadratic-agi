@@ -298,6 +298,51 @@ def _normalize_metadata(
     return tuple(normalized)
 
 
+def _normalize_canonical_json_str(value: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: string inválida em UTF-8 no JSON canônico: {exc}"
+        ) from exc
+    return unicodedata.normalize("NFC", value)
+
+
+def _canonicalize_jcs_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        normalized_map: dict[str, Any] = {}
+        for raw_key, raw_item in value.items():
+            if not isinstance(raw_key, str):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: chave de objeto JSON canônico deve ser string, "
+                    f"recebido {type(raw_key).__name__}."
+                )
+            normalized_key = _normalize_canonical_json_str(raw_key)
+            if normalized_key in normalized_map:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: colisão de chaves detectada após normalização Unicode NFC: "
+                    f"{normalized_key!r}."
+                )
+            normalized_map[normalized_key] = _canonicalize_jcs_value(raw_item)
+        ordered_keys = sorted(normalized_map, key=lambda key: key.encode("utf-16-be"))
+        return {key: normalized_map[key] for key in ordered_keys}
+    if isinstance(value, str):
+        return _normalize_canonical_json_str(value)
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_jcs_value(item) for item in value]
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: valor float não-finito proibido em JSON canônico: {value!r}."
+            )
+        return value
+    raise LangGraphContractError(
+        f"FAIL_CLOSED: tipo não serializável em JSON canônico: {type(value).__name__}."
+    )
+
+
 def canonical_json_dumps(payload: Mapping[str, Any]) -> str:
     """Serializa um mapeamento segundo o contrato `UTF-8 -> NFC -> RFC 8785 JCS`.
 
@@ -307,10 +352,13 @@ def canonical_json_dumps(payload: Mapping[str, Any]) -> str:
     - Falha fechado (`LangGraphContractError`) em colisões de chaves pós-NFC.
     - Ordena chaves em ordem de unidades de código UTF-16-BE (RFC 8785 JCS).
     """
+    if not isinstance(payload, Mapping):
+        raise LangGraphContractError("FAIL_CLOSED: payload para JSON canônico deve ser um Mapping.")
+    normalized = _canonicalize_jcs_value(payload)
     try:
         return json.dumps(
-            payload,
-            sort_keys=True,
+            normalized,
+            sort_keys=False,
             separators=(",", ":"),
             ensure_ascii=False,
             allow_nan=False,

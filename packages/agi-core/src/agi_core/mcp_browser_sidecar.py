@@ -574,14 +574,14 @@ def run_stdio_mcp_server(
         if not line:
             continue
         try:
-            req = json.loads(line)
-        except json.JSONDecodeError as exc:
+            req = json.loads(line, parse_constant=_reject_non_finite_json_constant)
+        except (json.JSONDecodeError, LangGraphContractError) as exc:
             resp = {
                 "jsonrpc": "2.0",
                 "id": None,
                 "error": {"code": -32700, "message": f"JSON inválido: {exc}"},
             }
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False, allow_nan=False) + "\n")
             sys.stdout.flush()
             continue
 
@@ -616,7 +616,10 @@ def run_stdio_mcp_server(
                 "id": req_id,
                 "result": {
                     "content": [
-                        {"type": "text", "text": json.dumps(structured, ensure_ascii=False)}
+                        {
+                            "type": "text",
+                            "text": json.dumps(structured, ensure_ascii=False, allow_nan=False),
+                        }
                     ],
                     "structuredContent": structured,
                     "isError": is_error,
@@ -629,7 +632,7 @@ def run_stdio_mcp_server(
                 "error": {"code": -32601, "message": f"Método desconhecido: {method}"},
             }
 
-        sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+        sys.stdout.write(json.dumps(resp, ensure_ascii=False, allow_nan=False) + "\n")
         sys.stdout.flush()
 
 
@@ -694,7 +697,12 @@ class McpBrowserSidecarClient:
     def _send(self, payload: Mapping[str, Any]) -> None:
         if self._closed or self._proc.stdin is None:
             raise LangGraphContractError("FAIL_CLOSED: processo sidecar MCP encerrado.")
-        wire = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            wire = (json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: payload JSON-RPC inválido para o sidecar MCP: {exc}"
+            ) from exc
         try:
             self._proc.stdin.write(wire)
             self._proc.stdin.flush()
@@ -785,8 +793,8 @@ class McpBrowserSidecarClient:
         self._send(req)
         line = self._read_rpc_line()
         try:
-            resp = json.loads(line)
-        except json.JSONDecodeError as exc:
+            resp = json.loads(line, parse_constant=_reject_non_finite_json_constant)
+        except (json.JSONDecodeError, LangGraphContractError) as exc:
             self.close(force=True)
             raise LangGraphContractError(
                 f"FAIL_CLOSED: resposta JSON inválida do sidecar MCP: {exc}"

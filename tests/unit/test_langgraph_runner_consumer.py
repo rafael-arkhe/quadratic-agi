@@ -2530,9 +2530,7 @@ def test_blocks_6_11_enforce_f01_nfc_jcs_closed_vision_schema_and_mcp_nan_reject
         canonical_json_dumps({"caf\u00e9": 1, "cafe\u0301": 2})
 
     # 4. Esquema fechado de VisionOcrGroundingAdapter._coerce_region rejeita chaves desconhecidas.
-    assert _ALLOWED_VISION_REGION_KEYS == frozenset(
-        {"bbox", "text", "confidence", "image_sha256"}
-    )
+    assert _ALLOWED_VISION_REGION_KEYS == frozenset({"bbox", "text", "confidence", "image_sha256"})
     sample_image_sha = hashlib.sha256(b"arkhe-vision-f01-sample").hexdigest()
     valid_region = VisionOcrGroundingAdapter._coerce_region(
         {

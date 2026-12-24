@@ -304,7 +304,17 @@ def _default_http_transport(
     headers: Mapping[str, str],
     timeout_secs: float,
 ) -> Mapping[str, Any]:
-    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    try:
+        encoded = json.dumps(
+            payload,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: payload HTTP do VLM não serializável em JSON estrito: {exc}"
+        ) from exc
     try:
         response = fetch_bounded_http_bytes(
             url,
@@ -525,6 +535,16 @@ class VisionOcrGroundingAdapter:
         if not isinstance(entry, Mapping):
             raise LangGraphContractError(
                 "FAIL_CLOSED: região OCR deve ser GroundedTextRegion ou Mapping."
+            )
+        unknown_keys = sorted(
+            key if isinstance(key, str) else repr(key)
+            for key in entry
+            if not isinstance(key, str) or key not in _ALLOWED_VISION_REGION_KEYS
+        )
+        if unknown_keys:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: região OCR contém chaves não permitidas pelo esquema fechado: "
+                f"{', '.join(unknown_keys)}."
             )
         declared_sha = entry.get("image_sha256")
         if declared_sha is not None:
