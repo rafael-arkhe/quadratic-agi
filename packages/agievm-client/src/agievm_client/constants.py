@@ -21,6 +21,7 @@ class ActionType(IntEnum):
 
     CHAT = 0
     TOOL_CALL = 1
+    STATE_TRANSITION = 2
 
 
 class SeamS6Verdict(IntEnum):

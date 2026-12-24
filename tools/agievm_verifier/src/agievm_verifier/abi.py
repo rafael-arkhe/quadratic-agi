@@ -28,6 +28,20 @@ except ModuleNotFoundError:
 
 EXPECTED_ABI_SCHEMA_VERSION = "agievm-abi-v1"
 
+ACTION_TYPE_CHAT = 0
+ACTION_TYPE_TOOL_CALL = 1
+ACTION_TYPE_STATE_TRANSITION = 2
+VALID_ACTION_TYPES: tuple[int, ...] = (
+    ACTION_TYPE_CHAT,
+    ACTION_TYPE_TOOL_CALL,
+    ACTION_TYPE_STATE_TRANSITION,
+)
+ACTION_TYPE_NAMES: dict[int, str] = {
+    ACTION_TYPE_CHAT: "CHAT",
+    ACTION_TYPE_TOOL_CALL: "TOOL_CALL",
+    ACTION_TYPE_STATE_TRANSITION: "STATE_TRANSITION",
+}
+
 _KECCAK_RC = (
     0x0000000000000001,
     0x0000000000008082,
@@ -1135,8 +1149,10 @@ def decode_action_receipt_anchored_log(log: dict[str, Any]) -> ActionReceiptAnch
         )
 
     action_type = decode_uint256(data, 0)
-    if action_type >= 256:
-        raise AbiDecodingError(f"actionType uint8 fora dos limites: {action_type}")
+    if action_type not in VALID_ACTION_TYPES:
+        raise AbiDecodingError(
+            f"actionType fora do enum ActionGate.ActionType {VALID_ACTION_TYPES}: {action_type}"
+        )
     dapp_offset = decode_uint256(data, 32)
     skill_hash = decode_bytes32(data, 64)
     chat_seed = decode_bytes32(data, 96)
@@ -1231,8 +1247,10 @@ def decode_action_receipt_v2_anchored_log(log: dict[str, Any]) -> ActionReceiptV
     signature_scheme = decode_bytes32(data, 192)
     capability_flags = decode_uint256(data, 224)
     action_type = decode_uint256(data, 256)
-    if action_type >= 256:
-        raise AbiDecodingError(f"actionType uint8 fora dos limites: {action_type}")
+    if action_type not in VALID_ACTION_TYPES:
+        raise AbiDecodingError(
+            f"actionType fora do enum ActionGate.ActionType {VALID_ACTION_TYPES}: {action_type}"
+        )
     dapp_offset = decode_uint256(data, 288)
     if dapp_offset != 608 or dapp_offset + 32 > len(data):
         raise AbiDecodingError(

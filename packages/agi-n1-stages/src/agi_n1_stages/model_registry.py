@@ -8,9 +8,9 @@ append-only imutável e rejeição estrita de aliases mutáveis, alinhado ao ABI
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import sys
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,9 +28,17 @@ from agi_core.receipt_kernel import (  # noqa: E402
     keccak256,
 )
 
+from agi_n1_stages.anti_pickle_guard import (  # noqa: E402
+    UnsafePickleArtifactError as UnsafePickleArtifactError,
+)
+from agi_n1_stages.anti_pickle_guard import (  # noqa: E402
+    assert_not_pickle_artifact,
+    assert_not_pickle_file,
+)
 from agi_n1_stages.telemetry import (  # noqa: E402
     ConformalShiftCalibrationError,
     ConformalShiftCalibrationReport,
+    _canonical_nfc_jcs_bytes,
     verify_conformal_shift_calibration_report,
 )
 
@@ -103,6 +111,54 @@ VALID_IMPOSSIBILITY_BOUND_KINDS: frozenset[str] = frozenset(
         "NFL",
     }
 )
+
+ALLOWED_AACA_CARD_FIELDS: frozenset[str] = frozenset(
+    {
+        "admission_gate",
+        "adversarial_mechanism_removed",
+        "algorithm_id",
+        "card_digest",
+        "claimed_epistemic_state",
+        "derived_epistemic_state",
+        "epistemic_state",
+        "evidence_digests",
+        "family",
+        "formal_proof",
+        "formal_proof_digest",
+        "gate_id",
+        "impossibility_bound",
+        "inductive_bias",
+        "invariant_derivation",
+        "problem_class",
+        "schema_version",
+    }
+)
+
+AACA_PLACEHOLDER_DENYLIST: frozenset[str] = frozenset(
+    {
+        "todo",
+        "tbd",
+        "n/a",
+        "placeholder",
+        "none",
+        "unknown",
+    }
+)
+
+
+def _is_placeholder_narrative(value: str) -> bool:
+    """Identifica valores placeholder normativos sem falsos positivos em frases válidas."""
+    normalized = unicodedata.normalize("NFC", value).strip().casefold()
+    if not normalized:
+        return False
+    if normalized in AACA_PLACEHOLDER_DENYLIST:
+        return True
+    if ":" in normalized:
+        prefix = normalized.split(":", 1)[0].strip()
+        if prefix in AACA_PLACEHOLDER_DENYLIST:
+            return True
+    return False
+
 
 CANONICAL_ALGORITHM_FAMILIES: Mapping[str, str] = MappingProxyType(
     {
@@ -259,10 +315,7 @@ def compute_rule_version_digest(rule_version: RealtimeRegulatoryRuleVersion) -> 
         "raw_pii_allowed_onchain": rule_version.raw_pii_allowed_onchain,
         "business_rules": dict(rule_version.business_rules),
     }
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(encoded).hexdigest()
+    return hashlib.sha256(_canonical_nfc_jcs_bytes(payload)).hexdigest()
 
 
 def _normalize_non_empty_str_set(
@@ -446,6 +499,25 @@ class AibomVerificationError(PretrainingPromotionRejectedError):
         super().__init__(message, reason=reason, reasons=reasons)
 
 
+class _AibomUnsafePickleError(AibomVerificationError, UnsafePickleArtifactError):
+    """Rejeição fail-closed unificada (`AibomVerificationError` + `UnsafePickleArtifactError`)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        artifact_path: str = "",
+        reason: str = "pickle_artifact_forbidden",
+    ) -> None:
+        AibomVerificationError.__init__(
+            self,
+            message,
+            reason=reason,
+            reasons=(reason,),
+        )
+        self.artifact_path = artifact_path
+
+
 class AlgorithmCardRejectedError(PretrainingPromotionRejectedError):
     """Rejeição fail-closed na validação do contrato `AlgorithmCard v1` (Seams S1/S4)."""
 
@@ -512,17 +584,19 @@ class AacaAlgorithmCardRef:
             if d is not None
         )
         payload: dict[str, Any] = {
-            "adversarial_mechanism_removed": self.adversarial_mechanism_removed.strip(),
-            "algorithm_id": self.algorithm_id.strip(),
+            "adversarial_mechanism_removed": unicodedata.normalize(
+                "NFC", self.adversarial_mechanism_removed
+            ).strip(),
+            "algorithm_id": unicodedata.normalize("NFC", self.algorithm_id).strip(),
             "derived_epistemic_state": self.derive_epistemic_state(),
             "evidence_digests": normalized_evidence,
-            "family": self.family.strip(),
-            "gate_id": self.gate_id.strip(),
-            "impossibility_bound": self.impossibility_bound.strip(),
-            "inductive_bias": self.inductive_bias.strip(),
-            "invariant_derivation": self.invariant_derivation.strip(),
-            "problem_class": self.problem_class.strip(),
-            "schema_version": self.schema_version,
+            "family": unicodedata.normalize("NFC", self.family).strip(),
+            "gate_id": unicodedata.normalize("NFC", self.gate_id).strip(),
+            "impossibility_bound": unicodedata.normalize("NFC", self.impossibility_bound).strip(),
+            "inductive_bias": unicodedata.normalize("NFC", self.inductive_bias).strip(),
+            "invariant_derivation": unicodedata.normalize("NFC", self.invariant_derivation).strip(),
+            "problem_class": unicodedata.normalize("NFC", self.problem_class).strip(),
+            "schema_version": unicodedata.normalize("NFC", self.schema_version),
         }
         if normalized_formal is not None:
             payload["formal_proof"] = normalized_formal
@@ -572,6 +646,19 @@ def _coerce_aaca_algorithm_card(
     if isinstance(card, AacaAlgorithmCardRef):
         return card
     if isinstance(card, Mapping):
+        unknown_fields = sorted(
+            unicodedata.normalize("NFC", str(key))
+            for key in card.keys()
+            if not isinstance(key, str)
+            or unicodedata.normalize("NFC", key) not in ALLOWED_AACA_CARD_FIELDS
+        )
+        if unknown_fields:
+            raise AlgorithmCardRejectedError(
+                "AlgorithmCard v1 rejeitado em modo fail-closed: chaves desconhecidas: "
+                + ", ".join(unknown_fields),
+                reason="unknown_algorithm_card_fields",
+                reasons=("unknown_algorithm_card_fields",),
+            )
         raw_formal = card.get("formal_proof")
         if raw_formal is None and "formal_proof_digest" in card:
             raw_formal = card.get("formal_proof_digest")
@@ -623,53 +710,83 @@ def verify_aaca_algorithm_card(
     if coerced.schema_version != AACA_ALGORITHM_CARD_SCHEMA_VERSION:
         reasons.append("unsupported_algorithm_card_schema_version")
 
-    algo_id = coerced.algorithm_id.strip() if isinstance(coerced.algorithm_id, str) else ""
+    algo_id = (
+        unicodedata.normalize("NFC", coerced.algorithm_id).strip()
+        if isinstance(coerced.algorithm_id, str)
+        else ""
+    )
     if algo_id not in CANONICAL_ALGORITHM_FAMILIES:
         reasons.append("unknown_algorithm_id")
 
-    family = coerced.family.strip() if isinstance(coerced.family, str) else ""
+    family = (
+        unicodedata.normalize("NFC", coerced.family).strip()
+        if isinstance(coerced.family, str)
+        else ""
+    )
     if algo_id in CANONICAL_ALGORITHM_FAMILIES and family != CANONICAL_ALGORITHM_FAMILIES[algo_id]:
         reasons.append("algorithm_family_mismatch")
     elif not family:
         reasons.append("missing_algorithm_family")
 
-    gate_id = coerced.gate_id.strip() if isinstance(coerced.gate_id, str) else ""
+    gate_id = (
+        unicodedata.normalize("NFC", coerced.gate_id).strip()
+        if isinstance(coerced.gate_id, str)
+        else ""
+    )
     if algo_id in CANONICAL_ALGORITHM_GATES and gate_id != CANONICAL_ALGORITHM_GATES[algo_id]:
         reasons.append(REASON_GATE_INFERENCE)
     elif not gate_id:
         reasons.append(REASON_GATE_INFERENCE)
 
     invariant_derivation = (
-        coerced.invariant_derivation.strip()
+        unicodedata.normalize("NFC", coerced.invariant_derivation).strip()
         if isinstance(coerced.invariant_derivation, str)
         else ""
     )
     if not invariant_derivation:
         reasons.append("missing_invariant_derivation")
+    elif _is_placeholder_narrative(invariant_derivation):
+        reasons.append("placeholder_field_value")
 
     mechanism_removed = (
-        coerced.adversarial_mechanism_removed.strip()
+        unicodedata.normalize("NFC", coerced.adversarial_mechanism_removed).strip()
         if isinstance(coerced.adversarial_mechanism_removed, str)
         else ""
     )
     if not mechanism_removed:
         reasons.append(REASON_UNTESTED_MECHANISM)
+    elif _is_placeholder_narrative(mechanism_removed):
+        reasons.append("placeholder_field_value")
 
     impossibility_bound = (
-        coerced.impossibility_bound.strip() if isinstance(coerced.impossibility_bound, str) else ""
+        unicodedata.normalize("NFC", coerced.impossibility_bound).strip()
+        if isinstance(coerced.impossibility_bound, str)
+        else ""
     )
     if not _has_valid_impossibility_bound(impossibility_bound):
         reasons.append("invalid_impossibility_bound")
+    if _is_placeholder_narrative(impossibility_bound):
+        reasons.append("placeholder_field_value")
 
-    problem_class = coerced.problem_class.strip() if isinstance(coerced.problem_class, str) else ""
+    problem_class = (
+        unicodedata.normalize("NFC", coerced.problem_class).strip()
+        if isinstance(coerced.problem_class, str)
+        else ""
+    )
     if not problem_class:
         reasons.append("missing_problem_class")
+    elif _is_placeholder_narrative(problem_class):
+        reasons.append("placeholder_field_value")
 
     inductive_bias = (
-        coerced.inductive_bias.strip() if isinstance(coerced.inductive_bias, str) else ""
+        unicodedata.normalize("NFC", coerced.inductive_bias).strip()
+        if isinstance(coerced.inductive_bias, str)
+        else ""
     )
     if not inductive_bias:
         reasons.append("missing_inductive_bias")
+    elif _is_placeholder_narrative(inductive_bias):
+        reasons.append("placeholder_field_value")
 
     normalized_formal: str | None = None
     if coerced.formal_proof is not None:
@@ -785,10 +902,7 @@ def verify_promotion_conformal_shift_report(
 
 
 def _sha256_canonical(payload: Mapping[str, Any]) -> str:
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(encoded).hexdigest()
+    return hashlib.sha256(_canonical_nfc_jcs_bytes(payload)).hexdigest()
 
 
 def _require_non_zero_hex(value: Any, field_name: str, *, length: int) -> str:
@@ -891,14 +1005,23 @@ class AiArtifactPin:
                     reason="invalid_artifact_uri",
                 )
             uri = self.artifact_uri.strip()
+            try:
+                assert_not_pickle_artifact(uri, b"")
+            except UnsafePickleArtifactError as exc:
+                raise _AibomUnsafePickleError(
+                    str(exc),
+                    artifact_path=uri,
+                    reason="pickle_artifact_forbidden",
+                ) from exc
             uri_lower = uri.lower()
             clean_uri_path = uri_lower.split("?", 1)[0].split("#", 1)[0]
             if any(
                 suffix in {".pkl", ".pickle", ".dill", ".joblib"}
                 for suffix in Path(clean_uri_path).suffixes
             ):
-                raise AibomVerificationError(
+                raise _AibomUnsafePickleError(
                     f"FAIL_CLOSED: artifact_uri com extensão pickle proibida rejeitada: {uri!r}.",
+                    artifact_path=uri,
                     reason="pickle_artifact_forbidden",
                 )
             if "/resolve/" in uri_lower:
@@ -1890,3 +2013,16 @@ class ModelVersionRegistryClient:
             active_rule_digest=active_rule.rule_digest,
             requested_rule_version_id=expected_rule_version_id,
         )
+
+
+def compute_model_weights_sha256(artifact_path: str | Path) -> str:
+    """Valida em modo fail-closed (anti-pickle) e calcula o SHA-256 de um artefato de pesos."""
+    resolved = Path(artifact_path)
+    assert_not_pickle_file(resolved)
+    if not resolved.is_file():
+        raise FileNotFoundError(f"FAIL_CLOSED: artefato de modelo inexistente: {resolved}")
+    hasher = hashlib.sha256()
+    with resolved.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            hasher.update(chunk)
+    return hasher.hexdigest()

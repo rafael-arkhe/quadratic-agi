@@ -3392,5 +3392,418 @@ def test_m6_retention_sweep_cli_streams_ndjson_and_parquet_batches(tmp_path: Pat
     assert "FAIL_CLOSED" in proc_bad_batch.stderr
 
 
+def test_verify_proposal_receipt_blocks_unicode_obfuscated_pii_and_non_finite_json(
+    tmp_path: Path,
+) -> None:
+    """Valida em subprocesso isolado que `verify_proposal_receipt.py` bloqueia PII ofuscado e JSON não-finito."""
+    script = (
+        "import contextlib, copy, io, json, sys\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(REPO_ROOT / 'scripts')!r})\n"
+        "import verify_proposal_receipt as v\n"
+        "assert 'agi_core.copilot' not in sys.modules\n"
+        "base = {\n"
+        "    'chain_id': 31337,\n"
+        "    'gate_address': '0x1111111111111111111111111111111111111111',\n"
+        "    'proposal_hash': '0x' + '11' * 32,\n"
+        "    'model_id': '0x' + '22' * 32,\n"
+        "    'model_name': 'arkhe-agi-n1',\n"
+        "    'model_version': '1.0.0',\n"
+        "    'policy_id': '0x' + '33' * 32,\n"
+        "    'policy_version': '2026.01-stage0',\n"
+        "    'context_hash': '0x' + '44' * 32,\n"
+        "    'evidence_coverage': 9200,\n"
+        "    'risk_score': 1800,\n"
+        "    'safety_approved': True,\n"
+        "    'safety_reason_code': '0x' + '55' * 32,\n"
+        "    'safety_veto_hash': '0x' + '00' * 32,\n"
+        "    'decision_code': v.APPROVED_CODE,\n"
+        "    'consent_scope': '0x' + '66' * 32,\n"
+        "    'pii_commitment': '0x' + '77' * 32,\n"
+        "    'regulatory_trail_hash': '0x' + '88' * 32,\n"
+        "    'pinned_model_id': '0x' + '99' * 32,\n"
+        "    'signature_valid': True,\n"
+        "}\n"
+        "base['receipt_hash'] = v.rederive_receipt_hash(base)\n"
+        "clean_verdict = v.verify_receipt(base)\n"
+        "assert clean_verdict['ok'] is True, f'Recibo limpo falhou: {clean_verdict}'\n"
+        "pii_vectors = {\n"
+        "    'cpf_obfuscated': 'Titular 123\\u200b.456\\u00ad.789\\u201301',\n"
+        "    'cnpj_obfuscated': 'Empresa 12\\u200b.345\\u00ad.678/0001\\u201395',\n"
+        "    'phone_obfuscated': 'Contato (11) 9\\u200b8765\\u20134321',\n"
+        "    'email_obfuscated': 'Contato alice\\u200b@corp\\u00ad.example.com',\n"
+        "}\n"
+        "for label, note in pii_vectors.items():\n"
+        "    rec = copy.deepcopy(base)\n"
+        "    rec['audit_note'] = note\n"
+        "    verdict = v.verify_receipt(rec)\n"
+        "    assert verdict['ok'] is False, f'PII ofuscado não bloqueado ({label}): {verdict}'\n"
+        "    assert any('LGPD' in err for err in verdict['errors']), f'Erro LGPD ausente ({label}): {verdict}'\n"
+        "for label, bad_num in (('nan', float('nan')), ('pos_inf', float('inf')), ('neg_inf', float('-inf'))):\n"
+        "    rec = copy.deepcopy(base)\n"
+        "    rec['extra_metric'] = bad_num\n"
+        "    verdict = v.verify_receipt(rec)\n"
+        "    assert verdict['ok'] is False, f'Float não-finito não bloqueado ({label}): {verdict}'\n"
+        "    assert any(\n"
+        "        'Valor numérico não-finito (NaN/Infinity) proibido no recibo (F0.1/F0.2)' in err\n"
+        "        for err in verdict['errors']\n"
+        "    ), f'Mensagem fail-closed ausente ({label}): {verdict}'\n"
+        f"tmp_dir = Path({str(tmp_path)!r})\n"
+        "clean_file = tmp_dir / 'clean.json'\n"
+        "clean_file.write_text(json.dumps(base), encoding='utf-8')\n"
+        "buf_clean = io.StringIO()\n"
+        "with contextlib.redirect_stdout(buf_clean):\n"
+        "    rc_clean = v.main(['--receipt', str(clean_file)])\n"
+        "assert rc_clean == 0, f'main() rejeitou recibo limpo: rc={rc_clean}, out={buf_clean.getvalue()}'\n"
+        "for token in ('NaN', 'Infinity', '-Infinity'):\n"
+        "    bad_file = tmp_dir / f'bad_{token}.json'\n"
+        "    raw_json = json.dumps(base)[:-1] + f', \"extra_metric\": {token}}}'\n"
+        "    bad_file.write_text(raw_json, encoding='utf-8')\n"
+        "    buf = io.StringIO()\n"
+        "    with contextlib.redirect_stdout(buf):\n"
+        "        rc = v.main(['--receipt', str(bad_file)])\n"
+        "    assert rc == 1, f'main() aceitou constante JSON não-finita {token}: rc={rc}, out={buf.getvalue()}'\n"
+        "    out_verdict = json.loads(buf.getvalue())\n"
+        "    assert out_verdict['ok'] is False\n"
+        "assert 'agi_core.copilot' not in sys.modules\n"
+        "print(json.dumps({'ok': True, 'pii_checked': len(pii_vectors)}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["pii_checked"] == 4
+
+
+def test_canonical_json_bytes_enforces_nfc_jcs_and_rejects_nan() -> None:
+    """Teste consumidor F0.1/F0.2: valida UTF-8 -> NFC -> JCS, allow_nan=False e colisão pós-NFC."""
+    import unicodedata
+
+    from agi_n1_stages.governance.schema import (
+        Decree13135ComplianceTrail,
+        canonical_json_bytes,
+    )
+
+    nfc_text = unicodedata.normalize("NFC", "Atenção: revisão de política — café")
+    nfd_text = unicodedata.normalize("NFD", nfc_text)
+    assert nfc_text != nfd_text
+
+    nfc_key = unicodedata.normalize("NFC", "descrição")
+    nfd_key = unicodedata.normalize("NFD", nfc_key)
+    assert nfc_key != nfd_key
+
+    # 1. Equivalência estrita NFC vs NFD em chaves e valores (inclusive aninhados).
+    payload_nfc = {"b": 1, nfc_key: nfc_text, "nested": [{"valor": nfc_text}]}
+    payload_nfd = {"nested": [{"valor": nfd_text}], nfd_key: nfd_text, "b": 1}
+    bytes_nfc = canonical_json_bytes(payload_nfc)
+    bytes_nfd = canonical_json_bytes(payload_nfd)
+    assert bytes_nfc == bytes_nfd
+    assert nfc_text.encode("utf-8") in bytes_nfc
+
+    # Propagação automática para Decree13135ComplianceTrail.trail_hash.
+    trail_nfc = Decree13135ComplianceTrail(consent_scope=nfc_text)
+    trail_nfd = Decree13135ComplianceTrail(consent_scope=nfd_text)
+    assert trail_nfc.trail_hash == trail_nfd.trail_hash
+
+    # 2. Ordenação RFC 8785 (JCS) por unidades de código UTF-16-BE (U+10000 < U+E000 em UTF-16).
+    jcs_bytes = canonical_json_bytes({"\ue000": "bmp_pua", "\U00010000": "supplementary"})
+    assert jcs_bytes.index("\U00010000".encode()) < jcs_bytes.index("\ue000".encode())
+
+    # 3. Rejeição fail-closed de NaN, +Inf e -Inf (raiz e aninhado).
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="não finito"):
+            canonical_json_bytes({"score": non_finite})
+        with pytest.raises(ValueError, match="não finito"):
+            canonical_json_bytes({"nested": [1, {"metric": non_finite}]})
+
+    # 4. Rejeição explícita de colisão de chaves pós-NFC.
+    with pytest.raises(ValueError, match="Colisão de chave"):
+        canonical_json_bytes({nfc_key: "a", nfd_key: "b"})
+    with pytest.raises(ValueError, match="Colisão de chave"):
+        canonical_json_bytes({"outer": {"caf\u00e9": 1, "cafe\u0301": 2}})
+
+
+def test_load_retention_policies_rejects_unknown_keys_and_placeholders(tmp_path: Path) -> None:
+    """Teste consumidor F0.1/F0.2: semântica fechada e anti-placeholder em load_retention_policies()."""
+    from agi_n1_stages.compliance import DEFAULT_COMPLIANCE_DIR
+    from agi_n1_stages.governance.retention import load_retention_policies
+
+    canonical_registry_path = DEFAULT_COMPLIANCE_DIR / "registro-base-legal-finalidade.json"
+    base_registry = json.loads(canonical_registry_path.read_text(encoding="utf-8"))
+
+    # Registro canônico válido deve carregar sem erros.
+    policies, policy_sha256 = load_retention_policies(canonical_registry_path)
+    assert len(policies) == 3
+    assert len(policy_sha256) == 64
+
+    def _write_case(name: str, data: dict[str, object]) -> Path:
+        target = tmp_path / f"{name}.json"
+        target.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        return target
+
+    # 1. Chave desconhecida no objeto raiz deve ser rejeitada.
+    mut_top = json.loads(json.dumps(base_registry))
+    mut_top["rogue_top_level_untyped"] = "unexpected"
+    with pytest.raises(ValueError, match="rogue_top_level_untyped"):
+        load_retention_policies(_write_case("rogue_top", mut_top))
+
+    # 2. Chave desconhecida em processing_activities deve ser rejeitada.
+    mut_act = json.loads(json.dumps(base_registry))
+    mut_act["processing_activities"][0]["rogue_activity_field"] = True
+    with pytest.raises(ValueError, match="rogue_activity_field"):
+        load_retention_policies(_write_case("rogue_act", mut_act))
+
+    # 3. Chave desconhecida em onchain_data_minimization deve ser rejeitada.
+    mut_min = json.loads(json.dumps(base_registry))
+    mut_min["onchain_data_minimization"]["rogue_minimization_field"] = "x"
+    with pytest.raises(ValueError, match="rogue_minimization_field"):
+        load_retention_policies(_write_case("rogue_min", mut_min))
+
+    # 4. Placeholders TODO/TBD/vazios em campos textuais devem ser rejeitados.
+    for idx, bad_text in enumerate(("TODO", "TBD", "TODO: preencher base legal", "", "   ")):
+        mut_placeholder = json.loads(json.dumps(base_registry))
+        mut_placeholder["processing_activities"][0]["purpose"] = bad_text
+        with pytest.raises(ValueError, match="placeholder|vazio"):
+            load_retention_policies(_write_case(f"placeholder_{idx}", mut_placeholder))
+
+    # 5. Constante JSON não finita (NaN) no arquivo de registro deve ser rejeitada.
+    nan_registry_path = tmp_path / "nan_registry.json"
+    nan_registry_path.write_text(
+        canonical_registry_path.read_text(encoding="utf-8").replace("365", "NaN", 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="não finita"):
+        load_retention_policies(nan_registry_path)
+
+
+def test_m6_retention_sweep_rejects_nan_and_preserves_nfc_hash(tmp_path: Path) -> None:
+    """Teste consumidor F0.1/F0.2: CLI M6 rejeita NaN/chaves extras e preserva hash idêntico NFC vs NFD."""
+    import unicodedata
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    repo_root = Path(__file__).resolve().parents[1]
+    script_path = repo_root / "scripts" / "run_m6_retention_sweep.py"
+    registry_path = repo_root / "docs" / "compliance" / "m6" / "registro-base-legal-finalidade.json"
+    now_iso = "2026-12-21T00:00:00Z"
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "packages" / "agi-n1-stages" / "src")
+
+    # 1. Entradas equivalentes em NFC vs NFD devem produzir o mesmo output_records_sha256 e saída NFC.
+    payload_nfc = unicodedata.normalize("NFC", "Revisão técnica — solicitação concluída (café)")
+    payload_nfd = unicodedata.normalize("NFD", payload_nfc)
+    assert payload_nfc != payload_nfd
+
+    input_nfc = tmp_path / "nfc.jsonl"
+    input_nfd = tmp_path / "nfd.jsonl"
+    out_nfc = tmp_path / "out_nfc.jsonl"
+    out_nfd = tmp_path / "out_nfd.jsonl"
+
+    base_rec_nfc = {
+        "record_id": "nfc-01",
+        "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+        "created_at": "2026-10-01T00:00:00Z",
+        "payload": payload_nfc,
+    }
+    base_rec_nfd = {
+        "record_id": "nfc-01",
+        "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+        "created_at": "2026-10-01T00:00:00Z",
+        "payload": payload_nfd,
+    }
+    input_nfc.write_text(json.dumps(base_rec_nfc, ensure_ascii=False) + "\n", encoding="utf-8")
+    input_nfd.write_text(json.dumps(base_rec_nfd, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    proc_nfc = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--input",
+            str(input_nfc),
+            "--output",
+            str(out_nfc),
+            "--registry",
+            str(registry_path),
+            "--now",
+            now_iso,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    proc_nfd = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--input",
+            str(input_nfd),
+            "--output",
+            str(out_nfd),
+            "--registry",
+            str(registry_path),
+            "--now",
+            now_iso,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_nfc.returncode == 0, proc_nfc.stderr
+    assert proc_nfd.returncode == 0, proc_nfd.stderr
+    receipt_nfc = json.loads(proc_nfc.stdout)
+    receipt_nfd = json.loads(proc_nfd.stdout)
+    assert receipt_nfc["output_records_sha256"] == receipt_nfd["output_records_sha256"]
+    assert receipt_nfc["report_sha256"] == receipt_nfd["report_sha256"]
+    assert out_nfc.read_bytes() == out_nfd.read_bytes()
+
+    # 2. NDJSON com NaN deve ser rejeitado fail-closed.
+    nan_jsonl = tmp_path / "nan.jsonl"
+    nan_jsonl.write_text(
+        '{"record_id":"nan-01","activity_id":"N1-ATENDIMENTO-ASSISTIDO",'
+        '"created_at":"2026-10-01T00:00:00Z","payload":NaN}\n',
+        encoding="utf-8",
+    )
+    proc_nan_jsonl = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--input",
+            str(nan_jsonl),
+            "--registry",
+            str(registry_path),
+            "--now",
+            now_iso,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_nan_jsonl.returncode != 0
+    assert "FAIL_CLOSED" in proc_nan_jsonl.stderr
+
+    # 3. Parquet com float NaN deve ser rejeitado fail-closed.
+    nan_parquet = tmp_path / "nan.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "record_id": "nan-pq-01",
+                    "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+                    "created_at": "2026-10-01T00:00:00Z",
+                    "payload": float("nan"),
+                }
+            ]
+        ),
+        nan_parquet,
+    )
+    proc_nan_parquet = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--input",
+            str(nan_parquet),
+            "--registry",
+            str(registry_path),
+            "--now",
+            now_iso,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_nan_parquet.returncode != 0
+    assert "FAIL_CLOSED" in proc_nan_parquet.stderr
+
+    # 4. Chave não declarada deve ser rejeitada por padrão (--strict-schema ativo) em NDJSON e Parquet.
+    extra_rec = {
+        "record_id": "extra-01",
+        "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+        "created_at": "2026-10-01T00:00:00Z",
+        "payload": "ok",
+        "rogue_undeclared_column": "blocked",
+    }
+    extra_jsonl = tmp_path / "extra.jsonl"
+    extra_jsonl.write_text(json.dumps(extra_rec, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    proc_extra_strict = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--input",
+            str(extra_jsonl),
+            "--output",
+            str(tmp_path / "extra_out.jsonl"),
+            "--registry",
+            str(registry_path),
+            "--now",
+            now_iso,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_extra_strict.returncode != 0
+    assert "FAIL_CLOSED" in proc_extra_strict.stderr
+    assert "rogue_undeclared_column" in proc_extra_strict.stderr
+
+    extra_parquet = tmp_path / "extra.parquet"
+    pq.write_table(pa.Table.from_pylist([extra_rec]), extra_parquet)
+    proc_extra_pq_strict = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--input",
+            str(extra_parquet),
+            "--output",
+            str(tmp_path / "extra_out.parquet"),
+            "--registry",
+            str(registry_path),
+            "--now",
+            now_iso,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_extra_pq_strict.returncode != 0
+    assert "FAIL_CLOSED" in proc_extra_pq_strict.stderr
+    assert "rogue_undeclared_column" in proc_extra_pq_strict.stderr
+
+    # Opt-out explícito (--no-strict-schema) preserva compatibilidade controlada.
+    proc_extra_optout = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--input",
+            str(extra_jsonl),
+            "--output",
+            str(tmp_path / "extra_optout.parquet"),
+            "--registry",
+            str(registry_path),
+            "--now",
+            now_iso,
+            "--no-strict-schema",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_extra_optout.returncode == 0, proc_extra_optout.stderr
+
+
 if __name__ == "__main__":
     unittest.main()

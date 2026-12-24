@@ -22,7 +22,7 @@ permissions:
 jobs:
   workflow-permissions-guard:
     name: Workflow Permissions Least-Privilege Audit
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-workflow-permissions-guard.yml@b5bac59a652749809a95cefe05644073cd15b90b # main
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-workflow-permissions-guard.yml@b5bac59a652749809a95cefe05644073cd15b90b
     with:
       tools_ref: b5bac59a652749809a95cefe05644073cd15b90b
       artifact_name: workflow-permissions-report-quadratic-agi

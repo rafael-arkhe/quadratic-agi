@@ -1984,3 +1984,41 @@ async fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_
         "enclave outage must fail-closed"
     );
 }
+
+#[test]
+fn federation_proto_resilience_and_quarantine_retry_contract_fail_closed() {
+    use arkhe_federation_proto::{
+        ContractError, MtlsServerResilienceConfig, QuarantineFanoutRetryPolicy,
+    };
+    use std::time::Duration;
+
+    let cfg = MtlsServerResilienceConfig::default();
+    assert_eq!(cfg.concurrency_limit_per_connection, 64);
+    assert_eq!(cfg.http2_keepalive_interval, Duration::from_secs(30));
+    assert_eq!(cfg.http2_keepalive_timeout, Duration::from_secs(10));
+    assert!(cfg.validate().is_ok());
+
+    let zero_timeout = MtlsServerResilienceConfig {
+        http2_keepalive_timeout: Duration::ZERO,
+        ..cfg
+    };
+    assert!(matches!(
+        zero_timeout.validate(),
+        Err(ContractError::Transport(_))
+    ));
+
+    let policy = QuarantineFanoutRetryPolicy::default();
+    assert_eq!(policy.max_retries, 2);
+    assert_eq!(policy.backoff_for_retry(0), Duration::from_millis(20));
+    assert_eq!(policy.backoff_for_retry(1), Duration::from_millis(40));
+    assert!(policy.validate().is_ok());
+
+    let invalid_policy = QuarantineFanoutRetryPolicy {
+        max_retries: 1,
+        base_backoff: Duration::ZERO,
+    };
+    assert!(matches!(
+        invalid_policy.validate(),
+        Err(ContractError::Transport(_))
+    ));
+}
