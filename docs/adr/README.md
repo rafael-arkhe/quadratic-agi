@@ -31,4 +31,4 @@ Quando uma decisão originalmente registrada localmente em `quadratic-agi` se to
 
 ## Registros Históricos Locais Conhecidos
 
-- [`arkhe/docs/rfcs/ADR-018-journal-storage.md`](../arkhe/docs/rfcs/ADR-018-journal-storage.md) — RFC histórico local sobre motor de armazenamento do journal (`rusqlite` vs. `redb`); ver decisão canônica consolidada em `ADR-018` (`arkhe-chain/docs/adr/ADR-018-journal-persistence.md`).
+- [`arkhe/docs/rfcs/ADR-018-journal-storage.md`](../../arkhe/docs/rfcs/ADR-018-journal-storage.md) — RFC histórico local sobre motor de armazenamento do journal (`rusqlite` vs. `redb`); ver decisão canônica consolidada em `ADR-018` (`arkhe-chain/docs/adr/ADR-018-journal-persistence.md`).
