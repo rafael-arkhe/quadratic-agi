@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pickletools
 import threading
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -122,12 +123,50 @@ def normalize_bytes32(value: str | bytes) -> str:
     return "0x" + raw
 
 
+def _assert_not_pickle_bytes(
+    raw: bytes,
+    *,
+    source_name: str = "",
+    error_cls: type[JunoSkillMcpError] = JunoSkillMcpError,
+) -> None:
+    """Rejeita fail-closed extensões `.pkl`/`.pickle` e magic bytes pickle (protocolos 0–5)."""
+    try:
+        from agi_core.artifact_guard import ArtifactGuardError, assert_not_pickle
+    except ImportError:
+        suffixes = tuple(s.lower() for s in Path(source_name).suffixes) if source_name else ()
+        if any(s in {".pkl", ".pickle", ".dill", ".joblib"} for s in suffixes):
+            raise error_cls(f"FAIL_CLOSED: extensão pickle proibida rejeitada: {source_name!r}")
+        if len(raw) >= 2 and raw[:2] in (b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05"):
+            raise error_cls(
+                f"FAIL_CLOSED: magic bytes de pickle detectados em {source_name or '<payload>'!r}"
+            )
+        if len(raw) >= 2 and raw[-1] == 0x2E:
+            try:
+                ops = [op.name for op, _arg, _pos in pickletools.genops(raw)]
+            except (ValueError, KeyError, IndexError, EOFError):
+                ops = []
+            if len(ops) >= 2 and ops[-1] == "STOP":
+                raise error_cls(
+                    f"FAIL_CLOSED: stream pickle protocolo 0/1 detectado em {source_name or '<payload>'!r}"
+                )
+        return
+
+    try:
+        assert_not_pickle(raw, source_name=source_name)
+    except ArtifactGuardError as exc:
+        raise error_cls(str(exc)) from exc
+
+
 def canonical_skill_payload_bytes(payload: bytes | str | Mapping[str, Any]) -> bytes:
     """Converte o conteúdo de um skill para bytes UTF-8 canônicos determinísticos."""
     if isinstance(payload, (bytes, bytearray)):
-        return bytes(payload)
+        raw = bytes(payload)
+        _assert_not_pickle_bytes(raw, source_name="skill_payload")
+        return raw
     if isinstance(payload, str):
-        return payload.encode("utf-8")
+        raw = payload.encode("utf-8")
+        _assert_not_pickle_bytes(raw, source_name="skill_payload")
+        return raw
     if isinstance(payload, Mapping):
         return json.dumps(
             dict(payload),
@@ -298,7 +337,11 @@ def load_pinned_skill_registry_abi(
         if not path.is_file():
             raise AbiLoadError(format_operator_message("mcp.abi.file_not_found", path=path))
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            raw_bytes = path.read_bytes()
+            _assert_not_pickle_bytes(raw_bytes, source_name=str(path), error_cls=AbiLoadError)
+            payload = json.loads(raw_bytes.decode("utf-8"))
+        except AbiLoadError:
+            raise
         except json.JSONDecodeError as exc:
             raise AbiLoadError(
                 format_operator_message(

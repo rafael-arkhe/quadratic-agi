@@ -1,4 +1,4 @@
-.PHONY: validate compile test package verify install deploy pipeline-local doctor bootstrap lint check-abi
+.PHONY: validate compile test package verify install deploy pipeline-local doctor bootstrap lint check-abi smoke-release
 DEPLOY_CONFIRM ?= 0
 
 # Pipeline canônico sequencial fail-closed de 7 estágios:
@@ -35,10 +35,14 @@ package: test
 			uv build --no-sources --out-dir "$$tmp_dist" "$$pkg"; \
 		done
 
-verify: package check-abi
+verify: package check-abi smoke-release
 	python3 -m unittest discover -s scripts/tests -v
 	python3 scripts/verify_maturity.py --workspace-dir .
 	uv run --frozen --no-sync python scripts/verify_m6_compliance.py
+
+smoke-release:
+	PYTHONPATH="packages/agi-core/src:packages/agi-n1-stages/src:packages/agievm-client/src:packages/arkhe-juno-relayer/src:tools/agievm_verifier/src:." \
+		python3 -m agi_core.artifact_guard smoke-release --repo-root .
 
 install: verify bootstrap
 
