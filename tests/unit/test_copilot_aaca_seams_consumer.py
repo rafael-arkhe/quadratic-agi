@@ -162,6 +162,7 @@ def test_copilot_dispatch_enforces_seam_s5_admission_and_s6_effect_ledger_reconc
         idempotency_key="aaca-s5-insufficient",
         aaca_receipt_ref=insufficient_ref,
         containment_level="L3",
+        algorithm_id="A3",
     )
     assert low_state_outcome.receipt.approved is False
     assert low_state_outcome.receipt.decision_label == REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE
@@ -175,6 +176,7 @@ def test_copilot_dispatch_enforces_seam_s5_admission_and_s6_effect_ledger_reconc
     # 3) Seam S5 válido + Seam S6 persistência de digests e Commit reconciliado
     card_digest = _sha256_hex("card:A19:v2")
     verdicts_digest = _sha256_hex("verdicts:A19:A-G8:v2")
+    finality_digest = _sha256_hex("finality:A19:A-G8:v2")
     valid_ref = AacaCompetenceReceiptRef(
         algorithm_id="A19",
         gate_id="A-G8",
@@ -182,6 +184,7 @@ def test_copilot_dispatch_enforces_seam_s5_admission_and_s6_effect_ledger_reconc
         gate_verdicts_digest=verdicts_digest,
         derived_epistemic_state=AacaEpistemicState.BOUNDED_VERIFIED,
         containment_level="L3",
+        signed_finality_receipt_digest=finality_digest,
     )
     proposal_ok = backend.generate_proposal("approved")
     with pytest.warns(DeprecationWarning, match="agi-n1-facade-compat-v1"):
@@ -191,6 +194,9 @@ def test_copilot_dispatch_enforces_seam_s5_admission_and_s6_effect_ledger_reconc
             idempotency_key="aaca-s5-s6-commit",
             aaca_receipt_ref=valid_ref,
             containment_level="L3",
+            algorithm_id="A19",
+            observed_algorithm_card_digest=card_digest,
+            observed_gate_verdicts_digest=verdicts_digest,
         )
     assert ok_outcome.receipt.approved is True
     assert ok_outcome.forwarded_to_attendant is True
@@ -221,6 +227,7 @@ def test_copilot_dispatch_enforces_seam_s5_admission_and_s6_effect_ledger_reconc
             idempotency_key="aaca-s6-digest-divergence",
             aaca_receipt_ref=valid_ref,
             containment_level="L3",
+            algorithm_id="A19",
             observed_algorithm_card_digest=divergent_card_digest,
             observed_gate_verdicts_digest=verdicts_digest,
         )
@@ -261,6 +268,9 @@ def test_copilot_dispatch_enforces_seam_s5_admission_and_s6_effect_ledger_reconc
             idempotency_key="aaca-s6-effect-failure",
             aaca_receipt_ref=valid_ref,
             containment_level="L3",
+            algorithm_id="A19",
+            observed_algorithm_card_digest=card_digest,
+            observed_gate_verdicts_digest=verdicts_digest,
         )
     assert fail_outcome.effect_state == EffectLedgerState.RECONCILIATION_REQUIRED
     assert fail_outcome.forwarded_to_attendant is False
@@ -332,6 +342,7 @@ def test_seam_s5_rejects_invalid_receipt_fields_and_algorithm_mismatch(tmp_path:
         gate_verdicts_digest=good_verdicts,
         derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
         containment_level="L5",
+        signed_finality_receipt_digest=_sha256_hex("finality:A7:A-G1:v1"),
     )
     direct_receipt = client.submit_proposal(
         backend.generate_proposal("approved"),
@@ -404,3 +415,160 @@ def test_seam_s6_migrates_legacy_sqlite_schema_and_handles_card_invalidation(
     assert invalidated.aaca_reconciliation.requires_hold is True
     assert invalidated.aaca_reconciliation.requires_reaudit is True
     assert invalidated.aaca_reconciliation.reason_code == REASON_REJECTED_UNRECONCILED_FAILURE
+
+
+def test_copilot_seam_s5_rejects_l5_without_finality_digest_and_s6_rejects_missing_observed_digests(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor obrigatório que falha se a defesa fail-closed de S5 ou S6 for removida.
+
+    Cobre:
+    1. Seam S5 (`evaluate_seam_s5_admission`):
+       - `L5/FORMALLY_VERIFIED` com `signed_finality_receipt_digest=None` -> `admitted=False`,
+         `reason_code=REJECTED_NO_ADMISSION`.
+       - `L3/BOUNDED_VERIFIED` com `signed_finality_receipt_digest=None` -> `admitted=False`,
+         `reason_code=REJECTED_NO_ADMISSION`.
+       - `algorithm_id=None` mesmo com `signed_finality_receipt_digest` válido -> `admitted=False`,
+         `reason_code=REJECTED_NO_ADMISSION`.
+    2. Seam S6 (`SqliteProposalEffectLedger.record_aaca_reconciliation` e `propose_and_deliver`):
+       - `observed_algorithm_card_digest=None` e `observed_gate_verdicts_digest=None` ->
+         `status=MISSING_RECEIPT`, `reconciled=False`, `requires_hold=True`,
+         `requires_reaudit=True`, `recommended_ledger_state="RECONCILIATION_REQUIRED"`,
+         `reason_code=REJECTED_UNRECONCILED_FAILURE`.
+    """
+    node = LocalAnvilActionGateNode()
+    rpc_spy = _CountingRuntimeClient(node)
+    signer_addr = private_key_to_address(UNIT_TEST_PK)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=2026)
+    ledger = SqliteProposalEffectLedger(tmp_path / "fail_closed_s5_s6.sqlite3")
+    client = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=GATE_ADDRESS,
+        private_key=UNIT_TEST_PK,
+        runtime_client=rpc_spy,
+        effect_ledger=ledger,
+        require_aaca_admission=True,
+    )
+
+    card_digest = _sha256_hex("card:A19:l5:v1")
+    verdicts_digest = _sha256_hex("verdicts:A19:A-G8:l5:v1")
+    finality_digest = _sha256_hex("finality:A19:A-G8:l5:v1")
+
+    # 1a) Seam S5: L5/FORMALLY_VERIFIED sem signed_finality_receipt_digest -> REJECTED_NO_ADMISSION
+    ref_l5_no_finality = AacaCompetenceReceiptRef(
+        algorithm_id="A19",
+        gate_id="A-G8",
+        algorithm_card_digest=card_digest,
+        gate_verdicts_digest=verdicts_digest,
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        containment_level="L5",
+        signed_finality_receipt_digest=None,
+    )
+    verdict_l5 = client.evaluate_seam_s5_admission(
+        aaca_receipt_ref=ref_l5_no_finality,
+        containment_level="L5",
+        algorithm_id="A19",
+    )
+    assert verdict_l5.admitted is False
+    assert verdict_l5.reason_code == REASON_REJECTED_NO_ADMISSION
+
+    # 1b) Seam S5: L3/BOUNDED_VERIFIED sem signed_finality_receipt_digest -> REJECTED_NO_ADMISSION
+    ref_l3_no_finality = AacaCompetenceReceiptRef(
+        algorithm_id="A19",
+        gate_id="A-G8",
+        algorithm_card_digest=card_digest,
+        gate_verdicts_digest=verdicts_digest,
+        derived_epistemic_state=AacaEpistemicState.BOUNDED_VERIFIED,
+        containment_level="L3",
+        signed_finality_receipt_digest=None,
+    )
+    verdict_l3 = client.evaluate_seam_s5_admission(
+        aaca_receipt_ref=ref_l3_no_finality,
+        containment_level="L3",
+        algorithm_id="A19",
+    )
+    assert verdict_l3.admitted is False
+    assert verdict_l3.reason_code == REASON_REJECTED_NO_ADMISSION
+
+    # 1c) Seam S5: algorithm_id=None com finality válido -> REJECTED_NO_ADMISSION
+    ref_l5_valid = AacaCompetenceReceiptRef(
+        algorithm_id="A19",
+        gate_id="A-G8",
+        algorithm_card_digest=card_digest,
+        gate_verdicts_digest=verdicts_digest,
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        containment_level="L5",
+        signed_finality_receipt_digest=finality_digest,
+    )
+    verdict_no_algo = client.evaluate_seam_s5_admission(
+        aaca_receipt_ref=ref_l5_valid,
+        containment_level="L5",
+        algorithm_id=None,
+    )
+    assert verdict_no_algo.admitted is False
+    assert verdict_no_algo.reason_code == REASON_REJECTED_NO_ADMISSION
+
+    # 2a) Seam S6 direto no ledger: observed_*_digest=None -> MISSING_RECEIPT + RECONCILIATION_REQUIRED
+    reserve_res = ledger.reserve(
+        idempotency_key="aaca-s6-missing-observed-direct",
+        proposal_id="prop-s6-missing-01",
+        proposal_hash="0x" + ("cd" * 32),
+        gate_address=GATE_ADDRESS,
+        algorithm_card_digest=card_digest,
+        gate_verdicts_digest=verdicts_digest,
+    )
+    assert reserve_res.can_dispatch is True
+    ledger.transition(
+        idempotency_key="aaca-s6-missing-observed-direct",
+        to_state=EffectLedgerState.EXECUTE,
+        expected_fence=0,
+        expected_from_state=EffectLedgerState.PREPARE,
+    )
+    reconciled_missing = ledger.record_aaca_reconciliation(
+        idempotency_key="aaca-s6-missing-observed-direct",
+        observed_algorithm_card_digest=None,
+        observed_gate_verdicts_digest=None,
+    )
+    assert reconciled_missing.state == EffectLedgerState.RECONCILIATION_REQUIRED
+    assert reconciled_missing.aaca_reconciliation is not None
+    assert reconciled_missing.aaca_reconciliation.status == AacaReconciliationStatus.MISSING_RECEIPT
+    assert reconciled_missing.aaca_reconciliation.reconciled is False
+    assert reconciled_missing.aaca_reconciliation.requires_hold is True
+    assert reconciled_missing.aaca_reconciliation.requires_reaudit is True
+    assert (
+        reconciled_missing.aaca_reconciliation.recommended_ledger_state == "RECONCILIATION_REQUIRED"
+    )
+    assert (
+        reconciled_missing.aaca_reconciliation.reason_code == REASON_REJECTED_UNRECONCILED_FAILURE
+    )
+    assert reconciled_missing.aaca_reconciliation.observed_algorithm_card_digest is None
+    assert reconciled_missing.aaca_reconciliation.observed_gate_verdicts_digest is None
+
+    # 2b) Seam S6 via propose_and_deliver sem observed_*_digest -> bloqueia atendente e força HOLD
+    attendant_calls: list[str] = []
+    attendant = _make_attendant(attendant_calls)
+    proposal = backend.generate_proposal("approved")
+    with pytest.warns(DeprecationWarning, match="agi-n1-facade-compat-v1"):
+        outcome = client.propose_and_deliver(
+            proposal,
+            attendant_callback=attendant,
+            idempotency_key="aaca-s6-missing-observed-e2e",
+            aaca_receipt_ref=ref_l5_valid,
+            containment_level="L5",
+            algorithm_id="A19",
+            observed_algorithm_card_digest=None,
+            observed_gate_verdicts_digest=None,
+        )
+    assert outcome.receipt.approved is False
+    assert outcome.receipt.decision_label == REASON_REJECTED_UNRECONCILED_FAILURE
+    assert outcome.forwarded_to_attendant is False
+    assert outcome.human_decision is None
+    assert outcome.effect_state == EffectLedgerState.RECONCILIATION_REQUIRED
+    assert attendant_calls == []
+    assert client.last_aaca_reconciliation is not None
+    assert client.last_aaca_reconciliation.status == AacaReconciliationStatus.MISSING_RECEIPT
+    assert client.last_aaca_reconciliation.reconciled is False
+    assert client.last_aaca_reconciliation.requires_hold is True
+    assert client.last_aaca_reconciliation.requires_reaudit is True
+    assert client.last_aaca_reconciliation.recommended_ledger_state == "RECONCILIATION_REQUIRED"
+    assert client.last_aaca_reconciliation.reason_code == REASON_REJECTED_UNRECONCILED_FAILURE
