@@ -1209,7 +1209,18 @@ class ActionGateCopilotClient:
         containment_level: ContainmentLevel | None = None,
         algorithm_id: str | None = None,
     ) -> SeamS5BindingVerdict:
-        """Valida em modo fail-closed o Seam S5 (`D -> E`) antes do despacho ao `AgiN1GateFacade`."""
+        """Valida em modo fail-closed o Seam S5 (`D -> E`, semântica fechada F0.1) antes do despacho ao `AgiN1GateFacade`.
+
+        Contratos fail-closed obrigatórios:
+        - Exige `aaca_receipt_ref` válido (`AacaCompetenceReceiptRef`) e `algorithm_id` não nulo;
+          caso contrário retorna `admitted=False` com `reason_code=REJECTED_NO_ADMISSION`.
+        - Exige correspondência exata de `algorithm_id` (`REJECTED_ALGORITHM_MISMATCH`) e
+          cobertura do piso epistêmico para o nível efetivo (`REJECTED_INSUFFICIENT_EPISTEMIC_STATE`).
+        - Exige `signed_finality_receipt_digest` válido (64 hexadecimais minúsculos não-zero)
+          sempre que o nível efetivo de contenção estiver em `("L3", "L4", "L5")` ou
+          `derived_epistemic_state` estiver em `(BOUNDED_VERIFIED, FORMALLY_VERIFIED)`; caso
+          contrário retorna `admitted=False` com `reason_code=REJECTED_NO_ADMISSION`.
+        """
         effective_ref = (
             aaca_receipt_ref if aaca_receipt_ref is not None else self._default_aaca_receipt_ref
         )

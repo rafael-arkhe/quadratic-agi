@@ -261,9 +261,13 @@ def epistemic_state_satisfies_containment(
 class AacaCompetenceReceiptRef:
     """Referência imutável de recibo de competência algorítmica AACA para Seams S5 e S6.
 
-    Espelha `arkhe.aaca.operational-seams.v1`, exigindo `algorithm_id`, `gate_id`,
-    `algorithm_card_digest`, `gate_verdicts_digest`, `derived_epistemic_state` e
-    `containment_level` (`L0–L5`) antes do despacho ao `AgiN1GateFacade`.
+    Espelha `arkhe.aaca.operational-seams.v1` (semântica fechada F0.1/F0.2), exigindo
+    `algorithm_id`, `gate_id`, `algorithm_card_digest`, `gate_verdicts_digest`,
+    `derived_epistemic_state` e `containment_level` (`L0–L5`) antes do despacho ao
+    `AgiN1GateFacade`. Para níveis `L3–L5` ou estados epistêmicos `BOUNDED_VERIFIED` e
+    `FORMALLY_VERIFIED`, a admissão no Seam S5 exige ainda `signed_finality_receipt_digest`
+    válido (64 hexadecimais minúsculos não-zero); sua ausência bloqueia o despacho em modo
+    fail-closed com `REJECTED_NO_ADMISSION`.
     """
 
     algorithm_id: str
@@ -758,7 +762,14 @@ class CopilotEffectLedgerPort(Protocol):
         expected_from_state: EffectLedgerState | None = None,
         receipt: OnChainReceipt | None = None,
     ) -> ProposalEffectRecord:
-        """Avalia e persiste `AacaReconciliationRecord` no Seam S6 (`E -> B`)."""
+        """Avalia e persiste `AacaReconciliationRecord` no Seam S6 (`E -> B`, semântica fechada F0.2).
+
+        Exige `observed_algorithm_card_digest` e `observed_gate_verdicts_digest` pós-efeito
+        (sem fallback permissivo para os digests persistidos). Na ausência de qualquer digest
+        observado pós-efeito, emite `MISSING_RECEIPT` com `reconciled=False`, `requires_hold=True`,
+        `requires_reaudit=True`, `recommended_ledger_state="RECONCILIATION_REQUIRED"` e
+        `reason_code=REJECTED_UNRECONCILED_FAILURE`.
+        """
         ...
 
     def reconcile(
@@ -1522,11 +1533,17 @@ class SqliteProposalEffectLedger:
         expected_from_state: EffectLedgerState | None = None,
         receipt: OnChainReceipt | None = None,
     ) -> ProposalEffectRecord:
-        """Avalia e persiste `AacaReconciliationRecord` no Seam S6 (`E -> B`).
+        """Avalia e persiste `AacaReconciliationRecord` no Seam S6 (`E -> B`, semântica fechada F0.2).
 
-        Em qualquer falha de efeito, invalidação do cartão algorítmico ou divergência de
-        digest pós-despacho, emite `AacaReconciliationRecord` com `RECONCILIATION_REQUIRED`,
-        `requires_hold=True`, `requires_reaudit=True` e `reason_code=REJECTED_UNRECONCILED_FAILURE`.
+        Exige `observed_algorithm_card_digest` e `observed_gate_verdicts_digest` pós-efeito
+        sem fallback permissivo para os digests persistidos. Quando qualquer digest observado
+        estiver ausente (`None`), emite `status=AacaReconciliationStatus.MISSING_RECEIPT` com
+        `reconciled=False`, `requires_hold=True`, `requires_reaudit=True`,
+        `recommended_ledger_state="RECONCILIATION_REQUIRED"` e
+        `reason_code=REJECTED_UNRECONCILED_FAILURE`. Em falha de efeito, invalidação do cartão
+        algorítmico ou divergência de digest pós-despacho, emite igualmente
+        `RECONCILIATION_REQUIRED`, `requires_hold=True`, `requires_reaudit=True` e
+        `reason_code=REJECTED_UNRECONCILED_FAILURE`.
         """
         existing = self.get(idempotency_key)
         if existing is None:
