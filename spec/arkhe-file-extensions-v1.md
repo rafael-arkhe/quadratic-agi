@@ -178,9 +178,6 @@ Para garantir segurança rigorosa, mitigar vazamento de dados confidenciais e pr
 | `.bak` de MMR/checkpoint | Proibida | A criação de cópias manuais pode induzir histórico divergente ou violar a semântica append-only. |
 | `.tmp` de recibos | Restrita | Recibos intermediários devem ser renomeados atomicamente ou sumariamente descartados. |
 | `.dump` com payload | Proibida | Risco de vazamento de contexto, prompts ou tensores não anonimizados. |
-| `.pkl` / `.pickle` | Proibida | Desserialização insegura com execução arbitrária de código (protocolos 0–5, inclusive disfarçados com outra extensão ou embutidos em ZIP). Rejeição determinística fail-closed sem fallback. |
-
-Formatos portáteis adicionais validados pela guarda central fail-closed (`agi_core.artifact_guard`): templates `.jinja`/`.j2` (com bloqueio anti-SSTI), prompts/regras `.prompt`/`.mdc`, artefatos de tokenizador `.mtok`/`merges.txt`/`vocab.json` e modelos portáteis `.tflite`/`.keras`/`.mlmodel`.
 
 ---
 
