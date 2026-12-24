@@ -8,10 +8,34 @@ from __future__ import annotations
 
 import hashlib
 import json
+import pickletools
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+_FORBIDDEN_PICKLE_SUFFIXES: frozenset[str] = frozenset({".pkl", ".pickle", ".dill", ".joblib"})
+_PICKLE_PROTO_2_5: tuple[bytes, ...] = (b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05")
+
+
+def _assert_not_pickle_artifact(raw_bytes: bytes, source_path: Path) -> None:
+    if any(s.lower() in _FORBIDDEN_PICKLE_SUFFIXES for s in source_path.suffixes):
+        raise ValueError(f"FAIL_CLOSED: extensão pickle proibida rejeitada em ABI: {source_path}")
+    if len(raw_bytes) >= 2 and raw_bytes[:2] in _PICKLE_PROTO_2_5:
+        raise ValueError(
+            f"FAIL_CLOSED: magic bytes de pickle detectados no artefato ABI: {source_path}"
+        )
+    if len(raw_bytes) >= 2 and raw_bytes[-1] == 0x2E:
+        try:
+            ops = [op.name for op, _arg, _pos in pickletools.genops(raw_bytes)]
+            if len(ops) >= 2 and ops[-1] == "STOP":
+                raise ValueError(
+                    f"FAIL_CLOSED: stream de opcodes pickle detectado no artefato ABI: {source_path}"
+                )
+        except (ValueError, KeyError, IndexError, EOFError) as exc:
+            if isinstance(exc, ValueError) and str(exc).startswith("FAIL_CLOSED:"):
+                raise
+
 
 DEFAULT_ABI_DIR = Path(__file__).resolve().parent / "abi"
 EXPECTED_SCHEMA_VERSION = "agi-n1-abi-v1"
@@ -85,7 +109,9 @@ class AgiN1ABIRegistry:
         if not manifest_path.is_file():
             raise FileNotFoundError(f"Manifesto de ABI ausente: {manifest_path}")
 
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_bytes = manifest_path.read_bytes()
+        _assert_not_pickle_artifact(manifest_bytes, manifest_path)
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
         if manifest.get("schema_version") != EXPECTED_SCHEMA_VERSION:
             raise ValueError(
                 f"schema_version inesperado em manifest.json: {manifest.get('schema_version')!r}"
@@ -111,6 +137,7 @@ class AgiN1ABIRegistry:
             if not abi_file.is_file():
                 raise FileNotFoundError(f"Arquivo ABI ausente para {name}: {abi_file}")
             raw_bytes = abi_file.read_bytes()
+            _assert_not_pickle_artifact(raw_bytes, abi_file)
             actual_file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
             expected_file_sha256 = str(meta["file_sha256"])
             if actual_file_sha256 != expected_file_sha256:

@@ -33,6 +33,7 @@ from agi_core.copilot.effect_ledger import (
     REASON_REJECTED_NO_ADMISSION,
     REASON_REJECTED_UNRECONCILED_FAILURE,
     AacaCompetenceReceiptRef,
+    AacaEpistemicState,
     AacaOperationalSeamError,
     AacaReconciliationRecord,
     AacaReconciliationStatus,
@@ -48,6 +49,7 @@ from agi_core.copilot.effect_ledger import (
     derive_operation_id,
     max_containment_level,
     validate_aaca_algorithm_id,
+    validate_aaca_digest_hex,
     validate_containment_level,
 )
 from agi_core.copilot.facade_adapter import (
@@ -560,7 +562,10 @@ def load_action_gate_abi(
     if not resolved_manifest.is_file():
         raise FileNotFoundError(f"Manifesto ABI ausente: {resolved_manifest}")
 
+    from agi_core.artifact_guard import assert_not_pickle
+
     raw_bytes = target.read_bytes()
+    assert_not_pickle(raw_bytes, source_name=str(target))
     actual_file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     raw = json.loads(raw_bytes.decode("utf-8"))
     if raw.get("schema_version") != EXPECTED_ABI_SCHEMA_VERSION:
@@ -578,7 +583,9 @@ def load_action_gate_abi(
             f"Deriva de integridade na ABI {target.name}: esperado {expected_abi_sha256}, obtido {actual_abi_sha256}"
         )
 
-    manifest = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+    manifest_bytes = resolved_manifest.read_bytes()
+    assert_not_pickle(manifest_bytes, source_name=str(resolved_manifest))
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
     if manifest.get("schema_version") != EXPECTED_ABI_SCHEMA_VERSION:
         raise ValueError(
             f"schema_version inesperado em manifest.json: {manifest.get('schema_version')!r}"
@@ -1209,7 +1216,18 @@ class ActionGateCopilotClient:
         containment_level: ContainmentLevel | None = None,
         algorithm_id: str | None = None,
     ) -> SeamS5BindingVerdict:
-        """Valida em modo fail-closed o Seam S5 (`D -> E`) antes do despacho ao `AgiN1GateFacade`."""
+        """Valida em modo fail-closed o Seam S5 (`D -> E`, semântica fechada F0.1) antes do despacho ao `AgiN1GateFacade`.
+
+        Contratos fail-closed obrigatórios:
+        - Exige `aaca_receipt_ref` válido (`AacaCompetenceReceiptRef`) e `algorithm_id` não nulo;
+          caso contrário retorna `admitted=False` com `reason_code=REJECTED_NO_ADMISSION`.
+        - Exige correspondência exata de `algorithm_id` (`REJECTED_ALGORITHM_MISMATCH`) e
+          cobertura do piso epistêmico para o nível efetivo (`REJECTED_INSUFFICIENT_EPISTEMIC_STATE`).
+        - Exige `signed_finality_receipt_digest` válido (64 hexadecimais minúsculos não-zero)
+          sempre que o nível efetivo de contenção estiver em `("L3", "L4", "L5")` ou
+          `derived_epistemic_state` estiver em `(BOUNDED_VERIFIED, FORMALLY_VERIFIED)`; caso
+          contrário retorna `admitted=False` com `reason_code=REJECTED_NO_ADMISSION`.
+        """
         effective_ref = (
             aaca_receipt_ref if aaca_receipt_ref is not None else self._default_aaca_receipt_ref
         )
@@ -1246,15 +1264,32 @@ class ActionGateCopilotClient:
 
         effective_level = max_containment_level(requested_level, effective_ref.containment_level)
         min_required = MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL[effective_level]
+        effective_state = AacaEpistemicState.parse(effective_ref.derived_epistemic_state)
         ref_digest = effective_ref.receipt_ref_digest()
 
-        if req_algo is not None and effective_ref.algorithm_id != req_algo:
+        if req_algo is None:
+            verdict = SeamS5BindingVerdict(
+                admitted=False,
+                reason_code=REASON_REJECTED_NO_ADMISSION,
+                effective_containment_level=effective_level,
+                minimum_required_epistemic_state=min_required,
+                derived_epistemic_state=effective_state,
+                algorithm_id=effective_ref.algorithm_id,
+                gate_id=effective_ref.gate_id,
+                algorithm_card_digest=effective_ref.algorithm_card_digest,
+                gate_verdicts_digest=effective_ref.gate_verdicts_digest,
+                receipt_ref_digest=ref_digest,
+            )
+            self._last_aaca_s5_verdict = verdict
+            return verdict
+
+        if effective_ref.algorithm_id != req_algo:
             verdict = SeamS5BindingVerdict(
                 admitted=False,
                 reason_code=REASON_REJECTED_ALGORITHM_MISMATCH,
                 effective_containment_level=effective_level,
                 minimum_required_epistemic_state=min_required,
-                derived_epistemic_state=effective_ref.derived_epistemic_state,  # type: ignore[arg-type]
+                derived_epistemic_state=effective_state,
                 algorithm_id=effective_ref.algorithm_id,
                 gate_id=effective_ref.gate_id,
                 algorithm_card_digest=effective_ref.algorithm_card_digest,
@@ -1270,7 +1305,7 @@ class ActionGateCopilotClient:
                 reason_code=REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE,
                 effective_containment_level=effective_level,
                 minimum_required_epistemic_state=min_required,
-                derived_epistemic_state=effective_ref.derived_epistemic_state,  # type: ignore[arg-type]
+                derived_epistemic_state=effective_state,
                 algorithm_id=effective_ref.algorithm_id,
                 gate_id=effective_ref.gate_id,
                 algorithm_card_digest=effective_ref.algorithm_card_digest,
@@ -1280,12 +1315,43 @@ class ActionGateCopilotClient:
             self._last_aaca_s5_verdict = verdict
             return verdict
 
+        requires_finality_digest = effective_level in ("L3", "L4", "L5") or effective_state in (
+            AacaEpistemicState.BOUNDED_VERIFIED,
+            AacaEpistemicState.FORMALLY_VERIFIED,
+        )
+        if requires_finality_digest:
+            finality_valid = False
+            if effective_ref.signed_finality_receipt_digest is not None:
+                try:
+                    validate_aaca_digest_hex(
+                        effective_ref.signed_finality_receipt_digest,
+                        field_name="signed_finality_receipt_digest",
+                    )
+                    finality_valid = True
+                except AacaOperationalSeamError:
+                    finality_valid = False
+            if not finality_valid:
+                verdict = SeamS5BindingVerdict(
+                    admitted=False,
+                    reason_code=REASON_REJECTED_NO_ADMISSION,
+                    effective_containment_level=effective_level,
+                    minimum_required_epistemic_state=min_required,
+                    derived_epistemic_state=effective_state,
+                    algorithm_id=effective_ref.algorithm_id,
+                    gate_id=effective_ref.gate_id,
+                    algorithm_card_digest=effective_ref.algorithm_card_digest,
+                    gate_verdicts_digest=effective_ref.gate_verdicts_digest,
+                    receipt_ref_digest=ref_digest,
+                )
+                self._last_aaca_s5_verdict = verdict
+                return verdict
+
         verdict = SeamS5BindingVerdict(
             admitted=True,
             reason_code="ADMITTED_AACA_SEAM_S5",
             effective_containment_level=effective_level,
             minimum_required_epistemic_state=min_required,
-            derived_epistemic_state=effective_ref.derived_epistemic_state,  # type: ignore[arg-type]
+            derived_epistemic_state=effective_state,
             algorithm_id=effective_ref.algorithm_id,
             gate_id=effective_ref.gate_id,
             algorithm_card_digest=effective_ref.algorithm_card_digest,
@@ -2382,27 +2448,31 @@ class ActionGateCopilotClient:
                 **graph_fields,
             )
 
-        # Seam S6 (E -> B): detecta divergência de digest ou invalidação do cartão pós-despacho.
+        # Seam S6 (E -> B): exige digests observados pós-despacho e detecta ausência, divergência ou invalidação.
+        norm_obs_card: str | None = None
+        norm_obs_verdicts: str | None = None
         if effective_aaca_ref is not None:
             norm_obs_card = (
                 observed_algorithm_card_digest.strip().lower()
                 if isinstance(observed_algorithm_card_digest, str)
+                and observed_algorithm_card_digest.strip()
                 else None
             )
             norm_obs_verdicts = (
                 observed_gate_verdicts_digest.strip().lower()
                 if isinstance(observed_gate_verdicts_digest, str)
+                and observed_gate_verdicts_digest.strip()
                 else None
             )
+            missing_observed = norm_obs_card is None or norm_obs_verdicts is None
             card_diverged = (
-                norm_obs_card is not None
-                and norm_obs_card != effective_aaca_ref.algorithm_card_digest
+                not missing_observed and norm_obs_card != effective_aaca_ref.algorithm_card_digest
             )
             verdicts_diverged = (
-                norm_obs_verdicts is not None
+                not missing_observed
                 and norm_obs_verdicts != effective_aaca_ref.gate_verdicts_digest
             )
-            if algorithm_card_invalidated or card_diverged or verdicts_diverged:
+            if algorithm_card_invalidated or missing_observed or card_diverged or verdicts_diverged:
                 updated_rec = self._effect_ledger.record_aaca_reconciliation(
                     idempotency_key=resolved_key,
                     observed_algorithm_card_digest=norm_obs_card,
@@ -2542,12 +2612,8 @@ class ActionGateCopilotClient:
                 reason="aaca_seam_s6_reconciled",
                 algorithm_card_digest=effective_aaca_ref.algorithm_card_digest,
                 gate_verdicts_digest=effective_aaca_ref.gate_verdicts_digest,
-                observed_algorithm_card_digest=(
-                    observed_algorithm_card_digest or effective_aaca_ref.algorithm_card_digest
-                ),
-                observed_gate_verdicts_digest=(
-                    observed_gate_verdicts_digest or effective_aaca_ref.gate_verdicts_digest
-                ),
+                observed_algorithm_card_digest=norm_obs_card,
+                observed_gate_verdicts_digest=norm_obs_verdicts,
                 recorded_at_epoch=time.time(),
             )
             self._last_aaca_reconciliation = reconciled_s6

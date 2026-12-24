@@ -22,6 +22,12 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from agi_core.artifact_guard import (
+    ArtifactGuardError,
+    ArtifactRejectionCode,
+    assert_not_pickle,
+    has_forbidden_pickle_extension,
+)
 from agi_core.graph_contract import (
     GRAPH_CONTRACT_SCHEMA_VERSION,
     CheckpointRecord,
@@ -77,13 +83,51 @@ except ModuleNotFoundError:  # pragma: no cover - fallback para execução diret
     )
 
 
+class _WalUnsafePickleError(ArtifactGuardError, UnsafePickleArtifactError):
+    """Rejeição fail-closed unificada (`ArtifactGuardError` + `UnsafePickleArtifactError`) para WAL."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: ArtifactRejectionCode,
+        source_name: str = "",
+        reason: str = "unsafe_pickle_artifact",
+        detail: str = "",
+    ) -> None:
+        ArtifactGuardError.__init__(
+            self,
+            message,
+            code=code,
+            source_name=source_name,
+            detail=detail,
+        )
+        self.reason = reason
+        self.artifact_path = source_name
+
+
 class JsonlWalCheckpointStore:
     """Store fail-closed de checkpoints em formato WAL/JSONL indexado por `checkpoint_digest`."""
 
     def __init__(self, wal_path: Path | str | None = None, *, fsync: bool = False) -> None:
         self._wal_path: Path | None = Path(wal_path) if wal_path is not None else None
         if self._wal_path is not None:
-            assert_not_pickle_artifact(self._wal_path, b"")
+            if has_forbidden_pickle_extension(str(self._wal_path)):
+                raise _WalUnsafePickleError(
+                    f"FAIL_CLOSED: extensão pickle proibida para WAL de checkpoint: {self._wal_path}",
+                    code=ArtifactRejectionCode.PICKLE_EXTENSION_FORBIDDEN,
+                    source_name=str(self._wal_path),
+                    reason="pickle_extension_forbidden",
+                )
+            try:
+                assert_not_pickle_artifact(self._wal_path, b"")
+            except UnsafePickleArtifactError as exc:
+                raise _WalUnsafePickleError(
+                    str(exc),
+                    code=ArtifactRejectionCode.PICKLE_EXTENSION_FORBIDDEN,
+                    source_name=str(self._wal_path),
+                    reason=exc.reason,
+                ) from exc
         self._fsync = bool(fsync)
         self._records: dict[str, CheckpointRecord] = {}
         self._order: list[str] = []
@@ -109,11 +153,40 @@ class JsonlWalCheckpointStore:
 
     def _load_from_wal(self) -> None:
         assert self._wal_path is not None
-        assert_not_pickle_file(self._wal_path)
+        try:
+            assert_not_pickle_file(self._wal_path)
+        except UnsafePickleArtifactError as exc:
+            code = (
+                ArtifactRejectionCode.PICKLE_EXTENSION_FORBIDDEN
+                if "extension" in exc.reason
+                else ArtifactRejectionCode.PICKLE_MAGIC_BYTES_DETECTED
+            )
+            raise _WalUnsafePickleError(
+                str(exc),
+                code=code,
+                source_name=str(self._wal_path),
+                reason=exc.reason,
+            ) from exc
         loaded: dict[str, CheckpointRecord] = {}
         order: list[str] = []
         last_digest = ""
-        raw_text = self._wal_path.read_text(encoding="utf-8")
+        raw_bytes = self._wal_path.read_bytes()
+        try:
+            assert_not_pickle(raw_bytes, source_name=str(self._wal_path))
+        except ArtifactGuardError as exc:
+            raise _WalUnsafePickleError(
+                str(exc),
+                code=exc.code,
+                source_name=exc.source_name,
+                reason=str(exc.code),
+                detail=exc.detail,
+            ) from exc
+        try:
+            raw_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise GraphContractError(
+                f"FAIL_CLOSED: WAL JSONL não contém UTF-8 válido: {exc}"
+            ) from exc
         for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
             stripped = raw_line.strip()
             if not stripped:

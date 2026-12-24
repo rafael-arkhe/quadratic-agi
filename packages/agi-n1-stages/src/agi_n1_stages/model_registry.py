@@ -453,6 +453,25 @@ class AibomVerificationError(PretrainingPromotionRejectedError):
         super().__init__(message, reason=reason, reasons=reasons)
 
 
+class _AibomUnsafePickleError(AibomVerificationError, UnsafePickleArtifactError):
+    """Rejeição fail-closed unificada (`AibomVerificationError` + `UnsafePickleArtifactError`)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        artifact_path: str = "",
+        reason: str = "pickle_artifact_forbidden",
+    ) -> None:
+        AibomVerificationError.__init__(
+            self,
+            message,
+            reason=reason,
+            reasons=(reason,),
+        )
+        self.artifact_path = artifact_path
+
+
 class AlgorithmCardRejectedError(PretrainingPromotionRejectedError):
     """Rejeição fail-closed na validação do contrato `AlgorithmCard v1` (Seams S1/S4)."""
 
@@ -898,8 +917,25 @@ class AiArtifactPin:
                     reason="invalid_artifact_uri",
                 )
             uri = self.artifact_uri.strip()
-            assert_not_pickle_artifact(uri, b"")
+            try:
+                assert_not_pickle_artifact(uri, b"")
+            except UnsafePickleArtifactError as exc:
+                raise _AibomUnsafePickleError(
+                    str(exc),
+                    artifact_path=uri,
+                    reason="pickle_artifact_forbidden",
+                ) from exc
             uri_lower = uri.lower()
+            clean_uri_path = uri_lower.split("?", 1)[0].split("#", 1)[0]
+            if any(
+                suffix in {".pkl", ".pickle", ".dill", ".joblib"}
+                for suffix in Path(clean_uri_path).suffixes
+            ):
+                raise _AibomUnsafePickleError(
+                    f"FAIL_CLOSED: artifact_uri com extensão pickle proibida rejeitada: {uri!r}.",
+                    artifact_path=uri,
+                    reason="pickle_artifact_forbidden",
+                )
             if "/resolve/" in uri_lower:
                 if (
                     any(
