@@ -261,9 +261,13 @@ def epistemic_state_satisfies_containment(
 class AacaCompetenceReceiptRef:
     """Referência imutável de recibo de competência algorítmica AACA para Seams S5 e S6.
 
-    Espelha `arkhe.aaca.operational-seams.v1`, exigindo `algorithm_id`, `gate_id`,
-    `algorithm_card_digest`, `gate_verdicts_digest`, `derived_epistemic_state` e
-    `containment_level` (`L0–L5`) antes do despacho ao `AgiN1GateFacade`.
+    Espelha `arkhe.aaca.operational-seams.v1` (semântica fechada F0.1/F0.2), exigindo
+    `algorithm_id`, `gate_id`, `algorithm_card_digest`, `gate_verdicts_digest`,
+    `derived_epistemic_state` e `containment_level` (`L0–L5`) antes do despacho ao
+    `AgiN1GateFacade`. Para níveis `L3–L5` ou estados epistêmicos `BOUNDED_VERIFIED` e
+    `FORMALLY_VERIFIED`, a admissão no Seam S5 exige ainda `signed_finality_receipt_digest`
+    válido (64 hexadecimais minúsculos não-zero); sua ausência bloqueia o despacho em modo
+    fail-closed com `REJECTED_NO_ADMISSION`.
     """
 
     algorithm_id: str
@@ -758,7 +762,14 @@ class CopilotEffectLedgerPort(Protocol):
         expected_from_state: EffectLedgerState | None = None,
         receipt: OnChainReceipt | None = None,
     ) -> ProposalEffectRecord:
-        """Avalia e persiste `AacaReconciliationRecord` no Seam S6 (`E -> B`)."""
+        """Avalia e persiste `AacaReconciliationRecord` no Seam S6 (`E -> B`, semântica fechada F0.2).
+
+        Exige `observed_algorithm_card_digest` e `observed_gate_verdicts_digest` pós-efeito
+        (sem fallback permissivo para os digests persistidos). Na ausência de qualquer digest
+        observado pós-efeito, emite `MISSING_RECEIPT` com `reconciled=False`, `requires_hold=True`,
+        `requires_reaudit=True`, `recommended_ledger_state="RECONCILIATION_REQUIRED"` e
+        `reason_code=REJECTED_UNRECONCILED_FAILURE`.
+        """
         ...
 
     def reconcile(
@@ -1522,11 +1533,17 @@ class SqliteProposalEffectLedger:
         expected_from_state: EffectLedgerState | None = None,
         receipt: OnChainReceipt | None = None,
     ) -> ProposalEffectRecord:
-        """Avalia e persiste `AacaReconciliationRecord` no Seam S6 (`E -> B`).
+        """Avalia e persiste `AacaReconciliationRecord` no Seam S6 (`E -> B`, semântica fechada F0.2).
 
-        Em qualquer falha de efeito, invalidação do cartão algorítmico ou divergência de
-        digest pós-despacho, emite `AacaReconciliationRecord` com `RECONCILIATION_REQUIRED`,
-        `requires_hold=True`, `requires_reaudit=True` e `reason_code=REJECTED_UNRECONCILED_FAILURE`.
+        Exige `observed_algorithm_card_digest` e `observed_gate_verdicts_digest` pós-efeito
+        sem fallback permissivo para os digests persistidos. Quando qualquer digest observado
+        estiver ausente (`None`), emite `status=AacaReconciliationStatus.MISSING_RECEIPT` com
+        `reconciled=False`, `requires_hold=True`, `requires_reaudit=True`,
+        `recommended_ledger_state="RECONCILIATION_REQUIRED"` e
+        `reason_code=REJECTED_UNRECONCILED_FAILURE`. Em falha de efeito, invalidação do cartão
+        algorítmico ou divergência de digest pós-despacho, emite igualmente
+        `RECONCILIATION_REQUIRED`, `requires_hold=True`, `requires_reaudit=True` e
+        `reason_code=REJECTED_UNRECONCILED_FAILURE`.
         """
         existing = self.get(idempotency_key)
         if existing is None:
@@ -1540,12 +1557,14 @@ class SqliteProposalEffectLedger:
         norm_obs_card = (
             observed_algorithm_card_digest.strip().lower()
             if isinstance(observed_algorithm_card_digest, str)
-            else observed_algorithm_card_digest
+            and observed_algorithm_card_digest.strip()
+            else None
         )
         norm_obs_verdicts = (
             observed_gate_verdicts_digest.strip().lower()
             if isinstance(observed_gate_verdicts_digest, str)
-            else observed_gate_verdicts_digest
+            and observed_gate_verdicts_digest.strip()
+            else None
         )
 
         if expected_card is None or expected_verdicts is None:
@@ -1582,11 +1601,48 @@ class SqliteProposalEffectLedger:
                 observed_gate_verdicts_digest=norm_obs_verdicts,
                 recorded_at_epoch=now_epoch,
             )
-        else:
-            card_diverged = norm_obs_card is not None and norm_obs_card != expected_card
-            verdicts_diverged = (
-                norm_obs_verdicts is not None and norm_obs_verdicts != expected_verdicts
+        elif effect_failed:
+            detail = (
+                failure_detail.strip()
+                if isinstance(failure_detail, str) and failure_detail.strip()
+                else "effect_dispatch_failure"
             )
+            rec_record = AacaReconciliationRecord(
+                operation_id=existing.operation_id,
+                idempotency_key=existing.idempotency_key,
+                status=AacaReconciliationStatus.EFFECT_FAILURE,
+                reconciled=False,
+                requires_hold=True,
+                requires_reaudit=True,
+                recommended_ledger_state="RECONCILIATION_REQUIRED",
+                reason_code=REASON_REJECTED_UNRECONCILED_FAILURE,
+                reason=f"{REASON_REJECTED_UNRECONCILED_FAILURE}:{detail}",
+                algorithm_card_digest=expected_card,
+                gate_verdicts_digest=expected_verdicts,
+                observed_algorithm_card_digest=norm_obs_card,
+                observed_gate_verdicts_digest=norm_obs_verdicts,
+                recorded_at_epoch=now_epoch,
+            )
+        elif norm_obs_card is None or norm_obs_verdicts is None:
+            rec_record = AacaReconciliationRecord(
+                operation_id=existing.operation_id,
+                idempotency_key=existing.idempotency_key,
+                status=AacaReconciliationStatus.MISSING_RECEIPT,
+                reconciled=False,
+                requires_hold=True,
+                requires_reaudit=True,
+                recommended_ledger_state="RECONCILIATION_REQUIRED",
+                reason_code=REASON_REJECTED_UNRECONCILED_FAILURE,
+                reason=f"{REASON_REJECTED_UNRECONCILED_FAILURE}:missing_observed_aaca_digests",
+                algorithm_card_digest=expected_card,
+                gate_verdicts_digest=expected_verdicts,
+                observed_algorithm_card_digest=norm_obs_card,
+                observed_gate_verdicts_digest=norm_obs_verdicts,
+                recorded_at_epoch=now_epoch,
+            )
+        else:
+            card_diverged = norm_obs_card != expected_card
+            verdicts_diverged = norm_obs_verdicts != expected_verdicts
             if card_diverged or verdicts_diverged:
                 parts: list[str] = []
                 if card_diverged:
@@ -1609,28 +1665,6 @@ class SqliteProposalEffectLedger:
                     observed_gate_verdicts_digest=norm_obs_verdicts,
                     recorded_at_epoch=now_epoch,
                 )
-            elif effect_failed:
-                detail = (
-                    failure_detail.strip()
-                    if isinstance(failure_detail, str) and failure_detail.strip()
-                    else "effect_dispatch_failure"
-                )
-                rec_record = AacaReconciliationRecord(
-                    operation_id=existing.operation_id,
-                    idempotency_key=existing.idempotency_key,
-                    status=AacaReconciliationStatus.EFFECT_FAILURE,
-                    reconciled=False,
-                    requires_hold=True,
-                    requires_reaudit=True,
-                    recommended_ledger_state="RECONCILIATION_REQUIRED",
-                    reason_code=REASON_REJECTED_UNRECONCILED_FAILURE,
-                    reason=f"{REASON_REJECTED_UNRECONCILED_FAILURE}:{detail}",
-                    algorithm_card_digest=expected_card,
-                    gate_verdicts_digest=expected_verdicts,
-                    observed_algorithm_card_digest=norm_obs_card or expected_card,
-                    observed_gate_verdicts_digest=norm_obs_verdicts or expected_verdicts,
-                    recorded_at_epoch=now_epoch,
-                )
             else:
                 rec_record = AacaReconciliationRecord(
                     operation_id=existing.operation_id,
@@ -1644,8 +1678,8 @@ class SqliteProposalEffectLedger:
                     reason="aaca_seam_s6_reconciled",
                     algorithm_card_digest=expected_card,
                     gate_verdicts_digest=expected_verdicts,
-                    observed_algorithm_card_digest=norm_obs_card or expected_card,
-                    observed_gate_verdicts_digest=norm_obs_verdicts or expected_verdicts,
+                    observed_algorithm_card_digest=norm_obs_card,
+                    observed_gate_verdicts_digest=norm_obs_verdicts,
                     recorded_at_epoch=now_epoch,
                 )
 
