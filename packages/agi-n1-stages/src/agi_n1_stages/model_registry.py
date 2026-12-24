@@ -980,6 +980,15 @@ class AiArtifactPin:
                 )
             uri = self.artifact_uri.strip()
             uri_lower = uri.lower()
+            clean_uri_path = uri_lower.split("?", 1)[0].split("#", 1)[0]
+            if any(
+                suffix in {".pkl", ".pickle", ".dill", ".joblib"}
+                for suffix in Path(clean_uri_path).suffixes
+            ):
+                raise AibomVerificationError(
+                    f"FAIL_CLOSED: artifact_uri com extensão pickle proibida rejeitada: {uri!r}.",
+                    reason="pickle_artifact_forbidden",
+                )
             if "/resolve/" in uri_lower:
                 if (
                     any(
