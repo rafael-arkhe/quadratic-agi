@@ -13,6 +13,7 @@ import math
 import re
 import sqlite3
 import time
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -73,6 +74,59 @@ _AACA_GATE_ID_RE = re.compile(r"^A-G[0-8]$")
 ALLOWED_EFFECT_TRANSITIONS: frozenset[tuple[EffectLedgerState, EffectLedgerState]] = frozenset(
     CANONICAL_EFFECT_TRANSITIONS
 ) | {(EffectLedgerState.PREPARE, EffectLedgerState.RECONCILIATION_REQUIRED)}
+
+ALLOWED_RECONCILIATION_FIELDS: frozenset[str] = frozenset(
+    {
+        "algorithm_card_digest",
+        "gate_verdicts_digest",
+        "idempotency_key",
+        "observed_algorithm_card_digest",
+        "observed_gate_verdicts_digest",
+        "operation_id",
+        "reason",
+        "reason_code",
+        "recommended_ledger_state",
+        "reconciled",
+        "recorded_at_epoch",
+        "requires_hold",
+        "requires_reaudit",
+        "schema_version",
+        "status",
+    }
+)
+
+
+def _normalize_nfc_value(value: Any) -> Any:
+    """Normaliza recursivamente strings para UTF-8 NFC e rejeita floats não-finitos (NaN/Inf)."""
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Valor float não-finito não permitido em JSON canônico: {value!r}")
+        return value
+    if isinstance(value, Mapping):
+        normalized: dict[Any, Any] = {}
+        for key, item in value.items():
+            norm_key = unicodedata.normalize("NFC", key) if isinstance(key, str) else key
+            if norm_key in normalized:
+                raise ValueError(f"Colisão de chave após normalização NFC: {norm_key!r}")
+            normalized[norm_key] = _normalize_nfc_value(item)
+        return normalized
+    if isinstance(value, (list, tuple)):
+        return [_normalize_nfc_value(item) for item in value]
+    return value
+
+
+def _canonical_nfc_jcs_bytes(payload: Any) -> bytes:
+    """Serializa payload em UTF-8 -> NFC -> JCS estrito rejeitando NaN/Inf (`allow_nan=False`)."""
+    normalized = _normalize_nfc_value(payload)
+    return json.dumps(
+        normalized,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 class AacaOperationalSeamError(ValueError):

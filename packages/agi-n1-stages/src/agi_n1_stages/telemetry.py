@@ -7,6 +7,7 @@ import json
 import math
 import os
 import time
+import unicodedata
 import urllib.parse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -49,6 +50,58 @@ VALID_CONFORMAL_STATUSES: frozenset[str] = frozenset(
         CONFORMAL_STATUS_REJECTED_INVALID_INPUT,
     }
 )
+
+ALLOWED_CONFORMAL_REPORT_FIELDS: frozenset[str] = frozenset(
+    {
+        "alpha",
+        "calibration_count",
+        "coverage_margin",
+        "ece",
+        "empirical_coverage",
+        "eval_count",
+        "max_ece",
+        "min_required_coverage",
+        "quantile_threshold",
+        "reasons",
+        "report_digest",
+        "schema_version",
+        "shift_kind",
+        "status",
+    }
+)
+
+
+def _normalize_nfc_value(value: Any) -> Any:
+    """Normaliza recursivamente strings para UTF-8 NFC e rejeita floats não-finitos (NaN/Inf)."""
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Valor float não-finito não permitido em JSON canônico: {value!r}")
+        return value
+    if isinstance(value, Mapping):
+        normalized: dict[Any, Any] = {}
+        for key, item in value.items():
+            norm_key = unicodedata.normalize("NFC", key) if isinstance(key, str) else key
+            if norm_key in normalized:
+                raise ValueError(f"Colisão de chave após normalização NFC: {norm_key!r}")
+            normalized[norm_key] = _normalize_nfc_value(item)
+        return normalized
+    if isinstance(value, (list, tuple)):
+        return [_normalize_nfc_value(item) for item in value]
+    return value
+
+
+def _canonical_nfc_jcs_bytes(payload: Any) -> bytes:
+    """Serializa payload em UTF-8 -> NFC -> JCS estrito rejeitando NaN/Inf (`allow_nan=False`)."""
+    normalized = _normalize_nfc_value(payload)
+    return json.dumps(
+        normalized,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 class ConformalShiftCalibrationError(ValueError):

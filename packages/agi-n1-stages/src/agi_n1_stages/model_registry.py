@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import sys
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -103,6 +104,53 @@ VALID_IMPOSSIBILITY_BOUND_KINDS: frozenset[str] = frozenset(
         "NFL",
     }
 )
+
+ALLOWED_AACA_CARD_FIELDS: frozenset[str] = frozenset(
+    {
+        "admission_gate",
+        "adversarial_mechanism_removed",
+        "algorithm_id",
+        "card_digest",
+        "claimed_epistemic_state",
+        "derived_epistemic_state",
+        "epistemic_state",
+        "evidence_digests",
+        "family",
+        "formal_proof",
+        "formal_proof_digest",
+        "gate_id",
+        "impossibility_bound",
+        "inductive_bias",
+        "invariant_derivation",
+        "problem_class",
+        "schema_version",
+    }
+)
+
+AACA_PLACEHOLDER_DENYLIST: frozenset[str] = frozenset(
+    {
+        "todo",
+        "tbd",
+        "n/a",
+        "placeholder",
+        "none",
+        "unknown",
+    }
+)
+
+
+def _is_placeholder_narrative(value: str) -> bool:
+    """Identifica valores placeholder normativos sem falsos positivos em frases válidas."""
+    normalized = unicodedata.normalize("NFC", value).strip().casefold()
+    if not normalized:
+        return False
+    if normalized in AACA_PLACEHOLDER_DENYLIST:
+        return True
+    if ":" in normalized:
+        prefix = normalized.split(":", 1)[0].strip()
+        if prefix in AACA_PLACEHOLDER_DENYLIST:
+            return True
+    return False
 
 CANONICAL_ALGORITHM_FAMILIES: Mapping[str, str] = MappingProxyType(
     {
