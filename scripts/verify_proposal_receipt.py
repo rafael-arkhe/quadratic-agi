@@ -16,11 +16,12 @@ import ipaddress
 import json
 import re
 import sys
+import unicodedata
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, NoReturn
 
 # Garante resolução standalone de `agievm_verifier` para contrato TCB e normalização fail-closed.
 _AGIEVM_VERIFIER_SRC = Path(__file__).resolve().parents[1] / "tools" / "agievm_verifier" / "src"
@@ -47,6 +48,23 @@ _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
     ("telefone_br", re.compile(r"(?:\+?55\s?)?\(?\d{2}\)?\s?9?\d{4}-\d{4}\b")),
 )
+
+# Travessões confusáveis (U+2010..U+2015 e U+2212) dobrados para hífen ASCII `-` na varredura de PII.
+_CONFUSABLE_DASH_TRANSLATION = str.maketrans(
+    {codepoint: "-" for codepoint in (*range(0x2010, 0x2016), 0x2212)}
+)
+
+
+def _normalize_for_pii_scan(raw_text: str) -> str:
+    """Normaliza texto somente para varredura de PII (NFKC, remoção de categoria Cf e travessões confusáveis)."""
+    normalized = unicodedata.normalize("NFKC", raw_text)
+    without_cf = "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
+    return without_cf.translate(_CONFUSABLE_DASH_TRANSLATION)
+
+
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise ValueError(f"Valor numérico não-finito ({token}) proibido no recibo (F0.1/F0.2)")
 
 
 def _assert_isolation() -> None:

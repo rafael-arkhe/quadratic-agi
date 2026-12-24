@@ -3392,5 +3392,93 @@ def test_m6_retention_sweep_cli_streams_ndjson_and_parquet_batches(tmp_path: Pat
     assert "FAIL_CLOSED" in proc_bad_batch.stderr
 
 
+def test_verify_proposal_receipt_blocks_unicode_obfuscated_pii_and_non_finite_json(
+    tmp_path: Path,
+) -> None:
+    """Valida em subprocesso isolado que `verify_proposal_receipt.py` bloqueia PII ofuscado e JSON não-finito."""
+    script = (
+        "import contextlib, copy, io, json, sys\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(REPO_ROOT / 'scripts')!r})\n"
+        "import verify_proposal_receipt as v\n"
+        "assert 'agi_core.copilot' not in sys.modules\n"
+        "base = {\n"
+        "    'chain_id': 31337,\n"
+        "    'gate_address': '0x1111111111111111111111111111111111111111',\n"
+        "    'proposal_hash': '0x' + '11' * 32,\n"
+        "    'model_id': '0x' + '22' * 32,\n"
+        "    'model_name': 'arkhe-agi-n1',\n"
+        "    'model_version': '1.0.0',\n"
+        "    'policy_id': '0x' + '33' * 32,\n"
+        "    'policy_version': '2026.01-stage0',\n"
+        "    'context_hash': '0x' + '44' * 32,\n"
+        "    'evidence_coverage': 9200,\n"
+        "    'risk_score': 1800,\n"
+        "    'safety_approved': True,\n"
+        "    'safety_reason_code': '0x' + '55' * 32,\n"
+        "    'safety_veto_hash': '0x' + '00' * 32,\n"
+        "    'decision_code': v.APPROVED_CODE,\n"
+        "    'consent_scope': '0x' + '66' * 32,\n"
+        "    'pii_commitment': '0x' + '77' * 32,\n"
+        "    'regulatory_trail_hash': '0x' + '88' * 32,\n"
+        "    'pinned_model_id': '0x' + '99' * 32,\n"
+        "    'signature_valid': True,\n"
+        "}\n"
+        "base['receipt_hash'] = v.rederive_receipt_hash(base)\n"
+        "clean_verdict = v.verify_receipt(base)\n"
+        "assert clean_verdict['ok'] is True, f'Recibo limpo falhou: {clean_verdict}'\n"
+        "pii_vectors = {\n"
+        "    'cpf_obfuscated': 'Titular 123\\u200b.456\\u00ad.789\\u201301',\n"
+        "    'cnpj_obfuscated': 'Empresa 12\\u200b.345\\u00ad.678/0001\\u201395',\n"
+        "    'phone_obfuscated': 'Contato (11) 9\\u200b8765\\u20134321',\n"
+        "    'email_obfuscated': 'Contato alice\\u200b@corp\\u00ad.example.com',\n"
+        "}\n"
+        "for label, note in pii_vectors.items():\n"
+        "    rec = copy.deepcopy(base)\n"
+        "    rec['audit_note'] = note\n"
+        "    verdict = v.verify_receipt(rec)\n"
+        "    assert verdict['ok'] is False, f'PII ofuscado não bloqueado ({label}): {verdict}'\n"
+        "    assert any('LGPD' in err for err in verdict['errors']), f'Erro LGPD ausente ({label}): {verdict}'\n"
+        "for label, bad_num in (('nan', float('nan')), ('pos_inf', float('inf')), ('neg_inf', float('-inf'))):\n"
+        "    rec = copy.deepcopy(base)\n"
+        "    rec['extra_metric'] = bad_num\n"
+        "    verdict = v.verify_receipt(rec)\n"
+        "    assert verdict['ok'] is False, f'Float não-finito não bloqueado ({label}): {verdict}'\n"
+        "    assert any(\n"
+        "        'Valor numérico não-finito (NaN/Infinity) proibido no recibo (F0.1/F0.2)' in err\n"
+        "        for err in verdict['errors']\n"
+        "    ), f'Mensagem fail-closed ausente ({label}): {verdict}'\n"
+        f"tmp_dir = Path({str(tmp_path)!r})\n"
+        "clean_file = tmp_dir / 'clean.json'\n"
+        "clean_file.write_text(json.dumps(base), encoding='utf-8')\n"
+        "buf_clean = io.StringIO()\n"
+        "with contextlib.redirect_stdout(buf_clean):\n"
+        "    rc_clean = v.main(['--receipt', str(clean_file)])\n"
+        "assert rc_clean == 0, f'main() rejeitou recibo limpo: rc={rc_clean}, out={buf_clean.getvalue()}'\n"
+        "for token in ('NaN', 'Infinity', '-Infinity'):\n"
+        "    bad_file = tmp_dir / f'bad_{token}.json'\n"
+        '    raw_json = json.dumps(base)[:-1] + f\', "extra_metric": {token}}}\'\n'
+        "    bad_file.write_text(raw_json, encoding='utf-8')\n"
+        "    buf = io.StringIO()\n"
+        "    with contextlib.redirect_stdout(buf):\n"
+        "        rc = v.main(['--receipt', str(bad_file)])\n"
+        "    assert rc == 1, f'main() aceitou constante JSON não-finita {token}: rc={rc}, out={buf.getvalue()}'\n"
+        "    out_verdict = json.loads(buf.getvalue())\n"
+        "    assert out_verdict['ok'] is False\n"
+        "assert 'agi_core.copilot' not in sys.modules\n"
+        "print(json.dumps({'ok': True, 'pii_checked': len(pii_vectors)}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["pii_checked"] == 4
+
+
 if __name__ == "__main__":
     unittest.main()
