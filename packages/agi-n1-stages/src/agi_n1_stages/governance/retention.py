@@ -13,6 +13,7 @@ import copy
 import hashlib
 import json
 import math
+import re
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -31,6 +32,7 @@ from agi_n1_stages.governance.pii_guard import (
 from agi_n1_stages.governance.schema import (
     ConsentScopeRecord,
     canonical_json_bytes,
+    canonical_json_text,
     sha256_hex,
 )
 
@@ -78,6 +80,8 @@ FORBIDDEN_PLACEHOLDER_TOKENS: frozenset[str] = frozenset(
         "PLACEHOLDER",
     }
 )
+
+_UPPERCASE_PLACEHOLDER_RE = re.compile(r"\b(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\b")
 
 _PRESERVED_METADATA_KEYS: frozenset[str] = frozenset(
     {
@@ -141,26 +145,122 @@ def _format_utc_iso(dt: datetime) -> str:
     return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Constante JSON não finita proibida em registro LGPD: {token!r}")
+
+
+def _validate_non_placeholder_text(value: Any, *, field_path: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"Campo {field_path!r} deve ser string, recebido {type(value).__name__}")
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"Campo {field_path!r} não pode ser vazio no registro LGPD")
+    if stripped.upper() in FORBIDDEN_PLACEHOLDER_TOKENS or _UPPERCASE_PLACEHOLDER_RE.search(
+        stripped
+    ):
+        raise ValueError(
+            f"Campo {field_path!r} contém placeholder proibido (TODO/TBD) no registro LGPD: {value!r}"
+        )
+    return value
+
+
+def _validate_closed_registry_schema(registry: dict[str, Any]) -> None:
+    """Valida semântica fechada do registro LGPD (chaves permitidas e ausência de placeholders)."""
+    unknown_top = sorted(set(registry.keys()) - ALLOWED_REGISTRY_TOP_LEVEL_KEYS)
+    if unknown_top:
+        raise ValueError(
+            "Chaves desconhecidas no objeto raiz de registro-base-legal-finalidade.json: "
+            f"{unknown_top}"
+        )
+
+    for top_str_field in ("schema_version", "milestone", "jurisdiction"):
+        if top_str_field in registry:
+            _validate_non_placeholder_text(registry[top_str_field], field_path=top_str_field)
+
+    if "frameworks" in registry:
+        frameworks = registry["frameworks"]
+        if not isinstance(frameworks, list) or not frameworks:
+            raise ValueError("Campo 'frameworks' deve ser uma lista não vazia no registro LGPD")
+        for idx, fw in enumerate(frameworks):
+            _validate_non_placeholder_text(fw, field_path=f"frameworks[{idx}]")
+
+    if "onchain_data_minimization" in registry:
+        minimization = registry["onchain_data_minimization"]
+        if not isinstance(minimization, dict):
+            raise ValueError("Campo 'onchain_data_minimization' deve ser um objeto JSON")
+        unknown_min = sorted(set(minimization.keys()) - ALLOWED_ONCHAIN_DATA_MINIMIZATION_KEYS)
+        if unknown_min:
+            raise ValueError(f"Chaves desconhecidas em 'onchain_data_minimization': {unknown_min}")
+        if "hash_algorithm" in minimization:
+            _validate_non_placeholder_text(
+                minimization["hash_algorithm"],
+                field_path="onchain_data_minimization.hash_algorithm",
+            )
+        if "anchored_fields_only" in minimization:
+            anchored = minimization["anchored_fields_only"]
+            if not isinstance(anchored, list) or not anchored:
+                raise ValueError(
+                    "Campo 'onchain_data_minimization.anchored_fields_only' deve ser lista não vazia"
+                )
+            for idx, item in enumerate(anchored):
+                _validate_non_placeholder_text(
+                    item,
+                    field_path=f"onchain_data_minimization.anchored_fields_only[{idx}]",
+                )
+
+
 def load_retention_policies(
     registry_path: Path | None = None,
 ) -> tuple[dict[str, RetentionPolicy], str]:
-    """Carrega e valida políticas de retenção de `registro-base-legal-finalidade.json`."""
+    """Carrega e valida políticas de retenção de `registro-base-legal-finalidade.json` (semântica fechada)."""
     path = registry_path or (DEFAULT_COMPLIANCE_DIR / "registro-base-legal-finalidade.json")
     if not path.is_file():
         raise ValueError(f"Registro de base legal e finalidade ausente: {path}")
 
-    registry = json.loads(path.read_text(encoding="utf-8"))
+    registry = json.loads(
+        path.read_text(encoding="utf-8"),
+        parse_constant=_reject_non_finite_json_constant,
+    )
     if not isinstance(registry, dict):
         raise ValueError("registro-base-legal-finalidade.json deve ser um objeto JSON")
+
+    _validate_closed_registry_schema(registry)
 
     activities = registry.get("processing_activities")
     if not isinstance(activities, list) or not activities:
         raise ValueError("registro-base-legal-finalidade.json deve declarar ao menos uma atividade")
 
     policies: dict[str, RetentionPolicy] = {}
-    for act in activities:
+    for idx, act in enumerate(activities):
         if not isinstance(act, dict):
             raise ValueError("Atividade de tratamento inválida no registro LGPD")
+        unknown_act = sorted(set(act.keys()) - ALLOWED_PROCESSING_ACTIVITY_KEYS)
+        if unknown_act:
+            raise ValueError(f"Chaves desconhecidas em processing_activities[{idx}]: {unknown_act}")
+        for text_field in (
+            "activity_id",
+            "purpose",
+            "legal_basis_lgpd",
+            "decree_13135_category",
+            "consent_scope_id",
+            "disposal_action",
+        ):
+            if text_field in act:
+                _validate_non_placeholder_text(
+                    act[text_field],
+                    field_path=f"processing_activities[{idx}].{text_field}",
+                )
+        if "allowed_actions" in act:
+            allowed_actions = act["allowed_actions"]
+            if not isinstance(allowed_actions, list) or not allowed_actions:
+                raise ValueError(
+                    f"processing_activities[{idx}].allowed_actions deve ser lista não vazia"
+                )
+            for action_idx, action in enumerate(allowed_actions):
+                _validate_non_placeholder_text(
+                    action,
+                    field_path=f"processing_activities[{idx}].allowed_actions[{action_idx}]",
+                )
         policy = RetentionPolicy(
             activity_id=act.get("activity_id"),  # type: ignore[arg-type]
             retention_days=act.get("retention_days"),  # type: ignore[arg-type]
@@ -278,8 +378,8 @@ class RetentionEngine:
                     now_epoch=now_epoch,
                 )
 
-        # Verificação residual fail-closed sobre todos os campos serializados.
-        residual_check = json.dumps(out, ensure_ascii=False, sort_keys=True)
+        # Verificação residual fail-closed sobre todos os campos serializados (UTF-8 -> NFC -> JCS).
+        residual_check = canonical_json_text(out)
         if detect_raw_pii_markers(residual_check):
             raise ValueError(
                 f"Falha fechada: PII residual detectado após anonimização em {policy.activity_id!r}"
