@@ -36,6 +36,49 @@ from agi_n1_stages.governance.schema import (
 
 DEFAULT_SWEEP_BATCH_SIZE: int = 4096
 
+ALLOWED_REGISTRY_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "milestone",
+        "jurisdiction",
+        "frameworks",
+        "onchain_data_minimization",
+        "processing_activities",
+    }
+)
+
+ALLOWED_ONCHAIN_DATA_MINIMIZATION_KEYS: frozenset[str] = frozenset(
+    {
+        "raw_pii_allowed_onchain",
+        "anchored_fields_only",
+        "hash_algorithm",
+    }
+)
+
+ALLOWED_PROCESSING_ACTIVITY_KEYS: frozenset[str] = frozenset(
+    {
+        "activity_id",
+        "purpose",
+        "legal_basis_lgpd",
+        "decree_13135_category",
+        "consent_scope_id",
+        "allowed_actions",
+        "retention_days",
+        "disposal_action",
+        "human_oversight_mandatory",
+    }
+)
+
+FORBIDDEN_PLACEHOLDER_TOKENS: frozenset[str] = frozenset(
+    {
+        "TODO",
+        "TBD",
+        "FIXME",
+        "XXX",
+        "PLACEHOLDER",
+    }
+)
+
 _PRESERVED_METADATA_KEYS: frozenset[str] = frozenset(
     {
         "record_id",

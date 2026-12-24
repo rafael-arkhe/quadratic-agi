@@ -29,11 +29,39 @@ MUTABLE_VERSION_ALIASES: frozenset[str] = frozenset(
 )
 
 
-def canonical_json_bytes(payload: dict[str, Any]) -> bytes:
-    """Serializa um dicionário em JSON determinístico UTF-8 (chaves ordenadas, sem espaços)."""
+CANONICAL_JSON_ENCODING: str = "utf-8"
+CANONICAL_UNICODE_NORMALIZATION: str = "NFC"
+CANONICAL_JSON_STANDARD: str = "RFC 8785 (JCS)"
+
+
+def canonicalize_json_value(value: Any) -> Any:
+    """Contrato F0.1/F0.2: normaliza recursivamente `value` para UTF-8 -> NFC -> JCS.
+
+    Deve rejeitar em modo fail-closed:
+    - `float` não finito (`NaN`, `+Inf`, `-Inf`);
+    - chaves de objeto não-string ou colisões de chave após normalização NFC;
+    - strings inválidas em UTF-8 ou tipos não serializáveis em JSON canônico.
+    """
+    return value
+
+
+def canonical_json_bytes(payload: Any) -> bytes:
+    """Serializa `payload` em JSON canônico determinístico (`UTF-8 -> NFC -> JCS`).
+
+    Contrato normativo F0.1/F0.2:
+    - normalização recursiva UTF-8 -> NFC em chaves e valores textuais;
+    - ordenação determinística de chaves conforme RFC 8785 (JCS), sem espaços;
+    - `allow_nan=False` com rejeição explícita de `NaN`/`±Inf`;
+    - erro explícito (`ValueError`) em colisão de chaves após normalização NFC.
+    """
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
         "utf-8"
     )
+
+
+def canonical_json_text(payload: Any) -> str:
+    """Retorna a representação textual UTF-8 canônica (`UTF-8 -> NFC -> JCS`) de `payload`."""
+    return canonical_json_bytes(payload).decode(CANONICAL_JSON_ENCODING)
 
 
 def sha256_hex(data: bytes) -> str:

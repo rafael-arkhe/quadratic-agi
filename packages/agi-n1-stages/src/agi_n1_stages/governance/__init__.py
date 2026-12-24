@@ -20,7 +20,11 @@ from .pii_guard import (
     normalize_pii_scan_text,
 )
 from .retention import (
+    ALLOWED_ONCHAIN_DATA_MINIMIZATION_KEYS,
+    ALLOWED_PROCESSING_ACTIVITY_KEYS,
+    ALLOWED_REGISTRY_TOP_LEVEL_KEYS,
     DEFAULT_SWEEP_BATCH_SIZE,
+    FORBIDDEN_PLACEHOLDER_TOKENS,
     RetentionEngine,
     RetentionSweepBatch,
     execute_retention_sweep,
@@ -28,6 +32,9 @@ from .retention import (
     load_retention_policies,
 )
 from .schema import (
+    CANONICAL_JSON_ENCODING,
+    CANONICAL_JSON_STANDARD,
+    CANONICAL_UNICODE_NORMALIZATION,
     MUTABLE_VERSION_ALIASES,
     ConsentScopeRecord,
     Decree13135ComplianceTrail,
@@ -36,14 +43,23 @@ from .schema import (
     SafetyDecisionRecord,
     WormGraphAnchorProof,
     canonical_json_bytes,
+    canonical_json_text,
+    canonicalize_json_value,
     compute_pinned_model_id,
     is_mutable_version_alias,
     sha256_hex,
 )
 
 __all__ = [
+    "ALLOWED_ONCHAIN_DATA_MINIMIZATION_KEYS",
+    "ALLOWED_PROCESSING_ACTIVITY_KEYS",
+    "ALLOWED_REGISTRY_TOP_LEVEL_KEYS",
+    "CANONICAL_JSON_ENCODING",
+    "CANONICAL_JSON_STANDARD",
+    "CANONICAL_UNICODE_NORMALIZATION",
     "COPILOT_FINAL_AUTHORITY",
     "DEFAULT_SWEEP_BATCH_SIZE",
+    "FORBIDDEN_PLACEHOLDER_TOKENS",
     "MUTABLE_VERSION_ALIASES",
     "SCHEMA_VERSION",
     "AdaptiveMode",
@@ -63,6 +79,8 @@ __all__ = [
     "SafetyDecisionRecord",
     "WormGraphAnchorProof",
     "canonical_json_bytes",
+    "canonical_json_text",
+    "canonicalize_json_value",
     "compute_pinned_model_id",
     "detect_raw_pii_markers",
     "evaluate_pii_and_consent",

@@ -44,6 +44,7 @@ PARQUET_STANDARD_FIELDS: tuple[str, ...] = (
     "shredded_at",
     "shred_commitment",
 )
+ALLOWED_RECORD_FIELDS: frozenset[str] = frozenset(PARQUET_STANDARD_FIELDS)
 
 
 @dataclass(frozen=True)
@@ -471,6 +472,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_BATCH_SIZE,
         help=f"Quantidade de registros processados por lote em streaming (padrão: {DEFAULT_BATCH_SIZE}).",
+    )
+    parser.add_argument(
+        "--strict-schema",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Rejeita em modo fail-closed chaves não declaradas no schema M6 "
+            "na ingestão e projeção Parquet/NDJSON/JSON (padrão: ativo)."
+        ),
     )
     return parser
 
