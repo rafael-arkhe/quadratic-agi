@@ -26,12 +26,17 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 
 import httpx
 
 from .crypto import keccak256, keccak256_hex
 from .juno_skill_mcp import EvmRpcTransport, HttpEvmRpcTransport
+from .transport import (
+    MAX_RPC_RESPONSE_BYTES,
+    read_bounded_httpx_response,
+    validate_rpc_url,
+)
 
 PINNED_JUNO_CHAIN_ID = "uni-7"
 PINNED_AGENT_REGISTRY_CODE_ID = 69
@@ -161,6 +166,7 @@ class UrllibUni7HttpTransport:
                     max_keepalive_connections=max_keepalive_connections,
                 ),
                 timeout=timeout_secs,
+                follow_redirects=False,
             )
             self._owns_client = True
 
@@ -177,10 +183,15 @@ class UrllibUni7HttpTransport:
 
     def get_json(self, url: str, timeout_secs: float) -> Mapping[str, Any]:
         try:
-            resp = self._client.get(url, timeout=timeout_secs)
-            resp.raise_for_status()
-            raw = resp.text
-        except (httpx.HTTPError, OSError, TimeoutError, ValueError) as exc:
+            validated_url = validate_rpc_url(url)
+            with self._client.stream(
+                "GET",
+                validated_url,
+                timeout=timeout_secs,
+                follow_redirects=False,
+            ) as resp:
+                raw = read_bounded_httpx_response(resp, MAX_RPC_RESPONSE_BYTES).decode("utf-8")
+        except (httpx.HTTPError, OSError, TimeoutError, ValueError, RuntimeError) as exc:
             raise Uni7QueryError(f"Falha ao consultar endpoint REST uni-7 '{url}': {exc}") from exc
         try:
             parsed = json.loads(raw)
@@ -470,9 +481,12 @@ class Uni7ClientConfig:
             raise Uni7ScopeError("escrow_address não pode ser vazio quando informado.")
         if not self.rest_endpoint.strip():
             raise Uni7ScopeError("rest_endpoint não pode ser vazio.")
-        parsed = urlparse(self.rest_endpoint)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise Uni7ScopeError(f"rest_endpoint inválido para Juno uni-7: {self.rest_endpoint!r}.")
+        try:
+            validate_rpc_url(self.rest_endpoint)
+        except ValueError as exc:
+            raise Uni7ScopeError(
+                f"rest_endpoint inválido para Juno uni-7: {self.rest_endpoint!r} ({exc})"
+            ) from exc
         lowered_url = self.rest_endpoint.lower()
         for forbidden in FORBIDDEN_JUNO_CHAIN_IDS:
             if forbidden in lowered_url:

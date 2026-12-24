@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      ARKHE_CHAIN_PINNED_REV: "c315c7246884b271105e4865002f8f0aca11c1f4"
+      ARKHE_CHAIN_PINNED_REV: "2973676f6f56d86fd2a4c86b30850eb35ccf6566"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,7 +96,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      ARKHE_CHAIN_PINNED_REV: "c315c7246884b271105e4865002f8f0aca11c1f4"
+      ARKHE_CHAIN_PINNED_REV: "2973676f6f56d86fd2a4c86b30850eb35ccf6566"
     strategy:
       fail-fast: false
       matrix:
@@ -136,11 +136,10 @@ jobs:
           MATRIX_PACKAGE: ${{ matrix.package }}
         run: |
           python -m pip install --no-cache-dir pytest
-          if [ "${MATRIX_PACKAGE}" = "packages/agi-core" ] || [ "${MATRIX_PACKAGE}" = "packages/agi-n1-stages" ]; then
+          if [ "${MATRIX_PACKAGE}" = "packages/agi-n1-stages" ]; then
+            python -m pip install --no-cache-dir -e "packages/agi-n1-stages[parquet]" -e packages/agi-core -e tools/agievm_verifier
+          elif [ "${MATRIX_PACKAGE}" = "packages/agi-core" ]; then
             python -m pip install --no-cache-dir -e packages/agi-n1-stages -e packages/agi-core
-            if [ "${MATRIX_PACKAGE}" = "packages/agi-n1-stages" ]; then
-              python -m pip install --no-cache-dir -e tools/agievm_verifier
-            fi
           else
             if [ "${MATRIX_PACKAGE}" = "packages/agievm-client" ]; then
               python -m pip install --no-cache-dir -e tools/agievm_verifier
@@ -263,7 +262,7 @@ jobs:
     permissions:
       contents: read
     env:
-      ARKHE_CHAIN_PINNED_REV: "c315c7246884b271105e4865002f8f0aca11c1f4"
+      ARKHE_CHAIN_PINNED_REV: "2973676f6f56d86fd2a4c86b30850eb35ccf6566"
       REQUIRE_ANVIL: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import subprocess
 import time
@@ -45,6 +46,162 @@ XCLOCK_DECISION_HEALTHY = "HEALTHY"
 XCLOCK_DECISION_REJECTED_INDETERMINATE = "REJECTED_INDETERMINATE"
 ZERO_PROOF_HASH = "0x" + ("00" * 32)
 
+MAX_RPC_RESPONSE_BYTES = 2 * 1024 * 1024
+_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.internal",
+    }
+)
+
+
+def validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
+    """Valida URL HTTP/RPC em modo fail-closed contra SSRF, metadata/link-local e HTTP inseguro."""
+    if not isinstance(url, str):
+        raise ValueError("FAIL_CLOSED: URL RPC/LCD deve ser string válida.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError("FAIL_CLOSED: URL RPC/LCD contém caracteres de controle inválidos.")
+    cleaned = url.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        raise ValueError("FAIL_CLOSED: URL RPC/LCD vazia ou com espaços inválidos.")
+    if "\\" in cleaned:
+        raise ValueError("FAIL_CLOSED: URL RPC/LCD não pode conter barra invertida.")
+
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("FAIL_CLOSED: URL RPC/LCD deve usar esquema http:// ou https://.")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("FAIL_CLOSED: URL RPC/LCD não pode conter credenciais embutidas.")
+    if not parsed.hostname:
+        raise ValueError("FAIL_CLOSED: URL RPC/LCD sem hostname válido.")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("FAIL_CLOSED: porta inválida na URL RPC/LCD.") from exc
+
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if not host or host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(
+            f"FAIL_CLOSED: host de destino bloqueado por política SSRF/metadata ({host or 'vazio'})."
+        )
+
+    is_loopback = False
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        is_loopback = host == "localhost"
+    else:
+        effective_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+            ip_obj.ipv4_mapped
+            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+            else ip_obj
+        )
+        if effective_ip.is_link_local or effective_ip.is_unspecified or effective_ip.is_multicast:
+            raise ValueError(
+                f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/link-local ({effective_ip})."
+            )
+        is_loopback = effective_ip.is_loopback
+
+    if parsed.scheme == "http" and (not is_loopback or not allow_loopback_http):
+        raise ValueError(
+            "FAIL_CLOSED: URL RPC/LCD não-loopback exige esquema https://."
+            if not is_loopback
+            else "FAIL_CLOSED: HTTP em loopback desabilitado (exige https://)."
+        )
+    return cleaned
+
+
+_validate_rpc_url = validate_rpc_url
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Bloqueia qualquer redirecionamento HTTP (3xx) em modo fail-closed."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        del req, fp, msg, headers, newurl
+        raise RuntimeError(f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {code}).")
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        del req, fp, msg, headers
+        raise RuntimeError(f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {code}).")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _read_bounded(stream: Any, max_bytes: int = MAX_RPC_RESPONSE_BYTES) -> bytes:
+    """Lê no máximo `max_bytes` bytes de `stream`, falhando fechado se o limite for excedido."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("FAIL_CLOSED: max_bytes deve ser um inteiro positivo.")
+    buf = bytearray()
+    remaining = max_bytes + 1
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise RuntimeError(
+                f"FAIL_CLOSED: resposta HTTP/RPC excedeu o limite máximo permitido ({max_bytes} bytes)."
+            )
+        remaining = (max_bytes + 1) - len(buf)
+    return bytes(buf)
+
+
+def read_bounded_httpx_response(
+    response: Any,
+    max_bytes: int = MAX_RPC_RESPONSE_BYTES,
+) -> bytes:
+    """Valida status no-redirect e lê resposta `httpx` via `iter_bytes()` com limite máximo de bytes."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("FAIL_CLOSED: max_bytes deve ser um inteiro positivo.")
+    status_code = getattr(response, "status_code", None)
+    if status_code is not None and 300 <= int(status_code) < 400:
+        raise RuntimeError(
+            f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {int(status_code)})."
+        )
+    response.raise_for_status()
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        content_length = headers.get("content-length")
+        if content_length is not None:
+            try:
+                declared_len = int(str(content_length).strip())
+            except ValueError:
+                declared_len = -1
+            if declared_len > max_bytes:
+                raise RuntimeError(
+                    f"FAIL_CLOSED: resposta HTTP/RPC excedeu o limite máximo permitido ({max_bytes} bytes)."
+                )
+    buf = bytearray()
+    for chunk in response.iter_bytes():
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise RuntimeError(
+                f"FAIL_CLOSED: resposta HTTP/RPC excedeu o limite máximo permitido ({max_bytes} bytes)."
+            )
+    return bytes(buf)
+
 
 def _validate_hex32_non_zero(raw: str, *, field_name: str) -> str:
     """Valida em modo fail-closed um hash/digest hexadecimal de 32 bytes não nulo."""
@@ -68,12 +225,29 @@ def _validate_hex32_non_zero(raw: str, *, field_name: str) -> str:
 class CommandResult(Protocol):
     """Protocolo mínimo compatível com `subprocess.CompletedProcess`."""
 
-    returncode: int
-    stdout: str | bytes | None
-    stderr: str | bytes | None
+    @property
+    def returncode(self) -> int: ...
+
+    @property
+    def stdout(self) -> str | bytes | None: ...
+
+    @property
+    def stderr(self) -> str | bytes | None: ...
 
 
 CommandRunner = Callable[[Sequence[str], float], CommandResult]
+
+
+class EnvCommandRunner(Protocol):
+    """Protocolo de executor de comandos que aceita ambiente isolado (`env`)."""
+
+    def __call__(
+        self,
+        cmd: Sequence[str],
+        timeout_seconds: float,
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> CommandResult: ...
 
 
 class JunoAxelarTransport(Protocol):
@@ -150,6 +324,7 @@ class JunoRelayerConfig:
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     normalize_signature: bool = True
     fallback_nodes: tuple[str, ...] = ()
+    ledger_retention_seconds: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.contract_address, str) or not self.contract_address.strip():
@@ -168,6 +343,12 @@ class JunoRelayerConfig:
             raise ValueError("retry_backoff_seconds deve ser >= 0.")
         if isinstance(self.timeout_seconds, bool) or self.timeout_seconds <= 0:
             raise ValueError("timeout_seconds deve ser > 0.")
+        if self.ledger_retention_seconds is not None and (
+            isinstance(self.ledger_retention_seconds, bool)
+            or not isinstance(self.ledger_retention_seconds, int)
+            or self.ledger_retention_seconds <= 0
+        ):
+            raise ValueError("FAIL_CLOSED: ledger_retention_seconds deve ser um inteiro > 0.")
         if isinstance(self.fallback_nodes, (str, bytes)):
             raise ValueError("fallback_nodes deve ser uma sequência de strings de URL.")
         primary_node = self.node.strip()
@@ -627,7 +808,12 @@ def build_axelar_gmp_execute_msg(
     if functional_evidence is not None:
         inner_payload["functional_evidence"] = _serialize_functional_evidence(functional_evidence)
 
-    payload_bytes = json.dumps(inner_payload, separators=(",", ":")).encode("utf-8")
+    payload_bytes = json.dumps(
+        inner_payload,
+        separators=(",", ":"),
+        sort_keys=True,
+        allow_nan=False,
+    ).encode("utf-8")
     return {
         "execute_axelar_gmp": {
             "source_chain": source_chain,
@@ -644,7 +830,7 @@ def build_junod_execute_cmd(
     node: str | None = None,
 ) -> list[str]:
     """Monta o comando `junod tx wasm execute` com `--fees 0ujuno` (`x/feepay`)."""
-    encoded_msg = json.dumps(msg, separators=(",", ":"), sort_keys=True)
+    encoded_msg = json.dumps(msg, separators=(",", ":"), sort_keys=True, allow_nan=False)
     target_node = node.strip() if isinstance(node, str) and node.strip() else config.node
     cmd = [
         config.junod_bin,
@@ -675,7 +861,10 @@ def build_junod_execute_cmd(
 
 
 def default_command_runner(
-    cmd: Sequence[str], timeout_seconds: float
+    cmd: Sequence[str],
+    timeout_seconds: float,
+    *,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Executa um comando `junod` via `subprocess.run` sem shell interativo."""
     return subprocess.run(
@@ -684,6 +873,7 @@ def default_command_runner(
         text=True,
         timeout=timeout_seconds,
         check=False,
+        env=env,
     )
 
 
@@ -703,8 +893,8 @@ class JunoReceiptAnchorClient:
         tx_submitter: Callable[[dict[str, Any]], str] | None = None,
         runner: CommandRunner | None = None,
     ) -> None:
-        self.lcd_url = lcd_url.rstrip("/")
-        self.rpc_url = rpc_url.rstrip("/")
+        self.lcd_url = validate_rpc_url(lcd_url).rstrip("/")
+        self.rpc_url = validate_rpc_url(rpc_url).rstrip("/")
         self.contract_address = contract_address
         self.chain_id = chain_id
         self.relayer_key_name = relayer_key_name
@@ -715,9 +905,20 @@ class JunoReceiptAnchorClient:
 
     @staticmethod
     def _default_http_get(url: str, timeout_secs: float) -> dict[str, Any]:
-        req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        validated_url = validate_rpc_url(url)
+        req = urllib.request.Request(
+            validated_url,
+            headers={"Accept": "application/json"},
+            method="GET",
+        )
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout_secs) as resp:
+            status = getattr(resp, "status", None)
+            if status is not None and 300 <= int(status) < 400:
+                raise RuntimeError(
+                    f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {int(status)})."
+                )
+            raw = _read_bounded(resp, MAX_RPC_RESPONSE_BYTES)
+        return json.loads(raw.decode("utf-8"))
 
     @staticmethod
     def build_anchor_receipt_msg(
@@ -815,7 +1016,7 @@ class JunoReceiptAnchorClient:
             "wasm",
             "execute",
             self.contract_address,
-            json.dumps(msg, separators=(",", ":")),
+            json.dumps(msg, separators=(",", ":"), sort_keys=True, allow_nan=False),
             "--from",
             self.relayer_key_name,
             "--chain-id",
@@ -866,7 +1067,12 @@ class JunoReceiptAnchorClient:
             else self.contract_address
         )
         encoded = base64.b64encode(
-            json.dumps(query_msg, separators=(",", ":")).encode("utf-8")
+            json.dumps(
+                query_msg,
+                separators=(",", ":"),
+                sort_keys=True,
+                allow_nan=False,
+            ).encode("utf-8")
         ).decode("ascii")
         quoted = urllib.parse.quote(encoded, safe="")
         url = f"{self.lcd_url}/cosmwasm/wasm/v1/contract/{target_contract}/smart/{quoted}"

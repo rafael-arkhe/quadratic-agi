@@ -25,6 +25,7 @@ import argparse
 import hashlib
 import io
 import json
+import pickletools
 import re
 import sys
 import tarfile
@@ -45,6 +46,31 @@ from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
 from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
     TrustedBaseManifest as CanonicalTrustedBaseManifest,
 )
+
+_FORBIDDEN_PICKLE_SUFFIXES: frozenset[str] = frozenset({".pkl", ".pickle", ".dill", ".joblib"})
+_PICKLE_PROTO_2_5: tuple[bytes, ...] = (b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05")
+
+
+def _assert_not_pickle_artifact(raw_bytes: bytes, source_name: str) -> None:
+    """Rejeita fail-closed extensões `.pkl`/`.pickle` e magic bytes pickle (protocolos 0–5)."""
+    if any(s.lower() in _FORBIDDEN_PICKLE_SUFFIXES for s in Path(source_name).suffixes):
+        raise ValueError(
+            f"FAIL_CLOSED: extensão pickle proibida rejeitada no bundle formal: {source_name!r}"
+        )
+    if len(raw_bytes) >= 2 and raw_bytes[:2] in _PICKLE_PROTO_2_5:
+        raise ValueError(
+            f"FAIL_CLOSED: magic bytes de pickle detectados no bundle formal: {source_name!r}"
+        )
+    if len(raw_bytes) >= 2 and raw_bytes[-1] == 0x2E:
+        try:
+            ops = [op.name for op, _arg, _pos in pickletools.genops(raw_bytes)]
+        except (ValueError, KeyError, IndexError, EOFError):
+            ops = []
+        if len(ops) >= 2 and ops[-1] == "STOP":
+            raise ValueError(
+                f"FAIL_CLOSED: stream de opcodes pickle detectado no bundle formal: {source_name!r}"
+            )
+
 
 LOCKFILE_REL = Path("formal/bundle.lock.json")
 LOCKFILE_SCHEMA_VERSION = "arkhe-formal-bundle-lock-v2"
@@ -216,7 +242,9 @@ def _load_and_verify_bundle_with_manifest(
     if not resolved_lock.is_file():
         raise ValueError(f"FAIL_CLOSED: lockfile formal ausente: {resolved_lock}")
 
-    lock = json.loads(resolved_lock.read_text(encoding="utf-8"))
+    lock_bytes = resolved_lock.read_bytes()
+    _assert_not_pickle_artifact(lock_bytes, str(resolved_lock))
+    lock = json.loads(lock_bytes.decode("utf-8"))
     if not isinstance(lock, dict) or lock.get("schema_version") != LOCKFILE_SCHEMA_VERSION:
         actual_schema = lock.get("schema_version") if isinstance(lock, dict) else None
         raise ValueError(
@@ -265,7 +293,9 @@ def _load_and_verify_bundle_with_manifest(
             fobj = tf.extractfile(member)
             if fobj is None:
                 raise ValueError(f"FAIL_CLOSED: falha ao extrair {member.name!r}")
-            extracted[member.name] = fobj.read()
+            member_bytes = fobj.read()
+            _assert_not_pickle_artifact(member_bytes, member.name)
+            extracted[member.name] = member_bytes
 
     files_meta = lock.get("files")
     if not isinstance(files_meta, dict):

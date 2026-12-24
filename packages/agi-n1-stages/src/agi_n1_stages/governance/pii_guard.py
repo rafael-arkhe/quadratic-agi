@@ -15,6 +15,7 @@ from agi_n1_stages.governance.schema import (
     canonical_json_bytes,
     sha256_hex,
 )
+from agi_n1_stages.safety import normalize_for_pii_detection
 
 CPF_PATTERN = re.compile(r"\b\d{3}\.?\d{3}\.?\d{3}-?\d{2}\b")
 CNPJ_PATTERN = re.compile(r"\b\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2}\b")
@@ -42,8 +43,24 @@ class PiiGuardResult:
     redaction_counts: dict[str, int]
 
 
+def normalize_pii_scan_text(text: str) -> str:
+    """Normaliza texto somente para leitura antes da varredura de PII contra ofuscação Unicode.
+
+    Delega ao normalizador canônico ``normalize_for_pii_detection`` de
+    ``agi_n1_stages.safety`` (remoção de invisíveis/fillers/bidi/``Cf``,
+    ``NFKC``, dobramento UTS #39 de homóglifos e pontuação confusável, e
+    remoção de marcas combinantes ``Mn`` via ``NFD``).
+    """
+    return normalize_for_pii_detection(text)
+
+
 def detect_raw_pii_markers(text: str) -> dict[str, int]:
-    """Identifica ocorrências de identificadores diretos e marcadores sensíveis em texto bruto."""
+    """Identifica ocorrências de identificadores diretos e marcadores sensíveis em texto bruto.
+
+    Aplica ``normalize_pii_scan_text`` antes de executar os padrões de detecção para
+    impedir evasão por caracteres invisíveis, fillers, fullwidth ou homóglifos UTS #39.
+    """
+    scan_text = normalize_pii_scan_text(text)
     counts: dict[str, int] = {}
     checks = (
         ("cpf", CPF_PATTERN),
@@ -54,7 +71,7 @@ def detect_raw_pii_markers(text: str) -> dict[str, int]:
         ("prohibited_sensitive", PROHIBITED_SENSITIVE_PATTERN),
     )
     for label, pattern in checks:
-        matches = pattern.findall(text)
+        matches = pattern.findall(scan_text)
         if matches:
             counts[label] = len(matches)
     return counts
@@ -71,6 +88,9 @@ def evaluate_pii_and_consent(
 ) -> PiiGuardResult:
     """Avalia exposição de PII e validade de `consent_scope` em modo fail-closed.
 
+    A detecção inicial e a verificação residual após sanitização operam sobre texto
+    normalizado via ``normalize_pii_scan_text``, rejeitando qualquer PII ofuscado
+    remanescente com ``SAFETY_VETO_RESIDUAL_PII_AFTER_SANITIZATION``.
     A flag `lgpd_anonymization_opinion` nunca é aceita como aprovação legal automática.
     """
     if not isinstance(text, str) or not salt:

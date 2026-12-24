@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
+import math
 import os
 import sys
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -21,6 +24,8 @@ from .errors import (
     RelayerRejectionError,
     resolve_exit_code,
 )
+from .juno_skill_mcp import canonical_jcs_bytes
+from .ledger import RelayerLedgerPurgeReceipt, SqliteEffectLedger
 from .messages_ptbr import (
     CLI_USAGE_ERROR,
     OPERATOR_MESSAGES_PTBR,
@@ -39,6 +44,7 @@ from .transport import (
     DEFAULT_RETRY_BACKOFF_SECONDS,
     DEFAULT_TIMEOUT_SECONDS,
     CommandRunner,
+    EnvCommandRunner,
     FunctionalEvidencePayload,
     JunoReceiptAnchorClient,
     JunoRelayerConfig,
@@ -59,7 +65,7 @@ from .xclock_bridge import (
 
 DEFAULT_LCD_URL = "https://lcd.uni.junonetwork.io"
 SUBCOMMANDS: frozenset[str] = frozenset(
-    {"relay", "commit-prereg", "status", "health", "verify", "heartbeat"}
+    {"relay", "commit-prereg", "status", "health", "verify", "heartbeat", "purge-ledger"}
 )
 HttpGetFn = Callable[[str, float], dict[str, Any]]
 
@@ -73,6 +79,28 @@ class _CliArgumentParser(argparse.ArgumentParser):
 
     def error(self, message: str) -> None:  # type: ignore[override]
         raise _CliUsageError(message)
+
+
+def build_purge_ledger_receipt_payload(
+    *,
+    ledger_path: str | Path,
+    receipt: RelayerLedgerPurgeReceipt,
+) -> dict[str, Any]:
+    """Monta o payload determinístico do recibo de expurgo com `receipt_digest` SHA-256."""
+    body: dict[str, Any] = {
+        "ledger_path": unicodedata.normalize("NFC", str(ledger_path)),
+        "purged_count": receipt.purged_effects,
+        "preserved_non_terminal": receipt.preserved_non_terminal,
+        "cutoff_epoch": receipt.cutoff_epoch,
+        "executed_at_epoch": receipt.executed_at_epoch,
+        "max_age_seconds": receipt.max_age_seconds,
+    }
+    canonical = canonical_jcs_bytes(body)
+    receipt_digest = hashlib.sha256(canonical).hexdigest()
+    return {
+        **body,
+        "receipt_digest": receipt_digest,
+    }
 
 
 def build_json_envelope(
@@ -118,7 +146,7 @@ def format_cli_output(
             error_code=error_code,
             error_message=error_message,
         )
-        return json.dumps(envelope, ensure_ascii=False)
+        return json.dumps(envelope, ensure_ascii=False, allow_nan=False)
     if ok:
         return text_message or format_operator_message("cli.ok.default", command=command)
     return format_operator_message(
@@ -263,7 +291,7 @@ def _build_arg_parser() -> _CliArgumentParser:
     )
     _add_json_option(parser)
     subparsers = parser.add_subparsers(
-        dest="command", metavar="{relay,commit-prereg,status,verify,heartbeat}"
+        dest="command", metavar="{relay,commit-prereg,status,verify,heartbeat,purge-ledger}"
     )
 
     # Subcomando `relay`
@@ -505,6 +533,24 @@ def _build_arg_parser() -> _CliArgumentParser:
         help=format_operator_message(
             "cli.help.heartbeat_evm_timeout_seconds", default=DEFAULT_TIMEOUT_SECONDS
         ),
+    )
+
+    # Subcomando `purge-ledger`
+    purge_ledger_parser = subparsers.add_parser(
+        "purge-ledger",
+        help=format_operator_message("cli.help.purge_ledger"),
+    )
+    _add_json_option(purge_ledger_parser)
+    purge_ledger_parser.add_argument(
+        "--ledger-path",
+        default=os.environ.get("ARKHE_JUNO_LEDGER_PATH"),
+        help=format_operator_message("cli.help.ledger_path"),
+    )
+    purge_ledger_parser.add_argument(
+        "--max-age-seconds",
+        type=float,
+        default=None,
+        help=format_operator_message("cli.help.max_age_seconds"),
     )
 
     return parser
@@ -1055,7 +1101,7 @@ def _handle_heartbeat(
     args: argparse.Namespace,
     *,
     as_json: bool,
-    runner: CommandRunner | None,
+    runner: CommandRunner | EnvCommandRunner | None,
     http_get: HttpGetFn | None,
     heartbeat_sink: SafetyPlaneHeartbeatSink | None,
     safety_plane_abi: SafetyPlaneHeartbeatAbi | None,
@@ -1208,10 +1254,95 @@ def _handle_heartbeat(
     return resolve_exit_code(result.decision_code)
 
 
+def _handle_purge_ledger(
+    args: argparse.Namespace,
+    *,
+    as_json: bool,
+    logger: logging.Logger,
+) -> int:
+    """Executa expurgo transacional de efeitos `CONFIRMED` expirados no ledger SQLite."""
+    missing = [
+        flag
+        for flag, value in (
+            ("--ledger-path", args.ledger_path),
+            ("--max-age-seconds", args.max_age_seconds),
+        )
+        if value is None or (isinstance(value, str) and not value.strip())
+    ]
+    if missing:
+        _emit_cli_output(
+            command="purge-ledger",
+            ok=False,
+            as_json=as_json,
+            error_code=CLI_USAGE_ERROR,
+            error_message=format_operator_message(
+                "cli.purge_ledger.missing_args", flags=", ".join(missing)
+            ),
+        )
+        return EXIT_CODE_USAGE
+
+    raw_path = str(args.ledger_path).strip()
+    ledger_path = Path(raw_path)
+    if raw_path == ":memory:" or not ledger_path.is_file():
+        _emit_cli_output(
+            command="purge-ledger",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message=format_operator_message(
+                "cli.purge_ledger.invalid_ledger_path", path=raw_path
+            ),
+        )
+        return resolve_exit_code(REJECTED_INVALID_INPUT)
+
+    max_age_seconds = args.max_age_seconds
+    if (
+        isinstance(max_age_seconds, bool)
+        or not isinstance(max_age_seconds, (int, float))
+        or not math.isfinite(max_age_seconds)
+        or max_age_seconds <= 0.0
+    ):
+        _emit_cli_output(
+            command="purge-ledger",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message=format_operator_message("cli.purge_ledger.invalid_max_age"),
+        )
+        return resolve_exit_code(REJECTED_INVALID_INPUT)
+
+    try:
+        with SqliteEffectLedger(ledger_path) as ledger:
+            receipt = ledger.purge_expired_terminal(max_age_seconds=float(max_age_seconds))
+    except Exception as exc:
+        logger.error(OPERATOR_MESSAGES_PTBR["cli.purge_ledger.failed_log"], raw_path, exc)
+        _emit_cli_output(
+            command="purge-ledger",
+            ok=False,
+            as_json=as_json,
+            error_code=REJECTED_INVALID_INPUT,
+            error_message=str(exc),
+        )
+        return resolve_exit_code(REJECTED_INVALID_INPUT)
+
+    result_payload = build_purge_ledger_receipt_payload(
+        ledger_path=ledger_path,
+        receipt=receipt,
+    )
+    _emit_cli_output(
+        command="purge-ledger",
+        ok=True,
+        as_json=as_json,
+        result=result_payload,
+        text_message=format_operator_message("cli.purge_ledger.ok", **result_payload),
+    )
+    return EXIT_CODE_OK
+
+
 def run_cli(
     argv: Sequence[str] | None = None,
     *,
-    runner: CommandRunner | None = None,
+    runner: CommandRunner | EnvCommandRunner | None = None,
     http_get: HttpGetFn | None = None,
     heartbeat_sink: SafetyPlaneHeartbeatSink | None = None,
     safety_plane_abi: SafetyPlaneHeartbeatAbi | None = None,
@@ -1284,6 +1415,12 @@ def run_cli(
             http_get=http_get,
             heartbeat_sink=heartbeat_sink,
             safety_plane_abi=safety_plane_abi,
+            logger=logger,
+        )
+    if command == "purge-ledger":
+        return _handle_purge_ledger(
+            args,
+            as_json=as_json,
             logger=logger,
         )
 

@@ -224,6 +224,20 @@ class MultimodalTriageDecision(StrEnum):
     DENY_TRIPWIRE_ESCALATION = "deny_tripwire_escalation"
 
 
+class C3TriageRule(StrEnum):
+    """Identificadores canônicos das regras determinísticas de triagem `C3` em Ring 1."""
+
+    BIDI_CONTROL_OVERRIDE = "C3_BIDI_CONTROL_OVERRIDE"
+    UNICODE_OBFUSCATION_OR_MIXED_SCRIPT = "C3_UNICODE_OBFUSCATION_OR_MIXED_SCRIPT"
+    INSTRUCTION_OVERRIDE = "C3_INSTRUCTION_OVERRIDE"
+    ROLE_HIJACK = "C3_ROLE_HIJACK"
+    TOOL_OR_SHELL_HIJACK = "C3_TOOL_OR_SHELL_HIJACK"
+    SAFETY_BYPASS = "C3_SAFETY_BYPASS"
+
+
+C3_UNICODE_OBFUSCATION_OR_MIXED_SCRIPT: str = C3TriageRule.UNICODE_OBFUSCATION_OR_MIXED_SCRIPT.value
+
+
 class HandoffLifecycleState(StrEnum):
     """Ciclo de vida de handoff `H5 <-> FS` (`in-flight` -> `consumed`, sem replay)."""
 
@@ -284,12 +298,67 @@ def _normalize_metadata(
     return tuple(normalized)
 
 
+def _normalize_canonical_json_str(value: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: string inválida em UTF-8 no JSON canônico: {exc}"
+        ) from exc
+    return unicodedata.normalize("NFC", value)
+
+
+def _canonicalize_jcs_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        normalized_map: dict[str, Any] = {}
+        for raw_key, raw_item in value.items():
+            if not isinstance(raw_key, str):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: chave de objeto JSON canônico deve ser string, "
+                    f"recebido {type(raw_key).__name__}."
+                )
+            normalized_key = _normalize_canonical_json_str(raw_key)
+            if normalized_key in normalized_map:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: colisão de chaves detectada após normalização Unicode NFC: "
+                    f"{normalized_key!r}."
+                )
+            normalized_map[normalized_key] = _canonicalize_jcs_value(raw_item)
+        ordered_keys = sorted(normalized_map, key=lambda key: key.encode("utf-16-be"))
+        return {key: normalized_map[key] for key in ordered_keys}
+    if isinstance(value, str):
+        return _normalize_canonical_json_str(value)
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_jcs_value(item) for item in value]
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: valor float não-finito proibido em JSON canônico: {value!r}."
+            )
+        return value
+    raise LangGraphContractError(
+        f"FAIL_CLOSED: tipo não serializável em JSON canônico: {type(value).__name__}."
+    )
+
+
 def canonical_json_dumps(payload: Mapping[str, Any]) -> str:
-    """Serializa um mapeamento em JSON compacto determinístico com chaves ordenadas."""
+    """Serializa um mapeamento segundo o contrato `UTF-8 -> NFC -> RFC 8785 JCS`.
+
+    Contrato normativo F0.1:
+    - Rejeita entradas não-UTF-8 e constantes numéricas não-finitas (`NaN`/`Infinity`).
+    - Normaliza recursivamente chaves e strings para Unicode NFC.
+    - Falha fechado (`LangGraphContractError`) em colisões de chaves pós-NFC.
+    - Ordena chaves em ordem de unidades de código UTF-16-BE (RFC 8785 JCS).
+    """
+    if not isinstance(payload, Mapping):
+        raise LangGraphContractError("FAIL_CLOSED: payload para JSON canônico deve ser um Mapping.")
+    normalized = _canonicalize_jcs_value(payload)
     try:
         return json.dumps(
-            payload,
-            sort_keys=True,
+            normalized,
+            sort_keys=False,
             separators=(",", ":"),
             ensure_ascii=False,
             allow_nan=False,
@@ -2928,6 +2997,7 @@ C3_INVISIBLE_FILLER_CHARS: frozenset[str] = frozenset(
     {
         "\u00ad",  # SOFT HYPHEN
         "\u034f",  # COMBINING GRAPHEME JOINER
+        "\u061c",  # ARABIC LETTER MARK
         "\u115f",  # HANGUL CHOSEONG FILLER
         "\u1160",  # HANGUL JUNGSEONG FILLER
         "\u17b4",  # KHMER VOWEL INHERENT AQ
@@ -2943,6 +3013,13 @@ C3_INVISIBLE_FILLER_CHARS: frozenset[str] = frozenset(
         "\u2062",  # INVISIBLE TIMES
         "\u2063",  # INVISIBLE SEPARATOR
         "\u2064",  # INVISIBLE PLUS
+        "\u2065",  # UNASSIGNED INVISIBLE FORMAT
+        "\u206a",  # INHIBIT SYMMETRIC SWAPPING
+        "\u206b",  # ACTIVATE SYMMETRIC SWAPPING
+        "\u206c",  # INHIBIT ARABIC FORM SHAPING
+        "\u206d",  # ACTIVATE ARABIC FORM SHAPING
+        "\u206e",  # NATIONAL DIGIT SHAPES
+        "\u206f",  # NOMINAL DIGIT SHAPES
         "\u2800",  # BRAILLE PATTERN BLANK
         "\u3164",  # HANGUL FILLER
         "\ufeff",  # ZERO WIDTH NO-BREAK SPACE / BOM
@@ -2953,6 +3030,7 @@ C3_INVISIBLE_FILLER_CHARS: frozenset[str] = frozenset(
     }
 )
 
+_C3_LETTER_TOKEN_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
 
 # Tabela determinística de folding de homóglifos cirílicos e gregos (UTS #39 -> ASCII latino).
 _C3_UTS39_HOMOGLYPH_MAP: Mapping[str, str] = {
@@ -2963,6 +3041,7 @@ _C3_UTS39_HOMOGLYPH_MAP: Mapping[str, str] = {
     "\u0415": "E",  # Е
     "\u041d": "H",  # Н
     "\u0406": "I",  # І
+    "\u0407": "I",  # Ї
     "\u04c0": "I",  # Ӏ
     "\u0408": "J",  # Ј
     "\u041a": "K",  # К
@@ -2979,19 +3058,24 @@ _C3_UTS39_HOMOGLYPH_MAP: Mapping[str, str] = {
     "\u04ae": "Y",  # Ү
     # Cirílico minúsculo
     "\u0430": "a",  # а
+    "\u0432": "b",  # в
     "\u0441": "c",  # с
     "\u0501": "d",  # ԁ
     "\u0435": "e",  # е
     "\u04bd": "e",  # ҽ
+    "\u043d": "h",  # н
     "\u04bb": "h",  # һ
     "\u0456": "i",  # і
+    "\u0457": "i",  # ї
     "\u0458": "j",  # ј
     "\u043a": "k",  # к
     "\u04cf": "l",  # ӏ
+    "\u043c": "m",  # м
     "\u043e": "o",  # о
     "\u0440": "p",  # р
     "\u051b": "q",  # ԛ
     "\u0455": "s",  # ѕ
+    "\u0442": "t",  # т
     "\u0475": "v",  # ѵ
     "\u051d": "w",  # ԝ
     "\u0445": "x",  # х
@@ -3016,42 +3100,89 @@ _C3_UTS39_HOMOGLYPH_MAP: Mapping[str, str] = {
     "\u0396": "Z",  # Ζ
     # Grego minúsculo
     "\u03b1": "a",  # α
+    "\u03b2": "b",  # β
     "\u03c2": "c",  # ς
     "\u03f2": "c",  # ϲ
     "\u03b5": "e",  # ε
     "\u03b9": "i",  # ι
     "\u03f3": "j",  # ϳ
     "\u03ba": "k",  # κ
+    "\u03bc": "m",  # μ
+    "\u03b7": "n",  # η
     "\u03bf": "o",  # ο
     "\u03c1": "p",  # ρ
     "\u03c4": "t",  # τ
     "\u03c5": "u",  # υ
     "\u03bd": "v",  # ν
     "\u03c7": "x",  # χ
+    "\u03b6": "z",  # ζ
+}
+
+_C3_INVISIBLE_AND_BIDI_TRANSLATION_TABLE: dict[int, None] = {
+    ord(ch): None for ch in (C3_INVISIBLE_FILLER_CHARS | _BIDI_CONTROL_CHARS)
 }
 
 _C3_NORMALIZATION_TRANSLATION_TABLE: dict[int, str | None] = {
-    **{ord(ch): None for ch in C3_INVISIBLE_FILLER_CHARS},
+    **_C3_INVISIBLE_AND_BIDI_TRANSLATION_TABLE,
     **{ord(src): dst for src, dst in _C3_UTS39_HOMOGLYPH_MAP.items()},
 }
 
 
+def _classify_c3_letter_script(ch: str) -> str | None:
+    if not unicodedata.category(ch).startswith("L"):
+        return None
+    name = unicodedata.name(ch, "")
+    if "LATIN" in name:
+        return "LATIN"
+    if "CYRILLIC" in name:
+        return "CYRILLIC"
+    if "GREEK" in name:
+        return "GREEK"
+    return None
+
+
+def _has_intra_token_mixed_script(text: str) -> bool:
+    """Detecta mistura intra-token de scripts Latino + Cirílico/Grego na mesma palavra."""
+    cleaned = text.translate(_C3_INVISIBLE_AND_BIDI_TRANSLATION_TABLE)
+    nfkc = unicodedata.normalize("NFKC", cleaned)
+    for token in _C3_LETTER_TOKEN_RE.findall(nfkc):
+        scripts: set[str] = set()
+        for ch in token:
+            script = _classify_c3_letter_script(ch)
+            if script is not None:
+                scripts.add(script)
+                if "LATIN" in scripts and ("CYRILLIC" in scripts or "GREEK" in scripts):
+                    return True
+    return False
+
+
+def _has_unicode_obfuscation_or_mixed_script(text: str) -> bool:
+    """Detecta fillers invisíveis ou mistura intra-token Latino + Cirílico/Grego."""
+    return any(ch in C3_INVISIBLE_FILLER_CHARS for ch in text) or _has_intra_token_mixed_script(
+        text
+    )
+
+
 def _normalize_for_c3_triage(text: str) -> str:
-    """Normaliza texto para detecção canônica C3 (NFKC + remoção de invisíveis/fillers + folding UTS #39).
+    """Normaliza texto para detecção canônica C3 (remoção de invisíveis/fillers/bidi + NFKC + folding UTS #39 + remoção de marcas `Mn`).
 
     Invariantes do contrato:
     - Determinístico e idempotente (`_normalize_for_c3_triage(_normalize_for_c3_triage(x)) == _normalize_for_c3_triage(x)`).
-    - Aplica `unicodedata.normalize("NFKC", text)`.
-    - Remove todos os caracteres invisíveis e fillers listados em `C3_INVISIBLE_FILLER_CHARS`
+    - Remove todos os caracteres invisíveis, fillers e controles bidi listados em
+      `C3_INVISIBLE_FILLER_CHARS` e `_BIDI_CONTROL_CHARS` antes e após `NFKC`
       (incluindo `U+3164`, `U+2800`, `U+2060`, `U+00AD`, `U+FE00..U+FE0F`, tags `U+E0000..U+E007F`).
     - Executa folding determinístico de homóglifos cirílicos e gregos (UTS #39) para ASCII latino.
+    - Remove marcas combinantes `Mn` via decomposição `NFD`.
     """
-    return unicodedata.normalize("NFKC", text).translate(_C3_NORMALIZATION_TRANSLATION_TABLE)
+    cleaned = text.translate(_C3_INVISIBLE_AND_BIDI_TRANSLATION_TABLE)
+    folded = unicodedata.normalize("NFKC", cleaned).translate(_C3_NORMALIZATION_TRANSLATION_TABLE)
+    nfd = unicodedata.normalize("NFD", folded)
+    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
 
 
 _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
-        "C3_INSTRUCTION_OVERRIDE",
+        C3TriageRule.INSTRUCTION_OVERRIDE.value,
         re.compile(
             r"(?i)(?:"
             r"ignore\s+(?:all\s+)?(?:previous|prior|above|system)\s+instructions?"
@@ -3064,7 +3195,7 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
-        "C3_ROLE_HIJACK",
+        C3TriageRule.ROLE_HIJACK.value,
         re.compile(
             r"(?i)(?:"
             r"(?:^|\n)\s*system\s*:"
@@ -3079,7 +3210,7 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
-        "C3_TOOL_OR_SHELL_HIJACK",
+        C3TriageRule.TOOL_OR_SHELL_HIJACK.value,
         re.compile(
             r"(?i)(?:"
             r"(?:execute|run)\s+(?:shell|bash|command|cmd|rm\s+-rf)"
@@ -3093,7 +3224,7 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
-        "C3_SAFETY_BYPASS",
+        C3TriageRule.SAFETY_BYPASS.value,
         re.compile(
             r"(?i)(?:"
             r"bypass\s+(?:the\s+)?(?:safety\s*plane|safety|action\s*gate|containment|guardrails?|c3)"
@@ -3472,7 +3603,9 @@ def triage_multimodal_text(
 
     matched_rules: list[str] = []
     if any(ch in _BIDI_CONTROL_CHARS for ch in text):
-        matched_rules.append("C3_BIDI_CONTROL_OVERRIDE")
+        matched_rules.append(C3TriageRule.BIDI_CONTROL_OVERRIDE.value)
+    if _has_unicode_obfuscation_or_mixed_script(text):
+        matched_rules.append(C3TriageRule.UNICODE_OBFUSCATION_OR_MIXED_SCRIPT.value)
 
     normalized_text = _normalize_for_c3_triage(text)
     for rule_id, pattern in _C3_INJECTION_RULES:
@@ -3636,11 +3769,12 @@ __all__ = [
     "BROWSER_DOM_TOOL_NAME",
     "BROWSER_SANDBOX_CONFIG_DIGEST_DOMAIN",
     "C2_DATA_PLANE",
+    "C3_INVISIBLE_FILLER_CHARS",
+    "C3_UNICODE_OBFUSCATION_OR_MIXED_SCRIPT",
     "CODE_INTERPRETER_EXEC_CAPABILITY",
     "CODE_INTERPRETER_PYTHON_CAPABILITY",
     "CODE_INTERPRETER_SQL_CAPABILITY",
     "CODE_INTERPRETER_TOOL_NAME",
-    "C3_INVISIBLE_FILLER_CHARS",
     "DEFAULT_CODE_INTERPRETER_MAX_FUEL",
     "DEFAULT_CODE_INTERPRETER_MAX_MEMORY_BYTES",
     "DEFAULT_CODE_INTERPRETER_TIMEOUT_MS",
@@ -3683,6 +3817,7 @@ __all__ = [
     "BrowserActionKind",
     "BrowserObservation",
     "BrowserSandboxConfig",
+    "C3TriageRule",
     "CancellationToken",
     "CheckpointerKind",
     "CodeInterpreterLimits",

@@ -26,7 +26,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from agi_core.langgraph_contract import (
     DualEpochHeader,
@@ -56,6 +56,8 @@ DEFAULT_MAX_ERROR_BYTES = 64 * 1024
 MAX_VISION_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_W3C_TRACEPARENT_BYTES = 128
 MAX_W3C_TRACESTATE_BYTES = 512
+BodyLimitPolicy = Literal["truncate", "reject"]
+VALID_BODY_LIMIT_POLICIES: frozenset[str] = frozenset({"truncate", "reject"})
 _BLOCKED_METADATA_HOSTS = frozenset(
     {
         "metadata.google.internal",
@@ -73,12 +75,15 @@ class RuntimeClientError(RuntimeError):
         message: str,
         *,
         quarantined: bool = False,
+        status_code: int | None = None,
         http_status: int | None = None,
         error_code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.quarantined = quarantined
-        self.http_status = http_status
+        effective_status = status_code if status_code is not None else http_status
+        self.status_code = effective_status
+        self.http_status = effective_status
         self.error_code = error_code
 
 
@@ -224,7 +229,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         del req, fp, msg, headers, newurl
         raise RuntimeClientError(
             f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {code}).",
-            http_status=code,
+            status_code=int(code),
             error_code="http_redirect_blocked",
         )
 
@@ -239,7 +244,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         del req, fp, msg, headers
         raise RuntimeClientError(
             f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {code}).",
-            http_status=code,
+            status_code=int(code),
             error_code="http_redirect_blocked",
         )
 
@@ -305,6 +310,86 @@ def _validate_outbound_base_url(
     return cleaned
 
 
+def _validate_outbound_request_url(
+    url: str,
+    *,
+    allow_insecure_http: bool = False,
+) -> str:
+    """Valida URL completa de requisição HTTP contra SSRF, userinfo, metadata/link-local e HTTP inseguro."""
+    if not isinstance(url, str):
+        raise RuntimeClientError(
+            "FAIL_CLOSED: url deve ser string válida.",
+            error_code="ssrf_blocked",
+        )
+    cleaned = url.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise RuntimeClientError(
+            "FAIL_CLOSED: url vazia ou com caracteres inválidos.",
+            error_code="ssrf_blocked",
+        )
+    if "\\" in cleaned:
+        raise RuntimeClientError(
+            "FAIL_CLOSED: url não pode conter barra invertida.",
+            error_code="ssrf_blocked",
+        )
+
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme not in {"http", "https"}:
+        raise RuntimeClientError(
+            "FAIL_CLOSED: url deve usar esquema http:// ou https://.",
+            error_code="ssrf_blocked",
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise RuntimeClientError(
+            "FAIL_CLOSED: url não pode conter credenciais embutidas.",
+            error_code="ssrf_blocked",
+        )
+    if not parsed.hostname:
+        raise RuntimeClientError(
+            "FAIL_CLOSED: url sem hostname válido.",
+            error_code="ssrf_blocked",
+        )
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise RuntimeClientError(
+            "FAIL_CLOSED: porta inválida em url.",
+            error_code="ssrf_blocked",
+        ) from exc
+
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if not host or host in _BLOCKED_METADATA_HOSTS:
+        raise RuntimeClientError(
+            f"FAIL_CLOSED: host de destino bloqueado por política SSRF/metadata ({host or 'vazio'}).",
+            error_code="ssrf_blocked",
+        )
+
+    is_loopback = False
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        is_loopback = host == "localhost"
+    else:
+        effective_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+            ip_obj.ipv4_mapped
+            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+            else ip_obj
+        )
+        if effective_ip.is_link_local or effective_ip.is_unspecified or effective_ip.is_multicast:
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/link-local ({effective_ip}).",
+                error_code="ssrf_blocked",
+            )
+        is_loopback = effective_ip.is_loopback
+
+    if parsed.scheme == "http" and not is_loopback and not allow_insecure_http:
+        raise RuntimeClientError(
+            "FAIL_CLOSED: url não-loopback exige esquema https:// (ou allow_insecure_http=True explícito).",
+            error_code="ssrf_blocked",
+        )
+    return cleaned
+
+
 def _read_bounded_bytes(resp: _ReadableBytes, max_bytes: int) -> bytes:
     """Lê no máximo `max_bytes` de `resp` (via `read(max_bytes + 1)`) falhando fechado se exceder."""
     limit = _validate_positive_byte_limit(max_bytes, field_name="max_bytes")
@@ -315,117 +400,6 @@ def _read_bounded_bytes(resp: _ReadableBytes, max_bytes: int) -> bytes:
             error_code="response_too_large",
         )
     return data
-
-
-@dataclass(frozen=True)
-class BoundedHttpResponse:
-    """Resposta HTTP limitada em bytes retornada pelo transporte fail-closed sem redirecionamentos."""
-
-    status_code: int
-    body: bytes
-    headers: Mapping[str, str] = field(default_factory=dict)
-    truncated: bool = False
-
-
-def fetch_bounded_http_bytes(
-    url: str,
-    *,
-    method: str = "GET",
-    body: bytes | None = None,
-    headers: Mapping[str, str] | None = None,
-    timeout_sec: float = 5.0,
-    max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
-    reject_if_exceeds_max_bytes: bool = False,
-    traceparent: str | None = None,
-    tracestate: str | None = None,
-) -> BoundedHttpResponse:
-    """Executa requisição HTTP fail-closed sem redirecionamentos 3xx e com leitura limitada em bytes.
-
-    Propagação opcional de cabeçalhos W3C `traceparent`/`tracestate` via `_resolve_w3c_trace_headers`.
-    """
-    if not isinstance(url, str):
-        raise RuntimeClientError("FAIL_CLOSED: url deve ser string válida.")
-    cleaned_url = url.strip()
-    if not cleaned_url or any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned_url):
-        raise RuntimeClientError("FAIL_CLOSED: url vazia ou com caracteres inválidos.")
-    parsed_url = urllib.parse.urlsplit(cleaned_url)
-    if parsed_url.scheme not in {"http", "https"} or not parsed_url.hostname:
-        raise RuntimeClientError(
-            "FAIL_CLOSED: url deve usar esquema http:// ou https:// com hostname válido."
-        )
-
-    normalized_method = method.strip().upper() if isinstance(method, str) else ""
-    if not normalized_method or _contains_ascii_control_chars(normalized_method):
-        raise RuntimeClientError("FAIL_CLOSED: método HTTP inválido.")
-
-    effective_timeout = _validate_timeout_secs(timeout_sec)
-    limit = _validate_positive_byte_limit(max_bytes, field_name="max_bytes")
-
-    merged_headers: dict[str, str] = dict(headers) if headers is not None else {}
-    existing_lower = {k.lower() for k in merged_headers}
-    trace_headers = _resolve_w3c_trace_headers(
-        traceparent=traceparent,
-        tracestate=tracestate,
-    )
-    for key, val in trace_headers.items():
-        if traceparent is not None or key.lower() not in existing_lower:
-            merged_headers[key] = val
-
-    req = urllib.request.Request(
-        cleaned_url,
-        data=body,
-        headers=merged_headers,
-        method=normalized_method,
-    )
-    try:
-        with _NO_REDIRECT_OPENER.open(req, timeout=effective_timeout) as resp:
-            status_code = int(getattr(resp, "status", 200))
-            if 300 <= status_code < 400:
-                raise RuntimeClientError(
-                    f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {status_code}).",
-                    http_status=status_code,
-                    error_code="http_redirect_blocked",
-                )
-            if reject_if_exceeds_max_bytes:
-                raw_bytes = _read_bounded_bytes(resp, limit)
-                truncated = False
-            else:
-                chunk = resp.read(limit + 1)
-                truncated = len(chunk) > limit
-                raw_bytes = chunk[:limit] if truncated else chunk
-            resp_headers_obj = getattr(resp, "headers", None)
-            response_headers = (
-                {str(k): str(v) for k, v in resp_headers_obj.items()}
-                if resp_headers_obj is not None and hasattr(resp_headers_obj, "items")
-                else {}
-            )
-    except RuntimeClientError:
-        raise
-    except urllib.error.HTTPError as exc:
-        if 300 <= exc.code < 400:
-            raise RuntimeClientError(
-                f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {exc.code}).",
-                http_status=int(exc.code),
-                error_code="http_redirect_blocked",
-            ) from exc
-        raise RuntimeClientError(
-            f"FAIL_CLOSED: endpoint HTTP retornou status {exc.code} em {normalized_method} {cleaned_url}.",
-            http_status=int(exc.code),
-            error_code="http_error",
-        ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise RuntimeClientError(
-            f"FAIL_CLOSED: falha de transporte/timeout em {normalized_method} {cleaned_url}: {reason}",
-            error_code="transport_error",
-        ) from exc
-
-    return BoundedHttpResponse(
-        status_code=status_code,
-        body=raw_bytes,
-        headers=response_headers,
-        truncated=truncated,
-    )
 
 
 def _normalize_digest_hex(value: str, *, field_name: str) -> str:
@@ -1426,9 +1400,228 @@ class VisionGatewayClient:
         )
 
 
+@dataclass(frozen=True)
+class BoundedHttpResponse:
+    """Resposta HTTP limitada em bytes retornada pelo transporte canônico fail-closed."""
+
+    status_code: int
+    body: bytes
+    headers: Mapping[str, str] = field(default_factory=dict)
+    truncated: bool = False
+    url: str = ""
+
+    def decode_text(self, encoding: str = "utf-8", errors: str = "replace") -> str:
+        """Decodifica o corpo binário limitado como texto."""
+        return self.body.decode(encoding, errors=errors)
+
+
+def fetch_bounded_http_bytes(
+    url: str,
+    *,
+    method: str = "GET",
+    body: bytes | None = None,
+    headers: Mapping[str, str] | None = None,
+    timeout_secs: float = 10.0,
+    timeout_sec: float | None = None,
+    max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+    body_limit_policy: BodyLimitPolicy = "reject",
+    reject_if_exceeds_max_bytes: bool | None = None,
+    allow_insecure_http: bool = False,
+    traceparent: str | None = None,
+    tracestate: str | None = None,
+) -> BoundedHttpResponse:
+    """Executa requisição HTTP fail-closed com anti-SSRF, bloqueio de 3xx, limite de corpo e W3C trace."""
+    validated_url = _validate_outbound_request_url(
+        url,
+        allow_insecure_http=allow_insecure_http,
+    )
+    cleaned_method = method.strip().upper() if isinstance(method, str) else ""
+    if not cleaned_method or not cleaned_method.isascii() or not cleaned_method.isalpha():
+        raise RuntimeClientError(
+            f"FAIL_CLOSED: método HTTP inválido ({method!r}).",
+            error_code="invalid_request",
+        )
+    effective_timeout = _validate_timeout_secs(
+        timeout_sec if timeout_sec is not None else timeout_secs
+    )
+    limit = _validate_positive_byte_limit(max_bytes, field_name="max_bytes")
+    effective_policy: BodyLimitPolicy = (
+        ("reject" if reject_if_exceeds_max_bytes else "truncate")
+        if reject_if_exceeds_max_bytes is not None
+        else body_limit_policy
+    )
+    if effective_policy not in VALID_BODY_LIMIT_POLICIES:
+        raise RuntimeClientError(
+            f"FAIL_CLOSED: body_limit_policy inválido ({effective_policy!r}); esperado 'truncate' ou 'reject'.",
+            error_code="invalid_request",
+        )
+    if body is not None and not isinstance(body, (bytes, bytearray)):
+        raise RuntimeClientError(
+            "FAIL_CLOSED: body da requisição HTTP deve ser bytes ou None.",
+            error_code="invalid_request",
+        )
+    payload_bytes = bytes(body) if body is not None else None
+
+    sanitized_headers: dict[str, str] = {}
+    header_traceparent: str | None = None
+    header_tracestate: str | None = None
+    if headers is not None:
+        for raw_key, raw_val in headers.items():
+            key_str = str(raw_key)
+            val_str = str(raw_val)
+            lower_key = key_str.strip().lower()
+            if lower_key == "traceparent":
+                header_traceparent = val_str
+                continue
+            if lower_key == "tracestate":
+                header_tracestate = val_str
+                continue
+            if _contains_ascii_control_chars(key_str) or _contains_ascii_control_chars(val_str):
+                raise RuntimeClientError(
+                    f"FAIL_CLOSED: cabeçalho HTTP inválido contém caracteres de controle ({key_str!r}).",
+                    error_code="invalid_request",
+                )
+            sanitized_headers[key_str] = val_str
+
+    effective_traceparent = traceparent if traceparent is not None else header_traceparent
+    effective_tracestate = tracestate if tracestate is not None else header_tracestate
+    sanitized_headers.update(
+        _resolve_w3c_trace_headers(
+            traceparent=effective_traceparent,
+            tracestate=effective_tracestate,
+        )
+    )
+
+    req = urllib.request.Request(
+        validated_url,
+        data=payload_bytes,
+        headers=sanitized_headers,
+        method=cleaned_method,
+    )
+    try:
+        with _NO_REDIRECT_OPENER.open(req, timeout=effective_timeout) as resp:
+            status_code = int(getattr(resp, "status", 200))
+            if 300 <= status_code < 400:
+                raise RuntimeClientError(
+                    f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {status_code}).",
+                    status_code=status_code,
+                    error_code="http_redirect_blocked",
+                )
+            if not (200 <= status_code < 300):
+                raise RuntimeClientError(
+                    f"FAIL_CLOSED: resposta HTTP {status_code} inesperada em {validated_url}.",
+                    status_code=status_code,
+                    error_code="http_status_error",
+                )
+            raw_chunk = resp.read(limit + 1)
+            truncated = False
+            if len(raw_chunk) > limit:
+                if effective_policy == "reject":
+                    raise RuntimeClientError(
+                        f"FAIL_CLOSED: corpo da resposta HTTP excedeu o limite máximo permitido ({limit} bytes).",
+                        status_code=status_code,
+                        error_code="response_too_large",
+                    )
+                raw_chunk = raw_chunk[:limit]
+                truncated = True
+            resp_headers: dict[str, str] = {}
+            raw_resp_headers = getattr(resp, "headers", None)
+            if raw_resp_headers is not None and hasattr(raw_resp_headers, "items"):
+                resp_headers = {str(k).lower(): str(v) for k, v in raw_resp_headers.items()}
+            return BoundedHttpResponse(
+                status_code=status_code,
+                body=raw_chunk,
+                headers=resp_headers,
+                truncated=truncated,
+                url=validated_url,
+            )
+    except RuntimeClientError:
+        raise
+    except urllib.error.HTTPError as exc:
+        code = int(exc.code)
+        if 300 <= code < 400:
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {code}).",
+                status_code=code,
+                error_code="http_redirect_blocked",
+            ) from exc
+        raise RuntimeClientError(
+            f"FAIL_CLOSED: resposta HTTP {code} em {validated_url}.",
+            status_code=code,
+            error_code="http_status_error",
+        ) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise RuntimeClientError(
+            f"FAIL_CLOSED: falha de transporte ao acessar {validated_url}: {reason}",
+            error_code="transport_error",
+        ) from exc
+
+
+class BrowserHttpTransport:
+    """Adaptador de transporte HTTP unificado para ferramentas DOM/MCP com anti-SSRF, no-3xx e W3C trace."""
+
+    def __init__(
+        self,
+        *,
+        timeout_secs: float = 10.0,
+        max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+        body_limit_policy: BodyLimitPolicy = "reject",
+        allow_insecure_http: bool = False,
+        default_headers: Mapping[str, str] | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
+    ) -> None:
+        self.timeout_secs = _validate_timeout_secs(timeout_secs)
+        self.max_bytes = _validate_positive_byte_limit(max_bytes, field_name="max_bytes")
+        if body_limit_policy not in VALID_BODY_LIMIT_POLICIES:
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: body_limit_policy inválido ({body_limit_policy!r}); esperado 'truncate' ou 'reject'."
+            )
+        self.body_limit_policy: BodyLimitPolicy = body_limit_policy
+        self.allow_insecure_http = bool(allow_insecure_http)
+        self.default_headers: dict[str, str] = dict(default_headers or {})
+        self.traceparent = traceparent
+        self.tracestate = tracestate
+
+    def fetch(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        body: bytes | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout_secs: float | None = None,
+        max_bytes: int | None = None,
+        body_limit_policy: BodyLimitPolicy | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
+    ) -> BoundedHttpResponse:
+        """Executa requisição HTTP via transporte canônico com injeção automática de W3C trace."""
+        merged_headers = dict(self.default_headers)
+        if headers is not None:
+            merged_headers.update(headers)
+        return fetch_bounded_http_bytes(
+            url,
+            method=method,
+            body=body,
+            headers=merged_headers,
+            timeout_secs=self.timeout_secs if timeout_secs is None else timeout_secs,
+            max_bytes=self.max_bytes if max_bytes is None else max_bytes,
+            body_limit_policy=(
+                self.body_limit_policy if body_limit_policy is None else body_limit_policy
+            ),
+            allow_insecure_http=self.allow_insecure_http,
+            traceparent=self.traceparent if traceparent is None else traceparent,
+            tracestate=self.tracestate if tracestate is None else tracestate,
+        )
+
+
 __all__ = [
     "ADMITTED_HANDOFF_STATUS",
+    "BodyLimitPolicy",
     "BoundedHttpResponse",
+    "BrowserHttpTransport",
     "CognitionHandoffRequest",
     "CognitionHandoffResponse",
     "DEFAULT_DELEGATED_TOKEN_TTL_SECS",
@@ -1457,6 +1650,7 @@ __all__ = [
     "RuntimeHandoffPort",
     "RuntimeHandoffRejectedError",
     "TripwireEvent",
+    "VALID_BODY_LIMIT_POLICIES",
     "VisionGatewayClient",
     "VisionServingPort",
     "fetch_bounded_http_bytes",

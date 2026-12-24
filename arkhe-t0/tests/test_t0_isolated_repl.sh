@@ -677,6 +677,113 @@ EOF
     else
         fail_check "verify_t0.sh --hashes-only falhou com sha256sum (uutils coreutils) 0.10.0 (out='${out_uutils:-}')"
     fi
+
+    # 9. Validação por implementação (implementations) em T0ToolchainEnvelope via manifesto customizado e PATH controlado
+    local impl_envelope_file="$TMP_ROOT/envelope_with_sha256sum_impls.json"
+    jq '.tools.sha256sum = {
+        "required": true,
+        "required_when": "always",
+        "version_args": ["--version"],
+        "implementations": {
+            "gnu-coreutils": {
+                "pattern": "GNU coreutils",
+                "min_version": "8.30.0",
+                "max_version_exclusive": "10.0.0"
+            },
+            "uutils-coreutils": {
+                "pattern": "uutils coreutils",
+                "min_version": "0.0.24",
+                "max_version_exclusive": "1.0.0"
+            }
+        }
+    }' "$envelope_file" > "$impl_envelope_file"
+
+    make_sha256sum_mock_env() {
+        local mock_tag="$1"
+        local version_line="$2"
+        local mock_dir="$TMP_ROOT/sha256sum_mock_${mock_tag}"
+        local mock_bin_dir="${mock_dir}/bin"
+        local mock_verify="${mock_dir}/verify_t0.sh"
+        mkdir -p "$mock_bin_dir"
+        cat > "${mock_bin_dir}/sha256sum" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "--version" ]; then
+    printf '%s\n' '${version_line}'
+    exit 0
+fi
+echo "ERRO: sha256sum externo não deve ser invocado para hashing por verify_t0.sh" >&2
+exit 99
+EOF
+        chmod +x "${mock_bin_dir}/sha256sum"
+        sed "s|^readonly T0_HERMETIC_CANONICAL_PATH=.*|readonly T0_HERMETIC_CANONICAL_PATH=\"${mock_bin_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"|" \
+            "$VERIFY_SCRIPT" > "$mock_verify"
+        chmod +x "$mock_verify"
+        printf '%s\n' "$mock_verify"
+    }
+
+    local mock_uutils_ok mock_uutils_ok_report
+    mock_uutils_ok="$(make_sha256sum_mock_env "uutils_ok" "sha256sum (uutils coreutils) 0.10.0")"
+    mock_uutils_ok_report="$TMP_ROOT/env_report_sha256sum_uutils_ok.json"
+    if env -i PATH="$PATH" T0_DIR="$fix_dir" \
+        "$mock_uutils_ok" --hashes-only --toolchain-envelope "$impl_envelope_file" \
+        --emit-env-report "$mock_uutils_ok_report" >/dev/null 2>&1 \
+        && [ -s "$mock_uutils_ok_report" ] \
+        && python3 - "$mock_uutils_ok_report" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+versions = doc.get("toolchain_versions", {})
+assert versions.get("sha256sum") == "0.10.0", f"sha256sum inesperado: {versions.get('sha256sum')!r}"
+assert versions.get("sha256sum_impl") == "uutils-coreutils", (
+    f"sha256sum_impl inesperado: {versions.get('sha256sum_impl')!r}"
+)
+PY
+    then
+        pass_check "aceita sha256sum (uutils coreutils) 0.10.0 e registra sha256sum_impl=uutils-coreutils"
+    else
+        fail_check "deveria aceitar sha256sum (uutils coreutils) 0.10.0 dentro da faixa [0.0.24, 1.0.0)"
+    fi
+
+    local mock_gnu_ok mock_gnu_ok_report
+    mock_gnu_ok="$(make_sha256sum_mock_env "gnu_ok" "sha256sum (GNU coreutils) 9.4")"
+    mock_gnu_ok_report="$TMP_ROOT/env_report_sha256sum_gnu_ok.json"
+    if env -i PATH="$PATH" T0_DIR="$fix_dir" \
+        "$mock_gnu_ok" --hashes-only --toolchain-envelope "$impl_envelope_file" \
+        --emit-env-report "$mock_gnu_ok_report" >/dev/null 2>&1 \
+        && [ -s "$mock_gnu_ok_report" ] \
+        && python3 - "$mock_gnu_ok_report" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+versions = doc.get("toolchain_versions", {})
+assert versions.get("sha256sum") == "9.4.0", f"sha256sum inesperado: {versions.get('sha256sum')!r}"
+assert versions.get("sha256sum_impl") == "gnu-coreutils", (
+    f"sha256sum_impl inesperado: {versions.get('sha256sum_impl')!r}"
+)
+PY
+    then
+        pass_check "aceita sha256sum (GNU coreutils) 9.4 e registra sha256sum_impl=gnu-coreutils"
+    else
+        fail_check "deveria aceitar sha256sum (GNU coreutils) 9.4 dentro da faixa [8.30.0, 10.0.0)"
+    fi
+
+    local mock_uutils_old
+    mock_uutils_old="$(make_sha256sum_mock_env "uutils_old" "sha256sum (uutils coreutils) 0.0.10")"
+    assert_toolchain_drift \
+        "rejeita sha256sum (uutils coreutils) 0.0.10 abaixo da faixa permitida [0.0.24, 1.0.0)" \
+        env -i PATH="$PATH" T0_DIR="$fix_dir" \
+            "$mock_uutils_old" --hashes-only --toolchain-envelope "$impl_envelope_file"
+
+    local mock_unknown_impl
+    mock_unknown_impl="$(make_sha256sum_mock_env "unknown_impl" "sha256sum (acme-hash) 9.4")"
+    assert_toolchain_drift \
+        "rejeita sha256sum de implementação desconhecida (acme-hash 9.4)" \
+        env -i PATH="$PATH" T0_DIR="$fix_dir" \
+            "$mock_unknown_impl" --hashes-only --toolchain-envelope "$impl_envelope_file"
 }
 
 test_verify_t0_reproduces_identical_digest_in_clean_env

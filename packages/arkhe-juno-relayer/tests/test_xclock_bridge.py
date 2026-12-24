@@ -6,7 +6,7 @@ import base64
 import json
 import subprocess
 import urllib.parse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -763,3 +763,90 @@ def test_cast_sink_fails_closed_on_reverted_receipt_and_tries_fallback_rpc() -> 
             calldata=calldata,
         )
     assert missing_tx_exc.value.reason_code == REJECTED_INDETERMINATE
+
+
+def test_cast_sink_propagates_and_scrubs_eth_private_key_with_env_runner() -> None:
+    """Valida propagação de `ETH_PRIVATE_KEY` e remoção residual em `--evm-account` com runner injetado."""
+    rpc_url = "http://127.0.0.1:8545"
+    secret_pk = "0x" + "6b" * 32
+    residual_pk = "0x" + "9e" * 32
+    expected_tx = "0x" + "ab" * 32
+    abi = SafetyPlaneHeartbeatAbi.from_file(SAFETY_PLANE_ABI_PATH)
+    calldata = abi.encode_record_heartbeat(
+        juno_height=70002,
+        juno_timestamp=1765003100,
+        proof_hash=f"0x{VALID_HASH_1}",
+    )
+
+    captured_calls: list[tuple[list[str], float, dict[str, str] | None]] = []
+
+    def env_runner(
+        cmd: Sequence[str],
+        timeout_seconds: float,
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        cmd_list = list(cmd)
+        captured_calls.append((cmd_list, timeout_seconds, dict(env) if env is not None else None))
+        return subprocess.CompletedProcess(
+            args=cmd_list,
+            returncode=0,
+            stdout=json.dumps({"status": "0x1", "transactionHash": expected_tx}),
+            stderr="",
+        )
+
+    # 1. Modo chave privada: propaga `ETH_PRIVATE_KEY` a partir de `ARKHE_EVM_PRIVATE_KEY` sem vazar em `argv`.
+    pk_source_env = {"ARKHE_EVM_PRIVATE_KEY": secret_pk, "PATH": "/usr/bin"}
+    sink_pk = CastSafetyPlaneHeartbeatSink(
+        EvmHeartbeatSinkConfig(rpc_url=rpc_url, max_retries=0),
+        runner=env_runner,
+        env=pk_source_env,
+    )
+    tx_pk = sink_pk.record_heartbeat(
+        safety_plane_address=SAFETY_PLANE_ADDR,
+        juno_height=70002,
+        juno_timestamp=1765003100,
+        proof_hash=f"0x{VALID_HASH_1}",
+        calldata=calldata,
+    )
+    assert tx_pk == expected_tx
+    assert len(captured_calls) == 1
+    pk_cmd, pk_timeout, pk_env = captured_calls[0]
+    assert pk_timeout == 10.0
+    assert pk_env is not None
+    assert pk_env["ETH_PRIVATE_KEY"] == secret_pk
+    assert pk_env["PATH"] == "/usr/bin"
+    assert "--private-key" not in pk_cmd
+    assert all(secret_pk not in token for token in pk_cmd)
+    assert "ETH_PRIVATE_KEY" not in pk_source_env
+
+    # 2. Modo `--evm-account`: remove `ETH_PRIVATE_KEY` residual do ambiente passado ao runner.
+    captured_calls.clear()
+    account_source_env = {"ETH_PRIVATE_KEY": residual_pk, "PATH": "/usr/bin"}
+    sink_account = CastSafetyPlaneHeartbeatSink(
+        EvmHeartbeatSinkConfig(
+            rpc_url=rpc_url,
+            account="arkhe-relayer-keystore",
+            max_retries=0,
+        ),
+        runner=env_runner,
+        env=account_source_env,
+    )
+    tx_account = sink_account.record_heartbeat(
+        safety_plane_address=SAFETY_PLANE_ADDR,
+        juno_height=70002,
+        juno_timestamp=1765003100,
+        proof_hash=f"0x{VALID_HASH_1}",
+        calldata=calldata,
+    )
+    assert tx_account == expected_tx
+    assert len(captured_calls) == 1
+    acct_cmd, _, acct_env = captured_calls[0]
+    assert acct_env is not None
+    assert "ETH_PRIVATE_KEY" not in acct_env
+    assert acct_env["PATH"] == "/usr/bin"
+    assert "--account" in acct_cmd
+    assert "arkhe-relayer-keystore" in acct_cmd
+    assert "--private-key" not in acct_cmd
+    assert all(residual_pk not in token for token in acct_cmd)
+    assert account_source_env["ETH_PRIVATE_KEY"] == residual_pk

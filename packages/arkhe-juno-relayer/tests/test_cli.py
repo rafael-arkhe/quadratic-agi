@@ -623,7 +623,31 @@ def test_operator_messages_are_ptbr_with_stable_error_codes(
         ("mcp missing abi", lambda: load_pinned_skill_registry_abi(tmp_path / "missing-abi.json")),
         ("mcp bad json abi", lambda: load_pinned_skill_registry_abi(broken_json)),
         ("mcp invalid endpoint", lambda: HttpMcpTransport("ftp://invalid")),
+        (
+            "mcp metadata endpoint",
+            lambda: HttpMcpTransport("http://169.254.169.254/latest/meta-data/"),
+        ),
+        (
+            "mcp userinfo endpoint",
+            lambda: HttpMcpTransport("http://user:pass@127.0.0.1:8545"),
+        ),
+        (
+            "mcp non-loopback http endpoint",
+            lambda: HttpMcpTransport("http://mcp.example.invalid/rpc"),
+        ),
         ("mcp invalid rpc", lambda: HttpEvmRpcTransport("ftp://invalid")),
+        (
+            "mcp metadata rpc",
+            lambda: HttpEvmRpcTransport("http://169.254.169.254/latest/meta-data/"),
+        ),
+        (
+            "mcp userinfo rpc",
+            lambda: HttpEvmRpcTransport("http://user:pass@127.0.0.1:8545"),
+        ),
+        (
+            "mcp non-loopback http rpc",
+            lambda: HttpEvmRpcTransport("http://rpc.example.invalid"),
+        ),
     ]
     for label, fn in mcp_calls:
         with pytest.raises((JunoSkillMcpError, AbiLoadError)) as exc_info:
@@ -1220,3 +1244,380 @@ def test_cli_commit_prereg_and_relay_with_functional_evidence_fail_closed(
     assert payload_missing_prereg["ok"] is False
     assert payload_missing_prereg["error"]["code"] == REJECTED_MISSING_PREREG_COMMITMENT
     assert missing_prereg_runner.call_count == 1
+
+
+def test_cli_purge_ledger_removes_expired_terminal_and_emits_receipt(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Subcomando `purge-ledger` expurga apenas `CONFIRMED` expirados, emite recibo SHA-256 e falha fechado em entradas inválidas."""
+    import hashlib
+    import sqlite3
+    import time
+
+    from arkhe_juno_relayer.ledger import AnchorEffectState, SqliteEffectLedger
+
+    db_path = tmp_path / "relayer_cli_purge.sqlite3"
+    now_epoch = time.time()
+    expired_ts = now_epoch - 7_200.0
+    fresh_ts = now_epoch - 30.0
+
+    with SqliteEffectLedger(db_path) as ledger:
+        for key, receipt_hash in (
+            ("idem-cli-confirmed-old", "0x" + "11" * 32),
+            ("idem-cli-confirmed-fresh", "0x" + "22" * 32),
+            ("idem-cli-prepared-old", "0x" + "33" * 32),
+            ("idem-cli-recon-old", "0x" + "44" * 32),
+        ):
+            _, created = ledger.reserve(
+                idempotency_key=key,
+                receipt_hash=receipt_hash,
+                source_chain="arbitrum",
+                chain_id="uni-7",
+                contract_addr="juno1contract",
+            )
+            assert created is True
+
+        ledger.mark_broadcasted("idem-cli-confirmed-old", tx_hash="TX_OLD")
+        ledger.mark_confirmed(
+            "idem-cli-confirmed-old",
+            tx_hash="TX_OLD",
+            juno_sequence=1,
+            juno_mmr_root="0x" + "aa" * 32,
+        )
+        ledger.mark_broadcasted("idem-cli-confirmed-fresh", tx_hash="TX_FRESH")
+        ledger.mark_confirmed(
+            "idem-cli-confirmed-fresh",
+            tx_hash="TX_FRESH",
+            juno_sequence=2,
+            juno_mmr_root="0x" + "bb" * 32,
+        )
+        ledger.mark_reconciliation_required(
+            "idem-cli-recon-old",
+            reason_code=REJECTED_RPC_UNAVAILABLE,
+            details="timeout_pendente",
+        )
+
+    with sqlite3.connect(db_path) as raw_conn:
+        for old_key in ("idem-cli-confirmed-old", "idem-cli-prepared-old", "idem-cli-recon-old"):
+            raw_conn.execute(
+                "UPDATE anchor_effects SET created_at = ?, updated_at = ? WHERE idempotency_key = ?",
+                (expired_ts, expired_ts, old_key),
+            )
+        raw_conn.execute(
+            "UPDATE anchor_effects SET created_at = ?, updated_at = ? WHERE idempotency_key = ?",
+            (fresh_ts, fresh_ts, "idem-cli-confirmed-fresh"),
+        )
+        raw_conn.commit()
+
+    # 1. Execução `--json`: expurga apenas `CONFIRMED` expirado e emite recibo com SHA-256 verificável.
+    rc_json = run_cli(
+        [
+            "purge-ledger",
+            "--json",
+            "--ledger-path",
+            str(db_path),
+            "--max-age-seconds",
+            "3600",
+        ]
+    )
+    captured_json = capsys.readouterr()
+    assert rc_json == EXIT_CODE_OK == 0
+    payload = json.loads(captured_json.out)
+    assert payload["ok"] is True
+    assert payload["command"] == "purge-ledger"
+    result = payload["result"]
+    assert result["purged_count"] == 1
+    assert result["preserved_non_terminal"] == 2
+    assert isinstance(result["cutoff_epoch"], float)
+    assert len(result["receipt_digest"]) == 64
+
+    canonical_body = {
+        "ledger_path": result["ledger_path"],
+        "purged_count": result["purged_count"],
+        "preserved_non_terminal": result["preserved_non_terminal"],
+        "cutoff_epoch": result["cutoff_epoch"],
+        "executed_at_epoch": result["executed_at_epoch"],
+        "max_age_seconds": result["max_age_seconds"],
+    }
+    expected_digest = hashlib.sha256(
+        json.dumps(
+            canonical_body,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    assert result["receipt_digest"] == expected_digest
+
+    with SqliteEffectLedger(db_path) as ledger:
+        assert ledger.get("idem-cli-confirmed-old") is None
+        fresh_rec = ledger.get("idem-cli-confirmed-fresh")
+        assert fresh_rec is not None and fresh_rec.state == AnchorEffectState.CONFIRMED
+        prep_rec = ledger.get("idem-cli-prepared-old")
+        assert prep_rec is not None and prep_rec.state == AnchorEffectState.PREPARED
+        recon_rec = ledger.get("idem-cli-recon-old")
+        assert (
+            recon_rec is not None and recon_rec.state == AnchorEffectState.RECONCILIATION_REQUIRED
+        )
+
+    # 2. Execução em modo texto: saída legível contendo contagem e `receipt_digest`.
+    rc_text = run_cli(
+        [
+            "purge-ledger",
+            "--ledger-path",
+            str(db_path),
+            "--max-age-seconds",
+            "3600",
+        ]
+    )
+    captured_text = capsys.readouterr()
+    assert rc_text == EXIT_CODE_OK == 0
+    assert "purged_count=0" in captured_text.out
+    assert "receipt_digest=" in captured_text.out
+
+    # 3. Fail-closed: argumentos ausentes -> EXIT_CODE_USAGE (2).
+    rc_missing = run_cli(["purge-ledger", "--json", "--ledger-path", str(db_path)])
+    payload_missing = json.loads(capsys.readouterr().out)
+    assert rc_missing == EXIT_CODE_USAGE == 2
+    assert payload_missing["ok"] is False
+    assert payload_missing["error"]["code"] == "CLI_USAGE_ERROR"
+
+    # 4. Fail-closed: `--max-age-seconds <= 0` -> EXIT_CODE_VALIDATION (4).
+    rc_bad_ttl = run_cli(
+        [
+            "purge-ledger",
+            "--json",
+            "--ledger-path",
+            str(db_path),
+            "--max-age-seconds",
+            "0",
+        ]
+    )
+    payload_bad_ttl = json.loads(capsys.readouterr().out)
+    assert rc_bad_ttl == EXIT_CODE_VALIDATION == 4
+    assert payload_bad_ttl["ok"] is False
+    assert payload_bad_ttl["error"]["code"] == REJECTED_INVALID_INPUT
+
+    # 5. Fail-closed: caminho de ledger inexistente -> EXIT_CODE_VALIDATION (4) sem criar arquivo.
+    missing_db = tmp_path / "does_not_exist.sqlite3"
+    rc_missing_db = run_cli(
+        [
+            "purge-ledger",
+            "--json",
+            "--ledger-path",
+            str(missing_db),
+            "--max-age-seconds",
+            "60",
+        ]
+    )
+    payload_missing_db = json.loads(capsys.readouterr().out)
+    assert rc_missing_db == EXIT_CODE_VALIDATION == 4
+    assert payload_missing_db["ok"] is False
+    assert payload_missing_db["error"]["code"] == REJECTED_INVALID_INPUT
+    assert not missing_db.exists()
+
+
+def test_httpx_transports_enforce_ssrf_no_redirect_and_response_size_limits() -> None:
+    """Garante que os clientes `httpx` do relayer rejeitam SSRF, HTTP 302 e respostas > 2 MiB."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    import httpx
+    from arkhe_juno_relayer.juno_skill_mcp import (
+        HttpEvmRpcTransport,
+        HttpMcpTransport,
+        JunoSkillMcpError,
+    )
+    from arkhe_juno_relayer.transport import MAX_RPC_RESPONSE_BYTES
+    from arkhe_juno_relayer.uni7_client import (
+        Uni7ClientConfig,
+        Uni7QueryError,
+        Uni7ScopeError,
+        UrllibUni7HttpTransport,
+    )
+    from arkhe_juno_relayer.watcher import (
+        ActionGateEventWatcher,
+        EvmActionGateWatcher,
+        _evm_json_rpc,
+        _evm_json_rpc_batch,
+    )
+
+    assert MAX_RPC_RESPONSE_BYTES == 2 * 1024 * 1024
+
+    blocked_urls = (
+        "file:///etc/passwd",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "http://user:pass@127.0.0.1:8545",
+        "https://user:secret@rpc.uni.junonetwork.io",
+        "http://rpc.example.invalid/jsonrpc",
+    )
+
+    with UrllibUni7HttpTransport(timeout_secs=2.0) as uni7_transport:
+        assert uni7_transport._client.follow_redirects is False
+        for blocked_url in blocked_urls:
+            with pytest.raises(JunoSkillMcpError, match="FAIL_CLOSED"):
+                HttpMcpTransport(blocked_url)
+            with pytest.raises(JunoSkillMcpError, match="FAIL_CLOSED"):
+                HttpEvmRpcTransport(blocked_url)
+            with pytest.raises(Uni7ScopeError, match="FAIL_CLOSED"):
+                Uni7ClientConfig(
+                    agent_registry_address="juno1agentregistry",
+                    task_ledger_escrow_address="juno1taskescrow",
+                    rest_endpoint=blocked_url,
+                )
+            with pytest.raises(Uni7QueryError, match="FAIL_CLOSED"):
+                uni7_transport.get_json(blocked_url, timeout_secs=2.0)
+            with pytest.raises(ValueError, match="FAIL_CLOSED"):
+                _evm_json_rpc(blocked_url, "eth_blockNumber", [], timeout_secs=2.0)
+            with pytest.raises(ValueError, match="FAIL_CLOSED"):
+                _evm_json_rpc_batch(blocked_url, [("eth_blockNumber", [])], timeout_secs=2.0)
+            with pytest.raises(ValueError, match="FAIL_CLOSED"):
+                ActionGateEventWatcher(
+                    rpc_url=blocked_url,
+                    source_chain="arbitrum",
+                    anchor_contract_address="0x" + ("11" * 20),
+                )
+            with pytest.raises(ValueError, match="FAIL_CLOSED"):
+                EvmActionGateWatcher(
+                    rpc_url=blocked_url,
+                    anchor_address="0x" + ("11" * 20),
+                    source_chain="arbitrum",
+                )
+
+    with ActionGateEventWatcher(
+        rpc_url="https://rpc.example.invalid",
+        source_chain="arbitrum",
+        anchor_contract_address="0x" + "11" * 20,
+    ) as action_watcher:
+        assert action_watcher._http_client is not None
+        assert action_watcher._http_client.follow_redirects is False
+
+    with EvmActionGateWatcher(
+        rpc_url="https://rpc.example.invalid",
+        anchor_address="0x" + "11" * 20,
+        source_chain="arbitrum",
+    ) as evm_watcher:
+        assert evm_watcher._http_client is not None
+        assert evm_watcher._http_client.follow_redirects is False
+
+    redirect_target_hits: list[str] = []
+
+    class _HttpxHardeningHandler(BaseHTTPRequestHandler):
+        def _handle(self) -> None:
+            content_len = int(self.headers.get("Content-Length", "0") or "0")
+            if content_len > 0:
+                _ = self.rfile.read(content_len)
+            if self.path.startswith("/redirect"):
+                self.send_response(302)
+                self.send_header("Location", "/target")
+                self.end_headers()
+                return
+            if self.path.startswith("/target"):
+                redirect_target_hits.append(self.path)
+                payload = b'{"jsonrpc":"2.0","id":1,"result":"0x1","data":{"ok":true}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if self.path.startswith("/oversized"):
+                oversized = (
+                    b'{"jsonrpc":"2.0","id":1,"result":"' + (b"a" * MAX_RPC_RESPONSE_BYTES) + b'"}'
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(oversized)))
+                self.end_headers()
+                self.wfile.write(oversized)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            self._handle()
+
+        def do_POST(self) -> None:
+            self._handle()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+    server = HTTPServer(("127.0.0.1", 0), _HttpxHardeningHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        redirect_url = f"{base_url}/redirect"
+        oversized_url = f"{base_url}/oversized"
+
+        # 1. HttpMcpTransport: rejeita HTTP 302 e resposta > 2 MiB.
+        with HttpMcpTransport(redirect_url, timeout_secs=5.0) as mcp_redir:
+            assert mcp_redir._client.follow_redirects is False
+            with pytest.raises(JunoSkillMcpError, match="FAIL_CLOSED"):
+                mcp_redir.call_tool("juno_query_skill_registry", {})
+        with HttpMcpTransport(oversized_url, timeout_secs=5.0) as mcp_over:
+            with pytest.raises(JunoSkillMcpError, match="FAIL_CLOSED"):
+                mcp_over.call_tool("juno_query_skill_registry", {})
+
+        # 2. HttpEvmRpcTransport (`eth_call` e `eth_call_batch`): rejeita HTTP 302 e > 2 MiB.
+        with HttpEvmRpcTransport(redirect_url, timeout_secs=5.0) as rpc_redir:
+            assert rpc_redir._client.follow_redirects is False
+            with pytest.raises(JunoSkillMcpError, match="FAIL_CLOSED"):
+                rpc_redir.eth_call("0x" + "11" * 20, "0x1234")
+            with pytest.raises(JunoSkillMcpError, match="FAIL_CLOSED"):
+                rpc_redir.eth_call_batch([("0x" + "11" * 20, "0x1234")])
+        with HttpEvmRpcTransport(oversized_url, timeout_secs=5.0) as rpc_over:
+            with pytest.raises(JunoSkillMcpError, match="FAIL_CLOSED"):
+                rpc_over.eth_call("0x" + "11" * 20, "0x1234")
+            with pytest.raises(JunoSkillMcpError, match="FAIL_CLOSED"):
+                rpc_over.eth_call_batch([("0x" + "11" * 20, "0x1234")])
+
+        # 3. UrllibUni7HttpTransport: rejeita HTTP 302 e > 2 MiB.
+        with UrllibUni7HttpTransport(timeout_secs=5.0) as uni7_http:
+            with pytest.raises(Uni7QueryError, match="FAIL_CLOSED"):
+                uni7_http.get_json(redirect_url, timeout_secs=5.0)
+            with pytest.raises(Uni7QueryError, match="FAIL_CLOSED"):
+                uni7_http.get_json(oversized_url, timeout_secs=5.0)
+
+        # 4. watcher._evm_json_rpc e _evm_json_rpc_batch: rejeita HTTP 302 e > 2 MiB.
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+            _evm_json_rpc(redirect_url, "eth_blockNumber", [], timeout_secs=5.0)
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+            _evm_json_rpc(oversized_url, "eth_blockNumber", [], timeout_secs=5.0)
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+            _evm_json_rpc_batch(redirect_url, [("eth_blockNumber", [])], timeout_secs=5.0)
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+            _evm_json_rpc_batch(oversized_url, [("eth_blockNumber", [])], timeout_secs=5.0)
+
+        # 5. Mesmo com httpx.Client injetado com follow_redirects=True, os 3 módulos bloqueiam 302.
+        with httpx.Client(follow_redirects=True, timeout=5.0) as permissive_client:
+            with HttpMcpTransport(redirect_url, client=permissive_client) as mcp_inj:
+                with pytest.raises(JunoSkillMcpError, match="FAIL_CLOSED"):
+                    mcp_inj.call_tool("juno_query_skill_registry", {})
+            with HttpEvmRpcTransport(redirect_url, client=permissive_client) as evm_inj:
+                with pytest.raises(JunoSkillMcpError, match="FAIL_CLOSED"):
+                    evm_inj.eth_call("0x" + ("11" * 20), "0x1234")
+            with UrllibUni7HttpTransport(client=permissive_client) as uni7_inj:
+                with pytest.raises(Uni7QueryError, match="FAIL_CLOSED"):
+                    uni7_inj.get_json(redirect_url, timeout_secs=5.0)
+            with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+                _evm_json_rpc(
+                    redirect_url, "eth_blockNumber", [], timeout_secs=5.0, client=permissive_client
+                )
+            with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+                _evm_json_rpc_batch(
+                    redirect_url,
+                    [("eth_blockNumber", [])],
+                    timeout_secs=5.0,
+                    client=permissive_client,
+                )
+
+        assert redirect_target_hits == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

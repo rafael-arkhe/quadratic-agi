@@ -9,6 +9,7 @@ digests determinísticos compatíveis com recibos Arkhe e comportamento fail-clo
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 import pytest
 from agi_core.code_interpreter import (
@@ -53,6 +55,7 @@ from agi_core.langgraph_contract import (
     VoiceTurnAdapter,
     VoiceTurnEventKind,
     VoiceTurnRequest,
+    canonical_json_dumps,
     compute_canonical_state_digest,
     validate_browser_tool_arguments,
     verify_canonical_state_digest,
@@ -65,8 +68,15 @@ from agi_core.langgraph_runner import (
     PipelineVoiceTurnAdapter,
     VisionOcrGroundingAdapter,
 )
-from agi_core.mcp_browser_sidecar import McpBrowserSidecarClient
+from agi_core.mcp_browser_sidecar import (
+    MAX_MCP_RPC_LINE_BYTES,
+    McpBrowserSidecarClient,
+    _reject_non_finite_json_constant,
+    run_stdio_mcp_server,
+)
 from agi_core.vision_ocr import (
+    _ALLOWED_VISION_REGION_KEYS,
+    _default_http_transport,
     build_deterministic_jpeg_bytes,
     build_deterministic_png_bytes,
     build_deterministic_webp_bytes,
@@ -963,6 +973,132 @@ def test_mcp_browser_tool_enforces_allowlist_and_ttl() -> None:
     finally:
         html_server.shutdown()
         html_server.server_close()
+
+
+def test_mcp_browser_sidecar_strips_host_env_and_enforces_rpc_timeout_and_id(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor obrigatório: remove segredos do host, valida ARKHE_MCP_BIN e endurece _rpc()."""
+    # (a) Segredos do processo pai não podem vazar para /proc/<pid>/environ do sidecar.
+    monkeypatch.setenv("ARKHE_TEST_SECRET_TOKEN", "super-secret-leak-123")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret-leak-456")
+    monkeypatch.delenv("ARKHE_MCP_BIN", raising=False)
+
+    base_config = BrowserSandboxConfig(
+        allowed_domains=("127.0.0.1",),
+        request_timeout_ms=2_000,
+    )
+    with McpBrowserSidecarClient(base_config) as sidecar:
+        proc_environ_path = Path(f"/proc/{sidecar.pid}/environ")
+        if proc_environ_path.exists():
+            raw_entries = proc_environ_path.read_bytes().split(b"\x00")
+            child_env: dict[str, str] = {}
+            for entry in raw_entries:
+                if b"=" in entry:
+                    key_b, val_b = entry.split(b"=", 1)
+                    child_env[key_b.decode("utf-8", errors="replace")] = val_b.decode(
+                        "utf-8", errors="replace"
+                    )
+            assert "ARKHE_TEST_SECRET_TOKEN" not in child_env
+            assert "AWS_SECRET_ACCESS_KEY" not in child_env
+            assert child_env.get("PYTHONNOUSERSITE") == "1"
+            assert child_env.get("ARKHE_MCP_BROWSER_ALLOWED_DOMAINS") == "127.0.0.1"
+
+    # (c) ARKHE_MCP_BIN relativo, inexistente, diretório ou não executável falha fechado.
+    non_exec_file = tmp_path / "not_executable_bin"
+    non_exec_file.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    non_exec_file.chmod(0o644)
+
+    for invalid_bin in (
+        "relative/arkhe-mcp",
+        "./arkhe-mcp",
+        str(tmp_path / "does-not-exist-bin"),
+        str(tmp_path),
+        str(non_exec_file),
+    ):
+        monkeypatch.setenv("ARKHE_MCP_BIN", invalid_bin)
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+            McpBrowserSidecarClient(base_config)
+    monkeypatch.delenv("ARKHE_MCP_BIN", raising=False)
+
+    # (b) Sidecar simulado via LangGraphRunner: id incorreto, linha acima do teto e timeout.
+    policy = ToolCapabilityPolicy(
+        allowed_capabilities=frozenset({"browser:dom"}),
+        tool_capabilities=tuple((name, ("browser:dom",)) for name in MCP_BROWSER_TOOL_NAMES),
+    )
+
+    def _single_nav_step(_state: dict[str, object]) -> dict[str, object]:
+        return {
+            "tool_calls": [
+                {
+                    "tool": "browser.navigate",
+                    "capabilities": ["browser:dom"],
+                    "arguments": {"session_id": "sess-sec", "url": "http://127.0.0.1/"},
+                }
+            ]
+        }
+
+    def _make_fake_sidecar_cmd(mode: str) -> list[str]:
+        script = f"""
+import json, sys, time
+mode = {mode!r}
+max_bytes = {MAX_MCP_RPC_LINE_BYTES}
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get("method")
+    req_id = req.get("id")
+    if method == "notifications/initialized" or req_id is None:
+        continue
+    if method == "initialize":
+        resp = {{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": "2024-11-05"}}}}
+    elif mode == "wrong_id":
+        resp = {{"jsonrpc": "2.0", "id": req_id + 99, "result": {{"structuredContent": {{"ok": True}}}}}}
+    elif mode == "bad_jsonrpc":
+        resp = {{"jsonrpc": "1.0", "id": req_id, "result": {{"structuredContent": {{"ok": True}}}}}}
+    elif mode == "oversized_line":
+        resp = {{"jsonrpc": "2.0", "id": req_id, "result": {{"blob": "x" * (max_bytes + 128)}}}}
+    elif mode == "timeout":
+        time.sleep(5.0)
+        resp = {{"jsonrpc": "2.0", "id": req_id, "result": {{"structuredContent": {{"ok": True}}}}}}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": req_id, "result": {{}}}}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+"""
+        return [sys.executable, "-u", "-c", script]
+
+    for mode, timeout_ms in (
+        ("wrong_id", 2_000),
+        ("bad_jsonrpc", 2_000),
+        ("oversized_line", 2_000),
+        ("timeout", 250),
+    ):
+        cfg = BrowserSandboxConfig(
+            allowed_domains=("127.0.0.1",),
+            request_timeout_ms=timeout_ms,
+        )
+        sidecar = McpBrowserSidecarClient(cfg, server_command=_make_fake_sidecar_cmd(mode))
+        try:
+            runner = LangGraphRunner(
+                checkpointer_kind=CheckpointerKind.MEMORY,
+                step_handler=_single_nav_step,
+                tool_capability_policy=policy,
+                tool_executor=sidecar.as_tool_executor(),
+            )
+            with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+                runner.invoke(
+                    ArkheGraphInput(
+                        thread_id=f"thread-rpc-{mode}",
+                        step_input="navigate",
+                        context_hash=SAMPLE_CONTEXT_HASH,
+                    )
+                )
+            assert sidecar._proc.poll() is not None, (
+                f"Subprocesso sidecar deveria ser encerrado em modo {mode!r}."
+            )
+        finally:
+            sidecar.close()
 
 
 def test_langgraph_code_interpreter_blocks_undeclared_capability_and_enforces_limits() -> None:
@@ -2216,3 +2352,273 @@ def test_voice_turn_adapter_streams_and_aborts_on_barge_in() -> None:
     )
     assert aborted_graph_result.output_payload["voice_status"] == "ABORTED"
     assert len(stt_calls) == stt_before_cancel
+
+
+def test_browser_dom_and_mcp_sidecar_propagate_traceparent_and_block_3xx_via_runtime_client() -> (
+    None
+):
+    """Teste consumidor obrigatório: `BrowserDomTool` e sidecar MCP propagam W3C `traceparent` e bloqueiam `3xx` via `runtime_client.py`."""
+    from agi_core.browser_dom import BrowserDomTool
+    from agi_core.langgraph_contract import DomainAllowlistPolicy
+    from agi_core.mcp_browser_sidecar import BrowserSandboxSidecarEngine
+    from agi_core.runtime_client import BrowserHttpTransport
+
+    captured_requests: list[dict[str, str | None]] = []
+
+    class _TracingBrowserHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            captured_requests.append(
+                {
+                    "path": self.path,
+                    "traceparent": self.headers.get("traceparent"),
+                    "tracestate": self.headers.get("tracestate"),
+                    "user_agent": self.headers.get("User-Agent"),
+                }
+            )
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "https://evil.example/ssrf")
+                self.end_headers()
+                return
+            if self.path == "/oversized":
+                body = (
+                    "<html><head><title>Grande</title></head><body>"
+                    + ("X" * 512)
+                    + "</body></html>"
+                ).encode("utf-8")
+            else:
+                body = (
+                    b'<!doctype html><html lang="pt-BR"><head><title>Portal Rastreado</title></head>'
+                    b'<body><h1 id="status">Rastreio W3C ativo</h1></body></html>'
+                )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _TracingBrowserHandler)
+    port = server.server_address[1]
+    base_url = f"http://127.0.0.1:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    traceparent_dom = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    traceparent_mcp = "00-11112222333344445555666677778888-9999aaaabbbbcccc-01"
+
+    try:
+        # 1. BrowserDomTool usa BrowserHttpTransport canônico (sem _fetch_html ad-hoc), propaga traceparent,
+        #    trunca corpo acima de max_dom_bytes e bloqueia 3xx fail-closed.
+        assert not hasattr(BrowserDomTool, "_fetch_html")
+        dom_policy = DomainAllowlistPolicy(
+            allowed_hosts=("127.0.0.1",),
+            max_steps=8,
+            max_dom_bytes=128,
+            timeout_ms=5_000,
+        )
+        dom_tool = BrowserDomTool(
+            dom_policy,
+            traceparent=traceparent_dom,
+            tracestate="arkhe=browser-dom",
+        )
+        assert isinstance(dom_tool._transport, BrowserHttpTransport)
+        assert dom_tool._transport.body_limit_policy == "truncate"
+
+        dom_obs = dom_tool.execute({"action": "navigate", "url": f"{base_url}/"})
+        assert "Rastreio W3C ativo" in dom_obs["redacted_text"]
+        assert captured_requests[-1]["traceparent"] == traceparent_dom
+        assert captured_requests[-1]["tracestate"] == "arkhe=browser-dom"
+
+        # Política `truncate` em BrowserDomTool limita a leitura sem falhar.
+        trunc_obs = dom_tool.execute({"action": "navigate", "url": f"{base_url}/oversized"})
+        assert len(trunc_obs["dom_sha256"]) == 64
+
+        with pytest.raises(LangGraphContractError, match="redirecionamento HTTP 302 bloqueado"):
+            dom_tool.execute({"action": "navigate", "url": f"{base_url}/redirect"})
+
+        # 2. BrowserSandboxSidecarEngine (servidor MCP) e McpBrowserSidecarClient (stdio) usam
+        #    BrowserHttpTransport (body_limit_policy='reject'), propagam traceparent e bloqueiam 3xx.
+        assert not hasattr(BrowserSandboxSidecarEngine, "_fetch_html")
+        mcp_config = BrowserSandboxConfig(
+            allowed_domains=("127.0.0.1",),
+            max_concurrent_sessions=2,
+            session_ttl_ms=10_000,
+            max_response_bytes=200,
+            request_timeout_ms=5_000,
+        )
+        engine = BrowserSandboxSidecarEngine(
+            mcp_config,
+            traceparent=traceparent_mcp,
+            tracestate="arkhe=mcp-engine",
+        )
+        assert isinstance(engine._transport, BrowserHttpTransport)
+        assert engine._transport.body_limit_policy == "reject"
+
+        is_err, ok_payload = engine.handle_tool_call(
+            "browser.navigate",
+            {"session_id": "s-engine-1", "url": f"{base_url}/"},
+        )
+        assert is_err is False
+        assert ok_payload["title"] == "Portal Rastreado"
+        assert captured_requests[-1]["traceparent"] == traceparent_mcp
+        assert captured_requests[-1]["tracestate"] == "arkhe=mcp-engine"
+
+        # Política `reject` no sidecar MCP falha fechado com `response_too_large`.
+        is_err_large, large_payload = engine.handle_tool_call(
+            "browser.navigate",
+            {"session_id": "s-engine-large", "url": f"{base_url}/oversized"},
+        )
+        assert is_err_large is True
+        assert large_payload["error"] == "response_too_large"
+
+        is_err_redir, redir_payload = engine.handle_tool_call(
+            "browser.navigate",
+            {"session_id": "s-engine-redir", "url": f"{base_url}/redirect"},
+        )
+        assert is_err_redir is True
+        assert redir_payload["error"] == "http_redirect_blocked"
+
+        # 3. Propagação fim-a-fim pelo processo filho stdio do McpBrowserSidecarClient.
+        with McpBrowserSidecarClient(
+            mcp_config,
+            traceparent=traceparent_mcp,
+            tracestate="arkhe=mcp-stdio",
+        ) as sidecar:
+            stdio_ok = sidecar.call_tool(
+                "browser.navigate",
+                {"session_id": "s-stdio-1", "url": f"{base_url}/"},
+            )
+            assert stdio_ok["title"] == "Portal Rastreado"
+            assert captured_requests[-1]["traceparent"] == traceparent_mcp
+            assert captured_requests[-1]["tracestate"] == "arkhe=mcp-stdio"
+
+            with pytest.raises(LangGraphContractError, match="http_redirect_blocked"):
+                sidecar.call_tool(
+                    "browser.navigate",
+                    {"session_id": "s-stdio-redir", "url": f"{base_url}/redirect"},
+                )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_blocks_6_11_enforce_f01_nfc_jcs_closed_vision_schema_and_mcp_nan_rejection() -> None:
+    """Teste consumidor obrigatório F0.1/F0.2 nos Blocos 6–11.
+
+    Falha imediatamente se qualquer controle abaixo for removido:
+    1. Canonicalização `UTF-8 -> NFC -> RFC 8785 JCS` em `canonical_json_dumps`
+       (equivalência NFC, ordenação UTF-16-BE e rejeição de colisão pós-NFC);
+    2. Esquema fechado `_ALLOWED_VISION_REGION_KEYS` em `VisionOcrGroundingAdapter._coerce_region`
+       e `allow_nan=False` no transporte HTTP VLM (`_default_http_transport`);
+    3. Rejeição fail-closed de `NaN`/`Infinity` em entrada e saída JSON-RPC no
+       `mcp_browser_sidecar` (`run_stdio_mcp_server` e `McpBrowserSidecarClient`).
+    """
+    # 1. Normalização NFC recursiva: chaves e valores em NFC vs NFD geram o mesmo digest.
+    assert compute_canonical_state_digest({"caf\u00e9": "a\u00e9"}) == (
+        compute_canonical_state_digest({"cafe\u0301": "ae\u0301"})
+    )
+
+    # 2. Ordenação de chaves RFC 8785 (UTF-16-BE): U+1F600 (0xD83D 0xDE00) vem antes de U+E000.
+    serialized_jcs = canonical_json_dumps({"\ue000": 1, "\U0001f600": 2})
+    assert serialized_jcs == '{"\U0001f600":2,"\ue000":1}'
+
+    # 3. Colisão de chaves após normalização NFC falha fechado com LangGraphContractError.
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+        canonical_json_dumps({"caf\u00e9": 1, "cafe\u0301": 2})
+
+    # 4. Esquema fechado de VisionOcrGroundingAdapter._coerce_region rejeita chaves desconhecidas.
+    assert _ALLOWED_VISION_REGION_KEYS == frozenset({"bbox", "text", "confidence", "image_sha256"})
+    sample_image_sha = hashlib.sha256(b"arkhe-vision-f01-sample").hexdigest()
+    valid_region = VisionOcrGroundingAdapter._coerce_region(
+        {
+            "bbox": [0, 0, 10, 10],
+            "text": "FATURA_OK",
+            "confidence": 0.95,
+            "image_sha256": sample_image_sha,
+        },
+        expected_image_sha256=sample_image_sha,
+    )
+    assert valid_region.text == "FATURA_OK"
+
+    for rogue_key in ("unknown_rogue_field", "TODO"):
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+            VisionOcrGroundingAdapter._coerce_region(
+                {
+                    "bbox": [0, 0, 10, 10],
+                    "text": "FATURA_OK",
+                    "confidence": 0.95,
+                    rogue_key: "injected",
+                },
+                expected_image_sha256=sample_image_sha,
+            )
+
+    # Transporte HTTP VLM rejeita NaN/Infinity antes de abrir conexão de rede.
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+            _default_http_transport(
+                "http://127.0.0.1:9/v1/chat/completions",
+                {"temperature": non_finite},
+                {"Content-Type": "application/json"},
+                1.0,
+            )
+
+    # 5. Parser/serializer JSON-RPC de mcp_browser_sidecar rejeita NaN/Infinity em entrada e saída.
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+        _reject_non_finite_json_constant("NaN")
+
+    mcp_config = BrowserSandboxConfig(
+        allowed_domains=("127.0.0.1",),
+        max_concurrent_sessions=1,
+        session_ttl_ms=5_000,
+        max_response_bytes=4096,
+        request_timeout_ms=3_000,
+    )
+
+    # 5a. Entrada no servidor stdio: linha JSON-RPC contendo NaN/Infinity deve retornar erro -32700.
+    fake_stdin = io.StringIO(
+        '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"x":NaN}}\n'
+        '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"x":Infinity}}\n'
+    )
+    fake_stdout = io.StringIO()
+    with mock.patch.object(sys, "stdin", fake_stdin), mock.patch.object(sys, "stdout", fake_stdout):
+        run_stdio_mcp_server(mcp_config)
+    error_lines = [line for line in fake_stdout.getvalue().splitlines() if line.strip()]
+    assert len(error_lines) == 2
+    for raw_err in error_lines:
+        assert '"code": -32700' in raw_err or '"code":-32700' in raw_err
+
+    # 5b. Saída do cliente MCP: payload com NaN/Infinity falha fechado em `_send`.
+    with McpBrowserSidecarClient(mcp_config) as sidecar:
+        for non_finite in (float("nan"), float("inf")):
+            with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+                sidecar._send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 999,
+                        "method": "tools/call",
+                        "params": {"score": non_finite},
+                    }
+                )
+
+    # 5c. Entrada no cliente MCP: resposta JSON-RPC contendo NaN/Infinity falha fechado em `_rpc`.
+    rogue_server_script = (
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    method = req.get('method')\n"
+        "    if method == 'initialize':\n"
+        '        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"protocolVersion":"2024-11-05"}}) + "\\n")\n'
+        "        sys.stdout.flush()\n"
+        "    elif method == 'tools/list':\n"
+        '        sys.stdout.write(\'{"jsonrpc":"2.0","id":\' + str(req["id"]) + \',"result":{"score":NaN}}\\n\')\n'
+        "        sys.stdout.flush()\n"
+    )
+    with McpBrowserSidecarClient(
+        mcp_config,
+        server_command=[sys.executable, "-c", rogue_server_script],
+    ) as rogue_sidecar:
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+            rogue_sidecar._rpc("tools/list")

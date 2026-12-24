@@ -135,6 +135,7 @@ from .transport import (
     FEEPAY_ZERO_FEE,
     CommandResult,
     CommandRunner,
+    EnvCommandRunner,
     FunctionalEvidencePayload,
     JunoAxelarTransport,
     JunoReceiptAnchorClient,
@@ -145,6 +146,7 @@ from .transport import (
     build_commit_prereg_msg,
     build_junod_execute_cmd,
     default_command_runner,
+    validate_rpc_url,
 )
 from .trust import (
     DEFAULT_AXELAR_VALIDATOR_SET_SIZE,
@@ -286,6 +288,7 @@ __all__ = [
     "DirectRelayerConfig",
     "EffectLedger",
     "EffectRecord",
+    "EnvCommandRunner",
     "EvmActionGateWatcher",
     "EvmAnchoredReceiptEvent",
     "EvmReceiptEvent",
@@ -333,6 +336,7 @@ __all__ = [
     "to_high_s",
     "to_high_s_signature",
     "validate_axelar_trust_declaration",
+    "validate_rpc_url",
     "validate_trust_declaration",
     "verify_secp256k1_low_s",
     "DEFAULT_JUNO_LCD_URL",

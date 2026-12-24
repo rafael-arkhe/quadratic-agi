@@ -27,12 +27,30 @@ if TYPE_CHECKING:
     from agi_core.langgraph_runner import LangGraphRunner
 
 from agi_core.copilot.effect_ledger import (
+    MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL,
+    REASON_REJECTED_ALGORITHM_MISMATCH,
+    REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE,
+    REASON_REJECTED_NO_ADMISSION,
+    REASON_REJECTED_UNRECONCILED_FAILURE,
+    AacaCompetenceReceiptRef,
+    AacaEpistemicState,
+    AacaOperationalSeamError,
+    AacaReconciliationRecord,
+    AacaReconciliationStatus,
+    ContainmentLevel,
     CopilotEffectLedgerPort,
     EffectLedgerError,
     EffectLedgerState,
     EffectReservationStatus,
+    LedgerPurgeReceipt,
     ProposalEffectRecord,
+    SeamS5BindingVerdict,
     SqliteProposalEffectLedger,
+    derive_operation_id,
+    max_containment_level,
+    validate_aaca_algorithm_id,
+    validate_aaca_digest_hex,
+    validate_containment_level,
 )
 from agi_core.copilot.facade_adapter import (
     FacadeComplianceContext,
@@ -98,6 +116,7 @@ DEFAULT_ABI_DIR = Path(__file__).resolve().parent.parent / "abi"
 DEFAULT_ABI_PATH = DEFAULT_ABI_DIR / "AgiN1GateFacade.json"
 DEFAULT_MANIFEST_PATH = DEFAULT_ABI_DIR / "manifest.json"
 DEFAULT_ABI_MANIFEST_PATH = DEFAULT_MANIFEST_PATH
+COPILOT_LEDGER_TTL_ENV = "ARKHE_COPILOT_LEDGER_TTL_SECONDS"
 EXPECTED_ABI_SCHEMA_VERSION = "agi-n1-abi-v1"
 
 DEFAULT_MAX_P99_MS: float = 100.0
@@ -543,7 +562,10 @@ def load_action_gate_abi(
     if not resolved_manifest.is_file():
         raise FileNotFoundError(f"Manifesto ABI ausente: {resolved_manifest}")
 
+    from agi_core.artifact_guard import assert_not_pickle
+
     raw_bytes = target.read_bytes()
+    assert_not_pickle(raw_bytes, source_name=str(target))
     actual_file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     raw = json.loads(raw_bytes.decode("utf-8"))
     if raw.get("schema_version") != EXPECTED_ABI_SCHEMA_VERSION:
@@ -561,7 +583,9 @@ def load_action_gate_abi(
             f"Deriva de integridade na ABI {target.name}: esperado {expected_abi_sha256}, obtido {actual_abi_sha256}"
         )
 
-    manifest = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+    manifest_bytes = resolved_manifest.read_bytes()
+    assert_not_pickle(manifest_bytes, source_name=str(resolved_manifest))
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
     if manifest.get("schema_version") != EXPECTED_ABI_SCHEMA_VERSION:
         raise ValueError(
             f"schema_version inesperado em manifest.json: {manifest.get('schema_version')!r}"
@@ -934,12 +958,34 @@ class ActionGateCopilotClient:
         runtime_actor: str = "quadratic-agi-n1",
         effect_ledger: CopilotEffectLedgerPort | None = None,
         effect_ledger_path: str | Path | None = None,
+        ledger_retention_seconds: int | None = None,
         graph_runner: LangGraphRunner | ArkheGraphAdapter | None = None,
+        require_aaca_admission: bool = False,
+        default_containment_level: ContainmentLevel | None = None,
+        default_aaca_receipt_ref: AacaCompetenceReceiptRef | None = None,
     ) -> None:
         if graph_runner is not None and not isinstance(graph_runner, ArkheGraphAdapter):
             raise TypeError(
                 "FAIL_CLOSED: graph_runner deve implementar o protocolo ArkheGraphAdapter."
             )
+        if default_containment_level is not None:
+            default_containment_level = validate_containment_level(
+                default_containment_level,
+                field_name="default_containment_level",
+            )
+        if default_aaca_receipt_ref is not None and not isinstance(
+            default_aaca_receipt_ref, AacaCompetenceReceiptRef
+        ):
+            raise AacaOperationalSeamError(
+                "FAIL_CLOSED: default_aaca_receipt_ref deve ser instância de AacaCompetenceReceiptRef.",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant="AACA-S5",
+            )
+        self._require_aaca_admission: bool = bool(require_aaca_admission)
+        self._default_containment_level: ContainmentLevel | None = default_containment_level
+        self._default_aaca_receipt_ref: AacaCompetenceReceiptRef | None = default_aaca_receipt_ref
+        self._last_aaca_s5_verdict: SeamS5BindingVerdict | None = None
+        self._last_aaca_reconciliation: AacaReconciliationRecord | None = None
         self._graph_runner: LangGraphRunner | ArkheGraphAdapter | None = graph_runner
         self._operational_envelope: OperationalEnvelopeConfig = (
             operational_envelope
@@ -1004,9 +1050,52 @@ class ActionGateCopilotClient:
             "policyVersion"
         )
         self._receipt_sealed_topic0: str = self.abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
+        self._ledger_retention_seconds: int | None = self._resolve_ledger_retention_seconds(
+            ledger_retention_seconds
+        )
+        self._last_ledger_purge_receipt: LedgerPurgeReceipt | None = None
         self._effect_ledger: CopilotEffectLedgerPort = self._resolve_effect_ledger(
             effect_ledger=effect_ledger,
             effect_ledger_path=effect_ledger_path,
+        )
+        if self._ledger_retention_seconds is not None:
+            self._last_ledger_purge_receipt = self._effect_ledger.purge_expired_terminal(
+                max_age_seconds=self._ledger_retention_seconds
+            )
+
+    @staticmethod
+    def _validate_positive_retention_seconds(value: int, *, source: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"FAIL_CLOSED: {source} deve ser um inteiro > 0, obtido {value!r}")
+        return value
+
+    @classmethod
+    def _resolve_ledger_retention_seconds(
+        cls,
+        ledger_retention_seconds: int | None,
+    ) -> int | None:
+        if ledger_retention_seconds is not None:
+            return cls._validate_positive_retention_seconds(
+                ledger_retention_seconds,
+                source="ledger_retention_seconds",
+            )
+        raw_env = os.environ.get(COPILOT_LEDGER_TTL_ENV)
+        if raw_env is None or raw_env == "":
+            return None
+        stripped = raw_env.strip()
+        if not stripped:
+            raise ValueError(
+                f"FAIL_CLOSED: {COPILOT_LEDGER_TTL_ENV} deve ser um inteiro > 0, obtido {raw_env!r}"
+            )
+        try:
+            parsed = int(stripped, 10)
+        except ValueError as exc:
+            raise ValueError(
+                f"FAIL_CLOSED: {COPILOT_LEDGER_TTL_ENV} deve ser um inteiro > 0, obtido {raw_env!r}"
+            ) from exc
+        return cls._validate_positive_retention_seconds(
+            parsed,
+            source=COPILOT_LEDGER_TTL_ENV,
         )
 
     @staticmethod
@@ -1033,6 +1122,37 @@ class ActionGateCopilotClient:
         return self._effect_ledger
 
     @property
+    def ledger_retention_seconds(self) -> int | None:
+        """Retorna o TTL de retenção do Effect Ledger em segundos, se configurado."""
+        return self._ledger_retention_seconds
+
+    @property
+    def last_ledger_purge_receipt(self) -> LedgerPurgeReceipt | None:
+        """Retorna o último `LedgerPurgeReceipt` emitido pelo cliente, se houver."""
+        return self._last_ledger_purge_receipt
+
+    def purge_expired_ledger_records(
+        self,
+        *,
+        max_age_seconds: int | None = None,
+        now_epoch: float | None = None,
+    ) -> LedgerPurgeReceipt | None:
+        """Expurga registros terminais expirados no Effect Ledger conforme TTL configurado."""
+        effective_ttl = (
+            self._validate_positive_retention_seconds(max_age_seconds, source="max_age_seconds")
+            if max_age_seconds is not None
+            else self._ledger_retention_seconds
+        )
+        if effective_ttl is None:
+            return None
+        receipt = self._effect_ledger.purge_expired_terminal(
+            max_age_seconds=effective_ttl,
+            now_epoch=now_epoch,
+        )
+        self._last_ledger_purge_receipt = receipt
+        return receipt
+
+    @property
     def graph_runner(self) -> LangGraphRunner | ArkheGraphAdapter | None:
         """Retorna o executor de grafo (`ArkheGraphAdapter` / `LangGraphRunner`) acoplado ao copiloto."""
         return self._graph_runner
@@ -1056,6 +1176,257 @@ class ActionGateCopilotClient:
     def operational_envelope_samples_ms(self) -> tuple[float, ...]:
         """Retorna as amostras de latência em milissegundos registradas no envelope operacional."""
         return self._envelope_enforcer.samples_ms
+
+    @property
+    def last_aaca_s5_verdict(self) -> SeamS5BindingVerdict | None:
+        """Retorna o último veredito fail-closed do Seam S5 (`D -> E`), se avaliado."""
+        return self._last_aaca_s5_verdict
+
+    @property
+    def last_aaca_reconciliation(self) -> AacaReconciliationRecord | None:
+        """Retorna o último `AacaReconciliationRecord` emitido no Seam S6 (`E -> B`), se houver."""
+        return self._last_aaca_reconciliation
+
+    def _should_enforce_seam_s5(
+        self,
+        *,
+        aaca_receipt_ref: AacaCompetenceReceiptRef | None,
+        containment_level: ContainmentLevel | None,
+        algorithm_id: str | None,
+        require_aaca_admission: bool | None,
+    ) -> bool:
+        explicit_require = (
+            self._require_aaca_admission
+            if require_aaca_admission is None
+            else bool(require_aaca_admission)
+        )
+        return (
+            explicit_require
+            or aaca_receipt_ref is not None
+            or containment_level is not None
+            or algorithm_id is not None
+            or self._default_containment_level is not None
+            or self._default_aaca_receipt_ref is not None
+        )
+
+    def evaluate_seam_s5_admission(
+        self,
+        *,
+        aaca_receipt_ref: AacaCompetenceReceiptRef | None = None,
+        containment_level: ContainmentLevel | None = None,
+        algorithm_id: str | None = None,
+    ) -> SeamS5BindingVerdict:
+        """Valida em modo fail-closed o Seam S5 (`D -> E`, semântica fechada F0.1) antes do despacho ao `AgiN1GateFacade`.
+
+        Contratos fail-closed obrigatórios:
+        - Exige `aaca_receipt_ref` válido (`AacaCompetenceReceiptRef`) e `algorithm_id` não nulo;
+          caso contrário retorna `admitted=False` com `reason_code=REJECTED_NO_ADMISSION`.
+        - Exige correspondência exata de `algorithm_id` (`REJECTED_ALGORITHM_MISMATCH`) e
+          cobertura do piso epistêmico para o nível efetivo (`REJECTED_INSUFFICIENT_EPISTEMIC_STATE`).
+        - Exige `signed_finality_receipt_digest` válido (64 hexadecimais minúsculos não-zero)
+          sempre que o nível efetivo de contenção estiver em `("L3", "L4", "L5")` ou
+          `derived_epistemic_state` estiver em `(BOUNDED_VERIFIED, FORMALLY_VERIFIED)`; caso
+          contrário retorna `admitted=False` com `reason_code=REJECTED_NO_ADMISSION`.
+        """
+        effective_ref = (
+            aaca_receipt_ref if aaca_receipt_ref is not None else self._default_aaca_receipt_ref
+        )
+        requested_level: ContainmentLevel = (
+            validate_containment_level(containment_level, field_name="containment_level")
+            if containment_level is not None
+            else (
+                self._default_containment_level
+                if self._default_containment_level is not None
+                else (
+                    effective_ref.containment_level
+                    if isinstance(effective_ref, AacaCompetenceReceiptRef)
+                    else "L1"
+                )
+            )
+        )
+        req_algo = (
+            validate_aaca_algorithm_id(algorithm_id, field_name="algorithm_id")
+            if algorithm_id is not None
+            else None
+        )
+        min_for_req = MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL[requested_level]
+
+        if not isinstance(effective_ref, AacaCompetenceReceiptRef):
+            verdict = SeamS5BindingVerdict(
+                admitted=False,
+                reason_code=REASON_REJECTED_NO_ADMISSION,
+                effective_containment_level=requested_level,
+                minimum_required_epistemic_state=min_for_req,
+                derived_epistemic_state=None,
+            )
+            self._last_aaca_s5_verdict = verdict
+            return verdict
+
+        effective_level = max_containment_level(requested_level, effective_ref.containment_level)
+        min_required = MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL[effective_level]
+        effective_state = AacaEpistemicState.parse(effective_ref.derived_epistemic_state)
+        ref_digest = effective_ref.receipt_ref_digest()
+
+        if req_algo is None:
+            verdict = SeamS5BindingVerdict(
+                admitted=False,
+                reason_code=REASON_REJECTED_NO_ADMISSION,
+                effective_containment_level=effective_level,
+                minimum_required_epistemic_state=min_required,
+                derived_epistemic_state=effective_state,
+                algorithm_id=effective_ref.algorithm_id,
+                gate_id=effective_ref.gate_id,
+                algorithm_card_digest=effective_ref.algorithm_card_digest,
+                gate_verdicts_digest=effective_ref.gate_verdicts_digest,
+                receipt_ref_digest=ref_digest,
+            )
+            self._last_aaca_s5_verdict = verdict
+            return verdict
+
+        if effective_ref.algorithm_id != req_algo:
+            verdict = SeamS5BindingVerdict(
+                admitted=False,
+                reason_code=REASON_REJECTED_ALGORITHM_MISMATCH,
+                effective_containment_level=effective_level,
+                minimum_required_epistemic_state=min_required,
+                derived_epistemic_state=effective_state,
+                algorithm_id=effective_ref.algorithm_id,
+                gate_id=effective_ref.gate_id,
+                algorithm_card_digest=effective_ref.algorithm_card_digest,
+                gate_verdicts_digest=effective_ref.gate_verdicts_digest,
+                receipt_ref_digest=ref_digest,
+            )
+            self._last_aaca_s5_verdict = verdict
+            return verdict
+
+        if not effective_ref.satisfies_containment_level(effective_level):
+            verdict = SeamS5BindingVerdict(
+                admitted=False,
+                reason_code=REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE,
+                effective_containment_level=effective_level,
+                minimum_required_epistemic_state=min_required,
+                derived_epistemic_state=effective_state,
+                algorithm_id=effective_ref.algorithm_id,
+                gate_id=effective_ref.gate_id,
+                algorithm_card_digest=effective_ref.algorithm_card_digest,
+                gate_verdicts_digest=effective_ref.gate_verdicts_digest,
+                receipt_ref_digest=ref_digest,
+            )
+            self._last_aaca_s5_verdict = verdict
+            return verdict
+
+        requires_finality_digest = effective_level in ("L3", "L4", "L5") or effective_state in (
+            AacaEpistemicState.BOUNDED_VERIFIED,
+            AacaEpistemicState.FORMALLY_VERIFIED,
+        )
+        if requires_finality_digest:
+            finality_valid = False
+            if effective_ref.signed_finality_receipt_digest is not None:
+                try:
+                    validate_aaca_digest_hex(
+                        effective_ref.signed_finality_receipt_digest,
+                        field_name="signed_finality_receipt_digest",
+                    )
+                    finality_valid = True
+                except AacaOperationalSeamError:
+                    finality_valid = False
+            if not finality_valid:
+                verdict = SeamS5BindingVerdict(
+                    admitted=False,
+                    reason_code=REASON_REJECTED_NO_ADMISSION,
+                    effective_containment_level=effective_level,
+                    minimum_required_epistemic_state=min_required,
+                    derived_epistemic_state=effective_state,
+                    algorithm_id=effective_ref.algorithm_id,
+                    gate_id=effective_ref.gate_id,
+                    algorithm_card_digest=effective_ref.algorithm_card_digest,
+                    gate_verdicts_digest=effective_ref.gate_verdicts_digest,
+                    receipt_ref_digest=ref_digest,
+                )
+                self._last_aaca_s5_verdict = verdict
+                return verdict
+
+        verdict = SeamS5BindingVerdict(
+            admitted=True,
+            reason_code="ADMITTED_AACA_SEAM_S5",
+            effective_containment_level=effective_level,
+            minimum_required_epistemic_state=min_required,
+            derived_epistemic_state=effective_state,
+            algorithm_id=effective_ref.algorithm_id,
+            gate_id=effective_ref.gate_id,
+            algorithm_card_digest=effective_ref.algorithm_card_digest,
+            gate_verdicts_digest=effective_ref.gate_verdicts_digest,
+            receipt_ref_digest=ref_digest,
+        )
+        self._last_aaca_s5_verdict = verdict
+        return verdict
+
+    def _fail_closed_aaca_receipt(
+        self,
+        proposal: N1Proposal,
+        *,
+        reason_label: str,
+        chain_id: int = 0,
+    ) -> OnChainReceipt:
+        reason_code = keccak256_hex(reason_label.encode("utf-8"))
+        return OnChainReceipt(
+            approved=False,
+            decision_code=reason_code,
+            decision_label=reason_label,
+            receipt_hash=ZERO_BYTES32,
+            model_name=proposal.model_name,
+            model_version=proposal.model_version,
+            policy_id=ZERO_BYTES32,
+            policy_version="",
+            context_hash=proposal.context_hash,
+            evidence_coverage=proposal.evidence_coverage,
+            risk_score=proposal.risk_score,
+            safety_plane_decision=SafetyDecision(
+                approved=False,
+                reason_code=reason_code,
+                veto_hash=ZERO_BYTES32,
+                signature="0x",
+                safety_signer=ZERO_ADDRESS,
+            ),
+            chain_id=chain_id,
+            gate_address=self.gate_address,
+            tx_hash=ZERO_BYTES32,
+            block_number=0,
+            log_index=0,
+            proposal_id=proposal.proposal_id,
+            action_type=proposal.action_type,
+            signing_digest=ZERO_BYTES32,
+            signature="0x",
+            consent_scope=proposal.consent_scope,
+            pii_commitment=ZERO_BYTES32,
+            regulatory_trail_hash=ZERO_BYTES32,
+            pinned_model_id=ZERO_BYTES32,
+            proposal_hash=proposal.proposal_hash,
+            model_id=proposal.model_id,
+            signature_valid=False,
+        )
+
+    def reconcile_aaca_post_dispatch(
+        self,
+        *,
+        idempotency_key: str,
+        observed_algorithm_card_digest: str | None = None,
+        observed_gate_verdicts_digest: str | None = None,
+        effect_failed: bool = False,
+        algorithm_card_invalidated: bool = False,
+        failure_detail: str | None = None,
+    ) -> ProposalEffectRecord:
+        """Executa reconciliação pós-despacho do Seam S6 (`E -> B`) no Effect Ledger."""
+        updated = self._effect_ledger.record_aaca_reconciliation(
+            idempotency_key=idempotency_key,
+            observed_algorithm_card_digest=observed_algorithm_card_digest,
+            observed_gate_verdicts_digest=observed_gate_verdicts_digest,
+            effect_failed=effect_failed,
+            algorithm_card_invalidated=algorithm_card_invalidated,
+            failure_detail=failure_detail,
+        )
+        self._last_aaca_reconciliation = updated.aaca_reconciliation
+        return updated
 
     def _run_graph_turn(
         self,
@@ -1395,8 +1766,29 @@ class ActionGateCopilotClient:
         enforce_compliance: bool | None = None,
         compliance: ComplianceContext | None = None,
         use_compliance_endpoint: bool = True,
+        aaca_receipt_ref: AacaCompetenceReceiptRef | None = None,
+        containment_level: ContainmentLevel | None = None,
+        algorithm_id: str | None = None,
+        require_aaca_admission: bool | None = None,
     ) -> OnChainReceipt:
         """Assina e submete uma `N1Proposal` ao `AgiN1GateFacade` sob o envelope operacional fail-closed."""
+        if self._should_enforce_seam_s5(
+            aaca_receipt_ref=aaca_receipt_ref,
+            containment_level=containment_level,
+            algorithm_id=algorithm_id,
+            require_aaca_admission=require_aaca_admission,
+        ):
+            verdict = self.evaluate_seam_s5_admission(
+                aaca_receipt_ref=aaca_receipt_ref,
+                containment_level=containment_level,
+                algorithm_id=algorithm_id,
+            )
+            if not verdict.admitted:
+                return self._fail_closed_aaca_receipt(
+                    proposal,
+                    reason_label=verdict.reason_code,
+                )
+
         # Valida aridade contra a ABI carregada antes de qualquer chamada RPC (`eth_call`).
         validate_abi_function_arity(self.abi_bundle, "computeSigningDigest", 2)
         should_use_compliance = (
@@ -1687,6 +2079,13 @@ class ActionGateCopilotClient:
         step_input: str | None = None,
         attachments: Sequence[MultimodalAttachment] = (),
         resume_from_checkpoint: bool = False,
+        aaca_receipt_ref: AacaCompetenceReceiptRef | None = None,
+        containment_level: ContainmentLevel | None = None,
+        algorithm_id: str | None = None,
+        require_aaca_admission: bool | None = None,
+        observed_algorithm_card_digest: str | None = None,
+        observed_gate_verdicts_digest: str | None = None,
+        algorithm_card_invalidated: bool = False,
     ) -> ProposalOutcome:
         """Submete a proposta ao `AgiN1GateFacade` com Effect Ledger idempotente e fail-closed."""
         start = time.perf_counter()
@@ -1720,12 +2119,57 @@ class ActionGateCopilotClient:
             gate_address=self.gate_address,
             explicit_key=idempotency_key,
         )
-        reservation = self._effect_ledger.reserve(
-            idempotency_key=resolved_key,
-            proposal_id=effective_proposal.proposal_id,
-            proposal_hash=effective_proposal.proposal_hash,
-            gate_address=self.gate_address,
+        effective_aaca_ref = (
+            aaca_receipt_ref if aaca_receipt_ref is not None else self._default_aaca_receipt_ref
         )
+        enforce_s5 = self._should_enforce_seam_s5(
+            aaca_receipt_ref=aaca_receipt_ref,
+            containment_level=containment_level,
+            algorithm_id=algorithm_id,
+            require_aaca_admission=require_aaca_admission,
+        )
+        if enforce_s5:
+            s5_verdict = self.evaluate_seam_s5_admission(
+                aaca_receipt_ref=effective_aaca_ref,
+                containment_level=containment_level,
+                algorithm_id=algorithm_id,
+            )
+            if not s5_verdict.admitted:
+                blocked_aaca_receipt = self._attach_graph_digest_to_receipt(
+                    self._fail_closed_aaca_receipt(
+                        effective_proposal,
+                        reason_label=s5_verdict.reason_code,
+                    ),
+                    graph_result,
+                )
+                return ProposalOutcome(
+                    proposal=effective_proposal,
+                    receipt=blocked_aaca_receipt,
+                    forwarded_to_attendant=False,
+                    human_decision=None,
+                    latency_ms=(time.perf_counter() - start) * 1000.0,
+                    idempotency_key=resolved_key,
+                    effect_state=None,
+                    graph_result=graph_result,
+                    **graph_fields,
+                )
+
+        if effective_aaca_ref is not None:
+            reservation = self._effect_ledger.reserve(
+                idempotency_key=resolved_key,
+                proposal_id=effective_proposal.proposal_id,
+                proposal_hash=effective_proposal.proposal_hash,
+                gate_address=self.gate_address,
+                algorithm_card_digest=effective_aaca_ref.algorithm_card_digest,
+                gate_verdicts_digest=effective_aaca_ref.gate_verdicts_digest,
+            )
+        else:
+            reservation = self._effect_ledger.reserve(
+                idempotency_key=resolved_key,
+                proposal_id=effective_proposal.proposal_id,
+                proposal_hash=effective_proposal.proposal_hash,
+                gate_address=self.gate_address,
+            )
 
         if not reservation.can_dispatch:
             latency_ms = (time.perf_counter() - start) * 1000.0
@@ -1850,13 +2294,26 @@ class ActionGateCopilotClient:
         execute_fence = executing_record.fence
 
         try:
-            receipt = self.submit_proposal(
-                effective_proposal,
-                override_signature=override_signature,
-                enforce_compliance=enforce_compliance,
-                compliance=compliance,
-                use_compliance_endpoint=use_compliance_endpoint,
-            )
+            if enforce_s5:
+                receipt = self.submit_proposal(
+                    effective_proposal,
+                    override_signature=override_signature,
+                    enforce_compliance=enforce_compliance,
+                    compliance=compliance,
+                    use_compliance_endpoint=use_compliance_endpoint,
+                    aaca_receipt_ref=effective_aaca_ref,
+                    containment_level=containment_level,
+                    algorithm_id=algorithm_id,
+                    require_aaca_admission=True,
+                )
+            else:
+                receipt = self.submit_proposal(
+                    effective_proposal,
+                    override_signature=override_signature,
+                    enforce_compliance=enforce_compliance,
+                    compliance=compliance,
+                    use_compliance_endpoint=use_compliance_endpoint,
+                )
         except AbiArityMismatchError:
             self._effect_ledger.transition(
                 idempotency_key=resolved_key,
@@ -1872,15 +2329,45 @@ class ActionGateCopilotClient:
                 self._fail_closed_indeterminate_receipt(effective_proposal, chain_id=0),
                 graph_result,
             )
-            self._effect_ledger.transition(
-                idempotency_key=resolved_key,
-                to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
-                expected_fence=execute_fence,
-                expected_from_state=EffectLedgerState.EXECUTE,
-                reason=f"uncertain_submit_failure:{type(exc).__name__}:{exc}",
-                receipt=indeterminate,
-                forwarded_to_attendant=False,
-            )
+            failure_reason_str = f"uncertain_submit_failure:{type(exc).__name__}:{exc}"
+            if effective_aaca_ref is not None:
+                s6_record = AacaReconciliationRecord(
+                    operation_id=derive_operation_id(resolved_key),
+                    idempotency_key=resolved_key,
+                    status=AacaReconciliationStatus.EFFECT_FAILURE,
+                    reconciled=False,
+                    requires_hold=True,
+                    requires_reaudit=True,
+                    recommended_ledger_state="RECONCILIATION_REQUIRED",
+                    reason_code=REASON_REJECTED_UNRECONCILED_FAILURE,
+                    reason=f"{REASON_REJECTED_UNRECONCILED_FAILURE}:{failure_reason_str}",
+                    algorithm_card_digest=effective_aaca_ref.algorithm_card_digest,
+                    gate_verdicts_digest=effective_aaca_ref.gate_verdicts_digest,
+                    observed_algorithm_card_digest=observed_algorithm_card_digest,
+                    observed_gate_verdicts_digest=observed_gate_verdicts_digest,
+                    recorded_at_epoch=time.time(),
+                )
+                self._last_aaca_reconciliation = s6_record
+                self._effect_ledger.transition(
+                    idempotency_key=resolved_key,
+                    to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                    expected_fence=execute_fence,
+                    expected_from_state=EffectLedgerState.EXECUTE,
+                    reason=s6_record.reason,
+                    receipt=indeterminate,
+                    forwarded_to_attendant=False,
+                    aaca_reconciliation=s6_record,
+                )
+            else:
+                self._effect_ledger.transition(
+                    idempotency_key=resolved_key,
+                    to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                    expected_fence=execute_fence,
+                    expected_from_state=EffectLedgerState.EXECUTE,
+                    reason=failure_reason_str,
+                    receipt=indeterminate,
+                    forwarded_to_attendant=False,
+                )
             return ProposalOutcome(
                 proposal=effective_proposal,
                 receipt=indeterminate,
@@ -1910,15 +2397,44 @@ class ActionGateCopilotClient:
                 if envelope_result is not None and not envelope_result.within_envelope
                 else "indeterminate_rpc_or_receipt_timeout"
             )
-            self._effect_ledger.transition(
-                idempotency_key=resolved_key,
-                to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
-                expected_fence=execute_fence,
-                expected_from_state=EffectLedgerState.EXECUTE,
-                reason=failure_reason,
-                receipt=receipt,
-                forwarded_to_attendant=False,
-            )
+            if effective_aaca_ref is not None:
+                s6_record = AacaReconciliationRecord(
+                    operation_id=derive_operation_id(resolved_key),
+                    idempotency_key=resolved_key,
+                    status=AacaReconciliationStatus.EFFECT_FAILURE,
+                    reconciled=False,
+                    requires_hold=True,
+                    requires_reaudit=True,
+                    recommended_ledger_state="RECONCILIATION_REQUIRED",
+                    reason_code=REASON_REJECTED_UNRECONCILED_FAILURE,
+                    reason=f"{REASON_REJECTED_UNRECONCILED_FAILURE}:{failure_reason}",
+                    algorithm_card_digest=effective_aaca_ref.algorithm_card_digest,
+                    gate_verdicts_digest=effective_aaca_ref.gate_verdicts_digest,
+                    observed_algorithm_card_digest=observed_algorithm_card_digest,
+                    observed_gate_verdicts_digest=observed_gate_verdicts_digest,
+                    recorded_at_epoch=time.time(),
+                )
+                self._last_aaca_reconciliation = s6_record
+                self._effect_ledger.transition(
+                    idempotency_key=resolved_key,
+                    to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                    expected_fence=execute_fence,
+                    expected_from_state=EffectLedgerState.EXECUTE,
+                    reason=s6_record.reason,
+                    receipt=receipt,
+                    forwarded_to_attendant=False,
+                    aaca_reconciliation=s6_record,
+                )
+            else:
+                self._effect_ledger.transition(
+                    idempotency_key=resolved_key,
+                    to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                    expected_fence=execute_fence,
+                    expected_from_state=EffectLedgerState.EXECUTE,
+                    reason=failure_reason,
+                    receipt=receipt,
+                    forwarded_to_attendant=False,
+                )
             return ProposalOutcome(
                 proposal=effective_proposal,
                 receipt=receipt,
@@ -1931,6 +2447,62 @@ class ActionGateCopilotClient:
                 operational_envelope=envelope_result,
                 **graph_fields,
             )
+
+        # Seam S6 (E -> B): exige digests observados pós-despacho e detecta ausência, divergência ou invalidação.
+        norm_obs_card: str | None = None
+        norm_obs_verdicts: str | None = None
+        if effective_aaca_ref is not None:
+            norm_obs_card = (
+                observed_algorithm_card_digest.strip().lower()
+                if isinstance(observed_algorithm_card_digest, str)
+                and observed_algorithm_card_digest.strip()
+                else None
+            )
+            norm_obs_verdicts = (
+                observed_gate_verdicts_digest.strip().lower()
+                if isinstance(observed_gate_verdicts_digest, str)
+                and observed_gate_verdicts_digest.strip()
+                else None
+            )
+            missing_observed = norm_obs_card is None or norm_obs_verdicts is None
+            card_diverged = (
+                not missing_observed and norm_obs_card != effective_aaca_ref.algorithm_card_digest
+            )
+            verdicts_diverged = (
+                not missing_observed
+                and norm_obs_verdicts != effective_aaca_ref.gate_verdicts_digest
+            )
+            if algorithm_card_invalidated or missing_observed or card_diverged or verdicts_diverged:
+                updated_rec = self._effect_ledger.record_aaca_reconciliation(
+                    idempotency_key=resolved_key,
+                    observed_algorithm_card_digest=norm_obs_card,
+                    observed_gate_verdicts_digest=norm_obs_verdicts,
+                    algorithm_card_invalidated=algorithm_card_invalidated,
+                    expected_fence=execute_fence,
+                    expected_from_state=EffectLedgerState.EXECUTE,
+                    receipt=receipt,
+                )
+                self._last_aaca_reconciliation = updated_rec.aaca_reconciliation
+                unreconciled_receipt = self._attach_graph_digest_to_receipt(
+                    self._fail_closed_aaca_receipt(
+                        effective_proposal,
+                        reason_label=REASON_REJECTED_UNRECONCILED_FAILURE,
+                        chain_id=receipt.chain_id,
+                    ),
+                    graph_result,
+                )
+                return ProposalOutcome(
+                    proposal=effective_proposal,
+                    receipt=unreconciled_receipt,
+                    forwarded_to_attendant=False,
+                    human_decision=None,
+                    latency_ms=(time.perf_counter() - start) * 1000.0,
+                    idempotency_key=resolved_key,
+                    effect_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                    graph_result=graph_result,
+                    operational_envelope=envelope_result,
+                    **graph_fields,
+                )
 
         # Salvaguarda fail-closed: rejeições, REJECTED_INDETERMINATE, COMPLIANCE_VIOLATION e SAFETY_VETO nunca chegam ao atendente.
         blocked_codes = {
@@ -1975,15 +2547,45 @@ class ActionGateCopilotClient:
                 human_decision = attendant_callback(effective_proposal, receipt)
                 validate_human_decision_binding(receipt, human_decision)
             except Exception as exc:
-                self._effect_ledger.transition(
-                    idempotency_key=resolved_key,
-                    to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
-                    expected_fence=execute_fence,
-                    expected_from_state=EffectLedgerState.EXECUTE,
-                    reason=f"attendant_delivery_uncertain:{type(exc).__name__}:{exc}",
-                    receipt=receipt,
-                    forwarded_to_attendant=False,
-                )
+                attendant_err = f"attendant_delivery_uncertain:{type(exc).__name__}:{exc}"
+                if effective_aaca_ref is not None:
+                    s6_record = AacaReconciliationRecord(
+                        operation_id=derive_operation_id(resolved_key),
+                        idempotency_key=resolved_key,
+                        status=AacaReconciliationStatus.EFFECT_FAILURE,
+                        reconciled=False,
+                        requires_hold=True,
+                        requires_reaudit=True,
+                        recommended_ledger_state="RECONCILIATION_REQUIRED",
+                        reason_code=REASON_REJECTED_UNRECONCILED_FAILURE,
+                        reason=f"{REASON_REJECTED_UNRECONCILED_FAILURE}:{attendant_err}",
+                        algorithm_card_digest=effective_aaca_ref.algorithm_card_digest,
+                        gate_verdicts_digest=effective_aaca_ref.gate_verdicts_digest,
+                        observed_algorithm_card_digest=observed_algorithm_card_digest,
+                        observed_gate_verdicts_digest=observed_gate_verdicts_digest,
+                        recorded_at_epoch=time.time(),
+                    )
+                    self._last_aaca_reconciliation = s6_record
+                    self._effect_ledger.transition(
+                        idempotency_key=resolved_key,
+                        to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                        expected_fence=execute_fence,
+                        expected_from_state=EffectLedgerState.EXECUTE,
+                        reason=s6_record.reason,
+                        receipt=receipt,
+                        forwarded_to_attendant=False,
+                        aaca_reconciliation=s6_record,
+                    )
+                else:
+                    self._effect_ledger.transition(
+                        idempotency_key=resolved_key,
+                        to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                        expected_fence=execute_fence,
+                        expected_from_state=EffectLedgerState.EXECUTE,
+                        reason=attendant_err,
+                        receipt=receipt,
+                        forwarded_to_attendant=False,
+                    )
                 return ProposalOutcome(
                     proposal=effective_proposal,
                     receipt=receipt,
@@ -1997,15 +2599,44 @@ class ActionGateCopilotClient:
                     **graph_fields,
                 )
 
-        self._effect_ledger.transition(
-            idempotency_key=resolved_key,
-            to_state=EffectLedgerState.COMMIT,
-            expected_fence=execute_fence,
-            expected_from_state=EffectLedgerState.EXECUTE,
-            receipt=receipt,
-            human_decision=human_decision,
-            forwarded_to_attendant=True,
-        )
+        if effective_aaca_ref is not None:
+            reconciled_s6 = AacaReconciliationRecord(
+                operation_id=derive_operation_id(resolved_key),
+                idempotency_key=resolved_key,
+                status=AacaReconciliationStatus.RECONCILED,
+                reconciled=True,
+                requires_hold=False,
+                requires_reaudit=False,
+                recommended_ledger_state="Commit",
+                reason_code="ADMITTED_AACA_SEAM_S6",
+                reason="aaca_seam_s6_reconciled",
+                algorithm_card_digest=effective_aaca_ref.algorithm_card_digest,
+                gate_verdicts_digest=effective_aaca_ref.gate_verdicts_digest,
+                observed_algorithm_card_digest=norm_obs_card,
+                observed_gate_verdicts_digest=norm_obs_verdicts,
+                recorded_at_epoch=time.time(),
+            )
+            self._last_aaca_reconciliation = reconciled_s6
+            self._effect_ledger.transition(
+                idempotency_key=resolved_key,
+                to_state=EffectLedgerState.COMMIT,
+                expected_fence=execute_fence,
+                expected_from_state=EffectLedgerState.EXECUTE,
+                receipt=receipt,
+                human_decision=human_decision,
+                forwarded_to_attendant=True,
+                aaca_reconciliation=reconciled_s6,
+            )
+        else:
+            self._effect_ledger.transition(
+                idempotency_key=resolved_key,
+                to_state=EffectLedgerState.COMMIT,
+                expected_fence=execute_fence,
+                expected_from_state=EffectLedgerState.EXECUTE,
+                receipt=receipt,
+                human_decision=human_decision,
+                forwarded_to_attendant=True,
+            )
         return ProposalOutcome(
             proposal=effective_proposal,
             receipt=receipt,

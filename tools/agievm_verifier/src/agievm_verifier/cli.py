@@ -31,6 +31,7 @@ from agievm_verifier.abi import (
 from agievm_verifier.agi_n1_receipt_canon import (
     TrustedBaseManifest,
     TrustedBaseManifestError,
+    _loads_strict_json_object,
     canonicalize_jcs,
 )
 from agievm_verifier.client import (
@@ -291,21 +292,13 @@ def _load_json_object(path: Path, *, flag_name: str) -> dict[str, Any]:
         ) from exc
 
     try:
-        parsed = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+        return _loads_strict_json_object(raw_text, context=f"arquivo {flag_name}")
+    except ValueError as exc:
         raise VerificationError(
             f"JSON inválido em {flag_name} ({path}): {exc}",
             error_code=VerifierErrorCode.INVALID_RECEIPT_JSON,
             exit_code=EXIT_CLI_USAGE,
         ) from exc
-
-    if not isinstance(parsed, dict):
-        raise VerificationError(
-            f"Arquivo {flag_name} deve conter um objeto JSON",
-            error_code=VerifierErrorCode.INVALID_RECEIPT_JSON,
-            exit_code=EXIT_CLI_USAGE,
-        )
-    return parsed
 
 
 def verify_receipt(

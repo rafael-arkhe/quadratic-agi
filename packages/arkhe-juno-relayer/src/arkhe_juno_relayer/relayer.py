@@ -45,6 +45,7 @@ from .ledger import (
     AnchorEffectState,
     EffectLedger,
     EffectRecord,
+    RelayerLedgerPurgeReceipt,
     SqliteEffectLedger,
     compute_idempotency_key,
 )
@@ -193,6 +194,15 @@ class AnchorRelayerConfig:
     require_zero_fee_feepay: bool = True
     transport_mode: Literal["axelar_gmp", "direct"] = "axelar_gmp"
     ledger_path: str | Path | None = None
+    ledger_retention_seconds: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.ledger_retention_seconds is not None and (
+            isinstance(self.ledger_retention_seconds, bool)
+            or not isinstance(self.ledger_retention_seconds, int)
+            or self.ledger_retention_seconds <= 0
+        ):
+            raise ValueError("FAIL_CLOSED: ledger_retention_seconds deve ser um inteiro > 0.")
 
 
 def _extract_onchain_receipt(response: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
@@ -244,6 +254,11 @@ class AnchorRelayer:
             self.ledger.mark_incomplete_for_reconciliation(
                 chain_id=self.config.juno_chain_id,
                 contract_addr=self.config.juno_contract_address,
+            )
+        self.last_purge_receipt: RelayerLedgerPurgeReceipt | None = None
+        if self.config.ledger_retention_seconds is not None:
+            self.last_purge_receipt = self.ledger.purge_expired_terminal(
+                max_age_seconds=self.config.ledger_retention_seconds
             )
 
     def compute_event_idempotency_key(self, event: EvmReceiptEvent) -> str:
@@ -689,11 +704,24 @@ class JunoAnchorRelayer:
         runner: CommandRunner | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         logger: logging.Logger | None = None,
+        ledger: EffectLedger | None = None,
     ) -> None:
         self.config = config
         self._runner = runner or default_command_runner
         self._sleep = sleep_fn
         self._logger = logger or LOGGER
+        self.ledger: EffectLedger | None = ledger
+        self.last_purge_receipt: RelayerLedgerPurgeReceipt | None = None
+        if self.ledger is not None:
+            if isinstance(self.ledger, SqliteEffectLedger):
+                self.ledger.mark_incomplete_for_reconciliation(
+                    chain_id=self.config.chain_id,
+                    contract_addr=self.config.contract_address,
+                )
+            if self.config.ledger_retention_seconds is not None:
+                self.last_purge_receipt = self.ledger.purge_expired_terminal(
+                    max_age_seconds=self.config.ledger_retention_seconds
+                )
         self._nodes: tuple[str, ...] = config.endpoints
         self._active_node_index: int = 0
         self.last_rejection_code: str | None = None

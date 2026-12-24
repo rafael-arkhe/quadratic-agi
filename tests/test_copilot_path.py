@@ -19,6 +19,7 @@ Valida:
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import math
 import os
@@ -50,10 +51,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from agi_core.copilot import facade_adapter  # noqa: E402
 from agi_core.copilot.effect_ledger import (  # noqa: E402
+    REDACTED_AFTER_TTL_MARKER,
     CopilotEffectLedgerPort,
     EffectLedgerError,
     EffectLedgerState,
     LedgerPurgeReceipt,
+    LedgerScrubReceipt,
     SqliteProposalEffectLedger,
     derive_operation_id,
 )
@@ -709,6 +712,186 @@ def test_copilot_effect_ledger_idempotent_replay_and_restart_persistence(tmp_pat
         EffectLedgerState.COMMIT,
     ]
     assert persisted.transitions[-1].receipt_digest == first.receipt.receipt_hash[2:]
+
+
+def test_copilot_effect_ledger_scrubs_expired_terminal_payloads_keeping_idempotency(
+    tmp_path: Path,
+) -> None:
+    """Scrubbing após TTL redata `human_decision_json` e `reason` terminais preservando replay protection."""
+    gate_address = "0x0000000000000000000000000000000000001099"
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=799)
+    prop_expired = backend.generate_proposal("approved")
+    prop_fresh = backend.generate_proposal("approved")
+    prop_pending = backend.generate_proposal("approved")
+
+    ledger_db = tmp_path / "copilot_scrub_ttl.sqlite3"
+    rpc_expired = _EffectLedgerRpcHarness(proposal=prop_expired, gate_address=gate_address)
+    rpc_fresh = _EffectLedgerRpcHarness(proposal=prop_fresh, gate_address=gate_address)
+    rpc_pending = _EffectLedgerRpcHarness(proposal=prop_pending, gate_address=gate_address)
+
+    key_expired = "idem-copilot-scrub-expired-001"
+    key_fresh = "idem-copilot-scrub-fresh-002"
+    key_pending = "idem-copilot-scrub-pending-003"
+
+    attendant_calls = 0
+
+    def attendant(prop: N1Proposal, rec: OnChainReceipt) -> HumanDecision:
+        nonlocal attendant_calls
+        attendant_calls += 1
+        return HumanDecision(
+            decision_id=f"hd-scrub-{prop.proposal_id}-{attendant_calls}",
+            proposal_id=prop.proposal_id,
+            receipt_hash=rec.receipt_hash,
+            attendant_id="attendant-pii-sensitive",
+            accepted=True,
+            rationale_code="APPROVED_WITH_SENSITIVE_CONTEXT",
+        )
+
+    client_expired = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+        runtime_client=rpc_expired,
+        effect_ledger_path=ledger_db,
+    )
+    committed_expired = client_expired.propose_and_deliver(
+        prop_expired, attendant_callback=attendant, idempotency_key=key_expired
+    )
+    assert committed_expired.effect_state == EffectLedgerState.COMMIT
+    assert committed_expired.human_decision is not None
+    assert rpc_expired.send_tx_calls == 1
+    assert attendant_calls == 1
+
+    # Registra um segundo efeito terminal ainda dentro da janela de retenção (fresco).
+    client_fresh = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+        runtime_client=rpc_fresh,
+        effect_ledger_path=ledger_db,
+    )
+    committed_fresh = client_fresh.propose_and_deliver(
+        prop_fresh, attendant_callback=attendant, idempotency_key=key_fresh
+    )
+    assert committed_fresh.effect_state == EffectLedgerState.COMMIT
+    assert committed_fresh.human_decision is not None
+
+    # Registra um efeito não terminal (RECONCILIATION_REQUIRED) que nunca pode ser redatado.
+    def failing_attendant(prop: N1Proposal, rec: OnChainReceipt) -> HumanDecision:
+        raise TimeoutError("timeout sensível em reconciliação pendente")
+
+    client_pending = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+        runtime_client=rpc_pending,
+        effect_ledger_path=ledger_db,
+    )
+    pending_outcome = client_pending.propose_and_deliver(
+        prop_pending, attendant_callback=failing_attendant, idempotency_key=key_pending
+    )
+    assert pending_outcome.effect_state == EffectLedgerState.RECONCILIATION_REQUIRED
+
+    # Captura os valores originais persistidos e ajusta timestamps/reason para simular expiração seletiva.
+    orig_reason = "justificativa-sensivel-commit-expirado"
+    with sqlite3.connect(ledger_db) as raw_conn:
+        raw_conn.row_factory = sqlite3.Row
+        raw_conn.execute(
+            "UPDATE proposal_effects SET reason = ?, updated_at_epoch = ? WHERE idempotency_key = ?",
+            (orig_reason, 1_000.0, key_expired),
+        )
+        raw_conn.execute(
+            "UPDATE proposal_effects SET updated_at_epoch = ? WHERE idempotency_key = ?",
+            (1_000.0, key_pending),
+        )
+        raw_conn.execute(
+            "UPDATE proposal_effects SET updated_at_epoch = ? WHERE idempotency_key = ?",
+            (1_950.0, key_fresh),
+        )
+        raw_conn.commit()
+
+        orig_expired = raw_conn.execute(
+            "SELECT human_decision_json, reason FROM proposal_effects WHERE idempotency_key = ?",
+            (key_expired,),
+        ).fetchone()
+        assert orig_expired is not None
+        orig_hd_json = str(orig_expired["human_decision_json"])
+        assert "attendant-pii-sensitive" in orig_hd_json
+        assert orig_expired["reason"] == orig_reason
+
+        orig_pending_reason = str(
+            raw_conn.execute(
+                "SELECT reason FROM proposal_effects WHERE idempotency_key = ?",
+                (key_pending,),
+            ).fetchone()["reason"]
+        )
+
+    ledger = SqliteProposalEffectLedger(ledger_db)
+    assert isinstance(ledger, CopilotEffectLedgerPort)
+
+    # Validação fail-closed para TTL inválido.
+    with pytest.raises(EffectLedgerError, match="FAIL_CLOSED"):
+        ledger.scrub_expired_terminal_payloads(max_age_seconds=-1.0, now_epoch=2_000.0)
+
+    receipt = ledger.scrub_expired_terminal_payloads(max_age_seconds=500.0, now_epoch=2_000.0)
+    assert isinstance(receipt, LedgerScrubReceipt)
+    assert receipt.scrubbed_rows == 1
+    assert receipt.scrubbed_fields == 2
+    assert receipt.cutoff_epoch == 1_500.0
+    assert receipt.redacted_marker == REDACTED_AFTER_TTL_MARKER
+
+    expected_hd_marker = (
+        f"{REDACTED_AFTER_TTL_MARKER}:sha256:"
+        f"{hashlib.sha256(orig_hd_json.encode('utf-8')).hexdigest()}"
+    )
+    expected_reason_marker = (
+        f"{REDACTED_AFTER_TTL_MARKER}:sha256:"
+        f"{hashlib.sha256(orig_reason.encode('utf-8')).hexdigest()}"
+    )
+
+    with sqlite3.connect(ledger_db) as raw_conn:
+        raw_conn.row_factory = sqlite3.Row
+        row_expired = raw_conn.execute(
+            "SELECT idempotency_key, state, human_decision_json, reason "
+            "FROM proposal_effects WHERE idempotency_key = ?",
+            (key_expired,),
+        ).fetchone()
+        assert row_expired is not None
+        assert row_expired["state"] == EffectLedgerState.COMMIT.value
+        assert row_expired["human_decision_json"] == expected_hd_marker
+        assert row_expired["reason"] == expected_reason_marker
+        assert "attendant-pii-sensitive" not in str(row_expired["human_decision_json"])
+
+        row_fresh = raw_conn.execute(
+            "SELECT human_decision_json, reason FROM proposal_effects WHERE idempotency_key = ?",
+            (key_fresh,),
+        ).fetchone()
+        assert row_fresh is not None
+        assert "attendant-pii-sensitive" in str(row_fresh["human_decision_json"])
+        assert not str(row_fresh["reason"]).startswith(REDACTED_AFTER_TTL_MARKER)
+
+        row_pending = raw_conn.execute(
+            "SELECT reason FROM proposal_effects WHERE idempotency_key = ?",
+            (key_pending,),
+        ).fetchone()
+        assert row_pending is not None
+        assert str(row_pending["reason"]) == orig_pending_reason
+
+    # Segunda execução com o mesmo cutoff é idempotente (não re-hasheia marcadores já redatados).
+    second_scrub = ledger.scrub_expired_terminal_payloads(max_age_seconds=500.0, now_epoch=2_000.0)
+    assert second_scrub.scrubbed_rows == 0
+    assert second_scrub.scrubbed_fields == 0
+
+    # Replay tardio após scrubbing preserva proteção perpétua de idempotency_key sem re-despachar RPC/atendente.
+    late_replay = client_expired.propose_and_deliver(
+        prop_expired, attendant_callback=attendant, idempotency_key=key_expired
+    )
+    assert late_replay.effect_state == EffectLedgerState.COMMIT
+    assert late_replay.human_decision is None
+    assert late_replay.forwarded_to_attendant is True
+    assert rpc_expired.send_tx_calls == 1
+    assert attendant_calls == 2  # Apenas 1 (expired) + 1 (fresh); zero chamadas no replay tardio.
 
 
 def test_copilot_effect_ledger_reconciliation_required_blocks_duplicate_human_decision(
@@ -2835,3 +3018,133 @@ def test_copilot_operational_envelope_enforces_p99_100ms_and_fail_closed_indeter
         assert v_outcome.operational_envelope.failure_reason == expected_reason, label
         assert v_outcome.operational_envelope.stage == "verifier_check", label
         assert attendant_called is False, label
+
+
+def test_copilot_propose_enforces_configured_ledger_ttl_purge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`ActionGateCopilotClient` aplica TTL via `ledger_retention_seconds` e `ARKHE_COPILOT_LEDGER_TTL_SECONDS` em modo fail-closed."""
+    gate_address = "0x0000000000000000000000000000000000001009"
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=909)
+    now_epoch = time.time()
+    expired_ts = now_epoch - 7_200.0
+    fresh_ts = now_epoch - 30.0
+
+    def _seed_ledger(db_path: Path, prefix: str) -> tuple[str, str, str]:
+        ledger = SqliteProposalEffectLedger(db_path)
+        prop_old = backend.generate_proposal("approved")
+        prop_fresh = backend.generate_proposal("approved")
+        prop_inflight = backend.generate_proposal("approved")
+
+        key_old = f"{prefix}-compensate-old"
+        key_fresh = f"{prefix}-compensate-fresh"
+        key_inflight = f"{prefix}-prepare-old"
+
+        for key, prop in (
+            (key_old, prop_old),
+            (key_fresh, prop_fresh),
+            (key_inflight, prop_inflight),
+        ):
+            ledger.reserve(
+                idempotency_key=key,
+                proposal_id=prop.proposal_id,
+                proposal_hash=prop.proposal_hash,
+                gate_address=gate_address,
+            )
+
+        for key in (key_old, key_fresh):
+            ledger.transition(
+                idempotency_key=key,
+                to_state=EffectLedgerState.EXECUTE,
+                expected_fence=0,
+                expected_from_state=EffectLedgerState.PREPARE,
+            )
+            ledger.transition(
+                idempotency_key=key,
+                to_state=EffectLedgerState.COMPENSATE,
+                expected_fence=1,
+                expected_from_state=EffectLedgerState.EXECUTE,
+                reason="rejected_on_chain",
+            )
+
+        with sqlite3.connect(db_path) as raw_conn:
+            for old_key in (key_old, key_inflight):
+                raw_conn.execute(
+                    "UPDATE proposal_effects SET created_at_epoch = ?, updated_at_epoch = ? WHERE idempotency_key = ?",
+                    (expired_ts, expired_ts, old_key),
+                )
+            raw_conn.execute(
+                "UPDATE proposal_effects SET created_at_epoch = ?, updated_at_epoch = ? WHERE idempotency_key = ?",
+                (fresh_ts, fresh_ts, key_fresh),
+            )
+            raw_conn.commit()
+        return key_old, key_fresh, key_inflight
+
+    # 1. Fail-closed: `ledger_retention_seconds` explícito inválido levanta ValueError.
+    for invalid_ttl in (0, -10, True, False):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            ActionGateCopilotClient(
+                rpc_url="http://127.0.0.1:8545",
+                gate_address=gate_address,
+                private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+                effect_ledger_path=tmp_path / "invalid_arg.sqlite3",
+                ledger_retention_seconds=invalid_ttl,
+            )
+
+    # 2. Fail-closed: `ARKHE_COPILOT_LEDGER_TTL_SECONDS` inválido levanta ValueError.
+    for invalid_env in ("0", "-5", "abc", "3.14", "   "):
+        monkeypatch.setenv("ARKHE_COPILOT_LEDGER_TTL_SECONDS", invalid_env)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            ActionGateCopilotClient(
+                rpc_url="http://127.0.0.1:8545",
+                gate_address=gate_address,
+                private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+                effect_ledger_path=tmp_path / "invalid_env.sqlite3",
+            )
+    monkeypatch.delenv("ARKHE_COPILOT_LEDGER_TTL_SECONDS", raising=False)
+
+    # 3. Argumento explícito `ledger_retention_seconds=3600` expurga terminais expirados no boot.
+    arg_db = tmp_path / "copilot_ttl_arg.sqlite3"
+    key_old, key_fresh, key_inflight = _seed_ledger(arg_db, "arg")
+    client_arg = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+        effect_ledger_path=arg_db,
+        ledger_retention_seconds=3600,
+    )
+    assert client_arg.ledger_retention_seconds == 3600
+    assert isinstance(client_arg.last_ledger_purge_receipt, LedgerPurgeReceipt)
+    assert client_arg.last_ledger_purge_receipt.purged_effects == 1
+    assert client_arg.last_ledger_purge_receipt.preserved_non_terminal == 1
+    assert client_arg.effect_ledger.get(key_old) is None
+    fresh_rec = client_arg.effect_ledger.get(key_fresh)
+    assert fresh_rec is not None and fresh_rec.state == EffectLedgerState.COMPENSATE
+    inflight_rec = client_arg.effect_ledger.get(key_inflight)
+    assert inflight_rec is not None and inflight_rec.state == EffectLedgerState.PREPARE
+
+    # 4. Variável de ambiente `ARKHE_COPILOT_LEDGER_TTL_SECONDS=3600` expurga terminais expirados no boot.
+    env_db = tmp_path / "copilot_ttl_env.sqlite3"
+    env_old, env_fresh, env_inflight = _seed_ledger(env_db, "env")
+    monkeypatch.setenv("ARKHE_COPILOT_LEDGER_TTL_SECONDS", "3600")
+    client_env = ActionGateCopilotClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+        effect_ledger_path=env_db,
+    )
+    assert client_env.ledger_retention_seconds == 3600
+    assert isinstance(client_env.last_ledger_purge_receipt, LedgerPurgeReceipt)
+    assert client_env.last_ledger_purge_receipt.purged_effects == 1
+    assert client_env.effect_ledger.get(env_old) is None
+    assert client_env.effect_ledger.get(env_fresh) is not None
+    assert client_env.effect_ledger.get(env_inflight) is not None
+
+    # 5. Método público `purge_expired_ledger_records()` expurga sob demanda com TTL explícito.
+    on_demand_receipt = client_env.purge_expired_ledger_records(max_age_seconds=10)
+    assert isinstance(on_demand_receipt, LedgerPurgeReceipt)
+    assert on_demand_receipt.purged_effects == 1
+    assert client_env.effect_ledger.get(env_fresh) is None
+    assert client_env.effect_ledger.get(env_inflight) is not None

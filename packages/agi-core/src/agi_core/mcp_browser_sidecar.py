@@ -16,6 +16,9 @@ from __future__ import annotations
 
 import json
 import os
+import select
+import signal
+import stat
 import subprocess
 import sys
 import time
@@ -23,7 +26,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import urljoin
 
 from agi_core.langgraph_contract import (
@@ -33,12 +36,110 @@ from agi_core.langgraph_contract import (
     LangGraphContractError,
     validate_browser_tool_arguments,
 )
-from agi_core.runtime_client import RuntimeClientError, fetch_bounded_http_bytes
+from agi_core.runtime_client import (
+    BrowserHttpTransport,
+    RuntimeClientError,
+    _resolve_w3c_trace_headers,
+)
 
 _MAX_EXPIRED_TOMBSTONES: int = 256
 _TRACKED_TAGS: frozenset[str] = frozenset(
     {"input", "textarea", "button", "a", "div", "p", "span", "h1", "h2", "h3"}
 )
+ALLOWED_SIDECAR_HOST_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TMPDIR",
+        "TZ",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "SYSTEMROOT",
+        "COMSPEC",
+    }
+)
+MAX_MCP_RPC_LINE_BYTES: int = 1_048_576
+
+
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise LangGraphContractError(
+        f"FAIL_CLOSED: constante JSON não-finita proibida no transporte MCP JSON-RPC: {token!r}."
+    )
+
+
+def validate_sidecar_binary_path(raw_path: str) -> str:
+    """Valida caminho do binário `ARKHE_MCP_BIN` de forma fail-closed."""
+    if not isinstance(raw_path, str) or not raw_path or not raw_path.strip():
+        raise LangGraphContractError(
+            "FAIL_CLOSED: ARKHE_MCP_BIN deve ser um caminho absoluto não vazio."
+        )
+    if "\x00" in raw_path or raw_path != raw_path.strip():
+        raise LangGraphContractError(
+            "FAIL_CLOSED: ARKHE_MCP_BIN contém caracteres inválidos ou espaços nas extremidades."
+        )
+    path = Path(raw_path)
+    if not path.is_absolute():
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: ARKHE_MCP_BIN deve ser caminho absoluto, recebido {raw_path!r}."
+        )
+    try:
+        st = path.stat()
+    except OSError as exc:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: ARKHE_MCP_BIN inexistente ou inacessível ({raw_path!r}): {exc}"
+        ) from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: ARKHE_MCP_BIN deve apontar para arquivo regular, recebido {raw_path!r}."
+        )
+    if not os.access(path, os.X_OK):
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: ARKHE_MCP_BIN não possui permissão de execução ({raw_path!r})."
+        )
+    return str(path.resolve())
+
+
+def build_sidecar_env(
+    config: BrowserSandboxConfig,
+    *,
+    host_env: Mapping[str, str] | None = None,
+    traceparent: str | None = None,
+    tracestate: str | None = None,
+) -> dict[str, str]:
+    """Constrói o dicionário de ambiente mínimo permitido para o sidecar MCP."""
+    if not isinstance(config, BrowserSandboxConfig):
+        raise LangGraphContractError(
+            "FAIL_CLOSED: config deve ser instância de BrowserSandboxConfig."
+        )
+    source_env = os.environ if host_env is None else host_env
+    env: dict[str, str] = {
+        key: str(source_env[key])
+        for key in ALLOWED_SIDECAR_HOST_ENV_KEYS
+        if key in source_env and source_env[key] != ""
+    }
+    env.setdefault("PATH", "/usr/bin:/bin")
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+
+    env["ARKHE_MCP_BROWSER_ALLOWED_DOMAINS"] = ",".join(config.allowed_domains)
+    env["ARKHE_MCP_BROWSER_MAX_SESSIONS"] = str(config.max_concurrent_sessions)
+    env["ARKHE_MCP_BROWSER_TTL_MS"] = str(config.session_ttl_ms)
+    env["ARKHE_MCP_BROWSER_MAX_BYTES"] = str(config.max_response_bytes)
+    env["ARKHE_MCP_BROWSER_TIMEOUT_MS"] = str(config.request_timeout_ms)
+
+    trace_headers = _resolve_w3c_trace_headers(
+        traceparent=traceparent,
+        tracestate=tracestate,
+    )
+    if "traceparent" in trace_headers:
+        env["ARKHE_MCP_BROWSER_TRACEPARENT"] = trace_headers["traceparent"]
+        if "tracestate" in trace_headers:
+            env["ARKHE_MCP_BROWSER_TRACESTATE"] = trace_headers["tracestate"]
+    return env
 
 
 @dataclass
@@ -148,7 +249,14 @@ def _browser_error(code: str, message: str) -> dict[str, Any]:
 class BrowserSandboxSidecarEngine:
     """Motor determinístico de sessões DOM sandboxed com allowlist, concorrência e TTL."""
 
-    def __init__(self, config: BrowserSandboxConfig) -> None:
+    def __init__(
+        self,
+        config: BrowserSandboxConfig,
+        *,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
+        transport: BrowserHttpTransport | None = None,
+    ) -> None:
         if not isinstance(config, BrowserSandboxConfig):
             raise LangGraphContractError(
                 "FAIL_CLOSED: config deve ser instância de BrowserSandboxConfig."
@@ -156,6 +264,14 @@ class BrowserSandboxSidecarEngine:
         self._config = config
         self._active: dict[str, _BrowserSession] = {}
         self._expired: set[str] = set()
+        self._transport = transport or BrowserHttpTransport(
+            timeout_secs=config.request_timeout_ms / 1000.0,
+            max_bytes=config.max_response_bytes,
+            body_limit_policy="reject",
+            default_headers={"User-Agent": "arkhe-mcp-browser-sidecar/1.0"},
+            traceparent=traceparent,
+            tracestate=tracestate,
+        )
 
     @property
     def config(self) -> BrowserSandboxConfig:
@@ -184,34 +300,21 @@ class BrowserSandboxSidecarEngine:
             f"FAIL_CLOSED: sessão {session_id!r} inexistente.",
         )
 
-    def _fetch_html(self, validated_url: str) -> tuple[int, str] | dict[str, Any]:
-        timeout_sec = self._config.request_timeout_ms / 1000.0
+    def _fetch_via_transport(self, validated_url: str) -> tuple[int, str] | dict[str, Any]:
         try:
-            response = fetch_bounded_http_bytes(
+            response = self._transport.fetch(
                 validated_url,
                 method="GET",
-                headers={"User-Agent": "arkhe-mcp-browser-sidecar/1.0"},
-                timeout_sec=timeout_sec,
+                timeout_secs=self._config.request_timeout_ms / 1000.0,
                 max_bytes=self._config.max_response_bytes,
-                reject_if_exceeds_max_bytes=True,
+                body_limit_policy="reject",
             )
+            return response.status_code, response.decode_text(encoding="utf-8", errors="replace")
         except RuntimeClientError as exc:
             if exc.error_code == "http_redirect_blocked":
-                code_str = f" {exc.http_status}" if exc.http_status is not None else ""
-                return _browser_error(
-                    "http_redirect_blocked",
-                    f"FAIL_CLOSED: redirecionamento HTTP{code_str} bloqueado pela proteção anti-SSRF.",
-                )
+                return _browser_error("http_redirect_blocked", str(exc))
             if exc.error_code == "response_too_large":
-                return _browser_error(
-                    "response_too_large",
-                    f"FAIL_CLOSED: corpo HTTP excedeu max_response_bytes ({self._config.max_response_bytes}).",
-                )
-            if exc.http_status is not None:
-                return _browser_error(
-                    "navigation_failed",
-                    f"FAIL_CLOSED: HTTP {exc.http_status} ao buscar {validated_url!r}.",
-                )
+                return _browser_error("response_too_large", str(exc))
             return _browser_error(
                 "navigation_failed",
                 f"FAIL_CLOSED: falha ao buscar {validated_url!r}: {exc}",
@@ -221,7 +324,6 @@ class BrowserSandboxSidecarEngine:
                 "navigation_failed",
                 f"FAIL_CLOSED: falha ao buscar {validated_url!r}: {exc}",
             )
-        return response.status_code, response.body.decode("utf-8", errors="replace")
 
     def handle_tool_call(
         self,
@@ -263,7 +365,7 @@ class BrowserSandboxSidecarEngine:
                 f"FAIL_CLOSED: limite de sessões concorrentes atingido ({self._config.max_concurrent_sessions}).",
             )
 
-        fetched = self._fetch_html(validated_url)
+        fetched = self._fetch_via_transport(validated_url)
         if isinstance(fetched, dict):
             return True, fetched
         status_code, html = fetched
@@ -348,7 +450,7 @@ class BrowserSandboxSidecarEngine:
                 validated_url = self._config.validate_url(resolved)
             except LangGraphContractError as exc:
                 return True, _browser_error("allowlist_or_ssrf_blocked", str(exc))
-            fetched = self._fetch_html(validated_url)
+            fetched = self._fetch_via_transport(validated_url)
             if isinstance(fetched, dict):
                 return True, fetched
             _, html = fetched
@@ -436,9 +538,28 @@ def _config_from_env() -> BrowserSandboxConfig:
     )
 
 
-def run_stdio_mcp_server(config: BrowserSandboxConfig) -> None:
+def run_stdio_mcp_server(
+    config: BrowserSandboxConfig,
+    *,
+    traceparent: str | None = None,
+    tracestate: str | None = None,
+) -> None:
     """Executa o loop JSON-RPC 2.0 MCP sobre `stdin`/`stdout` no processo sidecar."""
-    engine = BrowserSandboxSidecarEngine(config)
+    effective_traceparent = (
+        traceparent
+        if traceparent is not None
+        else (os.environ.get("ARKHE_MCP_BROWSER_TRACEPARENT") or os.environ.get("TRACEPARENT"))
+    )
+    effective_tracestate = (
+        tracestate
+        if tracestate is not None
+        else (os.environ.get("ARKHE_MCP_BROWSER_TRACESTATE") or os.environ.get("TRACESTATE"))
+    )
+    engine = BrowserSandboxSidecarEngine(
+        config,
+        traceparent=effective_traceparent,
+        tracestate=effective_tracestate,
+    )
     tools_payload = [
         {
             "name": name,
@@ -453,14 +574,14 @@ def run_stdio_mcp_server(config: BrowserSandboxConfig) -> None:
         if not line:
             continue
         try:
-            req = json.loads(line)
-        except json.JSONDecodeError as exc:
+            req = json.loads(line, parse_constant=_reject_non_finite_json_constant)
+        except (json.JSONDecodeError, LangGraphContractError) as exc:
             resp = {
                 "jsonrpc": "2.0",
                 "id": None,
                 "error": {"code": -32700, "message": f"JSON inválido: {exc}"},
             }
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False, allow_nan=False) + "\n")
             sys.stdout.flush()
             continue
 
@@ -495,7 +616,10 @@ def run_stdio_mcp_server(config: BrowserSandboxConfig) -> None:
                 "id": req_id,
                 "result": {
                     "content": [
-                        {"type": "text", "text": json.dumps(structured, ensure_ascii=False)}
+                        {
+                            "type": "text",
+                            "text": json.dumps(structured, ensure_ascii=False, allow_nan=False),
+                        }
                     ],
                     "structuredContent": structured,
                     "isError": is_error,
@@ -508,7 +632,7 @@ def run_stdio_mcp_server(config: BrowserSandboxConfig) -> None:
                 "error": {"code": -32601, "message": f"Método desconhecido: {method}"},
             }
 
-        sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+        sys.stdout.write(json.dumps(resp, ensure_ascii=False, allow_nan=False) + "\n")
         sys.stdout.flush()
 
 
@@ -520,6 +644,8 @@ class McpBrowserSidecarClient:
         config: BrowserSandboxConfig,
         *,
         server_command: Sequence[str] | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
     ) -> None:
         if not isinstance(config, BrowserSandboxConfig):
             raise LangGraphContractError(
@@ -528,37 +654,35 @@ class McpBrowserSidecarClient:
         self._config = config
         self._req_id = 0
         self._closed = False
+        self._stdout_buf = bytearray()
 
-        env = dict(os.environ)
-        env["ARKHE_MCP_BROWSER_ALLOWED_DOMAINS"] = ",".join(config.allowed_domains)
-        env["ARKHE_MCP_BROWSER_MAX_SESSIONS"] = str(config.max_concurrent_sessions)
-        env["ARKHE_MCP_BROWSER_TTL_MS"] = str(config.session_ttl_ms)
-        env["ARKHE_MCP_BROWSER_MAX_BYTES"] = str(config.max_response_bytes)
-        env["ARKHE_MCP_BROWSER_TIMEOUT_MS"] = str(config.request_timeout_ms)
-
-        src_dir = str(Path(__file__).resolve().parents[1])
-        existing_pypath = env.get("PYTHONPATH", "")
-        if src_dir not in existing_pypath.split(os.pathsep):
-            env["PYTHONPATH"] = (
-                f"{src_dir}{os.pathsep}{existing_pypath}" if existing_pypath else src_dir
-            )
+        env = build_sidecar_env(
+            config,
+            traceparent=traceparent,
+            tracestate=tracestate,
+        )
 
         if server_command is not None:
             cmd = list(server_command)
-        elif os.environ.get("ARKHE_MCP_BIN"):
-            cmd = [os.environ["ARKHE_MCP_BIN"]]
+        elif "ARKHE_MCP_BIN" in os.environ and os.environ["ARKHE_MCP_BIN"] != "":
+            cmd = [validate_sidecar_binary_path(os.environ["ARKHE_MCP_BIN"])]
         else:
-            cmd = [sys.executable, "-m", "agi_core.mcp_browser_sidecar"]
+            cmd = [sys.executable, "-s", "-m", "agi_core.mcp_browser_sidecar"]
 
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            bufsize=0,
             env=env,
+            start_new_session=True,
         )
-        self._handshake()
+        try:
+            self._handshake()
+        except Exception:
+            self.close(force=True)
+            raise
 
     @property
     def config(self) -> BrowserSandboxConfig:
@@ -573,8 +697,93 @@ class McpBrowserSidecarClient:
     def _send(self, payload: Mapping[str, Any]) -> None:
         if self._closed or self._proc.stdin is None:
             raise LangGraphContractError("FAIL_CLOSED: processo sidecar MCP encerrado.")
-        self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        self._proc.stdin.flush()
+        try:
+            wire = (json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: payload JSON-RPC inválido para o sidecar MCP: {exc}"
+            ) from exc
+        try:
+            self._proc.stdin.write(wire)
+            self._proc.stdin.flush()
+        except OSError as exc:
+            self.close(force=True)
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: falha ao escrever no stdin do sidecar MCP: {exc}"
+            ) from exc
+
+    def _read_stderr_snippet(self) -> str:
+        if self._proc.stderr is None:
+            return ""
+        try:
+            stderr_fd = self._proc.stderr.fileno()
+            ready, _, _ = select.select([stderr_fd], [], [], 0.05)
+            if not ready:
+                return ""
+            chunk = os.read(stderr_fd, 4096)
+            return chunk.decode("utf-8", errors="replace").strip()
+        except (OSError, ValueError):
+            return ""
+
+    def _read_rpc_line(self) -> str:
+        if self._proc.stdout is None:
+            self.close(force=True)
+            raise LangGraphContractError("FAIL_CLOSED: stdout do sidecar MCP indisponível.")
+        stdout_fd = self._proc.stdout.fileno()
+        timeout_secs = self._config.request_timeout_ms / 1000.0
+        deadline = time.monotonic() + timeout_secs
+
+        while True:
+            nl_idx = self._stdout_buf.find(b"\n")
+            if nl_idx != -1:
+                line_bytes = bytes(self._stdout_buf[: nl_idx + 1])
+                del self._stdout_buf[: nl_idx + 1]
+                if len(line_bytes) > MAX_MCP_RPC_LINE_BYTES:
+                    self.close(force=True)
+                    raise LangGraphContractError(
+                        "FAIL_CLOSED: resposta JSON-RPC do sidecar MCP excedeu o teto de "
+                        f"{MAX_MCP_RPC_LINE_BYTES} bytes."
+                    )
+                try:
+                    return line_bytes.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    self.close(force=True)
+                    raise LangGraphContractError(
+                        f"FAIL_CLOSED: resposta do sidecar MCP com UTF-8 inválido: {exc}"
+                    ) from exc
+
+            if len(self._stdout_buf) > MAX_MCP_RPC_LINE_BYTES:
+                self.close(force=True)
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: resposta JSON-RPC do sidecar MCP excedeu o teto de "
+                    f"{MAX_MCP_RPC_LINE_BYTES} bytes."
+                )
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                self.close(force=True)
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: timeout ao aguardar resposta do sidecar MCP "
+                    f"({self._config.request_timeout_ms}ms)."
+                )
+
+            ready, _, _ = select.select([stdout_fd], [], [], remaining)
+            if not ready:
+                self.close(force=True)
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: timeout ao aguardar resposta do sidecar MCP "
+                    f"({self._config.request_timeout_ms}ms)."
+                )
+
+            read_limit = min(4096, MAX_MCP_RPC_LINE_BYTES - len(self._stdout_buf) + 1)
+            chunk = os.read(stdout_fd, read_limit)
+            if not chunk:
+                stderr_out = self._read_stderr_snippet()
+                self.close(force=True)
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: processo sidecar MCP encerrou inesperadamente: {stderr_out}"
+                )
+            self._stdout_buf.extend(chunk)
 
     def _rpc(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         self._req_id += 1
@@ -582,18 +791,40 @@ class McpBrowserSidecarClient:
         if params is not None:
             req["params"] = dict(params)
         self._send(req)
-        if self._proc.stdout is None:
-            raise LangGraphContractError("FAIL_CLOSED: stdout do sidecar MCP indisponível.")
-        line = self._proc.stdout.readline()
-        if not line:
-            stderr_out = self._proc.stderr.read() if self._proc.stderr else ""
+        line = self._read_rpc_line()
+        try:
+            resp = json.loads(line, parse_constant=_reject_non_finite_json_constant)
+        except (json.JSONDecodeError, LangGraphContractError) as exc:
+            self.close(force=True)
             raise LangGraphContractError(
-                f"FAIL_CLOSED: processo sidecar MCP encerrou inesperadamente: {stderr_out.strip()}"
+                f"FAIL_CLOSED: resposta JSON inválida do sidecar MCP: {exc}"
+            ) from exc
+        if not isinstance(resp, Mapping):
+            self.close(force=True)
+            raise LangGraphContractError(
+                "FAIL_CLOSED: resposta JSON-RPC do sidecar MCP deve ser um objeto JSON."
             )
-        resp = json.loads(line)
+        if resp.get("jsonrpc") != "2.0":
+            self.close(force=True)
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: versão jsonrpc inválida do sidecar MCP: {resp.get('jsonrpc')!r}."
+            )
+        resp_id = resp.get("id")
+        if type(resp_id) is not int or resp_id != self._req_id:
+            self.close(force=True)
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: id JSON-RPC divergente do sidecar MCP "
+                f"(esperado {self._req_id}, recebido {resp_id!r})."
+            )
         if "error" in resp:
             raise LangGraphContractError(f"FAIL_CLOSED: erro JSON-RPC MCP: {resp['error']}")
-        return dict(resp.get("result", {}))
+        result = resp.get("result")
+        if not isinstance(result, Mapping):
+            self.close(force=True)
+            raise LangGraphContractError(
+                "FAIL_CLOSED: resposta JSON-RPC do sidecar MCP sem objeto 'result' válido."
+            )
+        return dict(result)
 
     def _handshake(self) -> None:
         self._rpc(
@@ -634,7 +865,21 @@ class McpBrowserSidecarClient:
         """Retorna função `tool_executor` plugável diretamente em `LangGraphRunner`."""
         return self.call_tool
 
-    def close(self) -> None:
+    def _kill_process(self) -> None:
+        if self._proc.poll() is not None:
+            return
+        if os.name == "posix":
+            try:
+                os.killpg(self._proc.pid, signal.SIGKILL)
+                return
+            except OSError:
+                pass
+        try:
+            self._proc.kill()
+        except OSError:
+            pass
+
+    def close(self, *, force: bool = False) -> None:
         """Encerra o processo sidecar MCP e libera descritores."""
         if self._closed:
             return
@@ -644,11 +889,18 @@ class McpBrowserSidecarClient:
                 self._proc.stdin.close()
         except OSError:
             pass
-        try:
-            self._proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            self._proc.kill()
-            self._proc.wait(timeout=3)
+        if force:
+            self._kill_process()
+            try:
+                self._proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            try:
+                self._proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self._kill_process()
+                self._proc.wait(timeout=3)
         for stream in (self._proc.stdout, self._proc.stderr):
             if stream is not None:
                 try:
@@ -666,9 +918,13 @@ class McpBrowserSidecarClient:
 assert isinstance(McpBrowserSidecarClient, type)
 
 __all__ = [
+    "ALLOWED_SIDECAR_HOST_ENV_KEYS",
     "BrowserSandboxSidecarEngine",
+    "MAX_MCP_RPC_LINE_BYTES",
     "McpBrowserSidecarClient",
+    "build_sidecar_env",
     "run_stdio_mcp_server",
+    "validate_sidecar_binary_path",
 ]
 
 

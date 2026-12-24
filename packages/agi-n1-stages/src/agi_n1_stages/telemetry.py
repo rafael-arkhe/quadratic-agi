@@ -21,26 +21,304 @@ MIN_AHT_REDUCTION_PCT = 30.0
 MAX_BRIER_SCORE = 0.15
 MAX_ECE = 0.10
 
+AACA_CONFORMAL_SHIFT_SCHEMA_VERSION = "arkhe.aaca.calibration-conformal.v1"
+DEFAULT_CONFORMAL_ALPHA = 0.10
+DEFAULT_CONFORMAL_COVERAGE_MARGIN = 0.02
+DEFAULT_MIN_CONFORMAL_SAMPLES = 5
+DEFAULT_MAX_CONFORMAL_WEIGHT_RATIO = 100.0
+
+VALID_SHIFT_KINDS: frozenset[str] = frozenset(
+    {
+        "none",
+        "covariate_shift",
+        "label_shift",
+        "ood_shift",
+    }
+)
+
+CONFORMAL_STATUS_PASS = "PASS"
+CONFORMAL_STATUS_REJECTED_COVERAGE_EROSION = "REJECTED_COVERAGE_EROSION"
+CONFORMAL_STATUS_REJECTED_UNCALIBRATED_ECE = "REJECTED_UNCALIBRATED_ECE"
+CONFORMAL_STATUS_REJECTED_INVALID_INPUT = "REJECTED_INVALID_INPUT"
+
+VALID_CONFORMAL_STATUSES: frozenset[str] = frozenset(
+    {
+        CONFORMAL_STATUS_PASS,
+        CONFORMAL_STATUS_REJECTED_COVERAGE_EROSION,
+        CONFORMAL_STATUS_REJECTED_UNCALIBRATED_ECE,
+        CONFORMAL_STATUS_REJECTED_INVALID_INPUT,
+    }
+)
+
+
+class ConformalShiftCalibrationError(ValueError):
+    """Erro fail-closed na avaliação ou validação de calibração conformal sob shift (Seam S3)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = CONFORMAL_STATUS_REJECTED_INVALID_INPUT,
+        reasons: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.reasons = reasons or (reason,)
+
+
+@dataclass(frozen=True)
+class ConformalShiftCalibrationReport:
+    """Contrato imutável de relatório determinístico de ECE e cobertura conformal sob shift (Seam S3)."""
+
+    shift_kind: str
+    alpha: float
+    empirical_coverage: float
+    ece: float
+    status: str
+    report_digest: str
+    coverage_margin: float = DEFAULT_CONFORMAL_COVERAGE_MARGIN
+    max_ece: float = MAX_ECE
+    quantile_threshold: float = 0.0
+    calibration_count: int = 0
+    eval_count: int = 0
+    schema_version: str = AACA_CONFORMAL_SHIFT_SCHEMA_VERSION
+    reasons: tuple[str, ...] = ()
+
+    @property
+    def min_required_coverage(self) -> float:
+        """Retorna o piso mínimo de cobertura conformal exigido sob shift (`1 - alpha - margin`)."""
+        return round(max(0.0, 1.0 - float(self.alpha) - float(self.coverage_margin)), 6)
+
+    @property
+    def passed(self) -> bool:
+        """Indica se o relatório passou em modo fail-closed sem erosão de cobertura nem ECE excessivo."""
+        return (
+            self.status == CONFORMAL_STATUS_PASS
+            and self.empirical_coverage + 1e-12 >= self.min_required_coverage
+            and self.ece <= self.max_ece + 1e-12
+        )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa o payload canônico determinístico (excluindo `report_digest`) para hashing."""
+        return {
+            "alpha": round(float(self.alpha), 6),
+            "calibration_count": int(self.calibration_count),
+            "coverage_margin": round(float(self.coverage_margin), 6),
+            "ece": round(float(self.ece), 6),
+            "empirical_coverage": round(float(self.empirical_coverage), 6),
+            "eval_count": int(self.eval_count),
+            "max_ece": round(float(self.max_ece), 6),
+            "min_required_coverage": self.min_required_coverage,
+            "quantile_threshold": round(float(self.quantile_threshold), 6),
+            "reasons": list(self.reasons),
+            "schema_version": self.schema_version,
+            "shift_kind": self.shift_kind.strip().lower(),
+            "status": self.status,
+        }
+
+    def compute_report_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico do relatório conformal sob shift."""
+        encoded = json.dumps(
+            self.to_canonical_dict(),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+
+@runtime_checkable
+class ConformalShiftCalibrationEvaluator(Protocol):
+    """Protocolo estrutural para avaliação e validação fail-closed de ECE + conformal sob shift."""
+
+    def evaluate_conformal_shift(
+        self,
+        predicted_confidences: Sequence[float],
+        actual_outcomes: Sequence[bool | int | float],
+        calibration_scores: Sequence[float],
+        eval_scores: Sequence[float],
+        *,
+        shift_kind: str = "covariate_shift",
+        alpha: float = DEFAULT_CONFORMAL_ALPHA,
+        coverage_margin: float = DEFAULT_CONFORMAL_COVERAGE_MARGIN,
+        max_ece: float = MAX_ECE,
+        n_bins: int = 5,
+        calibration_weights: Sequence[float] | None = None,
+        eval_weights: Sequence[float] | None = None,
+    ) -> ConformalShiftCalibrationReport:
+        """Calcula ECE determinístico e cobertura conformal sob shift em modo fail-closed."""
+        ...
+
+    def verify_conformal_shift_report(
+        self,
+        report: ConformalShiftCalibrationReport | Mapping[str, Any] | None,
+    ) -> ConformalShiftCalibrationReport:
+        """Valida em modo fail-closed um `ConformalShiftCalibrationReport` pré-emitido."""
+        ...
+
 
 @dataclass(frozen=True)
 class CalibrationMetrics:
-    """Métricas empíricas falsificáveis de calibração ACAL (Brier, ECE e correlação erro-incerteza)."""
+    """Métricas empíricas falsificáveis de calibração ACAL (Brier, ECE, correlação e conformal sob shift)."""
 
     brier_score: float
     ece: float
     uncertainty_error_correlation: float
     error_rate: float
     passes_calibration_gate: bool
+    conformal_shift_report: ConformalShiftCalibrationReport | None = None
 
 
-def compute_calibration_metrics(
+def _require_finite_unit_float(
+    value: Any,
+    field_name: str,
+    *,
+    min_value: float = 0.0,
+    max_value: float = 1.0,
+    strictly_positive: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConformalShiftCalibrationError(
+            f"Campo numérico '{field_name}' inválido: {value!r}",
+            reason=f"invalid_{field_name}",
+        )
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ConformalShiftCalibrationError(
+            f"Campo numérico '{field_name}' deve ser finito: {value!r}",
+            reason=f"invalid_{field_name}",
+        )
+    if strictly_positive and fval <= 0.0:
+        raise ConformalShiftCalibrationError(
+            f"Campo numérico '{field_name}' deve ser estritamente positivo: {value!r}",
+            reason=f"invalid_{field_name}",
+        )
+    if fval < min_value or fval > max_value:
+        raise ConformalShiftCalibrationError(
+            f"Campo numérico '{field_name}' fora de [{min_value}, {max_value}]: {value!r}",
+            reason=f"invalid_{field_name}",
+        )
+    return fval
+
+
+def _validate_conformal_scores(
+    scores: Sequence[float],
+    field_name: str,
+    *,
+    min_count: int,
+) -> tuple[float, ...]:
+    if isinstance(scores, (str, bytes, bytearray)) or not isinstance(scores, Sequence):
+        raise ConformalShiftCalibrationError(
+            f"Campo '{field_name}' deve ser sequência numérica válida.",
+            reason=f"invalid_{field_name}",
+        )
+    if len(scores) < min_count:
+        raise ConformalShiftCalibrationError(
+            f"Amostra insuficiente em '{field_name}': {len(scores)} < {min_count}.",
+            reason=f"insufficient_{field_name}",
+        )
+    validated: list[float] = []
+    for idx, val in enumerate(scores):
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ConformalShiftCalibrationError(
+                f"Escore inválido em {field_name}[{idx}]: {val!r}",
+                reason=f"invalid_{field_name}",
+            )
+        fval = float(val)
+        if not math.isfinite(fval) or fval < 0.0:
+            raise ConformalShiftCalibrationError(
+                f"Escore não-finito ou negativo em {field_name}[{idx}]: {val!r}",
+                reason=f"invalid_{field_name}",
+            )
+        validated.append(fval)
+    return tuple(validated)
+
+
+def _validate_conformal_weights(
+    weights: Sequence[float],
+    field_name: str,
+    *,
+    expected_len: int,
+) -> tuple[float, ...]:
+    if isinstance(weights, (str, bytes, bytearray)) or not isinstance(weights, Sequence):
+        raise ConformalShiftCalibrationError(
+            f"Pesos '{field_name}' devem ser sequência numérica válida.",
+            reason="conformal_invalid_likelihood_weights",
+        )
+    if len(weights) != expected_len:
+        raise ConformalShiftCalibrationError(
+            f"Comprimento de '{field_name}' ({len(weights)}) difere do esperado ({expected_len}).",
+            reason="conformal_invalid_likelihood_weights",
+        )
+    validated: list[float] = []
+    for idx, val in enumerate(weights):
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ConformalShiftCalibrationError(
+                f"Peso inválido em {field_name}[{idx}]: {val!r}",
+                reason="conformal_invalid_likelihood_weights",
+            )
+        fval = float(val)
+        if not math.isfinite(fval) or fval <= 0.0:
+            raise ConformalShiftCalibrationError(
+                f"Peso não-positivo ou não-finito em {field_name}[{idx}]: {val!r}",
+                reason="conformal_invalid_likelihood_weights",
+            )
+        validated.append(fval)
+    return tuple(validated)
+
+
+def _split_conformal_quantile(sorted_cal_scores: Sequence[float], alpha: float) -> float:
+    n = len(sorted_cal_scores)
+    rank = min(n, max(1, math.ceil((n + 1) * (1.0 - alpha))))
+    return sorted_cal_scores[rank - 1]
+
+
+def _weighted_conformal_quantile(
+    sorted_pairs: Sequence[tuple[float, float]],
+    total_cal_weight: float,
+    test_weight: float,
+    alpha: float,
+) -> float | None:
+    total_mass = total_cal_weight + test_weight
+    target_mass = (1.0 - alpha) * total_mass
+    cumulative = 0.0
+    for score, weight in sorted_pairs:
+        cumulative += weight
+        if cumulative >= target_mass - 1e-12:
+            return score
+    return None
+
+
+def _compute_binned_ece(
+    confidences: Sequence[float],
+    outcomes: Sequence[float],
+    n_bins: int,
+) -> float:
+    n = len(confidences)
+    bin_conf_sums = [0.0] * n_bins
+    bin_acc_sums = [0.0] * n_bins
+    bin_counts = [0] * n_bins
+    for p, y in zip(confidences, outcomes, strict=True):
+        bin_idx = min(int(p * n_bins), n_bins - 1)
+        bin_conf_sums[bin_idx] += p
+        bin_acc_sums[bin_idx] += y
+        bin_counts[bin_idx] += 1
+
+    ece = 0.0
+    for bin_idx in range(n_bins):
+        count = bin_counts[bin_idx]
+        if count > 0:
+            avg_conf = bin_conf_sums[bin_idx] / count
+            avg_acc = bin_acc_sums[bin_idx] / count
+            ece += (count / n) * abs(avg_acc - avg_conf)
+    return round(ece, 6)
+
+
+def _parse_confidences_and_outcomes(
     predicted_confidences: Sequence[float],
     actual_outcomes: Sequence[bool | int | float],
-    n_bins: int = 5,
-    *,
-    predicted_uncertainties: Sequence[float] | None = None,
-) -> CalibrationMetrics:
-    """Calcula Brier score, ECE e correlação de Pearson entre incerteza prevista e erro real."""
+    n_bins: int,
+) -> tuple[list[float], list[float]]:
     if not predicted_confidences:
         raise ValueError("predicted_confidences não pode ser vazio")
     if len(predicted_confidences) != len(actual_outcomes):
@@ -50,6 +328,8 @@ def compute_calibration_metrics(
 
     confidences: list[float] = []
     for idx, raw_conf in enumerate(predicted_confidences):
+        if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
+            raise ValueError(f"predicted_confidences[{idx}] inválido: {raw_conf!r}")
         conf = float(raw_conf)
         if not math.isfinite(conf) or not (0.0 <= conf <= 1.0):
             raise ValueError(f"predicted_confidences[{idx}] fora do intervalo [0.0, 1.0]: {conf!r}")
@@ -64,6 +344,362 @@ def compute_calibration_metrics(
             if not math.isfinite(out_val) or out_val not in (0.0, 1.0):
                 raise ValueError(f"actual_outcomes[{idx}] deve ser binário (0 ou 1): {raw_out!r}")
             outcomes.append(out_val)
+    return confidences, outcomes
+
+
+def evaluate_conformal_shift_calibration(
+    predicted_confidences: Sequence[float],
+    actual_outcomes: Sequence[bool | int | float],
+    calibration_scores: Sequence[float],
+    eval_scores: Sequence[float],
+    *,
+    shift_kind: str = "covariate_shift",
+    alpha: float = DEFAULT_CONFORMAL_ALPHA,
+    coverage_margin: float = DEFAULT_CONFORMAL_COVERAGE_MARGIN,
+    max_ece: float = MAX_ECE,
+    n_bins: int = 5,
+    min_calibration_samples: int = DEFAULT_MIN_CONFORMAL_SAMPLES,
+    min_eval_samples: int = DEFAULT_MIN_CONFORMAL_SAMPLES,
+    calibration_weights: Sequence[float] | None = None,
+    eval_weights: Sequence[float] | None = None,
+    max_weight_ratio: float = DEFAULT_MAX_CONFORMAL_WEIGHT_RATIO,
+) -> ConformalShiftCalibrationReport:
+    """Avalia determinísticamente ECE e cobertura conformal (split/weighted) sob shift (Seam S3)."""
+    if not isinstance(shift_kind, str) or shift_kind.strip().lower() not in VALID_SHIFT_KINDS:
+        raise ConformalShiftCalibrationError(
+            f"shift_kind inválido: {shift_kind!r}. Esperado um de {sorted(VALID_SHIFT_KINDS)}.",
+            reason="invalid_shift_kind",
+        )
+    normalized_shift = shift_kind.strip().lower()
+
+    alpha_val = _require_finite_unit_float(alpha, "alpha", strictly_positive=True)
+    if alpha_val >= 1.0:
+        raise ConformalShiftCalibrationError(
+            f"alpha deve ser estritamente menor que 1.0: {alpha_val!r}",
+            reason="invalid_alpha",
+        )
+    margin_val = _require_finite_unit_float(coverage_margin, "coverage_margin")
+    if margin_val >= 1.0 - alpha_val:
+        raise ConformalShiftCalibrationError(
+            f"coverage_margin ({margin_val}) não pode anular cobertura alvo ({1.0 - alpha_val}).",
+            reason="invalid_coverage_margin",
+        )
+    max_ece_val = _require_finite_unit_float(max_ece, "max_ece")
+    if (
+        isinstance(min_calibration_samples, bool)
+        or not isinstance(min_calibration_samples, int)
+        or min_calibration_samples < 1
+    ):
+        raise ConformalShiftCalibrationError(
+            f"min_calibration_samples inválido: {min_calibration_samples!r}",
+            reason="invalid_min_calibration_samples",
+        )
+    if (
+        isinstance(min_eval_samples, bool)
+        or not isinstance(min_eval_samples, int)
+        or min_eval_samples < 1
+    ):
+        raise ConformalShiftCalibrationError(
+            f"min_eval_samples inválido: {min_eval_samples!r}",
+            reason="invalid_min_eval_samples",
+        )
+
+    try:
+        confidences, outcomes = _parse_confidences_and_outcomes(
+            predicted_confidences, actual_outcomes, n_bins
+        )
+    except ValueError as exc:
+        raise ConformalShiftCalibrationError(
+            f"Entradas de ECE inválidas: {exc}",
+            reason=CONFORMAL_STATUS_REJECTED_INVALID_INPUT,
+        ) from exc
+
+    cal = _validate_conformal_scores(
+        calibration_scores, "calibration_scores", min_count=min_calibration_samples
+    )
+    ev = _validate_conformal_scores(eval_scores, "eval_scores", min_count=min_eval_samples)
+    ece_rounded = _compute_binned_ece(confidences, outcomes, n_bins)
+
+    sorted_cal = sorted(cal)
+    split_q = _split_conformal_quantile(sorted_cal, alpha_val)
+    reasons: list[str] = []
+    status = CONFORMAL_STATUS_PASS
+
+    if calibration_weights is None and eval_weights is None:
+        q_hat = split_q
+        covered = sum(1 for s in ev if s <= q_hat + 1e-12)
+        empirical_coverage = round(covered / len(ev), 6)
+    elif calibration_weights is None:
+        reasons.append("conformal_invalid_likelihood_weights")
+        status = CONFORMAL_STATUS_REJECTED_INVALID_INPUT
+        q_hat = split_q
+        empirical_coverage = 0.0
+    else:
+        cal_w = _validate_conformal_weights(
+            calibration_weights, "calibration_weights", expected_len=len(cal)
+        )
+        ev_w = (
+            _validate_conformal_weights(eval_weights, "eval_weights", expected_len=len(ev))
+            if eval_weights is not None
+            else tuple(1.0 for _ in ev)
+        )
+        all_w = (*cal_w, *ev_w)
+        weight_ratio = max(all_w) / min(all_w)
+        sum_w = sum(cal_w)
+        sum_w_sq = sum(w * w for w in cal_w)
+        ess = (sum_w * sum_w) / sum_w_sq
+
+        sorted_pairs = sorted(
+            (
+                (score, weight, idx)
+                for idx, (score, weight) in enumerate(zip(cal, cal_w, strict=True))
+            ),
+            key=lambda item: (item[0], item[2]),
+        )
+        ordered_sw = [(item[0], item[1]) for item in sorted_pairs]
+        rep_q = _weighted_conformal_quantile(ordered_sw, sum_w, sum(ev_w) / len(ev_w), alpha_val)
+        q_hat = sorted_cal[-1] if rep_q is None else rep_q
+
+        if weight_ratio > max_weight_ratio + 1e-12 or ess + 1e-12 < min_calibration_samples:
+            reasons.append("conformal_invalid_likelihood_weights")
+            status = CONFORMAL_STATUS_REJECTED_INVALID_INPUT
+            empirical_coverage = 0.0
+        else:
+            covered = 0
+            unbounded = 0
+            for score, weight in zip(ev, ev_w, strict=True):
+                point_q = _weighted_conformal_quantile(ordered_sw, sum_w, weight, alpha_val)
+                if point_q is None:
+                    unbounded += 1
+                elif score <= point_q + 1e-12:
+                    covered += 1
+            if unbounded > 0:
+                reasons.append("conformal_invalid_likelihood_weights")
+                status = CONFORMAL_STATUS_REJECTED_INVALID_INPUT
+            empirical_coverage = round(covered / len(ev), 6)
+
+    min_required = round(max(0.0, 1.0 - alpha_val - margin_val), 6)
+    if empirical_coverage + 1e-12 < min_required:
+        reasons.append("conformal_shift_undercoverage")
+        if status == CONFORMAL_STATUS_PASS:
+            status = CONFORMAL_STATUS_REJECTED_COVERAGE_EROSION
+
+    if ece_rounded > max_ece_val + 1e-12:
+        reasons.append("calibration_ece_exceeded")
+        if status == CONFORMAL_STATUS_PASS:
+            status = CONFORMAL_STATUS_REJECTED_UNCALIBRATED_ECE
+
+    draft = ConformalShiftCalibrationReport(
+        shift_kind=normalized_shift,
+        alpha=round(alpha_val, 6),
+        empirical_coverage=empirical_coverage,
+        ece=ece_rounded,
+        status=status,
+        report_digest="",
+        coverage_margin=round(margin_val, 6),
+        max_ece=round(max_ece_val, 6),
+        quantile_threshold=round(q_hat, 6),
+        calibration_count=len(cal),
+        eval_count=len(ev),
+        schema_version=AACA_CONFORMAL_SHIFT_SCHEMA_VERSION,
+        reasons=tuple(dict.fromkeys(reasons)),
+    )
+    return ConformalShiftCalibrationReport(
+        shift_kind=draft.shift_kind,
+        alpha=draft.alpha,
+        empirical_coverage=draft.empirical_coverage,
+        ece=draft.ece,
+        status=draft.status,
+        report_digest=draft.compute_report_digest(),
+        coverage_margin=draft.coverage_margin,
+        max_ece=draft.max_ece,
+        quantile_threshold=draft.quantile_threshold,
+        calibration_count=draft.calibration_count,
+        eval_count=draft.eval_count,
+        schema_version=draft.schema_version,
+        reasons=draft.reasons,
+    )
+
+
+def _normalize_sha256_digest(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    if len(cleaned) != 64 or cleaned == "0" * 64:
+        return None
+    try:
+        bytes.fromhex(cleaned)
+    except ValueError:
+        return None
+    return cleaned
+
+
+def verify_conformal_shift_calibration_report(
+    report: ConformalShiftCalibrationReport | Mapping[str, Any] | None,
+    *,
+    require_pass: bool = True,
+) -> ConformalShiftCalibrationReport:
+    """Valida em modo fail-closed um `ConformalShiftCalibrationReport` (instância ou Mapping)."""
+    if report is None:
+        raise ConformalShiftCalibrationError(
+            "Relatório ConformalShiftCalibrationReport obrigatório ausente (Seam S3).",
+            reason="missing_conformal_shift_report",
+        )
+    if isinstance(report, ConformalShiftCalibrationReport):
+        coerced = report
+    elif isinstance(report, Mapping):
+        raw_reasons = report.get("reasons", ())
+        if isinstance(raw_reasons, (list, tuple)):
+            reasons_tuple = tuple(str(item) for item in raw_reasons)
+        else:
+            reasons_tuple = ()
+        coerced = ConformalShiftCalibrationReport(
+            shift_kind=str(report.get("shift_kind", "")),
+            alpha=report.get("alpha", -1.0),  # type: ignore[arg-type]
+            empirical_coverage=report.get("empirical_coverage", -1.0),  # type: ignore[arg-type]
+            ece=report.get("ece", -1.0),  # type: ignore[arg-type]
+            status=str(report.get("status", "")),
+            report_digest=str(report.get("report_digest", "")),
+            coverage_margin=report.get("coverage_margin", DEFAULT_CONFORMAL_COVERAGE_MARGIN),  # type: ignore[arg-type]
+            max_ece=report.get("max_ece", MAX_ECE),  # type: ignore[arg-type]
+            quantile_threshold=report.get("quantile_threshold", 0.0),  # type: ignore[arg-type]
+            calibration_count=report.get("calibration_count", 0),  # type: ignore[arg-type]
+            eval_count=report.get("eval_count", 0),  # type: ignore[arg-type]
+            schema_version=str(report.get("schema_version", AACA_CONFORMAL_SHIFT_SCHEMA_VERSION)),
+            reasons=reasons_tuple,
+        )
+    else:
+        raise ConformalShiftCalibrationError(
+            f"ConformalShiftCalibrationReport inválido: esperado dataclass ou Mapping, obtido {type(report).__name__}.",
+            reason="invalid_conformal_shift_report",
+        )
+
+    if coerced.schema_version != AACA_CONFORMAL_SHIFT_SCHEMA_VERSION:
+        raise ConformalShiftCalibrationError(
+            f"schema_version inválida em ConformalShiftCalibrationReport: {coerced.schema_version!r}.",
+            reason="invalid_conformal_schema_version",
+        )
+    if (
+        not isinstance(coerced.shift_kind, str)
+        or coerced.shift_kind.strip().lower() not in VALID_SHIFT_KINDS
+    ):
+        raise ConformalShiftCalibrationError(
+            f"shift_kind inválido em ConformalShiftCalibrationReport: {coerced.shift_kind!r}.",
+            reason="invalid_shift_kind",
+        )
+    alpha_val = _require_finite_unit_float(coerced.alpha, "alpha", strictly_positive=True)
+    if alpha_val >= 1.0:
+        raise ConformalShiftCalibrationError(
+            f"alpha deve ser estritamente menor que 1.0: {alpha_val!r}",
+            reason="invalid_alpha",
+        )
+    margin_val = _require_finite_unit_float(coerced.coverage_margin, "coverage_margin")
+    if margin_val >= 1.0 - alpha_val:
+        raise ConformalShiftCalibrationError(
+            f"coverage_margin ({margin_val}) inválido para alpha={alpha_val}.",
+            reason="invalid_coverage_margin",
+        )
+    emp_cov = _require_finite_unit_float(coerced.empirical_coverage, "empirical_coverage")
+    ece_val = _require_finite_unit_float(coerced.ece, "ece")
+    max_ece_val = _require_finite_unit_float(coerced.max_ece, "max_ece")
+    if coerced.status not in VALID_CONFORMAL_STATUSES:
+        raise ConformalShiftCalibrationError(
+            f"status inválido em ConformalShiftCalibrationReport: {coerced.status!r}.",
+            reason="invalid_conformal_status",
+        )
+
+    normalized = ConformalShiftCalibrationReport(
+        shift_kind=coerced.shift_kind.strip().lower(),
+        alpha=round(alpha_val, 6),
+        empirical_coverage=round(emp_cov, 6),
+        ece=round(ece_val, 6),
+        status=coerced.status,
+        report_digest=coerced.report_digest,
+        coverage_margin=round(margin_val, 6),
+        max_ece=round(max_ece_val, 6),
+        quantile_threshold=round(float(coerced.quantile_threshold), 6),
+        calibration_count=int(coerced.calibration_count),
+        eval_count=int(coerced.eval_count),
+        schema_version=coerced.schema_version,
+        reasons=tuple(coerced.reasons),
+    )
+
+    declared_digest = _normalize_sha256_digest(coerced.report_digest)
+    if declared_digest is None:
+        raise ConformalShiftCalibrationError(
+            "report_digest ausente ou inválido em ConformalShiftCalibrationReport.",
+            reason="invalid_conformal_report_digest",
+        )
+    expected_digest = normalized.compute_report_digest()
+    if declared_digest != expected_digest:
+        raise ConformalShiftCalibrationError(
+            f"report_digest divergente do digest canônico (declarado={declared_digest}, calculado={expected_digest}).",
+            reason="conformal_report_digest_mismatch",
+        )
+
+    verified = ConformalShiftCalibrationReport(
+        shift_kind=normalized.shift_kind,
+        alpha=normalized.alpha,
+        empirical_coverage=normalized.empirical_coverage,
+        ece=normalized.ece,
+        status=normalized.status,
+        report_digest=expected_digest,
+        coverage_margin=normalized.coverage_margin,
+        max_ece=normalized.max_ece,
+        quantile_threshold=normalized.quantile_threshold,
+        calibration_count=normalized.calibration_count,
+        eval_count=normalized.eval_count,
+        schema_version=normalized.schema_version,
+        reasons=normalized.reasons,
+    )
+
+    min_required = verified.min_required_coverage
+    if verified.empirical_coverage + 1e-12 < min_required:
+        if require_pass or verified.status == CONFORMAL_STATUS_PASS:
+            raise ConformalShiftCalibrationError(
+                f"Cobertura conformal sob {verified.shift_kind} abaixo do piso exigido: "
+                f"{verified.empirical_coverage:.6f} < {min_required:.6f} (1 - alpha - margin).",
+                reason=CONFORMAL_STATUS_REJECTED_COVERAGE_EROSION,
+            )
+
+    if verified.ece > verified.max_ece + 1e-12:
+        if require_pass or verified.status == CONFORMAL_STATUS_PASS:
+            raise ConformalShiftCalibrationError(
+                f"ECE acima do limite permitido sob {verified.shift_kind}: "
+                f"{verified.ece:.6f} > {verified.max_ece:.6f}.",
+                reason=CONFORMAL_STATUS_REJECTED_UNCALIBRATED_ECE,
+            )
+
+    if require_pass and verified.status != CONFORMAL_STATUS_PASS:
+        raise ConformalShiftCalibrationError(
+            f"Relatório conformal rejeitado em modo fail-closed com status={verified.status!r}.",
+            reason=verified.status,
+        )
+
+    return verified
+
+
+def compute_calibration_metrics(
+    predicted_confidences: Sequence[float],
+    actual_outcomes: Sequence[bool | int | float],
+    n_bins: int = 5,
+    *,
+    predicted_uncertainties: Sequence[float] | None = None,
+    conformal_shift_report: ConformalShiftCalibrationReport | Mapping[str, Any] | None = None,
+    calibration_nonconformity_scores: Sequence[float] | None = None,
+    eval_nonconformity_scores: Sequence[float] | None = None,
+    shift_kind: str = "covariate_shift",
+    alpha: float = DEFAULT_CONFORMAL_ALPHA,
+    coverage_margin: float = DEFAULT_CONFORMAL_COVERAGE_MARGIN,
+    calibration_weights: Sequence[float] | None = None,
+    eval_weights: Sequence[float] | None = None,
+) -> CalibrationMetrics:
+    """Calcula Brier score, ECE, correlação erro-incerteza e gate conformal sob shift (Seam S3)."""
+    confidences, outcomes = _parse_confidences_and_outcomes(
+        predicted_confidences, actual_outcomes, n_bins
+    )
 
     if predicted_uncertainties is None:
         uncertainties = [1.0 - c for c in confidences]
@@ -83,23 +719,7 @@ def compute_calibration_metrics(
 
     n = len(confidences)
     brier_score = sum((p - y) ** 2 for p, y in zip(confidences, outcomes, strict=True)) / n
-
-    bin_conf_sums = [0.0] * n_bins
-    bin_acc_sums = [0.0] * n_bins
-    bin_counts = [0] * n_bins
-    for p, y in zip(confidences, outcomes, strict=True):
-        bin_idx = min(int(p * n_bins), n_bins - 1)
-        bin_conf_sums[bin_idx] += p
-        bin_acc_sums[bin_idx] += y
-        bin_counts[bin_idx] += 1
-
-    ece = 0.0
-    for bin_idx in range(n_bins):
-        count = bin_counts[bin_idx]
-        if count > 0:
-            avg_conf = bin_conf_sums[bin_idx] / count
-            avg_acc = bin_acc_sums[bin_idx] / count
-            ece += (count / n) * abs(avg_acc - avg_conf)
+    ece_rounded = _compute_binned_ece(confidences, outcomes, n_bins)
 
     errors = [1.0 - y for y in outcomes]
     mean_u = sum(uncertainties) / n
@@ -113,16 +733,46 @@ def compute_calibration_metrics(
         correlation = max(-1.0, min(1.0, cov / math.sqrt(var_u * var_e)))
 
     brier_rounded = round(brier_score, 6)
-    ece_rounded = round(ece, 6)
     corr_rounded = round(correlation, 6)
     error_rate_rounded = round(mean_e, 6)
+
+    resolved_shift_report: ConformalShiftCalibrationReport | None = None
+    if calibration_nonconformity_scores is not None or eval_nonconformity_scores is not None:
+        if calibration_nonconformity_scores is None or eval_nonconformity_scores is None:
+            raise ConformalShiftCalibrationError(
+                "calibration_nonconformity_scores e eval_nonconformity_scores devem ser fornecidos em conjunto.",
+                reason=CONFORMAL_STATUS_REJECTED_INVALID_INPUT,
+            )
+        resolved_shift_report = evaluate_conformal_shift_calibration(
+            confidences,
+            actual_outcomes,
+            calibration_nonconformity_scores,
+            eval_nonconformity_scores,
+            shift_kind=shift_kind,
+            alpha=alpha,
+            coverage_margin=coverage_margin,
+            max_ece=MAX_ECE,
+            n_bins=n_bins,
+            calibration_weights=calibration_weights,
+            eval_weights=eval_weights,
+        )
+    elif conformal_shift_report is not None:
+        resolved_shift_report = verify_conformal_shift_calibration_report(
+            conformal_shift_report,
+            require_pass=False,
+        )
+
+    conformal_gate_ok = True if resolved_shift_report is None else resolved_shift_report.passed
 
     return CalibrationMetrics(
         brier_score=brier_rounded,
         ece=ece_rounded,
         uncertainty_error_correlation=corr_rounded,
         error_rate=error_rate_rounded,
-        passes_calibration_gate=(brier_rounded <= MAX_BRIER_SCORE and ece_rounded <= MAX_ECE),
+        passes_calibration_gate=(
+            brier_rounded <= MAX_BRIER_SCORE and ece_rounded <= MAX_ECE and conformal_gate_ok
+        ),
+        conformal_shift_report=resolved_shift_report,
     )
 
 

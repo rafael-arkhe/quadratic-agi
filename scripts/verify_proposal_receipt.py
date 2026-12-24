@@ -12,13 +12,16 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import ipaddress
 import json
 import re
 import sys
+import unicodedata
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, NoReturn
 
 # Garante resolução standalone de `agievm_verifier` para contrato TCB e normalização fail-closed.
 _AGIEVM_VERIFIER_SRC = Path(__file__).resolve().parents[1] / "tools" / "agievm_verifier" / "src"
@@ -45,6 +48,23 @@ _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
     ("telefone_br", re.compile(r"(?:\+?55\s?)?\(?\d{2}\)?\s?9?\d{4}-\d{4}\b")),
 )
+
+# Travessões confusáveis (U+2010..U+2015 e U+2212) dobrados para hífen ASCII `-` na varredura de PII.
+_CONFUSABLE_DASH_TRANSLATION = str.maketrans(
+    {codepoint: "-" for codepoint in (*range(0x2010, 0x2016), 0x2212)}
+)
+
+
+def _normalize_for_pii_scan(raw_text: str) -> str:
+    """Normaliza texto somente para varredura de PII (NFKC, remoção de categoria Cf e travessões confusáveis)."""
+    normalized = unicodedata.normalize("NFKC", raw_text)
+    without_cf = "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
+    return without_cf.translate(_CONFUSABLE_DASH_TRANSLATION)
+
+
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise ValueError(f"Valor numérico não-finito ({token}) proibido no recibo (F0.1/F0.2)")
 
 
 def _assert_isolation() -> None:
@@ -103,20 +123,143 @@ normalize_address = _kernel.normalize_address
 normalize_bytes32 = _kernel.normalize_bytes32
 verify_human_decision_signature = _kernel.verify_human_decision_signature
 
+MAX_RPC_RESPONSE_BYTES = 2 * 1024 * 1024
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.internal",
+    }
+)
+
+
+def _validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
+    """Valida a URL JSON-RPC em modo fail-closed contra SSRF, metadata/link-local e HTTP inseguro."""
+    if not isinstance(url, str):
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC deve ser string válida.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC contém caracteres de controle inválidos.")
+    cleaned = url.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC vazia ou com espaços inválidos.")
+    if "\\" in cleaned:
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC não pode conter barra invertida.")
+
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC deve usar esquema http:// ou https://.")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC não pode conter credenciais embutidas.")
+    if not parsed.hostname:
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC sem hostname válido.")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("FAIL_CLOSED: porta inválida na URL JSON-RPC.") from exc
+
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if not host or host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(
+            f"FAIL_CLOSED: host de destino bloqueado por política SSRF/metadata ({host or 'vazio'})."
+        )
+
+    is_loopback = False
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        is_loopback = host == "localhost"
+    else:
+        effective_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+            ip_obj.ipv4_mapped
+            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+            else ip_obj
+        )
+        if effective_ip.is_link_local or effective_ip.is_unspecified or effective_ip.is_multicast:
+            raise ValueError(
+                f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/link-local ({effective_ip})."
+            )
+        is_loopback = effective_ip.is_loopback
+
+    if parsed.scheme == "http" and (not is_loopback or not allow_loopback_http):
+        raise ValueError(
+            "FAIL_CLOSED: URL JSON-RPC não-loopback exige esquema https://."
+            if not is_loopback
+            else "FAIL_CLOSED: HTTP em loopback desabilitado (exige https://)."
+        )
+    return cleaned
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Bloqueia qualquer redirecionamento HTTP (3xx) em modo fail-closed."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        del req, fp, msg, headers, newurl
+        raise RuntimeError(f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {code}).")
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        del req, fp, msg, headers
+        raise RuntimeError(f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {code}).")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _read_bounded(stream: Any, max_bytes: int = MAX_RPC_RESPONSE_BYTES) -> bytes:
+    """Lê no máximo `max_bytes` bytes de `stream`, falhando fechado se o limite for excedido."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("FAIL_CLOSED: max_bytes deve ser um inteiro positivo.")
+    buf = bytearray()
+    remaining = max_bytes + 1
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise RuntimeError(
+                f"FAIL_CLOSED: resposta JSON-RPC excedeu o limite máximo permitido ({max_bytes} bytes)."
+            )
+        remaining = (max_bytes + 1) - len(buf)
+    return bytes(buf)
+
 
 def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0) -> Any:
+    validated_url = _validate_rpc_url(rpc_url)
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         separators=(",", ":"),
     ).encode("utf-8")
     req = urllib.request.Request(
-        rpc_url,
+        validated_url,
         data=payload,
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+    with _NO_REDIRECT_OPENER.open(req, timeout=timeout_secs) as resp:
+        status = getattr(resp, "status", None)
+        if status is not None and 300 <= int(status) < 400:
+            raise RuntimeError(
+                f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {int(status)})."
+            )
+        raw = _read_bounded(resp, MAX_RPC_RESPONSE_BYTES)
+    body = json.loads(raw.decode("utf-8"))
     if "error" in body and body["error"] is not None:
         raise RuntimeError(f"Erro JSON-RPC em {method}: {body['error']}")
     return body.get("result")
@@ -135,8 +278,9 @@ def rederive_receipt_hash(
 
 
 def _check_cleartext_pii(raw_text: str) -> str | None:
+    normalized = _normalize_for_pii_scan(raw_text)
     for label, pattern in _PII_PATTERNS:
-        if pattern.search(raw_text):
+        if pattern.search(normalized):
             return label
     return None
 
@@ -192,7 +336,12 @@ def verify_receipt(
     _assert_isolation()
     errors: list[str] = []
 
-    serialized = json.dumps(receipt, sort_keys=True, ensure_ascii=False)
+    try:
+        serialized = json.dumps(receipt, sort_keys=True, ensure_ascii=False, allow_nan=False)
+    except ValueError:
+        errors.append("Valor numérico não-finito (NaN/Infinity) proibido no recibo (F0.1/F0.2)")
+        _assert_isolation()
+        return {"ok": False, "errors": errors, "isolation_status": _isolation_status()}
     pii_label = _check_cleartext_pii(serialized)
     if pii_label is not None:
         errors.append(
@@ -488,7 +637,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        receipt_data = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt_data = json.loads(
+            receipt_path.read_text(encoding="utf-8"),
+            parse_constant=_reject_non_finite_json_constant,
+        )
     except Exception as exc:
         verdict = {
             "ok": False,

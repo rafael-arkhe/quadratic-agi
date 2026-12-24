@@ -49,6 +49,9 @@ LocalOcrCallable = Callable[
 ]
 
 _PNG_SIGNATURE: bytes = b"\x89PNG\r\n\x1a\n"
+_ALLOWED_VISION_REGION_KEYS: frozenset[str] = frozenset(
+    {"bbox", "text", "confidence", "image_sha256"}
+)
 _JPEG_SOF_MARKERS: frozenset[int] = frozenset(
     {
         0xC0,
@@ -301,24 +304,35 @@ def _default_http_transport(
     headers: Mapping[str, str],
     timeout_secs: float,
 ) -> Mapping[str, Any]:
-    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    try:
+        encoded = json.dumps(
+            payload,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: payload HTTP do VLM não serializável em JSON estrito: {exc}"
+        ) from exc
     try:
         response = fetch_bounded_http_bytes(
             url,
             method="POST",
             body=encoded,
-            headers=headers,
-            timeout_sec=timeout_secs,
+            headers=dict(headers),
+            timeout_secs=timeout_secs,
             max_bytes=MAX_VISION_RESPONSE_BYTES,
-            reject_if_exceeds_max_bytes=True,
+            body_limit_policy="reject",
         )
-    except RuntimeClientError as exc:
+        raw_body = response.decode_text(encoding="utf-8", errors="strict")
+    except (RuntimeClientError, UnicodeDecodeError) as exc:
         raise LangGraphContractError(
             f"FAIL_CLOSED: falha de transporte HTTP ao consultar VLM ({url}): {exc}"
         ) from exc
     try:
-        parsed = json.loads(response.body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parsed = json.loads(raw_body)
+    except json.JSONDecodeError as exc:
         raise LangGraphContractError(
             f"FAIL_CLOSED: resposta HTTP do VLM não é JSON válido: {exc}"
         ) from exc
@@ -521,6 +535,16 @@ class VisionOcrGroundingAdapter:
         if not isinstance(entry, Mapping):
             raise LangGraphContractError(
                 "FAIL_CLOSED: região OCR deve ser GroundedTextRegion ou Mapping."
+            )
+        unknown_keys = sorted(
+            key if isinstance(key, str) else repr(key)
+            for key in entry
+            if not isinstance(key, str) or key not in _ALLOWED_VISION_REGION_KEYS
+        )
+        if unknown_keys:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: região OCR contém chaves não permitidas pelo esquema fechado: "
+                f"{', '.join(unknown_keys)}."
             )
         declared_sha = entry.get("image_sha256")
         if declared_sha is not None:

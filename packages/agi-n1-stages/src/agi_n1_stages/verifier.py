@@ -61,20 +61,35 @@ assert_tcb_isolated(allow_receipt_kernel=True)
 
 from agi_n1_stages.abi_client import AgiN1ABIRegistry  # noqa: E402
 from agi_n1_stages.compliance import validate_m6_compliance  # noqa: E402
+from agi_n1_stages.model_registry import (  # noqa: E402
+    AacaAlgorithmCardRef,
+    AlgorithmCardRejectedError,
+    verify_aaca_algorithm_card,
+)
 from agi_n1_stages.safety import detect_raw_pii  # noqa: E402
 from agi_n1_stages.telemetry import (  # noqa: E402
     CALIBRATION_STATUS_APPROVED,
     CALIBRATION_STATUS_REJECTED,
+    CONFORMAL_STATUS_PASS,
+    CONFORMAL_STATUS_REJECTED_COVERAGE_EROSION,
+    CONFORMAL_STATUS_REJECTED_INVALID_INPUT,
     DEFAULT_CALIBRATION_BINS,
+    DEFAULT_CONFORMAL_ALPHA,
+    DEFAULT_CONFORMAL_COVERAGE_MARGIN,
     DEFAULT_MAX_BRIER,
     DEFAULT_MAX_ECE,
     DEFAULT_MIN_REACTIVE_DELTA,
+    MAX_ECE,
     MAX_ESCALATION_RATE_PCT,
     MIN_AHT_REDUCTION_PCT,
     MIN_CALIBRATION_SEEDS,
     MIN_ESCALATION_RATE_PCT,
     CalibrationEpisodeRecord,
     CalibrationVerdict,
+    ConformalShiftCalibrationError,
+    ConformalShiftCalibrationReport,
+    evaluate_conformal_shift_calibration,
+    verify_conformal_shift_calibration_report,
 )
 
 VALID_STAGE0_DECISIONS: frozenset[str] = frozenset(
@@ -1729,6 +1744,14 @@ def _verify_stage3_bundle(stage3_bundle: dict[str, Any]) -> list[str]:
             if ver in FORBIDDEN_MODEL_ALIASES or not str(addr).startswith("0x"):
                 errors.append(f"Estágio 3: entrada histórica inválida {ver!r} -> {addr!r}")
 
+    if "algorithm_card" in stage3_bundle or "conformal_shift_report" in stage3_bundle:
+        aaca_verdict = verify_aaca_model_admission(
+            algorithm_card=stage3_bundle.get("algorithm_card"),
+            conformal_shift_report=stage3_bundle.get("conformal_shift_report"),
+        )
+        if not aaca_verdict.passed:
+            errors.extend(aaca_verdict.errors)
+
     return errors
 
 
@@ -2818,6 +2841,180 @@ def verify_ood_ticket_escalation(
         unseen_categories=tuple(sorted(unseen_categories)),
         results=tuple(results),
         check=effective_check,
+        copilot_isolated="agi_core.copilot" not in sys.modules,
+        errors=tuple(errors),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Auditoria externa independente AACA: AlgorithmCard v1 + Conformal Shift (Seams S3/S4)
+# ---------------------------------------------------------------------------
+
+AACA_ADMISSION_STATUS_APPROVED: str = "APPROVED"
+
+
+@dataclass(frozen=True)
+class AacaModelAdmissionVerdict:
+    """Veredito fail-closed da auditoria externa independente de AlgorithmCard v1 e Conformal Shift."""
+
+    passed: bool
+    decision_code: str
+    algorithm_id: str | None
+    derived_epistemic_state: str | None
+    card_digest: str | None
+    conformal_status: str | None
+    empirical_coverage: float | None
+    ece: float | None
+    report_digest: str | None
+    copilot_isolated: bool
+    errors: tuple[str, ...]
+
+
+def verify_aaca_model_admission(
+    algorithm_card: AacaAlgorithmCardRef | Mapping[str, Any] | None,
+    *,
+    conformal_shift_report: ConformalShiftCalibrationReport | Mapping[str, Any] | None = None,
+    predicted_confidences: Sequence[float] | None = None,
+    actual_outcomes: Sequence[bool | int | float] | None = None,
+    calibration_scores: Sequence[float] | None = None,
+    eval_scores: Sequence[float] | None = None,
+    shift_kind: str = "covariate_shift",
+    alpha: float = DEFAULT_CONFORMAL_ALPHA,
+    coverage_margin: float = DEFAULT_CONFORMAL_COVERAGE_MARGIN,
+    max_ece: float = MAX_ECE,
+    n_bins: int = 5,
+    calibration_weights: Sequence[float] | None = None,
+    eval_weights: Sequence[float] | None = None,
+) -> AacaModelAdmissionVerdict:
+    """Re-deriva independentemente `AlgorithmCard v1` (Seam S4) e ECE + Conformal sob Shift (Seam S3).
+
+    Nunca importa `agi_core.copilot` e falha de forma determinística (fail-closed) diante de
+    cartão ausente/inválido, `FORMALLY_VERIFIED` sem `formal_proof` (`REJECTED_UNLABELED_CLAIM`)
+    ou erosão de cobertura conformal abaixo de `1 - alpha - margin` (`REJECTED_COVERAGE_EROSION`).
+    """
+    assert_copilot_not_loaded()
+
+    errors: list[str] = []
+    decision_code: str = AACA_ADMISSION_STATUS_APPROVED
+    verified_card: AacaAlgorithmCardRef | None = None
+
+    try:
+        verified_card = verify_aaca_algorithm_card(
+            algorithm_card,
+            require_verified_evidence=True,
+        )
+    except AlgorithmCardRejectedError as exc:
+        decision_code = exc.reason
+        errors.append(f"AACA [Seam S4/{exc.reason}]: {exc}")
+
+    verified_conformal: ConformalShiftCalibrationReport | None = None
+    has_raw_series = any(
+        series is not None
+        for series in (predicted_confidences, actual_outcomes, calibration_scores, eval_scores)
+    )
+
+    if has_raw_series:
+        if (
+            predicted_confidences is None
+            or actual_outcomes is None
+            or calibration_scores is None
+            or eval_scores is None
+        ):
+            conformal_reason = CONFORMAL_STATUS_REJECTED_INVALID_INPUT
+            if decision_code == AACA_ADMISSION_STATUS_APPROVED:
+                decision_code = conformal_reason
+            errors.append(
+                f"AACA [Seam S3/{conformal_reason}]: séries brutas incompletas para re-derivação "
+                "independente de ECE e cobertura conformal sob shift."
+            )
+        else:
+            try:
+                rederived = evaluate_conformal_shift_calibration(
+                    predicted_confidences,
+                    actual_outcomes,
+                    calibration_scores,
+                    eval_scores,
+                    shift_kind=shift_kind,
+                    alpha=alpha,
+                    coverage_margin=coverage_margin,
+                    max_ece=max_ece,
+                    n_bins=n_bins,
+                    calibration_weights=calibration_weights,
+                    eval_weights=eval_weights,
+                )
+            except ConformalShiftCalibrationError as exc:
+                if decision_code == AACA_ADMISSION_STATUS_APPROVED:
+                    decision_code = exc.reason
+                errors.append(f"AACA [Seam S3/{exc.reason}]: {exc}")
+            else:
+                verified_conformal = rederived
+                if not rederived.passed:
+                    fail_code = (
+                        CONFORMAL_STATUS_REJECTED_COVERAGE_EROSION
+                        if rederived.empirical_coverage + 1e-12 < rederived.min_required_coverage
+                        else rederived.status
+                    )
+                    if decision_code == AACA_ADMISSION_STATUS_APPROVED:
+                        decision_code = fail_code
+                    errors.append(
+                        f"AACA [Seam S3/{fail_code}]: calibração conformal sob {rederived.shift_kind} "
+                        f"falhou na re-derivação independente "
+                        f"(empirical_coverage={rederived.empirical_coverage:.6f}, "
+                        f"min_required={rederived.min_required_coverage:.6f}, ece={rederived.ece:.6f})."
+                    )
+                if conformal_shift_report is not None:
+                    try:
+                        submitted = verify_conformal_shift_calibration_report(
+                            conformal_shift_report,
+                            require_pass=False,
+                        )
+                    except ConformalShiftCalibrationError as exc:
+                        if decision_code == AACA_ADMISSION_STATUS_APPROVED:
+                            decision_code = exc.reason
+                        errors.append(f"AACA [Seam S3/{exc.reason}]: {exc}")
+                    else:
+                        if submitted.report_digest != rederived.report_digest:
+                            mismatch_code = "conformal_report_digest_mismatch"
+                            if decision_code == AACA_ADMISSION_STATUS_APPROVED:
+                                decision_code = mismatch_code
+                            errors.append(
+                                f"AACA [Seam S3/{mismatch_code}]: relatório submetido diverge da "
+                                f"re-derivação independente "
+                                f"(declarado={submitted.report_digest}, calculado={rederived.report_digest})."
+                            )
+    else:
+        try:
+            verified_conformal = verify_conformal_shift_calibration_report(
+                conformal_shift_report,
+                require_pass=True,
+            )
+        except ConformalShiftCalibrationError as exc:
+            if decision_code == AACA_ADMISSION_STATUS_APPROVED:
+                decision_code = exc.reason
+            errors.append(f"AACA [Seam S3/{exc.reason}]: {exc}")
+
+    assert_copilot_not_loaded()
+    passed = (
+        not errors
+        and verified_card is not None
+        and verified_conformal is not None
+        and verified_conformal.status == CONFORMAL_STATUS_PASS
+        and verified_conformal.passed
+    )
+    return AacaModelAdmissionVerdict(
+        passed=passed,
+        decision_code=AACA_ADMISSION_STATUS_APPROVED if passed else decision_code,
+        algorithm_id=verified_card.algorithm_id if verified_card is not None else None,
+        derived_epistemic_state=(
+            verified_card.derived_epistemic_state if verified_card is not None else None
+        ),
+        card_digest=verified_card.card_digest if verified_card is not None else None,
+        conformal_status=verified_conformal.status if verified_conformal is not None else None,
+        empirical_coverage=(
+            verified_conformal.empirical_coverage if verified_conformal is not None else None
+        ),
+        ece=verified_conformal.ece if verified_conformal is not None else None,
+        report_digest=verified_conformal.report_digest if verified_conformal is not None else None,
         copilot_isolated="agi_core.copilot" not in sys.modules,
         errors=tuple(errors),
     )

@@ -12,6 +12,11 @@ from typing import Any
 import httpx
 
 from .crypto import RECEIPT_ANCHORED_TOPIC0
+from .transport import (
+    MAX_RPC_RESPONSE_BYTES,
+    read_bounded_httpx_response,
+    validate_rpc_url,
+)
 
 
 @dataclass(frozen=True)
@@ -61,30 +66,34 @@ def _evm_json_rpc(
     *,
     client: httpx.Client | None = None,
 ) -> Any:
+    validated_url = validate_rpc_url(rpc_url)
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         separators=(",", ":"),
     ).encode("utf-8")
     try:
         if client is not None:
-            resp = client.post(
-                rpc_url,
+            with client.stream(
+                "POST",
+                validated_url,
                 content=payload,
                 headers={"Content-Type": "application/json"},
                 timeout=timeout_secs,
-            )
-            resp.raise_for_status()
-            body = resp.json()
+                follow_redirects=False,
+            ) as resp:
+                raw = read_bounded_httpx_response(resp, MAX_RPC_RESPONSE_BYTES)
         else:
-            with httpx.Client(timeout=timeout_secs) as transient_client:
-                resp = transient_client.post(
-                    rpc_url,
+            with httpx.Client(timeout=timeout_secs, follow_redirects=False) as transient_client:
+                with transient_client.stream(
+                    "POST",
+                    validated_url,
                     content=payload,
                     headers={"Content-Type": "application/json"},
                     timeout=timeout_secs,
-                )
-                resp.raise_for_status()
-                body = resp.json()
+                    follow_redirects=False,
+                ) as resp:
+                    raw = read_bounded_httpx_response(resp, MAX_RPC_RESPONSE_BYTES)
+        body = json.loads(raw.decode("utf-8"))
     except (httpx.HTTPError, OSError, ValueError) as exc:
         raise RuntimeError(f"erro HTTP JSON-RPC EVM em {method}: {exc}") from exc
     if not isinstance(body, Mapping):
@@ -102,6 +111,7 @@ def _evm_json_rpc_batch(
     client: httpx.Client | None = None,
 ) -> list[Any]:
     """Executa múltiplas chamadas JSON-RPC 2.0 em um único POST em lote."""
+    validated_url = validate_rpc_url(rpc_url)
     if not calls:
         return []
     batch_payload = [
@@ -111,29 +121,32 @@ def _evm_json_rpc_batch(
     payload = json.dumps(batch_payload, separators=(",", ":")).encode("utf-8")
     try:
         if client is not None:
-            resp = client.post(
-                rpc_url,
+            with client.stream(
+                "POST",
+                validated_url,
                 content=payload,
                 headers={"Content-Type": "application/json"},
                 timeout=timeout_secs,
-            )
-            resp.raise_for_status()
-            raw_text = resp.text
+                follow_redirects=False,
+            ) as resp:
+                raw = read_bounded_httpx_response(resp, MAX_RPC_RESPONSE_BYTES)
         else:
-            with httpx.Client(timeout=timeout_secs) as transient_client:
-                resp = transient_client.post(
-                    rpc_url,
+            with httpx.Client(timeout=timeout_secs, follow_redirects=False) as transient_client:
+                with transient_client.stream(
+                    "POST",
+                    validated_url,
                     content=payload,
                     headers={"Content-Type": "application/json"},
                     timeout=timeout_secs,
-                )
-                resp.raise_for_status()
-                raw_text = resp.text
+                    follow_redirects=False,
+                ) as resp:
+                    raw = read_bounded_httpx_response(resp, MAX_RPC_RESPONSE_BYTES)
+        raw_text = raw.decode("utf-8")
     except httpx.HTTPStatusError as exc:
         raise _JsonRpcBatchRejectedError(
             f"lote JSON-RPC rejeitado com HTTP {exc.response.status_code}"
         ) from exc
-    except (httpx.HTTPError, OSError) as exc:
+    except (httpx.HTTPError, OSError, UnicodeDecodeError) as exc:
         raise RuntimeError(f"erro HTTP JSON-RPC EVM em lote: {exc}") from exc
 
     try:
@@ -251,7 +264,7 @@ class ActionGateEventWatcher:
         rpc_call: Callable[[str, list[Any]], Any] | None = None,
         start_block: int = 0,
     ) -> None:
-        self.rpc_url = rpc_url
+        self.rpc_url = validate_rpc_url(rpc_url)
         self.source_chain = source_chain.strip().lower()
         self.anchor_contract_address = anchor_contract_address.strip().lower()
         self._http_client: httpx.Client | None = (
@@ -259,6 +272,7 @@ class ActionGateEventWatcher:
                 headers={"Content-Type": "application/json"},
                 limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
                 timeout=15.0,
+                follow_redirects=False,
             )
             if rpc_call is None
             else None
@@ -337,7 +351,7 @@ class EvmActionGateWatcher:
     ) -> None:
         if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers <= 0:
             raise ValueError(f"max_workers deve ser um inteiro positivo: {max_workers!r}")
-        self.rpc_url = rpc_url
+        self.rpc_url = validate_rpc_url(rpc_url)
         self.anchor_address = anchor_address
         self.source_chain = source_chain
         self.timeout_secs = timeout_secs
@@ -358,6 +372,7 @@ class EvmActionGateWatcher:
                         max_keepalive_connections=max(8, max_workers),
                     ),
                     timeout=timeout_secs,
+                    follow_redirects=False,
                 )
                 self._owns_http_client = True
             self._rpc_caller = self._pooled_json_rpc

@@ -19,6 +19,7 @@ for _src in (
 
 from agi_n1_stages.model_registry import (  # noqa: E402
     APPROVED_F6_ASSURANCE_VERDICT,
+    AacaAlgorithmCardRef,
     AiArtifactPin,
     AibomDocument,
     AibomVerificationError,
@@ -29,6 +30,10 @@ from agi_n1_stages.model_registry import (  # noqa: E402
     RefutationClearanceRejectedError,
     verify_aibom_document,
     verify_refutation_clearance,
+)
+from agi_n1_stages.telemetry import (  # noqa: E402
+    ConformalShiftCalibrationReport,
+    evaluate_conformal_shift_calibration,
 )
 
 
@@ -80,6 +85,32 @@ def _valid_aibom(
         ),
         v0_formal_anchor_digest="e" * 64,
         signature_ref="sig://h5-v2/aibom-doc",
+    )
+
+
+def _valid_algorithm_card() -> AacaAlgorithmCardRef:
+    return AacaAlgorithmCardRef(
+        algorithm_id="A3",
+        family="F1",
+        invariant_derivation="Equações de escore X^T(y-p)=0 com regularização L2.",
+        adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
+        impossibility_bound="VC: d+1 sob amostra finita",
+        problem_class="classificacao_calibrada_n1",
+        inductive_bias="fronteira_linear_calibrada",
+        gate_id="A-G2",
+        evidence_digests=("d" * 64,),
+    )
+
+
+def _valid_conformal_report() -> ConformalShiftCalibrationReport:
+    return evaluate_conformal_shift_calibration(
+        predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
+        actual_outcomes=(True, True, True, False, False),
+        calibration_scores=(0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.22, 0.25, 0.30),
+        eval_scores=(0.06, 0.09, 0.11, 0.14, 0.17, 0.19, 0.21, 0.24, 0.27, 0.29),
+        shift_kind="covariate_shift",
+        alpha=0.10,
+        coverage_margin=0.02,
     )
 
 
@@ -236,6 +267,8 @@ def test_blocks_promote_without_cleared_refutation_criteria() -> None:
         promotion_bundle=bundle,
         refutation_clearance=valid_mapping,
         aibom_document=_valid_aibom("arkhe-agi-n1", weights_sha256),
+        algorithm_card=_valid_algorithm_card(),
+        conformal_shift_report=_valid_conformal_report(),
     )
     assert promoted.promoted is True
     assert promoted.pinned is True
@@ -263,7 +296,7 @@ def test_promote_blocks_missing_or_invalid_aibom_document() -> None:
     clearance = _valid_clearance()
     valid_doc = _valid_aibom("arkhe-agi-n1", weights_sha256, hf_commit_sha=hf_sha)
 
-    # 1. Ausência de aibom_document com require_aibom=True (padrão) -> bloqueado fail-closed
+    # 1. Ausência de aibom_document (obrigatório sem flag de bypass) -> bloqueado fail-closed
     with pytest.raises(AibomVerificationError) as exc_missing:
         reg.promote(
             "arkhe-agi-n1",
@@ -275,10 +308,10 @@ def test_promote_blocks_missing_or_invalid_aibom_document() -> None:
     assert exc_missing.value.reason == "missing_aibom_document"
     assert reg.active_version_of("arkhe-agi-n1") is None
 
-    # 1b. Tentativa de bypass com require_aibom=False -> bloqueado fail-closed com aibom_bypass_forbidden
+    # 1b. Tentativa de bypass com require_aibom=False -> rejeitada com TypeError (flag removida)
     for candidate_doc in (None, valid_doc):
-        with pytest.raises(AibomVerificationError) as exc_bypass:
-            reg.promote(
+        with pytest.raises(TypeError):
+            reg.promote(  # type: ignore[call-arg]
                 "arkhe-agi-n1",
                 "4.1.0",
                 promotion_bundle=bundle,
@@ -286,8 +319,6 @@ def test_promote_blocks_missing_or_invalid_aibom_document() -> None:
                 aibom_document=candidate_doc,
                 require_aibom=False,
             )
-        assert isinstance(exc_bypass.value, PretrainingPromotionRejectedError)
-        assert exc_bypass.value.reason == "aibom_bypass_forbidden"
         assert reg.active_version_of("arkhe-agi-n1") is None
 
     # 2. Tipo inválido -> bloqueado
@@ -418,8 +449,56 @@ def test_promote_blocks_missing_or_invalid_aibom_document() -> None:
         promotion_bundle=bundle,
         refutation_clearance=clearance,
         aibom_document=aibom_mapping,
+        algorithm_card=_valid_algorithm_card(),
+        conformal_shift_report=_valid_conformal_report(),
     )
     assert promoted.promoted is True
     assert promoted.aibom_digest == expected_digest
     assert reg.active_version_of("arkhe-agi-n1") == "4.1.0"
+    assert "agi_core.copilot" not in sys.modules
+
+
+def test_model_registry_promote_requires_aibom_without_bypass() -> None:
+    """Teste consumidor obrigatório: falha se `promote()` aceitar `require_aibom=False` ou `aibom_document=None`."""
+    import inspect
+
+    assert "agi_core.copilot" not in sys.modules
+
+    sig = inspect.signature(ModelVersionRegistryClient.promote)
+    assert "require_aibom" not in sig.parameters
+
+    reg = ModelVersionRegistryClient()
+    model_addr = "0x" + "cd" * 20
+    weights_sha256 = "7" * 64
+
+    reg.register_model("arkhe-agi-n1", "4.2.0", model_addr)
+    reg.bind_model_weights_hash("arkhe-agi-n1", "4.2.0", weights_sha256)
+    reg.pin("arkhe-agi-n1", "4.2.0")
+
+    bundle = _valid_bundle(weights_sha256)
+    clearance = _valid_clearance()
+
+    # 1. Tentativa de bypass via require_aibom=False -> rejeitada com TypeError
+    with pytest.raises(TypeError):
+        reg.promote(  # type: ignore[call-arg]
+            "arkhe-agi-n1",
+            "4.2.0",
+            promotion_bundle=bundle,
+            refutation_clearance=clearance,
+            aibom_document=None,
+            require_aibom=False,
+        )
+    assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 2. Ausência de aibom_document -> bloqueada fail-closed com AibomVerificationError
+    with pytest.raises(AibomVerificationError) as exc_missing:
+        reg.promote(
+            "arkhe-agi-n1",
+            "4.2.0",
+            promotion_bundle=bundle,
+            refutation_clearance=clearance,
+            aibom_document=None,
+        )
+    assert exc_missing.value.reason == "missing_aibom_document"
+    assert reg.active_version_of("arkhe-agi-n1") is None
     assert "agi_core.copilot" not in sys.modules

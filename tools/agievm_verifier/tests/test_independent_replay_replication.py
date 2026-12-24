@@ -408,7 +408,7 @@ def test_jcs_canonicalization_matches_shared_rust_python_vectors() -> None:
 
     for vector in vectors:
         vector_id = vector["id"]
-        canonical = canonicalize_jcs(vector["input"])
+        canonical = canonicalize_jcs(vector["input"], normalize_nfc=False)
         expected = vector["expected_canonical_json"]
         assert canonical == expected, (
             f"Divergência RFC 8785 (JCS) no vetor {vector_id}: "
@@ -427,3 +427,232 @@ def test_jcs_canonicalization_matches_shared_rust_python_vectors() -> None:
 
     _assert_runtime_not_in_sys_modules()
 
+
+def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_runtime() -> None:
+    """Regressão fail-closed em `JsonRpcClient`: rejeita URL inválida, 3xx e payload > 2 MiB sem `arkhe_runtime`."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from typing import Any
+
+    from agievm_verifier.rpc import MAX_RPC_RESPONSE_BYTES, JsonRpcClient, JsonRpcError
+
+    _assert_runtime_not_in_sys_modules()
+    assert MAX_RPC_RESPONSE_BYTES == 2 * 1024 * 1024
+
+    for invalid_url in (
+        "file:///etc/passwd",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://user:secret@127.0.0.1:8545",
+        "http://rpc.example.com",
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            JsonRpcClient(invalid_url, timeout=2.0)
+
+    redirect_target_hits: list[str] = []
+
+    class _RpcHardeningHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if content_length > 0:
+                self.rfile.read(content_length)
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/target")
+                self.end_headers()
+                return
+            if self.path == "/target":
+                redirect_target_hits.append(self.path)
+                body = b'{"jsonrpc":"2.0","id":1,"result":"0x1"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/oversized":
+                body = (
+                    b'{"jsonrpc":"2.0","id":1,"result":"' + (b"a" * MAX_RPC_RESPONSE_BYTES) + b'"}'
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/oversized-error":
+                body = b"E" * (MAX_RPC_RESPONSE_BYTES + 16)
+                self.send_response(500)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+    server = HTTPServer(("127.0.0.1", 0), _RpcHardeningHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+
+        redirect_client = JsonRpcClient(f"{base_url}/redirect", timeout=5.0)
+        with pytest.raises(JsonRpcError, match="FAIL_CLOSED"):
+            redirect_client.call("eth_chainId")
+        assert redirect_target_hits == []
+
+        oversized_client = JsonRpcClient(f"{base_url}/oversized", timeout=5.0)
+        with pytest.raises(JsonRpcError, match="FAIL_CLOSED"):
+            oversized_client.call("eth_chainId")
+
+        oversized_err_client = JsonRpcClient(f"{base_url}/oversized-error", timeout=5.0)
+        with pytest.raises(JsonRpcError, match="FAIL_CLOSED"):
+            oversized_err_client.call("eth_chainId")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    _assert_runtime_not_in_sys_modules()
+
+
+def test_f01_jcs_nfc_closed_schemas_placeholders_and_non_finite_json_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor AACA/F0.1: valida NFC+JCS, colisão pós-NFC, schemas fechados, placeholders e JSON não finito."""
+    from agievm_verifier import cli as verifier_cli
+    from agievm_verifier.agi_n1_receipt_canon import (
+        INDEPENDENT_REPLAY_BUNDLE_ALLOWED_KEYS,
+        TRUSTED_BASE_MANIFEST_ALLOWED_KEYS,
+        TrustedBaseManifest,
+        TrustedBaseManifestError,
+        canonicalize_jcs,
+    )
+    from agievm_verifier.replay_oracle import (
+        REPLAY_ORACLE_SUITE_ALLOWED_KEYS,
+        REPLAY_ORACLE_VECTOR_ALLOWED_KEYS,
+        ReplayOracleError,
+        load_canonical_replay_suite,
+    )
+
+    _assert_runtime_not_in_sys_modules()
+
+    assert "unknown_extra_field" not in TRUSTED_BASE_MANIFEST_ALLOWED_KEYS
+    assert "unknown_extra_field" not in INDEPENDENT_REPLAY_BUNDLE_ALLOWED_KEYS
+    assert "unknown_extra_field" not in REPLAY_ORACLE_SUITE_ALLOWED_KEYS
+    assert "unknown_extra_field" not in REPLAY_ORACLE_VECTOR_ALLOWED_KEYS
+
+    # 1. Disciplina UTF-8 -> NFC -> RFC 8785 JCS e convergência NFC vs NFD.
+    assert canonicalize_jcs({"k": "e\u0301"}) == canonicalize_jcs({"k": "\u00e9"})
+
+    base_manifest_dict = {
+        "schema_version": "arkhe-trusted-base-manifest-v1",
+        "source_hash": "a" * 64,
+        "binary_hash": "b" * 64,
+        "proof_hash": "c" * 64,
+        "compiler_version": "solc-0.8.28+evm-cancun",
+        "axioms_manifest_hash": "d" * 64,
+        "declared_scope": "verificação-s3",
+        "residual_risks": ["verificação-s3"],
+    }
+    nfd_manifest_dict = {
+        **base_manifest_dict,
+        "declared_scope": "verificac\u0327a\u0303o-s3",
+        "residual_risks": ["verificac\u0327a\u0303o-s3"],
+    }
+    manifest_nfc = TrustedBaseManifest.from_dict(base_manifest_dict)
+    manifest_nfd = TrustedBaseManifest.from_dict(nfd_manifest_dict)
+    assert manifest_nfc.canonical_sha256() == manifest_nfd.canonical_sha256()
+
+    # 2. Colisão de chaves após normalização NFC deve falhar fechado com ValueError.
+    with pytest.raises(ValueError, match="NFC"):
+        canonicalize_jcs({"caf\u00e9": 1, "cafe\u0301": 2})
+
+    # 3. Semântica fechada (chaves desconhecidas) e rejeição de placeholders em TrustedBaseManifest.
+    with pytest.raises(TrustedBaseManifestError):
+        TrustedBaseManifest.from_dict({**base_manifest_dict, "unknown_extra_field": "x"})
+
+    forbidden_placeholders = (
+        "TODO",
+        "TBD",
+        "N/A",
+        "placeholder",
+        "FIXME",
+        "none",
+        "null",
+        "unknown",
+    )
+    for token in forbidden_placeholders:
+        with pytest.raises(TrustedBaseManifestError):
+            TrustedBaseManifest.from_dict({**base_manifest_dict, "declared_scope": token})
+        with pytest.raises(TrustedBaseManifestError):
+            TrustedBaseManifest.from_dict({**base_manifest_dict, "residual_risks": [token]})
+        with pytest.raises(TrustedBaseManifestError):
+            TrustedBaseManifest.from_dict({**base_manifest_dict, "compiler_version": token})
+
+    # 4. Semântica fechada e rejeição de placeholders em IndependentReplayBundle.
+    valid_bundle_dict = IndependentReplayBundle.create(
+        chat_seed=CHAT_SEED,
+        model_id=MODEL_ID,
+        gas_cost=GAS_COST,
+        harness_hash=HARNESS_HASH,
+    ).to_dict()
+    with pytest.raises(IndependentReplayVerificationError, match=ERR_REPLAY_BUNDLE_INVALID):
+        IndependentReplayBundle.from_dict({**valid_bundle_dict, "unknown_extra_field": 123})
+    for token in forbidden_placeholders:
+        with pytest.raises(IndependentReplayVerificationError, match=ERR_REPLAY_BUNDLE_INVALID):
+            IndependentReplayBundle.from_dict({**valid_bundle_dict, "canonical_payload": token})
+
+    # 5. Rejeição fail-closed de NaN/Infinity e chaves desconhecidas em replay_oracle.py e cli.py.
+    canonical_vector_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "agievm_verifier"
+        / "vectors"
+        / "agievm-replay-oracle-v1.json"
+    )
+    canonical_suite_doc = json.loads(canonical_vector_path.read_text(encoding="utf-8"))
+
+    extra_root_path = tmp_path / "suite_extra_root.json"
+    extra_root_path.write_text(
+        json.dumps({**canonical_suite_doc, "unknown_extra_field": True}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ReplayOracleError):
+        load_canonical_replay_suite(extra_root_path)
+
+    extra_vec_doc = {
+        **canonical_suite_doc,
+        "vectors": [
+            {**canonical_suite_doc["vectors"][0], "unknown_extra_field": "x"},
+            *canonical_suite_doc["vectors"][1:],
+        ],
+    }
+    extra_vec_path = tmp_path / "suite_extra_vector.json"
+    extra_vec_path.write_text(json.dumps(extra_vec_doc), encoding="utf-8")
+    with pytest.raises(ReplayOracleError):
+        load_canonical_replay_suite(extra_vec_path)
+
+    for non_finite_literal in ("NaN", "Infinity", "-Infinity"):
+        bad_suite_path = tmp_path / f"suite_{non_finite_literal}.json"
+        bad_suite_path.write_text(
+            f'{{"schema_version": "agievm-replay-oracle-v1", "bad": {non_finite_literal}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(ReplayOracleError):
+            load_canonical_replay_suite(bad_suite_path)
+
+        bad_cli_path = tmp_path / f"cli_{non_finite_literal}.json"
+        bad_cli_path.write_text(
+            f'{{"tx_hash": "0x01", "gas_cost": {non_finite_literal}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(verifier_cli.VerificationError) as exc_cli:
+            verifier_cli._load_json_object(bad_cli_path, flag_name="--receipt")
+        assert exc_cli.value.error_code == verifier_cli.VerifierErrorCode.INVALID_RECEIPT_JSON.value
+
+    _assert_runtime_not_in_sys_modules()

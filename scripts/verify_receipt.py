@@ -97,7 +97,7 @@ class _TransportRpcClient(JsonRpcClient):
     """Adaptador de `transport(method, params)` para `agievm_verifier.rpc.JsonRpcClient`."""
 
     def __init__(self, transport: Callable[[str, list[Any]], Any]) -> None:
-        super().__init__("http://transport.local")
+        super().__init__("https://transport.invalid")
         self._transport = transport
 
     def call(self, method: str, params: list[Any] | None = None) -> Any:

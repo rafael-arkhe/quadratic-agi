@@ -340,6 +340,7 @@ def test_readme_paths_exist_in_repo() -> None:
 
 RETIRED_ADR_PREFIXES = ("GLOBAL-", "VERIF-", "P2P-")
 CANONICAL_ADR_ID_RE = re.compile(r"\bADR-\d{3}\b")
+MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 CI_SCRIPTS_TESTS_CMD = "python3 -m unittest discover -s scripts/tests"
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
 SEVEN_STAGE_LOCAL_TARGETS = ("validate", "compile", "test", "package", "verify", "install")
@@ -347,7 +348,7 @@ SEVEN_STAGE_MAKEFILE_TARGETS = (*SEVEN_STAGE_LOCAL_TARGETS, "deploy", "pipeline-
 
 
 def test_adr_readme_and_ci_python_conformance() -> None:
-    """`docs/adr/README.md` usa numeração global `ADR-XXX` e `ci-python.yml` executa `scripts/tests`."""
+    """`docs/adr/README.md` usa numeração global `ADR-XXX`, links relativos válidos e `ci-python.yml` executa `scripts/tests`."""
     adr_readme_path = REPO_ROOT / "docs" / "adr" / "README.md"
     assert adr_readme_path.is_file(), "docs/adr/README.md ausente no repositório"
     adr_readme_text = adr_readme_path.read_text(encoding="utf-8")
@@ -358,6 +359,28 @@ def test_adr_readme_and_ci_python_conformance() -> None:
     )
     assert CANONICAL_ADR_ID_RE.search(adr_readme_text), (
         "docs/adr/README.md deve referenciar identificadores globais canônicos no formato ADR-XXX"
+    )
+
+    relative_links: list[str] = []
+    broken_links: list[str] = []
+    for raw_target in MARKDOWN_LINK_RE.findall(adr_readme_text):
+        target = raw_target.strip()
+        if target.startswith("<") and target.endswith(">"):
+            target = target[1:-1].strip()
+        else:
+            target = target.split()[0] if target else ""
+        if not target or target.startswith(("http://", "https://", "mailto:", "#")):
+            continue
+        target_path = target.split("#", 1)[0].split("?", 1)[0]
+        if not target_path:
+            continue
+        relative_links.append(target)
+        resolved = (adr_readme_path.parent / target_path).resolve()
+        if not resolved.exists():
+            broken_links.append(f"{target} (resolvido em {resolved})")
+    assert relative_links, "docs/adr/README.md deve conter ao menos um link Markdown relativo local"
+    assert not broken_links, (
+        f"docs/adr/README.md contém links Markdown relativos quebrados: {broken_links}"
     )
 
     ci_python_path = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
@@ -687,6 +710,390 @@ def test_verify_target_runs_verify_maturity_without_error() -> None:
     assert rc == 0, f"`verify_maturity.main({cli_args!r})` falhou com código de saída {rc}"
 
 
+EXPECTED_LINT_RUFF_CHECK_CMD = "uv run --frozen --no-sync ruff check ."
+EXPECTED_LINT_RUFF_FORMAT_CMD = "uv run --frozen --no-sync ruff format --check ."
+
+
+def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check() -> None:
+    """Alvo `lint` usa `uv run --frozen --no-sync ruff` e `ruff format --check .` retorna 0."""
+    assert MAKEFILE_PATH.is_file(), "Makefile ausente na raiz do repositório"
+    _, targets = _parse_makefile(MAKEFILE_PATH.read_text(encoding="utf-8"))
+    assert "lint" in targets, "Makefile deve definir o alvo `lint:`"
+
+    _, lint_recipe = targets["lint"]
+    recipe_lines = [line.strip() for line in lint_recipe.splitlines() if line.strip()]
+    assert EXPECTED_LINT_RUFF_CHECK_CMD in recipe_lines, (
+        f"Alvo `lint` deve invocar `{EXPECTED_LINT_RUFF_CHECK_CMD}`, obtido: {recipe_lines}"
+    )
+    assert EXPECTED_LINT_RUFF_FORMAT_CMD in recipe_lines, (
+        f"Alvo `lint` deve invocar `{EXPECTED_LINT_RUFF_FORMAT_CMD}`, obtido: {recipe_lines}"
+    )
+    bare_ruff_lines = [line for line in recipe_lines if line.startswith("ruff ")]
+    assert not bare_ruff_lines, (
+        f"Alvo `lint` não deve depender de `ruff` global no PATH: {bare_ruff_lines}"
+    )
+
+    make_bin = shutil.which("make")
+    if make_bin is not None:
+        dry_lint = subprocess.run(
+            [make_bin, "-n", "-f", str(MAKEFILE_PATH), "lint"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert dry_lint.returncode == 0, f"`make -n lint` falhou: {dry_lint.stderr}"
+        assert EXPECTED_LINT_RUFF_CHECK_CMD in dry_lint.stdout
+        assert EXPECTED_LINT_RUFF_FORMAT_CMD in dry_lint.stdout
+
+    uv_bin = shutil.which("uv")
+    assert uv_bin is not None, "Binário `uv` ausente no ambiente"
+    format_check = subprocess.run(
+        [uv_bin, "run", "--frozen", "--no-sync", "ruff", "format", "--check", "."],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert format_check.returncode == 0, (
+        "`uv run --frozen --no-sync ruff format --check .` falhou "
+        f"(exit {format_check.returncode}):\nstdout:\n{format_check.stdout}\n"
+        f"stderr:\n{format_check.stderr}"
+    )
+
+
+DEVCONTAINER_POST_CREATE_PATH = REPO_ROOT / ".devcontainer" / "post-create.sh"
+EXPECTED_WORKSPACE_PACKAGES = (
+    "agi-core",
+    "agi-n1-stages",
+    "agievm-client",
+    "agievm-verifier",
+)
+EXPECTED_WORKSPACE_IMPORTS = (
+    "agi_core",
+    "agi_n1_stages",
+    "agievm_client",
+    "agievm_verifier",
+)
+EXPECTED_BOOTSTRAP_UV_SYNC_CMD = (
+    "uv sync --frozen --no-install-project "
+    "--package agi-core --package agi-n1-stages "
+    "--package agievm-client --package agievm-verifier "
+    "--extra dev --group dev"
+)
+
+
+def _extract_uv_sync_lines(text: str) -> list[str]:
+    """Extrai linhas de comando `uv sync ...` ignorando comentários e `echo`."""
+    lines: list[str] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("echo "):
+            continue
+        if stripped.startswith("uv sync "):
+            lines.append(stripped)
+    return lines
+
+
+def test_bootstrap_and_devcontainer_sync_all_workspace_packages_and_dev_tools() -> None:
+    """`make bootstrap` e `.devcontainer/post-create.sh` provisionam os 4 pacotes + pytest + ruff em venv isolado."""
+    assert MAKEFILE_PATH.is_file(), "Makefile ausente na raiz do repositório"
+    assert DEVCONTAINER_POST_CREATE_PATH.is_file(), (
+        ".devcontainer/post-create.sh ausente no repositório"
+    )
+
+    _, targets = _parse_makefile(MAKEFILE_PATH.read_text(encoding="utf-8"))
+    assert "bootstrap" in targets, "Makefile deve definir o alvo `bootstrap:`"
+    _, bootstrap_recipe = targets["bootstrap"]
+    bootstrap_sync_lines = _extract_uv_sync_lines(bootstrap_recipe)
+    assert len(bootstrap_sync_lines) == 1, (
+        f"Alvo `bootstrap` deve possuir exatamente um comando `uv sync`, obtido: {bootstrap_sync_lines}"
+    )
+    bootstrap_sync_cmd = bootstrap_sync_lines[0]
+
+    post_create_sync_lines = _extract_uv_sync_lines(
+        DEVCONTAINER_POST_CREATE_PATH.read_text(encoding="utf-8")
+    )
+    assert len(post_create_sync_lines) == 1, (
+        ".devcontainer/post-create.sh deve possuir exatamente um comando `uv sync`, "
+        f"obtido: {post_create_sync_lines}"
+    )
+    post_create_sync_cmd = post_create_sync_lines[0]
+
+    assert bootstrap_sync_cmd == EXPECTED_BOOTSTRAP_UV_SYNC_CMD, (
+        "Alvo `bootstrap` no Makefile diverge do contrato travado de sincronização do workspace:\n"
+        f"esperado: {EXPECTED_BOOTSTRAP_UV_SYNC_CMD}\n"
+        f"obtido:   {bootstrap_sync_cmd}"
+    )
+    assert post_create_sync_cmd == EXPECTED_BOOTSTRAP_UV_SYNC_CMD, (
+        ".devcontainer/post-create.sh diverge do contrato travado de sincronização do workspace:\n"
+        f"esperado: {EXPECTED_BOOTSTRAP_UV_SYNC_CMD}\n"
+        f"obtido:   {post_create_sync_cmd}"
+    )
+
+    uv_bin = shutil.which("uv")
+    assert uv_bin is not None, "Binário `uv` ausente no ambiente"
+
+    sync_argv = shlex.split(bootstrap_sync_cmd)
+    assert sync_argv[0] == "uv"
+    sync_argv[0] = uv_bin
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-bootstrap-venv-") as tmp_venv:
+        sync_env = dict(os.environ)
+        sync_env["UV_PROJECT_ENVIRONMENT"] = tmp_venv
+        sync_env["GIT_TERMINAL_PROMPT"] = "0"
+        synced = subprocess.run(
+            sync_argv,
+            cwd=REPO_ROOT,
+            env=sync_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert synced.returncode == 0, (
+            f"Falha ao executar `{bootstrap_sync_cmd}` em venv isolado (exit {synced.returncode}):\n"
+            f"stdout:\n{synced.stdout}\nstderr:\n{synced.stderr}"
+        )
+
+        isolated_env = {
+            "PATH": f"{tmp_venv}/bin:/usr/bin:/bin",
+            "UV_PROJECT_ENVIRONMENT": tmp_venv,
+        }
+
+        ruff_check = subprocess.run(
+            [uv_bin, "run", "--frozen", "--no-sync", "ruff", "--version"],
+            cwd=REPO_ROOT,
+            env=isolated_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ruff_check.returncode == 0, (
+            "`uv run --frozen --no-sync ruff --version` falhou no venv isolado "
+            f"(exit {ruff_check.returncode}):\nstdout:\n{ruff_check.stdout}\nstderr:\n{ruff_check.stderr}"
+        )
+
+        pytest_check = subprocess.run(
+            [uv_bin, "run", "--frozen", "--no-sync", "pytest", "--version"],
+            cwd=REPO_ROOT,
+            env=isolated_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert pytest_check.returncode == 0, (
+            "`uv run --frozen --no-sync pytest --version` falhou no venv isolado "
+            f"(exit {pytest_check.returncode}):\nstdout:\n{pytest_check.stdout}\nstderr:\n{pytest_check.stderr}"
+        )
+
+        imports_stmt = "; ".join(f"import {mod}" for mod in EXPECTED_WORKSPACE_IMPORTS)
+        imports_check = subprocess.run(
+            [uv_bin, "run", "--frozen", "--no-sync", "python", "-c", imports_stmt],
+            cwd=REPO_ROOT,
+            env=isolated_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert imports_check.returncode == 0, (
+            f"Importação dos 4 pacotes do workspace ({EXPECTED_WORKSPACE_PACKAGES}) falhou no venv isolado "
+            f"(exit {imports_check.returncode}):\nstdout:\n{imports_check.stdout}\nstderr:\n{imports_check.stderr}"
+        )
+
+        m6_check = subprocess.run(
+            [
+                uv_bin,
+                "run",
+                "--frozen",
+                "--no-sync",
+                "python",
+                "scripts/verify_m6_compliance.py",
+            ],
+            cwd=REPO_ROOT,
+            env=isolated_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert m6_check.returncode == 0, (
+            "`uv run --frozen --no-sync python scripts/verify_m6_compliance.py` falhou no venv isolado "
+            f"(exit {m6_check.returncode}):\nstdout:\n{m6_check.stdout}\nstderr:\n{m6_check.stderr}"
+        )
+
+
+TCB_VERIFIER_PYTEST_SUITES: frozenset[str] = frozenset(
+    {
+        "tools/agievm_verifier/tests/",
+        "packages/agievm-client/tests/",
+        "tests/test_verify_receipt.py",
+    }
+)
+TCB_PRODUCER_PYTEST_SUITES: frozenset[str] = frozenset(
+    {
+        "tests/unit/test_copilot_unit.py",
+        "tests/unit/test_stateful_graph_consumer.py",
+        "tests/unit/test_langgraph_runner_consumer.py",
+        "tests/test_agi_n1_stages_and_m6.py",
+        "tests/test_agi_n1_governance_compliance.py",
+        "packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py",
+    }
+)
+TCB_ISOLATED_PYTEST_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("tools/agievm_verifier/tests/",),
+    ("packages/agievm-client/tests/",),
+    ("tests/test_verify_receipt.py",),
+    (
+        "tests/unit/test_copilot_unit.py",
+        "tests/unit/test_stateful_graph_consumer.py",
+        "tests/unit/test_langgraph_runner_consumer.py",
+    ),
+    (
+        "tests/test_agi_n1_stages_and_m6.py",
+        "tests/test_agi_n1_governance_compliance.py",
+        "packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py",
+    ),
+)
+_PYTEST_VALUE_FLAGS = frozenset({"-k", "-m", "-o", "-c", "--rootdir", "--junitxml"})
+_EXPECTED_UV_PYTEST_PREFIX = ("uv", "run", "--frozen", "--no-sync", "pytest")
+
+
+def _extract_pytest_invocations(recipe_text: str) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
+    """Extrai `(prefixo_tokens, alvos_teste)` de cada invocação `pytest` em uma receita."""
+    unwrapped = re.sub(r"\\\s*\n\s*", " ", recipe_text)
+    invocations: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+    for raw_line in unwrapped.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            tokens = shlex.split(line)
+        except ValueError:
+            tokens = line.split()
+        if "pytest" not in tokens:
+            continue
+        pytest_idx = tokens.index("pytest")
+        prefix = tuple(tokens[: pytest_idx + 1])
+        targets: list[str] = []
+        skip_next = False
+        for token in tokens[pytest_idx + 1 :]:
+            if skip_next:
+                skip_next = False
+                continue
+            if token in _PYTEST_VALUE_FLAGS:
+                skip_next = True
+                continue
+            if token.startswith("-"):
+                continue
+            targets.append(token)
+        invocations.append((prefix, tuple(targets)))
+    return invocations
+
+
+def _validate_tcb_pytest_isolation(
+    invocations: list[tuple[tuple[str, ...], tuple[str, ...]]],
+) -> list[str]:
+    """Valida que suítes verificadoras nunca compartilham processo `pytest` com produtoras."""
+    violations: list[str] = []
+    if not invocations:
+        return ["Nenhuma invocação `pytest` encontrada na receita do alvo `test:`."]
+
+    for idx, (prefix, targets) in enumerate(invocations, start=1):
+        if prefix != _EXPECTED_UV_PYTEST_PREFIX:
+            violations.append(
+                f"Invocação pytest #{idx} deve usar `uv run --frozen --no-sync pytest`, "
+                f"obtido: {' '.join(prefix)!r}"
+            )
+        target_set = set(targets)
+        verifiers = sorted(target_set & TCB_VERIFIER_PYTEST_SUITES)
+        producers = sorted(target_set & TCB_PRODUCER_PYTEST_SUITES)
+        if verifiers and producers:
+            violations.append(
+                f"[TCB_ISOLATION_VIOLATION] Invocação pytest #{idx} mistura suítes verificadoras "
+                f"{verifiers} com suítes produtoras {producers} no mesmo processo."
+            )
+        if verifiers and len(target_set) > 1:
+            violations.append(
+                f"[TCB_ISOLATION_VIOLATION] Suíte verificadora {verifiers} na invocação #{idx} "
+                f"deve executar em processo pytest isolado (alvos atuais: {list(targets)})."
+            )
+
+    observed_groups = tuple(targets for _, targets in invocations)
+    if observed_groups != TCB_ISOLATED_PYTEST_GROUPS:
+        violations.append(
+            "Grupos isolados de pytest no alvo `test:` divergem do contrato "
+            f"`TCB_ISOLATED_PYTEST_GROUPS`:\n"
+            f"  esperado: {TCB_ISOLATED_PYTEST_GROUPS}\n"
+            f"  obtido:   {observed_groups}"
+        )
+
+    return violations
+
+
+def test_makefile_test_target_isolates_tcb_pytest_processes() -> None:
+    """Alvo `test:` do Makefile deve isolar processos `pytest` por fronteira TCB em paridade com `ci-python.yml`."""
+    # 1. Teste negativo: comando único misturando verificador e produtor deve ser rejeitado fail-closed
+    mixed_recipe = (
+        "uv run --frozen --no-sync pytest "
+        "tools/agievm_verifier/tests/ tests/unit/test_copilot_unit.py -v"
+    )
+    mixed_violations = _validate_tcb_pytest_isolation(_extract_pytest_invocations(mixed_recipe))
+    assert any("TCB_ISOLATION_VIOLATION" in msg for msg in mixed_violations), (
+        "Validador TCB deve rejeitar invocação `pytest` misturando `agievm_verifier` e "
+        f"`test_copilot_unit.py`, obtido: {mixed_violations}"
+    )
+
+    # 2. Paridade contratual com `.github/workflows/ci-python.yml`
+    ci_python_path = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
+    assert ci_python_path.is_file(), ".github/workflows/ci-python.yml ausente no repositório"
+    ci_python_text = ci_python_path.read_text(encoding="utf-8")
+    matrix_tests = _parse_ci_python_matrix_tests(ci_python_text)
+    expected_ci_groups = {
+        tuple(matrix_tests["agievm-verifier"]),
+        tuple(matrix_tests["agievm-client"]),
+        ("tests/test_verify_receipt.py",),
+        tuple(matrix_tests["agi-core-copilot"]),
+        tuple(matrix_tests["agi-n1-stages"]),
+    }
+    assert "pytest tests/test_verify_receipt.py" in ci_python_text, (
+        ".github/workflows/ci-python.yml deve executar `tests/test_verify_receipt.py` em job isolado"
+    )
+    assert set(TCB_ISOLATED_PYTEST_GROUPS) == expected_ci_groups, (
+        "`TCB_ISOLATED_PYTEST_GROUPS` deve espelhar exatamente os grupos isolados de "
+        f"`.github/workflows/ci-python.yml`:\n"
+        f"  contrato: {set(TCB_ISOLATED_PYTEST_GROUPS)}\n"
+        f"  ci-python: {expected_ci_groups}"
+    )
+
+    # 3. Contrato real no alvo `test:` do Makefile
+    assert MAKEFILE_PATH.is_file(), "Makefile ausente na raiz do repositório"
+    _, targets = _parse_makefile(MAKEFILE_PATH.read_text(encoding="utf-8"))
+    assert "test" in targets, "Makefile deve definir o alvo `test:`"
+    _, test_recipe = targets["test"]
+    invocations = _extract_pytest_invocations(test_recipe)
+    violations = _validate_tcb_pytest_isolation(invocations)
+    assert not violations, "Violações de isolamento TCB no alvo `test:` do Makefile:\n- " + (
+        "\n- ".join(violations)
+    )
+
+    # 4. Dry-run via `make -n test` confirma as 5 invocações isoladas
+    make_bin = shutil.which("make")
+    if make_bin is not None:
+        dry_test = subprocess.run(
+            [make_bin, "-n", "-f", str(MAKEFILE_PATH), "test"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert dry_test.returncode == 0, f"`make -n test` falhou: {dry_test.stderr}"
+        dry_invocations = _extract_pytest_invocations(dry_test.stdout)
+        dry_violations = _validate_tcb_pytest_isolation(dry_invocations)
+        assert not dry_violations, (
+            "`make -n test` violou isolamento TCB entre processos `pytest`:\n- "
+            + "\n- ".join(dry_violations)
+        )
+
+
 class TestDevDoctor(unittest.TestCase):
     """Integração com `python3 -m unittest discover -s scripts/tests`."""
 
@@ -719,6 +1126,15 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_verify_target_runs_verify_maturity_without_error(self) -> None:
         test_verify_target_runs_verify_maturity_without_error()
+
+    def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check(self) -> None:
+        test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check()
+
+    def test_bootstrap_and_devcontainer_sync_all_workspace_packages_and_dev_tools(self) -> None:
+        test_bootstrap_and_devcontainer_sync_all_workspace_packages_and_dev_tools()
+
+    def test_makefile_test_target_isolates_tcb_pytest_processes(self) -> None:
+        test_makefile_test_target_isolates_tcb_pytest_processes()
 
 
 EXPECTED_VERIFY_MATURITY_CMD = "python3 scripts/verify_maturity.py --workspace-dir ."

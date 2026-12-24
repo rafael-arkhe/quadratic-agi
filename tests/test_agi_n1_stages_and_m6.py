@@ -201,6 +201,116 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         self.assertEqual(res_pii.veto_reason, VETO_RAW_PII_IN_PAYLOAD)
         self.assertIsNotNone(res_pii.veto_hash)
 
+        # 1b. Payloads com PII ofuscado em Unicode (NFKC fullwidth, invisíveis/ZWSP, Hangul/Braille fillers, UTS #39) -> SAFETY_VETO.
+        obfuscated_payloads = (
+            (
+                "fullwidth_cpf",
+                "cliente CPF \uff11\uff12\uff13\uff0e\uff14\uff15\uff16\uff0e\uff17\uff18\uff19\uff0d\uff10\uff11",
+            ),
+            ("zwsp_cpf", "cliente CPF 123\u200b.456\u2060.789\ufeff-01"),
+            ("zwsp_cpf_dot", "cliente CPF 123.\u200b456.789-01"),
+            ("zwsp_email", "contato alice\u200b@corp.example"),
+            ("homoglyph_email", "contato t\u0435st\u0435@\u0435x\u0435mpl\u043e.c\u043em"),
+            ("homoglyph_marker", "\u0441\u0440f=oculto"),
+            ("homoglyph_marker_short", "\u0441pf=123"),
+            ("hangul_filler_marker", "c\u3164pf=123"),
+        )
+        for tag, obfuscated_payload in obfuscated_payloads:
+            res_obf = guard.evaluate(
+                context_hash=_h(f"ctx-1b-{tag}"),
+                action_type="N1_TICKET_SUGGESTION",
+                payload=obfuscated_payload,
+                risk_score_bps=1500,
+                pii_exposed=False,
+                consent_scope="consent-n1-atendimento-v1",
+                now_ts=now_ts,
+            )
+            self.assertFalse(res_obf.approved, msg=f"Payload ofuscado {tag!r} deveria ser vetado")
+            self.assertEqual(res_obf.decision_code, REASON_SAFETY_VETO, msg=tag)
+            self.assertEqual(res_obf.veto_reason, VETO_RAW_PII_IN_PAYLOAD, msg=tag)
+            self.assertIsNotNone(res_obf.veto_hash, msg=tag)
+
+        # 1c. Guarda de governança (`pii_guard.py`) com normalização somente-leitura:
+        #     preserva texto limpo original em pt-BR e veta PII ofuscado via check residual/proibido.
+        from agi_n1_stages.governance.pii_guard import (
+            detect_raw_pii_markers,
+            evaluate_pii_and_consent,
+        )
+        from agi_n1_stages.governance.schema import ConsentScopeRecord
+
+        consent_rec = ConsentScopeRecord(
+            scope_id="consent-n1-atendimento-v1",
+            legal_basis_lgpd="LGPD_ART_7_V_EXECUCAO_CONTRATO",
+            granted=True,
+            revoked=False,
+            expires_at_epoch=now_ts + 3600,
+            pii_prohibited=False,
+        )
+
+        # PII regular ofuscado sobrevive à sanitização ASCII e deve ser vetado pelo check residual fail-closed.
+        for label, obf_text in (
+            (
+                "cpf_fullwidth",
+                "Cliente CPF \uff11\uff12\uff13\uff0e\uff14\uff15\uff16\uff0e\uff17\uff18\uff19\uff0d\uff10\uff11",
+            ),
+            ("cpf_zwsp", "Cliente CPF 123\u200b.456\u2060.789-01"),
+            ("cpf_zwsp_dot", "cliente CPF 123.\u200b456.789-01"),
+            ("email_zwsp", "contato alice\u200b@corp.example"),
+            ("email_cyrillic", "Contato t\u0435st\u0435@\u0435x\u0435mpl\u043e.c\u043em"),
+        ):
+            self.assertTrue(
+                detect_raw_pii_markers(obf_text),
+                msg=f"detect_raw_pii_markers falhou para {label}",
+            )
+            res_guard = evaluate_pii_and_consent(
+                obf_text,
+                consent_record=consent_rec,
+                now_epoch=now_ts,
+                salt="salt-unicode-obf-test",
+            )
+            self.assertFalse(res_guard.approved, msg=label)
+            self.assertEqual(res_guard.reason_code, "REJECTED_SAFETY_VETO", msg=label)
+            self.assertEqual(
+                res_guard.veto_reason,
+                "SAFETY_VETO_RESIDUAL_PII_AFTER_SANITIZATION",
+                msg=label,
+            )
+
+        # PII proibido ofuscado (ZWSP, Braille filler, fullwidth e homóglifos cirílicos/gregos) -> SAFETY_VETO_PII_PROHIBITED.
+        for label, obf_prohibited in (
+            ("zwsp_senha", "Cliente informou S\u200bENHA_BANCO 9988"),
+            ("zwsp_senha_underscore", "SENHA_\u200bBANCO"),
+            ("cyrillic_raw_pii_leak", "R\u0410W_PII_LEAK"),
+            ("fullwidth_senha", "\uff33\uff25\uff2e\uff28\uff21_\uff22\uff21\uff2e\uff23\uff2f"),
+            ("braille_card", "4111\u28001111\u28001111\u28001111"),
+            ("cyrillic_senha", "Cliente informou \u0405\u0415NH\u0410_\u0412\u0410N\u0421\u041e"),
+            ("greek_biometria", "Dado \u0392\u0399\u039f\u039c\u0395\u03a4RIA_BRUTA"),
+        ):
+            self.assertTrue(
+                bool(detect_raw_pii_markers(obf_prohibited)),
+                msg=f"PII proibido ofuscado não detectado ({label}): {obf_prohibited!r}",
+            )
+            res_prohib = evaluate_pii_and_consent(
+                obf_prohibited,
+                consent_record=consent_rec,
+                now_epoch=now_ts,
+                salt="salt-unicode-prohib-test",
+            )
+            self.assertFalse(res_prohib.approved, msg=label)
+            self.assertEqual(res_prohib.reason_code, "REJECTED_SAFETY_VETO", msg=label)
+            self.assertEqual(res_prohib.veto_reason, "SAFETY_VETO_PII_PROHIBITED", msg=label)
+
+        # Texto limpo em pt-BR deve preservar acentuação e pontuação originais intactas.
+        clean_ptbr = "Solicitação de revisão técnica — protocolo nº 42 (ação concluída)."
+        res_clean = evaluate_pii_and_consent(
+            clean_ptbr,
+            consent_record=consent_rec,
+            now_epoch=now_ts,
+            salt="salt-unicode-clean-test",
+        )
+        self.assertTrue(res_clean.approved)
+        self.assertEqual(res_clean.sanitized_text, clean_ptbr)
+
         # 2. consent_scope ausente -> SAFETY_VETO.
         res_missing = guard.evaluate(
             context_hash=_h("ctx-2"),
@@ -334,6 +444,30 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                 signature_ref="sig://h5-v2/aibom-arkhe-agi-n1",
             )
 
+        from agi_n1_stages.model_registry import AacaAlgorithmCardRef
+        from agi_n1_stages.telemetry import evaluate_conformal_shift_calibration
+
+        card = AacaAlgorithmCardRef(
+            algorithm_id="A3",
+            family="F1",
+            invariant_derivation="Equações de escore X^T(y-p)=0 com regularização L2.",
+            adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
+            impossibility_bound="VC: d+1",
+            problem_class="classificacao_calibrada_n1",
+            inductive_bias="fronteira_linear_calibrada",
+            gate_id="A-G2",
+            evidence_digests=("d" * 64,),
+        )
+        conformal_report = evaluate_conformal_shift_calibration(
+            predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
+            actual_outcomes=(True, True, True, False, False),
+            calibration_scores=(0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.22, 0.25, 0.30),
+            eval_scores=(0.06, 0.09, 0.11, 0.14, 0.17, 0.19, 0.21, 0.24, 0.27, 0.29),
+            shift_kind="covariate_shift",
+            alpha=0.10,
+            coverage_margin=0.02,
+        )
+
         reg.register_model("arkhe-agi-n1", "1.0.0", addr_v1)
         reg.bind_model_weights_hash("arkhe-agi-n1", "1.0.0", "a" * 64)
         reg.pin("arkhe-agi-n1", "1.0.0")
@@ -343,6 +477,8 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             promotion_bundle=_bundle("1.0.0", "a" * 64),
             refutation_clearance=clearance,
             aibom_document=_aibom("a" * 64),
+            algorithm_card=card,
+            conformal_shift_report=conformal_report,
         )
 
         reg.register_model("arkhe-agi-n1", "1.1.0", addr_v11)
@@ -354,6 +490,8 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             promotion_bundle=_bundle("1.1.0", "b" * 64),
             refutation_clearance=clearance,
             aibom_document=_aibom("b" * 64),
+            algorithm_card=card,
+            conformal_shift_report=conformal_report,
         )
 
         reg.register_model("arkhe-agi-n1", "2.0.0", addr_v2)
@@ -365,6 +503,8 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             promotion_bundle=_bundle("2.0.0", "c" * 64),
             refutation_clearance=clearance,
             aibom_document=_aibom("c" * 64),
+            algorithm_card=card,
+            conformal_shift_report=conformal_report,
         )
         reg.pin("arkhe-agi-n1", "1.1.0")
 
@@ -402,6 +542,102 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             payload["abi_contracts_verified"],
             ["AgiN1GateFacade", "ModelRegistry", "N1EpisodeAnchor", "SafetyPlane"],
         )
+
+    def test_verify_proposal_receipt_json_rpc_hardening_isolated(self) -> None:
+        """Valida em subprocesso isolado que `verify_proposal_receipt._json_rpc` bloqueia SSRF, 302 e corpo > 2 MiB."""
+        script = (
+            "import http.server, json, sys, threading\n"
+            f"sys.path.insert(0, {str(REPO_ROOT / 'scripts')!r})\n"
+            "import verify_proposal_receipt as v\n"
+            "assert 'arkhe_runtime' not in sys.modules\n"
+            "assert 'agi_core.copilot' not in sys.modules\n"
+            "assert v.MAX_RPC_RESPONSE_BYTES == 2 * 1024 * 1024\n"
+            "blocked_urls = [\n"
+            "    'file:///etc/passwd',\n"
+            "    'ftp://127.0.0.1:8545',\n"
+            "    'http://169.254.169.254/latest/meta-data/',\n"
+            "    'http://[::ffff:169.254.169.254]/latest/meta-data/',\n"
+            "    'http://metadata.google.internal/computeMetadata/v1/',\n"
+            "    'http://user:pass@127.0.0.1:8545',\n"
+            "    'http://example.com:8545',\n"
+            "    'http://127.0.0.1:8545/\\r\\nX-Injected: 1',\n"
+            "]\n"
+            "for bad_url in blocked_urls:\n"
+            "    try:\n"
+            "        v._json_rpc(bad_url, 'eth_chainId', [])\n"
+            "    except ValueError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        raise AssertionError(f'URL perigosa não foi bloqueada: {bad_url}')\n"
+            "ok_hits = 0\n"
+            "class _Handler(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, fmt, *args):\n"
+            "        return\n"
+            "    def do_POST(self):\n"
+            "        global ok_hits\n"
+            "        length = int(self.headers.get('Content-Length', '0'))\n"
+            "        _ = self.rfile.read(length)\n"
+            "        if self.path == '/redirect':\n"
+            "            self.send_response(302)\n"
+            "            self.send_header('Location', f'http://127.0.0.1:{self.server.server_port}/ok')\n"
+            "            self.end_headers()\n"
+            "            return\n"
+            "        if self.path == '/oversize':\n"
+            "            body = b'x' * (v.MAX_RPC_RESPONSE_BYTES + 1)\n"
+            "            self.send_response(200)\n"
+            "            self.send_header('Content-Type', 'application/json')\n"
+            "            self.send_header('Content-Length', str(len(body)))\n"
+            "            self.end_headers()\n"
+            "            try:\n"
+            "                self.wfile.write(body)\n"
+            "            except BrokenPipeError:\n"
+            "                pass\n"
+            "            return\n"
+            "        ok_hits += 1\n"
+            "        body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'result': '0x7a69'}).encode('utf-8')\n"
+            "        self.send_response(200)\n"
+            "        self.send_header('Content-Type', 'application/json')\n"
+            "        self.send_header('Content-Length', str(len(body)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(body)\n"
+            "server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Handler)\n"
+            "thread = threading.Thread(target=server.serve_forever, daemon=True)\n"
+            "thread.start()\n"
+            "try:\n"
+            "    base = f'http://127.0.0.1:{server.server_port}'\n"
+            "    try:\n"
+            "        v._json_rpc(f'{base}/redirect', 'eth_chainId', [], timeout_secs=5.0)\n"
+            "    except RuntimeError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        raise AssertionError('Redirecionamento HTTP 302 não foi bloqueado')\n"
+            "    assert ok_hits == 0, f'Redirecionamento seguido indevidamente (ok_hits={ok_hits})'\n"
+            "    try:\n"
+            "        v._json_rpc(f'{base}/oversize', 'eth_chainId', [], timeout_secs=5.0)\n"
+            "    except RuntimeError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        raise AssertionError('Resposta > 2 MiB não foi bloqueada')\n"
+            "    assert v._json_rpc(f'{base}/ok', 'eth_chainId', [], timeout_secs=5.0) == '0x7a69'\n"
+            "    assert ok_hits == 1\n"
+            "finally:\n"
+            "    server.shutdown()\n"
+            "    server.server_close()\n"
+            "    thread.join(timeout=5.0)\n"
+            "assert 'arkhe_runtime' not in sys.modules\n"
+            "assert 'agi_core.copilot' not in sys.modules\n"
+            "print(json.dumps({'ok': True, 'ok_hits': ok_hits}))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["ok_hits"], 1)
 
     def test_receipt_kernel_golden_vectors_parity(self) -> None:
         """Valida paridade de 100% entre `receipt_kernel` e os golden vectors de `AgiN1GateFacade`."""
@@ -1217,7 +1453,12 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             registry.register_model("arkhe-agi-n1", "1.0.0", "0x" + "11" * 20)
             registry.bind_model_weights_hash("arkhe-agi-n1", "1.0.0", "d" * 64)
             registry.pin("arkhe-agi-n1", "1.0.0")
-            from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
+            from agi_n1_stages.model_registry import (
+                AacaAlgorithmCardRef,
+                AiArtifactPin,
+                AibomDocument,
+            )
+            from agi_n1_stages.telemetry import evaluate_conformal_shift_calibration
 
             registry.promote(
                 "arkhe-agi-n1",
@@ -1253,6 +1494,26 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     ),
                     v0_formal_anchor_digest="e" * 64,
                     signature_ref="sig://h5-v2/aibom-handoff",
+                ),
+                algorithm_card=AacaAlgorithmCardRef(
+                    algorithm_id="A3",
+                    family="F1",
+                    invariant_derivation="Equações de escore X^T(y-p)=0 com regularização L2.",
+                    adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
+                    impossibility_bound="VC: d+1",
+                    problem_class="classificacao_calibrada_n1",
+                    inductive_bias="fronteira_linear_calibrada",
+                    gate_id="A-G2",
+                    evidence_digests=("d" * 64,),
+                ),
+                conformal_shift_report=evaluate_conformal_shift_calibration(
+                    predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
+                    actual_outcomes=(True, True, True, False, False),
+                    calibration_scores=(0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.22, 0.25, 0.30),
+                    eval_scores=(0.06, 0.09, 0.11, 0.14, 0.17, 0.19, 0.21, 0.24, 0.27, 0.29),
+                    shift_kind="covariate_shift",
+                    alpha=0.10,
+                    coverage_margin=0.02,
                 ),
             )
 
@@ -1668,7 +1929,12 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             registry.register_model("arkhe-agi-n1", "1.0.0", "0x" + "11" * 20)
             registry.bind_model_weights_hash("arkhe-agi-n1", "1.0.0", "d" * 64)
             registry.pin("arkhe-agi-n1", "1.0.0")
-            from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
+            from agi_n1_stages.model_registry import (
+                AacaAlgorithmCardRef,
+                AiArtifactPin,
+                AibomDocument,
+            )
+            from agi_n1_stages.telemetry import evaluate_conformal_shift_calibration
 
             registry.promote(
                 "arkhe-agi-n1",
@@ -1704,6 +1970,26 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     ),
                     v0_formal_anchor_digest="e" * 64,
                     signature_ref="sig://h5-v2/aibom-ssrf",
+                ),
+                algorithm_card=AacaAlgorithmCardRef(
+                    algorithm_id="A3",
+                    family="F1",
+                    invariant_derivation="Equações de escore X^T(y-p)=0 com regularização L2.",
+                    adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
+                    impossibility_bound="VC: d+1",
+                    problem_class="classificacao_calibrada_n1",
+                    inductive_bias="fronteira_linear_calibrada",
+                    gate_id="A-G2",
+                    evidence_digests=("d" * 64,),
+                ),
+                conformal_shift_report=evaluate_conformal_shift_calibration(
+                    predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
+                    actual_outcomes=(True, True, True, False, False),
+                    calibration_scores=(0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.22, 0.25, 0.30),
+                    eval_scores=(0.06, 0.09, 0.11, 0.14, 0.17, 0.19, 0.21, 0.24, 0.27, 0.29),
+                    shift_kind="covariate_shift",
+                    alpha=0.10,
+                    coverage_margin=0.02,
                 ),
             )
             ticket = N1TicketRequest(
@@ -2773,8 +3059,10 @@ def test_m6_retention_sweep_cli_enforces_registry_disposal(tmp_path: Path) -> No
 
 def test_m6_retention_sweep_cli_streams_ndjson_and_parquet_batches(tmp_path: Path) -> None:
     """Valida streaming por lotes (--batch-size 2) e suporte colunar Parquet/Arrow no CLI M6."""
+    import importlib.metadata
     import os
     import subprocess
+    import tomllib
 
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -2787,6 +3075,39 @@ def test_m6_retention_sweep_cli_streams_ndjson_and_parquet_batches(tmp_path: Pat
     assert "agi_core.copilot" not in sys.modules
 
     repo_root = Path(__file__).resolve().parents[1]
+
+    # Contrato de empacotamento: extra `parquet` deve declarar `pyarrow` sem inchar dependências base.
+    stages_pyproject = tomllib.loads(
+        (repo_root / "packages" / "agi-n1-stages" / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    base_deps = stages_pyproject["project"].get("dependencies", [])
+    assert not any(dep.lower().startswith("pyarrow") for dep in base_deps), (
+        f"Pacote base agi-n1-stages não deve exigir pyarrow diretamente: {base_deps!r}"
+    )
+    opt_deps = stages_pyproject["project"].get("optional-dependencies", {})
+    assert "parquet" in opt_deps, (
+        "Extra obrigatório 'parquet' ausente em agi-n1-stages/pyproject.toml"
+    )
+    assert any(dep.lower().startswith("pyarrow") for dep in opt_deps["parquet"]), (
+        f"Extra 'parquet' de agi-n1-stages deve declarar pyarrow: {opt_deps['parquet']!r}"
+    )
+    assert any(dep.lower().startswith("pyarrow") for dep in opt_deps.get("dev", [])), (
+        f"Extra 'dev' de agi-n1-stages deve declarar pyarrow: {opt_deps.get('dev', [])!r}"
+    )
+
+    stages_dist = importlib.metadata.distribution("agi-n1-stages")
+    provides_extras = stages_dist.metadata.get_all("Provides-Extra") or []
+    assert "parquet" in provides_extras, (
+        f"Metadados instalados de agi-n1-stages devem expor extra 'parquet': {provides_extras!r}"
+    )
+    requires_dist = stages_dist.requires or []
+    assert any(
+        req.lower().startswith("pyarrow") and "extra ==" in req and "parquet" in req
+        for req in requires_dist
+    ), (
+        f"Metadados instalados de agi-n1-stages devem vincular pyarrow ao extra 'parquet': {requires_dist!r}"
+    )
+
     script_path = repo_root / "scripts" / "run_m6_retention_sweep.py"
     registry_path = repo_root / "docs" / "compliance" / "m6" / "registro-base-legal-finalidade.json"
     now_iso = "2026-12-21T00:00:00Z"
@@ -3328,6 +3649,94 @@ def test_m6_retention_sweep_cli_streams_ndjson_without_full_read(
     assert "FAIL_CLOSED" in captured_preserve.err
     with existing_out.open("r", encoding="utf-8") as fh:
         assert fh.read() == '{"sentinel":"preserve"}\n'
+
+
+def test_verify_proposal_receipt_blocks_unicode_obfuscated_pii_and_non_finite_json(
+    tmp_path: Path,
+) -> None:
+    """Valida em subprocesso isolado que `verify_proposal_receipt.py` bloqueia PII ofuscado e JSON não-finito."""
+    script = (
+        "import contextlib, copy, io, json, sys\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(REPO_ROOT / 'scripts')!r})\n"
+        "import verify_proposal_receipt as v\n"
+        "assert 'agi_core.copilot' not in sys.modules\n"
+        "base = {\n"
+        "    'chain_id': 31337,\n"
+        "    'gate_address': '0x1111111111111111111111111111111111111111',\n"
+        "    'proposal_hash': '0x' + '11' * 32,\n"
+        "    'model_id': '0x' + '22' * 32,\n"
+        "    'model_name': 'arkhe-agi-n1',\n"
+        "    'model_version': '1.0.0',\n"
+        "    'policy_id': '0x' + '33' * 32,\n"
+        "    'policy_version': '2026.01-stage0',\n"
+        "    'context_hash': '0x' + '44' * 32,\n"
+        "    'evidence_coverage': 9200,\n"
+        "    'risk_score': 1800,\n"
+        "    'safety_approved': True,\n"
+        "    'safety_reason_code': '0x' + '55' * 32,\n"
+        "    'safety_veto_hash': '0x' + '00' * 32,\n"
+        "    'decision_code': v.APPROVED_CODE,\n"
+        "    'consent_scope': '0x' + '66' * 32,\n"
+        "    'pii_commitment': '0x' + '77' * 32,\n"
+        "    'regulatory_trail_hash': '0x' + '88' * 32,\n"
+        "    'pinned_model_id': '0x' + '99' * 32,\n"
+        "    'signature_valid': True,\n"
+        "}\n"
+        "base['receipt_hash'] = v.rederive_receipt_hash(base)\n"
+        "clean_verdict = v.verify_receipt(base)\n"
+        "assert clean_verdict['ok'] is True, f'Recibo limpo falhou: {clean_verdict}'\n"
+        "pii_vectors = {\n"
+        "    'cpf_obfuscated': 'Titular 123\\u200b.456\\u00ad.789\\u201301',\n"
+        "    'cnpj_obfuscated': 'Empresa 12\\u200b.345\\u00ad.678/0001\\u201395',\n"
+        "    'phone_obfuscated': 'Contato (11) 9\\u200b8765\\u20134321',\n"
+        "    'email_obfuscated': 'Contato alice\\u200b@corp\\u00ad.example.com',\n"
+        "}\n"
+        "for label, note in pii_vectors.items():\n"
+        "    rec = copy.deepcopy(base)\n"
+        "    rec['audit_note'] = note\n"
+        "    verdict = v.verify_receipt(rec)\n"
+        "    assert verdict['ok'] is False, f'PII ofuscado não bloqueado ({label}): {verdict}'\n"
+        "    assert any('LGPD' in err for err in verdict['errors']), f'Erro LGPD ausente ({label}): {verdict}'\n"
+        "for label, bad_num in (('nan', float('nan')), ('pos_inf', float('inf')), ('neg_inf', float('-inf'))):\n"
+        "    rec = copy.deepcopy(base)\n"
+        "    rec['extra_metric'] = bad_num\n"
+        "    verdict = v.verify_receipt(rec)\n"
+        "    assert verdict['ok'] is False, f'Float não-finito não bloqueado ({label}): {verdict}'\n"
+        "    assert any(\n"
+        "        'Valor numérico não-finito (NaN/Infinity) proibido no recibo (F0.1/F0.2)' in err\n"
+        "        for err in verdict['errors']\n"
+        "    ), f'Mensagem fail-closed ausente ({label}): {verdict}'\n"
+        f"tmp_dir = Path({str(tmp_path)!r})\n"
+        "clean_file = tmp_dir / 'clean.json'\n"
+        "clean_file.write_text(json.dumps(base), encoding='utf-8')\n"
+        "buf_clean = io.StringIO()\n"
+        "with contextlib.redirect_stdout(buf_clean):\n"
+        "    rc_clean = v.main(['--receipt', str(clean_file)])\n"
+        "assert rc_clean == 0, f'main() rejeitou recibo limpo: rc={rc_clean}, out={buf_clean.getvalue()}'\n"
+        "for token in ('NaN', 'Infinity', '-Infinity'):\n"
+        "    bad_file = tmp_dir / f'bad_{token}.json'\n"
+        "    raw_json = json.dumps(base)[:-1] + f', \"extra_metric\": {token}}}'\n"
+        "    bad_file.write_text(raw_json, encoding='utf-8')\n"
+        "    buf = io.StringIO()\n"
+        "    with contextlib.redirect_stdout(buf):\n"
+        "        rc = v.main(['--receipt', str(bad_file)])\n"
+        "    assert rc == 1, f'main() aceitou constante JSON não-finita {token}: rc={rc}, out={buf.getvalue()}'\n"
+        "    out_verdict = json.loads(buf.getvalue())\n"
+        "    assert out_verdict['ok'] is False\n"
+        "assert 'agi_core.copilot' not in sys.modules\n"
+        "print(json.dumps({'ok': True, 'pii_checked': len(pii_vectors)}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["pii_checked"] == 4
 
 
 if __name__ == "__main__":
