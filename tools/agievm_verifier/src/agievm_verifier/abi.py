@@ -1149,10 +1149,8 @@ def decode_action_receipt_anchored_log(log: dict[str, Any]) -> ActionReceiptAnch
         )
 
     action_type = decode_uint256(data, 0)
-    if action_type not in VALID_ACTION_TYPES:
-        raise AbiDecodingError(
-            f"actionType fora do enum ActionGate.ActionType {VALID_ACTION_TYPES}: {action_type}"
-        )
+    if action_type >= 256:
+        raise AbiDecodingError(f"actionType uint8 fora dos limites: {action_type}")
     dapp_offset = decode_uint256(data, 32)
     skill_hash = decode_bytes32(data, 64)
     chat_seed = decode_bytes32(data, 96)
