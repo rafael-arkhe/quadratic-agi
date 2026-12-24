@@ -37,20 +37,20 @@ pub enum ContainmentGateInitError {
 }
 
 pub struct ContainmentGate {
-    policy_digest: ContentHash,
+    pub(crate) policy_digest: ContentHash,
     policy: Box<dyn PolicyEvaluator>,
-    evidence: Arc<dyn EvidenceStore>,
-    journal: Arc<dyn JournalStore>,
+    pub(crate) evidence: Arc<dyn EvidenceStore>,
+    pub(crate) journal: Arc<dyn JournalStore>,
     keys: TrustedKeyRegistry,
     require_pinned_workload_id: bool,
-    desktop_policy: Option<DesktopWindowPolicy>,
-    desktop_kill_switch: AtomicBool,
-    desktop_action_timestamps: Mutex<VecDeque<Timestamp>>,
+    pub(crate) desktop_policy: Option<DesktopWindowPolicy>,
+    pub(crate) desktop_kill_switch: AtomicBool,
+    pub(crate) desktop_action_timestamps: Mutex<VecDeque<Timestamp>>,
 }
 
-struct VerifiedPhase {
-    evidence_refs: Vec<ContentHash>,
-    verified_approval_signers: usize,
+pub(crate) struct VerifiedPhase {
+    pub(crate) evidence_refs: Vec<ContentHash>,
+    pub(crate) verified_approval_signers: usize,
 }
 
 impl ContainmentGate {
@@ -798,7 +798,7 @@ impl ContainmentGate {
         ))
     }
 
-    fn verify_journal(
+    pub(crate) fn verify_journal(
         &self,
         intent: &WorkIntent,
         phase: GatePhase,
@@ -866,7 +866,7 @@ impl ContainmentGate {
             .map(|verified| verified.evidence_refs)
     }
 
-    fn verify_phase_internal(
+    pub(crate) fn verify_phase_internal(
         &self,
         intent: &WorkIntent,
         phase: GatePhase,
