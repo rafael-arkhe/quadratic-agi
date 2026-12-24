@@ -1102,21 +1102,39 @@ class VerifyReceiptTests(unittest.TestCase):
 
         def _make_event(action_type: int, nonce: int) -> ActionReceiptV2AnchoredEvent:
             return ActionReceiptV2AnchoredEvent(
-                receipt_hash=hex_to_bytes(verify_receipt.keccak256_hex(b"asm-state-transition-receipt"), expected_len=32),
-                proposal_hash=hex_to_bytes(verify_receipt.keccak256_hex(b"asm-state-transition-proposal"), expected_len=32),
-                model_id=hex_to_bytes(verify_receipt.keccak256_hex(b"chatevm-asm-v1"), expected_len=32),
+                receipt_hash=hex_to_bytes(
+                    verify_receipt.keccak256_hex(b"asm-state-transition-receipt"), expected_len=32
+                ),
+                proposal_hash=hex_to_bytes(
+                    verify_receipt.keccak256_hex(b"asm-state-transition-proposal"), expected_len=32
+                ),
+                model_id=hex_to_bytes(
+                    verify_receipt.keccak256_hex(b"chatevm-asm-v1"), expected_len=32
+                ),
                 nonce=nonce,
                 chat_seed=hex_to_bytes(verify_receipt.keccak256_hex(b"asm-seed"), expected_len=32),
                 gas_used=42_000,
-                reply_hash=hex_to_bytes(verify_receipt.keccak256_hex(b"asm-reply"), expected_len=32),
-                gate_version=hex_to_bytes(verify_receipt.keccak256_hex(b"agievm-v2"), expected_len=32),
-                policy_id=hex_to_bytes(verify_receipt.keccak256_hex(b"policy-asm"), expected_len=32),
-                signature_scheme=hex_to_bytes(verify_receipt.keccak256_hex(b"ecdsa-secp256k1"), expected_len=32),
+                reply_hash=hex_to_bytes(
+                    verify_receipt.keccak256_hex(b"asm-reply"), expected_len=32
+                ),
+                gate_version=hex_to_bytes(
+                    verify_receipt.keccak256_hex(b"agievm-v2"), expected_len=32
+                ),
+                policy_id=hex_to_bytes(
+                    verify_receipt.keccak256_hex(b"policy-asm"), expected_len=32
+                ),
+                signature_scheme=hex_to_bytes(
+                    verify_receipt.keccak256_hex(b"ecdsa-secp256k1"), expected_len=32
+                ),
                 capability_flags=3,
                 action_type=action_type,
                 dapp_name="arkhe-asm-runtime",
-                skill_id=hex_to_bytes(verify_receipt.keccak256_hex(b"skill:asm:working-memory"), expected_len=32),
-                skill_hash=hex_to_bytes(verify_receipt.keccak256_hex(b"skill-hash:v1"), expected_len=32),
+                skill_id=hex_to_bytes(
+                    verify_receipt.keccak256_hex(b"skill:asm:working-memory"), expected_len=32
+                ),
+                skill_hash=hex_to_bytes(
+                    verify_receipt.keccak256_hex(b"skill-hash:v1"), expected_len=32
+                ),
                 proof_scheme_id=zero32,
                 proof_digest=zero32,
                 plan_id=zero32,
