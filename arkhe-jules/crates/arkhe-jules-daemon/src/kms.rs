@@ -110,7 +110,10 @@ impl HttpKmsSigner {
     }
 
     fn base_http_client_builder() -> reqwest::ClientBuilder {
-        Client::builder().timeout(Duration::from_secs(15))
+        Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
     }
 
     pub fn new_with_tls(
@@ -265,7 +268,14 @@ impl WorkerSigner for HttpKmsSigner {
             .apply_auth(self.http.get(url))
             .send()
             .await
-            .map_err(|e| WorkerSignerError::BackendUnreachable(e.to_string()))?
+            .map_err(|e| WorkerSignerError::BackendUnreachable(e.to_string()))?;
+        if resp.status().is_redirection() {
+            return Err(WorkerSignerError::BackendUnreachable(format!(
+                "endpoint KMS retornou redirecionamento HTTP inesperado: {}",
+                resp.status()
+            )));
+        }
+        let resp = resp
             .error_for_status()
             .map_err(|e| WorkerSignerError::BackendUnreachable(e.to_string()))?
             .json::<KmsPublicKeyResponse>()
@@ -294,7 +304,14 @@ impl WorkerSigner for HttpKmsSigner {
             .apply_auth(self.http.post(url).json(&body))
             .send()
             .await
-            .map_err(|e| WorkerSignerError::BackendUnreachable(e.to_string()))?
+            .map_err(|e| WorkerSignerError::BackendUnreachable(e.to_string()))?;
+        if resp.status().is_redirection() {
+            return Err(WorkerSignerError::SigningFailed(format!(
+                "endpoint KMS retornou redirecionamento HTTP inesperado: {}",
+                resp.status()
+            )));
+        }
+        let resp = resp
             .error_for_status()
             .map_err(|e| WorkerSignerError::SigningFailed(e.to_string()))?
             .json::<KmsSignResponse>()

@@ -24,6 +24,8 @@ pub enum JulesError {
     MissingAttestation,
     #[error("invalid session attestation quote: {0}")]
     InvalidAttestation(String),
+    #[error("http redirect rejected with status {0}")]
+    UnexpectedRedirect(u16),
     #[error("timeout after {0} polls")]
     Timeout(u32),
 }
@@ -50,7 +52,8 @@ impl JulesError {
             | Self::NoDiff
             | Self::MissingPlan
             | Self::MissingAttestation
-            | Self::InvalidAttestation(_) => false,
+            | Self::InvalidAttestation(_)
+            | Self::UnexpectedRedirect(_) => false,
         }
     }
 
@@ -65,7 +68,9 @@ impl JulesError {
                 }
                 None => true,
             },
-            Self::ClientBuild(_) | Self::PermitParametersMismatch { .. } => false,
+            Self::ClientBuild(_)
+            | Self::PermitParametersMismatch { .. }
+            | Self::UnexpectedRedirect(_) => false,
             Self::Decode(_)
             | Self::Timeout(_)
             | Self::SessionFailed(_)

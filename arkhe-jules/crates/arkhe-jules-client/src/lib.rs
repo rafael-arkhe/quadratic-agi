@@ -16,7 +16,7 @@ use std::time::Duration;
 
 const BASE_URL: &str = "https://jules.googleapis.com/v1alpha";
 const MAX_W3C_TRACESTATE_BYTES: usize = 512;
-pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct JulesClient {
@@ -57,6 +57,7 @@ impl JulesClient {
         let http = Client::builder()
             .connect_timeout(connect_timeout)
             .timeout(request_timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| JulesError::ClientBuild(e.to_string()))?;
         Ok(Self {
@@ -169,13 +170,11 @@ impl JulesClient {
                 .header("x-goog-api-key", &self.api_key),
             trace_context,
         );
-        let resp = builder
-            .json(&req)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Session>()
-            .await?;
+        let raw_resp = builder.json(&req).send().await?;
+        if raw_resp.status().is_redirection() {
+            return Err(JulesError::UnexpectedRedirect(raw_resp.status().as_u16()));
+        }
+        let resp = raw_resp.error_for_status()?.json::<Session>().await?;
         Ok(resp)
     }
 
@@ -196,12 +195,11 @@ impl JulesClient {
                 .header("x-goog-api-key", &self.api_key),
             trace_context,
         );
-        let session = builder
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Session>()
-            .await?;
+        let raw_resp = builder.send().await?;
+        if raw_resp.status().is_redirection() {
+            return Err(JulesError::UnexpectedRedirect(raw_resp.status().as_u16()));
+        }
+        let session = raw_resp.error_for_status()?.json::<Session>().await?;
         Ok(session)
     }
 
@@ -307,7 +305,11 @@ impl JulesClient {
                 .header("x-goog-api-key", &self.api_key),
             trace_context,
         );
-        let body: serde_json::Value = builder.send().await?.error_for_status()?.json().await?;
+        let raw_resp = builder.send().await?;
+        if raw_resp.status().is_redirection() {
+            return Err(JulesError::UnexpectedRedirect(raw_resp.status().as_u16()));
+        }
+        let body: serde_json::Value = raw_resp.error_for_status()?.json().await?;
         let arr = body.get("activities").cloned().unwrap_or(body);
         let activities: Vec<Activity> = serde_json::from_value(arr)?;
         Ok(activities)
