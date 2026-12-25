@@ -229,6 +229,25 @@
     {
       "inputs": [
         {
+          "internalType": "enum ActionGate.ActionType",
+          "name": "actionType",
+          "type": "uint8"
+        }
+      ],
+      "name": "classifyAgencyThreshold",
+      "outputs": [
+        {
+          "internalType": "enum ActionGate.AgencyThreshold",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "uint256",
           "name": "trustScore",
           "type": "uint256"
@@ -789,6 +808,16 @@
               "internalType": "bytes",
               "name": "serverSig",
               "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "teeQuoteHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "microkernelPolicyHash",
+              "type": "bytes32"
             }
           ],
           "internalType": "struct IBitLlmReceiptValidator.BitLlmInferenceReceipt",
@@ -1150,6 +1179,278 @@
         }
       ],
       "name": "executeRequestV2",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bool",
+              "name": "approved",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "reasonCode",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "receiptHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "chatSeed",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "replyHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes",
+              "name": "reply",
+              "type": "bytes"
+            }
+          ],
+          "internalType": "struct ActionGate.GateResult",
+          "name": "result",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "proposalHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "nonce",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bytes",
+              "name": "prompt",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "signature",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "pubkey",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signatureScheme",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "capabilityFlags",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "skillId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "skillHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "enum ActionGate.ActionType",
+              "name": "actionType",
+              "type": "uint8"
+            },
+            {
+              "internalType": "string",
+              "name": "dappName",
+              "type": "string"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "proofSchemeId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "workloadId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes",
+              "name": "proofEnvelope",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32[]",
+              "name": "proofPublicInputs",
+              "type": "bytes32[]"
+            },
+            {
+              "internalType": "bytes",
+              "name": "teeAttestation",
+              "type": "bytes"
+            },
+            {
+              "components": [
+                {
+                  "internalType": "uint256[2]",
+                  "name": "a",
+                  "type": "uint256[2]"
+                },
+                {
+                  "internalType": "uint256[2][2]",
+                  "name": "b",
+                  "type": "uint256[2][2]"
+                },
+                {
+                  "internalType": "uint256[2]",
+                  "name": "c",
+                  "type": "uint256[2]"
+                },
+                {
+                  "internalType": "uint256[2]",
+                  "name": "publicInputs",
+                  "type": "uint256[2]"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "workloadId",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes",
+                  "name": "teeAttestation",
+                  "type": "bytes"
+                }
+              ],
+              "internalType": "struct ActionGate.DualFactorProof",
+              "name": "dualFactor",
+              "type": "tuple"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "actionScope",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "planId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "stepIndex",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "parentReceiptHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "policyEpoch",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "preregManifestDigest",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct ActionGate.ActionRequestV2",
+          "name": "req",
+          "type": "tuple"
+        },
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "weights",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes",
+              "name": "responseBytes",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "responseSha256",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "promptTokens",
+              "type": "uint64"
+            },
+            {
+              "internalType": "uint64",
+              "name": "completionTokens",
+              "type": "uint64"
+            },
+            {
+              "internalType": "uint64",
+              "name": "accountedTokens",
+              "type": "uint64"
+            },
+            {
+              "internalType": "address",
+              "name": "clientSigner",
+              "type": "address"
+            },
+            {
+              "internalType": "address",
+              "name": "serverSigner",
+              "type": "address"
+            },
+            {
+              "internalType": "bytes",
+              "name": "clientSig",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "serverSig",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "teeQuoteHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "microkernelPolicyHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct IBitLlmReceiptValidator.BitLlmInferenceReceipt",
+          "name": "bitLlmReceipt",
+          "type": "tuple"
+        }
+      ],
+      "name": "executeRequestV2WithBitLlmReceipt",
       "outputs": [
         {
           "components": [
@@ -1814,6 +2115,50 @@
           "internalType": "contract WormGraphReceiptAnchor",
           "name": "",
           "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "receiptEvidentiaryAnchoring",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "receiptHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelWeightsHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "teeQuoteHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "microkernelPolicyHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "anchoredSeq",
+          "type": "uint64"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "mmrRoot",
+          "type": "bytes32"
         }
       ],
       "stateMutability": "view",
@@ -2540,6 +2885,55 @@
         {
           "indexed": true,
           "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "modelWeightsHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "teeQuoteHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "microkernelPolicyHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "anchoredSeq",
+          "type": "uint64"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "mmrRoot",
+          "type": "bytes32"
+        }
+      ],
+      "name": "AttestedEvidentiaryAnchored",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "receiptHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
           "name": "proposalHash",
           "type": "bytes32"
         },
@@ -3234,6 +3628,11 @@
     },
     {
       "inputs": [],
+      "name": "MissingAttestedEvidentiaryAnchor",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "NonProductionOpenACVerifier",
       "type": "error"
     },
@@ -3253,7 +3652,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "9af4ae25e03b0d28308b3520f44e3a001af2980bbd063d6c42425b280749e48f",
+  "abi_sha256": "99a5538049936beb133917d7a99caed80060d17d7a7b7e0a74af2b5da7e08877",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

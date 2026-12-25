@@ -195,16 +195,16 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
     verified = verify_pinned_abis()
     expected_hashes: dict[str, tuple[str, str]] = {
         "ActionGate": (
-            "9af4ae25e03b0d28308b3520f44e3a001af2980bbd063d6c42425b280749e48f",
-            "3a6c83d969d0e2305d740ffcadc09bdf4e443d143bba26c69b82865657ff7119",
+            "99a5538049936beb133917d7a99caed80060d17d7a7b7e0a74af2b5da7e08877",
+            "5f8882e15a879c2939678a28aade6f53f97a26143023c21ce8a8185b6a04f784",
         ),
         "AegisPolicyRegistry": (
             "d7691853af2c78a2b8d7e2868e2c3d2015257015ac6e072e53eff868326dda58",
             "4a3caa5fcb9c489022f53ed9378c5e504f89309cbe086b63fea996dfcff9d2e0",
         ),
         "AgiN1GateFacade": (
-            "e183bd9e6b0726cf07a5f5f74dee14089bbf69f37fcae9eb5686774f07f15ea6",
-            "e055b8adcc1083b9beeabfe1645a0b6273b9b77ab63611b3a8d77d99e053c315",
+            "dec7693d6848d8b23776ee28950a8b3bd66eaf72a79d4e9ea687f3b5f2ff430f",
+            "d33d15381a8526e05fef53a2e1d6756939f05a461fc89f275abc1c00ad3309f4",
         ),
         "AutomataDcapQuoteAdapter": (
             "054544b6d3c0b0235be75591ec4ca12bd541da74df45a833119b5021234784ba",
@@ -243,8 +243,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "967eb134f3c4aa1bbcc5eb39dabeb579fbc2bc15ae03cd4271044f3c984dea51",
         ),
         "ModelRegistry": (
-            "284960b192931793232132699b673b9bfe04953fc412302085fe71a1d1a93be4",
-            "d3a465d91b879ad24594929f7986212262500f892b80f247fb830fe591b20594",
+            "42b9dc3995388c33ab88d170980d14dd1ed3c90e5dd31fde7f59f40ad8d40a23",
+            "b6b28258cd9b6a09eeb9cc45265709f794b964201d3d77b0e9e3e8c50c2d3349",
         ),
         "PqStarkVerifierAdapter": (
             "1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7",
@@ -740,8 +740,34 @@ def test_action_gate_abi_exposes_only_stage0_and_v2_entrypoints() -> None:
         ("executeActionWithBitLlmReceipt", 9),
         ("executeActionWithIdentity", 9),
         ("executeRequestV2", 1),
+        ("executeRequestV2WithBitLlmReceipt", 2),
         ("executeRequestV2WithIdentity", 2),
     ]
+
+    expected_bitllm_fields = [
+        "weights",
+        "responseBytes",
+        "responseSha256",
+        "promptTokens",
+        "completionTokens",
+        "accountedTokens",
+        "clientSigner",
+        "serverSigner",
+        "clientSig",
+        "serverSig",
+        "teeQuoteHash",
+        "microkernelPolicyHash",
+    ]
+    functions_by_name = {entry["name"]: entry for entry in abi if entry.get("type") == "function"}
+    for fn_name in ("executeActionWithBitLlmReceipt", "executeRequestV2WithBitLlmReceipt"):
+        receipt_inputs = [
+            inp
+            for inp in functions_by_name[fn_name]["inputs"]
+            if inp.get("name") == "bitLlmReceipt"
+        ]
+        assert len(receipt_inputs) == 1
+        actual_fields = [comp["name"] for comp in receipt_inputs[0]["components"]]
+        assert actual_fields == expected_bitllm_fields
 
     events = {entry["name"]: entry for entry in abi if entry.get("type") == "event"}
     assert "ReceiptAnchored" in events

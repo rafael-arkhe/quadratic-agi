@@ -1,15 +1,15 @@
 {
   "contracts": {
     "AgiN1GateFacade": {
-      "abi_sha256": "e183bd9e6b0726cf07a5f5f74dee14089bbf69f37fcae9eb5686774f07f15ea6",
+      "abi_sha256": "dec7693d6848d8b23776ee28950a8b3bd66eaf72a79d4e9ea687f3b5f2ff430f",
       "file": "AgiN1GateFacade.json",
-      "file_sha256": "897491326e554146ac3c6bb0063f03f5d0c2d580f10bd9d6aaad09f37b12ec05",
+      "file_sha256": "cef4dd4ecde94ba3107ae79bf4655225a31a2be94a11a6cf1ecb1c302126bea9",
       "source": "contracts/agievm/src/AgiN1GateFacade.sol"
     },
     "ModelRegistry": {
-      "abi_sha256": "284960b192931793232132699b673b9bfe04953fc412302085fe71a1d1a93be4",
+      "abi_sha256": "42b9dc3995388c33ab88d170980d14dd1ed3c90e5dd31fde7f59f40ad8d40a23",
       "file": "ModelRegistry.json",
-      "file_sha256": "92801f6bd0ff1a063945f43f9554eb648a991b4bc5ec1b8da400d39425ee026a",
+      "file_sha256": "c34cc830b43a8f5c967ceb6c237bfe63d0f1e116b02f4cb8f62a9707cadfeeca",
       "source": "contracts/agievm/src/ModelRegistry.sol"
     },
     "N1EpisodeAnchor": {
