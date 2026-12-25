@@ -21,8 +21,10 @@ from unittest import mock
 
 import pytest
 from agi_core.code_interpreter import (
+    _CHILD_BOOTSTRAP_SCRIPT,
     KernelSandboxCapabilities,
     LandlockCodeInterpreter,
+    _serialize_child_payload,
     build_code_interpreter_tool_executor,
 )
 from agi_core.langgraph_contract import (
@@ -77,6 +79,7 @@ from agi_core.mcp_browser_sidecar import (
 from agi_core.vision_ocr import (
     _ALLOWED_VISION_REGION_KEYS,
     _default_http_transport,
+    _parse_structured_ocr_text,
     build_deterministic_jpeg_bytes,
     build_deterministic_png_bytes,
     build_deterministic_webp_bytes,
@@ -2625,20 +2628,22 @@ def test_blocks_6_11_enforce_f01_nfc_jcs_closed_vision_schema_and_mcp_nan_reject
 
 
 def test_vision_ocr_and_code_interpreter_reject_non_finite_json_fail_closed() -> None:
-    """Teste consumidor obrigatório: `vision_ocr`, `mcp_browser_sidecar` e `code_interpreter` rejeitam JSON não-finito.
+    """Teste consumidor obrigatório F0.1/F0.2: `vision_ocr`, `mcp_browser_sidecar` e `code_interpreter` rejeitam JSON não-finito.
 
     Falha imediatamente se qualquer controle abaixo for removido:
     1. `strict_json_loads` em `langgraph_contract.py` rejeita `NaN`/`Infinity`/`-Infinity`,
        chaves duplicadas e colisões pós-NFC;
-    2. `mcp_browser_sidecar.py` não duplica `_reject_non_finite_json_constant` e reutiliza `strict_json_loads`;
+    2. `mcp_browser_sidecar.py` e `vision_ocr.py` não duplicam `_reject_non_finite_json_constant`
+       nem `_strict_json_loads`, reutilizando `strict_json_loads`;
     3. `vision_ocr.py` rejeita JSON não-finito em `_parse_structured_ocr_text`, `_default_http_transport`
        e `_extract_via_http_vlm` (preservando fallback de texto livre);
-    4. `code_interpreter.py` rejeita constantes não-finitas no bootstrap isolado (`parse_constant`)
-       e proíbe emissão não-finita na serialização SQL (`allow_nan=False`).
+    4. `_CHILD_BOOTSTRAP_SCRIPT` em `code_interpreter.py` rejeita `NaN`/`Infinity` em
+       `sys.stdin` (`parse_constant`) e nas saídas JSON SQL (`allow_nan=False`, ex.:
+       `SELECT 1e999 AS inf_val`) com `SystemExit("FAIL_CLOSED: ...")`;
+    5. `_serialize_child_payload` e `LandlockCodeInterpreter.execute` exigem `allow_nan=False`.
     """
     import agi_core.mcp_browser_sidecar as sidecar_mod
-    from agi_core.code_interpreter import _CHILD_BOOTSTRAP_SCRIPT
-    from agi_core.vision_ocr import _parse_structured_ocr_text
+    import agi_core.vision_ocr as vision_ocr_mod
 
     # 1. Contrato centralizado `strict_json_loads` em `langgraph_contract.py`.
     assert strict_json_loads('{"ok": true, "n": 1.5}') == {"ok": True, "n": 1.5}
@@ -2654,8 +2659,10 @@ def test_vision_ocr_and_code_interpreter_reject_non_finite_json_fail_closed() ->
         with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
             strict_json_loads(bad_payload)
 
-    # 2. Sem parser duplicado em `mcp_browser_sidecar.py` (delete first).
+    # 2. Sem parsers duplicados em `mcp_browser_sidecar.py` nem `vision_ocr.py` (delete first).
     assert not hasattr(sidecar_mod, "_reject_non_finite_json_constant")
+    assert not hasattr(vision_ocr_mod, "_reject_non_finite_json_constant")
+    assert not hasattr(vision_ocr_mod, "_strict_json_loads")
 
     # 3a. `vision_ocr._parse_structured_ocr_text`: rejeita JSON com NaN/Infinity fail-closed,
     # mas mantém fallback para texto simples iniciado com `[` ou `{`.
@@ -2663,13 +2670,13 @@ def test_vision_ocr_and_code_interpreter_reject_non_finite_json_fail_closed() ->
     assert fallback_regions == [
         {"bbox": (0, 0, 100, 40), "confidence": 0.95, "text": "[INFO] protocolo 2026-99"}
     ]
-    for non_finite_tok in ("NaN", "Infinity", "-Infinity"):
+    for raw_ocr_json in (
+        '{"grounded_regions":[{"bbox":[0,0,10,10],"text":"OK","confidence":NaN}]}',
+        '[{"bbox":[0,0,10,10],"text":"OK","confidence":Infinity}]',
+        '{"bbox":[0,0,10,10],"text":"OK","confidence":-Infinity}',
+    ):
         with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
-            _parse_structured_ocr_text(
-                f'{{"bbox":[0,0,10,10],"text":"OK","confidence":{non_finite_tok}}}',
-                width=100,
-                height=40,
-            )
+            _parse_structured_ocr_text(raw_ocr_json, width=100, height=40)
 
     # 3b. `vision_ocr._default_http_transport`: rejeita resposta HTTP VLM com NaN/Infinity.
     class _NonFiniteVlmHandler(BaseHTTPRequestHandler):
@@ -2692,9 +2699,9 @@ def test_vision_ocr_and_code_interpreter_reject_non_finite_json_fail_closed() ->
         with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
             _default_http_transport(
                 f"http://{vlm_host}:{vlm_port}/v1/chat/completions",
-                {"model": "qwen2.5-vl"},
+                {"model": "qwen2.5-vl", "temperature": 0.0},
                 {"Content-Type": "application/json"},
-                2.0,
+                3.0,
             )
     finally:
         vlm_server.shutdown()
@@ -2742,14 +2749,30 @@ def test_vision_ocr_and_code_interpreter_reject_non_finite_json_fail_closed() ->
         assert bootstrap_proc.returncode != 0
         assert "FAIL_CLOSED" in bootstrap_proc.stderr
 
-    # 4b. `code_interpreter`: query SQL produzindo float não-finito (Infinity) falha fechado (`allow_nan=False`).
+    # 4b. Executor SQL no `LandlockCodeInterpreter` rejeita `SELECT 1e999 AS inf_val` com FAIL_CLOSED.
     interpreter = LandlockCodeInterpreter()
-    sql_spec = SandboxExecSpec(
-        language="sql",
-        code="SELECT 1e999 AS inf_val",
+    sql_inf_receipt = interpreter.execute(
+        SandboxExecSpec(
+            code="SELECT 1e999 AS inf_val",
+            language="sql",
+            target_environment="ci",
+        )
+    )
+    assert sql_inf_receipt.exit_code != 0
+    assert sql_inf_receipt.stdout == ""
+    assert "Infinity" not in sql_inf_receipt.stdout
+    assert "FAIL_CLOSED" in sql_inf_receipt.stderr
+
+    # 5. Serialização de `child_payload` rejeita NaN/Infinity com allow_nan=False antes de lançar subprocesso.
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+            _serialize_child_payload({"max_cpu_seconds": non_finite})
+
+    bad_spec = SandboxExecSpec(
+        code="print('unreachable')",
+        language="python",
         target_environment="ci",
     )
-    sql_receipt = interpreter.execute(sql_spec)
-    assert sql_receipt.exit_code != 0
-    assert "Infinity" not in sql_receipt.stdout
-    assert "Out of range float values are not JSON compliant" in sql_receipt.stderr
+    object.__setattr__(bad_spec, "max_cpu_seconds", float("nan"))
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+        interpreter.execute(bad_spec)
