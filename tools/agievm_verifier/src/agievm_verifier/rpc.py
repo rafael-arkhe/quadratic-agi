@@ -18,10 +18,21 @@ from .agi_n1_receipt_canon import loads_strict_json_object
 # Variáveis de ambiente suportadas como fallback de RPC (paridade com Foundry `cast`).
 RPC_URL_ENV_VARS: tuple[str, ...] = ("AGIEVM_RPC_URL", "ETH_RPC_URL")
 
-JSONRPC_VERSION: str = "2.0"
-JSONRPC_ALLOWED_RESPONSE_KEYS: frozenset[str] = frozenset({"jsonrpc", "id", "result", "error"})
-
 MAX_RPC_RESPONSE_BYTES = 2 * 1024 * 1024
+JSONRPC_VERSION: str = "2.0"
+JSONRPC_ENVELOPE_VERSION_KEY: str = "jsonrpc"
+JSONRPC_ENVELOPE_ID_KEY: str = "id"
+JSONRPC_ENVELOPE_RESULT_KEY: str = "result"
+JSONRPC_ENVELOPE_ERROR_KEY: str = "error"
+JSONRPC_ENVELOPE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        JSONRPC_ENVELOPE_VERSION_KEY,
+        JSONRPC_ENVELOPE_ID_KEY,
+        JSONRPC_ENVELOPE_RESULT_KEY,
+        JSONRPC_ENVELOPE_ERROR_KEY,
+    }
+)
+JSONRPC_ALLOWED_RESPONSE_KEYS: frozenset[str] = JSONRPC_ENVELOPE_ALLOWED_KEYS
 _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
     {
         "metadata.google.internal",
@@ -210,8 +221,8 @@ class JsonRpcClient:
         validated_url = _validate_rpc_url(self.rpc_url)
         req_id = next(self._id_counter)
         payload = {
-            "jsonrpc": JSONRPC_VERSION,
-            "id": req_id,
+            JSONRPC_ENVELOPE_VERSION_KEY: JSONRPC_VERSION,
+            JSONRPC_ENVELOPE_ID_KEY: req_id,
             "method": method,
             "params": params if params is not None else [],
         }
@@ -219,7 +230,7 @@ class JsonRpcClient:
             body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
         except (TypeError, ValueError) as exc:
             raise JsonRpcError(
-                f"FAIL_CLOSED: parâmetros JSON-RPC inválidos ou não finitos para {method}: {exc}"
+                f"FAIL_CLOSED: payload JSON-RPC inválido ou não finito para {method}: {exc}"
             ) from exc
         request = urllib.request.Request(
             validated_url,
@@ -289,32 +300,39 @@ class JsonRpcClient:
                 raw_response.decode("utf-8"),
                 context=f"resposta JSON-RPC para {method}",
             )
-        except (UnicodeDecodeError, ValueError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             raise JsonRpcError(
                 f"FAIL_CLOSED: resposta JSON-RPC inválida para {method}: {exc}"
             ) from exc
 
-        extra_keys = sorted(set(parsed.keys()) - JSONRPC_ALLOWED_RESPONSE_KEYS)
-        if extra_keys:
+        unknown_keys = sorted(set(parsed.keys()) - JSONRPC_ENVELOPE_ALLOWED_KEYS)
+        if unknown_keys:
             raise JsonRpcError(
-                f"FAIL_CLOSED: campos desconhecidos no envelope JSON-RPC para {method}: {extra_keys}"
+                f"FAIL_CLOSED: envelope JSON-RPC com chaves desconhecidas para {method}: "
+                f"{unknown_keys}"
             )
 
-        if parsed.get("jsonrpc") != JSONRPC_VERSION:
+        version = parsed.get(JSONRPC_ENVELOPE_VERSION_KEY)
+        if version != JSONRPC_VERSION:
             raise JsonRpcError(
-                f"FAIL_CLOSED: versão jsonrpc inválida para {method}: "
-                f"esperado {JSONRPC_VERSION!r}, obtido {parsed.get('jsonrpc')!r}"
+                f"FAIL_CLOSED: versão de envelope JSON-RPC inválida para {method}: "
+                f"esperado {JSONRPC_VERSION!r}, obtido {version!r}"
             )
 
-        resp_id = parsed.get("id")
+        if JSONRPC_ENVELOPE_ID_KEY not in parsed:
+            raise JsonRpcError(
+                f"FAIL_CLOSED: envelope JSON-RPC sem campo {JSONRPC_ENVELOPE_ID_KEY!r} "
+                f"para {method}"
+            )
+        resp_id = parsed[JSONRPC_ENVELOPE_ID_KEY]
         if isinstance(resp_id, bool) or resp_id != req_id:
             raise JsonRpcError(
-                f"FAIL_CLOSED: id de resposta JSON-RPC divergente para {method}: "
+                f"FAIL_CLOSED: correlação de id JSON-RPC divergente para {method}: "
                 f"esperado {req_id!r}, obtido {resp_id!r}"
             )
 
-        if "error" in parsed and parsed["error"] is not None:
-            err = parsed["error"]
+        if JSONRPC_ENVELOPE_ERROR_KEY in parsed and parsed[JSONRPC_ENVELOPE_ERROR_KEY] is not None:
+            err = parsed[JSONRPC_ENVELOPE_ERROR_KEY]
             if isinstance(err, dict):
                 raise JsonRpcError(
                     str(err.get("message", "Erro JSON-RPC desconhecido")),
@@ -323,9 +341,12 @@ class JsonRpcClient:
                 )
             raise JsonRpcError(str(err))
 
-        if "result" not in parsed:
-            raise JsonRpcError(f"Resposta JSON-RPC sem campo 'result' para {method}")
-        return parsed["result"]
+        if JSONRPC_ENVELOPE_RESULT_KEY not in parsed:
+            raise JsonRpcError(
+                f"FAIL_CLOSED: resposta JSON-RPC sem campo {JSONRPC_ENVELOPE_RESULT_KEY!r} "
+                f"para {method}"
+            )
+        return parsed[JSONRPC_ENVELOPE_RESULT_KEY]
 
     def eth_call(self, to: str, data: bytes | str, block: str = "latest") -> bytes:
         """Executa `eth_call` e retorna os bytes decodificados da resposta."""
