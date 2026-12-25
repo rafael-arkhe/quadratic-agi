@@ -8,6 +8,7 @@ append-only imutável e rejeição estrita de aliases mutáveis, alinhado ao ABI
 from __future__ import annotations
 
 import hashlib
+import hmac
 import math
 import sys
 import unicodedata
@@ -1649,6 +1650,22 @@ def verify_pretraining_promotion_bundle(
     ):
         reasons.append(REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE)
 
+    # Validação fail-closed GEN-G1..G3 e DATA-G1..G3 (paridade com arkhe-chain@19ac5140e).
+    gen_hyp_digest = _normalize_sha256_hex(coerced.generalization_hypothesis_digest)
+    if gen_hyp_digest is None:
+        reasons.append(REASON_MISSING_OR_INVALID_GENERALIZATION_HYPOTHESIS_DIGEST)
+
+    if coerced.generalization_gate_passed is not True:
+        reasons.append(REASON_GENERALIZATION_GATE_NOT_PASSED)
+
+    training_data_prov_digest = _normalize_sha256_hex(coerced.training_data_provenance_digest)
+    if training_data_prov_digest is None:
+        reasons.append(REASON_MISSING_OR_INVALID_TRAINING_DATA_PROVENANCE_DIGEST)
+
+    versioned_data_card_digest = _normalize_sha256_hex(coerced.versioned_data_card_digest)
+    if versioned_data_card_digest is None:
+        reasons.append(REASON_MISSING_OR_INVALID_VERSIONED_DATA_CARD_DIGEST)
+
     if expected_weights_sha256 is not None:
         expected_hex = _normalize_sha256_hex(expected_weights_sha256)
         if expected_hex is None:
@@ -1682,6 +1699,10 @@ def verify_pretraining_promotion_bundle(
         algorithm_card_digest=card_digest,
         derived_epistemic_state=clean_epistemic_state,
         epistemic_derivation_digest=epistemic_deriv_digest,
+        generalization_hypothesis_digest=gen_hyp_digest,
+        generalization_gate_passed=True,
+        training_data_provenance_digest=training_data_prov_digest,
+        versioned_data_card_digest=versioned_data_card_digest,
         global_agi_validated=False,
     )
 
@@ -1790,6 +1811,10 @@ class ModelVersionRegistryClient:
                     derived_epistemic_state=prev_rec.derived_epistemic_state,
                     epistemic_derivation_digest=prev_rec.epistemic_derivation_digest,
                     conformal_shift_report_digest=prev_rec.conformal_shift_report_digest,
+                    generalization_hypothesis_digest=prev_rec.generalization_hypothesis_digest,
+                    generalization_gate_passed=prev_rec.generalization_gate_passed,
+                    training_data_provenance_digest=prev_rec.training_data_provenance_digest,
+                    versioned_data_card_digest=prev_rec.versioned_data_card_digest,
                 )
 
         updated = ModelVersionRecord(
@@ -1807,6 +1832,10 @@ class ModelVersionRegistryClient:
             derived_epistemic_state=existing.derived_epistemic_state,
             epistemic_derivation_digest=existing.epistemic_derivation_digest,
             conformal_shift_report_digest=existing.conformal_shift_report_digest,
+            generalization_hypothesis_digest=existing.generalization_hypothesis_digest,
+            generalization_gate_passed=existing.generalization_gate_passed,
+            training_data_provenance_digest=existing.training_data_provenance_digest,
+            versioned_data_card_digest=existing.versioned_data_card_digest,
         )
         self._records[key] = updated
         self._pinned[model_name] = model_version
@@ -1849,6 +1878,10 @@ class ModelVersionRegistryClient:
             derived_epistemic_state=existing.derived_epistemic_state,
             epistemic_derivation_digest=existing.epistemic_derivation_digest,
             conformal_shift_report_digest=existing.conformal_shift_report_digest,
+            generalization_hypothesis_digest=existing.generalization_hypothesis_digest,
+            generalization_gate_passed=existing.generalization_gate_passed,
+            training_data_provenance_digest=existing.training_data_provenance_digest,
+            versioned_data_card_digest=existing.versioned_data_card_digest,
         )
         self._records[key] = updated
         return updated
@@ -1884,6 +1917,10 @@ class ModelVersionRegistryClient:
                     derived_epistemic_state=prev_rec.derived_epistemic_state,
                     epistemic_derivation_digest=prev_rec.epistemic_derivation_digest,
                     conformal_shift_report_digest=prev_rec.conformal_shift_report_digest,
+                    generalization_hypothesis_digest=prev_rec.generalization_hypothesis_digest,
+                    generalization_gate_passed=prev_rec.generalization_gate_passed,
+                    training_data_provenance_digest=prev_rec.training_data_provenance_digest,
+                    versioned_data_card_digest=prev_rec.versioned_data_card_digest,
                 )
 
     def promote(
@@ -1960,6 +1997,31 @@ class ModelVersionRegistryClient:
             algorithm_card,
             require_verified_evidence=True,
         )
+
+        # Cross-check fail-closed em tempo constante entre PretrainingPromotionBundle e AacaAlgorithmCardRef.
+        mismatch_fields: list[str] = []
+        if (
+            verified_bundle.algorithm_card_digest is None
+            or not verified_card.card_digest
+            or not hmac.compare_digest(
+                verified_bundle.algorithm_card_digest,
+                verified_card.card_digest,
+            )
+        ):
+            mismatch_fields.append("algorithm_card_digest")
+        if verified_bundle.algorithm_id != verified_card.algorithm_id:
+            mismatch_fields.append("algorithm_id")
+        if verified_bundle.derived_epistemic_state != verified_card.derived_epistemic_state:
+            mismatch_fields.append("derived_epistemic_state")
+        if mismatch_fields:
+            raise PretrainingPromotionRejectedError(
+                "Promoção bloqueada em modo fail-closed: divergência entre "
+                "PretrainingPromotionBundle e AacaAlgorithmCardRef em: "
+                + ", ".join(mismatch_fields),
+                reason=REASON_ALGORITHM_CARD_BUNDLE_MISMATCH,
+                reasons=(REASON_ALGORITHM_CARD_BUNDLE_MISMATCH,),
+            )
+
         verified_conformal = verify_promotion_conformal_shift_report(conformal_shift_report)
 
         if bound_hash is None:
@@ -1980,6 +2042,10 @@ class ModelVersionRegistryClient:
             derived_epistemic_state=verified_card.derived_epistemic_state,
             epistemic_derivation_digest=verified_bundle.epistemic_derivation_digest,
             conformal_shift_report_digest=verified_conformal.report_digest,
+            generalization_hypothesis_digest=verified_bundle.generalization_hypothesis_digest,
+            generalization_gate_passed=verified_bundle.generalization_gate_passed,
+            training_data_provenance_digest=verified_bundle.training_data_provenance_digest,
+            versioned_data_card_digest=verified_bundle.versioned_data_card_digest,
         )
         self._records[key] = updated
         self._active[model_name] = model_version

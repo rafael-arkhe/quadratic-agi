@@ -35,8 +35,13 @@ from agi_n1_stages.model_registry import (  # noqa: E402
     APPROVED_F6_ASSURANCE_VERDICT,
     EPISTEMIC_STATE_EMPIRICALLY_VALIDATED,
     EPISTEMIC_STATE_FORMALLY_VERIFIED,
+    REASON_ALGORITHM_CARD_BUNDLE_MISMATCH,
     REASON_COVERAGE_EROSION,
     REASON_GATE_INFERENCE,
+    REASON_GENERALIZATION_GATE_NOT_PASSED,
+    REASON_MISSING_OR_INVALID_GENERALIZATION_HYPOTHESIS_DIGEST,
+    REASON_MISSING_OR_INVALID_TRAINING_DATA_PROVENANCE_DIGEST,
+    REASON_MISSING_OR_INVALID_VERSIONED_DATA_CARD_DIGEST,
     REASON_UNLABELED_CLAIM,
     REASON_UNTESTED_MECHANISM,
     AacaAlgorithmCardRef,
@@ -66,7 +71,12 @@ from agi_n1_stages.verifier import (  # noqa: E402
 )
 
 
-def _valid_bundle(weights_sha256: str) -> PretrainingPromotionBundle:
+def _valid_bundle(
+    weights_sha256: str,
+    *,
+    card: AacaAlgorithmCardRef | None = None,
+) -> PretrainingPromotionBundle:
+    resolved_card = card or _valid_empirical_card()
     return PretrainingPromotionBundle(
         f1_experiment_hash="1" * 64,
         isoflop_forecast_id="isoflop-aaca-001",
@@ -78,13 +88,17 @@ def _valid_bundle(weights_sha256: str) -> PretrainingPromotionBundle:
         shard_report_digest="3" * 64,
         mup_evidence_digest="4" * 64,
         tokenizer_digest="5" * 64,
-        algorithm_id="A21",
+        algorithm_id=resolved_card.algorithm_id,
         problem_class="modelagem_sequencial_autoregressiva_atendimento_n1",
         inductive_bias="transformer_causal_gqa_qk_norm_rope",
         impossibility_bound_kind="PAC",
-        algorithm_card_digest="a" * 64,
-        derived_epistemic_state=EPISTEMIC_STATE_EMPIRICALLY_VALIDATED,
+        algorithm_card_digest=resolved_card.compute_card_digest(),
+        derived_epistemic_state=resolved_card.derive_epistemic_state(),
         epistemic_derivation_digest="b" * 64,
+        generalization_hypothesis_digest="c" * 64,
+        generalization_gate_passed=True,
+        training_data_provenance_digest="e" * 64,
+        versioned_data_card_digest="f" * 64,
         global_agi_validated=False,
     )
 
@@ -121,14 +135,14 @@ def _valid_aibom(model_id: str, weights_sha256: str) -> AibomDocument:
 def _valid_empirical_card() -> AacaAlgorithmCardRef:
     return AacaAlgorithmCardRef(
         schema_version=AACA_ALGORITHM_CARD_SCHEMA_VERSION,
-        algorithm_id="A3",
-        family="F1",
-        invariant_derivation="Equações de escore X^T(y-p)=0 e convexidade estrita sob regularização L2.",
-        adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
-        impossibility_bound="VC: d+1 com cobertura amostral finita",
-        problem_class="classificacao_calibrada_n1",
-        inductive_bias="fronteira_linear_calibrada_com_l2",
-        gate_id="A-G2",
+        algorithm_id="A21",
+        family="F6",
+        invariant_derivation="Estabilidade de atenção GQA com QK-Norm e RoPE sob restrição PAC finita.",
+        adversarial_mechanism_removed="qk_norm_saturacao_atencao_estocastica",
+        impossibility_bound="PAC: limite de generalização sob amostra finita",
+        problem_class="modelagem_sequencial_autoregressiva_atendimento_n1",
+        inductive_bias="transformer_causal_gqa_qk_norm_rope",
+        gate_id="A-G8",
         evidence_digests=("a" * 64,),
     )
 
@@ -136,14 +150,14 @@ def _valid_empirical_card() -> AacaAlgorithmCardRef:
 def _valid_formal_card() -> AacaAlgorithmCardRef:
     return AacaAlgorithmCardRef(
         schema_version=AACA_ALGORITHM_CARD_SCHEMA_VERSION,
-        algorithm_id="A3",
-        family="F1",
-        invariant_derivation="Equações de escore X^T(y-p)=0 provadas convexas em Lean 4.",
-        adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
-        impossibility_bound="VC: d+1 com prova de convexidade",
-        problem_class="classificacao_calibrada_n1",
-        inductive_bias="fronteira_linear_calibrada_com_l2",
-        gate_id="A-G2",
+        algorithm_id="A21",
+        family="F6",
+        invariant_derivation="Estabilidade de atenção GQA com QK-Norm provada em Lean 4.",
+        adversarial_mechanism_removed="qk_norm_saturacao_atencao_estocastica",
+        impossibility_bound="PAC: limite de generalização com prova formal",
+        problem_class="modelagem_sequencial_autoregressiva_atendimento_n1",
+        inductive_bias="transformer_causal_gqa_qk_norm_rope",
+        gate_id="A-G8",
         formal_proof="f" * 64,
         evidence_digests=("a" * 64,),
     )
@@ -368,6 +382,57 @@ def test_promote_and_verifier_reject_missing_algorithm_card_or_conformal_shift_e
     assert verdict_erosion.conformal_status == CONFORMAL_STATUS_REJECTED_COVERAGE_EROSION
     assert verdict_erosion.copilot_isolated is True
 
+    # 7b. Cross-check fail-closed: divergência entre PretrainingPromotionBundle e AlgorithmCard v1
+    #     (digest, algorithm_id ou derived_epistemic_state) ou ausência de GEN/DATA-G1..G3 -> bloqueado.
+    for mismatched_bundle in (
+        dataclasses.replace(bundle, algorithm_card_digest="a" * 64),
+        dataclasses.replace(bundle, algorithm_id="A22"),
+        dataclasses.replace(bundle, derived_epistemic_state=EPISTEMIC_STATE_FORMALLY_VERIFIED),
+    ):
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_mismatch:
+            reg.promote(
+                "arkhe-agi-n1",
+                "5.0.0",
+                promotion_bundle=mismatched_bundle,
+                refutation_clearance=clearance,
+                aibom_document=aibom,
+                algorithm_card=empirical_card,
+                conformal_shift_report=passing_report,
+            )
+        assert exc_mismatch.value.reason == REASON_ALGORITHM_CARD_BUNDLE_MISMATCH
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    for bad_bundle, expected_reason in (
+        (
+            dataclasses.replace(bundle, generalization_hypothesis_digest=None),
+            REASON_MISSING_OR_INVALID_GENERALIZATION_HYPOTHESIS_DIGEST,
+        ),
+        (
+            dataclasses.replace(bundle, generalization_gate_passed=False),
+            REASON_GENERALIZATION_GATE_NOT_PASSED,
+        ),
+        (
+            dataclasses.replace(bundle, training_data_provenance_digest="0" * 64),
+            REASON_MISSING_OR_INVALID_TRAINING_DATA_PROVENANCE_DIGEST,
+        ),
+        (
+            dataclasses.replace(bundle, versioned_data_card_digest=""),
+            REASON_MISSING_OR_INVALID_VERSIONED_DATA_CARD_DIGEST,
+        ),
+    ):
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_gen_data:
+            reg.promote(
+                "arkhe-agi-n1",
+                "5.0.0",
+                promotion_bundle=bad_bundle,
+                refutation_clearance=clearance,
+                aibom_document=aibom,
+                algorithm_card=empirical_card,
+                conformal_shift_report=passing_report,
+            )
+        assert expected_reason in exc_gen_data.value.reasons
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
     # 8. Controle positivo completo: derivação automática de epistemic_state e aprovação em promote() + verifier.
     formal_card = _valid_formal_card()
     verdict_ok = verify_aaca_model_admission(
@@ -432,14 +497,14 @@ def test_aaca_contracts_enforce_nfc_jcs_closed_semantics_and_reject_nan() -> Non
     # 2) Semântica fechada em AlgorithmCard v1: chave desconhecida rejeitada fail-closed.
     card_mapping = {
         "schema_version": AACA_ALGORITHM_CARD_SCHEMA_VERSION,
-        "algorithm_id": "A3",
-        "family": "F1",
+        "algorithm_id": "A21",
+        "family": "F6",
         "invariant_derivation": nfc_card.invariant_derivation,
         "adversarial_mechanism_removed": nfc_card.adversarial_mechanism_removed,
         "impossibility_bound": nfc_card.impossibility_bound,
         "problem_class": nfc_card.problem_class,
         "inductive_bias": nfc_card.inductive_bias,
-        "gate_id": "A-G2",
+        "gate_id": "A-G8",
         "evidence_digests": list(nfc_card.evidence_digests),
         "unexpected_extra_field": "bypass",
     }
@@ -458,7 +523,7 @@ def test_aaca_contracts_enforce_nfc_jcs_closed_semantics_and_reject_nan() -> Non
         nfc_card,
         invariant_derivation="Válido para todo vetor x em R^d sob regularização L2 estrita.",
     )
-    assert verify_aaca_algorithm_card(valid_ptbr_card).algorithm_id == "A3"
+    assert verify_aaca_algorithm_card(valid_ptbr_card).algorithm_id == "A21"
 
     # 4) ConformalShiftCalibrationReport: semântica fechada + rejeição fail-closed de NaN/Inf.
     conf_ok, out_ok, cal_ok, ev_ok = _passing_shift_series()

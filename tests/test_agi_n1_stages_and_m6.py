@@ -405,6 +405,21 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         addr_v11 = "0x" + "11" * 20
         addr_v2 = "0x" + "20" * 20
 
+        from agi_n1_stages.model_registry import AacaAlgorithmCardRef, AiArtifactPin, AibomDocument
+        from agi_n1_stages.telemetry import evaluate_conformal_shift_calibration
+
+        card = AacaAlgorithmCardRef(
+            algorithm_id="A21",
+            family="F6",
+            invariant_derivation="Estabilidade de atenção GQA com QK-Norm e RoPE sob restrição PAC finita.",
+            adversarial_mechanism_removed="qk_norm_saturacao_atencao_estocastica",
+            impossibility_bound="PAC: limite de generalização sob amostra finita",
+            problem_class="modelagem_sequencial_autoregressiva",
+            inductive_bias="transformer_causal_gqa_qk_norm_rope",
+            gate_id="A-G8",
+            evidence_digests=("d" * 64,),
+        )
+
         def _bundle(tag: str, weights_hex: str) -> PretrainingPromotionBundle:
             return PretrainingPromotionBundle(
                 f1_experiment_hash="1" * 64,
@@ -417,13 +432,17 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                 shard_report_digest="3" * 64,
                 mup_evidence_digest="4" * 64,
                 tokenizer_digest="5" * 64,
-                algorithm_id="A21",
+                algorithm_id=card.algorithm_id,
                 problem_class="modelagem_sequencial_autoregressiva",
                 inductive_bias="transformer_causal_gqa_qk_norm_rope",
                 impossibility_bound_kind="PAC",
-                algorithm_card_digest="a" * 64,
-                derived_epistemic_state="EMPIRICALLY_TESTED",
+                algorithm_card_digest=card.compute_card_digest(),
+                derived_epistemic_state=card.derive_epistemic_state(),
                 epistemic_derivation_digest="b" * 64,
+                generalization_hypothesis_digest="c" * 64,
+                generalization_gate_passed=True,
+                training_data_provenance_digest="e" * 64,
+                versioned_data_card_digest="f" * 64,
                 global_agi_validated=False,
             )
 
@@ -432,8 +451,6 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             evaluated_criteria=("acal_negative_control_separation", "safety_veto_invariance"),
             triggered_count=0,
         )
-
-        from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
 
         def _aibom(weights_sha256: str) -> AibomDocument:
             return AibomDocument(
@@ -451,20 +468,6 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                 signature_ref="sig://h5-v2/aibom-arkhe-agi-n1",
             )
 
-        from agi_n1_stages.model_registry import AacaAlgorithmCardRef
-        from agi_n1_stages.telemetry import evaluate_conformal_shift_calibration
-
-        card = AacaAlgorithmCardRef(
-            algorithm_id="A3",
-            family="F1",
-            invariant_derivation="Equações de escore X^T(y-p)=0 com regularização L2.",
-            adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
-            impossibility_bound="VC: d+1",
-            problem_class="classificacao_calibrada_n1",
-            inductive_bias="fronteira_linear_calibrada",
-            gate_id="A-G2",
-            evidence_digests=("d" * 64,),
-        )
         conformal_report = evaluate_conformal_shift_calibration(
             predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
             actual_outcomes=(True, True, True, False, False),
@@ -1467,6 +1470,18 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             )
             from agi_n1_stages.telemetry import evaluate_conformal_shift_calibration
 
+            handoff_card = AacaAlgorithmCardRef(
+                algorithm_id="A21",
+                family="F6",
+                invariant_derivation="Estabilidade de atenção GQA com QK-Norm e RoPE sob restrição PAC finita.",
+                adversarial_mechanism_removed="qk_norm_saturacao_atencao_estocastica",
+                impossibility_bound="PAC: limite de generalização sob amostra finita",
+                problem_class="modelagem_sequencial_autoregressiva",
+                inductive_bias="transformer_causal_gqa_qk_norm_rope",
+                gate_id="A-G8",
+                evidence_digests=("d" * 64,),
+            )
+
             registry.promote(
                 "arkhe-agi-n1",
                 "1.0.0",
@@ -1481,13 +1496,17 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     shard_report_digest="3" * 64,
                     mup_evidence_digest="4" * 64,
                     tokenizer_digest="5" * 64,
-                    algorithm_id="A21",
+                    algorithm_id=handoff_card.algorithm_id,
                     problem_class="modelagem_sequencial_autoregressiva",
                     inductive_bias="transformer_causal_gqa_qk_norm_rope",
                     impossibility_bound_kind="PAC",
-                    algorithm_card_digest="a" * 64,
-                    derived_epistemic_state="EMPIRICALLY_TESTED",
+                    algorithm_card_digest=handoff_card.compute_card_digest(),
+                    derived_epistemic_state=handoff_card.derive_epistemic_state(),
                     epistemic_derivation_digest="b" * 64,
+                    generalization_hypothesis_digest="c" * 64,
+                    generalization_gate_passed=True,
+                    training_data_provenance_digest="e" * 64,
+                    versioned_data_card_digest="f" * 64,
                     global_agi_validated=False,
                 ),
                 refutation_clearance=RefutationClearance(
@@ -1509,17 +1528,7 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     v0_formal_anchor_digest="e" * 64,
                     signature_ref="sig://h5-v2/aibom-handoff",
                 ),
-                algorithm_card=AacaAlgorithmCardRef(
-                    algorithm_id="A3",
-                    family="F1",
-                    invariant_derivation="Equações de escore X^T(y-p)=0 com regularização L2.",
-                    adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
-                    impossibility_bound="VC: d+1",
-                    problem_class="classificacao_calibrada_n1",
-                    inductive_bias="fronteira_linear_calibrada",
-                    gate_id="A-G2",
-                    evidence_digests=("d" * 64,),
-                ),
+                algorithm_card=handoff_card,
                 conformal_shift_report=evaluate_conformal_shift_calibration(
                     predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
                     actual_outcomes=(True, True, True, False, False),
@@ -1950,6 +1959,18 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             )
             from agi_n1_stages.telemetry import evaluate_conformal_shift_calibration
 
+            ssrf_card = AacaAlgorithmCardRef(
+                algorithm_id="A21",
+                family="F6",
+                invariant_derivation="Estabilidade de atenção GQA com QK-Norm e RoPE sob restrição PAC finita.",
+                adversarial_mechanism_removed="qk_norm_saturacao_atencao_estocastica",
+                impossibility_bound="PAC: limite de generalização sob amostra finita",
+                problem_class="modelagem_sequencial_autoregressiva",
+                inductive_bias="transformer_causal_gqa_qk_norm_rope",
+                gate_id="A-G8",
+                evidence_digests=("d" * 64,),
+            )
+
             registry.promote(
                 "arkhe-agi-n1",
                 "1.0.0",
@@ -1964,13 +1985,17 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     shard_report_digest="3" * 64,
                     mup_evidence_digest="4" * 64,
                     tokenizer_digest="5" * 64,
-                    algorithm_id="A21",
+                    algorithm_id=ssrf_card.algorithm_id,
                     problem_class="modelagem_sequencial_autoregressiva",
                     inductive_bias="transformer_causal_gqa_qk_norm_rope",
                     impossibility_bound_kind="PAC",
-                    algorithm_card_digest="a" * 64,
-                    derived_epistemic_state="EMPIRICALLY_TESTED",
+                    algorithm_card_digest=ssrf_card.compute_card_digest(),
+                    derived_epistemic_state=ssrf_card.derive_epistemic_state(),
                     epistemic_derivation_digest="b" * 64,
+                    generalization_hypothesis_digest="c" * 64,
+                    generalization_gate_passed=True,
+                    training_data_provenance_digest="e" * 64,
+                    versioned_data_card_digest="f" * 64,
                     global_agi_validated=False,
                 ),
                 refutation_clearance=RefutationClearance(
@@ -1992,17 +2017,7 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     v0_formal_anchor_digest="e" * 64,
                     signature_ref="sig://h5-v2/aibom-ssrf",
                 ),
-                algorithm_card=AacaAlgorithmCardRef(
-                    algorithm_id="A3",
-                    family="F1",
-                    invariant_derivation="Equações de escore X^T(y-p)=0 com regularização L2.",
-                    adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
-                    impossibility_bound="VC: d+1",
-                    problem_class="classificacao_calibrada_n1",
-                    inductive_bias="fronteira_linear_calibrada",
-                    gate_id="A-G2",
-                    evidence_digests=("d" * 64,),
-                ),
+                algorithm_card=ssrf_card,
                 conformal_shift_report=evaluate_conformal_shift_calibration(
                     predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
                     actual_outcomes=(True, True, True, False, False),

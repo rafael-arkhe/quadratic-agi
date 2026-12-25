@@ -19,9 +19,14 @@ for _src in (
 
 from agi_n1_stages.model_registry import (  # noqa: E402
     APPROVED_F6_ASSURANCE_VERDICT,
+    REASON_ALGORITHM_CARD_BUNDLE_MISMATCH,
+    REASON_GENERALIZATION_GATE_NOT_PASSED,
     REASON_INVALID_ALGORITHM_CARD_FIELDS,
     REASON_INVALID_NEURAL_ALGORITHM_ID,
     REASON_MISSING_ALGORITHM_CARD_V1,
+    REASON_MISSING_OR_INVALID_GENERALIZATION_HYPOTHESIS_DIGEST,
+    REASON_MISSING_OR_INVALID_TRAINING_DATA_PROVENANCE_DIGEST,
+    REASON_MISSING_OR_INVALID_VERSIONED_DATA_CARD_DIGEST,
     REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
     AacaAlgorithmCardRef,
     AiArtifactPin,
@@ -41,7 +46,26 @@ from agi_n1_stages.telemetry import (  # noqa: E402
 )
 
 
-def _valid_bundle(weights_sha256: str) -> PretrainingPromotionBundle:
+def _valid_algorithm_card() -> AacaAlgorithmCardRef:
+    return AacaAlgorithmCardRef(
+        algorithm_id="A21",
+        family="F6",
+        invariant_derivation="Estabilidade de atenção GQA com QK-Norm e RoPE sob restrição PAC finita.",
+        adversarial_mechanism_removed="qk_norm_saturacao_atencao_estocastica",
+        impossibility_bound="PAC: limite de generalização sob amostra finita",
+        problem_class="modelagem_sequencial_autoregressiva_atendimento_n1",
+        inductive_bias="transformer_causal_gqa_qk_norm_rope",
+        gate_id="A-G8",
+        evidence_digests=("d" * 64,),
+    )
+
+
+def _valid_bundle(
+    weights_sha256: str,
+    *,
+    card: AacaAlgorithmCardRef | None = None,
+) -> PretrainingPromotionBundle:
+    resolved_card = card or _valid_algorithm_card()
     return PretrainingPromotionBundle(
         f1_experiment_hash="1" * 64,
         isoflop_forecast_id="isoflop-refutation-001",
@@ -53,13 +77,17 @@ def _valid_bundle(weights_sha256: str) -> PretrainingPromotionBundle:
         shard_report_digest="3" * 64,
         mup_evidence_digest="4" * 64,
         tokenizer_digest="5" * 64,
-        algorithm_id="A21",
+        algorithm_id=resolved_card.algorithm_id,
         problem_class="modelagem_sequencial_autoregressiva_atendimento_n1",
         inductive_bias="transformer_causal_gqa_qk_norm_rope",
         impossibility_bound_kind="PAC",
-        algorithm_card_digest="a" * 64,
-        derived_epistemic_state="EMPIRICALLY_TESTED",
+        algorithm_card_digest=resolved_card.compute_card_digest(),
+        derived_epistemic_state=resolved_card.derive_epistemic_state(),
         epistemic_derivation_digest="b" * 64,
+        generalization_hypothesis_digest="c" * 64,
+        generalization_gate_passed=True,
+        training_data_provenance_digest="e" * 64,
+        versioned_data_card_digest="f" * 64,
         global_agi_validated=False,
     )
 
@@ -96,20 +124,6 @@ def _valid_aibom(
         ),
         v0_formal_anchor_digest="e" * 64,
         signature_ref="sig://h5-v2/aibom-doc",
-    )
-
-
-def _valid_algorithm_card() -> AacaAlgorithmCardRef:
-    return AacaAlgorithmCardRef(
-        algorithm_id="A3",
-        family="F1",
-        invariant_derivation="Equações de escore X^T(y-p)=0 com regularização L2.",
-        adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
-        impossibility_bound="VC: d+1 sob amostra finita",
-        problem_class="classificacao_calibrada_n1",
-        inductive_bias="fronteira_linear_calibrada",
-        gate_id="A-G2",
-        evidence_digests=("d" * 64,),
     )
 
 
@@ -616,6 +630,7 @@ def test_promote_rejects_missing_aaca_algorithm_card_or_hypothesis_state() -> No
         assert reg.active_version_of("arkhe-agi-n1") is None
 
     # 5. Mapping com epistemic_state auto-declarado -> bloqueado fail-closed imediatamente
+    card = _valid_algorithm_card()
     base_mapping: dict[str, Any] = {
         "f1_experiment_hash": "1" * 64,
         "isoflop_forecast_id": "isoflop-refutation-001",
@@ -627,13 +642,17 @@ def test_promote_rejects_missing_aaca_algorithm_card_or_hypothesis_state() -> No
         "shard_report_digest": "3" * 64,
         "mup_evidence_digest": "4" * 64,
         "tokenizer_digest": "5" * 64,
-        "algorithm_id": "A21",
+        "algorithm_id": card.algorithm_id,
         "problem_class": "modelagem_sequencial_autoregressiva",
         "inductive_bias": "transformer_causal_gqa_qk_norm_rope",
         "impossibility_bound_kind": "PAC",
-        "algorithm_card_digest": "a" * 64,
-        "derived_epistemic_state": "EMPIRICALLY_TESTED",
+        "algorithm_card_digest": card.compute_card_digest(),
+        "derived_epistemic_state": card.derive_epistemic_state(),
         "epistemic_derivation_digest": "b" * 64,
+        "generalization_hypothesis_digest": "c" * 64,
+        "generalization_gate_passed": True,
+        "training_data_provenance_digest": "e" * 64,
+        "versioned_data_card_digest": "f" * 64,
         "global_agi_validated": False,
     }
     for self_declared_key in ("epistemic_state", "self_declared_epistemic_state"):
@@ -649,7 +668,6 @@ def test_promote_rejects_missing_aaca_algorithm_card_or_hypothesis_state() -> No
         assert reg.active_version_of("arkhe-agi-n1") is None
 
     # 6. Controle positivo: AlgorithmCard v1 neural (A21) + epistemic_state derivado -> promove e registra auditoria
-    card = _valid_algorithm_card()
     conformal_report = _valid_conformal_report()
     promoted = reg.promote(
         "arkhe-agi-n1",
@@ -666,5 +684,207 @@ def test_promote_rejects_missing_aaca_algorithm_card_or_hypothesis_state() -> No
     assert promoted.derived_epistemic_state == card.derive_epistemic_state()
     assert promoted.epistemic_derivation_digest == "b" * 64
     assert promoted.conformal_shift_report_digest == conformal_report.report_digest
+    assert promoted.generalization_hypothesis_digest == "c" * 64
+    assert promoted.generalization_gate_passed is True
+    assert promoted.training_data_provenance_digest == "e" * 64
+    assert promoted.versioned_data_card_digest == "f" * 64
     assert reg.active_version_of("arkhe-agi-n1") == "4.3.0"
+    assert "agi_core.copilot" not in sys.modules
+
+
+def test_promote_enforces_gen_data_gates_and_algorithm_card_crosscheck_fail_closed() -> None:
+    """Teste consumidor obrigatório: falha se GEN-G1..G3, DATA-G1..G3 ou cross-check AlgorithmCard for removido."""
+    assert "agi_core.copilot" not in sys.modules
+
+    reg = ModelVersionRegistryClient()
+    weights_sha256 = "7" * 64
+    reg.register_model("arkhe-agi-n1", "4.4.0", "0x" + "1a" * 20)
+    reg.bind_model_weights_hash("arkhe-agi-n1", "4.4.0", weights_sha256)
+    reg.pin("arkhe-agi-n1", "4.4.0")
+
+    card = _valid_algorithm_card()
+    valid_bundle = _valid_bundle(weights_sha256, card=card)
+    clearance = _valid_clearance()
+    aibom = _valid_aibom("arkhe-agi-n1", weights_sha256)
+    conformal_report = _valid_conformal_report()
+
+    # 1. GEN-G1..G3: generalization_hypothesis_digest ausente/inválido -> rejeitado fail-closed
+    for bad_gen_digest in (None, "", "   ", "0" * 64, "not-hex", "c" * 63):
+        bad_bundle = dataclasses.replace(
+            valid_bundle, generalization_hypothesis_digest=bad_gen_digest
+        )
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_gen:
+            reg.promote(
+                "arkhe-agi-n1",
+                "4.4.0",
+                promotion_bundle=bad_bundle,
+                refutation_clearance=clearance,
+                aibom_document=aibom,
+                algorithm_card=card,
+                conformal_shift_report=conformal_report,
+            )
+        assert REASON_MISSING_OR_INVALID_GENERALIZATION_HYPOTHESIS_DIGEST in exc_gen.value.reasons
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 2. GEN-G1..G3: generalization_gate_passed != True (False, None, "true", 1) -> rejeitado fail-closed
+    for bad_gate in (False, None, "true", 1):
+        bad_bundle = dataclasses.replace(valid_bundle, generalization_gate_passed=bad_gate)  # type: ignore[arg-type]
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_gate:
+            reg.promote(
+                "arkhe-agi-n1",
+                "4.4.0",
+                promotion_bundle=bad_bundle,
+                refutation_clearance=clearance,
+                aibom_document=aibom,
+                algorithm_card=card,
+                conformal_shift_report=conformal_report,
+            )
+        assert REASON_GENERALIZATION_GATE_NOT_PASSED in exc_gate.value.reasons
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 2b. Mapping com generalization_gate_passed truthy não-booleano ("true", 1) -> rejeitado fail-closed
+    base_mapping: dict[str, Any] = {
+        "f1_experiment_hash": "1" * 64,
+        "isoflop_forecast_id": "isoflop-gen-data-001",
+        "f2_independent_eval_digest": "2" * 64,
+        "f6_assurance_verdict": APPROVED_F6_ASSURANCE_VERDICT,
+        "weights_sha256": weights_sha256,
+        "external_replication_count": 1,
+        "evidence_metrics": {"ood_score": 0.85, "retention_score": 0.98},
+        "shard_report_digest": "3" * 64,
+        "mup_evidence_digest": "4" * 64,
+        "tokenizer_digest": "5" * 64,
+        "algorithm_id": card.algorithm_id,
+        "problem_class": "modelagem_sequencial_autoregressiva_atendimento_n1",
+        "inductive_bias": "transformer_causal_gqa_qk_norm_rope",
+        "impossibility_bound_kind": "PAC",
+        "algorithm_card_digest": card.compute_card_digest(),
+        "derived_epistemic_state": card.derive_epistemic_state(),
+        "epistemic_derivation_digest": "b" * 64,
+        "generalization_hypothesis_digest": "0x" + ("c" * 64).upper(),
+        "generalization_gate_passed": True,
+        "training_data_provenance_digest": "0x" + ("e" * 64).upper(),
+        "versioned_data_card_digest": "0x" + ("f" * 64).upper(),
+        "global_agi_validated": False,
+    }
+    for non_bool_gate in ("true", 1, False, None):
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_map_gate:
+            reg.promote(
+                "arkhe-agi-n1",
+                "4.4.0",
+                promotion_bundle={**base_mapping, "generalization_gate_passed": non_bool_gate},
+                refutation_clearance=clearance,
+                aibom_document=aibom,
+                algorithm_card=card,
+                conformal_shift_report=conformal_report,
+            )
+        assert REASON_GENERALIZATION_GATE_NOT_PASSED in exc_map_gate.value.reasons
+
+    # 3. DATA-G1..G3: training_data_provenance_digest ausente/inválido -> rejeitado fail-closed
+    for bad_prov in (None, "", "0" * 64, "xyz"):
+        bad_bundle = dataclasses.replace(valid_bundle, training_data_provenance_digest=bad_prov)
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_prov:
+            reg.promote(
+                "arkhe-agi-n1",
+                "4.4.0",
+                promotion_bundle=bad_bundle,
+                refutation_clearance=clearance,
+                aibom_document=aibom,
+                algorithm_card=card,
+                conformal_shift_report=conformal_report,
+            )
+        assert REASON_MISSING_OR_INVALID_TRAINING_DATA_PROVENANCE_DIGEST in exc_prov.value.reasons
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 4. DATA-G1..G3: versioned_data_card_digest ausente/inválido -> rejeitado fail-closed
+    for bad_data_card in (None, "", "0" * 64, "1" * 65):
+        bad_bundle = dataclasses.replace(valid_bundle, versioned_data_card_digest=bad_data_card)
+        with pytest.raises(PretrainingPromotionRejectedError) as exc_dcard:
+            reg.promote(
+                "arkhe-agi-n1",
+                "4.4.0",
+                promotion_bundle=bad_bundle,
+                refutation_clearance=clearance,
+                aibom_document=aibom,
+                algorithm_card=card,
+                conformal_shift_report=conformal_report,
+            )
+        assert REASON_MISSING_OR_INVALID_VERSIONED_DATA_CARD_DIGEST in exc_dcard.value.reasons
+        assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 5. Cross-check fail-closed: algorithm_card_digest sintético divergente ("a"*64) -> rejeitado
+    mismatched_digest_bundle = dataclasses.replace(valid_bundle, algorithm_card_digest="a" * 64)
+    with pytest.raises(PretrainingPromotionRejectedError) as exc_digest_mismatch:
+        reg.promote(
+            "arkhe-agi-n1",
+            "4.4.0",
+            promotion_bundle=mismatched_digest_bundle,
+            refutation_clearance=clearance,
+            aibom_document=aibom,
+            algorithm_card=card,
+            conformal_shift_report=conformal_report,
+        )
+    assert exc_digest_mismatch.value.reason == REASON_ALGORITHM_CARD_BUNDLE_MISMATCH
+    assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 6. Cross-check fail-closed: algorithm_id divergente entre bundle (A22) e card (A21) -> rejeitado
+    mismatched_algo_bundle = dataclasses.replace(valid_bundle, algorithm_id="A22")
+    with pytest.raises(PretrainingPromotionRejectedError) as exc_algo_mismatch:
+        reg.promote(
+            "arkhe-agi-n1",
+            "4.4.0",
+            promotion_bundle=mismatched_algo_bundle,
+            refutation_clearance=clearance,
+            aibom_document=aibom,
+            algorithm_card=card,
+            conformal_shift_report=conformal_report,
+        )
+    assert exc_algo_mismatch.value.reason == REASON_ALGORITHM_CARD_BUNDLE_MISMATCH
+    assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 7. Cross-check fail-closed: derived_epistemic_state divergente (FORMALLY_VERIFIED vs EMPIRICALLY_VALIDATED) -> rejeitado
+    mismatched_state_bundle = dataclasses.replace(
+        valid_bundle, derived_epistemic_state="FORMALLY_VERIFIED"
+    )
+    with pytest.raises(PretrainingPromotionRejectedError) as exc_state_mismatch:
+        reg.promote(
+            "arkhe-agi-n1",
+            "4.4.0",
+            promotion_bundle=mismatched_state_bundle,
+            refutation_clearance=clearance,
+            aibom_document=aibom,
+            algorithm_card=card,
+            conformal_shift_report=conformal_report,
+        )
+    assert exc_state_mismatch.value.reason == REASON_ALGORITHM_CARD_BUNDLE_MISMATCH
+    assert reg.active_version_of("arkhe-agi-n1") is None
+
+    # 8. Controle positivo via Mapping (normalizando 0x/maiúsculas) + preservação em pin()/unpin()
+    promoted = reg.promote(
+        "arkhe-agi-n1",
+        "4.4.0",
+        promotion_bundle=base_mapping,
+        refutation_clearance=clearance,
+        aibom_document=aibom,
+        algorithm_card=card,
+        conformal_shift_report=conformal_report,
+    )
+    assert promoted.generalization_hypothesis_digest == "c" * 64
+    assert promoted.generalization_gate_passed is True
+    assert promoted.training_data_provenance_digest == "e" * 64
+    assert promoted.versioned_data_card_digest == "f" * 64
+
+    reg.unpin("arkhe-agi-n1")
+    after_unpin = reg.resolve("arkhe-agi-n1", "4.4.0")
+    assert after_unpin is not None
+    assert after_unpin.generalization_hypothesis_digest == "c" * 64
+    assert after_unpin.generalization_gate_passed is True
+    assert after_unpin.training_data_provenance_digest == "e" * 64
+    assert after_unpin.versioned_data_card_digest == "f" * 64
+
+    repinned = reg.pin("arkhe-agi-n1", "4.4.0")
+    assert repinned.generalization_hypothesis_digest == "c" * 64
+    assert repinned.generalization_gate_passed is True
+    assert repinned.training_data_provenance_digest == "e" * 64
+    assert repinned.versioned_data_card_digest == "f" * 64
     assert "agi_core.copilot" not in sys.modules
