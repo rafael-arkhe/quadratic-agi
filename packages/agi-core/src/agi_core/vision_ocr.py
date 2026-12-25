@@ -22,7 +22,7 @@ import math
 import struct
 import zlib
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, NoReturn
 
 from agi_core.langgraph_contract import (
     GroundedTextRegion,
@@ -69,6 +69,18 @@ _JPEG_SOF_MARKERS: frozenset[int] = frozenset(
         0xCF,
     }
 )
+
+
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise LangGraphContractError(
+        f"FAIL_CLOSED: constante JSON não-finita proibida no adaptador visual: {token!r}."
+    )
+
+
+def _strict_json_loads(raw: str) -> Any:
+    """Desserializa JSON em modo estrito F0.1, rejeitando `NaN`/`Infinity` fail-closed."""
+    return json.loads(raw, parse_constant=_reject_non_finite_json_constant)
 
 
 def _parse_structured_ocr_text(

@@ -51,6 +51,13 @@ import signal
 import sqlite3
 import sys
 
+
+def _reject_non_finite_json_constant(token: str) -> None:
+    raise SystemExit(
+        f"FAIL_CLOSED: constante JSON não-finita proibida no bootstrap do sandbox: {token!r}"
+    )
+
+
 payload = json.loads(sys.stdin.read())
 workspace_dir = payload["workspace_dir"]
 max_memory_bytes = int(payload["max_memory_bytes"])
@@ -327,6 +334,16 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     if len(encoded) <= max_bytes:
         return text
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _serialize_child_payload(payload: Mapping[str, Any]) -> str:
+    """Serializa o payload de bootstrap do subprocesso em JSON estrito (`allow_nan=False`)."""
+    try:
+        return json.dumps(payload, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: payload do subprocesso não serializável em JSON estrito: {exc}"
+        ) from exc
 
 
 class LandlockCodeInterpreter:
