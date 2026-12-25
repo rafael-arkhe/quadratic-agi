@@ -32,6 +32,7 @@ JSONRPC_ENVELOPE_ALLOWED_KEYS: frozenset[str] = frozenset(
         JSONRPC_ENVELOPE_ERROR_KEY,
     }
 )
+JSONRPC_ALLOWED_RESPONSE_KEYS: frozenset[str] = JSONRPC_ENVELOPE_ALLOWED_KEYS
 _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
     {
         "metadata.google.internal",
@@ -229,7 +230,7 @@ class JsonRpcClient:
             body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
         except (TypeError, ValueError) as exc:
             raise JsonRpcError(
-                f"FAIL_CLOSED: payload JSON-RPC inválido para {method}: {exc}"
+                f"FAIL_CLOSED: payload JSON-RPC inválido ou não finito para {method}: {exc}"
             ) from exc
         request = urllib.request.Request(
             validated_url,

@@ -666,6 +666,7 @@ def test_json_rpc_client_enforces_f01_strict_json_and_envelope_correlation() -> 
     from typing import Any
 
     from agievm_verifier.rpc import (
+        JSONRPC_ALLOWED_RESPONSE_KEYS,
         JSONRPC_ENVELOPE_ALLOWED_KEYS,
         JSONRPC_VERSION,
         JsonRpcClient,
@@ -675,6 +676,7 @@ def test_json_rpc_client_enforces_f01_strict_json_and_envelope_correlation() -> 
     _assert_runtime_not_in_sys_modules()
     assert JSONRPC_VERSION == "2.0"
     assert JSONRPC_ENVELOPE_ALLOWED_KEYS == frozenset({"jsonrpc", "id", "result", "error"})
+    assert JSONRPC_ALLOWED_RESPONSE_KEYS == JSONRPC_ENVELOPE_ALLOWED_KEYS
 
     received_paths: list[str] = []
 

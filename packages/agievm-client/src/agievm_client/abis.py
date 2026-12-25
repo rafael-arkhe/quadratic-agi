@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import unicodedata
 from collections.abc import Mapping
 from importlib import resources
 from typing import Any
@@ -12,6 +13,50 @@ from web3 import Web3
 
 EXPECTED_SCHEMA_VERSION = "agievm-abi-v1"
 EXPECTED_ABI_SCHEMA_VERSION = EXPECTED_SCHEMA_VERSION
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não finita proibida pela disciplina AACA/F0.1: {token!r}"
+    )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita em modo fail-closed chaves JSON duplicadas (inclusive colisões pós-NFC)."""
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in result or nfc_key in seen_nfc:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+            )
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def loads_strict_json(raw_text: str) -> Any:
+    """Desserializa JSON em modo estrito fail-closed (AACA/F0.1).
+
+    Rejeita constantes não finitas (`NaN`, `Infinity`, `-Infinity`) e chaves
+    duplicadas em objetos JSON (incluindo colisões após normalização NFC).
+    """
+    return json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
+
+def loads_strict_json_object(raw_text: str, *, context: str = "JSON") -> dict[str, Any]:
+    """Desserializa um objeto JSON em modo estrito fail-closed (AACA/F0.1)."""
+    parsed = loads_strict_json(raw_text)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"FAIL_CLOSED: {context} deve conter um objeto JSON")
+    return parsed
+
+
 CANONICAL_CONTRACTS: tuple[str, ...] = (
     "ActionGate",
     "AegisPolicyRegistry",
@@ -39,7 +84,10 @@ CANONICAL_CONTRACTS: tuple[str, ...] = (
 def load_abi_manifest() -> dict[str, Any]:
     """Carrega o manifesto `agievm-abi-v1` sincronizado de `rafael-arkhe/arkhe-chain`."""
     manifest_file = resources.files("agievm_client.abi").joinpath("manifest.json")
-    return json.loads(manifest_file.read_text(encoding="utf-8"))
+    return loads_strict_json_object(
+        manifest_file.read_text(encoding="utf-8"),
+        context="manifesto ABI",
+    )
 
 
 def _read_abi_artifact_bytes(file_name: str) -> bytes:
@@ -52,7 +100,7 @@ def _read_abi_artifact_bytes(file_name: str) -> bytes:
 def load_abi_artifact(contract_name: str) -> dict[str, Any]:
     """Carrega o envelope JSON `agievm-abi-v1` de um contrato AGIEVM."""
     raw = _read_abi_artifact_bytes(f"{contract_name}.json")
-    parsed = json.loads(raw.decode("utf-8"))
+    parsed = loads_strict_json(raw.decode("utf-8"))
     if isinstance(parsed, list):
         return {"contract": contract_name, "abi": parsed}
     if isinstance(parsed, dict):
@@ -71,7 +119,9 @@ def load_abi(contract_name: str) -> list[dict[str, Any]]:
 
 def canonical_abi_hashes(abi: list[dict[str, Any]]) -> tuple[str, str]:
     """Calcula `(keccak256_hex, abi_sha256_hex)` sobre o JSON canônico minificado da ABI."""
-    canonical = json.dumps(abi, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    canonical = json.dumps(abi, separators=(",", ":"), sort_keys=True, allow_nan=False).encode(
+        "utf-8"
+    )
     keccak_hex = "0x" + Web3.keccak(canonical).hex().removeprefix("0x")
     sha256_hex = hashlib.sha256(canonical).hexdigest()
     return keccak_hex, sha256_hex
@@ -80,7 +130,7 @@ def canonical_abi_hashes(abi: list[dict[str, Any]]) -> tuple[str, str]:
 def compute_artifact_hashes(raw_bytes: bytes) -> tuple[str, str]:
     """Calcula `(abi_sha256, file_sha256)` conforme o esquema `agievm-abi-v1`."""
     file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-    parsed = json.loads(raw_bytes.decode("utf-8"))
+    parsed = loads_strict_json(raw_bytes.decode("utf-8"))
     abi = (
         parsed["abi"]
         if isinstance(parsed, dict) and isinstance(parsed.get("abi"), list)
@@ -116,7 +166,7 @@ def verify_pinned_abis() -> dict[str, tuple[str, str]]:
             )
 
         raw_bytes = _read_abi_artifact_bytes(file_name)
-        parsed = json.loads(raw_bytes.decode("utf-8"))
+        parsed = loads_strict_json(raw_bytes.decode("utf-8"))
         abi_sha256, file_sha256 = compute_artifact_hashes(raw_bytes)
 
         if isinstance(parsed, dict) and parsed.get("abi_sha256") is not None:
