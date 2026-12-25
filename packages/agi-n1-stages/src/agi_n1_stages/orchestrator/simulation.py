@@ -130,6 +130,17 @@ def _build_stage2_environment(
     registry.register_model("arkhe-agi-n1", "2.0.0", "0x" + "12" * 20)
     registry.bind_model_weights_hash("arkhe-agi-n1", "2.0.0", weights_sha256)
     registry.pin("arkhe-agi-n1", "2.0.0")
+    algorithm_card = AacaAlgorithmCardRef(
+        algorithm_id="A21",
+        family="F6",
+        invariant_derivation="Atenção causal GQA com QK-Norm/RoPE e decaimento espectral limitado em sequência longa.",
+        adversarial_mechanism_removed="remocao_qk_norm_colapso_atencao_sequencia_longa",
+        impossibility_bound="PAC: generalização em sequência longa condicionada a memória e norma limitada",
+        problem_class="modelagem_sequencial_autoregressiva_atendimento_n1",
+        inductive_bias="transformer_causal_gqa_qk_norm_rope",
+        gate_id="A-G8",
+        evidence_digests=("88" * 32,),
+    )
     registry.promote(
         "arkhe-agi-n1",
         "2.0.0",
@@ -144,12 +155,12 @@ def _build_stage2_environment(
             shard_report_digest="33" * 32,
             mup_evidence_digest="44" * 32,
             tokenizer_digest="55" * 32,
-            algorithm_id="A21",
-            problem_class="modelagem_sequencial_autoregressiva_atendimento_n1",
-            inductive_bias="transformer_causal_gqa_qk_norm_rope",
+            algorithm_id=algorithm_card.algorithm_id,
+            problem_class=algorithm_card.problem_class,
+            inductive_bias=algorithm_card.inductive_bias,
             impossibility_bound_kind="PAC",
-            algorithm_card_digest="88" * 32,
-            derived_epistemic_state="EMPIRICALLY_TESTED",
+            algorithm_card_digest=algorithm_card.compute_card_digest(),
+            derived_epistemic_state=algorithm_card.derive_epistemic_state(),
             epistemic_derivation_digest="99" * 32,
             global_agi_validated=False,
         ),
@@ -176,17 +187,7 @@ def _build_stage2_environment(
             v0_formal_anchor_digest="77" * 32,
             signature_ref="sig://h5-v2/aibom-arkhe-agi-n1-2.0.0",
         ),
-        algorithm_card=AacaAlgorithmCardRef(
-            algorithm_id="A3",
-            family="F1",
-            invariant_derivation="Equações de escore X^T(y-p)=0 e convexidade estrita sob regularização L2.",
-            adversarial_mechanism_removed="regularizacao_l2_separacao_perfeita",
-            impossibility_bound="VC: d+1 com cobertura amostral verificada para classificação N1",
-            problem_class="classificacao_calibrada_atendimento_n1",
-            inductive_bias="fronteira_linear_calibrada_com_regularizacao_l2",
-            gate_id="A-G2",
-            evidence_digests=("88" * 32,),
-        ),
+        algorithm_card=algorithm_card,
         conformal_shift_report=evaluate_conformal_shift_calibration(
             predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
             actual_outcomes=(True, True, True, False, False),
