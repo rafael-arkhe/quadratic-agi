@@ -51,6 +51,7 @@ from agievm_verifier.abi import (  # noqa: E402
 from agievm_verifier.abi import (  # noqa: E402
     ActionReceiptAnchoredEvent as _LegacyActionReceiptAnchoredEvent,
 )
+from agievm_verifier.agi_n1_receipt_canon import loads_strict_json_object  # noqa: E402
 from agievm_verifier.client import (  # noqa: E402
     AutoReceiptVerificationResult,
     ReceiptVerificationError,
@@ -824,7 +825,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "Informe --bundle ou --receipt para o modo offline-mmr",
                     json_output=args.json_output,
                 )
-            bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+            bundle = loads_strict_json_object(
+                bundle_path.read_text(encoding="utf-8"),
+                context=str(bundle_path),
+            )
             ok, errors = verify_anchored_receipt_bundle(bundle)
             if not ok:
                 if args.json_output:
@@ -857,7 +861,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.mode == "stage0":
             receipt_data: dict[str, Any] = {}
             if args.receipt is not None:
-                receipt_data = json.loads(args.receipt.read_text(encoding="utf-8"))
+                receipt_data = loads_strict_json_object(
+                    args.receipt.read_text(encoding="utf-8"),
+                    context=str(args.receipt),
+                )
             tx_hash = args.tx_hash or receipt_data.get("tx_hash")
             if tx_hash:
                 prompt_bytes = _load_prompt_from_args(args, receipt_data)
@@ -899,7 +906,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.mode == "stage3":
             receipt_data = {}
             if args.receipt is not None:
-                receipt_data = json.loads(args.receipt.read_text(encoding="utf-8"))
+                receipt_data = loads_strict_json_object(
+                    args.receipt.read_text(encoding="utf-8"),
+                    context=str(args.receipt),
+                )
             tx_hash = args.tx_hash or receipt_data.get("tx_hash")
             if not tx_hash:
                 return _emit_error(
