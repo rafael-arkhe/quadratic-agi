@@ -96,7 +96,9 @@ REASON_MISSING_OR_INVALID_TRAINING_DATA_PROVENANCE_DIGEST = (
 REASON_MISSING_OR_INVALID_VERSIONED_DATA_CARD_DIGEST = (
     "missing_or_invalid_versioned_data_card_digest"
 )
-REASON_ALGORITHM_CARD_BUNDLE_MISMATCH = "algorithm_card_bundle_mismatch"
+REASON_ALGORITHM_CARD_DIGEST_MISMATCH = "algorithm_card_digest_mismatch"
+REASON_ALGORITHM_ID_MISMATCH = "algorithm_id_mismatch"
+REASON_DERIVED_EPISTEMIC_STATE_MISMATCH = "derived_epistemic_state_mismatch"
 
 AIBOM_SCHEMA_VERSION = "arkhe.aibom.v1"
 AIBOM_BOM_FORMAT = "CycloneDX"
@@ -1998,28 +2000,32 @@ class ModelVersionRegistryClient:
             require_verified_evidence=True,
         )
 
-        # Cross-check fail-closed em tempo constante entre PretrainingPromotionBundle e AacaAlgorithmCardRef.
-        mismatch_fields: list[str] = []
+        # Cross-check fail-closed entre `verified_bundle` e `verified_card` (Seam S4 / AACA-I9):
+        # impede divergência silenciosa de `algorithm_card_digest`, `algorithm_id` e `derived_epistemic_state`.
+        crosscheck_reasons: list[str] = []
         if (
-            verified_bundle.algorithm_card_digest is None
+            not verified_bundle.algorithm_card_digest
             or not verified_card.card_digest
             or not hmac.compare_digest(
-                verified_bundle.algorithm_card_digest,
-                verified_card.card_digest,
+                verified_bundle.algorithm_card_digest, verified_card.card_digest
             )
         ):
-            mismatch_fields.append("algorithm_card_digest")
-        if verified_bundle.algorithm_id != verified_card.algorithm_id:
-            mismatch_fields.append("algorithm_id")
-        if verified_bundle.derived_epistemic_state != verified_card.derived_epistemic_state:
-            mismatch_fields.append("derived_epistemic_state")
-        if mismatch_fields:
-            raise PretrainingPromotionRejectedError(
-                "Promoção bloqueada em modo fail-closed: divergência entre "
-                "PretrainingPromotionBundle e AacaAlgorithmCardRef em: "
-                + ", ".join(mismatch_fields),
-                reason=REASON_ALGORITHM_CARD_BUNDLE_MISMATCH,
-                reasons=(REASON_ALGORITHM_CARD_BUNDLE_MISMATCH,),
+            crosscheck_reasons.append(REASON_ALGORITHM_CARD_DIGEST_MISMATCH)
+        if (
+            verified_bundle.algorithm_id or ""
+        ).strip().upper() != verified_card.algorithm_id.strip().upper():
+            crosscheck_reasons.append(REASON_ALGORITHM_ID_MISMATCH)
+        if (
+            verified_bundle.derived_epistemic_state or ""
+        ).strip().upper() != verified_card.derived_epistemic_state.strip().upper():
+            crosscheck_reasons.append(REASON_DERIVED_EPISTEMIC_STATE_MISMATCH)
+        if crosscheck_reasons:
+            dedup_crosscheck = tuple(dict.fromkeys(crosscheck_reasons))
+            raise AlgorithmCardRejectedError(
+                "Promoção bloqueada em modo fail-closed: divergência entre PretrainingPromotionBundle "
+                "e AlgorithmCard v1: " + ", ".join(dedup_crosscheck),
+                reason=dedup_crosscheck[0],
+                reasons=dedup_crosscheck,
             )
 
         verified_conformal = verify_promotion_conformal_shift_report(conformal_shift_report)

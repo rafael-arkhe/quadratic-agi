@@ -35,8 +35,10 @@ from agi_n1_stages.model_registry import (  # noqa: E402
     APPROVED_F6_ASSURANCE_VERDICT,
     EPISTEMIC_STATE_EMPIRICALLY_VALIDATED,
     EPISTEMIC_STATE_FORMALLY_VERIFIED,
-    REASON_ALGORITHM_CARD_BUNDLE_MISMATCH,
+    REASON_ALGORITHM_CARD_DIGEST_MISMATCH,
+    REASON_ALGORITHM_ID_MISMATCH,
     REASON_COVERAGE_EROSION,
+    REASON_DERIVED_EPISTEMIC_STATE_MISMATCH,
     REASON_GATE_INFERENCE,
     REASON_GENERALIZATION_GATE_NOT_PASSED,
     REASON_MISSING_OR_INVALID_GENERALIZATION_HYPOTHESIS_DIGEST,
@@ -71,12 +73,27 @@ from agi_n1_stages.verifier import (  # noqa: E402
 )
 
 
+def _valid_neural_empirical_card() -> AacaAlgorithmCardRef:
+    return AacaAlgorithmCardRef(
+        schema_version=AACA_ALGORITHM_CARD_SCHEMA_VERSION,
+        algorithm_id="A21",
+        family="F6",
+        invariant_derivation="Atenção causal GQA com QK-Norm/RoPE e estabilidade em sequência longa.",
+        adversarial_mechanism_removed="remocao_qk_norm_colapso_atencao_sequencia_longa",
+        impossibility_bound="PAC: generalização em sequência longa condicionada a memória limitada",
+        problem_class="modelagem_sequencial_autoregressiva_atendimento_n1",
+        inductive_bias="transformer_causal_gqa_qk_norm_rope",
+        gate_id="A-G8",
+        evidence_digests=("a" * 64,),
+    )
+
+
 def _valid_bundle(
     weights_sha256: str,
     *,
     card: AacaAlgorithmCardRef | None = None,
 ) -> PretrainingPromotionBundle:
-    resolved_card = card or _valid_empirical_card()
+    resolved_card = card if card is not None else _valid_neural_empirical_card()
     return PretrainingPromotionBundle(
         f1_experiment_hash="1" * 64,
         isoflop_forecast_id="isoflop-aaca-001",
@@ -89,8 +106,8 @@ def _valid_bundle(
         mup_evidence_digest="4" * 64,
         tokenizer_digest="5" * 64,
         algorithm_id=resolved_card.algorithm_id,
-        problem_class="modelagem_sequencial_autoregressiva_atendimento_n1",
-        inductive_bias="transformer_causal_gqa_qk_norm_rope",
+        problem_class=resolved_card.problem_class,
+        inductive_bias=resolved_card.inductive_bias,
         impossibility_bound_kind="PAC",
         algorithm_card_digest=resolved_card.compute_card_digest(),
         derived_epistemic_state=resolved_card.derive_epistemic_state(),
@@ -232,7 +249,7 @@ def test_promote_and_verifier_reject_missing_algorithm_card_or_conformal_shift_e
     assert eroded_report.empirical_coverage < 1.0 - 0.10 - 0.02
 
     # Dataclasses imutáveis.
-    empirical_card = _valid_empirical_card()
+    empirical_card = _valid_neural_empirical_card()
     with pytest.raises(dataclasses.FrozenInstanceError):
         empirical_card.derived_epistemic_state = EPISTEMIC_STATE_FORMALLY_VERIFIED  # type: ignore[misc]
     with pytest.raises(dataclasses.FrozenInstanceError):
@@ -384,12 +401,21 @@ def test_promote_and_verifier_reject_missing_algorithm_card_or_conformal_shift_e
 
     # 7b. Cross-check fail-closed: divergência entre PretrainingPromotionBundle e AlgorithmCard v1
     #     (digest, algorithm_id ou derived_epistemic_state) ou ausência de GEN/DATA-G1..G3 -> bloqueado.
-    for mismatched_bundle in (
-        dataclasses.replace(bundle, algorithm_card_digest="a" * 64),
-        dataclasses.replace(bundle, algorithm_id="A22"),
-        dataclasses.replace(bundle, derived_epistemic_state=EPISTEMIC_STATE_FORMALLY_VERIFIED),
+    for mismatched_bundle, expected_crosscheck_reason in (
+        (
+            dataclasses.replace(bundle, algorithm_card_digest="a" * 64),
+            REASON_ALGORITHM_CARD_DIGEST_MISMATCH,
+        ),
+        (
+            dataclasses.replace(bundle, algorithm_id="A22"),
+            REASON_ALGORITHM_ID_MISMATCH,
+        ),
+        (
+            dataclasses.replace(bundle, derived_epistemic_state=EPISTEMIC_STATE_FORMALLY_VERIFIED),
+            REASON_DERIVED_EPISTEMIC_STATE_MISMATCH,
+        ),
     ):
-        with pytest.raises(PretrainingPromotionRejectedError) as exc_mismatch:
+        with pytest.raises(AlgorithmCardRejectedError) as exc_mismatch:
             reg.promote(
                 "arkhe-agi-n1",
                 "5.0.0",
@@ -399,7 +425,8 @@ def test_promote_and_verifier_reject_missing_algorithm_card_or_conformal_shift_e
                 algorithm_card=empirical_card,
                 conformal_shift_report=passing_report,
             )
-        assert exc_mismatch.value.reason == REASON_ALGORITHM_CARD_BUNDLE_MISMATCH
+        assert isinstance(exc_mismatch.value, PretrainingPromotionRejectedError)
+        assert exc_mismatch.value.reason == expected_crosscheck_reason
         assert reg.active_version_of("arkhe-agi-n1") is None
 
     for bad_bundle, expected_reason in (

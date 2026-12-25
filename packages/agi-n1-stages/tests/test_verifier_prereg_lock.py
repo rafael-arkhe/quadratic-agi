@@ -204,8 +204,6 @@ def test_model_registry_client_rejects_promotion_without_f2_f6_bundle() -> None:
     from agi_n1_stages.model_registry import (
         APPROVED_F6_ASSURANCE_VERDICT,
         AacaAlgorithmCardRef,
-        AiArtifactPin,
-        AibomDocument,
         ModelVersionRegistryClient,
         PretrainingPromotionBundle,
         PretrainingPromotionRejectedError,
@@ -221,18 +219,17 @@ def test_model_registry_client_rejects_promotion_without_f2_f6_bundle() -> None:
     reg.register_model("arkhe-agi-n1", "3.0.0", model_addr)
     reg.bind_model_weights_hash("arkhe-agi-n1", "3.0.0", weights_sha256)
 
-    algorithm_card = AacaAlgorithmCardRef(
+    valid_card = AacaAlgorithmCardRef(
         algorithm_id="A21",
         family="F6",
-        invariant_derivation="Estabilidade de atenção GQA com QK-Norm e RoPE sob restrição PAC finita.",
-        adversarial_mechanism_removed="qk_norm_saturacao_atencao_estocastica",
-        impossibility_bound="PAC: limite de generalização sob amostra finita",
+        invariant_derivation="Atenção causal GQA com QK-Norm/RoPE e estabilidade em sequência longa.",
+        adversarial_mechanism_removed="remocao_qk_norm_colapso_atencao_sequencia_longa",
+        impossibility_bound="PAC: generalização em sequência longa condicionada a memória limitada",
         problem_class="modelagem_sequencial_autoregressiva",
         inductive_bias="transformer_causal_gqa_qk_norm_rope",
         gate_id="A-G8",
         evidence_digests=("d" * 64,),
     )
-
     valid_bundle = PretrainingPromotionBundle(
         f1_experiment_hash=f1_hash,
         isoflop_forecast_id="isoflop-f4-001",
@@ -244,12 +241,12 @@ def test_model_registry_client_rejects_promotion_without_f2_f6_bundle() -> None:
         shard_report_digest="3" * 64,
         mup_evidence_digest="4" * 64,
         tokenizer_digest="5" * 64,
-        algorithm_id=algorithm_card.algorithm_id,
-        problem_class="modelagem_sequencial_autoregressiva",
-        inductive_bias="transformer_causal_gqa_qk_norm_rope",
+        algorithm_id=valid_card.algorithm_id,
+        problem_class=valid_card.problem_class,
+        inductive_bias=valid_card.inductive_bias,
         impossibility_bound_kind="PAC",
-        algorithm_card_digest=algorithm_card.compute_card_digest(),
-        derived_epistemic_state=algorithm_card.derive_epistemic_state(),
+        algorithm_card_digest=valid_card.compute_card_digest(),
+        derived_epistemic_state=valid_card.derive_epistemic_state(),
         epistemic_derivation_digest="b" * 64,
         generalization_hypothesis_digest="c" * 64,
         generalization_gate_passed=True,
@@ -312,6 +309,7 @@ def test_model_registry_client_rejects_promotion_without_f2_f6_bundle() -> None:
     assert exc_after_unpin.value.reason == "unpinned_model_version_rejected"
 
     # 7. Com pin ativo + weights_sha256 casando + bundle F1/F4/F2/F6 válido + RefutationClearance + AibomDocument + AACA -> promoção liberada
+    from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
     from agi_n1_stages.telemetry import evaluate_conformal_shift_calibration
 
     reg.pin("arkhe-agi-n1", "3.0.0")
@@ -338,7 +336,7 @@ def test_model_registry_client_rejects_promotion_without_f2_f6_bundle() -> None:
             v0_formal_anchor_digest="e" * 64,
             signature_ref="sig://h5-v2/aibom-3.0.0",
         ),
-        algorithm_card=algorithm_card,
+        algorithm_card=valid_card,
         conformal_shift_report=evaluate_conformal_shift_calibration(
             predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
             actual_outcomes=(True, True, True, False, False),
@@ -508,10 +506,25 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
 
     from agi_n1_stages.telemetry import evaluate_conformal_shift_calibration
 
+    valid_card = AacaAlgorithmCardRef(
+        algorithm_id="A21",
+        family="F6",
+        invariant_derivation="Atenção causal GQA com QK-Norm/RoPE e estabilidade em sequência longa.",
+        adversarial_mechanism_removed="remocao_qk_norm_colapso_atencao_sequencia_longa",
+        impossibility_bound="PAC: generalização em sequência longa condicionada a memória limitada",
+        problem_class="modelagem_sequencial_autoregressiva",
+        inductive_bias="transformer_causal_gqa_qk_norm_rope",
+        gate_id="A-G8",
+        evidence_digests=("d" * 64,),
+    )
     promoted = reg.promote(
         "arkhe-agi-n1",
         "3.1.0",
-        promotion_bundle=valid_mapping,
+        promotion_bundle={
+            **valid_mapping,
+            "algorithm_card_digest": valid_card.compute_card_digest(),
+            "derived_epistemic_state": valid_card.derive_epistemic_state(),
+        },
         refutation_clearance=RefutationClearance(
             prereg_digest="6" * 64,
             evaluated_criteria=("acal_negative_control_separation", "safety_veto_invariance"),
@@ -531,7 +544,7 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
             v0_formal_anchor_digest="e" * 64,
             signature_ref="sig://h5-v2/aibom-3.1.0",
         ),
-        algorithm_card=algorithm_card,
+        algorithm_card=valid_card,
         conformal_shift_report=evaluate_conformal_shift_calibration(
             predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
             actual_outcomes=(True, True, True, False, False),
@@ -675,10 +688,25 @@ def test_model_registry_client_requires_tokenizer_digest_fail_closed() -> None:
 
     from agi_n1_stages.telemetry import evaluate_conformal_shift_calibration
 
+    valid_card_tok = AacaAlgorithmCardRef(
+        algorithm_id="A21",
+        family="F6",
+        invariant_derivation="Atenção causal GQA com QK-Norm/RoPE e estabilidade em sequência longa.",
+        adversarial_mechanism_removed="remocao_qk_norm_colapso_atencao_sequencia_longa",
+        impossibility_bound="PAC: generalização em sequência longa condicionada a memória limitada",
+        problem_class="modelagem_sequencial_autoregressiva",
+        inductive_bias="transformer_causal_gqa_qk_norm_rope",
+        gate_id="A-G8",
+        evidence_digests=("d" * 64,),
+    )
     promoted = reg.promote(
         "arkhe-agi-n1",
         "3.2.0",
-        promotion_bundle=verified_with_tok,
+        promotion_bundle=dataclasses.replace(
+            verified_with_tok,
+            algorithm_card_digest=valid_card_tok.compute_card_digest(),
+            derived_epistemic_state=valid_card_tok.derive_epistemic_state(),
+        ),
         refutation_clearance=RefutationClearance(
             prereg_digest="6" * 64,
             evaluated_criteria=("acal_negative_control_separation", "safety_veto_invariance"),
@@ -698,7 +726,7 @@ def test_model_registry_client_requires_tokenizer_digest_fail_closed() -> None:
             v0_formal_anchor_digest="e" * 64,
             signature_ref="sig://h5-v2/aibom-3.2.0",
         ),
-        algorithm_card=algorithm_card,
+        algorithm_card=valid_card_tok,
         conformal_shift_report=evaluate_conformal_shift_calibration(
             predicted_confidences=(0.95, 0.92, 0.90, 0.08, 0.05),
             actual_outcomes=(True, True, True, False, False),
