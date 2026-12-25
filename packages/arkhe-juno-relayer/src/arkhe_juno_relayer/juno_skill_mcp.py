@@ -178,6 +178,25 @@ def canonical_jcs_bytes(payload: Any) -> bytes:
     return _serialize_jcs_value(payload).encode("utf-8")
 
 
+def strict_json_loads(raw: str | bytes) -> Any:
+    """Desserializa JSON em modo fail-closed conforme contrato normativo AACA/F0.1.
+
+    Rejeita com `json.JSONDecodeError` (subclasse de `ValueError`):
+    - chaves duplicadas exatas em qualquer objeto JSON (*JSON key smuggling*);
+    - chaves distintas que colidem após normalização Unicode NFC (ex.: `caf\\u00e9` vs `cafe\\u0301`);
+    - literais numéricos não-finitos (`NaN`, `Infinity`, `-Infinity`).
+    """
+    if isinstance(raw, (bytes, bytearray)):
+        text = bytes(raw).decode("utf-8")
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        raise TypeError(
+            f"strict_json_loads espera str ou bytes; obtido {type(raw).__name__}."
+        )
+    return json.loads(text)
+
+
 def _assert_not_pickle_bytes(
     raw: bytes,
     *,

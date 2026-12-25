@@ -803,3 +803,188 @@ def test_f01_nfc_jcs_closed_trust_schema_and_nan_rejection_fail_closed() -> None
 
         with pytest.raises(ValueError):
             client.smart_query({"get_receipt": {"score": non_finite}})
+
+
+def test_f01_strict_json_rejects_duplicate_keys_and_non_finite_across_relayer_boundaries(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor AACA/F0.1: rejeição fail-closed de key smuggling (duplicata/NFC) e NaN/Inf."""
+    import io
+    import subprocess
+
+    import arkhe_juno_relayer.transport as transport_mod
+    import httpx
+    from arkhe_juno_relayer import cli, strict_json_loads
+    from arkhe_juno_relayer.errors import REJECTED_INVALID_INPUT
+    from arkhe_juno_relayer.juno_skill_mcp import HttpEvmRpcTransport, HttpMcpTransport
+    from arkhe_juno_relayer.transport import JunoReceiptAnchorClient
+    from arkhe_juno_relayer.uni7_client import Uni7QueryError, UrllibUni7HttpTransport
+    from arkhe_juno_relayer.watcher import _evm_json_rpc, _evm_json_rpc_batch
+
+    nfc = "caf\u00e9"
+    nfd = "cafe\u0301"
+    assert nfc != nfd
+
+    # Validação direta da fronteira centralizada `strict_json_loads`.
+    assert strict_json_loads('{"ok": true}') == {"ok": True}
+    assert strict_json_loads(b'{"ok": 1}') == {"ok": 1}
+    for bad_json in (
+        '{"a": 1, "a": 2}',
+        '{"nested": {"k": 1, "k": 2}}',
+        f'{{"{nfc}": 1, "{nfd}": 2}}',
+        '{"score": NaN}',
+        '{"score": Infinity}',
+        '{"score": -Infinity}',
+    ):
+        with pytest.raises(json.JSONDecodeError):
+            strict_json_loads(bad_json)
+
+    # (a) `cli.run_cli(["verify", "--manifest", ..., "--json"])` deve retornar código de saída
+    #     não-zero e `REJECTED_INVALID_INPUT` para chave duplicada (`validator_set_size` ou `status`)
+    #     ou literal `NaN`.
+    base_manifest = _load_canonical_axelar_manifest()
+    base_manifest_json = json.dumps(base_manifest)
+
+    dup_validator_manifest = base_manifest_json.replace(
+        '"validator_set_size": 50',
+        '"validator_set_size": 1, "validator_set_size": 50',
+        1,
+    )
+    assert '"validator_set_size": 1, "validator_set_size": 50' in dup_validator_manifest
+
+    dup_status_manifest = base_manifest_json.replace(
+        '"status": "inactive_until_governance_activation"',
+        '"status": "PLACEHOLDER_TODO", "status": "inactive_until_governance_activation"',
+        1,
+    )
+    assert '"status": "PLACEHOLDER_TODO", "status":' in dup_status_manifest
+
+    nan_manifest = base_manifest_json.replace(
+        '"validator_set_size": 50',
+        '"validator_set_size": NaN',
+        1,
+    )
+
+    for idx, poisoned_manifest in enumerate(
+        (dup_validator_manifest, dup_status_manifest, nan_manifest)
+    ):
+        manifest_file = tmp_path / f"poisoned-manifest-{idx}.json"
+        manifest_file.write_text(poisoned_manifest, encoding="utf-8")
+        rc = cli.run_cli(["verify", "--manifest", str(manifest_file), "--json"])
+        captured = capsys.readouterr()
+        assert rc != 0
+        envelope = json.loads(captured.out)
+        assert envelope["ok"] is False
+        assert envelope["error"]["code"] == REJECTED_INVALID_INPUT
+
+    # (b) `_parse_functional_evidence_arg` rejeita chave duplicada (`evidence_digest`) e colisão NFC.
+    dup_evidence = (
+        '{"evidence_digest": "'
+        + ("00" * 32)
+        + '", "evidence_digest": "'
+        + ("11" * 32)
+        + '", "provenance": "ablation_v1", "tau_label": "tau_calibrated", "prereg_id": "prereg-1"}'
+    )
+    with pytest.raises(ValueError):
+        cli._parse_functional_evidence_arg(dup_evidence)
+
+    nfc_collision_evidence = (
+        f'{{"{nfc}": "a", "{nfd}": "b", "evidence_digest": "'
+        + ("11" * 32)
+        + '", "provenance": "ablation_v1", "tau_label": "tau_calibrated", "prereg_id": "prereg-1"}'
+    )
+    with pytest.raises(ValueError):
+        cli._parse_functional_evidence_arg(nfc_collision_evidence)
+
+    # (c) `_evm_json_rpc`, `_evm_json_rpc_batch`, `HttpMcpTransport.call_tool` e
+    #     `HttpEvmRpcTransport.eth_call` rejeitam `float("nan")`/`float("inf")` com `ValueError`.
+    dummy_httpx = httpx.Client(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, text="{}"))
+    )
+    mcp_transport = HttpMcpTransport("https://mcp.example.com", client=dummy_httpx)
+    evm_transport = HttpEvmRpcTransport("https://rpc.example.com", client=dummy_httpx)
+    try:
+        for non_finite in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError):
+                _evm_json_rpc(
+                    "https://rpc.example.com",
+                    "eth_call",
+                    [{"score": non_finite}],
+                    client=dummy_httpx,
+                )
+            with pytest.raises(ValueError):
+                _evm_json_rpc_batch(
+                    "https://rpc.example.com",
+                    [("eth_call", [{"score": non_finite}])],
+                    client=dummy_httpx,
+                )
+            with pytest.raises(ValueError):
+                mcp_transport.call_tool("get_skill", {"score": non_finite})
+            with pytest.raises(ValueError):
+                evm_transport.eth_call(
+                    "0x1234567890abcdef1234567890abcdef12345678",
+                    non_finite,  # type: ignore[arg-type]
+                )
+    finally:
+        dummy_httpx.close()
+
+    # (d) `UrllibUni7HttpTransport.get_json` e `JunoReceiptAnchorClient` rejeitam respostas com
+    #     chaves duplicadas ou `NaN`.
+    for bad_body in ('{"data": {"a": 1, "a": 2}}', '{"data": {"score": NaN}}'):
+        uni7_httpx = httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _req, payload=bad_body: httpx.Response(200, text=payload)
+            )
+        )
+        uni7_transport = UrllibUni7HttpTransport(client=uni7_httpx)
+        try:
+            with pytest.raises(Uni7QueryError):
+                uni7_transport.get_json("https://lcd.uni.junonetwork.io/test", 5.0)
+        finally:
+            uni7_httpx.close()
+
+        class _FakeUrllibResponse:
+            status = 200
+
+            def __init__(self, body: bytes) -> None:
+                self._buf = io.BytesIO(body)
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self) -> _FakeUrllibResponse:
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                return None
+
+        monkeypatch.setattr(
+            transport_mod._NO_REDIRECT_OPENER,
+            "open",
+            lambda _req, timeout=None, body=bad_body.encode("utf-8"): _FakeUrllibResponse(body),
+        )
+        with pytest.raises(ValueError):
+            JunoReceiptAnchorClient._default_http_get(
+                "https://lcd.uni.junonetwork.io/test", 5.0
+            )
+
+        poisoned_runner = MagicMock(
+            return_value=subprocess.CompletedProcess(
+                args=["junod"],
+                returncode=0,
+                stdout=bad_body,
+                stderr="",
+            )
+        )
+        anchor_client = JunoReceiptAnchorClient(
+            lcd_url="https://lcd.uni.junonetwork.io",
+            rpc_url="https://rpc.uni.junonetwork.io",
+            contract_address="juno1contract",
+            runner=poisoned_runner,
+            http_get=MagicMock(),
+        )
+        with pytest.raises(ValueError):
+            anchor_client._submit_via_junod({"anchor_receipt": {}})
+
