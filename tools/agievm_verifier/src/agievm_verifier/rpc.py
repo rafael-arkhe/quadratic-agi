@@ -17,6 +17,9 @@ from .abi import bytes_to_hex, hex_to_bytes
 # Variáveis de ambiente suportadas como fallback de RPC (paridade com Foundry `cast`).
 RPC_URL_ENV_VARS: tuple[str, ...] = ("AGIEVM_RPC_URL", "ETH_RPC_URL")
 
+JSONRPC_VERSION: str = "2.0"
+JSONRPC_ALLOWED_RESPONSE_KEYS: frozenset[str] = frozenset({"jsonrpc", "id", "result", "error"})
+
 MAX_RPC_RESPONSE_BYTES = 2 * 1024 * 1024
 _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
     {

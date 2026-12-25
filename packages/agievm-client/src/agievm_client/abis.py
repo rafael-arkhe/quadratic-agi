@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import unicodedata
 from collections.abc import Mapping
 from importlib import resources
 from typing import Any
@@ -12,6 +13,50 @@ from web3 import Web3
 
 EXPECTED_SCHEMA_VERSION = "agievm-abi-v1"
 EXPECTED_ABI_SCHEMA_VERSION = EXPECTED_SCHEMA_VERSION
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não finita proibida pela disciplina AACA/F0.1: {token!r}"
+    )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita em modo fail-closed chaves JSON duplicadas (inclusive colisões pós-NFC)."""
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in result or nfc_key in seen_nfc:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+            )
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def loads_strict_json(raw_text: str) -> Any:
+    """Desserializa JSON em modo estrito fail-closed (AACA/F0.1).
+
+    Rejeita constantes não finitas (`NaN`, `Infinity`, `-Infinity`) e chaves
+    duplicadas em objetos JSON (incluindo colisões após normalização NFC).
+    """
+    return json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
+
+def loads_strict_json_object(raw_text: str, *, context: str = "JSON") -> dict[str, Any]:
+    """Desserializa um objeto JSON em modo estrito fail-closed (AACA/F0.1)."""
+    parsed = loads_strict_json(raw_text)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"FAIL_CLOSED: {context} deve conter um objeto JSON")
+    return parsed
+
+
 CANONICAL_CONTRACTS: tuple[str, ...] = (
     "ActionGate",
     "AegisPolicyRegistry",

@@ -10,6 +10,8 @@ from agievm_client.abis import (
     load_abi,
     load_abi_artifact,
     load_abi_manifest,
+    loads_strict_json,
+    loads_strict_json_object,
     verify_pinned_abis,
 )
 from agievm_client.client import (
@@ -183,6 +185,8 @@ __all__ = [
     "load_abi",
     "load_abi_artifact",
     "load_abi_manifest",
+    "loads_strict_json",
+    "loads_strict_json_object",
     "make_malleable_high_s_signature",
     "normalize_low_s",
     "pack_signature",
