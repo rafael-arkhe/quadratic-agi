@@ -14,6 +14,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agi_n1_stages.telemetry import (
+    canonical_nfc_jcs_sha256 as canonical_nfc_jcs_sha256,
+)
+from agi_n1_stages.telemetry import (
+    loads_strict_json_object as loads_strict_json_object,
+)
+
 _FORBIDDEN_PICKLE_SUFFIXES: frozenset[str] = frozenset({".pkl", ".pickle", ".dill", ".joblib"})
 _PICKLE_PROTO_2_5: tuple[bytes, ...] = (b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05")
 

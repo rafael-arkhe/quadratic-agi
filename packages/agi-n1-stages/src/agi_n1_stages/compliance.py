@@ -22,6 +22,15 @@ from agi_n1_stages.safety import (
     VETO_RAW_PII_IN_PAYLOAD,
     VETO_RISK_EXCEEDED,
 )
+from agi_n1_stages.telemetry import (
+    _normalize_nfc_value as _normalize_nfc_value,
+)
+from agi_n1_stages.telemetry import (
+    canonical_nfc_jcs_sha256 as canonical_nfc_jcs_sha256,
+)
+from agi_n1_stages.telemetry import (
+    loads_strict_json_object as loads_strict_json_object,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _REPO_DEFAULT_COMPLIANCE_DIR = _REPO_ROOT / "docs" / "compliance" / "m6"
