@@ -966,9 +966,7 @@ def test_f01_strict_json_rejects_duplicate_keys_and_non_finite_across_relayer_bo
             lambda _req, timeout=None, body=bad_body.encode("utf-8"): _FakeUrllibResponse(body),
         )
         with pytest.raises(ValueError):
-            JunoReceiptAnchorClient._default_http_get(
-                "https://lcd.uni.junonetwork.io/test", 5.0
-            )
+            JunoReceiptAnchorClient._default_http_get("https://lcd.uni.junonetwork.io/test", 5.0)
 
         poisoned_runner = MagicMock(
             return_value=subprocess.CompletedProcess(
@@ -987,4 +985,3 @@ def test_f01_strict_json_rejects_duplicate_keys_and_non_finite_across_relayer_bo
         )
         with pytest.raises(ValueError):
             anchor_client._submit_via_junod({"anchor_receipt": {}})
-

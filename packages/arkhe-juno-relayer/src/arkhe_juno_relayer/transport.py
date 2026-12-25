@@ -918,7 +918,9 @@ class JunoReceiptAnchorClient:
                     f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {int(status)})."
                 )
             raw = _read_bounded(resp, MAX_RPC_RESPONSE_BYTES)
-        return json.loads(raw.decode("utf-8"))
+        from .juno_skill_mcp import strict_json_loads
+
+        return strict_json_loads(raw)
 
     @staticmethod
     def build_anchor_receipt_msg(
@@ -1046,7 +1048,9 @@ class JunoReceiptAnchorClient:
         if proc.returncode != 0:
             reason_code = extract_rejection_reason_code(combined)
             raise RelayerRejectionError(reason_code, combined)
-        parsed = json.loads(stdout)
+        from .juno_skill_mcp import strict_json_loads
+
+        parsed = strict_json_loads(stdout)
         code = int(parsed.get("code", 0))
         if code != 0:
             raw_log = str(parsed.get("raw_log", combined))

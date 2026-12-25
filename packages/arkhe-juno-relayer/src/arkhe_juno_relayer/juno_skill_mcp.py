@@ -191,10 +191,42 @@ def strict_json_loads(raw: str | bytes) -> Any:
     elif isinstance(raw, str):
         text = raw
     else:
-        raise TypeError(
-            f"strict_json_loads espera str ou bytes; obtido {type(raw).__name__}."
+        raise TypeError(f"strict_json_loads espera str ou bytes; obtido {type(raw).__name__}.")
+
+    def _reject_non_finite_constant(token: str) -> Any:
+        raise json.JSONDecodeError(
+            f"Literal JSON não-finito proibido (AACA/F0.1): {token!r}.",
+            text,
+            0,
         )
-    return json.loads(text)
+
+    def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        seen_nfc: dict[str, str] = {}
+        for key, value in pairs:
+            if key in result:
+                raise json.JSONDecodeError(
+                    f"Chave JSON duplicada proibida (AACA/F0.1): {key!r}.",
+                    text,
+                    0,
+                )
+            nfc_key = unicodedata.normalize("NFC", key)
+            if nfc_key in seen_nfc:
+                raise json.JSONDecodeError(
+                    f"Colisão de chaves JSON após normalização Unicode NFC (AACA/F0.1): "
+                    f"{seen_nfc[nfc_key]!r} vs {key!r}.",
+                    text,
+                    0,
+                )
+            seen_nfc[nfc_key] = key
+            result[key] = value
+        return result
+
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs_hook,
+        parse_constant=_reject_non_finite_constant,
+    )
 
 
 def _assert_not_pickle_bytes(
@@ -408,7 +440,7 @@ def load_pinned_skill_registry_abi(
         try:
             raw_bytes = path.read_bytes()
             _assert_not_pickle_bytes(raw_bytes, source_name=str(path), error_cls=AbiLoadError)
-            payload = json.loads(raw_bytes.decode("utf-8"))
+            payload = strict_json_loads(raw_bytes)
         except AbiLoadError:
             raise
         except json.JSONDecodeError as exc:
@@ -470,7 +502,9 @@ def load_pinned_skill_registry_abi(
             format_operator_message("mcp.abi.invalid_sha256", contract=expected_contract)
         )
 
-    canonical_abi = json.dumps(abi_entries, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    canonical_abi = json.dumps(
+        abi_entries, separators=(",", ":"), sort_keys=True, allow_nan=False
+    ).encode("utf-8")
     computed_sha256 = hashlib.sha256(canonical_abi).hexdigest()
     if declared_sha256 != computed_sha256:
         raise AbiLoadError(
@@ -576,7 +610,7 @@ class HttpMcpTransport:
             "method": "tools/call",
             "params": {"name": tool_name, "arguments": dict(arguments)},
         }
-        body = json.dumps(envelope, sort_keys=True).encode("utf-8")
+        body = json.dumps(envelope, sort_keys=True, allow_nan=False).encode("utf-8")
         try:
             with self._client.stream(
                 "POST",
@@ -597,7 +631,7 @@ class HttpMcpTransport:
             ) from exc
 
         try:
-            parsed = json.loads(raw)
+            parsed = strict_json_loads(raw)
         except json.JSONDecodeError as exc:
             raise JunoSkillMcpError(
                 format_operator_message(
@@ -681,7 +715,7 @@ class HttpEvmRpcTransport:
             "method": "eth_call",
             "params": [{"to": to, "data": data}, "latest"],
         }
-        body = json.dumps(envelope, sort_keys=True).encode("utf-8")
+        body = json.dumps(envelope, sort_keys=True, allow_nan=False).encode("utf-8")
         try:
             with self._client.stream(
                 "POST",
@@ -700,7 +734,7 @@ class HttpEvmRpcTransport:
             ) from exc
 
         try:
-            parsed = json.loads(raw)
+            parsed = strict_json_loads(raw)
         except json.JSONDecodeError as exc:
             raise JunoSkillMcpError(
                 format_operator_message(
@@ -744,7 +778,7 @@ class HttpEvmRpcTransport:
                         "params": [{"to": to, "data": data}, "latest"],
                     }
                 )
-            body = json.dumps(envelopes, sort_keys=True).encode("utf-8")
+            body = json.dumps(envelopes, sort_keys=True, allow_nan=False).encode("utf-8")
             try:
                 with self._client.stream(
                     "POST",
@@ -765,7 +799,7 @@ class HttpEvmRpcTransport:
                 ) from exc
 
             try:
-                parsed = json.loads(raw)
+                parsed = strict_json_loads(raw)
             except json.JSONDecodeError as exc:
                 raise JunoSkillMcpError(
                     format_operator_message(
@@ -1176,7 +1210,10 @@ class JunoSkillMcpClient:
                     "id": req_id,
                     "result": {
                         "content": [
-                            {"type": "text", "text": json.dumps(serialized, sort_keys=True)}
+                            {
+                                "type": "text",
+                                "text": json.dumps(serialized, sort_keys=True, allow_nan=False),
+                            }
                         ],
                         "skills": serialized,
                     },
@@ -1203,7 +1240,12 @@ class JunoSkillMcpClient:
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps(payload, sort_keys=True)}],
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps(payload, sort_keys=True, allow_nan=False),
+                            }
+                        ],
                         "pin_status": payload,
                     },
                 }

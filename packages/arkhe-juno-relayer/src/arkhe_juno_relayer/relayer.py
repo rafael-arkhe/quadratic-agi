@@ -41,6 +41,7 @@ from .errors import (
     classify_fail_closed_rejection,
     extract_rejection_reason_code,
 )
+from .juno_skill_mcp import strict_json_loads
 from .ledger import (
     AnchorEffectState,
     EffectLedger,
@@ -688,7 +689,7 @@ def _parse_json_object(text: str) -> dict[str, Any] | None:
     if not stripped:
         return None
     try:
-        parsed = json.loads(stripped)
+        parsed = strict_json_loads(stripped)
     except json.JSONDecodeError:
         return None
     return parsed if isinstance(parsed, dict) else None

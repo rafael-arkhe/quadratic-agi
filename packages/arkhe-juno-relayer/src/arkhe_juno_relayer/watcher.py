@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 
 from .crypto import RECEIPT_ANCHORED_TOPIC0
+from .juno_skill_mcp import strict_json_loads
 from .transport import (
     MAX_RPC_RESPONSE_BYTES,
     read_bounded_httpx_response,
@@ -70,6 +71,7 @@ def _evm_json_rpc(
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         separators=(",", ":"),
+        allow_nan=False,
     ).encode("utf-8")
     try:
         if client is not None:
@@ -93,7 +95,7 @@ def _evm_json_rpc(
                     follow_redirects=False,
                 ) as resp:
                     raw = read_bounded_httpx_response(resp, MAX_RPC_RESPONSE_BYTES)
-        body = json.loads(raw.decode("utf-8"))
+        body = strict_json_loads(raw)
     except (httpx.HTTPError, OSError, ValueError) as exc:
         raise RuntimeError(f"erro HTTP JSON-RPC EVM em {method}: {exc}") from exc
     if not isinstance(body, Mapping):
@@ -118,7 +120,7 @@ def _evm_json_rpc_batch(
         {"jsonrpc": "2.0", "id": idx, "method": method, "params": params}
         for idx, (method, params) in enumerate(calls, start=1)
     ]
-    payload = json.dumps(batch_payload, separators=(",", ":")).encode("utf-8")
+    payload = json.dumps(batch_payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
     try:
         if client is not None:
             with client.stream(
@@ -150,7 +152,7 @@ def _evm_json_rpc_batch(
         raise RuntimeError(f"erro HTTP JSON-RPC EVM em lote: {exc}") from exc
 
     try:
-        body = json.loads(raw_text)
+        body = strict_json_loads(raw_text)
     except json.JSONDecodeError as exc:
         raise _JsonRpcBatchRejectedError(f"resposta de lote JSON-RPC inválida: {exc}") from exc
 
