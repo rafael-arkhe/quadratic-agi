@@ -51,7 +51,14 @@ import signal
 import sqlite3
 import sys
 
-payload = json.loads(sys.stdin.read())
+
+def _reject_non_finite_json_constant(token: str) -> None:
+    raise SystemExit(
+        f"FAIL_CLOSED: constante JSON não-finita proibida no bootstrap do sandbox: {token!r}"
+    )
+
+
+payload = json.loads(sys.stdin.read(), parse_constant=_reject_non_finite_json_constant)
 workspace_dir = payload["workspace_dir"]
 max_memory_bytes = int(payload["max_memory_bytes"])
 max_cpu_seconds = int(payload["max_cpu_seconds"])
@@ -251,10 +258,32 @@ elif language == "sql":
         if cur.description is not None:
             columns = [desc[0] for desc in cur.description]
             rows = [list(row) for row in cur.fetchall()]
-            print(json.dumps({"columns": columns, "rows": rows}, sort_keys=True))
+            try:
+                print(
+                    json.dumps(
+                        {"columns": columns, "rows": rows},
+                        sort_keys=True,
+                        allow_nan=False,
+                    )
+                )
+            except ValueError as exc:
+                raise SystemExit(
+                    f"FAIL_CLOSED: resultado SQL contém constante JSON não-finita (NaN/Infinity): {exc}"
+                ) from None
         else:
             conn.commit()
-            print(json.dumps({"rowcount": cur.rowcount}, sort_keys=True))
+            try:
+                print(
+                    json.dumps(
+                        {"rowcount": cur.rowcount},
+                        sort_keys=True,
+                        allow_nan=False,
+                    )
+                )
+            except ValueError as exc:
+                raise SystemExit(
+                    f"FAIL_CLOSED: metadado SQL contém constante JSON não-finita (NaN/Infinity): {exc}"
+                ) from None
     finally:
         conn.close()
 else:
@@ -329,6 +358,16 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
+def _serialize_child_payload(payload: Mapping[str, Any]) -> str:
+    """Serializa o payload de bootstrap do subprocesso em JSON estrito (`allow_nan=False`)."""
+    try:
+        return json.dumps(payload, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: payload do subprocesso não serializável em JSON estrito: {exc}"
+        ) from exc
+
+
 class LandlockCodeInterpreter:
     """Executor REPL Python/SQL efêmero com isolamento OS-level e fail-closed em produção."""
 
@@ -392,7 +431,7 @@ class LandlockCodeInterpreter:
             workspace_path = Path(td)
             os.chmod(workspace_path, 0o500)
             try:
-                child_payload = json.dumps(
+                child_payload = _serialize_child_payload(
                     {
                         "apply_landlock": apply_landlock,
                         "code": spec.code,
@@ -401,8 +440,7 @@ class LandlockCodeInterpreter:
                         "max_memory_bytes": spec.max_memory_bytes,
                         "sql_schema_statements": list(spec.sql_schema_statements),
                         "workspace_dir": str(workspace_path),
-                    },
-                    sort_keys=True,
+                    }
                 )
                 child_env = {
                     "HOME": str(workspace_path),

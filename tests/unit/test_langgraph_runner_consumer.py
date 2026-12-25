@@ -21,8 +21,10 @@ from unittest import mock
 
 import pytest
 from agi_core.code_interpreter import (
+    _CHILD_BOOTSTRAP_SCRIPT,
     KernelSandboxCapabilities,
     LandlockCodeInterpreter,
+    _serialize_child_payload,
     build_code_interpreter_tool_executor,
 )
 from agi_core.langgraph_contract import (
@@ -77,6 +79,8 @@ from agi_core.mcp_browser_sidecar import (
 from agi_core.vision_ocr import (
     _ALLOWED_VISION_REGION_KEYS,
     _default_http_transport,
+    _parse_structured_ocr_text,
+    _strict_json_loads,
     build_deterministic_jpeg_bytes,
     build_deterministic_png_bytes,
     build_deterministic_webp_bytes,
@@ -2622,3 +2626,139 @@ def test_blocks_6_11_enforce_f01_nfc_jcs_closed_vision_schema_and_mcp_nan_reject
     ) as rogue_sidecar:
         with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
             rogue_sidecar._rpc("tools/list")
+
+
+def test_vision_ocr_and_code_interpreter_reject_non_finite_json_fail_closed() -> None:
+    """Teste consumidor obrigatório F0.1/F0.2 nos Blocos 7 e 11.
+
+    Falha imediatamente se qualquer controle abaixo for removido:
+    1. `_strict_json_loads`, `_parse_structured_ocr_text`, `_default_http_transport` e
+       `_extract_via_http_vlm` em `vision_ocr.py` rejeitam `NaN`/`Infinity`/`-Infinity`
+       propagando `LangGraphContractError("FAIL_CLOSED: ...")`;
+    2. `_CHILD_BOOTSTRAP_SCRIPT` em `code_interpreter.py` rejeita `NaN`/`Infinity` em
+       `sys.stdin` (`parse_constant`) e nas saídas JSON SQL (`allow_nan=False`, ex.:
+       `SELECT 1e999 AS inf_val`) com `SystemExit("FAIL_CLOSED: ...")`;
+    3. `child_payload` em `LandlockCodeInterpreter.execute` exige `allow_nan=False`.
+    """
+    # 1. Contrato `_strict_json_loads` rejeita constantes não-finitas fail-closed.
+    for raw_non_finite in ('{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}'):
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+            _strict_json_loads(raw_non_finite)
+
+    # 2. `_parse_structured_ocr_text` propaga LangGraphContractError em vez de silenciar NaN/Infinity,
+    #    preservando fallback textual apenas para texto não-JSON legítimo.
+    for raw_ocr_json in (
+        '{"grounded_regions":[{"bbox":[0,0,10,10],"text":"OK","confidence":NaN}]}',
+        '[{"bbox":[0,0,10,10],"text":"OK","confidence":Infinity}]',
+        '{"bbox":[0,0,10,10],"text":"OK","confidence":-Infinity}',
+    ):
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+            _parse_structured_ocr_text(raw_ocr_json, width=100, height=100)
+
+    plain_bracketed = _parse_structured_ocr_text("[AVISO] Fatura 123", width=100, height=40)
+    assert plain_bracketed == [
+        {"bbox": (0, 0, 100, 40), "confidence": 0.95, "text": "[AVISO] Fatura 123"}
+    ]
+
+    # 3. `_default_http_transport` rejeita resposta HTTP JSON do VLM contendo NaN/Infinity.
+    class _NonFiniteVlmHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            body = b'{"grounded_regions":[{"bbox":[0,0,10,10],"text":"OK","confidence":NaN}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    vlm_server = ThreadingHTTPServer(("127.0.0.1", 0), _NonFiniteVlmHandler)
+    vlm_port = vlm_server.server_address[1]
+    vlm_thread = threading.Thread(target=vlm_server.serve_forever, daemon=True)
+    vlm_thread.start()
+    try:
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+            _default_http_transport(
+                f"http://127.0.0.1:{vlm_port}/v1/chat/completions",
+                {"model": "qwen2.5-vl", "temperature": 0.0},
+                {"Content-Type": "application/json"},
+                3.0,
+            )
+    finally:
+        vlm_server.shutdown()
+        vlm_server.server_close()
+
+    # 4. `_extract_via_http_vlm` rejeita string `content` JSON contendo NaN/Infinity.
+    png_bytes = build_deterministic_png_bytes(width=64, height=32, ocr_text="OK")
+    png_attachment = MultimodalAttachment.from_bytes(
+        modality=MediaModality.IMAGE,
+        mime_type="image/png",
+        payload=png_bytes,
+    )
+
+    def _non_finite_content_transport(
+        _url: str,
+        _payload: dict[str, object],
+        _headers: dict[str, str],
+        _timeout_secs: float,
+    ) -> dict[str, object]:
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            '{"grounded_regions":[{"bbox":[0,0,10,10],'
+                            '"text":"BOLETO","confidence":Infinity}]}'
+                        )
+                    }
+                }
+            ]
+        }
+
+    http_adapter = VisionOcrGroundingAdapter(
+        http_endpoint="http://127.0.0.1:8000/v1/chat/completions",
+        http_transport=_non_finite_content_transport,
+    )
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+        http_adapter.extract(png_attachment)
+
+    # 5. `_CHILD_BOOTSTRAP_SCRIPT` rejeita constantes não-finitas no JSON de stdin.
+    for bad_stdin in ('{"max_memory_bytes": NaN}', '{"max_cpu_seconds": Infinity}'):
+        bootstrap_proc = subprocess.run(
+            [sys.executable, "-I", "-c", _CHILD_BOOTSTRAP_SCRIPT],
+            input=bad_stdin,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        assert bootstrap_proc.returncode != 0
+        assert "FAIL_CLOSED" in bootstrap_proc.stderr
+
+    # 6. Executor SQL no `LandlockCodeInterpreter` rejeita `SELECT 1e999 AS inf_val` com FAIL_CLOSED.
+    interpreter = LandlockCodeInterpreter()
+    sql_inf_receipt = interpreter.execute(
+        SandboxExecSpec(
+            code="SELECT 1e999 AS inf_val",
+            language="sql",
+            target_environment="ci",
+        )
+    )
+    assert sql_inf_receipt.exit_code != 0
+    assert sql_inf_receipt.stdout == ""
+    assert "FAIL_CLOSED" in sql_inf_receipt.stderr
+
+    # 7. Serialização de `child_payload` rejeita NaN/Infinity com allow_nan=False antes de lançar subprocesso.
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+            _serialize_child_payload({"max_cpu_seconds": non_finite})
+
+    bad_spec = SandboxExecSpec(
+        code="print('unreachable')",
+        language="python",
+        target_environment="ci",
+    )
+    object.__setattr__(bad_spec, "max_cpu_seconds", float("nan"))
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+        interpreter.execute(bad_spec)

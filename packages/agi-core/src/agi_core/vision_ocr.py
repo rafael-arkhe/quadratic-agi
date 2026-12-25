@@ -22,7 +22,7 @@ import math
 import struct
 import zlib
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, NoReturn
 
 from agi_core.langgraph_contract import (
     GroundedTextRegion,
@@ -71,6 +71,18 @@ _JPEG_SOF_MARKERS: frozenset[int] = frozenset(
 )
 
 
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise LangGraphContractError(
+        f"FAIL_CLOSED: constante JSON não-finita proibida no adaptador visual: {token!r}."
+    )
+
+
+def _strict_json_loads(raw: str) -> Any:
+    """Desserializa JSON em modo estrito F0.1, rejeitando `NaN`/`Infinity` fail-closed."""
+    return json.loads(raw, parse_constant=_reject_non_finite_json_constant)
+
+
 def _parse_structured_ocr_text(
     raw_text: str,
     *,
@@ -85,7 +97,7 @@ def _parse_structured_ocr_text(
 
     if cleaned.startswith("{") or cleaned.startswith("["):
         try:
-            parsed = json.loads(cleaned)
+            parsed = _strict_json_loads(cleaned)
         except json.JSONDecodeError:
             parsed = None
         if isinstance(parsed, dict):
@@ -331,7 +343,7 @@ def _default_http_transport(
             f"FAIL_CLOSED: falha de transporte HTTP ao consultar VLM ({url}): {exc}"
         ) from exc
     try:
-        parsed = json.loads(raw_body)
+        parsed = _strict_json_loads(raw_body)
     except json.JSONDecodeError as exc:
         raise LangGraphContractError(
             f"FAIL_CLOSED: resposta HTTP do VLM não é JSON válido: {exc}"
@@ -490,7 +502,7 @@ class VisionOcrGroundingAdapter:
 
             if isinstance(content, str):
                 try:
-                    parsed_content = json.loads(content)
+                    parsed_content = _strict_json_loads(content)
                 except json.JSONDecodeError as exc:
                     raise LangGraphContractError(
                         f"FAIL_CLOSED: conteúdo retornado pelo VLM HTTP não é JSON válido: {exc}"
