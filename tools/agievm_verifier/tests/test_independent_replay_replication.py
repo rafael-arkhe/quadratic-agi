@@ -656,3 +656,108 @@ def test_f01_jcs_nfc_closed_schemas_placeholders_and_non_finite_json_fail_closed
         assert exc_cli.value.error_code == verifier_cli.VerifierErrorCode.INVALID_RECEIPT_JSON.value
 
     _assert_runtime_not_in_sys_modules()
+
+
+def test_json_rpc_client_enforces_f01_strict_json_and_envelope_correlation() -> None:
+    """Teste consumidor AACA/F0.1: `JsonRpcClient` rejeita JSON não finito, duplicatas/NFC e envelope JSON-RPC 2.0 divergente."""
+    import math
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from typing import Any
+
+    from agievm_verifier.rpc import (
+        JSONRPC_ALLOWED_RESPONSE_KEYS,
+        JSONRPC_VERSION,
+        JsonRpcClient,
+        JsonRpcError,
+    )
+
+    _assert_runtime_not_in_sys_modules()
+    assert JSONRPC_VERSION == "2.0"
+    assert JSONRPC_ALLOWED_RESPONSE_KEYS == frozenset({"jsonrpc", "id", "result", "error"})
+
+    class _F01RpcHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            raw_req = self.rfile.read(content_length) if content_length > 0 else b"{}"
+            req = json.loads(raw_req.decode("utf-8"))
+            req_id = req.get("id", 1)
+
+            if self.path == "/ok":
+                body = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": "0x1"}).encode("utf-8")
+            elif self.path == "/nan":
+                body = f'{{"jsonrpc":"2.0","id":{req_id},"result":NaN}}'.encode()
+            elif self.path == "/inf":
+                body = f'{{"jsonrpc":"2.0","id":{req_id},"result":Infinity}}'.encode()
+            elif self.path == "/neg-inf":
+                body = f'{{"jsonrpc":"2.0","id":{req_id},"result":-Infinity}}'.encode()
+            elif self.path == "/dup-keys":
+                body = (
+                    f'{{"jsonrpc":"2.0","id":{req_id},"result":{{"status":"0x1","status":"0x0"}}}}'
+                ).encode()
+            elif self.path == "/nfc-collision":
+                body = (
+                    f'{{"jsonrpc":"2.0","id":{req_id},'
+                    f'"result":{{"caf\\u00e9":"0x1","cafe\\u0301":"0x0"}}}}'
+                ).encode()
+            elif self.path == "/bad-version":
+                body = f'{{"jsonrpc":"1.0","id":{req_id},"result":"0x1"}}'.encode()
+            elif self.path == "/missing-version":
+                body = f'{{"id":{req_id},"result":"0x1"}}'.encode()
+            elif self.path == "/bad-id":
+                body = b'{"jsonrpc":"2.0","id":999,"result":"0x1"}'
+            elif self.path == "/bool-id":
+                body = b'{"jsonrpc":"2.0","id":true,"result":"0x1"}'
+            elif self.path == "/extra-key":
+                body = f'{{"jsonrpc":"2.0","id":{req_id},"result":"0x1","unexpected":"x"}}'.encode()
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+    server = HTTPServer(("127.0.0.1", 0), _F01RpcHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+
+        # Anti-vacuidade: resposta JSON-RPC 2.0 estrita com id correlacionado é aceita.
+        ok_client = JsonRpcClient(f"{base_url}/ok", timeout=5.0)
+        assert ok_client.call("eth_chainId") == "0x1"
+
+        # Envio de NaN / Infinity em params deve falhar fechado antes da rede.
+        for bad_param in (math.nan, math.inf, -math.inf):
+            with pytest.raises(JsonRpcError, match="FAIL_CLOSED"):
+                ok_client.call("eth_call", [{"gas": bad_param}])
+
+        # Respostas com NaN/Infinity, chaves duplicadas, colisão NFC ou envelope inválido falham fechado.
+        for path in (
+            "/nan",
+            "/inf",
+            "/neg-inf",
+            "/dup-keys",
+            "/nfc-collision",
+            "/bad-version",
+            "/missing-version",
+            "/bad-id",
+            "/bool-id",
+            "/extra-key",
+        ):
+            client = JsonRpcClient(f"{base_url}{path}", timeout=5.0)
+            with pytest.raises(JsonRpcError, match="FAIL_CLOSED"):
+                client.call("eth_getTransactionReceipt", ["0x" + "11" * 32])
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    _assert_runtime_not_in_sys_modules()

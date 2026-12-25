@@ -21,6 +21,8 @@ from functools import lru_cache
 from importlib import resources
 from typing import Any
 
+from .agi_n1_receipt_canon import loads_strict_json_object
+
 try:
     from eth_hash.auto import keccak as _eth_hash_keccak
 except ModuleNotFoundError:
@@ -167,7 +169,13 @@ def event_topic(signature: str) -> bytes:
 def load_abi_manifest() -> dict[str, Any]:
     """Carrega o manifesto `agievm-abi-v1` empacotado no verificador."""
     manifest_file = resources.files("agievm_verifier").joinpath("abi", "manifest.json")
-    return json.loads(manifest_file.read_text(encoding="utf-8"))
+    try:
+        return loads_strict_json_object(
+            manifest_file.read_text(encoding="utf-8"),
+            context="manifesto ABI",
+        )
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise AbiError(f"FAIL_CLOSED: manifesto ABI inválido: {exc}") from exc
 
 
 @lru_cache(maxsize=32)
@@ -181,7 +189,13 @@ def load_contract_abi(contract_name: str) -> list[dict[str, Any]]:
         )
     filename = contracts[contract_name]["file"]
     abi_file = resources.files("agievm_verifier").joinpath("abi", filename)
-    artifact = json.loads(abi_file.read_text(encoding="utf-8"))
+    try:
+        artifact = loads_strict_json_object(
+            abi_file.read_text(encoding="utf-8"),
+            context=f"artefato ABI {filename}",
+        )
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise AbiError(f"FAIL_CLOSED: artefato ABI {filename} inválido: {exc}") from exc
     abi = artifact.get("abi")
     if not isinstance(abi, list):
         raise AbiError(f"Campo 'abi' inválido no artefato {filename}")
@@ -201,10 +215,19 @@ def verify_pinned_abis() -> dict[str, tuple[str, str]]:
         abi_file = resources.files("agievm_verifier").joinpath("abi", expected["file"])
         raw_bytes = abi_file.read_bytes()
         file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-        artifact = json.loads(raw_bytes.decode("utf-8"))
-        canonical = json.dumps(artifact["abi"], separators=(",", ":"), sort_keys=True).encode(
-            "utf-8"
-        )
+        try:
+            artifact = loads_strict_json_object(
+                raw_bytes.decode("utf-8"),
+                context=f"artefato ABI {expected['file']}",
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise AbiError(f"FAIL_CLOSED: artefato ABI {expected['file']} inválido: {exc}") from exc
+        abi_entries = artifact.get("abi")
+        if not isinstance(abi_entries, list):
+            raise AbiError(f"FAIL_CLOSED: campo 'abi' inválido no artefato {expected['file']}")
+        canonical = json.dumps(
+            abi_entries, separators=(",", ":"), sort_keys=True, allow_nan=False
+        ).encode("utf-8")
         abi_sha256 = hashlib.sha256(canonical).hexdigest()
         if (
             file_sha256 != expected["file_sha256"]

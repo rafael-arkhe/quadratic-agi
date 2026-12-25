@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from .abi import bytes_to_hex, hex_to_bytes
+from .agi_n1_receipt_canon import loads_strict_json_object
 
 # Variáveis de ambiente suportadas como fallback de RPC (paridade com Foundry `cast`).
 RPC_URL_ENV_VARS: tuple[str, ...] = ("AGIEVM_RPC_URL", "ETH_RPC_URL")
@@ -209,12 +210,17 @@ class JsonRpcClient:
         validated_url = _validate_rpc_url(self.rpc_url)
         req_id = next(self._id_counter)
         payload = {
-            "jsonrpc": "2.0",
+            "jsonrpc": JSONRPC_VERSION,
             "id": req_id,
             "method": method,
             "params": params if params is not None else [],
         }
-        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        try:
+            body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise JsonRpcError(
+                f"FAIL_CLOSED: parâmetros JSON-RPC inválidos ou não finitos para {method}: {exc}"
+            ) from exc
         request = urllib.request.Request(
             validated_url,
             data=body,
@@ -279,12 +285,33 @@ class JsonRpcClient:
             ) from exc
 
         try:
-            parsed = json.loads(raw_response.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise JsonRpcError(f"Resposta JSON-RPC inválida para {method}: {exc}") from exc
+            parsed = loads_strict_json_object(
+                raw_response.decode("utf-8"),
+                context=f"resposta JSON-RPC para {method}",
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise JsonRpcError(
+                f"FAIL_CLOSED: resposta JSON-RPC inválida para {method}: {exc}"
+            ) from exc
 
-        if not isinstance(parsed, dict):
-            raise JsonRpcError(f"Envelope JSON-RPC inesperado para {method}")
+        extra_keys = sorted(set(parsed.keys()) - JSONRPC_ALLOWED_RESPONSE_KEYS)
+        if extra_keys:
+            raise JsonRpcError(
+                f"FAIL_CLOSED: campos desconhecidos no envelope JSON-RPC para {method}: {extra_keys}"
+            )
+
+        if parsed.get("jsonrpc") != JSONRPC_VERSION:
+            raise JsonRpcError(
+                f"FAIL_CLOSED: versão jsonrpc inválida para {method}: "
+                f"esperado {JSONRPC_VERSION!r}, obtido {parsed.get('jsonrpc')!r}"
+            )
+
+        resp_id = parsed.get("id")
+        if isinstance(resp_id, bool) or resp_id != req_id:
+            raise JsonRpcError(
+                f"FAIL_CLOSED: id de resposta JSON-RPC divergente para {method}: "
+                f"esperado {req_id!r}, obtido {resp_id!r}"
+            )
 
         if "error" in parsed and parsed["error"] is not None:
             err = parsed["error"]

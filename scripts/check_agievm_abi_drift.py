@@ -76,6 +76,12 @@ FORBIDDEN_FILES = (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+_VERIFIER_SRC = REPO_ROOT / "tools" / "agievm_verifier" / "src"
+if _VERIFIER_SRC.is_dir() and str(_VERIFIER_SRC) not in sys.path:
+    sys.path.insert(0, str(_VERIFIER_SRC))
+
+from agievm_verifier.agi_n1_receipt_canon import loads_strict_json_object  # noqa: E402
+
 CLIENT_ABI_DIR = REPO_ROOT / "packages" / "agievm-client" / "src" / "agievm_client" / "abi"
 VERIFIER_ABI_DIR = REPO_ROOT / "tools" / "agievm_verifier" / "src" / "agievm_verifier" / "abi"
 AGI_N1_STAGES_ABI_DIR = REPO_ROOT / "packages" / "agi-n1-stages" / "src" / "agi_n1_stages" / "abi"
@@ -84,7 +90,9 @@ AGI_CORE_STAGE0_FILES = ("AgiN1GateFacade.json", "manifest.json")
 
 
 def _canonical_abi_sha256(abi: list[dict[str, Any]]) -> str:
-    canonical = json.dumps(abi, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    canonical = json.dumps(abi, separators=(",", ":"), sort_keys=True, allow_nan=False).encode(
+        "utf-8"
+    )
     return hashlib.sha256(canonical).hexdigest()
 
 
@@ -108,7 +116,14 @@ def validate_abi_dir(
         if (abi_dir / forbidden).exists():
             errors.append(f"[{label}] arquivo legado proibido encontrado: {abi_dir / forbidden}")
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        manifest = loads_strict_json_object(
+            manifest_path.read_text(encoding="utf-8"),
+            context=f"[{label}] manifest.json",
+        )
+    except (UnicodeDecodeError, ValueError) as exc:
+        errors.append(f"[{label}] manifest.json inválido: {exc}")
+        return {}, errors
     if manifest.get("schema_version") != expected_schema_version:
         errors.append(
             f"[{label}] schema_version inválido: esperado {expected_schema_version!r}, "
@@ -142,7 +157,14 @@ def validate_abi_dir(
                 f"manifesto={expected_file_sha}, atual={actual_file_sha}"
             )
 
-        payload = json.loads(artifact_path.read_text(encoding="utf-8"))
+        try:
+            payload = loads_strict_json_object(
+                artifact_path.read_text(encoding="utf-8"),
+                context=f"[{label}] {filename}",
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            errors.append(f"[{label}] artefato inválido {filename}: {exc}")
+            continue
         if payload.get("schema_version") != expected_schema_version:
             errors.append(
                 f"[{label}] schema_version inválido em {filename}: {payload.get('schema_version')!r}"

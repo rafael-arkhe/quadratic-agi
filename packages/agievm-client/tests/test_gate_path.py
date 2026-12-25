@@ -2497,3 +2497,66 @@ def test_safety_plane_client_l7_hold_and_recovery_write_abi() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_abi_loaders_reject_duplicate_keys_and_non_finite_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor AACA/F0.1: rejeita artefatos ABI com chaves duplicadas, colisão NFC ou NaN/Infinity."""
+    import hashlib
+
+    from agievm_client.abis import compute_artifact_hashes
+    from agievm_verifier import abi as verifier_abi
+
+    malicious_payloads: list[tuple[str, bytes]] = [
+        (
+            "duplicate-key",
+            b'{"schema_version":"agievm-abi-v1","abi":[],"abi":[{"type":"function","name":"pwn"}]}',
+        ),
+        (
+            "nfc-collision",
+            '{"schema_version":"agievm-abi-v1","caf\u00e9":1,"cafe\u0301":2,"abi":[]}'.encode(),
+        ),
+        (
+            "nan-literal",
+            b'{"schema_version":"agievm-abi-v1","abi":[{"type":"function","cost":NaN}]}',
+        ),
+        (
+            "infinity-literal",
+            b'{"schema_version":"agievm-abi-v1","abi":[{"type":"function","cost":Infinity}]}',
+        ),
+    ]
+
+    # 1. agievm_client.abis.compute_artifact_hashes deve rejeitar fail-closed todos os payloads.
+    for label, raw_bytes in malicious_payloads:
+        with pytest.raises(ValueError, match="FAIL_CLOSED") as exc_info:
+            compute_artifact_hashes(raw_bytes)
+        assert "FAIL_CLOSED" in str(exc_info.value), label
+
+    # 2. agievm_verifier.abi.verify_pinned_abis deve rejeitar fail-closed artefatos adulterados.
+    for label, raw_bytes in malicious_payloads:
+        case_dir = tmp_path / label
+        abi_dir = case_dir / "abi"
+        abi_dir.mkdir(parents=True, exist_ok=True)
+        artifact_path = abi_dir / "IChatModel.json"
+        artifact_path.write_bytes(raw_bytes)
+        manifest = {
+            "schema_version": verifier_abi.EXPECTED_ABI_SCHEMA_VERSION,
+            "contracts": {
+                "IChatModel": {
+                    "file": "IChatModel.json",
+                    "file_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                    "abi_sha256": hashlib.sha256(b"[]").hexdigest(),
+                }
+            },
+        }
+        (abi_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        monkeypatch.setattr(verifier_abi.resources, "files", lambda _pkg, _d=case_dir: _d)
+        verifier_abi.load_abi_manifest.cache_clear()
+        try:
+            with pytest.raises(verifier_abi.AbiError, match="FAIL_CLOSED"):
+                verifier_abi.verify_pinned_abis()
+        finally:
+            verifier_abi.load_abi_manifest.cache_clear()
