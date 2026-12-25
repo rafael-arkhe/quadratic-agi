@@ -20,6 +20,7 @@ __all__ = [
     "model_registry",
     "pii_guard",
     "receipt_kernel",
+    "release_manifest",
     "rlvr_env",
     "runtime_client",
     "safety",

@@ -30,12 +30,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 # Garantia estrutural de isolamento total em relação ao copiloto.
 assert "agi_core.copilot" not in sys.modules
 
+# Permite executar `python3 scripts/verify_agi_n1_compliance.py` sem instalação prévia do pacote.
 _VERIFIER_SRC = Path(__file__).resolve().parents[1] / "tools" / "agievm_verifier" / "src"
 if _VERIFIER_SRC.is_dir() and str(_VERIFIER_SRC) not in sys.path:
     sys.path.insert(0, str(_VERIFIER_SRC))
 
 from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
-    canonicalize_jcs,
+    canonicalize_nfc_jcs_bytes,
     loads_strict_json_object,
     sha256_nfc_jcs_json,
 )
@@ -71,7 +72,7 @@ def _verify_ed25519(pubkey_hex: str, signature_hex: str, payload: dict[str, Any]
         pub_bytes = bytes.fromhex(pubkey_hex.removeprefix("0x"))
         sig_bytes = bytes.fromhex(signature_hex.removeprefix("0x"))
         key = Ed25519PublicKey.from_public_bytes(pub_bytes)
-        key.verify(sig_bytes, canonicalize_jcs(payload).encode("utf-8"))
+        key.verify(sig_bytes, canonicalize_nfc_jcs_bytes(payload))
         return True
     except (ValueError, InvalidSignature):
         return False
@@ -111,7 +112,7 @@ def verify_bundle(bundle: dict[str, Any], *, now_epoch: int | None = None) -> Ve
         prefix = f"receipt[{idx}]"
 
         # 0. Nenhum dado bruto de PII pode aparecer serializado no recibo.
-        serialized = json.dumps(receipt, ensure_ascii=False, allow_nan=False)
+        serialized = canonicalize_nfc_jcs_bytes(receipt).decode("utf-8")
         for pattern in RAW_PII_PATTERNS:
             if pattern.search(serialized):
                 report.fail(f"{prefix}: vazamento de PII bruto detectado no recibo")
@@ -337,7 +338,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         bundle = loads_strict_json_object(
             args.bundle_path.read_text(encoding="utf-8"),
-            context=f"bundle {args.bundle_path.name}",
+            context=str(args.bundle_path),
         )
     except (OSError, ValueError) as exc:
         output = {
@@ -349,7 +350,6 @@ def main(argv: list[str] | None = None) -> int:
         }
         print(json.dumps(output, indent=2, ensure_ascii=False, allow_nan=False))
         return 1
-
     report = verify_bundle(bundle, now_epoch=args.now_epoch)
     output = {
         "ok": report.ok,

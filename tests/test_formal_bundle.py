@@ -243,5 +243,83 @@ class FormalBundleVerificationTests(unittest.TestCase):
                     verify_formal_bundle.verify_bundle_contents(tampered)
 
 
+def test_verify_formal_bundle_rejects_duplicate_keys_nan_and_normalizes_nfc_digest() -> None:
+    """Falha fechado para chaves JSON duplicadas, NaN/Infinity e garante paridade NFC vs NFD."""
+    base_lock_path = ROOT / "formal" / "bundle.lock.json"
+    base_lock = json.loads(base_lock_path.read_text(encoding="utf-8"))
+    extracted = verify_formal_bundle.load_and_verify_bundle(base_lock_path)
+
+    # 1. Chave duplicada no lockfile deve ser rejeitada fail-closed.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_root = Path(tmpdir)
+        vendor_dst = tmp_root / base_lock["cache_path"]
+        vendor_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / base_lock["cache_path"], vendor_dst)
+
+        dup_lock = tmp_root / "formal" / "bundle.lock.json"
+        dup_lock.parent.mkdir(parents=True, exist_ok=True)
+        dup_raw = (
+            '{"schema_version":"arkhe-formal-bundle-lock-v2",'
+            '"schema_version":"arkhe-formal-bundle-lock-v2"}'
+        )
+        dup_lock.write_text(dup_raw, encoding="utf-8")
+        try:
+            verify_formal_bundle.load_and_verify_bundle(dup_lock)
+        except ValueError as exc:
+            assert "duplicada" in str(exc)
+        else:
+            raise AssertionError("bundle.lock.json com chave duplicada deveria falhar fechado")
+
+        # 2. Constante não-finita (NaN) no lockfile deve ser rejeitada fail-closed.
+        nan_lock = tmp_root / "formal" / "bundle_nan.lock.json"
+        nan_lock.write_text(
+            '{"schema_version":"arkhe-formal-bundle-lock-v2","bad_num":NaN}',
+            encoding="utf-8",
+        )
+        try:
+            verify_formal_bundle.load_and_verify_bundle(nan_lock)
+        except ValueError as exc:
+            assert "não finita" in str(exc) or "NaN" in str(exc)
+        else:
+            raise AssertionError("bundle.lock.json com NaN deveria falhar fechado")
+
+    # 3. Chaves duplicadas e NaN em agi_params.json devem ser rejeitados em verify_bundle_contents.
+    dup_params = dict(extracted)
+    dup_params["agi_params.json"] = b'{"max_weight_norm": 25.0, "max_weight_norm": 25.0}'
+    try:
+        verify_formal_bundle.verify_bundle_contents(dup_params)
+    except ValueError as exc:
+        assert "duplicada" in str(exc)
+    else:
+        raise AssertionError("agi_params.json com chave duplicada deveria falhar fechado")
+
+    nan_params = dict(extracted)
+    nan_params["agi_params.json"] = b'{"max_weight_norm": 25.0, "drift": NaN}'
+    try:
+        verify_formal_bundle.verify_bundle_contents(nan_params)
+    except ValueError as exc:
+        assert "não finita" in str(exc) or "NaN" in str(exc)
+    else:
+        raise AssertionError("agi_params.json com NaN deveria falhar fechado")
+
+    # 4. Normalização NFC/JCS: strings equivalentes NFC vs NFD produzem o mesmo source_hash.
+    nfc_extracted = dict(extracted)
+    nfd_extracted = dict(extracted)
+    manifest_nfc = json.loads(extracted["manifest.json"].decode("utf-8"))
+    manifest_nfd = json.loads(extracted["manifest.json"].decode("utf-8"))
+    manifest_nfc["source_repo"] = "rafael-arkhe/caf\u00e9-repo"
+    manifest_nfd["source_repo"] = "rafael-arkhe/cafe\u0301-repo"
+    nfc_extracted["manifest.json"] = json.dumps(manifest_nfc, ensure_ascii=False).encode("utf-8")
+    nfd_extracted["manifest.json"] = json.dumps(manifest_nfd, ensure_ascii=False).encode("utf-8")
+
+    m_nfc = verify_formal_bundle.build_formal_trusted_base_manifest(
+        base_lock, nfc_extracted, bundle_sha256=base_lock["bundle_sha256"]
+    )
+    m_nfd = verify_formal_bundle.build_formal_trusted_base_manifest(
+        base_lock, nfd_extracted, bundle_sha256=base_lock["bundle_sha256"]
+    )
+    assert m_nfc.source_hash == m_nfd.source_hash
+
+
 if __name__ == "__main__":
     unittest.main()

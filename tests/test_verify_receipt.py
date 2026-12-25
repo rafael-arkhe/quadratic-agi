@@ -1329,5 +1329,58 @@ def test_no_bare_json_loads_in_independent_verifiers() -> None:
     )
 
 
+def test_verify_receipt_rejects_duplicate_json_keys() -> None:
+    """Rejeita fail-closed chaves JSON duplicadas em verify_receipt.py e _loads_strict_json_object."""
+    import contextlib
+    import io
+    import tempfile
+
+    from agievm_verifier.agi_n1_receipt_canon import (
+        _loads_strict_json_object,
+        loads_strict_json_object,
+    )
+
+    dup_payload = '{"receipt_hash": "0x' + "11" * 32 + '", "receipt_hash": "0x' + "22" * 32 + '"}'
+    for loader in (_loads_strict_json_object, loads_strict_json_object):
+        try:
+            loader(dup_payload, context="teste-duplicata")
+        except ValueError as exc:
+            assert "duplicada" in str(exc)
+        else:
+            raise AssertionError(f"{loader.__name__} deveria rejeitar chave JSON duplicada")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bundle_file = Path(tmpdir) / "dup_receipt.json"
+        bundle_file.write_text(dup_payload, encoding="utf-8")
+
+        out_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf):
+            rc = verify_receipt.main(
+                ["--mode", "offline-mmr", "--bundle", str(bundle_file), "--json"]
+            )
+        assert rc == 1
+        parsed = json.loads(out_buf.getvalue())
+        assert parsed["ok"] is False
+        assert "duplicada" in parsed.get("error", "")
+
+        out_stage0 = io.StringIO()
+        with contextlib.redirect_stdout(out_stage0):
+            rc_s0 = verify_receipt.main(
+                [
+                    "--mode",
+                    "stage0",
+                    "--rpc-url",
+                    "http://127.0.0.1:8545",
+                    "--receipt",
+                    str(bundle_file),
+                    "--json",
+                ]
+            )
+        assert rc_s0 == 1
+        parsed_s0 = json.loads(out_stage0.getvalue())
+        assert parsed_s0["ok"] is False
+        assert "duplicada" in parsed_s0.get("error", "")
+
+
 if __name__ == "__main__":
     unittest.main()

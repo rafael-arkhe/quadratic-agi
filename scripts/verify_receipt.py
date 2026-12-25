@@ -827,7 +827,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             bundle = loads_strict_json_object(
                 bundle_path.read_text(encoding="utf-8"),
-                context=f"bundle {bundle_path.name}",
+                context=str(bundle_path),
             )
             ok, errors = verify_anchored_receipt_bundle(bundle)
             if not ok:
@@ -863,7 +863,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.receipt is not None:
                 receipt_data = loads_strict_json_object(
                     args.receipt.read_text(encoding="utf-8"),
-                    context=f"recibo {args.receipt.name}",
+                    context=str(args.receipt),
                 )
             tx_hash = args.tx_hash or receipt_data.get("tx_hash")
             if tx_hash:
@@ -908,7 +908,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.receipt is not None:
                 receipt_data = loads_strict_json_object(
                     args.receipt.read_text(encoding="utf-8"),
-                    context=f"recibo {args.receipt.name}",
+                    context=str(args.receipt),
                 )
             tx_hash = args.tx_hash or receipt_data.get("tx_hash")
             if not tx_hash:

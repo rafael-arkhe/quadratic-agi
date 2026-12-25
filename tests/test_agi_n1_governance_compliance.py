@@ -399,3 +399,36 @@ def test_external_verifier_rejects_duplicate_keys_nfc_collision_and_non_finite_j
         assert any("FAIL_CLOSED" in err for err in out["errors"]), (
             f"{label}: esperado erro FAIL_CLOSED, obtido {out['errors']}"
         )
+
+
+def test_compliance_verifier_rejects_duplicate_keys_and_non_finite_json(tmp_path: Path) -> None:
+    """O verificador de conformidade AGI-N1 rejeita chaves JSON duplicadas e NaN/Infinity fail-closed."""
+    dup_path = tmp_path / "dup_bundle.json"
+    dup_path.write_text(
+        '{"pinned_models": {}, "pinned_models": {}, "receipts": []}',
+        encoding="utf-8",
+    )
+    proc_dup = subprocess.run(
+        [sys.executable, str(VERIFIER_SCRIPT), str(dup_path), "--now-epoch", str(NOW_EPOCH)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_dup.returncode != 0
+    combined_dup = proc_dup.stdout + proc_dup.stderr
+    assert "duplicada" in combined_dup
+
+    nan_path = tmp_path / "nan_bundle.json"
+    nan_path.write_text(
+        '{"pinned_models": {}, "receipts": [{"score": NaN}]}',
+        encoding="utf-8",
+    )
+    proc_nan = subprocess.run(
+        [sys.executable, str(VERIFIER_SCRIPT), str(nan_path), "--now-epoch", str(NOW_EPOCH)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_nan.returncode != 0
+    combined_nan = proc_nan.stdout + proc_nan.stderr
+    assert "não finita" in combined_nan or "NaN" in combined_nan
