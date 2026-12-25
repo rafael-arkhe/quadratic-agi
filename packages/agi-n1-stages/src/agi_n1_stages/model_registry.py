@@ -85,6 +85,17 @@ REASON_MISSING_ALGORITHM_CARD_V1 = "missing_algorithm_card_v1"
 REASON_INVALID_NEURAL_ALGORITHM_ID = "invalid_neural_algorithm_id"
 REASON_INVALID_ALGORITHM_CARD_FIELDS = "invalid_algorithm_card_fields"
 REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE = "unverified_or_self_declared_epistemic_state"
+REASON_MISSING_OR_INVALID_GENERALIZATION_HYPOTHESIS_DIGEST = (
+    "missing_or_invalid_generalization_hypothesis_digest"
+)
+REASON_GENERALIZATION_GATE_NOT_PASSED = "generalization_gate_not_passed"
+REASON_MISSING_OR_INVALID_TRAINING_DATA_PROVENANCE_DIGEST = (
+    "missing_or_invalid_training_data_provenance_digest"
+)
+REASON_MISSING_OR_INVALID_VERSIONED_DATA_CARD_DIGEST = (
+    "missing_or_invalid_versioned_data_card_digest"
+)
+REASON_ALGORITHM_CARD_BUNDLE_MISMATCH = "algorithm_card_bundle_mismatch"
 
 AIBOM_SCHEMA_VERSION = "arkhe.aibom.v1"
 AIBOM_BOM_FORMAT = "CycloneDX"
@@ -1415,6 +1426,10 @@ class PretrainingPromotionBundle:
     algorithm_card_digest: str | None = None
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
+    generalization_hypothesis_digest: str | None = None
+    generalization_gate_passed: bool = False
+    training_data_provenance_digest: str | None = None
+    versioned_data_card_digest: str | None = None
     global_agi_validated: bool = False
 
 
@@ -1476,6 +1491,10 @@ def _coerce_promotion_bundle(
             algorithm_card_digest=bundle.get("algorithm_card_digest"),  # type: ignore[arg-type]
             derived_epistemic_state=bundle.get("derived_epistemic_state"),  # type: ignore[arg-type]
             epistemic_derivation_digest=bundle.get("epistemic_derivation_digest"),  # type: ignore[arg-type]
+            generalization_hypothesis_digest=bundle.get("generalization_hypothesis_digest"),  # type: ignore[arg-type]
+            generalization_gate_passed=bundle.get("generalization_gate_passed", False),  # type: ignore[arg-type]
+            training_data_provenance_digest=bundle.get("training_data_provenance_digest"),  # type: ignore[arg-type]
+            versioned_data_card_digest=bundle.get("versioned_data_card_digest"),  # type: ignore[arg-type]
             global_agi_validated=bool(bundle.get("global_agi_validated", False)),
         )
     raise PretrainingPromotionRejectedError(
@@ -1689,6 +1708,10 @@ class ModelVersionRecord:
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
     conformal_shift_report_digest: str | None = None
+    generalization_hypothesis_digest: str | None = None
+    generalization_gate_passed: bool = False
+    training_data_provenance_digest: str | None = None
+    versioned_data_card_digest: str | None = None
 
 
 class ModelVersionRegistryClient:
