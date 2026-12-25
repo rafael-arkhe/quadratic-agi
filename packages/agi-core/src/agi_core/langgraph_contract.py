@@ -369,6 +369,61 @@ def canonical_json_dumps(payload: Mapping[str, Any]) -> str:
         ) from exc
 
 
+def strict_json_loads(raw: str | bytes | bytearray) -> Any:
+    """Desserializa JSON em modo estritamente fail-closed (`UTF-8 -> NFC -> sem NaN/Infinity`).
+
+    Contrato normativo F0.1:
+    - Aceita `str`, `bytes` ou `bytearray` em UTF-8 estrito.
+    - Rejeita constantes numéricas não-finitas (`NaN`, `Infinity`, `-Infinity`).
+    - Rejeita chaves duplicadas exatas e colisões de chaves após normalização Unicode NFC.
+    - Falha fechado com `LangGraphContractError` em qualquer violação ou JSON malformado.
+    """
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text = bytes(raw).decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: entrada JSON não é UTF-8 válido: {exc}"
+            ) from exc
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        raise LangGraphContractError(
+            "FAIL_CLOSED: entrada para strict_json_loads deve ser str ou bytes, "
+            f"recebido {type(raw).__name__}."
+        )
+
+    def _reject_non_finite_constant(token: str) -> Any:
+        raise LangGraphContractError(f"FAIL_CLOSED: constante JSON não-finita proibida: {token!r}.")
+
+    def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        seen_nfc: dict[str, str] = {}
+        for key, value in pairs:
+            if key in result:
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED: chave JSON duplicada proibida: {key!r}."
+                )
+            nfc_key = unicodedata.normalize("NFC", key)
+            if nfc_key in seen_nfc:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: colisão de chaves JSON após normalização Unicode NFC: "
+                    f"{seen_nfc[nfc_key]!r} vs {key!r}."
+                )
+            seen_nfc[nfc_key] = key
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_strict_object_pairs_hook,
+            parse_constant=_reject_non_finite_constant,
+        )
+    except json.JSONDecodeError as exc:
+        raise LangGraphContractError(f"FAIL_CLOSED: JSON inválido: {exc}") from exc
+
+
 def compute_canonical_state_digest(state_payload: Mapping[str, Any]) -> str:
     """Calcula o digest `SHA-256` determinístico do estado canônico para recibos Arkhe."""
     encoded = canonical_json_dumps(state_payload).encode("utf-8")
@@ -3859,6 +3914,7 @@ __all__ = [
     "compute_sandbox_receipt_digest",
     "downgrade_escalation_level",
     "evaluate_gov2_tripwires",
+    "strict_json_loads",
     "strip_active_media_metadata",
     "strip_active_metadata_mapping",
     "triage_multimodal_text",
