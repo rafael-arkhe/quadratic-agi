@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib
-import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from agi_n1_stages.governance.schema import (
+    canonical_json_bytes,
+    canonicalize_json_value,
+    dumps_strict_json,
+)
+from agi_n1_stages.governance.schema import (
+    loads_strict_json_object as loads_strict_json_object,
+)
 from agi_n1_stages.safety import (
     REASON_REJECTED_INDETERMINATE,
     REASON_SAFETY_VETO,
@@ -22,13 +30,7 @@ from agi_n1_stages.safety import (
     VETO_RISK_EXCEEDED,
 )
 from agi_n1_stages.telemetry import (
-    _normalize_nfc_value as _normalize_nfc_value,
-)
-from agi_n1_stages.telemetry import (
     canonical_nfc_jcs_sha256 as canonical_nfc_jcs_sha256,
-)
-from agi_n1_stages.telemetry import (
-    loads_strict_json_object as loads_strict_json_object,
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -585,7 +587,7 @@ class M6ComplianceReport:
 
 
 def _canonical_sha256(payload: Any) -> str:
-    return canonical_nfc_jcs_sha256(payload)
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
 def validate_m6_compliance(compliance_dir: Path | None = None) -> M6ComplianceReport:
@@ -752,7 +754,7 @@ def export_independent_audit_trail(
 
     case = build_regulatory_traceability_case()
     for idx, receipt in enumerate(stage0_receipts):
-        _normalize_nfc_value(receipt)
+        canonicalize_json_value(receipt)
         missing = [f for f in case.required_stage0_receipt_fields if f not in receipt]
         if missing:
             raise ValueError(f"Recibo Estágio 0 #{idx} sem campos obrigatórios: {missing}")
@@ -772,18 +774,12 @@ def export_independent_audit_trail(
         "raw_pii_onchain": False,
     }
     payload["audit_trail_sha256"] = _canonical_sha256(payload)
-    normalized_payload = _normalize_nfc_value(payload)
+    normalized_payload = canonicalize_json_value(payload)
 
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(
-            json.dumps(
-                normalized_payload,
-                indent=2,
-                ensure_ascii=False,
-                sort_keys=True,
-                allow_nan=False,
-            )
+            dumps_strict_json(normalized_payload, indent=2, ensure_ascii=False, sort_keys=True)
             + "\n",
             encoding="utf-8",
         )

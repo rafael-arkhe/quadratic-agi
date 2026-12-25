@@ -13,11 +13,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agi_n1_stages.telemetry import (
-    canonical_nfc_jcs_sha256 as canonical_nfc_jcs_sha256,
+from agi_n1_stages.governance.schema import (
+    loads_strict_json_object as loads_strict_json_object,
 )
 from agi_n1_stages.telemetry import (
-    loads_strict_json_object as loads_strict_json_object,
+    canonical_nfc_jcs_sha256 as canonical_nfc_jcs_sha256,
 )
 
 _FORBIDDEN_PICKLE_SUFFIXES: frozenset[str] = frozenset({".pkl", ".pickle", ".dill", ".joblib"})

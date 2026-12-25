@@ -11,7 +11,7 @@ import hashlib
 import json
 import math
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
@@ -105,6 +105,82 @@ def canonical_json_bytes(payload: Any) -> bytes:
 def canonical_json_text(payload: Any) -> str:
     """Retorna a representação textual UTF-8 canônica (`UTF-8 -> NFC -> JCS`) de `payload`."""
     return canonical_json_bytes(payload).decode(CANONICAL_JSON_ENCODING)
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    """Rejeita em modo fail-closed constantes JSON não finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não finita proibida pela disciplina AACA/F0.1: {token!r}"
+    )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita em modo fail-closed chaves JSON duplicadas (inclusive colisões pós-NFC)."""
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        nfc_key = unicodedata.normalize(CANONICAL_UNICODE_NORMALIZATION, key)
+        if key in result or nfc_key in seen_nfc:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+            )
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def loads_strict_json(
+    raw_text: str,
+    *,
+    parse_float: Callable[[str], Any] | None = None,
+) -> Any:
+    """Desserializa JSON em modo estrito fail-closed (AACA/F0.1).
+
+    Rejeita constantes não finitas (`NaN`, `Infinity`, `-Infinity`) e chaves
+    duplicadas em objetos JSON (incluindo colisões após normalização NFC).
+    """
+    return json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_float=parse_float,
+    )
+
+
+def loads_strict_json_object(
+    raw_text: str,
+    *,
+    context: str = "JSON",
+    parse_float: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Desserializa um objeto JSON em modo estrito fail-closed (AACA/F0.1).
+
+    Rejeita `NaN`/`Infinity`, chaves duplicadas (inclusive colisões pós-NFC) e
+    payloads cuja raiz não seja um objeto JSON (`dict`).
+    """
+    parsed = loads_strict_json(raw_text, parse_float=parse_float)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"FAIL_CLOSED: {context} deve conter um objeto JSON")
+    return parsed
+
+
+def dumps_strict_json(
+    payload: Any,
+    *,
+    ensure_ascii: bool = False,
+    sort_keys: bool = True,
+    separators: tuple[str, str] | None = None,
+    indent: int | None = None,
+) -> str:
+    """Serializa `payload` em JSON estrito sob a disciplina AACA/F0.1 (`allow_nan=False`)."""
+    return json.dumps(
+        payload,
+        ensure_ascii=ensure_ascii,
+        sort_keys=sort_keys,
+        separators=separators,
+        indent=indent,
+        allow_nan=False,
+    )
 
 
 def sha256_hex(data: bytes) -> str:
