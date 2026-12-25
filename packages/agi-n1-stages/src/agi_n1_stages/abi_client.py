@@ -7,12 +7,17 @@ duplicação de contratos Solidity e verifica a integridade SHA-256 de cada ABI.
 from __future__ import annotations
 
 import hashlib
-import json
 import pickletools
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from agi_n1_stages.governance.schema import (
+    dumps_strict_json,
+    loads_strict_json,
+    loads_strict_json_object,
+)
 
 _FORBIDDEN_PICKLE_SUFFIXES: frozenset[str] = frozenset({".pkl", ".pickle", ".dill", ".joblib"})
 _PICKLE_PROTO_2_5: tuple[bytes, ...] = (b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05")
@@ -111,7 +116,10 @@ class AgiN1ABIRegistry:
 
         manifest_bytes = manifest_path.read_bytes()
         _assert_not_pickle_artifact(manifest_bytes, manifest_path)
-        manifest = json.loads(manifest_bytes.decode("utf-8"))
+        manifest = loads_strict_json_object(
+            manifest_bytes.decode("utf-8"),
+            context="manifest.json",
+        )
         if manifest.get("schema_version") != EXPECTED_SCHEMA_VERSION:
             raise ValueError(
                 f"schema_version inesperado em manifest.json: {manifest.get('schema_version')!r}"
@@ -145,7 +153,7 @@ class AgiN1ABIRegistry:
                     f"Divergência file_sha256 no ABI '{name}': esperado={expected_file_sha256}, obtido={actual_file_sha256}"
                 )
 
-            parsed = json.loads(raw_bytes.decode("utf-8"))
+            parsed = loads_strict_json(raw_bytes.decode("utf-8"))
             if isinstance(parsed, dict) and isinstance(parsed.get("abi"), list):
                 if parsed.get("schema_version") != EXPECTED_SCHEMA_VERSION:
                     raise ValueError(
@@ -155,7 +163,12 @@ class AgiN1ABIRegistry:
             else:
                 raise TypeError(f"Formato ABI inválido para {name}: {abi_file}")
 
-            canonical = json.dumps(raw_abi, separators=(",", ":"), sort_keys=True)
+            canonical = dumps_strict_json(
+                raw_abi,
+                separators=(",", ":"),
+                sort_keys=True,
+                ensure_ascii=True,
+            )
             actual_abi_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
             expected_abi_sha256 = str(meta["abi_sha256"])
             if actual_abi_sha256 != expected_abi_sha256:

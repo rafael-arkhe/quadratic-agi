@@ -531,15 +531,20 @@ def test_abi_client_compliance_verifier_and_orchestrator_reject_non_strict_json(
 
     # 5. orchestrator/core: _compute_hash rejeita NaN (executado em subprocesso isolado para TCB).
     probe = (
-        "from agi_n1_stages.orchestrator.core import AdaptiveN1Orchestrator\n"
+        "from agi_n1_stages.orchestrator.core import N1AdaptiveOrchestrator\n"
         "try:\n"
-        "    AdaptiveN1Orchestrator._compute_hash('DOM', {'x': float('nan')})\n"
+        "    N1AdaptiveOrchestrator._compute_hash('DOM', {'x': float('nan')})\n"
         "except ValueError:\n"
         "    raise SystemExit(0)\n"
         "raise SystemExit(1)\n"
     )
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(REPO_ROOT / "packages" / "agi-n1-stages" / "src")
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(REPO_ROOT / "packages" / "agi-n1-stages" / "src"),
+            str(REPO_ROOT / "packages" / "agi-core" / "src"),
+        ]
+    )
     proc = subprocess.run(
         [sys.executable, "-c", probe],
         capture_output=True,

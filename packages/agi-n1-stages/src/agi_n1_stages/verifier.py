@@ -8,7 +8,6 @@ Este módulo NUNCA importa `agi_core.copilot` e impõe explicitamente
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
 import sys
@@ -61,6 +60,7 @@ assert_tcb_isolated(allow_receipt_kernel=True)
 
 from agi_n1_stages.abi_client import AgiN1ABIRegistry  # noqa: E402
 from agi_n1_stages.compliance import validate_m6_compliance  # noqa: E402
+from agi_n1_stages.governance.schema import canonical_json_bytes, sha256_hex  # noqa: E402
 from agi_n1_stages.model_registry import (  # noqa: E402
     AacaAlgorithmCardRef,
     AlgorithmCardRejectedError,
@@ -1971,13 +1971,7 @@ class AgiN1ReplicationBundle:
 
     def compute_digest(self) -> str:
         """Calcula o digest SHA-256 canônico (`0x` + 64 hex) do pacote de replicação."""
-        encoded = json.dumps(
-            self.canonical_payload(),
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        return "0x" + hashlib.sha256(encoded).hexdigest()
+        return sha256_hex(canonical_json_bytes(self.canonical_payload()))
 
     @classmethod
     def create(
