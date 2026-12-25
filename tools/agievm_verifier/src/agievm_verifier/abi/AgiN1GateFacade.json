@@ -984,6 +984,16 @@
               "internalType": "bytes",
               "name": "serverSig",
               "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "teeQuoteHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "microkernelPolicyHash",
+              "type": "bytes32"
             }
           ],
           "internalType": "struct IBitLlmReceiptValidator.BitLlmInferenceReceipt",
@@ -1928,7 +1938,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "e183bd9e6b0726cf07a5f5f74dee14089bbf69f37fcae9eb5686774f07f15ea6",
+  "abi_sha256": "dec7693d6848d8b23776ee28950a8b3bd66eaf72a79d4e9ea687f3b5f2ff430f",
   "contract": "AgiN1GateFacade",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
