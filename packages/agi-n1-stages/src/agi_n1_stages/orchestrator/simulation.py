@@ -162,6 +162,10 @@ def _build_stage2_environment(
             algorithm_card_digest=algorithm_card.compute_card_digest(),
             derived_epistemic_state=algorithm_card.derive_epistemic_state(),
             epistemic_derivation_digest="99" * 32,
+            generalization_hypothesis_digest="aa" * 32,
+            generalization_gate_passed=True,
+            training_data_provenance_digest="bb" * 32,
+            versioned_data_card_digest="cc" * 32,
             global_agi_validated=False,
         ),
         refutation_clearance=RefutationClearance(

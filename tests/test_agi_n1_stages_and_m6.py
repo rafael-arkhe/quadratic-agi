@@ -405,7 +405,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         addr_v11 = "0x" + "11" * 20
         addr_v2 = "0x" + "20" * 20
 
-        from agi_n1_stages.model_registry import AacaAlgorithmCardRef
+        from agi_n1_stages.model_registry import AacaAlgorithmCardRef, AiArtifactPin, AibomDocument
         from agi_n1_stages.telemetry import evaluate_conformal_shift_calibration
 
         card = AacaAlgorithmCardRef(
@@ -439,6 +439,10 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                 algorithm_card_digest=card.compute_card_digest(),
                 derived_epistemic_state=card.derive_epistemic_state(),
                 epistemic_derivation_digest="b" * 64,
+                generalization_hypothesis_digest="c" * 64,
+                generalization_gate_passed=True,
+                training_data_provenance_digest="e" * 64,
+                versioned_data_card_digest="f" * 64,
                 global_agi_validated=False,
             )
 
@@ -447,8 +451,6 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             evaluated_criteria=("acal_negative_control_separation", "safety_veto_invariance"),
             triggered_count=0,
         )
-
-        from agi_n1_stages.model_registry import AiArtifactPin, AibomDocument
 
         def _aibom(weights_sha256: str) -> AibomDocument:
             return AibomDocument(
@@ -1500,6 +1502,10 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     algorithm_card_digest=handoff_card.compute_card_digest(),
                     derived_epistemic_state=handoff_card.derive_epistemic_state(),
                     epistemic_derivation_digest="b" * 64,
+                    generalization_hypothesis_digest="c" * 64,
+                    generalization_gate_passed=True,
+                    training_data_provenance_digest="e" * 64,
+                    versioned_data_card_digest="f" * 64,
                     global_agi_validated=False,
                 ),
                 refutation_clearance=RefutationClearance(
@@ -1984,6 +1990,10 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     algorithm_card_digest=ssrf_card.compute_card_digest(),
                     derived_epistemic_state=ssrf_card.derive_epistemic_state(),
                     epistemic_derivation_digest="b" * 64,
+                    generalization_hypothesis_digest="c" * 64,
+                    generalization_gate_passed=True,
+                    training_data_provenance_digest="e" * 64,
+                    versioned_data_card_digest="f" * 64,
                     global_agi_validated=False,
                 ),
                 refutation_clearance=RefutationClearance(
