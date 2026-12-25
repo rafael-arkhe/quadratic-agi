@@ -857,7 +857,19 @@ def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check() -> None:
     assert pyproject_path.is_file(), "Arquivo `pyproject.toml` ausente na raiz do repositório"
     pyproject_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     ruff_cfg = pyproject_data.get("tool", {}).get("ruff", {})
+    assert isinstance(ruff_cfg, dict), "Seção `[tool.ruff]` ausente ou inválida em `pyproject.toml`"
+    assert ruff_cfg.get("extend-exclude") == ["genesis.md"], (
+        "`[tool.ruff].extend-exclude` em `pyproject.toml` deve excluir explicitamente "
+        f"apenas `genesis.md`, obtido: {ruff_cfg.get('extend-exclude')!r}"
+    )
+    assert "exclude" not in ruff_cfg, (
+        "`[tool.ruff]` não deve redefinir `exclude` global (use `extend-exclude = "
+        '["genesis.md"]` para manter o enforçamento de todos os `*.py`).'
+    )
     ruff_format_cfg = ruff_cfg.get("format", {})
+    assert isinstance(ruff_format_cfg, dict), (
+        "Seção `[tool.ruff.format]` ausente ou inválida em `pyproject.toml`"
+    )
     ruff_format_exclude = ruff_format_cfg.get("exclude", [])
     assert isinstance(ruff_format_exclude, list) and "*.md" in ruff_format_exclude, (
         "`pyproject.toml` deve declarar `[tool.ruff.format]` com `exclude` contendo `*.md` "
@@ -942,6 +954,11 @@ def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check() -> None:
         "`uv run --frozen --no-sync ruff format --check .` falhou "
         f"(exit {format_check.returncode}):\nstdout:\n{format_check.stdout}\n"
         f"stderr:\n{format_check.stderr}"
+    )
+    formatted_match = re.search(r"(\d+)\s+files?\s+already\s+formatted", format_check.stdout)
+    assert formatted_match is not None and int(formatted_match.group(1)) > 0, (
+        "`ruff format --check .` deve continuar verificando os arquivos `*.py` do repositório, "
+        f"obtido stdout:\n{format_check.stdout}"
     )
 
 
