@@ -104801,7 +104801,7 @@ Isso é **extremamente simplificado** para um sistema de AGI/ASI:
 - Sem controle de system prompt
 - Sem streaming de resposta
 - Sem controle de stop sequences
-- Sem seed para reproducibilidade
+- Sem seed para reprodutibilidade
 - Sem top_p, top_k, repetition_penalty
 - Sem structured output (JSON mode)
 - Sem tool calling
@@ -145504,7 +145504,7 @@ PROBLEMA: Não há tag 0.10.2 no repositório GitHub — tags param em 0.10.1
 Isso impede verificação de provenance e builds reproduzíveis
 5.468.825 downloads totais, 36 versões
 Impacto: Baixo — a crate funciona, mas builds reproduzíveis são comprometidos.
-Correção: Documentar risco de provenance. Considerar pinar para 0.10.1 se reproducibilidade for crítica.
+Correção: Documentar risco de provenance. Considerar pinar para 0.10.1 se reprodutibilidade for crítica.
 1.3 grph versão 0.2 — ❌ PROVAVELMENTE INEXISTENTE
 Status: ❌ NÃO ENCONTRADO
 Pesquisa no crates.io não encontrou crate grph  
