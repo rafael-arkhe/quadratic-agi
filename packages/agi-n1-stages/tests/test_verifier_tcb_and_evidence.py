@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
 import subprocess
 import sys
@@ -46,9 +47,12 @@ _VERIFIER_TCB_FILES: tuple[Path, ...] = (
     REPO_ROOT / "packages" / "agi-n1-stages" / "src" / "agi_n1_stages" / "compliance.py",
     REPO_ROOT / "packages" / "agi-n1-stages" / "src" / "agi_n1_stages" / "safety.py",
     REPO_ROOT / "packages" / "agi-n1-stages" / "src" / "agi_n1_stages" / "telemetry.py",
+    REPO_ROOT / "packages" / "agi-n1-stages" / "src" / "agi_n1_stages" / "governance" / "schema.py",
     REPO_ROOT / "tools" / "agievm_verifier" / "src" / "agievm_verifier" / "agi_n1_receipt_canon.py",
     REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "receipt_kernel.py",
 )
+
+_AGI_N1_STAGES_SRC_DIR: Path = REPO_ROOT / "packages" / "agi-n1-stages" / "src" / "agi_n1_stages"
 
 _TEST_OPERATOR_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 
@@ -268,4 +272,282 @@ assert leaked == [], (
     assert completed.returncode == 0, (
         "Contrato de isolamento na coleta conjunta de packages/agi-n1-stages/tests falhou:\n"
         f"STDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
+    )
+
+
+def _find_non_strict_json_calls(source: str, filename: str) -> list[str]:
+    """Inspeciona AST Python e retorna violações F0.1 em chamadas `json.{load,loads,dump,dumps}`.
+
+    Regras fail-closed (AACA/F0.1):
+    - `json.loads` / `json.load`: exigem `parse_constant` e `object_pairs_hook` não-nulos;
+    - `json.dumps` / `json.dump`: exigem `allow_nan=False` explícito.
+    """
+    tree = ast.parse(source, filename=filename)
+    json_module_aliases: set[str] = set()
+    direct_load_aliases: set[str] = set()
+    direct_dump_aliases: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "json":
+                    json_module_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "json":
+            for alias in node.names:
+                local_name = alias.asname or alias.name
+                if alias.name in {"load", "loads"}:
+                    direct_load_aliases.add(local_name)
+                elif alias.name in {"dump", "dumps"}:
+                    direct_dump_aliases.add(local_name)
+
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+
+        call_kind: str | None = None
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in json_module_aliases
+        ):
+            if node.func.attr in {"load", "loads"}:
+                call_kind = f"json.{node.func.attr}"
+            elif node.func.attr in {"dump", "dumps"}:
+                call_kind = f"json.{node.func.attr}"
+        elif isinstance(node.func, ast.Name):
+            if node.func.id in direct_load_aliases:
+                call_kind = f"json.load*({node.func.id})"
+            elif node.func.id in direct_dump_aliases:
+                call_kind = f"json.dump*({node.func.id})"
+
+        if call_kind is None:
+            continue
+
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+        if "load" in call_kind:
+            has_parse_constant = "parse_constant" in kw_map and not (
+                isinstance(kw_map["parse_constant"], ast.Constant)
+                and kw_map["parse_constant"].value is None
+            )
+            has_pairs_hook = "object_pairs_hook" in kw_map and not (
+                isinstance(kw_map["object_pairs_hook"], ast.Constant)
+                and kw_map["object_pairs_hook"].value is None
+            )
+            if not (has_parse_constant and has_pairs_hook):
+                violations.append(
+                    f"{filename}:{node.lineno} ({call_kind} sem parse_constant + object_pairs_hook)"
+                )
+        else:
+            allow_nan_node = kw_map.get("allow_nan")
+            has_allow_nan_false = (
+                isinstance(allow_nan_node, ast.Constant) and allow_nan_node.value is False
+            )
+            if not has_allow_nan_false:
+                violations.append(f"{filename}:{node.lineno} ({call_kind} sem allow_nan=False)")
+
+    return violations
+
+
+def test_agi_n1_stages_ast_enforces_strict_json_and_allow_nan_false() -> None:
+    """Guarda AST (AACA/F0.1): proíbe `json.load(s)` sem F0.1 e `json.dump(s)` sem `allow_nan=False`."""
+    # Anti-vacuidade: o detector deve flagrar todas as variantes inseguras e aceitar apenas as estritas.
+    assert _find_non_strict_json_calls("import json\njson.loads(raw)\n", "<syn>") == [
+        "<syn>:2 (json.loads sem parse_constant + object_pairs_hook)"
+    ]
+    assert _find_non_strict_json_calls("import json\njson.load(fp)\n", "<syn>") == [
+        "<syn>:2 (json.load sem parse_constant + object_pairs_hook)"
+    ]
+    assert _find_non_strict_json_calls(
+        "import json\njson.loads(raw, parse_constant=fn)\n", "<syn>"
+    ) == ["<syn>:2 (json.loads sem parse_constant + object_pairs_hook)"]
+    assert _find_non_strict_json_calls(
+        "import json\njson.loads(raw, object_pairs_hook=hook)\n", "<syn>"
+    ) == ["<syn>:2 (json.loads sem parse_constant + object_pairs_hook)"]
+    assert _find_non_strict_json_calls(
+        "import json\njson.loads(raw, parse_constant=None, object_pairs_hook=hook)\n", "<syn>"
+    ) == ["<syn>:2 (json.loads sem parse_constant + object_pairs_hook)"]
+    assert _find_non_strict_json_calls("import json\njson.dumps(obj)\n", "<syn>") == [
+        "<syn>:2 (json.dumps sem allow_nan=False)"
+    ]
+    assert _find_non_strict_json_calls(
+        "import json\njson.dumps(obj, allow_nan=True)\n", "<syn>"
+    ) == ["<syn>:2 (json.dumps sem allow_nan=False)"]
+    assert _find_non_strict_json_calls("import json\njson.dump(obj, fp)\n", "<syn>") == [
+        "<syn>:2 (json.dump sem allow_nan=False)"
+    ]
+    assert (
+        len(
+            _find_non_strict_json_calls(
+                "from json import loads as jl, dumps as jd\njl(raw)\njd(obj)\n", "<syn>"
+            )
+        )
+        == 2
+    )
+    assert (
+        _find_non_strict_json_calls(
+            "import json\n"
+            "json.loads(raw, parse_constant=fn, object_pairs_hook=hook)\n"
+            "json.dumps(obj, allow_nan=False)\n",
+            "<syn>",
+        )
+        == []
+    )
+
+    py_files = sorted(_AGI_N1_STAGES_SRC_DIR.rglob("*.py"))
+    rel_paths = {str(p.relative_to(_AGI_N1_STAGES_SRC_DIR)) for p in py_files}
+    expected_covered = {
+        "abi_client.py",
+        "compliance.py",
+        "safety.py",
+        "orchestrator/core.py",
+        "verifier.py",
+        "governance/retention.py",
+        "governance/schema.py",
+        "telemetry.py",
+    }
+    assert expected_covered <= rel_paths, (
+        f"Módulos esperados ausentes na auditoria AST F0.1: {sorted(expected_covered - rel_paths)}"
+    )
+
+    violations: list[str] = []
+    for path in py_files:
+        rel = str(path.relative_to(REPO_ROOT))
+        violations.extend(_find_non_strict_json_calls(path.read_text(encoding="utf-8"), rel))
+
+    assert violations == [], (
+        "Chamadas JSON não estritas detectadas em `packages/agi-n1-stages/src/agi_n1_stages/` "
+        "(migre para `agi_n1_stages.governance.schema.{loads_strict_json,loads_strict_json_object,"
+        f"dumps_strict_json,canonical_json_bytes}}`): {violations}"
+    )
+
+
+def test_f01_strict_json_contract_rejects_nan_infinity_duplicate_keys_and_nfc_collisions() -> None:
+    """Testes negativos do contrato F0.1 em `agi_n1_stages.governance.schema`."""
+    from agi_n1_stages.governance.schema import (
+        canonical_json_bytes,
+        dumps_strict_json,
+        loads_strict_json,
+        loads_strict_json_object,
+    )
+
+    for bad_json in (
+        '{"metric": NaN}',
+        '{"metric": Infinity}',
+        '{"metric": -Infinity}',
+        '{"k": 1, "k": 2}',
+        '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            loads_strict_json(bad_json)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            loads_strict_json_object(bad_json, context="teste")
+
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        loads_strict_json_object("[1, 2, 3]", context="teste-raiz-lista")
+
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            dumps_strict_json({"v": bad_val})
+        with pytest.raises(ValueError):
+            canonical_json_bytes({"v": bad_val})
+
+
+def test_abi_client_compliance_verifier_and_orchestrator_reject_non_strict_json(
+    tmp_path: Path,
+) -> None:
+    """Testes negativos F0.1 nos consumidores (`abi_client`, `compliance`, `retention`, `verifier`, `orchestrator`)."""
+    from agi_n1_stages.abi_client import AgiN1ABIRegistry
+    from agi_n1_stages.compliance import validate_m6_compliance
+    from agi_n1_stages.governance.retention import load_retention_policies
+
+    # 1. abi_client: manifest.json com chave duplicada / colisão NFC / NaN falha fechado.
+    for label, raw_manifest in (
+        ("dup", '{"schema_version": "agi-n1-abi-v1", "schema_version": "agi-n1-abi-v1"}'),
+        ("nfc", '{"caf\\u00e9": 1, "cafe\\u0301": 2}'),
+        ("nan", '{"schema_version": NaN}'),
+    ):
+        abi_dir = tmp_path / f"abi_manifest_{label}"
+        abi_dir.mkdir()
+        (abi_dir / "manifest.json").write_text(raw_manifest, encoding="utf-8")
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            AgiN1ABIRegistry(abi_dir=abi_dir)
+
+    # 2. abi_client: artefato ABI individual com chave duplicada falha mesmo com file_sha256 válido.
+    bad_abi_dir = tmp_path / "abi_artifact_dup"
+    bad_abi_dir.mkdir()
+    bad_abi_bytes = b'{"schema_version":"agi-n1-abi-v1","abi":[],"abi":[]}'
+    (bad_abi_dir / "AgiN1GateFacade.json").write_bytes(bad_abi_bytes)
+    bad_file_sha = hashlib.sha256(bad_abi_bytes).hexdigest()
+    valid_dummy = b'{"schema_version":"agi-n1-abi-v1","abi":[]}'
+    valid_dummy_sha = hashlib.sha256(valid_dummy).hexdigest()
+    for extra in ("ModelRegistry.json", "N1EpisodeAnchor.json", "SafetyPlane.json"):
+        (bad_abi_dir / extra).write_bytes(valid_dummy)
+    (bad_abi_dir / "manifest.json").write_text(
+        (
+            '{"schema_version":"agi-n1-abi-v1","source_repo":"rafael-arkhe/arkhe-chain",'
+            '"contracts":{'
+            f'"AgiN1GateFacade":{{"file":"AgiN1GateFacade.json","source":"s","file_sha256":"{bad_file_sha}","abi_sha256":"0"}},'
+            f'"ModelRegistry":{{"file":"ModelRegistry.json","source":"s","file_sha256":"{valid_dummy_sha}","abi_sha256":"0"}},'
+            f'"N1EpisodeAnchor":{{"file":"N1EpisodeAnchor.json","source":"s","file_sha256":"{valid_dummy_sha}","abi_sha256":"0"}},'
+            f'"SafetyPlane":{{"file":"SafetyPlane.json","source":"s","file_sha256":"{valid_dummy_sha}","abi_sha256":"0"}}'
+            "}}"
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        AgiN1ABIRegistry(abi_dir=bad_abi_dir)
+
+    # 3. compliance + governance/retention: JSON com chave duplicada ou NaN falha fechado.
+    bad_m6_dir = tmp_path / "m6_bad"
+    bad_m6_dir.mkdir()
+    (bad_m6_dir / "matriz-rastreabilidade-m6.json").write_text(
+        '{"controls": [], "controls": []}', encoding="utf-8"
+    )
+    (bad_m6_dir / "registro-base-legal-finalidade.json").write_text(
+        '{"processing_activities": []}', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        validate_m6_compliance(compliance_dir=bad_m6_dir)
+
+    bad_reg_path = tmp_path / "bad_registry.json"
+    bad_reg_path.write_text('{"caf\\u00e9": 1, "cafe\\u0301": 2}', encoding="utf-8")
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        load_retention_policies(registry_path=bad_reg_path)
+
+    # 4. verifier: AgiN1ReplicationBundle.compute_digest rejeita NaN em compute_cost.
+    bundle = n1_verifier.AgiN1ReplicationBundle(
+        model_hashes={"m": "0x" + "11" * 32},
+        harness_id="h",
+        harness_hash="0x" + "22" * 32,
+        seeds=(1,),
+        compute_cost={"gpu_hours": float("nan")},
+        ticket_anticontamination_proof={"ok": True},
+        receipt_hashes=("0x" + "33" * 32,),
+        independent_party_id="party-1",
+    )
+    with pytest.raises(ValueError):
+        bundle.compute_digest()
+
+    # 5. orchestrator/core: _compute_hash rejeita NaN (executado em subprocesso isolado para TCB).
+    probe = (
+        "from agi_n1_stages.orchestrator.core import AdaptiveN1Orchestrator\n"
+        "try:\n"
+        "    AdaptiveN1Orchestrator._compute_hash('DOM', {'x': float('nan')})\n"
+        "except ValueError:\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(1)\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT / "packages" / "agi-n1-stages" / "src")
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert proc.returncode == 0, (
+        f"orchestrator/core._compute_hash não rejeitou NaN com allow_nan=False:\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
