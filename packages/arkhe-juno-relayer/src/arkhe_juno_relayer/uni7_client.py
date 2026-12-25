@@ -31,7 +31,7 @@ from urllib.parse import quote
 import httpx
 
 from .crypto import keccak256, keccak256_hex
-from .juno_skill_mcp import EvmRpcTransport, HttpEvmRpcTransport
+from .juno_skill_mcp import EvmRpcTransport, HttpEvmRpcTransport, strict_json_loads
 from .transport import (
     MAX_RPC_RESPONSE_BYTES,
     read_bounded_httpx_response,
@@ -194,7 +194,7 @@ class UrllibUni7HttpTransport:
         except (httpx.HTTPError, OSError, TimeoutError, ValueError, RuntimeError) as exc:
             raise Uni7QueryError(f"Falha ao consultar endpoint REST uni-7 '{url}': {exc}") from exc
         try:
-            parsed = json.loads(raw)
+            parsed = strict_json_loads(raw)
         except json.JSONDecodeError as exc:
             raise Uni7QueryError(
                 f"Resposta JSON inválida do endpoint uni-7 '{url}': {exc}"
@@ -957,7 +957,7 @@ def _load_abi_payload(abi_path: str | Path) -> Mapping[str, Any]:
     if not path.is_file():
         raise Uni7QueryError(f"Arquivo ABI não encontrado: {path}")
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = strict_json_loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
         raise Uni7QueryError(f"Falha ao ler ABI JSON '{path}': {exc}") from exc
     if not isinstance(payload, Mapping):
@@ -986,7 +986,7 @@ def _validate_abi_envelope(
     if not isinstance(expected_sha256, str) or len(expected_sha256) != 64:
         raise Uni7QueryError(f"Campo 'abi_sha256' inválido em {expected_contract}.json.")
     computed_sha256 = hashlib.sha256(
-        json.dumps(abi, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        json.dumps(abi, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
     ).hexdigest()
     if computed_sha256 != expected_sha256.lower():
         raise Uni7QueryError(

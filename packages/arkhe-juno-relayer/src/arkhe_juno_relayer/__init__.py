@@ -100,6 +100,7 @@ from .juno_skill_mcp import (
     load_pinned_skill_registry_abi,
     normalize_bytes32,
     resolve_default_abi_path,
+    strict_json_loads,
 )
 from .ledger import (
     AnchorEffectState,
@@ -389,6 +390,7 @@ __all__ = [
     "load_pinned_skill_registry_abi",
     "normalize_bytes32",
     "resolve_default_abi_path",
+    "strict_json_loads",
     "DEFAULT_CAST_BIN",
     "DEFAULT_EVM_CONFIRMATIONS",
     "DEFAULT_EVM_MAX_RETRIES",

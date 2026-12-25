@@ -25,6 +25,7 @@ import httpx
 
 from .crypto import keccak256
 from .errors import REJECTED_INDETERMINATE, REJECTED_RPC_UNAVAILABLE, RelayerRejectionError
+from .juno_skill_mcp import strict_json_loads
 from .messages_ptbr import format_operator_message
 from .transport import (
     DEFAULT_NODE,
@@ -438,7 +439,7 @@ class CastSafetyPlaneHeartbeatSink:
     @staticmethod
     def _parse_receipt_tx_hash(stdout: str, *, rpc_url: str) -> str:
         try:
-            parsed = json.loads(stdout)
+            parsed = strict_json_loads(stdout)
         except json.JSONDecodeError as exc:
             raise RelayerRejectionError(
                 REJECTED_INDETERMINATE,
@@ -639,7 +640,9 @@ class SafetyPlaneHeartbeatAbi:
         if not isinstance(declared_sha, str) or len(declared_sha) != 64:
             raise ValueError("Campo 'abi_sha256' inválido em SafetyPlane.json.")
         computed_sha = hashlib.sha256(
-            json.dumps(raw_abi, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            json.dumps(raw_abi, separators=(",", ":"), sort_keys=True, allow_nan=False).encode(
+                "utf-8"
+            )
         ).hexdigest()
         if computed_sha != declared_sha.lower():
             raise ValueError(
@@ -676,7 +679,7 @@ class SafetyPlaneHeartbeatAbi:
         path = Path(abi_path)
         if not path.is_file():
             raise FileNotFoundError(f"Arquivo ABI SafetyPlane.json não encontrado: {path}")
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = strict_json_loads(path.read_text(encoding="utf-8"))
         return cls(payload)
 
     def encode_record_heartbeat(

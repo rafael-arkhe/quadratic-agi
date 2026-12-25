@@ -24,7 +24,7 @@ from .errors import (
     RelayerRejectionError,
     resolve_exit_code,
 )
-from .juno_skill_mcp import canonical_jcs_bytes
+from .juno_skill_mcp import canonical_jcs_bytes, strict_json_loads
 from .ledger import RelayerLedgerPurgeReceipt, SqliteEffectLedger
 from .messages_ptbr import (
     CLI_USAGE_ERROR,
@@ -589,7 +589,7 @@ def _handle_verify(args: argparse.Namespace, *, as_json: bool) -> int:
 
     try:
         raw_text = args.manifest.read_text(encoding="utf-8")
-        manifest = json.loads(raw_text)
+        manifest = strict_json_loads(raw_text)
         validate_axelar_trust_declaration(manifest)
     except FileNotFoundError as exc:
         _emit_cli_output(
@@ -785,7 +785,7 @@ def _parse_functional_evidence_arg(raw_value: str) -> FunctionalEvidencePayload:
     parsed: Any
     if stripped.startswith("{"):
         try:
-            parsed = json.loads(stripped)
+            parsed = strict_json_loads(stripped)
         except json.JSONDecodeError as exc:
             raise ValueError(
                 format_operator_message(
@@ -799,7 +799,7 @@ def _parse_functional_evidence_arg(raw_value: str) -> FunctionalEvidencePayload:
         if candidate_path.is_file():
             raw_text = candidate_path.read_text(encoding="utf-8")
             try:
-                parsed = json.loads(raw_text)
+                parsed = strict_json_loads(raw_text)
             except json.JSONDecodeError as exc:
                 raise ValueError(
                     format_operator_message(
@@ -810,7 +810,7 @@ def _parse_functional_evidence_arg(raw_value: str) -> FunctionalEvidencePayload:
                 ) from exc
         else:
             try:
-                parsed = json.loads(stripped)
+                parsed = strict_json_loads(stripped)
             except json.JSONDecodeError as exc:
                 raise FileNotFoundError(
                     format_operator_message(
