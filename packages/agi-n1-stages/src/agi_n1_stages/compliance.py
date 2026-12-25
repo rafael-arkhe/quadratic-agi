@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import hashlib
 import importlib
 import json
 from dataclasses import asdict, dataclass
@@ -269,7 +268,10 @@ class RegulatoryTraceabilityCase:
 
         matrix_path = base_compliance_dir / "matriz-rastreabilidade-m6.json"
         if matrix_path.is_file():
-            matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+            matrix = loads_strict_json_object(
+                matrix_path.read_text(encoding="utf-8"),
+                context="matriz-rastreabilidade-m6.json",
+            )
             matrix_controls = matrix.get("controls", [])
             matrix_by_id: dict[str, dict[str, Any]] = {
                 str(ctrl.get("control_id", "")): ctrl
@@ -583,10 +585,7 @@ class M6ComplianceReport:
 
 
 def _canonical_sha256(payload: Any) -> str:
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(encoded).hexdigest()
+    return canonical_nfc_jcs_sha256(payload)
 
 
 def validate_m6_compliance(compliance_dir: Path | None = None) -> M6ComplianceReport:
@@ -613,8 +612,14 @@ def validate_m6_compliance(compliance_dir: Path | None = None) -> M6ComplianceRe
         )
 
     case = build_regulatory_traceability_case()
-    matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
-    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    matrix = loads_strict_json_object(
+        matrix_path.read_text(encoding="utf-8"),
+        context="matriz-rastreabilidade-m6.json",
+    )
+    registry = loads_strict_json_object(
+        registry_path.read_text(encoding="utf-8"),
+        context="registro-base-legal-finalidade.json",
+    )
 
     # Valida vínculo obrigatório aos recibos do Estágio 0 via registro tipado.
     binding = matrix.get("stage0_receipt_binding", {})
@@ -747,6 +752,7 @@ def export_independent_audit_trail(
 
     case = build_regulatory_traceability_case()
     for idx, receipt in enumerate(stage0_receipts):
+        _normalize_nfc_value(receipt)
         missing = [f for f in case.required_stage0_receipt_fields if f not in receipt]
         if missing:
             raise ValueError(f"Recibo Estágio 0 #{idx} sem campos obrigatórios: {missing}")
@@ -766,11 +772,19 @@ def export_independent_audit_trail(
         "raw_pii_onchain": False,
     }
     payload["audit_trail_sha256"] = _canonical_sha256(payload)
+    normalized_payload = _normalize_nfc_value(payload)
 
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
+            json.dumps(
+                normalized_payload,
+                indent=2,
+                ensure_ascii=False,
+                sort_keys=True,
+                allow_nan=False,
+            )
+            + "\n",
             encoding="utf-8",
         )
-    return payload
+    return normalized_payload
