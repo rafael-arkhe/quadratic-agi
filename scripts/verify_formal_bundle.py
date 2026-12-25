@@ -241,8 +241,8 @@ def _load_and_verify_bundle_with_manifest(
     lock_bytes = resolved_lock.read_bytes()
     _assert_not_pickle_artifact(lock_bytes, str(resolved_lock))
     lock = loads_strict_json_object(lock_bytes.decode("utf-8"), context=str(resolved_lock))
-    if not isinstance(lock, dict) or lock.get("schema_version") != LOCKFILE_SCHEMA_VERSION:
-        actual_schema = lock.get("schema_version") if isinstance(lock, dict) else None
+    if lock.get("schema_version") != LOCKFILE_SCHEMA_VERSION:
+        actual_schema = lock.get("schema_version")
         raise ValueError(
             f"FAIL_CLOSED: {FailClosedCode.INVALID_SCHEMA_VERSION} — "
             f"schema_version inválido em {resolved_lock}: {actual_schema!r} "

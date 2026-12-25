@@ -1162,6 +1162,172 @@ class VerifyReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(AbiDecodingError, "actionType fora do enum"):
             decode_action_receipt_v2_anchored_log(invalid_log)
 
+    def test_cli_rejects_duplicate_keys_nfc_collision_and_non_finite_json(self) -> None:
+        """`verify_receipt.py` falha fechado para chaves duplicadas, colisão NFC e NaN/Infinity em CLI."""
+        import contextlib
+        import io
+        import tempfile
+
+        bad_payloads = {
+            "duplicate_key": '{"receipt": {}, "receipt": {}}',
+            "nfc_collision": '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+            "nan_constant": '{"extra_metric": NaN}',
+            "infinity_constant": '{"extra_metric": Infinity}',
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            for label, raw_json in bad_payloads.items():
+                bad_file = tmp_root / f"bad_{label}.json"
+                bad_file.write_text(raw_json, encoding="utf-8")
+
+                for mode, extra_args in (
+                    ("offline-mmr", ["--bundle", str(bad_file)]),
+                    ("stage0", ["--rpc-url", "http://127.0.0.1:8545", "--receipt", str(bad_file)]),
+                    ("stage3", ["--rpc-url", "http://127.0.0.1:8545", "--receipt", str(bad_file)]),
+                ):
+                    with self.subTest(case=label, mode=mode):
+                        buf = io.StringIO()
+                        with contextlib.redirect_stdout(buf):
+                            rc = verify_receipt.main(["--mode", mode, "--json", *extra_args])
+                        self.assertEqual(rc, 1)
+                        payload = json.loads(buf.getvalue())
+                        self.assertFalse(payload["ok"])
+                        self.assertIn("FAIL_CLOSED", payload["error"])
+
+    def test_verify_agi_n1_receipts_and_generate_vector_index_reject_non_strict_json(self) -> None:
+        """`verify_agi_n1_receipts.py` e `generate_vector_index.py` rejeitam chaves duplicadas e NaN."""
+        import tempfile
+
+        # 1. verify_agi_n1_receipts.py --bundle
+        verify_n1_script = SCRIPTS_DIR / "verify_agi_n1_receipts.py"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for label, raw_json in (
+                ("duplicate_key", '{"stage0_receipts": [], "stage0_receipts": []}'),
+                ("nfc_collision", '{"caf\\u00e9": 1, "cafe\\u0301": 2}'),
+                ("nan_constant", '{"stage0_receipts": [NaN]}'),
+            ):
+                bad_bundle = Path(tmpdir) / f"n1_{label}.json"
+                bad_bundle.write_text(raw_json, encoding="utf-8")
+                proc = subprocess.run(
+                    [sys.executable, str(verify_n1_script), "--bundle", str(bad_bundle)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                with self.subTest(script="verify_agi_n1_receipts.py", case=label):
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertIn("FAIL_CLOSED", proc.stderr)
+
+        # 2. generate_vector_index.py com manifesto contendo chave duplicada / NaN
+        import generate_vector_index
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            bad_manifest_rel = "tests/vectors/bad_manifest.json"
+            bad_manifest_path = tmp_root / bad_manifest_rel
+            bad_manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            orig_root = generate_vector_index.REPO_ROOT
+            orig_manifests = generate_vector_index.DOMAIN_MANIFESTS
+            orig_federated = generate_vector_index.FEDERATED_CONFORMANCE_CATALOGS
+            try:
+                generate_vector_index.REPO_ROOT = tmp_root
+                generate_vector_index.DOMAIN_MANIFESTS = [("bad", bad_manifest_rel)]
+                generate_vector_index.FEDERATED_CONFORMANCE_CATALOGS = []
+                for label, raw_json in (
+                    ("duplicate_key", '{"domain": "bad", "domain": "bad"}'),
+                    ("nfc_collision", '{"domain": "bad", "caf\\u00e9": 1, "cafe\\u0301": 2}'),
+                    ("nan_constant", '{"domain": "bad", "score": NaN}'),
+                ):
+                    bad_manifest_path.write_text(raw_json, encoding="utf-8")
+                    with (
+                        self.subTest(script="generate_vector_index.py", case=label),
+                        self.assertRaisesRegex(ValueError, "FAIL_CLOSED"),
+                    ):
+                        generate_vector_index.build_index()
+            finally:
+                generate_vector_index.REPO_ROOT = orig_root
+                generate_vector_index.DOMAIN_MANIFESTS = orig_manifests
+                generate_vector_index.FEDERATED_CONFORMANCE_CATALOGS = orig_federated
+
+
+def _find_bare_json_loads_calls(source: str, filename: str) -> list[str]:
+    """Inspeciona AST Python e retorna violações de `json.loads` sem `object_pairs_hook` e `parse_constant`."""
+    tree = ast.parse(source, filename=filename)
+    json_module_aliases: set[str] = set()
+    json_loads_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "json":
+                    json_module_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "json":
+            for alias in node.names:
+                if alias.name == "loads":
+                    json_loads_aliases.add(alias.asname or alias.name)
+
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        is_json_loads = False
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "loads"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in json_module_aliases
+        ):
+            is_json_loads = True
+        elif isinstance(node.func, ast.Name) and node.func.id in json_loads_aliases:
+            is_json_loads = True
+        if not is_json_loads:
+            continue
+
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+        has_pairs_hook = "object_pairs_hook" in kw_map and not (
+            isinstance(kw_map["object_pairs_hook"], ast.Constant)
+            and kw_map["object_pairs_hook"].value is None
+        )
+        has_parse_constant = "parse_constant" in kw_map and not (
+            isinstance(kw_map["parse_constant"], ast.Constant)
+            and kw_map["parse_constant"].value is None
+        )
+        if not (has_pairs_hook and has_parse_constant):
+            violations.append(f"{filename}:{node.lineno}")
+    return violations
+
+
+def test_no_bare_json_loads_in_independent_verifiers() -> None:
+    """Guarda estrutural (AST): proíbe `json.loads` nu em qualquer `scripts/verify_*.py`."""
+    # Anti-vacuidade: o próprio detector deve sinalizar `json.loads` nu ou incompleto.
+    synthetic_bare = _find_bare_json_loads_calls(
+        "import json\nx = json.loads(raw)\n", "<synthetic>"
+    )
+    assert synthetic_bare == ["<synthetic>:2"]
+    synthetic_partial = _find_bare_json_loads_calls(
+        "import json\nx = json.loads(raw, parse_constant=fn)\n", "<synthetic>"
+    )
+    assert synthetic_partial == ["<synthetic>:2"]
+    synthetic_safe = _find_bare_json_loads_calls(
+        "import json\nx = json.loads(raw, parse_constant=fn, object_pairs_hook=hook)\n",
+        "<synthetic>",
+    )
+    assert synthetic_safe == []
+
+    verifier_files = sorted(SCRIPTS_DIR.glob("verify_*.py"))
+    assert verifier_files, "Nenhum script `scripts/verify_*.py` encontrado para auditoria AST"
+
+    violations: list[str] = []
+    for path in verifier_files:
+        rel = str(path.relative_to(REPO_ROOT))
+        violations.extend(_find_bare_json_loads_calls(path.read_text(encoding="utf-8"), rel))
+
+    assert not violations, (
+        "Chamadas diretas a `json.loads` sem `object_pairs_hook` e `parse_constant` "
+        "detectadas em verificadores independentes (use `loads_strict_json_object` / "
+        f"`loads_strict_json` de `agievm_verifier.agi_n1_receipt_canon`): {violations}"
+    )
+
 
 def test_verify_receipt_rejects_duplicate_json_keys() -> None:
     """Rejeita fail-closed chaves JSON duplicadas em verify_receipt.py e _loads_strict_json_object."""

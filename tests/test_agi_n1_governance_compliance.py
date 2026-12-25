@@ -355,6 +355,52 @@ def test_external_verifier_detects_tampering_and_enforces_isolation(
     assert any("diverge do pin ativo" in e for e in rep3["errors"])
 
 
+def test_external_verifier_rejects_duplicate_keys_nfc_collision_and_non_finite_json(
+    tmp_path: Path,
+) -> None:
+    """`scripts/verify_agi_n1_compliance.py` falha fechado para chaves duplicadas, colisão NFC e NaN/Infinity."""
+    malicious_payloads = {
+        "duplicate_key": (
+            '{"pinned_models": {}, "consent_scopes": [], "receipts": [], '
+            '"human_decisions": [], "receipts": []}'
+        ),
+        "nfc_collision": (
+            '{"pinned_models": {}, "consent_scopes": [], "receipts": [], '
+            '"human_decisions": [], "caf\\u00e9": 1, "cafe\\u0301": 2}'
+        ),
+        "nan_constant": (
+            '{"pinned_models": {}, "consent_scopes": [], "receipts": [], '
+            '"human_decisions": [], "extra_metric": NaN}'
+        ),
+        "infinity_constant": (
+            '{"pinned_models": {}, "consent_scopes": [], "receipts": [], '
+            '"human_decisions": [], "extra_metric": Infinity}'
+        ),
+    }
+    for label, raw_json in malicious_payloads.items():
+        bundle_path = tmp_path / f"bad_{label}.json"
+        bundle_path.write_text(raw_json, encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFIER_SCRIPT),
+                str(bundle_path),
+                "--now-epoch",
+                str(NOW_EPOCH),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 1, f"{label}: esperado exit 1, obtido {proc.returncode}"
+        out = json.loads(proc.stdout)
+        assert out["ok"] is False, f"{label}: esperado ok=False, obtido {out}"
+        assert out["copilot_isolated"] is True
+        assert any("FAIL_CLOSED" in err for err in out["errors"]), (
+            f"{label}: esperado erro FAIL_CLOSED, obtido {out['errors']}"
+        )
+
+
 def test_compliance_verifier_rejects_duplicate_keys_and_non_finite_json(tmp_path: Path) -> None:
     """O verificador de conformidade AGI-N1 rejeita chaves JSON duplicadas e NaN/Infinity fail-closed."""
     dup_path = tmp_path / "dup_bundle.json"

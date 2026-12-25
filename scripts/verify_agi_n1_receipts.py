@@ -37,6 +37,7 @@ from agi_core.receipt_kernel import (  # noqa: E402
     sign_digest_secp256k1,
 )
 from agi_n1_stages.verifier import assert_copilot_not_loaded, verify_all_stages  # noqa: E402
+from agievm_verifier.agi_n1_receipt_canon import loads_strict_json_object  # noqa: E402
 
 # Chave determinística de referência (Anvil Account #0 — uso exclusivo em testes/referência).
 _REFERENCE_OPERATOR_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
@@ -388,11 +389,18 @@ def main(argv: list[str] | None = None) -> int:
 
     assert "agi_core.copilot" not in sys.modules
 
-    bundle = (
-        json.loads(args.bundle.read_text(encoding="utf-8"))
-        if args.bundle is not None
-        else build_reference_bundle()
-    )
+    try:
+        bundle = (
+            loads_strict_json_object(
+                args.bundle.read_text(encoding="utf-8"),
+                context=f"bundle {args.bundle.name}",
+            )
+            if args.bundle is not None
+            else build_reference_bundle()
+        )
+    except (OSError, ValueError) as exc:
+        print(f"ERRO: {exc}", file=sys.stderr)
+        return 1
     report = verify_all_stages(bundle)
 
     assert_copilot_not_loaded()

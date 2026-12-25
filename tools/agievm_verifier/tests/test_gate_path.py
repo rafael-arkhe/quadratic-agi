@@ -3134,3 +3134,45 @@ def test_policy_epoch_and_gas_used_event_layouts_reject_legacy_truncation() -> N
     legacy_576_log = dict(v2_log, data=bytes_to_hex(v2_raw[:576]))
     with pytest.raises(AbiDecodingError, match="608 bytes"):
         decode_action_receipt_v2_anchored_log(legacy_576_log)
+
+
+def test_strict_json_and_sha256_nfc_jcs_contract() -> None:
+    """Valida o contrato canônico AACA/F0.1 em `agi_n1_receipt_canon.py`."""
+    from decimal import Decimal
+
+    from agievm_verifier import (
+        loads_strict_json,
+        loads_strict_json_object,
+        sha256_nfc_jcs_json,
+    )
+
+    # 1. Parsing estrito com parse_float=Decimal e listas/objetos válidos.
+    assert loads_strict_json("[1, 2, 3]") == [1, 2, 3]
+    parsed_obj = loads_strict_json_object('{"max_weight_norm": 25.0}', parse_float=Decimal)
+    assert parsed_obj == {"max_weight_norm": Decimal("25.0")}
+
+    # 2. Raiz não-objeto é rejeitada fail-closed em loads_strict_json_object.
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        loads_strict_json_object("[1, 2]", context="recibo")
+
+    # 3. Constantes não-finitas (NaN, Infinity, -Infinity) são rejeitadas fail-closed.
+    for token in ("NaN", "Infinity", "-Infinity"):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            loads_strict_json(f'{{"x": {token}}}')
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            loads_strict_json_object(f'{{"x": {token}}}')
+
+    # 4. Chaves duplicadas (literais e colisões pós-NFC) são rejeitadas fail-closed.
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        loads_strict_json('{"a": 1, "a": 2}')
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        loads_strict_json_object('{"caf\\u00e9": 1, "cafe\\u0301": 2}')
+
+    # 5. sha256_nfc_jcs_json produz digest idêntico para entradas NFC e NFD e suporta prefix_0x.
+    digest_nfc = sha256_nfc_jcs_json({"caf\u00e9": "a\u00e7\u00e3o", "z": 1})
+    digest_nfd = sha256_nfc_jcs_json({"z": 1, "cafe\u0301": "ac\u0327a\u0303o"})
+    assert digest_nfc == digest_nfd
+    assert len(digest_nfc) == 64
+    assert sha256_nfc_jcs_json({"a": 1}, prefix_0x=True) == f"0x{sha256_nfc_jcs_json({'a': 1})}"
+    with pytest.raises(ValueError):
+        sha256_nfc_jcs_json({"x": float("nan")})

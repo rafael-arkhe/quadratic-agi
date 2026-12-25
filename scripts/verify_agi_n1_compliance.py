@@ -27,6 +27,9 @@ from typing import Any
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+# Garantia estrutural de isolamento total em relação ao copiloto.
+assert "agi_core.copilot" not in sys.modules
+
 # Permite executar `python3 scripts/verify_agi_n1_compliance.py` sem instalação prévia do pacote.
 _VERIFIER_SRC = Path(__file__).resolve().parents[1] / "tools" / "agievm_verifier" / "src"
 if _VERIFIER_SRC.is_dir() and str(_VERIFIER_SRC) not in sys.path:
@@ -37,9 +40,6 @@ from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
     loads_strict_json_object,
     sha256_nfc_jcs_json,
 )
-
-# Garantia estrutural de isolamento total em relação ao copiloto.
-assert "agi_core.copilot" not in sys.modules
 
 MUTABLE_ALIASES: frozenset[str] = frozenset(
     {
@@ -65,10 +65,6 @@ RAW_PII_PATTERNS = (
         re.IGNORECASE,
     ),
 )
-
-
-def _sha256_canonical_hex(payload: Any) -> str:
-    return "0x" + sha256_nfc_jcs_json(payload)
 
 
 def _verify_ed25519(pubkey_hex: str, signature_hex: str, payload: dict[str, Any]) -> bool:
@@ -137,7 +133,7 @@ def verify_bundle(bundle: dict[str, Any], *, now_epoch: int | None = None) -> Ve
                 f"{prefix}: trilha regulatória não pode conceder autoridade final ao copiloto"
             )
 
-        expected_trail_hash = _sha256_canonical_hex(
+        expected_trail_hash = sha256_nfc_jcs_json(
             {
                 "domain": "AGI_N1_DECRETO_13135_2026_TRAIL",
                 "decreto": trail.get("decreto"),
@@ -148,7 +144,8 @@ def verify_bundle(bundle: dict[str, Any], *, now_epoch: int | None = None) -> Ve
                 "legal_review_completed": trail.get("legal_review_completed"),
                 "dpo_review_ref": trail.get("dpo_review_ref"),
                 "consent_scope": trail.get("consent_scope"),
-            }
+            },
+            prefix_0x=True,
         )
         if receipt.get("regulatory_trail_hash") != expected_trail_hash:
             report.fail(f"{prefix}: regulatory_trail_hash divergente")
@@ -164,12 +161,13 @@ def verify_bundle(bundle: dict[str, Any], *, now_epoch: int | None = None) -> Ve
                 report.fail(
                     f"{prefix}: versão {model_version!r} diverge do pin ativo {expected_pinned_version!r}"
                 )
-            expected_model_id = _sha256_canonical_hex(
+            expected_model_id = sha256_nfc_jcs_json(
                 {
                     "domain": "AGI_N1_PINNED_MODEL_ID",
                     "model_name": model_name,
                     "model_version": model_version,
-                }
+                },
+                prefix_0x=True,
             )
             if receipt.get("pinned_model_id") != expected_model_id:
                 report.fail(f"{prefix}: pinned_model_id inválido")
@@ -195,7 +193,7 @@ def verify_bundle(bundle: dict[str, Any], *, now_epoch: int | None = None) -> Ve
             report.fail(f"{prefix}: assinatura criptográfica da proposta inválida")
 
         safety = receipt.get("safety_decision") or {}
-        expected_receipt_hash = _sha256_canonical_hex(
+        expected_receipt_hash = sha256_nfc_jcs_json(
             {
                 "domain": "AGI_N1_RECEIPT",
                 "schema_version": receipt.get("schema_version"),
@@ -205,7 +203,8 @@ def verify_bundle(bundle: dict[str, Any], *, now_epoch: int | None = None) -> Ve
                 "adaptive_mode": receipt.get("adaptive_mode"),
                 "decision_code": receipt.get("decision_code"),
                 "safety_approved": bool(safety.get("approved")),
-            }
+            },
+            prefix_0x=True,
         )
         if receipt.get("receipt_hash") != expected_receipt_hash:
             report.fail(f"{prefix}: receipt_hash divergente")
@@ -299,7 +298,7 @@ def verify_bundle(bundle: dict[str, Any], *, now_epoch: int | None = None) -> Ve
             "final_action_hash": hd.get("final_action_hash"),
             "handle_time_ms": hd.get("handle_time_ms"),
         }
-        expected_id = _sha256_canonical_hex(hd_payload)
+        expected_id = sha256_nfc_jcs_json(hd_payload, prefix_0x=True)
         if hd.get("decision_id") != expected_id:
             report.fail(f"{prefix}: decision_id divergente")
         if not _verify_ed25519(
@@ -349,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
             "errors": [str(exc)],
             "copilot_isolated": "agi_core.copilot" not in sys.modules,
         }
-        print(json.dumps(output, indent=2, ensure_ascii=False))
+        print(json.dumps(output, indent=2, ensure_ascii=False, allow_nan=False))
         return 1
     report = verify_bundle(bundle, now_epoch=args.now_epoch)
     output = {
@@ -359,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
         "errors": report.errors,
         "copilot_isolated": "agi_core.copilot" not in sys.modules,
     }
-    print(json.dumps(output, indent=2, ensure_ascii=False))
+    print(json.dumps(output, indent=2, ensure_ascii=False, allow_nan=False))
     return 0 if report.ok else 1
 
 
