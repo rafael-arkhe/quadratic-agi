@@ -11,8 +11,11 @@ from typing import Any
 
 from agi_n1_stages.governance.schema import (
     canonical_json_bytes,
+    canonicalize_json_value,
     dumps_strict_json,
-    loads_strict_json_object,
+)
+from agi_n1_stages.governance.schema import (
+    loads_strict_json_object as loads_strict_json_object,
 )
 from agi_n1_stages.safety import (
     REASON_REJECTED_INDETERMINATE,
@@ -25,6 +28,9 @@ from agi_n1_stages.safety import (
     VETO_PII_WITHOUT_CONSENT,
     VETO_RAW_PII_IN_PAYLOAD,
     VETO_RISK_EXCEEDED,
+)
+from agi_n1_stages.telemetry import (
+    canonical_nfc_jcs_sha256 as canonical_nfc_jcs_sha256,
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -748,6 +754,7 @@ def export_independent_audit_trail(
 
     case = build_regulatory_traceability_case()
     for idx, receipt in enumerate(stage0_receipts):
+        canonicalize_json_value(receipt)
         missing = [f for f in case.required_stage0_receipt_fields if f not in receipt]
         if missing:
             raise ValueError(f"Recibo Estágio 0 #{idx} sem campos obrigatórios: {missing}")
@@ -767,11 +774,13 @@ def export_independent_audit_trail(
         "raw_pii_onchain": False,
     }
     payload["audit_trail_sha256"] = _canonical_sha256(payload)
+    normalized_payload = canonicalize_json_value(payload)
 
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(
-            dumps_strict_json(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
+            dumps_strict_json(normalized_payload, indent=2, ensure_ascii=False, sort_keys=True)
+            + "\n",
             encoding="utf-8",
         )
-    return payload
+    return normalized_payload

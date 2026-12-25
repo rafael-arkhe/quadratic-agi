@@ -14,9 +14,10 @@ from pathlib import Path
 from typing import Any
 
 from agi_n1_stages.governance.schema import (
-    dumps_strict_json,
-    loads_strict_json,
-    loads_strict_json_object,
+    loads_strict_json_object as loads_strict_json_object,
+)
+from agi_n1_stages.telemetry import (
+    canonical_nfc_jcs_sha256 as canonical_nfc_jcs_sha256,
 )
 
 _FORBIDDEN_PICKLE_SUFFIXES: frozenset[str] = frozenset({".pkl", ".pickle", ".dill", ".joblib"})
@@ -153,8 +154,11 @@ class AgiN1ABIRegistry:
                     f"Divergência file_sha256 no ABI '{name}': esperado={expected_file_sha256}, obtido={actual_file_sha256}"
                 )
 
-            parsed = loads_strict_json(raw_bytes.decode("utf-8"))
-            if isinstance(parsed, dict) and isinstance(parsed.get("abi"), list):
+            parsed = loads_strict_json_object(
+                raw_bytes.decode("utf-8"),
+                context=f"artefato ABI {file_name}",
+            )
+            if isinstance(parsed.get("abi"), list):
                 if parsed.get("schema_version") != EXPECTED_SCHEMA_VERSION:
                     raise ValueError(
                         f"schema_version inesperado em {file_name}: {parsed.get('schema_version')!r}"
@@ -163,13 +167,7 @@ class AgiN1ABIRegistry:
             else:
                 raise TypeError(f"Formato ABI inválido para {name}: {abi_file}")
 
-            canonical = dumps_strict_json(
-                raw_abi,
-                separators=(",", ":"),
-                sort_keys=True,
-                ensure_ascii=True,
-            )
-            actual_abi_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            actual_abi_sha256 = canonical_nfc_jcs_sha256(raw_abi)
             expected_abi_sha256 = str(meta["abi_sha256"])
             if actual_abi_sha256 != expected_abi_sha256:
                 raise ValueError(

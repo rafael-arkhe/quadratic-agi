@@ -4098,5 +4098,204 @@ def test_m6_retention_sweep_rejects_nan_and_preserves_nfc_hash(tmp_path: Path) -
     assert proc_extra_optout.returncode == 0, proc_extra_optout.stderr
 
 
+def test_agi_n1_abi_registry_rejects_duplicate_keys_and_nan(tmp_path: Path) -> None:
+    """Teste consumidor AACA/F0.1: `AgiN1ABIRegistry` rejeita chaves duplicadas (inclusive pós-NFC) e `NaN`."""
+    import shutil
+
+    from agi_n1_stages.abi_client import DEFAULT_ABI_DIR
+
+    assert "agi_core.copilot" not in sys.modules
+
+    def _copy_abi_dir(dest: Path) -> Path:
+        shutil.copytree(DEFAULT_ABI_DIR, dest)
+        return dest
+
+    # 1. manifest.json com chave duplicada exata -> fail-closed.
+    dup_manifest_dir = _copy_abi_dir(tmp_path / "dup_manifest")
+    manifest_text = (dup_manifest_dir / "manifest.json").read_text(encoding="utf-8")
+    tampered_dup = manifest_text.replace(
+        '"schema_version": "agi-n1-abi-v1",',
+        '"schema_version": "agi-n1-abi-v1",\n  "schema_version": "agi-n1-abi-v1",',
+        1,
+    )
+    assert tampered_dup != manifest_text
+    (dup_manifest_dir / "manifest.json").write_text(tampered_dup, encoding="utf-8")
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        AgiN1ABIRegistry(abi_dir=dup_manifest_dir)
+
+    # 2. manifest.json com colisão de chave pós-normalização NFC (`e\u0301` vs `\u00e9`) -> fail-closed.
+    nfc_manifest_dir = _copy_abi_dir(tmp_path / "nfc_manifest")
+    tampered_nfc = manifest_text.replace(
+        '"schema_version": "agi-n1-abi-v1",',
+        '"schema_version": "agi-n1-abi-v1",\n  "caf\\u00e9": 1,\n  "cafe\\u0301": 2,',
+        1,
+    )
+    (nfc_manifest_dir / "manifest.json").write_text(tampered_nfc, encoding="utf-8")
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        AgiN1ABIRegistry(abi_dir=nfc_manifest_dir)
+
+    # 3. manifest.json com constante não finita `NaN` -> fail-closed.
+    nan_manifest_dir = _copy_abi_dir(tmp_path / "nan_manifest")
+    tampered_nan = manifest_text.replace(
+        '"schema_version": "agi-n1-abi-v1",',
+        '"schema_version": "agi-n1-abi-v1",\n  "extra_nan": NaN,',
+        1,
+    )
+    (nan_manifest_dir / "manifest.json").write_text(tampered_nan, encoding="utf-8")
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        AgiN1ABIRegistry(abi_dir=nan_manifest_dir)
+
+    # 4. Artefato ABI com chave duplicada (com `file_sha256` atualizado para atingir o parser JSON).
+    dup_abi_dir = _copy_abi_dir(tmp_path / "dup_abi")
+    abi_path = dup_abi_dir / "SafetyPlane.json"
+    abi_text = abi_path.read_text(encoding="utf-8")
+    tampered_abi = abi_text.replace(
+        '"schema_version": "agi-n1-abi-v1",',
+        '"schema_version": "agi-n1-abi-v1",\n  "schema_version": "agi-n1-abi-v1",',
+        1,
+    )
+    assert tampered_abi != abi_text
+    abi_bytes = tampered_abi.encode("utf-8")
+    abi_path.write_bytes(abi_bytes)
+    manifest_obj = json.loads((dup_abi_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest_obj["contracts"]["SafetyPlane"]["file_sha256"] = hashlib.sha256(abi_bytes).hexdigest()
+    (dup_abi_dir / "manifest.json").write_text(
+        json.dumps(manifest_obj, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        AgiN1ABIRegistry(abi_dir=dup_abi_dir)
+
+    # 5. Artefato ABI com constante não finita `NaN` (com `file_sha256` atualizado).
+    nan_abi_dir = _copy_abi_dir(tmp_path / "nan_abi")
+    nan_abi_path = nan_abi_dir / "SafetyPlane.json"
+    tampered_nan_abi = abi_text.replace(
+        '"schema_version": "agi-n1-abi-v1",',
+        '"schema_version": "agi-n1-abi-v1",\n  "invalid_metric": NaN,',
+        1,
+    )
+    nan_abi_bytes = tampered_nan_abi.encode("utf-8")
+    nan_abi_path.write_bytes(nan_abi_bytes)
+    manifest_obj_nan = json.loads((nan_abi_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest_obj_nan["contracts"]["SafetyPlane"]["file_sha256"] = hashlib.sha256(
+        nan_abi_bytes
+    ).hexdigest()
+    (nan_abi_dir / "manifest.json").write_text(
+        json.dumps(manifest_obj_nan, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        AgiN1ABIRegistry(abi_dir=nan_abi_dir)
+
+    assert "agi_core.copilot" not in sys.modules
+
+
+def test_m6_compliance_and_audit_trail_reject_duplicate_keys_and_nan(tmp_path: Path) -> None:
+    """Teste consumidor AACA/F0.1: `validate_m6_compliance` e `export_independent_audit_trail` rejeitam duplicadas e `NaN`."""
+    import unicodedata
+
+    from agi_n1_stages.compliance import (
+        DEFAULT_COMPLIANCE_DIR,
+        _canonical_sha256,
+        build_regulatory_traceability_case,
+    )
+
+    assert "agi_core.copilot" not in sys.modules
+
+    orig_matrix_text = (DEFAULT_COMPLIANCE_DIR / "matriz-rastreabilidade-m6.json").read_text(
+        encoding="utf-8"
+    )
+    orig_registry_text = (DEFAULT_COMPLIANCE_DIR / "registro-base-legal-finalidade.json").read_text(
+        encoding="utf-8"
+    )
+
+    # 1. `matriz-rastreabilidade-m6.json` com chave duplicada exata -> fail-closed em validate_m6_compliance e verify().
+    dup_matrix_dir = tmp_path / "dup_matrix"
+    dup_matrix_dir.mkdir()
+    dup_matrix_text = orig_matrix_text.replace(
+        '"controls": [',
+        '"dup_key": 1,\n  "dup_key": 2,\n  "controls": [',
+        1,
+    )
+    assert dup_matrix_text != orig_matrix_text
+    (dup_matrix_dir / "matriz-rastreabilidade-m6.json").write_text(
+        dup_matrix_text, encoding="utf-8"
+    )
+    (dup_matrix_dir / "registro-base-legal-finalidade.json").write_text(
+        orig_registry_text, encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        validate_m6_compliance(compliance_dir=dup_matrix_dir)
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        build_regulatory_traceability_case().verify(compliance_dir=dup_matrix_dir)
+
+    # 2. `matriz-rastreabilidade-m6.json` com colisão pós-NFC -> fail-closed.
+    nfc_matrix_dir = tmp_path / "nfc_matrix"
+    nfc_matrix_dir.mkdir()
+    nfc_matrix_text = orig_matrix_text.replace(
+        '"controls": [',
+        '"a\\u00e7\\u00e3o": 1,\n  "ac\\u0327a\\u0303o": 2,\n  "controls": [',
+        1,
+    )
+    (nfc_matrix_dir / "matriz-rastreabilidade-m6.json").write_text(
+        nfc_matrix_text, encoding="utf-8"
+    )
+    (nfc_matrix_dir / "registro-base-legal-finalidade.json").write_text(
+        orig_registry_text, encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        validate_m6_compliance(compliance_dir=nfc_matrix_dir)
+
+    # 3. `registro-base-legal-finalidade.json` com `NaN` -> fail-closed.
+    nan_registry_dir = tmp_path / "nan_registry"
+    nan_registry_dir.mkdir()
+    nan_registry_text = orig_registry_text.replace(
+        '"processing_activities": [',
+        '"invalid_metric": NaN,\n  "processing_activities": [',
+        1,
+    )
+    assert nan_registry_text != orig_registry_text
+    (nan_registry_dir / "matriz-rastreabilidade-m6.json").write_text(
+        orig_matrix_text, encoding="utf-8"
+    )
+    (nan_registry_dir / "registro-base-legal-finalidade.json").write_text(
+        nan_registry_text, encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        validate_m6_compliance(compliance_dir=nan_registry_dir)
+
+    # 4. `export_independent_audit_trail` com `float("nan")` no recibo Estágio 0 -> fail-closed.
+    nan_receipt = {
+        "model_name": "arkhe-agi-n1",
+        "model_version": "1.0.0",
+        "policy_id": _h("policy-nan"),
+        "policy_version": "0.1.0",
+        "context_hash": _h("ctx-nan"),
+        "evidence_coverage": 9100,
+        "risk_score": float("nan"),
+        "safety_plane_decision": {"approved": True, "veto_hash": "0x" + "00" * 32},
+        "decision_code": "APPROVED",
+        "receipt_hash": _h("receipt-nan"),
+    }
+    with pytest.raises(ValueError):
+        export_independent_audit_trail(
+            stage0_receipts=[nan_receipt],
+            output_path=tmp_path / "should_not_exist.json",
+        )
+    assert not (tmp_path / "should_not_exist.json").exists()
+
+    # 5. `_canonical_sha256` rejeita `NaN`/`Infinity` e produz digest idêntico para NFC vs NFD.
+    with pytest.raises(ValueError):
+        _canonical_sha256({"score": float("nan")})
+    with pytest.raises(ValueError):
+        _canonical_sha256({"score": float("inf")})
+
+    nfc_str = unicodedata.normalize("NFC", "ação-auditoria")
+    nfd_str = unicodedata.normalize("NFD", "ação-auditoria")
+    assert nfc_str != nfd_str
+    assert _canonical_sha256({"chave": nfc_str}) == _canonical_sha256({"chave": nfd_str})
+    assert "agi_core.copilot" not in sys.modules
+
+
 if __name__ == "__main__":
     unittest.main()
