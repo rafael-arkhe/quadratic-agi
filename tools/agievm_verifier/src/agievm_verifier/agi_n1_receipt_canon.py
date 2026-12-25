@@ -13,7 +13,7 @@ import math
 import re
 import sys
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -1264,12 +1264,57 @@ def _reject_non_finite_json_constant(token: str) -> Any:
     )
 
 
-def _loads_strict_json_object(raw_text: str, *, context: str = "JSON") -> dict[str, Any]:
-    """Desserializa um objeto JSON em modo estrito (rejeita `NaN`/`Infinity` fail-closed)."""
-    parsed = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita em modo fail-closed chaves JSON duplicadas (incluindo colisões pós-NFC)."""
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in result or nfc_key in seen_nfc:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+            )
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def loads_strict_json(
+    raw_text: str,
+    *,
+    parse_float: Callable[[str], Any] | None = None,
+) -> Any:
+    """Desserializa JSON em modo estrito fail-closed (AACA/F0.1).
+
+    Rejeita constantes não finitas (`NaN`, `Infinity`, `-Infinity`) e chaves
+    duplicadas em objetos JSON (incluindo colisões após normalização NFC).
+    """
+    return json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_float=parse_float,
+    )
+
+
+def loads_strict_json_object(
+    raw_text: str,
+    *,
+    context: str = "JSON",
+    parse_float: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Desserializa um objeto JSON em modo estrito fail-closed (AACA/F0.1).
+
+    Rejeita `NaN`/`Infinity`, chaves duplicadas (inclusive colisões pós-NFC) e
+    payloads cuja raiz não seja um objeto JSON (`dict`).
+    """
+    parsed = loads_strict_json(raw_text, parse_float=parse_float)
     if not isinstance(parsed, dict):
         raise ValueError(f"FAIL_CLOSED: {context} deve conter um objeto JSON")
     return parsed
+
+
+_loads_strict_json_object = loads_strict_json_object
 
 
 class TrustedBaseManifestError(ValueError):
@@ -1717,6 +1762,14 @@ def canonicalize_jcs(payload: Any, *, normalize_nfc: bool = True) -> str:
     parts: list[str] = []
     _jcs_serialize(payload, parts, normalize_nfc=normalize_nfc)
     return "".join(parts)
+
+
+def sha256_nfc_jcs_json(payload: Any, *, prefix_0x: bool = False) -> str:
+    """Calcula SHA-256 hexadecimal do JSON canônico AACA/F0.1 (`UTF-8 -> NFC -> RFC 8785 JCS`)."""
+    digest = hashlib.sha256(
+        canonicalize_jcs(payload, normalize_nfc=True).encode("utf-8")
+    ).hexdigest()
+    return f"0x{digest}" if prefix_0x else digest
 
 
 def verify_trusted_base_manifest(

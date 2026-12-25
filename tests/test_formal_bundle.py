@@ -204,6 +204,44 @@ class FormalBundleVerificationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, expected_err):
                     verify_formal_bundle.load_and_verify_bundle(lock_dst)
 
+    def test_fails_closed_on_duplicate_keys_nfc_collision_and_non_finite_json(self) -> None:
+        """Rejeita fail-closed chaves duplicadas, colisão pós-NFC e NaN/Infinity em lockfile e conteúdo."""
+        base_lock_raw = (ROOT / "formal" / "bundle.lock.json").read_text(encoding="utf-8").strip()
+        assert base_lock_raw.endswith("}")
+
+        for label, suffix in (
+            ("duplicate_key", ', "schema_version": "arkhe-formal-bundle-lock-v2"}'),
+            ("nfc_collision", ', "caf\\u00e9": 1, "cafe\\u0301": 2}'),
+            ("nan_constant", ', "bad_metric": NaN}'),
+            ("infinity_constant", ', "bad_metric": Infinity}'),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmpdir:
+                tmp_root = Path(tmpdir)
+                lock_dst = tmp_root / "formal" / "bundle.lock.json"
+                lock_dst.parent.mkdir(parents=True, exist_ok=True)
+                lock_dst.write_text(base_lock_raw[:-1] + suffix + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    verify_formal_bundle.load_and_verify_bundle(lock_dst)
+
+        # Conteúdo interno (agi_params.json e agi_kernel_vectors.json) também deve rejeitar JSON não-estrito.
+        extracted = verify_formal_bundle.load_and_verify_bundle(
+            ROOT / "formal" / "bundle.lock.json"
+        )
+        for member_name, bad_payload in (
+            ("agi_params.json", b'{"max_weight_norm": 25.0, "max_weight_norm": 25.0}'),
+            ("agi_params.json", b'{"max_weight_norm": NaN}'),
+            (
+                "agi_kernel_vectors.json",
+                b'{"validate_neural_cert": [], "validate_neural_cert": []}',
+            ),
+            ("agi_kernel_vectors.json", b'{"validate_neural_cert": [Infinity]}'),
+        ):
+            with self.subTest(member=member_name, payload=bad_payload):
+                tampered = dict(extracted)
+                tampered[member_name] = bad_payload
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    verify_formal_bundle.verify_bundle_contents(tampered)
+
 
 if __name__ == "__main__":
     unittest.main()
