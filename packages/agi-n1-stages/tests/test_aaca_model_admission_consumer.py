@@ -66,7 +66,27 @@ from agi_n1_stages.verifier import (  # noqa: E402
 )
 
 
-def _valid_bundle(weights_sha256: str) -> PretrainingPromotionBundle:
+def _valid_neural_empirical_card() -> AacaAlgorithmCardRef:
+    return AacaAlgorithmCardRef(
+        schema_version=AACA_ALGORITHM_CARD_SCHEMA_VERSION,
+        algorithm_id="A21",
+        family="F6",
+        invariant_derivation="Atenção causal GQA com QK-Norm/RoPE e estabilidade em sequência longa.",
+        adversarial_mechanism_removed="remocao_qk_norm_colapso_atencao_sequencia_longa",
+        impossibility_bound="PAC: generalização em sequência longa condicionada a memória limitada",
+        problem_class="modelagem_sequencial_autoregressiva_atendimento_n1",
+        inductive_bias="transformer_causal_gqa_qk_norm_rope",
+        gate_id="A-G8",
+        evidence_digests=("a" * 64,),
+    )
+
+
+def _valid_bundle(
+    weights_sha256: str,
+    *,
+    card: AacaAlgorithmCardRef | None = None,
+) -> PretrainingPromotionBundle:
+    resolved_card = card if card is not None else _valid_neural_empirical_card()
     return PretrainingPromotionBundle(
         f1_experiment_hash="1" * 64,
         isoflop_forecast_id="isoflop-aaca-001",
@@ -78,12 +98,12 @@ def _valid_bundle(weights_sha256: str) -> PretrainingPromotionBundle:
         shard_report_digest="3" * 64,
         mup_evidence_digest="4" * 64,
         tokenizer_digest="5" * 64,
-        algorithm_id="A21",
-        problem_class="modelagem_sequencial_autoregressiva_atendimento_n1",
-        inductive_bias="transformer_causal_gqa_qk_norm_rope",
+        algorithm_id=resolved_card.algorithm_id,
+        problem_class=resolved_card.problem_class,
+        inductive_bias=resolved_card.inductive_bias,
         impossibility_bound_kind="PAC",
-        algorithm_card_digest="a" * 64,
-        derived_epistemic_state=EPISTEMIC_STATE_EMPIRICALLY_VALIDATED,
+        algorithm_card_digest=resolved_card.compute_card_digest(),
+        derived_epistemic_state=resolved_card.derive_epistemic_state(),
         epistemic_derivation_digest="b" * 64,
         global_agi_validated=False,
     )
@@ -218,7 +238,7 @@ def test_promote_and_verifier_reject_missing_algorithm_card_or_conformal_shift_e
     assert eroded_report.empirical_coverage < 1.0 - 0.10 - 0.02
 
     # Dataclasses imutáveis.
-    empirical_card = _valid_empirical_card()
+    empirical_card = _valid_neural_empirical_card()
     with pytest.raises(dataclasses.FrozenInstanceError):
         empirical_card.derived_epistemic_state = EPISTEMIC_STATE_FORMALLY_VERIFIED  # type: ignore[misc]
     with pytest.raises(dataclasses.FrozenInstanceError):

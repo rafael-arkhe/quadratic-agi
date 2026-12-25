@@ -8,6 +8,7 @@ append-only imutável e rejeição estrita de aliases mutáveis, alinhado ao ABI
 from __future__ import annotations
 
 import hashlib
+import hmac
 import math
 import sys
 import unicodedata
@@ -85,6 +86,9 @@ REASON_MISSING_ALGORITHM_CARD_V1 = "missing_algorithm_card_v1"
 REASON_INVALID_NEURAL_ALGORITHM_ID = "invalid_neural_algorithm_id"
 REASON_INVALID_ALGORITHM_CARD_FIELDS = "invalid_algorithm_card_fields"
 REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE = "unverified_or_self_declared_epistemic_state"
+REASON_ALGORITHM_CARD_DIGEST_MISMATCH = "algorithm_card_digest_mismatch"
+REASON_ALGORITHM_ID_MISMATCH = "algorithm_id_mismatch"
+REASON_DERIVED_EPISTEMIC_STATE_MISMATCH = "derived_epistemic_state_mismatch"
 
 AIBOM_SCHEMA_VERSION = "arkhe.aibom.v1"
 AIBOM_BOM_FORMAT = "CycloneDX"
@@ -1937,6 +1941,31 @@ class ModelVersionRegistryClient:
             algorithm_card,
             require_verified_evidence=True,
         )
+
+        # Cross-check fail-closed entre `verified_bundle` e `verified_card` (Seam S4 / AACA-I9):
+        # impede divergência silenciosa de `algorithm_card_digest`, `algorithm_id` e `derived_epistemic_state`.
+        crosscheck_reasons: list[str] = []
+        if not verified_bundle.algorithm_card_digest or not hmac.compare_digest(
+            verified_bundle.algorithm_card_digest, verified_card.card_digest
+        ):
+            crosscheck_reasons.append(REASON_ALGORITHM_CARD_DIGEST_MISMATCH)
+        if (
+            verified_bundle.algorithm_id or ""
+        ).strip().upper() != verified_card.algorithm_id.strip().upper():
+            crosscheck_reasons.append(REASON_ALGORITHM_ID_MISMATCH)
+        if (
+            verified_bundle.derived_epistemic_state or ""
+        ).strip().upper() != verified_card.derived_epistemic_state.strip().upper():
+            crosscheck_reasons.append(REASON_DERIVED_EPISTEMIC_STATE_MISMATCH)
+        if crosscheck_reasons:
+            dedup_crosscheck = tuple(dict.fromkeys(crosscheck_reasons))
+            raise AlgorithmCardRejectedError(
+                "Promoção bloqueada em modo fail-closed: divergência entre PretrainingPromotionBundle "
+                "e AlgorithmCard v1: " + ", ".join(dedup_crosscheck),
+                reason=dedup_crosscheck[0],
+                reasons=dedup_crosscheck,
+            )
+
         verified_conformal = verify_promotion_conformal_shift_report(conformal_shift_report)
 
         if bound_hash is None:
