@@ -55,3 +55,6 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP"]
 ignore = ["E501"]
+
+[tool.ruff.format]
+exclude = ["*.md"]
