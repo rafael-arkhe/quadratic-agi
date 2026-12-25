@@ -51,7 +51,13 @@ import signal
 import sqlite3
 import sys
 
-payload = json.loads(sys.stdin.read())
+def _reject_non_finite_json_constant(token: str) -> None:
+    raise SystemExit(
+        f"FAIL_CLOSED: constante JSON não-finita proibida no bootstrap do sandbox: {token!r}."
+    )
+
+
+payload = json.loads(sys.stdin.read(), parse_constant=_reject_non_finite_json_constant)
 workspace_dir = payload["workspace_dir"]
 max_memory_bytes = int(payload["max_memory_bytes"])
 max_cpu_seconds = int(payload["max_cpu_seconds"])
@@ -251,10 +257,16 @@ elif language == "sql":
         if cur.description is not None:
             columns = [desc[0] for desc in cur.description]
             rows = [list(row) for row in cur.fetchall()]
-            print(json.dumps({"columns": columns, "rows": rows}, sort_keys=True))
+            print(
+                json.dumps(
+                    {"columns": columns, "rows": rows},
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+            )
         else:
             conn.commit()
-            print(json.dumps({"rowcount": cur.rowcount}, sort_keys=True))
+            print(json.dumps({"rowcount": cur.rowcount}, sort_keys=True, allow_nan=False))
     finally:
         conn.close()
 else:
@@ -403,6 +415,7 @@ class LandlockCodeInterpreter:
                         "workspace_dir": str(workspace_path),
                     },
                     sort_keys=True,
+                    allow_nan=False,
                 )
                 child_env = {
                     "HOME": str(workspace_path),

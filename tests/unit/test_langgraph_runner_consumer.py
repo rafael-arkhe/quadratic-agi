@@ -72,7 +72,6 @@ from agi_core.langgraph_runner import (
 from agi_core.mcp_browser_sidecar import (
     MAX_MCP_RPC_LINE_BYTES,
     McpBrowserSidecarClient,
-    _reject_non_finite_json_constant,
     run_stdio_mcp_server,
 )
 from agi_core.vision_ocr import (
@@ -2568,7 +2567,7 @@ def test_blocks_6_11_enforce_f01_nfc_jcs_closed_vision_schema_and_mcp_nan_reject
 
     # 5. Parser/serializer JSON-RPC de mcp_browser_sidecar rejeita NaN/Infinity em entrada e saída.
     with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
-        _reject_non_finite_json_constant("NaN")
+        strict_json_loads('{"x": NaN}')
 
     mcp_config = BrowserSandboxConfig(
         allowed_domains=("127.0.0.1",),
