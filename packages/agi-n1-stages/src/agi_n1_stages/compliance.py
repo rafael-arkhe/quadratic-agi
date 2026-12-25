@@ -5,11 +5,15 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib
-import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from agi_n1_stages.governance.schema import (
+    canonical_json_bytes,
+    dumps_strict_json,
+    loads_strict_json_object,
+)
 from agi_n1_stages.safety import (
     REASON_REJECTED_INDETERMINATE,
     REASON_SAFETY_VETO,
@@ -260,7 +264,10 @@ class RegulatoryTraceabilityCase:
 
         matrix_path = base_compliance_dir / "matriz-rastreabilidade-m6.json"
         if matrix_path.is_file():
-            matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+            matrix = loads_strict_json_object(
+                matrix_path.read_text(encoding="utf-8"),
+                context="matriz-rastreabilidade-m6.json",
+            )
             matrix_controls = matrix.get("controls", [])
             matrix_by_id: dict[str, dict[str, Any]] = {
                 str(ctrl.get("control_id", "")): ctrl
@@ -574,10 +581,7 @@ class M6ComplianceReport:
 
 
 def _canonical_sha256(payload: Any) -> str:
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(encoded).hexdigest()
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
 def validate_m6_compliance(compliance_dir: Path | None = None) -> M6ComplianceReport:
@@ -604,8 +608,14 @@ def validate_m6_compliance(compliance_dir: Path | None = None) -> M6ComplianceRe
         )
 
     case = build_regulatory_traceability_case()
-    matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
-    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    matrix = loads_strict_json_object(
+        matrix_path.read_text(encoding="utf-8"),
+        context="matriz-rastreabilidade-m6.json",
+    )
+    registry = loads_strict_json_object(
+        registry_path.read_text(encoding="utf-8"),
+        context="registro-base-legal-finalidade.json",
+    )
 
     # Valida vínculo obrigatório aos recibos do Estágio 0 via registro tipado.
     binding = matrix.get("stage0_receipt_binding", {})
@@ -761,7 +771,7 @@ def export_independent_audit_trail(
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
+            dumps_strict_json(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
             encoding="utf-8",
         )
     return payload

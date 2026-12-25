@@ -12,12 +12,12 @@ Salvaguardas constitucionais:
 from __future__ import annotations
 
 import hashlib
-import json
 from dataclasses import dataclass
 from enum import StrEnum
 
 from agi_n1_stages.abi_client import AgiN1ABIRegistry
 from agi_n1_stages.episodic import N1EpisodicReader
+from agi_n1_stages.governance.schema import dumps_strict_json
 from agi_n1_stages.model_registry import ModelVersionRegistryClient
 from agi_n1_stages.runtime_client import (
     RUNTIME_HANDOFF_ADMITTED_STATUS,
@@ -413,7 +413,10 @@ class N1AdaptiveOrchestrator:
 
     @staticmethod
     def _compute_hash(domain: str, body: dict[str, object]) -> str:
-        raw = json.dumps({"domain": domain, **body}, sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
+        raw = dumps_strict_json(
+            {"domain": domain, **body},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
         return "0x" + hashlib.sha256(raw).hexdigest()

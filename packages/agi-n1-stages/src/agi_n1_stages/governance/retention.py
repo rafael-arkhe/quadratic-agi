@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import json
 import math
 import re
 from collections.abc import Iterable, Iterator, Mapping
@@ -33,6 +32,7 @@ from agi_n1_stages.governance.schema import (
     ConsentScopeRecord,
     canonical_json_bytes,
     canonical_json_text,
+    loads_strict_json,
     sha256_hex,
 )
 
@@ -145,10 +145,6 @@ def _format_utc_iso(dt: datetime) -> str:
     return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _reject_non_finite_json_constant(token: str) -> Any:
-    raise ValueError(f"Constante JSON não finita proibida em registro LGPD: {token!r}")
-
-
 def _validate_non_placeholder_text(value: Any, *, field_path: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"Campo {field_path!r} deve ser string, recebido {type(value).__name__}")
@@ -217,10 +213,7 @@ def load_retention_policies(
     if not path.is_file():
         raise ValueError(f"Registro de base legal e finalidade ausente: {path}")
 
-    registry = json.loads(
-        path.read_text(encoding="utf-8"),
-        parse_constant=_reject_non_finite_json_constant,
-    )
+    registry = loads_strict_json(path.read_text(encoding="utf-8"))
     if not isinstance(registry, dict):
         raise ValueError("registro-base-legal-finalidade.json deve ser um objeto JSON")
 

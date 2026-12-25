@@ -12,11 +12,12 @@ Opera em modo estritamente fail-closed:
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
+
+from agi_n1_stages.governance.schema import dumps_strict_json
 
 REASON_APPROVED = "APPROVED"
 REASON_SAFETY_VETO = "SAFETY_VETO"
@@ -284,7 +285,7 @@ class N1SafetyPlaneGuard:
         consent_scope: str,
         veto_reason: str,
     ) -> str:
-        encoded = json.dumps(
+        encoded = dumps_strict_json(
             {
                 "kind": "SAFETY_VETO",
                 "context_hash": context_hash,
@@ -294,6 +295,7 @@ class N1SafetyPlaneGuard:
             },
             sort_keys=True,
             separators=(",", ":"),
+            ensure_ascii=True,
         ).encode("utf-8")
         return "0x" + hashlib.sha256(encoded).hexdigest()
 

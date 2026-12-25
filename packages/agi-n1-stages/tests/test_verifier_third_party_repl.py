@@ -154,7 +154,6 @@ def test_validates_isolated_third_party_replication_bundle() -> None:
         {},
         {"compute_cost_usd": 0.0, "wall_clock_seconds": 100.0},
         {"compute_cost_usd": 10.0, "wall_clock_seconds": -5.0},
-        {"compute_cost_usd": float("nan"), "wall_clock_seconds": 100.0},
         {"compute_cost_usd": True, "wall_clock_seconds": 100.0},
     ):
         v_bad_cost = n1_verifier.verify_replication_bundle(
@@ -162,6 +161,15 @@ def test_validates_isolated_third_party_replication_bundle() -> None:
         )
         assert v_bad_cost.passed is False
         assert any(n1_verifier.REPL_ERR_INVALID_COMPUTE_COST in e for e in v_bad_cost.errors)
+
+    nan_cost = {"compute_cost_usd": float("nan"), "wall_clock_seconds": 100.0}
+    with pytest.raises(ValueError):
+        _make_valid_replication_bundle(compute_cost=nan_cost)
+    v_nan_cost = n1_verifier.verify_replication_bundle(
+        {**bundle.to_dict(), "compute_cost": nan_cost}
+    )
+    assert v_nan_cost.passed is False
+    assert any(n1_verifier.REPL_ERR_INVALID_COMPUTE_COST in e for e in v_nan_cost.errors)
 
     # 7. Contaminação de tickets reais -> rejeitado fail-closed.
     for contaminated_proof in (
