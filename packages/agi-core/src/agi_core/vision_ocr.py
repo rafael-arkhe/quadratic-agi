@@ -97,7 +97,7 @@ def _parse_structured_ocr_text(
 
     if cleaned.startswith("{") or cleaned.startswith("["):
         try:
-            parsed = json.loads(cleaned)
+            parsed = _strict_json_loads(cleaned)
         except json.JSONDecodeError:
             parsed = None
         if isinstance(parsed, dict):
@@ -343,7 +343,7 @@ def _default_http_transport(
             f"FAIL_CLOSED: falha de transporte HTTP ao consultar VLM ({url}): {exc}"
         ) from exc
     try:
-        parsed = json.loads(raw_body)
+        parsed = _strict_json_loads(raw_body)
     except json.JSONDecodeError as exc:
         raise LangGraphContractError(
             f"FAIL_CLOSED: resposta HTTP do VLM não é JSON válido: {exc}"
@@ -502,7 +502,7 @@ class VisionOcrGroundingAdapter:
 
             if isinstance(content, str):
                 try:
-                    parsed_content = json.loads(content)
+                    parsed_content = _strict_json_loads(content)
                 except json.JSONDecodeError as exc:
                     raise LangGraphContractError(
                         f"FAIL_CLOSED: conteúdo retornado pelo VLM HTTP não é JSON válido: {exc}"

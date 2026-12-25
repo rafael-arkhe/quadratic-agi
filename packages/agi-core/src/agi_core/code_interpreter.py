@@ -58,7 +58,7 @@ def _reject_non_finite_json_constant(token: str) -> None:
     )
 
 
-payload = json.loads(sys.stdin.read())
+payload = json.loads(sys.stdin.read(), parse_constant=_reject_non_finite_json_constant)
 workspace_dir = payload["workspace_dir"]
 max_memory_bytes = int(payload["max_memory_bytes"])
 max_cpu_seconds = int(payload["max_cpu_seconds"])
@@ -258,10 +258,32 @@ elif language == "sql":
         if cur.description is not None:
             columns = [desc[0] for desc in cur.description]
             rows = [list(row) for row in cur.fetchall()]
-            print(json.dumps({"columns": columns, "rows": rows}, sort_keys=True))
+            try:
+                print(
+                    json.dumps(
+                        {"columns": columns, "rows": rows},
+                        sort_keys=True,
+                        allow_nan=False,
+                    )
+                )
+            except ValueError as exc:
+                raise SystemExit(
+                    f"FAIL_CLOSED: resultado SQL contém constante JSON não-finita (NaN/Infinity): {exc}"
+                ) from None
         else:
             conn.commit()
-            print(json.dumps({"rowcount": cur.rowcount}, sort_keys=True))
+            try:
+                print(
+                    json.dumps(
+                        {"rowcount": cur.rowcount},
+                        sort_keys=True,
+                        allow_nan=False,
+                    )
+                )
+            except ValueError as exc:
+                raise SystemExit(
+                    f"FAIL_CLOSED: metadado SQL contém constante JSON não-finita (NaN/Infinity): {exc}"
+                ) from None
     finally:
         conn.close()
 else:
@@ -409,7 +431,7 @@ class LandlockCodeInterpreter:
             workspace_path = Path(td)
             os.chmod(workspace_path, 0o500)
             try:
-                child_payload = json.dumps(
+                child_payload = _serialize_child_payload(
                     {
                         "apply_landlock": apply_landlock,
                         "code": spec.code,
@@ -418,8 +440,7 @@ class LandlockCodeInterpreter:
                         "max_memory_bytes": spec.max_memory_bytes,
                         "sql_schema_statements": list(spec.sql_schema_statements),
                         "workspace_dir": str(workspace_path),
-                    },
-                    sort_keys=True,
+                    }
                 )
                 child_env = {
                     "HOME": str(workspace_path),
