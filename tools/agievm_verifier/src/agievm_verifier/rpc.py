@@ -18,6 +18,19 @@ from .abi import bytes_to_hex, hex_to_bytes
 RPC_URL_ENV_VARS: tuple[str, ...] = ("AGIEVM_RPC_URL", "ETH_RPC_URL")
 
 MAX_RPC_RESPONSE_BYTES = 2 * 1024 * 1024
+JSONRPC_VERSION: str = "2.0"
+JSONRPC_ENVELOPE_VERSION_KEY: str = "jsonrpc"
+JSONRPC_ENVELOPE_ID_KEY: str = "id"
+JSONRPC_ENVELOPE_RESULT_KEY: str = "result"
+JSONRPC_ENVELOPE_ERROR_KEY: str = "error"
+JSONRPC_ENVELOPE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        JSONRPC_ENVELOPE_VERSION_KEY,
+        JSONRPC_ENVELOPE_ID_KEY,
+        JSONRPC_ENVELOPE_RESULT_KEY,
+        JSONRPC_ENVELOPE_ERROR_KEY,
+    }
+)
 _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
     {
         "metadata.google.internal",
