@@ -68,6 +68,24 @@ PRETRAINING_ONLY_METRIC_KEYS: frozenset[str] = frozenset(
 
 APPROVED_F6_ASSURANCE_VERDICT = "VERIFIED_IN_PROTOCOL_SCOPE"
 
+ALLOWED_NEURAL_PROMOTION_ALGORITHM_IDS: frozenset[str] = frozenset({"A19", "A20", "A21", "A22"})
+ALLOWED_IMPOSSIBILITY_BOUND_KINDS: frozenset[str] = frozenset(
+    {"VC", "PAC", "IDENTIFIABILITY", "NFL"}
+)
+ALLOWED_PROMOTION_DERIVED_EPISTEMIC_STATES: frozenset[str] = frozenset(
+    {
+        "EMPIRICALLY_TESTED",
+        "EMPIRICALLY_VALIDATED",
+        "CALIBRATED_UNDER_SHIFT",
+        "FORMALLY_VERIFIED",
+        "PRODUCTION_CONTAINED",
+    }
+)
+REASON_MISSING_ALGORITHM_CARD_V1 = "missing_algorithm_card_v1"
+REASON_INVALID_NEURAL_ALGORITHM_ID = "invalid_neural_algorithm_id"
+REASON_INVALID_ALGORITHM_CARD_FIELDS = "invalid_algorithm_card_fields"
+REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE = "unverified_or_self_declared_epistemic_state"
+
 AIBOM_SCHEMA_VERSION = "arkhe.aibom.v1"
 AIBOM_BOM_FORMAT = "CycloneDX"
 AIBOM_SPEC_VERSION = "1.5"
@@ -1378,7 +1396,7 @@ def verify_refutation_clearance(
 
 @dataclass(frozen=True)
 class PretrainingPromotionBundle:
-    """Contrato imutável F1/F2/F4/F6 exigido antes de promover versão no `ModelRegistry`."""
+    """Contrato imutável F1/F2/F4/F6 + AACA exigido antes de promover versão no `ModelRegistry`."""
 
     f1_experiment_hash: str
     isoflop_forecast_id: str
@@ -1390,6 +1408,13 @@ class PretrainingPromotionBundle:
     shard_report_digest: str | None = None
     mup_evidence_digest: str | None = None
     tokenizer_digest: str = ""
+    algorithm_id: str | None = None
+    problem_class: str | None = None
+    inductive_bias: str | None = None
+    impossibility_bound_kind: str | None = None
+    algorithm_card_digest: str | None = None
+    derived_epistemic_state: str | None = None
+    epistemic_derivation_digest: str | None = None
     global_agi_validated: bool = False
 
 
@@ -1414,11 +1439,23 @@ def _coerce_promotion_bundle(
     if isinstance(bundle, PretrainingPromotionBundle):
         return bundle
     if isinstance(bundle, Mapping):
+        if "epistemic_state" in bundle or "self_declared_epistemic_state" in bundle:
+            raise PretrainingPromotionRejectedError(
+                "Promoção bloqueada em modo fail-closed: epistemic_state auto-declarado em payload "
+                "bruto é proibido (Seam S4 / AACA-I9); forneça derived_epistemic_state e "
+                "epistemic_derivation_digest derivados de artefatos verificados.",
+                reason=REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
+            )
         verdict_raw = bundle.get("f6_assurance_verdict", "")
         if hasattr(verdict_raw, "value"):
             verdict_str = str(verdict_raw.value)
         else:
             verdict_str = str(verdict_raw)
+        card_map = (
+            bundle.get("algorithm_card")
+            if isinstance(bundle.get("algorithm_card"), Mapping)
+            else {}
+        )
         return PretrainingPromotionBundle(
             f1_experiment_hash=str(bundle.get("f1_experiment_hash", "")),
             isoflop_forecast_id=str(bundle.get("isoflop_forecast_id", "")),
@@ -1430,6 +1467,15 @@ def _coerce_promotion_bundle(
             shard_report_digest=bundle.get("shard_report_digest"),  # type: ignore[arg-type]
             mup_evidence_digest=bundle.get("mup_evidence_digest"),  # type: ignore[arg-type]
             tokenizer_digest=bundle.get("tokenizer_digest", ""),  # type: ignore[arg-type]
+            algorithm_id=bundle.get("algorithm_id", card_map.get("algorithm_id")),  # type: ignore[arg-type]
+            problem_class=bundle.get("problem_class", card_map.get("problem_class")),  # type: ignore[arg-type]
+            inductive_bias=bundle.get("inductive_bias", card_map.get("inductive_bias")),  # type: ignore[arg-type]
+            impossibility_bound_kind=bundle.get(
+                "impossibility_bound_kind", card_map.get("impossibility_bound_kind")
+            ),  # type: ignore[arg-type]
+            algorithm_card_digest=bundle.get("algorithm_card_digest"),  # type: ignore[arg-type]
+            derived_epistemic_state=bundle.get("derived_epistemic_state"),  # type: ignore[arg-type]
+            epistemic_derivation_digest=bundle.get("epistemic_derivation_digest"),  # type: ignore[arg-type]
             global_agi_validated=bool(bundle.get("global_agi_validated", False)),
         )
     raise PretrainingPromotionRejectedError(
@@ -1533,6 +1579,57 @@ def verify_pretraining_promotion_bundle(
     if coerced.global_agi_validated or requested_global_agi_claim:
         reasons.append("global_agi_validated_locked_false")
 
+    # Validação fail-closed AACA: AlgorithmCard v1 (A19-A22) + epistemic_state derivado (Seam S4 / AACA-I9)
+    raw_algo_id = coerced.algorithm_id
+    if not isinstance(raw_algo_id, str) or not raw_algo_id.strip():
+        clean_algo_id = None
+        reasons.append(REASON_MISSING_ALGORITHM_CARD_V1)
+    else:
+        clean_algo_id = raw_algo_id.strip().upper()
+        if clean_algo_id not in ALLOWED_NEURAL_PROMOTION_ALGORITHM_IDS:
+            reasons.append(REASON_INVALID_NEURAL_ALGORITHM_ID)
+
+    raw_card_digest = coerced.algorithm_card_digest
+    if raw_card_digest is None or (
+        isinstance(raw_card_digest, str) and not raw_card_digest.strip()
+    ):
+        card_digest = None
+        reasons.append(REASON_MISSING_ALGORITHM_CARD_V1)
+    else:
+        card_digest = _normalize_sha256_hex(raw_card_digest)
+        if card_digest is None:
+            reasons.append(REASON_MISSING_ALGORITHM_CARD_V1)
+
+    clean_problem_class = (
+        coerced.problem_class.strip() if isinstance(coerced.problem_class, str) else ""
+    )
+    clean_inductive_bias = (
+        coerced.inductive_bias.strip() if isinstance(coerced.inductive_bias, str) else ""
+    )
+    clean_bound_kind = (
+        coerced.impossibility_bound_kind.strip().upper()
+        if isinstance(coerced.impossibility_bound_kind, str)
+        else ""
+    )
+    if (
+        not clean_problem_class
+        or not clean_inductive_bias
+        or clean_bound_kind not in ALLOWED_IMPOSSIBILITY_BOUND_KINDS
+    ):
+        reasons.append(REASON_INVALID_ALGORITHM_CARD_FIELDS)
+
+    clean_epistemic_state = (
+        coerced.derived_epistemic_state.strip().upper()
+        if isinstance(coerced.derived_epistemic_state, str)
+        else ""
+    )
+    epistemic_deriv_digest = _normalize_sha256_hex(coerced.epistemic_derivation_digest)
+    if (
+        clean_epistemic_state not in ALLOWED_PROMOTION_DERIVED_EPISTEMIC_STATES
+        or epistemic_deriv_digest is None
+    ):
+        reasons.append(REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE)
+
     if expected_weights_sha256 is not None:
         expected_hex = _normalize_sha256_hex(expected_weights_sha256)
         if expected_hex is None:
@@ -1559,6 +1656,13 @@ def verify_pretraining_promotion_bundle(
         shard_report_digest=shard_digest,
         mup_evidence_digest=mup_digest,
         tokenizer_digest=tokenizer_digest or "",
+        algorithm_id=clean_algo_id,
+        problem_class=clean_problem_class,
+        inductive_bias=clean_inductive_bias,
+        impossibility_bound_kind=clean_bound_kind,
+        algorithm_card_digest=card_digest,
+        derived_epistemic_state=clean_epistemic_state,
+        epistemic_derivation_digest=epistemic_deriv_digest,
         global_agi_validated=False,
     )
 
@@ -1580,8 +1684,10 @@ class ModelVersionRecord:
     weights_sha256: str | None = None
     refutation_prereg_digest: str | None = None
     aibom_digest: str | None = None
+    algorithm_id: str | None = None
     algorithm_card_digest: str | None = None
     derived_epistemic_state: str | None = None
+    epistemic_derivation_digest: str | None = None
     conformal_shift_report_digest: str | None = None
 
 
@@ -1656,8 +1762,10 @@ class ModelVersionRegistryClient:
                     weights_sha256=prev_rec.weights_sha256,
                     refutation_prereg_digest=prev_rec.refutation_prereg_digest,
                     aibom_digest=prev_rec.aibom_digest,
+                    algorithm_id=prev_rec.algorithm_id,
                     algorithm_card_digest=prev_rec.algorithm_card_digest,
                     derived_epistemic_state=prev_rec.derived_epistemic_state,
+                    epistemic_derivation_digest=prev_rec.epistemic_derivation_digest,
                     conformal_shift_report_digest=prev_rec.conformal_shift_report_digest,
                 )
 
@@ -1671,8 +1779,10 @@ class ModelVersionRegistryClient:
             weights_sha256=existing.weights_sha256,
             refutation_prereg_digest=existing.refutation_prereg_digest,
             aibom_digest=existing.aibom_digest,
+            algorithm_id=existing.algorithm_id,
             algorithm_card_digest=existing.algorithm_card_digest,
             derived_epistemic_state=existing.derived_epistemic_state,
+            epistemic_derivation_digest=existing.epistemic_derivation_digest,
             conformal_shift_report_digest=existing.conformal_shift_report_digest,
         )
         self._records[key] = updated
@@ -1711,8 +1821,10 @@ class ModelVersionRegistryClient:
             weights_sha256=normalized,
             refutation_prereg_digest=existing.refutation_prereg_digest,
             aibom_digest=existing.aibom_digest,
+            algorithm_id=existing.algorithm_id,
             algorithm_card_digest=existing.algorithm_card_digest,
             derived_epistemic_state=existing.derived_epistemic_state,
+            epistemic_derivation_digest=existing.epistemic_derivation_digest,
             conformal_shift_report_digest=existing.conformal_shift_report_digest,
         )
         self._records[key] = updated
@@ -1744,8 +1856,10 @@ class ModelVersionRegistryClient:
                     weights_sha256=prev_rec.weights_sha256,
                     refutation_prereg_digest=prev_rec.refutation_prereg_digest,
                     aibom_digest=prev_rec.aibom_digest,
+                    algorithm_id=prev_rec.algorithm_id,
                     algorithm_card_digest=prev_rec.algorithm_card_digest,
                     derived_epistemic_state=prev_rec.derived_epistemic_state,
+                    epistemic_derivation_digest=prev_rec.epistemic_derivation_digest,
                     conformal_shift_report_digest=prev_rec.conformal_shift_report_digest,
                 )
 
@@ -1802,7 +1916,7 @@ class ModelVersionRegistryClient:
                 reason="missing_bound_weights_sha256",
             )
 
-        verify_pretraining_promotion_bundle(
+        verified_bundle = verify_pretraining_promotion_bundle(
             promotion_bundle,
             expected_weights_sha256=expected_weights,
         )
@@ -1838,8 +1952,10 @@ class ModelVersionRegistryClient:
             weights_sha256=expected_weights,
             refutation_prereg_digest=verified_clearance.prereg_digest,
             aibom_digest=verified_aibom_digest,
+            algorithm_id=verified_bundle.algorithm_id,
             algorithm_card_digest=verified_card.card_digest,
             derived_epistemic_state=verified_card.derived_epistemic_state,
+            epistemic_derivation_digest=verified_bundle.epistemic_derivation_digest,
             conformal_shift_report_digest=verified_conformal.report_digest,
         )
         self._records[key] = updated

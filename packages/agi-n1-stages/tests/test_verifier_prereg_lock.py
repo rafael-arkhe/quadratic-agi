@@ -229,6 +229,13 @@ def test_model_registry_client_rejects_promotion_without_f2_f6_bundle() -> None:
         shard_report_digest="3" * 64,
         mup_evidence_digest="4" * 64,
         tokenizer_digest="5" * 64,
+        algorithm_id="A21",
+        problem_class="modelagem_sequencial_autoregressiva",
+        inductive_bias="transformer_causal_gqa_qk_norm_rope",
+        impossibility_bound_kind="PAC",
+        algorithm_card_digest="a" * 64,
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest="b" * 64,
         global_agi_validated=False,
     )
 
@@ -374,6 +381,13 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
         shard_report_digest=shard_digest,
         mup_evidence_digest=mup_digest,
         tokenizer_digest="c" * 64,
+        algorithm_id="A21",
+        problem_class="modelagem_sequencial_autoregressiva",
+        inductive_bias="transformer_causal_gqa_qk_norm_rope",
+        impossibility_bound_kind="PAC",
+        algorithm_card_digest="a" * 64,
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest="b" * 64,
         global_agi_validated=False,
     )
 
@@ -418,6 +432,13 @@ def test_model_registry_client_rejects_missing_shard_or_mup_digest() -> None:
         "weights_sha256": weights_sha256,
         "external_replication_count": 1,
         "evidence_metrics": {"ood_score": 0.84, "retention_score": 0.99},
+        "algorithm_id": "A21",
+        "problem_class": "modelagem_sequencial_autoregressiva",
+        "inductive_bias": "transformer_causal_gqa_qk_norm_rope",
+        "impossibility_bound_kind": "PAC",
+        "algorithm_card_digest": "a" * 64,
+        "derived_epistemic_state": "EMPIRICALLY_TESTED",
+        "epistemic_derivation_digest": "b" * 64,
         "global_agi_validated": False,
     }
     with pytest.raises(PretrainingPromotionRejectedError) as exc_map_missing:
@@ -540,6 +561,13 @@ def test_model_registry_client_requires_tokenizer_digest_fail_closed() -> None:
         evidence_metrics={"ood_score": 0.85, "retention_score": 0.98},
         shard_report_digest=shard_digest,
         mup_evidence_digest=mup_digest,
+        algorithm_id="A21",
+        problem_class="modelagem_sequencial_autoregressiva",
+        inductive_bias="transformer_causal_gqa_qk_norm_rope",
+        impossibility_bound_kind="PAC",
+        algorithm_card_digest="a" * 64,
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest="b" * 64,
         global_agi_validated=False,
     )
     assert omitted_bundle.tokenizer_digest == ""
@@ -571,6 +599,13 @@ def test_model_registry_client_requires_tokenizer_digest_fail_closed() -> None:
         "evidence_metrics": {"ood_score": 0.85, "retention_score": 0.98},
         "shard_report_digest": shard_digest,
         "mup_evidence_digest": mup_digest,
+        "algorithm_id": "A21",
+        "problem_class": "modelagem_sequencial_autoregressiva",
+        "inductive_bias": "transformer_causal_gqa_qk_norm_rope",
+        "impossibility_bound_kind": "PAC",
+        "algorithm_card_digest": "a" * 64,
+        "derived_epistemic_state": "EMPIRICALLY_TESTED",
+        "epistemic_derivation_digest": "b" * 64,
         "global_agi_validated": False,
     }
     with pytest.raises(PretrainingPromotionRejectedError) as exc_map_missing_tok:

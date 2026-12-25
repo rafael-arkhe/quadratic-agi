@@ -78,6 +78,13 @@ def _valid_bundle(weights_sha256: str) -> PretrainingPromotionBundle:
         shard_report_digest="3" * 64,
         mup_evidence_digest="4" * 64,
         tokenizer_digest="5" * 64,
+        algorithm_id="A21",
+        problem_class="modelagem_sequencial_autoregressiva_atendimento_n1",
+        inductive_bias="transformer_causal_gqa_qk_norm_rope",
+        impossibility_bound_kind="PAC",
+        algorithm_card_digest="a" * 64,
+        derived_epistemic_state=EPISTEMIC_STATE_EMPIRICALLY_VALIDATED,
+        epistemic_derivation_digest="b" * 64,
         global_agi_validated=False,
     )
 
