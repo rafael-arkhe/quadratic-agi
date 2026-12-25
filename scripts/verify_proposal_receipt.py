@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from types import ModuleType
-from typing import Any, NoReturn
+from typing import Any
 
 # Garante resolução standalone de `agievm_verifier` para contrato TCB e normalização fail-closed.
 _AGIEVM_VERIFIER_SRC = Path(__file__).resolve().parents[1] / "tools" / "agievm_verifier" / "src"
@@ -33,6 +33,7 @@ from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
     REASON_REJECTED_INVALID_SIGNATURE,
     assert_tcb_isolated,
     derive_stage0_decision_fail_closed,
+    loads_strict_json_object,
     normalize_stage0_decision_label,
     validate_evidence_not_observational_telemetry,
 )
@@ -60,11 +61,6 @@ def _normalize_for_pii_scan(raw_text: str) -> str:
     normalized = unicodedata.normalize("NFKC", raw_text)
     without_cf = "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
     return without_cf.translate(_CONFUSABLE_DASH_TRANSLATION)
-
-
-def _reject_non_finite_json_constant(token: str) -> NoReturn:
-    """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
-    raise ValueError(f"Valor numérico não-finito ({token}) proibido no recibo (F0.1/F0.2)")
 
 
 def _assert_isolation() -> None:
@@ -259,7 +255,10 @@ def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float 
                 f"FAIL_CLOSED: redirecionamento HTTP bloqueado (HTTP {int(status)})."
             )
         raw = _read_bounded(resp, MAX_RPC_RESPONSE_BYTES)
-    body = json.loads(raw.decode("utf-8"))
+    body = loads_strict_json_object(
+        raw.decode("utf-8"),
+        context=f"resposta JSON-RPC ({method})",
+    )
     if "error" in body and body["error"] is not None:
         raise RuntimeError(f"Erro JSON-RPC em {method}: {body['error']}")
     return body.get("result")
@@ -637,9 +636,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        receipt_data = json.loads(
+        receipt_data = loads_strict_json_object(
             receipt_path.read_text(encoding="utf-8"),
-            parse_constant=_reject_non_finite_json_constant,
+            context=str(receipt_path),
         )
     except Exception as exc:
         verdict = {

@@ -19,6 +19,12 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+_VERIFIER_SRC = REPO_ROOT / "tools" / "agievm_verifier" / "src"
+if _VERIFIER_SRC.is_dir() and str(_VERIFIER_SRC) not in sys.path:
+    sys.path.insert(0, str(_VERIFIER_SRC))
+
+from agievm_verifier.agi_n1_receipt_canon import loads_strict_json_object  # noqa: E402
+
 VECTORS_DIR = REPO_ROOT / "tests" / "vectors"
 INDEX_FILE = VECTORS_DIR / "index.json"
 
@@ -57,7 +63,7 @@ def build_index() -> dict:
                 f"Manifesto de domínio ausente: {rel_path}. "
                 "Execute `cargo run --locked -p arkhe-crypto --bin generate_fips204_vectors -- --write all` antes do índice."
             )
-        data = json.loads(full_path.read_text(encoding="utf-8"))
+        data = loads_strict_json_object(full_path.read_text(encoding="utf-8"), context=rel_path)
         if data.get("domain") != expected_domain:
             raise ValueError(
                 f"Domínio inesperado em {rel_path}: esperado '{expected_domain}', encontrado '{data.get('domain')}'"
@@ -88,7 +94,7 @@ def build_index() -> dict:
                 f"Catálogo de conformidade federado ausente: {rel_path}. "
                 f"Espelhe byte-a-byte a partir de `{canonical_source}` antes de regenerar o índice."
             )
-        data = json.loads(full_path.read_text(encoding="utf-8"))
+        data = loads_strict_json_object(full_path.read_text(encoding="utf-8"), context=rel_path)
         if data.get("schema_version") != expected_schema_version:
             raise ValueError(
                 f"schema_version inesperado em {rel_path}: esperado '{expected_schema_version}', "
@@ -215,7 +221,7 @@ def build_index() -> dict:
 
 
 def generate_content() -> str:
-    return json.dumps(build_index(), indent=2, ensure_ascii=False) + "\n"
+    return json.dumps(build_index(), indent=2, ensure_ascii=False, allow_nan=False) + "\n"
 
 
 def main() -> int:

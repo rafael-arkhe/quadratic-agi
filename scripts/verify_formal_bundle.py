@@ -24,7 +24,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
-import json
 import pickletools
 import re
 import sys
@@ -42,6 +41,8 @@ if _VERIFIER_SRC.is_dir() and str(_VERIFIER_SRC) not in sys.path:
 from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
     ERR_TRUSTED_BASE_MISSING_FIELD,
     TrustedBaseManifestError,
+    loads_strict_json_object,
+    sha256_nfc_jcs_json,
 )
 from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
     TrustedBaseManifest as CanonicalTrustedBaseManifest,
@@ -119,18 +120,15 @@ def _verify_bundle_manifest_identity(
             "manifest.json ausente no bundle formal"
         )
     try:
-        manifest_data = json.loads(extracted["manifest.json"].decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        manifest_data = loads_strict_json_object(
+            extracted["manifest.json"].decode("utf-8"),
+            context="manifest.json",
+        )
+    except (UnicodeDecodeError, ValueError) as exc:
         raise ValueError(
             f"FAIL_CLOSED: {FailClosedCode.IDENTITY_DIVERGENCE} — "
             f"manifest.json inválido no bundle formal: {exc}"
         ) from exc
-
-    if not isinstance(manifest_data, dict):
-        raise ValueError(
-            f"FAIL_CLOSED: {FailClosedCode.IDENTITY_DIVERGENCE} — "
-            "manifest.json deve ser um objeto JSON"
-        )
 
     for identity_key in ("bundle_name", "version", "source_repo", "source_rev"):
         lock_val = lock.get(identity_key)
@@ -169,11 +167,6 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _sha256_canonical_json(payload: Any) -> str:
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return _sha256_bytes(canonical.encode("utf-8"))
-
-
 def build_formal_trusted_base_manifest(
     lock: dict[str, Any],
     extracted: dict[str, bytes],
@@ -194,7 +187,10 @@ def build_formal_trusted_base_manifest(
                 f"FAIL_CLOSED: artefato obrigatório {member!r} ausente para compor TrustedBaseManifest"
             )
 
-    bundle_manifest = json.loads(extracted["manifest.json"].decode("utf-8"))
+    bundle_manifest = loads_strict_json_object(
+        extracted["manifest.json"].decode("utf-8"),
+        context="manifest.json",
+    )
     source_repo = str(bundle_manifest.get("source_repo") or lock.get("source_repo") or "")
     source_rev = str(bundle_manifest.get("source_rev") or lock.get("source_rev") or "")
     source_files = {
@@ -202,20 +198,20 @@ def build_formal_trusted_base_manifest(
         for name in sorted(extracted)
         if name != "manifest.json"
     }
-    source_hash = _sha256_canonical_json(
+    source_hash = sha256_nfc_jcs_json(
         {
             "files": source_files,
             "source_repo": source_repo,
             "source_rev": source_rev,
         }
     )
-    proof_hash = _sha256_canonical_json(
+    proof_hash = sha256_nfc_jcs_json(
         {
             "acal_tau_sha256": _sha256_bytes(extracted[ACAL_TAU_MEMBER]),
             "vectors_sha256": _sha256_bytes(extracted["agi_kernel_vectors.json"]),
         }
     )
-    axioms_manifest_hash = _sha256_canonical_json(
+    axioms_manifest_hash = sha256_nfc_jcs_json(
         {
             "agi_kernel_abi_sha256": _sha256_bytes(extracted["agi_kernel_abi.json"]),
             "agi_params_sha256": _sha256_bytes(extracted["agi_params.json"]),
@@ -244,9 +240,9 @@ def _load_and_verify_bundle_with_manifest(
 
     lock_bytes = resolved_lock.read_bytes()
     _assert_not_pickle_artifact(lock_bytes, str(resolved_lock))
-    lock = json.loads(lock_bytes.decode("utf-8"))
-    if not isinstance(lock, dict) or lock.get("schema_version") != LOCKFILE_SCHEMA_VERSION:
-        actual_schema = lock.get("schema_version") if isinstance(lock, dict) else None
+    lock = loads_strict_json_object(lock_bytes.decode("utf-8"), context=str(resolved_lock))
+    if lock.get("schema_version") != LOCKFILE_SCHEMA_VERSION:
+        actual_schema = lock.get("schema_version")
         raise ValueError(
             f"FAIL_CLOSED: {FailClosedCode.INVALID_SCHEMA_VERSION} — "
             f"schema_version inválido em {resolved_lock}: {actual_schema!r} "
@@ -420,7 +416,11 @@ def verify_acal_tau_module(extracted: dict[str, bytes]) -> str:
 
 def verify_bundle_contents(extracted: dict[str, bytes]) -> dict[str, Any]:
     """Valida parâmetros e vetores canônicos extraídos do bundle verificado."""
-    params = json.loads(extracted["agi_params.json"].decode("utf-8"), parse_float=Decimal)
+    params = loads_strict_json_object(
+        extracted["agi_params.json"].decode("utf-8"),
+        context="agi_params.json",
+        parse_float=Decimal,
+    )
     max_weight_norm = Decimal(params["max_weight_norm"])
     max_weight_norm_fp = int(max_weight_norm * Decimal(FIXED_POINT_SCALE))
     if max_weight_norm_fp != EXPECTED_MAX_WEIGHT_NORM_FP:
@@ -429,7 +429,10 @@ def verify_bundle_contents(extracted: dict[str, bytes]) -> dict[str, Any]:
             f"esperado {EXPECTED_MAX_WEIGHT_NORM_FP}, obtido {max_weight_norm_fp}"
         )
 
-    vectors = json.loads(extracted["agi_kernel_vectors.json"].decode("utf-8"))
+    vectors = loads_strict_json_object(
+        extracted["agi_kernel_vectors.json"].decode("utf-8"),
+        context="agi_kernel_vectors.json",
+    )
     if "validate_neural_cert" not in vectors:
         raise ValueError(
             "FAIL_CLOSED: suíte 'validate_neural_cert' ausente em agi_kernel_vectors.json"
