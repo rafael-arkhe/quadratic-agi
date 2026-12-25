@@ -26,7 +26,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 from urllib.parse import urljoin
 
 from agi_core.langgraph_contract import (
@@ -34,6 +34,7 @@ from agi_core.langgraph_contract import (
     MCP_BROWSER_TOOL_SCHEMAS,
     BrowserSandboxConfig,
     LangGraphContractError,
+    strict_json_loads,
     validate_browser_tool_arguments,
 )
 from agi_core.runtime_client import (
@@ -61,13 +62,6 @@ ALLOWED_SIDECAR_HOST_ENV_KEYS: frozenset[str] = frozenset(
     }
 )
 MAX_MCP_RPC_LINE_BYTES: int = 1_048_576
-
-
-def _reject_non_finite_json_constant(token: str) -> NoReturn:
-    """Rejeita fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
-    raise LangGraphContractError(
-        f"FAIL_CLOSED: constante JSON não-finita proibida no transporte MCP JSON-RPC: {token!r}."
-    )
 
 
 def validate_sidecar_binary_path(raw_path: str) -> str:
@@ -574,8 +568,8 @@ def run_stdio_mcp_server(
         if not line:
             continue
         try:
-            req = json.loads(line, parse_constant=_reject_non_finite_json_constant)
-        except (json.JSONDecodeError, LangGraphContractError) as exc:
+            req = strict_json_loads(line)
+        except LangGraphContractError as exc:
             resp = {
                 "jsonrpc": "2.0",
                 "id": None,
@@ -793,8 +787,8 @@ class McpBrowserSidecarClient:
         self._send(req)
         line = self._read_rpc_line()
         try:
-            resp = json.loads(line, parse_constant=_reject_non_finite_json_constant)
-        except (json.JSONDecodeError, LangGraphContractError) as exc:
+            resp = strict_json_loads(line)
+        except LangGraphContractError as exc:
             self.close(force=True)
             raise LangGraphContractError(
                 f"FAIL_CLOSED: resposta JSON inválida do sidecar MCP: {exc}"

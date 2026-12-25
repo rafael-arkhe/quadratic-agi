@@ -22,7 +22,7 @@ import math
 import struct
 import zlib
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, NoReturn
+from typing import Any
 
 from agi_core.langgraph_contract import (
     GroundedTextRegion,
@@ -32,6 +32,7 @@ from agi_core.langgraph_contract import (
     VisionDocumentExtraction,
     VisionOcrAdapter,
     VisionPayloadLimits,
+    strict_json_loads,
 )
 from agi_core.runtime_client import (
     MAX_VISION_RESPONSE_BYTES,
@@ -71,18 +72,6 @@ _JPEG_SOF_MARKERS: frozenset[int] = frozenset(
 )
 
 
-def _reject_non_finite_json_constant(token: str) -> NoReturn:
-    """Rejeita fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
-    raise LangGraphContractError(
-        f"FAIL_CLOSED: constante JSON não-finita proibida no adaptador visual: {token!r}."
-    )
-
-
-def _strict_json_loads(raw: str) -> Any:
-    """Desserializa JSON em modo estrito F0.1, rejeitando `NaN`/`Infinity` fail-closed."""
-    return json.loads(raw, parse_constant=_reject_non_finite_json_constant)
-
-
 def _parse_structured_ocr_text(
     raw_text: str,
     *,
@@ -97,9 +86,12 @@ def _parse_structured_ocr_text(
 
     if cleaned.startswith("{") or cleaned.startswith("["):
         try:
-            parsed = _strict_json_loads(cleaned)
-        except json.JSONDecodeError:
-            parsed = None
+            parsed = strict_json_loads(cleaned)
+        except LangGraphContractError as exc:
+            if isinstance(exc.__cause__, json.JSONDecodeError):
+                parsed = None
+            else:
+                raise
         if isinstance(parsed, dict):
             if "grounded_regions" in parsed and isinstance(parsed["grounded_regions"], list):
                 return [
@@ -343,10 +335,10 @@ def _default_http_transport(
             f"FAIL_CLOSED: falha de transporte HTTP ao consultar VLM ({url}): {exc}"
         ) from exc
     try:
-        parsed = _strict_json_loads(raw_body)
-    except json.JSONDecodeError as exc:
+        parsed = strict_json_loads(raw_body)
+    except LangGraphContractError as exc:
         raise LangGraphContractError(
-            f"FAIL_CLOSED: resposta HTTP do VLM não é JSON válido: {exc}"
+            f"FAIL_CLOSED: resposta HTTP do VLM não é JSON estrito válido: {exc}"
         ) from exc
     if not isinstance(parsed, Mapping):
         raise LangGraphContractError("FAIL_CLOSED: resposta JSON do VLM deve ser objeto (Mapping).")
@@ -502,10 +494,10 @@ class VisionOcrGroundingAdapter:
 
             if isinstance(content, str):
                 try:
-                    parsed_content = _strict_json_loads(content)
-                except json.JSONDecodeError as exc:
+                    parsed_content = strict_json_loads(content)
+                except LangGraphContractError as exc:
                     raise LangGraphContractError(
-                        f"FAIL_CLOSED: conteúdo retornado pelo VLM HTTP não é JSON válido: {exc}"
+                        f"FAIL_CLOSED: conteúdo retornado pelo VLM HTTP não é JSON estrito válido: {exc}"
                     ) from exc
             elif isinstance(content, Mapping):
                 parsed_content = content

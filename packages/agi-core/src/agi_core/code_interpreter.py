@@ -51,7 +51,6 @@ import signal
 import sqlite3
 import sys
 
-
 def _reject_non_finite_json_constant(token: str) -> None:
     raise SystemExit(
         f"FAIL_CLOSED: constante JSON não-finita proibida no bootstrap do sandbox: {token!r}"
