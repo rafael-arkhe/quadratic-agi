@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -83,6 +84,23 @@ _PII_PATTERNS: tuple[re.Pattern[str], ...] = (
 _FORBIDDEN_PII_KEYS: frozenset[str] = frozenset(
     {"cpf", "email", "telefone", "nome_completo", "rg", "cartao_credito"}
 )
+_CONFUSABLE_DASH_TRANSLATION: dict[int, str] = str.maketrans(
+    {
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2015": "-",
+        "\u2212": "-",
+    }
+)
+
+
+def _normalize_for_pii_scan(text: str) -> str:
+    """Remove caracteres invisíveis (`Cf`) e dobra travessões confusáveis (`U+2010..U+2015`/`U+2212`) para `-`."""
+    stripped = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return stripped.translate(_CONFUSABLE_DASH_TRANSLATION)
 
 
 def normalize_bytes32(value: str, field_name: str = "bytes32") -> str:

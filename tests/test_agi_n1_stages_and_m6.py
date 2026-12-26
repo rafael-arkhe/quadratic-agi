@@ -4297,5 +4297,65 @@ def test_m6_compliance_and_audit_trail_reject_duplicate_keys_and_nan(tmp_path: P
     assert "agi_core.copilot" not in sys.modules
 
 
+def test_m6_retention_sweep_cli_rejects_duplicate_json_keys(tmp_path: Path) -> None:
+    """Valida em subprocesso isolado que run_m6_retention_sweep.py rejeita chaves JSON duplicadas (inclusive pós-NFC)."""
+    assert "agi_core.copilot" not in sys.modules
+
+    script_path = REPO_ROOT / "scripts" / "run_m6_retention_sweep.py"
+    registry_path = REPO_ROOT / "docs" / "compliance" / "m6" / "registro-base-legal-finalidade.json"
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(REPO_ROOT / "packages" / "agi-n1-stages" / "src")
+
+    duplicate_cases = [
+        (
+            "ndjson_exact_dup.jsonl",
+            '{"record_id":"r1","activity_id":"N1-ATENDIMENTO-ASSISTIDO","created_at":"2026-10-01T00:00:00Z","payload":"a","payload":"b"}\n',
+        ),
+        (
+            "ndjson_nfc_dup.jsonl",
+            '{"record_id":"r2","activity_id":"N1-ATENDIMENTO-ASSISTIDO","created_at":"2026-10-01T00:00:00Z","payload":{"a\\u00e7\\u00e3o":1,"ac\\u0327a\\u0303o":2}}\n',
+        ),
+        (
+            "array_exact_dup.json",
+            '[{"record_id":"r3","activity_id":"N1-ATENDIMENTO-ASSISTIDO","created_at":"2026-10-01T00:00:00Z","payload":"a","payload":"b"}]\n',
+        ),
+        (
+            "array_nfc_dup.json",
+            '[{"record_id":"r4","activity_id":"N1-ATENDIMENTO-ASSISTIDO","created_at":"2026-10-01T00:00:00Z","payload":{"a\\u00e7\\u00e3o":1,"ac\\u0327a\\u0303o":2}}]\n',
+        ),
+    ]
+
+    for filename, raw_content in duplicate_cases:
+        case_dir = tmp_path / filename.replace(".", "_")
+        case_dir.mkdir()
+        input_file = case_dir / filename
+        output_file = case_dir / f"out_{filename}"
+        receipt_file = case_dir / "receipt.json"
+        input_file.write_text(raw_content, encoding="utf-8")
+
+        cmd = [
+            sys.executable,
+            str(script_path),
+            "--input",
+            str(input_file),
+            "--output",
+            str(output_file),
+            "--receipt",
+            str(receipt_file),
+            "--registry",
+            str(registry_path),
+            "--now",
+            "2026-12-21T00:00:00Z",
+        ]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode != 0, (
+            f"CLI deveria falhar fechado em {filename}, mas retornou rc=0 (stdout={proc.stdout!r})"
+        )
+        assert not receipt_file.exists(), f"Recibo não deveria existir em falha de {filename}"
+
+    assert "agi_core.copilot" not in sys.modules
+
+
 if __name__ == "__main__":
     unittest.main()
