@@ -9,6 +9,7 @@ description = "Extensões AGI-N1 (Estágios 1 a 3 e conformidade regulatória M6
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "agievm-verifier>=0.2.0",
     "cryptography>=42.0",
 ]
 
