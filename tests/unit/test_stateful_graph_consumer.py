@@ -10,6 +10,7 @@ Valida:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -21,11 +22,15 @@ from typing import Any
 import agi_core.stateful_graph as stateful_graph_module
 import pytest
 from agi_core.graph_contract import (
+    CHECKPOINT_RECORD_ALLOWED_KEYS,
+    MULTIMODAL_INPUT_ALLOWED_KEYS,
     CheckpointRecord,
     CheckpointStore,
     GraphContractError,
     GraphNode,
     MultimodalInput,
+    canonical_json_bytes,
+    compute_checkpoint_digest,
 )
 from agi_core.langgraph_contract import (
     CancellationToken,
@@ -1332,3 +1337,221 @@ def test_multimodal_ocr_and_stt_prompt_injection_blocked_by_c3_triage() -> None:
     assert benign_triage.escalation_level == EscalationLevel.L0
     assert benign_triage.matched_rules == ()
     assert benign_triage.tripwire_events == ()
+
+
+def _find_raw_json_usage(source: str, filename: str) -> list[str]:
+    """Inspeciona a AST Python e retorna violações de uso direto do módulo `json`."""
+    tree = ast.parse(source, filename=filename)
+    json_module_aliases: set[str] = set()
+    direct_json_aliases: dict[str, str] = {}
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "json":
+                    local_name = alias.asname or alias.name
+                    json_module_aliases.add(local_name)
+                    violations.append(f"{filename}:{node.lineno} (import json proibido)")
+        elif isinstance(node, ast.ImportFrom) and node.module == "json":
+            for alias in node.names:
+                local_name = alias.asname or alias.name
+                direct_json_aliases[local_name] = alias.name
+                violations.append(
+                    f"{filename}:{node.lineno} (from json import {alias.name} proibido)"
+                )
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in json_module_aliases
+            and node.func.attr in {"load", "loads", "dump", "dumps"}
+        ):
+            violations.append(f"{filename}:{node.lineno} (chamada direta json.{node.func.attr})")
+        elif isinstance(node.func, ast.Name) and node.func.id in direct_json_aliases:
+            orig_name = direct_json_aliases[node.func.id]
+            if orig_name in {"load", "loads", "dump", "dumps"}:
+                violations.append(
+                    f"{filename}:{node.lineno} (chamada direta json.{orig_name} via {node.func.id})"
+                )
+
+    return violations
+
+
+def test_stateful_graph_and_wal_enforce_f01_nfc_jcs_and_closed_schemas(tmp_path: Path) -> None:
+    """Contrato AACA/F0.1: `graph_contract` e `JsonlWalCheckpointStore` impõem NFC, RFC 8785 JCS, JSON estrito e esquemas fechados."""
+    # 1. Equivalência NFC vs NFD em `canonical_json_bytes` e `compute_checkpoint_digest`.
+    nfc_key = "caf\u00e9"
+    nfd_key = "cafe\u0301"
+    nfc_val = "a\u00e7\u00e3o"
+    nfd_val = "ac\u0327a\u0303o"
+
+    bytes_nfc = canonical_json_bytes({nfc_key: nfc_val})
+    bytes_nfd = canonical_json_bytes({nfd_key: nfd_val})
+    assert bytes_nfc == bytes_nfd
+    assert bytes_nfc == f'{{"{nfc_key}":"{nfc_val}"}}'.encode()
+
+    digest_nfc = compute_checkpoint_digest(
+        run_id="run-f01-nfc",
+        node_id="n1",
+        step_index=0,
+        completed_nodes=("n1",),
+        next_node_id=None,
+        state={nfc_key: nfc_val},
+    )
+    digest_nfd = compute_checkpoint_digest(
+        run_id="run-f01-nfc",
+        node_id="n1",
+        step_index=0,
+        completed_nodes=("n1",),
+        next_node_id=None,
+        state={nfd_key: nfd_val},
+    )
+    assert digest_nfc == digest_nfd
+
+    # 2. Ordenação RFC 8785 JCS em UTF-16-BE: U+10000 (0xD800 0xDC00) precede U+E000 (0xE000).
+    jcs_bytes = canonical_json_bytes({"\ue000": "bmp_pua", "\U00010000": "supplementary"})
+    assert jcs_bytes.index("\U00010000".encode()) < jcs_bytes.index("\ue000".encode())
+
+    # 3. Rejeição fail-closed de colisão de chaves pós-NFC e floats não-finitos.
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+        canonical_json_bytes({nfc_key: 1, nfd_key: 2})
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+            canonical_json_bytes({"score": bad_float})
+
+    # 4. WAL JSONL rejeita NaN/Infinity, chaves duplicadas, colisão NFC e campos desconhecidos.
+    wal_ok = tmp_path / "f01_valid.wal.jsonl"
+    store_ok = JsonlWalCheckpointStore(wal_ok)
+    graph = StatefulAgentGraph(
+        nodes=[FunctionGraphNode("n1", lambda s: {**s, nfd_key: nfd_val})],
+        checkpoint_store=store_ok,
+    )
+    receipt = graph.run({"seed": 1}, run_id="run-f01-wal")
+    reloaded = JsonlWalCheckpointStore(wal_ok).resume(receipt.final_checkpoint_digest)
+    assert reloaded.checkpoint_digest == receipt.final_checkpoint_digest
+
+    valid_line = wal_ok.read_text(encoding="utf-8").splitlines()[0]
+    valid_obj = json.loads(valid_line)
+
+    wal_nan = tmp_path / "f01_nan.wal.jsonl"
+    wal_nan.write_text(valid_line.replace('"seed":1', '"seed":NaN') + "\n", encoding="utf-8")
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+        JsonlWalCheckpointStore(wal_nan)
+
+    wal_inf = tmp_path / "f01_inf.wal.jsonl"
+    wal_inf.write_text(valid_line.replace('"seed":1', '"seed":Infinity') + "\n", encoding="utf-8")
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+        JsonlWalCheckpointStore(wal_inf)
+
+    wal_dup = tmp_path / "f01_dup.wal.jsonl"
+    wal_dup.write_text(valid_line.replace('"seed":1', '"seed":1,"seed":2') + "\n", encoding="utf-8")
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+        JsonlWalCheckpointStore(wal_dup)
+
+    wal_nfc_collision = tmp_path / "f01_nfc_collision.wal.jsonl"
+    wal_nfc_collision.write_text(
+        valid_line.replace('"seed":1', f'"{nfc_key}":1,"{nfd_key}":2') + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+        JsonlWalCheckpointStore(wal_nfc_collision)
+
+    wal_extra = tmp_path / "f01_extra_field.wal.jsonl"
+    extra_obj = {**valid_obj, "unexpected_field": "bypass"}
+    wal_extra.write_text(json.dumps(extra_obj, ensure_ascii=False) + "\n", encoding="utf-8")
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+        JsonlWalCheckpointStore(wal_extra)
+
+    # 5. Esquemas fechados e tipagem estrita em MultimodalInput.from_dict e CheckpointRecord.from_dict.
+    assert "mime_type" in MULTIMODAL_INPUT_ALLOWED_KEYS
+    assert "checkpoint_digest" in CHECKPOINT_RECORD_ALLOWED_KEYS
+
+    valid_sha = "a" * 64
+    valid_mm = {
+        "mime_type": "image/png",
+        "payload_ref": "fixture://ok.png",
+        "image_sha256": valid_sha,
+        "metadata": {"source": "ci"},
+    }
+    parsed_mm = MultimodalInput.from_dict(valid_mm)
+    assert parsed_mm.image_sha256 == valid_sha
+
+    for invalid_mm in (
+        {**valid_mm, "extra_key": 1},
+        {"payload_ref": "fixture://missing-mime.png", "image_sha256": valid_sha},
+        {**valid_mm, "mime_type": 123},
+        {**valid_mm, "payload_ref": 456},
+        {**valid_mm, "text_prompt": 789},
+        {**valid_mm, "transcript": ["not-a-str"]},
+        {**valid_mm, "metadata": "not-a-mapping"},
+    ):
+        with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+            MultimodalInput.from_dict(invalid_mm)
+
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+        MultimodalInput.from_dict(["not-a-mapping"])  # type: ignore[arg-type]
+
+    for invalid_cp in (
+        {**valid_obj, "rogue_field": True},
+        {**valid_obj, "step_index": True},
+        {**valid_obj, "step_index": "0"},
+        {**valid_obj, "step_index": 1.5},
+        {**valid_obj, "run_id": 123},
+        {**valid_obj, "next_node_id": 99},
+        {**valid_obj, "schema_version": "arkhe.stateful-graph.v999"},
+    ):
+        with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+            CheckpointRecord.from_dict(invalid_cp)
+
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+        CheckpointRecord.from_dict("not-a-mapping")  # type: ignore[arg-type]
+
+
+def test_graph_modules_forbid_raw_json_loads_or_dumps_via_ast() -> None:
+    """Guarda AST (AACA/F0.1): proíbe `import json` e chamadas diretas a `json.load(s)`/`json.dump(s)` em `graph_contract.py` e `stateful_graph.py`."""
+    # Anti-vacuidade: garante que o detector flagra importação e chamadas diretas (incluindo aliases).
+    assert _find_raw_json_usage("import json\njson.loads(raw)\n", "<syn>") == [
+        "<syn>:1 (import json proibido)",
+        "<syn>:2 (chamada direta json.loads)",
+    ]
+    assert _find_raw_json_usage("import json as j\nj.dumps(obj)\n", "<syn>") == [
+        "<syn>:1 (import json proibido)",
+        "<syn>:2 (chamada direta json.dumps)",
+    ]
+    assert _find_raw_json_usage(
+        "from json import loads as jl, dumps as jd\njl(raw)\njd(obj)\n", "<syn>"
+    ) == [
+        "<syn>:1 (from json import loads proibido)",
+        "<syn>:1 (from json import dumps proibido)",
+        "<syn>:2 (chamada direta json.loads via jl)",
+        "<syn>:3 (chamada direta json.dumps via jd)",
+    ]
+    assert (
+        _find_raw_json_usage(
+            "from agi_core.langgraph_contract import canonical_json_dumps, strict_json_loads\n"
+            "x = strict_json_loads(raw)\n"
+            "y = canonical_json_dumps(x)\n",
+            "<syn>",
+        )
+        == []
+    )
+
+    target_modules = (
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "graph_contract.py",
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "stateful_graph.py",
+    )
+    all_violations: list[str] = []
+    for path in target_modules:
+        assert path.is_file(), f"Módulo esperado ausente: {path}"
+        source = path.read_text(encoding="utf-8")
+        rel_name = str(path.relative_to(REPO_ROOT))
+        all_violations.extend(_find_raw_json_usage(source, rel_name))
+
+    assert all_violations == [], (
+        "Uso direto do módulo `json` proibido em `graph_contract.py` / `stateful_graph.py` "
+        f"(delegue a `agi_core.langgraph_contract`): {all_violations}"
+    )

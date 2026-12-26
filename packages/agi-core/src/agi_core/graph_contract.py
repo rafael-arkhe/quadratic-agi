@@ -20,6 +20,30 @@ from typing import Any, Protocol, runtime_checkable
 GRAPH_CONTRACT_SCHEMA_VERSION: str = "arkhe.stateful-graph.v1"
 CHECKPOINT_DIGEST_DOMAIN: bytes = b"ARKHE:STATEFUL_GRAPH:CHECKPOINT:v1\x00"
 MULTIMODAL_RECEIPT_DOMAIN: bytes = b"ARKHE:STATEFUL_GRAPH:RECEIPT:v1\x00"
+MULTIMODAL_INPUT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "mime_type",
+        "payload_ref",
+        "image_sha256",
+        "audio_sha256",
+        "text_prompt",
+        "transcript",
+        "metadata",
+    }
+)
+CHECKPOINT_RECORD_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "checkpoint_digest",
+        "run_id",
+        "node_id",
+        "step_index",
+        "completed_nodes",
+        "next_node_id",
+        "parent_digest",
+        "state",
+    }
+)
 
 _HEX_LOWER = frozenset("0123456789abcdef")
 
@@ -374,7 +398,9 @@ class CheckpointStore(Protocol):
 
 __all__ = [
     "CHECKPOINT_DIGEST_DOMAIN",
+    "CHECKPOINT_RECORD_ALLOWED_KEYS",
     "GRAPH_CONTRACT_SCHEMA_VERSION",
+    "MULTIMODAL_INPUT_ALLOWED_KEYS",
     "MULTIMODAL_RECEIPT_DOMAIN",
     "CheckpointRecord",
     "CheckpointStore",
