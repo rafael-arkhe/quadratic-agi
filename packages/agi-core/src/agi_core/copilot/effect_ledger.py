@@ -23,6 +23,7 @@ from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from agi_core.copilot.schemas import ZERO_BYTES32, HumanDecision, OnChainReceipt
+from agi_core.langgraph_contract import LangGraphContractError, strict_json_loads
 from agi_core.receipt_kernel import (
     CANONICAL_EFFECT_TRANSITIONS,
     EFFECT_LEDGER_SCHEMA_VERSION,
@@ -226,6 +227,16 @@ def _normalize_nfc_value(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_normalize_nfc_value(item) for item in value]
     return value
+
+
+def _strict_load_ledger_json(raw: str, *, field_name: str) -> Any:
+    """Desserializa coluna JSON do Effect Ledger via AACA/F0.1 convertendo erro para EffectLedgerError."""
+    try:
+        return strict_json_loads(raw)
+    except LangGraphContractError as exc:
+        raise EffectLedgerError(
+            f"FAIL_CLOSED: JSON inválido em {field_name} do Effect Ledger: {exc}"
+        ) from exc
 
 
 def _canonical_nfc_jcs_bytes(payload: Any) -> bytes:
@@ -1236,7 +1247,9 @@ class SqliteProposalEffectLedger:
             parse_effect_ledger_transition_json(str(item["transition_json"])) for item in tr_rows
         )
         receipt = (
-            OnChainReceipt.from_dict(json.loads(str(row["receipt_json"])))
+            OnChainReceipt.from_dict(
+                _strict_load_ledger_json(str(row["receipt_json"]), field_name="receipt_json")
+            )
             if row["receipt_json"] is not None
             else None
         )
@@ -1246,10 +1259,16 @@ class SqliteProposalEffectLedger:
         ):
             human_decision = None
         else:
-            human_decision = HumanDecision.from_dict(json.loads(str(raw_human_decision)))
+            human_decision = HumanDecision.from_dict(
+                _strict_load_ledger_json(str(raw_human_decision), field_name="human_decision_json")
+            )
         raw_aaca_reconciliation = row["aaca_reconciliation_json"]
         aaca_reconciliation = (
-            AacaReconciliationRecord.from_dict(json.loads(str(raw_aaca_reconciliation)))
+            AacaReconciliationRecord.from_dict(
+                _strict_load_ledger_json(
+                    str(raw_aaca_reconciliation), field_name="aaca_reconciliation_json"
+                )
+            )
             if raw_aaca_reconciliation is not None
             else None
         )
@@ -1734,7 +1753,11 @@ class SqliteProposalEffectLedger:
                 (normalized_key,),
             ).fetchall()
             return tuple(
-                AacaReconciliationRecord.from_dict(json.loads(str(item["reconciliation_json"])))
+                AacaReconciliationRecord.from_dict(
+                    _strict_load_ledger_json(
+                        str(item["reconciliation_json"]), field_name="reconciliation_json"
+                    )
+                )
                 for item in rows
             )
         finally:

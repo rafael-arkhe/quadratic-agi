@@ -1305,4 +1305,3 @@ def test_copilot_blocks_unicode_obfuscated_pii_and_enforces_f01_strict_json(
                         f"{py_file.name}:L{node.lineno}: json.{func.attr}() sem allow_nan=False"
                     )
     assert ast_violations == [], f"Violações AST AACA/F0.1 em copilot/*.py: {ast_violations}"
-
