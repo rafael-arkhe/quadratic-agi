@@ -1830,6 +1830,56 @@ def sha256_nfc_jcs_json(payload: Any, *, prefix_0x: bool = False) -> str:
     return f"0x{digest}" if prefix_0x else digest
 
 
+# ---------------------------------------------------------------------------
+# Normalização anti-evasão Unicode e detecção de PII em texto claro (LGPD)
+# ---------------------------------------------------------------------------
+
+# Travessões confusáveis (U+2010..U+2015 e U+2212) dobrados para hífen ASCII `-` na varredura de PII.
+_CONFUSABLE_DASH_TRANSLATION: dict[int, str] = str.maketrans(
+    {codepoint: "-" for codepoint in (*range(0x2010, 0x2016), 0x2212)}
+)
+
+_CLEARTEXT_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("cpf_formatado", re.compile(r"\b\d{3}\.\d{3}\.\d{3}-\d{2}\b")),
+    ("cpf_rotulado", re.compile(r"(?i)\bcpf\s*[:=#]?\s*\d{11}\b")),
+    ("cnpj_formatado", re.compile(r"\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b")),
+    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("telefone_br", re.compile(r"(?:\+?55\s?)?\(?\d{2}\)?\s?9?\d{4}-\d{4}\b")),
+)
+
+_SENSITIVE_MARKER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "marcador_sensivel",
+        re.compile(
+            r"\b(?:SENHA_BANCO|BIOMETRIA_BRUTA|PRONTUARIO_SIGILOSO|CPF_PROIBIDO|RAW_PII_LEAK)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def normalize_for_pii_scan(raw_text: str) -> str:
+    """Normaliza texto para varredura anti-evasão de PII (NFKC, remoção de categoria `Cf` e travessões confusáveis)."""
+    normalized = unicodedata.normalize("NFKC", raw_text)
+    without_cf = "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
+    return without_cf.translate(_CONFUSABLE_DASH_TRANSLATION)
+
+
+def find_cleartext_pii(
+    raw_text: str,
+    *,
+    include_sensitive_markers: bool = False,
+) -> tuple[str, ...]:
+    """Detecta rótulos canônicos de PII em texto claro após normalização anti-evasão Unicode."""
+    normalized = normalize_for_pii_scan(raw_text)
+    patterns = (
+        (*_CLEARTEXT_PII_PATTERNS, *_SENSITIVE_MARKER_PATTERNS)
+        if include_sensitive_markers
+        else _CLEARTEXT_PII_PATTERNS
+    )
+    return tuple(label for label, pattern in patterns if pattern.search(normalized))
+
+
 def verify_trusted_base_manifest(
     actual: TrustedBaseManifest | Mapping[str, Any],
     expected: TrustedBaseManifest | Mapping[str, Any],
