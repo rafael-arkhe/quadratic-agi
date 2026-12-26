@@ -147,7 +147,12 @@ class _DomElement:
 
 
 class _DeterministicDomParser(HTMLParser):
-    """Parser HTML determinístico baseado exclusivamente na stdlib Python."""
+    """Parser HTML determinístico baseado exclusivamente na stdlib Python.
+
+    Contrato fail-closed:
+    - Descarta integralmente conteúdo e tags aninhadas dentro de `<script>` e `<style>`
+      (paridade com `_SimpleDomParser` via `_skip_depth`).
+    """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -241,7 +246,16 @@ def _browser_error(code: str, message: str) -> dict[str, Any]:
 
 
 class BrowserSandboxSidecarEngine:
-    """Motor determinístico de sessões DOM sandboxed com allowlist, concorrência e TTL."""
+    """Motor determinístico de sessões DOM sandboxed com allowlist, concorrência e TTL.
+
+    Contrato fail-closed de sanitização DOM:
+    - Descarta conteúdo de `<script>` e `<style>` durante o parsing HTML.
+    - Aplica `sanitize_browser_dom_text` (fonte única canônica `triage_multimodal_text`)
+      em todos os campos textuais retornados ao agente (`title`, `full_text`,
+      `selected.text` e `clicked_text`), sinalizando explicitamente
+      `sanitized_redaction: bool` nas respostas de `browser.navigate`, `browser.click`
+      e `browser.extract_dom`.
+    """
 
     def __init__(
         self,

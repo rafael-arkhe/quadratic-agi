@@ -49,7 +49,15 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 
 def sanitize_browser_dom_text(raw_text: str) -> tuple[str, bool]:
-    """Sanitiza texto extraído do DOM contra payloads de prompt injection (fail-closed)."""
+    """Sanitiza texto extraído do DOM via triador canônico `triage_multimodal_text` (fail-closed).
+
+    Contrato obrigatório:
+    - Deve delegar integralmente à fonte única canônica `triage_multimodal_text`
+      (`source="browser_dom"`), sem regexes ou listas de caracteres invisíveis ad-hoc.
+    - Quando `not decision.allowed` (ofuscação Unicode/bidi/homóglifos, NFKC, override
+      em EN/pt-BR, role/tool hijack, safety bypass ou auto-replicação), retorna
+      `(REDACTED_BROWSER_DOM_NOTICE, False)` sem vazar texto bruto.
+    """
     normalized = _ZERO_WIDTH_RE.sub("", raw_text)
     for pattern in _INJECTION_PATTERNS:
         if pattern.search(normalized):
