@@ -432,3 +432,72 @@ def test_compliance_verifier_rejects_duplicate_keys_and_non_finite_json(tmp_path
     assert proc_nan.returncode != 0
     combined_nan = proc_nan.stdout + proc_nan.stderr
     assert "não finita" in combined_nan or "NaN" in combined_nan
+
+
+def test_compliance_verifier_blocks_unicode_obfuscated_pii_cnpj_phone_and_human_decision_leaks(
+    tmp_path: Path,
+) -> None:
+    """O verificador externo bloqueia evasão Unicode de PII, CNPJ, telefone BR e vazamentos em human_decisions."""
+    orchestrator, consents = _build_orchestrator()
+    attendant_key = Ed25519PrivateKey.generate()
+
+    case = CaseInput(
+        case_id="case-pii-unicode-evasion",
+        text="Atendimento regular sem dados pessoais em texto claro",
+        consent_scope="consent-lgpd-atendimento-v1",
+        risk_score_bps=1800,
+        complexity_bps=2500,
+        evidence_refs=("ev-clean",),
+        evidence_coverage_bps=9300,
+        baseline_aht_ms=120_000,
+    )
+    out = orchestrator.process_case(case, now_epoch=NOW_EPOCH)
+    hd = orchestrator.record_human_decision(
+        receipt=out.receipt,
+        attendant_id="atendente-01",
+        attendant_private_key=attendant_key,
+        decision_kind="APPROVED_BY_HUMAN",
+        final_action_payload="acao-final-limpa",
+        baseline_aht_ms=120_000,
+        now_epoch=NOW_EPOCH,
+    )
+
+    valid_bundle = {
+        "pinned_models": {"arkhe-copilot-n1": "1.1.0"},
+        "consent_scopes": [c.to_dict() for c in consents.values()],
+        "receipts": [out.receipt.to_dict()],
+        "human_decisions": [hd.to_dict()],
+    }
+
+    base_dir = tmp_path / "base"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    base_code, base_report = _run_external_verifier(valid_bundle, base_dir)
+    assert base_code == 0
+    assert base_report["ok"] is True
+    assert base_report["copilot_isolated"] is True
+    assert base_report["errors"] == []
+
+    vectors: tuple[tuple[str, str, str], ...] = (
+        ("cpf_zwsp", "receipts", "Cliente CPF 123\u200b.456.789-01"),
+        ("cpf_en_dash", "receipts", "Cliente CPF 123.456.789\u201301"),
+        ("cpf_soft_hyphen", "receipts", "Cliente CPF 123.456.\u00ad789-01"),
+        ("email_zwsp", "receipts", "Contato joao\u200b@exemplo.com.br"),
+        ("sensitive_marker_zwsp", "receipts", "Marcador SENHA\u200b_BANCO detectado"),
+        ("raw_cnpj", "receipts", "Empresa CNPJ 12.345.678/0001-99"),
+        ("raw_phone_br", "receipts", "Telefone +55 (11) 98765-4321"),
+        ("human_decision_cpf", "human_decisions", "Operador registrou CPF 123.456.789-01"),
+        ("human_decision_email", "human_decisions", "Operador registrou maria@exemplo.com.br"),
+    )
+
+    for label, target_section, leaked_value in vectors:
+        mutated = copy.deepcopy(valid_bundle)
+        mutated[target_section][0]["audit_note"] = leaked_value
+        case_dir = tmp_path / label
+        case_dir.mkdir(parents=True, exist_ok=True)
+        code, report = _run_external_verifier(mutated, case_dir)
+        assert code != 0, f"{label}: esperado exit != 0, obtido {code} ({report})"
+        assert report["ok"] is False, f"{label}: esperado ok=False, obtido {report}"
+        assert report["copilot_isolated"] is True, f"{label}: isolamento de copiloto violado"
+        assert any("PII" in err for err in report["errors"]), (
+            f"{label}: esperado erro de vazamento de PII, obtido {report['errors']}"
+        )
