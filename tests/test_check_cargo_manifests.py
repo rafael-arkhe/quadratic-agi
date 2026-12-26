@@ -244,6 +244,104 @@ pqc_raw = { package = "fips204", version = "=0.4.6" }
             self.assertIn("crates/app/Cargo.toml [dev-dependencies]", joined)
             self.assertIn("arkhe-pqc-core", joined)
 
+    def test_rejects_multi_sha_per_git_repo_and_dot_git_suffix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            root_manifest = root / "Cargo.toml"
+            root_manifest.write_text(
+                """
+[workspace]
+members = ["crates/app"]
+
+[workspace.dependencies]
+arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+
+[patch."https://github.com/rafael-arkhe/arkhe-chain.git"]
+arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "1111111111111111111111111111111111111111" }
+""",
+                encoding="utf-8",
+            )
+
+            app_manifest = root / "crates" / "app" / "Cargo.toml"
+            app_manifest.parent.mkdir(parents=True)
+            app_manifest.write_text(
+                '[package]\nname = "app"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+
+            lockfile = root / "Cargo.lock"
+            lockfile.write_text(
+                """
+version = 4
+
+[[package]]
+name = "arkhe-mmr"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=1111111111111111111111111111111111111111#1111111111111111111111111111111111111111"
+
+[[package]]
+name = "arkhe-pqc-core"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=2222222222222222222222222222222222222222#2222222222222222222222222222222222222222"
+
+[[package]]
+name = "arkhe-core"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain.git?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+""",
+                encoding="utf-8",
+            )
+
+            lock_errors = check_cargo_manifests.check_lockfile_git_repo_sha_uniqueness(lockfile)
+            lock_joined = "\n".join(lock_errors)
+            self.assertEqual(len(lock_errors), 2)
+            self.assertIn("múltiplos SHAs", lock_joined)
+            self.assertIn("https://github.com/rafael-arkhe/arkhe", lock_joined)
+            self.assertIn("sufixo `.git`", lock_joined)
+
+            _, manifest_errors = check_cargo_manifests.check_manifests(root)
+            joined = "\n".join(manifest_errors)
+            self.assertIn("Cargo.toml [workspace.dependencies]", joined)
+            self.assertIn("Cargo.toml [patch]", joined)
+            self.assertIn("múltiplos SHAs", joined)
+            self.assertIn("sufixo `.git`", joined)
+
+            clean_lock = {
+                "package": [
+                    {
+                        "name": "arkhe-mmr",
+                        "version": "0.1.0",
+                        "source": (
+                            "git+https://github.com/rafael-arkhe/arkhe"
+                            "?rev=1111111111111111111111111111111111111111"
+                            "#1111111111111111111111111111111111111111"
+                        ),
+                    },
+                    {
+                        "name": "arkhe-pqc-core",
+                        "version": "0.1.0",
+                        "source": (
+                            "git+https://github.com/rafael-arkhe/arkhe"
+                            "?rev=1111111111111111111111111111111111111111"
+                            "#1111111111111111111111111111111111111111"
+                        ),
+                    },
+                    {
+                        "name": "arkhe-core",
+                        "version": "0.1.0",
+                        "source": (
+                            "git+https://github.com/rafael-arkhe/arkhe-chain"
+                            "?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                            "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        ),
+                    },
+                ]
+            }
+            self.assertEqual(
+                check_cargo_manifests.check_lockfile_git_repo_sha_uniqueness(clean_lock),
+                [],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
