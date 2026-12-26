@@ -134,10 +134,8 @@ from .cli import (
 from .client import (
     AutoReceiptVerificationResult,
     OfflineMmrVerificationResult,
-    ReceiptReconciliationRecord,
     ReceiptVerificationError,
     ReceiptVerificationResult,
-    ReconciliationState,
     Stage1VerificationResult,
     Stage3VerificationResult,
     compute_reconciliation_idempotency_key,
@@ -161,6 +159,10 @@ from .mmr import (
     verify_anchored_receipt_bundle,
     verify_mmr_inclusion_proof,
     verify_wormgraph_receipt_chain,
+)
+from .reconciliation import (
+    ReceiptReconciliationRecord,
+    ReconciliationState,
 )
 from .replay_oracle import (
     ERR_REPLAY_ANSWER_ABI_MISMATCH,
