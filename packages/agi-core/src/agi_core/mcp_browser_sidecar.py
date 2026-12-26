@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
 
+from agi_core.browser_dom import sanitize_browser_dom_text
 from agi_core.langgraph_contract import (
     MCP_BROWSER_TOOL_NAMES,
     MCP_BROWSER_TOOL_SCHEMAS,
@@ -155,11 +156,17 @@ class _DeterministicDomParser(HTMLParser):
         self.title: str = ""
         self.elements: list[_DomElement] = []
         self._in_title: bool = False
+        self._skip_depth: int = 0
         self._stack: list[_DomElement] = []
         self._text_parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         lower = tag.lower()
+        if lower in ("script", "style"):
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
         if lower == "title":
             self._in_title = True
             return
@@ -179,6 +186,11 @@ class _DeterministicDomParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         lower = tag.lower()
+        if lower in ("script", "style") and self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
         if lower == "title":
             self._in_title = False
             return
@@ -188,6 +200,8 @@ class _DeterministicDomParser(HTMLParser):
                 break
 
     def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
         cleaned = data.strip()
         if not cleaned:
             return
@@ -344,6 +358,67 @@ class BrowserSandboxSidecarEngine:
             "unknown_tool", f"FAIL_CLOSED: ferramenta desconhecida {tool_name!r}."
         )
 
+    @staticmethod
+    def _triage_dom_text_or_abort(
+        raw_text: str,
+        *,
+        context: str,
+    ) -> tuple[str, dict[str, Any] | None]:
+        sanitized, allowed = sanitize_browser_dom_text(raw_text)
+        if not allowed:
+            return "", _browser_error(
+                BROWSER_DOM_PROMPT_INJECTION_BLOCKED,
+                f"FAIL_CLOSED: prompt injection detectado no DOM ({context}).",
+            )
+        return sanitized, None
+
+    @classmethod
+    def _sanitize_parsed_document_or_abort(
+        cls,
+        parser: _DeterministicDomParser,
+        *,
+        context: str,
+    ) -> tuple[str, str, list[_DomElement], dict[str, Any] | None]:
+        safe_title, title_err = cls._triage_dom_text_or_abort(
+            parser.title,
+            context=f"{context}:title",
+        )
+        if title_err is not None:
+            return "", "", [], title_err
+
+        safe_full_text, body_err = cls._triage_dom_text_or_abort(
+            parser.full_text,
+            context=f"{context}:body",
+        )
+        if body_err is not None:
+            return "", "", [], body_err
+
+        safe_elements: list[_DomElement] = []
+        for elem in parser.elements:
+            safe_elem_text, text_err = cls._triage_dom_text_or_abort(
+                elem.text,
+                context=f"{context}:element_text",
+            )
+            if text_err is not None:
+                return "", "", [], text_err
+            safe_elem_value, value_err = cls._triage_dom_text_or_abort(
+                elem.value,
+                context=f"{context}:element_value",
+            )
+            if value_err is not None:
+                return "", "", [], value_err
+            safe_elements.append(
+                _DomElement(
+                    tag=elem.tag,
+                    elem_id=elem.elem_id,
+                    name=elem.name,
+                    href=elem.href,
+                    value=safe_elem_value,
+                    text=safe_elem_text,
+                )
+            )
+        return safe_title, safe_full_text, safe_elements, None
+
     def _navigate(self, session_id: str, raw_url: str) -> tuple[bool, dict[str, Any]]:
         try:
             validated_url = self._config.validate_url(raw_url)
@@ -370,13 +445,19 @@ class BrowserSandboxSidecarEngine:
         parser.feed(html)
         parser.close()
 
+        safe_title, safe_full_text, safe_elements, triage_err = (
+            self._sanitize_parsed_document_or_abort(parser, context="browser.navigate")
+        )
+        if triage_err is not None:
+            return True, triage_err
+
         expires_at = time.monotonic() + (self._config.session_ttl_ms / 1000.0)
         self._expired.discard(session_id)
         self._active[session_id] = _BrowserSession(
             url=validated_url,
-            title=parser.title,
-            full_text=parser.full_text,
-            elements=parser.elements,
+            title=safe_title,
+            full_text=safe_full_text,
+            elements=safe_elements,
             expires_at=expires_at,
         )
         return False, {
@@ -384,8 +465,8 @@ class BrowserSandboxSidecarEngine:
             "session_id": session_id,
             "url": validated_url,
             "status_code": status_code,
-            "title": parser.title,
-            "element_count": len(parser.elements),
+            "title": safe_title,
+            "element_count": len(safe_elements),
             "ttl_ms": self._config.session_ttl_ms,
             "active_sessions": len(self._active),
         }
@@ -434,10 +515,15 @@ class BrowserSandboxSidecarEngine:
                 f"FAIL_CLOSED: elemento {selector!r} não encontrado na sessão {session_id!r}.",
             )
 
+        safe_clicked_text, click_text_err = self._triage_dom_text_or_abort(
+            target.text,
+            context="browser.click:clicked_text",
+        )
+        if click_text_err is not None:
+            return True, click_text_err
+
         click_label = target.elem_id or target.name or selector
-        session.clicks.append(click_label)
         clicked_tag = target.tag
-        clicked_text = target.text
         final_url = session.url
 
         if target.href:
@@ -453,18 +539,25 @@ class BrowserSandboxSidecarEngine:
             parser = _DeterministicDomParser()
             parser.feed(html)
             parser.close()
+            safe_title, safe_full_text, safe_elements, nav_err = (
+                self._sanitize_parsed_document_or_abort(parser, context="browser.click")
+            )
+            if nav_err is not None:
+                return True, nav_err
             session.url = validated_url
-            session.title = parser.title
-            session.full_text = parser.full_text
-            session.elements = parser.elements
+            session.title = safe_title
+            session.full_text = safe_full_text
+            session.elements = safe_elements
             final_url = validated_url
+
+        session.clicks.append(click_label)
 
         return False, {
             "ok": True,
             "session_id": session_id,
             "selector": selector,
             "clicked_tag": clicked_tag,
-            "clicked_text": clicked_text,
+            "clicked_text": safe_clicked_text,
             "url": final_url,
             "click_count": len(session.clicks),
         }
@@ -479,12 +572,32 @@ class BrowserSandboxSidecarEngine:
         if session is None:
             return True, self._missing_session_error(session_id)
 
+        safe_title, title_err = self._triage_dom_text_or_abort(
+            session.title,
+            context="browser.extract_dom:title",
+        )
+        if title_err is not None:
+            return True, title_err
+
+        safe_full_text, body_err = self._triage_dom_text_or_abort(
+            session.full_text,
+            context="browser.extract_dom:body",
+        )
+        if body_err is not None:
+            return True, body_err
+
         inputs: dict[str, str] = {}
         for elem in session.elements:
             if elem.tag in ("input", "textarea"):
                 key = elem.elem_id or elem.name
                 if key:
-                    inputs[key] = elem.value
+                    safe_input_val, input_err = self._triage_dom_text_or_abort(
+                        elem.value,
+                        context="browser.extract_dom:input_value",
+                    )
+                    if input_err is not None:
+                        return True, input_err
+                    inputs[key] = safe_input_val
 
         selected: dict[str, Any] | None = None
         if selector is not None:
@@ -497,12 +610,24 @@ class BrowserSandboxSidecarEngine:
                     "element_not_found",
                     f"FAIL_CLOSED: seletor {selector!r} não encontrado na sessão {session_id!r}.",
                 )
+            safe_sel_text, sel_text_err = self._triage_dom_text_or_abort(
+                target.text,
+                context="browser.extract_dom:selected_text",
+            )
+            if sel_text_err is not None:
+                return True, sel_text_err
+            safe_sel_value, sel_val_err = self._triage_dom_text_or_abort(
+                target.value,
+                context="browser.extract_dom:selected_value",
+            )
+            if sel_val_err is not None:
+                return True, sel_val_err
             selected = {
                 "tag": target.tag,
                 "id": target.elem_id,
                 "name": target.name,
-                "text": target.text,
-                "value": target.value,
+                "text": safe_sel_text,
+                "value": safe_sel_value,
                 "href": target.href,
             }
 
@@ -510,8 +635,8 @@ class BrowserSandboxSidecarEngine:
             "ok": True,
             "session_id": session_id,
             "url": session.url,
-            "title": session.title,
-            "text": session.full_text,
+            "title": safe_title,
+            "text": safe_full_text,
             "inputs": inputs,
             "clicks": list(session.clicks),
             "selected": selected,

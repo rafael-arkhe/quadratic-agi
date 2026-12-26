@@ -3126,4 +3126,3 @@ def test_browser_sandbox_sidecar_aborts_fail_closed_on_hostile_dom() -> None:
     finally:
         server.shutdown()
         server.server_close()
-
