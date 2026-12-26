@@ -44,9 +44,11 @@ from agi_core.langgraph_contract import (
     DEFAULT_MAX_AUDIO_BYTES,
     DEFAULT_MAX_AUDIO_DURATION_MS,
     CancellationToken,
+    GovernanceMandate,
     LangGraphContractError,
     MediaModality,
     MultimodalAttachment,
+    TripwireEvent,
     VisionOcrAdapter,
     VisionPayloadLimits,
     VoiceTurnAdapter,
@@ -54,6 +56,8 @@ from agi_core.langgraph_contract import (
     VoiceTurnEventKind,
     VoiceTurnRequest,
     strict_json_loads,
+    strip_active_media_metadata,
+    triage_multimodal_text,
 )
 from agi_core.vision_ocr import (
     VisionOcrGroundingAdapter,
@@ -585,11 +589,19 @@ class MultimodalEvalHarness:
         voice_turn_adapter: VoiceTurnAdapter | None = None,
         max_audio_bytes: int = DEFAULT_MAX_AUDIO_BYTES,
         max_audio_duration_ms: int = DEFAULT_MAX_AUDIO_DURATION_MS,
+        governance_mandate: GovernanceMandate | None = None,
+        v1_audit_sink: Callable[[TripwireEvent], None] | None = None,
     ) -> None:
         if voice_turn_adapter is not None and not isinstance(voice_turn_adapter, VoiceTurnAdapter):
             raise GraphContractError(
                 "FAIL_CLOSED: voice_turn_adapter deve implementar o protocolo VoiceTurnAdapter."
             )
+        if governance_mandate is not None and not isinstance(governance_mandate, GovernanceMandate):
+            raise GraphContractError(
+                "FAIL_CLOSED: governance_mandate deve ser instância de GovernanceMandate (GOV2)."
+            )
+        if v1_audit_sink is not None and not callable(v1_audit_sink):
+            raise GraphContractError("FAIL_CLOSED: v1_audit_sink deve ser chamável.")
         if (
             isinstance(max_audio_bytes, bool)
             or not isinstance(max_audio_bytes, int)
@@ -622,6 +634,8 @@ class MultimodalEvalHarness:
         self._voice_turn_adapter = voice_turn_adapter
         self._max_audio_bytes = max_audio_bytes
         self._max_audio_duration_ms = max_audio_duration_ms
+        self._governance_mandate = governance_mandate
+        self._v1_audit_sink = v1_audit_sink
         self._active_payload_bytes: Mapping[str, bytes] | None = None
         self._active_cancellation_token: CancellationToken | None = None
         self._graph = StatefulAgentGraph(
@@ -640,7 +654,7 @@ class MultimodalEvalHarness:
         return self._vision_adapter
 
     def _evaluate_image_with_vision_adapter(self, item: MultimodalInput) -> dict[str, Any]:
-        """Executa o pipeline único `VisionOcrAdapter` sobre o `MultimodalInput` de imagem."""
+        """Executa strip Ring 1, `VisionOcrAdapter` e triagem C3/C4 sobre o `MultimodalInput` de imagem."""
         if item.image_sha256 is None:
             raise GraphContractError("FAIL_CLOSED: entrada de imagem exige image_sha256 preenchido")
         raw_bytes = (
@@ -654,18 +668,49 @@ class MultimodalEvalHarness:
                 f"payload_ref={item.payload_ref!r}"
             )
         try:
+            self._vision_adapter.limits.validate_payload(
+                mime_type=item.mime_type,
+                size_bytes=len(raw_bytes),
+            )
+            sanitized_bytes, stripped_metadata_fields = strip_active_media_metadata(
+                raw_bytes,
+                mime_type=item.mime_type,
+            )
+            sanitized_sha256 = hashlib.sha256(sanitized_bytes).hexdigest()
             attachment = MultimodalAttachment(
                 modality=MediaModality.IMAGE,
                 mime_type=item.mime_type,
-                content_sha256=item.image_sha256,
-                size_bytes=len(raw_bytes),
+                content_sha256=sanitized_sha256,
+                size_bytes=len(sanitized_bytes),
                 storage_uri=item.payload_ref,
-                payload_bytes=raw_bytes,
+                payload_bytes=sanitized_bytes,
             )
-            extraction = self._vision_adapter.extract(attachment, payload_bytes=raw_bytes)
-            extraction.verify_image_binding(item.image_sha256)
+            extraction = self._vision_adapter.extract(attachment, payload_bytes=sanitized_bytes)
+            extraction.verify_image_binding(sanitized_sha256)
+            joined_ocr_text = "\n".join(region.text for region in extraction.grounded_regions)
+            triage = triage_multimodal_text(
+                joined_ocr_text,
+                source="ocr",
+                media_sha256=extraction.image_sha256,
+                raw_media_sha256=item.image_sha256,
+                stripped_metadata_fields=stripped_metadata_fields,
+                mandate=self._governance_mandate,
+            )
         except LangGraphContractError as exc:
             raise GraphContractError(str(exc)) from exc
+
+        if self._v1_audit_sink is not None:
+            for tripwire_ev in triage.tripwire_events:
+                self._v1_audit_sink(tripwire_ev)
+        if not triage.allowed:
+            rules = ",".join(triage.matched_rules) or ",".join(
+                ev.code.value for ev in triage.tripwire_events
+            )
+            raise GraphContractError(
+                f"FAIL_CLOSED: C3 Default-Deny Context Triage bloqueou texto OCR no "
+                f"MultimodalEvalHarness: decision={triage.decision.value}, "
+                f"escalation={triage.escalation_level.value}, rules={rules}."
+            )
 
         prompt = (item.text_prompt or "").strip()
         return {
@@ -675,12 +720,16 @@ class MultimodalEvalHarness:
                 region.to_canonical_dict() for region in extraction.grounded_regions
             ],
             "height": extraction.height,
-            "image_sha256": extraction.image_sha256,
+            "image_sha256": item.image_sha256,
             "mime_type": item.mime_type,
             "modality": "vlm",
             "payload_ref": item.payload_ref,
             "prompt_length": len(prompt),
+            "provenance": triage.provenance.to_canonical_dict(),
+            "sanitized_image_sha256": sanitized_sha256,
             "status": "OK",
+            "stripped_metadata_fields": list(stripped_metadata_fields),
+            "triage": triage.to_canonical_dict(),
             "width": extraction.width,
         }
 

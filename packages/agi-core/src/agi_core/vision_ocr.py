@@ -155,7 +155,7 @@ def _parse_png(raw: bytes) -> tuple[int, int, list[dict[str, Any]]]:
             if chunk_len != 13:
                 raise LangGraphContractError("FAIL_CLOSED: chunk IHDR de PNG com tamanho inválido.")
             width, height = struct.unpack(">II", chunk_data[:8])
-        elif chunk_type == b"tEXt" and width is not None and height is not None:
+        elif chunk_type in (b"arKh", b"tEXt") and width is not None and height is not None:
             sep = chunk_data.find(b"\x00")
             if sep != -1:
                 value_bytes = chunk_data[sep + 1 :]
@@ -222,6 +222,10 @@ def _parse_jpeg(raw: bytes) -> tuple[int, int, list[dict[str, Any]]]:
             if len(seg_data) < 5:
                 raise LangGraphContractError("FAIL_CLOSED: segmento SOF de JPEG truncado.")
             height, width = struct.unpack(">HH", seg_data[1:5])
+        elif marker == 0xE0 and seg_data.startswith(b"ARKHEOCR\x00"):
+            ocr_str = seg_data[len(b"ARKHEOCR\x00") :].decode("utf-8", errors="replace").strip()
+            if ocr_str:
+                raw_comments.append(ocr_str)
         elif marker == 0xFE:  # COM
             comment_str = seg_data.decode("utf-8", errors="replace").strip()
             if comment_str:
@@ -684,7 +688,7 @@ def build_deterministic_png_bytes(
         resolved_bbox = bbox if bbox is not None else (0, 0, width, height)
         x, y, w, h = resolved_bbox
         text_payload = f"{x},{y},{w},{h}|{confidence:.4f}|{ocr_text.strip()}".encode()
-        chunks.append(_chunk(b"tEXt", b"arkhe_ocr\x00" + text_payload))
+        chunks.append(_chunk(b"arKh", b"arkhe_ocr\x00" + text_payload))
     # Scanline mínimo comprimido (suficiente para cabeçalho IHDR/IDAT/IEND válido e compacto).
     raw_scanline = b"\x00\x10\x20\x30"
     chunks.append(_chunk(b"IDAT", zlib.compress(raw_scanline, level=9)))
@@ -736,8 +740,10 @@ def build_deterministic_jpeg_bytes(
     if ocr_text is not None and ocr_text.strip():
         resolved_bbox = bbox if bbox is not None else (0, 0, width, height)
         x, y, w, h = resolved_bbox
-        comment_bytes = f"{x},{y},{w},{h}|{confidence:.4f}|{ocr_text.strip()}".encode()
-        parts.append(b"\xff\xfe" + struct.pack(">H", len(comment_bytes) + 2) + comment_bytes)
+        comment_bytes = (
+            b"ARKHEOCR\x00" + f"{x},{y},{w},{h}|{confidence:.4f}|{ocr_text.strip()}".encode()
+        )
+        parts.append(b"\xff\xe0" + struct.pack(">H", len(comment_bytes) + 2) + comment_bytes)
     sof0_payload = struct.pack(">BHHB", 8, height, width, 1) + b"\x01\x11\x00"
     parts.append(b"\xff\xc0" + struct.pack(">H", len(sof0_payload) + 2) + sof0_payload)
     parts.append(b"\xff\xd9")
