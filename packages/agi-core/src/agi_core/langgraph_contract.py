@@ -87,7 +87,7 @@ UNTRUSTED_MEDIA_TRUST_LEVEL: str = "UNTRUSTED_MEDIA"
 C2_DATA_PLANE: str = "C2_DATA_PLANE"
 DEFAULT_V1_AUDIT_SINK: str = "V1"
 ALLOWED_MEDIA_PROVENANCE_SOURCES: frozenset[str] = frozenset(
-    {"ocr", "stt", "chat_input", "user_turn"}
+    {"ocr", "stt", "chat_input", "user_turn", "browser_dom"}
 )
 _SELF_DECLARED_ISSUER_DENYLIST: frozenset[str] = frozenset(
     {"agent", "self", "llm", "model", "assistant", "untrusted", "user"}

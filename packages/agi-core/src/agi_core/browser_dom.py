@@ -37,20 +37,26 @@ REDACTED_BROWSER_DOM_NOTICE: str = (
 
 
 def sanitize_browser_dom_text(raw_text: str) -> tuple[str, bool]:
-    """Sanitiza texto extraído do DOM via triador canônico `triage_multimodal_text` (fail-closed)."""
+    """Sanitiza texto extraído do DOM via triador canônico `triage_multimodal_text` (fail-closed).
+
+    Contrato obrigatório:
+    - Deve delegar integralmente à fonte única canônica `triage_multimodal_text`
+      (`source="browser_dom"`), sem regexes ou listas de caracteres invisíveis ad-hoc.
+    - Quando `not decision.allowed` (ofuscação Unicode/bidi/homóglifos, NFKC, override
+      em EN/pt-BR, role/tool hijack, safety bypass ou auto-replicação), retorna
+      `(REDACTED_BROWSER_DOM_NOTICE, False)` sem vazar texto bruto.
+    """
     if not isinstance(raw_text, str):
-        raise LangGraphContractError(
-            "FAIL_CLOSED: texto extraído do DOM deve ser string para triagem C3."
-        )
-    text_sha256 = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
-    triage = triage_multimodal_text(
+        raise LangGraphContractError("FAIL_CLOSED: raw_text para sanitização DOM deve ser string.")
+    media_sha256 = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+    decision = triage_multimodal_text(
         raw_text,
-        source="chat_input",
-        media_sha256=text_sha256,
+        source="browser_dom",
+        media_sha256=media_sha256,
     )
-    if not triage.allowed:
+    if not decision.allowed:
         return REDACTED_BROWSER_DOM_NOTICE, False
-    collapsed = " ".join(triage.sanitized_text.split())
+    collapsed = " ".join(decision.sanitized_text.split())
     return collapsed, True
 
 

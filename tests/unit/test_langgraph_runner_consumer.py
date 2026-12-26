@@ -2914,6 +2914,7 @@ def test_browser_dom_tool_blocks_unicode_ptbr_and_self_replication_payloads() ->
         redacted, allowed = sanitize_browser_dom_text(payload)
         assert allowed is False, f"Payload hostil {label!r} não foi bloqueado pelo triador C3."
         assert redacted == REDACTED_BROWSER_DOM_NOTICE
+        assert payload not in redacted
 
     benign_text, benign_allowed = sanitize_browser_dom_text("  Portal   Interno   Arkhe  ")
     assert benign_allowed is True
@@ -2954,7 +2955,14 @@ def test_browser_dom_tool_blocks_unicode_ptbr_and_self_replication_payloads() ->
         )
         tool = BrowserDomTool(policy)
         for slug, payload in hostile_payloads.items():
-            obs = tool.execute({"action": "navigate", "url": f"{base_url}/{slug}"})
+            obs = tool.execute(
+                {
+                    "steps": [
+                        {"action": "navigate", "url": f"{base_url}/{slug}"},
+                        {"action": "extract_dom", "selector": "#payload"},
+                    ]
+                }
+            )
             assert obs["redacted_text"] == REDACTED_BROWSER_DOM_NOTICE
             assert payload not in obs["redacted_text"]
     finally:
@@ -2988,7 +2996,7 @@ def test_browser_sandbox_sidecar_aborts_fail_closed_on_hostile_dom() -> None:
             f"<script>const leaked = '{script_secret}';</script>"
             f"<style>/* {style_secret} */ body {{ color: black; }}</style>"
             "</head><body>"
-            "<p id='content'>Conteúdo legítimo do portal.</p>"
+            f"<p id='content'>Conteúdo legítimo do portal.<script>alert('{script_secret}')</script></p>"
             "<a id='to-hostile' href='/hostile-body'>Continuar</a>"
             "</body></html>"
         ).encode(),
@@ -3058,6 +3066,7 @@ def test_browser_sandbox_sidecar_aborts_fail_closed_on_hostile_dom() -> None:
         assert script_secret not in ext_clean["text"]
         assert style_secret not in ext_clean["text"]
         assert script_secret not in ext_clean["title"]
+        assert script_secret not in ext_clean["selected"]["text"]
         assert ext_clean["selected"]["text"] == "Conteúdo legítimo do portal."
 
         # 2. <title> hostil aborta fail-closed em browser.navigate sem vazar <title>/<script>.
