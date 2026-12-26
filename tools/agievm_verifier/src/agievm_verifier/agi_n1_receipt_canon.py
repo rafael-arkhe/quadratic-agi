@@ -1990,11 +1990,6 @@ _PII_NORMALIZATION_TRANSLATION_TABLE: dict[int, str | None] = {
     **{ord(src): dst for src, dst in PII_UTS39_HOMOGLYPH_MAP.items()},
 }
 
-# Travessões confusáveis (U+2010..U+2015 e U+2212) dobrados para hífen ASCII `-` na varredura de PII.
-_CONFUSABLE_DASH_TRANSLATION: dict[int, str] = str.maketrans(
-    {codepoint: "-" for codepoint in (*range(0x2010, 0x2016), 0x2212)}
-)
-
 _CLEARTEXT_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("cpf_formatado", re.compile(r"\b\d{3}\.\d{3}\.\d{3}-\d{2}\b")),
     ("cpf_rotulado", re.compile(r"(?i)\bcpf\s*[:=#]?\s*\d{11}\b")),
@@ -2025,9 +2020,10 @@ def normalize_for_pii_scan(raw_text: str) -> str:
        gregos e pontuação confusável para ASCII).
     3. Decomposição `NFD` com remoção de marcas combinantes (`Mn`) e caracteres de formato (`Cf`).
     """
-    normalized = unicodedata.normalize("NFKC", raw_text)
-    without_cf = "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
-    return without_cf.translate(_CONFUSABLE_DASH_TRANSLATION)
+    cleaned = raw_text.translate(_PII_INVISIBLE_TRANSLATION_TABLE)
+    folded = unicodedata.normalize("NFKC", cleaned).translate(_PII_NORMALIZATION_TRANSLATION_TABLE)
+    nfd = unicodedata.normalize("NFD", folded)
+    return "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Cf"))
 
 
 def find_cleartext_pii(
