@@ -37,6 +37,7 @@ from agi_core.langgraph_contract import (
     LangGraphContractError,
     MediaModality,
     MultimodalAttachment,
+    MultimodalTriageResult,
     ToolCapabilityPolicy,
     TripwireEvent,
     VisionDocumentExtraction,
@@ -454,6 +455,16 @@ class MultimodalInputBridge:
         """Limite máximo permitido de duração do áudio em milissegundos."""
         return self._max_audio_duration_ms
 
+    @property
+    def governance_mandate(self) -> GovernanceMandate | None:
+        """Mandato de governança GOV2 configurado na ponte multimodal, se houver."""
+        return self._governance_mandate
+
+    @property
+    def v1_audit_sink(self) -> Callable[[TripwireEvent], None] | None:
+        """Sink de auditoria V1 configurado na ponte multimodal, se houver."""
+        return self._v1_audit_sink
+
     def stream_voice_turn(
         self,
         request: VoiceTurnRequest,
@@ -638,17 +649,35 @@ class MultimodalInputBridge:
                     )
 
             if item.modality == MediaModality.IMAGE:
+                stripped_fields: list[str] = list(stripped_meta)
+                sanitized_payload = item.payload_bytes
+                sanitized_sha256 = item.content_sha256
+                sanitized_size_bytes = item.size_bytes
+                if item.payload_bytes is not None:
+                    self._vision_adapter.limits.validate_payload(
+                        mime_type=item.mime_type,
+                        size_bytes=len(item.payload_bytes),
+                    )
+                    sanitized_payload, stripped_chunks = strip_active_media_metadata(
+                        item.payload_bytes,
+                        mime_type=item.mime_type,
+                    )
+                    stripped_fields.extend(stripped_chunks)
+                    if stripped_chunks:
+                        sanitized_sha256 = hashlib.sha256(sanitized_payload).hexdigest()
+                        sanitized_size_bytes = len(sanitized_payload)
+                stripped_meta_tuple = tuple(sorted(set(stripped_fields)))
                 sanitized_item = (
                     MultimodalAttachment(
                         modality=item.modality,
                         mime_type=item.mime_type,
-                        content_sha256=item.content_sha256,
-                        size_bytes=item.size_bytes,
+                        content_sha256=sanitized_sha256,
+                        size_bytes=sanitized_size_bytes,
                         storage_uri=item.storage_uri,
                         metadata=sanitized_meta_pairs,
-                        payload_bytes=item.payload_bytes,
+                        payload_bytes=sanitized_payload,
                     )
-                    if stripped_meta
+                    if (stripped_meta or sanitized_payload is not item.payload_bytes)
                     else item
                 )
                 processor_features: dict[str, Any] = {}
@@ -665,8 +694,9 @@ class MultimodalInputBridge:
                             triage = triage_multimodal_text(
                                 raw_val,
                                 source="ocr",
-                                media_sha256=item.content_sha256,
-                                stripped_metadata_fields=stripped_meta,
+                                media_sha256=sanitized_sha256,
+                                raw_media_sha256=item.content_sha256,
+                                stripped_metadata_fields=stripped_meta_tuple,
                                 mandate=self._governance_mandate,
                             )
                             if self._v1_audit_sink is not None:
@@ -690,7 +720,7 @@ class MultimodalInputBridge:
                     raise LangGraphContractError(
                         "FAIL_CLOSED: vision_adapter deve retornar instância de VisionDocumentExtraction."
                     )
-                extraction.verify_image_binding(item.content_sha256)
+                extraction.verify_image_binding(sanitized_sha256)
                 if not extraction.grounded_regions:
                     raise LangGraphContractError(
                         "FAIL_CLOSED: grounded_regions não pode ser vazio na ponte multimodal."
@@ -700,7 +730,8 @@ class MultimodalInputBridge:
                     joined_ocr_text,
                     source="ocr",
                     media_sha256=extraction.image_sha256,
-                    stripped_metadata_fields=stripped_meta,
+                    raw_media_sha256=item.content_sha256,
+                    stripped_metadata_fields=stripped_meta_tuple,
                     mandate=self._governance_mandate,
                 )
                 if self._v1_audit_sink is not None:
@@ -725,6 +756,8 @@ class MultimodalInputBridge:
                     "image_sha256": extraction.image_sha256,
                     "modality": item.modality.value,
                     "provenance": ocr_triage.provenance.to_canonical_dict(),
+                    "sanitized_image_sha256": extraction.image_sha256,
+                    "stripped_metadata_fields": list(stripped_meta_tuple),
                     "triage": ocr_triage.to_canonical_dict(),
                     "width": extraction.width,
                 }
@@ -819,8 +852,24 @@ def _default_step_handler(state: Mapping[str, Any]) -> dict[str, Any]:
     """Orquestrador padrão determinístico de etapa do copiloto quando nenhum handler é injetado."""
     turn = int(state.get("turn_count", 0)) + 1
     multimodal_items = list(state.get("multimodal_items", []))
+    raw_step_input = str(state["step_input"])
+    step_input_sha256 = hashlib.sha256(raw_step_input.encode("utf-8")).hexdigest()
+    step_triage = triage_multimodal_text(
+        raw_step_input,
+        source="chat_input",
+        media_sha256=step_input_sha256,
+    )
+    if not step_triage.allowed:
+        rules = ",".join(step_triage.matched_rules) or ",".join(
+            ev.code.value for ev in step_triage.tripwire_events
+        )
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: C3 Default-Deny Context Triage bloqueou step_input antes de "
+            f"persistir em history: decision={step_triage.decision.value}, "
+            f"escalation={step_triage.escalation_level.value}, rules={rules}."
+        )
     previous_history = list(state.get("output_payload", {}).get("history", []))
-    previous_history.append(str(state["step_input"]))
+    previous_history.append(step_triage.sanitized_text)
     grounded_regions: list[dict[str, Any]] = []
     for item in multimodal_items:
         if isinstance(item, Mapping):
@@ -834,9 +883,10 @@ def _default_step_handler(state: Mapping[str, Any]) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "context_hash": str(state["context_hash"]),
         "history": previous_history,
-        "last_step_input": str(state["step_input"]),
+        "last_step_input": step_triage.sanitized_text,
         "modalities": sorted({str(item["modality"]) for item in multimodal_items}),
         "multimodal_count": len(multimodal_items),
+        "triage": step_triage.to_canonical_dict(),
         "turn": turn,
     }
     if grounded_regions:
@@ -887,6 +937,8 @@ class LangGraphRunner:
         tool_capability_policy: ToolCapabilityPolicy | None = None,
         tool_executor: Callable[[str, Mapping[str, Any]], Mapping[str, Any]] | None = None,
         browser_dom_tool: Any | None = None,
+        governance_mandate: GovernanceMandate | None = None,
+        v1_audit_sink: Callable[[TripwireEvent], None] | None = None,
         setup_postgres: bool = True,
     ) -> None:
         if isinstance(checkpointer_kind, str) and not isinstance(
@@ -915,10 +967,27 @@ class LangGraphRunner:
                 "multimodal_bridge, não em ambos."
             )
 
+        if governance_mandate is not None and not isinstance(governance_mandate, GovernanceMandate):
+            raise LangGraphContractError(
+                "FAIL_CLOSED: governance_mandate deve ser instância de GovernanceMandate (GOV2)."
+            )
+        if v1_audit_sink is not None and not callable(v1_audit_sink):
+            raise LangGraphContractError("FAIL_CLOSED: v1_audit_sink deve ser chamável.")
+
         self._checkpointer_kind = resolved_kind
         self._exit_stack = ExitStack()
         self._multimodal_bridge = multimodal_bridge or MultimodalInputBridge(
-            voice_turn_adapter=voice_turn_adapter
+            voice_turn_adapter=voice_turn_adapter,
+            governance_mandate=governance_mandate,
+            v1_audit_sink=v1_audit_sink,
+        )
+        self._governance_mandate = (
+            governance_mandate
+            if governance_mandate is not None
+            else self._multimodal_bridge.governance_mandate
+        )
+        self._v1_audit_sink = (
+            v1_audit_sink if v1_audit_sink is not None else self._multimodal_bridge.v1_audit_sink
         )
         self._step_handler = step_handler or _default_step_handler
         if tool_capability_policy is not None and not isinstance(
@@ -1218,6 +1287,29 @@ class LangGraphRunner:
                     ckpt_id = raw_ckpt.strip()
         return values, ckpt_id
 
+    def _triage_step_input(self, step_input: str) -> MultimodalTriageResult:
+        """Executa triagem C3 fail-closed sobre `step_input` antes de executar nós ou gravar checkpoint."""
+        step_sha256 = hashlib.sha256(step_input.encode("utf-8")).hexdigest()
+        triage = triage_multimodal_text(
+            step_input,
+            source="chat_input",
+            media_sha256=step_sha256,
+            mandate=self._governance_mandate,
+        )
+        if self._v1_audit_sink is not None:
+            for tripwire_ev in triage.tripwire_events:
+                self._v1_audit_sink(tripwire_ev)
+        if not triage.allowed:
+            rules = ",".join(triage.matched_rules) or ",".join(
+                ev.code.value for ev in triage.tripwire_events
+            )
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: C3 Default-Deny Context Triage bloqueou step_input "
+                f"(source=chat_input): decision={triage.decision.value}, "
+                f"escalation={triage.escalation_level.value}, rules={rules}."
+            )
+        return triage
+
     def _run_turn(
         self,
         *,
@@ -1231,6 +1323,7 @@ class LangGraphRunner:
         cancellation_token: CancellationToken | None = None,
         audio_bytes_by_sha256: Mapping[str, bytes] | None = None,
     ) -> ArkheGraphResult:
+        step_triage = self._triage_step_input(step_input)
         bridged_items = list(
             self._multimodal_bridge.bridge(
                 attachments,
@@ -1246,7 +1339,7 @@ class LangGraphRunner:
             "pending_attachments": bridged_items,
             "state_digest_sha256": str(prior_values.get("state_digest_sha256", "")),
             "status": GraphExecutionStatus.PENDING.value,
-            "step_input": step_input,
+            "step_input": step_triage.sanitized_text,
             "step_records": list(prior_values.get("step_records", [])),
             "thread_id": thread_id,
             "turn_count": int(prior_values.get("turn_count", 0)),
