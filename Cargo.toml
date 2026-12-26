@@ -51,7 +51,7 @@ arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev
 arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
 arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "2c7c96cb364e222a035395651a3e5b111caa56fd", features = ["ipc", "heartbeat"] }
 arkhe-l10n = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "230d672c33345c74e6629334532247ffc350f3b6" }
-arkhe-safety-protocol = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "5834bac68bf8f543b1c29929b5fa88da4e352cbb" }
+arkhe-safety-protocol = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "d7119d81d8ba831ee51a143df80da2b92a36cae0" }
 arkhe-supervisor = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "2c7c96cb364e222a035395651a3e5b111caa56fd", features = ["unix-ipc"] }
 arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7e7bd10cf9052acaa17bca9fcac039c250f9e66f" }
 arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "90beb63a0c843be5e8375bbaa1d5537535155192" }

@@ -967,4 +967,19 @@ mod tests {
         let _ = server.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn decode_json_line_rejects_duplicate_json_key_fail_closed() {
+        let duplicate_payload = r#"{"command":"health","command":"health"}"#;
+        let err = decode_json_line::<SidecarIpcRequest>(duplicate_payload)
+            .expect_err("chave JSON duplicada em SidecarIpcRequest deve falhar fechado");
+        assert!(
+            matches!(
+                err,
+                arkhe_safety_protocol::ProtocolError::DuplicateJsonKey(ref key)
+                    if key == "command"
+            ),
+            "erro inesperado ao decodificar chave JSON duplicada: {err:?}"
+        );
+    }
 }
