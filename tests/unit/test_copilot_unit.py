@@ -1159,6 +1159,7 @@ def test_copilot_blocks_unicode_obfuscated_pii_and_enforces_f01_strict_json(
         "Cliente CPF 123\ufe00.456\ufe0f.789-01",
         "Cliente CPF 123\u0301.456.789-01",
         "Contato jo\u200bao@exe\u00admplo.com.br",
+        "Contato m\u0430ria@exemplo.com.br",
         "Contato j\u043e\u03b1o@\u0435x\u0435mpl\u03bf.c\u043em.br",
         "Empresa CNPJ 12.345.678/0001-99",
         "Empresa CNPJ 12\u2024345\u3164.678\u20440001\u201399",

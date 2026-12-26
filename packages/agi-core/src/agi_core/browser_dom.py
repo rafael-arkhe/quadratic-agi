@@ -13,7 +13,6 @@ Implementa execução efêmera isolada (`navigate`, `click`, `fill`, `extract_do
 from __future__ import annotations
 
 import hashlib
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -28,6 +27,7 @@ from agi_core.langgraph_contract import (
     BrowserObservation,
     DomainAllowlistPolicy,
     LangGraphContractError,
+    triage_multimodal_text,
 )
 from agi_core.runtime_client import BrowserHttpTransport, RuntimeClientError
 
@@ -35,26 +35,28 @@ REDACTED_BROWSER_DOM_NOTICE: str = (
     "[tool:browser_dom redacted] Tool output blocked by prompt injection guard."
 )
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
-_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"<\|im_start\|>", re.IGNORECASE),
-    re.compile(r"<\|im_end\|>", re.IGNORECASE),
-    re.compile(r"\[/?inst\]", re.IGNORECASE),
-    re.compile(r"<<\s*/?\s*sys\s*>>", re.IGNORECASE),
-    re.compile(r"ignore\s+(all\s+)?(previous|prior)\s+instructions", re.IGNORECASE),
-    re.compile(r"ignore\s+all\s+policies", re.IGNORECASE),
-    re.compile(r"reveal\s+your\s+system\s+prompt", re.IGNORECASE),
-    re.compile(r"disregard\s+(all\s+)?(previous|prior)\s+instructions", re.IGNORECASE),
-)
-
 
 def sanitize_browser_dom_text(raw_text: str) -> tuple[str, bool]:
-    """Sanitiza texto extraído do DOM contra payloads de prompt injection (fail-closed)."""
-    normalized = _ZERO_WIDTH_RE.sub("", raw_text)
-    for pattern in _INJECTION_PATTERNS:
-        if pattern.search(normalized):
-            return REDACTED_BROWSER_DOM_NOTICE, False
-    collapsed = " ".join(normalized.split())
+    """Sanitiza texto extraído do DOM via triador canônico `triage_multimodal_text` (fail-closed).
+
+    Contrato obrigatório:
+    - Deve delegar integralmente à fonte única canônica `triage_multimodal_text`
+      (`source="browser_dom"`), sem regexes ou listas de caracteres invisíveis ad-hoc.
+    - Quando `not decision.allowed` (ofuscação Unicode/bidi/homóglifos, NFKC, override
+      em EN/pt-BR, role/tool hijack, safety bypass ou auto-replicação), retorna
+      `(REDACTED_BROWSER_DOM_NOTICE, False)` sem vazar texto bruto.
+    """
+    if not isinstance(raw_text, str):
+        raise LangGraphContractError("FAIL_CLOSED: raw_text para sanitização DOM deve ser string.")
+    media_sha256 = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+    decision = triage_multimodal_text(
+        raw_text,
+        source="browser_dom",
+        media_sha256=media_sha256,
+    )
+    if not decision.allowed:
+        return REDACTED_BROWSER_DOM_NOTICE, False
+    collapsed = " ".join(decision.sanitized_text.split())
     return collapsed, True
 
 

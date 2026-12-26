@@ -1834,8 +1834,10 @@ def sha256_nfc_jcs_json(payload: Any, *, prefix_0x: bool = False) -> str:
 # Normalização anti-evasão Unicode e detecção de PII em texto claro (LGPD)
 # ---------------------------------------------------------------------------
 
-# Caracteres invisíveis, fillers não-Cf, bidi, variation selectors e tags removidos na varredura de PII.
-_PII_INVISIBLE_AND_BIDI_CHARS: frozenset[str] = frozenset(
+# Caracteres invisíveis, fillers não-Cf, bidi, variation selectors e tags Unicode removidos na varredura
+# de PII. Fonte única canônica no TCB mínimo stdlib-only (sem importar `agi_core` nem `agi_n1_stages`),
+# consumida por `agi_n1_stages.safety` e `agi_core.copilot.schemas`.
+PII_INVISIBLE_AND_BIDI_CHARS: frozenset[str] = frozenset(
     {
         "\u00ad",  # SOFT HYPHEN
         "\u034f",  # COMBINING GRAPHEME JOINER
@@ -1881,8 +1883,9 @@ _PII_INVISIBLE_AND_BIDI_CHARS: frozenset[str] = frozenset(
     }
 )
 
-# Tabela determinística de folding de homóglifos UTS #39 (cirílico, grego e pontuação confusável -> ASCII).
-_PII_UTS39_HOMOGLYPH_MAP: Mapping[str, str] = {
+# Tabela determinística de folding de homóglifos UTS #39 (cirílico, grego e pontuação confusável -> ASCII),
+# fonte única canônica no TCB de `agievm_verifier`.
+PII_UTS39_HOMOGLYPH_MAP: Mapping[str, str] = {
     # Cirílico maiúsculo
     "\u0410": "A",
     "\u0412": "B",
@@ -1980,12 +1983,12 @@ _PII_UTS39_HOMOGLYPH_MAP: Mapping[str, str] = {
 }
 
 _PII_INVISIBLE_TRANSLATION_TABLE: dict[int, None] = {
-    ord(ch): None for ch in _PII_INVISIBLE_AND_BIDI_CHARS
+    ord(ch): None for ch in PII_INVISIBLE_AND_BIDI_CHARS
 }
 
 _PII_NORMALIZATION_TRANSLATION_TABLE: dict[int, str | None] = {
     **_PII_INVISIBLE_TRANSLATION_TABLE,
-    **{ord(src): dst for src, dst in _PII_UTS39_HOMOGLYPH_MAP.items()},
+    **{ord(src): dst for src, dst in PII_UTS39_HOMOGLYPH_MAP.items()},
 }
 
 _CLEARTEXT_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -2008,7 +2011,16 @@ _SENSITIVE_MARKER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 def normalize_for_pii_scan(raw_text: str) -> str:
-    """Normaliza texto para varredura anti-evasão de PII (invisíveis/fillers/bidi/Cf + NFKC + UTS #39 + strip `Mn`)."""
+    """Normaliza texto somente para leitura na varredura anti-evasão de PII (fonte única canônica no TCB).
+
+    Contrato determinístico fechado (consumido por `agi_n1_stages.safety` e `agi_core.copilot.schemas`
+    sem importar `agi_core` nem `agi_n1_stages`):
+    1. Remoção de caracteres invisíveis, fillers (`U+3164`, `U+2800`, `U+FFA0`), bidi,
+       variation selectors (`U+FE00..U+FE0F`, `U+E0100..U+E01EF`) e tags (`U+E0000..U+E007F`).
+    2. Normalização `NFKC` seguida de folding determinístico UTS #39 (homóglifos cirílicos,
+       gregos e pontuação confusável para ASCII).
+    3. Decomposição `NFD` com remoção de marcas combinantes (`Mn`) e caracteres de formato (`Cf`).
+    """
     cleaned = raw_text.translate(_PII_INVISIBLE_TRANSLATION_TABLE)
     folded = unicodedata.normalize("NFKC", cleaned).translate(_PII_NORMALIZATION_TRANSLATION_TABLE)
     nfd = unicodedata.normalize("NFD", folded)
