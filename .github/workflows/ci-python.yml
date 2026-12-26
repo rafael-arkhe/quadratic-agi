@@ -80,11 +80,22 @@ jobs:
       - name: Check local AGIEVM and AGI-N1 ABI drift
         run: python3 scripts/check_agievm_abi_drift.py
 
+      - name: Validate cross-repo read token for arkhe-chain (fail-closed)
+        env:
+          CROSS_REPO_TOKEN: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CROSS_REPO_TOKEN}" ]; then
+            echo "::error::FAIL_CLOSED: configure secrets.ARKHE_CROSS_REPO_READ_TOKEN para leitura de rafael-arkhe/arkhe-chain."
+            exit 1
+          fi
+
       - name: Checkout pinned arkhe-chain canonical ABI manifests
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rafael-arkhe/arkhe-chain
           ref: ${{ env.ARKHE_CHAIN_PINNED_REV }}
+          token: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN }}
           path: .arkhe-chain-canonical
           sparse-checkout: |
             contracts/agievm/abi
@@ -120,12 +131,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Validate cross-repo read token for arkhe-chain (fail-closed)
+        if: matrix.name == 'agi-n1-stages'
+        env:
+          CROSS_REPO_TOKEN: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CROSS_REPO_TOKEN}" ]; then
+            echo "::error::FAIL_CLOSED: configure secrets.ARKHE_CROSS_REPO_READ_TOKEN para leitura de rafael-arkhe/arkhe-chain."
+            exit 1
+          fi
       - name: Checkout pinned arkhe-chain AGI-N1 golden vectors
         if: matrix.name == 'agi-n1-stages'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rafael-arkhe/arkhe-chain
           ref: ${{ env.ARKHE_CHAIN_PINNED_REV }}
+          token: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN }}
           path: .arkhe-chain-canonical
           sparse-checkout: |
             contracts/golden-vectors/agi-n1-receipt-v1.json
@@ -193,11 +215,22 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Validate cross-repo read token for arkhe-chain (fail-closed)
+        env:
+          CROSS_REPO_TOKEN: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CROSS_REPO_TOKEN}" ]; then
+            echo "::error::FAIL_CLOSED: configure secrets.ARKHE_CROSS_REPO_READ_TOKEN para leitura de rafael-arkhe/arkhe-chain."
+            exit 1
+          fi
+
       - name: Checkout pinned arkhe-chain ReceiptAnchor CosmWasm schema
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rafael-arkhe/arkhe-chain
           ref: e470a6c997a56ae2ede5219136602ccdf7ba96c6
+          token: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN }}
           path: .arkhe-chain-canonical
           sparse-checkout: |
             contracts/cosmwasm/receipt-anchor/schema
@@ -272,11 +305,22 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Validate cross-repo read token for arkhe-chain (fail-closed)
+        env:
+          CROSS_REPO_TOKEN: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CROSS_REPO_TOKEN}" ]; then
+            echo "::error::FAIL_CLOSED: configure secrets.ARKHE_CROSS_REPO_READ_TOKEN para leitura de rafael-arkhe/arkhe-chain."
+            exit 1
+          fi
+
       - name: Checkout pinned arkhe-chain contracts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rafael-arkhe/arkhe-chain
           ref: ${{ env.ARKHE_CHAIN_PINNED_REV }}
+          token: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN }}
           path: .arkhe-chain
           submodules: recursive
           persist-credentials: false
