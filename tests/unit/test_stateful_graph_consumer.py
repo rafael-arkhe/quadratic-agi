@@ -1388,11 +1388,17 @@ def test_stateful_graph_and_wal_enforce_f01_nfc_jcs_and_closed_schemas(tmp_path:
     nfd_key = "cafe\u0301"
     nfc_val = "a\u00e7\u00e3o"
     nfd_val = "ac\u0327a\u0303o"
+    assert nfc_key != nfd_key
+    assert nfc_val != nfd_val
 
     bytes_nfc = canonical_json_bytes({nfc_key: nfc_val})
     bytes_nfd = canonical_json_bytes({nfd_key: nfd_val})
     assert bytes_nfc == bytes_nfd
     assert bytes_nfc == f'{{"{nfc_key}":"{nfc_val}"}}'.encode()
+
+    nested_nfc = canonical_json_bytes({nfc_key: nfc_val, "nested": {nfc_key: 1}})
+    nested_nfd = canonical_json_bytes({nfd_key: nfd_val, "nested": {nfd_key: 1}})
+    assert nested_nfc == nested_nfd
 
     digest_nfc = compute_checkpoint_digest(
         run_id="run-f01-nfc",
@@ -1400,7 +1406,7 @@ def test_stateful_graph_and_wal_enforce_f01_nfc_jcs_and_closed_schemas(tmp_path:
         step_index=0,
         completed_nodes=("n1",),
         next_node_id=None,
-        state={nfc_key: nfc_val},
+        state={nfc_key: nfc_val, "\ue000": 1, "\U00010000": 2},
     )
     digest_nfd = compute_checkpoint_digest(
         run_id="run-f01-nfc",
@@ -1408,7 +1414,7 @@ def test_stateful_graph_and_wal_enforce_f01_nfc_jcs_and_closed_schemas(tmp_path:
         step_index=0,
         completed_nodes=("n1",),
         next_node_id=None,
-        state={nfd_key: nfd_val},
+        state={nfd_key: nfd_val, "\U00010000": 2, "\ue000": 1},
     )
     assert digest_nfc == digest_nfd
 
@@ -1416,14 +1422,23 @@ def test_stateful_graph_and_wal_enforce_f01_nfc_jcs_and_closed_schemas(tmp_path:
     jcs_bytes = canonical_json_bytes({"\ue000": "bmp_pua", "\U00010000": "supplementary"})
     assert jcs_bytes.index("\U00010000".encode()) < jcs_bytes.index("\ue000".encode())
 
-    # 3. Rejeição fail-closed de colisão de chaves pós-NFC e floats não-finitos.
+    # 3. Rejeição fail-closed de colisão de chaves pós-NFC (inclusive aninhada) e floats não-finitos.
     with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
         canonical_json_bytes({nfc_key: 1, nfd_key: 2})
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+        compute_checkpoint_digest(
+            run_id="run-f01-collision",
+            node_id="n1",
+            step_index=0,
+            completed_nodes=("n1",),
+            next_node_id=None,
+            state={"outer": {nfc_key: 1, nfd_key: 2}},
+        )
     for bad_float in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
             canonical_json_bytes({"score": bad_float})
 
-    # 4. WAL JSONL rejeita NaN/Infinity, chaves duplicadas, colisão NFC e campos desconhecidos.
+    # 4. WAL JSONL rejeita NaN/Infinity/-Infinity, chaves duplicadas, colisão NFC e campos desconhecidos.
     wal_ok = tmp_path / "f01_valid.wal.jsonl"
     store_ok = JsonlWalCheckpointStore(wal_ok)
     graph = StatefulAgentGraph(
@@ -1447,6 +1462,13 @@ def test_stateful_graph_and_wal_enforce_f01_nfc_jcs_and_closed_schemas(tmp_path:
     with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
         JsonlWalCheckpointStore(wal_inf)
 
+    wal_neg_inf = tmp_path / "f01_neg_inf.wal.jsonl"
+    wal_neg_inf.write_text(
+        valid_line.replace('"seed":1', '"seed":-Infinity') + "\n", encoding="utf-8"
+    )
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+        JsonlWalCheckpointStore(wal_neg_inf)
+
     wal_dup = tmp_path / "f01_dup.wal.jsonl"
     wal_dup.write_text(valid_line.replace('"seed":1', '"seed":1,"seed":2') + "\n", encoding="utf-8")
     with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
@@ -1467,8 +1489,30 @@ def test_stateful_graph_and_wal_enforce_f01_nfc_jcs_and_closed_schemas(tmp_path:
         JsonlWalCheckpointStore(wal_extra)
 
     # 5. Esquemas fechados e tipagem estrita em MultimodalInput.from_dict e CheckpointRecord.from_dict.
-    assert "mime_type" in MULTIMODAL_INPUT_ALLOWED_KEYS
-    assert "checkpoint_digest" in CHECKPOINT_RECORD_ALLOWED_KEYS
+    assert MULTIMODAL_INPUT_ALLOWED_KEYS == frozenset(
+        {
+            "mime_type",
+            "payload_ref",
+            "image_sha256",
+            "audio_sha256",
+            "text_prompt",
+            "transcript",
+            "metadata",
+        }
+    )
+    assert CHECKPOINT_RECORD_ALLOWED_KEYS == frozenset(
+        {
+            "schema_version",
+            "checkpoint_digest",
+            "run_id",
+            "node_id",
+            "step_index",
+            "completed_nodes",
+            "next_node_id",
+            "parent_digest",
+            "state",
+        }
+    )
 
     valid_sha = "a" * 64
     valid_mm = {

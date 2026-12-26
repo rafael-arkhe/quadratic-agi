@@ -47,6 +47,8 @@ CHECKPOINT_RECORD_ALLOWED_KEYS: frozenset[str] = frozenset(
 )
 
 _HEX_LOWER = frozenset("0123456789abcdef")
+_ALLOWED_MULTIMODAL_INPUT_KEYS: frozenset[str] = MULTIMODAL_INPUT_ALLOWED_KEYS
+_ALLOWED_CHECKPOINT_RECORD_KEYS: frozenset[str] = CHECKPOINT_RECORD_ALLOWED_KEYS
 
 
 class GraphContractError(ValueError):
@@ -88,8 +90,12 @@ def _validate_closed_mapping(
     return raw
 
 
-def canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
-    """Serializa `payload` em JSON canônico UTF-8 determinístico (`UTF-8 -> NFC -> RFC 8785 JCS`)."""
+def canonical_json_bytes(payload: Any) -> bytes:
+    """Serializa `payload` em JSON canônico UTF-8 segundo o contrato F0.1 (`UTF-8 -> NFC -> RFC 8785 JCS`).
+
+    Delega a serialização canônica para `agi_core.langgraph_contract.canonical_json_dumps`,
+    convertendo falhas em `GraphContractError` em modo fail-closed.
+    """
     try:
         rendered = canonical_json_dumps(payload)
     except (LangGraphContractError, TypeError, ValueError) as exc:
