@@ -23,6 +23,8 @@ jobs:
     timeout-minutes: 10
     env:
       ARKHE_CHAIN_PINNED_REV: "f078a06b8465fcd15142ed315fac3897874ac97b"
+      # Pin dedicado ao manifesto constitucional e verificador --quadratic-agi-only (separado do pin ABI/uv.lock).
+      ARKHE_CHAIN_CONSTITUTIONAL_REV: "1c133607a19073309e2b48936144a8a8792ba0a8"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -104,6 +106,23 @@ jobs:
 
       - name: Check ABI parity against pinned arkhe-chain canonical manifest
         run: python3 scripts/check_agievm_abi_drift.py --canonical-manifest .arkhe-chain-canonical/contracts/agievm/abi/manifest.json
+
+      - name: Checkout pinned arkhe-chain constitutional invariants manifest
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe-chain
+          ref: ${{ env.ARKHE_CHAIN_CONSTITUTIONAL_REV }}
+          token: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN }}
+          path: .arkhe-chain-constitutional
+          sparse-checkout: |
+            formal/constitutional_invariants.json
+            scripts/sync_constitutional_invariants.py
+            scripts/verify_federation_contract.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Check constitutional invariants parity against pinned arkhe-chain manifest
+        run: python3 .arkhe-chain-constitutional/scripts/sync_constitutional_invariants.py --check --quadratic-agi-only --quadratic-agi-root .
 
   test:
     name: Python (${{ matrix.name }})
