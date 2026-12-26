@@ -1332,3 +1332,155 @@ def test_multimodal_ocr_and_stt_prompt_injection_blocked_by_c3_triage() -> None:
     assert benign_triage.escalation_level == EscalationLevel.L0
     assert benign_triage.matched_rules == ()
     assert benign_triage.tripwire_events == ()
+
+
+def test_stateful_graph_and_wal_enforce_f01_nfc_jcs_and_closed_schemas(
+    tmp_path: Path,
+) -> None:
+    """Guardrail mecânico F0.1: NFC/NFD + RFC 8785 JCS, esquemas fechados e WAL estrito fail-closed."""
+    from agi_core.graph_contract import (
+        _ALLOWED_CHECKPOINT_RECORD_KEYS,
+        _ALLOWED_MULTIMODAL_INPUT_KEYS,
+        canonical_json_bytes,
+        compute_checkpoint_digest,
+    )
+
+    assert _ALLOWED_MULTIMODAL_INPUT_KEYS == frozenset(
+        {
+            "mime_type",
+            "payload_ref",
+            "image_sha256",
+            "audio_sha256",
+            "text_prompt",
+            "transcript",
+            "metadata",
+        }
+    )
+    assert _ALLOWED_CHECKPOINT_RECORD_KEYS == frozenset(
+        {
+            "schema_version",
+            "checkpoint_digest",
+            "run_id",
+            "node_id",
+            "step_index",
+            "completed_nodes",
+            "next_node_id",
+            "parent_digest",
+            "state",
+        }
+    )
+
+    # (a) Equivalência NFC/NFD e ordenação UTF-16-BE RFC 8785 em canonical_json_bytes e compute_checkpoint_digest.
+    nfc_key = "caf\u00e9"
+    nfd_key = "cafe\u0301"
+    nfc_val = "a\u00e7\u00e3o"
+    nfd_val = "ac\u0327a\u0303o"
+    assert nfc_key != nfd_key
+    assert nfc_val != nfd_val
+
+    bytes_nfc = canonical_json_bytes({nfc_key: nfc_val, "nested": {nfc_key: 1}})
+    bytes_nfd = canonical_json_bytes({nfd_key: nfd_val, "nested": {nfd_key: 1}})
+    assert bytes_nfc == bytes_nfd
+
+    # RFC 8785 JCS: ordenação por unidades de código UTF-16-BE coloca U+10000 (0xD800 0xDC00) antes de U+E000 (0xE000).
+    jcs_bytes = canonical_json_bytes({"\ue000": "bmp_pua", "\U00010000": "supplementary"})
+    assert jcs_bytes.index(b'"\xf0\x90\x80\x80"') < jcs_bytes.index(b'"\xee\x80\x80"')
+
+    digest_nfc = compute_checkpoint_digest(
+        run_id="run-f01-001",
+        node_id="node_1",
+        step_index=0,
+        completed_nodes=["node_1"],
+        next_node_id=None,
+        state={nfc_key: nfc_val, "\ue000": 1, "\U00010000": 2},
+    )
+    digest_nfd = compute_checkpoint_digest(
+        run_id="run-f01-001",
+        node_id="node_1",
+        step_index=0,
+        completed_nodes=["node_1"],
+        next_node_id=None,
+        state={nfd_key: nfd_val, "\U00010000": 2, "\ue000": 1},
+    )
+    assert digest_nfc == digest_nfd
+
+    # (b) Rejeição fail-closed de colisão de chaves após normalização Unicode NFC e floats não-finitos.
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+        canonical_json_bytes({nfc_key: "a", nfd_key: "b"})
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+        compute_checkpoint_digest(
+            run_id="run-f01-collision",
+            node_id="node_1",
+            step_index=0,
+            completed_nodes=["node_1"],
+            next_node_id=None,
+            state={"outer": {nfc_key: 1, nfd_key: 2}},
+        )
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+            canonical_json_bytes({"score": bad_float})
+
+    # (c) Rejeição fail-closed de chaves desconhecidas em MultimodalInput.from_dict e CheckpointRecord.from_dict.
+    valid_sha = "a" * 64
+    valid_mm_dict = MultimodalInput(
+        mime_type="image/png",
+        payload_ref="fixture://f01.png",
+        image_sha256=valid_sha,
+    ).to_dict()
+    assert MultimodalInput.from_dict(valid_mm_dict).image_sha256 == valid_sha
+
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+        MultimodalInput.from_dict({**valid_mm_dict, "unexpected_extra": "evil"})
+
+    valid_cp_digest = compute_checkpoint_digest(
+        run_id="run-f01-schema",
+        node_id="node_1",
+        step_index=0,
+        completed_nodes=["node_1"],
+        next_node_id=None,
+        state={"ok": True},
+    )
+    valid_cp_dict = CheckpointRecord(
+        checkpoint_digest=valid_cp_digest,
+        run_id="run-f01-schema",
+        node_id="node_1",
+        step_index=0,
+        completed_nodes=("node_1",),
+        next_node_id=None,
+        state={"ok": True},
+    ).to_dict()
+    assert CheckpointRecord.from_dict(valid_cp_dict).checkpoint_digest == valid_cp_digest
+
+    with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+        CheckpointRecord.from_dict({**valid_cp_dict, "injected_field": "evil"})
+
+    # (d) Rejeição fail-closed de NaN/Infinity, chaves duplicadas, colisão NFC e campos desconhecidos no WAL.
+    for idx, bad_wal_line in enumerate(
+        (
+            '{"schema_version":"arkhe.stateful-graph.v1","checkpoint_digest":"'
+            + valid_cp_digest
+            + '","run_id":"r","node_id":"n","step_index":0,"completed_nodes":["n"],'
+            '"next_node_id":null,"parent_digest":null,"state":{"score":NaN}}',
+            '{"schema_version":"arkhe.stateful-graph.v1","checkpoint_digest":"'
+            + valid_cp_digest
+            + '","run_id":"r","node_id":"n","step_index":0,"completed_nodes":["n"],'
+            '"next_node_id":null,"parent_digest":null,"state":{"score":Infinity}}',
+            '{"schema_version":"arkhe.stateful-graph.v1","checkpoint_digest":"'
+            + valid_cp_digest
+            + '","run_id":"r","node_id":"n","step_index":0,"completed_nodes":["n"],'
+            '"next_node_id":null,"parent_digest":null,"state":{"score":-Infinity}}',
+            '{"schema_version":"arkhe.stateful-graph.v1","checkpoint_digest":"'
+            + valid_cp_digest
+            + '","run_id":"r","run_id":"r2","node_id":"n","step_index":0,"completed_nodes":["n"],'
+            '"next_node_id":null,"parent_digest":null,"state":{"ok":true}}',
+            '{"schema_version":"arkhe.stateful-graph.v1","checkpoint_digest":"'
+            + valid_cp_digest
+            + '","run_id":"r","node_id":"n","step_index":0,"completed_nodes":["n"],'
+            '"next_node_id":null,"parent_digest":null,"state":{"caf\\u00e9":1,"cafe\\u0301":2}}',
+            json.dumps({**valid_cp_dict, "unknown_wal_field": 123}),
+        )
+    ):
+        wal_file = tmp_path / f"bad_f01_{idx}.wal.jsonl"
+        wal_file.write_text(bad_wal_line + "\n", encoding="utf-8")
+        with pytest.raises(GraphContractError, match="FAIL_CLOSED"):
+            JsonlWalCheckpointStore(wal_file)
