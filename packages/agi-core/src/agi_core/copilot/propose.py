@@ -93,6 +93,7 @@ from agi_core.langgraph_contract import (
     LangGraphContractError,
     MediaModality,
     MultimodalAttachment,
+    strict_json_loads,
 )
 from agi_core.receipt_kernel import (
     abi_encode_string,
@@ -567,7 +568,7 @@ def load_action_gate_abi(
     raw_bytes = target.read_bytes()
     assert_not_pickle(raw_bytes, source_name=str(target))
     actual_file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-    raw = json.loads(raw_bytes.decode("utf-8"))
+    raw = strict_json_loads(raw_bytes)
     if raw.get("schema_version") != EXPECTED_ABI_SCHEMA_VERSION:
         raise ValueError(f"schema_version inesperado na ABI: {raw.get('schema_version')!r}")
 
@@ -575,7 +576,9 @@ def load_action_gate_abi(
     abi = raw.get("abi")
     if not isinstance(abi, list) or not abi:
         raise ValueError(f"Campo 'abi' ausente ou inválido em {target.name}")
-    canonical = json.dumps(abi, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    canonical = json.dumps(abi, separators=(",", ":"), sort_keys=True, allow_nan=False).encode(
+        "utf-8"
+    )
     actual_abi_sha256 = hashlib.sha256(canonical).hexdigest()
     expected_abi_sha256 = raw.get("abi_sha256")
     if actual_abi_sha256 != expected_abi_sha256:
@@ -585,7 +588,7 @@ def load_action_gate_abi(
 
     manifest_bytes = resolved_manifest.read_bytes()
     assert_not_pickle(manifest_bytes, source_name=str(resolved_manifest))
-    manifest = json.loads(manifest_bytes.decode("utf-8"))
+    manifest = strict_json_loads(manifest_bytes)
     if manifest.get("schema_version") != EXPECTED_ABI_SCHEMA_VERSION:
         raise ValueError(
             f"schema_version inesperado em manifest.json: {manifest.get('schema_version')!r}"

@@ -64,7 +64,9 @@ class MockCopilotBackend:
             "summary_code": summary_code,
             "ticket_ref": ticket_ref,
         }
-        return json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+            "utf-8"
+        )
 
     def generate_proposal(
         self,

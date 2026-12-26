@@ -1110,3 +1110,198 @@ def test_copilot_vision_ocr_enforces_payload_limits_and_grounding(
             step_input="tentativa-sha-adulterado",
             attachments=(valid_attachment,),
         )
+
+
+def test_copilot_blocks_unicode_obfuscated_pii_and_enforces_f01_strict_json(
+    tmp_path: Path,
+) -> None:
+    """Guarda consumidor fail-closed: bloqueia bypass Unicode de PII, JSON não-estrito F0.1 e json.* nus."""
+    import sqlite3
+
+    from agi_core.copilot.effect_ledger import EffectLedgerError, SqliteProposalEffectLedger
+
+    signer_addr = private_key_to_address(UNIT_TEST_PK)
+    base_kwargs = {
+        "proposal_id": "prop-unicode-f01-001",
+        "ticket_ref": "TKT-F01-001",
+        "model_name": "agi-n1-copilot",
+        "model_version": DEFAULT_MODEL_VERSION,
+        "context_hash": "0x" + "11" * 32,
+        "action_type": "reset_session_token",
+        "is_write_action": True,
+        "risk_score": 1_200,
+        "evidence_refs": ("0x" + "22" * 32,),
+        "evidence_coverage": 9_500,
+        "pii_exposed": False,
+        "consent_scope": ZERO_BYTES32,
+        "pubkey": signer_addr,
+    }
+
+    # Controle positivo: payload pseudonimizado limpo é aceito.
+    clean_proposal = N1Proposal(
+        payload=b'{"summary_code":"SESSION_RESET_OK","ticket_ref":"TKT-F01-001"}',
+        **base_kwargs,
+    )
+    assert clean_proposal.proposal_id == "prop-unicode-f01-001"
+
+    # 1. N1Proposal rejeita CPF, e-mail, telefone e chaves JSON ofuscadas com ZWSP, soft-hyphen e en-dash.
+    obfuscated_pii_payloads = [
+        "Cliente CPF 123.\u200b456.789\u201301",
+        "Cliente CPF 123.456.\u00ad789-01",
+        "Contato jo\u200bao@exe\u00admplo.com.br",
+        "Telefone (11) 9\u200b8765\u20134321",
+        "Telefone (11) 987\u00ad65-4321",
+        '{"c\u200bpf":"valor-ofuscado"}',
+        '{"e\u00admail":"sem-arroba"}',
+        '{"tele\u200bfone":"0000"}',
+    ]
+    for payload_text in obfuscated_pii_payloads:
+        with pytest.raises(ValueError, match="LGPD"):
+            N1Proposal(payload=payload_text.encode("utf-8"), **base_kwargs)
+
+    # 2. load_action_gate_abi() rejeita NaN, Infinity e chaves JSON duplicadas (ABI e manifest).
+    valid_abi = [
+        {
+            "type": "function",
+            "name": "computeSigningDigest",
+            "inputs": [{"name": "proposalHash", "type": "bytes32"}],
+            "outputs": [{"name": "", "type": "bytes32"}],
+        }
+    ]
+    valid_abi_sha = hashlib.sha256(
+        json.dumps(valid_abi, separators=(",", ":"), sort_keys=True, allow_nan=False).encode(
+            "utf-8"
+        )
+    ).hexdigest()
+    valid_abi_bytes = json.dumps(
+        {
+            "schema_version": "agi-n1-abi-v1",
+            "contract": "AgiN1GateFacade",
+            "abi_sha256": valid_abi_sha,
+            "abi": valid_abi,
+        },
+        sort_keys=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    valid_manifest_bytes = json.dumps(
+        {
+            "schema_version": "agi-n1-abi-v1",
+            "contracts": {
+                "AgiN1GateFacade": {
+                    "file": "AgiN1GateFacade.json",
+                    "abi_sha256": valid_abi_sha,
+                    "file_sha256": hashlib.sha256(valid_abi_bytes).hexdigest(),
+                }
+            },
+        },
+        sort_keys=True,
+        allow_nan=False,
+    ).encode("utf-8")
+
+    malformed_abi_cases = [
+        (
+            "nan_abi",
+            b'{"schema_version":"agi-n1-abi-v1","contract":"AgiN1GateFacade","metric":NaN,"abi":[]}',
+            valid_manifest_bytes,
+        ),
+        (
+            "inf_abi",
+            b'{"schema_version":"agi-n1-abi-v1","contract":"AgiN1GateFacade","metric":Infinity,"abi":[]}',
+            valid_manifest_bytes,
+        ),
+        (
+            "dup_key_abi",
+            b'{"schema_version":"agi-n1-abi-v1","schema_version":"agi-n1-abi-v1","contract":"AgiN1GateFacade","abi":[]}',
+            valid_manifest_bytes,
+        ),
+        (
+            "nan_manifest",
+            valid_abi_bytes,
+            b'{"schema_version":"agi-n1-abi-v1","metric":NaN,"contracts":{}}',
+        ),
+        (
+            "inf_manifest",
+            valid_abi_bytes,
+            b'{"schema_version":"agi-n1-abi-v1","metric":Infinity,"contracts":{}}',
+        ),
+        (
+            "dup_key_manifest",
+            valid_abi_bytes,
+            b'{"schema_version":"agi-n1-abi-v1","schema_version":"agi-n1-abi-v1","contracts":{}}',
+        ),
+    ]
+    for case_name, abi_raw, manifest_raw in malformed_abi_cases:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        abi_file = case_dir / "AgiN1GateFacade.json"
+        manifest_file = case_dir / "manifest.json"
+        abi_file.write_bytes(abi_raw)
+        manifest_file.write_bytes(manifest_raw)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            load_action_gate_abi(abi_path=abi_file, manifest_path=manifest_file)
+
+    # 3. SqliteProposalEffectLedger.get() rejeita NaN, Infinity e chaves JSON duplicadas.
+    db_path = tmp_path / "strict_json_ledger.sqlite3"
+    ledger = SqliteProposalEffectLedger(db_path)
+    ledger.reserve(
+        idempotency_key="f01-strict-json-key",
+        proposal_id="prop-f01-ledger-001",
+        proposal_hash="0x" + "33" * 32,
+        gate_address=GATE_ADDRESS,
+    )
+    bad_json_variants = [
+        '{"proposal_hash":"0x' + "33" * 32 + '","score":NaN}',
+        '{"proposal_hash":"0x' + "33" * 32 + '","score":Infinity}',
+        '{"proposal_hash":"0x' + "33" * 32 + '","proposal_hash":"0x' + "44" * 32 + '"}',
+    ]
+    for column in ("receipt_json", "human_decision_json", "aaca_reconciliation_json"):
+        for bad_json in bad_json_variants:
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute(
+                    "UPDATE proposal_effects "
+                    "SET receipt_json = NULL, human_decision_json = NULL, "
+                    "aaca_reconciliation_json = NULL WHERE idempotency_key = ?",
+                    ("f01-strict-json-key",),
+                )
+                conn.execute(
+                    f"UPDATE proposal_effects SET {column} = ? WHERE idempotency_key = ?",
+                    (bad_json, "f01-strict-json-key"),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            with pytest.raises(EffectLedgerError, match="FAIL_CLOSED"):
+                ledger.get("f01-strict-json-key")
+
+    # 4. Guarda AST em packages/agi-core/src/agi_core/copilot/*.py:
+    # proíbe json.loads/json.load nus e json.dumps/json.dump sem allow_nan=False.
+    copilot_dir = REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "copilot"
+    ast_violations: list[str] = []
+    for py_file in sorted(copilot_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if not (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "json"
+            ):
+                continue
+            if func.attr in {"loads", "load"}:
+                ast_violations.append(
+                    f"{py_file.name}:L{node.lineno}: chamada proibida json.{func.attr}()"
+                )
+            elif func.attr in {"dumps", "dump"}:
+                allow_nan_kw = next((kw for kw in node.keywords if kw.arg == "allow_nan"), None)
+                if not (
+                    allow_nan_kw is not None
+                    and isinstance(allow_nan_kw.value, ast.Constant)
+                    and allow_nan_kw.value.value is False
+                ):
+                    ast_violations.append(
+                        f"{py_file.name}:L{node.lineno}: json.{func.attr}() sem allow_nan=False"
+                    )
+    assert ast_violations == [], f"Violações AST AACA/F0.1 em copilot/*.py: {ast_violations}"

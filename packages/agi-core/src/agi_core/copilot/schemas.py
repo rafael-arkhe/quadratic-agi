@@ -6,8 +6,8 @@ evitando dados pessoais em texto claro em payloads e logs on-chain.
 
 from __future__ import annotations
 
-import json
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from agi_core.copilot.propose import OperationalEnvelopeResult
     from agi_core.langgraph_contract import ArkheGraphResult
 
+from agi_core.langgraph_contract import strict_json_loads
 from agi_core.receipt_kernel import (
     FORBIDDEN_MODEL_ALIASES,
     SCHEME_ECDSA_SECP256K1,
@@ -83,6 +84,23 @@ _PII_PATTERNS: tuple[re.Pattern[str], ...] = (
 _FORBIDDEN_PII_KEYS: frozenset[str] = frozenset(
     {"cpf", "email", "telefone", "nome_completo", "rg", "cartao_credito"}
 )
+_CONFUSABLE_DASH_TRANSLATION: dict[int, str] = str.maketrans(
+    {
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2015": "-",
+        "\u2212": "-",
+    }
+)
+
+
+def _normalize_for_pii_scan(text: str) -> str:
+    """Remove caracteres invisíveis (`Cf`) e dobra travessões confusáveis (`U+2010..U+2015`/`U+2212`) para `-`."""
+    stripped = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return stripped.translate(_CONFUSABLE_DASH_TRANSLATION)
 
 
 def normalize_bytes32(value: str, field_name: str = "bytes32") -> str:
@@ -130,18 +148,19 @@ def normalize_hex_bytes(value: str, field_name: str = "bytes") -> str:
 
 def contains_plaintext_pii(raw_text: str) -> bool:
     """Detecta dados pessoais em texto claro vedados pela LGPD e Decreto 13.135/2026."""
+    normalized_text = _normalize_for_pii_scan(raw_text)
     for pattern in _PII_PATTERNS:
-        if pattern.search(raw_text):
+        if pattern.search(normalized_text):
             return True
     try:
-        parsed = json.loads(raw_text)
+        parsed = strict_json_loads(raw_text)
     except Exception:
         return False
 
     def _has_forbidden_key(obj: Any) -> bool:
         if isinstance(obj, dict):
             for key, val in obj.items():
-                if str(key).lower() in _FORBIDDEN_PII_KEYS:
+                if _normalize_for_pii_scan(str(key)).lower() in _FORBIDDEN_PII_KEYS:
                     return True
                 if _has_forbidden_key(val):
                     return True

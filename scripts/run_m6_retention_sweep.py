@@ -113,6 +113,24 @@ def _reject_non_finite_json_constant(token: str) -> Any:
     raise ValueError(f"Constante JSON não finita proibida no CLI M6: {token!r}")
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita chaves JSON duplicadas exatas ou colisões pós-normalização Unicode NFC."""
+    result: dict[str, Any] = {}
+    seen_nfc: dict[str, str] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"FAIL_CLOSED: chave JSON duplicada proibida no CLI M6: {key!r}")
+        nfc_key = unicodedata.normalize("NFC", key)
+        if nfc_key in seen_nfc:
+            raise ValueError(
+                "FAIL_CLOSED: colisão de chaves JSON pós-NFC proibida no CLI M6: "
+                f"{seen_nfc[nfc_key]!r} vs {key!r}"
+            )
+        seen_nfc[nfc_key] = key
+        result[key] = value
+    return result
+
+
 def _normalize_parquet_value(value: Any) -> Any:
     """Normaliza valores Arrow/Python para tipos JSON-canônicos determinísticos (UTF-8 -> NFC)."""
     if isinstance(value, datetime):
@@ -216,7 +234,11 @@ def _iter_jsonl_records(input_path: Path) -> Iterator[dict[str, Any]]:
             line = raw_line.strip()
             if not line:
                 continue
-            item = json.loads(line, parse_constant=_reject_non_finite_json_constant)
+            item = json.loads(
+                line,
+                parse_constant=_reject_non_finite_json_constant,
+                object_pairs_hook=_reject_duplicate_json_keys,
+            )
             if not isinstance(item, dict):
                 raise ValueError(
                     f"Linha {line_no} de {input_path} deve conter um objeto JSON, "
@@ -252,7 +274,11 @@ def _iter_json_array_records(input_path: Path) -> Iterator[dict[str, Any]]:
         if not first_chunk:
             raise ValueError(f"Arquivo de entrada vazio: {input_path}")
         fh.seek(0)
-        parsed = json.load(fh, parse_constant=_reject_non_finite_json_constant)
+        parsed = json.load(
+            fh,
+            parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
 
     if not isinstance(parsed, list):
         raise ValueError(
