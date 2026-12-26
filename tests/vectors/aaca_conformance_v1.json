@@ -91,8 +91,8 @@
   "algorithm_card_v1": {
     "algorithm_id": "A3",
     "expected_card_count": 23,
-    "a3_canonical_digest": "831b50da0dbdcdd73b75e7f88027eb80a1db15e20c78016827f0c664fd5e77b4",
-    "competence_graph_digest": "6bb8996086c2cc87c6d7b05fc62cc1c10ee732ebe4966737419f9224f5fbbd02"
+    "a3_canonical_digest": "b01c2ae82920cbdc31b052d7c71cf27ef2d0ccc0e65b9bf9d76e9de28411e9fb",
+    "competence_graph_digest": "beb23b0b24803642566d4a949e7ff6708874be47d2591065757cf5e3a93dbf05"
   },
   "gates_ag0_ag8": {
     "now_ts": 1760000200,
@@ -205,7 +205,7 @@
       "expected_epistemic_state": "FORMALLY_VERIFIED",
       "expected_derivation_digest": "be81565158a681240daf80f35577799b9579fa64f3973012fa679452684a45d5",
       "required_containment_level": "L3",
-      "expected_receipt_ref_digest": "af12614a15a0380c50b97723b17b7e5523084dd574db7820944c9ddaee10858f"
+      "expected_receipt_ref_digest": "f5cefd425b85b1c862e2ff7b0ba9cbfb3363ebdbf22e885981679c23533d59cd"
     }
   }
 }

@@ -197,7 +197,7 @@
       "standard": "RFC 8785 (JCS) + SHA-256",
       "path": "tests/vectors/aaca_conformance_v1.json",
       "canonical_source": "rafael-arkhe/arkhe-chain:tests/vectors/aaca_conformance_v1.json",
-      "sha256": "a227c0db96068222d48919333341bb1fef8b3d6adc8325ec162cef9de76c9e7b"
+      "sha256": "7925b6a84d4f42a9f609f5887c8227d895890d4121d1f00e3fc5be406c71a7e1"
     }
   ]
 }
