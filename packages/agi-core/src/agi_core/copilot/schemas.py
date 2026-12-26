@@ -147,7 +147,15 @@ def normalize_hex_bytes(value: str, field_name: str = "bytes") -> str:
 
 
 def contains_plaintext_pii(raw_text: str) -> bool:
-    """Detecta dados pessoais em texto claro vedados pela LGPD e Decreto 13.135/2026."""
+    """Detecta dados pessoais em texto claro vedados pela LGPD e Decreto 13.135/2026.
+
+    Contrato de detecção:
+    - Delega a normalização anti-evasão Unicode (texto bruto e chaves JSON) diretamente a
+      `agi_n1_stages.safety.normalize_for_pii_detection` (invisíveis/fillers/bidi/Cf + NFKC +
+      homóglifos UTS #39 + remoção de `Mn` via NFD).
+    - Inclui explicitamente padrões de CPF formatado, CNPJ formatado
+      (`\\b\\d{2}\\.\\d{3}\\.\\d{3}/\\d{4}-\\d{2}\\b`), e-mail, telefone BR e chaves JSON proibidas.
+    """
     normalized_text = _normalize_for_pii_scan(raw_text)
     for pattern in _PII_PATTERNS:
         if pattern.search(normalized_text):
