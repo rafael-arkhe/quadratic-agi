@@ -12,10 +12,11 @@ Este módulo usa exclusivamente a biblioteca padrão Python e NUNCA importa
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
+
+from agi_core.langgraph_contract import LangGraphContractError, canonical_json_dumps
 
 GRAPH_CONTRACT_SCHEMA_VERSION: str = "arkhe.stateful-graph.v1"
 CHECKPOINT_DIGEST_DOMAIN: bytes = b"ARKHE:STATEFUL_GRAPH:CHECKPOINT:v1\x00"
@@ -71,17 +72,9 @@ def canonical_json_bytes(payload: Any) -> bytes:
     convertendo `LangGraphContractError` em `GraphContractError` em modo fail-closed.
     """
     try:
-        rendered = json.dumps(
-            payload,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-        )
-    except (TypeError, ValueError) as exc:
-        raise GraphContractError(
-            f"FAIL_CLOSED: estado ou registro não serializável em JSON canônico: {exc}"
-        ) from exc
+        rendered = canonical_json_dumps(payload)
+    except LangGraphContractError as exc:
+        raise GraphContractError(str(exc)) from exc
     return rendered.encode("utf-8")
 
 
@@ -246,7 +239,29 @@ class MultimodalInput:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> MultimodalInput:
-        """Reconstrói e valida `MultimodalInput` a partir de mapeamento serializado."""
+        """Reconstrói e valida `MultimodalInput` a partir de mapeamento serializado (esquema fechado)."""
+        if not isinstance(raw, Mapping):
+            raise GraphContractError("FAIL_CLOSED: MultimodalInput.from_dict exige mapeamento JSON")
+        unknown_keys = sorted(
+            key if isinstance(key, str) else repr(key)
+            for key in raw
+            if key not in _ALLOWED_MULTIMODAL_INPUT_KEYS
+        )
+        if unknown_keys:
+            raise GraphContractError(
+                "FAIL_CLOSED: campos desconhecidos proibidos em MultimodalInput: "
+                f"{', '.join(unknown_keys)}"
+            )
+        for key in ("mime_type", "payload_ref"):
+            if key not in raw:
+                raise GraphContractError(
+                    f"FAIL_CLOSED: campo obrigatório ausente em MultimodalInput: {key}"
+                )
+        raw_metadata = raw.get("metadata")
+        if raw_metadata is not None and not isinstance(raw_metadata, Mapping):
+            raise GraphContractError(
+                "FAIL_CLOSED: metadata de MultimodalInput deve ser objeto JSON"
+            )
         return cls(
             mime_type=str(raw["mime_type"]),
             payload_ref=str(raw["payload_ref"]),
@@ -254,7 +269,7 @@ class MultimodalInput:
             audio_sha256=raw.get("audio_sha256"),
             text_prompt=raw.get("text_prompt"),
             transcript=raw.get("transcript"),
-            metadata=dict(raw.get("metadata") or {}),
+            metadata=dict(raw_metadata or {}),
         )
 
 
@@ -306,7 +321,21 @@ class CheckpointRecord:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> CheckpointRecord:
-        """Reconstrói e valida integralmente um `CheckpointRecord` a partir de JSON."""
+        """Reconstrói e valida integralmente um `CheckpointRecord` a partir de JSON (esquema fechado)."""
+        if not isinstance(raw, Mapping):
+            raise GraphContractError(
+                "FAIL_CLOSED: CheckpointRecord.from_dict exige mapeamento JSON"
+            )
+        unknown_keys = sorted(
+            key if isinstance(key, str) else repr(key)
+            for key in raw
+            if key not in _ALLOWED_CHECKPOINT_RECORD_KEYS
+        )
+        if unknown_keys:
+            raise GraphContractError(
+                "FAIL_CLOSED: campos desconhecidos proibidos em CheckpointRecord: "
+                f"{', '.join(unknown_keys)}"
+            )
         required = (
             "checkpoint_digest",
             "run_id",
@@ -320,6 +349,9 @@ class CheckpointRecord:
                 raise GraphContractError(
                     f"FAIL_CLOSED: campo obrigatório ausente no checkpoint: {key}"
                 )
+        raw_step_index = raw["step_index"]
+        if isinstance(raw_step_index, bool) or not isinstance(raw_step_index, int):
+            raise GraphContractError("FAIL_CLOSED: step_index deve ser inteiro >= 0")
         raw_completed = raw["completed_nodes"]
         if not isinstance(raw_completed, list) or not all(
             isinstance(item, str) for item in raw_completed
@@ -332,7 +364,7 @@ class CheckpointRecord:
             checkpoint_digest=str(raw["checkpoint_digest"]),
             run_id=str(raw["run_id"]),
             node_id=str(raw["node_id"]),
-            step_index=int(raw["step_index"]),
+            step_index=raw_step_index,
             completed_nodes=tuple(raw_completed),
             next_node_id=raw.get("next_node_id"),
             state=dict(raw_state),
