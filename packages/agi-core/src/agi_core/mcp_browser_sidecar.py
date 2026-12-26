@@ -62,6 +62,7 @@ ALLOWED_SIDECAR_HOST_ENV_KEYS: frozenset[str] = frozenset(
     }
 )
 MAX_MCP_RPC_LINE_BYTES: int = 1_048_576
+BROWSER_DOM_PROMPT_INJECTION_BLOCKED: str = "BROWSER_DOM_PROMPT_INJECTION_BLOCKED"
 
 
 def validate_sidecar_binary_path(raw_path: str) -> str:
@@ -236,6 +237,7 @@ def _browser_error(code: str, message: str) -> dict[str, Any]:
         "ok": False,
         "stage": "browser_sandbox",
         "error": code,
+        "error_code": code,
         "message": message,
     }
 
@@ -913,6 +915,7 @@ assert isinstance(McpBrowserSidecarClient, type)
 
 __all__ = [
     "ALLOWED_SIDECAR_HOST_ENV_KEYS",
+    "BROWSER_DOM_PROMPT_INJECTION_BLOCKED",
     "BrowserSandboxSidecarEngine",
     "MAX_MCP_RPC_LINE_BYTES",
     "McpBrowserSidecarClient",
