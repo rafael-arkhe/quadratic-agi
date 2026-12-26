@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import json
 import os
 import struct
 import sys
@@ -54,6 +53,7 @@ from agi_core.langgraph_contract import (
     VoiceTurnEvent,
     VoiceTurnEventKind,
     VoiceTurnRequest,
+    strict_json_loads,
 )
 from agi_core.vision_ocr import (
     VisionOcrGroundingAdapter,
@@ -192,8 +192,8 @@ class JsonlWalCheckpointStore:
             if not stripped:
                 continue
             try:
-                parsed = json.loads(stripped)
-            except json.JSONDecodeError as exc:
+                parsed = strict_json_loads(stripped)
+            except LangGraphContractError as exc:
                 raise GraphContractError(
                     f"FAIL_CLOSED: linha {line_no} do WAL JSONL corrompida: {exc}"
                 ) from exc
