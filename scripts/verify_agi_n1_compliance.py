@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,8 +36,12 @@ if _VERIFIER_SRC.is_dir() and str(_VERIFIER_SRC) not in sys.path:
 
 from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
     canonicalize_nfc_jcs_bytes,
+    find_cleartext_pii,
     loads_strict_json_object,
     sha256_nfc_jcs_json,
+)
+from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
+    normalize_for_pii_scan as normalize_for_pii_scan,
 )
 
 MUTABLE_ALIASES: frozenset[str] = frozenset(
@@ -55,15 +58,6 @@ MUTABLE_ALIASES: frozenset[str] = frozenset(
         "head",
         "main",
     }
-)
-
-RAW_PII_PATTERNS = (
-    re.compile(r"\b\d{3}\.?\d{3}\.?\d{3}-?\d{2}\b"),
-    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
-    re.compile(
-        r"\b(?:SENHA_BANCO|BIOMETRIA_BRUTA|PRONTUARIO_SIGILOSO|CPF_PROIBIDO|RAW_PII_LEAK)\b",
-        re.IGNORECASE,
-    ),
 )
 
 
@@ -113,9 +107,11 @@ def verify_bundle(bundle: dict[str, Any], *, now_epoch: int | None = None) -> Ve
 
         # 0. Nenhum dado bruto de PII pode aparecer serializado no recibo.
         serialized = canonicalize_nfc_jcs_bytes(receipt).decode("utf-8")
-        for pattern in RAW_PII_PATTERNS:
-            if pattern.search(serialized):
-                report.fail(f"{prefix}: vazamento de PII bruto detectado no recibo")
+        pii_matches = find_cleartext_pii(serialized, include_sensitive_markers=True)
+        if pii_matches:
+            report.fail(
+                f"{prefix}: vazamento de PII bruto detectado no recibo ({', '.join(pii_matches)})"
+            )
 
         # 1. Autoridade zero do copiloto e conformidade LGPD + Decreto 13.135/2026.
         if receipt.get("copilot_final_authority") is not False:
@@ -277,6 +273,12 @@ def verify_bundle(bundle: dict[str, Any], *, now_epoch: int | None = None) -> Ve
     for idx, hd in enumerate(human_decisions):
         report.checked_human_decisions += 1
         prefix = f"human_decision[{idx}]"
+        hd_serialized = canonicalize_nfc_jcs_bytes(hd).decode("utf-8")
+        hd_pii_matches = find_cleartext_pii(hd_serialized, include_sensitive_markers=True)
+        if hd_pii_matches:
+            report.fail(
+                f"{prefix}: vazamento de PII bruto detectado na HumanDecision ({', '.join(hd_pii_matches)})"
+            )
         r_hash = str(hd.get("receipt_hash", ""))
         linked = receipts_by_hash.get(r_hash)
         if linked is None:
