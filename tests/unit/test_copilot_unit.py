@@ -1144,14 +1144,18 @@ def test_copilot_blocks_unicode_obfuscated_pii_and_enforces_f01_strict_json(
     )
     assert clean_proposal.proposal_id == "prop-unicode-f01-001"
 
-    # 1. N1Proposal rejeita CPF, e-mail, telefone e chaves JSON ofuscadas com ZWSP, soft-hyphen e en-dash.
+    # 1. N1Proposal rejeita CPF, CNPJ, e-mail, telefone e chaves JSON ofuscadas (fillers, fullwidth, UTS #39 e Cf).
     obfuscated_pii_payloads = [
         "Cliente CPF 123.\u200b456.789\u201301",
         "Cliente CPF 123.456.\u00ad789-01",
+        "Cliente CPF 123\u3164.456.789-01",
+        "Empresa CNPJ 12.345.678/0001-99",
         "Contato jo\u200bao@exe\u00admplo.com.br",
+        "Contato m\u0430ria@exemplo.com.br",
         "Telefone (11) 9\u200b8765\u20134321",
         "Telefone (11) 987\u00ad65-4321",
         '{"c\u200bpf":"valor-ofuscado"}',
+        '{"\uff43\uff50\uff46":"valor-fullwidth"}',
         '{"e\u00admail":"sem-arroba"}',
         '{"tele\u200bfone":"0000"}',
     ]

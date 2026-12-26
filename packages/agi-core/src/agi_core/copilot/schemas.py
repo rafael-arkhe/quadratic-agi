@@ -7,10 +7,11 @@ evitando dados pessoais em texto claro em payloads e logs on-chain.
 from __future__ import annotations
 
 import re
-import unicodedata
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+
+from agi_n1_stages.safety import normalize_for_pii_detection
 
 if TYPE_CHECKING:
     from agi_core.copilot.propose import OperationalEnvelopeResult
@@ -78,29 +79,13 @@ REASON_CODE_LABELS: dict[str, str] = {
 # Padrões de detecção de dados pessoais em texto claro (LGPD / Decreto 13.135/2026).
 _PII_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b\d{3}\.\d{3}\.\d{3}-\d{2}\b"),  # CPF formatado
+    re.compile(r"\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b"),  # CNPJ formatado
     re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),  # E-mail
     re.compile(r"(?:\+?55\s?)?\(?\d{2}\)?\s?9?\d{4}-\d{4}\b"),  # Telefone BR
 )
 _FORBIDDEN_PII_KEYS: frozenset[str] = frozenset(
     {"cpf", "email", "telefone", "nome_completo", "rg", "cartao_credito"}
 )
-_CONFUSABLE_DASH_TRANSLATION: dict[int, str] = str.maketrans(
-    {
-        "\u2010": "-",
-        "\u2011": "-",
-        "\u2012": "-",
-        "\u2013": "-",
-        "\u2014": "-",
-        "\u2015": "-",
-        "\u2212": "-",
-    }
-)
-
-
-def _normalize_for_pii_scan(text: str) -> str:
-    """Remove caracteres invisíveis (`Cf`) e dobra travessões confusáveis (`U+2010..U+2015`/`U+2212`) para `-`."""
-    stripped = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
-    return stripped.translate(_CONFUSABLE_DASH_TRANSLATION)
 
 
 def normalize_bytes32(value: str, field_name: str = "bytes32") -> str:
@@ -147,8 +132,16 @@ def normalize_hex_bytes(value: str, field_name: str = "bytes") -> str:
 
 
 def contains_plaintext_pii(raw_text: str) -> bool:
-    """Detecta dados pessoais em texto claro vedados pela LGPD e Decreto 13.135/2026."""
-    normalized_text = _normalize_for_pii_scan(raw_text)
+    """Detecta dados pessoais em texto claro vedados pela LGPD e Decreto 13.135/2026.
+
+    Contrato de detecção:
+    - Delega a normalização anti-evasão Unicode (texto bruto e chaves JSON) diretamente a
+      `agi_n1_stages.safety.normalize_for_pii_detection` (invisíveis/fillers/bidi/Cf + NFKC +
+      homóglifos UTS #39 + remoção de `Mn` via NFD).
+    - Inclui explicitamente padrões de CPF formatado, CNPJ formatado
+      (`\\b\\d{2}\\.\\d{3}\\.\\d{3}/\\d{4}-\\d{2}\\b`), e-mail, telefone BR e chaves JSON proibidas.
+    """
+    normalized_text = normalize_for_pii_detection(raw_text)
     for pattern in _PII_PATTERNS:
         if pattern.search(normalized_text):
             return True
@@ -160,7 +153,7 @@ def contains_plaintext_pii(raw_text: str) -> bool:
     def _has_forbidden_key(obj: Any) -> bool:
         if isinstance(obj, dict):
             for key, val in obj.items():
-                if _normalize_for_pii_scan(str(key)).lower() in _FORBIDDEN_PII_KEYS:
+                if normalize_for_pii_detection(str(key)).lower() in _FORBIDDEN_PII_KEYS:
                     return True
                 if _has_forbidden_key(val):
                     return True

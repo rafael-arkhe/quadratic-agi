@@ -487,6 +487,16 @@ def test_compliance_verifier_blocks_unicode_obfuscated_pii_cnpj_phone_and_human_
         ("raw_phone_br", "receipts", "Telefone +55 (11) 98765-4321"),
         ("human_decision_cpf", "human_decisions", "Operador registrou CPF 123.456.789-01"),
         ("human_decision_email", "human_decisions", "Operador registrou maria@exemplo.com.br"),
+        ("cpf_hangul_filler", "receipts", "Cliente CPF 123\u3164.456.789-01"),
+        ("cpf_braille_blank", "receipts", "Cliente CPF 123.456\u2800.789-01"),
+        ("cpf_variation_selector", "receipts", "Cliente CPF 123.456.789\ufe00-01"),
+        ("cpf_combining_acute", "receipts", "Cliente CPF 123.456.78\u03019-01"),
+        (
+            "human_decision_email_cyrillic",
+            "human_decisions",
+            "Operador registrou m\u0430ria@exemplo.com.br",
+        ),
+        ("cnpj_hangul_filler", "receipts", "Empresa CNPJ 12.345\u3164.678/0001-99"),
     )
 
     for label, target_section, leaked_value in vectors:
@@ -501,3 +511,54 @@ def test_compliance_verifier_blocks_unicode_obfuscated_pii_cnpj_phone_and_human_
         assert any("PII" in err for err in report["errors"]), (
             f"{label}: esperado erro de vazamento de PII, obtido {report['errors']}"
         )
+
+
+def test_pii_unicode_normalization_parity_preserves_minimal_tcb() -> None:
+    """Garante paridade determinística entre `agi_n1_receipt_canon` e `agi_n1_stages.safety` sem violar o TCB mínimo."""
+    from agi_n1_stages.safety import (
+        _PII_INVISIBLE_AND_BIDI_CHARS,
+        _PII_UTS39_HOMOGLYPH_MAP,
+        normalize_for_pii_detection,
+    )
+    from agievm_verifier.agi_n1_receipt_canon import (
+        PII_INVISIBLE_AND_BIDI_CHARS,
+        PII_UTS39_HOMOGLYPH_MAP,
+        normalize_for_pii_scan,
+    )
+
+    assert "agi_core.copilot" not in sys.modules
+    assert PII_INVISIBLE_AND_BIDI_CHARS == _PII_INVISIBLE_AND_BIDI_CHARS
+    assert dict(PII_UTS39_HOMOGLYPH_MAP) == dict(_PII_UTS39_HOMOGLYPH_MAP)
+
+    parity_samples = (
+        "Atendimento regular sem dados pessoais",
+        "Cliente CPF 123\u3164.456.789-01",
+        "Cliente CPF 123.456\u2800.789-01",
+        "Cliente CPF 123\uffa0.456.789-01",
+        "Cliente CPF 123.456.789\ufe00-01",
+        "Cliente CPF 123.456.789\U000e0001\U000e0100-01",
+        "Cliente CPF 123.456.78\u03019-01",
+        "Operador registrou m\u0430ria@exemplo.com.br",
+        "Contato \u03b1lfa@exemplo\u3002com\u2024br",
+        "Empresa CNPJ 12.345\u3164.678\u20440001\u221299",
+        '{"\uff43\uff50\uff46":"valor-fullwidth"}',
+    )
+    for sample in parity_samples:
+        assert normalize_for_pii_scan(sample) == normalize_for_pii_detection(sample)
+
+    # Verifica em processo isolado que `agievm_verifier.agi_n1_receipt_canon` não importa `agi_core` nem `agi_n1_stages`.
+    tcb_probe = (
+        "import sys; "
+        "from agievm_verifier import agi_n1_receipt_canon; "
+        "assert 'agi_core' not in sys.modules; "
+        "assert 'agi_core.copilot' not in sys.modules; "
+        "assert 'agi_n1_stages' not in sys.modules; "
+        "assert agi_n1_receipt_canon.normalize_for_pii_scan('123\\u3164.456.789-01') == '123.456.789-01'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", tcb_probe],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Violação de isolamento TCB: {proc.stderr or proc.stdout}"
