@@ -813,7 +813,7 @@ dependencies = [
 [[package]]
 name = "arkhe-safety-protocol"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=5834bac68bf8f543b1c29929b5fa88da4e352cbb#5834bac68bf8f543b1c29929b5fa88da4e352cbb"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d7119d81d8ba831ee51a143df80da2b92a36cae0#d7119d81d8ba831ee51a143df80da2b92a36cae0"
 dependencies = [
  "blake3",
  "ed25519-dalek",

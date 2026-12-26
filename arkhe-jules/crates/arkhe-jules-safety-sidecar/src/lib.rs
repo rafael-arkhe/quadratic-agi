@@ -3104,9 +3104,13 @@ mod tests {
                         pinned_cpu: Some(0),
                         peer_uid: None,
                         audit_events: 1,
+                        external_heartbeat_fresh: true,
+                        external_heartbeat_ttl_remaining_secs: None,
                         command_evaluation: None,
+                        active_stop_telemetry: None,
                         capability_decision: None,
                         receipt: None,
+                        ethercat_ring: None,
                         error: None,
                     };
                     let out = encode_json_line(&resp).unwrap();
