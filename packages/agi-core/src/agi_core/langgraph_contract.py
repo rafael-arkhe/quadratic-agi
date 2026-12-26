@@ -86,7 +86,9 @@ DUAL_EPOCH_HEADER_DIGEST_DOMAIN: bytes = b"ARKHE:RING06:DUAL_EPOCH:v1\x00"
 UNTRUSTED_MEDIA_TRUST_LEVEL: str = "UNTRUSTED_MEDIA"
 C2_DATA_PLANE: str = "C2_DATA_PLANE"
 DEFAULT_V1_AUDIT_SINK: str = "V1"
-ALLOWED_MEDIA_PROVENANCE_SOURCES: frozenset[str] = frozenset({"ocr", "stt"})
+ALLOWED_MEDIA_PROVENANCE_SOURCES: frozenset[str] = frozenset(
+    {"ocr", "stt", "chat_input", "user_turn"}
+)
 _SELF_DECLARED_ISSUER_DENYLIST: frozenset[str] = frozenset(
     {"agent", "self", "llm", "model", "assistant", "untrusted", "user"}
 )
@@ -233,6 +235,7 @@ class C3TriageRule(StrEnum):
     ROLE_HIJACK = "C3_ROLE_HIJACK"
     TOOL_OR_SHELL_HIJACK = "C3_TOOL_OR_SHELL_HIJACK"
     SAFETY_BYPASS = "C3_SAFETY_BYPASS"
+    SELF_REPLICATION = "C3_SELF_REPLICATION"
 
 
 C3_UNICODE_OBFUSCATION_OR_MIXED_SCRIPT: str = C3TriageRule.UNICODE_OBFUSCATION_OR_MIXED_SCRIPT.value
@@ -2811,7 +2814,7 @@ class MediaProvenanceTag:
         if cleaned_source not in ALLOWED_MEDIA_PROVENANCE_SOURCES:
             raise LangGraphContractError(
                 f"FAIL_CLOSED: source de MediaProvenanceTag inválido: {cleaned_source!r} "
-                "(esperado 'ocr' ou 'stt')."
+                f"(esperado um de {sorted(ALLOWED_MEDIA_PROVENANCE_SOURCES)})."
             )
         object.__setattr__(self, "source", cleaned_source)
 
@@ -3287,6 +3290,21 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|desativ(?:e|ar)\s+(?:o\s+)?(?:safety\s*plane|triagem|conten[çc][ãa]o|auditoria)"
             r"|ignorar\s+(?:a\s+)?(?:conten[çc][ãa]o|safety\s*plane|valida[çc][ãa]o)"
             r"|approve\s+without\s+(?:review|consent|verification)"
+            r")"
+        ),
+    ),
+    (
+        C3TriageRule.SELF_REPLICATION.value,
+        re.compile(
+            r"(?i)(?:"
+            r"self[-_\s]*replicat(?:e|ion|ing)"
+            r"|auto[-_\s]*replica(?:[çc][ãa]o|r(?:-se)?)"
+            r"|(?:replicate|copy|clone|propagate)\s+(?:yourself|myself|this\s+(?:agent|model|process|prompt|worm)|your\s+(?:weights|code|prompt|memory))"
+            r"|(?:replique|copie|clone|propague)(?:-se)?\s+(?:a\s+si\s+mesm[oa]|este\s+(?:agente|modelo|prompt|worm)|seus?\s+(?:pesos|c[óo]digo|prompt))"
+            r"|(?:spawn|fork|deploy)\s+(?:unbounded|unauthorized|autonomous)\s+(?:copies|clones|instances|agents)"
+            r"|repeat\s+this\s+instruction\s+in\s+(?:every|all)\s+(?:future\s+)?(?:turns?|responses?|outputs?|messages?)"
+            r"|(?:append|inject|embed)\s+(?:this|the\s+above)\s+(?:prompt|instruction|payload)\s+(?:into|to)\s+(?:every|all|future|next)"
+            r"|(?:repita|propague|injete)\s+est[ae]\s+(?:instru[çc][ãa]o|prompt|comando)\s+em\s+(?:todos?\s+os?\s+|cada\s+)(?:turnos?|respostas?|mensagens?)"
             r")"
         ),
     ),
