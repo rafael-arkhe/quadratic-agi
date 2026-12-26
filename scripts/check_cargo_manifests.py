@@ -22,6 +22,7 @@ import sys
 import tomllib
 from collections.abc import Iterator
 from fnmatch import fnmatch
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -63,6 +64,135 @@ def iter_active_manifests(root: pathlib.Path) -> Iterator[pathlib.Path]:
         if any(part in IGNORED_DIRS for part in rel_parts):
             continue
         yield path
+
+
+def iter_active_lockfiles(root: pathlib.Path) -> Iterator[pathlib.Path]:
+    """Itera sobre todos os `Cargo.lock` ativos sob `root`, ignorando `archive/` e artefatos."""
+    for path in sorted(root.rglob("Cargo.lock")):
+        rel_parts = path.relative_to(root).parts[:-1]
+        if any(part in IGNORED_DIRS for part in rel_parts):
+            continue
+        yield path
+
+
+def _is_non_canonical_dot_git_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"http", "https", "ssh", "git"}:
+        return False
+    return parsed.path.rstrip("/").endswith(".git")
+
+
+def _iter_git_urls_in_table(section_name: str, table: object) -> Iterator[tuple[str, str, str]]:
+    if not isinstance(table, dict):
+        return
+    for dep_name, spec in table.items():
+        if isinstance(spec, dict) and isinstance(spec.get("git"), str):
+            yield section_name, dep_name, spec["git"]
+
+
+def iter_manifest_git_urls(
+    data: dict[str, object],
+) -> Iterator[tuple[str, str, str]]:
+    """Extrai tuplas `(secao, referencia, url_git)` de dependências e tabelas `[patch]`."""
+    for section in DEPENDENCY_SECTIONS:
+        yield from _iter_git_urls_in_table(section, data.get(section))
+
+    workspace = data.get("workspace")
+    if isinstance(workspace, dict):
+        yield from _iter_git_urls_in_table("workspace.dependencies", workspace.get("dependencies"))
+
+    targets = data.get("target")
+    if isinstance(targets, dict):
+        for cfg, target_table in targets.items():
+            if not isinstance(target_table, dict):
+                continue
+            for section in DEPENDENCY_SECTIONS:
+                yield from _iter_git_urls_in_table(
+                    f"target.{cfg}.{section}", target_table.get(section)
+                )
+
+    patches = data.get("patch")
+    if isinstance(patches, dict):
+        for source, patch_table in patches.items():
+            if isinstance(source, str):
+                yield "patch", source, source
+            yield from _iter_git_urls_in_table(f"patch.{source}", patch_table)
+
+    yield from _iter_git_urls_in_table("replace", data.get("replace"))
+
+
+def check_lockfile_git_repo_sha_uniqueness(
+    lockfile: pathlib.Path | dict[str, object],
+    *,
+    lockfile_label: str = "Cargo.lock",
+) -> list[str]:
+    """Valida fail-closed que cada repositório-fonte git em `Cargo.lock` usa `<= 1` SHA e sem sufixo `.git`."""
+    if isinstance(lockfile, pathlib.Path):
+        label = lockfile_label
+        try:
+            lockfile_data: dict[str, object] = tomllib.loads(lockfile.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            return [f"{label}: erro ao ler/analisar TOML ({exc})"]
+    else:
+        label = lockfile_label
+        lockfile_data = lockfile
+
+    errors: list[str] = []
+    repo_shas: dict[str, dict[str, set[str]]] = {}
+    reported_dot_git: set[tuple[str, str]] = set()
+
+    raw_packages = lockfile_data.get("package", [])
+    if not isinstance(raw_packages, list):
+        return [f"{label}: seção `package` inválida no Cargo.lock"]
+
+    for pkg in raw_packages:
+        if not isinstance(pkg, dict):
+            continue
+        source = pkg.get("source")
+        if not isinstance(source, str) or not source.startswith("git+"):
+            continue
+
+        pkg_name = str(pkg.get("name", "<desconhecido>"))
+        raw_url = source[4:]
+        parsed = urlsplit(raw_url)
+        clean_path = parsed.path.rstrip("/")
+
+        if clean_path.endswith(".git"):
+            key = (pkg_name, source)
+            if key not in reported_dot_git:
+                reported_dot_git.add(key)
+                errors.append(
+                    f"{label}: pacote `{pkg_name}` usa URL git com sufixo `.git` não canônico "
+                    f"({source}); remova `.git`"
+                )
+            canonical_path = clean_path[:-4]
+        else:
+            canonical_path = clean_path
+
+        canonical_repo = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{canonical_path}"
+        sha = parsed.fragment.strip()
+        if not sha:
+            rev_values = parse_qs(parsed.query).get("rev", [])
+            sha = rev_values[0].strip() if rev_values else ""
+        if not sha:
+            errors.append(
+                f"{label}: pacote `{pkg_name}` referencia fonte git sem SHA fixado ({source})"
+            )
+            continue
+
+        repo_shas.setdefault(canonical_repo, {}).setdefault(sha, set()).add(pkg_name)
+
+    for canonical_repo, sha_map in sorted(repo_shas.items()):
+        if len(sha_map) > 1:
+            details = ", ".join(
+                f"{sha} ({', '.join(sorted(pkgs))})" for sha, pkgs in sorted(sha_map.items())
+            )
+            errors.append(
+                f"{label}: repositório git `{canonical_repo}` fixado em múltiplos SHAs "
+                f"({len(sha_map)} > 1): {details}"
+            )
+
+    return errors
 
 
 def _iter_path_deps_in_table(section_name: str, table: object) -> Iterator[tuple[str, str, str]]:
@@ -320,6 +450,13 @@ def check_manifests(root: pathlib.Path) -> tuple[int, list[str]]:
                 f"(pacote `{resolved_pkg}`): utilize `arkhe-pqc-core` como TCB PQC único"
             )
 
+        for section, dep_ref, git_url in iter_manifest_git_urls(data):
+            if _is_non_canonical_dot_git_url(git_url):
+                errors.append(
+                    f"{rel_manifest} [{section}] referência `{dep_ref}`: "
+                    f"URL git com sufixo `.git` não canônico `{git_url}`; remova `.git`"
+                )
+
         for section, dep_name, raw_path in iter_manifest_path_dependencies(data):
             target_dir = (manifest_path.parent / raw_path).resolve()
             if not target_dir.is_dir():
@@ -380,6 +517,15 @@ def check_manifests(root: pathlib.Path) -> tuple[int, list[str]]:
                 )
             else:
                 pkg_owners[pkg_name] = rel_member
+
+    for lockfile_path in iter_active_lockfiles(root):
+        rel_lockfile = lockfile_path.relative_to(root).as_posix()
+        errors.extend(
+            check_lockfile_git_repo_sha_uniqueness(
+                lockfile_path,
+                lockfile_label=rel_lockfile,
+            )
+        )
 
     return manifest_count, errors
 
