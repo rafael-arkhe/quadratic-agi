@@ -15,7 +15,7 @@ concurrency:
 jobs:
   canonical-registry-guard:
     name: Validar registro arquitetural canônico, Foundry e AST Solidity
-    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@b3596f943b7dd21c582e5008553dad910736fe95 # canonical-registry-guard
+    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@e1eae91c9e843a864384bfeb2954e693b21a2340 # canonical-registry-guard
     with:
       repo: rafael-arkhe/quadratic-agi
-      registry_ref: b3596f943b7dd21c582e5008553dad910736fe95
+      registry_ref: e1eae91c9e843a864384bfeb2954e693b21a2340
