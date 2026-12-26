@@ -39,13 +39,19 @@ fn setup_lease_verifier(tag: &str) -> (Arc<SafetyEpochLeaseVerifier>, PathBuf) {
     let lease_path = next_temp_path(tag);
     let lease_key = SigningKey::from_bytes(&[0x71u8; 32]);
     let now = Timestamp::now().0 as u64;
+    let juno_block_hash = format!("juno_ood_probe_{tag}");
+    let evm_proof_hash = hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+        9_001,
+        now,
+        &juno_block_hash,
+    ));
     let mut lease = SafetyEpochLease {
         version: SAFETY_EPOCH_LEASE_VERSION,
         epoch_id: 1,
         juno_block_height: 9_001,
         juno_block_time_secs: now,
-        juno_block_hash: format!("juno_ood_probe_{tag}"),
-        evm_proof_hash: "ef".repeat(32),
+        juno_block_hash,
+        evm_proof_hash,
         global_estop: false,
         safety_veto_active: false,
         local_estop_revoked: false,

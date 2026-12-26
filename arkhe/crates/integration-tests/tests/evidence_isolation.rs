@@ -25,8 +25,8 @@ use arkhe_core::Digest32;
 use arkhe_wormgraph::WormGraph;
 
 fn sample_envelope(tag: &[u8], payload: &[u8], parents: Vec<Digest32>) -> EvidenceEnvelope {
-    EvidenceEnvelope {
-        record_hash: Digest32::blake3(b"quadratic-agi:evidence-isolation:record:v1\0", tag),
+    let mut envelope = EvidenceEnvelope {
+        record_hash: Digest32::ZERO,
         kind: "quadratic-agi:evidence-isolation".to_string(),
         subject: Digest32::blake3(b"quadratic-agi:evidence-isolation:subject:v1\0", tag),
         payload_digest: Digest32::blake3(b"quadratic-agi:evidence-isolation:payload:v1\0", payload),
@@ -35,7 +35,9 @@ fn sample_envelope(tag: &[u8], payload: &[u8], parents: Vec<Digest32>) -> Eviden
             b"strict-worm-v1",
         )),
         causal_parents: parents,
-    }
+    };
+    envelope.record_hash = WormGraph::compute_record_hash(&envelope);
+    envelope
 }
 
 #[tokio::test]
@@ -92,7 +94,7 @@ async fn wormgraph_enforces_idempotent_append_and_rejects_conflicting_overwrite(
         .await
         .expect_err("WORM graph must reject conflicting overwrite of an existing record_hash");
     assert!(
-        err.contains("different envelope"),
+        err.contains("canonical digest") || err.contains("different envelope"),
         "unexpected error message: {err}"
     );
 
