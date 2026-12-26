@@ -23,6 +23,32 @@ MULTIMODAL_RECEIPT_DOMAIN: bytes = b"ARKHE:STATEFUL_GRAPH:RECEIPT:v1\x00"
 
 _HEX_LOWER = frozenset("0123456789abcdef")
 
+_ALLOWED_MULTIMODAL_INPUT_KEYS: frozenset[str] = frozenset(
+    {
+        "mime_type",
+        "payload_ref",
+        "image_sha256",
+        "audio_sha256",
+        "text_prompt",
+        "transcript",
+        "metadata",
+    }
+)
+
+_ALLOWED_CHECKPOINT_RECORD_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "checkpoint_digest",
+        "run_id",
+        "node_id",
+        "step_index",
+        "completed_nodes",
+        "next_node_id",
+        "parent_digest",
+        "state",
+    }
+)
+
 
 class GraphContractError(ValueError):
     """Erro determinístico fail-closed para violações do contrato do grafo de estados."""
@@ -39,7 +65,11 @@ def validate_sha256_hex(value: Any, field_name: str) -> str:
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
-    """Serializa `payload` em JSON canônico UTF-8 determinístico com chaves ordenadas."""
+    """Serializa `payload` em JSON canônico UTF-8 segundo o contrato F0.1 (`UTF-8 -> NFC -> RFC 8785 JCS`).
+
+    Delega a serialização canônica para `agi_core.langgraph_contract.canonical_json_dumps`,
+    convertendo `LangGraphContractError` em `GraphContractError` em modo fail-closed.
+    """
     try:
         rendered = json.dumps(
             payload,
