@@ -80,6 +80,7 @@ fn default_max_command_output_bytes() -> usize {
 
 /// Configuration for the independent sandboxed verification runner.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SandboxVerifierConfig {
     #[serde(default = "default_signer_key_id")]
     pub signer_key_id: String,

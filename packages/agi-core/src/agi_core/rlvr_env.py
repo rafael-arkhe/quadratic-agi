@@ -940,10 +940,15 @@ class ReasoningVerifier:
     ) -> RewardVerdict:
         """Verifica derivação linear em modo fail-closed.
 
-        Contrato: toda equação intermediária contendo `x` (isolada ou não-isolada)
-        deve ser matematicamente consistente para `x = expected_x` sob aritmética
-        racional exata (`Fraction`); qualquer contradição ou sintaxe não suportada
-        é rejeitada com `FAIL_CLOSED:inconsistent_derivation_step`.
+        Contrato para equações contendo ``"x"`` em ``lhs_compact``:
+        - Isolamento: ``{f"{a}*x", f"{a}x"}`` com todos os termos à direita iguais a ``rhs - b``;
+        - Solução: ``"x"`` com todos os termos à direita iguais a ``expected_x``;
+        - Equação original: ``{f"{a}*x+{b}", f"{a}x+{b}"}`` (ou ``-abs(b)`` se ``b < 0``)
+          com todos os termos à direita iguais a ``spec["rhs"]``;
+        - Qualquer outra equação intermediária contendo ``x`` é avaliada via AST
+          linear/racional exato (`Fraction`) para ``x = expected_x``; qualquer
+          contradição ou sintaxe não suportada é rejeitada fail-closed com
+          ``FAIL_CLOSED:inconsistent_derivation_step``.
         """
         spec = task.verifier_spec
         a = int(spec["a"])
@@ -961,7 +966,11 @@ class ReasoningVerifier:
             )
 
         isolated_lhs_targets = {f"{a}*x", f"{a}x"}
+        original_lhs_targets = {f"{a}*x+{b}", f"{a}x+{b}"}
+        if b < 0:
+            original_lhs_targets.update({f"{a}*x-{abs(b)}", f"{a}x-{abs(b)}"})
         expected_isolated_frac = Fraction(expected_isolated)
+        expected_rhs_frac = Fraction(rhs)
         expected_x_frac = Fraction(expected_x)
 
         has_isolated = False
@@ -1008,6 +1017,16 @@ class ReasoningVerifier:
                     parsed_rhs.append(parsed)
                 if _is_exact_int_literal(parsed_rhs[-1][0], expected_x):
                     has_x_step = True
+            elif lhs_compact in original_lhs_targets:
+                for part in parts[1:]:
+                    parsed = _parse_and_eval_arithmetic(part)
+                    if parsed is None or parsed[1] != expected_rhs_frac:
+                        return self._reject(
+                            task,
+                            response,
+                            reason="FAIL_CLOSED:inconsistent_derivation_step",
+                            checked_invariants=("linear_isolation_exact", "linear_solution_step"),
+                        )
             elif "x" not in lhs_compact:
                 parsed_chain = [_parse_and_eval_arithmetic(part) for part in parts]
                 if any(item is None for item in parsed_chain):
