@@ -13,6 +13,19 @@
     },
     {
       "inputs": [],
+      "name": "INITIAL_DEFAULT_MAX_GAS",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "IS_STAGE0_STUB",
       "outputs": [
         {
@@ -208,6 +221,19 @@
     },
     {
       "inputs": [],
+      "name": "RECOVERY_SET_DEFAULT_WINDOW_GAS_BUDGET",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "RECOVERY_SET_GUARDIAN_AI",
       "outputs": [
         {
@@ -274,6 +300,19 @@
     {
       "inputs": [],
       "name": "RECOVERY_SET_MODEL_WINDOW_BUDGET",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_SET_MODEL_WINDOW_GAS_BUDGET",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -1026,6 +1065,19 @@
     {
       "inputs": [],
       "name": "defaultWindowBudget",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "defaultWindowGasBudget",
       "outputs": [
         {
           "internalType": "uint256",
@@ -2157,6 +2209,25 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "modelWindowGasBudget",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [],
       "name": "nextEpochId",
       "outputs": [
@@ -2306,6 +2377,24 @@
         }
       ],
       "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "gasUsed",
+          "type": "uint256"
+        }
+      ],
+      "name": "recordGasConsumption",
+      "outputs": [],
+      "stateMutability": "nonpayable",
       "type": "function"
     },
     {
@@ -2591,6 +2680,19 @@
     {
       "inputs": [
         {
+          "internalType": "uint256",
+          "name": "gasBudget",
+          "type": "uint256"
+        }
+      ],
+      "name": "setDefaultWindowGasBudget",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "enum IGuardianHierarchy.GuardianRole",
           "name": "role",
           "type": "uint8"
@@ -2687,6 +2789,24 @@
         }
       ],
       "name": "setModelWindowBudget",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "gasBudget",
+          "type": "uint256"
+        }
+      ],
+      "name": "setModelWindowGasBudget",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -3023,6 +3143,30 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "name": "windowGasUsed",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "anonymous": false,
       "inputs": [
         {
@@ -3202,6 +3346,19 @@
         }
       ],
       "name": "DefaultMaxGasUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "defaultWindowGasBudget",
+          "type": "uint256"
+        }
+      ],
+      "name": "DefaultWindowGasBudgetUpdated",
       "type": "event"
     },
     {
@@ -3433,6 +3590,25 @@
         }
       ],
       "name": "ModelWindowBudgetUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "gasBudget",
+          "type": "uint256"
+        }
+      ],
+      "name": "ModelWindowGasBudgetUpdated",
       "type": "event"
     },
     {
@@ -4086,7 +4262,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "1e365d16ada5ece286fc3617f064341c1d2da5c9aa3951673b0d5adff9031012",
+  "abi_sha256": "a55aae95be762a497be16e15bb74924741062369a793a27308293295dfe4f964",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

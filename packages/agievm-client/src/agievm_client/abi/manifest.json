@@ -76,9 +76,9 @@
       "file_sha256": "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96"
     },
     "SafetyPlane": {
-      "abi_sha256": "1e365d16ada5ece286fc3617f064341c1d2da5c9aa3951673b0d5adff9031012",
+      "abi_sha256": "a55aae95be762a497be16e15bb74924741062369a793a27308293295dfe4f964",
       "file": "SafetyPlane.json",
-      "file_sha256": "a085197f908c798409be77ddb15fecad625535a29724d887bd126c1085638f8b"
+      "file_sha256": "5e7cba2e2567241ae292eca8169d8878b5ac3acc57fb9eb57ae7717d199b574f"
     },
     "SeamS6AxiomaticCore": {
       "abi_sha256": "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
@@ -143,6 +143,7 @@
       "REJECTED_POLICY_SCOPE_MISMATCH",
       "REJECTED_STALE_POLICY_EPOCH",
       "REJECTED_GAS_LIMIT_EXCEEDED",
+      "REJECTED_MAX_GAS_UNSET",
       "REJECTED_HTN_STEP_OUT_OF_ORDER",
       "REJECTED_HTN_PARENT_NOT_ANCHORED",
       "REJECTED_HTN_VERIFIER_UNSET",
@@ -221,11 +222,11 @@
       "action_budget_window"
     ],
     "schema_version": "agievm-seams-v1",
-    "seams_sha256": "c6bee554936a84959ba3ef0b452b97cedccfd4591fe5f185c6d53d14f57d232f",
+    "seams_sha256": "a96fa299de0a7a9909bbcdf3c194fb21392b3bd6a5814c65d17b6fd23fdad3b7",
     "sources": {
       "ActionGate.sol": {
         "path": "contracts/agievm/src/ActionGate.sol",
-        "sha256": "ac2b31122d910447dc108c1fc4b1c1e831744122c3631a32b613b40a5bc65cf5"
+        "sha256": "3dffd69a7016d3a0f3287a964b39b5819c07ff7c33932e3b8cd711fc1703937f"
       },
       "IChatModel.sol": {
         "path": "contracts/agievm/src/IChatModel.sol",
@@ -233,11 +234,11 @@
       },
       "ReasonCodes.sol": {
         "path": "contracts/agievm/src/ReasonCodes.sol",
-        "sha256": "8c423182f4e151672a0dc9b4f92b01afb56e13d12fd963397394f3d74a44a4d1"
+        "sha256": "9ea07d3c7de562860ffe128a1ee873515fec6432945bdfcafd56a34e05534dd1"
       },
       "SafetyPlane.sol": {
         "path": "contracts/agievm/src/SafetyPlane.sol",
-        "sha256": "edb43470f48e8f0a911cf9d545cd0e88ab8357371d6738952c76ef24b2fc128c"
+        "sha256": "c2044131c84ca3b77e4e6135c8680398adefae3bbf0ce0895c6f25f506a7df23"
       }
     }
   },
