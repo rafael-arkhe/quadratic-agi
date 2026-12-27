@@ -49,6 +49,13 @@ from agi_core.langgraph_contract import (
     strip_active_metadata_mapping,
     triage_multimodal_text,
 )
+from agi_core.multimodal_triage import (
+    _CUSTOM_EVALUATOR_MAX_DEPTH,
+    _CUSTOM_EVALUATOR_MAX_NODES,
+    MULTIMODAL_EVAL_PROVENANCE_ALLOWED_KEYS,
+    MULTIMODAL_EVAL_TRIAGE_ALLOWED_KEYS,
+    MULTIMODAL_EVAL_TRIAGE_DECISIONS,
+)
 from agi_core.vision_ocr import (
     VisionOcrGroundingAdapter,
     build_deterministic_png_bytes,
@@ -56,34 +63,6 @@ from agi_core.vision_ocr import (
 
 if TYPE_CHECKING:
     from agi_core.stateful_graph import StatefulAgentGraph
-
-# Contrato fechado F0.1/F0.2 do campo `triage` obrigatório em todas as entradas de
-# `evaluations` seladas no `GraphExecutionReceipt`.
-MULTIMODAL_EVAL_TRIAGE_DECISIONS: frozenset[str] = frozenset(
-    {"allow_data_only", "block_and_quarantine"}
-)
-MULTIMODAL_EVAL_TRIAGE_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {
-        "allowed",
-        "decision",
-        "escalation_level",
-        "instruction_plane_override_blocked",
-        "matched_rules",
-        "provenance",
-        "sanitized_text",
-        "tripwire_events",
-    }
-)
-MULTIMODAL_EVAL_PROVENANCE_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {
-        "media_sha256",
-        "plane",
-        "raw_media_sha256",
-        "source",
-        "stripped_metadata_fields",
-        "trust_level",
-    }
-)
 
 
 def validate_evaluation_triage_entry(entry: Mapping[str, Any], *, index: int) -> None:
@@ -214,10 +193,6 @@ def _parse_positive_metadata_int(metadata: Mapping[str, Any], key: str) -> int |
     if parsed <= 0:
         raise GraphContractError(f"FAIL_CLOSED: metadata {key} deve ser positiva (> 0): {parsed}.")
     return parsed
-
-
-_CUSTOM_EVALUATOR_MAX_DEPTH: int = 16
-_CUSTOM_EVALUATOR_MAX_NODES: int = 4096
 
 
 def _extract_textual_segments(
