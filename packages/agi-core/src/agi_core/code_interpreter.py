@@ -50,6 +50,7 @@ import resource
 import signal
 import sqlite3
 import sys
+import unicodedata
 
 def _reject_non_finite_json_constant(token: str) -> None:
     raise SystemExit(
@@ -57,11 +58,78 @@ def _reject_non_finite_json_constant(token: str) -> None:
     )
 
 
-payload = json.loads(sys.stdin.read(), parse_constant=_reject_non_finite_json_constant)
+def _strict_object_pairs_hook(pairs):
+    result = {}
+    for k, v in pairs:
+        normalized = unicodedata.normalize("NFC", k)
+        if normalized in result:
+            raise SystemExit(
+                f"FAIL_CLOSED: chave JSON duplicada ou colisão NFC no bootstrap do sandbox: {k!r}"
+            )
+        result[normalized] = v
+    return result
+
+
+try:
+    payload = json.loads(
+        sys.stdin.read(),
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_strict_object_pairs_hook,
+    )
+except json.JSONDecodeError as exc:
+    raise SystemExit(
+        f"FAIL_CLOSED: payload JSON inválido no bootstrap do sandbox: {exc}"
+    ) from None
+
+if not isinstance(payload, dict):
+    raise SystemExit(
+        "FAIL_CLOSED: payload do bootstrap do sandbox deve ser um objeto JSON"
+    )
+
+_ALLOWED_BOOTSTRAP_KEYS = frozenset(
+    {
+        "workspace_dir",
+        "max_memory_bytes",
+        "max_cpu_seconds",
+        "apply_landlock",
+        "language",
+        "code",
+        "sql_schema_statements",
+    }
+)
+_REQUIRED_BOOTSTRAP_KEYS = frozenset(
+    {
+        "workspace_dir",
+        "max_memory_bytes",
+        "max_cpu_seconds",
+        "apply_landlock",
+        "language",
+        "code",
+    }
+)
+payload_keys = set(payload.keys())
+unknown_keys = sorted(payload_keys - _ALLOWED_BOOTSTRAP_KEYS)
+if unknown_keys:
+    raise SystemExit(
+        f"FAIL_CLOSED: chaves desconhecidas no bootstrap do sandbox: {unknown_keys!r}"
+    )
+missing_keys = sorted(_REQUIRED_BOOTSTRAP_KEYS - payload_keys)
+if missing_keys:
+    raise SystemExit(
+        f"FAIL_CLOSED: chaves obrigatórias ausentes no bootstrap do sandbox: {missing_keys!r}"
+    )
+
+raw_apply_landlock = payload["apply_landlock"]
+if not isinstance(raw_apply_landlock, bool):
+    raise SystemExit(
+        "FAIL_CLOSED: campo apply_landlock deve ser booleano estrito, "
+        f"recebido {type(raw_apply_landlock).__name__!r}"
+    )
+
 workspace_dir = payload["workspace_dir"]
 max_memory_bytes = int(payload["max_memory_bytes"])
 max_cpu_seconds = int(payload["max_cpu_seconds"])
-apply_landlock = bool(payload["apply_landlock"])
+apply_landlock = raw_apply_landlock
 language = payload["language"]
 code = payload["code"]
 sql_schema_statements = payload.get("sql_schema_statements", [])
