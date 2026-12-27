@@ -31,6 +31,7 @@ DEFAULT_MANIFEST_PATH = "Cargo.toml"
 DEFAULT_SPEC_LOCK_PATH = "docs/humanoid/spec.lock.json"
 CANONICAL_SPEC_REPOSITORY = "rafael-arkhe/arkhe-chain"
 CANONICAL_SPEC_DOCUMENT_PATH = "docs/humanoid/architecture-spec-v1.md"
+CANONICAL_KINEMATIC_MODEL_PATH = "docs/humanoid/humanoid-33dof.urdf"
 EXPECTED_SPEC_LOCK_SCHEMA = "humanoid-spec-lock/v1"
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -312,12 +313,7 @@ def load_and_verify_spec_lock(
     if has_km_path:
         km_path = lock.get("kinematic_model_path")
         km_sha = lock.get("kinematic_model_sha256")
-        if (
-            not isinstance(km_path, str)
-            or not km_path.strip()
-            or km_path.startswith("/")
-            or ".." in Path(km_path).parts
-        ):
+        if km_path != CANONICAL_KINEMATIC_MODEL_PATH:
             raise RuntimeError(
                 f"FAIL_CLOSED: kinematic_model_path inválido em spec.lock.json: {km_path!r}"
             )
@@ -325,6 +321,15 @@ def load_and_verify_spec_lock(
             raise RuntimeError(
                 f"FAIL_CLOSED: kinematic_model_sha256 inválido em spec.lock.json: {km_sha!r}"
             )
+        reference_lock_path = REPO_ROOT / DEFAULT_SPEC_LOCK_PATH
+        if manifest_path is None and reference_lock_path.is_file():
+            ref_lock = load_strict_json(reference_lock_path.read_text(encoding="utf-8"))
+            ref_km_sha = ref_lock.get("kinematic_model_sha256")
+            if isinstance(ref_km_sha, str) and km_sha != ref_km_sha:
+                raise RuntimeError(
+                    "FAIL_CLOSED: divergência em kinematic_model_sha256 "
+                    f"(lock={km_sha}, esperado={ref_km_sha})"
+                )
     return lock
 
 
