@@ -36,6 +36,7 @@ from .messages_ptbr import (
 )
 from .transport import (
     MAX_RPC_RESPONSE_BYTES,
+    build_hardened_httpx_client,
     read_bounded_httpx_response,
     validate_rpc_url,
 )
@@ -578,14 +579,11 @@ class HttpMcpTransport:
             self._client = client
             self._owns_client = False
         else:
-            self._client = httpx.Client(
+            self._client = build_hardened_httpx_client(
                 headers={"Content-Type": "application/json"},
-                limits=httpx.Limits(
-                    max_connections=max_connections,
-                    max_keepalive_connections=max_keepalive_connections,
-                ),
+                max_connections=max_connections,
+                max_keepalive_connections=max_keepalive_connections,
                 timeout=timeout_secs,
-                follow_redirects=False,
             )
             self._owns_client = True
 
@@ -681,14 +679,11 @@ class HttpEvmRpcTransport:
             self._client = client
             self._owns_client = False
         else:
-            self._client = httpx.Client(
+            self._client = build_hardened_httpx_client(
                 headers={"Content-Type": "application/json"},
-                limits=httpx.Limits(
-                    max_connections=max_connections,
-                    max_keepalive_connections=max_keepalive_connections,
-                ),
+                max_connections=max_connections,
+                max_keepalive_connections=max_keepalive_connections,
                 timeout=timeout_secs,
-                follow_redirects=False,
             )
             self._owns_client = True
 

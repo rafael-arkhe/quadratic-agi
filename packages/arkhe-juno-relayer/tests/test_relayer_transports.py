@@ -777,7 +777,9 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
             validate_rpc_url(blocked_private_url)
 
     # Com allow_private_ips=True, RFC1918/CGNAT passam via HTTPS, mas IMDS IPv6/link-local segue bloqueado.
-    assert validate_rpc_url("https://10.0.0.1/rpc", allow_private_ips=True) == "https://10.0.0.1/rpc"
+    assert (
+        validate_rpc_url("https://10.0.0.1/rpc", allow_private_ips=True) == "https://10.0.0.1/rpc"
+    )
     assert (
         validate_rpc_url("https://100.64.0.1/rpc", allow_private_ips=True)
         == "https://100.64.0.1/rpc"
@@ -794,19 +796,11 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
         del host, port, args, kwargs
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))]
 
-    monkeypatch.setattr(socket, "getaddrinfo", _mock_getaddrinfo_imds_v4)
-    with pytest.raises(ValueError, match="FAIL_CLOSED"):
-        validate_rpc_url("https://rebind-v4.example/rpc", resolve_dns=True)
-
     def _mock_getaddrinfo_imds_v6(
         host: str, port: Any, *args: Any, **kwargs: Any
     ) -> list[tuple[Any, ...]]:
         del host, port, args, kwargs
         return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd00:ec2::254", 443, 0, 0))]
-
-    monkeypatch.setattr(socket, "getaddrinfo", _mock_getaddrinfo_imds_v6)
-    with pytest.raises(ValueError, match="FAIL_CLOSED"):
-        validate_rpc_url("https://rebind-v6.example/rpc", resolve_dns=True)
 
     def _mock_getaddrinfo_loopback(
         host: str, port: Any, *args: Any, **kwargs: Any
@@ -814,23 +808,11 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
         del host, port, args, kwargs
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
 
-    monkeypatch.setattr(socket, "getaddrinfo", _mock_getaddrinfo_loopback)
-    with pytest.raises(ValueError, match="FAIL_CLOSED"):
-        validate_rpc_url("https://rebind-loopback.example/rpc", resolve_dns=True)
-    # localhost resolvendo para 127.0.0.1 continua permitido.
-    assert validate_rpc_url("http://localhost:8545", resolve_dns=True) == "http://localhost:8545"
-
     def _mock_getaddrinfo_public(
         host: str, port: Any, *args: Any, **kwargs: Any
     ) -> list[tuple[Any, ...]]:
         del host, port, args, kwargs
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
-
-    monkeypatch.setattr(socket, "getaddrinfo", _mock_getaddrinfo_public)
-    assert (
-        validate_rpc_url("https://rpc.uni.junonetwork.io:443", resolve_dns=True)
-        == "https://rpc.uni.junonetwork.io:443"
-    )
 
     def _mock_getaddrinfo_error(
         host: str, port: Any, *args: Any, **kwargs: Any
@@ -838,9 +820,32 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
         del host, port, args, kwargs
         raise socket.gaierror("DNS lookup failed")
 
-    monkeypatch.setattr(socket, "getaddrinfo", _mock_getaddrinfo_error)
-    with pytest.raises(ValueError, match="FAIL_CLOSED"):
-        validate_rpc_url("https://nxdomain.example/rpc", resolve_dns=True)
+    with monkeypatch.context() as dns_mp:
+        dns_mp.setattr(socket, "getaddrinfo", _mock_getaddrinfo_imds_v4)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_rpc_url("https://rebind-v4.example/rpc", resolve_dns=True)
+
+        dns_mp.setattr(socket, "getaddrinfo", _mock_getaddrinfo_imds_v6)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_rpc_url("https://rebind-v6.example/rpc", resolve_dns=True)
+
+        dns_mp.setattr(socket, "getaddrinfo", _mock_getaddrinfo_loopback)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_rpc_url("https://rebind-loopback.example/rpc", resolve_dns=True)
+        # localhost resolvendo para 127.0.0.1 continua permitido.
+        assert (
+            validate_rpc_url("http://localhost:8545", resolve_dns=True) == "http://localhost:8545"
+        )
+
+        dns_mp.setattr(socket, "getaddrinfo", _mock_getaddrinfo_public)
+        assert (
+            validate_rpc_url("https://rpc.uni.junonetwork.io:443", resolve_dns=True)
+            == "https://rpc.uni.junonetwork.io:443"
+        )
+
+        dns_mp.setattr(socket, "getaddrinfo", _mock_getaddrinfo_error)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_rpc_url("https://nxdomain.example/rpc", resolve_dns=True)
 
     # (c) Verificação de que todos os transportes ignoram HTTP_PROXY/HTTPS_PROXY (trust_env=False + ProxyHandler({})).
     # Configura um servidor proxy local que registra qualquer tentativa de uso e responde 599,
@@ -920,15 +925,13 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
         # UrllibUni7HttpTransport
         with UrllibUni7HttpTransport(timeout_secs=5.0) as uni7_transport:
             assert uni7_transport._client._trust_env is False
-            assert uni7_transport.get_json(f"{target_url}/node_info", 5.0) == {
-                "data": {"ok": True}
-            }
+            assert uni7_transport.get_json(f"{target_url}/node_info", 5.0) == {"data": {"ok": True}}
 
         # watcher._evm_json_rpc, _evm_json_rpc_batch, ActionGateEventWatcher e EvmActionGateWatcher
         assert _evm_json_rpc(target_url, "eth_blockNumber", [], timeout_secs=5.0) == "0x2a"
-        assert _evm_json_rpc_batch(
-            target_url, [("eth_blockNumber", [])], timeout_secs=5.0
-        ) == ["0x1"]
+        assert _evm_json_rpc_batch(target_url, [("eth_blockNumber", [])], timeout_secs=5.0) == [
+            "0x1"
+        ]
         with ActionGateEventWatcher(
             rpc_url=target_url,
             source_chain="arbitrum-sepolia",
@@ -951,8 +954,7 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
             for h in transport_mod._NO_REDIRECT_OPENER.handlers
             if isinstance(h, urllib.request.ProxyHandler)
         ]
-        assert len(proxy_handlers) == 1
-        assert proxy_handlers[0].proxies == {}
+        assert proxy_handlers == []
         assert JunoReceiptAnchorClient._default_http_get(f"{target_url}/lcd", 5.0) == {
             "data": {"ok": True}
         }
