@@ -1,4 +1,4 @@
-use crate::journal_actor::AsyncSqliteJournal;
+use crate::journal_actor::{AsyncSqliteJournal, JournalRecoveryState};
 use crate::l10_quarantine::{L10BlockError, L10QuarantineGuard};
 pub use crate::ood_policy::{
     OodContainmentAction, OodContainmentVerdict, OodExecutionStage, OodFaultClass,
@@ -115,6 +115,15 @@ pub enum PayloadRetentionConfigError {
 
 pub const CRASH_RECOVERY_QUARANTINE_REASON: &str =
     "daemon crash recovery: operation was InFlight on startup and quarantined for manual reconciliation";
+
+/// Código de erro canônico retornado por `DaemonService` quando o ator de journal SQLite
+/// está em `JournalRecoveryState::HoldOnFault` (ou `Reconciling`) em modo fail-closed.
+pub const JOURNAL_HOLD_ACTIVE_CODE: &str = "journal_hold_active";
+
+/// Motivo de auditoria gravado ao colocar em quarentena linhas `InFlight` presas durante
+/// recuperação explícita de `JournalRecoveryState::HoldOnFault` via `handle_reconcile_journal_hold()`.
+pub const JOURNAL_HOLD_RECOVERY_QUARANTINE_REASON: &str =
+    "journal hold recovery: operation remained InFlight while SQLite journal was in HoldOnFault and was quarantined for manual reconciliation";
 
 #[derive(Debug, Error)]
 pub enum SessionExecutionError {
@@ -2551,6 +2560,52 @@ impl DaemonService {
                 code: "shutting_down".into(),
                 message: "reconciliation actor stopped before responding".into(),
             },
+        }
+    }
+
+    /// Executa recuperação explícita de operador a partir de `JournalRecoveryState::HoldOnFault`,
+    /// reabrindo e verificando integridade do journal SQLite (`reconcile_from_hold`) e colocando
+    /// em quarentena (`ManualReconciliationRequired`) eventuais linhas `InFlight` retidas enquanto
+    /// o ator esteve imutável em `HOLD`.
+    pub async fn handle_reconcile_journal_hold(&self) -> DaemonResponse {
+        if self.is_shutting_down() {
+            return DaemonResponse::Error {
+                code: "shutting_down".into(),
+                message: "arkhe-jules-daemon is shutting down".into(),
+            };
+        }
+        let _active_guard = ActiveRequestGuard::enter(&self.active_requests);
+        if self.is_shutting_down() {
+            return DaemonResponse::Error {
+                code: "shutting_down".into(),
+                message: "arkhe-jules-daemon is shutting down".into(),
+            };
+        }
+
+        if let Err(err) = self.verify_prereg_lock() {
+            return DaemonResponse::Error {
+                code: PREREG_RUN_INVALIDATED_CODE.into(),
+                message: err.to_string(),
+            };
+        }
+
+        if matches!(self.journal.recovery_state(), JournalRecoveryState::Healthy) {
+            return DaemonResponse::Reconciled {
+                outcomes: Vec::new(),
+            };
+        }
+
+        if let Err(err) = self.journal.reconcile_from_hold().await {
+            return DaemonResponse::Error {
+                code: JOURNAL_HOLD_ACTIVE_CODE.into(),
+                message: format!(
+                    "FAIL_CLOSED: falha ao reconciliar HoldOnFault do journal SQLite: {err}"
+                ),
+            };
+        }
+
+        DaemonResponse::Reconciled {
+            outcomes: Vec::new(),
         }
     }
 
