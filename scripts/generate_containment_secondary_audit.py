@@ -60,6 +60,8 @@ ALLOWED_SPEC_LOCK_KEYS: frozenset[str] = frozenset(
         "document_sha256",
         "aae_section_range",
         "aae_section_sha256",
+        "kinematic_model_path",
+        "kinematic_model_sha256",
     }
 )
 
@@ -300,6 +302,29 @@ def load_and_verify_spec_lock(
         raise RuntimeError(
             f"FAIL_CLOSED: divergência em aae_section_sha256 (lock={aae_sha}, esperado={resolved_aae_sha})"
         )
+
+    has_km_path = "kinematic_model_path" in lock
+    has_km_sha = "kinematic_model_sha256" in lock
+    if has_km_path != has_km_sha:
+        raise RuntimeError(
+            "FAIL_CLOSED: spec.lock.json deve declarar ambos kinematic_model_path e kinematic_model_sha256"
+        )
+    if has_km_path:
+        km_path = lock.get("kinematic_model_path")
+        km_sha = lock.get("kinematic_model_sha256")
+        if (
+            not isinstance(km_path, str)
+            or not km_path.strip()
+            or km_path.startswith("/")
+            or ".." in Path(km_path).parts
+        ):
+            raise RuntimeError(
+                f"FAIL_CLOSED: kinematic_model_path inválido em spec.lock.json: {km_path!r}"
+            )
+        if not isinstance(km_sha, str) or not HEX64_RE.match(km_sha):
+            raise RuntimeError(
+                f"FAIL_CLOSED: kinematic_model_sha256 inválido em spec.lock.json: {km_sha!r}"
+            )
     return lock
 
 
