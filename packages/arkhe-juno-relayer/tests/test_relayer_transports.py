@@ -738,3 +738,244 @@ def test_no_duplicate_http_url_validators_in_package() -> None:
         f"nem chamar urlparse/urlsplit diretamente; delegue para transport.validate_rpc_url. "
         f"Violações: {violations}"
     )
+
+
+def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail #1: bloqueia AWS IPv6 IMDS, RFC1918/CGNAT/ULA, DNS rebinding e proxies de ambiente."""
+    import ast
+    import socket
+    import threading
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from pathlib import Path
+
+    from arkhe_juno_relayer import build_hardened_httpx_client, validate_rpc_url
+    from arkhe_juno_relayer.juno_skill_mcp import HttpEvmRpcTransport, HttpMcpTransport
+    from arkhe_juno_relayer.transport import (
+        _NO_REDIRECT_OPENER,
+        JunoReceiptAnchorClient,
+    )
+    from arkhe_juno_relayer.uni7_client import UrllibUni7HttpTransport
+    from arkhe_juno_relayer.watcher import (
+        ActionGateEventWatcher,
+        EvmActionGateWatcher,
+        _evm_json_rpc,
+        _evm_json_rpc_batch,
+    )
+
+    # (a) Rejeição fail-closed por padrão de AWS IPv6 IMDS, RFC1918, CGNAT, ULA e reservado.
+    for blocked_url in (
+        "https://[fd00:ec2::254]/latest/meta-data/",
+        "https://10.0.0.1/rpc",
+        "https://100.64.0.1/rpc",
+        "https://192.168.1.1/rpc",
+        "https://172.16.0.1/rpc",
+        "https://[::ffff:10.0.0.1]/rpc",
+        "https://[::ffff:100.64.0.1]/rpc",
+        "https://[fc00::1]/rpc",
+        "https://240.0.0.1/rpc",
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_rpc_url(blocked_url)
+
+    # allow_private_ips=True libera RFC1918/CGNAT em HTTPS, mas mantém IMDS bloqueado.
+    assert (
+        validate_rpc_url("https://10.0.0.1/rpc", allow_private_ips=True) == "https://10.0.0.1/rpc"
+    )
+    assert (
+        validate_rpc_url("https://100.64.0.1/rpc", allow_private_ips=True)
+        == "https://100.64.0.1/rpc"
+    )
+    for always_blocked_imds in (
+        "https://[fd00:ec2::254]/latest/meta-data/",
+        "https://169.254.169.254/latest/meta-data/",
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_rpc_url(always_blocked_imds, allow_private_ips=True)
+
+    # (b) Rejeição de DNS rebinding quando `resolve_dns=True` resolve para IMDS/privado/loopback.
+    dns_responses: dict[str, list[tuple[Any, ...]]] = {
+        "rebind-imds-v4.example": [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))
+        ],
+        "rebind-imds-v6.example": [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd00:ec2::254", 443, 0, 0))
+        ],
+        "rebind-private.example": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 443))],
+        "rebind-loopback.example": [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
+        ],
+        "public-rpc.example": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    }
+
+    def _fake_getaddrinfo(host: str, port: Any, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
+        del port, args, kwargs
+        if host not in dns_responses:
+            raise socket.gaierror(f"host desconhecido: {host}")
+        return dns_responses[host]
+
+    with monkeypatch.context() as dns_mp:
+        dns_mp.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+
+        for rebind_host in (
+            "rebind-imds-v4.example",
+            "rebind-imds-v6.example",
+            "rebind-private.example",
+            "rebind-loopback.example",
+            "unresolvable.example",
+        ):
+            with pytest.raises(ValueError, match="FAIL_CLOSED"):
+                validate_rpc_url(f"https://{rebind_host}/rpc", resolve_dns=True)
+
+        assert (
+            validate_rpc_url("https://public-rpc.example/rpc", resolve_dns=True)
+            == "https://public-rpc.example/rpc"
+        )
+
+    # (c) Verificação de fábrica `build_hardened_httpx_client`, `ProxyHandler({})` e bypass de
+    #     `HTTP_PROXY`/`HTTPS_PROXY` em consumidores reais.
+    with build_hardened_httpx_client(timeout=2.0) as hardened_client:
+        assert hardened_client.follow_redirects is False
+        assert hardened_client._trust_env is False
+
+    proxy_handlers = [
+        handler
+        for handler in _NO_REDIRECT_OPENER.handlers
+        if isinstance(handler, urllib.request.ProxyHandler)
+    ]
+    assert all(handler.proxies == {} for handler in proxy_handlers)
+
+    # Garante que `_NO_REDIRECT_OPENER` ignora `HTTP_PROXY`/`HTTPS_PROXY` mesmo presentes no startup.
+    import os
+    import sys
+
+    proxy_env = dict(os.environ)
+    proxy_env["HTTP_PROXY"] = "http://127.0.0.1:1"
+    proxy_env["HTTPS_PROXY"] = "http://127.0.0.1:1"
+    proxy_env["NO_PROXY"] = ""
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import urllib.request; "
+                "from arkhe_juno_relayer.transport import _NO_REDIRECT_OPENER; "
+                "hs = [h for h in _NO_REDIRECT_OPENER.handlers if isinstance(h, urllib.request.ProxyHandler)]; "
+                "assert all(h.proxies == {} for h in hs), hs"
+            ),
+        ],
+        env=proxy_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, f"_NO_REDIRECT_OPENER herdou proxy de ambiente: {probe.stderr}"
+
+    class _LoopbackJsonHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            payload = b'{"data":{"ok":true}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self) -> None:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(content_length) if content_length > 0 else b"{}"
+            parsed = json.loads(raw_body.decode("utf-8"))
+            if isinstance(parsed, list):
+                resp_obj: Any = [
+                    {"jsonrpc": "2.0", "id": item["id"], "result": "0x1"} for item in parsed
+                ]
+            elif parsed.get("method") == "tools/call":
+                resp_obj = {"jsonrpc": "2.0", "id": parsed["id"], "result": {"ok": True}}
+            else:
+                resp_obj = {"jsonrpc": "2.0", "id": parsed.get("id", 1), "result": "0x1"}
+            payload = json.dumps(resp_obj).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+    # Aponta proxies de ambiente para porta inalcançável e limpa NO_PROXY.
+    for env_key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(env_key, "http://127.0.0.1:1")
+    for no_proxy_key in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(no_proxy_key, "")
+
+    server = HTTPServer(("127.0.0.1", 0), _LoopbackJsonHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+
+        assert JunoReceiptAnchorClient._default_http_get(f"{base_url}/status", 2.0) == {
+            "data": {"ok": True}
+        }
+
+        with UrllibUni7HttpTransport(timeout_secs=2.0) as uni7_transport:
+            assert uni7_transport._client._trust_env is False
+            assert uni7_transport.get_json(f"{base_url}/node_info", 2.0) == {"data": {"ok": True}}
+
+        with HttpMcpTransport(f"{base_url}/mcp", timeout_secs=2.0) as mcp_transport:
+            assert mcp_transport._client._trust_env is False
+            assert mcp_transport.call_tool("juno_query_skill_registry", {}) == {"ok": True}
+
+        with HttpEvmRpcTransport(f"{base_url}/rpc", timeout_secs=2.0) as evm_transport:
+            assert evm_transport._client._trust_env is False
+            assert evm_transport.eth_call("0x" + "11" * 20, "0x1234") == "0x1"
+
+        assert _evm_json_rpc(f"{base_url}/rpc", "eth_blockNumber", [], timeout_secs=2.0) == "0x1"
+        assert _evm_json_rpc_batch(
+            f"{base_url}/rpc", [("eth_blockNumber", [])], timeout_secs=2.0
+        ) == ["0x1"]
+
+        with ActionGateEventWatcher(
+            rpc_url=f"{base_url}/rpc",
+            source_chain="arbitrum",
+            anchor_contract_address="0x" + "11" * 20,
+        ) as ag_watcher:
+            assert ag_watcher._http_client is not None
+            assert ag_watcher._http_client._trust_env is False
+
+        with EvmActionGateWatcher(
+            rpc_url=f"{base_url}/rpc",
+            anchor_address="0x" + "11" * 20,
+            source_chain="arbitrum",
+            timeout_secs=2.0,
+        ) as evm_watcher:
+            assert evm_watcher._http_client is not None
+            assert evm_watcher._http_client._trust_env is False
+            assert evm_watcher.get_latest_block() == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    # Guarda AST: nenhuma construção direta de `httpx.Client(...)` fora de `transport.py`.
+    package_dir = Path(__file__).resolve().parents[1] / "src" / "arkhe_juno_relayer"
+    direct_client_calls: list[str] = []
+    for path in sorted(package_dir.glob("*.py")):
+        if path.name == "transport.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "Client"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "httpx"
+            ):
+                direct_client_calls.append(f"{path.name}:{node.lineno}")
+    assert direct_client_calls == [], (
+        "Use `transport.build_hardened_httpx_client(...)` em vez de `httpx.Client(...)`: "
+        f"{direct_client_calls}"
+    )

@@ -15,6 +15,7 @@ from .crypto import RECEIPT_ANCHORED_TOPIC0
 from .juno_skill_mcp import strict_json_loads
 from .transport import (
     MAX_RPC_RESPONSE_BYTES,
+    build_hardened_httpx_client,
     read_bounded_httpx_response,
     validate_rpc_url,
 )
@@ -85,7 +86,9 @@ def _evm_json_rpc(
             ) as resp:
                 raw = read_bounded_httpx_response(resp, MAX_RPC_RESPONSE_BYTES)
         else:
-            with httpx.Client(timeout=timeout_secs, follow_redirects=False) as transient_client:
+            with build_hardened_httpx_client(
+                timeout=timeout_secs, trust_env=False
+            ) as transient_client:
                 with transient_client.stream(
                     "POST",
                     validated_url,
@@ -133,7 +136,9 @@ def _evm_json_rpc_batch(
             ) as resp:
                 raw = read_bounded_httpx_response(resp, MAX_RPC_RESPONSE_BYTES)
         else:
-            with httpx.Client(timeout=timeout_secs, follow_redirects=False) as transient_client:
+            with build_hardened_httpx_client(
+                timeout=timeout_secs, trust_env=False
+            ) as transient_client:
                 with transient_client.stream(
                     "POST",
                     validated_url,
@@ -270,11 +275,12 @@ class ActionGateEventWatcher:
         self.source_chain = source_chain.strip().lower()
         self.anchor_contract_address = anchor_contract_address.strip().lower()
         self._http_client: httpx.Client | None = (
-            httpx.Client(
+            build_hardened_httpx_client(
                 headers={"Content-Type": "application/json"},
-                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+                max_connections=16,
+                max_keepalive_connections=8,
                 timeout=15.0,
-                follow_redirects=False,
+                trust_env=False,
             )
             if rpc_call is None
             else None
@@ -367,14 +373,12 @@ class EvmActionGateWatcher:
                 self._http_client = http_client
                 self._owns_http_client = False
             else:
-                self._http_client = httpx.Client(
+                self._http_client = build_hardened_httpx_client(
                     headers={"Content-Type": "application/json"},
-                    limits=httpx.Limits(
-                        max_connections=max(16, max_workers * 2),
-                        max_keepalive_connections=max(8, max_workers),
-                    ),
+                    max_connections=max(16, max_workers * 2),
+                    max_keepalive_connections=max(8, max_workers),
                     timeout=timeout_secs,
-                    follow_redirects=False,
+                    trust_env=False,
                 )
                 self._owns_http_client = True
             self._rpc_caller = self._pooled_json_rpc
