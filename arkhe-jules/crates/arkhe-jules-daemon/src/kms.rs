@@ -5,13 +5,18 @@ use ed25519_dalek::VerifyingKey;
 use reqwest::{redirect::Policy, Certificate, Client, Identity, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::time::Duration;
 
 const MAX_W3C_TRACESTATE_BYTES: usize = 512;
 /// Limite máximo de bytes aceito em respostas HTTP do serviço KMS (512 KiB).
 pub const MAX_KMS_RESPONSE_BYTES: usize = 512 * 1024;
+
+fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, ..] = v4.octets();
+    v4.is_link_local() || v4.is_unspecified() || v4.is_private() || (a == 100 && (b & 0xc0) == 64)
+}
 
 fn is_forbidden_kms_host(host: &str) -> bool {
     let unbracketed = host
@@ -20,14 +25,12 @@ fn is_forbidden_kms_host(host: &str) -> bool {
         .unwrap_or(host);
     if let Ok(ip) = unbracketed.parse::<IpAddr>() {
         return match ip {
-            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            IpAddr::V4(v4) => is_forbidden_ipv4(v4),
             IpAddr::V6(v6) => {
                 v6.is_unspecified()
                     || (v6.segments()[0] & 0xffc0) == 0xfe80
-                    || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
-                    || v6
-                        .to_ipv4_mapped()
-                        .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || v6.to_ipv4_mapped().is_some_and(is_forbidden_ipv4)
             }
         };
     }
@@ -47,8 +50,9 @@ fn is_forbidden_kms_host(host: &str) -> bool {
 /// Valida e normaliza a URL base do endpoint KMS.
 ///
 /// Rejeita esquemas diferentes de `https://`, credenciais embutidas (`user:pass@`),
-/// query/fragment, faixas link-local/unspecified (`169.254.0.0/16`, `fe80::/10`, `0.0.0.0`, `::`)
-/// e hosts de metadados em nuvem.
+/// query/fragment, faixas link-local/unspecified (`169.254.0.0/16`, `fe80::/10`, `0.0.0.0`, `::`),
+/// privadas RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT (`100.64.0.0/10`),
+/// ULA (`fc00::/7`) e hosts de metadados em nuvem.
 pub fn validate_kms_endpoint_url(endpoint: &str) -> Result<String, WorkerSignerError> {
     let trimmed = endpoint.trim();
     let parsed = Url::parse(trimmed).map_err(|e| {
@@ -79,7 +83,7 @@ pub fn validate_kms_endpoint_url(endpoint: &str) -> Result<String, WorkerSignerE
     };
     if is_forbidden_kms_host(host) {
         return Err(WorkerSignerError::BackendUnreachable(format!(
-            "KMS endpoint host '{host}' is forbidden (link-local, unspecified, or metadata target)"
+            "KMS endpoint host '{host}' is forbidden (link-local, unspecified, private/CGNAT/ULA, or metadata target)"
         )));
     }
 
@@ -190,6 +194,7 @@ impl HttpKmsSigner {
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
             .redirect(Policy::none())
+            .no_proxy()
     }
 
     pub fn new_with_tls(

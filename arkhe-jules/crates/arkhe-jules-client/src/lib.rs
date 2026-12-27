@@ -13,7 +13,7 @@ use reqwest::{redirect::Policy, Client, Url};
 use serde::de::DeserializeOwned;
 use session::{CreateSessionRequest, Session, SessionOutput};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 const BASE_URL: &str = "https://jules.googleapis.com/v1alpha";
@@ -36,6 +36,11 @@ fn is_loopback_host(host: &str) -> bool {
         .eq_ignore_ascii_case("localhost")
 }
 
+fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, ..] = v4.octets();
+    v4.is_link_local() || v4.is_unspecified() || v4.is_private() || (a == 100 && (b & 0xc0) == 64)
+}
+
 fn is_forbidden_jules_host(host: &str) -> bool {
     let unbracketed = host
         .strip_prefix('[')
@@ -43,14 +48,12 @@ fn is_forbidden_jules_host(host: &str) -> bool {
         .unwrap_or(host);
     if let Ok(ip) = unbracketed.parse::<IpAddr>() {
         return match ip {
-            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            IpAddr::V4(v4) => is_forbidden_ipv4(v4),
             IpAddr::V6(v6) => {
                 v6.is_unspecified()
                     || (v6.segments()[0] & 0xffc0) == 0xfe80
-                    || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
-                    || v6
-                        .to_ipv4_mapped()
-                        .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || v6.to_ipv4_mapped().is_some_and(is_forbidden_ipv4)
             }
         };
     }
@@ -70,8 +73,9 @@ fn is_forbidden_jules_host(host: &str) -> bool {
 /// Valida e normaliza a URL base do cliente HTTP da API Jules.
 ///
 /// Aceita `https://` ou `http://` exclusivamente para hosts de loopback (`127.0.0.1`, `::1`,
-/// `localhost`), rejeitando credenciais embutidas, query/fragment, endereços link-local/unspecified
-/// e hosts de metadados em nuvem.
+/// `localhost`), rejeitando credenciais embutidas, query/fragment, endereços link-local/unspecified,
+/// faixas privadas RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT
+/// (`100.64.0.0/10`), ULA (`fc00::/7`) e hosts de metadados em nuvem.
 pub fn validate_jules_base_url(base_url: &str) -> Result<String, JulesError> {
     let trimmed = base_url.trim();
     let parsed = Url::parse(trimmed)
@@ -94,7 +98,7 @@ pub fn validate_jules_base_url(base_url: &str) -> Result<String, JulesError> {
     };
     if is_forbidden_jules_host(host) {
         return Err(JulesError::ClientBuild(format!(
-            "Jules base_url host '{host}' is forbidden (link-local, unspecified, or metadata target)"
+            "Jules base_url host '{host}' is forbidden (link-local, unspecified, private/CGNAT/ULA, or metadata target)"
         )));
     }
     match parsed.scheme() {
@@ -150,6 +154,7 @@ impl JulesClient {
             .connect_timeout(connect_timeout)
             .timeout(request_timeout)
             .redirect(Policy::none())
+            .no_proxy()
             .build()
             .map_err(|e| JulesError::ClientBuild(e.to_string()))?;
         Ok(Self {
