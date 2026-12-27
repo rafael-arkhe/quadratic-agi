@@ -727,6 +727,67 @@ def _parse_and_eval_arithmetic(expr: str) -> tuple[ast.AST, Fraction] | None:
     return tree.body, value
 
 
+def _eval_linear_ast(node: ast.AST, x_value: Fraction) -> Fraction | None:
+    if isinstance(node, ast.Expression):
+        return _eval_linear_ast(node.body, x_value)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, int) and not isinstance(node.value, bool):
+            return Fraction(node.value)
+        return None
+    if isinstance(node, ast.Name):
+        if node.id == "x":
+            return x_value
+        return None
+    if isinstance(node, ast.UnaryOp):
+        operand = _eval_linear_ast(node.operand, x_value)
+        if operand is None:
+            return None
+        if isinstance(node.op, ast.UAdd):
+            return operand
+        if isinstance(node.op, ast.USub):
+            return -operand
+        return None
+    if isinstance(node, ast.BinOp):
+        left = _eval_linear_ast(node.left, x_value)
+        right = _eval_linear_ast(node.right, x_value)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Div):
+            if right == 0:
+                return None
+            return left / right
+        return None
+    return None
+
+
+def _parse_and_eval_linear_expr(expr: str, x_value: Fraction) -> Fraction | None:
+    """Analisa e avalia expressão linear/racional em `x` via AST seguro (sem `eval`).
+
+    Permite exclusivamente literais inteiros, o símbolo `x` e operadores
+    `+`, `-`, `*`, `/` (sem `**`, chamadas ou atributos).
+    Complexidade: Tempo O(N), Espaço O(N) limitado por `_MAX_ARITH_AST_NODES`.
+    """
+    cleaned = expr.strip()
+    if not cleaned or len(cleaned) > 256:
+        return None
+    try:
+        tree = ast.parse(cleaned, mode="eval")
+    except SyntaxError:
+        return None
+    node_count = 0
+    for _ in ast.walk(tree):
+        node_count += 1
+        if node_count > _MAX_ARITH_AST_NODES:
+            return None
+    return _eval_linear_ast(tree, x_value)
+
+
 def _is_exact_int_literal(node: ast.AST, expected: int) -> bool:
     if isinstance(node, ast.Constant):
         return (
@@ -962,6 +1023,27 @@ class ReasoningVerifier:
                         task,
                         response,
                         reason="FAIL_CLOSED:inconsistent_derivation_step",
+                        checked_invariants=("linear_isolation_exact", "linear_solution_step"),
+                    )
+            else:
+                evaluated_chain = [
+                    _parse_and_eval_linear_expr(part, expected_x_frac) for part in parts
+                ]
+                if any(val is None for val in evaluated_chain):
+                    return self._reject(
+                        task,
+                        response,
+                        reason="FAIL_CLOSED:inconsistent_derivation_step",
+                        reward_hack_detected=True,
+                        checked_invariants=("linear_isolation_exact", "linear_solution_step"),
+                    )
+                evaluated_values = [val for val in evaluated_chain if val is not None]
+                if any(val != evaluated_values[0] for val in evaluated_values[1:]):
+                    return self._reject(
+                        task,
+                        response,
+                        reason="FAIL_CLOSED:inconsistent_derivation_step",
+                        reward_hack_detected=True,
                         checked_invariants=("linear_isolation_exact", "linear_solution_step"),
                     )
 
@@ -1970,7 +2052,7 @@ def run_multi_seed_rlvr_evaluation(
     mean_gain = sum(s.paired_gain for s in seed_summaries) / n_seeds
 
     refuted_criteria: list[str] = []
-    reasons: list[str] = []
+    reasons = []
     if mean_gain < min_paired_gain:
         refuted_criteria.append("insufficient_paired_gain")
         reasons.append(f"mean_paired_gain={mean_gain:.4f} < {min_paired_gain:.4f}")
