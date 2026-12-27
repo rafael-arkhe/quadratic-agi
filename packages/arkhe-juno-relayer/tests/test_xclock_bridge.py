@@ -850,3 +850,39 @@ def test_cast_sink_propagates_and_scrubs_eth_private_key_with_env_runner() -> No
     assert "--private-key" not in acct_cmd
     assert all(residual_pk not in token for token in acct_cmd)
     assert account_source_env["ETH_PRIVATE_KEY"] == residual_pk
+
+
+def test_evm_heartbeat_sink_config_rejects_metadata_cleartext_and_userinfo_rpc_urls() -> None:
+    """Valida rejeição fail-closed de URLs metadata/SSRF, HTTP remoto sem TLS e userinfo em `EvmHeartbeatSinkConfig`."""
+    blocked_urls = (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://rpc.example.com:8545",
+        "https://user:pass@rpc.example.com",
+    )
+
+    for bad_url in blocked_urls:
+        with pytest.raises(RelayerRejectionError) as primary_exc:
+            EvmHeartbeatSinkConfig(rpc_url=bad_url)
+        assert primary_exc.value.reason_code == REJECTED_INVALID_INPUT
+
+        with pytest.raises(RelayerRejectionError) as fallback_exc:
+            EvmHeartbeatSinkConfig(
+                rpc_url="https://rpc.example.com",
+                fallback_rpc_urls=(bad_url,),
+            )
+        assert fallback_exc.value.reason_code == REJECTED_INVALID_INPUT
+
+    # Continua aceitando HTTP em loopback e HTTPS remoto em `rpc_url` e `fallback_rpc_urls`.
+    loopback_cfg = EvmHeartbeatSinkConfig(
+        rpc_url="http://127.0.0.1:8545",
+        fallback_rpc_urls=("https://rpc.example.com",),
+    )
+    assert loopback_cfg.rpc_url == "http://127.0.0.1:8545"
+    assert loopback_cfg.fallback_rpc_urls == ("https://rpc.example.com",)
+
+    https_cfg = EvmHeartbeatSinkConfig(
+        rpc_url="https://rpc.example.com",
+        fallback_rpc_urls=("http://127.0.0.1:8545",),
+    )
+    assert https_cfg.rpc_url == "https://rpc.example.com"
+    assert https_cfg.fallback_rpc_urls == ("http://127.0.0.1:8545",)

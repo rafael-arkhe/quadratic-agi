@@ -260,24 +260,36 @@ async fn wormgraph_anchors_golden_mmr_prefixes_and_verifies_consistency() {
             "offline consistency proof failed for golden prefix size={old_size}"
         );
 
-        let record_hash = Digest32::blake3(b"quadratic-agi:golden-mmr-prefix:v1\0", &old_root);
-        let envelope = EvidenceEnvelope {
-            record_hash,
+        let mut envelope = EvidenceEnvelope {
+            record_hash: Digest32::ZERO,
             kind: format!("golden-mmr-prefix:{old_size}"),
             subject: Digest32(final_root),
             payload_digest: Digest32(old_root),
             policy_digest: None,
             causal_parents: previous_record.into_iter().collect(),
         };
+        envelope.record_hash = WormGraph::compute_record_hash(&envelope);
+
+        // Verificação negativa fail-closed: record_hash adulterado deve ser rejeitado.
+        let mut tampered = envelope.clone();
+        tampered.record_hash.0[0] ^= 0x01;
+        let err = graph
+            .append_verified(tampered)
+            .await
+            .expect_err("WormGraph must reject tampered record_hash");
+        assert!(
+            err.contains("envelope record_hash does not match canonical digest"),
+            "unexpected error message: {err}"
+        );
 
         let committed = graph.append_verified(envelope.clone()).await.unwrap();
-        assert_eq!(committed, record_hash);
+        assert_eq!(committed, envelope.record_hash);
         let loaded = graph
-            .get(record_hash)
+            .get(envelope.record_hash)
             .await
             .unwrap()
             .expect("anchored golden prefix must be readable from canonical WormGraph");
         assert_eq!(loaded, envelope);
-        previous_record = Some(record_hash);
+        previous_record = Some(envelope.record_hash);
     }
 }

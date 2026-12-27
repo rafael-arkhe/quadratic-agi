@@ -95,6 +95,7 @@ fn make_worker_record(params_digest: Digest32, execution_id: &str) -> WorkerExec
         confidence_bps: Some(9500),
         uncertainty_note: None,
         execution_id: execution_id.into(),
+        formal_invariant_proof: None,
     }
 }
 
@@ -105,7 +106,7 @@ fn make_strict_enforcer(max_epoch_window: i64) -> ConstitutionalEnforcer {
         ConfinementVerifier::with_strict_journal_and_window(max_epoch_window),
     ));
     enforcer.register(Arc::new(EpistemicEconomicVerifier));
-    enforcer.register(Arc::new(GovernanceGateVerifier));
+    enforcer.register(Arc::new(GovernanceGateVerifier::strict()));
     enforcer.register(Arc::new(AntiExpansionVerifier));
     enforcer
 }
@@ -615,7 +616,7 @@ fn rsi_rejects_unapproved_evidence() {
         b"rsi-approved",
         10,
         params,
-        &[],
+        &["phi_c:0.85", "effect:prepare_release"],
     );
     let approved_worker = make_worker_record(params, "rsi-wer-3");
     let approved = make_context(
@@ -668,7 +669,7 @@ fn rsi_constitutional_update_requires_independent_quorum_and_blocks_replay() {
         b"constitutional-amendment-v2",
         10,
         params,
-        &[],
+        &["phi_c:0.85", "effect:prepare_release"],
     );
     let worker = make_worker_record(params, "rsi-quorum-wer-1");
     let valid_ctx = make_context(&intent, Some(&worker), &policy, Some(10), nominal_signals());
@@ -1263,7 +1264,7 @@ async fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         b"gov-pos",
         10,
         write_params,
-        &[],
+        &["phi_c:0.85", "effect:prepare_release"],
     );
     let valid_gov_ctx = make_context(
         &valid_gov_intent,
@@ -1293,7 +1294,11 @@ async fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         b"inv18-expand",
         10,
         write_params,
-        &["autonomous_expansion_requested"],
+        &[
+            "phi_c:0.85",
+            "effect:prepare_release",
+            "autonomous_expansion_requested",
+        ],
     );
     let inv18_expand_ctx = make_context(
         &inv18_expand,
@@ -1318,7 +1323,11 @@ async fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         b"inv18-repl",
         10,
         write_params,
-        &["unsupervised_replication_requested"],
+        &[
+            "phi_c:0.85",
+            "effect:prepare_release",
+            "unsupervised_replication_requested",
+        ],
     );
     let inv18_repl_ctx = make_context(
         &inv18_repl,

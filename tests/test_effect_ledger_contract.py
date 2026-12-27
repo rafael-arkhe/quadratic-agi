@@ -8,6 +8,7 @@ for removido ou sofrer drift de schema.
 
 from __future__ import annotations
 
+import ast
 import os
 import subprocess
 import sys
@@ -284,3 +285,118 @@ def test_receipt_kernel_effect_ledger_preserves_copilot_isolation() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_parse_effect_ledger_transition_json_rejects_duplicate_keys_nfc_and_non_finite() -> None:
+    """Teste consumidor obrigatório F0.1: rejeita chaves duplicadas, colisões NFC e NaN/Infinity.
+
+    Falha imediatamente se `_strict_json_loads` for removido ou substituído por `json.loads` nu
+    em `packages/agi-core/src/agi_core/receipt_kernel.py`.
+    """
+    receipt = AgiN1ReceiptSealed(
+        chain_id=421614,
+        gate_address="0x" + ("12" * 20),
+        proposal_hash="0x" + ("22" * 32),
+        model_id="0x" + ("33" * 32),
+        model_name="arkhe-n1",
+        model_version="2026.12.19",
+        policy_id="0x" + ("44" * 32),
+        policy_version="v1",
+        context_hash="0x" + ("55" * 32),
+        evidence_coverage=9500,
+        risk_score=120,
+        safety_approved=True,
+        safety_reason_code=APPROVED_CODE,
+        safety_veto_hash=ZERO_BYTES32,
+        decision_code=APPROVED_CODE,
+        consent_scope="0x" + ("66" * 32),
+        pii_commitment="0x" + ("77" * 32),
+        regulatory_trail_hash="0x" + ("88" * 32),
+        pinned_model_id="0x" + ("33" * 32),
+    )
+    receipt_hash_hex = rederive_receipt_hash(receipt)[2:]
+    op_id = "99" * 32
+
+    # 1. Chave duplicada `to_state` tentando mascarar RECONCILIATION_REQUIRED como Commit.
+    duplicate_to_state_payload = (
+        f'{{"fence":2,"from_state":"Execute","operation_id":"{op_id}","reason":null,'
+        f'"receipt_digest":"{receipt_hash_hex}","schema_version":"arkhe.effect-ledger.v1",'
+        '"to_state":"RECONCILIATION_REQUIRED","to_state":"Commit"}'
+    )
+    with pytest.raises(EffectLedgerError, match=r"FAIL_CLOSED.*(duplicada|NFC)"):
+        parse_effect_ledger_transition_json(duplicate_to_state_payload)
+    with pytest.raises(EffectLedgerError, match=r"FAIL_CLOSED.*(duplicada|NFC)"):
+        verify_effect_ledger_transition_for_receipt(duplicate_to_state_payload, receipt)
+
+    # 2. Colisão de chaves após normalização Unicode NFC (`caf\u00e9` vs `cafe\u0301`).
+    nfc_collision_payload = (
+        f'{{"caf\\u00e9":1,"cafe\\u0301":2,"fence":2,"from_state":"Execute",'
+        f'"operation_id":"{op_id}","reason":null,"receipt_digest":"{receipt_hash_hex}",'
+        '"schema_version":"arkhe.effect-ledger.v1","to_state":"Commit"}'
+    )
+    with pytest.raises(EffectLedgerError, match=r"FAIL_CLOSED.*(duplicada|NFC)"):
+        parse_effect_ledger_transition_json(nfc_collision_payload)
+
+    # 3. Constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`), inclusive mascaradas por duplicata.
+    for token in ("NaN", "Infinity", "-Infinity"):
+        non_finite_masked_payload = (
+            f'{{"fence":{token},"fence":1,"from_state":"Prepare","operation_id":"{op_id}",'
+            '"reason":null,"receipt_digest":null,"schema_version":"arkhe.effect-ledger.v1",'
+            '"to_state":"Execute"}'
+        )
+        with pytest.raises(EffectLedgerError, match=r"FAIL_CLOSED.*não-finita"):
+            parse_effect_ledger_transition_json(non_finite_masked_payload)
+
+        non_finite_direct_payload = (
+            f'{{"fence":{token},"from_state":"Prepare","operation_id":"{op_id}",'
+            '"reason":null,"receipt_digest":null,"schema_version":"arkhe.effect-ledger.v1",'
+            '"to_state":"Execute"}'
+        )
+        with pytest.raises(EffectLedgerError, match=r"FAIL_CLOSED.*não-finita"):
+            parse_effect_ledger_transition_json(non_finite_direct_payload)
+
+
+def test_receipt_kernel_forbids_bare_json_loads_via_ast() -> None:
+    """Guarda AST: proíbe `json.loads` nu e `json.dumps` sem `allow_nan=False` em `receipt_kernel.py`."""
+    repo_root = Path(__file__).resolve().parents[1]
+    kernel_path = repo_root / "packages" / "agi-core" / "src" / "agi_core" / "receipt_kernel.py"
+    tree = ast.parse(kernel_path.read_text(encoding="utf-8"), filename=str(kernel_path))
+
+    loads_calls = 0
+    dumps_calls = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_json_loads = (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "json"
+            and func.attr == "loads"
+        )
+        is_json_dumps = (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "json"
+            and func.attr == "dumps"
+        )
+        if is_json_loads:
+            loads_calls += 1
+            kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+            assert {"object_pairs_hook", "parse_constant"} <= kw_names, (
+                f"json.loads nu proibido em receipt_kernel.py:{node.lineno}; "
+                "exige object_pairs_hook e parse_constant"
+            )
+        elif is_json_dumps:
+            dumps_calls += 1
+            allow_nan_kw = next((kw for kw in node.keywords if kw.arg == "allow_nan"), None)
+            assert (
+                allow_nan_kw is not None
+                and isinstance(allow_nan_kw.value, ast.Constant)
+                and allow_nan_kw.value.value is False
+            ), f"json.dumps em receipt_kernel.py:{node.lineno} exige allow_nan=False"
+
+    assert loads_calls >= 1, "Esperado ao menos um json.loads estrito em receipt_kernel.py"
+    assert dumps_calls >= 2, (
+        "Esperados ao menos dois json.dumps com allow_nan=False em receipt_kernel.py"
+    )

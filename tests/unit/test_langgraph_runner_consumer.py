@@ -2883,6 +2883,75 @@ def test_vision_ocr_and_code_interpreter_reject_non_finite_json_fail_closed() ->
         interpreter.execute(bad_spec)
 
 
+def test_code_interpreter_bootstrap_rejects_duplicate_keys_nfc_and_unknown_fields() -> None:
+    """Teste consumidor obrigatório F0.1: `_CHILD_BOOTSTRAP_SCRIPT` rejeita chaves duplicadas, colisões NFC e schema aberto.
+
+    Falha imediatamente se `_strict_object_pairs_hook`, a validação de schema fechado ou a
+    checagem booleana estrita de `apply_landlock` forem removidos de `code_interpreter.py`.
+    """
+    cases: list[tuple[str, str, str]] = [
+        (
+            "duplicate_apply_landlock",
+            (
+                '{"apply_landlock":true,"apply_landlock":false,"code":"print(1)",'
+                '"language":"python","max_cpu_seconds":1,"max_memory_bytes":67108864,'
+                '"sql_schema_statements":[],"workspace_dir":"/tmp"}'
+            ),
+            "chave JSON duplicada ou colisão NFC",
+        ),
+        (
+            "nfc_collision",
+            (
+                '{"apply_landlock":false,"caf\\u00e9":1,"cafe\\u0301":2,"code":"print(1)",'
+                '"language":"python","max_cpu_seconds":1,"max_memory_bytes":67108864,'
+                '"sql_schema_statements":[],"workspace_dir":"/tmp"}'
+            ),
+            "chave JSON duplicada ou colisão NFC",
+        ),
+        (
+            "unknown_field",
+            (
+                '{"apply_landlock":false,"code":"print(1)","extra_smuggled":true,'
+                '"language":"python","max_cpu_seconds":1,"max_memory_bytes":67108864,'
+                '"sql_schema_statements":[],"workspace_dir":"/tmp"}'
+            ),
+            "chaves desconhecidas",
+        ),
+        (
+            "non_boolean_apply_landlock_string",
+            (
+                '{"apply_landlock":"false","code":"print(1)","language":"python",'
+                '"max_cpu_seconds":1,"max_memory_bytes":67108864,'
+                '"sql_schema_statements":[],"workspace_dir":"/tmp"}'
+            ),
+            "apply_landlock",
+        ),
+        (
+            "non_object_root",
+            '["not", "an", "object"]',
+            "objeto JSON",
+        ),
+    ]
+
+    for label, raw_stdin, expected_fragment in cases:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", _CHILD_BOOTSTRAP_SCRIPT],
+            input=raw_stdin,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        assert proc.returncode != 0, f"caso {label!r} deveria falhar fechado, mas retornou 0"
+        assert "FAIL_CLOSED" in proc.stderr, (
+            f"caso {label!r} sem marcador FAIL_CLOSED em stderr: {proc.stderr!r}"
+        )
+        assert expected_fragment in proc.stderr, (
+            f"caso {label!r} não emitiu motivo esperado ({expected_fragment!r}) em stderr: "
+            f"{proc.stderr!r}"
+        )
+
+
 def test_browser_dom_tool_blocks_unicode_ptbr_and_self_replication_payloads() -> None:
     """Teste consumidor obrigatório: `sanitize_browser_dom_text` e `BrowserDomTool` delegam ao triador C3 canônico.
 
