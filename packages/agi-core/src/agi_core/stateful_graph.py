@@ -575,7 +575,7 @@ def _evaluate_test_fixture_asr(
     }
 
 
-class MultimodalEvalHarness:
+class _MultimodalEvalHarnessImpl:
     """Harness de avaliação multimodal (VLM/OCR imagem+texto e turno de voz plugável via `VoiceTurnAdapter`)."""
 
     def __init__(
@@ -975,7 +975,7 @@ class MultimodalEvalHarness:
             self._active_cancellation_token = None
 
 
-def build_minimal_png_bytes(
+def _build_minimal_png_bytes_impl(
     *,
     width: int = 1,
     height: int = 1,
@@ -985,7 +985,7 @@ def build_minimal_png_bytes(
     return build_deterministic_png_bytes(width=width, height=height, ocr_text=ocr_text)
 
 
-def build_minimal_wav_bytes(
+def _build_minimal_wav_bytes_impl(
     *, sample_rate: int = 8000, samples: Sequence[int] = (0, 1024, -1024, 0)
 ) -> bytes:
     """Gera bytes determinísticos de áudio WAV PCM 16-bit mono para fixtures offline de CI."""
@@ -1009,6 +1009,12 @@ def build_minimal_wav_bytes(
     riff_size = 4 + len(fmt_chunk) + len(data_chunk)
     return struct.pack("<4sI4s", b"RIFF", riff_size, b"WAVE") + fmt_chunk + data_chunk
 
+
+from agi_core.multimodal_eval import (  # noqa: E402
+    MultimodalEvalHarness,
+    build_minimal_png_bytes,
+    build_minimal_wav_bytes,
+)
 
 __all__ = [
     "FunctionGraphNode",
