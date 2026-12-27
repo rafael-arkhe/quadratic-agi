@@ -1,4 +1,4 @@
-use crate::journal_actor::AsyncSqliteJournal;
+use crate::journal_actor::{AsyncSqliteJournal, JournalRecoveryState};
 use crate::l10_quarantine::{L10BlockError, L10QuarantineGuard};
 pub use crate::ood_policy::{
     OodContainmentAction, OodContainmentVerdict, OodExecutionStage, OodFaultClass,
@@ -115,6 +115,15 @@ pub enum PayloadRetentionConfigError {
 
 pub const CRASH_RECOVERY_QUARANTINE_REASON: &str =
     "daemon crash recovery: operation was InFlight on startup and quarantined for manual reconciliation";
+
+/// Código de erro canônico retornado por `DaemonService` quando o ator de journal SQLite
+/// está em `JournalRecoveryState::HoldOnFault` (ou `Reconciling`) em modo fail-closed.
+pub const JOURNAL_HOLD_ACTIVE_CODE: &str = "journal_hold_active";
+
+/// Motivo de auditoria gravado ao colocar em quarentena linhas `InFlight` presas durante
+/// recuperação explícita de `JournalRecoveryState::HoldOnFault` via `handle_reconcile_journal_hold()`.
+pub const JOURNAL_HOLD_RECOVERY_QUARANTINE_REASON: &str =
+    "journal hold recovery: operation remained InFlight while SQLite journal was in HoldOnFault and was quarantined for manual reconciliation";
 
 #[derive(Debug, Error)]
 pub enum SessionExecutionError {
@@ -1350,6 +1359,28 @@ impl DaemonService {
         self.journal.pending_reconciliation_count().await
     }
 
+    /// Retorna `Some(DaemonResponse::Error)` com `JOURNAL_HOLD_ACTIVE_CODE` quando o ator de
+    /// journal SQLite está em `HoldOnFault` ou `Reconciling`, garantindo bloqueio fail-closed até
+    /// recuperação explícita via `handle_reconcile_journal_hold()`.
+    fn journal_hold_error(&self) -> Option<DaemonResponse> {
+        match self.journal.recovery_state() {
+            JournalRecoveryState::Healthy => None,
+            JournalRecoveryState::HoldOnFault {
+                fault_digest,
+                reason,
+            } => Some(DaemonResponse::Error {
+                code: JOURNAL_HOLD_ACTIVE_CODE.into(),
+                message: format!(
+                    "FAIL_CLOSED: ator de journal SQLite em HoldOnFault (fault_digest={fault_digest}): {reason}; execute handle_reconcile_journal_hold() após remediar a falha"
+                ),
+            }),
+            JournalRecoveryState::Reconciling => Some(DaemonResponse::Error {
+                code: JOURNAL_HOLD_ACTIVE_CODE.into(),
+                message: "FAIL_CLOSED: ator de journal SQLite em reconciliação de HoldOnFault; aguarde conclusão antes de novas operações".into(),
+            }),
+        }
+    }
+
     /// Returns daemon readiness, journal mode, verified trust root digest, active request count,
     /// pending manual reconciliation count, and the canonical `arkhe-health` IPC probe report.
     pub async fn handle_health(&self) -> DaemonResponse {
@@ -1361,12 +1392,15 @@ impl DaemonService {
                     .as_ref()
                     .is_none_or(|q| q.audit_sink_healthy());
                 let prereg_lock_ok = self.verify_prereg_lock().is_ok();
+                let journal_healthy =
+                    matches!(self.journal.recovery_state(), JournalRecoveryState::Healthy);
                 let health = self.health_response().await;
                 DaemonResponse::Health(HealthStatus {
                     ready: !shutting_down
                         && health.ready
                         && l10_audit_sink_healthy
-                        && prereg_lock_ok,
+                        && prereg_lock_ok
+                        && journal_healthy,
                     shutting_down,
                     journal_mode: self.journal_mode.clone(),
                     trust_root_digest: self.trust_root_digest,
@@ -1375,10 +1409,15 @@ impl DaemonService {
                     health,
                 })
             }
-            Err(err) => DaemonResponse::Error {
-                code: "journal_error".into(),
-                message: err.to_string(),
-            },
+            Err(err) => {
+                if let Some(hold_resp) = self.journal_hold_error() {
+                    return hold_resp;
+                }
+                DaemonResponse::Error {
+                    code: "journal_error".into(),
+                    message: err.to_string(),
+                }
+            }
         }
     }
 
@@ -1413,6 +1452,10 @@ impl DaemonService {
                 code: PREREG_RUN_INVALIDATED_CODE.into(),
                 message: err.to_string(),
             };
+        }
+
+        if let Some(hold_resp) = self.journal_hold_error() {
+            return hold_resp;
         }
 
         if req.repo.trim().is_empty()
@@ -1621,6 +1664,9 @@ impl DaemonService {
                 };
             }
             Err(err) => {
+                if let Some(hold_resp) = self.journal_hold_error() {
+                    return hold_resp;
+                }
                 return DaemonResponse::Error {
                     code: "journal_error".into(),
                     message: err.to_string(),
@@ -2124,8 +2170,16 @@ impl DaemonService {
                                     error = %quarantine_err,
                                     "failed to quarantine InFlight row after rollback journal error"
                                 );
+                                let code = if !matches!(
+                                    self.journal.recovery_state(),
+                                    JournalRecoveryState::Healthy
+                                ) {
+                                    JOURNAL_HOLD_ACTIVE_CODE
+                                } else {
+                                    "ood_containment_failed"
+                                };
                                 DaemonResponse::Error {
-                                    code: "ood_containment_failed".into(),
+                                    code: code.into(),
                                     message: format!(
                                         "{} (quarantine_error={quarantine_err})",
                                         escalated.audit_reason
@@ -2158,8 +2212,16 @@ impl DaemonService {
                             error = %quarantine_err,
                             "failed to quarantine InFlight row to ManualReconciliationRequired"
                         );
+                        let code = if !matches!(
+                            self.journal.recovery_state(),
+                            JournalRecoveryState::Healthy
+                        ) {
+                            JOURNAL_HOLD_ACTIVE_CODE
+                        } else {
+                            "ood_containment_failed"
+                        };
                         DaemonResponse::Error {
-                            code: "ood_containment_failed".into(),
+                            code: code.into(),
                             message: format!(
                                 "{} (quarantine_error={quarantine_err})",
                                 verdict.audit_reason
@@ -2517,6 +2579,10 @@ impl DaemonService {
             }
         }
 
+        if let Some(hold_resp) = self.journal_hold_error() {
+            return hold_resp;
+        }
+
         let (respond_to, response_rx) = oneshot::channel();
         match self
             .reconcile_actor
@@ -2545,6 +2611,9 @@ impl DaemonService {
                         self.metrics.record_l10_quarantine_block();
                     }
                 }
+                if let Some(hold_resp) = self.journal_hold_error() {
+                    return hold_resp;
+                }
                 resp
             }
             Err(_) => DaemonResponse::Error {
@@ -2552,6 +2621,115 @@ impl DaemonService {
                 message: "reconciliation actor stopped before responding".into(),
             },
         }
+    }
+
+    /// Executa recuperação explícita de operador a partir de `JournalRecoveryState::HoldOnFault`,
+    /// reabrindo e verificando integridade do journal SQLite (`reconcile_from_hold`) e colocando
+    /// em quarentena (`ManualReconciliationRequired`) eventuais linhas `InFlight` retidas enquanto
+    /// o ator esteve imutável em `HOLD`.
+    pub async fn handle_reconcile_journal_hold(&self) -> DaemonResponse {
+        if self.is_shutting_down() {
+            return DaemonResponse::Error {
+                code: "shutting_down".into(),
+                message: "arkhe-jules-daemon is shutting down".into(),
+            };
+        }
+        let _active_guard = ActiveRequestGuard::enter(&self.active_requests);
+        if self.is_shutting_down() {
+            return DaemonResponse::Error {
+                code: "shutting_down".into(),
+                message: "arkhe-jules-daemon is shutting down".into(),
+            };
+        }
+
+        if let Err(err) = self.verify_prereg_lock() {
+            return DaemonResponse::Error {
+                code: PREREG_RUN_INVALIDATED_CODE.into(),
+                message: err.to_string(),
+            };
+        }
+
+        if matches!(self.journal.recovery_state(), JournalRecoveryState::Healthy) {
+            return DaemonResponse::Reconciled {
+                outcomes: Vec::new(),
+            };
+        }
+
+        if let Err(err) = self.journal.reconcile_from_hold().await {
+            return DaemonResponse::Error {
+                code: JOURNAL_HOLD_ACTIVE_CODE.into(),
+                message: format!(
+                    "FAIL_CLOSED: falha ao reconciliar HoldOnFault do journal SQLite: {err}"
+                ),
+            };
+        }
+
+        let mut outcomes = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cursor: Option<(i64, String)> = None;
+
+        loop {
+            let page = match self
+                .journal
+                .list_reconcilable(DEFAULT_RECONCILE_BATCH_SIZE, cursor.clone())
+                .await
+            {
+                Ok(page) => page,
+                Err(err) => {
+                    if let Some(hold_resp) = self.journal_hold_error() {
+                        return hold_resp;
+                    }
+                    return DaemonResponse::Error {
+                        code: "journal_error".into(),
+                        message: err.to_string(),
+                    };
+                }
+            };
+            if page.is_empty() {
+                break;
+            }
+            let page_len = page.len();
+            cursor = page.last().map(ReconcileCandidate::cursor);
+
+            for entry in page {
+                if !seen.insert(entry.operation_id) {
+                    continue;
+                }
+                if entry.status == Status::InFlight {
+                    match self
+                        .journal
+                        .quarantine_in_flight_for_startup(
+                            entry.operation_id,
+                            JOURNAL_HOLD_RECOVERY_QUARANTINE_REASON,
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
+                                operation_id: entry.operation_id.to_hex(),
+                                reason: JOURNAL_HOLD_RECOVERY_QUARANTINE_REASON.to_string(),
+                            });
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            if let Some(hold_resp) = self.journal_hold_error() {
+                                return hold_resp;
+                            }
+                            return DaemonResponse::Error {
+                                code: "journal_error".into(),
+                                message: err.to_string(),
+                            };
+                        }
+                    }
+                }
+            }
+
+            if page_len < DEFAULT_RECONCILE_BATCH_SIZE {
+                break;
+            }
+        }
+
+        DaemonResponse::Reconciled { outcomes }
     }
 
     /// Promotes an `AwaitingReview` operation to `Completed` after verifying a `SignerRole::Approver`
@@ -2570,6 +2748,10 @@ impl DaemonService {
                 code: PREREG_RUN_INVALIDATED_CODE.into(),
                 message: err.to_string(),
             };
+        }
+
+        if let Some(hold_resp) = self.journal_hold_error() {
+            return hold_resp;
         }
 
         let op_bytes = match hex::decode(req.operation_id.trim()) {
@@ -2977,6 +3159,9 @@ impl DaemonService {
             .promote_to_completed(op_id, &review_proof, promoted_bytes)
             .await
         {
+            if let Some(hold_resp) = self.journal_hold_error() {
+                return hold_resp;
+            }
             return DaemonResponse::Error {
                 code: "journal_error".into(),
                 message: err.to_string(),
