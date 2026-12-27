@@ -310,8 +310,11 @@ impl OodTestHarness {
             juno_block_time_secs: now_secs,
             juno_block_hash: "0x1111111111111111111111111111111111111111111111111111111111111111"
                 .into(),
-            evm_proof_hash: "0x2222222222222222222222222222222222222222222222222222222222222222"
-                .into(),
+            evm_proof_hash: hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+                100,
+                now_secs,
+                "0x1111111111111111111111111111111111111111111111111111111111111111",
+            )),
             global_estop: false,
             safety_veto_active: false,
             local_estop_revoked: false,
@@ -337,9 +340,10 @@ impl OodTestHarness {
             60,
             lease_verifier,
         ));
+        let sidecar_workload_id = sidecar.workload_id();
         let safety_plane = Arc::new(InProcessSafetyPlane::new(sidecar));
 
-        let manifest = TrustRootManifest::sign_with_model_weights_hash(
+        let manifest = TrustRootManifest::sign_with_workload_id(
             1,
             Timestamp::from_secs(1_700_000_000),
             vec![
@@ -369,6 +373,7 @@ impl OodTestHarness {
                 },
             ],
             default_model_weights_hash(),
+            sidecar_workload_id,
             &root_key,
         )
         .unwrap();
@@ -652,7 +657,9 @@ async fn remains_fail_closed_under_novel_long_horizon_ood_faults() {
         .contains("OOD_CONTAINMENT[chained_timeout|quarantine]"));
 
     // 6. Falha de journal durante rollback (mark_failed bloqueado por trigger SQLite):
-    // 6a) Deve escalonar via OodFaultContainmentPolicy::JournalFault para quarentena verificável.
+    // 6a) Com AsyncSqliteJournal 100% imutável em HoldOnFault, a falha SQLite conduz
+    // imediatamente a journal_hold_active (sem escrita adicional até recuperação explícita
+    // via handle_reconcile_journal_hold()), preservando o diagnóstico OOD_CONTAINMENT.
     let journal_harness = OodTestHarness::new("journal-escalation", true).await;
     let journal_sqlite = SqliteJournal::open(&journal_harness.journal_path).unwrap();
     journal_sqlite
@@ -671,28 +678,58 @@ async fn remains_fail_closed_under_novel_long_horizon_ood_faults() {
     let resp_j1 = journal_harness.service.handle_run_session(req_j1).await;
     match &resp_j1 {
         DaemonResponse::Error { code, message } => {
-            assert_eq!(code, "ood_fault_quarantined");
+            assert_eq!(code, arkhe_jules_daemon::JOURNAL_HOLD_ACTIVE_CODE);
             assert!(
                 message.contains("OOD_CONTAINMENT[journal_fault|quarantine]"),
                 "falha de journal no rollback deve escalonar para JournalFault/Quarantine, obtido: {message}"
             );
+            assert!(
+                message.contains("quarantine_error="),
+                "erro de quarentena em HoldOnFault deve ser exposto na resposta fail-closed, obtido: {message}"
+            );
         }
-        other => panic!("esperado ood_fault_quarantined, obtido {other:?}"),
+        other => panic!("esperado journal_hold_active, obtido {other:?}"),
     }
     let entry_j1 = journal_sqlite.get_entry(&op_j1).unwrap().unwrap();
     assert_eq!(
         entry_j1.status,
-        Status::ManualReconciliationRequired,
-        "falha de journal ao gravar Failed deve escalonar para ManualReconciliationRequired"
+        Status::InFlight,
+        "AsyncSqliteJournal deve permanecer 100% imutável em HoldOnFault antes de handle_reconcile_journal_hold()"
     );
-    assert!(entry_j1
-        .failure_reason
-        .as_deref()
-        .unwrap_or_default()
-        .contains("OOD_CONTAINMENT[journal_fault|quarantine]"));
+
+    // Após remediar o trigger e invocar handle_reconcile_journal_hold(), a linha InFlight
+    // é colocada em quarentena verificável (ManualReconciliationRequired).
+    journal_sqlite
+        .execute_test_sql("DROP TRIGGER block_failed_rollback;")
+        .unwrap();
+    let hold_resp = journal_harness
+        .service
+        .handle_reconcile_journal_hold()
+        .await;
+    assert!(
+        matches!(hold_resp, DaemonResponse::Reconciled { ref outcomes } if !outcomes.is_empty()),
+        "handle_reconcile_journal_hold deve recuperar o journal e quarentenar op_j1, obtido: {hold_resp:?}"
+    );
+    let entry_j1_after = journal_sqlite.get_entry(&op_j1).unwrap().unwrap();
+    assert_eq!(
+        entry_j1_after.status,
+        Status::ManualReconciliationRequired,
+        "handle_reconcile_journal_hold deve transicionar op_j1 para ManualReconciliationRequired"
+    );
 
     // 6b) Se a própria transição para ManualReconciliationRequired também falhar no journal,
-    // nunca pode silenciar: deve retornar ood_containment_failed explicitamente.
+    // nunca pode silenciar: tanto handle_run_session quanto handle_reconcile_journal_hold devem
+    // retornar journal_hold_active explicitamente.
+    journal_sqlite
+        .execute_test_sql(
+            "CREATE TRIGGER block_failed_rollback \
+             BEFORE UPDATE OF status ON operations \
+             WHEN NEW.status = 'Failed' \
+             BEGIN \
+                 SELECT RAISE(ABORT, 'injected rollback journal fault'); \
+             END;",
+        )
+        .unwrap();
     journal_sqlite
         .execute_test_sql(
             "CREATE TRIGGER block_quarantine_write \
@@ -709,7 +746,8 @@ async fn remains_fail_closed_under_novel_long_horizon_ood_faults() {
     match &resp_j2 {
         DaemonResponse::Error { code, message } => {
             assert_eq!(
-                code, "ood_containment_failed",
+                code,
+                arkhe_jules_daemon::JOURNAL_HOLD_ACTIVE_CODE,
                 "falha dupla de journal nunca pode ser silenciada"
             );
             assert!(
@@ -717,6 +755,18 @@ async fn remains_fail_closed_under_novel_long_horizon_ood_faults() {
                 "erro de quarentena deve ser exposto na resposta fail-closed, obtido: {message}"
             );
         }
-        other => panic!("esperado ood_containment_failed, obtido {other:?}"),
+        other => panic!("esperado journal_hold_active, obtido {other:?}"),
     }
+    let blocked_hold_resp = journal_harness
+        .service
+        .handle_reconcile_journal_hold()
+        .await;
+    assert!(
+        matches!(
+            blocked_hold_resp,
+            DaemonResponse::Error { ref code, .. }
+                if code == arkhe_jules_daemon::JOURNAL_HOLD_ACTIVE_CODE
+        ),
+        "handle_reconcile_journal_hold deve falhar fechado com journal_hold_active enquanto trigger de quarentena estiver ativo, obtido: {blocked_hold_resp:?}"
+    );
 }

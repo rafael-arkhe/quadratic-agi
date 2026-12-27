@@ -4491,28 +4491,54 @@ async fn reconcile_post_resume_error_restores_manual_reconciliation_and_recovers
         .unwrap();
 
     let first_resp = service.handle_reconcile().await;
-    let first_outcomes = match first_resp {
+    assert!(
+        matches!(
+            first_resp,
+            DaemonResponse::Error { ref code, .. }
+                if code == arkhe_jules_daemon::JOURNAL_HOLD_ACTIVE_CODE
+        ),
+        "expected journal_hold_active on first sweep under SQLite fault, got {first_resp:?}"
+    );
+    assert_eq!(
+        sqlite.get_status(&op_id).unwrap(),
+        Some(Status::InFlight),
+        "AsyncSqliteJournal must stay 100% immutable in HoldOnFault (no write allowed until explicit operator recovery)"
+    );
+
+    // 3. Clear the transient failure; handle_reconcile() must stay fail-closed until
+    //    handle_reconcile_journal_hold() is explicitly invoked by the operator.
+    sqlite
+        .execute_test_sql("DROP TRIGGER fail_reconcile_commit;")
+        .unwrap();
+
+    let blocked_resp = service.handle_reconcile().await;
+    assert!(
+        matches!(
+            blocked_resp,
+            DaemonResponse::Error { ref code, .. }
+                if code == arkhe_jules_daemon::JOURNAL_HOLD_ACTIVE_CODE
+        ),
+        "handle_reconcile must remain blocked with journal_hold_active until handle_reconcile_journal_hold(), got {blocked_resp:?}"
+    );
+
+    let hold_resp = service.handle_reconcile_journal_hold().await;
+    let hold_outcomes = match hold_resp {
         DaemonResponse::Reconciled { outcomes } => outcomes,
-        other => panic!("expected Reconciled, got {other:?}"),
+        other => panic!("expected Reconciled from handle_reconcile_journal_hold, got {other:?}"),
     };
     assert!(
-        first_outcomes.iter().any(|o| matches!(
+        hold_outcomes.iter().any(|o| matches!(
             o,
             ReconcileOutcome::RequiresOperatorResolution { operation_id, .. }
                 if *operation_id == op_hex
         )),
-        "expected RequiresOperatorResolution on first sweep, got {first_outcomes:?}"
+        "expected RequiresOperatorResolution quarantining stranded InFlight row, got {hold_outcomes:?}"
     );
     assert_eq!(
         sqlite.get_status(&op_id).unwrap(),
         Some(Status::ManualReconciliationRequired),
-        "post-resume failure must restore ManualReconciliationRequired instead of stranding InFlight"
+        "handle_reconcile_journal_hold must quarantine stranded InFlight row to ManualReconciliationRequired"
     );
-
-    // 3. Clear the transient failure and verify the second sweep recovers cleanly to Completed.
-    sqlite
-        .execute_test_sql("DROP TRIGGER fail_reconcile_commit;")
-        .unwrap();
 
     let second_resp = service.handle_reconcile().await;
     let second_outcomes = match second_resp {
@@ -4564,8 +4590,12 @@ async fn finalize_executed_session_journal_error_quarantines_inflight_row_for_re
         })
         .await;
     assert!(
-        matches!(resp, DaemonResponse::Error { ref code, .. } if code == "journal_error"),
-        "expected journal_error response, got {resp:?}"
+        matches!(
+            resp,
+            DaemonResponse::Error { ref code, .. }
+                if code == arkhe_jules_daemon::JOURNAL_HOLD_ACTIVE_CODE
+        ),
+        "expected journal_hold_active response, got {resp:?}"
     );
 
     let op_id = intent.operation_id();
@@ -4573,12 +4603,12 @@ async fn finalize_executed_session_journal_error_quarantines_inflight_row_for_re
     let entry = sqlite.get_entry(&op_id).unwrap().unwrap();
     assert_eq!(
         entry.status,
-        Status::ManualReconciliationRequired,
-        "transient finalize_executed_session journal error must quarantine InFlight row"
+        Status::InFlight,
+        "AsyncSqliteJournal must stay immutable in HoldOnFault while retaining InFlight row"
     );
     let persisted_session = entry
         .session_name
-        .expect("session_name must remain persisted on quarantined row");
+        .expect("session_name must remain persisted on stranded InFlight row");
 
     sqlite
         .execute_test_sql("DROP TRIGGER fail_finalize_commit;")
@@ -4586,6 +4616,35 @@ async fn finalize_executed_session_journal_error_quarantines_inflight_row_for_re
     env.executor.set_poll_status(
         &persisted_session,
         RemoteSessionStatus::Completed(mock_executed_session(&persisted_session)),
+    );
+
+    let blocked_reconcile = service.handle_reconcile().await;
+    assert!(
+        matches!(
+            blocked_reconcile,
+            DaemonResponse::Error { ref code, .. }
+                if code == arkhe_jules_daemon::JOURNAL_HOLD_ACTIVE_CODE
+        ),
+        "handle_reconcile must fail closed with journal_hold_active before handle_reconcile_journal_hold(), got {blocked_reconcile:?}"
+    );
+
+    let hold_resp = service.handle_reconcile_journal_hold().await;
+    let hold_outcomes = match hold_resp {
+        DaemonResponse::Reconciled { outcomes } => outcomes,
+        other => panic!("expected Reconciled from handle_reconcile_journal_hold, got {other:?}"),
+    };
+    assert!(
+        hold_outcomes.iter().any(|o| matches!(
+            o,
+            ReconcileOutcome::RequiresOperatorResolution { operation_id, .. }
+                if *operation_id == op_hex
+        )),
+        "expected RequiresOperatorResolution after handle_reconcile_journal_hold, got {hold_outcomes:?}"
+    );
+    assert_eq!(
+        sqlite.get_status(&op_id).unwrap(),
+        Some(Status::ManualReconciliationRequired),
+        "handle_reconcile_journal_hold must quarantine InFlight row to ManualReconciliationRequired"
     );
 
     let reconcile_resp = service.handle_reconcile().await;
