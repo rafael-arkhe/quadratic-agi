@@ -246,13 +246,62 @@ impl Drop for TempWorkspaceGuard {
     }
 }
 
+#[derive(Debug)]
+enum PipeReadError {
+    LimitExceeded,
+    Io(std::io::Error),
+}
+
+async fn read_pipe_bounded<R>(
+    pipe: Option<R>,
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, PipeReadError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let Some(reader) = pipe else {
+        return Ok(Vec::new());
+    };
+    let limit = (max_output_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    let mut limited = reader.take(limit);
+    limited
+        .read_to_end(&mut buf)
+        .await
+        .map_err(PipeReadError::Io)?;
+    if buf.len() > max_output_bytes {
+        return Err(PipeReadError::LimitExceeded);
+    }
+    Ok(buf)
+}
+
+async fn terminate_process_group(
+    child: &mut tokio::process::Child,
+    pgid: Option<u32>,
+    already_reaped: bool,
+) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id().or(pgid) {
+        // Terminate the entire process group (-pgid) before reaping the child.
+        unsafe {
+            let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
+    if !already_reaped {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
 async fn run_command_with_timeout(
     program: &str,
     args: &[String],
     cwd: &Path,
     extra_env: &[(&str, &str)],
     timeout: Duration,
-    _max_output_bytes: usize,
+    max_output_bytes: usize,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), VerifierError> {
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -291,50 +340,112 @@ async fn run_command_with_timeout(
     let mut child = cmd
         .spawn()
         .map_err(|e| VerifierError::CommandExecFailed(format!("{program}: {e}")))?;
+    let child_pgid = child.id();
+    let command_label = if args.is_empty() {
+        program.to_string()
+    } else {
+        format!("{program} {}", args.join(" "))
+    };
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stdout_pipe.take() {
-            let _ = s.read_to_end(&mut buf).await;
-        }
-        buf
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stderr_pipe.take() {
-            let _ = s.read_to_end(&mut buf).await;
-        }
-        buf
-    });
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let mut stdout_task = tokio::spawn(read_pipe_bounded(stdout_pipe, max_output_bytes));
+    let mut stderr_task = tokio::spawn(read_pipe_bounded(stderr_pipe, max_output_bytes));
 
-    match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => {
-            let stdout = stdout_task.await.unwrap_or_default();
-            let stderr = stderr_task.await.unwrap_or_default();
-            let code = status.code().unwrap_or(-1);
-            Ok((code, stdout, stderr))
-        }
-        Ok(Err(e)) => {
-            stdout_task.abort();
-            stderr_task.abort();
-            Err(VerifierError::CommandExecFailed(format!("{program}: {e}")))
-        }
-        Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = child.id() {
-                // Terminate the entire process group (-pgid) before reaping the child.
-                unsafe {
-                    let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    let mut stdout_buf: Option<Vec<u8>> = None;
+    let mut stderr_buf: Option<Vec<u8>> = None;
+    let mut exit_status: Option<std::process::ExitStatus> = None;
+
+    let run_result = tokio::time::timeout(timeout, async {
+        while stdout_buf.is_none() || stderr_buf.is_none() || exit_status.is_none() {
+            tokio::select! {
+                res = &mut stdout_task, if stdout_buf.is_none() => {
+                    match res {
+                        Ok(Ok(buf)) => stdout_buf = Some(buf),
+                        Ok(Err(PipeReadError::LimitExceeded)) => {
+                            stderr_task.abort();
+                            terminate_process_group(&mut child, child_pgid, exit_status.is_some()).await;
+                            return Err(VerifierError::OutputLimitExceeded {
+                                command: command_label.clone(),
+                                stream: "stdout",
+                                max_bytes: max_output_bytes,
+                            });
+                        }
+                        Ok(Err(PipeReadError::Io(e))) => {
+                            stderr_task.abort();
+                            terminate_process_group(&mut child, child_pgid, exit_status.is_some()).await;
+                            return Err(VerifierError::CommandExecFailed(format!(
+                                "{program} stdout read failed: {e}"
+                            )));
+                        }
+                        Err(e) => {
+                            stderr_task.abort();
+                            terminate_process_group(&mut child, child_pgid, exit_status.is_some()).await;
+                            return Err(VerifierError::CommandExecFailed(format!(
+                                "{program} stdout reader task failed: {e}"
+                            )));
+                        }
+                    }
+                }
+                res = &mut stderr_task, if stderr_buf.is_none() => {
+                    match res {
+                        Ok(Ok(buf)) => stderr_buf = Some(buf),
+                        Ok(Err(PipeReadError::LimitExceeded)) => {
+                            stdout_task.abort();
+                            terminate_process_group(&mut child, child_pgid, exit_status.is_some()).await;
+                            return Err(VerifierError::OutputLimitExceeded {
+                                command: command_label.clone(),
+                                stream: "stderr",
+                                max_bytes: max_output_bytes,
+                            });
+                        }
+                        Ok(Err(PipeReadError::Io(e))) => {
+                            stdout_task.abort();
+                            terminate_process_group(&mut child, child_pgid, exit_status.is_some()).await;
+                            return Err(VerifierError::CommandExecFailed(format!(
+                                "{program} stderr read failed: {e}"
+                            )));
+                        }
+                        Err(e) => {
+                            stdout_task.abort();
+                            terminate_process_group(&mut child, child_pgid, exit_status.is_some()).await;
+                            return Err(VerifierError::CommandExecFailed(format!(
+                                "{program} stderr reader task failed: {e}"
+                            )));
+                        }
+                    }
+                }
+                res = child.wait(), if exit_status.is_none() => {
+                    match res {
+                        Ok(status) => exit_status = Some(status),
+                        Err(e) => {
+                            stdout_task.abort();
+                            stderr_task.abort();
+                            terminate_process_group(&mut child, child_pgid, false).await;
+                            return Err(VerifierError::CommandExecFailed(format!("{program}: {e}")));
+                        }
+                    }
                 }
             }
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        }
+
+        let code = exit_status.and_then(|s| s.code()).unwrap_or(-1);
+        Ok((
+            code,
+            stdout_buf.unwrap_or_default(),
+            stderr_buf.unwrap_or_default(),
+        ))
+    })
+    .await;
+
+    match run_result {
+        Ok(res) => res,
+        Err(_) => {
+            terminate_process_group(&mut child, child_pgid, exit_status.is_some()).await;
             stdout_task.abort();
             stderr_task.abort();
             Err(VerifierError::CommandTimeout {
-                command: format!("{program} {}", args.join(" ")),
+                command: command_label,
                 timeout_secs: timeout.as_secs(),
             })
         }
@@ -986,5 +1097,54 @@ mod tests {
                 );
             }
         }
+
+        // 4. Fronteira exatamente 1 byte acima (TEST_MAX_BYTES + 1) também deve falhar fechado.
+        let one_over_args = vec![
+            "-c".to_string(),
+            format!("head -c {} /dev/zero", TEST_MAX_BYTES + 1),
+        ];
+        let one_over_err = run_command_with_timeout(
+            "sh",
+            &one_over_args,
+            ws.path(),
+            &[],
+            Duration::from_secs(2),
+            TEST_MAX_BYTES,
+        )
+        .await
+        .expect_err("output 1 byte above limit must fail closed");
+        assert!(matches!(
+            one_over_err,
+            VerifierError::OutputLimitExceeded {
+                stream: "stdout",
+                max_bytes: TEST_MAX_BYTES,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_pipe_bounded_propagates_io_errors_without_discarding() {
+        struct FailingReader;
+
+        impl tokio::io::AsyncRead for FailingReader {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated pipe read failure",
+                )))
+            }
+        }
+
+        let err = read_pipe_bounded(Some(FailingReader), 1024)
+            .await
+            .expect_err("I/O error must propagate instead of being discarded");
+        assert!(
+            matches!(err, PipeReadError::Io(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe)
+        );
     }
 }
