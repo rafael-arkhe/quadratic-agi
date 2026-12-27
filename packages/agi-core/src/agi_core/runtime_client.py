@@ -18,6 +18,7 @@ import hmac
 import ipaddress
 import math
 import os
+import socket
 import time
 import urllib.error
 import urllib.parse
@@ -65,6 +66,16 @@ _BLOCKED_METADATA_HOSTS = frozenset(
         "metadata.goog",
         "metadata.azure.internal",
     }
+)
+_BLOCKED_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
+)
+_RESERVED_BLOCKED_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv4Network("100.64.0.0/10"),
+    ipaddress.IPv6Network("fc00::/7"),
 )
 
 
@@ -269,8 +280,49 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def build_no_proxy_no_redirect_opener() -> urllib.request.OpenerDirector:
-    """Contrato canônico: constrói `OpenerDirector` sem proxy de ambiente e sem redirecionamento 3xx."""
-    raise NotImplementedError("FAIL_CLOSED: build_no_proxy_no_redirect_opener pendente de implementação.")
+    """Constrói `OpenerDirector` fail-closed sem proxy de ambiente (`ProxyHandler({})`) e sem redirecionamento 3xx."""
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
+    )
+
+
+def _validate_ip_address(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_loopback: bool,
+) -> bool:
+    """Valida um endereço IP em O(1) contra IMDS IPv4/IPv6, RFC1918, CGNAT, ULA, link-local e reservados."""
+    effective_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+        ip_obj.ipv4_mapped
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+        else ip_obj
+    )
+    if effective_ip.is_loopback:
+        if not allow_loopback:
+            raise ValueError(
+                f"FAIL_CLOSED: endereço loopback bloqueado por política SSRF ({effective_ip})."
+            )
+        return True
+    in_blocked_network = any(
+        effective_ip in network
+        for network in _RESERVED_BLOCKED_NETWORKS
+        if effective_ip.version == network.version
+    )
+    if (
+        effective_ip in _BLOCKED_METADATA_IPS
+        or effective_ip.is_private
+        or effective_ip.is_link_local
+        or effective_ip.is_multicast
+        or effective_ip.is_reserved
+        or effective_ip.is_unspecified
+        or in_blocked_network
+        or not effective_ip.is_global
+    ):
+        raise ValueError(
+            f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/IMDS/privado ({effective_ip})."
+        )
+    return False
 
 
 def validate_outbound_url(
@@ -281,43 +333,34 @@ def validate_outbound_url(
     allow_insecure_http: bool = False,
     allow_query_or_fragment: bool = True,
 ) -> str:
-    """Contrato canônico: valida URL HTTP(S) de saída contra SSRF, IMDS IPv4/IPv6, faixas privadas e DNS rebinding."""
-    del url, allow_loopback, resolve_dns, allow_insecure_http, allow_query_or_fragment
-    raise NotImplementedError("FAIL_CLOSED: validate_outbound_url pendente de implementação.")
-
-
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
-
-
-def _validate_outbound_base_url(
-    base_url: str,
-    *,
-    allow_insecure_http: bool = False,
-) -> str:
-    """Valida `base_url` contra SSRF, credenciais embutidas, metadata/link-local e HTTP inseguro."""
-    if not isinstance(base_url, str):
-        raise RuntimeClientError("FAIL_CLOSED: base_url deve ser string válida.")
-    cleaned = base_url.strip().rstrip("/")
-    if not cleaned or any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned):
-        raise RuntimeClientError("FAIL_CLOSED: base_url vazio ou com caracteres inválidos.")
+    """Valida URL HTTP(S) de saída em modo fail-closed contra SSRF, IMDS IPv4/IPv6, faixas privadas e DNS rebinding."""
+    if not isinstance(url, str):
+        raise ValueError("FAIL_CLOSED: URL de saída deve ser string válida.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError("FAIL_CLOSED: URL de saída contém caracteres de controle inválidos.")
+    cleaned = url.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        raise ValueError("FAIL_CLOSED: URL de saída vazia ou com espaços inválidos.")
+    if "\\" in cleaned:
+        raise ValueError("FAIL_CLOSED: URL de saída não pode conter barra invertida.")
 
     parsed = urllib.parse.urlsplit(cleaned)
     if parsed.scheme not in {"http", "https"}:
-        raise RuntimeClientError("FAIL_CLOSED: base_url deve usar esquema http:// ou https://.")
-    if parsed.username is not None or parsed.password is not None:
-        raise RuntimeClientError("FAIL_CLOSED: base_url não pode conter credenciais embutidas.")
-    if parsed.query or parsed.fragment:
-        raise RuntimeClientError("FAIL_CLOSED: base_url não pode conter query ou fragment.")
+        raise ValueError("FAIL_CLOSED: URL de saída deve usar esquema http:// ou https://.")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("FAIL_CLOSED: URL de saída não pode conter credenciais embutidas.")
+    if not allow_query_or_fragment and (parsed.query or parsed.fragment):
+        raise ValueError("FAIL_CLOSED: URL de saída não pode conter query ou fragment.")
     if not parsed.hostname:
-        raise RuntimeClientError("FAIL_CLOSED: base_url sem hostname válido.")
+        raise ValueError("FAIL_CLOSED: URL de saída sem hostname válido.")
     try:
-        _ = parsed.port
+        port = parsed.port
     except ValueError as exc:
-        raise RuntimeClientError("FAIL_CLOSED: porta inválida em base_url.") from exc
+        raise ValueError("FAIL_CLOSED: porta inválida na URL de saída.") from exc
 
     host = parsed.hostname.strip().lower().rstrip(".")
     if not host or host in _BLOCKED_METADATA_HOSTS:
-        raise RuntimeClientError(
+        raise ValueError(
             f"FAIL_CLOSED: host de destino bloqueado por política SSRF/metadata ({host or 'vazio'})."
         )
 
@@ -326,103 +369,87 @@ def _validate_outbound_base_url(
         ip_obj = ipaddress.ip_address(host)
     except ValueError:
         is_loopback = host == "localhost"
-    else:
-        effective_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
-            ip_obj.ipv4_mapped
-            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
-            else ip_obj
-        )
-        if effective_ip.is_link_local or effective_ip.is_unspecified or effective_ip.is_multicast:
-            raise RuntimeClientError(
-                f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/link-local ({effective_ip})."
+        if is_loopback and not allow_loopback:
+            raise ValueError(
+                "FAIL_CLOSED: host loopback bloqueado por política SSRF (exige allow_loopback=True)."
             )
-        is_loopback = effective_ip.is_loopback
+        if resolve_dns:
+            effective_port = port if port is not None else (443 if parsed.scheme == "https" else 80)
+            try:
+                addrinfos = socket.getaddrinfo(host, effective_port, type=socket.SOCK_STREAM)
+            except OSError as exc:
+                raise ValueError(
+                    f"FAIL_CLOSED: falha na resolução DNS do host '{host}': {exc}"
+                ) from exc
+            if not addrinfos:
+                raise ValueError(
+                    f"FAIL_CLOSED: resolução DNS não retornou endereços para o host '{host}'."
+                )
+            for addrinfo in addrinfos:
+                sockaddr = addrinfo[4]
+                if not sockaddr:
+                    raise ValueError(
+                        f"FAIL_CLOSED: registro DNS inválido retornado para o host '{host}'."
+                    )
+                raw_ip = str(sockaddr[0]).split("%", 1)[0]
+                try:
+                    resolved_ip = ipaddress.ip_address(raw_ip)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"FAIL_CLOSED: endereço IP inválido na resolução DNS de '{host}': {raw_ip!r}"
+                    ) from exc
+                _validate_ip_address(resolved_ip, allow_loopback=is_loopback)
+    else:
+        is_loopback = _validate_ip_address(ip_obj, allow_loopback=allow_loopback)
 
     if parsed.scheme == "http" and not is_loopback and not allow_insecure_http:
-        raise RuntimeClientError(
-            "FAIL_CLOSED: base_url não-loopback exige esquema https:// (ou allow_insecure_http=True explícito)."
+        raise ValueError(
+            "FAIL_CLOSED: URL não-loopback exige esquema https:// (ou allow_insecure_http=True explícito)."
         )
     return cleaned
+
+
+_NO_REDIRECT_OPENER = build_no_proxy_no_redirect_opener()
+
+
+def _validate_outbound_base_url(
+    base_url: str,
+    *,
+    allow_insecure_http: bool = False,
+    allow_loopback: bool = True,
+    resolve_dns: bool = False,
+) -> str:
+    """Valida `base_url` delegando ao contrato canônico `validate_outbound_url` (fail-closed)."""
+    if not isinstance(base_url, str):
+        raise ValueError("FAIL_CLOSED: base_url deve ser string válida.")
+    cleaned = base_url.strip().rstrip("/")
+    return validate_outbound_url(
+        cleaned,
+        allow_loopback=allow_loopback,
+        resolve_dns=resolve_dns,
+        allow_insecure_http=allow_insecure_http,
+        allow_query_or_fragment=False,
+    )
 
 
 def _validate_outbound_request_url(
     url: str,
     *,
     allow_insecure_http: bool = False,
+    allow_loopback: bool = True,
+    resolve_dns: bool = True,
 ) -> str:
-    """Valida URL completa de requisição HTTP contra SSRF, userinfo, metadata/link-local e HTTP inseguro."""
-    if not isinstance(url, str):
-        raise RuntimeClientError(
-            "FAIL_CLOSED: url deve ser string válida.",
-            error_code="ssrf_blocked",
-        )
-    cleaned = url.strip()
-    if not cleaned or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
-        raise RuntimeClientError(
-            "FAIL_CLOSED: url vazia ou com caracteres inválidos.",
-            error_code="ssrf_blocked",
-        )
-    if "\\" in cleaned:
-        raise RuntimeClientError(
-            "FAIL_CLOSED: url não pode conter barra invertida.",
-            error_code="ssrf_blocked",
-        )
-
-    parsed = urllib.parse.urlsplit(cleaned)
-    if parsed.scheme not in {"http", "https"}:
-        raise RuntimeClientError(
-            "FAIL_CLOSED: url deve usar esquema http:// ou https://.",
-            error_code="ssrf_blocked",
-        )
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-        raise RuntimeClientError(
-            "FAIL_CLOSED: url não pode conter credenciais embutidas.",
-            error_code="ssrf_blocked",
-        )
-    if not parsed.hostname:
-        raise RuntimeClientError(
-            "FAIL_CLOSED: url sem hostname válido.",
-            error_code="ssrf_blocked",
-        )
+    """Valida URL completa de requisição HTTP delegando ao contrato canônico `validate_outbound_url`."""
     try:
-        _ = parsed.port
+        return validate_outbound_url(
+            url,
+            allow_loopback=allow_loopback,
+            resolve_dns=resolve_dns,
+            allow_insecure_http=allow_insecure_http,
+            allow_query_or_fragment=True,
+        )
     except ValueError as exc:
-        raise RuntimeClientError(
-            "FAIL_CLOSED: porta inválida em url.",
-            error_code="ssrf_blocked",
-        ) from exc
-
-    host = parsed.hostname.strip().lower().rstrip(".")
-    if not host or host in _BLOCKED_METADATA_HOSTS:
-        raise RuntimeClientError(
-            f"FAIL_CLOSED: host de destino bloqueado por política SSRF/metadata ({host or 'vazio'}).",
-            error_code="ssrf_blocked",
-        )
-
-    is_loopback = False
-    try:
-        ip_obj = ipaddress.ip_address(host)
-    except ValueError:
-        is_loopback = host == "localhost"
-    else:
-        effective_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
-            ip_obj.ipv4_mapped
-            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
-            else ip_obj
-        )
-        if effective_ip.is_link_local or effective_ip.is_unspecified or effective_ip.is_multicast:
-            raise RuntimeClientError(
-                f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/link-local ({effective_ip}).",
-                error_code="ssrf_blocked",
-            )
-        is_loopback = effective_ip.is_loopback
-
-    if parsed.scheme == "http" and not is_loopback and not allow_insecure_http:
-        raise RuntimeClientError(
-            "FAIL_CLOSED: url não-loopback exige esquema https:// (ou allow_insecure_http=True explícito).",
-            error_code="ssrf_blocked",
-        )
-    return cleaned
+        raise RuntimeClientError(str(exc), error_code="ssrf_blocked") from exc
 
 
 def _read_bounded_bytes(resp: _ReadableBytes, max_bytes: int) -> bytes:
@@ -766,10 +793,14 @@ class HttpRuntimeClient:
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
         max_error_bytes: int = DEFAULT_MAX_ERROR_BYTES,
     ) -> None:
-        cleaned_url = _validate_outbound_base_url(
-            base_url,
-            allow_insecure_http=allow_insecure_http,
-        )
+        try:
+            cleaned_url = _validate_outbound_base_url(
+                base_url,
+                allow_insecure_http=allow_insecure_http,
+                resolve_dns=False,
+            )
+        except ValueError as exc:
+            raise RuntimeClientError(str(exc), error_code="ssrf_blocked") from exc
         key_bytes = (
             delegation_key.encode("utf-8")
             if isinstance(delegation_key, str)
@@ -853,6 +884,15 @@ class HttpRuntimeClient:
                 context=f"payload JSON inválido para {method} {path}",
             )
             headers["Content-Type"] = "application/json"
+
+        try:
+            _validate_outbound_base_url(
+                self.base_url,
+                allow_insecure_http=self.allow_insecure_http,
+                resolve_dns=True,
+            )
+        except ValueError as exc:
+            raise RuntimeClientError(str(exc), error_code="ssrf_blocked") from exc
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
@@ -961,6 +1001,15 @@ class HttpRuntimeClient:
                 context=f"payload JSON inválido para {method} {path}",
             )
             headers["Content-Type"] = "application/json"
+
+        try:
+            _validate_outbound_base_url(
+                self.base_url,
+                allow_insecure_http=self.allow_insecure_http,
+                resolve_dns=True,
+            )
+        except ValueError as exc:
+            raise RuntimeClientError(str(exc), error_code="ssrf_blocked") from exc
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
@@ -1225,10 +1274,14 @@ class VisionGatewayClient:
         max_response_bytes: int = MAX_VISION_RESPONSE_BYTES,
         max_error_bytes: int = DEFAULT_MAX_ERROR_BYTES,
     ) -> None:
-        cleaned = _validate_outbound_base_url(
-            base_url,
-            allow_insecure_http=allow_insecure_http,
-        )
+        try:
+            cleaned = _validate_outbound_base_url(
+                base_url,
+                allow_insecure_http=allow_insecure_http,
+                resolve_dns=False,
+            )
+        except ValueError as exc:
+            raise RuntimeClientError(str(exc), error_code="ssrf_blocked") from exc
         if governance_mandate is not None and not isinstance(governance_mandate, GovernanceMandate):
             raise RuntimeClientError(
                 "FAIL_CLOSED: governance_mandate deve ser instância de GovernanceMandate (GOV2)."
@@ -1304,6 +1357,15 @@ class VisionGatewayClient:
         effective_timeout = (
             _validate_timeout_secs(timeout_secs) if timeout_secs is not None else self._timeout_secs
         )
+        try:
+            _validate_outbound_base_url(
+                self._base_url,
+                allow_insecure_http=self._allow_insecure_http,
+                resolve_dns=True,
+            )
+        except ValueError as exc:
+            raise RuntimeClientError(str(exc), error_code="ssrf_blocked") from exc
+
         req = urllib.request.Request(
             f"{self._base_url}/v1/serving/vision/extract",
             data=_strict_json_dumps_bytes(

@@ -42,8 +42,10 @@ from agi_core.runtime_client import (
     TripwireEvent,
     VisionGatewayClient,
     VisionServingPort,
+    build_no_proxy_no_redirect_opener,
     fetch_bounded_http_bytes,
     sign_delegated_runtime_token,
+    validate_outbound_url,
     verify_delegated_runtime_token,
 )
 from agi_core.runtime_client import (
@@ -89,7 +91,9 @@ __all__ = [
     "VALID_BODY_LIMIT_POLICIES",
     "VisionGatewayClient",
     "VisionServingPort",
+    "build_no_proxy_no_redirect_opener",
     "fetch_bounded_http_bytes",
     "sign_delegated_runtime_token",
+    "validate_outbound_url",
     "verify_delegated_runtime_token",
 ]

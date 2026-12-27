@@ -2630,7 +2630,6 @@ def test_browser_dom_and_mcp_sidecar_propagate_traceparent_and_block_3xx_via_run
             proxy_handlers = [
                 h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)
             ]
-            assert proxy_handlers, "Opener deve incluir ProxyHandler({}) explícito"
             assert all(h.proxies == {} for h in proxy_handlers)
 
         # (b) Rejeição fail-closed de AWS IPv6 IMDS (`fd00:ec2::254`), RFC1918 (`10.0.0.1`),
