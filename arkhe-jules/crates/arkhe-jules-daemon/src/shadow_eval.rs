@@ -599,21 +599,17 @@ impl ShadowBackend for KvmVirtaxShadowBackend {
         let raw_json = std::fs::read_to_string(&result_path).map_err(|e| {
             ShadowEvalError::InvalidSnapshot(format!("leitura do snapshot falhou: {e}"))
         })?;
-        let parsed: serde_json::Value = serde_json::from_str(&raw_json)
+        let record: KvmSnapshotRecord = arkhe_safety_protocol::decode_json_line(&raw_json)
             .map_err(|e| ShadowEvalError::InvalidSnapshot(format!("JSON inválido: {e}")))?;
 
-        let network_mode = parsed
-            .get("network_mode")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        if !network_mode.contains("-nic none") {
+        if !record.network_mode.contains("-nic none") {
             return Err(ShadowEvalError::InvalidSnapshot(format!(
-                "snapshot KVM sem confirmação de '-nic none': '{network_mode}'"
+                "snapshot KVM sem confirmação de '-nic none': '{}'",
+                record.network_mode
             )));
         }
 
-        let snapshot: ShadowEffectSnapshot = serde_json::from_value(parsed)
-            .map_err(|e| ShadowEvalError::InvalidSnapshot(e.to_string()))?;
+        let snapshot = record.into_snapshot();
         if snapshot.action.is_empty() {
             return Err(ShadowEvalError::InvalidSnapshot(
                 "campo 'action' vazio no snapshot KVM".into(),
