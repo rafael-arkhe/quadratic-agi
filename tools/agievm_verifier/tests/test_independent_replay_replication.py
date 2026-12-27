@@ -787,3 +787,113 @@ def test_json_rpc_client_enforces_f01_strict_json_and_envelope_correlation() -> 
         thread.join(timeout=2.0)
 
     _assert_runtime_not_in_sys_modules()
+
+
+def test_check_agievm_abi_drift_detects_seams_sha256_and_reason_codes_mismatch(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor fail-closed: `check_agievm_abi_drift.py` detecta drift em `seams` (`seams_sha256`, `reason_codes`, `sources`)."""
+    import copy
+    import importlib.util
+
+    _assert_runtime_not_in_sys_modules()
+
+    repo_root = Path(__file__).resolve().parents[3]
+    script_path = repo_root / "scripts" / "check_agievm_abi_drift.py"
+    spec = importlib.util.spec_from_file_location("check_agievm_abi_drift_under_test", script_path)
+    assert spec is not None and spec.loader is not None
+    drift_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(drift_mod)
+
+    manifest_path = (
+        Path(__file__).resolve().parents[1] / "src" / "agievm_verifier" / "abi" / "manifest.json"
+    )
+    base_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    # Constrói um par canônico determinístico contendo REJECTED_COMPOSITIONAL_RISK.
+    canonical_manifest = copy.deepcopy(base_manifest)
+    if "REJECTED_COMPOSITIONAL_RISK" not in canonical_manifest["seams"]["reason_codes"]:
+        canonical_manifest["seams"]["reason_codes"].append("REJECTED_COMPOSITIONAL_RISK")
+
+    # 1. Controle positivo: manifestos idênticos passam na checagem de paridade com check_seams=True.
+    assert (
+        drift_mod.check_parity(
+            canonical_manifest,
+            "agievm-client",
+            copy.deepcopy(canonical_manifest),
+            "arkhe-chain",
+            check_seams=True,
+        )
+        == []
+    )
+
+    # 2. Divergência em seams.seams_sha256 deve falhar fechado.
+    drifted_sha = copy.deepcopy(canonical_manifest)
+    drifted_sha["seams"]["seams_sha256"] = "0" * 64
+    sha_errors = drift_mod.check_parity(
+        drifted_sha,
+        "agievm-client",
+        canonical_manifest,
+        "arkhe-chain",
+        check_seams=True,
+    )
+    assert any("seams.seams_sha256" in err for err in sha_errors), sha_errors
+
+    # 3. Divergência em seams.reason_codes (ex.: ausência de REJECTED_COMPOSITIONAL_RISK) deve falhar fechado.
+    drifted_codes = copy.deepcopy(canonical_manifest)
+    drifted_codes["seams"]["reason_codes"] = [
+        code
+        for code in drifted_codes["seams"]["reason_codes"]
+        if code != "REJECTED_COMPOSITIONAL_RISK"
+    ]
+    code_errors = drift_mod.check_parity(
+        drifted_codes,
+        "agievm-client",
+        canonical_manifest,
+        "arkhe-chain",
+        check_seams=True,
+    )
+    assert any(
+        "seams.reason_codes" in err and "REJECTED_COMPOSITIONAL_RISK" in err for err in code_errors
+    ), code_errors
+
+    # 4. Divergência em seams.sources (ex.: hash de ActionGate.sol) deve falhar fechado.
+    drifted_sources = copy.deepcopy(canonical_manifest)
+    drifted_sources["seams"]["sources"]["ActionGate.sol"]["sha256"] = "f" * 64
+    source_errors = drift_mod.check_parity(
+        drifted_sources,
+        "agievm-client",
+        canonical_manifest,
+        "arkhe-chain",
+        check_seams=True,
+    )
+    assert any("seams.sources" in err and "ActionGate.sol" in err for err in source_errors), (
+        source_errors
+    )
+
+    # 5. Validação estrutural fechada em validate_abi_dir() rejeita seams ausente/malformado.
+    abi_src_dir = manifest_path.parent
+    bad_dir = tmp_path / "bad_seams_abi"
+    bad_dir.mkdir()
+    for artifact in abi_src_dir.glob("*.json"):
+        if artifact.name != "manifest.json":
+            (bad_dir / artifact.name).write_bytes(artifact.read_bytes())
+
+    invalid_seams_cases = [
+        ("missing_seams", lambda m: m.pop("seams", None)),
+        ("bad_schema", lambda m: m["seams"].__setitem__("schema_version", "agievm-seams-v999")),
+        ("bad_sha", lambda m: m["seams"].__setitem__("seams_sha256", "not-a-hex64")),
+        ("empty_codes", lambda m: m["seams"].__setitem__("reason_codes", [])),
+        (
+            "extra_source_key",
+            lambda m: m["seams"]["sources"]["ActionGate.sol"].__setitem__("extra", "forbidden"),
+        ),
+    ]
+    for case_name, mutator in invalid_seams_cases:
+        mutated = copy.deepcopy(canonical_manifest)
+        mutator(mutated)
+        (bad_dir / "manifest.json").write_text(json.dumps(mutated), encoding="utf-8")
+        _, dir_errors = drift_mod.validate_abi_dir(bad_dir, f"case-{case_name}")
+        assert any("seams" in err for err in dir_errors), (case_name, dir_errors)
+
+    _assert_runtime_not_in_sys_modules()
