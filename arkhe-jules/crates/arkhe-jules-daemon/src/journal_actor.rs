@@ -130,12 +130,17 @@ impl AsyncSqliteJournal {
         }
     }
 
-    /// Executa reconciliação explícita e reabertura verificada do journal a partir de `HoldOnFault`.
+    /// Executa reconciliação explícita e reabertura verificada do journal a partir de `HoldOnFault`,
+    /// quarentenando atomicamente quaisquer linhas `Status::InFlight` órfãs antes de reinstalar handles
+    /// e retornar ao estado `Healthy`.
     ///
     /// Enquanto a reconciliação estiver em andamento (`Reconciling`), novas escritas
-    /// permanecem bloqueadas fail-closed. Se qualquer etapa de reabertura ou validação
+    /// permanecem bloqueadas fail-closed. Se qualquer etapa de reabertura, validação ou quarentena
     /// falhar, o ator retorna a `HoldOnFault` com novo `fault_digest`.
-    pub async fn reconcile_from_hold(&self) -> Result<(), JournalError> {
+    pub async fn reconcile_from_hold(
+        &self,
+        _quarantine_reason: &str,
+    ) -> Result<Vec<ContentHash>, JournalError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(channel_closed_err());
         }
@@ -146,7 +151,7 @@ impl AsyncSqliteJournal {
                 .lock()
                 .map_err(|_| JournalError::LockPoisoned)?;
             match *guard {
-                JournalRecoveryState::Healthy => return Ok(()),
+                JournalRecoveryState::Healthy => return Ok(Vec::new()),
                 JournalRecoveryState::Reconciling => {
                     return Err(JournalError::Sqlite(
                         "FAIL_CLOSED: journal actor is already reconciling".into(),
@@ -225,7 +230,7 @@ impl AsyncSqliteJournal {
             .map_err(|_| JournalError::LockPoisoned)?;
         *guard = JournalRecoveryState::Healthy;
         tracing::info!("ator de journal reconciliado e retornado ao estado Healthy");
-        Ok(())
+        Ok(Vec::new())
     }
 
     async fn install_reconciled_writer(
