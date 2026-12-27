@@ -13,6 +13,7 @@ Valida:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import io
@@ -40,6 +41,9 @@ for _src in (
 
 import verify_formal_bundle  # noqa: E402
 from agi_core.artifact_guard import (  # noqa: E402
+    RELEASE_MANIFEST_ALLOWED_KEYS,
+    RELEASE_MANIFEST_ENTRY_ALLOWED_KEYS,
+    RELEASE_SMOKE_CHECK_ALLOWED_KEYS,
     ArtifactFormat,
     ArtifactGuardError,
     ArtifactGuardPort,
@@ -394,101 +398,269 @@ def test_local_release_manifest_sha256_and_sdk_cli_mcp_smoke_checks(tmp_path: Pa
     assert exc_info.value.code == ArtifactRejectionCode.CHECKSUM_MISMATCH
 
 
+def _find_permissive_json_calls(source: str, filename: str) -> list[str]:
+    """Inspeciona a AST Python e retorna violações de `json.load(s)` ou `json.dump(s)` sem `allow_nan=False`."""
+    tree = ast.parse(source, filename=filename)
+    json_module_aliases: set[str] = set()
+    direct_json_aliases: dict[str, str] = {}
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "json":
+                    json_module_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "json":
+            for alias in node.names:
+                direct_json_aliases[alias.asname or alias.name] = alias.name
+
+    def _has_allow_nan_false(call_node: ast.Call) -> bool:
+        return any(
+            kw.arg == "allow_nan" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+            for kw in call_node.keywords
+        )
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        target_name: str | None = None
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in json_module_aliases
+        ):
+            target_name = node.func.attr
+        elif isinstance(node.func, ast.Name) and node.func.id in direct_json_aliases:
+            target_name = direct_json_aliases[node.func.id]
+
+        if target_name in {"load", "loads"}:
+            violations.append(f"{filename}:{node.lineno} (chamada direta json.{target_name})")
+        elif target_name in {"dump", "dumps"} and not _has_allow_nan_false(node):
+            violations.append(
+                f"{filename}:{node.lineno} (chamada json.{target_name} sem allow_nan=False)"
+            )
+
+    return violations
+
+
 def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_schema(
     tmp_path: Path,
 ) -> None:
-    """Valida F0.1 (chaves duplicadas, colisões NFC, NaN/Infinity), schema fechado e invariância NFC/NFD."""
-    bad_json_payloads: tuple[bytes, ...] = (
-        b'{"tok": 1, "tok": 2}',
-        '{"caf\u00e9": 1, "cafe\u0301": 2}'.encode(),
+    """Contrato F0.1/F0.2: `artifact_guard` e `release_manifest` rejeitam JSON permissivo e esquemas abertos."""
+    nfc_key = "caf\u00e9"
+    nfd_key = "cafe\u0301"
+    assert nfc_key != nfd_key
+
+    # 1. ArtifactFormat.JSON: rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC.
+    for bad_json in (
+        b'{"score": NaN}',
+        b'{"score": Infinity}',
+        b'{"score": -Infinity}',
+        b'{"k": 1, "k": 2}',
+        f'{{"{nfc_key}": 1, "{nfd_key}": 2}}'.encode(),
+    ):
+        with pytest.raises(ArtifactGuardError) as exc_json:
+            validate_artifact_bytes(bad_json, source_name="config.json")
+        assert exc_json.value.code == ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT
+
+    # 2. ArtifactFormat.JSONL: rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC em qualquer linha.
+    for bad_line in (
+        '{"ok": 1}\n{"score": NaN}\n',
+        '{"ok": 1}\n{"score": Infinity}\n',
+        '{"ok": 1}\n{"score": -Infinity}\n',
+        '{"ok": 1}\n{"dup": 1, "dup": 2}\n',
+        f'{{"ok": 1}}\n{{"{nfc_key}": 1, "{nfd_key}": 2}}\n',
+    ):
+        with pytest.raises(ArtifactGuardError) as exc_jsonl:
+            validate_artifact_bytes(bad_line.encode("utf-8"), source_name="records.jsonl")
+        assert exc_jsonl.value.code == ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT
+
+    # 3. ArtifactFormat.TOKENIZER_VOCAB (`vocab.json`): rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC.
+    for bad_vocab in (
         b'{"tok": NaN}',
         b'{"tok": Infinity}',
         b'{"tok": -Infinity}',
-    )
-
-    # 1. vocab.json
-    for payload in bad_json_payloads:
+        b'{"tok": 0, "tok": 1}',
+        f'{{"{nfc_key}": 0, "{nfd_key}": 1}}'.encode(),
+    ):
         with pytest.raises(ArtifactGuardError) as exc_vocab:
-            validate_artifact_bytes(payload, source_name="vocab.json")
+            validate_artifact_bytes(bad_vocab, source_name="vocab.json")
         assert exc_vocab.value.code == ArtifactRejectionCode.INVALID_TOKENIZER_ARTIFACT
 
-    # 2. .safetensors
-    for payload in bad_json_payloads:
-        st_bytes = struct.pack("<Q", len(payload)) + payload + b"\x00\x01\x02\x03"
-        with pytest.raises(ArtifactGuardError) as exc_st:
-            validate_artifact_bytes(st_bytes, source_name="weights.safetensors")
-        assert exc_st.value.code == ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT
-
-    # 3. .keras
-    for payload in bad_json_payloads:
-        keras_bytes = _make_zip_bytes({"config.json": payload})
+    # 4. ArtifactFormat.KERAS (`config.json` dentro do ZIP): rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC.
+    for bad_keras_cfg in (
+        b'{"class_name": "Sequential", "lr": NaN}',
+        b'{"class_name": "Sequential", "lr": Infinity}',
+        b'{"class_name": "Sequential", "lr": -Infinity}',
+        b'{"class_name": "A", "class_name": "B"}',
+        f'{{"{nfc_key}": 1, "{nfd_key}": 2}}'.encode(),
+    ):
+        keras_zip = _make_zip_bytes({"config.json": bad_keras_cfg})
         with pytest.raises(ArtifactGuardError) as exc_keras:
-            validate_artifact_bytes(keras_bytes, source_name="model.keras")
+            validate_artifact_bytes(keras_zip, source_name="model.keras")
         assert exc_keras.value.code == ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT
 
-    # 4. .json
-    for payload in bad_json_payloads:
-        with pytest.raises(ArtifactGuardError) as exc_json:
-            validate_artifact_bytes(payload, source_name="config.json")
-        assert exc_json.value.code == ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT
+    # 5. ArtifactFormat.SAFETENSORS (cabeçalho JSON): rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC.
+    for raw_header in (
+        b'{"w": {"dtype": "F32", "shape": [1], "scale": NaN}}',
+        b'{"w": {"dtype": "F32", "shape": [1], "scale": Infinity}}',
+        b'{"w": {"dtype": "F32", "shape": [1], "scale": -Infinity}}',
+        b'{"w": {"dtype": "F32"}, "w": {"dtype": "F16"}}',
+        f'{{"{nfc_key}": {{"dtype": "F32"}}, "{nfd_key}": {{"dtype": "F16"}}}}'.encode(),
+    ):
+        st_payload = struct.pack("<Q", len(raw_header)) + raw_header + b"\x00\x01\x02\x03"
+        with pytest.raises(ArtifactGuardError) as exc_st:
+            validate_artifact_bytes(st_payload, source_name="weights.safetensors")
+        assert exc_st.value.code == ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT
 
-    # 5. .jsonl (erro na segunda linha após linha válida)
-    for payload in bad_json_payloads:
-        jsonl_bytes = b'{"ok": 1}\n' + payload + b"\n"
-        with pytest.raises(ArtifactGuardError) as exc_jsonl:
-            validate_artifact_bytes(jsonl_bytes, source_name="events.jsonl")
-        assert exc_jsonl.value.code == ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT
+    # 6. Allowlists fechadas (F0.2) e equivalência NFC/NFD no digest do manifesto de release.
+    assert RELEASE_MANIFEST_ALLOWED_KEYS == frozenset(
+        {"schema_version", "entries", "smoke_checks", "manifest_sha256"}
+    )
+    assert RELEASE_MANIFEST_ENTRY_ALLOWED_KEYS == frozenset(
+        {"path", "sha256", "size_bytes", "kind"}
+    )
+    assert RELEASE_SMOKE_CHECK_ALLOWED_KEYS == frozenset({"name", "surface", "passed", "detail"})
 
-    # 6. verify_local_release_manifest: F0.1 estrito + schema fechado na raiz e nas entradas
+    digest_nfc = _compute_manifest_digest(
+        [
+            ReleaseManifestEntry(
+                path=f"docs/{nfc_key}.md", sha256="a" * 64, size_bytes=10, kind="spec"
+            )
+        ]
+    )
+    digest_nfd = _compute_manifest_digest(
+        [
+            ReleaseManifestEntry(
+                path=f"docs/{nfd_key}.md", sha256="a" * 64, size_bytes=10, kind="spec"
+            )
+        ]
+    )
+    assert digest_nfc == digest_nfd
+
+    # 7. `verify_local_release_manifest`: rejeita JSON não-finito, chaves duplicadas, colisão NFC e esquemas abertos.
     manifest = build_local_release_manifest(REPO_ROOT, run_smoke_tests=False)
-    manifest_dict = manifest.to_dict()
+    base_dict = manifest.to_dict()
+    base_json = json.dumps(base_dict, ensure_ascii=False, allow_nan=False)
 
-    for idx, bad_manifest_raw in enumerate(
+    # 7a. JSON permissivo (NaN, Infinity, chaves duplicadas, colisão NFC, raiz não-objeto)
+    for idx, bad_manifest_text in enumerate(
         (
-            b'{"schema_version": "arkhe.local-release-manifest.v1", "schema_version": "arkhe.local-release-manifest.v1"}',
-            '{"caf\u00e9": 1, "cafe\u0301": 2}'.encode(),
-            b'{"schema_version": "arkhe.local-release-manifest.v1", "entries": [], "score": NaN}',
-            b'{"schema_version": "arkhe.local-release-manifest.v1", "entries": [], "score": Infinity}',
+            base_json.replace('"size_bytes":', '"size_bytes": NaN, "ignored":', 1),
+            base_json.replace('"size_bytes":', '"size_bytes": Infinity, "ignored":', 1),
+            base_json.replace(
+                '"manifest_sha256":',
+                f'"manifest_sha256": "{manifest.manifest_sha256}", "manifest_sha256":',
+                1,
+            ),
+            f'{{"{nfc_key}": 1, "{nfd_key}": 2}}',
+            "[]",
         )
     ):
-        bad_file = tmp_path / f"bad-f01-manifest-{idx}.json"
-        bad_file.write_bytes(bad_manifest_raw)
-        with pytest.raises(ArtifactGuardError) as exc_manifest:
+        bad_file = tmp_path / f"bad_json_manifest_{idx}.json"
+        bad_file.write_text(bad_manifest_text, encoding="utf-8")
+        with pytest.raises(ArtifactGuardError) as exc_mf:
             verify_local_release_manifest(bad_file, repo_root=REPO_ROOT)
-        assert exc_manifest.value.code == ArtifactRejectionCode.CHECKSUM_MISMATCH
+        assert exc_mf.value.code == ArtifactRejectionCode.CHECKSUM_MISMATCH
 
-    unknown_root = dict(manifest_dict)
-    unknown_root["unexpected_root_key"] = True
-    unknown_root_file = tmp_path / "unknown-root-manifest.json"
-    unknown_root_file.write_text(json.dumps(unknown_root), encoding="utf-8")
-    with pytest.raises(ArtifactGuardError) as exc_root:
-        verify_local_release_manifest(unknown_root_file, repo_root=REPO_ROOT)
-    assert exc_root.value.code == ArtifactRejectionCode.CHECKSUM_MISMATCH
+    # 7b. Esquema fechado F0.2 em topo, entries e smoke_checks
+    entry0 = dict(base_dict["entries"][0])
+    invalid_manifest_payloads: list[dict[str, object]] = [
+        {**base_dict, "unexpected_top_key": "bypass"},
+        {
+            **base_dict,
+            "entries": [{**entry0, "unexpected_entry_key": 1}, *base_dict["entries"][1:]],
+        },
+        {
+            **base_dict,
+            "entries": [
+                {k: v for k, v in entry0.items() if k != "size_bytes"},
+                *base_dict["entries"][1:],
+            ],
+        },
+        {**base_dict, "entries": [{**entry0, "size_bytes": True}, *base_dict["entries"][1:]]},
+        {
+            **base_dict,
+            "entries": [
+                {**entry0, "size_bytes": entry0["size_bytes"] + 1},
+                *base_dict["entries"][1:],
+            ],
+        },
+        {**base_dict, "entries": [{**entry0, "path": 123}, *base_dict["entries"][1:]]},
+        {**base_dict, "entries": [{**entry0, "kind": 456}, *base_dict["entries"][1:]]},
+        {**base_dict, "entries": [entry0, entry0]},
+        {
+            **base_dict,
+            "smoke_checks": [
+                {"name": "sdk", "surface": "sdk", "passed": True, "detail": "ok", "rogue": 1}
+            ],
+        },
+        {
+            **base_dict,
+            "smoke_checks": [{"name": "sdk", "surface": "sdk", "passed": "yes", "detail": "ok"}],
+        },
+        {**base_dict, "manifest_sha256": 12345},
+    ]
+    for idx, bad_payload in enumerate(invalid_manifest_payloads):
+        bad_file = tmp_path / f"bad_schema_manifest_{idx}.json"
+        bad_file.write_text(
+            json.dumps(bad_payload, ensure_ascii=False, allow_nan=False),
+            encoding="utf-8",
+        )
+        with pytest.raises(ArtifactGuardError) as exc_schema:
+            verify_local_release_manifest(bad_file, repo_root=REPO_ROOT)
+        assert exc_schema.value.code == ArtifactRejectionCode.CHECKSUM_MISMATCH
 
-    unknown_entry = dict(manifest_dict)
-    unknown_entry["entries"] = [dict(e) for e in manifest_dict["entries"]]
-    unknown_entry["entries"][0]["unexpected_entry_key"] = "evil"
-    unknown_entry_file = tmp_path / "unknown-entry-manifest.json"
-    unknown_entry_file.write_text(json.dumps(unknown_entry), encoding="utf-8")
-    with pytest.raises(ArtifactGuardError) as exc_entry:
-        verify_local_release_manifest(unknown_entry_file, repo_root=REPO_ROOT)
-    assert exc_entry.value.code == ArtifactRejectionCode.CHECKSUM_MISMATCH
 
-    # 7. Invariância NFC vs NFD em _compute_manifest_digest
-    nfc_entries = (
-        ReleaseManifestEntry(
-            path="docs/caf\u00e9.json",
-            sha256="a" * 64,
-            size_bytes=42,
-            kind="spec",
-        ),
+def test_artifact_guard_and_release_manifest_ast_forbid_permissive_json() -> None:
+    """Guarda AST (F0.1): proíbe `json.load(s)` e `json.dump(s)` sem `allow_nan=False` em `artifact_guard.py` e `release_manifest.py`."""
+    # Anti-vacuidade: verifica que o detector flagra chamadas permissivas (incluindo aliases) e aceita formas estritas.
+    assert _find_permissive_json_calls("import json\njson.loads(raw)\n", "<syn>") == [
+        "<syn>:2 (chamada direta json.loads)",
+    ]
+    assert _find_permissive_json_calls("import json as j\nj.dumps(obj)\n", "<syn>") == [
+        "<syn>:2 (chamada json.dumps sem allow_nan=False)",
+    ]
+    assert _find_permissive_json_calls(
+        "import json\njson.dumps(obj, allow_nan=True)\n", "<syn>"
+    ) == [
+        "<syn>:2 (chamada json.dumps sem allow_nan=False)",
+    ]
+    assert _find_permissive_json_calls(
+        "from json import loads as jl, dumps as jd\njl(raw)\njd(obj)\n", "<syn>"
+    ) == [
+        "<syn>:2 (chamada direta json.loads)",
+        "<syn>:3 (chamada json.dumps sem allow_nan=False)",
+    ]
+    assert (
+        _find_permissive_json_calls(
+            "import json\njson.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False)\n",
+            "<syn>",
+        )
+        == []
     )
-    nfd_entries = (
-        ReleaseManifestEntry(
-            path="docs/cafe\u0301.json",
-            sha256="a" * 64,
-            size_bytes=42,
-            kind="spec",
-        ),
+    assert (
+        _find_permissive_json_calls(
+            "from agi_core.langgraph_contract import canonical_json_dumps, strict_json_loads\n"
+            "x = strict_json_loads(raw)\n"
+            "y = canonical_json_dumps(x)\n",
+            "<syn>",
+        )
+        == []
     )
-    assert _compute_manifest_digest(nfc_entries) == _compute_manifest_digest(nfd_entries)
+
+    target_modules = (
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "artifact_guard.py",
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "release_manifest.py",
+    )
+    all_violations: list[str] = []
+    for path in target_modules:
+        assert path.is_file(), f"Módulo esperado ausente: {path}"
+        source = path.read_text(encoding="utf-8")
+        rel_name = str(path.relative_to(REPO_ROOT))
+        all_violations.extend(_find_permissive_json_calls(source, rel_name))
+
+    assert all_violations == [], (
+        "Chamadas diretas a `json.load(s)` ou `json.dump(s)` sem `allow_nan=False` proibidas em "
+        f"`artifact_guard.py` / `release_manifest.py`: {all_violations}"
+    )

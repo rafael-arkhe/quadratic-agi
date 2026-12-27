@@ -29,7 +29,19 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
-from agi_core.langgraph_contract import LangGraphContractError, strict_json_loads
+from agi_core.langgraph_contract import (
+    LangGraphContractError,
+    strict_json_loads,
+)
+from agi_core.release_manifest import (
+    RELEASE_MANIFEST_ALLOWED_KEYS as RELEASE_MANIFEST_ALLOWED_KEYS,
+)
+from agi_core.release_manifest import (
+    RELEASE_MANIFEST_ENTRY_ALLOWED_KEYS as RELEASE_MANIFEST_ENTRY_ALLOWED_KEYS,
+)
+from agi_core.release_manifest import (
+    RELEASE_SMOKE_CHECK_ALLOWED_KEYS as RELEASE_SMOKE_CHECK_ALLOWED_KEYS,
+)
 from agi_core.release_manifest import (
     build_local_release_manifest as build_local_release_manifest,
 )
@@ -407,14 +419,14 @@ def _decode_utf8_strict(
         ) from exc
 
 
-def _strict_json_loads_artifact(
-    raw: str | bytes | bytearray,
+def _loads_json_strict(
+    raw: bytes | bytearray | str,
     *,
     source_name: str,
     code: ArtifactRejectionCode,
     label: str,
 ) -> Any:
-    """Desserializa JSON em modo estritamente fail-closed (F0.1) convertendo falhas em `ArtifactGuardError`."""
+    """Desserializa JSON sob o contrato F0.1 (UTF-8 estrito, sem NaN/Infinity, sem chaves duplicadas/NFC)."""
     try:
         return strict_json_loads(raw)
     except LangGraphContractError as exc:
@@ -530,14 +542,8 @@ def validate_tokenizer_artifact(
         )
 
     if fmt == ArtifactFormat.TOKENIZER_VOCAB:
-        text = _decode_utf8_strict(
+        parsed = _loads_json_strict(
             data,
-            source_name=source_name,
-            code=ArtifactRejectionCode.INVALID_TOKENIZER_ARTIFACT,
-            label="vocab.json",
-        )
-        parsed = _strict_json_loads_artifact(
-            text,
             source_name=source_name,
             code=ArtifactRejectionCode.INVALID_TOKENIZER_ARTIFACT,
             label="vocab.json",
@@ -646,7 +652,7 @@ def validate_portable_model_bytes(
                         source_name=source_name,
                     )
                 config_raw = zf.read("config.json")
-                parsed_cfg = _strict_json_loads_artifact(
+                parsed_cfg = _loads_json_strict(
                     config_raw,
                     source_name=source_name,
                     code=ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT,
@@ -691,7 +697,7 @@ def validate_portable_model_bytes(
                 code=ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT,
                 source_name=source_name,
             )
-        header = _strict_json_loads_artifact(
+        header = _loads_json_strict(
             data[8 : 8 + header_len],
             source_name=source_name,
             code=ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT,
@@ -820,14 +826,8 @@ class FailClosedArtifactGuard:
         ):
             validate_portable_model_bytes(data, source_name=source_name, fmt=detected)
         elif detected == ArtifactFormat.JSON:
-            text = _decode_utf8_strict(
+            _loads_json_strict(
                 data,
-                source_name=source_name,
-                code=ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT,
-                label="JSON",
-            )
-            _strict_json_loads_artifact(
-                text,
                 source_name=source_name,
                 code=ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT,
                 label="JSON",
@@ -843,7 +843,7 @@ class FailClosedArtifactGuard:
                 stripped = raw_line.strip()
                 if not stripped:
                     continue
-                _strict_json_loads_artifact(
+                _loads_json_strict(
                     stripped,
                     source_name=source_name,
                     code=ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT,
