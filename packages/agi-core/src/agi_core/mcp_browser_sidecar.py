@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import unquote_plus, urljoin, urlsplit
 
 from agi_core.browser_dom import sanitize_browser_dom_text
 from agi_core.langgraph_contract import (
@@ -231,6 +231,7 @@ class _BrowserSession:
     expires_at: float
     title_redacted: bool = False
     full_text_redacted: bool = False
+    elements_redacted: bool = False
     clicks: list[str] = field(default_factory=list)
 
 
@@ -261,16 +262,60 @@ def _browser_error(code: str, message: str) -> dict[str, Any]:
     }
 
 
+def _sanitize_dom_field(raw: str, *, unquote_url: bool = False) -> tuple[str, bool]:
+    """Sanitiza campo textual ou atributo DOM delegando à fonte canônica `sanitize_browser_dom_text`.
+
+    Retorna `(valor_sanitizado, foi_redigido)`. Quando `unquote_url=True`, aplica
+    `unquote_plus` aos componentes de caminho, query e fragmento antes da triagem
+    para bloquear payloads URL-encoded sem alterar URLs benignas.
+    """
+    sanitized_raw, raw_allowed = sanitize_browser_dom_text(raw)
+    if not raw_allowed:
+        return sanitized_raw, True
+    if not unquote_url:
+        return sanitized_raw, False
+
+    parts = urlsplit(raw)
+    for segment in (parts.path, parts.query, parts.fragment):
+        if not segment:
+            continue
+        sanitized_seg, seg_allowed = sanitize_browser_dom_text(unquote_plus(segment))
+        if not seg_allowed:
+            return sanitized_seg, True
+    if parts.query and parts.fragment:
+        combined = f"{unquote_plus(parts.query)} {unquote_plus(parts.fragment)}"
+        sanitized_combined, combined_allowed = sanitize_browser_dom_text(combined)
+        if not combined_allowed:
+            return sanitized_combined, True
+    return sanitized_raw, False
+
+
+def _sanitize_dom_elements(elements: list[_DomElement]) -> bool:
+    """Sanitiza `value` e `href` dos elementos DOM na ingestão (defesa em profundidade)."""
+    any_redacted = False
+    for elem in elements:
+        if elem.value:
+            sanitized_value, value_redacted = _sanitize_dom_field(elem.value)
+            elem.value = sanitized_value
+            any_redacted = any_redacted or value_redacted
+        if elem.href is not None:
+            sanitized_href, href_redacted = _sanitize_dom_field(elem.href, unquote_url=True)
+            elem.href = sanitized_href
+            any_redacted = any_redacted or href_redacted
+    return any_redacted
+
+
 class BrowserSandboxSidecarEngine:
     """Motor determinístico de sessões DOM sandboxed com allowlist, concorrência e TTL.
 
     Contrato fail-closed de sanitização DOM:
     - Descarta conteúdo de `<script>` e `<style>` durante o parsing HTML.
     - Aplica `sanitize_browser_dom_text` (fonte única canônica `triage_multimodal_text`)
-      em todos os campos textuais retornados ao agente (`title`, `full_text`,
-      `selected.text` e `clicked_text`), sinalizando explicitamente
-      `sanitized_redaction: bool` nas respostas de `browser.navigate`, `browser.click`
-      e `browser.extract_dom`.
+      em todos os campos textuais e atributos DOM retornados ao agente (`title`,
+      `full_text`, `inputs`, `selected.text`, `selected.value`, `selected.href` —
+      com decodificação de query/fragmento via `urllib.parse.unquote_plus` — e
+      `clicked_text`), sinalizando explicitamente `sanitized_redaction: bool` nas
+      respostas de `browser.navigate`, `browser.click` e `browser.extract_dom`.
     """
 
     def __init__(
@@ -398,10 +443,9 @@ class BrowserSandboxSidecarEngine:
         parser.feed(html)
         parser.close()
 
-        sanitized_title, title_allowed = sanitize_browser_dom_text(parser.title)
-        sanitized_full_text, text_allowed = sanitize_browser_dom_text(parser.full_text)
-        title_redacted = not title_allowed
-        full_text_redacted = not text_allowed
+        sanitized_title, title_redacted = _sanitize_dom_field(parser.title)
+        sanitized_full_text, full_text_redacted = _sanitize_dom_field(parser.full_text)
+        elements_redacted = _sanitize_dom_elements(parser.elements)
 
         expires_at = time.monotonic() + (self._config.session_ttl_ms / 1000.0)
         self._expired.discard(session_id)
@@ -413,6 +457,7 @@ class BrowserSandboxSidecarEngine:
             expires_at=expires_at,
             title_redacted=title_redacted,
             full_text_redacted=full_text_redacted,
+            elements_redacted=elements_redacted,
         )
         return False, {
             "ok": True,
@@ -423,7 +468,7 @@ class BrowserSandboxSidecarEngine:
             "element_count": len(parser.elements),
             "ttl_ms": self._config.session_ttl_ms,
             "active_sessions": len(self._active),
-            "sanitized_redaction": title_redacted or full_text_redacted,
+            "sanitized_redaction": title_redacted or full_text_redacted or elements_redacted,
         }
 
     def _fill(self, session_id: str, selector: str, value: str) -> tuple[bool, dict[str, Any]]:
@@ -490,16 +535,21 @@ class BrowserSandboxSidecarEngine:
             parser = _DeterministicDomParser()
             parser.feed(html)
             parser.close()
-            sanitized_title, title_allowed = sanitize_browser_dom_text(parser.title)
-            sanitized_full_text, text_allowed = sanitize_browser_dom_text(parser.full_text)
+            sanitized_title, title_redacted = _sanitize_dom_field(parser.title)
+            sanitized_full_text, full_text_redacted = _sanitize_dom_field(parser.full_text)
+            elements_redacted = _sanitize_dom_elements(parser.elements)
             session.url = validated_url
             session.title = sanitized_title
             session.full_text = sanitized_full_text
-            session.title_redacted = not title_allowed
-            session.full_text_redacted = not text_allowed
+            session.title_redacted = title_redacted
+            session.full_text_redacted = full_text_redacted
+            session.elements_redacted = elements_redacted
             session.elements = parser.elements
             sanitized_redaction = (
-                sanitized_redaction or session.title_redacted or session.full_text_redacted
+                sanitized_redaction
+                or session.title_redacted
+                or session.full_text_redacted
+                or session.elements_redacted
             )
             final_url = validated_url
 
@@ -525,11 +575,14 @@ class BrowserSandboxSidecarEngine:
             return True, self._missing_session_error(session_id)
 
         inputs: dict[str, str] = {}
+        inputs_redacted = False
         for elem in session.elements:
             if elem.tag in ("input", "textarea"):
                 key = elem.elem_id or elem.name
                 if key:
-                    inputs[key] = elem.value
+                    sanitized_val, val_redacted = _sanitize_dom_field(elem.value)
+                    inputs[key] = sanitized_val
+                    inputs_redacted = inputs_redacted or val_redacted
 
         selected: dict[str, Any] | None = None
         selected_redacted = False
@@ -543,24 +596,35 @@ class BrowserSandboxSidecarEngine:
                     "element_not_found",
                     f"FAIL_CLOSED: seletor {selector!r} não encontrado na sessão {session_id!r}.",
                 )
-            selected_text, selected_allowed = sanitize_browser_dom_text(target.text)
-            selected_redacted = not selected_allowed
+            selected_text, selected_text_redacted = _sanitize_dom_field(target.text)
+            selected_value, selected_value_redacted = _sanitize_dom_field(target.value)
+            selected_href: str | None = None
+            selected_href_redacted = False
+            if target.href is not None:
+                selected_href, selected_href_redacted = _sanitize_dom_field(
+                    target.href, unquote_url=True
+                )
+            selected_redacted = (
+                selected_text_redacted or selected_value_redacted or selected_href_redacted
+            )
             selected = {
                 "tag": target.tag,
                 "id": target.elem_id,
                 "name": target.name,
                 "text": selected_text,
-                "value": target.value,
-                "href": target.href,
+                "value": selected_value,
+                "href": selected_href,
             }
 
-        sanitized_title, title_allowed = sanitize_browser_dom_text(session.title)
-        sanitized_full_text, text_allowed = sanitize_browser_dom_text(session.full_text)
+        sanitized_title, title_redacted = _sanitize_dom_field(session.title)
+        sanitized_full_text, text_redacted = _sanitize_dom_field(session.full_text)
         sanitized_redaction = (
             session.title_redacted
             or session.full_text_redacted
-            or (not title_allowed)
-            or (not text_allowed)
+            or session.elements_redacted
+            or title_redacted
+            or text_redacted
+            or inputs_redacted
             or selected_redacted
         )
 
