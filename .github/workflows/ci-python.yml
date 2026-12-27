@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      ARKHE_CHAIN_PINNED_REV: "cf8dbdfc0b8146a736c32d093effd89a5a2d671f"
+      ARKHE_CHAIN_PINNED_REV: "7298047ab0ecc1e7621400f1d9894c6e87521986"
       # Pin dedicado ao manifesto constitucional e verificador --quadratic-agi-only (separado do pin ABI/uv.lock).
       ARKHE_CHAIN_CONSTITUTIONAL_REV: "1c133607a19073309e2b48936144a8a8792ba0a8"
       # Pin dedicado ao validador epistêmico de ADRs (scripts/check_adr_epistemic.py).
@@ -194,7 +194,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      ARKHE_CHAIN_PINNED_REV: "cf8dbdfc0b8146a736c32d093effd89a5a2d671f"
+      ARKHE_CHAIN_PINNED_REV: "7298047ab0ecc1e7621400f1d9894c6e87521986"
     strategy:
       fail-fast: false
       matrix:
@@ -385,7 +385,7 @@ jobs:
     permissions:
       contents: read
     env:
-      ARKHE_CHAIN_PINNED_REV: "cf8dbdfc0b8146a736c32d093effd89a5a2d671f"
+      ARKHE_CHAIN_PINNED_REV: "7298047ab0ecc1e7621400f1d9894c6e87521986"
       REQUIRE_ANVIL: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
