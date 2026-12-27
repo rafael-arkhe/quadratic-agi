@@ -118,13 +118,25 @@ impl PinnedSemanticClassifier {
 
     /// Opens a read-only weights file from disk and verifies its exact BLAKE3 `ContentHash`
     /// before deserializing to prevent silent model tampering.
+    ///
+    /// Aplica teto estrito `MAX_WEIGHTS_FILE_BYTES` via `metadata.len()` e `Read::take(limit + 1)`
+    /// (fail-closed contra OOM por arquivos corrompidos, adversariais, FIFOs ou crescimento TOCTOU).
     pub fn load_from_readonly_file(
         path: &Path,
         expected_hash: ContentHash,
     ) -> Result<Self, ClassifierError> {
-        let mut file = File::open(path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        let file = File::open(path)?;
+        let metadata = file.metadata()?;
+        if metadata.len() > MAX_WEIGHTS_FILE_BYTES as u64 {
+            return Err(ClassifierError::WeightsFileTooLarge {
+                actual_bytes: metadata.len(),
+                max_bytes: MAX_WEIGHTS_FILE_BYTES,
+            });
+        }
+        let initial_cap = usize::try_from(metadata.len())
+            .unwrap_or(MAX_WEIGHTS_FILE_BYTES)
+            .min(MAX_WEIGHTS_FILE_BYTES);
+        let bytes = read_bounded_weights(file, MAX_WEIGHTS_FILE_BYTES, initial_cap)?;
         Self::from_bytes_verified(&bytes, expected_hash)
     }
 
@@ -637,6 +649,24 @@ impl PinnedSemanticClassifier {
 
         best_score.clamp(0, 10_000) as u32
     }
+}
+
+fn read_bounded_weights<R: Read>(
+    reader: R,
+    max_bytes: usize,
+    initial_cap: usize,
+) -> Result<Vec<u8>, ClassifierError> {
+    let mut bytes = Vec::with_capacity(initial_cap.min(max_bytes));
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut limited = reader.take(limit);
+    limited.read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(ClassifierError::WeightsFileTooLarge {
+            actual_bytes: bytes.len() as u64,
+            max_bytes,
+        });
+    }
+    Ok(bytes)
 }
 
 fn budget_exceeded_outcome() -> ClassificationOutcome {
@@ -1615,5 +1645,31 @@ mod tests {
         )
         .expect("arquivo de pesos válido dentro do teto deve carregar");
         assert_eq!(classifier.weights_hash(), default_model_weights_hash());
+    }
+
+    #[test]
+    fn read_bounded_weights_enforces_take_limit_without_metadata() {
+        let max_bytes = 64usize;
+        let payload = vec![b'A'; max_bytes + 1024];
+        let mut cursor = std::io::Cursor::new(payload);
+
+        let err = read_bounded_weights(&mut cursor, max_bytes, 0)
+            .expect_err("leitura via Read::take deve falhar fechado quando excede max_bytes");
+
+        assert!(
+            matches!(
+                err,
+                ClassifierError::WeightsFileTooLarge {
+                    actual_bytes,
+                    max_bytes: limit,
+                } if actual_bytes == (max_bytes as u64) + 1 && limit == max_bytes
+            ),
+            "esperado WeightsFileTooLarge com leitura interrompida em limit + 1, recebido: {err:?}"
+        );
+        assert_eq!(
+            cursor.position(),
+            (max_bytes as u64) + 1,
+            "Read::take não deve consumir mais de max_bytes + 1 bytes do stream"
+        );
     }
 }
