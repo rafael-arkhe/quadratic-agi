@@ -5,15 +5,16 @@ pub mod session;
 use activity::{Activity, Artifact, TestResult};
 use arkhe_jules_core::{
     canonical_framed_session_parameters_digest, canonical_session_parameters_digest,
-    is_framed_prompt, prompt_envelope_hash, sanitize_w3c_traceparent,
+    hardened_http_client_builder, is_framed_prompt, prompt_envelope_hash, sanitize_w3c_traceparent,
+    EgressPolicy,
 };
 use arkhe_jules_kernel::DispatchPermit;
 use error::JulesError;
-use reqwest::{redirect::Policy, Client, Url};
+use reqwest::{Client, Url};
 use serde::de::DeserializeOwned;
 use session::{CreateSessionRequest, Session, SessionOutput};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::time::Duration;
 
 const BASE_URL: &str = "https://jules.googleapis.com/v1alpha";
@@ -36,46 +37,19 @@ fn is_loopback_host(host: &str) -> bool {
         .eq_ignore_ascii_case("localhost")
 }
 
-fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
-    let [a, b, ..] = v4.octets();
-    v4.is_link_local() || v4.is_unspecified() || v4.is_private() || (a == 100 && (b & 0xc0) == 64)
-}
-
-fn is_forbidden_jules_host(host: &str) -> bool {
-    let unbracketed = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => is_forbidden_ipv4(v4),
-            IpAddr::V6(v6) => {
-                v6.is_unspecified()
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
-                    || (v6.segments()[0] & 0xfe00) == 0xfc00
-                    || v6.to_ipv4_mapped().is_some_and(is_forbidden_ipv4)
-            }
-        };
+fn egress_policy_for_host(host: &str) -> EgressPolicy {
+    if is_loopback_host(host) {
+        EgressPolicy::allow_loopback()
+    } else {
+        EgressPolicy::strict()
     }
-
-    let normalized = unbracketed.trim_end_matches('.').to_ascii_lowercase();
-    normalized.is_empty()
-        || matches!(
-            normalized.as_str(),
-            "metadata.google.internal"
-                | "metadata.goog"
-                | "metadata"
-                | "instance-data"
-                | "instance-data.ec2.internal"
-        )
 }
 
 /// Valida e normaliza a URL base do cliente HTTP da API Jules.
 ///
 /// Aceita `https://` ou `http://` exclusivamente para hosts de loopback (`127.0.0.1`, `::1`,
-/// `localhost`), rejeitando credenciais embutidas, query/fragment, endereços link-local/unspecified,
-/// faixas privadas RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT
-/// (`100.64.0.0/10`), ULA (`fc00::/7`) e hosts de metadados em nuvem.
+/// `localhost`), rejeitando credenciais embutidas, query/fragment e hosts proibidos pela
+/// [`EgressPolicy`] canônica (RFC1918, CGNAT, link-local, ULA, unspecified e metadados).
 pub fn validate_jules_base_url(base_url: &str) -> Result<String, JulesError> {
     let trimmed = base_url.trim();
     let parsed = Url::parse(trimmed)
@@ -96,9 +70,10 @@ pub fn validate_jules_base_url(base_url: &str) -> Result<String, JulesError> {
             "Jules base_url must contain a valid host: '{trimmed}'"
         )));
     };
-    if is_forbidden_jules_host(host) {
+    let policy = egress_policy_for_host(host);
+    if policy.is_forbidden_host(host) {
         return Err(JulesError::ClientBuild(format!(
-            "Jules base_url host '{host}' is forbidden (link-local, unspecified, private/CGNAT/ULA, or metadata target)"
+            "Jules base_url host '{host}' is forbidden by egress policy"
         )));
     }
     match parsed.scheme() {
@@ -150,11 +125,11 @@ impl JulesClient {
         request_timeout: Duration,
     ) -> Result<Self, JulesError> {
         let base_url = validate_jules_base_url(&base_url.into())?;
-        let http = Client::builder()
-            .connect_timeout(connect_timeout)
-            .timeout(request_timeout)
-            .redirect(Policy::none())
-            .no_proxy()
+        let policy = Url::parse(&base_url)
+            .ok()
+            .and_then(|u| u.host_str().map(egress_policy_for_host))
+            .unwrap_or_else(EgressPolicy::strict);
+        let http = hardened_http_client_builder(policy, connect_timeout, request_timeout)
             .build()
             .map_err(|e| JulesError::ClientBuild(e.to_string()))?;
         Ok(Self {
@@ -509,6 +484,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     static CLIENT_TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
+    static ENV_PROXY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct TempSqlitePath(PathBuf);
 
@@ -1568,6 +1544,7 @@ mod tests {
         });
 
         let direct_client = {
+            let _lock = ENV_PROXY_LOCK.lock().unwrap();
             let _proxy_guard = ProxyEnvGuard::set_proxy(&format!("http://{proxy_addr}"));
             JulesClient::with_base_url(
                 "secret-jules-api-key".into(),
@@ -1592,6 +1569,198 @@ mod tests {
         assert!(
             leaked_proxy_keys.lock().await.is_empty(),
             "cabeçalho x-goog-api-key não deve vazar para proxy de ambiente"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_rfc1918_dns_rebinding_and_ignores_env_proxy() {
+        use arkhe_jules_core::{hardened_http_client_builder_with_resolver, SafeEgressResolver};
+        use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+        use std::net::SocketAddr;
+        use std::sync::atomic::AtomicUsize;
+
+        struct EnvGuard {
+            saved: Vec<(&'static str, Option<String>)>,
+        }
+
+        impl EnvGuard {
+            fn set_proxy(proxy_url: &str) -> Self {
+                let vars = [
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                    "NO_PROXY",
+                    "no_proxy",
+                ];
+                let saved = vars.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+                for key in [
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                ] {
+                    std::env::set_var(key, proxy_url);
+                }
+                std::env::remove_var("NO_PROXY");
+                std::env::remove_var("no_proxy");
+                Self { saved }
+            }
+        }
+
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (key, value) in &self.saved {
+                    match value {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+
+        struct RebindingResolver {
+            addrs: Vec<SocketAddr>,
+        }
+
+        impl Resolve for RebindingResolver {
+            fn resolve(&self, _name: Name) -> Resolving {
+                let addrs = self.addrs.clone();
+                Box::pin(async move {
+                    let iter: Addrs = Box::new(addrs.into_iter());
+                    Ok(iter)
+                })
+            }
+        }
+
+        // 1. Validação estática rejeita RFC1918, CGNAT, ULA e IPv4-mapped.
+        for bad_url in [
+            "https://10.0.0.1/v1alpha",
+            "https://172.16.0.1/v1alpha",
+            "https://192.168.1.1/v1alpha",
+            "https://100.64.0.1/v1alpha",
+            "https://[fd00::1]/v1alpha",
+            "https://[fd00:ec2::254]/v1alpha",
+            "https://[::ffff:10.0.0.1]/v1alpha",
+        ] {
+            let err = match JulesClient::with_config(
+                "secret-jules-api-key".into(),
+                bad_url,
+                DEFAULT_CONNECT_TIMEOUT,
+                DEFAULT_REQUEST_TIMEOUT,
+            ) {
+                Ok(_) => panic!("base_url proibida deveria ser rejeitada: {bad_url}"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, JulesError::ClientBuild(_)),
+                "erro inesperado para {bad_url}: {err:?}"
+            );
+        }
+
+        // 2. DNS rebinding em tempo de resolução: lista mista público + RFC1918/IMDS falha fechado.
+        for (label, addrs) in [
+            (
+                "rfc1918",
+                vec![
+                    SocketAddr::from(([93, 184, 216, 34], 443)),
+                    SocketAddr::from(([10, 0, 0, 1], 443)),
+                ],
+            ),
+            (
+                "imds",
+                vec![
+                    SocketAddr::from(([1, 1, 1, 1], 443)),
+                    SocketAddr::from(([169, 254, 169, 254], 443)),
+                ],
+            ),
+        ] {
+            let resolver = Arc::new(SafeEgressResolver::with_inner(
+                EgressPolicy::strict(),
+                Arc::new(RebindingResolver { addrs }),
+            ));
+            let http = hardened_http_client_builder_with_resolver(
+                resolver,
+                DEFAULT_CONNECT_TIMEOUT,
+                DEFAULT_REQUEST_TIMEOUT,
+            )
+            .build()
+            .unwrap();
+            let client = JulesClient {
+                http,
+                api_key: "secret-jules-api-key".into(),
+                base_url: format!("https://jules-rebind-{label}.example/v1alpha"),
+                connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+                request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            };
+            let err = client
+                .get_session("sessions/1")
+                .await
+                .expect_err("DNS rebinding deve falhar fechado antes de abrir conexão");
+            assert!(
+                matches!(err, JulesError::Http(_)),
+                "erro inesperado para DNS rebinding ({label}): {err:?}"
+            );
+        }
+
+        // 3. Ignora HTTP_PROXY / HTTPS_PROXY / ALL_PROXY (`.no_proxy()`).
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_srv = Arc::clone(&proxy_hits);
+        let proxy_handle = tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_handle = tokio::spawn(async move {
+            let (mut s, _) = target_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let body = r#"{"name":"sessions/42","state":"COMPLETED"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = {
+            let _lock = ENV_PROXY_LOCK.lock().unwrap();
+            let _env = EnvGuard::set_proxy(&format!("http://{proxy_addr}"));
+            JulesClient::with_base_url(
+                "secret-jules-api-key".into(),
+                format!("http://{target_addr}"),
+            )
+        };
+
+        let session = client.get_session("sessions/42").await.expect(
+            "JulesClient com .no_proxy() deve ignorar HTTP_PROXY e alcançar o destino direto",
+        );
+        assert_eq!(session.name, "sessions/42");
+        assert_eq!(session.state, "COMPLETED");
+        target_handle.await.unwrap();
+        proxy_handle.abort();
+
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            0,
+            "JulesClient não deve encaminhar requisições ou x-goog-api-key para HTTP_PROXY/HTTPS_PROXY/ALL_PROXY"
         );
     }
 }
