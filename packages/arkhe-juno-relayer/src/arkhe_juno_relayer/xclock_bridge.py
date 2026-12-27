@@ -15,7 +15,6 @@ import os
 import subprocess
 import time
 import urllib.error
-import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +37,7 @@ from .transport import (
     JailRecoveryCapability,
     JunoReceiptAnchorClient,
     LivenessEnvelopeSnapshot,
+    validate_rpc_url,
 )
 
 DEFAULT_XCLOCK_LCD_URL = "https://lcd.uni.junonetwork.io"
@@ -176,17 +176,6 @@ class SafetyPlaneHeartbeatSink(Protocol):
         ...
 
 
-def _validate_http_url(raw_url: str, *, field_name: str) -> str:
-    """Valida em modo fail-closed uma URL HTTP/HTTPS não vazia."""
-    if not isinstance(raw_url, str) or not raw_url.strip():
-        raise ValueError(f"{field_name} deve ser uma URL HTTP/HTTPS não vazia.")
-    cleaned = raw_url.strip()
-    parsed = urllib.parse.urlparse(cleaned)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"{field_name} inválida (esperado http:// ou https://): {raw_url!r}")
-    return cleaned
-
-
 @dataclass(frozen=True)
 class EvmHeartbeatSinkConfig:
     """Configuração imutável do sink EVM Foundry `cast send` para `SafetyPlane.recordHeartbeat`."""
@@ -201,12 +190,18 @@ class EvmHeartbeatSinkConfig:
     confirmations: int = DEFAULT_EVM_CONFIRMATIONS
 
     def __post_init__(self) -> None:
-        primary_rpc = _validate_http_url(self.rpc_url, field_name="rpc_url")
+        try:
+            primary_rpc = validate_rpc_url(self.rpc_url)
+        except ValueError as exc:
+            raise ValueError(f"rpc_url inválida: {exc}") from exc
         if isinstance(self.fallback_rpc_urls, (str, bytes)):
             raise ValueError("fallback_rpc_urls deve ser uma sequência de URLs HTTP/HTTPS.")
         normalized_fallbacks: list[str] = []
         for idx, candidate in enumerate(self.fallback_rpc_urls):
-            validated = _validate_http_url(candidate, field_name=f"fallback_rpc_urls[{idx}]")
+            try:
+                validated = validate_rpc_url(candidate)
+            except ValueError as exc:
+                raise ValueError(f"fallback_rpc_urls[{idx}] inválida: {exc}") from exc
             if validated != primary_rpc and validated not in normalized_fallbacks:
                 normalized_fallbacks.append(validated)
 
