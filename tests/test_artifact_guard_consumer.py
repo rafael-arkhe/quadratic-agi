@@ -463,10 +463,11 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
             validate_artifact_bytes(bad_json, source_name="config.json")
         assert exc_json.value.code == ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT
 
-    # 2. ArtifactFormat.JSONL: rejeita NaN, Infinity, chave duplicada e colisão NFC em qualquer linha.
+    # 2. ArtifactFormat.JSONL: rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC em qualquer linha.
     for bad_line in (
         '{"ok": 1}\n{"score": NaN}\n',
         '{"ok": 1}\n{"score": Infinity}\n',
+        '{"ok": 1}\n{"score": -Infinity}\n',
         '{"ok": 1}\n{"dup": 1, "dup": 2}\n',
         f'{{"ok": 1}}\n{{"{nfc_key}": 1, "{nfd_key}": 2}}\n',
     ):
@@ -474,9 +475,11 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
             validate_artifact_bytes(bad_line.encode("utf-8"), source_name="records.jsonl")
         assert exc_jsonl.value.code == ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT
 
-    # 3. ArtifactFormat.TOKENIZER_VOCAB (`vocab.json`): rejeita NaN, chave duplicada e colisão NFC.
+    # 3. ArtifactFormat.TOKENIZER_VOCAB (`vocab.json`): rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC.
     for bad_vocab in (
         b'{"tok": NaN}',
+        b'{"tok": Infinity}',
+        b'{"tok": -Infinity}',
         b'{"tok": 0, "tok": 1}',
         f'{{"{nfc_key}": 0, "{nfd_key}": 1}}'.encode(),
     ):
@@ -484,9 +487,11 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
             validate_artifact_bytes(bad_vocab, source_name="vocab.json")
         assert exc_vocab.value.code == ArtifactRejectionCode.INVALID_TOKENIZER_ARTIFACT
 
-    # 4. ArtifactFormat.KERAS (`config.json` dentro do ZIP): rejeita NaN, chave duplicada e colisão NFC.
+    # 4. ArtifactFormat.KERAS (`config.json` dentro do ZIP): rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC.
     for bad_keras_cfg in (
         b'{"class_name": "Sequential", "lr": NaN}',
+        b'{"class_name": "Sequential", "lr": Infinity}',
+        b'{"class_name": "Sequential", "lr": -Infinity}',
         b'{"class_name": "A", "class_name": "B"}',
         f'{{"{nfc_key}": 1, "{nfd_key}": 2}}'.encode(),
     ):
@@ -495,9 +500,11 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
             validate_artifact_bytes(keras_zip, source_name="model.keras")
         assert exc_keras.value.code == ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT
 
-    # 5. ArtifactFormat.SAFETENSORS (cabeçalho JSON): rejeita NaN, chave duplicada e colisão NFC.
+    # 5. ArtifactFormat.SAFETENSORS (cabeçalho JSON): rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC.
     for raw_header in (
         b'{"w": {"dtype": "F32", "shape": [1], "scale": NaN}}',
+        b'{"w": {"dtype": "F32", "shape": [1], "scale": Infinity}}',
+        b'{"w": {"dtype": "F32", "shape": [1], "scale": -Infinity}}',
         b'{"w": {"dtype": "F32"}, "w": {"dtype": "F16"}}',
         f'{{"{nfc_key}": {{"dtype": "F32"}}, "{nfd_key}": {{"dtype": "F16"}}}}'.encode(),
     ):

@@ -420,7 +420,7 @@ def _decode_utf8_strict(
 
 
 def _loads_json_strict(
-    raw: bytes | str,
+    raw: bytes | bytearray | str,
     *,
     source_name: str,
     code: ArtifactRejectionCode,

@@ -4357,5 +4357,268 @@ def test_m6_retention_sweep_cli_rejects_duplicate_json_keys(tmp_path: Path) -> N
     assert "agi_core.copilot" not in sys.modules
 
 
+def _build_minimal_png_for_runtime_test() -> bytes:
+    """Gera um PNG 1x1 válido em memória usando apenas stdlib."""
+    import struct
+    import zlib
+
+    def _chunk(chunk_type: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00\x00\x00\x00")
+    return (
+        b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    )
+
+
+def test_runtime_client_and_vision_gateway_enforce_f01_strict_json_fail_closed() -> None:
+    """Guardrail consumidor F0.1: `runtime_client.py` rejeita chaves duplicadas, colisões NFC e NaN/Infinity."""
+    import base64
+    import hmac
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from typing import Any
+
+    from agi_core.runtime_client import (
+        HttpRuntimeClient,
+        RuntimeClientError,
+        VisionGatewayClient,
+        verify_delegated_runtime_token,
+    )
+
+    delegation_key = b"k" * 32
+    now_ts = int(time.time())
+
+    def _sign_raw_token_json(raw_json: str) -> str:
+        b64 = base64.urlsafe_b64encode(raw_json.encode("utf-8")).decode("ascii").rstrip("=")
+        signing_input = f"v1.{b64}"
+        sig = hmac.new(delegation_key, signing_input.encode("ascii"), hashlib.sha256).digest()
+        sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+        return f"{signing_input}.{sig_b64}"
+
+    # 1. verify_delegated_runtime_token() deve falhar fechado em chave duplicada, colisão NFC, NaN e Infinity.
+    malicious_token_payloads = [
+        (
+            "tenant_id duplicado + NaN",
+            (
+                '{"tenant_id":"victim","tenant_id":"attacker","iss":"quadratic-agi-n1",'
+                '"aud":"arkhe-runtime","scope":"work:submit",'
+                f'"iat":{now_ts - 5},"exp":{now_ts + 60},"jti":"jti-dup-1","drift":NaN}}'
+            ),
+        ),
+        (
+            "colisão Unicode NFC",
+            (
+                '{"tenant_id":"tenant-a","iss":"quadratic-agi-n1","aud":"arkhe-runtime",'
+                f'"scope":"work:submit","iat":{now_ts - 5},"exp":{now_ts + 60},"jti":"jti-nfc-1",'
+                '"a\\u00e7\\u00e3o":1,"ac\\u0327a\\u0303o":2}'
+            ),
+        ),
+        (
+            "Infinity em claim numérico",
+            (
+                '{"tenant_id":"tenant-a","iss":"quadratic-agi-n1","aud":"arkhe-runtime",'
+                f'"scope":"work:submit","iat":{now_ts - 5},"exp":{now_ts + 60},"jti":"jti-inf-1",'
+                '"drift":Infinity}'
+            ),
+        ),
+    ]
+    for label, raw_claims in malicious_token_payloads:
+        forged_token = _sign_raw_token_json(raw_claims)
+        with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+            verify_delegated_runtime_token(forged_token, delegation_key, now_unix=now_ts)
+
+    # 2. HttpRuntimeClient e VisionGatewayClient contra servidor HTTP local retornando JSON permissivo.
+    png_bytes = _build_minimal_png_for_runtime_test()
+    png_sha256 = hashlib.sha256(png_bytes).hexdigest()
+    server_state: dict[str, Any] = {
+        "status": 200,
+        "body": b"{}",
+    }
+
+    class _StrictJsonTestHandler(BaseHTTPRequestHandler):
+        def _respond(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            body: bytes = server_state["body"]
+            self.send_response(int(server_state["status"]))
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            self._respond()
+
+        def do_POST(self) -> None:
+            self._respond()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _StrictJsonTestHandler)
+    port = server.server_address[1]
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        http_client = HttpRuntimeClient(
+            base_url=f"http://127.0.0.1:{port}",
+            delegation_key=delegation_key,
+            actor="n1-strict-json-tenant",
+        )
+
+        # 2a. _request_json() rejeita status duplicado + Infinity, NaN e colisão NFC.
+        bad_http_bodies = [
+            b'{"status":"admitted","status":"rejected","drift":Infinity}',
+            b'{"status":"admitted","score":NaN}',
+            b'{"a\\u00e7\\u00e3o":1,"ac\\u0327a\\u0303o":2}',
+        ]
+        for raw_body in bad_http_bodies:
+            server_state["status"] = 200
+            server_state["body"] = raw_body
+            with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+                http_client._request_json(
+                    method="GET",
+                    path="/v1/evidence/test-digest",
+                    actor="n1-strict-json-tenant",
+                )
+            with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+                http_client.request_json_with_status(
+                    method="GET",
+                    path="/v1/evidence/test-digest",
+                    actor="n1-strict-json-tenant",
+                )
+
+        # 2b. Payloads de saída com NaN ou Infinity são bloqueados fail-closed (allow_nan=False).
+        for bad_payload in ({"drift": float("nan")}, {"drift": float("inf")}):
+            with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+                http_client._request_json(
+                    method="POST",
+                    path="/v1/cognition/handoff",
+                    actor="n1-strict-json-tenant",
+                    payload=bad_payload,
+                )
+            with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+                http_client.request_json_with_status(
+                    method="POST",
+                    path="/v1/cognition/handoff",
+                    actor="n1-strict-json-tenant",
+                    payload=bad_payload,
+                )
+
+        # 2c. Erro HTTP permitido (404) com chaves duplicadas/NaN não injeta campos estruturados.
+        server_state["status"] = 404
+        server_state["body"] = b'{"code":"a","code":"b","drift":NaN}'
+        status_code, err_obj = http_client.request_json_with_status(
+            method="GET",
+            path="/v1/evidence/missing",
+            actor="n1-strict-json-tenant",
+            allow_status_codes=frozenset({404}),
+        )
+        assert status_code == 404
+        assert err_obj == {"message": '{"code":"a","code":"b","drift":NaN}'}
+
+        # 3. VisionGatewayClient rejeita resposta com chave duplicada, colisão NFC ou NaN/Infinity.
+        vision_client = VisionGatewayClient(
+            f"http://127.0.0.1:{port}",
+            bearer_token="tok-strict-vision",
+            timeout_secs=5.0,
+        )
+        vision_bad_bodies = [
+            (
+                '{"result":{"image_sha256":"'
+                + png_sha256
+                + '","image_sha256":"'
+                + png_sha256
+                + '","regions":[]}}'
+            ).encode("utf-8"),
+            (
+                '{"result":{"image_sha256":"'
+                + png_sha256
+                + '","regions":[{"text":"ok","confidence":NaN,"bbox":[0,0,1,1],"image_sha256":"'
+                + png_sha256
+                + '"}]}}'
+            ).encode("utf-8"),
+            (
+                '{"result":{"image_sha256":"'
+                + png_sha256
+                + '","a\\u00e7\\u00e3o":1,"ac\\u0327a\\u0303o":2,"regions":[]}}'
+            ).encode("utf-8"),
+        ]
+        for raw_body in vision_bad_bodies:
+            server_state["status"] = 200
+            server_state["body"] = raw_body
+            with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+                vision_client.extract_vision_document(
+                    tenant_id="tenant-vision-f01",
+                    model="qwen2.5-vl-7b",
+                    mime_type="image/png",
+                    image_bytes=png_bytes,
+                )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_runtime_client_ast_forbids_permissive_json() -> None:
+    """Guarda AST estática: bloqueia qualquer import ou chamada direta a `json.loads`/`json.dumps` em `runtime_client.py`."""
+    import ast
+
+    runtime_client_path = (
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "runtime_client.py"
+    )
+    source = runtime_client_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(runtime_client_path))
+
+    json_module_aliases: set[str] = set()
+    direct_json_aliases: dict[str, str] = {}
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "json":
+                    local_name = alias.asname or alias.name
+                    json_module_aliases.add(local_name)
+                    violations.append(f"runtime_client.py:{node.lineno} (import json proibido)")
+        elif isinstance(node, ast.ImportFrom) and node.module == "json":
+            for alias in node.names:
+                local_name = alias.asname or alias.name
+                direct_json_aliases[local_name] = alias.name
+                violations.append(
+                    f"runtime_client.py:{node.lineno} (from json import {alias.name} proibido)"
+                )
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in json_module_aliases
+            and node.func.attr in {"load", "loads", "dump", "dumps"}
+        ):
+            violations.append(
+                f"runtime_client.py:{node.lineno} (chamada direta json.{node.func.attr} proibida)"
+            )
+        elif isinstance(node.func, ast.Name) and node.func.id in direct_json_aliases:
+            orig_name = direct_json_aliases[node.func.id]
+            if orig_name in {"load", "loads", "dump", "dumps"}:
+                violations.append(
+                    f"runtime_client.py:{node.lineno} "
+                    f"(chamada direta json.{orig_name} via {node.func.id} proibida)"
+                )
+
+    assert violations == [], (
+        "runtime_client.py não pode usar json.loads/json.dumps diretamente; "
+        f"use os helpers estritos F0.1 via langgraph_contract. Violações: {violations}"
+    )
+
+
 if __name__ == "__main__":
     unittest.main()

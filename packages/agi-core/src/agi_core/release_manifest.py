@@ -621,7 +621,6 @@ def verify_local_release_manifest(
                 code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
                 source_name=rel_path,
             )
-
         target = (resolved_root / rel_path).resolve()
         if resolved_root not in target.parents and target != resolved_root:
             raise ArtifactGuardError(
