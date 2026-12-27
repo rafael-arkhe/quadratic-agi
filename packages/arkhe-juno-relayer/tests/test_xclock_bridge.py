@@ -850,3 +850,84 @@ def test_cast_sink_propagates_and_scrubs_eth_private_key_with_env_runner() -> No
     assert "--private-key" not in acct_cmd
     assert all(residual_pk not in token for token in acct_cmd)
     assert account_source_env["ETH_PRIVATE_KEY"] == residual_pk
+
+
+def test_evm_heartbeat_sink_config_rejects_metadata_cleartext_and_userinfo_rpc_urls(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail consumidor: `EvmHeartbeatSinkConfig` delega para `transport.validate_rpc_url`."""
+    valid_cfg = EvmHeartbeatSinkConfig(
+        rpc_url="  https://sepolia-rollup.arbitrum.io/rpc  ",
+        fallback_rpc_urls=(
+            "http://127.0.0.1:8545",
+            "http://localhost:8546",
+        ),
+    )
+    assert valid_cfg.rpc_url == "https://sepolia-rollup.arbitrum.io/rpc"
+    assert valid_cfg.fallback_rpc_urls == (
+        "http://127.0.0.1:8545",
+        "http://localhost:8546",
+    )
+
+    blocked_urls = (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://metadata.azure.internal/",
+        "http://0.0.0.0:8545",
+        "http://rpc.arbitrum.example/rpc",
+        "https://user:secret@sepolia-rollup.arbitrum.io/rpc",
+        "https://sepolia-rollup.arbitrum.io/rpc\\evil",
+        "https://sepolia-rollup.arbitrum.io/rpc\r\nX-Injected: 1",
+    )
+    for blocked_url in blocked_urls:
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            EvmHeartbeatSinkConfig(rpc_url=blocked_url)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            EvmHeartbeatSinkConfig(
+                rpc_url="https://sepolia-rollup.arbitrum.io/rpc",
+                fallback_rpc_urls=(blocked_url,),
+            )
+
+    # Caminho consumidor CLI: `run_cli(["heartbeat", ...])` falha fechado com EXIT=4 e 0 chamadas.
+    monkeypatch.setenv("ARKHE_EVM_PRIVATE_KEY", "0x" + "22" * 32)
+    monkeypatch.delenv("ARKHE_EVM_ACCOUNT", raising=False)
+    monkeypatch.delenv("ARKHE_EVM_RPC_URL", raising=False)
+
+    def unexpected_http_get(url: str, timeout_secs: float) -> dict[str, Any]:
+        _ = (url, timeout_secs)
+        raise AssertionError("LCD não deve ser consultado quando --evm-rpc-url é bloqueada.")
+
+    def unexpected_runner(
+        cmd: Sequence[str], timeout_seconds: float
+    ) -> subprocess.CompletedProcess[str]:
+        _ = (cmd, timeout_seconds)
+        raise AssertionError("cast send não deve ser invocado quando --evm-rpc-url é bloqueada.")
+
+    for cli_blocked_url in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://rpc.arbitrum.example/rpc",
+        "https://user:secret@sepolia-rollup.arbitrum.io/rpc",
+    ):
+        rc = run_cli(
+            [
+                "heartbeat",
+                "--once",
+                "--json",
+                "--xclock-contract",
+                XCLOCK_CONTRACT,
+                "--safety-plane",
+                SAFETY_PLANE_ADDR,
+                "--safety-plane-abi",
+                str(SAFETY_PLANE_ABI_PATH),
+                "--evm-rpc-url",
+                cli_blocked_url,
+            ],
+            http_get=unexpected_http_get,
+            runner=unexpected_runner,
+        )
+        out = json.loads(capsys.readouterr().out)
+        assert rc == EXIT_CODE_VALIDATION == 4
+        assert out["ok"] is False
+        assert out["error"]["code"] == REJECTED_INVALID_INPUT
