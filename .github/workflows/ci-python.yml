@@ -25,6 +25,8 @@ jobs:
       ARKHE_CHAIN_PINNED_REV: "31b5daa99bc6c6bebc72eee2a1b5f372c682fb92"
       # Pin dedicado ao manifesto constitucional e verificador --quadratic-agi-only (separado do pin ABI/uv.lock).
       ARKHE_CHAIN_CONSTITUTIONAL_REV: "1c133607a19073309e2b48936144a8a8792ba0a8"
+      # Pin dedicado ao validador epistêmico de ADRs (scripts/check_adr_epistemic.py).
+      ARKHE_CHAIN_ADR_REV: "531cc45cbc0a0dc954df1b9860e37dc936556797"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -123,6 +125,69 @@ jobs:
 
       - name: Check constitutional invariants parity against pinned arkhe-chain manifest
         run: python3 .arkhe-chain-constitutional/scripts/sync_constitutional_invariants.py --check --quadratic-agi-only --quadratic-agi-root .
+
+      - name: Checkout pinned arkhe-chain ADR epistemic validator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe-chain
+          ref: ${{ env.ARKHE_CHAIN_ADR_REV }}
+          token: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN }}
+          path: .arkhe-chain-adr
+          sparse-checkout: |
+            scripts/check_adr_epistemic.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Validate ADR template and epistemic completeness in docs/adr
+        run: |
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path(".arkhe-chain-adr/scripts").resolve()))
+          from check_adr_epistemic import ADR_FILENAME_RE, check_adr_epistemic, validate_adr_template
+
+          root = Path(".").resolve()
+          template_rel = "docs/adr/0000-template.md"
+          template_file = root / template_rel
+          if not template_file.is_file():
+              print(f"ERROR: template obrigatório ausente: {template_rel}", file=sys.stderr)
+              raise SystemExit(1)
+
+          template_errors = validate_adr_template(
+              template_file.read_text(encoding="utf-8"),
+              rel_path=template_rel,
+          )
+          if template_errors:
+              for err in template_errors:
+                  print(f"ERROR: {err}", file=sys.stderr)
+              raise SystemExit(1)
+
+          adr_dir = root / "docs/adr"
+          adr_files = sorted(
+              p for p in adr_dir.iterdir() if p.is_file() and ADR_FILENAME_RE.match(p.name)
+          )
+          if not adr_files:
+              print("PASS adr-epistemic-completeness: template validado (0 ADRs locais em docs/adr)")
+              raise SystemExit(0)
+
+          report = check_adr_epistemic(
+              root,
+              adr_dir="docs/adr",
+              template_path=template_rel,
+              legacy_exempt=frozenset(),
+              max_stubs=0,
+              max_incomplete=0,
+          )
+          if report.errors:
+              for err in report.errors:
+                  print(f"ERROR: {err}", file=sys.stderr)
+              raise SystemExit(1)
+          print(
+              f"PASS adr-epistemic-completeness: {report.complete_adrs}/{report.total_adrs} "
+              f"({report.completeness_ratio * 100.0:.1f}%), stubs={report.stub_count}/0"
+          )
+          PY
 
   test:
     name: Python (${{ matrix.name }})
