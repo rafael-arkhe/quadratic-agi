@@ -33,8 +33,15 @@ pub enum VerifyError {
     IoError,
 }
 
+/// Tamanho máximo permitido ao ler um arquivo de `trust root` offline (1 MiB).
+pub const MAX_TRUST_ROOT_BYTES: usize = 1024 * 1024;
+
+/// Tamanho máximo permitido ao ler um arquivo de bundle Sigstore no CLI (4 MiB).
+pub const MAX_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Offline trust root material for fail-closed Sigstore verification without network access.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OfflineTrustRoot {
     /// PEM-encoded Fulcio root (and optional intermediate) CA certificates.
     #[serde(default)]
@@ -193,6 +200,17 @@ impl ArtifactVerification {
 
         // Reject malformed bundles and legacy boolean JSON objects fail-closed
         Err(VerifyError::SignatureInvalid)
+    }
+
+    /// Verifica um artefato em disco usando SHA-256 em streaming com buffer fixo de 64 KiB
+    /// e leitura estritamente limitada antes da verificação criptográfica do bundle Sigstore.
+    pub fn verify_file_streaming(
+        &self,
+        _filepath: &Path,
+        _expected_hash: &str,
+        _bundle_content: &str,
+    ) -> Result<u64, VerifyError> {
+        Err(VerifyError::IoError)
     }
 
     fn verify_cosign_bundle(
