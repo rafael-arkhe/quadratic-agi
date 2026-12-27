@@ -296,7 +296,7 @@ def test_multimodal_input_rejects_invalid_digest_or_mime_mismatch_fail_closed() 
 
 
 def test_stateful_graph_preserves_tcb_isolation_without_importing_copilot() -> None:
-    """Importar `graph_contract` e `stateful_graph` nunca carrega `agi_core.copilot`."""
+    """Importar `graph_contract`, `multimodal_eval` e `stateful_graph` nunca carrega `agi_core.copilot`."""
     agi_core_src = str(REPO_ROOT / "packages" / "agi-core" / "src")
     env = dict(os.environ)
     existing = env.get("PYTHONPATH", "")
@@ -308,7 +308,7 @@ def test_stateful_graph_preserves_tcb_isolation_without_importing_copilot() -> N
             "-c",
             (
                 "import sys; "
-                "import agi_core.graph_contract, agi_core.stateful_graph; "
+                "import agi_core.graph_contract, agi_core.multimodal_eval, agi_core.stateful_graph; "
                 "assert 'agi_core.copilot' not in sys.modules"
             ),
         ],
@@ -1661,7 +1661,7 @@ def test_stateful_graph_and_wal_enforce_f01_nfc_jcs_and_closed_schemas(tmp_path:
 
 
 def test_graph_modules_forbid_raw_json_loads_or_dumps_via_ast() -> None:
-    """Guarda AST (AACA/F0.1): proíbe `import json` e chamadas diretas a `json.load(s)`/`json.dump(s)` em `graph_contract.py` e `stateful_graph.py`."""
+    """Guarda AST (AACA/F0.1): proíbe `import json` e chamadas diretas a `json.load(s)`/`json.dump(s)` em `graph_contract.py`, `stateful_graph.py` e `multimodal_eval.py`."""
     # Anti-vacuidade: garante que o detector flagra importação e chamadas diretas (incluindo aliases).
     assert _find_raw_json_usage("import json\njson.loads(raw)\n", "<syn>") == [
         "<syn>:1 (import json proibido)",
@@ -1692,6 +1692,7 @@ def test_graph_modules_forbid_raw_json_loads_or_dumps_via_ast() -> None:
     target_modules = (
         REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "graph_contract.py",
         REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "stateful_graph.py",
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "multimodal_eval.py",
     )
     all_violations: list[str] = []
     for path in target_modules:
@@ -1701,6 +1702,6 @@ def test_graph_modules_forbid_raw_json_loads_or_dumps_via_ast() -> None:
         all_violations.extend(_find_raw_json_usage(source, rel_name))
 
     assert all_violations == [], (
-        "Uso direto do módulo `json` proibido em `graph_contract.py` / `stateful_graph.py` "
+        "Uso direto do módulo `json` proibido em `graph_contract.py` / `stateful_graph.py` / `multimodal_eval.py` "
         f"(delegue a `agi_core.langgraph_contract`): {all_violations}"
     )

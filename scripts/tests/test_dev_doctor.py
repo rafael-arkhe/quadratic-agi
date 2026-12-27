@@ -1065,6 +1065,7 @@ TCB_PRODUCER_PYTEST_SUITES: frozenset[str] = frozenset(
         "tests/unit/test_copilot_unit.py",
         "tests/unit/test_stateful_graph_consumer.py",
         "tests/unit/test_langgraph_runner_consumer.py",
+        "tests/unit/test_aaca_ledger_v0616_consumer.py",
         "tests/test_agi_n1_stages_and_m6.py",
         "tests/test_agi_n1_governance_compliance.py",
         "packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py",
@@ -1078,6 +1079,7 @@ TCB_ISOLATED_PYTEST_GROUPS: tuple[tuple[str, ...], ...] = (
         "tests/unit/test_copilot_unit.py",
         "tests/unit/test_stateful_graph_consumer.py",
         "tests/unit/test_langgraph_runner_consumer.py",
+        "tests/unit/test_aaca_ledger_v0616_consumer.py",
     ),
     (
         "tests/test_agi_n1_stages_and_m6.py",
