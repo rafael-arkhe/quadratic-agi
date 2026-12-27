@@ -8,6 +8,7 @@ use thiserror::Error;
 pub const TRUST_ROOT_MANIFEST_DOMAIN: &str = "ARKHE/JULES/TRUST_ROOT/v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrustRootKeyEntry {
     pub key_id: String,
     pub role: SignerRole,
@@ -20,6 +21,7 @@ pub struct TrustRootKeyEntry {
 
 /// Signed, versioned trust root manifest verified against a compiled or host-pinned root key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrustRootManifest {
     pub version: u64,
     pub issued_at: Timestamp,
@@ -427,6 +429,78 @@ mod tests {
         assert_eq!(
             unpinned.require_pinned_workload_id().unwrap_err(),
             TrustRootError::MissingPinnedWorkloadId
+        );
+    }
+
+    #[test]
+    fn trust_root_manifest_rejects_unknown_fields_and_duplicate_keys() {
+        let root_key = SigningKey::from_bytes(&[0x33u8; 32]);
+        let safety_key = SigningKey::from_bytes(&[0x44u8; 32]);
+        let weights_hash = ContentHash::hash(b"semantic-safety-weights-h4");
+        let workload_id = ContentHash::hash(b"sidecar-workload-id-h4");
+        let vk_hex = hex::encode(safety_key.verifying_key().as_bytes());
+        let manifest = TrustRootManifest::sign_with_workload_id(
+            1,
+            Timestamp::from_secs(1_700_000_000),
+            vec![TrustRootKeyEntry {
+                key_id: "safety-plane-v1".into(),
+                role: SignerRole::SafetyPlane,
+                verifying_key_hex: vk_hex.clone(),
+                kms_key_version: None,
+            }],
+            weights_hash,
+            workload_id,
+            &root_key,
+        )
+        .expect("deve assinar manifesto válido");
+
+        // Controle positivo: JSON canônico válido deve ser aceito.
+        let valid_json = serde_json::to_string(&manifest).expect("serializar manifesto válido");
+        let parsed = TrustRootManifest::from_json_str(&valid_json)
+            .expect("manifesto fechado válido deve ser aceito");
+        assert_eq!(parsed, manifest);
+
+        // 1. Campo desconhecido no nível raiz de TrustRootManifest deve ser rejeitado.
+        let unknown_top_level = format!(
+            "{},\"rogue_override\":true}}",
+            valid_json.trim_end_matches('}')
+        );
+        let err_top = TrustRootManifest::from_json_str(&unknown_top_level)
+            .expect_err("campo desconhecido em TrustRootManifest deve falhar fechado");
+        assert!(matches!(err_top, TrustRootError::Json(_)));
+
+        // 2. Campo desconhecido em TrustRootKeyEntry aninhado deve ser rejeitado.
+        let unknown_entry_field = valid_json.replacen(
+            &format!("\"verifying_key_hex\":\"{vk_hex}\""),
+            &format!("\"verifying_key_hex\":\"{vk_hex}\",\"extra_role\":\"root\""),
+            1,
+        );
+        let err_entry = TrustRootManifest::from_json_str(&unknown_entry_field)
+            .expect_err("campo desconhecido em TrustRootKeyEntry deve falhar fechado");
+        assert!(matches!(err_entry, TrustRootError::Json(_)));
+
+        // 3. Chave duplicada no nível raiz de TrustRootManifest deve ser rejeitada.
+        let duplicate_top_level =
+            valid_json.replacen("\"version\":1", "\"version\":999,\"version\":1", 1);
+        let err_dup_top = TrustRootManifest::from_json_str(&duplicate_top_level)
+            .expect_err("chave duplicada no nível raiz deve falhar fechado");
+        assert!(
+            matches!(&err_dup_top, TrustRootError::Json(msg) if msg.contains("duplicada")),
+            "esperado TrustRootError::Json por chave duplicada, obtido: {err_dup_top:?}"
+        );
+
+        // 4. Chave duplicada dentro de TrustRootKeyEntry aninhado deve ser rejeitada.
+        let rogue_vk_hex = hex::encode([0x99u8; 32]);
+        let duplicate_nested = valid_json.replacen(
+            &format!("\"verifying_key_hex\":\"{vk_hex}\""),
+            &format!("\"verifying_key_hex\":\"{rogue_vk_hex}\",\"verifying_key_hex\":\"{vk_hex}\""),
+            1,
+        );
+        let err_dup_nested = TrustRootManifest::from_json_str(&duplicate_nested)
+            .expect_err("chave duplicada em TrustRootKeyEntry deve falhar fechado");
+        assert!(
+            matches!(&err_dup_nested, TrustRootError::Json(msg) if msg.contains("duplicada")),
+            "esperado TrustRootError::Json por chave duplicada aninhada, obtido: {err_dup_nested:?}"
         );
     }
 }
