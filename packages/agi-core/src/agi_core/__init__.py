@@ -8,6 +8,7 @@ com `assert 'agi_core.copilot' not in sys.modules`.
 from __future__ import annotations
 
 __all__ = [
+    "aaca_ledger",
     "abi_client",
     "artifact_guard",
     "code_interpreter",
