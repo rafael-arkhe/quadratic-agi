@@ -464,9 +464,7 @@ def sign_delegated_runtime_token(
         "exp": now + ttl_secs,
         "jti": str(uuid.uuid4()),
     }
-    payload_b64 = _b64url_encode(
-        json.dumps(claims, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    )
+    payload_b64 = _b64url_encode(_strict_json_dumps_runtime(claims, sort_keys=True))
     signing_input = f"v1.{payload_b64}"
     sig = hmac.new(signing_key, signing_input.encode("ascii"), hashlib.sha256).digest()
     return f"{signing_input}.{_b64url_encode(sig)}"
@@ -493,9 +491,10 @@ def verify_delegated_runtime_token(
     if not hmac.compare_digest(expected_sig, provided_sig):
         raise RuntimeClientError("FAIL_CLOSED: assinatura HMAC-SHA256 inválida.")
     try:
-        claims = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+        raw_claims = _b64url_decode(parts[1])
     except Exception as exc:
         raise RuntimeClientError("FAIL_CLOSED: claims JSON inválidos.") from exc
+    claims = _strict_json_loads_runtime(raw_claims, context="claims do token delegado")
     if not isinstance(claims, dict):
         raise RuntimeClientError("FAIL_CLOSED: claims inválidos.")
     now = int(time.time()) if now_unix is None else int(now_unix)
@@ -829,21 +828,23 @@ class HttpRuntimeClient:
             **_resolve_w3c_trace_headers(traceparent=traceparent, tracestate=tracestate),
         }
         if payload is not None:
-            data = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            data = _strict_json_dumps_runtime(payload, sort_keys=True)
             headers["Content-Type"] = "application/json"
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with _NO_REDIRECT_OPENER.open(req, timeout=effective_timeout) as resp:
-                raw_body = _read_bounded_bytes(resp, self.max_response_bytes).decode("utf-8")
+                raw_body = _read_bounded_bytes(resp, self.max_response_bytes)
         except urllib.error.HTTPError as exc:
             detail = _read_bounded_bytes(exc, self.max_error_bytes).decode(
                 "utf-8", errors="replace"
             )
             if exc.code == 403:
                 try:
-                    err_payload = json.loads(detail)
-                except json.JSONDecodeError:
+                    err_payload = _strict_json_loads_runtime(
+                        detail, context=f"erro HTTP 403 de {method} {path}"
+                    )
+                except RuntimeClientError:
                     err_payload = None
                 if (
                     isinstance(err_payload, dict)
@@ -869,12 +870,7 @@ class HttpRuntimeClient:
                 f"FAIL_CLOSED: falha de conexão/timeout ao arkhe-runtime em {method} {path}: {reason}"
             ) from exc
 
-        try:
-            return json.loads(raw_body)
-        except json.JSONDecodeError as exc:
-            raise RuntimeClientError(
-                f"FAIL_CLOSED: resposta JSON inválida de {method} {path}: {exc}"
-            ) from exc
+        return _strict_json_loads_runtime(raw_body, context=f"resposta de {method} {path}")
 
     def _request_json(
         self,
@@ -933,22 +929,28 @@ class HttpRuntimeClient:
             **_resolve_w3c_trace_headers(traceparent=traceparent, tracestate=tracestate),
         }
         if payload is not None:
-            data = json.dumps(dict(payload), separators=(",", ":"), sort_keys=True).encode("utf-8")
+            data = _strict_json_dumps_runtime(dict(payload), sort_keys=True)
             headers["Content-Type"] = "application/json"
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with _NO_REDIRECT_OPENER.open(req, timeout=effective_timeout) as resp:
                 status = int(resp.status)
-                raw_body = _read_bounded_bytes(resp, self.max_response_bytes).decode("utf-8")
+                raw_body = _read_bounded_bytes(resp, self.max_response_bytes)
         except urllib.error.HTTPError as exc:
             err_body = _read_bounded_bytes(exc, self.max_error_bytes).decode(
                 "utf-8", errors="replace"
             )
             if exc.code in allow_status_codes:
                 try:
-                    parsed_err = json.loads(err_body) if err_body.strip() else {}
-                except json.JSONDecodeError:
+                    parsed_err = (
+                        _strict_json_loads_runtime(
+                            err_body, context=f"erro HTTP {exc.code} de {method} {path}"
+                        )
+                        if err_body.strip()
+                        else {}
+                    )
+                except RuntimeClientError:
                     parsed_err = {"message": err_body}
                 if not isinstance(parsed_err, dict):
                     parsed_err = {"message": err_body}
@@ -964,12 +966,7 @@ class HttpRuntimeClient:
 
         if not raw_body.strip():
             return status, {}
-        try:
-            parsed = json.loads(raw_body)
-        except json.JSONDecodeError as exc:
-            raise RuntimeClientError(
-                f"FAIL_CLOSED: resposta JSON inválida de {method} {path}: {exc}"
-            ) from exc
+        parsed = _strict_json_loads_runtime(raw_body, context=f"resposta de {method} {path}")
         if not isinstance(parsed, dict):
             raise RuntimeClientError(
                 f"FAIL_CLOSED: resposta de {method} {path} deve ser objeto JSON."
@@ -1276,14 +1273,14 @@ class VisionGatewayClient:
         )
         req = urllib.request.Request(
             f"{self._base_url}/v1/serving/vision/extract",
-            data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            data=_strict_json_dumps_runtime(payload, sort_keys=False),
             headers=headers,
             method="POST",
         )
         try:
             with _NO_REDIRECT_OPENER.open(req, timeout=effective_timeout) as resp:
                 status = getattr(resp, "status", 200)
-                raw_body = _read_bounded_bytes(resp, self._max_response_bytes).decode("utf-8")
+                raw_body = _read_bounded_bytes(resp, self._max_response_bytes)
         except urllib.error.HTTPError as exc:
             detail = _read_bounded_bytes(exc, self._max_error_bytes).decode(
                 "utf-8", errors="replace"
@@ -1300,12 +1297,7 @@ class VisionGatewayClient:
             raise RuntimeClientError(
                 f"FAIL_CLOSED: /v1/serving/vision/extract retornou status inesperado {status}."
             )
-        try:
-            parsed = json.loads(raw_body)
-        except ValueError as exc:
-            raise RuntimeClientError(
-                f"FAIL_CLOSED: resposta JSON malformada de /v1/serving/vision/extract: {exc}"
-            ) from exc
+        parsed = _strict_json_loads_runtime(raw_body, context="/v1/serving/vision/extract")
 
         result_raw = parsed.get("result") if isinstance(parsed, dict) else None
         if not isinstance(result_raw, dict):
