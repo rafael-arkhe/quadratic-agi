@@ -35,14 +35,14 @@ pub const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 /// All commands flow over bounded `tokio::sync::mpsc` channels with `oneshot` replies,
 /// applying explicit async backpressure without consuming Tokio worker or blocking-pool threads.
 pub struct AsyncSqliteJournal {
-    path: PathBuf,
-    config: JournalActorConfig,
-    recovery_state: Arc<Mutex<JournalRecoveryState>>,
-    closed: Arc<AtomicBool>,
-    write_tx: Mutex<Option<mpsc::Sender<WriteCommand>>>,
-    read_txs: Mutex<Option<Vec<mpsc::Sender<ReadCommand>>>>,
+    pub(crate) path: PathBuf,
+    pub(crate) config: JournalActorConfig,
+    pub(crate) recovery_state: Arc<Mutex<JournalRecoveryState>>,
+    pub(crate) closed: Arc<AtomicBool>,
+    pub(crate) write_tx: Mutex<Option<mpsc::Sender<WriteCommand>>>,
+    pub(crate) read_txs: Mutex<Option<Vec<mpsc::Sender<ReadCommand>>>>,
     read_rr: AtomicUsize,
-    writer_handle: Mutex<Option<JoinHandle<()>>>,
+    pub(crate) writer_handle: Mutex<Option<JoinHandle<()>>>,
     reader_handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
