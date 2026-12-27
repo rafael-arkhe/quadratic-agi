@@ -86,7 +86,9 @@ def _evm_json_rpc(
             ) as resp:
                 raw = read_bounded_httpx_response(resp, MAX_RPC_RESPONSE_BYTES)
         else:
-            with build_hardened_httpx_client(timeout=timeout_secs) as transient_client:
+            with build_hardened_httpx_client(
+                timeout=timeout_secs, trust_env=False
+            ) as transient_client:
                 with transient_client.stream(
                     "POST",
                     validated_url,
@@ -134,7 +136,9 @@ def _evm_json_rpc_batch(
             ) as resp:
                 raw = read_bounded_httpx_response(resp, MAX_RPC_RESPONSE_BYTES)
         else:
-            with build_hardened_httpx_client(timeout=timeout_secs) as transient_client:
+            with build_hardened_httpx_client(
+                timeout=timeout_secs, trust_env=False
+            ) as transient_client:
                 with transient_client.stream(
                     "POST",
                     validated_url,
@@ -276,6 +280,7 @@ class ActionGateEventWatcher:
                 max_connections=16,
                 max_keepalive_connections=8,
                 timeout=15.0,
+                trust_env=False,
             )
             if rpc_call is None
             else None
@@ -373,6 +378,7 @@ class EvmActionGateWatcher:
                     max_connections=max(16, max_workers * 2),
                     max_keepalive_connections=max(8, max_workers),
                     timeout=timeout_secs,
+                    trust_env=False,
                 )
                 self._owns_http_client = True
             self._rpc_caller = self._pooled_json_rpc

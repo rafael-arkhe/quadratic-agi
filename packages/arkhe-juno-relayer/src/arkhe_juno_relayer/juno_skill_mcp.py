@@ -584,6 +584,7 @@ class HttpMcpTransport:
                 max_connections=max_connections,
                 max_keepalive_connections=max_keepalive_connections,
                 timeout=timeout_secs,
+                trust_env=False,
             )
             self._owns_client = True
 
@@ -684,6 +685,7 @@ class HttpEvmRpcTransport:
                 max_connections=max_connections,
                 max_keepalive_connections=max_keepalive_connections,
                 timeout=timeout_secs,
+                trust_env=False,
             )
             self._owns_client = True
 
