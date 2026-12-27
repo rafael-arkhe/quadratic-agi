@@ -325,7 +325,7 @@ dependencies = [
 [[package]]
 name = "arkhe-agi-invariant-plane"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "arkhe-cognition-sdk",
  "arkhe-verify-core",
@@ -334,7 +334,7 @@ dependencies = [
 [[package]]
 name = "arkhe-agi-lean-bridge"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192#90beb63a0c843be5e8375bbaa1d5537535155192"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
 dependencies = [
  "hex",
  "serde",
@@ -345,7 +345,7 @@ dependencies = [
 [[package]]
 name = "arkhe-cognition-sdk"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "arkhe-core",
  "arkhe-verify-core",
@@ -356,7 +356,7 @@ dependencies = [
 [[package]]
 name = "arkhe-core"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "arkhe-mmr",
  "arkhe-pqc-core",
@@ -367,6 +367,7 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
 ]
 
@@ -393,12 +394,12 @@ dependencies = [
 [[package]]
 name = "arkhe-evidence-client"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192#90beb63a0c843be5e8375bbaa1d5537535155192"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
 dependencies = [
  "arkhe-evidence-verify",
  "arkhe-pqc-core",
  "arkhe-safe-core",
- "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192)",
+ "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292)",
  "async-trait",
  "ed25519-dalek",
  "hex",
@@ -420,12 +421,12 @@ dependencies = [
 [[package]]
 name = "arkhe-evidence-service"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192#90beb63a0c843be5e8375bbaa1d5537535155192"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
 dependencies = [
  "arkhe-evidence-client",
  "arkhe-pqc-core",
  "arkhe-safe-core",
- "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192)",
+ "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292)",
  "async-trait",
  "blake3",
  "ed25519-dalek",
@@ -448,11 +449,11 @@ dependencies = [
 [[package]]
 name = "arkhe-evidence-verify"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192#90beb63a0c843be5e8375bbaa1d5537535155192"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
 dependencies = [
  "arkhe-mmr",
  "arkhe-pqc-core",
- "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192)",
+ "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292)",
  "blake3",
  "ed25519-dalek",
  "hex",
@@ -467,7 +468,7 @@ dependencies = [
 [[package]]
 name = "arkhe-federation-proto"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -483,7 +484,7 @@ dependencies = [
 [[package]]
 name = "arkhe-gate"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "arkhe-safety-core",
  "arkhe-safety-protocol",
@@ -494,10 +495,10 @@ dependencies = [
 [[package]]
 name = "arkhe-governance"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "arkhe-core",
- "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab)",
+ "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8)",
  "arkhe-verify-core",
  "blake3",
  "ed25519-dalek",
@@ -509,7 +510,7 @@ dependencies = [
 [[package]]
 name = "arkhe-health"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "async-trait",
  "serde",
@@ -712,7 +713,7 @@ dependencies = [
 [[package]]
 name = "arkhe-kernel"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "arkhe-agi-lean-bridge",
  "arkhe-cognition-sdk",
@@ -742,12 +743,12 @@ dependencies = [
 [[package]]
 name = "arkhe-l10n"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 
 [[package]]
 name = "arkhe-metacognition"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
@@ -755,12 +756,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "unicode-normalization",
 ]
 
 [[package]]
 name = "arkhe-mmr"
 version = "0.3.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192#90beb63a0c843be5e8375bbaa1d5537535155192"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
 dependencies = [
  "blake3",
  "hex",
@@ -772,7 +774,7 @@ dependencies = [
 [[package]]
 name = "arkhe-pqc-core"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192#90beb63a0c843be5e8375bbaa1d5537535155192"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
 dependencies = [
  "fips204",
  "fips205",
@@ -793,7 +795,7 @@ dependencies = [
 [[package]]
 name = "arkhe-safe-core"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192#90beb63a0c843be5e8375bbaa1d5537535155192"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
 dependencies = [
  "arkhe-pqc-core",
  "async-trait",
@@ -805,12 +807,13 @@ dependencies = [
  "subtle",
  "thiserror 1.0.69",
  "tokio",
+ "unicode-normalization",
 ]
 
 [[package]]
 name = "arkhe-safety-core"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "ed25519-dalek",
  "sha2 0.10.9",
@@ -819,7 +822,7 @@ dependencies = [
 [[package]]
 name = "arkhe-safety-lease-core"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192#90beb63a0c843be5e8375bbaa1d5537535155192"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -832,7 +835,7 @@ dependencies = [
 [[package]]
 name = "arkhe-safety-mcu"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "arkhe-safety-core",
  "arkhe-safety-mcu-stm32h7-hal",
@@ -845,7 +848,7 @@ dependencies = [
 [[package]]
 name = "arkhe-safety-mcu-stm32h7-hal"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "arkhe-safety-core",
 ]
@@ -853,7 +856,7 @@ dependencies = [
 [[package]]
 name = "arkhe-safety-protocol"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -866,7 +869,7 @@ dependencies = [
 [[package]]
 name = "arkhe-safety-transport"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -878,7 +881,7 @@ dependencies = [
 [[package]]
 name = "arkhe-spdx-eval"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "arkhe-core",
  "ed25519-dalek",
@@ -892,7 +895,7 @@ dependencies = [
 [[package]]
 name = "arkhe-sql"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "arkhe-verify-core",
  "async-trait",
@@ -909,7 +912,7 @@ dependencies = [
 [[package]]
 name = "arkhe-supervisor"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "arkhe-health",
  "tokio",
@@ -919,24 +922,7 @@ dependencies = [
 [[package]]
 name = "arkhe-tee"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
-dependencies = [
- "blake3",
- "chrono",
- "dcap-qvl",
- "hex",
- "libc",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 1.0.69",
- "tokio",
-]
-
-[[package]]
-name = "arkhe-tee"
-version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192#90beb63a0c843be5e8375bbaa1d5537535155192"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
 dependencies = [
  "blake3",
  "chrono",
@@ -952,9 +938,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-tee"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
+dependencies = [
+ "blake3",
+ "chrono",
+ "dcap-qvl",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "arkhe-telemetry"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
@@ -981,13 +984,13 @@ dependencies = [
 [[package]]
 name = "arkhe-verify-core"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "arkhe-core",
  "arkhe-mmr",
  "arkhe-pqc-core",
  "arkhe-spdx-eval",
- "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab)",
+ "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8)",
  "arkhe-verify-primitives",
  "blake3",
  "const-oid 0.9.6",
@@ -1038,7 +1041,7 @@ dependencies = [
 [[package]]
 name = "arkhe-verify-primitives"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192#90beb63a0c843be5e8375bbaa1d5537535155192"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
 dependencies = [
  "arkhe-pqc-core",
  "blake3",
@@ -1050,7 +1053,7 @@ dependencies = [
 [[package]]
 name = "arkhe-wormgraph"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=483459d8d339cf4cbb31b023bcc44213671b56ab#483459d8d339cf4cbb31b023bcc44213671b56ab"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d792d8093628cef84e9e736d8f5b7ddffd7f0ed8#d792d8093628cef84e9e736d8f5b7ddffd7f0ed8"
 dependencies = [
  "arkhe-core",
  "arkhe-mmr",
@@ -3560,7 +3563,7 @@ dependencies = [
  "arkhe-mmr",
  "arkhe-pqc-core",
  "arkhe-rfc0002-attestation",
- "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192)",
+ "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292)",
  "arkhe-verify",
  "arkhe-verify-core",
  "arkhe-wormgraph",
