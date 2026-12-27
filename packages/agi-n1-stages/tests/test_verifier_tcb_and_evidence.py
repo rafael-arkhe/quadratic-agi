@@ -423,7 +423,8 @@ def test_agi_n1_stages_ast_enforces_strict_json_and_allow_nan_false() -> None:
 
 
 def test_f01_strict_json_contract_rejects_nan_infinity_duplicate_keys_and_nfc_collisions() -> None:
-    """Testes negativos do contrato F0.1 em `agi_n1_stages.governance.schema`."""
+    """Testes negativos do contrato F0.1 em `agi_n1_stages.governance.schema` e `telemetry`."""
+    from agi_n1_stages import telemetry
     from agi_n1_stages.governance.schema import (
         canonical_json_bytes,
         dumps_strict_json,
@@ -435,6 +436,10 @@ def test_f01_strict_json_contract_rejects_nan_infinity_duplicate_keys_and_nfc_co
         '{"metric": NaN}',
         '{"metric": Infinity}',
         '{"metric": -Infinity}',
+        '{"metric": 1e309}',
+        '{"metric": -1e309}',
+        '{"s": "\\ud800"}',
+        '{"\\ud800": 1}',
         '{"k": 1, "k": 2}',
         '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
     ):
@@ -442,15 +447,45 @@ def test_f01_strict_json_contract_rejects_nan_infinity_duplicate_keys_and_nfc_co
             loads_strict_json(bad_json)
         with pytest.raises(ValueError, match="FAIL_CLOSED"):
             loads_strict_json_object(bad_json, context="teste")
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            telemetry.loads_strict_json(bad_json)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            telemetry.loads_strict_json_object(bad_json, context="teste-telemetry")
 
     with pytest.raises(ValueError, match="FAIL_CLOSED"):
         loads_strict_json_object("[1, 2, 3]", context="teste-raiz-lista")
+
+    # Chaves e valores em NFD devem ser normalizados para NFC sem retenção de NFD.
+    nfd_json = '{"cafe\\u0301": "cafe\\u0301", "nested": ["a\\u0301"]}'
+    parsed_nfd = loads_strict_json_object(nfd_json, context="teste-nfd")
+    assert parsed_nfd == {"caf\u00e9": "caf\u00e9", "nested": ["\u00e1"]}
+    assert "cafe\u0301" not in parsed_nfd
+    assert telemetry.loads_strict_json_object(nfd_json, context="teste-nfd-telemetry") == parsed_nfd
 
     for bad_val in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValueError):
             dumps_strict_json({"v": bad_val})
         with pytest.raises(ValueError):
             canonical_json_bytes({"v": bad_val})
+        with pytest.raises(ValueError):
+            telemetry._canonical_nfc_jcs_bytes({"v": bad_val})
+
+    # Surrogates isolados devem falhar com ValueError (nunca UnicodeEncodeError bruto).
+    for surrogate_payload in ({"s": "\ud800"}, {"\ud800": 1}):
+        with pytest.raises(ValueError):
+            canonical_json_bytes(surrogate_payload)
+        with pytest.raises(ValueError):
+            telemetry._canonical_nfc_jcs_bytes(surrogate_payload)
+
+    # Paridade RFC 8785 (JCS UTF-16-BE): U+1F600 (0xD83D 0xDE00) precede U+E000 (0xE000).
+    utf16_payload = {"\ue000": 1, "\U0001f600": 2}
+    expected_jcs = '{"\U0001f600":2,"\ue000":1}'.encode("utf-8")
+    assert canonical_json_bytes(utf16_payload) == expected_jcs
+    assert telemetry._canonical_nfc_jcs_bytes(utf16_payload) == expected_jcs
+    assert (
+        telemetry.canonical_nfc_jcs_sha256(utf16_payload)
+        == hashlib.sha256(expected_jcs).hexdigest()
+    )
 
 
 def test_abi_client_compliance_verifier_and_orchestrator_reject_non_strict_json(
@@ -461,11 +496,14 @@ def test_abi_client_compliance_verifier_and_orchestrator_reject_non_strict_json(
     from agi_n1_stages.compliance import validate_m6_compliance
     from agi_n1_stages.governance.retention import load_retention_policies
 
-    # 1. abi_client: manifest.json com chave duplicada / colisão NFC / NaN falha fechado.
+    # 1. abi_client: manifest.json com chave duplicada / colisão NFC / NaN / overflow / surrogate falha fechado.
     for label, raw_manifest in (
         ("dup", '{"schema_version": "agi-n1-abi-v1", "schema_version": "agi-n1-abi-v1"}'),
         ("nfc", '{"caf\\u00e9": 1, "cafe\\u0301": 2}'),
         ("nan", '{"schema_version": NaN}'),
+        ("overflow_pos", '{"schema_version": 1e309}'),
+        ("overflow_neg", '{"schema_version": -1e309}'),
+        ("surrogate", '{"schema_version": "\\ud800"}'),
     ):
         abi_dir = tmp_path / f"abi_manifest_{label}"
         abi_dir.mkdir()
@@ -498,22 +536,34 @@ def test_abi_client_compliance_verifier_and_orchestrator_reject_non_strict_json(
     with pytest.raises(ValueError, match="FAIL_CLOSED"):
         AgiN1ABIRegistry(abi_dir=bad_abi_dir)
 
-    # 3. compliance + governance/retention: JSON com chave duplicada ou NaN falha fechado.
-    bad_m6_dir = tmp_path / "m6_bad"
-    bad_m6_dir.mkdir()
-    (bad_m6_dir / "matriz-rastreabilidade-m6.json").write_text(
-        '{"controls": [], "controls": []}', encoding="utf-8"
-    )
-    (bad_m6_dir / "registro-base-legal-finalidade.json").write_text(
-        '{"processing_activities": []}', encoding="utf-8"
-    )
-    with pytest.raises(ValueError, match="FAIL_CLOSED"):
-        validate_m6_compliance(compliance_dir=bad_m6_dir)
+    # 3. compliance + governance/retention: JSON com duplicata, overflow IEEE-754 ou surrogate falha fechado.
+    for idx, bad_matrix in enumerate(
+        (
+            '{"controls": [], "controls": []}',
+            '{"controls": [1e309]}',
+            '{"controls": ["\\ud800"]}',
+        )
+    ):
+        bad_m6_dir = tmp_path / f"m6_bad_{idx}"
+        bad_m6_dir.mkdir()
+        (bad_m6_dir / "matriz-rastreabilidade-m6.json").write_text(bad_matrix, encoding="utf-8")
+        (bad_m6_dir / "registro-base-legal-finalidade.json").write_text(
+            '{"processing_activities": []}', encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_m6_compliance(compliance_dir=bad_m6_dir)
 
-    bad_reg_path = tmp_path / "bad_registry.json"
-    bad_reg_path.write_text('{"caf\\u00e9": 1, "cafe\\u0301": 2}', encoding="utf-8")
-    with pytest.raises(ValueError, match="FAIL_CLOSED"):
-        load_retention_policies(registry_path=bad_reg_path)
+    for idx, bad_reg in enumerate(
+        (
+            '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+            '{"retention_days": -1e309}',
+            '{"\\ud800": 1}',
+        )
+    ):
+        bad_reg_path = tmp_path / f"bad_registry_{idx}.json"
+        bad_reg_path.write_text(bad_reg, encoding="utf-8")
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            load_retention_policies(registry_path=bad_reg_path)
 
     # 4. verifier: AgiN1ReplicationBundle.compute_digest rejeita NaN em compute_cost.
     bundle = n1_verifier.AgiN1ReplicationBundle(
