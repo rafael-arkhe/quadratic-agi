@@ -48,6 +48,24 @@ _CANONICAL_RELEASE_REL_PATHS: tuple[tuple[str, str], ...] = (
     ("spec/arkhe-file-extensions-v1.md", "spec"),
 )
 
+_ALLOWED_RELEASE_MANIFEST_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "entries",
+        "smoke_checks",
+        "manifest_sha256",
+    }
+)
+
+_ALLOWED_RELEASE_MANIFEST_ENTRY_KEYS: frozenset[str] = frozenset(
+    {
+        "path",
+        "sha256",
+        "size_bytes",
+        "kind",
+    }
+)
+
 
 def _compute_manifest_digest(entries: Sequence[ReleaseManifestEntry]) -> str:
     from agi_core.artifact_guard import _sha256_bytes

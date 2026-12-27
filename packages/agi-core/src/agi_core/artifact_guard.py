@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
+from agi_core.langgraph_contract import LangGraphContractError, strict_json_loads
 from agi_core.release_manifest import (
     build_local_release_manifest as build_local_release_manifest,
 )
@@ -402,6 +403,24 @@ def _decode_utf8_strict(
     except UnicodeDecodeError as exc:
         raise ArtifactGuardError(
             f"FAIL_CLOSED: {label} {source_name!r} não contém UTF-8 válido: {exc}",
+            code=code,
+            source_name=source_name,
+        ) from exc
+
+
+def _strict_json_loads_artifact(
+    raw: str | bytes | bytearray,
+    *,
+    source_name: str,
+    code: ArtifactRejectionCode,
+    label: str,
+) -> Any:
+    """Desserializa JSON em modo estritamente fail-closed (F0.1) convertendo falhas em `ArtifactGuardError`."""
+    try:
+        return strict_json_loads(raw)
+    except LangGraphContractError as exc:
+        raise ArtifactGuardError(
+            f"FAIL_CLOSED: {label} inválido em {source_name!r}: {exc}",
             code=code,
             source_name=source_name,
         ) from exc
