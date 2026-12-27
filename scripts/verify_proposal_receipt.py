@@ -108,6 +108,34 @@ _BLOCKED_METADATA_HOSTS = frozenset(
         "metadata.azure.internal",
     }
 )
+_BLOCKED_PRIVATE_IPV4_NETWORKS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("100.64.0.0/10"),  # CGNAT (RFC 6598)
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
+_BLOCKED_PRIVATE_IPV6_NETWORKS = (
+    ipaddress.IPv6Network("fc00::/7"),  # ULA (inclui AWS IMDSv6 fd00:ec2::254)
+)
+
+
+def _is_blocked_literal_ip(
+    effective_ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    """Retorna True em O(1) para IPs literais bloqueados por política SSRF (exclui loopback)."""
+    if effective_ip.is_loopback:
+        return False
+    if (
+        effective_ip.is_link_local
+        or effective_ip.is_unspecified
+        or effective_ip.is_multicast
+        or effective_ip.is_private
+        or effective_ip.is_reserved
+    ):
+        return True
+    if isinstance(effective_ip, ipaddress.IPv4Address):
+        return any(effective_ip in net for net in _BLOCKED_PRIVATE_IPV4_NETWORKS)
+    return any(effective_ip in net for net in _BLOCKED_PRIVATE_IPV6_NETWORKS)
 
 
 def _validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
@@ -161,9 +189,9 @@ def _validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
             if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
             else ip_obj
         )
-        if effective_ip.is_link_local or effective_ip.is_unspecified or effective_ip.is_multicast:
+        if _is_blocked_literal_ip(effective_ip):
             raise ValueError(
-                f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/link-local ({effective_ip})."
+                f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/privado/link-local ({effective_ip})."
             )
         is_loopback = effective_ip.is_loopback
 
@@ -208,7 +236,10 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 # Contrato fail-closed: o opener JSON-RPC desabilita redirecionamentos (3xx) e proxies de
 # ambiente (`urllib.request.ProxyHandler({})`) para impedir desvio de tráfego via
 # HTTP_PROXY/HTTPS_PROXY/ALL_PROXY.
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_NO_REDIRECT_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
 
 
 def _read_bounded(stream: Any, max_bytes: int = MAX_RPC_RESPONSE_BYTES) -> bytes:
