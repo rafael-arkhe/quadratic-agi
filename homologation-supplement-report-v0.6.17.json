@@ -1,0 +1,90 @@
+{
+  "all_passed": true,
+  "checks": [
+    {
+      "detail": "",
+      "id": "H185-A_altered_recovered_ledger_with_valid_signed_history_rejected",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H185-B_alternative_valid_signed_history_rejected",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H185-C_replaced_valid_manifest_rejected_by_anchor_binding",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H185-D_altered_recovered_or_quarantine_paths_rejected_zero_artifacts",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H185-E_reused_recovery_op_id_with_different_valid_content_rejected",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H185-F_reused_operation_hashes_with_divergent_files_rejected",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H185-G_exact_repeat_idempotent_zero_commit_and_post_approval_repeat_blocked",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H185-H_concurrent_post_cleanup_legit_vs_fork_attempts_zero_fork_acceptance",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-189_concurrent_initial_recovery_vs_divergent_targets_single_winner_no_fork",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-186_witness_fail_closed_no_auto_truncate_independent_recovery_and_no_lost_epoch_forgery",
+      "status": "PASSED"
+    },
+    {
+      "detail": "WINDOWS_SYNC_PARENT_DIR_IS_DOCUMENTED_NOOP_FILE_FSYNC_ONLY",
+      "id": "H-187_durability_posix_windows_eio_separation_and_7_cold_subprocess_restarts",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-188_forensic_inode_non_aliasing_and_independent_zip_manifest_verification",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "FROZEN_V0617_BASELINE_ZERO_MUTATION_PRE_AND_POST_CHECK",
+      "status": "PASSED"
+    }
+  ],
+  "disaggregated_counts": {
+    "h185_attack_scenarios": 8,
+    "h187_cold_subprocess_invocations": 7,
+    "multiprocess_barrier_suites": 2,
+    "supplement_check_entries": 13
+  },
+  "durability_platform_note": "POSIX: file fsync + parent directory O_RDONLY fsync verified; Windows (NTFS): file FlushFileBuffers (os.fsync) verified, sync_parent_dir() is documented no-op (not equivalent to POSIX dir fsync).",
+  "epistemic_boundary": "SUPPLEMENTAL_HOMOLOGATION_EVIDENCE_ONLY | TARGET_V0617_UNMODIFIED | NOT_PRODUCTION_APPROVED | NOT_INDEPENDENTLY_EXECUTED_BY_EXTERNAL_AUDITOR | AGI_NOT_DEMONSTRATED",
+  "frozen_baseline_unmodified_verified": true,
+  "os_platform": "Windows-11-10.0.26300-SP0",
+  "passed": 13,
+  "python_version": "3.14.2",
+  "schema": "aaca-v0617-homologation-supplement-report",
+  "target_bundle_zip_sha256": "6c2ea0a12c8bff093b3dbe1dcc64c20620d360f49c817b203dfdd4d413bf1ac0",
+  "target_manifest_sha256": "8798c46fd64997e33ab652d89d7f71a7e592f80506340ac13a168cdfc0cfb562",
+  "target_py_sha256": "92cbb8df0b314e80d383d1cbe76178bd9203026807049e4522247301fd682e43",
+  "target_version": "v0.6.17-draft (FROZEN_BASELINE_UNMODIFIED)",
+  "timestamp_utc": "2026-12-27T12:06:46.698426+00:00",
+  "total": 13,
+  "witness_recoverability_note": "v0.6.17 core fails closed without auto-truncating epoch_seal_chain.jsonl; external WitnessForensicRecoveryProtocol verified with mandatory independent recovery_approver Ed25519 signature and lost-epoch detection."
+}
