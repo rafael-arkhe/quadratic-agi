@@ -16,6 +16,8 @@ pub const MAX_INTENT_PARAMETERS_BYTES: usize = 32 * 1024;
 pub const MAX_PROMPT_CHARS: usize = 16 * 1024;
 pub const MAX_JSON_NESTING_DEPTH: usize = 16;
 pub const MAX_JSON_NODE_COUNT: usize = 1024;
+/// Teto máximo em bytes (16 MiB) aceito ao carregar pesos do classificador em disco (fail-closed contra OOM).
+pub const MAX_WEIGHTS_FILE_BYTES: usize = 16 * 1024 * 1024;
 pub const CROSS_FIELD_CLAUSE_DELIMITER: &str =
     arkhe_jules_core::safety_text::CROSS_FIELD_CLAUSE_DELIMITER;
 
@@ -42,6 +44,10 @@ pub enum ClassifierError {
     },
     #[error("failed to compile classifier pattern matcher: {0}")]
     MatcherBuild(#[from] aho_corasick::BuildError),
+    #[error(
+        "pinned model weights file exceeds maximum allowed size of {max_bytes} bytes (observed {actual_bytes} bytes)"
+    )]
+    WeightsFileTooLarge { actual_bytes: u64, max_bytes: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1527,5 +1533,87 @@ mod tests {
                 );
             }
         }
+    }
+
+    struct TempFileGuard(std::path::PathBuf);
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Ok(meta) = std::fs::metadata(&self.0) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(&self.0, perms);
+                }
+            }
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn temp_weights_path(label: &str) -> TempFileGuard {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let unique = format!(
+            "arkhe-sidecar-weights-{label}-{}-{nanos}-{seq}.json",
+            std::process::id(),
+        );
+        TempFileGuard(std::env::temp_dir().join(unique))
+    }
+
+    #[test]
+    fn load_from_readonly_file_rejects_weights_exceeding_max_bytes() {
+        let guard = temp_weights_path("oversized");
+        let oversized_len = (MAX_WEIGHTS_FILE_BYTES as u64) + 1;
+        {
+            let file = File::create(&guard.0).expect("create oversized temp weights file");
+            file.set_len(oversized_len)
+                .expect("set oversized sparse length");
+        }
+        let mut perms = std::fs::metadata(&guard.0).expect("metadata").permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&guard.0, perms).expect("set readonly permissions");
+
+        let err = PinnedSemanticClassifier::load_from_readonly_file(
+            &guard.0,
+            default_model_weights_hash(),
+        )
+        .expect_err("arquivo acima de MAX_WEIGHTS_FILE_BYTES deve ser rejeitado fail-closed");
+
+        assert!(
+            matches!(
+                err,
+                ClassifierError::WeightsFileTooLarge {
+                    actual_bytes,
+                    max_bytes,
+                } if actual_bytes == oversized_len && max_bytes == MAX_WEIGHTS_FILE_BYTES
+            ),
+            "esperado ClassifierError::WeightsFileTooLarge antes de hash/parse, recebido: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("exceeds maximum allowed size"),
+            "mensagem de erro deve mencionar limite de tamanho: {err}"
+        );
+    }
+
+    #[test]
+    fn load_from_readonly_file_accepts_valid_weights_within_limit() {
+        let guard = temp_weights_path("valid");
+        std::fs::write(&guard.0, DEFAULT_MODEL_WEIGHTS_JSON)
+            .expect("write default weights to temp file");
+        let mut perms = std::fs::metadata(&guard.0).expect("metadata").permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&guard.0, perms).expect("set readonly permissions");
+
+        let classifier = PinnedSemanticClassifier::load_from_readonly_file(
+            &guard.0,
+            default_model_weights_hash(),
+        )
+        .expect("arquivo de pesos válido dentro do teto deve carregar");
+        assert_eq!(classifier.weights_hash(), default_model_weights_hash());
     }
 }
