@@ -745,7 +745,9 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
 ) -> None:
     """Guardrail #1: bloqueia AWS IPv6 IMDS, RFC1918/CGNAT/ULA, DNS rebinding e proxies de ambiente."""
     import ast
+    import os
     import socket
+    import sys
     import threading
     import urllib.request
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -807,6 +809,7 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
         "rebind-loopback.example": [
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
         ],
+        "localhost": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 8545))],
         "public-rpc.example": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
     }
 
@@ -829,13 +832,17 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
             with pytest.raises(ValueError, match="FAIL_CLOSED"):
                 validate_rpc_url(f"https://{rebind_host}/rpc", resolve_dns=True)
 
+        # localhost resolvendo para 127.0.0.1 continua permitido.
+        assert (
+            validate_rpc_url("http://localhost:8545", resolve_dns=True) == "http://localhost:8545"
+        )
         assert (
             validate_rpc_url("https://public-rpc.example/rpc", resolve_dns=True)
             == "https://public-rpc.example/rpc"
         )
 
     # (c) Verificação de fábrica `build_hardened_httpx_client`, `ProxyHandler({})` e bypass de
-    #     `HTTP_PROXY`/`HTTPS_PROXY` em consumidores reais.
+    #     `HTTP_PROXY`/`HTTPS_PROXY` em consumidores reais com servidor proxy armadilha.
     with build_hardened_httpx_client(timeout=2.0) as hardened_client:
         assert hardened_client.follow_redirects is False
         assert hardened_client._trust_env is False
@@ -848,9 +855,6 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
     assert all(handler.proxies == {} for handler in proxy_handlers)
 
     # Garante que `_NO_REDIRECT_OPENER` ignora `HTTP_PROXY`/`HTTPS_PROXY` mesmo presentes no startup.
-    import os
-    import sys
-
     proxy_env = dict(os.environ)
     proxy_env["HTTP_PROXY"] = "http://127.0.0.1:1"
     proxy_env["HTTPS_PROXY"] = "http://127.0.0.1:1"
@@ -872,6 +876,21 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
         check=False,
     )
     assert probe.returncode == 0, f"_NO_REDIRECT_OPENER herdou proxy de ambiente: {probe.stderr}"
+
+    proxy_hits: list[str] = []
+
+    class _TrapProxyHandler(BaseHTTPRequestHandler):
+        def _trap(self) -> None:
+            proxy_hits.append(f"{self.command} {self.path}")
+            self.send_response(599)
+            self.end_headers()
+
+        do_GET = _trap
+        do_POST = _trap
+        do_CONNECT = _trap
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
 
     class _LoopbackJsonHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -904,17 +923,19 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             del format, args
 
-    # Aponta proxies de ambiente para porta inalcançável e limpa NO_PROXY.
-    for env_key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"):
-        monkeypatch.setenv(env_key, "http://127.0.0.1:1")
-    for no_proxy_key in ("NO_PROXY", "no_proxy"):
-        monkeypatch.setenv(no_proxy_key, "")
-
-    server = HTTPServer(("127.0.0.1", 0), _LoopbackJsonHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    proxy_server = HTTPServer(("127.0.0.1", 0), _TrapProxyHandler)
+    target_server = HTTPServer(("127.0.0.1", 0), _LoopbackJsonHandler)
+    proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)
+    target_thread = threading.Thread(target=target_server.serve_forever, daemon=True)
+    proxy_thread.start()
+    target_thread.start()
     try:
-        base_url = f"http://127.0.0.1:{server.server_port}"
+        trap_proxy_url = f"http://127.0.0.1:{proxy_server.server_port}"
+        base_url = f"http://127.0.0.1:{target_server.server_port}"
+        for env_key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"):
+            monkeypatch.setenv(env_key, trap_proxy_url)
+        for no_proxy_key in ("NO_PROXY", "no_proxy"):
+            monkeypatch.setenv(no_proxy_key, "")
 
         assert JunoReceiptAnchorClient._default_http_get(f"{base_url}/status", 2.0) == {
             "data": {"ok": True}
@@ -954,12 +975,17 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
             assert evm_watcher._http_client is not None
             assert evm_watcher._http_client._trust_env is False
             assert evm_watcher.get_latest_block() == 1
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2.0)
 
-    # Guarda AST: nenhuma construção direta de `httpx.Client(...)` fora de `transport.py`.
+        assert proxy_hits == [], f"Proxy de ambiente foi acionado indevidamente: {proxy_hits}"
+    finally:
+        proxy_server.shutdown()
+        proxy_server.server_close()
+        target_server.shutdown()
+        target_server.server_close()
+        proxy_thread.join(timeout=2.0)
+        target_thread.join(timeout=2.0)
+
+    # (d) Guarda AST: nenhuma construção direta de `httpx.Client(...)` fora de `transport.py`.
     package_dir = Path(__file__).resolve().parents[1] / "src" / "arkhe_juno_relayer"
     direct_client_calls: list[str] = []
     for path in sorted(package_dir.glob("*.py")):
