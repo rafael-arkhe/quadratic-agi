@@ -1,11 +1,11 @@
-//! Nonce store com persistência em ficheiro para bloquear replay
+//! Nonce store com persistência em arquivo para bloquear replay
 //! após reinício. Para múltiplas réplicas, usar um armazenamento
-//! partilhado (base de dados, Redis) com transação.
+//! compartilhado (banco de dados, Redis) com transação.
 
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -76,16 +76,22 @@ impl Default for InMemoryNonceStore {
 #[cfg(any(test, feature = "test-utils"))]
 impl NonceStore for InMemoryNonceStore {
     fn consume(&self, nonce: &[u8; 32]) -> bool {
-        self.consumed.lock().unwrap().insert(*nonce)
+        match self.consumed.lock() {
+            Ok(mut set) => set.insert(*nonce),
+            Err(_) => false,
+        }
     }
 
     fn is_consumed(&self, nonce: &[u8; 32]) -> bool {
-        self.consumed.lock().unwrap().contains(nonce)
+        match self.consumed.lock() {
+            Ok(set) => set.contains(nonce),
+            Err(_) => true,
+        }
     }
 }
 
-/// Persiste os nonces consumidos num ficheiro de texto (hex por linha).
-/// No arranque, lê o ficheiro para reconstruir o conjunto.
+/// Persiste os nonces consumidos em um arquivo de texto (hex por linha).
+/// Na inicialização, lê o arquivo com limite estrito de bytes por linha para reconstruir o conjunto.
 pub struct FileNonceStore {
     consumed: Mutex<HashSet<[u8; 32]>>,
     path: std::path::PathBuf,
@@ -97,11 +103,43 @@ impl FileNonceStore {
         let mut consumed = HashSet::new();
         if path.exists() {
             let file = File::open(&path)?;
-            let reader = BufReader::new(file);
-            for line in reader.lines() {
-                let line = line?;
+            let mut reader = BufReader::new(file);
+            let mut buf = Vec::with_capacity(MAX_NONCE_LINE_BYTES + 1);
+            loop {
+                buf.clear();
+                let bytes_read = reader
+                    .by_ref()
+                    .take((MAX_NONCE_LINE_BYTES + 1) as u64)
+                    .read_until(b'\n', &mut buf)?;
+                if bytes_read == 0 {
+                    break;
+                }
+                if buf.len() > MAX_NONCE_LINE_BYTES && !buf.ends_with(b"\n") {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        format!(
+                            "linha no arquivo de nonces excede o limite de {MAX_NONCE_LINE_BYTES} bytes"
+                        ),
+                    ));
+                }
+                let line_bytes = buf.strip_suffix(b"\n").unwrap_or(&buf);
+                let line_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+                if line_bytes.len() > MAX_NONCE_LINE_BYTES {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        format!(
+                            "linha no arquivo de nonces excede o limite de {MAX_NONCE_LINE_BYTES} bytes"
+                        ),
+                    ));
+                }
+                let line = std::str::from_utf8(line_bytes).map_err(|err| {
+                    Error::new(
+                        ErrorKind::InvalidData,
+                        format!("UTF-8 inválido no arquivo de nonces: {err}"),
+                    )
+                })?;
                 if line.len() == 64 {
-                    if let Ok(bytes) = hex::decode(&line) {
+                    if let Ok(bytes) = hex::decode(line) {
                         if bytes.len() == 32 {
                             let mut arr = [0u8; 32];
                             arr.copy_from_slice(&bytes);
@@ -124,12 +162,16 @@ impl FileNonceStore {
             .open(&self.path)?;
         writeln!(file, "{}", hex::encode(nonce))?;
         file.flush()?;
+        file.sync_data()?;
         Ok(())
     }
 
     /// Consome um nonce retornando erro explícito em falha de E/S ou mutex envenenado.
     pub fn try_consume(&self, nonce: &[u8; 32]) -> Result<bool, NonceStoreError> {
-        let mut set = self.consumed.lock().unwrap();
+        let mut set = self
+            .consumed
+            .lock()
+            .map_err(|_| NonceStoreError::LockPoisoned)?;
         if set.contains(nonce) {
             return Ok(false);
         }
@@ -140,26 +182,33 @@ impl FileNonceStore {
 
     /// Consulta se um nonce já foi consumido retornando erro explícito em mutex envenenado.
     pub fn try_is_consumed(&self, nonce: &[u8; 32]) -> Result<bool, NonceStoreError> {
-        Ok(self.consumed.lock().unwrap().contains(nonce))
+        let set = self
+            .consumed
+            .lock()
+            .map_err(|_| NonceStoreError::LockPoisoned)?;
+        Ok(set.contains(nonce))
     }
 }
 
 impl NonceStore for FileNonceStore {
     fn consume(&self, nonce: &[u8; 32]) -> bool {
-        let mut set = self.consumed.lock().unwrap();
-        if set.contains(nonce) {
-            return false;
+        match self.try_consume(nonce) {
+            Ok(consumed) => consumed,
+            Err(e) => {
+                eprintln!("[FileNonceStore] falha fail-closed ao consumir nonce: {e}");
+                false
+            }
         }
-        if let Err(e) = self.persist(nonce) {
-            eprintln!("[FileNonceStore] persist failed: {e}");
-            return false;
-        }
-        set.insert(*nonce);
-        true
     }
 
     fn is_consumed(&self, nonce: &[u8; 32]) -> bool {
-        self.consumed.lock().unwrap().contains(nonce)
+        match self.try_is_consumed(nonce) {
+            Ok(consumed) => consumed,
+            Err(e) => {
+                eprintln!("[FileNonceStore] falha fail-closed ao consultar nonce: {e}");
+                true
+            }
+        }
     }
 }
 
