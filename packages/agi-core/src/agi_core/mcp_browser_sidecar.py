@@ -267,10 +267,11 @@ class BrowserSandboxSidecarEngine:
     Contrato fail-closed de sanitização DOM:
     - Descarta conteúdo de `<script>` e `<style>` durante o parsing HTML.
     - Aplica `sanitize_browser_dom_text` (fonte única canônica `triage_multimodal_text`)
-      em todos os campos textuais retornados ao agente (`title`, `full_text`,
-      `selected.text` e `clicked_text`), sinalizando explicitamente
-      `sanitized_redaction: bool` nas respostas de `browser.navigate`, `browser.click`
-      e `browser.extract_dom`.
+      em todos os campos textuais e atributos DOM retornados ao agente (`title`,
+      `full_text`, `inputs`, `selected.text`, `selected.value`, `selected.href` —
+      com decodificação de query/fragmento via `urllib.parse.unquote_plus` — e
+      `clicked_text`), sinalizando explicitamente `sanitized_redaction: bool` nas
+      respostas de `browser.navigate`, `browser.click` e `browser.extract_dom`.
     """
 
     def __init__(
