@@ -99,8 +99,8 @@ class AuthorityTrustStoreProtocol(Protocol):
 class AnchorAuthorityServiceProtocol(Protocol):
     """Contrato do serviço de registro de âncoras assinado por `anchor_authority`."""
 
-    anchor_path: str
-    allowed_root: str
+    registry_path: str
+    allowed_root: str | None
     lock_timeout_sec: float
 
     def initialize_empty_registry(self) -> dict[str, Any]: ...
