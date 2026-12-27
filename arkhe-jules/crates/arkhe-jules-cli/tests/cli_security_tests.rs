@@ -102,6 +102,7 @@ fn cli_binary_fails_closed_when_daemon_socket_is_unreachable() {
             "fix",
         ],
         vec!["reconcile", "--socket", sock_str],
+        vec!["reconcile-journal-hold", "--socket", sock_str],
         vec![
             "promote",
             "--socket",
@@ -141,7 +142,7 @@ fn cli_delegates_run_reconcile_and_promote_exclusively_over_unix_ipc() {
 
     let server = std::thread::spawn(move || {
         let mut received = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             let (mut stream, _) = listener.accept().unwrap();
             let raw = read_frame(&mut stream);
             let req: DaemonRequest = serde_json::from_slice(&raw).unwrap();
@@ -150,7 +151,9 @@ fn cli_delegates_run_reconcile_and_promote_exclusively_over_unix_ipc() {
                     code: "pre_dispatch_rejected".into(),
                     message: "expected Approver".into(),
                 },
-                DaemonRequest::Reconcile => DaemonResponse::Reconciled { outcomes: vec![] },
+                DaemonRequest::Reconcile | DaemonRequest::ReconcileJournalHold => {
+                    DaemonResponse::Reconciled { outcomes: vec![] }
+                }
                 DaemonRequest::Promote(_) => DaemonResponse::Error {
                     code: "promotion_rejected".into(),
                     message: "invalid signature".into(),
@@ -212,8 +215,19 @@ fn cli_delegates_run_reconcile_and_promote_exclusively_over_unix_ipc() {
         .unwrap();
     assert!(!promote_out.status.success());
 
+    let hold_out = Command::new(bin_path())
+        .env_remove("JULES_API_KEY")
+        .args(["reconcile-journal-hold", "--socket", sock_str])
+        .output()
+        .unwrap();
+    assert!(
+        hold_out.status.success(),
+        "reconcile-journal-hold failed: {}",
+        String::from_utf8_lossy(&hold_out.stderr)
+    );
+
     let received = server.join().unwrap();
-    assert_eq!(received.len(), 3);
+    assert_eq!(received.len(), 4);
     assert!(matches!(
         &received[0],
         DaemonRequest::RunSession(r)
@@ -224,6 +238,7 @@ fn cli_delegates_run_reconcile_and_promote_exclusively_over_unix_ipc() {
         &received[2],
         DaemonRequest::Promote(p) if p.approvals.len() == 1 && p.approvals[0].key_id == "approver-1"
     ));
+    assert!(matches!(&received[3], DaemonRequest::ReconcileJournalHold));
 
     let _ = std::fs::remove_file(&sock_path);
 }

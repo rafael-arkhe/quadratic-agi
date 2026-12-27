@@ -1,5 +1,8 @@
 use arkhe_jules_core::{ContentHash, Timestamp};
-use arkhe_jules_daemon::{AsyncSqliteJournal, JournalActorConfig, JournalRecoveryState};
+use arkhe_jules_daemon::{
+    AsyncSqliteJournal, JournalActorConfig, JournalRecoveryState,
+    JOURNAL_HOLD_RECOVERY_QUARANTINE_REASON,
+};
 use arkhe_jules_journal::{AdmissionResult, JournalError, Status};
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
@@ -109,7 +112,7 @@ async fn enters_hold_and_recovers_cleanly_after_novel_io_fault() {
     //    reconcile_from_hold() deve falhar e manter o ator em HoldOnFault.
     std::fs::set_permissions(&guard.path, Permissions::from_mode(0o444)).unwrap();
     let reconcile_fail = journal
-        .reconcile_from_hold()
+        .reconcile_from_hold(JOURNAL_HOLD_RECOVERY_QUARANTINE_REASON)
         .await
         .expect_err("reconcile_from_hold deve falhar enquanto o banco estiver somente-leitura");
     assert!(
@@ -129,10 +132,11 @@ async fn enters_hold_and_recovers_cleanly_after_novel_io_fault() {
 
     // 6. Após remediar o erro de I/O no filesystem, reconcile_from_hold() reabre e verifica o journal.
     std::fs::set_permissions(&guard.path, Permissions::from_mode(0o644)).unwrap();
-    journal
-        .reconcile_from_hold()
+    let quarantined = journal
+        .reconcile_from_hold(JOURNAL_HOLD_RECOVERY_QUARANTINE_REASON)
         .await
         .expect("reconcile_from_hold deve recuperar o ator após remediação do I/O");
+    assert!(quarantined.is_empty());
     assert_eq!(journal.recovery_state(), JournalRecoveryState::Healthy);
 
     // 7. Novas escritas voltam a funcionar com durabilidade e leituras íntegras.
@@ -186,10 +190,11 @@ async fn enters_hold_on_writer_panic_and_recovers_after_reconcile() {
         "escrita deve permanecer bloqueada em HoldOnFault após panic"
     );
 
-    journal
-        .reconcile_from_hold()
+    let quarantined = journal
+        .reconcile_from_hold(JOURNAL_HOLD_RECOVERY_QUARANTINE_REASON)
         .await
         .expect("reconcile_from_hold deve restaurar ator após panic contido");
+    assert!(quarantined.is_empty());
     assert_eq!(journal.recovery_state(), JournalRecoveryState::Healthy);
 
     let admitted = journal.admit_operation(op, params).await.unwrap();

@@ -241,6 +241,10 @@ pub async fn serve_connection(
         Ok(DaemonRequest::Reconcile) => ("reconcile", service.handle_reconcile().await),
         Ok(DaemonRequest::Promote(req)) => ("promote", service.handle_promote(req).await),
         Ok(DaemonRequest::Health) => ("health", service.handle_health().await),
+        Ok(DaemonRequest::ReconcileJournalHold) => (
+            "reconcile_journal_hold",
+            service.handle_reconcile_journal_hold().await,
+        ),
         Err(err) => (
             "invalid",
             DaemonResponse::Error {

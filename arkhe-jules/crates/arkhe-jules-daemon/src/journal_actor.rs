@@ -3,7 +3,8 @@ use crate::journal_actor_commands::{
     ReadCommand, WriteCommand, WriterClosure,
 };
 use crate::journal_actor_workers::{
-    reopen_and_verify_journal, run_reader_loop, spawn_writer_thread,
+    quarantine_stranded_in_flight_rows, reopen_and_verify_journal, run_reader_loop,
+    spawn_writer_thread,
 };
 use arkhe_jules_core::ContentHash;
 use arkhe_jules_journal::{
@@ -130,12 +131,17 @@ impl AsyncSqliteJournal {
         }
     }
 
-    /// Executa reconciliação explícita e reabertura verificada do journal a partir de `HoldOnFault`.
+    /// Executa reconciliação explícita e reabertura verificada do journal a partir de `HoldOnFault`,
+    /// quarentenando atomicamente quaisquer linhas `Status::InFlight` órfãs antes de reinstalar handles
+    /// e retornar ao estado `Healthy`.
     ///
     /// Enquanto a reconciliação estiver em andamento (`Reconciling`), novas escritas
-    /// permanecem bloqueadas fail-closed. Se qualquer etapa de reabertura ou validação
+    /// permanecem bloqueadas fail-closed. Se qualquer etapa de reabertura, validação ou quarentena
     /// falhar, o ator retorna a `HoldOnFault` com novo `fault_digest`.
-    pub async fn reconcile_from_hold(&self) -> Result<(), JournalError> {
+    pub async fn reconcile_from_hold(
+        &self,
+        quarantine_reason: &str,
+    ) -> Result<Vec<ContentHash>, JournalError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(channel_closed_err());
         }
@@ -146,7 +152,7 @@ impl AsyncSqliteJournal {
                 .lock()
                 .map_err(|_| JournalError::LockPoisoned)?;
             match *guard {
-                JournalRecoveryState::Healthy => return Ok(()),
+                JournalRecoveryState::Healthy => return Ok(Vec::new()),
                 JournalRecoveryState::Reconciling => {
                     return Err(JournalError::Sqlite(
                         "FAIL_CLOSED: journal actor is already reconciling".into(),
@@ -160,6 +166,7 @@ impl AsyncSqliteJournal {
 
         let path = self.path.clone();
         let busy_timeout_ms = self.config.busy_timeout_ms;
+        let quarantine_reason = quarantine_reason.to_string();
         let reader_count = self
             .read_txs
             .lock()
@@ -169,18 +176,29 @@ impl AsyncSqliteJournal {
             .unwrap_or_else(|| self.config.reader_threads.max(1));
 
         let reopen_result = tokio::task::spawn_blocking(move || {
-            reopen_and_verify_journal(&path, busy_timeout_ms, reader_count)
+            let (reopened_writer, reopened_readers) =
+                reopen_and_verify_journal(&path, busy_timeout_ms, reader_count)
+                    .map_err(|err| ("reconcile_failed", err))?;
+            let quarantined_ids =
+                quarantine_stranded_in_flight_rows(&reopened_writer, &quarantine_reason)
+                    .map_err(|err| ("reconcile_quarantine_failed", err))?;
+            Ok::<_, (&'static str, JournalError)>((
+                reopened_writer,
+                reopened_readers,
+                quarantined_ids,
+            ))
         })
         .await;
 
-        let (reopened_writer, reopened_readers) = match reopen_result {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(err)) => {
-                enter_hold(
-                    &self.recovery_state,
-                    "reconcile_failed",
-                    format!("reconciliation verification failed: {err}"),
-                );
+        let (reopened_writer, reopened_readers, quarantined_ids) = match reopen_result {
+            Ok(Ok(triple)) => triple,
+            Ok(Err((fault_kind, err))) => {
+                let detail = if fault_kind == "reconcile_quarantine_failed" {
+                    format!("reconciliation InFlight quarantine failed: {err}")
+                } else {
+                    format!("reconciliation verification failed: {err}")
+                };
+                enter_hold(&self.recovery_state, fault_kind, detail);
                 return Err(err);
             }
             Err(join_err) => {
@@ -224,8 +242,11 @@ impl AsyncSqliteJournal {
             .lock()
             .map_err(|_| JournalError::LockPoisoned)?;
         *guard = JournalRecoveryState::Healthy;
-        tracing::info!("ator de journal reconciliado e retornado ao estado Healthy");
-        Ok(())
+        tracing::info!(
+            quarantined_count = quarantined_ids.len(),
+            "ator de journal reconciliado e retornado ao estado Healthy"
+        );
+        Ok(quarantined_ids)
     }
 
     async fn install_reconciled_writer(

@@ -8,7 +8,12 @@ use crate::journal_actor_commands::{
     check_healthy, enter_hold, hold_block_error, observe_fault_result, panic_payload_message,
     JournalRecoveryState, ReadCommand, WriteCommand,
 };
-use arkhe_jules_journal::{JournalError, SqliteJournal, SqliteJournalReader};
+use arkhe_jules_core::ContentHash;
+use arkhe_jules_journal::{
+    JournalError, ReconcileCandidate, SqliteJournal, SqliteJournalReader, Status,
+    DEFAULT_RECONCILE_BATCH_SIZE,
+};
+use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -71,6 +76,45 @@ pub(crate) fn reopen_and_verify_journal(
         readers.push(reader);
     }
     Ok((reopened, readers))
+}
+
+/// Varre paginadamente o journal recém-reaberto (ainda isolado em `Reconciling`, antes de
+/// reinstalar handles ou expor `Healthy`) e coloca em quarentena (`ManualReconciliationRequired`)
+/// todas as operações `Status::InFlight` órfãs em tempo O(N) e espaço O(B) por página.
+pub(crate) fn quarantine_stranded_in_flight_rows(
+    reopened: &SqliteJournal,
+    quarantine_reason: &str,
+) -> Result<Vec<ContentHash>, JournalError> {
+    let mut quarantined = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor: Option<(i64, String)> = None;
+
+    loop {
+        let page = reopened.list_reconcilable(DEFAULT_RECONCILE_BATCH_SIZE, cursor.clone())?;
+        if page.is_empty() {
+            break;
+        }
+        let page_len = page.len();
+        cursor = page.last().map(ReconcileCandidate::cursor);
+
+        for entry in page {
+            if !seen.insert(entry.operation_id) {
+                continue;
+            }
+            if entry.status == Status::InFlight
+                && reopened
+                    .quarantine_in_flight_for_startup(entry.operation_id, quarantine_reason)?
+            {
+                quarantined.push(entry.operation_id);
+            }
+        }
+
+        if page_len < DEFAULT_RECONCILE_BATCH_SIZE {
+            break;
+        }
+    }
+
+    Ok(quarantined)
 }
 
 pub(crate) fn spawn_writer_thread(

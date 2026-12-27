@@ -1371,7 +1371,7 @@ impl DaemonService {
             } => Some(DaemonResponse::Error {
                 code: JOURNAL_HOLD_ACTIVE_CODE.into(),
                 message: format!(
-                    "FAIL_CLOSED: ator de journal SQLite em HoldOnFault (fault_digest={fault_digest}): {reason}; execute handle_reconcile_journal_hold() após remediar a falha"
+                    "FAIL_CLOSED: ator de journal SQLite em HoldOnFault (fault_digest={fault_digest}): {reason}; execute `arkhe-jules reconcile-journal-hold` (IPC reconcile_journal_hold) após remediar a falha"
                 ),
             }),
             JournalRecoveryState::Reconciling => Some(DaemonResponse::Error {
@@ -2649,85 +2649,54 @@ impl DaemonService {
             };
         }
 
+        if let Some(q) = &self.l10_quarantine {
+            if let Err(err) = q
+                .check_dispatch_allowed_async(
+                    "reconcile_journal_hold",
+                    "journal_hold_recovery",
+                    self.policy_digest.as_bytes(),
+                )
+                .await
+            {
+                self.metrics.record_l10_quarantine_block();
+                return DaemonResponse::Error {
+                    code: l10_block_error_code(&err).into(),
+                    message: err.to_string(),
+                };
+            }
+        }
+
         if matches!(self.journal.recovery_state(), JournalRecoveryState::Healthy) {
             return DaemonResponse::Reconciled {
                 outcomes: Vec::new(),
             };
         }
 
-        if let Err(err) = self.journal.reconcile_from_hold().await {
-            return DaemonResponse::Error {
-                code: JOURNAL_HOLD_ACTIVE_CODE.into(),
-                message: format!(
-                    "FAIL_CLOSED: falha ao reconciliar HoldOnFault do journal SQLite: {err}"
-                ),
-            };
-        }
-
-        let mut outcomes = Vec::new();
-        let mut seen = HashSet::new();
-        let mut cursor: Option<(i64, String)> = None;
-
-        loop {
-            let page = match self
-                .journal
-                .list_reconcilable(DEFAULT_RECONCILE_BATCH_SIZE, cursor.clone())
-                .await
-            {
-                Ok(page) => page,
-                Err(err) => {
-                    if let Some(hold_resp) = self.journal_hold_error() {
-                        return hold_resp;
-                    }
-                    return DaemonResponse::Error {
-                        code: "journal_error".into(),
-                        message: err.to_string(),
-                    };
-                }
-            };
-            if page.is_empty() {
-                break;
+        let quarantined_ids = match self
+            .journal
+            .reconcile_from_hold(JOURNAL_HOLD_RECOVERY_QUARANTINE_REASON)
+            .await
+        {
+            Ok(ids) => ids,
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: JOURNAL_HOLD_ACTIVE_CODE.into(),
+                    message: format!(
+                        "FAIL_CLOSED: falha ao reconciliar HoldOnFault do journal SQLite: {err}"
+                    ),
+                };
             }
-            let page_len = page.len();
-            cursor = page.last().map(ReconcileCandidate::cursor);
+        };
 
-            for entry in page {
-                if !seen.insert(entry.operation_id) {
-                    continue;
-                }
-                if entry.status == Status::InFlight {
-                    match self
-                        .journal
-                        .quarantine_in_flight_for_startup(
-                            entry.operation_id,
-                            JOURNAL_HOLD_RECOVERY_QUARANTINE_REASON,
-                        )
-                        .await
-                    {
-                        Ok(true) => {
-                            outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
-                                operation_id: entry.operation_id.to_hex(),
-                                reason: JOURNAL_HOLD_RECOVERY_QUARANTINE_REASON.to_string(),
-                            });
-                        }
-                        Ok(false) => {}
-                        Err(err) => {
-                            if let Some(hold_resp) = self.journal_hold_error() {
-                                return hold_resp;
-                            }
-                            return DaemonResponse::Error {
-                                code: "journal_error".into(),
-                                message: err.to_string(),
-                            };
-                        }
-                    }
-                }
-            }
-
-            if page_len < DEFAULT_RECONCILE_BATCH_SIZE {
-                break;
-            }
-        }
+        let outcomes = quarantined_ids
+            .into_iter()
+            .map(
+                |operation_id| ReconcileOutcome::RequiresOperatorResolution {
+                    operation_id: operation_id.to_hex(),
+                    reason: JOURNAL_HOLD_RECOVERY_QUARANTINE_REASON.to_string(),
+                },
+            )
+            .collect();
 
         DaemonResponse::Reconciled { outcomes }
     }

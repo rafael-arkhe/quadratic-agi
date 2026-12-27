@@ -4628,10 +4628,15 @@ async fn finalize_executed_session_journal_error_quarantines_inflight_row_for_re
         "handle_reconcile must fail closed with journal_hold_active before handle_reconcile_journal_hold(), got {blocked_reconcile:?}"
     );
 
-    let hold_resp = service.handle_reconcile_journal_hold().await;
+    let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
+    let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+    let server_handle = tokio::spawn(run_unix_server(listener, service.clone(), auth));
+
+    let hold_resp = send_ipc(&env.socket_path, &DaemonRequest::ReconcileJournalHold).await;
+    server_handle.abort();
     let hold_outcomes = match hold_resp {
         DaemonResponse::Reconciled { outcomes } => outcomes,
-        other => panic!("expected Reconciled from handle_reconcile_journal_hold, got {other:?}"),
+        other => panic!("expected Reconciled from IPC ReconcileJournalHold, got {other:?}"),
     };
     assert!(
         hold_outcomes.iter().any(|o| matches!(
