@@ -371,8 +371,7 @@ def test_jinja_and_prompt_artifacts_reject_ssti_block_tags_hex_escapes_and_fullw
     assert validate_jinja_template(safe_template, source_name="safe.jinja") == safe_template
 
     safe_mdc = (
-        "---\ndescription: Prompt seguro\nalwaysApply: true\n---\n"
-        f"{safe_template}"
+        f"---\ndescription: Prompt seguro\nalwaysApply: true\n---\n{safe_template}"
     ).encode()
     res_safe_mdc = validate_artifact_bytes(safe_mdc, source_name="safe.mdc")
     assert res_safe_mdc.detected_format == ArtifactFormat.PROMPT
