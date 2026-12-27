@@ -38,6 +38,8 @@ from agi_core.langgraph_contract import (
     MultimodalTriageResult,
     Ring06HandoffEnvelope,
     TripwireEvent,
+    canonical_json_dumps,
+    strict_json_loads,
     strip_active_media_metadata,
     triage_multimodal_text,
 )
@@ -109,6 +111,22 @@ def _b64url_encode(raw: bytes) -> str:
 def _b64url_decode(encoded: str) -> bytes:
     pad = "=" * (-len(encoded) % 4)
     return base64.urlsafe_b64decode(encoded + pad)
+
+
+def _strict_json_loads(raw: str | bytes | bytearray, *, context: str) -> Any:
+    """Desserializa JSON estritamente fail-closed (F0.1) delegando a `langgraph_contract.strict_json_loads`."""
+    try:
+        return strict_json_loads(raw)
+    except LangGraphContractError as exc:
+        raise RuntimeClientError(f"FAIL_CLOSED: {context}: {exc}") from exc
+
+
+def _strict_json_dumps_bytes(payload: Mapping[str, Any], *, context: str) -> bytes:
+    """Serializa payload JSON canônico (F0.1, `allow_nan=False`, NFC + RFC 8785 JCS) em UTF-8."""
+    try:
+        return canonical_json_dumps(payload).encode("utf-8")
+    except LangGraphContractError as exc:
+        raise RuntimeClientError(f"FAIL_CLOSED: {context}: {exc}") from exc
 
 
 def _validate_timeout_secs(timeout_secs: float) -> float:
