@@ -903,7 +903,11 @@ class ReasoningVerifier:
             )
 
         isolated_lhs_targets = {f"{a}*x", f"{a}x"}
+        original_lhs_targets = {f"{a}*x+{b}", f"{a}x+{b}"}
+        if b < 0:
+            original_lhs_targets.update({f"{a}*x-{abs(b)}", f"{a}x-{abs(b)}"})
         expected_isolated_frac = Fraction(expected_isolated)
+        expected_rhs_frac = Fraction(rhs)
         expected_x_frac = Fraction(expected_x)
 
         has_isolated = False
@@ -950,6 +954,16 @@ class ReasoningVerifier:
                     parsed_rhs.append(parsed)
                 if _is_exact_int_literal(parsed_rhs[-1][0], expected_x):
                     has_x_step = True
+            elif lhs_compact in original_lhs_targets:
+                for part in parts[1:]:
+                    parsed = _parse_and_eval_arithmetic(part)
+                    if parsed is None or parsed[1] != expected_rhs_frac:
+                        return self._reject(
+                            task,
+                            response,
+                            reason="FAIL_CLOSED:inconsistent_derivation_step",
+                            checked_invariants=("linear_isolation_exact", "linear_solution_step"),
+                        )
             elif "x" not in lhs_compact:
                 parsed_chain = [_parse_and_eval_arithmetic(part) for part in parts]
                 if any(item is None for item in parsed_chain):
@@ -967,6 +981,13 @@ class ReasoningVerifier:
                         reason="FAIL_CLOSED:inconsistent_derivation_step",
                         checked_invariants=("linear_isolation_exact", "linear_solution_step"),
                     )
+            else:
+                return self._reject(
+                    task,
+                    response,
+                    reason="FAIL_CLOSED:inconsistent_derivation_step",
+                    checked_invariants=("linear_isolation_exact", "linear_solution_step"),
+                )
 
         if not (has_isolated and has_x_step):
             return self._reject(
