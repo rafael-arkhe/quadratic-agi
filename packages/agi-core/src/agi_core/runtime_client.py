@@ -277,6 +277,9 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
+# Contrato fail-closed: o opener HTTP desabilita redirecionamentos (3xx) e proxies de
+# ambiente (`urllib.request.ProxyHandler({})`) para impedir desvio de tráfego via
+# HTTP_PROXY/HTTPS_PROXY/ALL_PROXY.
 _NO_REDIRECT_OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({}),
     _NoRedirectHandler(),

@@ -570,6 +570,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "    'http://[::ffff:169.254.169.254]/latest/meta-data/',\n"
             "    'http://[fd00:ec2::254]/latest/meta-data/',\n"
             "    'https://[fd00:ec2::254]/latest/meta-data/',\n"
+            "    'http://10.0.0.1:8545',\n"
             "    'https://10.0.0.1:8545',\n"
             "    'https://100.64.0.1:8545',\n"
             "    'https://172.16.0.5:8545',\n"
@@ -1920,6 +1921,7 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             "http://[::ffff:169.254.169.254]",
             "http://[fd00:ec2::254]",
             "https://[fd00:ec2::254]",
+            "http://10.0.0.1",
             "https://10.0.0.1:8080",
             "https://100.64.0.1:8080",
             "https://172.16.0.5:8080",
@@ -1948,6 +1950,7 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             "http://169.254.169.254",
             "http://[::ffff:169.254.169.254]",
             "http://[fd00:ec2::254]",
+            "https://[fd00:ec2::254]",
             "http://10.0.0.1:8080",
             "http://100.64.0.1:8080",
             "http://172.16.0.5:8080",

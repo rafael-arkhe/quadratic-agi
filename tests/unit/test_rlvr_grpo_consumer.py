@@ -434,3 +434,48 @@ def test_modular_invariant_rejects_missing_arithmetic_steps() -> None:
     assert verdict_multiline.verified is False
     assert verdict_multiline.reward == 0.0
     assert "inconsistent_derivation" in verdict_multiline.reason
+
+
+def test_linear_derivation_rejects_contradictory_non_isolated_x_equations() -> None:
+    """Rejeita fail-closed equações com `x` não-isolado fora da allowlist estrita."""
+    verifier = ReasoningVerifier()
+    linear_task = ReasoningTask.linear_derivation(
+        task_id="lin-non-isolated-x-1",
+        split="train",
+        a=3,
+        b=5,
+        x_solution=4,
+    )
+
+    contradictory_cases = (
+        "Passo 1: 2*x = 999\nPasso 2: 3*x = 17 - 5 = 12\nPasso 3: x = 12 / 3 = 4\nFINAL: 4",
+        "Passo 1: x + 1 = 999\nPasso 2: 3*x = 17 - 5 = 12\nPasso 3: x = 12 / 3 = 4\nFINAL: 4",
+        "Passo 1: 3*x + 5 = 999\nPasso 2: 3*x = 17 - 5 = 12\nPasso 3: x = 12 / 3 = 4\nFINAL: 4",
+    )
+    for response in contradictory_cases:
+        verdict = verifier.verify(linear_task, response)
+        assert verdict.verified is False
+        assert verdict.reward == 0.0
+        assert "inconsistent_derivation" in verdict.reason
+
+    # Controle positivo: equação original exata na allowlist + passos válidos é aceita
+    valid_with_original = (
+        "Passo 0: 3*x + 5 = 17\nPasso 1: 3*x = 17 - 5 = 12\nPasso 2: x = 12 / 3 = 4\nFINAL: 4"
+    )
+    verdict_orig = verifier.verify(linear_task, valid_with_original)
+    assert verdict_orig.verified is True
+    assert verdict_orig.reward == 1.0
+
+    valid_with_original_compact = (
+        "Passo 0: 3x + 5 = 17\nPasso 1: 3x = 17 - 5 = 12\nPasso 2: x = 12 / 3 = 4\nFINAL: 4"
+    )
+    verdict_orig_compact = verifier.verify(linear_task, valid_with_original_compact)
+    assert verdict_orig_compact.verified is True
+    assert verdict_orig_compact.reward == 1.0
+
+    # Equação original isolada sem derivação de `3*x` e `x` continua rejeitada
+    only_original = "Passo 0: 3*x + 5 = 17\nFINAL: 4"
+    verdict_only_orig = verifier.verify(linear_task, only_original)
+    assert verdict_only_orig.verified is False
+    assert verdict_only_orig.reward == 0.0
+    assert "inconsistent_derivation" in verdict_only_orig.reason
