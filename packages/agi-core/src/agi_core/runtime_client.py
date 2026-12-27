@@ -268,6 +268,9 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
+# Contrato fail-closed: o opener HTTP desabilita redirecionamentos (3xx) e proxies de
+# ambiente (`urllib.request.ProxyHandler({})`) para impedir desvio de tráfego via
+# HTTP_PROXY/HTTPS_PROXY/ALL_PROXY.
 _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
@@ -276,7 +279,17 @@ def _validate_outbound_base_url(
     *,
     allow_insecure_http: bool = False,
 ) -> str:
-    """Valida `base_url` contra SSRF, credenciais embutidas, metadata/link-local e HTTP inseguro."""
+    """Valida `base_url` contra SSRF, credenciais embutidas, metadata/link-local, IPs privados e HTTP inseguro.
+
+    Contrato SSRF (O(1) sem resolução DNS síncrona):
+    - Rejeita IPs literais (incluindo IPv4-mapped IPv6 `::ffff:...`) em faixas
+      link-local, unspecified, multicast, reservadas, RFC 1918 (`10.0.0.0/8`,
+      `172.16.0.0/12`, `192.168.0.0/16`), CGNAT (`100.64.0.0/10`) e ULA/IMDSv6
+      (`fc00::/7`, incluindo `fd00:ec2::254`), preservando loopback (`127.0.0.1`, `::1`).
+    - Risco residual explícito: não executa resolução DNS síncrona e, portanto,
+      não bloqueia *DNS rebinding* (hostname público resolvendo para
+      `169.254.169.254` ou `fd00:ec2::254`).
+    """
     if not isinstance(base_url, str):
         raise RuntimeClientError("FAIL_CLOSED: base_url deve ser string válida.")
     cleaned = base_url.strip().rstrip("/")
@@ -332,7 +345,17 @@ def _validate_outbound_request_url(
     *,
     allow_insecure_http: bool = False,
 ) -> str:
-    """Valida URL completa de requisição HTTP contra SSRF, userinfo, metadata/link-local e HTTP inseguro."""
+    """Valida URL completa de requisição HTTP contra SSRF, userinfo, metadata/link-local, IPs privados e HTTP inseguro.
+
+    Contrato SSRF (O(1) sem resolução DNS síncrona):
+    - Rejeita IPs literais (incluindo IPv4-mapped IPv6 `::ffff:...`) em faixas
+      link-local, unspecified, multicast, reservadas, RFC 1918 (`10.0.0.0/8`,
+      `172.16.0.0/12`, `192.168.0.0/16`), CGNAT (`100.64.0.0/10`) e ULA/IMDSv6
+      (`fc00::/7`, incluindo `fd00:ec2::254`), preservando loopback (`127.0.0.1`, `::1`).
+    - Risco residual explícito: não executa resolução DNS síncrona e, portanto,
+      não bloqueia *DNS rebinding* (hostname público resolvendo para
+      `169.254.169.254` ou `fd00:ec2::254`).
+    """
     if not isinstance(url, str):
         raise RuntimeClientError(
             "FAIL_CLOSED: url deve ser string válida.",

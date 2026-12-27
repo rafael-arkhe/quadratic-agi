@@ -111,7 +111,17 @@ _BLOCKED_METADATA_HOSTS = frozenset(
 
 
 def _validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
-    """Valida a URL JSON-RPC em modo fail-closed contra SSRF, metadata/link-local e HTTP inseguro."""
+    """Valida a URL JSON-RPC em modo fail-closed contra SSRF, metadata/link-local, IPs privados e HTTP inseguro.
+
+    Contrato SSRF (O(1) sem resolução DNS síncrona):
+    - Rejeita IPs literais (incluindo IPv4-mapped IPv6 `::ffff:...`) em faixas
+      link-local, unspecified, multicast, reservadas, RFC 1918 (`10.0.0.0/8`,
+      `172.16.0.0/12`, `192.168.0.0/16`), CGNAT (`100.64.0.0/10`) e ULA/IMDSv6
+      (`fc00::/7`, incluindo `fd00:ec2::254`), preservando loopback (`127.0.0.1`, `::1`).
+    - Risco residual explícito: não executa resolução DNS síncrona e, portanto,
+      não bloqueia *DNS rebinding* (hostname público resolvendo para
+      `169.254.169.254` ou `fd00:ec2::254`).
+    """
     if not isinstance(url, str):
         raise ValueError("FAIL_CLOSED: URL JSON-RPC deve ser string válida.")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
@@ -195,6 +205,9 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
+# Contrato fail-closed: o opener JSON-RPC desabilita redirecionamentos (3xx) e proxies de
+# ambiente (`urllib.request.ProxyHandler({})`) para impedir desvio de tráfego via
+# HTTP_PROXY/HTTPS_PROXY/ALL_PROXY.
 _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
