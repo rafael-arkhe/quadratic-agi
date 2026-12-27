@@ -19,6 +19,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+import httpx
+
 from .errors import RelayerRejectionError, extract_rejection_reason_code
 from .payloads import (
     MAX_U32 as MAX_U32,
@@ -94,8 +96,15 @@ _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
 )
 
 
-def validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
+def validate_rpc_url(
+    url: str,
+    *,
+    allow_loopback_http: bool = True,
+    allow_private_ips: bool = False,
+    resolve_dns: bool = False,
+) -> str:
     """Valida URL HTTP/RPC em modo fail-closed contra SSRF, metadata/link-local e HTTP inseguro."""
+    del allow_private_ips, resolve_dns
     if not isinstance(url, str):
         raise ValueError("FAIL_CLOSED: URL RPC/LCD deve ser string válida.")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
@@ -183,6 +192,20 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def build_hardened_httpx_client(
+    *,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    headers: Mapping[str, str] | None = None,
+    max_connections: int | None = None,
+    max_keepalive_connections: int | None = None,
+    limits: httpx.Limits | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> httpx.Client:
+    """Fábrica canônica de `httpx.Client` endurecido (`trust_env=False`, `follow_redirects=False`)."""
+    del timeout, headers, max_connections, max_keepalive_connections, limits, transport
+    raise NotImplementedError("build_hardened_httpx_client ainda não implementado.")
 
 
 def _read_bounded(stream: Any, max_bytes: int = MAX_RPC_RESPONSE_BYTES) -> bytes:
