@@ -15,9 +15,12 @@ use arkhe_jules_daemon::{
 use arkhe_jules_kernel::TrustRootManifest;
 use arkhe_jules_router::ReviewPolicy;
 use arkhe_jules_safety_sidecar::{bind_loopback_metrics_listener, serve_loopback_metrics};
-use arkhe_jules_verifier::{SandboxVerificationRunner, SandboxVerifierConfig};
+use arkhe_jules_verifier::{
+    SandboxVerificationRunner, SandboxVerifierConfig, MAX_VERIFIER_CONFIG_BYTES,
+};
 use clap::Parser;
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -201,40 +204,40 @@ fn resolve_pinned_workload_id(
 }
 
 fn load_verifier_config(path: &Path) -> Result<SandboxVerifierConfig> {
-    let raw = std::fs::read_to_string(path).with_context(|| {
+    let file = std::fs::File::open(path).with_context(|| {
         format!(
-            "falha ao ler configuração do verificador em sandbox em {}",
+            "falha ao abrir configuração do verificador em sandbox em {}",
             path.display()
         )
     })?;
-    let config: SandboxVerifierConfig = serde_json::from_str(&raw).with_context(|| {
+    let mut raw = Vec::new();
+    file.take((MAX_VERIFIER_CONFIG_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .with_context(|| {
+            format!(
+                "falha ao ler configuração do verificador em sandbox em {}",
+                path.display()
+            )
+        })?;
+    if raw.len() > MAX_VERIFIER_CONFIG_BYTES {
+        anyhow::bail!(
+            "FAIL_CLOSED: arquivo de configuração do verificador em {} excede o limite de {} bytes",
+            path.display(),
+            MAX_VERIFIER_CONFIG_BYTES
+        );
+    }
+    let config: SandboxVerifierConfig = serde_json::from_slice(&raw).with_context(|| {
         format!(
             "falha ao interpretar JSON de SandboxVerifierConfig em {}",
             path.display()
         )
     })?;
-    if config.repo_sources.is_empty() {
-        anyhow::bail!(
-            "FAIL_CLOSED: configuração do verificador em {} deve definir ao menos um repositório em repo_sources",
+    config.validate().map_err(|err| {
+        anyhow::anyhow!(
+            "FAIL_CLOSED: configuração do verificador em {} inválida: {err}",
             path.display()
-        );
-    }
-    if config.allowed_commands.is_empty() {
-        anyhow::bail!(
-            "FAIL_CLOSED: configuração do verificador em {} deve definir ao menos um comando em allowed_commands",
-            path.display()
-        );
-    }
-    if config
-        .allowed_commands
-        .iter()
-        .any(|cmd| cmd.is_empty() || cmd[0].trim().is_empty())
-    {
-        anyhow::bail!(
-            "FAIL_CLOSED: configuração do verificador em {} contém comando vazio em allowed_commands",
-            path.display()
-        );
-    }
+        )
+    })?;
     Ok(config)
 }
 
@@ -490,7 +493,10 @@ async fn main() -> Result<()> {
             &verifier_signing_key.verifying_key(),
         )
         .context("validação fail-closed da chave do verificador no trust root falhou")?;
-    let verifier_runner = SandboxVerificationRunner::new(verifier_config, verifier_signing_key);
+    let verifier_runner = SandboxVerificationRunner::try_new(verifier_config, verifier_signing_key)
+        .map_err(|err| {
+            anyhow::anyhow!("FAIL_CLOSED: falha ao inicializar SandboxVerificationRunner: {err}")
+        })?;
     service = service.with_diff_verifier(Arc::new(verifier_runner));
 
     if cli.auto_accept {
@@ -670,6 +676,97 @@ mod tests {
         )
         .unwrap();
         assert!(load_verifier_config(&empty_cmds).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_verifier_config_rejects_unknown_fields_zero_bounds_empty_disallowed_and_oversized_file()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-verifier-cfg-hardening-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let unknown_field = dir.join("unknown-field.json");
+        std::fs::write(
+            &unknown_field,
+            r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]],"disallowed_paths":[".github/"]}"#,
+        )
+        .unwrap();
+        assert!(
+            load_verifier_config(&unknown_field).is_err(),
+            "campo desconhecido deve ser rejeitado fail-closed"
+        );
+
+        let empty_disallowed = dir.join("empty-disallowed.json");
+        std::fs::write(
+            &empty_disallowed,
+            r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]],"disallowed_path_prefixes":[]}"#,
+        )
+        .unwrap();
+        assert!(
+            load_verifier_config(&empty_disallowed).is_err(),
+            "disallowed_path_prefixes vazio deve ser rejeitado fail-closed"
+        );
+
+        let blank_disallowed = dir.join("blank-disallowed.json");
+        std::fs::write(
+            &blank_disallowed,
+            r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]],"disallowed_path_prefixes":["  "]}"#,
+        )
+        .unwrap();
+        assert!(
+            load_verifier_config(&blank_disallowed).is_err(),
+            "disallowed_path_prefixes com entrada em branco deve ser rejeitado fail-closed"
+        );
+
+        let zero_timeout = dir.join("zero-timeout.json");
+        std::fs::write(
+            &zero_timeout,
+            r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]],"command_timeout":{"secs":0,"nanos":0}}"#,
+        )
+        .unwrap();
+        assert!(
+            load_verifier_config(&zero_timeout).is_err(),
+            "command_timeout zero deve ser rejeitado fail-closed"
+        );
+
+        let zero_output = dir.join("zero-output.json");
+        std::fs::write(
+            &zero_output,
+            r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]],"max_command_output_bytes":0}"#,
+        )
+        .unwrap();
+        assert!(
+            load_verifier_config(&zero_output).is_err(),
+            "max_command_output_bytes zero deve ser rejeitado fail-closed"
+        );
+
+        let blank_signer = dir.join("blank-signer.json");
+        std::fs::write(
+            &blank_signer,
+            r#"{"signer_key_id":"   ","repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]]}"#,
+        )
+        .unwrap();
+        assert!(
+            load_verifier_config(&blank_signer).is_err(),
+            "signer_key_id em branco deve ser rejeitado fail-closed"
+        );
+
+        let oversized = dir.join("oversized.json");
+        let padding = " ".repeat(MAX_VERIFIER_CONFIG_BYTES + 1);
+        std::fs::write(&oversized, padding).unwrap();
+        let oversized_err = load_verifier_config(&oversized).unwrap_err();
+        assert!(
+            oversized_err.to_string().contains("FAIL_CLOSED"),
+            "arquivo acima de MAX_VERIFIER_CONFIG_BYTES deve falhar fechado: {oversized_err}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
