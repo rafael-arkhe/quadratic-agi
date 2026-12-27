@@ -37,6 +37,7 @@ pub enum ShadowEvalError {
 
 /// Resumo determinístico de efeitos esperados ou simulados de uma operação.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShadowEffectSnapshot {
     pub action: String,
     pub digest: String,
@@ -44,6 +45,35 @@ pub struct ShadowEffectSnapshot {
     pub safety_invariants_ok: bool,
     pub violated_invariants: Vec<String>,
     pub metadata: BTreeMap<String, String>,
+}
+
+/// Contrato fechado F0.1 para o JSON de snapshot emitido pelo backend KVM air-gapped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KvmSnapshotRecord {
+    pub action: String,
+    pub digest: String,
+    pub modified_targets: Vec<String>,
+    pub safety_invariants_ok: bool,
+    pub violated_invariants: Vec<String>,
+    pub metadata: BTreeMap<String, String>,
+    pub network_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qemu_cmd: Option<Vec<String>>,
+}
+
+impl KvmSnapshotRecord {
+    /// Converte o registro validado de snapshot KVM em `ShadowEffectSnapshot`.
+    pub fn into_effect_snapshot(self) -> ShadowEffectSnapshot {
+        ShadowEffectSnapshot {
+            action: self.action,
+            digest: self.digest,
+            modified_targets: self.modified_targets,
+            safety_invariants_ok: self.safety_invariants_ok,
+            violated_invariants: self.violated_invariants,
+            metadata: self.metadata,
+        }
+    }
 }
 
 /// Requisição de avaliação sombra pré-execução para uma sessão autorizada pelo `ContainmentGate`.
@@ -1229,6 +1259,94 @@ mod tests {
             String::from_utf8_lossy(&prod_dry_run.stderr).contains("FAIL_CLOSED"),
             "stderr deve conter FAIL_CLOSED: {}",
             String::from_utf8_lossy(&prod_dry_run.stderr)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn kvm_virtax_shadow_backend_rejects_duplicate_network_mode_and_unknown_fields() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "arkhe-kvm-strict-json-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let base_disk = tmp_dir.join("base.qcow2");
+        std::fs::write(&base_disk, b"FAKE_BASE_QCOW2").unwrap();
+
+        let mut expected = ShadowEffectSnapshot {
+            action: "run_jules_session".into(),
+            digest: String::new(),
+            modified_targets: vec!["repo:rafael-arkhe/quadratic-agi@main".into()],
+            safety_invariants_ok: true,
+            violated_invariants: vec![],
+            metadata: BTreeMap::new(),
+        };
+        expected.digest = canonical_effect_digest(&expected).expect("digest");
+
+        let req = ShadowActionRequest {
+            operation_id: ContentHash::hash(b"op-kvm-strict-json"),
+            repo: "rafael-arkhe/quadratic-agi".into(),
+            branch: "main".into(),
+            parameters_digest: ContentHash::hash(b"params-kvm-strict-json"),
+            framed_prompt: "prompt seguro".into(),
+            expected_effect: expected.clone(),
+        };
+
+        let write_fake_vm_boot = |script_path: &Path, raw_snapshot_json: &str| {
+            let script = format!(
+                "import sys\n\
+                 from pathlib import Path\n\
+                 args = sys.argv[1:]\n\
+                 res_path = Path(args[args.index('--result-json') + 1])\n\
+                 res_path.write_text({raw_snapshot_json:?}, encoding='utf-8')\n"
+            );
+            std::fs::write(script_path, script).unwrap();
+        };
+
+        // 1. Chave duplicada `network_mode` (sombreamento last-key-wins `-nic user` -> `-nic none`)
+        // deve ser rejeitada fail-closed.
+        let duplicate_script = tmp_dir.join("fake-vm-boot-dup.py");
+        let duplicate_snapshot = format!(
+            "{{\"action\":\"run_jules_session\",\"digest\":\"{}\",\"modified_targets\":[\"repo:rafael-arkhe/quadratic-agi@main\"],\"safety_invariants_ok\":true,\"violated_invariants\":[],\"metadata\":{{}},\"network_mode\":\"-nic user\",\"network_mode\":\"-nic none\"}}",
+            expected.digest
+        );
+        write_fake_vm_boot(&duplicate_script, &duplicate_snapshot);
+        let dup_backend = KvmVirtaxShadowBackend::new(
+            KvmVirtaxConfig::new(&duplicate_script, &base_disk)
+                .with_timeout(Duration::from_secs(5)),
+        );
+        let dup_err = dup_backend
+            .simulate(&req)
+            .await
+            .expect_err("snapshot KVM com network_mode duplicado deve falhar fechado");
+        assert!(
+            matches!(dup_err, ShadowEvalError::InvalidSnapshot(_)),
+            "esperado InvalidSnapshot para network_mode duplicado, obtido: {dup_err}"
+        );
+
+        // 2. Campo desconhecido extra no snapshot KVM deve ser rejeitado fail-closed.
+        let unknown_script = tmp_dir.join("fake-vm-boot-unknown.py");
+        let unknown_snapshot = format!(
+            "{{\"action\":\"run_jules_session\",\"digest\":\"{}\",\"modified_targets\":[\"repo:rafael-arkhe/quadratic-agi@main\"],\"safety_invariants_ok\":true,\"violated_invariants\":[],\"metadata\":{{}},\"network_mode\":\"airgapped (-nic none)\",\"unexpected_field\":\"smuggled\"}}",
+            expected.digest
+        );
+        write_fake_vm_boot(&unknown_script, &unknown_snapshot);
+        let unknown_backend = KvmVirtaxShadowBackend::new(
+            KvmVirtaxConfig::new(&unknown_script, &base_disk).with_timeout(Duration::from_secs(5)),
+        );
+        let unknown_err = unknown_backend
+            .simulate(&req)
+            .await
+            .expect_err("snapshot KVM com campo desconhecido deve falhar fechado");
+        assert!(
+            matches!(unknown_err, ShadowEvalError::InvalidSnapshot(_)),
+            "esperado InvalidSnapshot para campo desconhecido, obtido: {unknown_err}"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

@@ -5,6 +5,7 @@ pub mod error;
 pub mod hash;
 pub mod ipc;
 pub mod safety_text;
+pub mod strict_json;
 pub mod types;
 pub mod wer;
 pub mod work_intent;
@@ -34,6 +35,7 @@ pub use safety_text::{
     OverrideVerbFamily, CANONICAL_OVERRIDE_ACTION_TOKENS, CANONICAL_OVERRIDE_VERB_FAMILIES,
     CROSS_FIELD_CLAUSE_DELIMITER,
 };
+pub use strict_json::{parse_strict_json_slice, parse_strict_json_str, StrictJsonError};
 pub use types::{
     Did, GatePhase, RequestIdentity, SafetyClearance, Timestamp, MAX_SAFETY_CLEARANCE_TTL_SECS,
     SAFETY_CLEARANCE_DOMAIN, SAFETY_CLEARANCE_HASH_DOMAIN,

@@ -8,6 +8,7 @@ use thiserror::Error;
 pub const TRUST_ROOT_MANIFEST_DOMAIN: &str = "ARKHE/JULES/TRUST_ROOT/v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrustRootKeyEntry {
     pub key_id: String,
     pub role: SignerRole,
@@ -20,6 +21,7 @@ pub struct TrustRootKeyEntry {
 
 /// Signed, versioned trust root manifest verified against a compiled or host-pinned root key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrustRootManifest {
     pub version: u64,
     pub issued_at: Timestamp,
@@ -427,6 +429,85 @@ mod tests {
         assert_eq!(
             unpinned.require_pinned_workload_id().unwrap_err(),
             TrustRootError::MissingPinnedWorkloadId
+        );
+    }
+
+    #[test]
+    fn trust_root_manifest_rejects_unknown_fields_and_duplicate_keys() {
+        let root_key = SigningKey::from_bytes(&[0x33u8; 32]);
+        let safety_key = SigningKey::from_bytes(&[0x44u8; 32]);
+        let weights_hash = ContentHash::hash(b"semantic-safety-weights-strict");
+        let manifest = TrustRootManifest::sign_with_model_weights_hash(
+            1,
+            Timestamp::from_secs(1_700_000_000),
+            vec![TrustRootKeyEntry {
+                key_id: "safety-plane-v1".into(),
+                role: SignerRole::SafetyPlane,
+                verifying_key_hex: hex::encode(safety_key.verifying_key().as_bytes()),
+                kms_key_version: None,
+            }],
+            weights_hash,
+            &root_key,
+        )
+        .expect("manifesto válido deve ser assinado");
+
+        let valid_json = serde_json::to_string(&manifest).expect("serializar manifesto válido");
+        assert_eq!(
+            TrustRootManifest::from_json_str(&valid_json)
+                .expect("manifesto válido deve decodificar"),
+            manifest
+        );
+
+        // 1. Campo desconhecido na raiz do manifesto deve ser rejeitado fail-closed.
+        let with_unknown_root = format!(
+            "{},\"unexpected_root_field\":\"injected\"}}",
+            valid_json.trim_end_matches('}')
+        );
+        assert!(
+            matches!(
+                TrustRootManifest::from_json_str(&with_unknown_root),
+                Err(TrustRootError::Json(_))
+            ),
+            "campo desconhecido na raiz de TrustRootManifest deve falhar fechado"
+        );
+
+        // 2. Campo desconhecido em TrustRootKeyEntry deve ser rejeitado fail-closed.
+        let with_unknown_entry = valid_json.replacen(
+            "\"key_id\":\"safety-plane-v1\"",
+            "\"key_id\":\"safety-plane-v1\",\"rogue_entry_field\":true",
+            1,
+        );
+        assert!(
+            matches!(
+                TrustRootManifest::from_json_str(&with_unknown_entry),
+                Err(TrustRootError::Json(_))
+            ),
+            "campo desconhecido em TrustRootKeyEntry deve falhar fechado"
+        );
+
+        // 3. Chave duplicada na raiz do manifesto deve ser rejeitada fail-closed.
+        let with_duplicate_root =
+            valid_json.replacen("\"version\":1", "\"version\":1,\"version\":2", 1);
+        assert!(
+            matches!(
+                TrustRootManifest::from_json_str(&with_duplicate_root),
+                Err(TrustRootError::Json(_))
+            ),
+            "chave duplicada na raiz de TrustRootManifest deve falhar fechado"
+        );
+
+        // 4. Chave duplicada em TrustRootKeyEntry deve ser rejeitada fail-closed.
+        let with_duplicate_entry = valid_json.replacen(
+            "\"key_id\":\"safety-plane-v1\"",
+            "\"key_id\":\"safety-plane-v1\",\"key_id\":\"safety-plane-shadow\"",
+            1,
+        );
+        assert!(
+            matches!(
+                TrustRootManifest::from_json_str(&with_duplicate_entry),
+                Err(TrustRootError::Json(_))
+            ),
+            "chave duplicada em TrustRootKeyEntry deve falhar fechado"
         );
     }
 }

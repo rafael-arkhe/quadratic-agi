@@ -253,6 +253,48 @@ impl AuditWriterActor {
     }
 }
 
+/// Registro NDJSON persistido de auditoria correlacionada L10 sob semântica fechada F0.1.
+#[allow(dead_code)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PersistedCorrelatedAuditRecord {
+    protocol_version: String,
+    instance_id: String,
+    region_id: String,
+    correlation_id: String,
+    logical_clock: u64,
+    source_component: String,
+    stage: String,
+    intent_digest_hex: String,
+    error_code: String,
+    payload_digest_hex: String,
+    prev_hash_hex: String,
+    canonical_digest_hex: String,
+    signer_public_key_hex: String,
+    signature_hex: String,
+}
+
+impl From<&CorrelatedAuditRecord> for PersistedCorrelatedAuditRecord {
+    fn from(record: &CorrelatedAuditRecord) -> Self {
+        Self {
+            protocol_version: record.protocol_version.clone(),
+            instance_id: record.instance_id.clone(),
+            region_id: record.region_id.clone(),
+            correlation_id: record.correlation_id.clone(),
+            logical_clock: record.logical_clock,
+            source_component: record.source_component.clone(),
+            stage: record.stage.clone(),
+            intent_digest_hex: hex::encode(&record.intent_digest),
+            error_code: record.error_code.clone(),
+            payload_digest_hex: hex::encode(&record.payload_digest),
+            prev_hash_hex: hex::encode(&record.prev_hash),
+            canonical_digest_hex: hex::encode(&record.canonical_digest),
+            signer_public_key_hex: hex::encode(&record.signer_public_key),
+            signature_hex: hex::encode(&record.signature),
+        }
+    }
+}
+
 /// Lê todos os registros [`CorrelatedAuditRecord`] de um arquivo NDJSON L10.
 pub fn read_correlated_audit_log(path: &Path) -> Result<Vec<CorrelatedAuditRecord>, String> {
     if !path.exists() {
@@ -631,4 +673,65 @@ pub(crate) fn load_and_verify_persisted_order(
         format!("FAIL_CLOSED: persisted quarantine order signature invalid: {err}")
     })?;
     Ok(Some(order))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_audit_line() -> String {
+        r#"{"protocol_version":"arkhe.federation.v1","instance_id":"inst-1","region_id":"br-sp","correlation_id":"corr-1","logical_clock":1,"source_component":"arkhe-jules-daemon","stage":"pre_dispatch","intent_digest_hex":"00112233","error_code":"NONE","payload_digest_hex":"44556677","prev_hash_hex":"8899aabb","canonical_digest_hex":"ccddeeff","signer_public_key_hex":"01020304","signature_hex":"05060708"}"#.to_string()
+    }
+
+    #[test]
+    fn read_correlated_audit_log_rejects_duplicate_keys_and_unknown_fields() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "arkhe-l10-audit-strict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. Linha válida deve ser lida com sucesso.
+        let valid_path = tmp_dir.join("valid.ndjson");
+        std::fs::write(&valid_path, format!("{}\n", valid_audit_line())).unwrap();
+        let records =
+            read_correlated_audit_log(&valid_path).expect("linha válida deve decodificar");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].correlation_id, "corr-1");
+
+        // 2. Chave JSON duplicada deve ser rejeitada fail-closed.
+        let dup_path = tmp_dir.join("duplicate.ndjson");
+        let dup_line = valid_audit_line().replacen(
+            "\"error_code\":\"NONE\"",
+            "\"error_code\":\"NONE\",\"error_code\":\"FORGED\"",
+            1,
+        );
+        std::fs::write(&dup_path, format!("{dup_line}\n")).unwrap();
+        let dup_err = read_correlated_audit_log(&dup_path)
+            .expect_err("chave duplicada no log L10 deve falhar fechado");
+        assert!(
+            dup_err.contains("FAIL_CLOSED"),
+            "erro deve conter FAIL_CLOSED: {dup_err}"
+        );
+
+        // 3. Campo desconhecido extra deve ser rejeitado fail-closed.
+        let unknown_path = tmp_dir.join("unknown.ndjson");
+        let unknown_line = format!(
+            "{},\"unexpected_audit_field\":\"smuggled\"}}",
+            valid_audit_line().trim_end_matches('}')
+        );
+        std::fs::write(&unknown_path, format!("{unknown_line}\n")).unwrap();
+        let unknown_err = read_correlated_audit_log(&unknown_path)
+            .expect_err("campo desconhecido no log L10 deve falhar fechado");
+        assert!(
+            unknown_err.contains("FAIL_CLOSED"),
+            "erro deve conter FAIL_CLOSED: {unknown_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

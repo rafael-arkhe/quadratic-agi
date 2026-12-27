@@ -1,5 +1,7 @@
 use crate::service::DaemonService;
-use arkhe_jules_core::{DaemonRequest, DaemonResponse, MAX_IPC_FRAME_BYTES};
+use arkhe_jules_core::{
+    parse_strict_json_slice, DaemonRequest, DaemonResponse, StrictJsonError, MAX_IPC_FRAME_BYTES,
+};
 use std::collections::HashSet;
 use std::future::Future;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -191,6 +193,11 @@ impl Drop for SocketCleanupGuard {
             }
         }
     }
+}
+
+/// Decodifica um frame JSON bruto de requisição IPC sob semântica fechada F0.1.
+pub fn decode_ipc_request(raw_request: &[u8]) -> Result<DaemonRequest, StrictJsonError> {
+    parse_strict_json_slice(raw_request)
 }
 
 /// Handles a single Unix socket client connection with `SO_PEERCRED` peer authentication
@@ -427,4 +434,64 @@ pub async fn run_unix_server(
         Duration::from_secs(DEFAULT_SHUTDOWN_TIMEOUT_SECS),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_jules_core::{parse_strict_json_str, SafetyPlaneTraceContext};
+
+    #[test]
+    fn ipc_request_rejects_unknown_fields_and_duplicate_keys() {
+        // 1. Requisições válidas continuam aceitas.
+        let valid_run = br#"{"type":"run_session","repo":"rafael-arkhe/quadratic-agi","branch":"main","prompt":"ok","approvals":[{"key_id":"k1","signature_hex":"aa"}]}"#;
+        assert!(decode_ipc_request(valid_run).is_ok());
+        assert!(decode_ipc_request(br#"{"type":"health"}"#).is_ok());
+        assert!(decode_ipc_request(br#"{"type":"reconcile"}"#).is_ok());
+
+        // 2. Campos desconhecidos em DaemonRequest / RunSessionRequest / PromoteRequest /
+        // ApprovalSubmission / SafetyPlaneTraceContext devem ser rejeitados fail-closed.
+        let unknown_cases: &[&[u8]] = &[
+            br#"{"type":"run_session","repo":"a/b","branch":"main","prompt":"ok","rogue":true}"#,
+            br#"{"type":"promote","operation_id":"op-1","extra":123}"#,
+            br#"{"type":"health","extra":1}"#,
+            br#"{"type":"reconcile","extra":"x"}"#,
+            br#"{"type":"run_session","repo":"a/b","branch":"main","prompt":"ok","approvals":[{"key_id":"k1","signature_hex":"aa","injected":"y"}]}"#,
+        ];
+        for payload in unknown_cases {
+            assert!(
+                decode_ipc_request(payload).is_err(),
+                "campo desconhecido em IPC deve falhar fechado: {}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+        assert!(
+            parse_strict_json_str::<SafetyPlaneTraceContext>(
+                r#"{"traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01","extra":"bad"}"#
+            )
+            .is_err(),
+            "campo desconhecido em SafetyPlaneTraceContext deve falhar fechado"
+        );
+
+        // 3. Chaves duplicadas em requisições IPC e em SafetyPlaneTraceContext devem falhar fechado.
+        let duplicate_cases: &[&[u8]] = &[
+            br#"{"type":"run_session","repo":"a/b","repo":"evil/repo","branch":"main","prompt":"ok"}"#,
+            br#"{"type":"promote","operation_id":"op-1","operation_id":"op-2"}"#,
+            br#"{"type":"run_session","repo":"a/b","branch":"main","prompt":"ok","approvals":[{"key_id":"k1","key_id":"k2","signature_hex":"aa"}]}"#,
+        ];
+        for payload in duplicate_cases {
+            assert!(
+                decode_ipc_request(payload).is_err(),
+                "chave duplicada em IPC deve falhar fechado: {}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+        assert!(
+            parse_strict_json_str::<SafetyPlaneTraceContext>(
+                r#"{"traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01","traceparent":"00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01"}"#
+            )
+            .is_err(),
+            "chave duplicada em SafetyPlaneTraceContext deve falhar fechado"
+        );
+    }
 }
