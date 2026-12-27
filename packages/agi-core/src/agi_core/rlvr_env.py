@@ -877,6 +877,13 @@ class ReasoningVerifier:
         derivation_lines: Sequence[str],
         final_value: str,
     ) -> RewardVerdict:
+        """Verifica derivação linear em modo fail-closed.
+
+        Contrato: toda equação intermediária contendo `x` (isolada ou não-isolada)
+        deve ser matematicamente consistente para `x = expected_x` sob aritmética
+        racional exata (`Fraction`); qualquer contradição ou sintaxe não suportada
+        é rejeitada com `FAIL_CLOSED:inconsistent_derivation_step`.
+        """
         spec = task.verifier_spec
         a = int(spec["a"])
         b = int(spec["b"])
