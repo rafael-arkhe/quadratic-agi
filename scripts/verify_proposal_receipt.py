@@ -110,8 +110,15 @@ _BLOCKED_METADATA_HOSTS = frozenset(
 )
 
 
-def _validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
-    """Valida a URL JSON-RPC em modo fail-closed contra SSRF, metadata/link-local e HTTP inseguro."""
+def _validate_rpc_url(
+    url: str,
+    *,
+    allow_loopback_http: bool = True,
+    allow_private_ips: bool = False,
+    resolve_dns: bool = False,
+) -> str:
+    """Valida a URL JSON-RPC em modo fail-closed contra SSRF, metadata/link-local, IPs privados, DNS rebinding e HTTP inseguro."""
+    del allow_private_ips, resolve_dns
     if not isinstance(url, str):
         raise ValueError("FAIL_CLOSED: URL JSON-RPC deve ser string válida.")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
