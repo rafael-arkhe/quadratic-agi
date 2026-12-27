@@ -1370,9 +1370,9 @@ fn verify_l9_formal_verdict_authority_token_and_quorum_commit<R: PolicyResolver>
     use arkhe_federation_proto::{
         advance_logical_clock, canonical_commit_certificate_digest, logical_clock_lt,
         sign_authority_token, sign_prepare_vote, sign_proposal, sign_verdict, sign_work_intent,
-        verify_authority_token, verify_commit_certificate, verify_verdict, AgiVerdictCode,
-        AuthorityToken, CognitiveProposal, CommitCertificate, ContractError, FormalVerdict,
-        LogicalClock, PrepareVote, VectorClockEntry, WorkIntent as ProtoWorkIntent,
+        verify_authority_token, verify_commit_certificate, verify_verdict, verify_work_intent,
+        AgiVerdictCode, AuthorityToken, CognitiveProposal, CommitCertificate, ContractError,
+        FormalVerdict, LogicalClock, PrepareVote, VectorClockEntry, WorkIntent as ProtoWorkIntent,
         WorkloadIdentityBinding, PROTOCOL_VERSION, REQUIRED_LEAN_KERNEL_MODE,
     };
     use sha2::{Digest as _, Sha256};
@@ -1416,8 +1416,29 @@ fn verify_l9_formal_verdict_authority_token_and_quorum_commit<R: PolicyResolver>
         signer_public_key: vec![],
         signature: vec![],
         logical_clock: Some(intent_clock.clone()),
+        phi_c: Some(0.85),
+        declared_effect: Some("prepare_release".into()),
     };
     let intent_digest = sign_work_intent(&mut proto_intent, &gateway_key);
+    assert_eq!(
+        verify_work_intent(&proto_intent, &gateway_key.verifying_key())
+            .expect("WorkIntent assinado com phi_c/declared_effect deve verificar"),
+        intent_digest
+    );
+
+    // 2a. Fail-closed: adulteração de phi_c ou declared_effect invalida o digest BLAKE3.
+    let mut tampered_phi_intent = proto_intent.clone();
+    tampered_phi_intent.phi_c = Some(0.95);
+    assert!(matches!(
+        verify_work_intent(&tampered_phi_intent, &gateway_key.verifying_key()),
+        Err(ContractError::DigestMismatch { kind: "WorkIntent" })
+    ));
+    let mut tampered_effect_intent = proto_intent.clone();
+    tampered_effect_intent.declared_effect = Some("bypass_constitution".into());
+    assert!(matches!(
+        verify_work_intent(&tampered_effect_intent, &gateway_key.verifying_key()),
+        Err(ContractError::DigestMismatch { kind: "WorkIntent" })
+    ));
 
     let proposal_clock = advance_logical_clock(None, Some(&intent_clock), "cognition");
     assert!(logical_clock_lt(&intent_clock, &proposal_clock));

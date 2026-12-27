@@ -5,13 +5,18 @@ use ed25519_dalek::VerifyingKey;
 use reqwest::{redirect::Policy, Certificate, Client, Identity, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::time::Duration;
 
 const MAX_W3C_TRACESTATE_BYTES: usize = 512;
 /// Limite máximo de bytes aceito em respostas HTTP do serviço KMS (512 KiB).
 pub const MAX_KMS_RESPONSE_BYTES: usize = 512 * 1024;
+
+fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, ..] = v4.octets();
+    v4.is_link_local() || v4.is_unspecified() || v4.is_private() || (a == 100 && (b & 0xc0) == 64)
+}
 
 fn is_forbidden_kms_host(host: &str) -> bool {
     let unbracketed = host
@@ -20,14 +25,12 @@ fn is_forbidden_kms_host(host: &str) -> bool {
         .unwrap_or(host);
     if let Ok(ip) = unbracketed.parse::<IpAddr>() {
         return match ip {
-            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            IpAddr::V4(v4) => is_forbidden_ipv4(v4),
             IpAddr::V6(v6) => {
                 v6.is_unspecified()
                     || (v6.segments()[0] & 0xffc0) == 0xfe80
-                    || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
-                    || v6
-                        .to_ipv4_mapped()
-                        .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || v6.to_ipv4_mapped().is_some_and(is_forbidden_ipv4)
             }
         };
     }
@@ -47,8 +50,9 @@ fn is_forbidden_kms_host(host: &str) -> bool {
 /// Valida e normaliza a URL base do endpoint KMS.
 ///
 /// Rejeita esquemas diferentes de `https://`, credenciais embutidas (`user:pass@`),
-/// query/fragment, faixas link-local/unspecified (`169.254.0.0/16`, `fe80::/10`, `0.0.0.0`, `::`)
-/// e hosts de metadados em nuvem.
+/// query/fragment, faixas link-local/unspecified (`169.254.0.0/16`, `fe80::/10`, `0.0.0.0`, `::`),
+/// privadas RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT (`100.64.0.0/10`),
+/// ULA (`fc00::/7`) e hosts de metadados em nuvem.
 pub fn validate_kms_endpoint_url(endpoint: &str) -> Result<String, WorkerSignerError> {
     let trimmed = endpoint.trim();
     let parsed = Url::parse(trimmed).map_err(|e| {
@@ -79,7 +83,7 @@ pub fn validate_kms_endpoint_url(endpoint: &str) -> Result<String, WorkerSignerE
     };
     if is_forbidden_kms_host(host) {
         return Err(WorkerSignerError::BackendUnreachable(format!(
-            "KMS endpoint host '{host}' is forbidden (link-local, unspecified, or metadata target)"
+            "KMS endpoint host '{host}' is forbidden (link-local, unspecified, private/CGNAT/ULA, or metadata target)"
         )));
     }
 
@@ -190,6 +194,7 @@ impl HttpKmsSigner {
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
             .redirect(Policy::none())
+            .no_proxy()
     }
 
     pub fn new_with_tls(
@@ -420,14 +425,188 @@ impl WorkerSigner for HttpKmsSigner {
 mod tests {
     use super::*;
 
-    #[test]
-    fn rejects_plaintext_http_endpoint() {
+    struct ProxyEnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl ProxyEnvGuard {
+        fn set_proxy(proxy_url: &str) -> Self {
+            const KEYS: [&str; 8] = [
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+                "NO_PROXY",
+                "no_proxy",
+            ];
+            let saved = KEYS
+                .iter()
+                .map(|&k| (k, std::env::var(k).ok()))
+                .collect::<Vec<_>>();
+            for k in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+                std::env::set_var(k, proxy_url);
+            }
+            for k in ["NO_PROXY", "no_proxy"] {
+                std::env::remove_var(k);
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for ProxyEnvGuard {
+        fn drop(&mut self) {
+            for (k, val) in &self.saved {
+                match val {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_plaintext_http_endpoint() {
+        use ed25519_dalek::SigningKey;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Mutex;
+
         let err = match HttpKmsSigner::new("http://kms.internal:8443", "v1", None) {
             Ok(_) => panic!("plaintext http:// endpoint must be rejected"),
             Err(err) => err,
         };
         assert!(matches!(err, WorkerSignerError::BackendUnreachable(_)));
         assert!(err.to_string().contains("https://"));
+
+        // Faixas privadas RFC1918, CGNAT (100.64/10), ULA (fc00::/7) e IPv4-mapped IPv6.
+        for forbidden_endpoint in [
+            "https://10.0.0.1",
+            "https://10.255.255.255:8443",
+            "https://172.16.0.1:8443",
+            "https://172.31.255.255:8443",
+            "https://192.168.1.1:8443",
+            "https://100.64.0.1:8443",
+            "https://100.127.255.255:8443",
+            "https://[fc00::1]:8443",
+            "https://[fd12:3456:789a::1]:8443",
+            "https://[::ffff:10.0.0.1]:8443",
+            "https://[::ffff:172.16.0.1]:8443",
+            "https://[::ffff:192.168.1.1]:8443",
+            "https://[::ffff:100.64.0.1]:8443",
+        ] {
+            let err = match HttpKmsSigner::new(forbidden_endpoint, "v1", None) {
+                Ok(_) => panic!(
+                    "endpoint KMS em faixa privada/CGNAT/ULA deveria ser rejeitado: {forbidden_endpoint}"
+                ),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, WorkerSignerError::BackendUnreachable(_)),
+                "erro inesperado para {forbidden_endpoint}: {err:?}"
+            );
+        }
+
+        // Fronteiras públicas fora de RFC1918/CGNAT/ULA permanecem válidas.
+        for allowed_endpoint in [
+            "https://1.1.1.1:8443",
+            "https://172.15.255.255:8443",
+            "https://172.32.0.0:8443",
+            "https://100.63.255.255:8443",
+            "https://100.128.0.0:8443",
+            "https://[fbff::1]:8443",
+            "https://[fe00::1]:8443",
+        ] {
+            assert!(
+                validate_kms_endpoint_url(allowed_endpoint).is_ok(),
+                "endpoint KMS público de fronteira deveria ser aceito: {allowed_endpoint}"
+            );
+        }
+
+        // Regressão .no_proxy(): proxy de ambiente não deve interceptar nem receber Authorization.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let leaked_proxy_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_proxy_hits = Arc::clone(&proxy_hits);
+        let server_proxy_auth = Arc::clone(&leaked_proxy_auth);
+        let proxy_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                server_proxy_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                for line in raw.split("\r\n").skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("authorization") {
+                            server_proxy_auth.lock().await.push(v.trim().to_string());
+                        }
+                    }
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let verifying_key_hex = hex::encode(
+            SigningKey::from_bytes(&[5u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let kms_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let kms_addr = kms_listener.local_addr().unwrap();
+        let server_vk_hex = verifying_key_hex.clone();
+        let kms_handle = tokio::spawn(async move {
+            let (mut stream, _) = kms_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = format!(r#"{{"verifying_key_hex":"{server_vk_hex}"}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let http = {
+            let _proxy_guard = ProxyEnvGuard::set_proxy(&format!("http://{proxy_addr}"));
+            HttpKmsSigner::base_http_client_builder().build().unwrap()
+        };
+        let signer = HttpKmsSigner {
+            http,
+            endpoint: format!("http://{kms_addr}"),
+            key_version: "v1".into(),
+            bearer_token: Some("kms-proxy-secret".into()),
+        };
+
+        let vk = signer
+            .verifying_key()
+            .await
+            .expect("HttpKmsSigner deve ignorar HTTP_PROXY/ALL_PROXY via .no_proxy()");
+        assert_eq!(hex::encode(vk.to_bytes()), verifying_key_hex);
+
+        kms_handle.await.unwrap();
+        proxy_handle.abort();
+
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            0,
+            "HttpKmsSigner não deve rotear requisições pelo proxy de ambiente"
+        );
+        assert!(
+            leaked_proxy_auth.lock().await.is_empty(),
+            "cabeçalho Authorization não deve vazar para proxy de ambiente"
+        );
     }
 
     #[test]
