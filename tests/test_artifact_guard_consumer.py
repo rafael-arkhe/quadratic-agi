@@ -49,12 +49,14 @@ from agi_core.artifact_guard import (  # noqa: E402
     ArtifactGuardPort,
     ArtifactRejectionCode,
     FailClosedArtifactGuard,
+    JinjaSstiPolicy,
     ReleaseManifestEntry,
     assert_not_pickle,
     build_local_release_manifest,
     validate_artifact_bytes,
     validate_artifact_file,
     validate_jinja_template,
+    validate_prompt_artifact,
     verify_local_release_manifest,
 )
 from agi_core.copilot.propose import load_action_gate_abi  # noqa: E402
@@ -285,6 +287,96 @@ def test_jinja_templates_reject_ssti_fail_closed(ssti_payload: str) -> None:
     with pytest.raises(ArtifactGuardError) as exc_info:
         validate_jinja_template(ssti_payload, source_name="chat.jinja")
     assert exc_info.value.code == ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED
+
+
+def test_jinja_and_prompt_artifacts_reject_ssti_block_tags_hex_escapes_and_fullwidth_fail_closed() -> (
+    None
+):
+    """Teste consumidor negativo: rejeita SSTI em blocos `{% ... %}`, escapes, fullwidth e prompts `.prompt`/`.mdc`."""
+    policy = JinjaSstiPolicy()
+    assert {"import", "from", "print", "include", "extends", "macro"} <= policy.forbidden_directives
+    assert {
+        "cycler",
+        "joiner",
+        "namespace",
+        "lipsum",
+        "request",
+        "config",
+        "self",
+        "os",
+        "subprocess",
+        "builtins",
+        "eval",
+        "exec",
+    } <= policy.forbidden_identifiers
+
+    malicious_payloads = (
+        # Blocos de diretiva `{% ... %}` proibidos e gadgets fora de `{{ ... }}`
+        "{% set x = cycler %}{{ x }}",
+        "{% set g = lipsum %}{{ g }}",
+        "{% print(config) %}",
+        "{% include '/etc/passwd' %}",
+        "{% extends 'base.jinja' %}",
+        "{% macro pwn(x) %}{{ x }}{% endmacro %}",
+        "{% if request['application'] %}ok{% endif %}",
+        "{% set ref = self %}{{ ref }}",
+        "{% from 'evil.j2' import helper %}",
+        # Acesso via colchetes a gadgets/atributos sensíveis
+        "{{ request['application'] }}",
+        "{{ config['items'] }}",
+        "{{ user['__class__'] }}",
+        # Ofuscação por escapes hexadecimais, Unicode e octais em literais
+        r"{{ ''['\x5f\x5fclass\x5f\x5f'] }}",
+        r"{{ ''['\u005f\u005fclass\u005f\u005f'] }}",
+        r"{{ ''['\U0000005f\U0000005fclass\U0000005f\U0000005f'] }}",
+        r"{{ ''['\137\137class\137\137'] }}",
+        r"{{ '\0' }}",
+        # Concatenação estática de dunders
+        "{{ ''['__' ~ 'class' ~ '__'] }}",
+        "{{ ''['__' + 'globals' + '__'] }}",
+        # Confusáveis Unicode / fullwidth (NFKC)
+        "{{ ''.\uff3f\uff3fclass\uff3f\uff3f }}",
+        "\uff5b\uff5b cycler \uff5d\uff5d",
+        "{{ \uff43\uff59\uff43\uff4c\uff45\uff52 }}",
+        "\uff5b\uff05 include 'secret.txt' \uff05\uff5d",
+        # Delimitador não fechado / filtro proibido em bloco `{% ... %}`
+        "{{ user_name",
+        "{% filter attr %}x{% endfilter %}",
+    )
+
+    for payload in malicious_payloads:
+        with pytest.raises(ArtifactGuardError, match="FAIL_CLOSED") as exc_jinja:
+            validate_jinja_template(payload, source_name="attack.jinja")
+        assert exc_jinja.value.code == ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED, payload
+
+        # `.prompt` direto e via `validate_artifact_bytes`
+        with pytest.raises(ArtifactGuardError, match="FAIL_CLOSED") as exc_prompt:
+            validate_prompt_artifact(payload.encode("utf-8"), source_name="attack.prompt")
+        assert exc_prompt.value.code == ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED, payload
+
+        # `.mdc` com frontmatter YAML válido + corpo Jinja malicioso
+        mdc_bytes = (
+            f"---\ndescription: Regra de teste\nalwaysApply: false\n---\n{payload}\n".encode()
+        )
+        with pytest.raises(ArtifactGuardError, match="FAIL_CLOSED") as exc_mdc:
+            validate_artifact_bytes(mdc_bytes, source_name="attack.mdc")
+        assert exc_mdc.value.code == ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED, payload
+
+    # Casos legítimos devem continuar aceitos (sem falso positivo)
+    safe_template = (
+        "{# comentario de template seguro #}\n"
+        "{% if show_header %}Sistema: {{ system_role | upper }}\n{% endif %}"
+        "{% for item in items %}- {{ item.name }}\n{% endfor %}"
+    )
+    assert validate_jinja_template(safe_template, source_name="safe.jinja") == safe_template
+
+    safe_mdc = (
+        "---\ndescription: Prompt seguro\nalwaysApply: true\n---\n"
+        f"{safe_template}"
+    ).encode()
+    res_safe_mdc = validate_artifact_bytes(safe_mdc, source_name="safe.mdc")
+    assert res_safe_mdc.detected_format == ArtifactFormat.PROMPT
+    assert res_safe_mdc.safe is True
 
 
 def test_portable_formats_valid_and_invalid_cases(tmp_path: Path) -> None:

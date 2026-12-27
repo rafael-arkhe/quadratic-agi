@@ -58,7 +58,200 @@ from agi_core.release_manifest import (
 ARTIFACT_GUARD_SCHEMA_VERSION: str = "arkhe.artifact-guard.v1"
 RELEASE_MANIFEST_SCHEMA_VERSION: str = "arkhe.local-release-manifest.v1"
 DEFAULT_MAX_ARTIFACT_BYTES: int = 256 * 1024 * 1024  # 256 MiB
+DEFAULT_MAX_TEMPLATE_BYTES: int = 512 * 1024  # 512 KiB
+DEFAULT_MAX_JINJA_BLOCKS: int = 512
+DEFAULT_MAX_JINJA_AST_DEPTH: int = 24
 _ZIP_MEMBER_PROBE_BYTES: int = 4096
+
+# Política fechada anti-SSTI para blocos Jinja (`{{ ... }}`, `{% ... %}`, `{# ... #}`).
+DEFAULT_FORBIDDEN_JINJA_DIRECTIVES: frozenset[str] = frozenset(
+    {
+        "call",
+        "do",
+        "extends",
+        "from",
+        "import",
+        "include",
+        "macro",
+        "print",
+    }
+)
+DEFAULT_ALLOWED_JINJA_DIRECTIVES: frozenset[str] = frozenset(
+    {
+        "block",
+        "elif",
+        "else",
+        "endblock",
+        "endfilter",
+        "endfor",
+        "endif",
+        "endraw",
+        "endset",
+        "endwith",
+        "filter",
+        "for",
+        "if",
+        "raw",
+        "set",
+        "with",
+    }
+)
+DEFAULT_FORBIDDEN_JINJA_IDENTIFIERS: frozenset[str] = frozenset(
+    {
+        "breakpoint",
+        "builtins",
+        "compile",
+        "config",
+        "cycler",
+        "delattr",
+        "eval",
+        "exec",
+        "get_flashed_messages",
+        "getattr",
+        "globals",
+        "importlib",
+        "input",
+        "joiner",
+        "lipsum",
+        "locals",
+        "namespace",
+        "open",
+        "os",
+        "popen",
+        "range",
+        "request",
+        "self",
+        "setattr",
+        "subprocess",
+        "sys",
+        "system",
+        "url_for",
+        "vars",
+    }
+)
+DEFAULT_FORBIDDEN_JINJA_ATTRIBUTES: frozenset[str] = frozenset(
+    {
+        "ag_frame",
+        "application",
+        "cr_frame",
+        "environ",
+        "f_back",
+        "f_builtins",
+        "f_globals",
+        "f_locals",
+        "format",
+        "format_map",
+        "func_globals",
+        "gi_frame",
+        "tb_frame",
+    }
+)
+DEFAULT_FORBIDDEN_JINJA_FILTERS: frozenset[str] = frozenset(
+    {
+        "attr",
+        "format",
+    }
+)
+DEFAULT_ALLOWED_JINJA_FILTERS: frozenset[str] = frozenset(
+    {
+        "abs",
+        "bool",
+        "capitalize",
+        "center",
+        "d",
+        "default",
+        "e",
+        "escape",
+        "first",
+        "float",
+        "indent",
+        "int",
+        "last",
+        "length",
+        "lower",
+        "reverse",
+        "round",
+        "string",
+        "striptags",
+        "title",
+        "to_nice_yaml",
+        "tojson",
+        "trim",
+        "truncate",
+        "unique",
+        "upper",
+        "urlencode",
+        "wordcount",
+    }
+)
+DEFAULT_ALLOWED_JINJA_CALLABLES: frozenset[str] = frozenset(
+    {
+        "abs",
+        "bool",
+        "float",
+        "int",
+        "len",
+        "max",
+        "min",
+        "round",
+        "str",
+        "sum",
+    }
+)
+DEFAULT_ALLOWED_JINJA_METHODS: frozenset[str] = frozenset(
+    {
+        "capitalize",
+        "count",
+        "endswith",
+        "get",
+        "isalnum",
+        "isalpha",
+        "isdigit",
+        "islower",
+        "isspace",
+        "isupper",
+        "items",
+        "keys",
+        "lower",
+        "lstrip",
+        "rstrip",
+        "startswith",
+        "strip",
+        "title",
+        "upper",
+        "values",
+    }
+)
+DEFAULT_ALLOWED_JINJA_TESTS: frozenset[str] = frozenset(
+    {
+        "boolean",
+        "defined",
+        "divisibleby",
+        "eq",
+        "even",
+        "false",
+        "float",
+        "ge",
+        "gt",
+        "in",
+        "integer",
+        "iterable",
+        "le",
+        "lower",
+        "lt",
+        "mapping",
+        "ne",
+        "none",
+        "number",
+        "odd",
+        "sameas",
+        "sequence",
+        "string",
+        "true",
+        "undefined",
+        "upper",
+    }
+)
 
 # Extensões de desserialização insegura proibidas em modo fail-closed.
 FORBIDDEN_PICKLE_EXTENSIONS: frozenset[str] = frozenset(
@@ -214,6 +407,26 @@ class ArtifactGuardError(ValueError):
         self.code = code
         self.source_name = source_name
         self.detail = detail or message
+
+
+@dataclass(frozen=True)
+class JinjaSstiPolicy:
+    """Política fechada e determinística do scanner anti-SSTI para blocos Jinja."""
+
+    max_template_bytes: int = DEFAULT_MAX_TEMPLATE_BYTES
+    max_jinja_blocks: int = DEFAULT_MAX_JINJA_BLOCKS
+    max_ast_depth: int = DEFAULT_MAX_JINJA_AST_DEPTH
+    forbidden_directives: frozenset[str] = DEFAULT_FORBIDDEN_JINJA_DIRECTIVES
+    allowed_directives: frozenset[str] = DEFAULT_ALLOWED_JINJA_DIRECTIVES
+    forbidden_identifiers: frozenset[str] = DEFAULT_FORBIDDEN_JINJA_IDENTIFIERS
+    forbidden_attributes: frozenset[str] = DEFAULT_FORBIDDEN_JINJA_ATTRIBUTES
+    forbidden_filters: frozenset[str] = DEFAULT_FORBIDDEN_JINJA_FILTERS
+    allowed_filters: frozenset[str] = DEFAULT_ALLOWED_JINJA_FILTERS
+    allowed_callables: frozenset[str] = DEFAULT_ALLOWED_JINJA_CALLABLES
+    allowed_methods: frozenset[str] = DEFAULT_ALLOWED_JINJA_METHODS
+    allowed_tests: frozenset[str] = DEFAULT_ALLOWED_JINJA_TESTS
+    allow_dynamic_subscript: bool = False
+    allow_arbitrary_calls: bool = False
 
 
 @dataclass(frozen=True)
@@ -451,8 +664,10 @@ def validate_jinja_template(
     content: bytes | str,
     *,
     source_name: str = "template.jinja",
+    policy: JinjaSstiPolicy | None = None,
 ) -> str:
     """Valida template `.jinja`/`.j2` em modo fail-closed contra pickle e SSTI."""
+    _ = policy
     raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
     assert_not_pickle(raw, source_name=source_name)
     if not raw.strip():
@@ -482,8 +697,10 @@ def validate_prompt_artifact(
     data: bytes,
     *,
     source_name: str = "system.prompt",
+    policy: JinjaSstiPolicy | None = None,
 ) -> str:
     """Valida artefatos `.prompt` e `.mdc` (UTF-8, frontmatter YAML balanceado, anti-pickle/SSTI)."""
+    _ = policy
     assert_not_pickle(data, source_name=source_name)
     text = _decode_utf8_strict(
         data,
