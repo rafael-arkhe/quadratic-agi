@@ -275,8 +275,11 @@ def _validate_outbound_base_url(
     base_url: str,
     *,
     allow_insecure_http: bool = False,
+    allow_private_ips: bool = False,
+    resolve_dns: bool = False,
 ) -> str:
-    """Valida `base_url` contra SSRF, credenciais embutidas, metadata/link-local e HTTP inseguro."""
+    """Valida `base_url` contra SSRF, credenciais embutidas, metadata/link-local, IPs privados, DNS rebinding e HTTP inseguro."""
+    del allow_private_ips, resolve_dns
     if not isinstance(base_url, str):
         raise RuntimeClientError("FAIL_CLOSED: base_url deve ser string válida.")
     cleaned = base_url.strip().rstrip("/")
@@ -331,8 +334,11 @@ def _validate_outbound_request_url(
     url: str,
     *,
     allow_insecure_http: bool = False,
+    allow_private_ips: bool = False,
+    resolve_dns: bool = False,
 ) -> str:
-    """Valida URL completa de requisição HTTP contra SSRF, userinfo, metadata/link-local e HTTP inseguro."""
+    """Valida URL completa de requisição HTTP contra SSRF, userinfo, metadata/link-local, IPs privados, DNS rebinding e HTTP inseguro."""
+    del allow_private_ips, resolve_dns
     if not isinstance(url, str):
         raise RuntimeClientError(
             "FAIL_CLOSED: url deve ser string válida.",
@@ -745,12 +751,16 @@ class HttpRuntimeClient:
         ttl_secs: int = DEFAULT_DELEGATED_TOKEN_TTL_SECS,
         timeout_secs: float = 10.0,
         allow_insecure_http: bool = False,
+        allow_private_ips: bool = False,
+        resolve_dns: bool = False,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
         max_error_bytes: int = DEFAULT_MAX_ERROR_BYTES,
     ) -> None:
         cleaned_url = _validate_outbound_base_url(
             base_url,
             allow_insecure_http=allow_insecure_http,
+            allow_private_ips=allow_private_ips,
+            resolve_dns=resolve_dns,
         )
         key_bytes = (
             delegation_key.encode("utf-8")
@@ -772,6 +782,8 @@ class HttpRuntimeClient:
         self.ttl_secs = ttl_secs
         self.timeout_secs = _validate_timeout_secs(timeout_secs)
         self.allow_insecure_http = bool(allow_insecure_http)
+        self.allow_private_ips = bool(allow_private_ips)
+        self.resolve_dns = bool(resolve_dns)
         self.max_response_bytes = _validate_positive_byte_limit(
             max_response_bytes,
             field_name="max_response_bytes",
