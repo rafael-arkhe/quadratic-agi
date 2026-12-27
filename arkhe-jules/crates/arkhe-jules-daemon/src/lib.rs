@@ -52,7 +52,7 @@ pub use service::{
 pub use shadow_eval::{
     build_shadow_evaluator_from_config, canonical_effect_digest, detect_shadow_divergence,
     DeterministicEffectSimulator, DeterministicShadowEvaluator, InProcessShadowBackend,
-    KvmVirtaxConfig, KvmVirtaxShadowBackend, ShadowActionRequest, ShadowBackend,
+    KvmSnapshotRecord, KvmVirtaxConfig, KvmVirtaxShadowBackend, ShadowActionRequest, ShadowBackend,
     ShadowBackendCliConfig, ShadowDivergenceReason, ShadowEffectSimulator, ShadowEffectSnapshot,
     ShadowEvalError, ShadowEvaluator, ShadowVerdict, SHADOW_EVAL_BACKEND_ERROR_CODE,
     SHADOW_EVAL_DIVERGENCE_CODE,

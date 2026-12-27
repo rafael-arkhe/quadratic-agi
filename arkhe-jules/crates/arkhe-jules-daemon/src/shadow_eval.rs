@@ -47,7 +47,8 @@ pub struct ShadowEffectSnapshot {
     pub metadata: BTreeMap<String, String>,
 }
 
-/// Contrato fechado F0.1 para o JSON de snapshot emitido pelo backend KVM air-gapped.
+/// Contrato fechado F0.1 do snapshot JSON emitido pelo adaptador KVM air-gapped
+/// (`tools/vm/vm-boot.py --shadow-snapshot`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KvmSnapshotRecord {
@@ -63,8 +64,8 @@ pub struct KvmSnapshotRecord {
 }
 
 impl KvmSnapshotRecord {
-    /// Converte o registro validado de snapshot KVM em `ShadowEffectSnapshot`.
-    pub fn into_effect_snapshot(self) -> ShadowEffectSnapshot {
+    /// Converte o registro validado da VM sombra no snapshot canônico de efeitos.
+    pub fn into_snapshot(self) -> ShadowEffectSnapshot {
         ShadowEffectSnapshot {
             action: self.action,
             digest: self.digest,
@@ -608,7 +609,7 @@ impl ShadowBackend for KvmVirtaxShadowBackend {
             )));
         }
 
-        let snapshot = record.into_effect_snapshot();
+        let snapshot = record.into_snapshot();
         if snapshot.action.is_empty() {
             return Err(ShadowEvalError::InvalidSnapshot(
                 "campo 'action' vazio no snapshot KVM".into(),
@@ -1263,17 +1264,31 @@ mod tests {
     #[tokio::test]
     async fn kvm_virtax_shadow_backend_rejects_duplicate_network_mode_and_unknown_fields() {
         let tmp_dir = std::env::temp_dir().join(format!(
-            "arkhe-kvm-strict-json-{}-{}",
+            "arkhe-kvm-json-hardening-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).expect("criar diretório temporário");
 
         let base_disk = tmp_dir.join("base.qcow2");
-        std::fs::write(&base_disk, b"FAKE_BASE_QCOW2").unwrap();
+        std::fs::write(&base_disk, b"FAKE_BASE_QCOW2").expect("gravar disco base simulado");
+        let stub_script = tmp_dir.join("stub-vm-boot.py");
+        let fixture_path = tmp_dir.join("fixture-result.json");
+
+        // Script stub que copia exatamente o payload bruto configurado em --extra-arg para --result-json.
+        std::fs::write(
+            &stub_script,
+            "import sys\n\
+             from pathlib import Path\n\
+             args = sys.argv[1:]\n\
+             result_path = Path(args[args.index('--result-json') + 1])\n\
+             fixture_path = Path(args[args.index('--fixture') + 1])\n\
+             result_path.write_text(fixture_path.read_text(encoding='utf-8'), encoding='utf-8')\n",
+        )
+        .expect("gravar script stub");
 
         let mut expected = ShadowEffectSnapshot {
             action: "run_jules_session".into(),
@@ -1286,65 +1301,86 @@ mod tests {
         expected.digest = canonical_effect_digest(&expected).expect("digest");
 
         let req = ShadowActionRequest {
-            operation_id: ContentHash::hash(b"op-kvm-strict-json"),
+            operation_id: ContentHash::hash(b"op-kvm-json-hardening"),
             repo: "rafael-arkhe/quadratic-agi".into(),
             branch: "main".into(),
-            parameters_digest: ContentHash::hash(b"params-kvm-strict-json"),
+            parameters_digest: ContentHash::hash(b"params-kvm-json-hardening"),
             framed_prompt: "prompt seguro".into(),
             expected_effect: expected.clone(),
         };
 
-        let write_fake_vm_boot = |script_path: &Path, raw_snapshot_json: &str| {
-            let script = format!(
-                "import sys\n\
-                 from pathlib import Path\n\
-                 args = sys.argv[1:]\n\
-                 res_path = Path(args[args.index('--result-json') + 1])\n\
-                 res_path.write_text({raw_snapshot_json:?}, encoding='utf-8')\n"
-            );
-            std::fs::write(script_path, script).unwrap();
-        };
+        let cfg = KvmVirtaxConfig::new(&stub_script, &base_disk)
+            .with_timeout(Duration::from_secs(10))
+            .with_extra_arg("--fixture")
+            .with_extra_arg(fixture_path.to_string_lossy().into_owned());
+        let backend = KvmVirtaxShadowBackend::new(cfg);
 
-        // 1. Chave duplicada `network_mode` (sombreamento last-key-wins `-nic user` -> `-nic none`)
-        // deve ser rejeitada fail-closed.
-        let duplicate_script = tmp_dir.join("fake-vm-boot-dup.py");
-        let duplicate_snapshot = format!(
-            "{{\"action\":\"run_jules_session\",\"digest\":\"{}\",\"modified_targets\":[\"repo:rafael-arkhe/quadratic-agi@main\"],\"safety_invariants_ok\":true,\"violated_invariants\":[],\"metadata\":{{}},\"network_mode\":\"-nic user\",\"network_mode\":\"-nic none\"}}",
+        // 1. Chave duplicada `network_mode` (sombreamento last-key-wins) deve falhar fechado.
+        let duplicate_network_mode = format!(
+            r#"{{"action":"run_jules_session","digest":"{}","modified_targets":["repo:rafael-arkhe/quadratic-agi@main"],"safety_invariants_ok":true,"violated_invariants":[],"metadata":{{}},"network_mode":"user","network_mode":"airgapped (-nic none)"}}"#,
             expected.digest
         );
-        write_fake_vm_boot(&duplicate_script, &duplicate_snapshot);
-        let dup_backend = KvmVirtaxShadowBackend::new(
-            KvmVirtaxConfig::new(&duplicate_script, &base_disk)
-                .with_timeout(Duration::from_secs(5)),
-        );
-        let dup_err = dup_backend
+        std::fs::write(&fixture_path, duplicate_network_mode).expect("gravar fixture duplicado");
+        let dup_err = backend
             .simulate(&req)
             .await
-            .expect_err("snapshot KVM com network_mode duplicado deve falhar fechado");
+            .expect_err("chave duplicada network_mode deve ser rejeitada fail-closed");
         assert!(
-            matches!(dup_err, ShadowEvalError::InvalidSnapshot(_)),
-            "esperado InvalidSnapshot para network_mode duplicado, obtido: {dup_err}"
+            matches!(&dup_err, ShadowEvalError::InvalidSnapshot(msg) if msg.contains("duplicada")),
+            "esperado InvalidSnapshot por chave duplicada, obtido: {dup_err:?}"
         );
 
-        // 2. Campo desconhecido extra no snapshot KVM deve ser rejeitado fail-closed.
-        let unknown_script = tmp_dir.join("fake-vm-boot-unknown.py");
-        let unknown_snapshot = format!(
-            "{{\"action\":\"run_jules_session\",\"digest\":\"{}\",\"modified_targets\":[\"repo:rafael-arkhe/quadratic-agi@main\"],\"safety_invariants_ok\":true,\"violated_invariants\":[],\"metadata\":{{}},\"network_mode\":\"airgapped (-nic none)\",\"unexpected_field\":\"smuggled\"}}",
+        // 2. Campo desconhecido no snapshot KVM deve falhar fechado (deny_unknown_fields).
+        let unknown_field_snapshot = format!(
+            r#"{{"action":"run_jules_session","digest":"{}","modified_targets":["repo:rafael-arkhe/quadratic-agi@main"],"safety_invariants_ok":true,"violated_invariants":[],"metadata":{{}},"network_mode":"airgapped (-nic none)","rogue_field":true}}"#,
             expected.digest
         );
-        write_fake_vm_boot(&unknown_script, &unknown_snapshot);
-        let unknown_backend = KvmVirtaxShadowBackend::new(
-            KvmVirtaxConfig::new(&unknown_script, &base_disk).with_timeout(Duration::from_secs(5)),
-        );
-        let unknown_err = unknown_backend
+        std::fs::write(&fixture_path, unknown_field_snapshot)
+            .expect("gravar fixture com campo desconhecido");
+        let unknown_err = backend
             .simulate(&req)
             .await
-            .expect_err("snapshot KVM com campo desconhecido deve falhar fechado");
+            .expect_err("campo desconhecido no snapshot KVM deve ser rejeitado fail-closed");
         assert!(
-            matches!(unknown_err, ShadowEvalError::InvalidSnapshot(_)),
-            "esperado InvalidSnapshot para campo desconhecido, obtido: {unknown_err}"
+            matches!(&unknown_err, ShadowEvalError::InvalidSnapshot(msg) if msg.contains("rogue_field")),
+            "esperado InvalidSnapshot rejeitando rogue_field, obtido: {unknown_err:?}"
         );
 
+        // 3. Chave duplicada aninhada em `metadata` também deve falhar fechado.
+        let duplicate_metadata_key = format!(
+            r#"{{"action":"run_jules_session","digest":"{}","modified_targets":["repo:rafael-arkhe/quadratic-agi@main"],"safety_invariants_ok":true,"violated_invariants":[],"metadata":{{"env":"prod","env":"shadow"}},"network_mode":"airgapped (-nic none)"}}"#,
+            expected.digest
+        );
+        std::fs::write(&fixture_path, duplicate_metadata_key)
+            .expect("gravar fixture com chave duplicada em metadata");
+        let dup_meta_err = backend
+            .simulate(&req)
+            .await
+            .expect_err("chave duplicada em metadata deve ser rejeitada fail-closed");
+        assert!(
+            matches!(&dup_meta_err, ShadowEvalError::InvalidSnapshot(msg) if msg.contains("duplicada")),
+            "esperado InvalidSnapshot por chave duplicada em metadata, obtido: {dup_meta_err:?}"
+        );
+
+        // 4. `ShadowEffectSnapshot` também rejeita campos desconhecidos diretamente.
+        let unknown_effect_json = format!(
+            r#"{{"action":"run_jules_session","digest":"{}","modified_targets":[],"safety_invariants_ok":true,"violated_invariants":[],"metadata":{{}},"extra":"forged"}}"#,
+            expected.digest
+        );
+        serde_json::from_str::<ShadowEffectSnapshot>(&unknown_effect_json)
+            .expect_err("ShadowEffectSnapshot deve rejeitar campos desconhecidos");
+
+        // 5. Snapshot fechado válido (com `-nic none` único e sem campos extras) é aceito.
+        let valid_snapshot = format!(
+            r#"{{"action":"run_jules_session","digest":"{}","modified_targets":["repo:rafael-arkhe/quadratic-agi@main"],"safety_invariants_ok":true,"violated_invariants":[],"metadata":{{}},"network_mode":"airgapped (-nic none)"}}"#,
+            expected.digest
+        );
+        std::fs::write(&fixture_path, valid_snapshot).expect("gravar fixture válido");
+        let parsed = backend
+            .simulate(&req)
+            .await
+            .expect("snapshot fechado válido deve ser aceito");
+        assert_eq!(parsed, expected);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
