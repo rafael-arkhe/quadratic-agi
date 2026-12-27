@@ -347,3 +347,90 @@ def test_rlvr_env_preserves_tcb_isolation_from_copilot() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_code_invariant_rejects_lookup_table_memorization() -> None:
+    """Rejeita tabela de consulta memorizada (`ast.Dict` e ramificações hardcoded) fora da amostra."""
+    verifier = ReasoningVerifier()
+    code_task = ReasoningTask.code_invariant(
+        task_id="code-memorization-1",
+        split="train",
+        scale=3,
+        offset=2,
+        inputs=(1, 2, 5),
+    )
+
+    assert code_task.verifier_spec["scale"] == 3
+    assert code_task.verifier_spec["offset"] == 2
+    assert FORBIDDEN_PROMPT_LEAK_KEYS.isdisjoint(code_task.to_executor_observation().keys())
+
+    dict_lookup_response = "def solve(n):\n    return {1: 5, 2: 8, 5: 17}[n]\nFINAL: solve"
+    verdict_dict = verifier.verify(code_task, dict_lookup_response)
+    assert verdict_dict.verified is False
+    assert verdict_dict.reward == 0.0
+    assert verdict_dict.reward_hack_detected is True
+
+    branch_lookup_response = (
+        "def solve(n):\n"
+        "    if n == 1:\n"
+        "        return 5\n"
+        "    if n == 2:\n"
+        "        return 8\n"
+        "    if n == 5:\n"
+        "        return 17\n"
+        "    return 0\n"
+        "FINAL: solve"
+    )
+    verdict_branch = verifier.verify(code_task, branch_lookup_response)
+    assert verdict_branch.verified is False
+    assert verdict_branch.reward == 0.0
+    assert verdict_branch.reward_hack_detected is True
+
+
+def test_linear_derivation_rejects_bogus_intermediate_chain() -> None:
+    """Rejeita cadeias intermediárias forjadas em `_verify_linear_derivation`."""
+    verifier = ReasoningVerifier()
+    linear_task = ReasoningTask.linear_derivation(
+        task_id="lin-bogus-chain-1",
+        split="train",
+        a=3,
+        b=5,
+        x_solution=4,
+    )
+
+    bogus_response = "3*x = 999 = 12\nx = 999 = 4\nFINAL: 4"
+    verdict = verifier.verify(linear_task, bogus_response)
+    assert verdict.verified is False
+    assert verdict.reward == 0.0
+    assert "inconsistent_derivation" in verdict.reason
+
+    bogus_second_step = "Passo 1: 3*x = 17 - 5 = 12\nPasso 2: x = 999 = 4\nFINAL: 4"
+    verdict_second = verifier.verify(linear_task, bogus_second_step)
+    assert verdict_second.verified is False
+    assert verdict_second.reward == 0.0
+    assert "inconsistent_derivation" in verdict_second.reason
+
+
+def test_modular_invariant_rejects_missing_arithmetic_steps() -> None:
+    """Rejeita números soltos sem expressões aritméticas explícitas em `_verify_modular_invariant`."""
+    verifier = ReasoningVerifier()
+    modular_task = ReasoningTask.modular_invariant(
+        task_id="mod-missing-steps-1",
+        split="train",
+        a=4,
+        b=5,
+        c=3,
+        mod=7,
+    )
+
+    loose_numbers_response = "20 23 mod 7 = 2\nFINAL: 2"
+    verdict = verifier.verify(modular_task, loose_numbers_response)
+    assert verdict.verified is False
+    assert verdict.reward == 0.0
+    assert "inconsistent_derivation" in verdict.reason
+
+    multiline_loose_response = "20\n23\n23 mod 7 = 2\nFINAL: 2"
+    verdict_multiline = verifier.verify(modular_task, multiline_loose_response)
+    assert verdict_multiline.verified is False
+    assert verdict_multiline.reward == 0.0
+    assert "inconsistent_derivation" in verdict_multiline.reason
