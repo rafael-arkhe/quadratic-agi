@@ -10,7 +10,8 @@ use sigstore::crypto::{CosignVerificationKey, Signature};
 use sigstore_protobuf_specs::dev::sigstore::bundle::v1::{
     bundle as pb_bundle, verification_material,
 };
-use std::fs;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
@@ -33,8 +34,25 @@ pub enum VerifyError {
     IoError,
 }
 
-#[allow(dead_code)]
 const MAX_TRUST_ROOT_BYTES: usize = 1024 * 1024; // 1 MiB
+
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, VerifyError> {
+    let file = File::open(path).map_err(|_| VerifyError::IoError)?;
+    let metadata = file.metadata().map_err(|_| VerifyError::IoError)?;
+    if metadata.is_file() && metadata.len() > max_bytes as u64 {
+        return Err(VerifyError::SanitizationFailed);
+    }
+
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut content = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut content)
+        .map_err(|_| VerifyError::IoError)?;
+    if content.len() > max_bytes {
+        return Err(VerifyError::SanitizationFailed);
+    }
+    Ok(content)
+}
 
 /// Offline trust root material for fail-closed Sigstore verification without network access.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,11 +75,15 @@ impl OfflineTrustRoot {
     }
 
     pub fn from_json(raw: &str) -> Result<Self, VerifyError> {
+        if raw.len() > MAX_TRUST_ROOT_BYTES {
+            return Err(VerifyError::SanitizationFailed);
+        }
         serde_json::from_str(raw).map_err(|_| VerifyError::SignatureInvalid)
     }
 
     pub fn from_file(path: &Path) -> Result<Self, VerifyError> {
-        let raw = fs::read_to_string(path).map_err(|_| VerifyError::IoError)?;
+        let bytes = read_file_bounded(path, MAX_TRUST_ROOT_BYTES)?;
+        let raw = String::from_utf8(bytes).map_err(|_| VerifyError::SanitizationFailed)?;
         Self::from_json(&raw)
     }
 }
@@ -143,16 +165,8 @@ impl ArtifactVerification {
         expected_hash: &str,
         bundle_content: &str,
     ) -> Result<Vec<u8>, VerifyError> {
-        // Gate 0: Sanitization (metadata check + post-read length check to prevent TOCTOU growth)
-        let metadata = fs::metadata(filepath).map_err(|_| VerifyError::IoError)?;
-        if metadata.len() > self.allowlist_max_bytes as u64 {
-            return Err(VerifyError::SanitizationFailed);
-        }
-
-        let content = fs::read(filepath).map_err(|_| VerifyError::IoError)?;
-        if content.len() > self.allowlist_max_bytes {
-            return Err(VerifyError::SanitizationFailed);
-        }
+        // Gate 0: Sanitization (bounded read with File::open + .take(limit + 1) to prevent TOCTOU/OOM)
+        let content = read_file_bounded(filepath, self.allowlist_max_bytes)?;
 
         // Gate 1: Hash Calculation and Verification
         let mut hasher = Sha256::new();
