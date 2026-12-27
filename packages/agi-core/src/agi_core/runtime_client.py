@@ -839,7 +839,7 @@ class HttpRuntimeClient:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with _NO_REDIRECT_OPENER.open(req, timeout=effective_timeout) as resp:
-                raw_body = _read_bounded_bytes(resp, self.max_response_bytes).decode("utf-8")
+                raw_body = _read_bounded_bytes(resp, self.max_response_bytes)
         except urllib.error.HTTPError as exc:
             detail = _read_bounded_bytes(exc, self.max_error_bytes).decode(
                 "utf-8", errors="replace"
@@ -948,7 +948,7 @@ class HttpRuntimeClient:
         try:
             with _NO_REDIRECT_OPENER.open(req, timeout=effective_timeout) as resp:
                 status = int(resp.status)
-                raw_body = _read_bounded_bytes(resp, self.max_response_bytes).decode("utf-8")
+                raw_body = _read_bounded_bytes(resp, self.max_response_bytes)
         except urllib.error.HTTPError as exc:
             err_body = _read_bounded_bytes(exc, self.max_error_bytes).decode(
                 "utf-8", errors="replace"
@@ -1298,7 +1298,7 @@ class VisionGatewayClient:
         try:
             with _NO_REDIRECT_OPENER.open(req, timeout=effective_timeout) as resp:
                 status = getattr(resp, "status", 200)
-                raw_body = _read_bounded_bytes(resp, self._max_response_bytes).decode("utf-8")
+                raw_body = _read_bounded_bytes(resp, self._max_response_bytes)
         except urllib.error.HTTPError as exc:
             detail = _read_bounded_bytes(exc, self._max_error_bytes).decode(
                 "utf-8", errors="replace"

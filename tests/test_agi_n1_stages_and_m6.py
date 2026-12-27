@@ -4374,7 +4374,7 @@ def _build_minimal_png_for_runtime_test() -> bytes:
 
 
 def test_runtime_client_and_vision_gateway_enforce_f01_strict_json_fail_closed() -> None:
-    """Guardrail consumidor F0.1: `runtime_client.py` rejeita chaves duplicadas, colisões NFC e NaN/Infinity."""
+    """Guardrail consumidor F0.1: `runtime_client.py` rejeita chaves duplicadas, colisões NFC, UTF-8 inválido e NaN/Infinity."""
     import base64
     import hmac
     import time
@@ -4399,7 +4399,19 @@ def test_runtime_client_and_vision_gateway_enforce_f01_strict_json_fail_closed()
         sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
         return f"{signing_input}.{sig_b64}"
 
-    # 1. verify_delegated_runtime_token() deve falhar fechado em chave duplicada, colisão NFC, NaN e Infinity.
+    # 1. Controle positivo + verify_delegated_runtime_token() fail-closed em chave duplicada, colisão NFC, NaN e Infinity.
+    valid_token_claims = (
+        '{"tenant_id":"tenant-ok","iss":"quadratic-agi-n1","aud":"arkhe-runtime",'
+        f'"scope":"work:submit evidence:read","iat":{now_ts - 5},"exp":{now_ts + 60},'
+        '"jti":"jti-f01-ok"}'
+    )
+    verified_ok = verify_delegated_runtime_token(
+        _sign_raw_token_json(valid_token_claims),
+        delegation_key,
+        now_unix=now_ts,
+    )
+    assert verified_ok["tenant_id"] == "tenant-ok"
+
     malicious_token_payloads = [
         (
             "tenant_id duplicado + NaN",
@@ -4426,7 +4438,7 @@ def test_runtime_client_and_vision_gateway_enforce_f01_strict_json_fail_closed()
             ),
         ),
     ]
-    for label, raw_claims in malicious_token_payloads:
+    for _label, raw_claims in malicious_token_payloads:
         forged_token = _sign_raw_token_json(raw_claims)
         with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
             verify_delegated_runtime_token(forged_token, delegation_key, now_unix=now_ts)
@@ -4471,11 +4483,22 @@ def test_runtime_client_and_vision_gateway_enforce_f01_strict_json_fail_closed()
             actor="n1-strict-json-tenant",
         )
 
-        # 2a. _request_json() rejeita status duplicado + Infinity, NaN e colisão NFC.
+        # Controle positivo em `_request_json`
+        server_state["status"] = 200
+        server_state["body"] = b'{"status":"admitted","drift":0.01}'
+        ok_resp = http_client._request_json(
+            method="GET",
+            path="/v1/evidence/test-digest",
+            actor="n1-strict-json-tenant",
+        )
+        assert ok_resp["status"] == "admitted"
+
+        # 2a. _request_json() e request_json_with_status() rejeitam chaves duplicadas, Infinity, NaN, colisão NFC e UTF-8 inválido.
         bad_http_bodies = [
             b'{"status":"admitted","status":"rejected","drift":Infinity}',
             b'{"status":"admitted","score":NaN}',
             b'{"a\\u00e7\\u00e3o":1,"ac\\u0327a\\u0303o":2}',
+            b'{"status":"\xff\xfe"}',
         ]
         for raw_body in bad_http_bodies:
             server_state["status"] = 200
@@ -4493,8 +4516,12 @@ def test_runtime_client_and_vision_gateway_enforce_f01_strict_json_fail_closed()
                     actor="n1-strict-json-tenant",
                 )
 
-        # 2b. Payloads de saída com NaN ou Infinity são bloqueados fail-closed (allow_nan=False).
-        for bad_payload in ({"drift": float("nan")}, {"drift": float("inf")}):
+        # 2b. Payloads de saída com NaN, Infinity ou -Infinity são bloqueados fail-closed (allow_nan=False).
+        for bad_payload in (
+            {"drift": float("nan")},
+            {"drift": float("inf")},
+            {"drift": float("-inf")},
+        ):
             with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
                 http_client._request_json(
                     method="POST",
@@ -4522,32 +4549,41 @@ def test_runtime_client_and_vision_gateway_enforce_f01_strict_json_fail_closed()
         assert status_code == 404
         assert err_obj == {"message": '{"code":"a","code":"b","drift":NaN}'}
 
-        # 3. VisionGatewayClient rejeita resposta com chave duplicada, colisão NFC ou NaN/Infinity.
+        # 3. VisionGatewayClient: controle positivo + rejeição de chave duplicada, colisão NFC, UTF-8 inválido ou NaN/Infinity.
         vision_client = VisionGatewayClient(
             f"http://127.0.0.1:{port}",
             bearer_token="tok-strict-vision",
             timeout_secs=5.0,
         )
+
+        def _vision_body(extra_region_fields: str = "", confidence_token: str = "0.99") -> bytes:
+            return (
+                '{"result":{"tenant_id":"tenant-vision-f01","model":"qwen2.5-vl-7b","backend":"vllm",'
+                f'"mime_type":"image/png","image_sha256":"{png_sha256}","width":1,"height":1,'
+                f'"payload_bytes":{len(png_bytes)},"extracted_text":"Documento seguro",'
+                f'"regions":[{{"region_id":"r-0","label":"text","text":"Documento seguro",'
+                f'"bbox":[0.0,0.0,1.0,1.0],"confidence":{confidence_token},'
+                f'"image_sha256":"{png_sha256}"{extra_region_fields}}}],'
+                '"record_digest":"' + ("ab" * 32) + '","signature":"' + ("cd" * 32) + '",'
+                '"signature_alg":"hmac-sha256"},"fail_closed":true}'
+            ).encode("utf-8")
+
+        server_state["status"] = 200
+        server_state["body"] = _vision_body()
+        doc_ok = vision_client.extract_vision_document(
+            tenant_id="tenant-vision-f01",
+            model="qwen2.5-vl-7b",
+            mime_type="image/png",
+            image_bytes=png_bytes,
+        )
+        assert doc_ok.image_sha256 == png_sha256
+
         vision_bad_bodies = [
-            (
-                '{"result":{"image_sha256":"'
-                + png_sha256
-                + '","image_sha256":"'
-                + png_sha256
-                + '","regions":[]}}'
-            ).encode("utf-8"),
-            (
-                '{"result":{"image_sha256":"'
-                + png_sha256
-                + '","regions":[{"text":"ok","confidence":NaN,"bbox":[0,0,1,1],"image_sha256":"'
-                + png_sha256
-                + '"}]}}'
-            ).encode("utf-8"),
-            (
-                '{"result":{"image_sha256":"'
-                + png_sha256
-                + '","a\\u00e7\\u00e3o":1,"ac\\u0327a\\u0303o":2,"regions":[]}}'
-            ).encode("utf-8"),
+            _vision_body(extra_region_fields=',"text":"Texto sobrescrito"'),
+            _vision_body(extra_region_fields=',"a\\u00e7\\u00e3o":1,"ac\\u0327a\\u0303o":2'),
+            _vision_body(confidence_token="NaN"),
+            _vision_body(confidence_token="Infinity"),
+            b'{"result":{"image_sha256":"\xff\xfe"}}',
         ]
         for raw_body in vision_bad_bodies:
             server_state["status"] = 200
