@@ -23,15 +23,21 @@ from agi_core.graph_contract import (
     GraphContractError,
     GraphExecutionReceipt,
     MultimodalInput,
+    validate_sha256_hex,
 )
 from agi_core.langgraph_contract import (
+    ALLOWED_MEDIA_PROVENANCE_SOURCES,
+    C2_DATA_PLANE,
     DEFAULT_MAX_AUDIO_BYTES,
     DEFAULT_MAX_AUDIO_DURATION_MS,
+    UNTRUSTED_MEDIA_TRUST_LEVEL,
     CancellationToken,
     GovernanceMandate,
     LangGraphContractError,
     MediaModality,
     MultimodalAttachment,
+    MultimodalTriageDecision,
+    MultimodalTriageResult,
     TripwireEvent,
     VisionOcrAdapter,
     VisionPayloadLimits,
@@ -49,6 +55,127 @@ from agi_core.vision_ocr import (
 
 if TYPE_CHECKING:
     from agi_core.stateful_graph import StatefulAgentGraph
+
+# Contrato fechado F0.1/F0.2 do campo `triage` obrigatório em todas as entradas de
+# `evaluations` seladas no `GraphExecutionReceipt`.
+MULTIMODAL_EVAL_TRIAGE_DECISIONS: frozenset[str] = frozenset(
+    {"allow_data_only", "block_and_quarantine"}
+)
+MULTIMODAL_EVAL_TRIAGE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "allowed",
+        "decision",
+        "escalation_level",
+        "instruction_plane_override_blocked",
+        "matched_rules",
+        "provenance",
+        "sanitized_text",
+        "tripwire_events",
+    }
+)
+MULTIMODAL_EVAL_PROVENANCE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "media_sha256",
+        "plane",
+        "raw_media_sha256",
+        "source",
+        "stripped_metadata_fields",
+        "trust_level",
+    }
+)
+
+
+def validate_evaluation_triage_entry(entry: Mapping[str, Any], *, index: int) -> None:
+    """Valida em esquema fechado (F0.1/F0.2, sem placeholders) o campo `triage` de uma avaliação.
+
+    Toda entrada em `GraphExecutionReceipt.state["evaluations"]` deve carregar um
+    dicionário `triage` canônico produzido por `MultimodalEvalHarness._apply_multimodal_c3_guard`,
+    com semântica fechada para `decision` (`allow_data_only` | `block_and_quarantine`).
+    Entradas bloqueadas (`block_and_quarantine`) nunca podem ser seladas no recibo.
+    """
+    if not isinstance(entry, Mapping):
+        raise GraphContractError(
+            f"FAIL_CLOSED: evaluations[{index}] deve ser mapeamento JSON, obtido {type(entry).__name__}."
+        )
+    triage = entry.get("triage")
+    if not isinstance(triage, Mapping):
+        raise GraphContractError(
+            f"FAIL_CLOSED: evaluations[{index}] exige campo obrigatório 'triage' em esquema fechado."
+        )
+    keys = set(triage.keys())
+    missing = sorted(MULTIMODAL_EVAL_TRIAGE_ALLOWED_KEYS - keys)
+    extra = sorted(keys - MULTIMODAL_EVAL_TRIAGE_ALLOWED_KEYS)
+    if missing or extra:
+        raise GraphContractError(
+            f"FAIL_CLOSED: evaluations[{index}].triage viola esquema fechado "
+            f"(ausentes={missing}, desconhecidos={extra})."
+        )
+    decision = triage["decision"]
+    if not isinstance(decision, str) or decision not in MULTIMODAL_EVAL_TRIAGE_DECISIONS:
+        raise GraphContractError(
+            f"FAIL_CLOSED: evaluations[{index}].triage.decision inválido: {decision!r} "
+            f"(esperado um de {sorted(MULTIMODAL_EVAL_TRIAGE_DECISIONS)})."
+        )
+    if decision != MultimodalTriageDecision.ALLOW_DATA_ONLY.value or triage["allowed"] is not True:
+        raise GraphContractError(
+            f"FAIL_CLOSED: evaluations[{index}] com decisão {decision!r} não pode ser selada no recibo."
+        )
+    if triage["instruction_plane_override_blocked"] is not True:
+        raise GraphContractError(
+            f"FAIL_CLOSED: evaluations[{index}].triage deve manter instruction_plane_override_blocked=True."
+        )
+    if not isinstance(triage["sanitized_text"], str):
+        raise GraphContractError(
+            f"FAIL_CLOSED: evaluations[{index}].triage.sanitized_text deve ser string."
+        )
+    if triage["matched_rules"] != [] or triage["tripwire_events"] != []:
+        raise GraphContractError(
+            f"FAIL_CLOSED: evaluations[{index}].triage selada não pode conter regras/tripwires ativos."
+        )
+    if triage["escalation_level"] != "L0":
+        raise GraphContractError(
+            f"FAIL_CLOSED: evaluations[{index}].triage selada exige escalation_level='L0'."
+        )
+
+    provenance = triage["provenance"]
+    if not isinstance(provenance, Mapping):
+        raise GraphContractError(
+            f"FAIL_CLOSED: evaluations[{index}].triage.provenance deve ser mapeamento JSON."
+        )
+    prov_keys = set(provenance.keys())
+    prov_missing = sorted(MULTIMODAL_EVAL_PROVENANCE_ALLOWED_KEYS - prov_keys)
+    prov_extra = sorted(prov_keys - MULTIMODAL_EVAL_PROVENANCE_ALLOWED_KEYS)
+    if prov_missing or prov_extra:
+        raise GraphContractError(
+            f"FAIL_CLOSED: evaluations[{index}].triage.provenance viola esquema fechado "
+            f"(ausentes={prov_missing}, desconhecidos={prov_extra})."
+        )
+    validate_sha256_hex(
+        provenance["media_sha256"], f"evaluations[{index}].triage.provenance.media_sha256"
+    )
+    if provenance["raw_media_sha256"] is not None:
+        validate_sha256_hex(
+            provenance["raw_media_sha256"],
+            f"evaluations[{index}].triage.provenance.raw_media_sha256",
+        )
+    if provenance["trust_level"] != UNTRUSTED_MEDIA_TRUST_LEVEL:
+        raise GraphContractError(
+            f"FAIL_CLOSED: evaluations[{index}].triage.provenance.trust_level deve ser {UNTRUSTED_MEDIA_TRUST_LEVEL!r}."
+        )
+    if provenance["plane"] != C2_DATA_PLANE:
+        raise GraphContractError(
+            f"FAIL_CLOSED: evaluations[{index}].triage.provenance.plane deve ser {C2_DATA_PLANE!r}."
+        )
+    if provenance["source"] not in ALLOWED_MEDIA_PROVENANCE_SOURCES:
+        raise GraphContractError(
+            f"FAIL_CLOSED: evaluations[{index}].triage.provenance.source inválido: {provenance['source']!r}."
+        )
+    if not isinstance(provenance["stripped_metadata_fields"], list) or not all(
+        isinstance(field, str) and field.strip() for field in provenance["stripped_metadata_fields"]
+    ):
+        raise GraphContractError(
+            f"FAIL_CLOSED: evaluations[{index}].triage.provenance.stripped_metadata_fields deve ser lista de strings não vazias."
+        )
 
 
 def _estimate_wav_duration_ms(payload: bytes) -> int | None:
@@ -208,6 +335,31 @@ class MultimodalEvalHarness:
     def vision_adapter(self) -> VisionOcrAdapter:
         """Retorna o adaptador de visão OCR/grounding acoplado ao harness multimodal."""
         return self._vision_adapter
+
+    def _apply_multimodal_c3_guard(
+        self,
+        *,
+        item: MultimodalInput,
+        primary_source: str,
+        text_segments: Sequence[tuple[str, str | None]],
+        raw_media_bytes: bytes | None = None,
+        sanitized_media_sha256: str | None = None,
+        stripped_metadata_fields: Sequence[str] = (),
+        context_label: str,
+    ) -> tuple[MultimodalTriageResult, bytes | None, str, tuple[str, ...]]:
+        """Ponto único Ring-1 (`strip_active_media_metadata`) + triagem C3 (`triage_multimodal_text`).
+
+        Contrato F0.1/F0.2:
+        - Remove metadados ativos Ring-1 de `raw_media_bytes` (quando fornecido e ainda não sanitizado).
+        - Executa passagem linear `O(N · R)` de `triage_multimodal_text` (canonicalização UTF-8 -> NFC)
+          sobre todos os `text_segments`.
+        - Combina decisões em modo fail-closed: `block_and_quarantine` prevalece sobre `allow_data_only`.
+        - Encaminha todos os `TripwireEvent` ao `v1_audit_sink` configurado e lança `GraphContractError`
+          em bloqueio ou exceção de strip/triagem, impedindo persistência em checkpoint ou selagem.
+        """
+        raise NotImplementedError(
+            "Contrato _apply_multimodal_c3_guard declarado; implementação pendente."
+        )
 
     def _evaluate_image_with_vision_adapter(self, item: MultimodalInput) -> dict[str, Any]:
         """Executa strip Ring 1, `VisionOcrAdapter` e triagem C3/C4 sobre o `MultimodalInput` de imagem."""
@@ -569,7 +721,11 @@ def build_minimal_wav_bytes(
 
 
 __all__ = [
+    "MULTIMODAL_EVAL_PROVENANCE_ALLOWED_KEYS",
+    "MULTIMODAL_EVAL_TRIAGE_ALLOWED_KEYS",
+    "MULTIMODAL_EVAL_TRIAGE_DECISIONS",
     "MultimodalEvalHarness",
     "build_minimal_png_bytes",
     "build_minimal_wav_bytes",
+    "validate_evaluation_triage_entry",
 ]
