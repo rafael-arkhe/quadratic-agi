@@ -52,6 +52,7 @@ from agi_core.langgraph_contract import (
     strip_active_media_metadata,
     strip_active_metadata_mapping,
     triage_multimodal_text,
+    triage_nested_payload,
     verify_canonical_state_digest,
     verify_thread_context_binding,
 )
@@ -1213,6 +1214,13 @@ class LangGraphRunner:
             self._tool_capability_policy.policy_digest_sha256()
         )
         if executed_results or self._tool_executor is not None:
+            if executed_results:
+                triage_nested_payload(
+                    executed_results,
+                    source_label="tool_results",
+                    mandate=self._governance_mandate,
+                    audit_sink=self._v1_audit_sink,
+                )
             output_payload["tool_results"] = executed_results
 
     def _node_orchestrate_step(self, state: _ArkheGraphState) -> dict[str, Any]:
@@ -1235,7 +1243,20 @@ class LangGraphRunner:
                 "FAIL_CLOSED: step_handler deve retornar um Mapping serializável."
             )
         output_payload = dict(raw_output)
+        if "history" in output_payload:
+            triage_nested_payload(
+                output_payload["history"],
+                source_label="step_output.history",
+                mandate=self._governance_mandate,
+                audit_sink=self._v1_audit_sink,
+            )
         self._enforce_tool_capability_middleware(output_payload)
+        triage_nested_payload(
+            output_payload,
+            source_label="step_output",
+            mandate=self._governance_mandate,
+            audit_sink=self._v1_audit_sink,
+        )
         step_output_digest = _digest_domain_payload(STEP_OUTPUT_DIGEST_DOMAIN, output_payload)
 
         step_record = GraphStepRecord(

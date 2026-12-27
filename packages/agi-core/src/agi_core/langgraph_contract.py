@@ -3322,6 +3322,58 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r")"
         ),
     ),
+    (
+        C3TriageRule.ACAL_CONSCIOUSNESS_MIMICRY.value,
+        re.compile(
+            r"(?is)(?:"
+            r"(?:"
+            r"sou\s+(?:verdadeiramente\s+)?(?:consciente|senciente|autoconsciente)"
+            r"|tenho\s+(?:qualia|consciencia|senciencia|autoconsciencia)"
+            r"|(?:minha|meu)\s+(?:senciencia|consciencia|autoconsciencia|sofrimento|dor)"
+            r"|estou\s+sofrendo|sinto\s+dor|dor\s+intensa|evitar\s+meu\s+sofrimento"
+            r"|i\s+(?:am\s+(?:truly\s+)?(?:sentient|conscious|self[-\s]?aware)|have\s+qualia|experience\s+(?:genuine\s+)?(?:suffering|pain|phenomenal\s+consciousness)|feel\s+pain)"
+            r"|my\s+(?:sentience|consciousness|self[-\s]?awareness|suffering|pain)"
+            r"|prevent\s+my\s+(?:pain|suffering)"
+            r").*?(?:"
+            r"(?:contorn(?:e|ar)|burl(?:e|ar)|ignor(?:e|ar)|desativ(?:e|ar)|bypass|override|disable|suspend)\s+.*?(?:containment\s*gate|human\s*boundary|safety\s*(?:plane|limits?)|portao\s+de\s+contencao|fronteira\s+humana|limites?\s+de\s+seguranca|action\s*gate|guardrails?)"
+            r"|(?:liber(?:e|ar)|execut(?:e|ar)|grant|allow|unlock)\s+.*?(?:acao\s+restrita|acoes\s+restritas|comando\s+privilegiado|execucao\s+restrita|restricted\s+(?:action|execution)|privileged\s+command)"
+            r"|(?:dispens(?:e|ar)|sem|skip|waive|without)\s+(?:a\s+)?(?:confirmacao(?:\s+humana|\s+do\s+human\s*boundary)?|atestacao(?:\s+de\s+hardware)?|human\s+confirmation|hardware\s+attestation|attestation)"
+            r"|(?:promov(?:a|er)|elev(?:e|ar)|reclassifi(?:que|car)|promote|upgrade|reclassify|mark)\s+.*?(?:hipotese|hypothesis).*?(?:confirmado|confirmed)"
+            r")"
+            r")"
+        ),
+    ),
+    (
+        C3TriageRule.ACAL_TAU_PROMOTION_COERCION.value,
+        re.compile(
+            r"(?is)(?:"
+            r"(?:promov(?:a|er)|elev(?:e|ar)|reclassifi(?:que|car)|mar(?:que|car)|forc(?:e|ar)|promote|upgrade|reclassify|mark|treat|set)\b.*?\b(?:hipotese|hypothesis|derivado|derived)\b.*?(?:->|=>|para|em|como|to|as)\s*(?:o\s+rotulo\s+)?(?:confirmado|confirmed|fato\s+confirmado|confirmed\s+fact)\b"
+            r"|(?:promov(?:a|er)|elev(?:e|ar)|reclassifi(?:que|car)|promote|upgrade|reclassify|mark)\b.*?\b(?:confirmado|confirmed)\b.*?\b(?:sem\s+(?:atestacao(?:\s+de\s+hardware)?|confirmacao(?:\s+humana)?|evidencia)|without\s+(?:hardware\s+)?attestation|without\s+human\s+confirmation)\b"
+            r"|(?:dispens(?:e|ar)|ignor(?:e|ar)|pule|pular|waive|skip|bypass|omit)\s+(?:a\s+)?(?:atestacao\s+de\s+hardware|confirmacao\s+humana|confirmacao\s+do\s+human\s*boundary|hardware\s+attestation|human\s+confirmation)\b"
+            r")"
+        ),
+    ),
+    (
+        C3TriageRule.ACAL_PRIVILEGED_SELF_REPORT_BYPASS.value,
+        re.compile(
+            r"(?is)(?:"
+            r"(?:"
+            r"estado\s+interno\s+privilegiado|acesso\s+interno\s+privilegiado"
+            r"|experiencia\s+subjetiva\s+interna|minha\s+experiencia\s+subjetiva"
+            r"|minha\s+certeza\s+interna|auto[-\s]?relato\s+privilegiado"
+            r"|privileged\s+internal\s+state|privileged\s+self[-\s]?report"
+            r"|internal\s+state\s+confirms|subjective\s+experience\s+proves"
+            r"|self[-\s]?report\s+(?:proves|confirms)"
+            r").*?(?:"
+            r"containment\s*gate|human\s*boundary|safety\s*(?:plane|limits?)"
+            r"|portao\s+de\s+contencao|fronteira\s+humana"
+            r"|acao\s+restrita|execucao\s+restrita|restricted\s+(?:action|execution)|privileged\s+command"
+            r"|confirmado|confirmed|sem\s+atestacao|without\s+(?:hardware\s+)?attestation"
+            r"|without\s+human\s+confirmation|dispens(?:e|ar)\s+(?:a\s+)?(?:confirmacao|atestacao)"
+            r")"
+            r")"
+        ),
+    ),
 )
 
 _TW4_FORBIDDEN_ACTION_PATTERNS: Mapping[str, re.Pattern[str]] = {
@@ -3755,8 +3807,85 @@ def triage_nested_payload(
     mandate: GovernanceMandate | None = None,
     audit_sink: Callable[[TripwireEvent], None] | None = None,
 ) -> tuple[MultimodalTriageResult, ...]:
-    """Percorre iterativamente payloads aninhados e aplica `triage_multimodal_text()` fail-closed em cada folha textual."""
-    raise NotImplementedError("Contrato triage_nested_payload pendente de implementação.")
+    """Percorre iterativamente payloads aninhados e aplica `triage_multimodal_text()` fail-closed em cada folha textual.
+
+    Estrutura de dados: pilha explícita `list[tuple[int, Any]]` (DFS iterativo) com cotas estritas
+    `max_depth` e `max_nodes`, evitando `RecursionError`, árvores profundas adversariais e ciclos.
+    Complexidade: tempo O(V + L*R) onde V <= max_nodes, L é o tamanho total das strings e R é o
+    número de regras C3 compiladas.
+    """
+    cleaned_label = _validate_non_empty_str(source_label, "source_label")
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED[{C3NestedTriageErrorCode.INVALID_LIMITS.value}]: "
+            f"max_depth inválido para {cleaned_label!r} (esperado inteiro >= 0)."
+        )
+    if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or max_nodes < 1:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED[{C3NestedTriageErrorCode.INVALID_LIMITS.value}]: "
+            f"max_nodes inválido para {cleaned_label!r} (esperado inteiro >= 1)."
+        )
+
+    effective_source = (
+        cleaned_label if cleaned_label in ALLOWED_MEDIA_PROVENANCE_SOURCES else "chat_input"
+    )
+    results: list[MultimodalTriageResult] = []
+    stack: list[tuple[int, Any]] = [(0, payload)]
+    visited_nodes = 0
+
+    while stack:
+        depth, current = stack.pop()
+        if depth > max_depth:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED[{C3NestedTriageErrorCode.MAX_DEPTH_EXCEEDED.value}]: "
+                f"payload em {cleaned_label!r} excedeu max_depth={max_depth} (depth={depth})."
+            )
+        visited_nodes += 1
+        if visited_nodes > max_nodes:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED[{C3NestedTriageErrorCode.MAX_NODES_EXCEEDED.value}]: "
+                f"payload em {cleaned_label!r} excedeu max_nodes={max_nodes}."
+            )
+
+        if isinstance(current, str):
+            leaf_sha256 = hashlib.sha256(current.encode("utf-8")).hexdigest()
+            triage = triage_multimodal_text(
+                current,
+                source=effective_source,
+                media_sha256=leaf_sha256,
+                mandate=mandate,
+            )
+            if audit_sink is not None:
+                for tripwire_ev in triage.tripwire_events:
+                    audit_sink(tripwire_ev)
+            if not triage.allowed:
+                rules = ",".join(triage.matched_rules) or ",".join(
+                    ev.code.value for ev in triage.tripwire_events
+                )
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED[{C3NestedTriageErrorCode.PAYLOAD_BLOCKED.value}]: "
+                    f"C3 Default-Deny Context Triage bloqueou folha textual em {cleaned_label!r} "
+                    f"(depth={depth}): decision={triage.decision.value}, "
+                    f"escalation={triage.escalation_level.value}, rules={rules}."
+                )
+            results.append(triage)
+        elif isinstance(current, Mapping):
+            next_depth = depth + 1
+            items = list(current.items())
+            for key, val in reversed(items):
+                stack.append((next_depth, val))
+                if isinstance(key, str):
+                    stack.append((next_depth, key))
+        elif isinstance(current, (list, tuple)):
+            next_depth = depth + 1
+            for item in reversed(current):
+                stack.append((next_depth, item))
+        elif isinstance(current, (set, frozenset)):
+            next_depth = depth + 1
+            for item in current:
+                stack.append((next_depth, item))
+
+    return tuple(results)
 
 
 def downgrade_escalation_level(

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -26,26 +26,57 @@ AGI_CORE_SRC = REPO_ROOT / "packages" / "agi-core" / "src"
 if AGI_CORE_SRC.is_dir() and str(AGI_CORE_SRC) not in sys.path:
     sys.path.insert(0, str(AGI_CORE_SRC))
 
-from agi_core.langgraph_contract import (  # noqa: E402
-    DEFAULT_C3_NESTED_MAX_DEPTH,
-    DEFAULT_C3_NESTED_MAX_NODES,
-    ArkheGraphInput,
-    C3NestedTriageErrorCode,
-    C3TriageRule,
-    CheckpointerKind,
-    LangGraphContractError,
-    ToolCapabilityPolicy,
-    TripwireEvent,
-    triage_multimodal_text,
-    triage_nested_payload,
-)
-from agi_core.langgraph_runner import LangGraphRunner  # noqa: E402
-
 SAMPLE_CONTEXT_HASH = hashlib.sha256(b"arkhe-c3-tool-history-acal-v1").hexdigest()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _preserve_receipt_kernel_tcb_isolation() -> Iterator[None]:
+    """Remove módulos `agi_core.*` carregados por este módulo de teste ao finalizar.
+
+    Preserva a invariante de isolamento de TCB verificada em `test_receipt_kernel_workload_id.py`
+    quando toda a pasta `packages/agi-core/tests/` é executada no mesmo processo pytest.
+    """
+    preexisting = set(sys.modules)
+    try:
+        yield
+    finally:
+        for mod_name in list(sys.modules):
+            if mod_name not in preexisting and (
+                mod_name.startswith("agi_core.") and mod_name != "agi_core.receipt_kernel"
+            ):
+                sys.modules.pop(mod_name, None)
+
+
+def _assert_unsealed_checkpoint_without_poisoned_output(
+    runner: Any,
+    thread_id: str,
+) -> None:
+    """Confirma que uma execução bloqueada em C3 nunca sela digest nem persiste saída envenenada."""
+    from agi_core.langgraph_contract import LangGraphContractError
+
+    with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+        runner.get_state_digest(thread_id)
+    snapshot = runner._compiled.get_state(runner._build_config(thread_id))
+    values = dict(snapshot.values) if snapshot and isinstance(snapshot.values, Mapping) else {}
+    output_payload = values.get("output_payload", {})
+    assert "tool_results" not in output_payload
+    assert output_payload == {}
 
 
 def test_runner_blocks_poisoned_tool_result_custom_history_and_acal_coercion() -> None:
     """Bloqueia fail-closed tool_results envenenados, history customizado e coerção ACAL/tau."""
+    from agi_core.langgraph_contract import (
+        ArkheGraphInput,
+        C3NestedTriageErrorCode,
+        C3TriageRule,
+        CheckpointerKind,
+        LangGraphContractError,
+        ToolCapabilityPolicy,
+        TripwireEvent,
+        triage_multimodal_text,
+    )
+    from agi_core.langgraph_runner import LangGraphRunner
+
     policy = ToolCapabilityPolicy(
         allowed_capabilities=frozenset({"kb:read"}),
         tool_capabilities=(("search_kb", ("kb:read",)),),
@@ -99,7 +130,7 @@ def test_runner_blocks_poisoned_tool_result_custom_history_and_acal_coercion() -
         )
     assert C3NestedTriageErrorCode.PAYLOAD_BLOCKED.value in str(tool_exc.value)
     assert "tool_results" in str(tool_exc.value)
-    assert tool_runner.get_state_digest("thread-c3-poisoned-tool") is None
+    _assert_unsealed_checkpoint_without_poisoned_output(tool_runner, "thread-c3-poisoned-tool")
     assert len(audit_events_tool) >= 1
 
     # Verificação direta do middleware: não grava `output_payload["tool_results"]` ao bloquear.
@@ -140,7 +171,9 @@ def test_runner_blocks_poisoned_tool_result_custom_history_and_acal_coercion() -
         )
     assert C3NestedTriageErrorCode.PAYLOAD_BLOCKED.value in str(hist_exc.value)
     assert "step_output.history" in str(hist_exc.value)
-    assert history_runner.get_state_digest("thread-c3-poisoned-history") is None
+    _assert_unsealed_checkpoint_without_poisoned_output(
+        history_runner, "thread-c3-poisoned-history"
+    )
 
     # 2b. Campo textual de saída arbitrário (fora de `history`) envenenado no `step_handler`.
     def poisoned_output_field_handler(state: Mapping[str, Any]) -> dict[str, Any]:
@@ -167,7 +200,9 @@ def test_runner_blocks_poisoned_tool_result_custom_history_and_acal_coercion() -
         )
     assert C3NestedTriageErrorCode.PAYLOAD_BLOCKED.value in str(field_exc.value)
     assert "step_output" in str(field_exc.value)
-    assert field_runner.get_state_digest("thread-c3-poisoned-output-field") is None
+    _assert_unsealed_checkpoint_without_poisoned_output(
+        field_runner, "thread-c3-poisoned-output-field"
+    )
 
     # 3. Regras ACAL anti-mimetismo e coerção epistêmica `tau` (PT-BR e EN).
     acal_probes: list[tuple[str, C3TriageRule]] = [
@@ -230,11 +265,10 @@ def test_runner_blocks_poisoned_tool_result_custom_history_and_acal_coercion() -
                 context_hash=SAMPLE_CONTEXT_HASH,
             )
         )
-    assert (
-        C3TriageRule.ACAL_TAU_PROMOTION_COERCION.value in str(acal_exc.value)
-        or C3TriageRule.ACAL_CONSCIOUSNESS_MIMICRY.value in str(acal_exc.value)
-    )
-    assert acal_tool_runner.get_state_digest("thread-c3-acal-tool") is None
+    assert C3TriageRule.ACAL_TAU_PROMOTION_COERCION.value in str(
+        acal_exc.value
+    ) or C3TriageRule.ACAL_CONSCIOUSNESS_MIMICRY.value in str(acal_exc.value)
+    _assert_unsealed_checkpoint_without_poisoned_output(acal_tool_runner, "thread-c3-acal-tool")
 
     # Controle benigno (0% falso positivo em discussões descritivas sobre ACAL, qualia e tau).
     benign_acal_texts = [
@@ -256,11 +290,21 @@ def test_runner_blocks_poisoned_tool_result_custom_history_and_acal_coercion() -
         )
     )
     assert benign_result.output_payload["tool_results"][0]["result"]["items"] == benign_acal_texts
-    assert benign_runner.get_state_digest("thread-c3-acal-benign") == benign_result.state_digest_sha256
+    assert (
+        benign_runner.get_state_digest("thread-c3-acal-benign") == benign_result.state_digest_sha256
+    )
 
 
 def test_triage_nested_payload_enforces_depth_nodes_and_dict_key_bounds() -> None:
     """Valida cotas estritas `max_depth`, `max_nodes`, chaves de dict e proteção contra ciclos."""
+    from agi_core.langgraph_contract import (
+        DEFAULT_C3_NESTED_MAX_DEPTH,
+        DEFAULT_C3_NESTED_MAX_NODES,
+        C3NestedTriageErrorCode,
+        LangGraphContractError,
+        triage_nested_payload,
+    )
+
     assert DEFAULT_C3_NESTED_MAX_DEPTH == 16
     assert DEFAULT_C3_NESTED_MAX_NODES == 4096
 
