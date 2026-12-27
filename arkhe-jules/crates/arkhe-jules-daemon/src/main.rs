@@ -701,7 +701,7 @@ mod tests {
         .unwrap();
         assert!(
             load_verifier_config(&unknown_field).is_err(),
-            "campo desconhecido deve ser rejeitado fail-closed"
+            "campo desconhecido deve ser rejeitado por deny_unknown_fields"
         );
 
         let empty_disallowed = dir.join("empty-disallowed.json");
@@ -710,20 +710,22 @@ mod tests {
             r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]],"disallowed_path_prefixes":[]}"#,
         )
         .unwrap();
+        let err = load_verifier_config(&empty_disallowed).unwrap_err();
         assert!(
-            load_verifier_config(&empty_disallowed).is_err(),
-            "disallowed_path_prefixes vazio deve ser rejeitado fail-closed"
+            err.to_string().contains("FAIL_CLOSED"),
+            "disallowed_path_prefixes vazio deve falhar fechado: {err}"
         );
 
         let blank_disallowed = dir.join("blank-disallowed.json");
         std::fs::write(
             &blank_disallowed,
-            r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]],"disallowed_path_prefixes":["  "]}"#,
+            r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]],"disallowed_path_prefixes":[".git/","   "]}"#,
         )
         .unwrap();
+        let err = load_verifier_config(&blank_disallowed).unwrap_err();
         assert!(
-            load_verifier_config(&blank_disallowed).is_err(),
-            "disallowed_path_prefixes com entrada em branco deve ser rejeitado fail-closed"
+            err.to_string().contains("FAIL_CLOSED"),
+            "disallowed_path_prefixes com entrada em branco deve falhar fechado: {err}"
         );
 
         let zero_timeout = dir.join("zero-timeout.json");
@@ -732,9 +734,10 @@ mod tests {
             r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]],"command_timeout":{"secs":0,"nanos":0}}"#,
         )
         .unwrap();
+        let err = load_verifier_config(&zero_timeout).unwrap_err();
         assert!(
-            load_verifier_config(&zero_timeout).is_err(),
-            "command_timeout zero deve ser rejeitado fail-closed"
+            err.to_string().contains("FAIL_CLOSED"),
+            "command_timeout zero deve falhar fechado: {err}"
         );
 
         let zero_output = dir.join("zero-output.json");
@@ -743,9 +746,10 @@ mod tests {
             r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]],"max_command_output_bytes":0}"#,
         )
         .unwrap();
+        let err = load_verifier_config(&zero_output).unwrap_err();
         assert!(
-            load_verifier_config(&zero_output).is_err(),
-            "max_command_output_bytes zero deve ser rejeitado fail-closed"
+            err.to_string().contains("FAIL_CLOSED"),
+            "max_command_output_bytes zero deve falhar fechado: {err}"
         );
 
         let blank_signer = dir.join("blank-signer.json");
@@ -754,14 +758,21 @@ mod tests {
             r#"{"signer_key_id":"   ","repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]]}"#,
         )
         .unwrap();
+        let err = load_verifier_config(&blank_signer).unwrap_err();
         assert!(
-            load_verifier_config(&blank_signer).is_err(),
-            "signer_key_id em branco deve ser rejeitado fail-closed"
+            err.to_string().contains("FAIL_CLOSED"),
+            "signer_key_id em branco deve falhar fechado: {err}"
         );
 
         let oversized = dir.join("oversized.json");
         let padding = " ".repeat(MAX_VERIFIER_CONFIG_BYTES + 1);
-        std::fs::write(&oversized, padding).unwrap();
+        std::fs::write(
+            &oversized,
+            format!(
+                r#"{{"repo_sources":{{"owner/demo":"/tmp/demo"}},"allowed_commands":[["cargo","test"]]}}{padding}"#
+            ),
+        )
+        .unwrap();
         let oversized_err = load_verifier_config(&oversized).unwrap_err();
         assert!(
             oversized_err.to_string().contains("FAIL_CLOSED"),
