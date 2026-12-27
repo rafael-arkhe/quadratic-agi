@@ -26,7 +26,7 @@ jobs:
       # Pin dedicado ao manifesto constitucional e verificador --quadratic-agi-only (separado do pin ABI/uv.lock).
       ARKHE_CHAIN_CONSTITUTIONAL_REV: "1c133607a19073309e2b48936144a8a8792ba0a8"
       # Pin dedicado ao validador epistêmico de ADRs (scripts/check_adr_epistemic.py).
-      ARKHE_CHAIN_ADR_REV: "66b1c6ad65cee252b6d23f6a3b76a2bd6b9533ac"
+      ARKHE_CHAIN_ADR_REV: "fb7616caa05bac8ddbe816781becc1c892d92113"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
