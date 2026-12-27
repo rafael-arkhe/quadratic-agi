@@ -1155,16 +1155,21 @@ def _handle_heartbeat(
                 runner=runner,
                 logger=logger,
             )
-        except (ValueError, TypeError) as exc:
+        except (RelayerRejectionError, ValueError, TypeError) as exc:
+            error_code = (
+                exc.reason_code
+                if isinstance(exc, RelayerRejectionError)
+                else REJECTED_INVALID_INPUT
+            )
             logger.error(OPERATOR_MESSAGES_PTBR["cli.heartbeat.invalid_config_log"], exc)
             _emit_cli_output(
                 command="heartbeat",
                 ok=False,
                 as_json=as_json,
-                error_code=REJECTED_INVALID_INPUT,
+                error_code=error_code,
                 error_message=str(exc),
             )
-            return resolve_exit_code(REJECTED_INVALID_INPUT)
+            return resolve_exit_code(error_code)
 
     try:
         config = XClockHeartbeatBridgeConfig(

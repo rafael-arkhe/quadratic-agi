@@ -23,7 +23,12 @@ from typing import Any, Protocol, TypeVar, cast, runtime_checkable
 import httpx
 
 from .crypto import keccak256
-from .errors import REJECTED_INDETERMINATE, REJECTED_RPC_UNAVAILABLE, RelayerRejectionError
+from .errors import (
+    REJECTED_INDETERMINATE,
+    REJECTED_INVALID_INPUT,
+    REJECTED_RPC_UNAVAILABLE,
+    RelayerRejectionError,
+)
 from .juno_skill_mcp import strict_json_loads
 from .messages_ptbr import format_operator_message
 from .transport import (
@@ -193,7 +198,10 @@ class EvmHeartbeatSinkConfig:
         try:
             primary_rpc = validate_rpc_url(self.rpc_url)
         except ValueError as exc:
-            raise ValueError(f"rpc_url inválida: {exc}") from exc
+            raise RelayerRejectionError(
+                REJECTED_INVALID_INPUT,
+                f"rpc_url inválida: {exc}",
+            ) from exc
         if isinstance(self.fallback_rpc_urls, (str, bytes)):
             raise ValueError("fallback_rpc_urls deve ser uma sequência de URLs HTTP/HTTPS.")
         normalized_fallbacks: list[str] = []
@@ -201,7 +209,10 @@ class EvmHeartbeatSinkConfig:
             try:
                 validated = validate_rpc_url(candidate)
             except ValueError as exc:
-                raise ValueError(f"fallback_rpc_urls[{idx}] inválida: {exc}") from exc
+                raise RelayerRejectionError(
+                    REJECTED_INVALID_INPUT,
+                    f"fallback_rpc_urls[{idx}] inválida: {exc}",
+                ) from exc
             if validated != primary_rpc and validated not in normalized_fallbacks:
                 normalized_fallbacks.append(validated)
 

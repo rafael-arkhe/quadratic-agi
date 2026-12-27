@@ -870,6 +870,13 @@ def test_evm_heartbeat_sink_config_rejects_metadata_cleartext_and_userinfo_rpc_u
         "http://localhost:8546",
     )
 
+    loopback_cfg = EvmHeartbeatSinkConfig(
+        rpc_url="http://127.0.0.1:8545",
+        fallback_rpc_urls=("https://rpc.example.com",),
+    )
+    assert loopback_cfg.rpc_url == "http://127.0.0.1:8545"
+    assert loopback_cfg.fallback_rpc_urls == ("https://rpc.example.com",)
+
     blocked_urls = (
         "http://169.254.169.254/latest/meta-data/",
         "http://[::ffff:169.254.169.254]/latest/meta-data/",
@@ -882,13 +889,16 @@ def test_evm_heartbeat_sink_config_rejects_metadata_cleartext_and_userinfo_rpc_u
         "https://sepolia-rollup.arbitrum.io/rpc\r\nX-Injected: 1",
     )
     for blocked_url in blocked_urls:
-        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        with pytest.raises(RelayerRejectionError, match="FAIL_CLOSED") as primary_exc:
             EvmHeartbeatSinkConfig(rpc_url=blocked_url)
-        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        assert primary_exc.value.reason_code == REJECTED_INVALID_INPUT
+
+        with pytest.raises(RelayerRejectionError, match="FAIL_CLOSED") as fallback_exc:
             EvmHeartbeatSinkConfig(
                 rpc_url="https://sepolia-rollup.arbitrum.io/rpc",
                 fallback_rpc_urls=(blocked_url,),
             )
+        assert fallback_exc.value.reason_code == REJECTED_INVALID_INPUT
 
     # Caminho consumidor CLI: `run_cli(["heartbeat", ...])` falha fechado com EXIT=4 e 0 chamadas.
     monkeypatch.setenv("ARKHE_EVM_PRIVATE_KEY", "0x" + "22" * 32)
