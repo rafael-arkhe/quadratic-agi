@@ -14,6 +14,7 @@ import argparse
 import importlib.util
 import ipaddress
 import json
+import socket
 import sys
 import urllib.parse
 import urllib.request
@@ -108,6 +109,54 @@ _BLOCKED_METADATA_HOSTS = frozenset(
         "metadata.azure.internal",
     }
 )
+_BLOCKED_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
+)
+_CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
+_ULA_NETWORK = ipaddress.IPv6Network("fc00::/7")
+
+
+def _validate_ip_address(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private_ips: bool,
+    allow_loopback: bool = True,
+) -> bool:
+    """Valida um endereço IP em O(1) contra IMDS, link-local, RFC1918, CGNAT, ULA e reservados."""
+    effective_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+        ip_obj.ipv4_mapped
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+        else ip_obj
+    )
+    if effective_ip.is_loopback:
+        if not allow_loopback:
+            raise ValueError(
+                f"FAIL_CLOSED: endereço loopback bloqueado por política SSRF/DNS rebinding ({effective_ip})."
+            )
+        return True
+    if (
+        effective_ip in _BLOCKED_METADATA_IPS
+        or effective_ip.is_link_local
+        or effective_ip.is_unspecified
+        or effective_ip.is_multicast
+        or effective_ip.is_reserved
+    ):
+        raise ValueError(
+            f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/metadata/reservado ({effective_ip})."
+        )
+    if not allow_private_ips:
+        is_cgnat = (
+            isinstance(effective_ip, ipaddress.IPv4Address) and effective_ip in _CGNAT_NETWORK
+        )
+        is_ula = isinstance(effective_ip, ipaddress.IPv6Address) and effective_ip in _ULA_NETWORK
+        if effective_ip.is_private or is_cgnat or is_ula or not effective_ip.is_global:
+            raise ValueError(
+                f"FAIL_CLOSED: endereço IP privado/CGNAT/ULA bloqueado por política SSRF ({effective_ip})."
+            )
+    return False
 
 
 def _validate_rpc_url(
@@ -118,7 +167,6 @@ def _validate_rpc_url(
     resolve_dns: bool = False,
 ) -> str:
     """Valida a URL JSON-RPC em modo fail-closed contra SSRF, metadata/link-local, IPs privados, DNS rebinding e HTTP inseguro."""
-    del allow_private_ips, resolve_dns
     if not isinstance(url, str):
         raise ValueError("FAIL_CLOSED: URL JSON-RPC deve ser string válida.")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
@@ -137,7 +185,7 @@ def _validate_rpc_url(
     if not parsed.hostname:
         raise ValueError("FAIL_CLOSED: URL JSON-RPC sem hostname válido.")
     try:
-        _ = parsed.port
+        port = parsed.port
     except ValueError as exc:
         raise ValueError("FAIL_CLOSED: porta inválida na URL JSON-RPC.") from exc
 
@@ -148,21 +196,18 @@ def _validate_rpc_url(
         )
 
     is_loopback = False
+    is_ip_literal = False
     try:
         ip_obj = ipaddress.ip_address(host)
     except ValueError:
         is_loopback = host == "localhost"
     else:
-        effective_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
-            ip_obj.ipv4_mapped
-            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
-            else ip_obj
+        is_ip_literal = True
+        is_loopback = _validate_ip_address(
+            ip_obj,
+            allow_private_ips=allow_private_ips,
+            allow_loopback=True,
         )
-        if effective_ip.is_link_local or effective_ip.is_unspecified or effective_ip.is_multicast:
-            raise ValueError(
-                f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/link-local ({effective_ip})."
-            )
-        is_loopback = effective_ip.is_loopback
 
     if parsed.scheme == "http" and (not is_loopback or not allow_loopback_http):
         raise ValueError(
@@ -170,6 +215,38 @@ def _validate_rpc_url(
             if not is_loopback
             else "FAIL_CLOSED: HTTP em loopback desabilitado (exige https://)."
         )
+
+    if resolve_dns and not is_ip_literal:
+        effective_port = port if port is not None else (443 if parsed.scheme == "https" else 80)
+        try:
+            addrinfos = socket.getaddrinfo(host, effective_port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(
+                f"FAIL_CLOSED: falha na resolução DNS do host '{host}': {exc}"
+            ) from exc
+        if not addrinfos:
+            raise ValueError(
+                f"FAIL_CLOSED: resolução DNS não retornou endereços para o host '{host}'."
+            )
+        for addrinfo in addrinfos:
+            sockaddr = addrinfo[4]
+            if not sockaddr:
+                raise ValueError(
+                    f"FAIL_CLOSED: registro DNS inválido retornado para o host '{host}'."
+                )
+            raw_ip = str(sockaddr[0]).split("%", 1)[0]
+            try:
+                resolved_ip = ipaddress.ip_address(raw_ip)
+            except ValueError as exc:
+                raise ValueError(
+                    f"FAIL_CLOSED: endereço IP inválido na resolução DNS de '{host}': {raw_ip!r}"
+                ) from exc
+            _validate_ip_address(
+                resolved_ip,
+                allow_private_ips=allow_private_ips,
+                allow_loopback=is_loopback,
+            )
+
     return cleaned
 
 
@@ -202,7 +279,10 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_NO_REDIRECT_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
 
 
 def _read_bounded(stream: Any, max_bytes: int = MAX_RPC_RESPONSE_BYTES) -> bytes:
@@ -225,7 +305,7 @@ def _read_bounded(stream: Any, max_bytes: int = MAX_RPC_RESPONSE_BYTES) -> bytes
 
 
 def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0) -> Any:
-    validated_url = _validate_rpc_url(rpc_url)
+    validated_url = _validate_rpc_url(rpc_url, resolve_dns=True)
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         separators=(",", ":"),
