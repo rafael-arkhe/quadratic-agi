@@ -10,6 +10,8 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+/// Limite padrão de bytes lidos por fluxo (`stdout` ou `stderr`) de cada subprocesso do verificador.
+pub const DEFAULT_MAX_COMMAND_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum VerifierError {
@@ -25,6 +27,12 @@ pub enum VerifierError {
     NoAllowlistedCommands,
     #[error("sandbox test command '{command}' timed out after {timeout_secs}s")]
     CommandTimeout { command: String, timeout_secs: u64 },
+    #[error("sandbox command '{command}' exceeded {stream} output limit of {max_bytes} bytes")]
+    OutputLimitExceeded {
+        command: String,
+        stream: &'static str,
+        max_bytes: usize,
+    },
     #[error("sandbox test command execution failed: {0}")]
     CommandExecFailed(String),
     #[error("verification bundle signing failed: {0}")]
@@ -66,6 +74,10 @@ fn default_command_timeout() -> Duration {
     DEFAULT_COMMAND_TIMEOUT
 }
 
+fn default_max_command_output_bytes() -> usize {
+    DEFAULT_MAX_COMMAND_OUTPUT_BYTES
+}
+
 /// Configuration for the independent sandboxed verification runner.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SandboxVerifierConfig {
@@ -82,6 +94,9 @@ pub struct SandboxVerifierConfig {
     /// Per-command execution timeout.
     #[serde(default = "default_command_timeout")]
     pub command_timeout: Duration,
+    /// Teto máximo de bytes capturados por fluxo (`stdout` ou `stderr`) em cada subprocesso.
+    #[serde(default = "default_max_command_output_bytes")]
+    pub max_command_output_bytes: usize,
 }
 
 impl Default for SandboxVerifierConfig {
@@ -92,6 +107,7 @@ impl Default for SandboxVerifierConfig {
             allowed_commands: Vec::new(),
             disallowed_path_prefixes: default_disallowed_path_prefixes(),
             command_timeout: default_command_timeout(),
+            max_command_output_bytes: default_max_command_output_bytes(),
         }
     }
 }
@@ -236,6 +252,7 @@ async fn run_command_with_timeout(
     cwd: &Path,
     extra_env: &[(&str, &str)],
     timeout: Duration,
+    _max_output_bytes: usize,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), VerifierError> {
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -360,6 +377,7 @@ impl DiffVerifier for SandboxVerificationRunner {
             workspace.path(),
             &[],
             self.config.command_timeout,
+            self.config.max_command_output_bytes,
         )
         .await?;
         if clone_code != 0 {
@@ -387,6 +405,7 @@ impl DiffVerifier for SandboxVerificationRunner {
             &repo_dir,
             &index_env,
             self.config.command_timeout,
+            self.config.max_command_output_bytes,
         )
         .await?;
         if rt_code != 0 {
@@ -408,6 +427,7 @@ impl DiffVerifier for SandboxVerificationRunner {
             &repo_dir,
             &index_env,
             self.config.command_timeout,
+            self.config.max_command_output_bytes,
         )
         .await?;
 
@@ -436,6 +456,7 @@ impl DiffVerifier for SandboxVerificationRunner {
                 &repo_dir,
                 &index_env,
                 self.config.command_timeout,
+                self.config.max_command_output_bytes,
             )
             .await?;
             if cached_code != 0 {
@@ -457,6 +478,7 @@ impl DiffVerifier for SandboxVerificationRunner {
                 &repo_dir,
                 &index_env,
                 self.config.command_timeout,
+                self.config.max_command_output_bytes,
             )
             .await?;
             if raw_code != 0 {
@@ -497,6 +519,7 @@ impl DiffVerifier for SandboxVerificationRunner {
                 &repo_dir,
                 &[],
                 self.config.command_timeout,
+                self.config.max_command_output_bytes,
             )
             .await?;
             if apply_code != 0 {
@@ -517,6 +540,7 @@ impl DiffVerifier for SandboxVerificationRunner {
                     &repo_dir,
                     &[],
                     self.config.command_timeout,
+                    self.config.max_command_output_bytes,
                 )
                 .await?;
                 if exit_code != 0 {
@@ -834,9 +858,16 @@ mod tests {
         let pid_file = ws.path().join("grandchild.pid");
         let script = format!("sleep 60 & echo $! > '{}' ; wait", pid_file.display());
         let args = vec!["-c".to_string(), script];
-        let err = run_command_with_timeout("sh", &args, ws.path(), &[], Duration::from_millis(300))
-            .await
-            .unwrap_err();
+        let err = run_command_with_timeout(
+            "sh",
+            &args,
+            ws.path(),
+            &[],
+            Duration::from_millis(300),
+            DEFAULT_MAX_COMMAND_OUTPUT_BYTES,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, VerifierError::CommandTimeout { .. }));
 
         // Give the kernel a brief moment to clean up the killed process group.
@@ -848,6 +879,110 @@ mod tests {
                 assert!(
                     !alive,
                     "grandchild process {pid} survived process-group timeout teardown"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_with_timeout_rejects_oversized_stdout_and_stderr_fail_closed() {
+        const TEST_MAX_BYTES: usize = 1024;
+        let ws = TempWorkspaceGuard::create().unwrap();
+
+        // 1. Saída exata no limite (== TEST_MAX_BYTES) deve ser aceita.
+        let exact_args = vec![
+            "-c".to_string(),
+            format!("head -c {TEST_MAX_BYTES} /dev/zero"),
+        ];
+        let (code, stdout, stderr) = run_command_with_timeout(
+            "sh",
+            &exact_args,
+            ws.path(),
+            &[],
+            Duration::from_secs(2),
+            TEST_MAX_BYTES,
+        )
+        .await
+        .expect("output at exact byte limit should succeed");
+        assert_eq!(code, 0);
+        assert_eq!(stdout.len(), TEST_MAX_BYTES);
+        assert!(stderr.is_empty());
+
+        // 2. Estouro em stdout (> TEST_MAX_BYTES) com processo neto deve falhar fechado e encerrar -pgid.
+        let stdout_pid_file = ws.path().join("stdout_grandchild.pid");
+        let stdout_script = format!(
+            "sleep 60 & echo $! > '{}' ; head -c 65536 /dev/zero ; wait",
+            stdout_pid_file.display()
+        );
+        let stdout_args = vec!["-c".to_string(), stdout_script];
+        let stdout_err = run_command_with_timeout(
+            "sh",
+            &stdout_args,
+            ws.path(),
+            &[],
+            Duration::from_secs(2),
+            TEST_MAX_BYTES,
+        )
+        .await
+        .expect_err("oversized stdout must fail closed");
+        assert!(
+            matches!(
+                stdout_err,
+                VerifierError::OutputLimitExceeded {
+                    stream: "stdout",
+                    max_bytes: TEST_MAX_BYTES,
+                    ..
+                }
+            ),
+            "expected OutputLimitExceeded for stdout, got: {stdout_err:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(pid_str) = std::fs::read_to_string(&stdout_pid_file) {
+            if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                assert!(
+                    !alive,
+                    "grandchild process {pid} survived stdout output-limit teardown"
+                );
+            }
+        }
+
+        // 3. Estouro em stderr (> TEST_MAX_BYTES) com processo neto deve falhar fechado e encerrar -pgid.
+        let stderr_pid_file = ws.path().join("stderr_grandchild.pid");
+        let stderr_script = format!(
+            "sleep 60 & echo $! > '{}' ; head -c 65536 /dev/zero >&2 ; wait",
+            stderr_pid_file.display()
+        );
+        let stderr_args = vec!["-c".to_string(), stderr_script];
+        let stderr_err = run_command_with_timeout(
+            "sh",
+            &stderr_args,
+            ws.path(),
+            &[],
+            Duration::from_secs(2),
+            TEST_MAX_BYTES,
+        )
+        .await
+        .expect_err("oversized stderr must fail closed");
+        assert!(
+            matches!(
+                stderr_err,
+                VerifierError::OutputLimitExceeded {
+                    stream: "stderr",
+                    max_bytes: TEST_MAX_BYTES,
+                    ..
+                }
+            ),
+            "expected OutputLimitExceeded for stderr, got: {stderr_err:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(pid_str) = std::fs::read_to_string(&stderr_pid_file) {
+            if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                assert!(
+                    !alive,
+                    "grandchild process {pid} survived stderr output-limit teardown"
                 );
             }
         }
