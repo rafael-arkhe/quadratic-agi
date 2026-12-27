@@ -608,6 +608,8 @@ class ReasoningTask:
             verifier_spec={
                 "kind": "code_invariant",
                 "func_name": "solve",
+                "scale": int(scale),
+                "offset": int(offset),
                 "test_cases": test_cases,
             },
         )
