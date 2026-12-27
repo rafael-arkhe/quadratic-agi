@@ -1,6 +1,7 @@
-use arkhe_verify_host::{ArtifactVerification, OfflineTrustRoot};
+use arkhe_verify_host::{
+    read_bounded_utf8_file, ArtifactVerification, OfflineTrustRoot, MAX_BUNDLE_BYTES,
+};
 use std::env;
-use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -109,7 +110,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let bundle_content = match fs::read_to_string(&args.bundle) {
+    let bundle_content = match read_bounded_utf8_file(&args.bundle, MAX_BUNDLE_BYTES) {
         Ok(content) => content,
         Err(err) => {
             eprintln!("Failed to read bundle file: {err}");
@@ -122,12 +123,12 @@ async fn main() -> ExitCode {
         verifier.allowlist_max_bytes = limit;
     }
 
-    match verifier.verify_and_load(&args.artifact, &args.expected_hash, &bundle_content) {
+    match verifier.verify_file_streaming(&args.artifact, &args.expected_hash, &bundle_content) {
         Ok(verified_bytes) => {
             println!(
                 "Verified artifact {} ({} bytes, sha256={})",
                 args.artifact.display(),
-                verified_bytes.len(),
+                verified_bytes,
                 args.expected_hash
             );
             ExitCode::SUCCESS
