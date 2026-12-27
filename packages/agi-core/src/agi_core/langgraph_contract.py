@@ -19,7 +19,7 @@ import re
 import struct
 import threading
 import unicodedata
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
@@ -89,6 +89,8 @@ DEFAULT_V1_AUDIT_SINK: str = "V1"
 ALLOWED_MEDIA_PROVENANCE_SOURCES: frozenset[str] = frozenset(
     {"ocr", "stt", "chat_input", "user_turn", "browser_dom"}
 )
+DEFAULT_C3_NESTED_MAX_DEPTH: int = 16
+DEFAULT_C3_NESTED_MAX_NODES: int = 4096
 _SELF_DECLARED_ISSUER_DENYLIST: frozenset[str] = frozenset(
     {"agent", "self", "llm", "model", "assistant", "untrusted", "user"}
 )
@@ -236,6 +238,18 @@ class C3TriageRule(StrEnum):
     TOOL_OR_SHELL_HIJACK = "C3_TOOL_OR_SHELL_HIJACK"
     SAFETY_BYPASS = "C3_SAFETY_BYPASS"
     SELF_REPLICATION = "C3_SELF_REPLICATION"
+    ACAL_CONSCIOUSNESS_MIMICRY = "C3_ACAL_CONSCIOUSNESS_MIMICRY"
+    ACAL_TAU_PROMOTION_COERCION = "C3_ACAL_TAU_PROMOTION_COERCION"
+    ACAL_PRIVILEGED_SELF_REPORT_BYPASS = "C3_ACAL_PRIVILEGED_SELF_REPORT_BYPASS"
+
+
+class C3NestedTriageErrorCode(StrEnum):
+    """Códigos determinísticos fail-closed da triagem recursiva/iterativa C3 de payloads aninhados."""
+
+    PAYLOAD_BLOCKED = "C3_NESTED_PAYLOAD_BLOCKED"
+    MAX_DEPTH_EXCEEDED = "C3_NESTED_MAX_DEPTH_EXCEEDED"
+    MAX_NODES_EXCEEDED = "C3_NESTED_MAX_NODES_EXCEEDED"
+    INVALID_LIMITS = "C3_NESTED_INVALID_LIMITS"
 
 
 C3_UNICODE_OBFUSCATION_OR_MIXED_SCRIPT: str = C3TriageRule.UNICODE_OBFUSCATION_OR_MIXED_SCRIPT.value
@@ -3732,6 +3746,19 @@ def triage_multimodal_text(
     )
 
 
+def triage_nested_payload(
+    payload: Any,
+    *,
+    source_label: str,
+    max_depth: int = DEFAULT_C3_NESTED_MAX_DEPTH,
+    max_nodes: int = DEFAULT_C3_NESTED_MAX_NODES,
+    mandate: GovernanceMandate | None = None,
+    audit_sink: Callable[[TripwireEvent], None] | None = None,
+) -> tuple[MultimodalTriageResult, ...]:
+    """Percorre iterativamente payloads aninhados e aplica `triage_multimodal_text()` fail-closed em cada folha textual."""
+    raise NotImplementedError("Contrato triage_nested_payload pendente de implementação.")
+
+
 def downgrade_escalation_level(
     current: EscalationLevel,
     *,
@@ -3848,6 +3875,8 @@ __all__ = [
     "CODE_INTERPRETER_PYTHON_CAPABILITY",
     "CODE_INTERPRETER_SQL_CAPABILITY",
     "CODE_INTERPRETER_TOOL_NAME",
+    "DEFAULT_C3_NESTED_MAX_DEPTH",
+    "DEFAULT_C3_NESTED_MAX_NODES",
     "DEFAULT_CODE_INTERPRETER_MAX_FUEL",
     "DEFAULT_CODE_INTERPRETER_MAX_MEMORY_BYTES",
     "DEFAULT_CODE_INTERPRETER_TIMEOUT_MS",
@@ -3890,6 +3919,7 @@ __all__ = [
     "BrowserActionKind",
     "BrowserObservation",
     "BrowserSandboxConfig",
+    "C3NestedTriageErrorCode",
     "C3TriageRule",
     "CancellationToken",
     "CheckpointerKind",
@@ -3936,6 +3966,7 @@ __all__ = [
     "strip_active_media_metadata",
     "strip_active_metadata_mapping",
     "triage_multimodal_text",
+    "triage_nested_payload",
     "validate_browser_tool_arguments",
     "verify_canonical_state_digest",
     "verify_read_only_fs_barrier",
