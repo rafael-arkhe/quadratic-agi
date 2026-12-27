@@ -114,18 +114,48 @@ def _reject_non_finite_json_constant(token: str) -> Any:
     )
 
 
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal float JSON garantindo finitude (rejeita overflow como `1e309` -> `inf`)."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(
+            f"FAIL_CLOSED: literal float JSON não finito proibido pela disciplina AACA/F0.1: {token!r}"
+        )
+    return value
+
+
+def _validate_and_normalize_strict_str(text: str) -> str:
+    """Valida UTF-8 estrito (rejeitando surrogates isolados) e normaliza texto para Unicode NFC."""
+    try:
+        text.encode(CANONICAL_JSON_ENCODING)
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"FAIL_CLOSED: string inválida em UTF-8 proibida pela disciplina AACA/F0.1: {exc}"
+        ) from exc
+    return unicodedata.normalize(CANONICAL_UNICODE_NORMALIZATION, text)
+
+
+def _normalize_strict_json_value(value: Any) -> Any:
+    """Normaliza recursivamente valores textuais desserializados para NFC validando UTF-8 estrito."""
+    if isinstance(value, str):
+        return _validate_and_normalize_strict_str(value)
+    if isinstance(value, list):
+        return [_normalize_strict_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _normalize_strict_json_value(item) for key, item in value.items()}
+    return value
+
+
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Rejeita em modo fail-closed chaves JSON duplicadas (inclusive colisões pós-NFC)."""
+    """Rejeita em modo fail-closed chaves JSON duplicadas (inclusive colisões pós-NFC) e surrogates."""
     result: dict[str, Any] = {}
-    seen_nfc: set[str] = set()
     for key, value in pairs:
-        nfc_key = unicodedata.normalize(CANONICAL_UNICODE_NORMALIZATION, key)
-        if key in result or nfc_key in seen_nfc:
+        nfc_key = _validate_and_normalize_strict_str(key)
+        if nfc_key in result:
             raise ValueError(
                 f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
             )
-        seen_nfc.add(nfc_key)
-        result[key] = value
+        result[nfc_key] = value
     return result
 
 
@@ -136,15 +166,33 @@ def loads_strict_json(
 ) -> Any:
     """Desserializa JSON em modo estrito fail-closed (AACA/F0.1).
 
-    Rejeita constantes não finitas (`NaN`, `Infinity`, `-Infinity`) e chaves
-    duplicadas em objetos JSON (incluindo colisões após normalização NFC).
+    Rejeita constantes não finitas (`NaN`, `Infinity`, `-Infinity`), overflow
+    de literais float (`1e309`/`-1e309`), surrogates UTF-8 isolados e chaves
+    duplicadas em objetos JSON (incluindo colisões após normalização NFC),
+    normalizando chaves e valores textuais para Unicode NFC.
     """
-    return json.loads(
+    effective_parse_float: Callable[[str], Any]
+    if parse_float is None:
+        effective_parse_float = _parse_strict_finite_float
+    else:
+
+        def _checked_parse_float(token: str) -> Any:
+            parsed_val = parse_float(token)
+            if isinstance(parsed_val, float) and not math.isfinite(parsed_val):
+                raise ValueError(
+                    f"FAIL_CLOSED: literal float JSON não finito proibido pela disciplina AACA/F0.1: {token!r}"
+                )
+            return parsed_val
+
+        effective_parse_float = _checked_parse_float
+
+    parsed = json.loads(
         raw_text,
         parse_constant=_reject_non_finite_json_constant,
         object_pairs_hook=_reject_duplicate_json_keys,
-        parse_float=parse_float,
+        parse_float=effective_parse_float,
     )
+    return _normalize_strict_json_value(parsed)
 
 
 def loads_strict_json_object(
