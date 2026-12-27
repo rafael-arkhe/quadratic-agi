@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import json
 import sys
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -141,7 +142,13 @@ def canonical_effect_ledger_schema_json() -> str:
         "states": [state.value for state in CANONICAL_EFFECT_STATES],
         "transitions": [[src.value, dst.value] for src, dst in CANONICAL_EFFECT_TRANSITIONS],
     }
-    return json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(
+        manifest,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
 
 
 def canonical_effect_ledger_schema_digest() -> str:
@@ -224,6 +231,7 @@ class EffectLedgerTransitionRecord:
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,
+            allow_nan=False,
         )
 
     def canonical_digest_sha256(self) -> str:
@@ -239,16 +247,42 @@ def serialize_effect_ledger_transition_json(record: EffectLedgerTransitionRecord
     return record.to_canonical_json()
 
 
-def parse_effect_ledger_transition_json(raw_json: str) -> EffectLedgerTransitionRecord:
-    """Desserializa e valida um registro JSON da fronteira Rust ↔ Python em modo fail-closed."""
-    if not isinstance(raw_json, str):
-        raise EffectLedgerError("FAIL_CLOSED: payload JSON do Effect Ledger deve ser string")
+def _strict_json_loads(raw_json: str) -> Any:
+    """Desserializa JSON em modo fail-closed (F0.1: NFC, sem chaves duplicadas ou NaN/Infinity)."""
+
+    def _reject_non_finite(token: str) -> Any:
+        raise EffectLedgerError(
+            f"FAIL_CLOSED: constante JSON não-finita proibida no Effect Ledger: {token!r}"
+        )
+
+    def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            normalized_key = unicodedata.normalize("NFC", key)
+            if normalized_key in result:
+                raise EffectLedgerError(
+                    f"FAIL_CLOSED: chave JSON duplicada ou colisão NFC no Effect Ledger: {key!r}"
+                )
+            result[normalized_key] = value
+        return result
+
     try:
-        parsed = json.loads(raw_json)
+        return json.loads(
+            raw_json,
+            object_pairs_hook=_strict_object_pairs_hook,
+            parse_constant=_reject_non_finite,
+        )
     except json.JSONDecodeError as exc:
         raise EffectLedgerError(
             f"FAIL_CLOSED: payload JSON inválido do Effect Ledger: {exc}"
         ) from exc
+
+
+def parse_effect_ledger_transition_json(raw_json: str) -> EffectLedgerTransitionRecord:
+    """Desserializa e valida um registro JSON da fronteira Rust ↔ Python em modo fail-closed."""
+    if not isinstance(raw_json, str):
+        raise EffectLedgerError("FAIL_CLOSED: payload JSON do Effect Ledger deve ser string")
+    parsed = _strict_json_loads(raw_json)
 
     if not isinstance(parsed, dict):
         raise EffectLedgerError(

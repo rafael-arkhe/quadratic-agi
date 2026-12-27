@@ -670,8 +670,6 @@ def run_stdio_mcp_server(
         sys.stdout.flush()
 
 
-assert isinstance(McpBrowserSidecarClient, type)
-
 __all__ = [
     "ALLOWED_SIDECAR_HOST_ENV_KEYS",
     "BrowserSandboxSidecarEngine",
