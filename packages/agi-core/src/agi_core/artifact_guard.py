@@ -30,6 +30,19 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
+from agi_core.langgraph_contract import (
+    LangGraphContractError,
+    strict_json_loads,
+)
+from agi_core.release_manifest import (
+    RELEASE_MANIFEST_ALLOWED_KEYS as RELEASE_MANIFEST_ALLOWED_KEYS,
+)
+from agi_core.release_manifest import (
+    RELEASE_MANIFEST_ENTRY_ALLOWED_KEYS as RELEASE_MANIFEST_ENTRY_ALLOWED_KEYS,
+)
+from agi_core.release_manifest import (
+    RELEASE_SMOKE_CHECK_ALLOWED_KEYS as RELEASE_SMOKE_CHECK_ALLOWED_KEYS,
+)
 from agi_core.release_manifest import (
     build_local_release_manifest as build_local_release_manifest,
 )
@@ -402,6 +415,24 @@ def _decode_utf8_strict(
     except UnicodeDecodeError as exc:
         raise ArtifactGuardError(
             f"FAIL_CLOSED: {label} {source_name!r} não contém UTF-8 válido: {exc}",
+            code=code,
+            source_name=source_name,
+        ) from exc
+
+
+def _loads_json_strict(
+    raw: bytes | str,
+    *,
+    source_name: str,
+    code: ArtifactRejectionCode,
+    label: str,
+) -> Any:
+    """Desserializa JSON sob o contrato F0.1 (UTF-8 estrito, sem NaN/Infinity, sem chaves duplicadas/NFC)."""
+    try:
+        return strict_json_loads(raw)
+    except LangGraphContractError as exc:
+        raise ArtifactGuardError(
+            f"FAIL_CLOSED: {label} inválido em {source_name!r}: {exc}",
             code=code,
             source_name=source_name,
         ) from exc

@@ -16,9 +16,16 @@ import json
 import os
 import subprocess
 import sys
+import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from agi_core.langgraph_contract import (
+    LangGraphContractError,
+    canonical_json_dumps,
+    strict_json_loads,
+)
 
 if TYPE_CHECKING:
     from agi_core.artifact_guard import (
@@ -28,11 +35,65 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
+    "RELEASE_MANIFEST_ALLOWED_KEYS",
+    "RELEASE_MANIFEST_ENTRY_ALLOWED_KEYS",
+    "RELEASE_MANIFEST_ENTRY_REQUIRED_KEYS",
+    "RELEASE_MANIFEST_REQUIRED_KEYS",
+    "RELEASE_SMOKE_CHECK_ALLOWED_KEYS",
+    "RELEASE_SMOKE_CHECK_REQUIRED_KEYS",
     "build_local_release_manifest",
     "main",
     "run_local_release_smoke_checks",
     "verify_local_release_manifest",
 ]
+
+# Allowlists fechadas (F0.2) do manifesto local de release.
+RELEASE_MANIFEST_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "entries",
+        "smoke_checks",
+        "manifest_sha256",
+    }
+)
+RELEASE_MANIFEST_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "entries",
+        "manifest_sha256",
+    }
+)
+RELEASE_MANIFEST_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "path",
+        "sha256",
+        "size_bytes",
+        "kind",
+    }
+)
+RELEASE_MANIFEST_ENTRY_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "path",
+        "sha256",
+        "size_bytes",
+        "kind",
+    }
+)
+RELEASE_SMOKE_CHECK_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "surface",
+        "passed",
+        "detail",
+    }
+)
+RELEASE_SMOKE_CHECK_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "surface",
+        "passed",
+    }
+)
 
 _CANONICAL_RELEASE_REL_PATHS: tuple[tuple[str, str], ...] = (
     ("pyproject.toml", "workspace_manifest"),
@@ -47,6 +108,154 @@ _CANONICAL_RELEASE_REL_PATHS: tuple[tuple[str, str], ...] = (
     ("formal/bundle.lock.json", "formal_lock"),
     ("spec/arkhe-file-extensions-v1.md", "spec"),
 )
+
+
+def _loads_manifest_json_strict(raw_bytes: bytes, *, source_name: str) -> dict[str, Any]:
+    """Desserializa JSON do manifesto de release sob contrato F0.1 estrito."""
+    from agi_core.artifact_guard import ArtifactGuardError, ArtifactRejectionCode
+
+    try:
+        parsed = strict_json_loads(raw_bytes)
+    except LangGraphContractError as exc:
+        raise ArtifactGuardError(
+            f"FAIL_CLOSED: JSON inválido no manifesto de release {source_name!r}: {exc}",
+            code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+            source_name=source_name,
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ArtifactGuardError(
+            "FAIL_CLOSED: manifesto de release deve ser objeto JSON na raiz",
+            code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+            source_name=source_name,
+        )
+    return parsed
+
+
+def _dumps_canonical_manifest_entries(entries: Sequence[ReleaseManifestEntry]) -> str:
+    """Serializa entradas do manifesto em JSON canônico F0.1 (UTF-8 -> NFC -> RFC 8785 JCS)."""
+    from agi_core.artifact_guard import ArtifactGuardError, ArtifactRejectionCode
+
+    ordered_entries = sorted(
+        entries,
+        key=lambda item: (unicodedata.normalize("NFC", item.path), item.path),
+    )
+    rendered_items: list[str] = []
+    for entry in ordered_entries:
+        item_payload = {
+            "kind": entry.kind,
+            "path": entry.path,
+            "sha256": entry.sha256,
+            "size_bytes": entry.size_bytes,
+        }
+        try:
+            rendered_items.append(canonical_json_dumps(item_payload))
+        except LangGraphContractError as exc:
+            raise ArtifactGuardError(
+                f"FAIL_CLOSED: entrada não serializável no manifesto ({entry.path!r}): {exc}",
+                code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+                source_name=entry.path,
+            ) from exc
+    return "[" + ",".join(rendered_items) + "]"
+
+
+def _validate_closed_keys(
+    mapping: dict[str, Any],
+    *,
+    allowed_keys: frozenset[str],
+    required_keys: frozenset[str],
+    label: str,
+    source_name: str,
+) -> None:
+    """Impõe esquema fechado F0.2: rejeita campos desconhecidos ou obrigatórios ausentes."""
+    from agi_core.artifact_guard import ArtifactGuardError, ArtifactRejectionCode
+
+    unknown = sorted(set(mapping) - allowed_keys)
+    if unknown:
+        raise ArtifactGuardError(
+            f"FAIL_CLOSED: chaves desconhecidas em {label}: {unknown!r}",
+            code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+            source_name=source_name,
+        )
+    missing = sorted(required_keys - set(mapping))
+    if missing:
+        raise ArtifactGuardError(
+            f"FAIL_CLOSED: chaves obrigatórias ausentes em {label}: {missing!r}",
+            code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+            source_name=source_name,
+        )
+
+
+def _validate_smoke_checks_payload(
+    raw_smoke_checks: Any,
+    *,
+    source_name: str,
+) -> tuple[ReleaseSmokeCheckResult, ...]:
+    """Valida em modo fail-closed a lista `smoke_checks` sob esquema fechado F0.2."""
+    from agi_core.artifact_guard import (
+        ArtifactGuardError,
+        ArtifactRejectionCode,
+        ReleaseSmokeCheckResult,
+    )
+
+    if not isinstance(raw_smoke_checks, list):
+        raise ArtifactGuardError(
+            "FAIL_CLOSED: smoke_checks no manifesto de release deve ser lista JSON",
+            code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+            source_name=source_name,
+        )
+
+    validated: list[ReleaseSmokeCheckResult] = []
+    for idx, raw_item in enumerate(raw_smoke_checks):
+        if not isinstance(raw_item, dict):
+            raise ArtifactGuardError(
+                f"FAIL_CLOSED: smoke_checks[{idx}] deve ser objeto JSON",
+                code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+                source_name=source_name,
+            )
+        _validate_closed_keys(
+            raw_item,
+            allowed_keys=RELEASE_SMOKE_CHECK_ALLOWED_KEYS,
+            required_keys=RELEASE_SMOKE_CHECK_REQUIRED_KEYS,
+            label=f"smoke_checks[{idx}]",
+            source_name=source_name,
+        )
+        name = raw_item["name"]
+        surface = raw_item["surface"]
+        passed = raw_item["passed"]
+        detail = raw_item.get("detail", "")
+        if not isinstance(name, str) or not name.strip():
+            raise ArtifactGuardError(
+                f"FAIL_CLOSED: smoke_checks[{idx}].name deve ser string não vazia",
+                code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+                source_name=source_name,
+            )
+        if not isinstance(surface, str) or not surface.strip():
+            raise ArtifactGuardError(
+                f"FAIL_CLOSED: smoke_checks[{idx}].surface deve ser string não vazia",
+                code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+                source_name=source_name,
+            )
+        if not isinstance(passed, bool):
+            raise ArtifactGuardError(
+                f"FAIL_CLOSED: smoke_checks[{idx}].passed deve ser booleano",
+                code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+                source_name=source_name,
+            )
+        if not isinstance(detail, str):
+            raise ArtifactGuardError(
+                f"FAIL_CLOSED: smoke_checks[{idx}].detail deve ser string",
+                code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+                source_name=source_name,
+            )
+        validated.append(
+            ReleaseSmokeCheckResult(
+                name=name,
+                surface=surface,
+                passed=passed,
+                detail=detail,
+            )
+        )
+    return tuple(validated)
 
 
 def _compute_manifest_digest(entries: Sequence[ReleaseManifestEntry]) -> str:
