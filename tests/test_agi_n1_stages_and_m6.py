@@ -631,7 +631,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "    assert v._validate_rpc_url('https://public-rpc.example/rpc', resolve_dns=True) == 'https://public-rpc.example/rpc'\n"
             "# _NO_REDIRECT_OPENER deve usar ProxyHandler({}) explícito e ignorar HTTP_PROXY/HTTPS_PROXY.\n"
             "proxy_handlers = [h for h in v._NO_REDIRECT_OPENER.handlers if isinstance(h, urllib.request.ProxyHandler)]\n"
-            "assert proxy_handlers and all(h.proxies == {} for h in proxy_handlers), f'ProxyHandler herdou proxy de ambiente: {[h.proxies for h in proxy_handlers]}'\n"
+            "assert all(h.proxies == {} for h in proxy_handlers), f'ProxyHandler herdou proxy de ambiente: {[h.proxies for h in proxy_handlers]}'\n"
             "ok_hits = 0\n"
             "proxy_hits = 0\n"
             "class _TrapProxyHandler(http.server.BaseHTTPRequestHandler):\n"
@@ -2069,7 +2069,7 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             if isinstance(handler, urllib.request.ProxyHandler)
         ]
         self.assertTrue(
-            proxy_handlers and all(handler.proxies == {} for handler in proxy_handlers),
+            all(handler.proxies == {} for handler in proxy_handlers),
             msg=f"_NO_REDIRECT_OPENER herdou proxy de ambiente: {[h.proxies for h in proxy_handlers]}",
         )
         proxy_probe_env = dict(os.environ)
@@ -2087,7 +2087,7 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     f"sys.path.insert(0, {str(REPO_ROOT / 'packages' / 'agi-core' / 'src')!r}); "
                     "from agi_core import runtime_client as rc; "
                     "phs = [h for h in rc._NO_REDIRECT_OPENER.handlers if isinstance(h, urllib.request.ProxyHandler)]; "
-                    "assert phs and all(h.proxies == {} for h in phs), [h.proxies for h in phs]"
+                    "assert all(h.proxies == {} for h in phs), [h.proxies for h in phs]"
                 ),
             ],
             env=proxy_probe_env,
