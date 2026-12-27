@@ -1390,7 +1390,19 @@ def validate_jinja_template(
     source_name: str = "template.jinja",
     policy: JinjaSstiPolicy | None = None,
 ) -> str:
-    """Valida template `.jinja`/`.j2` em modo fail-closed contra pickle e SSTI."""
+    """Valida template `.jinja`/`.j2` em modo fail-closed contra pickle e SSTI.
+
+    Contrato normativo anti-SSTI:
+    - Normaliza o texto via Unicode NFKC (`unicodedata.normalize("NFKC", text)`) antes da varredura
+      para impedir evasão por caracteres fullwidth/compatibilidade.
+    - Extrai e inspeciona blocos `{{ ... }}`, `{% ... %}` e `{# ... #}` em passagem única `O(N)`
+      seguida de validação léxica/AST Python fail-closed sob `JinjaSstiPolicy`.
+    - Rejeita fail-closed (`ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED`) acessos dunder,
+      gadgets Jinja (`cycler`, `joiner`, `namespace`, `lipsum`), `request`/`config`/`self`,
+      literais com escapes `\\x`/`\\u`/`\\U`/octais em blocos Jinja, filtro `|attr(...)`,
+      diretivas proibidas (`import`, `from`, `include`, `extends`, `macro`, `print`) e chamadas
+      fora da allowlist.
+    """
     active_policy = policy or _DEFAULT_JINJA_SSTI_POLICY
     raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
     assert_not_pickle(raw, source_name=source_name)
@@ -1434,7 +1446,14 @@ def validate_prompt_artifact(
     source_name: str = "system.prompt",
     policy: JinjaSstiPolicy | None = None,
 ) -> str:
-    """Valida artefatos `.prompt` e `.mdc` (UTF-8, frontmatter YAML balanceado, anti-pickle/SSTI)."""
+    """Valida artefatos `.prompt` e `.mdc` (UTF-8, frontmatter YAML balanceado, anti-pickle/SSTI).
+
+    Contrato normativo:
+    - Normaliza o conteúdo via Unicode NFKC antes de detectar delimitadores Jinja (`{{`, `{%`, `{#`).
+    - Delega qualquer artefato contendo blocos Jinja à função unificada `validate_jinja_template()`,
+      preservando a rejeição fail-closed (`ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED`) inclusive
+      para expressões dunder fora de delimitadores Jinja.
+    """
     assert_not_pickle(data, source_name=source_name)
     text = _decode_utf8_strict(
         data,
@@ -1448,7 +1467,7 @@ def validate_prompt_artifact(
             code=ArtifactRejectionCode.EMPTY_ARTIFACT,
             source_name=source_name,
         )
-    body = text
+    active_policy = policy or _DEFAULT_JINJA_SSTI_POLICY
     lines = text.splitlines()
     if lines and lines[0].strip() == "---":
         closing_idx = None
@@ -1469,9 +1488,18 @@ def validate_prompt_artifact(
                 code=ArtifactRejectionCode.INVALID_PROMPT_ARTIFACT,
                 source_name=source_name,
             )
-    normalized_body = unicodedata.normalize("NFKC", body)
-    if "{{" in normalized_body or "{%" in normalized_body or "{#" in normalized_body:
-        validate_jinja_template(body, source_name=source_name, policy=policy)
+    normalized_text = unicodedata.normalize("NFKC", text)
+    if "{{" in normalized_text or "{%" in normalized_text or "{#" in normalized_text:
+        validate_jinja_template(text, source_name=source_name, policy=active_policy)
+    else:
+        for match in _DUNDER_RE.finditer(normalized_text):
+            if match.group(0).lower() in active_policy.forbidden_attributes:
+                raise ArtifactGuardError(
+                    f"FAIL_CLOSED: padrão SSTI proibido (dunder_attribute_access) detectado em {source_name!r}",
+                    code=ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED,
+                    source_name=source_name,
+                    detail="dunder_attribute_access",
+                )
     return text
 
 

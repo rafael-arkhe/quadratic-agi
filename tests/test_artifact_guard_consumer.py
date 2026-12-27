@@ -313,7 +313,13 @@ def test_jinja_and_prompt_artifacts_reject_ssti_block_tags_hex_escapes_and_fullw
     malicious_payloads = (
         # Blocos de diretiva `{% ... %}` proibidos e gadgets fora de `{{ ... }}`
         "{% set x = cycler %}{{ x }}",
+        "{%- set x = lipsum -%}",
         "{% set g = lipsum %}{{ g }}",
+        "{% if namespace %}ok{% endif %}",
+        "{% set j = joiner(',') %}",
+        "{% set app = request.application %}",
+        "{% set cfg = config.items() %}",
+        "{% set ref = self._TemplateReference__context %}",
         "{% print(config) %}",
         "{% include '/etc/passwd' %}",
         "{% extends 'base.jinja' %}",
@@ -321,14 +327,19 @@ def test_jinja_and_prompt_artifacts_reject_ssti_block_tags_hex_escapes_and_fullw
         "{% if request['application'] %}ok{% endif %}",
         "{% set ref = self %}{{ ref }}",
         "{% from 'evil.j2' import helper %}",
-        # Acesso via colchetes a gadgets/atributos sensíveis
+        # Acesso via colchetes a gadgets/atributos sensíveis em `{{ ... }}` e `{% ... %}`
         "{{ request['application'] }}",
+        '{% set r = request["environ"] %}',
         "{{ config['items'] }}",
+        "{{ config['SECRET_KEY'] }}",
+        "{% set k = config['ITEMS'] %}",
         "{{ user['__class__'] }}",
         # Ofuscação por escapes hexadecimais, Unicode e octais em literais
         r"{{ ''['\x5f\x5fclass\x5f\x5f'] }}",
         r"{{ ''['\u005f\u005fclass\u005f\u005f'] }}",
+        r"{% set attr_name = '\u005f\u005fglobals\u005f\u005f' %}",
         r"{{ ''['\U0000005f\U0000005fclass\U0000005f\U0000005f'] }}",
+        r"{{ ()['\U0000005f\U0000005finit\U0000005f\U0000005f'] }}",
         r"{{ ''['\137\137class\137\137'] }}",
         r"{{ '\0' }}",
         # Concatenação estática de dunders
@@ -336,8 +347,12 @@ def test_jinja_and_prompt_artifacts_reject_ssti_block_tags_hex_escapes_and_fullw
         "{{ ''['__' + 'globals' + '__'] }}",
         # Confusáveis Unicode / fullwidth (NFKC)
         "{{ ''.\uff3f\uff3fclass\uff3f\uff3f }}",
+        "\uff5b\uff5b ''.\uff3f\uff3f\uff43\uff4c\uff41\uff53\uff53\uff3f\uff3f \uff5d\uff5d",
         "\uff5b\uff5b cycler \uff5d\uff5d",
         "{{ \uff43\uff59\uff43\uff4c\uff45\uff52 }}",
+        "\uff5b\uff05 set x = \uff43\uff59\uff43\uff4c\uff45\uff52 \uff05\uff5d",
+        "\uff5b\uff5b \uff52\uff45\uff51\uff55\uff45\uff53\uff54\uff3b'application'\uff3d \uff5d\uff5d",
+        "\uff5b\uff5b ''\uff3b'\\x5f\\x5fclass\\x5f\\x5f'\uff3d \uff5d\uff5d",
         "\uff5b\uff05 include 'secret.txt' \uff05\uff5d",
         # Delimitador não fechado / filtro proibido em bloco `{% ... %}`
         "{{ user_name",
@@ -348,6 +363,10 @@ def test_jinja_and_prompt_artifacts_reject_ssti_block_tags_hex_escapes_and_fullw
         with pytest.raises(ArtifactGuardError, match="FAIL_CLOSED") as exc_jinja:
             validate_jinja_template(payload, source_name="attack.jinja")
         assert exc_jinja.value.code == ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED, payload
+
+        with pytest.raises(ArtifactGuardError, match="FAIL_CLOSED") as exc_bytes_j2:
+            validate_artifact_bytes(payload.encode("utf-8"), source_name="attack.j2")
+        assert exc_bytes_j2.value.code == ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED, payload
 
         # `.prompt` direto e via `validate_artifact_bytes`
         with pytest.raises(ArtifactGuardError, match="FAIL_CLOSED") as exc_prompt:
@@ -362,8 +381,9 @@ def test_jinja_and_prompt_artifacts_reject_ssti_block_tags_hex_escapes_and_fullw
             validate_artifact_bytes(mdc_bytes, source_name="attack.mdc")
         assert exc_mdc.value.code == ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED, payload
 
-    # Casos legítimos devem continuar aceitos (sem falso positivo)
+    # Casos legítimos devem continuar aceitos (sem falso positivo, incluindo caminhos Windows fora de Jinja)
     safe_template = (
+        "Caminho Windows fora de Jinja: C:\\Users\\arkhe\\doc.txt\n"
         "{# comentario de template seguro #}\n"
         "{% if show_header %}Sistema: {{ system_role | upper }}\n{% endif %}"
         "{% for item in items %}- {{ item.name }}\n{% endfor %}"
@@ -376,6 +396,7 @@ def test_jinja_and_prompt_artifacts_reject_ssti_block_tags_hex_escapes_and_fullw
     res_safe_mdc = validate_artifact_bytes(safe_mdc, source_name="safe.mdc")
     assert res_safe_mdc.detected_format == ArtifactFormat.PROMPT
     assert res_safe_mdc.safe is True
+    assert validate_prompt_artifact(safe_mdc, source_name="safe.mdc").startswith("---")
 
 
 def test_portable_formats_valid_and_invalid_cases(tmp_path: Path) -> None:

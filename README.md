@@ -164,8 +164,8 @@ python3 -m unittest discover -s scripts/tests -v
 cargo test --workspace --locked
 
 # 6. Verificar marcos criptograficamente selados (T0 e T1)
-(cd arkhe-t0 && ./test_verify_t0.sh)
-(cd arkhe-t1 && ./verify_t0.sh)
+cd arkhe-t0 && ./test_verify_t0.sh && cd ..
+cd arkhe-t1 && ./verify_t0.sh && cd ..
 ```
 
 ### Pipeline local canônico (*fail-closed*)
