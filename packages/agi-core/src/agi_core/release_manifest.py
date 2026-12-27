@@ -16,9 +16,12 @@ import json
 import os
 import subprocess
 import sys
+import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from agi_core.langgraph_contract import canonical_json_dumps
 
 if TYPE_CHECKING:
     from agi_core.artifact_guard import (
@@ -48,6 +51,24 @@ _CANONICAL_RELEASE_REL_PATHS: tuple[tuple[str, str], ...] = (
     ("spec/arkhe-file-extensions-v1.md", "spec"),
 )
 
+_ALLOWED_RELEASE_MANIFEST_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "entries",
+        "smoke_checks",
+        "manifest_sha256",
+    }
+)
+
+_ALLOWED_RELEASE_MANIFEST_ENTRY_KEYS: frozenset[str] = frozenset(
+    {
+        "path",
+        "sha256",
+        "size_bytes",
+        "kind",
+    }
+)
+
 
 def _compute_manifest_digest(entries: Sequence[ReleaseManifestEntry]) -> str:
     from agi_core.artifact_guard import _sha256_bytes
@@ -59,9 +80,9 @@ def _compute_manifest_digest(entries: Sequence[ReleaseManifestEntry]) -> str:
             "sha256": e.sha256,
             "size_bytes": e.size_bytes,
         }
-        for e in sorted(entries, key=lambda item: item.path)
+        for e in sorted(entries, key=lambda item: unicodedata.normalize("NFC", item.path))
     ]
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    canonical = canonical_json_dumps({"entries": payload})
     return _sha256_bytes(canonical.encode("utf-8"))
 
 
@@ -312,6 +333,7 @@ def verify_local_release_manifest(
         ReleaseManifest,
         ReleaseManifestEntry,
         _sha256_bytes,
+        _strict_json_loads_artifact,
         assert_not_pickle,
     )
 
@@ -320,8 +342,26 @@ def verify_local_release_manifest(
     raw_bytes = resolved_manifest.read_bytes()
     assert_not_pickle(raw_bytes, source_name=str(resolved_manifest))
 
-    data = json.loads(raw_bytes.decode("utf-8"))
-    if not isinstance(data, dict) or data.get("schema_version") != RELEASE_MANIFEST_SCHEMA_VERSION:
+    data = _strict_json_loads_artifact(
+        raw_bytes,
+        source_name=str(resolved_manifest),
+        code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+        label="manifesto de release",
+    )
+    if not isinstance(data, dict):
+        raise ArtifactGuardError(
+            "FAIL_CLOSED: manifesto de release deve ser objeto JSON",
+            code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+            source_name=str(resolved_manifest),
+        )
+    unknown_root_keys = sorted(set(data.keys()) - _ALLOWED_RELEASE_MANIFEST_KEYS)
+    if unknown_root_keys:
+        raise ArtifactGuardError(
+            f"FAIL_CLOSED: chaves desconhecidas no manifesto de release: {unknown_root_keys!r}",
+            code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+            source_name=str(resolved_manifest),
+        )
+    if data.get("schema_version") != RELEASE_MANIFEST_SCHEMA_VERSION:
         raise ArtifactGuardError(
             f"FAIL_CLOSED: schema_version inválido no manifesto de release: {data.get('schema_version')!r}",
             code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
@@ -338,8 +378,34 @@ def verify_local_release_manifest(
 
     entries: list[ReleaseManifestEntry] = []
     for item in raw_entries:
-        rel_path = str(item["path"])
-        expected_sha = str(item["sha256"]).lower()
+        if not isinstance(item, dict):
+            raise ArtifactGuardError(
+                "FAIL_CLOSED: entrada do manifesto de release deve ser objeto JSON",
+                code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+                source_name=str(resolved_manifest),
+            )
+        unknown_entry_keys = sorted(set(item.keys()) - _ALLOWED_RELEASE_MANIFEST_ENTRY_KEYS)
+        if unknown_entry_keys:
+            raise ArtifactGuardError(
+                f"FAIL_CLOSED: chaves desconhecidas em entrada do manifesto de release: {unknown_entry_keys!r}",
+                code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+                source_name=str(resolved_manifest),
+            )
+        raw_path = item.get("path")
+        raw_sha = item.get("sha256")
+        if (
+            not isinstance(raw_path, str)
+            or not raw_path
+            or not isinstance(raw_sha, str)
+            or not raw_sha
+        ):
+            raise ArtifactGuardError(
+                "FAIL_CLOSED: entrada do manifesto de release sem 'path' ou 'sha256' válidos",
+                code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+                source_name=str(resolved_manifest),
+            )
+        rel_path = raw_path
+        expected_sha = raw_sha.lower()
         target = (resolved_root / rel_path).resolve()
         if resolved_root not in target.parents and target != resolved_root:
             raise ArtifactGuardError(
@@ -433,7 +499,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.write_manifest is not None:
             args.write_manifest.parent.mkdir(parents=True, exist_ok=True)
             args.write_manifest.write_text(
-                json.dumps(manifest.to_dict(), indent=2, ensure_ascii=False) + "\n",
+                json.dumps(manifest.to_dict(), indent=2, ensure_ascii=False, allow_nan=False)
+                + "\n",
                 encoding="utf-8",
             )
         print(
