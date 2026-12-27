@@ -452,7 +452,18 @@ def validate_jinja_template(
     *,
     source_name: str = "template.jinja",
 ) -> str:
-    """Valida template `.jinja`/`.j2` em modo fail-closed contra pickle e SSTI."""
+    """Valida template `.jinja`/`.j2` em modo fail-closed contra pickle e SSTI.
+
+    Contrato normativo anti-SSTI:
+    - Normaliza o texto via Unicode NFKC (`unicodedata.normalize("NFKC", text)`) antes da varredura
+      para impedir evasão por caracteres fullwidth/compatibilidade.
+    - Inspeciona tanto expressões `{{ ... }}` quanto blocos `{% ... %}` em complexidade linear
+      `O(R · N)` (sem quantificadores aninhados).
+    - Rejeita fail-closed (`ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED`) acessos dunder,
+      gadgets Jinja (`cycler`, `joiner`, `namespace`, `lipsum`), `request`/`config` por atributo
+      ou colchetes (`request[...]`, `config[...]`), literais com escapes `\\x`/`\\u`/`\\U` em blocos
+      Jinja, filtro `|attr(...)`, `{% import %}`/`{% from ... import %}` e chamadas de execução.
+    """
     raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
     assert_not_pickle(raw, source_name=source_name)
     if not raw.strip():
@@ -483,7 +494,14 @@ def validate_prompt_artifact(
     *,
     source_name: str = "system.prompt",
 ) -> str:
-    """Valida artefatos `.prompt` e `.mdc` (UTF-8, frontmatter YAML balanceado, anti-pickle/SSTI)."""
+    """Valida artefatos `.prompt` e `.mdc` (UTF-8, frontmatter YAML balanceado, anti-pickle/SSTI).
+
+    Contrato normativo:
+    - Normaliza o conteúdo via Unicode NFKC antes de detectar delimitadores Jinja (`{{`, `{%`, `{#`).
+    - Delega qualquer artefato contendo blocos Jinja à função unificada `validate_jinja_template()`,
+      preservando a rejeição fail-closed (`ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED`) inclusive
+      para expressões dunder fora de delimitadores Jinja.
+    """
     assert_not_pickle(data, source_name=source_name)
     text = _decode_utf8_strict(
         data,
