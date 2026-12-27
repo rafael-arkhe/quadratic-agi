@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import ipaddress
 import json
+import socket
 import subprocess
 import time
 import urllib.parse
@@ -18,6 +19,8 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
+
+import httpx
 
 from .errors import RelayerRejectionError, extract_rejection_reason_code
 from .payloads import (
@@ -94,13 +97,59 @@ _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
 )
 _BLOCKED_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = frozenset(
     {
+        ipaddress.ip_address("169.254.169.254"),
         ipaddress.ip_address("fd00:ec2::254"),
     }
 )
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_ULA_NETWORK = ipaddress.ip_network("fc00::/7")
 
 
-def validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
-    """Valida URL HTTP/RPC em modo fail-closed contra SSRF, metadata/link-local e HTTP inseguro."""
+def _validate_ip_address(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private_ips: bool,
+    allow_loopback: bool,
+) -> bool:
+    """Valida um endereço IP em O(1) contra IMDS, link-local, RFC1918, CGNAT, ULA e reservados."""
+    effective_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+        ip_obj.ipv4_mapped
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+        else ip_obj
+    )
+    if (
+        effective_ip in _BLOCKED_METADATA_IPS
+        or effective_ip.is_link_local
+        or effective_ip.is_unspecified
+        or effective_ip.is_multicast
+        or effective_ip.is_reserved
+    ):
+        raise ValueError(
+            f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/metadata/reservado ({effective_ip})."
+        )
+    if effective_ip.is_loopback:
+        if not allow_loopback:
+            raise ValueError(
+                f"FAIL_CLOSED: endereço loopback bloqueado por política SSRF/DNS rebinding ({effective_ip})."
+            )
+        return True
+    is_cgnat = isinstance(effective_ip, ipaddress.IPv4Address) and effective_ip in _CGNAT_NETWORK
+    is_ula = isinstance(effective_ip, ipaddress.IPv6Address) and effective_ip in _ULA_NETWORK
+    if not allow_private_ips and (effective_ip.is_private or is_cgnat or is_ula):
+        raise ValueError(
+            f"FAIL_CLOSED: endereço IP privado/CGNAT/ULA bloqueado por política SSRF ({effective_ip})."
+        )
+    return False
+
+
+def validate_rpc_url(
+    url: str,
+    *,
+    allow_loopback_http: bool = True,
+    allow_private_ips: bool = False,
+    resolve_dns: bool = False,
+) -> str:
+    """Valida URL HTTP/RPC em modo fail-closed contra SSRF, metadata/link-local, IPs privados e DNS rebinding."""
     if not isinstance(url, str):
         raise ValueError("FAIL_CLOSED: URL RPC/LCD deve ser string válida.")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
@@ -119,7 +168,7 @@ def validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
     if not parsed.hostname:
         raise ValueError("FAIL_CLOSED: URL RPC/LCD sem hostname válido.")
     try:
-        _ = parsed.port
+        port = parsed.port
     except ValueError as exc:
         raise ValueError("FAIL_CLOSED: porta inválida na URL RPC/LCD.") from exc
 
@@ -134,22 +183,41 @@ def validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
         ip_obj = ipaddress.ip_address(host)
     except ValueError:
         is_loopback = host == "localhost"
+        if resolve_dns:
+            try:
+                addrinfos = socket.getaddrinfo(host, port)
+            except OSError as exc:
+                raise ValueError(
+                    f"FAIL_CLOSED: falha na resolução DNS do host '{host}': {exc}"
+                ) from exc
+            if not addrinfos:
+                raise ValueError(
+                    f"FAIL_CLOSED: resolução DNS não retornou endereços para o host '{host}'."
+                )
+            for addrinfo in addrinfos:
+                sockaddr = addrinfo[4]
+                if not sockaddr:
+                    raise ValueError(
+                        f"FAIL_CLOSED: registro DNS inválido retornado para o host '{host}'."
+                    )
+                raw_ip = str(sockaddr[0]).split("%", 1)[0]
+                try:
+                    resolved_ip = ipaddress.ip_address(raw_ip)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"FAIL_CLOSED: endereço IP inválido na resolução DNS de '{host}': {raw_ip}"
+                    ) from exc
+                _validate_ip_address(
+                    resolved_ip,
+                    allow_private_ips=allow_private_ips,
+                    allow_loopback=is_loopback,
+                )
     else:
-        effective_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
-            ip_obj.ipv4_mapped
-            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
-            else ip_obj
+        is_loopback = _validate_ip_address(
+            ip_obj,
+            allow_private_ips=allow_private_ips,
+            allow_loopback=True,
         )
-        if (
-            effective_ip in _BLOCKED_METADATA_IPS
-            or effective_ip.is_link_local
-            or effective_ip.is_unspecified
-            or effective_ip.is_multicast
-        ):
-            raise ValueError(
-                f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/metadata/link-local ({effective_ip})."
-            )
-        is_loopback = effective_ip.is_loopback
 
     if parsed.scheme == "http" and (not is_loopback or not allow_loopback_http):
         raise ValueError(
@@ -196,6 +264,40 @@ _NO_REDIRECT_OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({}),
     _NoRedirectHandler(),
 )
+
+
+def build_hardened_httpx_client(
+    *,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    headers: Mapping[str, str] | None = None,
+    max_connections: int | None = None,
+    max_keepalive_connections: int | None = None,
+    limits: httpx.Limits | None = None,
+    trust_env: bool = False,
+) -> httpx.Client:
+    """Fábrica canônica de `httpx.Client` endurecido (`follow_redirects=False` e `trust_env=False`)."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise ValueError("FAIL_CLOSED: timeout deve ser um número positivo.")
+    if not isinstance(trust_env, bool):
+        raise ValueError("FAIL_CLOSED: trust_env deve ser booleano.")
+    resolved_limits = limits
+    if resolved_limits is None and (
+        max_connections is not None or max_keepalive_connections is not None
+    ):
+        resolved_limits = httpx.Limits(
+            max_connections=max_connections,
+            max_keepalive_connections=max_keepalive_connections,
+        )
+    client_kwargs: dict[str, Any] = {
+        "timeout": timeout,
+        "follow_redirects": False,
+        "trust_env": trust_env,
+    }
+    if headers is not None:
+        client_kwargs["headers"] = dict(headers)
+    if resolved_limits is not None:
+        client_kwargs["limits"] = resolved_limits
+    return httpx.Client(**client_kwargs)
 
 
 def _read_bounded(stream: Any, max_bytes: int = MAX_RPC_RESPONSE_BYTES) -> bytes:

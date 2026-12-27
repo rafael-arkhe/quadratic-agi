@@ -34,6 +34,7 @@ from .crypto import keccak256, keccak256_hex
 from .juno_skill_mcp import EvmRpcTransport, HttpEvmRpcTransport, strict_json_loads
 from .transport import (
     MAX_RPC_RESPONSE_BYTES,
+    build_hardened_httpx_client,
     read_bounded_httpx_response,
     validate_rpc_url,
 )
@@ -156,17 +157,14 @@ class UrllibUni7HttpTransport:
             self._client = client
             self._owns_client = False
         else:
-            self._client = httpx.Client(
+            self._client = build_hardened_httpx_client(
                 headers={
                     "Accept": "application/json",
                     "User-Agent": "arkhe-juno-relayer-uni7-readonly/1.0",
                 },
-                limits=httpx.Limits(
-                    max_connections=max_connections,
-                    max_keepalive_connections=max_keepalive_connections,
-                ),
+                max_connections=max_connections,
+                max_keepalive_connections=max_keepalive_connections,
                 timeout=timeout_secs,
-                follow_redirects=False,
                 trust_env=False,
             )
             self._owns_client = True
