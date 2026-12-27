@@ -37,8 +37,8 @@ pub enum VerifyError {
 /// Tamanho máximo permitido ao ler um arquivo de `trust root` offline (1 MiB).
 pub const MAX_TRUST_ROOT_BYTES: usize = 1024 * 1024;
 
-/// Tamanho máximo permitido ao ler um arquivo de bundle Sigstore no CLI (4 MiB).
-pub const MAX_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
+/// Tamanho máximo permitido ao ler um arquivo de bundle Sigstore no CLI (1 MiB).
+pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 
 /// Tamanho do buffer fixo usado no cálculo de SHA-256 em streaming (64 KiB).
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -58,6 +58,10 @@ fn read_reader_bounded<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>, 
 
 fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, VerifyError> {
     let file = File::open(path).map_err(|_| VerifyError::IoError)?;
+    let metadata = file.metadata().map_err(|_| VerifyError::IoError)?;
+    if metadata.is_file() && metadata.len() > max_bytes as u64 {
+        return Err(VerifyError::SanitizationFailed);
+    }
     read_reader_bounded(file, max_bytes)
 }
 
@@ -66,7 +70,6 @@ pub fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, V
     let bytes = read_file_bounded(path, max_bytes)?;
     String::from_utf8(bytes).map_err(|_| VerifyError::SanitizationFailed)
 }
-
 /// Offline trust root material for fail-closed Sigstore verification without network access.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,6 +91,9 @@ impl OfflineTrustRoot {
     }
 
     pub fn from_json(raw: &str) -> Result<Self, VerifyError> {
+        if raw.len() > MAX_TRUST_ROOT_BYTES {
+            return Err(VerifyError::SanitizationFailed);
+        }
         serde_json::from_str(raw).map_err(|_| VerifyError::SignatureInvalid)
     }
 
@@ -174,7 +180,7 @@ impl ArtifactVerification {
         expected_hash: &str,
         bundle_content: &str,
     ) -> Result<Vec<u8>, VerifyError> {
-        // Gate 0: abertura única com leitura limitada para eliminar janela TOCTOU
+        // Gate 0: Sanitization (bounded read with File::open + .take(limit + 1) to prevent TOCTOU/OOM)
         let content = read_file_bounded(filepath, self.allowlist_max_bytes)?;
 
         // Gate 1: Hash Calculation and Verification
