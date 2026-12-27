@@ -167,6 +167,7 @@ class UrllibUni7HttpTransport:
                 ),
                 timeout=timeout_secs,
                 follow_redirects=False,
+                trust_env=False,
             )
             self._owns_client = True
 

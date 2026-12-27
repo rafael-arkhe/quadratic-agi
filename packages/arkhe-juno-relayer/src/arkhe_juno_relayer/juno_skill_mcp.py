@@ -586,6 +586,7 @@ class HttpMcpTransport:
                 ),
                 timeout=timeout_secs,
                 follow_redirects=False,
+                trust_env=False,
             )
             self._owns_client = True
 
@@ -689,6 +690,7 @@ class HttpEvmRpcTransport:
                 ),
                 timeout=timeout_secs,
                 follow_redirects=False,
+                trust_env=False,
             )
             self._owns_client = True
 

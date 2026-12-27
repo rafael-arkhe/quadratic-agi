@@ -140,9 +140,14 @@ def validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
             if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
             else ip_obj
         )
-        if effective_ip.is_link_local or effective_ip.is_unspecified or effective_ip.is_multicast:
+        if (
+            effective_ip in _BLOCKED_METADATA_IPS
+            or effective_ip.is_link_local
+            or effective_ip.is_unspecified
+            or effective_ip.is_multicast
+        ):
             raise ValueError(
-                f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/link-local ({effective_ip})."
+                f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/metadata/link-local ({effective_ip})."
             )
         is_loopback = effective_ip.is_loopback
 
@@ -187,7 +192,10 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_NO_REDIRECT_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
 
 
 def _read_bounded(stream: Any, max_bytes: int = MAX_RPC_RESPONSE_BYTES) -> bytes:

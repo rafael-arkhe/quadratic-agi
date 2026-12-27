@@ -614,6 +614,8 @@ def test_juno_relayer_failover_rotates_fallback_nodes_and_enforces_10s_default_t
 
 def test_validate_rpc_url_public_contract_fail_closed() -> None:
     """Valida a interface pública `validate_rpc_url` contra SSRF, credenciais e HTTP inseguro."""
+    import os
+    import sys
     import urllib.request
     from unittest.mock import patch
 
@@ -666,13 +668,30 @@ def test_validate_rpc_url_public_contract_fail_closed() -> None:
             validate_rpc_url(blocked_url)
 
     # Opener urllib deve ignorar proxies de ambiente (HTTP_PROXY/HTTPS_PROXY).
-    proxy_handlers = [
-        handler
-        for handler in _NO_REDIRECT_OPENER.handlers
-        if isinstance(handler, urllib.request.ProxyHandler)
-    ]
-    assert proxy_handlers
-    assert all(handler.proxies == {} for handler in proxy_handlers)
+    assert not any(
+        isinstance(handler, urllib.request.ProxyHandler) for handler in _NO_REDIRECT_OPENER.handlers
+    )
+    proxy_env = dict(os.environ)
+    proxy_env["HTTP_PROXY"] = "http://127.0.0.1:9999"
+    proxy_env["HTTPS_PROXY"] = "http://127.0.0.1:9999"
+    proxy_check = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import urllib.request; "
+                "from arkhe_juno_relayer.transport import _NO_REDIRECT_OPENER; "
+                "assert not any("
+                "isinstance(h, urllib.request.ProxyHandler) "
+                "for h in _NO_REDIRECT_OPENER.handlers)"
+            ),
+        ],
+        env=proxy_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proxy_check.returncode == 0, proxy_check.stderr
 
     # Todos os clientes httpx.Client gerenciados internamente devem usar trust_env=False.
     with HttpMcpTransport("https://rpc.uni.junonetwork.io:443") as mcp_transport:
