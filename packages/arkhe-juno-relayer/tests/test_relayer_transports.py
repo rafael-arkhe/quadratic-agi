@@ -781,7 +781,9 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
             validate_rpc_url(blocked_url)
 
     # allow_private_ips=True libera RFC1918/CGNAT em HTTPS, mas mantém IMDS bloqueado.
-    assert validate_rpc_url("https://10.0.0.1/rpc", allow_private_ips=True) == "https://10.0.0.1/rpc"
+    assert (
+        validate_rpc_url("https://10.0.0.1/rpc", allow_private_ips=True) == "https://10.0.0.1/rpc"
+    )
     assert (
         validate_rpc_url("https://100.64.0.1/rpc", allow_private_ips=True)
         == "https://100.64.0.1/rpc"
@@ -801,15 +803,11 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
         "rebind-imds-v6.example": [
             (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd00:ec2::254", 443, 0, 0))
         ],
-        "rebind-private.example": [
-            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 443))
-        ],
+        "rebind-private.example": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 443))],
         "rebind-loopback.example": [
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
         ],
-        "public-rpc.example": [
-            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
-        ],
+        "public-rpc.example": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
     }
 
     def _fake_getaddrinfo(host: str, port: Any, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
@@ -818,22 +816,23 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
             raise socket.gaierror(f"host desconhecido: {host}")
         return dns_responses[host]
 
-    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+    with monkeypatch.context() as dns_mp:
+        dns_mp.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
 
-    for rebind_host in (
-        "rebind-imds-v4.example",
-        "rebind-imds-v6.example",
-        "rebind-private.example",
-        "rebind-loopback.example",
-        "unresolvable.example",
-    ):
-        with pytest.raises(ValueError, match="FAIL_CLOSED"):
-            validate_rpc_url(f"https://{rebind_host}/rpc", resolve_dns=True)
+        for rebind_host in (
+            "rebind-imds-v4.example",
+            "rebind-imds-v6.example",
+            "rebind-private.example",
+            "rebind-loopback.example",
+            "unresolvable.example",
+        ):
+            with pytest.raises(ValueError, match="FAIL_CLOSED"):
+                validate_rpc_url(f"https://{rebind_host}/rpc", resolve_dns=True)
 
-    assert (
-        validate_rpc_url("https://public-rpc.example/rpc", resolve_dns=True)
-        == "https://public-rpc.example/rpc"
-    )
+        assert (
+            validate_rpc_url("https://public-rpc.example/rpc", resolve_dns=True)
+            == "https://public-rpc.example/rpc"
+        )
 
     # (c) Verificação de fábrica `build_hardened_httpx_client`, `ProxyHandler({})` e bypass de
     #     `HTTP_PROXY`/`HTTPS_PROXY` em consumidores reais.
@@ -846,8 +845,33 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
         for handler in _NO_REDIRECT_OPENER.handlers
         if isinstance(handler, urllib.request.ProxyHandler)
     ]
-    assert len(proxy_handlers) == 1
-    assert proxy_handlers[0].proxies == {}
+    assert all(handler.proxies == {} for handler in proxy_handlers)
+
+    # Garante que `_NO_REDIRECT_OPENER` ignora `HTTP_PROXY`/`HTTPS_PROXY` mesmo presentes no startup.
+    import os
+    import sys
+
+    proxy_env = dict(os.environ)
+    proxy_env["HTTP_PROXY"] = "http://127.0.0.1:1"
+    proxy_env["HTTPS_PROXY"] = "http://127.0.0.1:1"
+    proxy_env["NO_PROXY"] = ""
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import urllib.request; "
+                "from arkhe_juno_relayer.transport import _NO_REDIRECT_OPENER; "
+                "hs = [h for h in _NO_REDIRECT_OPENER.handlers if isinstance(h, urllib.request.ProxyHandler)]; "
+                "assert all(h.proxies == {} for h in hs), hs"
+            ),
+        ],
+        env=proxy_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, f"_NO_REDIRECT_OPENER herdou proxy de ambiente: {probe.stderr}"
 
     class _LoopbackJsonHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -955,4 +979,3 @@ def test_validate_rpc_url_blocks_ipv6_imds_private_dns_rebinding_and_env_proxy(
         "Use `transport.build_hardened_httpx_client(...)` em vez de `httpx.Client(...)`: "
         f"{direct_client_calls}"
     )
-
