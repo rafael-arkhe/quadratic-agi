@@ -484,6 +484,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     static CLIENT_TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
+    static ENV_PROXY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct TempSqlitePath(PathBuf);
 
@@ -1407,6 +1408,168 @@ mod tests {
             leaked_api_keys.lock().await.is_empty(),
             "cabeçalho x-goog-api-key não deve ser encaminhado em redirecionamento HTTP 302"
         );
+
+        // Faixas privadas RFC1918, CGNAT (100.64/10), ULA (fc00::/7) e IPv4-mapped IPv6.
+        for forbidden_url in [
+            "https://10.0.0.1/v1alpha",
+            "https://10.255.255.255/v1alpha",
+            "https://172.16.0.1/v1alpha",
+            "https://172.31.255.255/v1alpha",
+            "https://192.168.1.1/v1alpha",
+            "https://100.64.0.1/v1alpha",
+            "https://100.127.255.255/v1alpha",
+            "https://[fc00::1]/v1alpha",
+            "https://[fd12:3456:789a::1]/v1alpha",
+            "https://[::ffff:10.0.0.1]/v1alpha",
+            "https://[::ffff:172.16.0.1]/v1alpha",
+            "https://[::ffff:192.168.1.1]/v1alpha",
+            "https://[::ffff:100.64.0.1]/v1alpha",
+        ] {
+            let err = match JulesClient::with_config(
+                "secret-jules-api-key".into(),
+                forbidden_url,
+                DEFAULT_CONNECT_TIMEOUT,
+                DEFAULT_REQUEST_TIMEOUT,
+            ) {
+                Ok(_) => panic!(
+                    "base_url em faixa privada/CGNAT/ULA deveria ser rejeitada: {forbidden_url}"
+                ),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, JulesError::ClientBuild(_)),
+                "erro inesperado para {forbidden_url}: {err:?}"
+            );
+        }
+
+        // Fronteiras públicas fora de RFC1918/CGNAT/ULA e loopback permanecem aceitas.
+        for allowed_url in [
+            "https://1.1.1.1/v1alpha",
+            "https://172.15.255.255/v1alpha",
+            "https://172.32.0.0/v1alpha",
+            "https://100.63.255.255/v1alpha",
+            "https://100.128.0.0/v1alpha",
+            "https://[fbff::1]/v1alpha",
+            "https://[fe00::1]/v1alpha",
+            "http://127.0.0.1:8080/v1alpha",
+        ] {
+            assert!(
+                validate_jules_base_url(allowed_url).is_ok(),
+                "base_url pública de fronteira ou loopback deveria ser aceita: {allowed_url}"
+            );
+        }
+
+        // Regressão .no_proxy(): proxy de ambiente não deve interceptar nem receber x-goog-api-key.
+        struct ProxyEnvGuard {
+            saved: Vec<(&'static str, Option<String>)>,
+        }
+
+        impl ProxyEnvGuard {
+            fn set_proxy(proxy_url: &str) -> Self {
+                const KEYS: [&str; 8] = [
+                    "HTTP_PROXY",
+                    "http_proxy",
+                    "HTTPS_PROXY",
+                    "https_proxy",
+                    "ALL_PROXY",
+                    "all_proxy",
+                    "NO_PROXY",
+                    "no_proxy",
+                ];
+                let saved = KEYS
+                    .iter()
+                    .map(|&k| (k, std::env::var(k).ok()))
+                    .collect::<Vec<_>>();
+                for k in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+                    std::env::set_var(k, proxy_url);
+                }
+                for k in ["NO_PROXY", "no_proxy"] {
+                    std::env::remove_var(k);
+                }
+                Self { saved }
+            }
+        }
+
+        impl Drop for ProxyEnvGuard {
+            fn drop(&mut self) {
+                for (k, val) in &self.saved {
+                    match val {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let leaked_proxy_keys: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_proxy_hits = Arc::clone(&proxy_hits);
+        let server_proxy_keys = Arc::clone(&leaked_proxy_keys);
+        let proxy_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                server_proxy_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let headers = parse_http_headers(&raw);
+                if let Some(key) = headers.get("x-goog-api-key") {
+                    server_proxy_keys.lock().await.push(key.clone());
+                }
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_listener.local_addr().unwrap();
+        let direct_handle = tokio::spawn(async move {
+            let (mut socket, _) = direct_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = r#"{"name":"sessions/7","state":"COMPLETED"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let direct_client = {
+            let _lock = ENV_PROXY_LOCK.lock().unwrap();
+            let _proxy_guard = ProxyEnvGuard::set_proxy(&format!("http://{proxy_addr}"));
+            JulesClient::with_base_url(
+                "secret-jules-api-key".into(),
+                format!("http://{direct_addr}"),
+            )
+        };
+
+        let session = direct_client
+            .get_session("sessions/7")
+            .await
+            .expect("JulesClient deve ignorar HTTP_PROXY/ALL_PROXY via .no_proxy()");
+        assert_eq!(session.name, "sessions/7");
+
+        direct_handle.await.unwrap();
+        proxy_handle.abort();
+
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            0,
+            "JulesClient não deve rotear requisições pelo proxy de ambiente"
+        );
+        assert!(
+            leaked_proxy_keys.lock().await.is_empty(),
+            "cabeçalho x-goog-api-key não deve vazar para proxy de ambiente"
+        );
     }
 
     #[tokio::test]
@@ -1415,9 +1578,6 @@ mod tests {
         use reqwest::dns::{Addrs, Name, Resolve, Resolving};
         use std::net::SocketAddr;
         use std::sync::atomic::AtomicUsize;
-        use std::sync::Mutex;
-
-        static ENV_PROXY_LOCK: Mutex<()> = Mutex::new(());
 
         struct EnvGuard {
             saved: Vec<(&'static str, Option<String>)>,
