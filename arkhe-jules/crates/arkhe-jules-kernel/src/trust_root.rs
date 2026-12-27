@@ -1,5 +1,7 @@
 use crate::evidence::{KeyVerificationError, SignerRole, TrustedKeyRegistry};
-use arkhe_jules_core::{cbor, ContentHash, Timestamp, WorkerExecutionRecord};
+use arkhe_jules_core::{
+    cbor, parse_strict_json_str, ContentHash, Timestamp, WorkerExecutionRecord,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -223,9 +225,9 @@ impl TrustRootManifest {
         }
     }
 
-    /// Parses a JSON-encoded `TrustRootManifest`.
+    /// Parses a JSON-encoded `TrustRootManifest` under strict F0.1 closed-schema semantics.
     pub fn from_json_str(json: &str) -> Result<Self, TrustRootError> {
-        serde_json::from_str(json).map_err(|e| TrustRootError::Json(e.to_string()))
+        parse_strict_json_str(json).map_err(|e| TrustRootError::Json(e.to_string()))
     }
 
     /// Verifies the manifest signature against `pinned_root_key` and constructs

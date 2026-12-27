@@ -241,7 +241,7 @@ pub async fn serve_connection(
         }
     };
 
-    let (command, response) = match serde_json::from_slice::<DaemonRequest>(&raw_request) {
+    let (command, response) = match decode_ipc_request(&raw_request) {
         Ok(DaemonRequest::RunSession(req)) => {
             ("run_session", service.handle_run_session(req).await)
         }
