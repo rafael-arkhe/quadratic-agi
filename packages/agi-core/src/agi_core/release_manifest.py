@@ -12,6 +12,7 @@ Este módulo usa exclusivamente a biblioteca padrão Python e NUNCA importa
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
 import subprocess
@@ -261,16 +262,7 @@ def _validate_smoke_checks_payload(
 def _compute_manifest_digest(entries: Sequence[ReleaseManifestEntry]) -> str:
     from agi_core.artifact_guard import _sha256_bytes
 
-    payload = [
-        {
-            "kind": e.kind,
-            "path": e.path,
-            "sha256": e.sha256,
-            "size_bytes": e.size_bytes,
-        }
-        for e in sorted(entries, key=lambda item: item.path)
-    ]
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    canonical = _dumps_canonical_manifest_entries(entries)
     return _sha256_bytes(canonical.encode("utf-8"))
 
 
@@ -515,6 +507,7 @@ def verify_local_release_manifest(
 ) -> ReleaseManifest:
     """Verifica em modo fail-closed os checksums SHA-256 de um manifesto local de release."""
     from agi_core.artifact_guard import (
+        _SHA256_HEX_RE,
         RELEASE_MANIFEST_SCHEMA_VERSION,
         ArtifactGuardError,
         ArtifactRejectionCode,
@@ -526,29 +519,109 @@ def verify_local_release_manifest(
 
     resolved_manifest = manifest_path.resolve()
     resolved_root = repo_root.resolve()
+    source_label = str(resolved_manifest)
     raw_bytes = resolved_manifest.read_bytes()
-    assert_not_pickle(raw_bytes, source_name=str(resolved_manifest))
+    assert_not_pickle(raw_bytes, source_name=source_label)
 
-    data = json.loads(raw_bytes.decode("utf-8"))
-    if not isinstance(data, dict) or data.get("schema_version") != RELEASE_MANIFEST_SCHEMA_VERSION:
+    data = _loads_manifest_json_strict(raw_bytes, source_name=source_label)
+    _validate_closed_keys(
+        data,
+        allowed_keys=RELEASE_MANIFEST_ALLOWED_KEYS,
+        required_keys=RELEASE_MANIFEST_REQUIRED_KEYS,
+        label="manifesto de release",
+        source_name=source_label,
+    )
+
+    schema_version = data["schema_version"]
+    if not isinstance(schema_version, str) or schema_version != RELEASE_MANIFEST_SCHEMA_VERSION:
         raise ArtifactGuardError(
-            f"FAIL_CLOSED: schema_version inválido no manifesto de release: {data.get('schema_version')!r}",
+            f"FAIL_CLOSED: schema_version inválido no manifesto de release: {schema_version!r}",
             code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
-            source_name=str(resolved_manifest),
+            source_name=source_label,
         )
 
-    raw_entries = data.get("entries")
+    raw_entries = data["entries"]
     if not isinstance(raw_entries, list) or not raw_entries:
         raise ArtifactGuardError(
             "FAIL_CLOSED: manifesto de release sem entradas verificáveis",
             code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
-            source_name=str(resolved_manifest),
+            source_name=source_label,
         )
 
+    verified_smoke_checks = (
+        _validate_smoke_checks_payload(data["smoke_checks"], source_name=source_label)
+        if "smoke_checks" in data
+        else ()
+    )
+
     entries: list[ReleaseManifestEntry] = []
-    for item in raw_entries:
-        rel_path = str(item["path"])
-        expected_sha = str(item["sha256"]).lower()
+    seen_paths_nfc: set[str] = set()
+    for idx, item in enumerate(raw_entries):
+        if not isinstance(item, dict):
+            raise ArtifactGuardError(
+                f"FAIL_CLOSED: entries[{idx}] no manifesto de release deve ser objeto JSON",
+                code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+                source_name=source_label,
+            )
+        _validate_closed_keys(
+            item,
+            allowed_keys=RELEASE_MANIFEST_ENTRY_ALLOWED_KEYS,
+            required_keys=RELEASE_MANIFEST_ENTRY_REQUIRED_KEYS,
+            label=f"entries[{idx}]",
+            source_name=source_label,
+        )
+
+        rel_path = item["path"]
+        raw_sha = item["sha256"]
+        expected_size = item["size_bytes"]
+        kind = item["kind"]
+
+        if not isinstance(rel_path, str) or not rel_path.strip():
+            raise ArtifactGuardError(
+                f"FAIL_CLOSED: entries[{idx}].path deve ser string não vazia",
+                code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+                source_name=source_label,
+            )
+        nfc_path = unicodedata.normalize("NFC", rel_path)
+        if nfc_path in seen_paths_nfc:
+            raise ArtifactGuardError(
+                f"FAIL_CLOSED: caminho duplicado (ou colisão NFC) no manifesto: {rel_path!r}",
+                code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+                source_name=rel_path,
+            )
+        seen_paths_nfc.add(nfc_path)
+
+        if not isinstance(raw_sha, str):
+            raise ArtifactGuardError(
+                f"FAIL_CLOSED: entries[{idx}].sha256 deve ser string hexadecimal SHA-256",
+                code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+                source_name=rel_path,
+            )
+        expected_sha = raw_sha.lower()
+        if not _SHA256_HEX_RE.match(expected_sha):
+            raise ArtifactGuardError(
+                f"FAIL_CLOSED: entries[{idx}].sha256 malformado para {rel_path!r}: {raw_sha!r}",
+                code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+                source_name=rel_path,
+            )
+
+        if (
+            isinstance(expected_size, bool)
+            or not isinstance(expected_size, int)
+            or expected_size < 0
+        ):
+            raise ArtifactGuardError(
+                f"FAIL_CLOSED: entries[{idx}].size_bytes deve ser inteiro não-negativo",
+                code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+                source_name=rel_path,
+            )
+        if not isinstance(kind, str) or not kind.strip():
+            raise ArtifactGuardError(
+                f"FAIL_CLOSED: entries[{idx}].kind deve ser string não vazia",
+                code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+                source_name=rel_path,
+            )
+
         target = (resolved_root / rel_path).resolve()
         if resolved_root not in target.parents and target != resolved_root:
             raise ArtifactGuardError(
@@ -564,8 +637,15 @@ def verify_local_release_manifest(
             )
         file_bytes = target.read_bytes()
         assert_not_pickle(file_bytes, source_name=rel_path)
+        if len(file_bytes) != expected_size:
+            raise ArtifactGuardError(
+                f"FAIL_CLOSED: size_bytes divergente para {rel_path!r}: "
+                f"esperado={expected_size}, obtido={len(file_bytes)}",
+                code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+                source_name=rel_path,
+            )
         actual_sha = _sha256_bytes(file_bytes)
-        if actual_sha != expected_sha:
+        if not hmac.compare_digest(actual_sha, expected_sha):
             raise ArtifactGuardError(
                 f"FAIL_CLOSED: SHA-256 divergente para {rel_path!r}: "
                 f"esperado={expected_sha}, obtido={actual_sha}",
@@ -577,24 +657,37 @@ def verify_local_release_manifest(
                 path=rel_path,
                 sha256=actual_sha,
                 size_bytes=len(file_bytes),
-                kind=str(item.get("kind", "artifact")),
+                kind=kind,
             )
         )
 
-    expected_manifest_sha = str(data.get("manifest_sha256", "")).lower()
+    raw_manifest_sha = data["manifest_sha256"]
+    if not isinstance(raw_manifest_sha, str):
+        raise ArtifactGuardError(
+            "FAIL_CLOSED: manifest_sha256 deve ser string hexadecimal SHA-256",
+            code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+            source_name=source_label,
+        )
+    expected_manifest_sha = raw_manifest_sha.lower()
+    if not _SHA256_HEX_RE.match(expected_manifest_sha):
+        raise ArtifactGuardError(
+            f"FAIL_CLOSED: manifest_sha256 malformado: {raw_manifest_sha!r}",
+            code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
+            source_name=source_label,
+        )
     computed_manifest_sha = _compute_manifest_digest(entries)
-    if expected_manifest_sha != computed_manifest_sha:
+    if not hmac.compare_digest(expected_manifest_sha, computed_manifest_sha):
         raise ArtifactGuardError(
             f"FAIL_CLOSED: manifest_sha256 divergente: "
             f"esperado={expected_manifest_sha}, obtido={computed_manifest_sha}",
             code=ArtifactRejectionCode.CHECKSUM_MISMATCH,
-            source_name=str(resolved_manifest),
+            source_name=source_label,
         )
 
     return ReleaseManifest(
         schema_version=RELEASE_MANIFEST_SCHEMA_VERSION,
         entries=tuple(entries),
-        smoke_checks=(),
+        smoke_checks=verified_smoke_checks,
         manifest_sha256=computed_manifest_sha,
     )
 
@@ -642,7 +735,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.write_manifest is not None:
             args.write_manifest.parent.mkdir(parents=True, exist_ok=True)
             args.write_manifest.write_text(
-                json.dumps(manifest.to_dict(), indent=2, ensure_ascii=False) + "\n",
+                json.dumps(manifest.to_dict(), indent=2, ensure_ascii=False, allow_nan=False)
+                + "\n",
                 encoding="utf-8",
             )
         print(

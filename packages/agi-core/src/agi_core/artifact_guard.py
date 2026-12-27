@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import hashlib
 import io
-import json
 import pickletools
 import re
 import sys
@@ -543,20 +542,12 @@ def validate_tokenizer_artifact(
         )
 
     if fmt == ArtifactFormat.TOKENIZER_VOCAB:
-        text = _decode_utf8_strict(
+        parsed = _loads_json_strict(
             data,
             source_name=source_name,
             code=ArtifactRejectionCode.INVALID_TOKENIZER_ARTIFACT,
             label="vocab.json",
         )
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise ArtifactGuardError(
-                f"FAIL_CLOSED: vocab.json inválido em {source_name!r}: {exc}",
-                code=ArtifactRejectionCode.INVALID_TOKENIZER_ARTIFACT,
-                source_name=source_name,
-            ) from exc
         if not isinstance(parsed, dict) or not parsed:
             raise ArtifactGuardError(
                 f"FAIL_CLOSED: vocab.json deve ser objeto JSON não vazio em {source_name!r}",
@@ -661,7 +652,12 @@ def validate_portable_model_bytes(
                         source_name=source_name,
                     )
                 config_raw = zf.read("config.json")
-                parsed_cfg = json.loads(config_raw.decode("utf-8"))
+                parsed_cfg = _loads_json_strict(
+                    config_raw,
+                    source_name=source_name,
+                    code=ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT,
+                    label="config.json em .keras",
+                )
                 if not isinstance(parsed_cfg, dict):
                     raise ArtifactGuardError(
                         f"FAIL_CLOSED: config.json em .keras deve ser objeto JSON: {source_name!r}",
@@ -670,7 +666,7 @@ def validate_portable_model_bytes(
                     )
         except ArtifactGuardError:
             raise
-        except (zipfile.BadZipFile, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except zipfile.BadZipFile as exc:
             raise ArtifactGuardError(
                 f"FAIL_CLOSED: contêiner .keras corrompido em {source_name!r}: {exc}",
                 code=ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT,
@@ -701,14 +697,12 @@ def validate_portable_model_bytes(
                 code=ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT,
                 source_name=source_name,
             )
-        try:
-            header = json.loads(data[8 : 8 + header_len].decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ArtifactGuardError(
-                f"FAIL_CLOSED: cabeçalho JSON safetensors inválido em {source_name!r}: {exc}",
-                code=ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT,
-                source_name=source_name,
-            ) from exc
+        header = _loads_json_strict(
+            data[8 : 8 + header_len],
+            source_name=source_name,
+            code=ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT,
+            label="cabeçalho JSON safetensors",
+        )
         if not isinstance(header, dict):
             raise ArtifactGuardError(
                 f"FAIL_CLOSED: cabeçalho safetensors deve ser objeto JSON em {source_name!r}",
@@ -832,20 +826,12 @@ class FailClosedArtifactGuard:
         ):
             validate_portable_model_bytes(data, source_name=source_name, fmt=detected)
         elif detected == ArtifactFormat.JSON:
-            text = _decode_utf8_strict(
+            _loads_json_strict(
                 data,
                 source_name=source_name,
                 code=ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT,
                 label="JSON",
             )
-            try:
-                json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise ArtifactGuardError(
-                    f"FAIL_CLOSED: JSON inválido em {source_name!r}: {exc}",
-                    code=ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT,
-                    source_name=source_name,
-                ) from exc
         elif detected == ArtifactFormat.JSONL:
             text = _decode_utf8_strict(
                 data,
@@ -857,14 +843,12 @@ class FailClosedArtifactGuard:
                 stripped = raw_line.strip()
                 if not stripped:
                     continue
-                try:
-                    json.loads(stripped)
-                except json.JSONDecodeError as exc:
-                    raise ArtifactGuardError(
-                        f"FAIL_CLOSED: linha {line_no} inválida em JSONL {source_name!r}: {exc}",
-                        code=ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT,
-                        source_name=source_name,
-                    ) from exc
+                _loads_json_strict(
+                    stripped,
+                    source_name=source_name,
+                    code=ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT,
+                    label=f"linha {line_no} em JSONL",
+                )
 
         return ArtifactValidationResult(
             source_name=source_name,
