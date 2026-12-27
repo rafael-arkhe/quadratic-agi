@@ -38,6 +38,7 @@ from agi_core.langgraph_contract import (
     MultimodalTriageResult,
     Ring06HandoffEnvelope,
     TripwireEvent,
+    strict_json_loads,
     strip_active_media_metadata,
     triage_multimodal_text,
 )
@@ -109,6 +110,29 @@ def _b64url_encode(raw: bytes) -> str:
 def _b64url_decode(encoded: str) -> bytes:
     pad = "=" * (-len(encoded) % 4)
     return base64.urlsafe_b64decode(encoded + pad)
+
+
+def _strict_json_loads_runtime(raw: str | bytes, *, context: str) -> Any:
+    """Desserializa JSON em modo estritamente fail-closed (F0.1) convertendo violações em `RuntimeClientError`."""
+    try:
+        return strict_json_loads(raw)
+    except LangGraphContractError as exc:
+        raise RuntimeClientError(f"FAIL_CLOSED: JSON inválido em {context}: {exc}") from exc
+
+
+def _strict_json_dumps_runtime(payload: Any, *, sort_keys: bool = True) -> bytes:
+    """Serializa payload JSON em UTF-8 compacto rejeitando `NaN`/`Infinity` (`allow_nan=False`)."""
+    try:
+        return json.dumps(
+            payload,
+            separators=(",", ":"),
+            sort_keys=sort_keys,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise RuntimeClientError(
+            f"FAIL_CLOSED: payload JSON não serializável ou com constante não-finita: {exc}"
+        ) from exc
 
 
 def _validate_timeout_secs(timeout_secs: float) -> float:

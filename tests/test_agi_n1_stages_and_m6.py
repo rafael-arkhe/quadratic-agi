@@ -4357,5 +4357,223 @@ def test_m6_retention_sweep_cli_rejects_duplicate_json_keys(tmp_path: Path) -> N
     assert "agi_core.copilot" not in sys.modules
 
 
+def test_runtime_client_and_vision_gateway_enforce_f01_strict_json_fail_closed() -> None:
+    """Teste consumidor F0.1: runtime_client e VisionGatewayClient rejeitam chaves duplicadas, colisão NFC e NaN/Infinity."""
+    import hmac as _hmac
+    import struct
+    import zlib
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from agi_core.runtime_client import (
+        HttpRuntimeClient,
+        RuntimeClientError,
+        VisionGatewayClient,
+        _b64url_encode,
+        verify_delegated_runtime_token,
+    )
+
+    delegation_key = b"arkhe-f01-strict-json-test-key-32b!"
+    now_ts = 1_766_800_000
+
+    def _sign_raw_json_token(raw_json_bytes: bytes) -> str:
+        payload_b64 = _b64url_encode(raw_json_bytes)
+        signing_input = f"v1.{payload_b64}"
+        sig = _hmac.new(delegation_key, signing_input.encode("ascii"), hashlib.sha256).digest()
+        return f"{signing_input}.{_b64url_encode(sig)}"
+
+    def _build_minimal_png() -> bytes:
+        def _chunk(tag: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+        ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        idat = zlib.compress(b"\x00\x00\x00\x00")
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", ihdr)
+            + _chunk(b"IDAT", idat)
+            + _chunk(b"IEND", b"")
+        )
+
+    # 1. `verify_delegated_runtime_token`: controle positivo + rejeição fail-closed F0.1
+    valid_claims_raw = (
+        f'{{"tenant_id":"tenant-ok","iss":"quadratic-agi-n1","aud":"arkhe-runtime",'
+        f'"scope":"work:submit evidence:read","iat":{now_ts - 5},"exp":{now_ts + 60},'
+        f'"jti":"jti-f01-ok"}}'
+    ).encode()
+    verified_ok = verify_delegated_runtime_token(
+        _sign_raw_json_token(valid_claims_raw),
+        delegation_key,
+        now_unix=now_ts,
+    )
+    assert verified_ok["tenant_id"] == "tenant-ok"
+
+    bad_token_payloads = [
+        (
+            "chave duplicada exata",
+            (
+                f'{{"tenant_id":"victim","tenant_id":"attacker","iss":"quadratic-agi-n1",'
+                f'"aud":"arkhe-runtime","scope":"work:submit","iat":{now_ts - 5},'
+                f'"exp":{now_ts + 60},"jti":"jti-dup"}}'
+            ).encode(),
+        ),
+        (
+            "colisão Unicode NFC",
+            (
+                f'{{"tenant_id":"tenant-ok","iss":"quadratic-agi-n1","aud":"arkhe-runtime",'
+                f'"scope":"work:submit","iat":{now_ts - 5},"exp":{now_ts + 60},"jti":"jti-nfc",'
+                f'"a\\u00e7\\u00e3o":1,"ac\\u0327a\\u0303o":2}}'
+            ).encode(),
+        ),
+        (
+            "constante NaN",
+            (
+                f'{{"tenant_id":"tenant-ok","iss":"quadratic-agi-n1","aud":"arkhe-runtime",'
+                f'"scope":"work:submit","iat":{now_ts - 5},"exp":{now_ts + 60},"jti":"jti-nan",'
+                f'"drift":NaN}}'
+            ).encode(),
+        ),
+        (
+            "constante Infinity",
+            (
+                f'{{"tenant_id":"tenant-ok","iss":"quadratic-agi-n1","aud":"arkhe-runtime",'
+                f'"scope":"work:submit","iat":{now_ts - 5},"exp":{now_ts + 60},"jti":"jti-inf",'
+                f'"drift":Infinity}}'
+            ).encode(),
+        ),
+    ]
+    for label, raw_claims in bad_token_payloads:
+        bad_token = _sign_raw_json_token(raw_claims)
+        with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+            verify_delegated_runtime_token(bad_token, delegation_key, now_unix=now_ts)
+
+    # 2. `HttpRuntimeClient._request_json`, `request_json_with_status` e `VisionGatewayClient.extract_vision_document`
+    png_bytes = _build_minimal_png()
+    expected_png_sha = hashlib.sha256(png_bytes).hexdigest()
+    state: dict[str, bytes] = {"body": b'{"status":"admitted"}'}
+
+    class _StrictJsonHandler(BaseHTTPRequestHandler):
+        def _respond(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                _ = self.rfile.read(length)
+            body = state["body"]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            self._respond()
+
+        def do_POST(self) -> None:
+            self._respond()
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _StrictJsonHandler)
+    port = server.server_address[1]
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        http_client = HttpRuntimeClient(
+            base_url=f"http://127.0.0.1:{port}",
+            delegation_key=delegation_key,
+            actor="tenant-f01",
+            timeout_secs=5.0,
+        )
+
+        # Controle positivo em `_request_json`
+        state["body"] = b'{"status":"admitted","drift":0.01}'
+        ok_resp = http_client._request_json(method="GET", path="/v1/test", actor="tenant-f01")
+        assert ok_resp["status"] == "admitted"
+
+        # Respostas adversariais F0.1 em `_request_json` e `request_json_with_status`
+        bad_http_bodies = [
+            b'{"status":"admitted","status":"rejected"}',
+            b'{"status":"admitted","a\\u00e7\\u00e3o":1,"ac\\u0327a\\u0303o":2}',
+            b'{"status":"admitted","drift":NaN}',
+            b'{"status":"admitted","drift":Infinity}',
+        ]
+        for bad_body in bad_http_bodies:
+            state["body"] = bad_body
+            with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+                http_client._request_json(method="GET", path="/v1/test", actor="tenant-f01")
+            with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+                http_client.request_json_with_status(
+                    method="GET", path="/v1/test", actor="tenant-f01"
+                )
+
+        # Serialização de saída (`allow_nan=False`) rejeita `NaN`/`Infinity` antes do envio
+        state["body"] = b'{"status":"admitted"}'
+        for non_finite in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+                http_client._request_json(
+                    method="POST",
+                    path="/v1/test",
+                    actor="tenant-f01",
+                    payload={"drift": non_finite},
+                )
+            with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+                http_client.request_json_with_status(
+                    method="POST",
+                    path="/v1/test",
+                    actor="tenant-f01",
+                    payload={"drift": non_finite},
+                )
+
+        # 3. `VisionGatewayClient.extract_vision_document`: controle positivo + rejeição F0.1
+        vision_client = VisionGatewayClient(
+            f"http://127.0.0.1:{port}",
+            bearer_token="tok-f01-vision",
+            timeout_secs=5.0,
+        )
+
+        def _vision_body(extra_region_fields: str = "", confidence_token: str = "0.99") -> bytes:
+            return (
+                '{"result":{"tenant_id":"tenant-f01","model":"qwen2.5-vl-7b","backend":"vllm",'
+                f'"mime_type":"image/png","image_sha256":"{expected_png_sha}","width":1,"height":1,'
+                f'"payload_bytes":{len(png_bytes)},"extracted_text":"Documento seguro",'
+                f'"regions":[{{"region_id":"r-0","label":"text","text":"Documento seguro",'
+                f'"bbox":[0.0,0.0,1.0,1.0],"confidence":{confidence_token},'
+                f'"image_sha256":"{expected_png_sha}"{extra_region_fields}}}],'
+                '"record_digest":"' + ("ab" * 32) + '","signature":"' + ("cd" * 32) + '",'
+                '"signature_alg":"hmac-sha256"},"fail_closed":true}'
+            ).encode("utf-8")
+
+        # Controle positivo
+        state["body"] = _vision_body()
+        doc_ok = vision_client.extract_vision_document(
+            tenant_id="tenant-f01",
+            model="qwen2.5-vl-7b",
+            mime_type="image/png",
+            image_bytes=png_bytes,
+        )
+        assert doc_ok.image_sha256 == expected_png_sha
+
+        # Casos adversariais F0.1 em VisionGatewayClient
+        bad_vision_bodies = [
+            _vision_body(extra_region_fields=',"text":"Texto sobrescrito"'),
+            _vision_body(extra_region_fields=',"a\\u00e7\\u00e3o":1,"ac\\u0327a\\u0303o":2'),
+            _vision_body(confidence_token="NaN"),
+            _vision_body(confidence_token="Infinity"),
+        ]
+        for bad_vision_body in bad_vision_bodies:
+            state["body"] = bad_vision_body
+            with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+                vision_client.extract_vision_document(
+                    tenant_id="tenant-f01",
+                    model="qwen2.5-vl-7b",
+                    mime_type="image/png",
+                    image_bytes=png_bytes,
+                )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
