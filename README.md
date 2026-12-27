@@ -111,13 +111,13 @@ Dependências canônicas como `arkhe-core`, `arkhe-kernel`, `arkhe-governance`, 
 
 Cada marco preserva a cadeia imutável de predecessores por hash SHA-256, assinatura Cosign (`*.json.bundle`) e commit Git assinado:
 
-| Marco | Diretório | Escopo selado |
-| --- | --- | --- |
-| **T0** | [`arkhe-t0/`](arkhe-t0) | Congelamento público assinado do método Arkhe (`T0.json` e `T0.json.bundle`), incluindo `non-claims.md`, `verify_t0.sh` e `test_verify_t0.sh`. |
-| **T1** | [`arkhe-t1/`](arkhe-t1) | Emenda normativa `T1.json` vinculando `T0.json` e promovendo `spec/mmr-profile-v2.md` (`AKG-MMR-v2`) como perfil ativo de MMR. |
-| **T2** | [`arkhe-t2/`](arkhe-t2) | Manifesto normativo `T2.json` do verificador WebAssembly determinístico `arkhe_verify_invariants.wasm` (validado contra Lean 4, Z3, Kani e TLA+). |
-| **T3** | [`arkhe-t3/`](arkhe-t3) | Emenda normativa `T3.json` selando a tradução `pt-BR` de `spec/mmr-profile-v1.md` em cadeia com `T2.json`. |
-| **T4** | [`arkhe-t4/`](arkhe-t4) | Emenda normativa `T4.json` formalizando o selo do estado em inglês de `spec/mmr-profile-v1.md` no `HEAD`, sem alterar os manifestos históricos. |
+| Marco | Diretório | Script de verificação | Escopo selado |
+| --- | --- | --- | --- |
+| **T0** | [`arkhe-t0/`](arkhe-t0) | [`verify_t0.sh`](arkhe-t0/verify_t0.sh) · [`test_verify_t0.sh`](arkhe-t0/test_verify_t0.sh) | Congelamento público assinado do método Arkhe (`T0.json` e `T0.json.bundle`), incluindo `non-claims.md` e suíte de regressão do verificador. |
+| **T1** | [`arkhe-t1/`](arkhe-t1) | [`verify_t0.sh`](arkhe-t1/verify_t0.sh) | Emenda normativa `T1.json` vinculando `T0.json` e promovendo `spec/mmr-profile-v2.md` (`AKG-MMR-v2`) como perfil ativo de MMR. |
+| **T2** | [`arkhe-t2/`](arkhe-t2) | [`verify_t0.sh`](arkhe-t2/verify_t0.sh) | Manifesto normativo `T2.json` do verificador WebAssembly determinístico `arkhe_verify_invariants.wasm` (validado contra Lean 4, Z3, Kani e TLA+). |
+| **T3** | [`arkhe-t3/`](arkhe-t3) | [`verify_t0.sh`](arkhe-t3/verify_t0.sh) | Emenda normativa `T3.json` selando a tradução `pt-BR` de `spec/mmr-profile-v1.md` em cadeia com `T2.json`. |
+| **T4** | [`arkhe-t4/`](arkhe-t4) | [`verify_t0.sh`](arkhe-t4/verify_t0.sh) | Emenda normativa `T4.json` formalizando o selo do estado em inglês de `spec/mmr-profile-v1.md` no `HEAD`, sem alterar os manifestos históricos. |
 
 ---
 
@@ -163,9 +163,12 @@ python3 -m unittest discover -s scripts/tests -v
 # 5. Compilar e testar todo o workspace Rust raiz
 cargo test --workspace --locked
 
-# 6. Verificar marcos criptograficamente selados (T0 e T1)
-(cd arkhe-t0 && ./test_verify_t0.sh)
-(cd arkhe-t1 && ./verify_t0.sh)
+# 6. Verificar marcos criptograficamente selados (T0 a T4)
+bash arkhe-t0/test_verify_t0.sh
+bash arkhe-t1/verify_t0.sh
+bash arkhe-t2/verify_t0.sh
+bash arkhe-t3/verify_t0.sh
+bash arkhe-t4/verify_t0.sh
 ```
 
 ### Pipeline local canônico (*fail-closed*)
