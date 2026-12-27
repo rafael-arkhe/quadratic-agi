@@ -644,3 +644,97 @@ def test_validate_rpc_url_public_contract_fail_closed() -> None:
     ):
         with pytest.raises(ValueError, match="FAIL_CLOSED"):
             validate_rpc_url(blocked_url)
+
+
+def test_no_duplicate_http_url_validators_in_package() -> None:
+    """Guarda AST: impede validadores paralelos de URL HTTP/RPC fora de `transport.py`."""
+    import ast
+    from pathlib import Path
+
+    package_dir = Path(__file__).resolve().parents[1] / "src" / "arkhe_juno_relayer"
+    py_files = sorted(package_dir.glob("*.py"))
+    assert any(path.name == "transport.py" for path in py_files)
+
+    transport_tree = ast.parse(
+        (package_dir / "transport.py").read_text(encoding="utf-8"),
+        filename=str(package_dir / "transport.py"),
+    )
+    transport_defs = {
+        node.name
+        for node in ast.walk(transport_tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    assert "validate_rpc_url" in transport_defs
+
+    violations: list[str] = []
+    for path in py_files:
+        if path.name == "transport.py":
+            continue
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path))
+
+        parse_module_aliases: set[str] = set()
+        urllib_module_aliases: set[str] = set()
+        direct_parse_aliases: dict[str, str] = {}
+
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                lowered = node.name.lower()
+                if "validate" in lowered and "url" in lowered:
+                    violations.append(
+                        f"{path.name}:{node.lineno} (definição local proibida: {node.name})"
+                    )
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "urllib.parse":
+                        parse_module_aliases.add(alias.asname or "urllib.parse")
+                        if alias.asname is None:
+                            urllib_module_aliases.add("urllib")
+                    elif alias.name == "urllib":
+                        urllib_module_aliases.add(alias.asname or "urllib")
+            elif isinstance(node, ast.ImportFrom):
+                if node.module == "urllib.parse":
+                    for alias in node.names:
+                        if alias.name in {"urlparse", "urlsplit"}:
+                            local_name = alias.asname or alias.name
+                            direct_parse_aliases[local_name] = alias.name
+                            violations.append(
+                                f"{path.name}:{node.lineno} "
+                                f"(from urllib.parse import {alias.name} proibido fora de transport.py)"
+                            )
+                elif node.module == "urllib":
+                    for alias in node.names:
+                        if alias.name == "parse":
+                            parse_module_aliases.add(alias.asname or "parse")
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in direct_parse_aliases:
+                violations.append(
+                    f"{path.name}:{node.lineno} "
+                    f"(chamada direta {direct_parse_aliases[func.id]}() proibida fora de transport.py)"
+                )
+            elif isinstance(func, ast.Attribute) and func.attr in {"urlparse", "urlsplit"}:
+                if isinstance(func.value, ast.Name) and func.value.id in parse_module_aliases:
+                    violations.append(
+                        f"{path.name}:{node.lineno} "
+                        f"(chamada {func.value.id}.{func.attr}() proibida fora de transport.py)"
+                    )
+                elif (
+                    isinstance(func.value, ast.Attribute)
+                    and func.value.attr == "parse"
+                    and isinstance(func.value.value, ast.Name)
+                    and func.value.value.id in urllib_module_aliases
+                ):
+                    violations.append(
+                        f"{path.name}:{node.lineno} "
+                        f"(chamada {func.value.value.id}.parse.{func.attr}() proibida fora de transport.py)"
+                    )
+
+    assert violations == [], (
+        "Módulos fora de transport.py não podem definir validadores locais de URL HTTP/RPC "
+        f"nem chamar urlparse/urlsplit diretamente; delegue para transport.validate_rpc_url. "
+        f"Violações: {violations}"
+    )
