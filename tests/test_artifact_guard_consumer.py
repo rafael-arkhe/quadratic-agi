@@ -45,6 +45,7 @@ from agi_core.artifact_guard import (  # noqa: E402
     ArtifactGuardPort,
     ArtifactRejectionCode,
     FailClosedArtifactGuard,
+    ReleaseManifestEntry,
     assert_not_pickle,
     build_local_release_manifest,
     validate_artifact_bytes,
@@ -53,6 +54,7 @@ from agi_core.artifact_guard import (  # noqa: E402
     verify_local_release_manifest,
 )
 from agi_core.copilot.propose import load_action_gate_abi  # noqa: E402
+from agi_core.release_manifest import _compute_manifest_digest  # noqa: E402
 from agi_core.stateful_graph import JsonlWalCheckpointStore  # noqa: E402
 from agi_n1_stages.abi_client import AgiN1ABIRegistry  # noqa: E402
 from agi_n1_stages.model_registry import AiArtifactPin, AibomVerificationError  # noqa: E402
@@ -390,3 +392,103 @@ def test_local_release_manifest_sha256_and_sdk_cli_mcp_smoke_checks(tmp_path: Pa
     with pytest.raises(ArtifactGuardError) as exc_info:
         verify_local_release_manifest(tampered_file, repo_root=REPO_ROOT)
     assert exc_info.value.code == ArtifactRejectionCode.CHECKSUM_MISMATCH
+
+
+def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_schema(
+    tmp_path: Path,
+) -> None:
+    """Valida F0.1 (chaves duplicadas, colisões NFC, NaN/Infinity), schema fechado e invariância NFC/NFD."""
+    bad_json_payloads: tuple[bytes, ...] = (
+        b'{"tok": 1, "tok": 2}',
+        '{"caf\u00e9": 1, "cafe\u0301": 2}'.encode(),
+        b'{"tok": NaN}',
+        b'{"tok": Infinity}',
+        b'{"tok": -Infinity}',
+    )
+
+    # 1. vocab.json
+    for payload in bad_json_payloads:
+        with pytest.raises(ArtifactGuardError) as exc_vocab:
+            validate_artifact_bytes(payload, source_name="vocab.json")
+        assert exc_vocab.value.code == ArtifactRejectionCode.INVALID_TOKENIZER_ARTIFACT
+
+    # 2. .safetensors
+    for payload in bad_json_payloads:
+        st_bytes = struct.pack("<Q", len(payload)) + payload + b"\x00\x01\x02\x03"
+        with pytest.raises(ArtifactGuardError) as exc_st:
+            validate_artifact_bytes(st_bytes, source_name="weights.safetensors")
+        assert exc_st.value.code == ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT
+
+    # 3. .keras
+    for payload in bad_json_payloads:
+        keras_bytes = _make_zip_bytes({"config.json": payload})
+        with pytest.raises(ArtifactGuardError) as exc_keras:
+            validate_artifact_bytes(keras_bytes, source_name="model.keras")
+        assert exc_keras.value.code == ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT
+
+    # 4. .json
+    for payload in bad_json_payloads:
+        with pytest.raises(ArtifactGuardError) as exc_json:
+            validate_artifact_bytes(payload, source_name="config.json")
+        assert exc_json.value.code == ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT
+
+    # 5. .jsonl (erro na segunda linha após linha válida)
+    for payload in bad_json_payloads:
+        jsonl_bytes = b'{"ok": 1}\n' + payload + b"\n"
+        with pytest.raises(ArtifactGuardError) as exc_jsonl:
+            validate_artifact_bytes(jsonl_bytes, source_name="events.jsonl")
+        assert exc_jsonl.value.code == ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT
+
+    # 6. verify_local_release_manifest: F0.1 estrito + schema fechado na raiz e nas entradas
+    manifest = build_local_release_manifest(REPO_ROOT, run_smoke_tests=False)
+    manifest_dict = manifest.to_dict()
+
+    for idx, bad_manifest_raw in enumerate(
+        (
+            b'{"schema_version": "arkhe.local-release-manifest.v1", "schema_version": "arkhe.local-release-manifest.v1"}',
+            '{"caf\u00e9": 1, "cafe\u0301": 2}'.encode(),
+            b'{"schema_version": "arkhe.local-release-manifest.v1", "entries": [], "score": NaN}',
+            b'{"schema_version": "arkhe.local-release-manifest.v1", "entries": [], "score": Infinity}',
+        )
+    ):
+        bad_file = tmp_path / f"bad-f01-manifest-{idx}.json"
+        bad_file.write_bytes(bad_manifest_raw)
+        with pytest.raises(ArtifactGuardError) as exc_manifest:
+            verify_local_release_manifest(bad_file, repo_root=REPO_ROOT)
+        assert exc_manifest.value.code == ArtifactRejectionCode.CHECKSUM_MISMATCH
+
+    unknown_root = dict(manifest_dict)
+    unknown_root["unexpected_root_key"] = True
+    unknown_root_file = tmp_path / "unknown-root-manifest.json"
+    unknown_root_file.write_text(json.dumps(unknown_root), encoding="utf-8")
+    with pytest.raises(ArtifactGuardError) as exc_root:
+        verify_local_release_manifest(unknown_root_file, repo_root=REPO_ROOT)
+    assert exc_root.value.code == ArtifactRejectionCode.CHECKSUM_MISMATCH
+
+    unknown_entry = dict(manifest_dict)
+    unknown_entry["entries"] = [dict(e) for e in manifest_dict["entries"]]
+    unknown_entry["entries"][0]["unexpected_entry_key"] = "evil"
+    unknown_entry_file = tmp_path / "unknown-entry-manifest.json"
+    unknown_entry_file.write_text(json.dumps(unknown_entry), encoding="utf-8")
+    with pytest.raises(ArtifactGuardError) as exc_entry:
+        verify_local_release_manifest(unknown_entry_file, repo_root=REPO_ROOT)
+    assert exc_entry.value.code == ArtifactRejectionCode.CHECKSUM_MISMATCH
+
+    # 7. Invariância NFC vs NFD em _compute_manifest_digest
+    nfc_entries = (
+        ReleaseManifestEntry(
+            path="docs/caf\u00e9.json",
+            sha256="a" * 64,
+            size_bytes=42,
+            kind="spec",
+        ),
+    )
+    nfd_entries = (
+        ReleaseManifestEntry(
+            path="docs/cafe\u0301.json",
+            sha256="a" * 64,
+            size_bytes=42,
+            kind="spec",
+        ),
+    )
+    assert _compute_manifest_digest(nfc_entries) == _compute_manifest_digest(nfd_entries)
