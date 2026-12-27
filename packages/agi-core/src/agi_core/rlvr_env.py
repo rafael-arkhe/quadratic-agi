@@ -877,6 +877,16 @@ class ReasoningVerifier:
         derivation_lines: Sequence[str],
         final_value: str,
     ) -> RewardVerdict:
+        """Verifica passos lineares sob allowlist estrita fail-closed.
+
+        Contrato de allowlist para equações com ``"x"`` em ``lhs_compact``:
+        - Isolamento: ``{f"{a}*x", f"{a}x"}`` com todos os termos à direita iguais a ``rhs - b``;
+        - Solução: ``"x"`` com todos os termos à direita iguais a ``expected_x``;
+        - Equação original: ``{f"{a}*x+{b}", f"{a}x+{b}"}`` (ou ``-abs(b)`` se ``b < 0``)
+          com todos os termos à direita iguais a ``spec["rhs"]``;
+        - Qualquer outra equação contendo ``"x"`` em ``lhs_compact`` deve ser rejeitada
+          fail-closed com ``FAIL_CLOSED:inconsistent_derivation_step``.
+        """
         spec = task.verifier_spec
         a = int(spec["a"])
         b = int(spec["b"])
