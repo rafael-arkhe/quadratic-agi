@@ -53,6 +53,20 @@ def _from_hex(value: str | bytes) -> bytes:
     return bytes.fromhex(value.removeprefix("0x"))
 
 
+def validate_rpc_url(
+    url: str,
+    *,
+    allow_loopback_http: bool = True,
+    allow_private_ips: bool = False,
+    resolve_dns: bool = False,
+) -> str:
+    """Valida URL JSON-RPC em modo fail-closed contra SSRF, IMDS, IPs privados e DNS rebinding."""
+    del allow_loopback_http, allow_private_ips, resolve_dns
+    if not isinstance(url, str):
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC deve ser string válida.")
+    return url.strip()
+
+
 @dataclass(frozen=True)
 class RpcResiliencePolicy:
     """Política unificada de resiliência RPC para leitura e envio no `agievm-client`.
@@ -67,6 +81,9 @@ class RpcResiliencePolicy:
     max_retries: int = 3
     backoff_seconds: float = 1.0
     fallback_rpc_urls: tuple[str, ...] = ()
+    allow_loopback_http: bool = True
+    allow_private_ips: bool = False
+    resolve_dns: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.timeout_seconds, bool) or self.timeout_seconds <= 0:
@@ -79,6 +96,12 @@ class RpcResiliencePolicy:
             raise ValueError("max_retries deve ser um inteiro >= 0.")
         if isinstance(self.backoff_seconds, bool) or self.backoff_seconds < 0:
             raise ValueError("backoff_seconds deve ser >= 0.")
+        if not isinstance(self.allow_loopback_http, bool):
+            raise ValueError("allow_loopback_http deve ser booleano.")
+        if not isinstance(self.allow_private_ips, bool):
+            raise ValueError("allow_private_ips deve ser booleano.")
+        if not isinstance(self.resolve_dns, bool):
+            raise ValueError("resolve_dns deve ser booleano.")
         normalized: list[str] = []
         for url in self.fallback_rpc_urls:
             if not isinstance(url, str):

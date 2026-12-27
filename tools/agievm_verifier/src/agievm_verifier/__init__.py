@@ -196,6 +196,7 @@ from .rpc import (
     JsonRpcError,
     is_timeout_exception,
     resolve_rpc_url,
+    validate_rpc_url,
 )
 
 try:
@@ -387,6 +388,7 @@ __all__ = [
     "sign_digest_low_s",
     "signature_from_abi",
     "validate_evidence_not_observational_telemetry",
+    "validate_rpc_url",
     "verify_action_gate_receipt",
     "verify_anchored_receipt_bundle",
     "verify_canonical_replay_vector",

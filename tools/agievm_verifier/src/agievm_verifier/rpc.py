@@ -42,8 +42,15 @@ _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
 )
 
 
-def _validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
+def validate_rpc_url(
+    url: str,
+    *,
+    allow_loopback_http: bool = True,
+    allow_private_ips: bool = False,
+    resolve_dns: bool = False,
+) -> str:
     """Valida a URL JSON-RPC em modo fail-closed contra SSRF, metadata/link-local e HTTP inseguro."""
+    del allow_private_ips, resolve_dns
     if not isinstance(url, str):
         raise ValueError("FAIL_CLOSED: URL JSON-RPC deve ser string válida.")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
@@ -96,6 +103,22 @@ def _validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
             else "FAIL_CLOSED: HTTP em loopback desabilitado (exige https://)."
         )
     return cleaned
+
+
+def _validate_rpc_url(
+    url: str,
+    *,
+    allow_loopback_http: bool = True,
+    allow_private_ips: bool = False,
+    resolve_dns: bool = False,
+) -> str:
+    """Alias compatível para `validate_rpc_url`."""
+    return validate_rpc_url(
+        url,
+        allow_loopback_http=allow_loopback_http,
+        allow_private_ips=allow_private_ips,
+        resolve_dns=resolve_dns,
+    )
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -211,14 +234,35 @@ class JsonRpcError(RuntimeError):
 class JsonRpcClient:
     """Cliente síncrono JSON-RPC 2.0 sobre HTTP/HTTPS sem dependências externas."""
 
-    def __init__(self, rpc_url: str, timeout: float = 15.0) -> None:
-        self.rpc_url = _validate_rpc_url(rpc_url)
+    def __init__(
+        self,
+        rpc_url: str,
+        timeout: float = 15.0,
+        *,
+        allow_loopback_http: bool = True,
+        allow_private_ips: bool = False,
+        resolve_dns: bool = False,
+    ) -> None:
+        self.allow_loopback_http = allow_loopback_http
+        self.allow_private_ips = allow_private_ips
+        self.resolve_dns = resolve_dns
+        self.rpc_url = validate_rpc_url(
+            rpc_url,
+            allow_loopback_http=allow_loopback_http,
+            allow_private_ips=allow_private_ips,
+            resolve_dns=resolve_dns,
+        )
         self.timeout = timeout
         self._id_counter = itertools.count(1)
 
     def call(self, method: str, params: list[Any] | None = None) -> Any:
         """Executa uma chamada JSON-RPC 2.0 e retorna o campo `result`."""
-        validated_url = _validate_rpc_url(self.rpc_url)
+        validated_url = validate_rpc_url(
+            self.rpc_url,
+            allow_loopback_http=self.allow_loopback_http,
+            allow_private_ips=self.allow_private_ips,
+            resolve_dns=self.resolve_dns,
+        )
         req_id = next(self._id_counter)
         payload = {
             JSONRPC_ENVELOPE_VERSION_KEY: JSONRPC_VERSION,

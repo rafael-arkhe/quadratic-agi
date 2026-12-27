@@ -362,3 +362,165 @@ def test_cli_uses_unified_rpc_resilience_policy_for_failover(
         assert rc_invalid == 2
         err_payload = json.loads(captured_err.err)
         assert err_payload["error_code"] == "CLI_USAGE_ERROR"
+
+
+def test_rpc_resilience_policy_enforces_fail_closed_ssrf_no_redirects_and_no_env_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida proteção fail-closed contra SSRF (IMDS IPv4/IPv6, RFC1918, CGNAT, DNS rebinding), 3xx e HTTP_PROXY/HTTPS_PROXY."""
+    import socket
+
+    from agievm_client import validate_rpc_url
+
+    blocked_urls = (
+        "file:///etc/passwd",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "https://[fd00:ec2::254]/latest/meta-data/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "https://10.0.0.1/rpc",
+        "https://172.16.0.1/rpc",
+        "https://192.168.1.1/rpc",
+        "https://100.64.0.1/rpc",
+        "https://[fc00::1]/rpc",
+        "http://rpc.example.com/v1",
+        "http://user:secret@127.0.0.1:8545",
+    )
+    default_policy = RpcResiliencePolicy()
+    for bad_url in blocked_urls:
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_rpc_url(bad_url)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            RpcResiliencePolicy(fallback_rpc_urls=(bad_url,))
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            default_policy.build_web3(bad_url)
+
+    # Loopback HTTP bloqueado quando allow_loopback_http=False.
+    strict_https_policy = RpcResiliencePolicy(allow_loopback_http=False)
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        strict_https_policy.build_web3("http://127.0.0.1:8545")
+
+    # IMDS IPv4/IPv6 continua bloqueado mesmo com allow_private_ips=True.
+    private_policy = RpcResiliencePolicy(allow_private_ips=True)
+    for always_blocked_imds in (
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[fd00:ec2::254]/latest/meta-data/",
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            private_policy.build_web3(always_blocked_imds)
+
+    # DNS rebinding: hostname público resolvendo para IMDS, RFC1918, CGNAT ou loopback deve falhar fechado.
+    dns_policy = RpcResiliencePolicy(resolve_dns=True)
+    for rebind_ip in (
+        "169.254.169.254",
+        "fd00:ec2::254",
+        "10.0.0.1",
+        "100.64.0.1",
+        "127.0.0.1",
+    ):
+        family = socket.AF_INET6 if ":" in rebind_ip else socket.AF_INET
+
+        def _fake_getaddrinfo(
+            host: str,
+            port: Any,
+            *_args: Any,
+            _ip: str = rebind_ip,
+            _family: int = family,
+            **_kwargs: Any,
+        ) -> list[Any]:
+            del host
+            sockaddr = (
+                (_ip, int(port or 443), 0, 0)
+                if _family == socket.AF_INET6
+                else (_ip, int(port or 443))
+            )
+            return [(_family, socket.SOCK_STREAM, 6, "", sockaddr)]
+
+        monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            dns_policy.build_web3("https://rpc.rebinding.example/v1")
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            RpcResiliencePolicy(
+                fallback_rpc_urls=("https://rpc.rebinding.example/v1",),
+                resolve_dns=True,
+            )
+
+    # Verifica configuração de transporte em build_web3: allow_redirects=False e session.trust_env=False.
+    w3 = default_policy.build_web3("http://127.0.0.1:8545")
+    request_kwargs = getattr(w3.provider, "_request_kwargs", {})
+    assert request_kwargs.get("timeout") == 5.0
+    assert request_kwargs.get("allow_redirects") is False
+    session_manager = getattr(w3.provider, "_request_session_manager", None)
+    assert session_manager is not None
+    session = session_manager.cache_and_return_session(w3.provider.endpoint_uri)
+    assert session.trust_env is False
+
+    # Regressão ponta a ponta contra 3xx e sequestro por HTTP_PROXY/HTTPS_PROXY.
+    redirect_target_hits: list[str] = []
+    proxy_trap_hits: list[str] = []
+
+    class _RedirectAndOkHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            req = json.loads(raw.decode("utf-8"))
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/target")
+                self.end_headers()
+                return
+            if self.path == "/target":
+                redirect_target_hits.append(self.path)
+            body = json.dumps(
+                {"jsonrpc": "2.0", "id": req.get("id", 1), "result": hex(ARBITRUM_SEPOLIA_CHAIN_ID)}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            _ = (format, args)
+
+    class _ProxyTrapHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            proxy_trap_hits.append(self.path)
+            self.send_response(502)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            _ = (format, args)
+
+    rpc_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectAndOkHandler)
+    proxy_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ProxyTrapHandler)
+    rpc_thread = threading.Thread(target=rpc_srv.serve_forever, daemon=True)
+    proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+    rpc_thread.start()
+    proxy_thread.start()
+    try:
+        rpc_base = f"http://127.0.0.1:{rpc_srv.server_address[1]}"
+        trap_proxy = f"http://127.0.0.1:{proxy_srv.server_address[1]}"
+        monkeypatch.setenv("HTTP_PROXY", trap_proxy)
+        monkeypatch.setenv("HTTPS_PROXY", trap_proxy)
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+
+        # Chamada direta deve ignorar HTTP_PROXY/HTTPS_PROXY e alcançar o servidor loopback.
+        w3_direct = default_policy.build_web3(f"{rpc_base}/ok")
+        assert int(w3_direct.eth.chain_id) == ARBITRUM_SEPOLIA_CHAIN_ID
+        assert proxy_trap_hits == []
+
+        # Redirecionamento 302 nunca deve seguir para /target.
+        w3_redirect = default_policy.build_web3(f"{rpc_base}/redirect")
+        with pytest.raises(Exception):
+            _ = w3_redirect.eth.chain_id
+        assert redirect_target_hits == []
+    finally:
+        rpc_srv.shutdown()
+        rpc_srv.server_close()
+        proxy_srv.shutdown()
+        proxy_srv.server_close()
+        rpc_thread.join(timeout=2.0)
+        proxy_thread.join(timeout=2.0)
