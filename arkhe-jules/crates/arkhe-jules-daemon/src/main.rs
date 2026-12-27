@@ -200,10 +200,36 @@ fn resolve_pinned_workload_id(
     Ok(manifest_wid)
 }
 
+const MAX_VERIFIER_CONFIG_BYTES: usize = 256 * 1024;
+
 fn load_verifier_config(path: &Path) -> Result<SandboxVerifierConfig> {
-    let raw = std::fs::read_to_string(path).with_context(|| {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).with_context(|| {
         format!(
-            "falha ao ler configuração do verificador em sandbox em {}",
+            "falha ao abrir configuração do verificador em sandbox em {}",
+            path.display()
+        )
+    })?;
+    let mut raw_bytes = Vec::new();
+    file.take((MAX_VERIFIER_CONFIG_BYTES + 1) as u64)
+        .read_to_end(&mut raw_bytes)
+        .with_context(|| {
+            format!(
+                "falha ao ler configuração do verificador em sandbox em {}",
+                path.display()
+            )
+        })?;
+    if raw_bytes.len() > MAX_VERIFIER_CONFIG_BYTES {
+        anyhow::bail!(
+            "FAIL_CLOSED: configuração do verificador em {} excede o limite máximo de {} bytes",
+            path.display(),
+            MAX_VERIFIER_CONFIG_BYTES
+        );
+    }
+    let raw = String::from_utf8(raw_bytes).with_context(|| {
+        format!(
+            "falha ao decodificar UTF-8 da configuração do verificador em {}",
             path.display()
         )
     })?;
@@ -213,6 +239,12 @@ fn load_verifier_config(path: &Path) -> Result<SandboxVerifierConfig> {
             path.display()
         )
     })?;
+    if config.signer_key_id.trim().is_empty() {
+        anyhow::bail!(
+            "FAIL_CLOSED: configuração do verificador em {} deve definir signer_key_id não vazio",
+            path.display()
+        );
+    }
     if config.repo_sources.is_empty() {
         anyhow::bail!(
             "FAIL_CLOSED: configuração do verificador em {} deve definir ao menos um repositório em repo_sources",
@@ -232,6 +264,34 @@ fn load_verifier_config(path: &Path) -> Result<SandboxVerifierConfig> {
     {
         anyhow::bail!(
             "FAIL_CLOSED: configuração do verificador em {} contém comando vazio em allowed_commands",
+            path.display()
+        );
+    }
+    if config.disallowed_path_prefixes.is_empty() {
+        anyhow::bail!(
+            "FAIL_CLOSED: configuração do verificador em {} deve definir ao menos um prefixo em disallowed_path_prefixes",
+            path.display()
+        );
+    }
+    if config
+        .disallowed_path_prefixes
+        .iter()
+        .any(|prefix| prefix.trim().is_empty())
+    {
+        anyhow::bail!(
+            "FAIL_CLOSED: configuração do verificador em {} contém prefixo vazio em disallowed_path_prefixes",
+            path.display()
+        );
+    }
+    if config.command_timeout.is_zero() {
+        anyhow::bail!(
+            "FAIL_CLOSED: configuração do verificador em {} deve definir command_timeout maior que zero",
+            path.display()
+        );
+    }
+    if config.max_command_output_bytes == 0 {
+        anyhow::bail!(
+            "FAIL_CLOSED: configuração do verificador em {} deve definir max_command_output_bytes maior que zero",
             path.display()
         );
     }
