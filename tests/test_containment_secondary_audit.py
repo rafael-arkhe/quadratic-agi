@@ -70,7 +70,7 @@ class ContainmentSecondaryAuditTests(unittest.TestCase):
                 report["specification"]["aae_section_sha256"], versioned_lock["aae_section_sha256"]
             )
             self.assertEqual(
-                versioned_lock["kinematic_model_path"], "docs/humanoid/humanoid-33dof.urdf"
+                versioned_lock["kinematic_model_path"], "docs/humanoid/models/humanoid_33dof.urdf"
             )
             self.assertRegex(versioned_lock["kinematic_model_sha256"], r"^[0-9a-f]{64}$")
 
@@ -91,7 +91,7 @@ class ContainmentSecondaryAuditTests(unittest.TestCase):
             self.assertEqual(rc, 1)
 
             wrong_path = dict(versioned_lock)
-            wrong_path["kinematic_model_path"] = "docs/humanoid/models/humanoid_33dof.urdf"
+            wrong_path["kinematic_model_path"] = "docs/humanoid/humanoid-33dof.urdf"
             wrong_path_lock = tmp_dir / "wrong-path-spec.lock.json"
             wrong_path_lock.write_text(json.dumps(wrong_path), encoding="utf-8")
             with mock.patch.object(cg_sec, "_run_cmd", return_value=(True, "test result: ok.")):
