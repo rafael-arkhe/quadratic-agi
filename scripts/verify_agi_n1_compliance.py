@@ -60,6 +60,174 @@ MUTABLE_ALIASES: frozenset[str] = frozenset(
     }
 )
 
+ALLOWED_BUNDLE_KEYS: frozenset[str] = frozenset(
+    {"pinned_models", "consent_scopes", "receipts", "human_decisions"}
+)
+REQUIRED_BUNDLE_KEYS: frozenset[str] = ALLOWED_BUNDLE_KEYS
+
+
+def _require_strict_bool(
+    value: Any,
+    field_name: str,
+    report: VerificationReport,
+) -> bool | None:
+    """Exige `bool` estrito (rejeita `int`, `str`, `None` e coerções truthy — AACA/F0.2)."""
+    if not isinstance(value, bool):
+        report.fail(
+            f"FAIL_CLOSED: {field_name} deve ser bool estrito (obtido {type(value).__name__})"
+        )
+        return None
+    return value
+
+
+def _require_strict_int(
+    value: Any,
+    field_name: str,
+    report: VerificationReport,
+    *,
+    min_value: int | None = None,
+) -> int | None:
+    """Exige `int` estrito não-booleano (rejeita `bool`, `float`, `str`, `None` — AACA/F0.2)."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        report.fail(
+            f"FAIL_CLOSED: {field_name} deve ser int estrito (obtido {type(value).__name__})"
+        )
+        return None
+    if min_value is not None and value < min_value:
+        report.fail(f"FAIL_CLOSED: {field_name} deve ser >= {min_value} (obtido {value})")
+        return None
+    return value
+
+
+def _validate_bundle_structure(
+    bundle: Any,
+    report: VerificationReport,
+) -> (
+    tuple[
+        dict[str, str],
+        dict[str, dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+    ]
+    | None
+):
+    """Valida o schema fechado de topo do bundle em O(R + H + C) sob disciplina AACA/F0.1–F0.2."""
+    if not isinstance(bundle, dict):
+        report.fail(f"FAIL_CLOSED: bundle deve ser um objeto JSON (obtido {type(bundle).__name__})")
+        return None
+
+    unknown_keys = sorted(key for key in bundle if key not in ALLOWED_BUNDLE_KEYS)
+    if unknown_keys:
+        report.fail(f"FAIL_CLOSED: chaves desconhecidas no bundle: {', '.join(unknown_keys)}")
+
+    missing_keys = sorted(key for key in REQUIRED_BUNDLE_KEYS if key not in bundle)
+    if missing_keys:
+        report.fail(
+            f"FAIL_CLOSED: chaves obrigatórias ausentes no bundle: {', '.join(missing_keys)}"
+        )
+
+    expected_pins: dict[str, str] = {}
+    if "pinned_models" in bundle:
+        raw_pins = bundle["pinned_models"]
+        if not isinstance(raw_pins, dict):
+            report.fail(
+                "FAIL_CLOSED: pinned_models deve ser um objeto JSON "
+                f"(obtido {type(raw_pins).__name__})"
+            )
+        else:
+            for model_name, model_version in raw_pins.items():
+                if not isinstance(model_name, str) or not isinstance(model_version, str):
+                    report.fail(
+                        "FAIL_CLOSED: pinned_models deve mapear strings para strings "
+                        f"(chave {model_name!r})"
+                    )
+                    continue
+                expected_pins[model_name] = model_version
+
+    consent_records: dict[str, dict[str, Any]] = {}
+    if "consent_scopes" in bundle:
+        raw_consents = bundle["consent_scopes"]
+        if not isinstance(raw_consents, list):
+            report.fail(
+                "FAIL_CLOSED: consent_scopes deve ser uma lista JSON "
+                f"(obtido {type(raw_consents).__name__})"
+            )
+        else:
+            for idx, rec in enumerate(raw_consents):
+                if not isinstance(rec, dict):
+                    report.fail(
+                        f"FAIL_CLOSED: consent_scopes[{idx}] deve ser um objeto JSON "
+                        f"(obtido {type(rec).__name__})"
+                    )
+                    continue
+                scope_id = rec.get("scope_id")
+                if not isinstance(scope_id, str) or not scope_id.strip():
+                    report.fail(f"FAIL_CLOSED: consent_scopes[{idx}].scope_id ausente ou inválido")
+                    continue
+                if scope_id in consent_records:
+                    report.fail(
+                        f"FAIL_CLOSED: consent_scopes[{idx}].scope_id duplicado ({scope_id!r})"
+                    )
+                    continue
+                _require_strict_bool(
+                    rec.get("granted"),
+                    f"consent_scopes[{idx}].granted",
+                    report,
+                )
+                _require_strict_bool(
+                    rec.get("revoked"),
+                    f"consent_scopes[{idx}].revoked",
+                    report,
+                )
+                exp = rec.get("expires_at_epoch")
+                if exp is not None:
+                    _require_strict_int(
+                        exp,
+                        f"consent_scopes[{idx}].expires_at_epoch",
+                        report,
+                        min_value=0,
+                    )
+                consent_records[scope_id] = rec
+
+    receipts: list[dict[str, Any]] = []
+    if "receipts" in bundle:
+        raw_receipts = bundle["receipts"]
+        if not isinstance(raw_receipts, list):
+            report.fail(
+                f"FAIL_CLOSED: receipts deve ser uma lista JSON (obtido {type(raw_receipts).__name__})"
+            )
+        else:
+            for idx, item in enumerate(raw_receipts):
+                if not isinstance(item, dict):
+                    report.fail(
+                        f"FAIL_CLOSED: receipts[{idx}] deve ser um objeto JSON "
+                        f"(obtido {type(item).__name__})"
+                    )
+                    continue
+                receipts.append(item)
+            if not raw_receipts:
+                report.fail("FAIL_CLOSED: bundle sem recibos para verificação (receipts vazio)")
+
+    human_decisions: list[dict[str, Any]] = []
+    if "human_decisions" in bundle:
+        raw_decisions = bundle["human_decisions"]
+        if not isinstance(raw_decisions, list):
+            report.fail(
+                "FAIL_CLOSED: human_decisions deve ser uma lista JSON "
+                f"(obtido {type(raw_decisions).__name__})"
+            )
+        else:
+            for idx, item in enumerate(raw_decisions):
+                if not isinstance(item, dict):
+                    report.fail(
+                        f"FAIL_CLOSED: human_decisions[{idx}] deve ser um objeto JSON "
+                        f"(obtido {type(item).__name__})"
+                    )
+                    continue
+                human_decisions.append(item)
+
+    return expected_pins, consent_records, receipts, human_decisions
+
 
 def _verify_ed25519(pubkey_hex: str, signature_hex: str, payload: dict[str, Any]) -> bool:
     try:
