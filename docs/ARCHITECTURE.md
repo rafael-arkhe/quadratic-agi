@@ -66,7 +66,7 @@ Localização canônica: `rafael-arkhe/arkhe-chain` (`p2p/crates/l2-provenance/`
   - Despacho baseado em reputação, capacidade computacional, suporte a hardware TEE e latência de rede.
 
 ### 2.4. L3 — Evidência Local e Estruturas MMR
-Localização canônica: `rafael-arkhe/arkhe-chain` (`p2p/crates/l3-evidence/`, `evidence/arkhe-wormgraph/`)
+Localização canônica: `rafael-arkhe/arkhe-chain` (`p2p/crates/l3-evidence/`, `evidence/arkhe-wormgraph/`, consumido via `Cargo.toml`)
 - **Mobile Worker Execution Record (`arkhe-mobile-wer`)**:
   - Registro imutável de ações cognitivas locais executadas em dispositivos móveis e nós de borda.
   - Vínculo direto de integridade com o hardware de segurança Titan M2 (Google Pixel) e TEEs compatíveis.
@@ -78,7 +78,7 @@ Localização canônica: `rafael-arkhe/arkhe-chain` (`p2p/crates/l3-evidence/`, 
   - Integração do Titan M2 / StrongBox (com suporte a ML-DSA-65) com chave TEE/Software Ed25519 para conformidade em execução offline.
 
 ### 2.5. L4 — Governança BFT e Metacognição Fail-Closed
-Localização canônica: `rafael-arkhe/arkhe-chain` (`p2p/crates/l4-governance/`, `governance/arkhe-governance/`), `packages/agi-core/`
+Localização canônica: `rafael-arkhe/arkhe-chain` (`p2p/crates/l4-governance/`, `governance/arkhe-governance/`, consumido via `Cargo.toml`), `packages/agi-core/`
 - **OpenClaw BFT (`arkhe-openclaw`)**:
   - Mecanismo de tolerância a falhas bizantinas operando com quórum estrito de $\ge 2f+1$.
   - Resolução de penalidades e slash automático para equivocação e duplo-gasto de atestações.

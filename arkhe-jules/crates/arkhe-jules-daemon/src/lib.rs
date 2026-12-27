@@ -3,6 +3,7 @@
 pub mod ipc;
 pub mod journal_actor;
 pub(crate) mod journal_actor_commands;
+pub(crate) mod journal_actor_recovery;
 pub(crate) mod journal_actor_workers;
 pub mod kms;
 pub(crate) mod l10_audit_store;
