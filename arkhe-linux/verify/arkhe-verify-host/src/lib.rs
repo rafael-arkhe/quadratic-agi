@@ -33,8 +33,12 @@ pub enum VerifyError {
     IoError,
 }
 
+#[allow(dead_code)]
+const MAX_TRUST_ROOT_BYTES: usize = 1024 * 1024; // 1 MiB
+
 /// Offline trust root material for fail-closed Sigstore verification without network access.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OfflineTrustRoot {
     /// PEM-encoded Fulcio root (and optional intermediate) CA certificates.
     #[serde(default)]

@@ -4,6 +4,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[allow(dead_code)]
+const MAX_BUNDLE_BYTES: usize = 1024 * 1024; // 1 MiB
+
 struct CliArgs {
     artifact: PathBuf,
     expected_hash: String,
