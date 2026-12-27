@@ -92,6 +92,11 @@ _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
         "metadata.azure.internal",
     }
 )
+_BLOCKED_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = frozenset(
+    {
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
+)
 
 
 def validate_rpc_url(url: str, *, allow_loopback_http: bool = True) -> str:
