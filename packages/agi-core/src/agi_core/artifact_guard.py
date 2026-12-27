@@ -21,6 +21,7 @@ import io
 import pickletools
 import re
 import sys
+import unicodedata
 import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -97,7 +98,12 @@ _PICKLE_TRUNCATED_PROTO01_PREFIXES: tuple[bytes, ...] = (
     b")q\x00",
 )
 
-# Padrões proibidos anti-SSTI para templates `.jinja`/`.j2` e prompts dinâmicos.
+# Prefixos lineares O(N) para varredura dentro de expressões `{{ ... }}` e blocos `{% ... %}`
+# sem quantificadores aninhados (imunes a backtracking exponencial / ReDoS).
+_JINJA_EXPR_PREFIX: str = r"\{\{(?:[^{}]|\{(?!\{)|\}(?!\}))*"
+_JINJA_BLOCK_PREFIX: str = r"\{%(?:[^{%]|\{(?!%)|%(?!\}))*"
+
+# Padrões proibidos anti-SSTI para templates `.jinja`/`.j2` e prompts dinâmicos (sobre texto NFKC).
 _SSTI_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "dunder_attribute_access",
@@ -110,15 +116,32 @@ _SSTI_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "jinja_dangerous_gadget",
         re.compile(
-            r"\{\{[^}]*\b(?:cycler|joiner|namespace|lipsum)\b[^}]*\}\}",
+            rf"(?:{_JINJA_EXPR_PREFIX}|{_JINJA_BLOCK_PREFIX})\b(?:cycler|joiner|namespace|lipsum)\b",
             re.IGNORECASE | re.DOTALL,
         ),
     ),
     (
         "jinja_request_or_config_gadget",
         re.compile(
-            r"\{\{[^}]*(?:request\.(?:application|environ)|config\.items|self\._TemplateReference)[^}]*\}\}",
+            rf"(?:{_JINJA_EXPR_PREFIX}|{_JINJA_BLOCK_PREFIX})\b"
+            r"(?:request\.(?:application|environ|args|values|cookies|headers|form)\b"
+            r"|config\.items\b|self\._TemplateReference)",
             re.IGNORECASE | re.DOTALL,
+        ),
+    ),
+    (
+        "jinja_request_bracket_access",
+        re.compile(
+            rf"(?:{_JINJA_EXPR_PREFIX}|{_JINJA_BLOCK_PREFIX})\b(?:request|config)\s*\[",
+            re.IGNORECASE | re.DOTALL,
+        ),
+    ),
+    (
+        "jinja_string_escape_bypass",
+        re.compile(
+            rf"(?:{_JINJA_EXPR_PREFIX}|{_JINJA_BLOCK_PREFIX})"
+            r"\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})",
+            re.DOTALL,
         ),
     ),
     (
@@ -136,11 +159,6 @@ _SSTI_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
-)
-
-_PROMPT_DUNDER_RE: re.Pattern[str] = re.compile(
-    r"__(?:class|mro|bases|subclasses|globals|builtins|import|reduce|reduce_ex)__",
-    re.IGNORECASE,
 )
 
 
@@ -478,8 +496,9 @@ def validate_jinja_template(
         code=ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED,
         label="template Jinja",
     )
+    normalized = unicodedata.normalize("NFKC", text)
     for rule_name, pattern in _SSTI_FORBIDDEN_PATTERNS:
-        if pattern.search(text):
+        if pattern.search(normalized):
             raise ArtifactGuardError(
                 f"FAIL_CLOSED: padrão SSTI proibido ({rule_name}) detectado em {source_name!r}",
                 code=ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED,
@@ -515,11 +534,16 @@ def validate_prompt_artifact(
             code=ArtifactRejectionCode.EMPTY_ARTIFACT,
             source_name=source_name,
         )
-    if _PROMPT_DUNDER_RE.search(text):
+    normalized = unicodedata.normalize("NFKC", text)
+    if "{{" in normalized or "{%" in normalized or "{#" in normalized:
+        validate_jinja_template(text, source_name=source_name)
+    elif _SSTI_FORBIDDEN_PATTERNS[0][1].search(normalized):
+        dunder_rule = _SSTI_FORBIDDEN_PATTERNS[0][0]
         raise ArtifactGuardError(
-            f"FAIL_CLOSED: expressão dunder perigosa detectada em {source_name!r}",
+            f"FAIL_CLOSED: padrão SSTI proibido ({dunder_rule}) detectado em {source_name!r}",
             code=ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED,
             source_name=source_name,
+            detail=dunder_rule,
         )
     lines = text.splitlines()
     if lines and lines[0].strip() == "---":
