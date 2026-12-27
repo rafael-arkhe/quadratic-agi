@@ -2608,6 +2608,191 @@ def test_browser_dom_and_mcp_sidecar_propagate_traceparent_and_block_3xx_via_run
                     "browser.navigate",
                     {"session_id": "s-stdio-redir", "url": f"{base_url}/redirect"},
                 )
+
+        # 4. Contrato endurecido contra SSRF (IPv6 IMDS, RFC1918, CGNAT, ULA, DNS rebinding) e
+        #    bloqueio de proxies de ambiente (`HTTP_PROXY`/`HTTPS_PROXY`) protegendo `Authorization: Bearer`.
+        import socket
+        import urllib.request
+
+        from agi_core.runtime_client import (
+            _NO_REDIRECT_OPENER,
+            HttpRuntimeClient,
+            RuntimeClientError,
+            _validate_outbound_base_url,
+            build_no_proxy_no_redirect_opener,
+            fetch_bounded_http_bytes,
+            validate_outbound_url,
+        )
+
+        # (a) Fábrica canônica desabilita proxies de ambiente via `ProxyHandler({})`.
+        fresh_opener = build_no_proxy_no_redirect_opener()
+        for opener in (_NO_REDIRECT_OPENER, fresh_opener):
+            proxy_handlers = [
+                h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)
+            ]
+            assert proxy_handlers, "Opener deve incluir ProxyHandler({}) explícito"
+            assert all(h.proxies == {} for h in proxy_handlers)
+
+        # (b) Rejeição fail-closed de AWS IPv6 IMDS (`fd00:ec2::254`), RFC1918 (`10.0.0.1`),
+        #     CGNAT (`100.64.0.1`), ULA (`fc00::1`) e loopback sem opt-in explícito.
+        for blocked_url in (
+            "https://[fd00:ec2::254]",
+            "https://[fd00:ec2::254]/latest/meta-data/",
+            "http://10.0.0.1",
+            "https://10.0.0.1/v1/cognition/handoff",
+            "https://100.64.0.1/v1/cognition/handoff",
+            "https://[fc00::1]/v1/cognition/handoff",
+        ):
+            with pytest.raises(ValueError, match="FAIL_CLOSED"):
+                validate_outbound_url(blocked_url)
+            with pytest.raises(ValueError, match="FAIL_CLOSED"):
+                _validate_outbound_base_url(blocked_url)
+            with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+                HttpRuntimeClient(
+                    base_url=blocked_url,
+                    delegation_key=b"ssrf-test-delegation-key-32-bytes",
+                    allow_insecure_http=True,
+                )
+            with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+                fetch_bounded_http_bytes(blocked_url, allow_insecure_http=True)
+
+        # Loopback exige opt-in explícito em `validate_outbound_url`.
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_outbound_url(f"{base_url}/")
+        assert validate_outbound_url(f"{base_url}/", allow_loopback=True) == f"{base_url}/"
+
+        # (c) Rejeição de DNS rebinding via `socket.getaddrinfo`.
+        dns_table = {
+            "rebind-imds6.example": [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd00:ec2::254", 443, 0, 0))
+            ],
+            "rebind-rfc1918.example": [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 443))
+            ],
+            "rebind-cgnat.example": [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.0.1", 443))
+            ],
+            "rebind-loopback.example": [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
+            ],
+            "public-ok.example": [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+            ],
+        }
+
+        def _fake_getaddrinfo(
+            host: str, port: object, *args: object, **kwargs: object
+        ) -> list[tuple[object, ...]]:
+            del port, args, kwargs
+            if host not in dns_table:
+                raise socket.gaierror(f"host desconhecido: {host}")
+            return dns_table[host]
+
+        with mock.patch.object(socket, "getaddrinfo", side_effect=_fake_getaddrinfo):
+            for rebind_host in (
+                "rebind-imds6.example",
+                "rebind-rfc1918.example",
+                "rebind-cgnat.example",
+                "rebind-loopback.example",
+                "unresolvable.example",
+            ):
+                with pytest.raises(ValueError, match="FAIL_CLOSED"):
+                    validate_outbound_url(
+                        f"https://{rebind_host}/v1/cognition/handoff",
+                        allow_loopback=True,
+                        resolve_dns=True,
+                    )
+            assert (
+                validate_outbound_url("https://public-ok.example/v1/cognition/handoff")
+                == "https://public-ok.example/v1/cognition/handoff"
+            )
+
+        # (d) `HTTP_PROXY`/`HTTPS_PROXY` configurados no ambiente NÃO interceptam
+        #     `Authorization: Bearer` em chamadas de `HttpRuntimeClient`.
+        proxy_intercepted: list[dict[str, str | None]] = []
+        runtime_auth_seen: list[str | None] = []
+
+        class _TrapProxyHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def _trap(self) -> None:
+                proxy_intercepted.append(
+                    {
+                        "method": self.command,
+                        "path": self.path,
+                        "authorization": self.headers.get("Authorization"),
+                    }
+                )
+                self.send_response(599)
+                self.end_headers()
+
+            do_GET = do_POST = do_CONNECT = _trap
+
+        class _DirectRuntimeHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                runtime_auth_seen.append(self.headers.get("Authorization"))
+                body = b'{"status":"admitted","record_hash":"' + (b"a" * 64) + b'"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        trap_proxy = ThreadingHTTPServer(("127.0.0.1", 0), _TrapProxyHandler)
+        trap_thread = threading.Thread(target=trap_proxy.serve_forever, daemon=True)
+        trap_thread.start()
+        direct_runtime = ThreadingHTTPServer(("127.0.0.1", 0), _DirectRuntimeHandler)
+        direct_thread = threading.Thread(target=direct_runtime.serve_forever, daemon=True)
+        direct_thread.start()
+        try:
+            proxy_url = f"http://127.0.0.1:{trap_proxy.server_address[1]}"
+            direct_url = f"http://127.0.0.1:{direct_runtime.server_address[1]}"
+            agi_core_src = str(REPO_ROOT / "packages" / "agi-core" / "src")
+            proxy_env = dict(os.environ)
+            existing_pp = proxy_env.get("PYTHONPATH", "")
+            proxy_env["PYTHONPATH"] = (
+                f"{agi_core_src}{os.pathsep}{existing_pp}" if existing_pp else agi_core_src
+            )
+            proxy_env["HTTP_PROXY"] = proxy_url
+            proxy_env["HTTPS_PROXY"] = proxy_url
+            proxy_env["http_proxy"] = proxy_url
+            proxy_env["https_proxy"] = proxy_url
+            proxy_env["NO_PROXY"] = ""
+            proxy_probe = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "from agi_core.runtime_client import HttpRuntimeClient; "
+                        f"c = HttpRuntimeClient(base_url={direct_url!r}, delegation_key=b'proxy-bypass-secret-32-bytes'); "
+                        "status, body = c.request_json_with_status(method='POST', path='/v1/cognition/handoff', payload={'ok': True}); "
+                        "assert status == 200 and body['status'] == 'admitted'"
+                    ),
+                ],
+                env=proxy_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proxy_probe.returncode == 0, (
+                f"HttpRuntimeClient foi interceptado por HTTP_PROXY/HTTPS_PROXY:\n"
+                f"STDOUT={proxy_probe.stdout}\nSTDERR={proxy_probe.stderr}"
+            )
+            assert proxy_intercepted == [], f"Proxy armadilha recebeu tráfego: {proxy_intercepted}"
+            assert len(runtime_auth_seen) == 1
+            assert runtime_auth_seen[0] is not None
+            assert runtime_auth_seen[0].startswith("Bearer v1.")
+        finally:
+            trap_proxy.shutdown()
+            trap_proxy.server_close()
+            direct_runtime.shutdown()
+            direct_runtime.server_close()
     finally:
         server.shutdown()
         server.server_close()

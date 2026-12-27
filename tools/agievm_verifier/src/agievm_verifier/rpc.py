@@ -127,6 +127,24 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
+def build_no_proxy_no_redirect_opener() -> urllib.request.OpenerDirector:
+    """Contrato canônico: constrói `OpenerDirector` sem proxy de ambiente e sem redirecionamento 3xx."""
+    raise NotImplementedError("FAIL_CLOSED: build_no_proxy_no_redirect_opener pendente de implementação.")
+
+
+def validate_outbound_url(
+    url: str,
+    *,
+    allow_loopback: bool = False,
+    resolve_dns: bool = True,
+    allow_insecure_http: bool = False,
+    allow_query_or_fragment: bool = True,
+) -> str:
+    """Contrato canônico: valida URL HTTP(S) de saída contra SSRF, IMDS IPv4/IPv6, faixas privadas e DNS rebinding."""
+    del url, allow_loopback, resolve_dns, allow_insecure_http, allow_query_or_fragment
+    raise NotImplementedError("FAIL_CLOSED: validate_outbound_url pendente de implementação.")
+
+
 _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
