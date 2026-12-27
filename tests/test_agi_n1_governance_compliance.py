@@ -68,7 +68,12 @@ def _build_orchestrator() -> tuple[AdaptiveN1Orchestrator, dict[str, ConsentScop
 
 def _run_external_verifier(bundle: dict, tmp_path: Path) -> tuple[int, dict]:
     bundle_path = tmp_path / "n1_bundle.json"
-    bundle_path.write_text(json.dumps(bundle, ensure_ascii=False), encoding="utf-8")
+    serialized = json.dumps(bundle, ensure_ascii=False)
+    try:
+        serialized.encode("utf-8")
+    except UnicodeEncodeError:
+        serialized = json.dumps(bundle, ensure_ascii=True)
+    bundle_path.write_text(serialized, encoding="utf-8")
     proc = subprocess.run(
         [
             sys.executable,
@@ -562,3 +567,132 @@ def test_pii_unicode_normalization_parity_preserves_minimal_tcb() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"Violação de isolamento TCB: {proc.stderr or proc.stdout}"
+
+
+def test_compliance_verifier_enforces_f01_f02_closed_schema_strict_types_and_surrogate_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Enforça contrato fechado AACA/F0.1–F0.2, tipos estritos e rejeição fail-closed de surrogates UTF-16."""
+    orchestrator, consents = _build_orchestrator()
+    attendant_key = Ed25519PrivateKey.generate()
+
+    case = CaseInput(
+        case_id="case-f01-f02-hardening",
+        text="Atendimento regular sem dados pessoais em texto claro",
+        consent_scope="consent-lgpd-atendimento-v1",
+        risk_score_bps=1800,
+        complexity_bps=2500,
+        evidence_refs=("ev-f01-f02",),
+        evidence_coverage_bps=9300,
+        baseline_aht_ms=120_000,
+    )
+    out = orchestrator.process_case(case, now_epoch=NOW_EPOCH)
+    hd = orchestrator.record_human_decision(
+        receipt=out.receipt,
+        attendant_id="atendente-01",
+        attendant_private_key=attendant_key,
+        decision_kind="APPROVED_BY_HUMAN",
+        final_action_payload="acao-final-f01-f02",
+        baseline_aht_ms=120_000,
+        now_epoch=NOW_EPOCH,
+    )
+
+    valid_bundle = {
+        "pinned_models": {"arkhe-copilot-n1": "1.1.0"},
+        "consent_scopes": [c.to_dict() for c in consents.values()],
+        "receipts": [out.receipt.to_dict()],
+        "human_decisions": [hd.to_dict()],
+    }
+
+    base_dir = tmp_path / "base_valid"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    base_code, base_report = _run_external_verifier(valid_bundle, base_dir)
+    assert base_code == 0
+    assert base_report["ok"] is True
+    assert base_report["copilot_isolated"] is True
+    assert base_report["errors"] == []
+
+    def _mutated(mutator) -> dict:
+        candidate = copy.deepcopy(valid_bundle)
+        mutator(candidate)
+        return candidate
+
+    def _set_unknown_key(b: dict) -> None:
+        b["rogue_untyped_field"] = {"unexpected": True}
+
+    def _set_empty_receipts(b: dict) -> None:
+        b["receipts"] = []
+        b["human_decisions"] = []
+
+    def _set_receipt_sequence_bool(b: dict) -> None:
+        b["receipts"][0]["wormgraph_anchor"]["sequence"] = True
+
+    def _set_hd_sequence_bool(b: dict) -> None:
+        b["human_decisions"][0]["wormgraph_anchor"]["sequence"] = True
+
+    def _set_expires_bool(b: dict) -> None:
+        b["consent_scopes"][0]["expires_at_epoch"] = True
+
+    def _set_approved_int(b: dict) -> None:
+        b["receipts"][0]["safety_decision"]["approved"] = 1
+
+    def _set_finalized_str(b: dict) -> None:
+        b["receipts"][0]["wormgraph_anchor"]["finalized_onchain"] = "yes"
+
+    def _set_hd_finalized_str(b: dict) -> None:
+        b["human_decisions"][0]["wormgraph_anchor"]["finalized_onchain"] = "yes"
+
+    def _set_pii_sanitized_str(b: dict) -> None:
+        b["receipts"][0]["pii_sanitized"] = "str"
+
+    def _set_granted_str(b: dict) -> None:
+        b["consent_scopes"][0]["granted"] = "yes"
+
+    def _set_revoked_int(b: dict) -> None:
+        b["consent_scopes"][0]["revoked"] = 0
+
+    def _set_receipt_surrogate(b: dict) -> None:
+        b["receipts"][0]["audit_note"] = "surrogate-\ud800-receipt"
+
+    def _set_hd_surrogate(b: dict) -> None:
+        b["human_decisions"][0]["audit_note"] = "surrogate-\ud800-hd"
+
+    def _set_receipts_str(b: dict) -> None:
+        b["receipts"] = "abc"
+
+    def _set_pinned_models_null(b: dict) -> None:
+        b["pinned_models"] = None
+
+    def _set_consent_scopes_empty_obj(b: dict) -> None:
+        b["consent_scopes"] = [{}]
+
+    invalid_cases: list[tuple[str, dict]] = [
+        ("empty_bundle", {}),
+        ("empty_receipts_and_decisions", _mutated(_set_empty_receipts)),
+        ("unknown_bundle_key", _mutated(_set_unknown_key)),
+        ("receipt_sequence_bool", _mutated(_set_receipt_sequence_bool)),
+        ("hd_sequence_bool", _mutated(_set_hd_sequence_bool)),
+        ("expires_at_epoch_bool", _mutated(_set_expires_bool)),
+        ("safety_approved_int", _mutated(_set_approved_int)),
+        ("receipt_finalized_onchain_str", _mutated(_set_finalized_str)),
+        ("hd_finalized_onchain_str", _mutated(_set_hd_finalized_str)),
+        ("pii_sanitized_str", _mutated(_set_pii_sanitized_str)),
+        ("consent_granted_str", _mutated(_set_granted_str)),
+        ("consent_revoked_int", _mutated(_set_revoked_int)),
+        ("receipt_surrogate_utf16", _mutated(_set_receipt_surrogate)),
+        ("hd_surrogate_utf16", _mutated(_set_hd_surrogate)),
+        ("receipts_malformed_str", _mutated(_set_receipts_str)),
+        ("pinned_models_null", _mutated(_set_pinned_models_null)),
+        ("consent_scopes_empty_dict", _mutated(_set_consent_scopes_empty_obj)),
+    ]
+
+    for label, bad_bundle in invalid_cases:
+        case_dir = tmp_path / label
+        case_dir.mkdir(parents=True, exist_ok=True)
+        rc, report = _run_external_verifier(bad_bundle, case_dir)
+        assert rc == 1, f"{label}: esperado rc=1, obtido {rc} ({report})"
+        assert report["ok"] is False, f"{label}: esperado ok=False, obtido {report}"
+        assert report["copilot_isolated"] is True, f"{label}: isolamento do copiloto violado"
+        assert report["errors"], (
+            f"{label}: esperado ao menos um erro estruturado em report['errors']"
+        )
