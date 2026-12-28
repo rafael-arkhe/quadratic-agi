@@ -180,6 +180,8 @@ impl WorkerSigner for MockKmsSigner {
 
     async fn sign_digest(&self, digest: &[u8]) -> Result<SignedDigest, WorkerSignerError> {
         let sig = self.key.sign(digest);
+        #[cfg(debug_assertions)]
+        tokio::task::yield_now().await;
         Ok(SignedDigest {
             signature: sig.to_bytes().to_vec(),
             key_version: KMS_KEY_VERSION.to_string(),
@@ -221,6 +223,8 @@ impl DiffVerifier for FastMockVerifier {
             .sign(payload.as_bytes())
             .to_bytes()
             .to_vec();
+        #[cfg(debug_assertions)]
+        tokio::task::yield_now().await;
         Ok(bundle)
     }
 }
@@ -269,6 +273,8 @@ impl SessionExecutor for FastMockExecutor {
     ) -> Result<ExecutedSession, SessionExecutionError> {
         let diff = "diff --git a/src/lib.rs b/src/lib.rs\n+pub fn ok() {}\n".to_string();
         let attestation = signed_attestation(session_name, &diff, &self.verifier_key);
+        #[cfg(debug_assertions)]
+        tokio::task::yield_now().await;
         Ok(ExecutedSession {
             session_name: session_name.to_string(),
             plan: serde_json::json!({"plan": "ok"}),
@@ -380,8 +386,11 @@ impl AsyncTestHarness {
         let sidecar_thread = std::thread::Builder::new()
             .name("mock-safety-sidecar".into())
             .spawn(move || {
+                // Isola Evaluate em pool bloqueante limitado (<= 2 threads) para que Health
+                // responda em O(1) no event loop sem fila atrás de Evaluate (sem head-of-line blocking).
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
+                    .max_blocking_threads(2)
                     .build()
                     .unwrap();
                 rt.block_on(async move {
@@ -435,11 +444,17 @@ impl AsyncTestHarness {
                                             if !safety_plane_delay.is_zero() {
                                                 tokio::time::sleep(safety_plane_delay).await;
                                             }
-                                            let resp = sc.evaluate(
-                                                &req.intent,
-                                                &req.policy_digest,
-                                                req.phase,
-                                            );
+                                            let Ok(resp) = tokio::task::spawn_blocking(move || {
+                                                sc.evaluate(
+                                                    &req.intent,
+                                                    &req.policy_digest,
+                                                    req.phase,
+                                                )
+                                            })
+                                            .await
+                                            else {
+                                                return;
+                                            };
                                             if let Ok(encoded) = encode_json_line(&resp) {
                                                 if !encoded.is_empty()
                                                     && encoded.len() <= MAX_IPC_FRAME_BYTES
@@ -572,6 +587,14 @@ impl AsyncTestHarness {
             }],
         }
     }
+    async fn shutdown(self) {
+        let _ = self
+            .service
+            .shutdown_reconciler(Duration::from_secs(2))
+            .await;
+        tokio::task::yield_now().await;
+        drop(self);
+    }
 }
 
 impl Drop for AsyncTestHarness {
@@ -608,13 +631,13 @@ async fn concurrent_burst_does_not_stall_single_worker_or_explode_threads() {
         .map(|i| harness.build_request("owner/repo", "main", &format!("implement feature {i}")))
         .collect();
 
-    let threads_before = current_os_thread_count();
-    let peak_threads = Arc::new(AtomicUsize::new(threads_before));
+    let budget = BurstLatencyBudget::for_build_profile();
+    let thread_observer = BackgroundOsThreadObserver::start(Duration::from_millis(10));
+    let threads_before = thread_observer.baseline_threads();
     let done_flag = Arc::new(AtomicBool::new(false));
 
     // Periodic heartbeat ticker on the single Tokio worker thread to detect stalls.
     let done_hb = done_flag.clone();
-    let peak_hb = peak_threads.clone();
     let heartbeat = tokio::spawn(async move {
         let mut last = Instant::now();
         let mut max_gap = Duration::ZERO;
@@ -626,7 +649,6 @@ async fn concurrent_burst_does_not_stall_single_worker_or_explode_threads() {
                 max_gap = gap;
             }
             last = now;
-            peak_hb.fetch_max(current_os_thread_count(), Ordering::Relaxed);
         }
         max_gap
     });
@@ -635,11 +657,9 @@ async fn concurrent_burst_does_not_stall_single_worker_or_explode_threads() {
     let mut session_handles = Vec::with_capacity(n_sessions);
     for req in requests {
         let svc = harness.service.clone();
-        let peak = peak_threads.clone();
-        session_handles.push(tokio::spawn(async move {
-            peak.fetch_max(current_os_thread_count(), Ordering::Relaxed);
-            svc.handle_run_session(req).await
-        }));
+        session_handles.push(tokio::spawn(
+            async move { svc.handle_run_session(req).await },
+        ));
     }
 
     let mut health_handles = Vec::with_capacity(n_health);
@@ -675,7 +695,7 @@ async fn concurrent_burst_does_not_stall_single_worker_or_explode_threads() {
 
     done_flag.store(true, Ordering::Relaxed);
     let max_heartbeat_gap = heartbeat.await.unwrap();
-    let peak = peak_threads.load(Ordering::Relaxed);
+    let peak = thread_observer.finish();
 
     health_latencies.sort();
     let p50 = health_latencies[health_latencies.len() / 2];
@@ -685,31 +705,39 @@ async fn concurrent_burst_does_not_stall_single_worker_or_explode_threads() {
     let throughput = (ok_count as f64) / total_elapsed.as_secs_f64();
 
     eprintln!(
-        "ASYNC_ACTOR: ok={ok_count}/{n_sessions} elapsed={:.1}ms throughput={:.1} req/s \
-         health_p50={:.2}ms health_p95={:.2}ms health_p99={:.2}ms health_max={:.2}ms \
-         heartbeat_max_gap={:.2}ms threads_before={threads_before} peak_threads={peak}",
+        "ASYNC_ACTOR[{}]: ok={ok_count}/{n_sessions} elapsed={:.1}ms throughput={:.1} req/s \
+         health_p50={:.2}ms health_p95={:.2}ms health_p99={:.2}ms (budget={:?}) health_max={:.2}ms \
+         heartbeat_max_gap={:.2}ms (budget={:?}) threads_before={threads_before} peak_threads={peak}",
+        budget.profile,
         total_elapsed.as_secs_f64() * 1000.0,
         throughput,
         p50.as_secs_f64() * 1000.0,
         p95.as_secs_f64() * 1000.0,
         p99.as_secs_f64() * 1000.0,
+        budget.max_health_p99,
         max_health.as_secs_f64() * 1000.0,
         max_heartbeat_gap.as_secs_f64() * 1000.0,
+        budget.max_heartbeat_gap,
     );
 
     assert_eq!(ok_count, n_sessions);
     assert!(
-        max_heartbeat_gap < Duration::from_millis(1500),
-        "single Tokio worker stalled: heartbeat max gap was {max_heartbeat_gap:?}"
+        max_heartbeat_gap < budget.max_heartbeat_gap,
+        "single Tokio worker stalled ({}): heartbeat max gap was {max_heartbeat_gap:?} (budget {:?})",
+        budget.profile,
+        budget.max_heartbeat_gap
     );
     assert!(
-        p99 < Duration::from_millis(250),
-        "Health p99 latency should stay low under write burst, got {p99:?}"
+        p99 < budget.max_health_p99,
+        "Health p99 latency should stay low under write burst ({}), got {p99:?} (budget {:?})",
+        budget.profile,
+        budget.max_health_p99
     );
     assert!(
         peak <= threads_before + 4,
         "OS thread count must stay bounded without blocking-pool explosion (before={threads_before}, peak={peak})"
     );
+    harness.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -801,6 +829,7 @@ async fn bounded_queue_backpressure_and_fail_closed_channel_closure() {
         ),
         "expected journal_error on closed promote channel, got {promote_resp:?}"
     );
+    harness.shutdown().await;
 }
 
 #[tokio::test]
