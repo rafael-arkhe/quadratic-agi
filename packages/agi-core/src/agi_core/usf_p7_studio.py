@@ -10,8 +10,9 @@ frontend falso e preservando rigorosamente a separação de autoridade:
 
 INVARIANTE CONSTITUCIONAL:
 Este módulo utiliza exclusivamente biblioteca padrão Python e módulos puros de `agi_core`
-(`artifact_guard` e `receipt_kernel`). NUNCA importa `agi_core.copilot`, `agi_n1_stages`,
-`langgraph` nem clientes de rede.
+(`artifact_guard` e `receipt_kernel`) na carga do módulo. NUNCA importa `agi_core.copilot`,
+`langgraph` nem clientes de rede; `agi_n1_stages.compliance` só é carregado sob demanda em
+`export_usf_p7_compliance_bundle()` quando nenhum exportador de trilha é injetado.
 """
 
 from __future__ import annotations
@@ -4484,6 +4485,118 @@ def export_usf_p7_bundle(
     return bundle
 
 
+def export_usf_p7_compliance_bundle(
+    *,
+    stage0_receipts: list[dict[str, Any]],
+    compliance_dir: Path | None = None,
+    output_path: Path | None = None,
+    resolved_finding_ids: Sequence[str] = (),
+    ac_matrix_telemetry_source: Mapping[str, Any]
+    | UsfAcMatrixTelemetryV1
+    | str
+    | bytes
+    | Path
+    | None = None,
+    now_utc: str | None = None,
+    export_independent_audit_trail: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Exporta bundle combinado Marco M6 + USF P7 com snapshot determinístico e digest SHA-256 canônico (RFC 8785 JCS).
+
+    Preserva estritamente:
+    - `Freeze Gate: NOT_AUTHORIZED` (`freeze_authorized=False`)
+    - `Sem autoridade de segurança` (`ui_security_authority="NONE"`)
+    - `policy_authority="USF-FND-003"`
+    - `ORIGINAL_RC4_SOURCE_127ED848="NOT_RECOVERED"`
+    - Avaliação viva fail-closed da telemetria `AC-01..AC-16` (`usf.telemetry.ac-matrix.v1`)
+    - Isolamento TCB (`agi_core.copilot` não carregado).
+    """
+    if "agi_core.copilot" in sys.modules:
+        raise RuntimeError(
+            "[TCB_ISOLATION_VIOLATION] agi_core.copilot não pode ser carregado ao exportar bundle USF P7."
+        )
+
+    if export_independent_audit_trail is None:
+        try:
+            from agi_n1_stages.compliance import (
+                export_independent_audit_trail as _default_export_independent_audit_trail,
+            )
+        except ImportError as exc:
+            raise RuntimeError(
+                "FAIL_CLOSED: módulo agi_n1_stages.compliance indisponível para exportar trilha M6."
+            ) from exc
+        audit_trail_exporter = _default_export_independent_audit_trail
+    else:
+        audit_trail_exporter = export_independent_audit_trail
+
+    trail = audit_trail_exporter(
+        stage0_receipts=stage0_receipts,
+        compliance_dir=compliance_dir,
+    )
+    telemetry_eval = evaluate_usf_ac_matrix_telemetry(
+        ac_matrix_telemetry_source,
+        now_utc=now_utc,
+    )
+    snapshot = export_usf_p7_snapshot(
+        resolved_finding_ids=resolved_finding_ids,
+        ac_matrix_telemetry_source=ac_matrix_telemetry_source,
+        now_utc=now_utc,
+    )
+    verified_snapshot = verify_usf_p7_snapshot(snapshot.to_dict())
+    if (
+        verified_snapshot.freeze_authorized is not False
+        or verified_snapshot.freeze_gate_status != USF_P7_FREEZE_GATE_STATUS
+        or verified_snapshot.ui_security_authority != USF_P7_UI_SECURITY_AUTHORITY
+        or verified_snapshot.policy_authority != USF_P7_POLICY_AUTHORITY
+    ):
+        raise ValueError(
+            "FAIL_CLOSED: postura normativa USF P7 inválida ao vincular evidência de conformidade M6."
+        )
+
+    usf_bundle = export_usf_p7_bundle(
+        resolved_finding_ids=resolved_finding_ids,
+        ac_matrix_telemetry_source=ac_matrix_telemetry_source,
+        now_utc=now_utc,
+    )
+
+    if "agi_core.copilot" in sys.modules:
+        raise RuntimeError(
+            "[TCB_ISOLATION_VIOLATION] agi_core.copilot foi carregado indevidamente ao exportar bundle USF P7."
+        )
+
+    bundle: dict[str, Any] = {
+        "schema_version": USF_P7_M6_BUNDLE_SCHEMA_VERSION,
+        "canonicalization": USF_P7_BUNDLE_CANONICALIZATION,
+        "m6_audit_trail": trail,
+        "usf_p7_snapshot": verified_snapshot.to_dict(),
+        "usf_p7_bundle": usf_bundle,
+        "ac_matrix_telemetry": telemetry_eval.to_dict(),
+        "freeze_authorized": False,
+        "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+        "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,
+        "ui_security_authority_label": USF_P7_UI_SECURITY_AUTHORITY_LABEL,
+        "policy_authority": USF_P7_POLICY_AUTHORITY,
+        "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
+    }
+    normalized_bundle: dict[str, Any] = strict_json_loads(canonical_json_dumps(bundle))
+    normalized_bundle["bundle_sha256"] = compute_usf_bundle_jcs_sha256(normalized_bundle)
+    verify_usf_p7_bundle_jcs(normalized_bundle)
+
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            json.dumps(
+                normalized_bundle,
+                indent=2,
+                ensure_ascii=False,
+                sort_keys=True,
+                allow_nan=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    return normalized_bundle
+
+
 def verify_usf_p7_bundle_jcs(
     payload: Mapping[str, Any] | str | bytes | Path,
 ) -> UsfBundleDigestContract:
@@ -6578,6 +6691,7 @@ __all__ = [
     "evaluate_xcf_freeze_readiness",
     "export_usf_p7_agi_snapshot",
     "export_usf_p7_bundle",
+    "export_usf_p7_compliance_bundle",
     "export_usf_p7_snapshot",
     "generate_conformance_report",
     "inspect_agi_evidence_bundle",
