@@ -7,6 +7,19 @@ com `assert 'agi_core.copilot' not in sys.modules`.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from agi_core.usf_p7_studio import UsfP7StudioAdapter
+
+
+def get_usf_p7_studio_adapter() -> UsfP7StudioAdapter:
+    """Retorna instância canônica do adaptador USF P7 sem carregar `agi_core.copilot`."""
+    from agi_core.usf_p7_studio import UsfP7StudioAdapter
+
+    return UsfP7StudioAdapter()
+
+
 __all__ = [
     "aaca_ledger",
     "abi_client",
@@ -15,6 +28,7 @@ __all__ = [
     "compliance",
     "copilot",
     "episodic",
+    "get_usf_p7_studio_adapter",
     "graph_contract",
     "langgraph_contract",
     "langgraph_runner",

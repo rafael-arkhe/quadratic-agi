@@ -5,9 +5,10 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from agi_n1_stages.governance.schema import (
     canonical_json_bytes,
@@ -784,3 +785,154 @@ def export_independent_audit_trail(
             encoding="utf-8",
         )
     return normalized_payload
+
+
+USF_P7_M6_BUNDLE_SCHEMA_VERSION: str = "arkhe.m6-usf-p7-bundle.v1"
+USF_P7_BUNDLE_CANONICALIZATION: str = "RFC8785-JCS"
+USF_P7_FREEZE_GATE_STATUS: str = "NOT_AUTHORIZED"
+USF_P7_UI_SECURITY_AUTHORITY: str = "NONE"
+USF_P7_UI_SECURITY_AUTHORITY_LABEL: str = "Sem autoridade de segurança"
+USF_P7_POLICY_AUTHORITY: str = "USF-FND-003"
+ORIGINAL_RC4_SOURCE_127ED848: str = "NOT_RECOVERED"
+
+
+@runtime_checkable
+class UsfP7BundleProvider(Protocol):
+    """Protocolo estrutural puro stdlib para provedor USF P7 sem violar a fronteira TCB."""
+
+    def evaluate_ac_matrix_telemetry(
+        self,
+        source: Any,
+        *,
+        now_utc: str | None = None,
+    ) -> Any:
+        """Avalia telemetria viva `AC-01..AC-16` em modo estritamente fail-closed."""
+        ...
+
+    def export_snapshot(
+        self,
+        *,
+        resolved_finding_ids: Sequence[str] = (),
+        ac_matrix_telemetry_source: Any = None,
+        now_utc: str | None = None,
+    ) -> Any:
+        """Exporta snapshot determinístico e verificável da postura normativa USF P7."""
+        ...
+
+    def verify_snapshot(self, payload: Mapping[str, Any]) -> Any:
+        """Valida um snapshot USF P7 serializado em modo fail-closed."""
+        ...
+
+    def export_bundle(
+        self,
+        *,
+        resolved_finding_ids: Sequence[str] = (),
+        ac_matrix_telemetry_source: Any = None,
+        now_utc: str | None = None,
+    ) -> dict[str, Any]:
+        """Exporta bundle normativo USF P7 com digest SHA-256 canônico (RFC 8785 JCS)."""
+        ...
+
+    def compute_bundle_jcs_sha256(self, payload: Mapping[str, Any]) -> str:
+        """Calcula o digest SHA-256 canônico (RFC 8785 JCS) do bundle USF P7."""
+        ...
+
+    def verify_bundle_jcs(self, payload: Mapping[str, Any]) -> Any:
+        """Valida digest JCS e invariantes normativos do bundle USF P7 em modo fail-closed."""
+        ...
+
+
+def export_usf_p7_compliance_bundle(
+    *,
+    stage0_receipts: list[dict[str, Any]],
+    usf_p7_provider: UsfP7BundleProvider,
+    compliance_dir: Path | None = None,
+    output_path: Path | None = None,
+    resolved_finding_ids: tuple[str, ...] = (),
+    ac_matrix_telemetry_source: Any = None,
+    now_utc: str | None = None,
+) -> dict[str, Any]:
+    """Exporta bundle combinado Marco M6 + USF P7 com snapshot determinístico e digest SHA-256 canônico (RFC 8785 JCS).
+
+    Preserva estritamente:
+    - `Freeze Gate: NOT_AUTHORIZED` (`freeze_authorized=False`)
+    - `Sem autoridade de segurança` (`ui_security_authority="NONE"`)
+    - `policy_authority="USF-FND-003"`
+    - `ORIGINAL_RC4_SOURCE_127ED848="NOT_RECOVERED"`
+    - Avaliação viva fail-closed da telemetria `AC-01..AC-16` (`usf.telemetry.ac-matrix.v1`)
+    - Isolamento TCB (`agi_core.copilot` não carregado; sem importação de `agi_core` em `compliance.py`).
+    """
+    import sys
+
+    if "agi_core.copilot" in sys.modules:
+        raise RuntimeError(
+            "[TCB_ISOLATION_VIOLATION] agi_core.copilot não pode ser carregado em compliance.py."
+        )
+    if not isinstance(usf_p7_provider, UsfP7BundleProvider):
+        raise TypeError(
+            "FAIL_CLOSED: usf_p7_provider deve implementar o protocolo UsfP7BundleProvider."
+        )
+
+    trail = export_independent_audit_trail(
+        stage0_receipts=stage0_receipts,
+        compliance_dir=compliance_dir,
+    )
+    telemetry_eval = usf_p7_provider.evaluate_ac_matrix_telemetry(
+        ac_matrix_telemetry_source,
+        now_utc=now_utc,
+    )
+    snapshot = usf_p7_provider.export_snapshot(
+        resolved_finding_ids=resolved_finding_ids,
+        ac_matrix_telemetry_source=ac_matrix_telemetry_source,
+        now_utc=now_utc,
+    )
+    verified_snapshot = usf_p7_provider.verify_snapshot(snapshot.to_dict())
+    if (
+        verified_snapshot.freeze_authorized is not False
+        or verified_snapshot.freeze_gate_status != USF_P7_FREEZE_GATE_STATUS
+        or verified_snapshot.ui_security_authority != USF_P7_UI_SECURITY_AUTHORITY
+        or verified_snapshot.policy_authority != USF_P7_POLICY_AUTHORITY
+    ):
+        raise ValueError(
+            "FAIL_CLOSED: postura normativa USF P7 inválida ao vincular evidência de conformidade M6."
+        )
+
+    usf_bundle = usf_p7_provider.export_bundle(
+        resolved_finding_ids=resolved_finding_ids,
+        ac_matrix_telemetry_source=ac_matrix_telemetry_source,
+        now_utc=now_utc,
+    )
+
+    if "agi_core.copilot" in sys.modules:
+        raise RuntimeError(
+            "[TCB_ISOLATION_VIOLATION] agi_core.copilot foi carregado indevidamente ao exportar bundle USF P7."
+        )
+
+    bundle: dict[str, Any] = {
+        "schema_version": USF_P7_M6_BUNDLE_SCHEMA_VERSION,
+        "canonicalization": USF_P7_BUNDLE_CANONICALIZATION,
+        "m6_audit_trail": trail,
+        "usf_p7_snapshot": verified_snapshot.to_dict(),
+        "usf_p7_bundle": usf_bundle,
+        "ac_matrix_telemetry": telemetry_eval.to_dict(),
+        "freeze_authorized": False,
+        "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+        "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,
+        "ui_security_authority_label": USF_P7_UI_SECURITY_AUTHORITY_LABEL,
+        "policy_authority": USF_P7_POLICY_AUTHORITY,
+        "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
+    }
+    normalized_bundle = canonicalize_json_value(bundle)
+    normalized_bundle["bundle_sha256"] = usf_p7_provider.compute_bundle_jcs_sha256(
+        normalized_bundle
+    )
+    usf_p7_provider.verify_bundle_jcs(normalized_bundle)
+
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            dumps_strict_json(normalized_bundle, indent=2, ensure_ascii=False, sort_keys=True)
+            + "\n",
+            encoding="utf-8",
+        )
+    return normalized_bundle

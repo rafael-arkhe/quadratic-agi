@@ -1,4 +1,4 @@
-.PHONY: validate compile test package verify install deploy pipeline-local doctor bootstrap lint check-abi smoke-release check-hub-drift
+.PHONY: validate compile test test-usf-p7 usf-p7-snapshot package verify install deploy pipeline-local doctor bootstrap lint check-abi smoke-release check-hub-drift
 DEPLOY_CONFIRM ?= 0
 
 # Pipeline canônico sequencial fail-closed de 7 estágios:
@@ -19,8 +19,17 @@ test: compile
 	uv run --frozen --no-sync pytest tests/test_verify_receipt.py -v
 	uv run --frozen --no-sync pytest tests/unit/test_copilot_unit.py tests/unit/test_stateful_graph_consumer.py tests/unit/test_langgraph_runner_consumer.py -v
 	uv run --frozen --no-sync pytest tests/unit/test_aaca_ledger_v0616_consumer.py -v
+	uv run --frozen --no-sync pytest packages/agi-core/tests/test_usf_p7_studio.py tests/test_usf_p7_integration_consumers.py -v
 	uv run --frozen --no-sync pytest tests/test_agi_n1_stages_and_m6.py tests/test_agi_n1_governance_compliance.py packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py -v
 	cargo test --workspace --locked
+
+test-usf-p7:
+	PYTHONPATH="packages/agi-core/src:packages/agi-n1-stages/src:packages/agievm-client/src:tools/agievm_verifier/src:." \
+		uv run --frozen --no-sync pytest packages/agi-core/tests/test_usf_p7_studio.py tests/test_usf_p7_integration_consumers.py -v
+
+usf-p7-snapshot:
+	PYTHONPATH="packages/agi-core/src:packages/agi-n1-stages/src:packages/agievm-client/src:tools/agievm_verifier/src:." \
+		python3 -m agi_core.usf_p7_studio snapshot
 
 package: test
 	cargo build --workspace --release --locked

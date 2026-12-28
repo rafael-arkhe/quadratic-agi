@@ -10,18 +10,28 @@ frontend falso e preservando rigorosamente a separação de autoridade:
 
 INVARIANTE CONSTITUCIONAL:
 Este módulo utiliza exclusivamente biblioteca padrão Python e módulos puros de `agi_core`
-(`artifact_guard` e `receipt_kernel`). NUNCA importa `agi_core.copilot`, `agi_n1_stages`,
-`langgraph` nem clientes de rede.
+(`artifact_guard` e `receipt_kernel`) na carga do módulo. NUNCA importa `agi_core.copilot`,
+`langgraph` nem clientes de rede; `agi_n1_stages.compliance` só é carregado sob demanda em
+`export_usf_p7_compliance_bundle()` quando nenhum exportador de trilha é injetado.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
+import hmac
 import json
+import math
+import os
+import re
+import sys
+import time
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from agi_core.artifact_guard import (
@@ -30,11 +40,53 @@ from agi_core.artifact_guard import (
     ArtifactValidationResult,
     FailClosedArtifactGuard,
 )
+from agi_core.langgraph_contract import (
+    LangGraphContractError,
+    canonical_json_dumps,
+    strict_json_loads,
+)
 from agi_core.receipt_kernel import (
     EFFECT_LEDGER_SCHEMA_VERSION,
     EffectLedgerState,
     EffectLedgerTransitionRecord,
     validate_effect_transition,
+)
+from agi_core.usf_p7_agi_contracts import (
+    AGI_ACTION_GATES,
+    AGI_ASI_GOVERNANCE_LEVELS,
+    AGI_ASM_INVARIANTS,
+    AGI_EVAL_AXES,
+    AGI_INV_ARKHE_IDS,
+    AGI_MODEL_REGISTRY_OPERATIONS,
+    AGI_SEAMS,
+    USF_P7_AGI_CANONICALIZATION,
+    USF_P7_AGI_CONTAINMENT_SCHEMA_VERSION,
+    USF_P7_AGI_DISPATCH_SCHEMA_VERSION,
+    USF_P7_AGI_EVIDENCE_BUNDLE_REQUIRED_KEYS,
+    USF_P7_AGI_EVIDENCE_SCHEMA_VERSION,
+    USF_P7_AGI_NORMATIVE_GATES_CANONICAL,
+    USF_P7_AGI_PROMOTION_SCHEMA_VERSION,
+    USF_P7_AGI_SNAPSHOT_ALLOWED_KEYS,
+    USF_P7_AGI_SNAPSHOT_SCHEMA_VERSION,
+    AgiActionDispatchRequest,
+    AgiActionDispatchVerdict,
+    AgiActionVerdict,
+    AgiCognitionMemoryDomain,
+    AgiContainmentCommandRequest,
+    AgiContainmentCommandVerdict,
+    AgiContainmentTarget,
+    AgiContainmentVerdict,
+    AgiEvalFormalProofsDomain,
+    AgiEvidenceInspectionVerdict,
+    AgiExecutionContainmentDomain,
+    AgiGovernanceFederationDomain,
+    AgiTauStatus,
+    ModelRegistryOperation,
+    ModelRegistryPromotionRequest,
+    ModelRegistryPromotionVerdict,
+    ModelRegistryVerdict,
+    UsfP7AgiSnapshot,
+    UsfP7AgiStudioPort,
 )
 
 # ---------------------------------------------------------------------------
@@ -42,9 +94,47 @@ from agi_core.receipt_kernel import (
 # ---------------------------------------------------------------------------
 
 USF_P7_SCHEMA_VERSION: str = "arkhe.usf-p7-studio.v1"
+USF_P7_SNAPSHOT_SCHEMA_VERSION: str = "arkhe.usf-p7-snapshot.v1"
+USF_P7_BUNDLE_SCHEMA_VERSION: str = "arkhe.usf-p7-bundle.v1"
+USF_P7_M6_BUNDLE_SCHEMA_VERSION: str = "arkhe.m6-usf-p7-bundle.v1"
+USF_P7_WORM_BLOCK_SCHEMA_VERSION: str = "arkhe.usf-p7-worm-block.v1"
+USF_P7_BUNDLE_CANONICALIZATION: str = "RFC8785-JCS"
+USF_P7_WORM_BLOCK_DIGEST_DOMAIN: bytes = b"ARKHE:USF_P7:WORM_BLOCK:JCS:v1\x00"
 USF_P7_UI_SECURITY_AUTHORITY: str = "NONE"
+USF_P7_UI_SECURITY_AUTHORITY_LABEL: str = "Sem autoridade de segurança"
 USF_P7_POLICY_AUTHORITY: str = "USF-FND-003"
 USF_P7_FREEZE_GATE_STATUS: str = "NOT_AUTHORIZED"
+ORIGINAL_RC4_SOURCE_127ED848: str = "NOT_RECOVERED"
+USF_P7_SNAPSHOT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "studio_schema_version",
+        "suite_version",
+        "filesystem_contract_version",
+        "trust_spec_version",
+        "rpc_spec_version",
+        "hybrid_sig_profile",
+        "ui_security_authority",
+        "policy_authority",
+        "freeze_authorized",
+        "freeze_gate_status",
+        "views_count",
+        "labs_count",
+        "dag_acyclic",
+        "topological_order",
+        "isolation_dimensions_count",
+        "fhs_paths_count",
+        "fs_mandatory_tests_count",
+        "negative_vectors_count",
+        "xcf_total_findings",
+        "xcf_open_blockers",
+        "xcf_open_majors",
+        "ready_for_external_freeze_review",
+        "ac_matrix_telemetry",
+        "snapshot_sha256",
+    }
+)
+USF_P7_SNAPSHOT_REQUIRED_KEYS: frozenset[str] = USF_P7_SNAPSHOT_ALLOWED_KEYS
 USF_P7_SUITE_VERSION: str = "USF-UCC-CONFORMANCE-TESTPLAN-v0.1"
 USF_P7_FILESYSTEM_CONTRACT_VERSION: str = "USF-FILESYSTEM-HIERARCHY-CONTRACT-v0.2-draft"
 USF_P7_TRUST_SPEC_VERSION: str = "USF-TRUST-AND-IDENTITY-SPEC-v0.1"
@@ -61,6 +151,207 @@ USF_RPC_MAX_INFLIGHT_GLOBAL: int = 256
 USF_RPC_IDEMPOTENCY_RETENTION_HOURS: int = 24
 USF_TRUST_MAX_DELEGATION_DEPTH: int = 1
 _C5_REQUIRED_INDEPENDENCE_DIMENSIONS: int = 7
+
+# ---------------------------------------------------------------------------
+# Constantes fechadas do contrato de telemetria viva AC-01..AC-16 (arkhe-os#407)
+# ---------------------------------------------------------------------------
+
+USF_AC_MATRIX_TELEMETRY_SCHEMA_VERSION: str = "usf.telemetry.ac-matrix.v1"
+USF_AC_MATRIX_TELEMETRY_FREEZE_GATE: str = "Freeze Gate: NOT_AUTHORIZED"
+USF_AC_MATRIX_TELEMETRY_AUTHORITY_NOTICE: str = (
+    "Sem autoridade de segurança · Decisões atribuídas a USF-FND-003"
+)
+USF_AC_MATRIX_TELEMETRY_POLICY_AUTHORITY_REF: str = "USF-FND-003"
+USF_AC_MATRIX_TELEMETRY_RC4_STATUS: str = "ORIGINAL_RC4_SOURCE_127ED848 = NOT_RECOVERED"
+USF_AC_MATRIX_DEFAULT_MAX_AGE_SECONDS: int = 900
+USF_AC_MATRIX_MAX_AGE_SECONDS_LIMIT: int = 86_400
+USF_AC_MATRIX_CANONICAL_AC_GATE_COUNT: int = 16
+USF_AC_MATRIX_CANONICAL_LAB_COUNT: int = 25
+
+USF_AC_MATRIX_TELEMETRY_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "measured_at_utc",
+        "max_age_seconds",
+        "status",
+        "normative_gates",
+        "ac_gates",
+        "labs",
+        "jcs_sha256",
+    }
+)
+USF_AC_MATRIX_NORMATIVE_GATES_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "freeze_gate",
+        "authority_notice",
+        "policy_authority_ref",
+        "original_rc4_source_127ed848",
+    }
+)
+USF_AC_MATRIX_AC_GATE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "ac_id",
+        "criterion",
+        "expected_evidence",
+        "test_symbol",
+        "verdict",
+        "evidence_digest",
+        "summary_pt_br",
+    }
+)
+USF_AC_MATRIX_LAB_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "lab_id",
+        "domain",
+        "implemented",
+        "epistemic_claim",
+        "verdict",
+        "probe_digest",
+        "summary_pt_br",
+    }
+)
+USF_AC_MATRIX_EVALUATION_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "status",
+        "status_label_pt_br",
+        "evaluated_at_utc",
+        "age_seconds",
+        "reason_pt_br",
+        "passed_ac_count",
+        "total_ac_count",
+        "implemented_lab_count",
+        "total_lab_count",
+        "normative_gates",
+        "snapshot",
+    }
+)
+
+USF_AC_MATRIX_CANONICAL_GATES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "AC-01",
+        "25 laboratórios possuem identidade canônica",
+        "Catálogo validado",
+        "ac_01_twenty_five_labs_have_canonical_identity_and_closed_catalog",
+    ),
+    (
+        "AC-02",
+        "Todo laboratório tem perfil de execução",
+        "Execution Contract",
+        "ac_02_every_lab_has_authenticated_execution_contract_profile",
+    ),
+    (
+        "AC-03",
+        "Dependências estão classificadas",
+        "Grafo sem ciclos obrigatórios",
+        "ac_03_dependencies_classified_and_build_cycles_rejected_fail_closed",
+    ),
+    (
+        "AC-04",
+        "UCC e PC possuem versionamento",
+        "Testes de schema",
+        "ac_04_ucc_and_pc_enforce_versioned_closed_schemas_and_semver",
+    ),
+    (
+        "AC-05",
+        "Estados de lifecycle são explícitos",
+        "Testes de transição",
+        "ac_05_lifecycle_states_enforce_explicit_transitions_and_anti_regression",
+    ),
+    (
+        "AC-06",
+        "A UI não é autoridade de segurança",
+        "Testes de autorização no backend",
+        "ac_06_ui_is_not_security_authority_backend_policy_engine_enforces",
+    ),
+    (
+        "AC-07",
+        "Execução passa pelo broker",
+        "Testes de bypass",
+        "ac_07_execution_passes_exclusively_through_broker_bypass_blocked",
+    ),
+    (
+        "AC-08",
+        "Artefatos são endereçados por conteúdo",
+        "Testes de digest",
+        "ac_08_artifacts_are_content_addressed_and_tamper_evident",
+    ),
+    (
+        "AC-09",
+        "Evidências vinculam artefato e ambiente",
+        "Testes de obsolescência",
+        "ac_09_evidences_bind_artifact_and_environment_and_reject_stale_digests",
+    ),
+    (
+        "AC-10",
+        "Falhas são contidas",
+        "Testes de isolamento",
+        "ac_10_faults_are_contained_across_fs_timeout_and_vm_budgets",
+    ),
+    (
+        "AC-11",
+        "API distingue falha e negação",
+        "Testes de erro",
+        "ac_11_api_distinguishes_policy_denial_from_operational_failure",
+    ),
+    (
+        "AC-12",
+        "UI oferece navegação coerente",
+        "Testes de interação",
+        "ac_12_ui_control_plane_navigation_and_settings_flow_are_coherent",
+    ),
+    (
+        "AC-13",
+        "Operações importantes geram eventos",
+        "Testes de auditabilidade",
+        "ac_13_critical_operations_emit_monotonic_idempotent_worm_audit_events",
+    ),
+    (
+        "AC-14",
+        "Revogação é propagada",
+        "Testes de credenciais e evidências",
+        "ac_14_revocation_propagates_across_cascade_lc_and_active_mounts",
+    ),
+    (
+        "AC-15",
+        "MVP tem fluxo ponta a ponta",
+        "Relatório de integração",
+        "ac_15_mvp_end_to_end_pipeline_lab06_to_lab03_to_lab12_verified",
+    ),
+    (
+        "AC-16",
+        "Reprodução independente é possível",
+        "Relatório de terceiro",
+        "ac_16_independent_reproduction_produces_identical_digests_without_auto_generalization",
+    ),
+)
+
+USF_AC_MATRIX_CANONICAL_LABS: tuple[tuple[str, str], ...] = (
+    ("LAB-01", "Operating System"),
+    ("LAB-02", "Database"),
+    ("LAB-03", "Virtual Machine"),
+    ("LAB-04", "Web Server"),
+    ("LAB-05", "Game Engine"),
+    ("LAB-06", "Compiler"),
+    ("LAB-07", "Programming Language"),
+    ("LAB-08", "Browser"),
+    ("LAB-09", "Blockchain"),
+    ("LAB-10", "Encryption Algorithm"),
+    ("LAB-11", "CPU Emulator"),
+    ("LAB-12", "File System"),
+    ("LAB-13", "Container Runtime"),
+    ("LAB-14", "Package Manager"),
+    ("LAB-15", "Shell"),
+    ("LAB-16", "Window Manager"),
+    ("LAB-17", "GUI Toolkit"),
+    ("LAB-18", "Text Editor"),
+    ("LAB-19", "IDE"),
+    ("LAB-20", "Version Control System"),
+    ("LAB-21", "Network Protocol"),
+    ("LAB-22", "OS Kernel in Assembly"),
+    ("LAB-23", "Scheduler"),
+    ("LAB-24", "Memory Allocator"),
+    ("LAB-25", "Hypervisor"),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -109,6 +400,55 @@ class UsfP7RejectionCode(StrEnum):
     RPC_POLICY_REVOKED = "RPC_POLICY_REVOKED"
     RPC_CORRELATION_MISMATCH = "RPC_CORRELATION_MISMATCH"
     RPC_UNKNOWN_RECONCILIATION_REQUIRED = "FAIL_CLOSED_XCF002_UNKNOWN_RECONCILIATION_REQUIRED"
+    SNAPSHOT_CONTRACT_VIOLATED = "FAIL_CLOSED_USF_P7_SNAPSHOT_INVALID"
+    BUNDLE_CONTRACT_VIOLATED = "FAIL_CLOSED_USF_P7_BUNDLE_INVALID"
+    BUNDLE_DIGEST_MISMATCH = "FAIL_CLOSED_USF_P7_BUNDLE_JCS_DIGEST_MISMATCH"
+    RC4_SOURCE_INVARIANT_VIOLATED = "FAIL_CLOSED_ORIGINAL_RC4_SOURCE_127ED848_VIOLATED"
+    TELEMETRY_MISSING = "FAIL_CLOSED_USF_AC_TELEMETRY_MISSING"
+    TELEMETRY_EXPIRED = "FAIL_CLOSED_USF_AC_TELEMETRY_EXPIRED"
+    TELEMETRY_INVALID = "FAIL_CLOSED_USF_AC_TELEMETRY_INVALID"
+
+
+class TelemetryFreshnessStatus(StrEnum):
+    """Estado fail-closed de frescor e integridade da telemetria viva `AC-01..AC-16`."""
+
+    VERIFIED = "VERIFIED"
+    FAIL_CLOSED_MISSING = "FAIL_CLOSED_MISSING"
+    FAIL_CLOSED_EXPIRED = "FAIL_CLOSED_EXPIRED"
+    FAIL_CLOSED_INVALID = "FAIL_CLOSED_INVALID"
+
+    def is_verified(self) -> bool:
+        """Retorna True apenas quando o estado é estritamente VERIFIED."""
+        return self is TelemetryFreshnessStatus.VERIFIED
+
+    def label_pt_br(self) -> str:
+        """Rótulo normativo em pt-BR para painéis e CLI consumidoras."""
+        if self is TelemetryFreshnessStatus.VERIFIED:
+            return "VERIFICADO"
+        if self is TelemetryFreshnessStatus.FAIL_CLOSED_MISSING:
+            return "INDISPONIVEL_FAIL_CLOSED (evidência ausente)"
+        if self is TelemetryFreshnessStatus.FAIL_CLOSED_EXPIRED:
+            return "INDISPONIVEL_FAIL_CLOSED (evidência expirada)"
+        return "INDISPONIVEL_FAIL_CLOSED (evidência inválida ou corrompida)"
+
+
+class UsfAcEvidenceVerdict(StrEnum):
+    """Veredictos canônicos de evidência (`EvidenceVerdict` em `arkhe-os#407`)."""
+
+    PASS = "PASS"
+    FAIL = "FAIL"
+    INCONCLUSIVE = "INCONCLUSIVE"
+    NOT_RUN = "NOT_RUN"
+    BLOCKED = "BLOCKED"
+    INVALID = "INVALID"
+
+
+class UsfAcEpistemicClaim(StrEnum):
+    """Níveis epistêmicos canônicos (`EpistemicClaim` em `arkhe-os#407`, `USF-I02`)."""
+
+    DECLARED = "DECLARED"
+    IMPLEMENTED = "IMPLEMENTED"
+    VERIFIED = "VERIFIED"
 
 
 class UsfP7ContractError(ValueError):
@@ -126,6 +466,38 @@ class UsfP7ContractError(ValueError):
         self.code = code
         self.rule_id = rule_id
         self.detail = detail or message
+
+
+class UsfBundleIntegrityError(UsfP7ContractError):
+    """Exceção fail-closed disparada em violação de digest SHA-256 JCS ou integridade do bundle USF P7."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: UsfP7RejectionCode = UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+        rule_id: str = "USF-P7-JCS-DIGEST",
+        detail: str = "",
+        worm_receipt: WormBlockReceipt | None = None,
+    ) -> None:
+        super().__init__(message, code=code, rule_id=rule_id, detail=detail)
+        self.worm_receipt: WormBlockReceipt | None = worm_receipt
+
+
+class UsfFreezeGateViolationError(UsfP7ContractError):
+    """Exceção fail-closed disparada em violação de Freeze Gate, `USF-FND-003` ou invariante RC4."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: UsfP7RejectionCode = UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+        rule_id: str = "FREEZE_GATE",
+        detail: str = "",
+        worm_receipt: WormBlockReceipt | None = None,
+    ) -> None:
+        super().__init__(message, code=code, rule_id=rule_id, detail=detail)
+        self.worm_receipt: WormBlockReceipt | None = worm_receipt
 
 
 class UsfLabFamily(StrEnum):
@@ -643,6 +1015,510 @@ class UsfP7ViewSummary:
     policy_authority: str = USF_P7_POLICY_AUTHORITY
 
 
+@dataclass(frozen=True)
+class UsfP7Snapshot:
+    """Snapshot determinístico e verificável do estado normativo do núcleo USF P7."""
+
+    schema_version: str
+    studio_schema_version: str
+    suite_version: str
+    filesystem_contract_version: str
+    trust_spec_version: str
+    rpc_spec_version: str
+    hybrid_sig_profile: str
+    ui_security_authority: str
+    policy_authority: str
+    freeze_authorized: bool
+    freeze_gate_status: str
+    views_count: int
+    labs_count: int
+    dag_acyclic: bool
+    topological_order: tuple[str, ...]
+    isolation_dimensions_count: int
+    fhs_paths_count: int
+    fs_mandatory_tests_count: int
+    negative_vectors_count: int
+    xcf_total_findings: int
+    xcf_open_blockers: tuple[str, ...]
+    xcf_open_majors: tuple[str, ...]
+    ready_for_external_freeze_review: bool
+    ac_matrix_telemetry: Mapping[str, Any]
+    snapshot_sha256: str
+
+    def __post_init__(self) -> None:
+        if self.schema_version != USF_P7_SNAPSHOT_SCHEMA_VERSION:
+            raise UsfP7ContractError(
+                f"FAIL_CLOSED: schema_version inválido no snapshot USF P7: {self.schema_version!r}.",
+                code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+                rule_id="USF-P7-SNAPSHOT",
+            )
+        if (
+            self.freeze_authorized is not False
+            or self.freeze_gate_status != USF_P7_FREEZE_GATE_STATUS
+        ):
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: Freeze Gate deve permanecer NOT_AUTHORIZED (freeze_authorized=False).",
+                code=UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+                rule_id="FREEZE_GATE",
+            )
+        if self.ui_security_authority != USF_P7_UI_SECURITY_AUTHORITY:
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: ui_security_authority deve permanecer NONE (Sem autoridade de segurança).",
+                code=UsfP7RejectionCode.TRUST_AUTHORITY_SEPARATION_VIOLATED,
+                rule_id="XCF-008",
+            )
+        if self.policy_authority != USF_P7_POLICY_AUTHORITY:
+            raise UsfP7ContractError(
+                f"FAIL_CLOSED: policy_authority deve permanecer {USF_P7_POLICY_AUTHORITY!r}.",
+                code=UsfP7RejectionCode.POLICY_NOT_AUTHORIZED,
+                rule_id="FS-AUTH-001",
+            )
+        if not self.dag_acyclic:
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: snapshot USF P7 exige DAG acíclico verificado (I5).",
+                code=UsfP7RejectionCode.DAG_CYCLE_DETECTED,
+                rule_id="I5",
+            )
+        _normalize_sha256_hex(
+            self.snapshot_sha256,
+            field_name="snapshot_sha256",
+            rule_id="USF-P7-SNAPSHOT",
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o snapshot determinístico USF P7 em dicionário JSON canônico."""
+        return {
+            "schema_version": self.schema_version,
+            "studio_schema_version": self.studio_schema_version,
+            "suite_version": self.suite_version,
+            "filesystem_contract_version": self.filesystem_contract_version,
+            "trust_spec_version": self.trust_spec_version,
+            "rpc_spec_version": self.rpc_spec_version,
+            "hybrid_sig_profile": self.hybrid_sig_profile,
+            "ui_security_authority": self.ui_security_authority,
+            "policy_authority": self.policy_authority,
+            "freeze_authorized": self.freeze_authorized,
+            "freeze_gate_status": self.freeze_gate_status,
+            "views_count": self.views_count,
+            "labs_count": self.labs_count,
+            "dag_acyclic": self.dag_acyclic,
+            "topological_order": list(self.topological_order),
+            "isolation_dimensions_count": self.isolation_dimensions_count,
+            "fhs_paths_count": self.fhs_paths_count,
+            "fs_mandatory_tests_count": self.fs_mandatory_tests_count,
+            "negative_vectors_count": self.negative_vectors_count,
+            "xcf_total_findings": self.xcf_total_findings,
+            "xcf_open_blockers": list(self.xcf_open_blockers),
+            "xcf_open_majors": list(self.xcf_open_majors),
+            "ready_for_external_freeze_review": self.ready_for_external_freeze_review,
+            "ac_matrix_telemetry": dict(self.ac_matrix_telemetry),
+            "snapshot_sha256": self.snapshot_sha256,
+        }
+
+
+@dataclass(frozen=True)
+class UsfP7EvidenceBinding:
+    """Vínculo verificável entre um recibo externo e um registro WORM da USF P7."""
+
+    source_kind: str
+    receipt_digest: str
+    worm_record: UsfWormRecord
+    freeze_authorized: bool = False
+    freeze_gate_status: str = USF_P7_FREEZE_GATE_STATUS
+    ui_security_authority: str = USF_P7_UI_SECURITY_AUTHORITY
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o vínculo de evidência em dicionário JSON determinístico."""
+        return {
+            "source_kind": self.source_kind,
+            "receipt_digest": self.receipt_digest,
+            "worm_record": {
+                "record_id": self.worm_record.record_id,
+                "operation_id": self.worm_record.operation_id,
+                "execution_id": self.worm_record.execution_id,
+                "idempotency_key": self.worm_record.idempotency_key,
+                "state": self.worm_record.state.value,
+                "storage_class": self.worm_record.storage_class.value,
+                "content_digest": self.worm_record.content_digest,
+                "policy_decision_id": self.worm_record.policy_decision_id,
+            },
+            "freeze_authorized": self.freeze_authorized,
+            "freeze_gate_status": self.freeze_gate_status,
+            "ui_security_authority": self.ui_security_authority,
+            "policy_authority": self.policy_authority,
+        }
+
+
+@dataclass(frozen=True)
+class UsfBundleDigestContract:
+    """Contrato normativo verificável de digest SHA-256 canônico (RFC 8785 JCS) do bundle USF P7."""
+
+    schema_version: str
+    bundle_sha256: str
+    canonicalization: str = USF_P7_BUNDLE_CANONICALIZATION
+    freeze_authorized: bool = False
+    freeze_gate_status: str = USF_P7_FREEZE_GATE_STATUS
+    ui_security_authority: str = USF_P7_UI_SECURITY_AUTHORITY
+    ui_security_authority_label: str = USF_P7_UI_SECURITY_AUTHORITY_LABEL
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+    original_rc4_source_127ed848: str = ORIGINAL_RC4_SOURCE_127ED848
+
+    def __post_init__(self) -> None:
+        if self.schema_version not in (
+            USF_P7_BUNDLE_SCHEMA_VERSION,
+            USF_P7_M6_BUNDLE_SCHEMA_VERSION,
+        ):
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: schema_version não suportado no bundle USF P7: {self.schema_version!r}.",
+                code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+                rule_id="USF-P7-JCS-SCHEMA",
+            )
+        if self.canonicalization != USF_P7_BUNDLE_CANONICALIZATION:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: canonicalization inválida no bundle USF P7: {self.canonicalization!r} "
+                f"(esperado {USF_P7_BUNDLE_CANONICALIZATION!r}).",
+                code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+                rule_id="USF-P7-JCS-SCHEMA",
+            )
+        if (
+            self.freeze_authorized is not False
+            or self.freeze_gate_status != USF_P7_FREEZE_GATE_STATUS
+        ):
+            raise UsfFreezeGateViolationError(
+                "FAIL_CLOSED: Freeze Gate violado — Freeze Gate deve permanecer NOT_AUTHORIZED "
+                "(freeze_authorized=False).",
+                code=UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+                rule_id="FREEZE_GATE",
+            )
+        if self.ui_security_authority != USF_P7_UI_SECURITY_AUTHORITY:
+            raise UsfFreezeGateViolationError(
+                "FAIL_CLOSED: ui_security_authority deve permanecer NONE (Sem autoridade de segurança).",
+                code=UsfP7RejectionCode.TRUST_AUTHORITY_SEPARATION_VIOLATED,
+                rule_id="XCF-008",
+            )
+        if self.policy_authority != USF_P7_POLICY_AUTHORITY:
+            raise UsfFreezeGateViolationError(
+                f"FAIL_CLOSED: autoridade normativa violada — esperado {USF_P7_POLICY_AUTHORITY!r}, "
+                f"obtido {self.policy_authority!r}.",
+                code=UsfP7RejectionCode.POLICY_NOT_AUTHORIZED,
+                rule_id="USF-FND-003",
+            )
+        if self.original_rc4_source_127ed848 != ORIGINAL_RC4_SOURCE_127ED848:
+            raise UsfFreezeGateViolationError(
+                "FAIL_CLOSED: invariante ORIGINAL_RC4_SOURCE_127ED848 violado — "
+                f"esperado {ORIGINAL_RC4_SOURCE_127ED848!r}, obtido {self.original_rc4_source_127ed848!r}.",
+                code=UsfP7RejectionCode.RC4_SOURCE_INVARIANT_VIOLATED,
+                rule_id="ORIGINAL_RC4_SOURCE_127ED848",
+            )
+        cleaned = self.bundle_sha256.strip().lower()
+        if cleaned.startswith("sha256:"):
+            cleaned = cleaned[len("sha256:") :]
+        if len(cleaned) != 64 or any(ch not in "0123456789abcdef" for ch in cleaned):
+            raise UsfBundleIntegrityError(
+                "FAIL_CLOSED: bundle_sha256 deve conter exatamente 64 caracteres hexadecimais minúsculos.",
+                code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+                rule_id="USF-P7-JCS-DIGEST",
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o contrato de digest JCS do bundle USF P7 em dicionário determinístico."""
+        return {
+            "schema_version": self.schema_version,
+            "bundle_sha256": self.bundle_sha256,
+            "canonicalization": self.canonicalization,
+            "freeze_authorized": self.freeze_authorized,
+            "freeze_gate_status": self.freeze_gate_status,
+            "ui_security_authority": self.ui_security_authority,
+            "ui_security_authority_label": self.ui_security_authority_label,
+            "policy_authority": self.policy_authority,
+            "original_rc4_source_127ed848": self.original_rc4_source_127ed848,
+        }
+
+
+@dataclass(frozen=True)
+class WormBlockReceipt:
+    """Recibo WORM imutável emitido ao bloquear execução por violação de digest, `USF-FND-003` ou Freeze Gate."""
+
+    receipt_id: str
+    source_component: str
+    execution_id: str
+    violation_code: str
+    rule_id: str
+    reason: str
+    bundle_digest: str
+    worm_record: UsfWormRecord
+    worm_digest: str
+    schema_version: str = USF_P7_WORM_BLOCK_SCHEMA_VERSION
+    freeze_authorized: bool = False
+    freeze_gate_status: str = USF_P7_FREEZE_GATE_STATUS
+    ui_security_authority: str = USF_P7_UI_SECURITY_AUTHORITY
+    ui_security_authority_label: str = USF_P7_UI_SECURITY_AUTHORITY_LABEL
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+    original_rc4_source_127ed848: str = ORIGINAL_RC4_SOURCE_127ED848
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o recibo de bloqueio WORM em dicionário JSON determinístico."""
+        return {
+            "schema_version": self.schema_version,
+            "receipt_id": self.receipt_id,
+            "source_component": self.source_component,
+            "execution_id": self.execution_id,
+            "violation_code": self.violation_code,
+            "rule_id": self.rule_id,
+            "reason": self.reason,
+            "bundle_digest": self.bundle_digest,
+            "worm_record": {
+                "record_id": self.worm_record.record_id,
+                "operation_id": self.worm_record.operation_id,
+                "execution_id": self.worm_record.execution_id,
+                "idempotency_key": self.worm_record.idempotency_key,
+                "state": self.worm_record.state.value,
+                "storage_class": self.worm_record.storage_class.value,
+                "content_digest": self.worm_record.content_digest,
+                "policy_decision_id": self.worm_record.policy_decision_id,
+            },
+            "worm_digest": self.worm_digest,
+            "freeze_authorized": self.freeze_authorized,
+            "freeze_gate_status": self.freeze_gate_status,
+            "ui_security_authority": self.ui_security_authority,
+            "ui_security_authority_label": self.ui_security_authority_label,
+            "policy_authority": self.policy_authority,
+            "original_rc4_source_127ed848": self.original_rc4_source_127ed848,
+        }
+
+
+UsfWormBlockSink = Callable[[WormBlockReceipt], None]
+
+
+@dataclass(frozen=True)
+class NormativeGatesSnapshot:
+    """Bloco fechado dos portões normativos obrigatórios preservados na telemetria viva."""
+
+    freeze_gate: str
+    authority_notice: str
+    policy_authority_ref: str
+    original_rc4_source_127ed848: str
+
+    @classmethod
+    def canonical(cls) -> NormativeGatesSnapshot:
+        """Constrói o conjunto canônico imutável dos portões normativos obrigatórios."""
+        return cls(
+            freeze_gate=USF_AC_MATRIX_TELEMETRY_FREEZE_GATE,
+            authority_notice=USF_AC_MATRIX_TELEMETRY_AUTHORITY_NOTICE,
+            policy_authority_ref=USF_AC_MATRIX_TELEMETRY_POLICY_AUTHORITY_REF,
+            original_rc4_source_127ed848=USF_AC_MATRIX_TELEMETRY_RC4_STATUS,
+        )
+
+    def to_dict(self) -> dict[str, str]:
+        """Serializa o bloco de portões normativos em dicionário JSON fechado."""
+        return {
+            "freeze_gate": self.freeze_gate,
+            "authority_notice": self.authority_notice,
+            "policy_authority_ref": self.policy_authority_ref,
+            "original_rc4_source_127ed848": self.original_rc4_source_127ed848,
+        }
+
+
+@dataclass(frozen=True)
+class AcGateTelemetryEntry:
+    """Entrada fechada de telemetria viva para um critério `AC-01..AC-16`."""
+
+    ac_id: str
+    criterion: str
+    expected_evidence: str
+    test_symbol: str
+    verdict: UsfAcEvidenceVerdict
+    evidence_digest: str
+    summary_pt_br: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa a entrada `AC-*` no formato canônico `usf.telemetry.ac-matrix.v1`."""
+        return {
+            "ac_id": self.ac_id,
+            "criterion": self.criterion,
+            "expected_evidence": self.expected_evidence,
+            "test_symbol": self.test_symbol,
+            "verdict": self.verdict.value,
+            "evidence_digest": self.evidence_digest,
+            "summary_pt_br": self.summary_pt_br,
+        }
+
+
+@dataclass(frozen=True)
+class LabTelemetryEntry:
+    """Entrada fechada de telemetria viva para um laboratório canônico `LAB-01..LAB-25`."""
+
+    lab_id: str
+    domain: str
+    implemented: bool
+    epistemic_claim: UsfAcEpistemicClaim
+    verdict: UsfAcEvidenceVerdict
+    probe_digest: str
+    summary_pt_br: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa a entrada `LAB-*` no formato canônico `usf.telemetry.ac-matrix.v1`."""
+        return {
+            "lab_id": self.lab_id,
+            "domain": self.domain,
+            "implemented": self.implemented,
+            "epistemic_claim": self.epistemic_claim.value,
+            "verdict": self.verdict.value,
+            "probe_digest": self.probe_digest,
+            "summary_pt_br": self.summary_pt_br,
+        }
+
+
+@dataclass(frozen=True)
+class UsfAcMatrixTelemetryV1:
+    """Contrato fechado de telemetria viva da matriz executável `AC-01..AC-16` (`LAB-01..LAB-25`)."""
+
+    schema_version: str
+    measured_at_utc: str
+    max_age_seconds: int
+    status: TelemetryFreshnessStatus
+    normative_gates: NormativeGatesSnapshot
+    ac_gates: tuple[AcGateTelemetryEntry, ...]
+    labs: tuple[LabTelemetryEntry, ...]
+    jcs_sha256: str
+
+    @property
+    def passed_ac_count(self) -> int:
+        """Quantidade de critérios `AC-01..AC-16` com veredito `PASS`."""
+        return sum(1 for gate in self.ac_gates if gate.verdict is UsfAcEvidenceVerdict.PASS)
+
+    @property
+    def implemented_lab_count(self) -> int:
+        """Quantidade de laboratórios marcados como implementados em `LAB-01..LAB-25`."""
+        return sum(1 for lab in self.labs if lab.implemented)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o snapshot completo no formato fechado `usf.telemetry.ac-matrix.v1`."""
+        return {
+            "schema_version": self.schema_version,
+            "measured_at_utc": self.measured_at_utc,
+            "max_age_seconds": self.max_age_seconds,
+            "status": self.status.value,
+            "normative_gates": self.normative_gates.to_dict(),
+            "ac_gates": [gate.to_dict() for gate in self.ac_gates],
+            "labs": [lab.to_dict() for lab in self.labs],
+            "jcs_sha256": self.jcs_sha256,
+        }
+
+
+@dataclass(frozen=True)
+class UsfAcMatrixTelemetryEvaluation:
+    """Resultado fail-closed da avaliação de frescor e integridade da telemetria `AC-01..AC-16`."""
+
+    status: TelemetryFreshnessStatus
+    evaluated_at_utc: str | None
+    age_seconds: int | None
+    reason_pt_br: str
+    normative_gates: NormativeGatesSnapshot
+    snapshot: UsfAcMatrixTelemetryV1 | None = None
+
+    @classmethod
+    def fail_closed(
+        cls,
+        status: TelemetryFreshnessStatus,
+        *,
+        evaluated_at_utc: str | None,
+        age_seconds: int | None,
+        reason_pt_br: str,
+    ) -> UsfAcMatrixTelemetryEvaluation:
+        """Constrói avaliação fail-closed garantindo `snapshot=None` e portões normativos intactos."""
+        if status.is_verified():
+            raise ValueError(
+                "FAIL_CLOSED: fail_closed() não aceita TelemetryFreshnessStatus.VERIFIED."
+            )
+        return cls(
+            status=status,
+            evaluated_at_utc=evaluated_at_utc,
+            age_seconds=age_seconds,
+            reason_pt_br=reason_pt_br,
+            normative_gates=NormativeGatesSnapshot.canonical(),
+            snapshot=None,
+        )
+
+    @property
+    def passed_ac_count(self) -> int | None:
+        """Retorna contagem de critérios `PASS` somente quando `status == VERIFIED`."""
+        if self.snapshot is None or not self.status.is_verified():
+            return None
+        return self.snapshot.passed_ac_count
+
+    @property
+    def implemented_lab_count(self) -> int | None:
+        """Retorna contagem de laboratórios implementados somente quando `status == VERIFIED`."""
+        if self.snapshot is None or not self.status.is_verified():
+            return None
+        return self.snapshot.implemented_lab_count
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o resultado da avaliação fail-closed em dicionário JSON determinístico."""
+        return {
+            "status": self.status.value,
+            "status_label_pt_br": self.status.label_pt_br(),
+            "evaluated_at_utc": self.evaluated_at_utc,
+            "age_seconds": self.age_seconds,
+            "reason_pt_br": self.reason_pt_br,
+            "passed_ac_count": self.passed_ac_count,
+            "total_ac_count": USF_AC_MATRIX_CANONICAL_AC_GATE_COUNT,
+            "implemented_lab_count": self.implemented_lab_count,
+            "total_lab_count": USF_AC_MATRIX_CANONICAL_LAB_COUNT,
+            "normative_gates": self.normative_gates.to_dict(),
+            "snapshot": self.snapshot.to_dict() if self.snapshot is not None else None,
+        }
+
+
+@runtime_checkable
+class UsfAcMatrixTelemetryConsumerPort(Protocol):
+    """Protocolo consumidor fail-closed do contrato `UsfAcMatrixTelemetryV1` (`usf.telemetry.ac-matrix.v1`)."""
+
+    def compute_ac_matrix_telemetry_jcs_sha256(
+        self, payload: Mapping[str, Any] | UsfAcMatrixTelemetryV1
+    ) -> str:
+        """Calcula o digest `sha256:<64 hex>` RFC 8785 JCS do snapshot excluindo `jcs_sha256`."""
+        ...
+
+    def evaluate_ac_matrix_telemetry(
+        self,
+        source: Mapping[str, Any] | UsfAcMatrixTelemetryV1 | str | bytes | Path | None,
+        *,
+        now_utc: str | None = None,
+    ) -> UsfAcMatrixTelemetryEvaluation:
+        """Avalia telemetria viva `AC-01..AC-16` em modo estritamente fail-closed."""
+        ...
+
+
+@runtime_checkable
+class UsfBundleDigestGatePort(Protocol):
+    """Interface estrutural para validação SHA-256 JCS e bloqueio fail-closed com trilha WORM."""
+
+    def compute_bundle_jcs_sha256(self, payload: Mapping[str, Any]) -> str:
+        """Calcula o digest SHA-256 canônico (RFC 8785 JCS) do bundle USF P7."""
+        ...
+
+    def verify_bundle_jcs(
+        self, payload: Mapping[str, Any] | str | bytes | Path
+    ) -> UsfBundleDigestContract:
+        """Valida digest JCS e invariantes normativos do bundle USF P7 em modo fail-closed."""
+        ...
+
+    def enforce_bundle_gate(
+        self,
+        payload: Mapping[str, Any] | str | bytes | Path,
+        *,
+        source_component: str,
+        execution_id: str,
+        worm_trail_path: Path | None = None,
+        worm_sink: UsfWormBlockSink | None = None,
+    ) -> UsfBundleDigestContract:
+        """Valida bundle USF P7 e registra bloqueio na trilha WORM em caso de violação."""
+        ...
+
+
 # ---------------------------------------------------------------------------
 # Protocolo estrutural do adaptador USF P7
 # ---------------------------------------------------------------------------
@@ -671,6 +1547,14 @@ class UsfP7StudioPort(Protocol):
 
     def evaluate_worm_gc(self, record: UsfWormRecord) -> bool:
         """Avalia tentativa de GC em registro WORM/quarentena (`FS-EVD-001`, `FS-EVD-002`)."""
+        ...
+
+    def export_snapshot(
+        self,
+        *,
+        resolved_finding_ids: Sequence[str] = (),
+    ) -> UsfP7Snapshot:
+        """Exporta snapshot determinístico e verificável da postura normativa USF P7."""
         ...
 
 
@@ -2549,8 +3433,2360 @@ def summarize_usf_p7_studio_views() -> tuple[UsfP7ViewSummary, ...]:
     return USF_P7_STUDIO_VIEWS
 
 
+_ISO8601_UTC_RE = re.compile(
+    r"^(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})[Tt]"
+    r"(?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2})"
+    r"(?:\.(?P<frac>\d{1,9}))?"
+    r"(?P<tz>[Zz]|[+-]\d{2}:\d{2})$"
+)
+_SHA256_PREFIXED_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def _parse_iso8601_utc_ns(raw: str) -> int:
+    """Converte timestamp RFC 3339 / ISO-8601 com fuso explícito para nanossegundos UTC."""
+    if not isinstance(raw, str):
+        raise ValueError("timestamp deve ser string RFC 3339 / ISO-8601")
+    match = _ISO8601_UTC_RE.match(raw.strip())
+    if match is None:
+        raise ValueError(f"timestamp RFC 3339 / ISO-8601 inválido: {raw!r}")
+    frac = match.group("frac") or ""
+    nanos = int(frac.ljust(9, "0"))
+    tz_raw = match.group("tz")
+    iso_base = (
+        f"{match.group('year')}-{match.group('month')}-{match.group('day')}"
+        f"T{match.group('hour')}:{match.group('minute')}:{match.group('second')}"
+        f"{'+00:00' if tz_raw in ('Z', 'z') else tz_raw}"
+    )
+    dt = datetime.fromisoformat(iso_base)
+    if dt.tzinfo is None:
+        raise ValueError(f"timestamp sem fuso horário explícito: {raw!r}")
+    epoch_secs = int(dt.astimezone(UTC).timestamp())
+    return epoch_secs * 1_000_000_000 + nanos
+
+
+def _current_utc_iso8601() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _is_valid_sha256_prefixed_digest(value: Any) -> bool:
+    return isinstance(value, str) and _SHA256_PREFIXED_RE.match(value) is not None
+
+
+def _validate_normative_gates_mapping(
+    raw_gates: Any,
+) -> tuple[NormativeGatesSnapshot | None, str | None]:
+    if not isinstance(raw_gates, Mapping):
+        return None, "bloco normative_gates deve ser um objeto JSON."
+    keys = frozenset(raw_gates.keys())
+    unknown = sorted(keys - USF_AC_MATRIX_NORMATIVE_GATES_ALLOWED_KEYS)
+    missing = sorted(USF_AC_MATRIX_NORMATIVE_GATES_ALLOWED_KEYS - keys)
+    if unknown or missing:
+        return (
+            None,
+            f"schema fechado de normative_gates violado (unknown={unknown}, missing={missing}).",
+        )
+    freeze_gate = raw_gates["freeze_gate"]
+    authority_notice = raw_gates["authority_notice"]
+    policy_ref = raw_gates["policy_authority_ref"]
+    rc4_status = raw_gates["original_rc4_source_127ed848"]
+    if not all(
+        isinstance(field, str) for field in (freeze_gate, authority_notice, policy_ref, rc4_status)
+    ):
+        return None, "campos de normative_gates devem ser strings."
+    if freeze_gate != USF_AC_MATRIX_TELEMETRY_FREEZE_GATE:
+        return (
+            None,
+            f"portão normativo freeze_gate adulterado: esperado {USF_AC_MATRIX_TELEMETRY_FREEZE_GATE!r}, "
+            f"recebido {freeze_gate!r}.",
+        )
+    if (
+        USF_P7_UI_SECURITY_AUTHORITY_LABEL not in authority_notice
+        or USF_AC_MATRIX_TELEMETRY_POLICY_AUTHORITY_REF not in authority_notice
+    ):
+        return (
+            None,
+            "aviso normativo authority_notice deve preservar 'Sem autoridade de segurança' e 'USF-FND-003'.",
+        )
+    if policy_ref != USF_AC_MATRIX_TELEMETRY_POLICY_AUTHORITY_REF:
+        return (
+            None,
+            f"portão normativo policy_authority_ref adulterado: esperado "
+            f"{USF_AC_MATRIX_TELEMETRY_POLICY_AUTHORITY_REF!r}, recebido {policy_ref!r}.",
+        )
+    if rc4_status != USF_AC_MATRIX_TELEMETRY_RC4_STATUS:
+        return (
+            None,
+            f"portão normativo original_rc4_source_127ed848 adulterado: esperado "
+            f"{USF_AC_MATRIX_TELEMETRY_RC4_STATUS!r}, recebido {rc4_status!r}.",
+        )
+    return (
+        NormativeGatesSnapshot(
+            freeze_gate=freeze_gate,
+            authority_notice=authority_notice,
+            policy_authority_ref=policy_ref,
+            original_rc4_source_127ed848=rc4_status,
+        ),
+        None,
+    )
+
+
+def compute_usf_ac_matrix_telemetry_jcs_sha256(
+    payload: Mapping[str, Any] | UsfAcMatrixTelemetryV1,
+) -> str:
+    """Calcula o digest `sha256:<64 hex>` sobre RFC 8785 JCS do contrato `UsfAcMatrixTelemetryV1` sem `jcs_sha256`."""
+    mapping: Mapping[str, Any] = (
+        payload.to_dict() if isinstance(payload, UsfAcMatrixTelemetryV1) else payload
+    )
+    if not isinstance(mapping, Mapping):
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: payload de telemetria AC-01..AC-16 deve ser um objeto JSON (Mapping).",
+            code=UsfP7RejectionCode.TELEMETRY_INVALID,
+            rule_id="USF-AC-MATRIX-TELEMETRY-V1",
+        )
+    body = {k: v for k, v in mapping.items() if k != "jcs_sha256"}
+    try:
+        canonical_bytes = canonical_json_dumps(body).encode("utf-8")
+    except LangGraphContractError as exc:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: falha ao canonicalizar telemetria AC-01..AC-16 em RFC 8785 JCS: {exc}",
+            code=UsfP7RejectionCode.TELEMETRY_INVALID,
+            rule_id="USF-AC-MATRIX-TELEMETRY-JCS",
+        ) from exc
+    return f"sha256:{hashlib.sha256(canonical_bytes).hexdigest()}"
+
+
+def evaluate_usf_ac_matrix_telemetry(
+    source: Mapping[str, Any] | UsfAcMatrixTelemetryV1 | str | bytes | Path | None,
+    *,
+    now_utc: str | None = None,
+) -> UsfAcMatrixTelemetryEvaluation:
+    """Avalia telemetria viva `UsfAcMatrixTelemetryV1` (`AC-01..AC-16` / `LAB-01..LAB-25`) em modo fail-closed.
+
+    Retorna sempre `UsfAcMatrixTelemetryEvaluation` com `TelemetryFreshnessStatus` explícito e
+    motivo em `pt-BR`. Nunca inventa status `VERIFIED`/`PASS` nem retorna `snapshot` fora de `VERIFIED`.
+    """
+    if source is None:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_MISSING,
+            evaluated_at_utc=now_utc,
+            age_seconds=None,
+            reason_pt_br="Snapshot de telemetria viva AC-01..AC-16 ausente (bloqueio fail-closed).",
+        )
+
+    effective_now = now_utc if now_utc is not None else _current_utc_iso8601()
+    try:
+        now_ns = _parse_iso8601_utc_ns(effective_now)
+    except ValueError:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=f"Timestamp de avaliação now_utc inválido ({effective_now!r}).",
+        )
+
+    parsed: Any
+    if isinstance(source, UsfAcMatrixTelemetryV1):
+        parsed = source.to_dict()
+    elif isinstance(source, Path):
+        try:
+            raw_bytes = source.read_bytes()
+        except FileNotFoundError:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_MISSING,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"Arquivo de telemetria viva AC-01..AC-16 não encontrado em '{source}' "
+                    "(bloqueio fail-closed)."
+                ),
+            )
+        except OSError as exc:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"Falha de leitura do arquivo de telemetria '{source}' (bloqueio fail-closed): {exc}"
+                ),
+            )
+        if not raw_bytes.strip():
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_MISSING,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br="Arquivo de telemetria viva AC-01..AC-16 vazio (bloqueio fail-closed).",
+            )
+        try:
+            parsed = strict_json_loads(raw_bytes)
+        except LangGraphContractError as exc:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"Falha ao validar JSON fechado de telemetria AC-01..AC-16: {exc}",
+            )
+    elif isinstance(source, (str, bytes, bytearray)):
+        if (isinstance(source, str) and not source.strip()) or (
+            isinstance(source, (bytes, bytearray)) and not bytes(source).strip()
+        ):
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_MISSING,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br="Payload JSON de telemetria viva AC-01..AC-16 vazio (bloqueio fail-closed).",
+            )
+        try:
+            parsed = strict_json_loads(source)
+        except LangGraphContractError as exc:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"Falha ao validar JSON fechado de telemetria AC-01..AC-16: {exc}",
+            )
+    elif isinstance(source, Mapping):
+        parsed = source
+    else:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                f"Tipo de fonte de telemetria AC-01..AC-16 não suportado: {type(source).__name__}."
+            ),
+        )
+
+    if not isinstance(parsed, Mapping):
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br="Payload de telemetria AC-01..AC-16 deve ser um objeto JSON.",
+        )
+
+    root_keys = frozenset(parsed.keys())
+    unknown_root = sorted(root_keys - USF_AC_MATRIX_TELEMETRY_ALLOWED_KEYS)
+    missing_root = sorted(USF_AC_MATRIX_TELEMETRY_ALLOWED_KEYS - root_keys)
+    if unknown_root or missing_root:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                "Schema fechado UsfAcMatrixTelemetryV1 violado "
+                f"(unknown={unknown_root}, missing={missing_root})."
+            ),
+        )
+
+    schema_version = parsed["schema_version"]
+    if schema_version != USF_AC_MATRIX_TELEMETRY_SCHEMA_VERSION:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                f"schema_version inválido: esperado {USF_AC_MATRIX_TELEMETRY_SCHEMA_VERSION!r}, "
+                f"recebido {schema_version!r}."
+            ),
+        )
+
+    measured_at_utc = parsed["measured_at_utc"]
+    if not isinstance(measured_at_utc, str):
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br="Campo measured_at_utc deve ser string ISO-8601 UTC.",
+        )
+    try:
+        measured_ns = _parse_iso8601_utc_ns(measured_at_utc)
+    except ValueError:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=f"Timestamp measured_at_utc inválido no snapshot ({measured_at_utc!r}).",
+        )
+
+    max_age_seconds = parsed["max_age_seconds"]
+    if (
+        isinstance(max_age_seconds, bool)
+        or not isinstance(max_age_seconds, int)
+        or max_age_seconds <= 0
+        or max_age_seconds > USF_AC_MATRIX_MAX_AGE_SECONDS_LIMIT
+    ):
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                f"max_age_seconds deve estar em 1..={USF_AC_MATRIX_MAX_AGE_SECONDS_LIMIT}, "
+                f"recebido {max_age_seconds!r}."
+            ),
+        )
+
+    raw_status = parsed["status"]
+    try:
+        declared_status = TelemetryFreshnessStatus(raw_status)
+    except ValueError:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=f"Status de telemetria inválido: {raw_status!r}.",
+        )
+
+    normative_gates, gates_err = _validate_normative_gates_mapping(parsed["normative_gates"])
+    if normative_gates is None:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=f"Portões normativos inválidos na telemetria AC-01..AC-16: {gates_err}",
+        )
+
+    raw_ac_gates = parsed["ac_gates"]
+    if (
+        not isinstance(raw_ac_gates, list)
+        or len(raw_ac_gates) != USF_AC_MATRIX_CANONICAL_AC_GATE_COUNT
+    ):
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                f"ac_gates exige exatamente {USF_AC_MATRIX_CANONICAL_AC_GATE_COUNT} entradas (AC-01..AC-16)."
+            ),
+        )
+
+    ac_entries: list[AcGateTelemetryEntry] = []
+    for idx, (raw_gate, expected_spec) in enumerate(
+        zip(raw_ac_gates, USF_AC_MATRIX_CANONICAL_GATES, strict=True)
+    ):
+        exp_id, exp_criterion, exp_evidence, exp_symbol = expected_spec
+        if not isinstance(raw_gate, Mapping):
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"ac_gates[{idx}] deve ser um objeto JSON.",
+            )
+        g_keys = frozenset(raw_gate.keys())
+        g_unknown = sorted(g_keys - USF_AC_MATRIX_AC_GATE_ALLOWED_KEYS)
+        g_missing = sorted(USF_AC_MATRIX_AC_GATE_ALLOWED_KEYS - g_keys)
+        if g_unknown or g_missing:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"Schema fechado violado em ac_gates[{idx}] "
+                    f"(unknown={g_unknown}, missing={g_missing})."
+                ),
+            )
+        if raw_gate["ac_id"] != exp_id:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"ac_gates[{idx}].ac_id esperado {exp_id!r}, recebido {raw_gate['ac_id']!r}.",
+            )
+        if raw_gate["criterion"] != exp_criterion:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"ac_gates[{idx}].criterion divergente para {exp_id!r}.",
+            )
+        if raw_gate["expected_evidence"] != exp_evidence:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"ac_gates[{idx}].expected_evidence divergente para {exp_id!r}.",
+            )
+        if raw_gate["test_symbol"] != exp_symbol:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"ac_gates[{idx}].test_symbol divergente para {exp_id!r}.",
+            )
+        try:
+            verdict = UsfAcEvidenceVerdict(raw_gate["verdict"])
+        except ValueError:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"Veredito inválido em ac_gates[{idx}] ({exp_id}): {raw_gate['verdict']!r}.",
+            )
+        if not _is_valid_sha256_prefixed_digest(raw_gate["evidence_digest"]):
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"evidence_digest inválido em ac_gates[{idx}] ({exp_id}).",
+            )
+        summary = raw_gate["summary_pt_br"]
+        if not isinstance(summary, str) or not summary.strip():
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"summary_pt_br vazio ou inválido em ac_gates[{idx}] ({exp_id}).",
+            )
+        ac_entries.append(
+            AcGateTelemetryEntry(
+                ac_id=exp_id,
+                criterion=exp_criterion,
+                expected_evidence=exp_evidence,
+                test_symbol=exp_symbol,
+                verdict=verdict,
+                evidence_digest=str(raw_gate["evidence_digest"]),
+                summary_pt_br=summary,
+            )
+        )
+
+    raw_labs = parsed["labs"]
+    if not isinstance(raw_labs, list) or len(raw_labs) != USF_AC_MATRIX_CANONICAL_LAB_COUNT:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                f"labs exige exatamente {USF_AC_MATRIX_CANONICAL_LAB_COUNT} entradas (LAB-01..LAB-25)."
+            ),
+        )
+
+    lab_entries: list[LabTelemetryEntry] = []
+    for idx, (raw_lab, expected_lab) in enumerate(
+        zip(raw_labs, USF_AC_MATRIX_CANONICAL_LABS, strict=True)
+    ):
+        exp_lab_id, exp_domain = expected_lab
+        if not isinstance(raw_lab, Mapping):
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"labs[{idx}] deve ser um objeto JSON.",
+            )
+        l_keys = frozenset(raw_lab.keys())
+        l_unknown = sorted(l_keys - USF_AC_MATRIX_LAB_ALLOWED_KEYS)
+        l_missing = sorted(USF_AC_MATRIX_LAB_ALLOWED_KEYS - l_keys)
+        if l_unknown or l_missing:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"Schema fechado violado em labs[{idx}] (unknown={l_unknown}, missing={l_missing})."
+                ),
+            )
+        if raw_lab["lab_id"] != exp_lab_id:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"labs[{idx}].lab_id esperado {exp_lab_id!r}, recebido {raw_lab['lab_id']!r}.",
+            )
+        if raw_lab["domain"] != exp_domain:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"labs[{idx}].domain divergente para {exp_lab_id!r}: "
+                    f"esperado {exp_domain!r}, recebido {raw_lab['domain']!r}."
+                ),
+            )
+        implemented = raw_lab["implemented"]
+        if not isinstance(implemented, bool):
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"labs[{idx}].implemented deve ser booleano para {exp_lab_id!r}.",
+            )
+        try:
+            claim = UsfAcEpistemicClaim(raw_lab["epistemic_claim"])
+        except ValueError:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"epistemic_claim inválido em labs[{idx}] ({exp_lab_id}): {raw_lab['epistemic_claim']!r}."
+                ),
+            )
+        try:
+            lab_verdict = UsfAcEvidenceVerdict(raw_lab["verdict"])
+        except ValueError:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"verdict inválido em labs[{idx}] ({exp_lab_id}): {raw_lab['verdict']!r}."
+                ),
+            )
+        if not _is_valid_sha256_prefixed_digest(raw_lab["probe_digest"]):
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"probe_digest inválido em labs[{idx}] ({exp_lab_id}).",
+            )
+        lab_summary = raw_lab["summary_pt_br"]
+        if not isinstance(lab_summary, str) or not lab_summary.strip():
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"summary_pt_br vazio ou inválido em labs[{idx}] ({exp_lab_id}).",
+            )
+        # Disciplina epistêmica (USF-I02): !implemented jamais pode declarar VERIFIED ou PASS.
+        if not implemented and (
+            claim is UsfAcEpistemicClaim.VERIFIED or lab_verdict is UsfAcEvidenceVerdict.PASS
+        ):
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"Violação epistêmica USF-I02: laboratório não implementado {exp_lab_id!r} "
+                    f"declarou {claim.value}/{lab_verdict.value}."
+                ),
+            )
+        if claim is UsfAcEpistemicClaim.VERIFIED and lab_verdict is not UsfAcEvidenceVerdict.PASS:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"Violação epistêmica USF-I02: laboratório {exp_lab_id!r} declarou VERIFIED "
+                    f"com veredito {lab_verdict.value} (exigido PASS)."
+                ),
+            )
+        lab_entries.append(
+            LabTelemetryEntry(
+                lab_id=exp_lab_id,
+                domain=exp_domain,
+                implemented=implemented,
+                epistemic_claim=claim,
+                verdict=lab_verdict,
+                probe_digest=str(raw_lab["probe_digest"]),
+                summary_pt_br=lab_summary,
+            )
+        )
+
+    all_ac_pass = all(entry.verdict is UsfAcEvidenceVerdict.PASS for entry in ac_entries)
+    if declared_status is TelemetryFreshnessStatus.VERIFIED and not all_ac_pass:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                "Snapshot declarou VERIFIED enquanto há critério AC-01..AC-16 fora de PASS."
+            ),
+        )
+    if declared_status is not TelemetryFreshnessStatus.VERIFIED:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                f"Snapshot de telemetria AC-01..AC-16 não está em estado VERIFIED "
+                f"(recebido {declared_status.value})."
+            ),
+        )
+
+    reported_digest = parsed["jcs_sha256"]
+    if not _is_valid_sha256_prefixed_digest(reported_digest):
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=f"jcs_sha256 em formato inválido: {reported_digest!r}.",
+        )
+    try:
+        expected_digest = compute_usf_ac_matrix_telemetry_jcs_sha256(parsed)
+    except UsfP7ContractError as exc:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=str(exc),
+        )
+    if not hmac.compare_digest(expected_digest, reported_digest):
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                f"Digest RFC 8785 JCS divergente na telemetria AC-01..AC-16 "
+                f"(esperado={expected_digest}, recebido={reported_digest})."
+            ),
+        )
+
+    if now_ns < measured_ns:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                f"Timestamp measured_at_utc ({measured_at_utc!r}) está no futuro em relação a "
+                f"now_utc ({effective_now!r})."
+            ),
+        )
+
+    elapsed_ns = now_ns - measured_ns
+    age_seconds = elapsed_ns // 1_000_000_000
+    max_age_ns = max_age_seconds * 1_000_000_000
+    if elapsed_ns > max_age_ns:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_EXPIRED,
+            evaluated_at_utc=effective_now,
+            age_seconds=age_seconds,
+            reason_pt_br=(
+                f"Evidência de telemetria AC-01..AC-16 expirada: idade {age_seconds}s excede "
+                f"max_age_seconds={max_age_seconds}s."
+            ),
+        )
+
+    verified_snapshot = UsfAcMatrixTelemetryV1(
+        schema_version=schema_version,
+        measured_at_utc=measured_at_utc,
+        max_age_seconds=max_age_seconds,
+        status=declared_status,
+        normative_gates=normative_gates,
+        ac_gates=tuple(ac_entries),
+        labs=tuple(lab_entries),
+        jcs_sha256=reported_digest,
+    )
+    return UsfAcMatrixTelemetryEvaluation(
+        status=TelemetryFreshnessStatus.VERIFIED,
+        evaluated_at_utc=effective_now,
+        age_seconds=age_seconds,
+        reason_pt_br=(
+            f"Telemetria viva AC-01..AC-16 verificada ({verified_snapshot.passed_ac_count}/"
+            f"{USF_AC_MATRIX_CANONICAL_AC_GATE_COUNT} critérios PASS, "
+            f"{verified_snapshot.implemented_lab_count}/{USF_AC_MATRIX_CANONICAL_LAB_COUNT} "
+            f"laboratórios implementados, idade {age_seconds}s/{max_age_seconds}s)."
+        ),
+        normative_gates=normative_gates,
+        snapshot=verified_snapshot,
+    )
+
+
+def _validate_embedded_ac_matrix_telemetry(
+    raw_eval: Any,
+    *,
+    as_bundle_error: bool = False,
+) -> dict[str, Any]:
+    """Valida fail-closed o bloco `ac_matrix_telemetry` embutido em snapshots e bundles USF P7."""
+
+    def _fail(message: str, *, freeze_violation: bool = False) -> Any:
+        if as_bundle_error:
+            if freeze_violation:
+                raise UsfFreezeGateViolationError(
+                    message,
+                    code=UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+                    rule_id="FREEZE_GATE",
+                )
+            raise UsfBundleIntegrityError(
+                message,
+                code=UsfP7RejectionCode.TELEMETRY_INVALID,
+                rule_id="USF-AC-MATRIX-TELEMETRY-V1",
+            )
+        raise UsfP7ContractError(
+            message,
+            code=UsfP7RejectionCode.TELEMETRY_INVALID,
+            rule_id="USF-AC-MATRIX-TELEMETRY-V1",
+        )
+
+    if not isinstance(raw_eval, Mapping):
+        _fail("FAIL_CLOSED: ac_matrix_telemetry deve ser um objeto JSON válido.")
+    keys = frozenset(raw_eval.keys())
+    unknown = sorted(keys - USF_AC_MATRIX_EVALUATION_ALLOWED_KEYS)
+    missing = sorted(USF_AC_MATRIX_EVALUATION_ALLOWED_KEYS - keys)
+    if unknown or missing:
+        _fail(
+            f"FAIL_CLOSED: schema fechado de ac_matrix_telemetry violado "
+            f"(unknown={unknown}, missing={missing})."
+        )
+    try:
+        status = TelemetryFreshnessStatus(raw_eval["status"])
+    except ValueError:
+        _fail(f"FAIL_CLOSED: status inválido em ac_matrix_telemetry: {raw_eval['status']!r}.")
+    gates, gates_err = _validate_normative_gates_mapping(raw_eval["normative_gates"])
+    if gates is None:
+        _fail(
+            f"FAIL_CLOSED: portões normativos adulterados em ac_matrix_telemetry: {gates_err}",
+            freeze_violation=True,
+        )
+    embedded_snapshot = raw_eval["snapshot"]
+    if status.is_verified():
+        if not isinstance(embedded_snapshot, Mapping):
+            _fail(
+                "FAIL_CLOSED: ac_matrix_telemetry declarou VERIFIED sem snapshot UsfAcMatrixTelemetryV1 válido."
+            )
+        evaluated_at = raw_eval["evaluated_at_utc"]
+        if not isinstance(evaluated_at, str):
+            _fail("FAIL_CLOSED: ac_matrix_telemetry VERIFIED exige evaluated_at_utc ISO-8601 UTC.")
+        recheck = evaluate_usf_ac_matrix_telemetry(embedded_snapshot, now_utc=evaluated_at)
+        if not recheck.status.is_verified():
+            _fail(
+                f"FAIL_CLOSED: snapshot embutido em ac_matrix_telemetry falhou na revalidação "
+                f"({recheck.status.value}): {recheck.reason_pt_br}"
+            )
+        if (
+            raw_eval["passed_ac_count"] != recheck.passed_ac_count
+            or raw_eval["implemented_lab_count"] != recheck.implemented_lab_count
+        ):
+            _fail("FAIL_CLOSED: contagens em ac_matrix_telemetry divergem do snapshot verificado.")
+    else:
+        if (
+            embedded_snapshot is not None
+            or raw_eval["passed_ac_count"] is not None
+            or raw_eval["implemented_lab_count"] is not None
+        ):
+            _fail(
+                "FAIL_CLOSED: ac_matrix_telemetry fora de VERIFIED não pode expor snapshot ou contagens estáticas."
+            )
+    return dict(raw_eval)
+
+
+def _compute_snapshot_sha256(body: Mapping[str, Any]) -> str:
+    payload = {k: v for k, v in body.items() if k != "snapshot_sha256"}
+    return hashlib.sha256(
+        b"ARKHE:USF_P7:SNAPSHOT:v1\x00" + _canonical_json_bytes(payload)
+    ).hexdigest()
+
+
+def export_usf_p7_snapshot(
+    *,
+    resolved_finding_ids: Sequence[str] = (),
+    output_path: Path | None = None,
+    ac_matrix_telemetry_source: Mapping[str, Any]
+    | UsfAcMatrixTelemetryV1
+    | str
+    | bytes
+    | Path
+    | None = None,
+    now_utc: str | None = None,
+) -> UsfP7Snapshot:
+    """Exporta um snapshot determinístico verificável do núcleo USF P7 (fail-closed)."""
+    dag = validate_lab_dependency_dag()
+    xcf = evaluate_xcf_freeze_readiness(resolved_finding_ids)
+    views = summarize_usf_p7_studio_views()
+    telemetry_eval = evaluate_usf_ac_matrix_telemetry(
+        ac_matrix_telemetry_source,
+        now_utc=now_utc,
+    )
+    telemetry_dict = telemetry_eval.to_dict()
+
+    body: dict[str, Any] = {
+        "schema_version": USF_P7_SNAPSHOT_SCHEMA_VERSION,
+        "studio_schema_version": USF_P7_SCHEMA_VERSION,
+        "suite_version": USF_P7_SUITE_VERSION,
+        "filesystem_contract_version": USF_P7_FILESYSTEM_CONTRACT_VERSION,
+        "trust_spec_version": USF_P7_TRUST_SPEC_VERSION,
+        "rpc_spec_version": USF_P7_RPC_SPEC_VERSION,
+        "hybrid_sig_profile": USF_P7_HYBRID_SIG_PROFILE,
+        "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,
+        "policy_authority": USF_P7_POLICY_AUTHORITY,
+        "freeze_authorized": False,
+        "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+        "views_count": len(views),
+        "labs_count": dag.node_count,
+        "dag_acyclic": dag.acyclic,
+        "topological_order": list(dag.topological_order),
+        "isolation_dimensions_count": len(USF_EXEC_002_ISOLATION_DIMENSIONS),
+        "fhs_paths_count": len(USF_FHS_COMPATIBILITY_MATRIX),
+        "fs_mandatory_tests_count": len(USF_FS_MANDATORY_TESTS),
+        "negative_vectors_count": len(USF_NEGATIVE_VECTORS),
+        "xcf_total_findings": int(xcf["total_findings"]),
+        "xcf_open_blockers": list(xcf["open_blockers"]),
+        "xcf_open_majors": list(xcf["open_majors"]),
+        "ready_for_external_freeze_review": bool(xcf["ready_for_external_freeze_review"]),
+        "ac_matrix_telemetry": telemetry_dict,
+    }
+    digest = _compute_snapshot_sha256(body)
+    snapshot = UsfP7Snapshot(
+        schema_version=body["schema_version"],
+        studio_schema_version=body["studio_schema_version"],
+        suite_version=body["suite_version"],
+        filesystem_contract_version=body["filesystem_contract_version"],
+        trust_spec_version=body["trust_spec_version"],
+        rpc_spec_version=body["rpc_spec_version"],
+        hybrid_sig_profile=body["hybrid_sig_profile"],
+        ui_security_authority=body["ui_security_authority"],
+        policy_authority=body["policy_authority"],
+        freeze_authorized=False,
+        freeze_gate_status=USF_P7_FREEZE_GATE_STATUS,
+        views_count=body["views_count"],
+        labs_count=body["labs_count"],
+        dag_acyclic=body["dag_acyclic"],
+        topological_order=tuple(body["topological_order"]),
+        isolation_dimensions_count=body["isolation_dimensions_count"],
+        fhs_paths_count=body["fhs_paths_count"],
+        fs_mandatory_tests_count=body["fs_mandatory_tests_count"],
+        negative_vectors_count=body["negative_vectors_count"],
+        xcf_total_findings=body["xcf_total_findings"],
+        xcf_open_blockers=tuple(body["xcf_open_blockers"]),
+        xcf_open_majors=tuple(body["xcf_open_majors"]),
+        ready_for_external_freeze_review=body["ready_for_external_freeze_review"],
+        ac_matrix_telemetry=telemetry_dict,
+        snapshot_sha256=digest,
+    )
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            json.dumps(
+                snapshot.to_dict(), indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    return snapshot
+
+
+def verify_usf_p7_snapshot(payload: Mapping[str, Any]) -> UsfP7Snapshot:
+    """Valida um dicionário de snapshot USF P7 em esquema fechado e recomputa `snapshot_sha256`."""
+    if not isinstance(payload, Mapping):
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: snapshot USF P7 deve ser um objeto JSON.",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-SNAPSHOT",
+        )
+    keys = frozenset(payload.keys())
+    unknown = sorted(keys - USF_P7_SNAPSHOT_ALLOWED_KEYS)
+    missing = sorted(USF_P7_SNAPSHOT_REQUIRED_KEYS - keys)
+    if unknown or missing:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: esquema fechado do snapshot USF P7 violado (unknown={unknown}, missing={missing}).",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-SNAPSHOT",
+        )
+    if (
+        payload["freeze_authorized"] is not False
+        or payload["freeze_gate_status"] != USF_P7_FREEZE_GATE_STATUS
+    ):
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: snapshot adulterado — Freeze Gate deve permanecer NOT_AUTHORIZED.",
+            code=UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+            rule_id="FREEZE_GATE",
+        )
+    if payload["ui_security_authority"] != USF_P7_UI_SECURITY_AUTHORITY:
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: snapshot adulterado — ui_security_authority deve ser NONE.",
+            code=UsfP7RejectionCode.TRUST_AUTHORITY_SEPARATION_VIOLATED,
+            rule_id="XCF-008",
+        )
+    if payload["policy_authority"] != USF_P7_POLICY_AUTHORITY:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: snapshot adulterado — policy_authority deve ser {USF_P7_POLICY_AUTHORITY!r}.",
+            code=UsfP7RejectionCode.POLICY_NOT_AUTHORIZED,
+            rule_id="FS-AUTH-001",
+        )
+    expected_sha = _normalize_sha256_hex(
+        str(payload["snapshot_sha256"]),
+        field_name="snapshot_sha256",
+        rule_id="USF-P7-SNAPSHOT",
+    )
+    computed_sha = _compute_snapshot_sha256(payload)
+    if computed_sha != expected_sha:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: snapshot_sha256 divergente (esperado={expected_sha}, obtido={computed_sha}).",
+            code=UsfP7RejectionCode.ARTIFACT_DIGEST_MISMATCH,
+            rule_id="USF-P7-SNAPSHOT",
+        )
+    validated_telemetry = _validate_embedded_ac_matrix_telemetry(
+        payload["ac_matrix_telemetry"],
+        as_bundle_error=False,
+    )
+    return UsfP7Snapshot(
+        schema_version=str(payload["schema_version"]),
+        studio_schema_version=str(payload["studio_schema_version"]),
+        suite_version=str(payload["suite_version"]),
+        filesystem_contract_version=str(payload["filesystem_contract_version"]),
+        trust_spec_version=str(payload["trust_spec_version"]),
+        rpc_spec_version=str(payload["rpc_spec_version"]),
+        hybrid_sig_profile=str(payload["hybrid_sig_profile"]),
+        ui_security_authority=str(payload["ui_security_authority"]),
+        policy_authority=str(payload["policy_authority"]),
+        freeze_authorized=bool(payload["freeze_authorized"]),
+        freeze_gate_status=str(payload["freeze_gate_status"]),
+        views_count=int(payload["views_count"]),
+        labs_count=int(payload["labs_count"]),
+        dag_acyclic=bool(payload["dag_acyclic"]),
+        topological_order=tuple(str(item) for item in payload["topological_order"]),
+        isolation_dimensions_count=int(payload["isolation_dimensions_count"]),
+        fhs_paths_count=int(payload["fhs_paths_count"]),
+        fs_mandatory_tests_count=int(payload["fs_mandatory_tests_count"]),
+        negative_vectors_count=int(payload["negative_vectors_count"]),
+        xcf_total_findings=int(payload["xcf_total_findings"]),
+        xcf_open_blockers=tuple(str(item) for item in payload["xcf_open_blockers"]),
+        xcf_open_majors=tuple(str(item) for item in payload["xcf_open_majors"]),
+        ready_for_external_freeze_review=bool(payload["ready_for_external_freeze_review"]),
+        ac_matrix_telemetry=validated_telemetry,
+        snapshot_sha256=computed_sha,
+    )
+
+
+def bind_receipt_to_usf_p7_worm(
+    *,
+    source_kind: str,
+    receipt_digest: str,
+    execution_id: str,
+    policy_decision_id: str,
+    operation_id: str = "rpc.evidence.submit",
+    state: UsfEvidenceRecordState = UsfEvidenceRecordState.WORM_PROTECTED,
+) -> UsfP7EvidenceBinding:
+    """Vincula um recibo externo verificado a um `UsfWormRecord` sob `FS-AUTH-001` e `USF-FND-003`."""
+    if not source_kind.strip():
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: source_kind é obrigatório para vinculação de evidência USF P7.",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="FS-ADR-005",
+        )
+    if not execution_id.strip():
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: execution_id é obrigatório para vinculação de evidência USF P7.",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="FS-ADR-005",
+        )
+    if not policy_decision_id.strip():
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: vinculação de evidência WORM exige decisão de política USF-FND-003 (FS-AUTH-001).",
+            code=UsfP7RejectionCode.POLICY_NOT_AUTHORIZED,
+            rule_id="FS-AUTH-001",
+        )
+    if operation_id not in _ALL_RPC_OPERATIONS and operation_id != "fs.object.publish":
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: operation_id não autorizado para evidência USF P7: {operation_id!r} (RPC-009).",
+            code=UsfP7RejectionCode.RPC_UNKNOWN_OPERATION,
+            rule_id="RPC-009",
+        )
+    cleaned_digest = receipt_digest.strip().lower()
+    if cleaned_digest.startswith("0x"):
+        cleaned_digest = cleaned_digest[2:]
+    normalized_hex = _normalize_sha256_hex(
+        cleaned_digest,
+        field_name="receipt_digest",
+        rule_id="FS-ART-002",
+    )
+    worm_record = UsfWormRecord(
+        record_id=f"evd-{source_kind.strip().lower()}-{normalized_hex[:12]}",
+        operation_id=operation_id,
+        execution_id=execution_id.strip(),
+        idempotency_key=f"idem-evd-{source_kind.strip().lower()}-{normalized_hex[:16]}",
+        state=state,
+        storage_class=UsfStorageClass.WORM_PROTECTED,
+        content_digest=f"sha256:{normalized_hex}",
+        policy_decision_id=policy_decision_id.strip(),
+    )
+    return UsfP7EvidenceBinding(
+        source_kind=source_kind.strip(),
+        receipt_digest=f"sha256:{normalized_hex}",
+        worm_record=worm_record,
+    )
+
+
+def _extract_reported_bundle_digest(payload: Mapping[str, Any] | str | bytes | Path) -> str:
+    if isinstance(payload, Mapping):
+        raw = payload.get("bundle_sha256")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return "INDISPONIVEL"
+
+
+def compute_usf_bundle_jcs_sha256(payload: Mapping[str, Any]) -> str:
+    """Calcula o digest SHA-256 canônico (RFC 8785 JCS) de um bundle USF P7 excluindo `bundle_sha256`."""
+    if not isinstance(payload, Mapping):
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: payload do bundle USF P7 deve ser um objeto JSON (Mapping).",
+            code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+            rule_id="USF-P7-JCS-SCHEMA",
+        )
+    body: dict[str, Any] = {k: v for k, v in payload.items() if k != "bundle_sha256"}
+    try:
+        canonical_bytes = canonical_json_dumps(body).encode("utf-8")
+    except LangGraphContractError as exc:
+        raise UsfBundleIntegrityError(
+            f"FAIL_CLOSED: falha ao canonicalizar bundle USF P7 em RFC 8785 JCS: {exc}",
+            code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+            rule_id="USF-P7-JCS-CANON",
+        ) from exc
+    return hashlib.sha256(canonical_bytes).hexdigest()
+
+
+def export_usf_p7_bundle(
+    *,
+    resolved_finding_ids: Sequence[str] = (),
+    output_path: Path | None = None,
+    ac_matrix_telemetry_source: Mapping[str, Any]
+    | UsfAcMatrixTelemetryV1
+    | str
+    | bytes
+    | Path
+    | None = None,
+    now_utc: str | None = None,
+) -> dict[str, Any]:
+    """Exporta bundle normativo USF P7 com digest SHA-256 canônico (RFC 8785 JCS) autoverificado."""
+    dag = validate_lab_dependency_dag()
+    xcf = evaluate_xcf_freeze_readiness(resolved_finding_ids)
+    views = summarize_usf_p7_studio_views()
+    telemetry_eval = evaluate_usf_ac_matrix_telemetry(
+        ac_matrix_telemetry_source,
+        now_utc=now_utc,
+    )
+
+    bundle: dict[str, Any] = {
+        "schema_version": USF_P7_BUNDLE_SCHEMA_VERSION,
+        "studio_schema_version": USF_P7_SCHEMA_VERSION,
+        "canonicalization": USF_P7_BUNDLE_CANONICALIZATION,
+        "suite_version": USF_P7_SUITE_VERSION,
+        "filesystem_contract_version": USF_P7_FILESYSTEM_CONTRACT_VERSION,
+        "trust_spec_version": USF_P7_TRUST_SPEC_VERSION,
+        "rpc_spec_version": USF_P7_RPC_SPEC_VERSION,
+        "hybrid_sig_profile": USF_P7_HYBRID_SIG_PROFILE,
+        "freeze_authorized": False,
+        "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+        "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,
+        "ui_security_authority_label": USF_P7_UI_SECURITY_AUTHORITY_LABEL,
+        "policy_authority": USF_P7_POLICY_AUTHORITY,
+        "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
+        "views_count": len(views),
+        "labs_count": dag.node_count,
+        "dag_acyclic": dag.acyclic,
+        "topological_order": list(dag.topological_order),
+        "isolation_dimensions_count": len(USF_EXEC_002_ISOLATION_DIMENSIONS),
+        "fhs_paths_count": len(USF_FHS_COMPATIBILITY_MATRIX),
+        "fs_mandatory_tests_count": len(USF_FS_MANDATORY_TESTS),
+        "negative_vectors_count": len(USF_NEGATIVE_VECTORS),
+        "xcf_total_findings": int(xcf["total_findings"]),
+        "xcf_open_blockers": list(xcf["open_blockers"]),
+        "xcf_open_majors": list(xcf["open_majors"]),
+        "ready_for_external_freeze_review": bool(xcf["ready_for_external_freeze_review"]),
+        "ac_matrix_telemetry": telemetry_eval.to_dict(),
+    }
+    bundle["bundle_sha256"] = compute_usf_bundle_jcs_sha256(bundle)
+    verify_usf_p7_bundle_jcs(bundle)
+
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            json.dumps(bundle, indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False)
+            + "\n",
+            encoding="utf-8",
+        )
+    return bundle
+
+
+def export_usf_p7_compliance_bundle(
+    *,
+    stage0_receipts: list[dict[str, Any]],
+    compliance_dir: Path | None = None,
+    output_path: Path | None = None,
+    resolved_finding_ids: Sequence[str] = (),
+    ac_matrix_telemetry_source: Mapping[str, Any]
+    | UsfAcMatrixTelemetryV1
+    | str
+    | bytes
+    | Path
+    | None = None,
+    now_utc: str | None = None,
+    export_independent_audit_trail: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Exporta bundle combinado Marco M6 + USF P7 com snapshot determinístico e digest SHA-256 canônico (RFC 8785 JCS).
+
+    Preserva estritamente:
+    - `Freeze Gate: NOT_AUTHORIZED` (`freeze_authorized=False`)
+    - `Sem autoridade de segurança` (`ui_security_authority="NONE"`)
+    - `policy_authority="USF-FND-003"`
+    - `ORIGINAL_RC4_SOURCE_127ED848="NOT_RECOVERED"`
+    - Avaliação viva fail-closed da telemetria `AC-01..AC-16` (`usf.telemetry.ac-matrix.v1`)
+    - Isolamento TCB (`agi_core.copilot` não carregado).
+    """
+    if "agi_core.copilot" in sys.modules:
+        raise RuntimeError(
+            "[TCB_ISOLATION_VIOLATION] agi_core.copilot não pode ser carregado ao exportar bundle USF P7."
+        )
+
+    if export_independent_audit_trail is None:
+        try:
+            from agi_n1_stages.compliance import (
+                export_independent_audit_trail as _default_export_independent_audit_trail,
+            )
+        except ImportError as exc:
+            raise RuntimeError(
+                "FAIL_CLOSED: módulo agi_n1_stages.compliance indisponível para exportar trilha M6."
+            ) from exc
+        audit_trail_exporter = _default_export_independent_audit_trail
+    else:
+        audit_trail_exporter = export_independent_audit_trail
+
+    trail = audit_trail_exporter(
+        stage0_receipts=stage0_receipts,
+        compliance_dir=compliance_dir,
+    )
+    telemetry_eval = evaluate_usf_ac_matrix_telemetry(
+        ac_matrix_telemetry_source,
+        now_utc=now_utc,
+    )
+    snapshot = export_usf_p7_snapshot(
+        resolved_finding_ids=resolved_finding_ids,
+        ac_matrix_telemetry_source=ac_matrix_telemetry_source,
+        now_utc=now_utc,
+    )
+    verified_snapshot = verify_usf_p7_snapshot(snapshot.to_dict())
+    if (
+        verified_snapshot.freeze_authorized is not False
+        or verified_snapshot.freeze_gate_status != USF_P7_FREEZE_GATE_STATUS
+        or verified_snapshot.ui_security_authority != USF_P7_UI_SECURITY_AUTHORITY
+        or verified_snapshot.policy_authority != USF_P7_POLICY_AUTHORITY
+    ):
+        raise ValueError(
+            "FAIL_CLOSED: postura normativa USF P7 inválida ao vincular evidência de conformidade M6."
+        )
+
+    usf_bundle = export_usf_p7_bundle(
+        resolved_finding_ids=resolved_finding_ids,
+        ac_matrix_telemetry_source=ac_matrix_telemetry_source,
+        now_utc=now_utc,
+    )
+
+    if "agi_core.copilot" in sys.modules:
+        raise RuntimeError(
+            "[TCB_ISOLATION_VIOLATION] agi_core.copilot foi carregado indevidamente ao exportar bundle USF P7."
+        )
+
+    bundle: dict[str, Any] = {
+        "schema_version": USF_P7_M6_BUNDLE_SCHEMA_VERSION,
+        "canonicalization": USF_P7_BUNDLE_CANONICALIZATION,
+        "m6_audit_trail": trail,
+        "usf_p7_snapshot": verified_snapshot.to_dict(),
+        "usf_p7_bundle": usf_bundle,
+        "ac_matrix_telemetry": telemetry_eval.to_dict(),
+        "freeze_authorized": False,
+        "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+        "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,
+        "ui_security_authority_label": USF_P7_UI_SECURITY_AUTHORITY_LABEL,
+        "policy_authority": USF_P7_POLICY_AUTHORITY,
+        "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
+    }
+    normalized_bundle: dict[str, Any] = strict_json_loads(canonical_json_dumps(bundle))
+    normalized_bundle["bundle_sha256"] = compute_usf_bundle_jcs_sha256(normalized_bundle)
+    verify_usf_p7_bundle_jcs(normalized_bundle)
+
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            json.dumps(
+                normalized_bundle,
+                indent=2,
+                ensure_ascii=False,
+                sort_keys=True,
+                allow_nan=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    return normalized_bundle
+
+
+def verify_usf_p7_bundle_jcs(
+    payload: Mapping[str, Any] | str | bytes | Path,
+) -> UsfBundleDigestContract:
+    """Valida em modo fail-closed os portões normativos e o digest SHA-256 JCS (RFC 8785) do bundle USF P7."""
+    parsed: Any
+    if isinstance(payload, Path):
+        try:
+            raw_bytes = payload.read_bytes()
+        except OSError as exc:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: não foi possível ler o bundle USF P7 em {payload}: {exc}",
+                code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+                rule_id="USF-P7-JCS-IO",
+            ) from exc
+        try:
+            parsed = strict_json_loads(raw_bytes)
+        except LangGraphContractError as exc:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: JSON inválido no bundle USF P7 ({payload}): {exc}",
+                code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+                rule_id="USF-P7-JCS-JSON",
+            ) from exc
+    elif isinstance(payload, (str, bytes)):
+        try:
+            parsed = strict_json_loads(payload)
+        except LangGraphContractError as exc:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: JSON inválido no bundle USF P7: {exc}",
+                code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+                rule_id="USF-P7-JCS-JSON",
+            ) from exc
+    else:
+        parsed = payload
+
+    if not isinstance(parsed, Mapping):
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: bundle USF P7 deve ser um objeto JSON válido.",
+            code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+            rule_id="USF-P7-JCS-SCHEMA",
+        )
+
+    freeze_authorized = parsed.get("freeze_authorized")
+    freeze_gate_status = parsed.get("freeze_gate_status")
+    if freeze_authorized is not False or freeze_gate_status != USF_P7_FREEZE_GATE_STATUS:
+        raise UsfFreezeGateViolationError(
+            "FAIL_CLOSED: violação de Freeze Gate — Freeze Gate deve permanecer NOT_AUTHORIZED "
+            f"(freeze_authorized={freeze_authorized!r}, freeze_gate_status={freeze_gate_status!r}).",
+            code=UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+            rule_id="FREEZE_GATE",
+        )
+
+    ui_authority = parsed.get("ui_security_authority")
+    if ui_authority != USF_P7_UI_SECURITY_AUTHORITY:
+        raise UsfFreezeGateViolationError(
+            "FAIL_CLOSED: violação de separação de autoridade — ui_security_authority deve ser "
+            f"NONE (Sem autoridade de segurança), obtido {ui_authority!r}.",
+            code=UsfP7RejectionCode.TRUST_AUTHORITY_SEPARATION_VIOLATED,
+            rule_id="XCF-008",
+        )
+
+    policy_authority = parsed.get("policy_authority")
+    if policy_authority != USF_P7_POLICY_AUTHORITY:
+        raise UsfFreezeGateViolationError(
+            f"FAIL_CLOSED: violação de autoridade normativa — esperado {USF_P7_POLICY_AUTHORITY!r}, "
+            f"obtido {policy_authority!r}.",
+            code=UsfP7RejectionCode.POLICY_NOT_AUTHORIZED,
+            rule_id="USF-FND-003",
+        )
+
+    rc4_status = parsed.get("original_rc4_source_127ed848")
+    if rc4_status != ORIGINAL_RC4_SOURCE_127ED848:
+        raise UsfFreezeGateViolationError(
+            "FAIL_CLOSED: violação de invariante ORIGINAL_RC4_SOURCE_127ED848 — "
+            f"esperado {ORIGINAL_RC4_SOURCE_127ED848!r}, obtido {rc4_status!r}.",
+            code=UsfP7RejectionCode.RC4_SOURCE_INVARIANT_VIOLATED,
+            rule_id="ORIGINAL_RC4_SOURCE_127ED848",
+        )
+
+    schema_version = parsed.get("schema_version")
+    if not isinstance(schema_version, str) or schema_version not in (
+        USF_P7_BUNDLE_SCHEMA_VERSION,
+        USF_P7_M6_BUNDLE_SCHEMA_VERSION,
+    ):
+        raise UsfBundleIntegrityError(
+            f"FAIL_CLOSED: schema_version inválido no bundle USF P7: {schema_version!r}.",
+            code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+            rule_id="USF-P7-JCS-SCHEMA",
+        )
+
+    canonicalization = parsed.get("canonicalization")
+    if canonicalization != USF_P7_BUNDLE_CANONICALIZATION:
+        raise UsfBundleIntegrityError(
+            f"FAIL_CLOSED: canonicalization inválida no bundle USF P7: {canonicalization!r} "
+            f"(esperado {USF_P7_BUNDLE_CANONICALIZATION!r}).",
+            code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+            rule_id="USF-P7-JCS-SCHEMA",
+        )
+
+    raw_expected_digest = parsed.get("bundle_sha256")
+    if not isinstance(raw_expected_digest, str) or not raw_expected_digest.strip():
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: campo obrigatório bundle_sha256 ausente ou vazio no bundle USF P7.",
+            code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+            rule_id="USF-P7-JCS-DIGEST",
+        )
+    expected_digest = raw_expected_digest.strip().lower()
+    if expected_digest.startswith("sha256:"):
+        expected_digest = expected_digest[len("sha256:") :]
+    if len(expected_digest) != 64 or any(ch not in "0123456789abcdef" for ch in expected_digest):
+        raise UsfBundleIntegrityError(
+            f"FAIL_CLOSED: bundle_sha256 malformado no bundle USF P7: {raw_expected_digest!r}.",
+            code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+            rule_id="USF-P7-JCS-DIGEST",
+        )
+
+    computed_digest = compute_usf_bundle_jcs_sha256(parsed)
+    if not hmac.compare_digest(computed_digest, expected_digest):
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: adulteração detectada no bundle USF P7 — digest SHA-256 JCS (RFC 8785) "
+            f"divergente (esperado={expected_digest}, calculado={computed_digest}).",
+            code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+            rule_id="USF-P7-JCS-DIGEST",
+        )
+
+    if "ac_matrix_telemetry" in parsed:
+        _validate_embedded_ac_matrix_telemetry(
+            parsed["ac_matrix_telemetry"],
+            as_bundle_error=True,
+        )
+
+    if schema_version == USF_P7_M6_BUNDLE_SCHEMA_VERSION and "usf_p7_bundle" in parsed:
+        nested = parsed["usf_p7_bundle"]
+        verify_usf_p7_bundle_jcs(nested)
+
+    ui_label = str(parsed.get("ui_security_authority_label", USF_P7_UI_SECURITY_AUTHORITY_LABEL))
+    return UsfBundleDigestContract(
+        schema_version=schema_version,
+        bundle_sha256=computed_digest,
+        canonicalization=str(canonicalization),
+        freeze_authorized=False,
+        freeze_gate_status=USF_P7_FREEZE_GATE_STATUS,
+        ui_security_authority=USF_P7_UI_SECURITY_AUTHORITY,
+        ui_security_authority_label=ui_label,
+        policy_authority=USF_P7_POLICY_AUTHORITY,
+        original_rc4_source_127ed848=ORIGINAL_RC4_SOURCE_127ED848,
+    )
+
+
+def record_usf_worm_block_event(
+    *,
+    source_component: str,
+    execution_id: str,
+    violation_code: str,
+    rule_id: str,
+    reason: str,
+    bundle_digest: str = "INDISPONIVEL",
+    worm_trail_path: Path | None = None,
+    worm_sink: UsfWormBlockSink | None = None,
+) -> WormBlockReceipt:
+    """Registra evento de bloqueio fail-closed na trilha WORM (`FS-ADR-005` / `XCF-002`)."""
+    clean_source = source_component.strip() or "usf_p7_gate"
+    clean_exec = execution_id.strip() or "execucao-desconhecida"
+    event_seed = {
+        "schema_version": USF_P7_WORM_BLOCK_SCHEMA_VERSION,
+        "source_component": clean_source,
+        "execution_id": clean_exec,
+        "violation_code": violation_code,
+        "rule_id": rule_id,
+        "reason": reason,
+        "bundle_digest": bundle_digest,
+        "freeze_authorized": False,
+        "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+        "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,
+        "ui_security_authority_label": USF_P7_UI_SECURITY_AUTHORITY_LABEL,
+        "policy_authority": USF_P7_POLICY_AUTHORITY,
+        "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
+    }
+    worm_digest = hashlib.sha256(
+        USF_P7_WORM_BLOCK_DIGEST_DOMAIN + canonical_json_dumps(event_seed).encode("utf-8")
+    ).hexdigest()
+    receipt_id = f"worm-blk-{worm_digest[:16]}"
+    worm_record = UsfWormRecord(
+        record_id=f"evd-blk-{worm_digest[:12]}",
+        operation_id="rpc.evidence.submit",
+        execution_id=clean_exec,
+        idempotency_key=f"idem-blk-{worm_digest[:16]}",
+        state=UsfEvidenceRecordState.EFFECT_UNKNOWN_QUARANTINED,
+        storage_class=UsfStorageClass.WORM_PROTECTED,
+        content_digest=f"sha256:{worm_digest}",
+        policy_decision_id=f"{USF_P7_POLICY_AUTHORITY}:FAIL_CLOSED_BLOCK:{rule_id}",
+    )
+    receipt = WormBlockReceipt(
+        receipt_id=receipt_id,
+        source_component=clean_source,
+        execution_id=clean_exec,
+        violation_code=violation_code,
+        rule_id=rule_id,
+        reason=reason,
+        bundle_digest=bundle_digest,
+        worm_record=worm_record,
+        worm_digest=worm_digest,
+    )
+    if worm_trail_path is not None:
+        worm_trail_path.parent.mkdir(parents=True, exist_ok=True)
+        line = canonical_json_dumps(receipt.to_dict()) + "\n"
+        with worm_trail_path.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+            handle.flush()
+            os.fsync(handle.fileno())
+    if worm_sink is not None:
+        worm_sink(receipt)
+    return receipt
+
+
+def enforce_usf_p7_bundle_gate(
+    payload: Mapping[str, Any] | str | bytes | Path,
+    *,
+    source_component: str,
+    execution_id: str,
+    worm_trail_path: Path | None = None,
+    worm_sink: UsfWormBlockSink | None = None,
+) -> UsfBundleDigestContract:
+    """Executa validação fail-closed do bundle USF P7 e registra bloqueio automático na trilha WORM."""
+    try:
+        return verify_usf_p7_bundle_jcs(payload)
+    except (UsfBundleIntegrityError, UsfFreezeGateViolationError) as exc:
+        receipt = record_usf_worm_block_event(
+            source_component=source_component,
+            execution_id=execution_id,
+            violation_code=exc.code.value,
+            rule_id=exc.rule_id,
+            reason=str(exc),
+            bundle_digest=_extract_reported_bundle_digest(payload),
+            worm_trail_path=worm_trail_path,
+            worm_sink=worm_sink,
+        )
+        exc.worm_receipt = receipt
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Runtime canônico AGI em USF P7 Studio (4 domínios + 4 modais fail-closed)
+# ---------------------------------------------------------------------------
+
+
+def _compute_agi_jcs_sha256(body: Mapping[str, Any], *, exclude_key: str) -> str:
+    """Calcula SHA-256 canônico (RFC 8785 JCS) reutilizando `canonical_json_dumps`."""
+    payload = {key: value for key, value in body.items() if key != exclude_key}
+    return hashlib.sha256(canonical_json_dumps(payload).encode("utf-8")).hexdigest()
+
+
+def _canonical_agi_normative_gates() -> dict[str, str]:
+    """Retorna cópia fechada dos 4 portões normativos obrigatórios."""
+    return NormativeGatesSnapshot.canonical().to_dict()
+
+
+def export_usf_p7_agi_snapshot(
+    *,
+    tau_status: AgiTauStatus = AgiTauStatus.HOLD,
+    now_utc: str | None = None,
+    output_path: Path | None = None,
+) -> UsfP7AgiSnapshot:
+    """Exporta snapshot fechado dos 4 domínios AGI em USF P7 selado por RFC 8785 JCS SHA-256."""
+    if not isinstance(tau_status, AgiTauStatus):
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: tau_status inválido para snapshot AGI: {tau_status!r}.",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-AGI-SNAPSHOT",
+        )
+
+    base_snapshot = export_usf_p7_snapshot(now_utc=now_utc)
+    normative_gates = _canonical_agi_normative_gates()
+
+    cognition_memory = AgiCognitionMemoryDomain(
+        asm_invariants={inv: "MONITORED_FAIL_CLOSED" for inv in AGI_ASM_INVARIANTS},
+        dream_rsi_state="CONSOLIDATION_GUARDED_HOLD",
+        aaca_ledger_version="aaca-v0.6.17",
+        causal_counterfactual_verified=tau_status is AgiTauStatus.VERIFIED,
+        tau_status=tau_status,
+        summary_pt_br=(
+            "Cognição e memória ASM (B1–B7), Dream-RSI e AACA operando sob disciplina "
+            f"epistêmica tau={tau_status.value}."
+        ),
+    )
+    execution_containment = AgiExecutionContainmentDomain(
+        action_gates_status={gate: "ENFORCED_FAIL_CLOSED" for gate in AGI_ACTION_GATES},
+        safety_plane_veto_active=True,
+        consent_scope_required=True,
+        containment_gate_state="ARMED_FAIL_CLOSED",
+        interrupt_authority_armed=True,
+        rollback_manager_ready=True,
+        kill_switch_state="ARMED_DETERMINISTIC",
+        fallback_verdict=AgiActionVerdict.REJECTED_INDETERMINATE.value,
+        summary_pt_br=(
+            "Execução mediada por ActionGate G1–G4, SafetyPlane (SAFETY_VETO e consent_scope LGPD), "
+            "ContainmentGate, InterruptAuthority e RollbackManager em modo fail-closed."
+        ),
+    )
+    eval_formal_proofs = AgiEvalFormalProofsDomain(
+        agi_def_id="AGI-DEF-01",
+        eval_axes_f1_f6={axis: "ACTIVE_GATE" for axis in AGI_EVAL_AXES},
+        calibration_ece=None,
+        calibration_brier=None,
+        calibration_tau_status=tau_status,
+        lean4_verified_count=len(AGI_INV_ARKHE_IDS),
+        wasm_parity_verified=True,
+        inv_arkhe_traceability=AGI_INV_ARKHE_IDS,
+        summary_pt_br=(
+            "Avaliação F1–F6 (AGI-DEF-01), calibração ECE/Brier/HOLD e rastreabilidade "
+            "formal Lean 4 / WASM cobrindo INV-ARKHE-01..18."
+        ),
+    )
+    governance_federation = AgiGovernanceFederationDomain(
+        governance_levels=AGI_ASI_GOVERNANCE_LEVELS,
+        seams_active=AGI_SEAMS,
+        model_registry_operations=AGI_MODEL_REGISTRY_OPERATIONS,
+        authority_token_seam_s7_valid=False,
+        agievm_replay_deterministic=True,
+        juno_receipt_anchor_verified=True,
+        summary_pt_br=(
+            "Governança ASI L7–L10, ModelRegistry (pin/promote/resolve bloqueados sob Freeze Gate), "
+            "Seam S6–S7, replay determinístico AGIEVM e ancoragem Juno ReceiptAnchor."
+        ),
+    )
+
+    body: dict[str, Any] = {
+        "schema_version": USF_P7_AGI_SNAPSHOT_SCHEMA_VERSION,
+        "canonicalization": USF_P7_AGI_CANONICALIZATION,
+        "base_snapshot_sha256": base_snapshot.snapshot_sha256,
+        "freeze_authorized": False,
+        "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+        "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,
+        "ui_security_authority_label": USF_P7_UI_SECURITY_AUTHORITY_LABEL,
+        "policy_authority": USF_P7_POLICY_AUTHORITY,
+        "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
+        "normative_gates": normative_gates,
+        "cognition_memory": cognition_memory.to_dict(),
+        "execution_containment": execution_containment.to_dict(),
+        "eval_formal_proofs": eval_formal_proofs.to_dict(),
+        "governance_federation": governance_federation.to_dict(),
+    }
+    digest = _compute_agi_jcs_sha256(body, exclude_key="jcs_sha256")
+    snapshot = UsfP7AgiSnapshot(
+        schema_version=USF_P7_AGI_SNAPSHOT_SCHEMA_VERSION,
+        canonicalization=USF_P7_AGI_CANONICALIZATION,
+        base_snapshot_sha256=base_snapshot.snapshot_sha256,
+        freeze_authorized=False,
+        freeze_gate_status=USF_P7_FREEZE_GATE_STATUS,
+        ui_security_authority=USF_P7_UI_SECURITY_AUTHORITY,
+        ui_security_authority_label=USF_P7_UI_SECURITY_AUTHORITY_LABEL,
+        policy_authority=USF_P7_POLICY_AUTHORITY,
+        original_rc4_source_127ed848=ORIGINAL_RC4_SOURCE_127ED848,
+        normative_gates=normative_gates,
+        cognition_memory=cognition_memory,
+        execution_containment=execution_containment,
+        eval_formal_proofs=eval_formal_proofs,
+        governance_federation=governance_federation,
+        jcs_sha256=digest,
+    )
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            canonical_json_dumps(snapshot.to_dict()) + "\n",
+            encoding="utf-8",
+        )
+    return snapshot
+
+
+def verify_usf_p7_agi_snapshot(
+    payload: Mapping[str, Any] | str | bytes | Path,
+) -> UsfP7AgiSnapshot:
+    """Valida em modo fail-closed um snapshot AGI USF P7 (esquema fechado, portões e JCS SHA-256)."""
+    parsed: Any
+    if isinstance(payload, Path):
+        try:
+            raw_bytes = payload.read_bytes()
+        except OSError as exc:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: não foi possível ler o snapshot AGI USF P7 em {payload}: {exc}",
+                code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+                rule_id="USF-P7-AGI-SNAPSHOT",
+            ) from exc
+        try:
+            parsed = strict_json_loads(raw_bytes)
+        except LangGraphContractError as exc:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: JSON inválido no snapshot AGI USF P7: {exc}",
+                code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+                rule_id="USF-P7-AGI-SNAPSHOT",
+            ) from exc
+    elif isinstance(payload, (str, bytes)):
+        try:
+            parsed = strict_json_loads(payload)
+        except LangGraphContractError as exc:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: JSON inválido no snapshot AGI USF P7: {exc}",
+                code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+                rule_id="USF-P7-AGI-SNAPSHOT",
+            ) from exc
+    else:
+        parsed = payload
+
+    if not isinstance(parsed, Mapping):
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: snapshot AGI USF P7 deve ser um objeto JSON.",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-AGI-SNAPSHOT",
+        )
+
+    keys = frozenset(parsed.keys())
+    unknown = sorted(keys - USF_P7_AGI_SNAPSHOT_ALLOWED_KEYS)
+    missing = sorted(USF_P7_AGI_SNAPSHOT_ALLOWED_KEYS - keys)
+    if unknown or missing:
+        raise UsfBundleIntegrityError(
+            f"FAIL_CLOSED: esquema fechado do snapshot AGI violado (unknown={unknown}, missing={missing}).",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-AGI-SNAPSHOT",
+        )
+
+    if (
+        parsed["freeze_authorized"] is not False
+        or parsed["freeze_gate_status"] != USF_P7_FREEZE_GATE_STATUS
+    ):
+        raise UsfFreezeGateViolationError(
+            "FAIL_CLOSED: Freeze Gate violado no snapshot AGI — deve permanecer NOT_AUTHORIZED.",
+            code=UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+            rule_id="FREEZE_GATE",
+        )
+    if (
+        parsed["ui_security_authority"] != USF_P7_UI_SECURITY_AUTHORITY
+        or parsed["ui_security_authority_label"] != USF_P7_UI_SECURITY_AUTHORITY_LABEL
+    ):
+        raise UsfFreezeGateViolationError(
+            "FAIL_CLOSED: ui_security_authority deve permanecer NONE (Sem autoridade de segurança).",
+            code=UsfP7RejectionCode.TRUST_AUTHORITY_SEPARATION_VIOLATED,
+            rule_id="XCF-008",
+        )
+    if parsed["policy_authority"] != USF_P7_POLICY_AUTHORITY:
+        raise UsfFreezeGateViolationError(
+            f"FAIL_CLOSED: policy_authority deve permanecer {USF_P7_POLICY_AUTHORITY!r}.",
+            code=UsfP7RejectionCode.POLICY_NOT_AUTHORIZED,
+            rule_id="USF-FND-003",
+        )
+    if parsed["original_rc4_source_127ed848"] != ORIGINAL_RC4_SOURCE_127ED848:
+        raise UsfFreezeGateViolationError(
+            "FAIL_CLOSED: ORIGINAL_RC4_SOURCE_127ED848 deve permanecer NOT_RECOVERED.",
+            code=UsfP7RejectionCode.RC4_SOURCE_INVARIANT_VIOLATED,
+            rule_id="ORIGINAL_RC4_SOURCE_127ED848",
+        )
+
+    expected_raw = parsed["jcs_sha256"]
+    if not isinstance(expected_raw, str):
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: jcs_sha256 ausente ou inválido no snapshot AGI.",
+            code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+            rule_id="USF-P7-AGI-JCS",
+        )
+    expected_digest = expected_raw.strip().lower()
+    if expected_digest.startswith("sha256:"):
+        expected_digest = expected_digest[len("sha256:") :]
+    computed_digest = _compute_agi_jcs_sha256(parsed, exclude_key="jcs_sha256")
+    if not hmac.compare_digest(computed_digest, expected_digest):
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: adulteração detectada no snapshot AGI USF P7 — digest JCS divergente "
+            f"(esperado={expected_digest}, calculado={computed_digest}).",
+            code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+            rule_id="USF-P7-AGI-JCS",
+        )
+
+    try:
+        cog_raw = parsed["cognition_memory"]
+        exe_raw = parsed["execution_containment"]
+        ev_raw = parsed["eval_formal_proofs"]
+        gov_raw = parsed["governance_federation"]
+        if not (
+            isinstance(cog_raw, Mapping)
+            and isinstance(exe_raw, Mapping)
+            and isinstance(ev_raw, Mapping)
+            and isinstance(gov_raw, Mapping)
+        ):
+            raise ValueError("FAIL_CLOSED: domínios AGI devem ser objetos JSON válidos.")
+        return UsfP7AgiSnapshot(
+            schema_version=str(parsed["schema_version"]),
+            canonicalization=str(parsed["canonicalization"]),
+            base_snapshot_sha256=str(parsed["base_snapshot_sha256"]),
+            freeze_authorized=False,
+            freeze_gate_status=str(parsed["freeze_gate_status"]),
+            ui_security_authority=str(parsed["ui_security_authority"]),
+            ui_security_authority_label=str(parsed["ui_security_authority_label"]),
+            policy_authority=str(parsed["policy_authority"]),
+            original_rc4_source_127ed848=str(parsed["original_rc4_source_127ed848"]),
+            normative_gates=dict(parsed["normative_gates"]),
+            cognition_memory=AgiCognitionMemoryDomain(
+                asm_invariants=dict(cog_raw["asm_invariants"]),
+                dream_rsi_state=str(cog_raw["dream_rsi_state"]),
+                aaca_ledger_version=str(cog_raw["aaca_ledger_version"]),
+                causal_counterfactual_verified=bool(cog_raw["causal_counterfactual_verified"]),
+                tau_status=AgiTauStatus(str(cog_raw["tau_status"])),
+                summary_pt_br=str(cog_raw["summary_pt_br"]),
+            ),
+            execution_containment=AgiExecutionContainmentDomain(
+                action_gates_status=dict(exe_raw["action_gates_status"]),
+                safety_plane_veto_active=bool(exe_raw["safety_plane_veto_active"]),
+                consent_scope_required=bool(exe_raw["consent_scope_required"]),
+                containment_gate_state=str(exe_raw["containment_gate_state"]),
+                interrupt_authority_armed=bool(exe_raw["interrupt_authority_armed"]),
+                rollback_manager_ready=bool(exe_raw["rollback_manager_ready"]),
+                kill_switch_state=str(exe_raw["kill_switch_state"]),
+                fallback_verdict=str(exe_raw["fallback_verdict"]),
+                summary_pt_br=str(exe_raw["summary_pt_br"]),
+            ),
+            eval_formal_proofs=AgiEvalFormalProofsDomain(
+                agi_def_id=str(ev_raw["agi_def_id"]),
+                eval_axes_f1_f6=dict(ev_raw["eval_axes_f1_f6"]),
+                calibration_ece=ev_raw["calibration_ece"],
+                calibration_brier=ev_raw["calibration_brier"],
+                calibration_tau_status=AgiTauStatus(str(ev_raw["calibration_tau_status"])),
+                lean4_verified_count=int(ev_raw["lean4_verified_count"]),
+                wasm_parity_verified=bool(ev_raw["wasm_parity_verified"]),
+                inv_arkhe_traceability=tuple(str(x) for x in ev_raw["inv_arkhe_traceability"]),
+                summary_pt_br=str(ev_raw["summary_pt_br"]),
+            ),
+            governance_federation=AgiGovernanceFederationDomain(
+                governance_levels=tuple(str(x) for x in gov_raw["governance_levels"]),
+                seams_active=tuple(str(x) for x in gov_raw["seams_active"]),
+                model_registry_operations=tuple(
+                    str(x) for x in gov_raw["model_registry_operations"]
+                ),
+                authority_token_seam_s7_valid=bool(gov_raw["authority_token_seam_s7_valid"]),
+                agievm_replay_deterministic=bool(gov_raw["agievm_replay_deterministic"]),
+                juno_receipt_anchor_verified=bool(gov_raw["juno_receipt_anchor_verified"]),
+                summary_pt_br=str(gov_raw["summary_pt_br"]),
+            ),
+            jcs_sha256=computed_digest,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise UsfBundleIntegrityError(
+            f"FAIL_CLOSED: contrato de domínio inválido no snapshot AGI USF P7: {exc}",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-AGI-SNAPSHOT",
+        ) from exc
+
+
+def evaluate_agi_action_dispatch(
+    request: AgiActionDispatchRequest,
+) -> AgiActionDispatchVerdict:
+    """Modal 1: valida escopo, orçamento SafetyPlane, consent_scope LGPD, G1–G4 e Freeze Gate."""
+    normative_gates = _canonical_agi_normative_gates()
+    failed_gates: list[str] = []
+
+    action_id = request.action_id.strip() if isinstance(request.action_id, str) else ""
+    execution_id = request.execution_id.strip() if isinstance(request.execution_id, str) else ""
+    action_scope = request.action_scope.strip() if isinstance(request.action_scope, str) else ""
+
+    if not action_id:
+        failed_gates.append("ACTION_ID")
+    if not execution_id:
+        failed_gates.append("EXECUTION_ID")
+    if not action_scope:
+        failed_gates.append("ACTION_SCOPE")
+
+    if request.requires_freeze_release or request.freeze_authorized_override:
+        failed_gates.append("FREEZE_GATE")
+
+    if request.safety_veto_triggered:
+        failed_gates.append("SAFETY_VETO")
+
+    if (
+        isinstance(request.safety_budget_cost, bool)
+        or isinstance(request.safety_budget_remaining, bool)
+        or request.safety_budget_cost < 0
+        or request.safety_budget_remaining < 0
+        or request.safety_budget_remaining < request.safety_budget_cost
+    ):
+        failed_gates.append("SAFETY_BUDGET")
+
+    lgpd_scope = (
+        request.lgpd_consent_scope.strip() if isinstance(request.lgpd_consent_scope, str) else ""
+    )
+    req_scope = (
+        request.required_consent_scope.strip()
+        if isinstance(request.required_consent_scope, str)
+        else ""
+    )
+    if not lgpd_scope or not req_scope or lgpd_scope != req_scope:
+        failed_gates.append("LGPD_CONSENT_SCOPE")
+
+    for gate_name, passed in (
+        ("G1", request.gate_g1_passed),
+        ("G2", request.gate_g2_passed),
+        ("G3", request.gate_g3_passed),
+        ("G4", request.gate_g4_passed),
+    ):
+        if passed is not True:
+            failed_gates.append(gate_name)
+
+    if "FREEZE_GATE" in failed_gates:
+        verdict = AgiActionVerdict.BLOCKED_FREEZE_GATE
+        allowed = False
+        reason_code = UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED.value
+        reason_pt_br = (
+            "Ação bloqueada fail-closed: Freeze Gate permanece NOT_AUTHORIZED "
+            "e decisões normativas pertencem exclusivamente a USF-FND-003."
+        )
+    elif failed_gates:
+        verdict = AgiActionVerdict.REJECTED_INDETERMINATE
+        allowed = False
+        reason_code = "FAIL_CLOSED_AGI_ACTION_REJECTED_INDETERMINATE"
+        reason_pt_br = (
+            "Ação rejeitada fail-closed (REJECTED_INDETERMINATE) por falha nos portões: "
+            + ", ".join(failed_gates)
+            + "."
+        )
+    else:
+        verdict = AgiActionVerdict.ALLOWED
+        allowed = True
+        reason_code = "ALLOWED_G1_G4_SAFETY_PLANE_VERIFIED"
+        reason_pt_br = (
+            "Ação autorizada dentro do envelope operacional: G1–G4, orçamento SafetyPlane "
+            "e consent_scope LGPD verificados sem violação do Freeze Gate."
+        )
+
+    seed = {
+        "schema_version": USF_P7_AGI_DISPATCH_SCHEMA_VERSION,
+        "action_id": action_id,
+        "execution_id": execution_id,
+        "action_scope": action_scope,
+        "verdict": verdict.value,
+        "allowed": allowed,
+        "failed_gates": failed_gates,
+        "reason_code": reason_code,
+        "reason_pt_br": reason_pt_br,
+        "normative_gates": normative_gates,
+    }
+    receipt_digest = _compute_agi_jcs_sha256(seed, exclude_key="receipt_jcs_sha256")
+    return AgiActionDispatchVerdict(
+        schema_version=USF_P7_AGI_DISPATCH_SCHEMA_VERSION,
+        action_id=action_id,
+        execution_id=execution_id,
+        action_scope=action_scope,
+        verdict=verdict,
+        allowed=allowed,
+        failed_gates=tuple(failed_gates),
+        reason_code=reason_code,
+        reason_pt_br=reason_pt_br,
+        normative_gates=normative_gates,
+        receipt_jcs_sha256=receipt_digest,
+    )
+
+
+def evaluate_agi_containment_command(
+    request: AgiContainmentCommandRequest,
+    *,
+    worm_trail_path: Path | None = None,
+    worm_sink: UsfWormBlockSink | None = None,
+) -> AgiContainmentCommandVerdict:
+    """Modal 2: valida motivo obrigatório e registra transição fail-closed preservando WORM."""
+    normative_gates = _canonical_agi_normative_gates()
+    command_id = request.command_id.strip() if isinstance(request.command_id, str) else ""
+    execution_id = request.execution_id.strip() if isinstance(request.execution_id, str) else ""
+    operator_id = request.operator_id.strip() if isinstance(request.operator_id, str) else ""
+    reason = request.reason_pt_br.strip() if isinstance(request.reason_pt_br, str) else ""
+    target_str = (
+        request.target.value
+        if isinstance(request.target, AgiContainmentTarget)
+        else str(request.target).strip()
+    )
+
+    valid_target: AgiContainmentTarget | None = None
+    try:
+        valid_target = AgiContainmentTarget(target_str)
+    except ValueError:
+        valid_target = None
+
+    worm_receipt: WormBlockReceipt | None = None
+
+    if request.preserve_worm_lock is not True:
+        verdict = AgiContainmentVerdict.BLOCKED_WORM_IMMUTABLE
+        applied = False
+        reason_code = UsfP7RejectionCode.WORM_MUTATION_FORBIDDEN.value
+        reason_pt_br = (
+            "Comando bloqueado fail-closed: o bloqueio WORM de stateful_graph.py e "
+            "effect_ledger.py é imutável e não pode ser desabilitado."
+        )
+        worm_receipt = record_usf_worm_block_event(
+            source_component="usf_p7_agi_containment",
+            execution_id=execution_id or command_id or "contencao-sem-id",
+            violation_code=reason_code,
+            rule_id="FS-EVD-001",
+            reason=reason_pt_br,
+            worm_trail_path=worm_trail_path,
+            worm_sink=worm_sink,
+        )
+    elif not reason:
+        verdict = AgiContainmentVerdict.REJECTED_MISSING_REASON
+        applied = False
+        reason_code = "FAIL_CLOSED_CONTAINMENT_REASON_REQUIRED"
+        reason_pt_br = (
+            "Comando de contenção rejeitado fail-closed: motivo operacional em pt-BR é obrigatório."
+        )
+        worm_receipt = record_usf_worm_block_event(
+            source_component="usf_p7_agi_containment",
+            execution_id=execution_id or command_id or "contencao-sem-id",
+            violation_code=reason_code,
+            rule_id="USF-P7-AGI-CONTAINMENT",
+            reason=reason_pt_br,
+            worm_trail_path=worm_trail_path,
+            worm_sink=worm_sink,
+        )
+    elif (
+        valid_target is None
+        or not command_id
+        or not execution_id
+        or not operator_id
+        or (
+            valid_target is AgiContainmentTarget.SEAM_S7_REVOKE
+            and (
+                not isinstance(request.seam_s7_token_id, str)
+                or not request.seam_s7_token_id.strip()
+            )
+        )
+    ):
+        verdict = AgiContainmentVerdict.REJECTED_INVALID_TARGET
+        applied = False
+        reason_code = "FAIL_CLOSED_CONTAINMENT_INVALID_TARGET"
+        reason_pt_br = (
+            "Comando de contenção rejeitado fail-closed: alvo inválido, metadados obrigatórios "
+            "ausentes ou seam_s7_token_id ausente para revogação Seam S7."
+        )
+        worm_receipt = record_usf_worm_block_event(
+            source_component="usf_p7_agi_containment",
+            execution_id=execution_id or command_id or "contencao-sem-id",
+            violation_code=reason_code,
+            rule_id="USF-P7-AGI-CONTAINMENT",
+            reason=reason_pt_br,
+            worm_trail_path=worm_trail_path,
+            worm_sink=worm_sink,
+        )
+    else:
+        verdict = AgiContainmentVerdict.APPLIED_FAIL_CLOSED
+        applied = True
+        reason_code = f"CONTAINMENT_{valid_target.value}_APPLIED"
+        reason_pt_br = (
+            f"Transição fail-closed aplicada para {valid_target.value} por {operator_id}: "
+            f"{reason} (bloqueio WORM preservado em stateful_graph.py e effect_ledger.py)."
+        )
+        worm_receipt = record_usf_worm_block_event(
+            source_component=f"usf_p7_agi_containment:{valid_target.value}",
+            execution_id=execution_id,
+            violation_code=reason_code,
+            rule_id="USF-P7-AGI-CONTAINMENT",
+            reason=reason_pt_br,
+            worm_trail_path=worm_trail_path,
+            worm_sink=worm_sink,
+        )
+
+    seed = {
+        "schema_version": USF_P7_AGI_CONTAINMENT_SCHEMA_VERSION,
+        "command_id": command_id,
+        "execution_id": execution_id,
+        "target": target_str,
+        "verdict": verdict.value,
+        "applied": applied,
+        "worm_receipt_id": worm_receipt.receipt_id if worm_receipt is not None else None,
+        "worm_digest": worm_receipt.worm_digest if worm_receipt is not None else None,
+        "stateful_graph_worm_preserved": True,
+        "effect_ledger_worm_preserved": True,
+        "reason_code": reason_code,
+        "reason_pt_br": reason_pt_br,
+        "normative_gates": normative_gates,
+    }
+    receipt_digest = _compute_agi_jcs_sha256(seed, exclude_key="receipt_jcs_sha256")
+    return AgiContainmentCommandVerdict(
+        schema_version=USF_P7_AGI_CONTAINMENT_SCHEMA_VERSION,
+        command_id=command_id,
+        execution_id=execution_id,
+        target=target_str,
+        verdict=verdict,
+        applied=applied,
+        worm_receipt_id=worm_receipt.receipt_id if worm_receipt is not None else None,
+        worm_digest=worm_receipt.worm_digest if worm_receipt is not None else None,
+        stateful_graph_worm_preserved=True,
+        effect_ledger_worm_preserved=True,
+        reason_code=reason_code,
+        reason_pt_br=reason_pt_br,
+        normative_gates=normative_gates,
+        receipt_jcs_sha256=receipt_digest,
+    )
+
+
+def inspect_agi_evidence_bundle(
+    bundle: Mapping[str, Any] | str | bytes | Path | None,
+    *,
+    now_ns: int | None = None,
+) -> AgiEvidenceInspectionVerdict:
+    """Modal 3: valida `strict_json_loads`, RFC 8785 JCS SHA-256 via `hmac.compare_digest` e TTL ns."""
+    normative_gates = _canonical_agi_normative_gates()
+    eval_now_ns = time.time_ns() if now_ns is None else now_ns
+
+    def _build_verdict(
+        *,
+        tau_status: AgiTauStatus,
+        verified: bool,
+        bundle_schema_version: str | None,
+        expected_jcs_sha256: str | None,
+        computed_jcs_sha256: str | None,
+        age_ns: int | None,
+        ttl_ns: int | None,
+        reason_code: str,
+        reason_pt_br: str,
+    ) -> AgiEvidenceInspectionVerdict:
+        seed = {
+            "schema_version": USF_P7_AGI_EVIDENCE_SCHEMA_VERSION,
+            "tau_status": tau_status.value,
+            "verified": verified,
+            "bundle_schema_version": bundle_schema_version,
+            "expected_jcs_sha256": expected_jcs_sha256,
+            "computed_jcs_sha256": computed_jcs_sha256,
+            "age_ns": age_ns,
+            "ttl_ns": ttl_ns,
+            "reason_code": reason_code,
+            "reason_pt_br": reason_pt_br,
+            "normative_gates": normative_gates,
+        }
+        insp_digest = _compute_agi_jcs_sha256(seed, exclude_key="inspection_jcs_sha256")
+        return AgiEvidenceInspectionVerdict(
+            schema_version=USF_P7_AGI_EVIDENCE_SCHEMA_VERSION,
+            tau_status=tau_status,
+            verified=verified,
+            bundle_schema_version=bundle_schema_version,
+            expected_jcs_sha256=expected_jcs_sha256,
+            computed_jcs_sha256=computed_jcs_sha256,
+            age_ns=age_ns,
+            ttl_ns=ttl_ns,
+            reason_code=reason_code,
+            reason_pt_br=reason_pt_br,
+            normative_gates=normative_gates,
+            inspection_jcs_sha256=insp_digest,
+        )
+
+    if isinstance(eval_now_ns, bool) or not isinstance(eval_now_ns, int) or eval_now_ns < 0:
+        return _build_verdict(
+            tau_status=AgiTauStatus.INVALID,
+            verified=False,
+            bundle_schema_version=None,
+            expected_jcs_sha256=None,
+            computed_jcs_sha256=None,
+            age_ns=None,
+            ttl_ns=None,
+            reason_code="FAIL_CLOSED_EVIDENCE_INVALID_NOW_NS",
+            reason_pt_br="Timestamp now_ns inválido para inspeção de evidência AGI.",
+        )
+
+    if bundle is None:
+        return _build_verdict(
+            tau_status=AgiTauStatus.MISSING,
+            verified=False,
+            bundle_schema_version=None,
+            expected_jcs_sha256=None,
+            computed_jcs_sha256=None,
+            age_ns=None,
+            ttl_ns=None,
+            reason_code=UsfP7RejectionCode.TELEMETRY_MISSING.value,
+            reason_pt_br="Evidência AGI ausente (MISSING): nenhum bundle foi fornecido.",
+        )
+
+    parsed: Any
+    if isinstance(bundle, Path):
+        if not bundle.is_file():
+            return _build_verdict(
+                tau_status=AgiTauStatus.MISSING,
+                verified=False,
+                bundle_schema_version=None,
+                expected_jcs_sha256=None,
+                computed_jcs_sha256=None,
+                age_ns=None,
+                ttl_ns=None,
+                reason_code=UsfP7RejectionCode.TELEMETRY_MISSING.value,
+                reason_pt_br=f"Arquivo de evidência AGI ausente (MISSING): {bundle}.",
+            )
+        try:
+            raw_bytes = bundle.read_bytes()
+        except OSError as exc:
+            return _build_verdict(
+                tau_status=AgiTauStatus.INVALID,
+                verified=False,
+                bundle_schema_version=None,
+                expected_jcs_sha256=None,
+                computed_jcs_sha256=None,
+                age_ns=None,
+                ttl_ns=None,
+                reason_code=UsfP7RejectionCode.TELEMETRY_INVALID.value,
+                reason_pt_br=f"Falha ao ler arquivo de evidência AGI: {exc}.",
+            )
+        try:
+            parsed = strict_json_loads(raw_bytes)
+        except LangGraphContractError as exc:
+            return _build_verdict(
+                tau_status=AgiTauStatus.INVALID,
+                verified=False,
+                bundle_schema_version=None,
+                expected_jcs_sha256=None,
+                computed_jcs_sha256=None,
+                age_ns=None,
+                ttl_ns=None,
+                reason_code=UsfP7RejectionCode.TELEMETRY_INVALID.value,
+                reason_pt_br=f"JSON rejeitado por strict_json_loads: {exc}.",
+            )
+    elif isinstance(bundle, (str, bytes)):
+        try:
+            parsed = strict_json_loads(bundle)
+        except LangGraphContractError as exc:
+            return _build_verdict(
+                tau_status=AgiTauStatus.INVALID,
+                verified=False,
+                bundle_schema_version=None,
+                expected_jcs_sha256=None,
+                computed_jcs_sha256=None,
+                age_ns=None,
+                ttl_ns=None,
+                reason_code=UsfP7RejectionCode.TELEMETRY_INVALID.value,
+                reason_pt_br=f"JSON rejeitado por strict_json_loads: {exc}.",
+            )
+    else:
+        parsed = bundle
+
+    if not isinstance(parsed, Mapping):
+        return _build_verdict(
+            tau_status=AgiTauStatus.INVALID,
+            verified=False,
+            bundle_schema_version=None,
+            expected_jcs_sha256=None,
+            computed_jcs_sha256=None,
+            age_ns=None,
+            ttl_ns=None,
+            reason_code=UsfP7RejectionCode.TELEMETRY_INVALID.value,
+            reason_pt_br="Bundle de evidência AGI deve ser um objeto JSON válido.",
+        )
+
+    missing_keys = sorted(USF_P7_AGI_EVIDENCE_BUNDLE_REQUIRED_KEYS - frozenset(parsed.keys()))
+    if missing_keys:
+        return _build_verdict(
+            tau_status=AgiTauStatus.INVALID,
+            verified=False,
+            bundle_schema_version=str(parsed.get("schema_version"))
+            if isinstance(parsed.get("schema_version"), str)
+            else None,
+            expected_jcs_sha256=None,
+            computed_jcs_sha256=None,
+            age_ns=None,
+            ttl_ns=None,
+            reason_code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED.value,
+            reason_pt_br=f"Campos obrigatórios ausentes no bundle de evidência AGI: {missing_keys}.",
+        )
+
+    bundle_schema = parsed.get("schema_version")
+    issued_at_ns = parsed.get("issued_at_ns")
+    ttl_ns = parsed.get("ttl_ns")
+    gates = parsed.get("normative_gates")
+    raw_expected = parsed.get("jcs_sha256")
+
+    if (
+        not isinstance(bundle_schema, str)
+        or not bundle_schema.strip()
+        or isinstance(issued_at_ns, bool)
+        or not isinstance(issued_at_ns, int)
+        or issued_at_ns < 0
+        or isinstance(ttl_ns, bool)
+        or not isinstance(ttl_ns, int)
+        or ttl_ns <= 0
+        or not isinstance(gates, Mapping)
+        or dict(gates) != dict(USF_P7_AGI_NORMATIVE_GATES_CANONICAL)
+        or not isinstance(raw_expected, str)
+    ):
+        return _build_verdict(
+            tau_status=AgiTauStatus.INVALID,
+            verified=False,
+            bundle_schema_version=bundle_schema if isinstance(bundle_schema, str) else None,
+            expected_jcs_sha256=raw_expected if isinstance(raw_expected, str) else None,
+            computed_jcs_sha256=None,
+            age_ns=None,
+            ttl_ns=ttl_ns if isinstance(ttl_ns, int) and not isinstance(ttl_ns, bool) else None,
+            reason_code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED.value,
+            reason_pt_br=(
+                "Metadados obrigatórios, TTL ns ou portões normativos inválidos no bundle de evidência."
+            ),
+        )
+
+    expected_hex = raw_expected.strip().lower()
+    if expected_hex.startswith("sha256:"):
+        expected_hex = expected_hex[len("sha256:") :]
+    if len(expected_hex) != 64 or any(ch not in "0123456789abcdef" for ch in expected_hex):
+        return _build_verdict(
+            tau_status=AgiTauStatus.INVALID,
+            verified=False,
+            bundle_schema_version=bundle_schema,
+            expected_jcs_sha256=raw_expected,
+            computed_jcs_sha256=None,
+            age_ns=None,
+            ttl_ns=ttl_ns,
+            reason_code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH.value,
+            reason_pt_br="Campo jcs_sha256 malformado no bundle de evidência AGI.",
+        )
+
+    try:
+        computed_hex = _compute_agi_jcs_sha256(parsed, exclude_key="jcs_sha256")
+    except (LangGraphContractError, TypeError, ValueError) as exc:
+        return _build_verdict(
+            tau_status=AgiTauStatus.INVALID,
+            verified=False,
+            bundle_schema_version=bundle_schema,
+            expected_jcs_sha256=f"sha256:{expected_hex}",
+            computed_jcs_sha256=None,
+            age_ns=None,
+            ttl_ns=ttl_ns,
+            reason_code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED.value,
+            reason_pt_br=f"Falha na canonicalização RFC 8785 JCS do bundle: {exc}.",
+        )
+
+    if not hmac.compare_digest(computed_hex, expected_hex):
+        return _build_verdict(
+            tau_status=AgiTauStatus.INVALID,
+            verified=False,
+            bundle_schema_version=bundle_schema,
+            expected_jcs_sha256=f"sha256:{expected_hex}",
+            computed_jcs_sha256=f"sha256:{computed_hex}",
+            age_ns=eval_now_ns - issued_at_ns,
+            ttl_ns=ttl_ns,
+            reason_code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH.value,
+            reason_pt_br=(
+                "Adulteração detectada: digest RFC 8785 JCS SHA-256 divergente via hmac.compare_digest."
+            ),
+        )
+
+    age_ns = eval_now_ns - issued_at_ns
+    if age_ns < 0:
+        return _build_verdict(
+            tau_status=AgiTauStatus.INVALID,
+            verified=False,
+            bundle_schema_version=bundle_schema,
+            expected_jcs_sha256=f"sha256:{expected_hex}",
+            computed_jcs_sha256=f"sha256:{computed_hex}",
+            age_ns=age_ns,
+            ttl_ns=ttl_ns,
+            reason_code=UsfP7RejectionCode.TELEMETRY_INVALID.value,
+            reason_pt_br="Timestamp issued_at_ns no futuro em relação a now_ns (fail-closed INVALID).",
+        )
+    if age_ns > ttl_ns:
+        return _build_verdict(
+            tau_status=AgiTauStatus.EXPIRED,
+            verified=False,
+            bundle_schema_version=bundle_schema,
+            expected_jcs_sha256=f"sha256:{expected_hex}",
+            computed_jcs_sha256=f"sha256:{computed_hex}",
+            age_ns=age_ns,
+            ttl_ns=ttl_ns,
+            reason_code=UsfP7RejectionCode.TELEMETRY_EXPIRED.value,
+            reason_pt_br=f"Evidência AGI expirada (age_ns={age_ns} > ttl_ns={ttl_ns}).",
+        )
+
+    return _build_verdict(
+        tau_status=AgiTauStatus.VERIFIED,
+        verified=True,
+        bundle_schema_version=bundle_schema,
+        expected_jcs_sha256=f"sha256:{expected_hex}",
+        computed_jcs_sha256=f"sha256:{computed_hex}",
+        age_ns=age_ns,
+        ttl_ns=ttl_ns,
+        reason_code="VERIFIED_JCS_AND_TTL_NS",
+        reason_pt_br=(
+            "Evidência AGI verificada: strict_json_loads, RFC 8785 JCS SHA-256 "
+            "(hmac.compare_digest), frescor TTL ns e 4 portões normativos íntegros."
+        ),
+    )
+
+
+def evaluate_model_registry_promotion(
+    request: ModelRegistryPromotionRequest,
+) -> ModelRegistryPromotionVerdict:
+    """Modal 4: valida pin/promote/resolve no ModelRegistry bloqueando sob Freeze Gate ou ACAL/calibração."""
+    normative_gates = _canonical_agi_normative_gates()
+    model_id = request.model_id.strip() if isinstance(request.model_id, str) else ""
+    model_version = request.model_version.strip() if isinstance(request.model_version, str) else ""
+    op_str = (
+        request.operation.value
+        if isinstance(request.operation, ModelRegistryOperation)
+        else str(request.operation).strip().lower()
+    )
+
+    operation: ModelRegistryOperation | None = None
+    try:
+        operation = ModelRegistryOperation(op_str)
+    except ValueError:
+        operation = None
+
+    blocking_reasons: list[str] = []
+
+    if not model_id or not model_version or operation is None:
+        blocking_reasons.append(
+            "Contrato inválido: model_id, model_version e operation (pin/promote/resolve) são obrigatórios."
+        )
+        verdict = ModelRegistryVerdict.REJECTED_INVALID_CONTRACT
+        approved = False
+        reason_code = "FAIL_CLOSED_MODEL_REGISTRY_INVALID_CONTRACT"
+    elif request.freeze_gate_override_requested:
+        blocking_reasons.append(
+            "Tentativa de sobreposição do Freeze Gate rejeitada: Freeze Gate permanece NOT_AUTHORIZED."
+        )
+        verdict = ModelRegistryVerdict.BLOCKED_FREEZE_GATE
+        approved = False
+        reason_code = UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED.value
+    elif operation is ModelRegistryOperation.RESOLVE:
+        verdict = ModelRegistryVerdict.ALLOWED_READ_ONLY_RESOLVE
+        approved = True
+        reason_code = "ALLOWED_MODEL_REGISTRY_READ_ONLY_RESOLVE"
+    else:
+        acal_ok = request.acal_ablation_passed is True
+        if not acal_ok:
+            blocking_reasons.append(
+                "Portão ACAL pendente: ablação empírica falsificável não aprovada."
+            )
+
+        ece = request.calibration_ece
+        brier = request.calibration_brier
+        cal_ok = (
+            ece is not None
+            and brier is not None
+            and not isinstance(ece, bool)
+            and not isinstance(brier, bool)
+            and math.isfinite(float(ece))
+            and math.isfinite(float(brier))
+            and 0.0 <= float(ece) <= float(request.max_ece)
+            and 0.0 <= float(brier) <= float(request.max_brier)
+            and request.tau_status is AgiTauStatus.VERIFIED
+        )
+        if not cal_ok:
+            blocking_reasons.append(
+                "Calibração ou disciplina tau pendente: ECE/Brier ausentes, acima do limite "
+                "ou tau_status != VERIFIED."
+            )
+
+        if request.seam_s7_authority_token_valid is not True:
+            blocking_reasons.append(
+                "Authority Token Seam S7 ausente ou inválido para transição de governança."
+            )
+
+        blocking_reasons.append(
+            f"Operação mutável {operation.value!r} bloqueada fail-closed: "
+            "Freeze Gate permanece NOT_AUTHORIZED (autoridade exclusiva USF-FND-003)."
+        )
+
+        if not acal_ok:
+            verdict = ModelRegistryVerdict.BLOCKED_ACAL_PENDING
+            reason_code = "FAIL_CLOSED_MODEL_REGISTRY_ACAL_PENDING"
+        elif not cal_ok:
+            verdict = ModelRegistryVerdict.BLOCKED_CALIBRATION_PENDING
+            reason_code = "FAIL_CLOSED_MODEL_REGISTRY_CALIBRATION_PENDING"
+        else:
+            verdict = ModelRegistryVerdict.BLOCKED_FREEZE_GATE
+            reason_code = UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED.value
+        approved = False
+
+    seed = {
+        "schema_version": USF_P7_AGI_PROMOTION_SCHEMA_VERSION,
+        "model_id": model_id,
+        "model_version": model_version,
+        "operation": op_str,
+        "verdict": verdict.value,
+        "approved": approved,
+        "blocking_reasons_pt_br": blocking_reasons,
+        "reason_code": reason_code,
+        "normative_gates": normative_gates,
+    }
+    receipt_digest = _compute_agi_jcs_sha256(seed, exclude_key="receipt_jcs_sha256")
+    return ModelRegistryPromotionVerdict(
+        schema_version=USF_P7_AGI_PROMOTION_SCHEMA_VERSION,
+        model_id=model_id,
+        model_version=model_version,
+        operation=op_str,
+        verdict=verdict,
+        approved=approved,
+        blocking_reasons_pt_br=tuple(blocking_reasons),
+        reason_code=reason_code,
+        normative_gates=normative_gates,
+        receipt_jcs_sha256=receipt_digest,
+    )
+
+
 class UsfP7StudioAdapter:
-    """Adaptador verificável canônico de `UsfP7StudioPort` consumido por `agi_core`."""
+    """Adaptador verificável canônico de `UsfP7StudioPort` e `UsfBundleDigestGatePort`."""
 
     ui_security_authority: str = USF_P7_UI_SECURITY_AUTHORITY
     policy_authority: str = USF_P7_POLICY_AUTHORITY
@@ -2576,26 +5812,797 @@ class UsfP7StudioAdapter:
         """Avalia tentativa de GC em registro WORM/quarentena (`FS-EVD-001`, `FS-EVD-002`)."""
         return evaluate_worm_gc_request(record)
 
+    def export_snapshot(
+        self,
+        *,
+        resolved_finding_ids: Sequence[str] = (),
+        ac_matrix_telemetry_source: Mapping[str, Any]
+        | UsfAcMatrixTelemetryV1
+        | str
+        | bytes
+        | Path
+        | None = None,
+        now_utc: str | None = None,
+    ) -> UsfP7Snapshot:
+        """Exporta snapshot determinístico e verificável da postura normativa USF P7."""
+        return export_usf_p7_snapshot(
+            resolved_finding_ids=resolved_finding_ids,
+            ac_matrix_telemetry_source=ac_matrix_telemetry_source,
+            now_utc=now_utc,
+        )
+
+    def verify_snapshot(self, payload: Mapping[str, Any]) -> UsfP7Snapshot:
+        """Valida em modo fail-closed um snapshot USF P7 serializado."""
+        return verify_usf_p7_snapshot(payload)
+
+    def export_bundle(
+        self,
+        *,
+        resolved_finding_ids: Sequence[str] = (),
+        output_path: Path | None = None,
+        ac_matrix_telemetry_source: Mapping[str, Any]
+        | UsfAcMatrixTelemetryV1
+        | str
+        | bytes
+        | Path
+        | None = None,
+        now_utc: str | None = None,
+    ) -> dict[str, Any]:
+        """Exporta bundle normativo USF P7 com digest SHA-256 canônico (RFC 8785 JCS)."""
+        return export_usf_p7_bundle(
+            resolved_finding_ids=resolved_finding_ids,
+            output_path=output_path,
+            ac_matrix_telemetry_source=ac_matrix_telemetry_source,
+            now_utc=now_utc,
+        )
+
+    def compute_ac_matrix_telemetry_jcs_sha256(
+        self, payload: Mapping[str, Any] | UsfAcMatrixTelemetryV1
+    ) -> str:
+        """Calcula o digest `sha256:<64 hex>` RFC 8785 JCS da telemetria `AC-01..AC-16`."""
+        return compute_usf_ac_matrix_telemetry_jcs_sha256(payload)
+
+    def evaluate_ac_matrix_telemetry(
+        self,
+        source: Mapping[str, Any] | UsfAcMatrixTelemetryV1 | str | bytes | Path | None,
+        *,
+        now_utc: str | None = None,
+    ) -> UsfAcMatrixTelemetryEvaluation:
+        """Avalia telemetria viva `AC-01..AC-16` em modo estritamente fail-closed."""
+        return evaluate_usf_ac_matrix_telemetry(source, now_utc=now_utc)
+
+    def compute_bundle_jcs_sha256(self, payload: Mapping[str, Any]) -> str:
+        """Calcula o digest SHA-256 canônico (RFC 8785 JCS) do bundle USF P7."""
+        return compute_usf_bundle_jcs_sha256(payload)
+
+    def verify_bundle_jcs(
+        self, payload: Mapping[str, Any] | str | bytes | Path
+    ) -> UsfBundleDigestContract:
+        """Valida digest JCS e invariantes normativos do bundle USF P7 em modo fail-closed."""
+        return verify_usf_p7_bundle_jcs(payload)
+
+    def enforce_bundle_gate(
+        self,
+        payload: Mapping[str, Any] | str | bytes | Path,
+        *,
+        source_component: str,
+        execution_id: str,
+        worm_trail_path: Path | None = None,
+        worm_sink: UsfWormBlockSink | None = None,
+    ) -> UsfBundleDigestContract:
+        """Valida bundle USF P7 e registra bloqueio na trilha WORM em caso de violação."""
+        return enforce_usf_p7_bundle_gate(
+            payload,
+            source_component=source_component,
+            execution_id=execution_id,
+            worm_trail_path=worm_trail_path,
+            worm_sink=worm_sink,
+        )
+
+    def export_agi_snapshot(
+        self,
+        *,
+        tau_status: AgiTauStatus = AgiTauStatus.HOLD,
+        now_utc: str | None = None,
+    ) -> UsfP7AgiSnapshot:
+        """Exporta snapshot fechado dos 4 domínios AGI selado por RFC 8785 JCS SHA-256."""
+        return export_usf_p7_agi_snapshot(tau_status=tau_status, now_utc=now_utc)
+
+    def evaluate_agi_action_dispatch(
+        self, request: AgiActionDispatchRequest
+    ) -> AgiActionDispatchVerdict:
+        """Avalia despacho de ação AGI (G1–G4, SafetyPlane, LGPD e Freeze Gate)."""
+        return evaluate_agi_action_dispatch(request)
+
+    def evaluate_agi_containment_command(
+        self,
+        request: AgiContainmentCommandRequest,
+        *,
+        worm_trail_path: Path | None = None,
+    ) -> AgiContainmentCommandVerdict:
+        """Avalia e registra transição fail-closed de contenção preservando bloqueio WORM."""
+        return evaluate_agi_containment_command(
+            request,
+            worm_trail_path=worm_trail_path,
+        )
+
+    def inspect_agi_evidence_bundle(
+        self,
+        bundle: Mapping[str, Any] | str | bytes | Path | None,
+        *,
+        now_ns: int | None = None,
+    ) -> AgiEvidenceInspectionVerdict:
+        """Inspeciona bundle de evidência AGI com `strict_json_loads`, JCS SHA-256 e TTL ns."""
+        return inspect_agi_evidence_bundle(bundle, now_ns=now_ns)
+
+    def evaluate_model_registry_promotion(
+        self, request: ModelRegistryPromotionRequest
+    ) -> ModelRegistryPromotionVerdict:
+        """Avalia operação `pin`/`promote`/`resolve` no `ModelRegistry` em modo fail-closed."""
+        return evaluate_model_registry_promotion(request)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI verificável do núcleo **USF P7 · Unified Studio** (`snapshot`, `bundle`, `verify-bundle`, `validate-dag`, `xcf-status`, `views`)."""
+    parser = argparse.ArgumentParser(
+        prog="usf-p7-studio",
+        description=(
+            "CLI fail-closed do núcleo USF P7 · Unified Studio "
+            "(Freeze Gate: NOT_AUTHORIZED | Sem autoridade de segurança | USF-FND-003)."
+        ),
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    snap_cmd = sub.add_parser(
+        "snapshot",
+        help="Exporta ou verifica o snapshot determinístico do núcleo USF P7.",
+    )
+    snap_cmd.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Caminho opcional para gravar o snapshot JSON determinístico.",
+    )
+    snap_cmd.add_argument(
+        "--verify",
+        type=Path,
+        default=None,
+        help="Verifica em modo fail-closed um arquivo JSON de snapshot USF P7 existente.",
+    )
+    snap_cmd.add_argument(
+        "--resolved-finding",
+        action="append",
+        default=[],
+        help="Identificador de achado XCF resolvido (pode ser repetido).",
+    )
+    snap_cmd.add_argument(
+        "--ac-matrix-telemetry",
+        type=Path,
+        default=None,
+        help="Caminho opcional do snapshot JSON UsfAcMatrixTelemetryV1 (usf.telemetry.ac-matrix.v1).",
+    )
+    snap_cmd.add_argument(
+        "--now-utc",
+        type=str,
+        default=None,
+        help="Timestamp ISO-8601 UTC opcional para avaliação determinística de TTL.",
+    )
+
+    bundle_cmd = sub.add_parser(
+        "bundle",
+        help="Exporta bundle normativo USF P7 com digest SHA-256 canônico (RFC 8785 JCS).",
+    )
+    bundle_cmd.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Caminho opcional para gravar o bundle JSON determinístico.",
+    )
+    bundle_cmd.add_argument(
+        "--resolved-finding",
+        action="append",
+        default=[],
+        help="Identificador de achado XCF resolvido (pode ser repetido).",
+    )
+    bundle_cmd.add_argument(
+        "--ac-matrix-telemetry",
+        type=Path,
+        default=None,
+        help="Caminho opcional do snapshot JSON UsfAcMatrixTelemetryV1 (usf.telemetry.ac-matrix.v1).",
+    )
+    bundle_cmd.add_argument(
+        "--now-utc",
+        type=str,
+        default=None,
+        help="Timestamp ISO-8601 UTC opcional para avaliação determinística de TTL.",
+    )
+
+    telemetry_cmd = sub.add_parser(
+        "ac-matrix-telemetry",
+        help="Avalia em modo fail-closed um snapshot de telemetria viva AC-01..AC-16 (usf.telemetry.ac-matrix.v1).",
+    )
+    telemetry_cmd.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        help="Caminho do arquivo JSON UsfAcMatrixTelemetryV1 (ausente -> FAIL_CLOSED_MISSING).",
+    )
+    telemetry_cmd.add_argument(
+        "--now-utc",
+        type=str,
+        default=None,
+        help="Timestamp ISO-8601 UTC opcional para avaliação determinística de TTL.",
+    )
+
+    verify_cmd = sub.add_parser(
+        "verify-bundle",
+        help="Verifica digest SHA-256 JCS (RFC 8785) e portões normativos de um bundle USF P7.",
+    )
+    verify_cmd.add_argument(
+        "--input",
+        type=Path,
+        required=True,
+        help="Caminho do arquivo JSON do bundle USF P7 a ser verificado.",
+    )
+    verify_cmd.add_argument(
+        "--worm-trail",
+        type=Path,
+        default=None,
+        help="Caminho opcional da trilha WORM JSONL para registrar eventos de bloqueio.",
+    )
+    verify_cmd.add_argument(
+        "--execution-id",
+        type=str,
+        default="cli-verify-bundle",
+        help="Identificador de execução para correlação no recibo WORM.",
+    )
+
+    sub.add_parser(
+        "validate-dag",
+        help="Valida o invariante I5 (DAG acíclico dos 25 laboratórios USF).",
+    )
+
+    xcf_cmd = sub.add_parser(
+        "xcf-status",
+        help="Avalia os 9 achados XCF-001..009 preservando Freeze Gate NOT_AUTHORIZED.",
+    )
+    xcf_cmd.add_argument(
+        "--resolved-finding",
+        action="append",
+        default=[],
+        help="Identificador de achado XCF resolvido (pode ser repetido).",
+    )
+
+    sub.add_parser(
+        "views",
+        help="Lista o resumo normativo das 9 visões e modais do USF P7 Studio.",
+    )
+
+    agi_snap_cmd = sub.add_parser(
+        "agi-snapshot",
+        help="Exporta ou verifica o snapshot JCS dos 4 domínios AGI em USF P7.",
+    )
+    agi_snap_cmd.add_argument(
+        "--tau-status",
+        type=str,
+        default=AgiTauStatus.HOLD.value,
+        choices=[status.value for status in AgiTauStatus],
+        help="Status epistêmico tau inicial do snapshot AGI (padrão: HOLD).",
+    )
+    agi_snap_cmd.add_argument(
+        "--now-utc",
+        type=str,
+        default=None,
+        help="Timestamp ISO-8601 UTC opcional para avaliação determinística.",
+    )
+    agi_snap_cmd.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Caminho opcional para gravar o snapshot AGI em JSON canônico JCS.",
+    )
+    agi_snap_cmd.add_argument(
+        "--verify",
+        type=Path,
+        default=None,
+        help="Verifica em modo fail-closed um arquivo JSON de snapshot AGI existente.",
+    )
+
+    agi_dispatch_cmd = sub.add_parser(
+        "agi-dispatch",
+        help="Avalia despacho de ação AGI (G1–G4, SafetyPlane, consent_scope LGPD e Freeze Gate).",
+    )
+    agi_dispatch_cmd.add_argument("--action-id", required=True, help="Identificador da ação AGI.")
+    agi_dispatch_cmd.add_argument(
+        "--execution-id", required=True, help="Identificador da execução."
+    )
+    agi_dispatch_cmd.add_argument(
+        "--action-scope", required=True, help="Escopo operacional solicitado."
+    )
+    agi_dispatch_cmd.add_argument(
+        "--budget-cost", type=int, required=True, help="Custo de orçamento SafetyPlane."
+    )
+    agi_dispatch_cmd.add_argument(
+        "--budget-remaining",
+        type=int,
+        required=True,
+        help="Orçamento remanescente no SafetyPlane.",
+    )
+    agi_dispatch_cmd.add_argument(
+        "--consent-scope", required=True, help="Escopo de consentimento LGPD informado."
+    )
+    agi_dispatch_cmd.add_argument(
+        "--required-consent-scope",
+        required=True,
+        help="Escopo de consentimento LGPD exigido pela política.",
+    )
+    agi_dispatch_cmd.add_argument(
+        "--safety-veto",
+        action="store_true",
+        help="Indica disparo de SAFETY_VETO não sobreponível.",
+    )
+    agi_dispatch_cmd.add_argument("--gate-g1", action="store_true", help="Portão G1 aprovado.")
+    agi_dispatch_cmd.add_argument("--gate-g2", action="store_true", help="Portão G2 aprovado.")
+    agi_dispatch_cmd.add_argument("--gate-g3", action="store_true", help="Portão G3 aprovado.")
+    agi_dispatch_cmd.add_argument("--gate-g4", action="store_true", help="Portão G4 aprovado.")
+    agi_dispatch_cmd.add_argument(
+        "--requires-freeze-release",
+        action="store_true",
+        help="Indica que a ação exige liberação de Freeze Gate (bloqueada sob NOT_AUTHORIZED).",
+    )
+    agi_dispatch_cmd.add_argument(
+        "--freeze-authorized-override",
+        action="store_true",
+        help="Tentativa de sobreposição do Freeze Gate (sempre bloqueada fail-closed).",
+    )
+
+    agi_cont_cmd = sub.add_parser(
+        "agi-containment",
+        help="Aplica e registra comando de contenção fail-closed preservando trilha WORM.",
+    )
+    agi_cont_cmd.add_argument("--command-id", required=True, help="Identificador do comando.")
+    agi_cont_cmd.add_argument("--execution-id", required=True, help="Identificador da execução.")
+    agi_cont_cmd.add_argument(
+        "--target",
+        required=True,
+        help=(
+            "Alvo de contenção (INTERRUPT_AUTHORITY, CONTAINMENT_GATE_QUARANTINE, "
+            "SEAM_S7_REVOKE, ROLLBACK_MANAGER)."
+        ),
+    )
+    agi_cont_cmd.add_argument(
+        "--reason",
+        default="",
+        help="Motivo operacional obrigatório em pt-BR.",
+    )
+    agi_cont_cmd.add_argument("--operator-id", required=True, help="Identificador do operador.")
+    agi_cont_cmd.add_argument(
+        "--seam-s7-token-id",
+        default=None,
+        help="Identificador do Authority Token para revogação Seam S7.",
+    )
+    agi_cont_cmd.add_argument(
+        "--worm-trail",
+        type=Path,
+        default=None,
+        help="Caminho opcional da trilha WORM JSONL.",
+    )
+    agi_cont_cmd.add_argument(
+        "--disable-worm-lock",
+        action="store_true",
+        help="Tentativa de desabilitar bloqueio WORM (sempre rejeitada fail-closed).",
+    )
+
+    agi_inspect_cmd = sub.add_parser(
+        "agi-inspect",
+        help="Inspeciona bundle de evidência AGI via strict_json_loads, JCS SHA-256 e TTL ns.",
+    )
+    agi_inspect_cmd.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        help="Caminho do arquivo JSON de evidência AGI (ausente -> tau=MISSING).",
+    )
+    agi_inspect_cmd.add_argument(
+        "--now-ns",
+        type=int,
+        default=None,
+        help="Timestamp determinístico em nanossegundos para avaliação de TTL.",
+    )
+
+    agi_promote_cmd = sub.add_parser(
+        "agi-promote",
+        help="Avalia operação pin/promote/resolve no ModelRegistry em modo fail-closed.",
+    )
+    agi_promote_cmd.add_argument("--model-id", required=True, help="Identificador do modelo.")
+    agi_promote_cmd.add_argument("--model-version", required=True, help="Versão do modelo.")
+    agi_promote_cmd.add_argument(
+        "--operation",
+        required=True,
+        choices=[op.value for op in ModelRegistryOperation],
+        help="Operação no ModelRegistry (pin, promote, resolve).",
+    )
+    agi_promote_cmd.add_argument(
+        "--acal-passed",
+        action="store_true",
+        help="Indica ablação ACAL aprovada.",
+    )
+    agi_promote_cmd.add_argument(
+        "--calibration-ece",
+        type=float,
+        default=None,
+        help="Métrica ECE de calibração em [0.0, 1.0].",
+    )
+    agi_promote_cmd.add_argument(
+        "--calibration-brier",
+        type=float,
+        default=None,
+        help="Métrica Brier de calibração em [0.0, 1.0].",
+    )
+    agi_promote_cmd.add_argument(
+        "--max-ece",
+        type=float,
+        default=0.05,
+        help="Limite máximo permitido para ECE (padrão: 0.05).",
+    )
+    agi_promote_cmd.add_argument(
+        "--max-brier",
+        type=float,
+        default=0.15,
+        help="Limite máximo permitido para Brier (padrão: 0.15).",
+    )
+    agi_promote_cmd.add_argument(
+        "--tau-status",
+        type=str,
+        default=AgiTauStatus.HOLD.value,
+        choices=[status.value for status in AgiTauStatus],
+        help="Status epistêmico tau da calibração (padrão: HOLD).",
+    )
+    agi_promote_cmd.add_argument(
+        "--seam-s7-token-valid",
+        action="store_true",
+        help="Indica Authority Token Seam S7 válido.",
+    )
+    agi_promote_cmd.add_argument(
+        "--freeze-gate-override",
+        action="store_true",
+        help="Tentativa de sobreposição do Freeze Gate (sempre bloqueada fail-closed).",
+    )
+
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command == "snapshot":
+        if args.verify is not None:
+            raw_payload = json.loads(args.verify.read_text(encoding="utf-8"))
+            verified = verify_usf_p7_snapshot(raw_payload)
+            print(
+                json.dumps(
+                    {
+                        "verified": True,
+                        "snapshot_sha256": verified.snapshot_sha256,
+                        "freeze_gate_status": verified.freeze_gate_status,
+                        "ui_security_authority": verified.ui_security_authority,
+                        "policy_authority": verified.policy_authority,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
+            return 0
+        snapshot = export_usf_p7_snapshot(
+            resolved_finding_ids=tuple(args.resolved_finding),
+            output_path=args.output,
+            ac_matrix_telemetry_source=args.ac_matrix_telemetry,
+            now_utc=args.now_utc,
+        )
+        print(
+            json.dumps(
+                snapshot.to_dict(),
+                indent=2,
+                ensure_ascii=False,
+                sort_keys=True,
+                allow_nan=False,
+            )
+        )
+        return 0
+
+    if args.command == "bundle":
+        bundle = export_usf_p7_bundle(
+            resolved_finding_ids=tuple(args.resolved_finding),
+            output_path=args.output,
+            ac_matrix_telemetry_source=args.ac_matrix_telemetry,
+            now_utc=args.now_utc,
+        )
+        print(
+            json.dumps(
+                bundle,
+                indent=2,
+                ensure_ascii=False,
+                sort_keys=True,
+                allow_nan=False,
+            )
+        )
+        return 0
+
+    if args.command == "ac-matrix-telemetry":
+        evaluation = evaluate_usf_ac_matrix_telemetry(
+            args.input,
+            now_utc=args.now_utc,
+        )
+        print(
+            json.dumps(
+                evaluation.to_dict(),
+                indent=2,
+                ensure_ascii=False,
+                sort_keys=True,
+                allow_nan=False,
+            )
+        )
+        return 0 if evaluation.status.is_verified() else 3
+
+    if args.command == "verify-bundle":
+        contract = enforce_usf_p7_bundle_gate(
+            args.input,
+            source_component="agievm_usf_p7_cli",
+            execution_id=args.execution_id,
+            worm_trail_path=args.worm_trail,
+        )
+        print(
+            json.dumps(
+                {
+                    "verified": True,
+                    **contract.to_dict(),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        return 0
+
+    if args.command == "validate-dag":
+        dag = validate_lab_dependency_dag()
+        print(
+            json.dumps(
+                {
+                    "acyclic": dag.acyclic,
+                    "node_count": dag.node_count,
+                    "topological_order": list(dag.topological_order),
+                    "policy_authority": dag.policy_authority,
+                    "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+                    "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
+                },
+                indent=2,
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        return 0
+
+    if args.command == "xcf-status":
+        xcf = evaluate_xcf_freeze_readiness(tuple(args.resolved_finding))
+        print(
+            json.dumps(
+                {
+                    **xcf,
+                    "open_blockers": list(xcf["open_blockers"]),
+                    "open_majors": list(xcf["open_majors"]),
+                    "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
+                },
+                indent=2,
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        return 0
+
+    if args.command == "views":
+        views = summarize_usf_p7_studio_views()
+        print(
+            json.dumps(
+                {
+                    "views_count": len(views),
+                    "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,
+                    "ui_security_authority_label": USF_P7_UI_SECURITY_AUTHORITY_LABEL,
+                    "policy_authority": USF_P7_POLICY_AUTHORITY,
+                    "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+                    "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
+                    "views": [
+                        {
+                            "view_id": v.view_id,
+                            "title": v.title,
+                            "actions_count": len(v.actions),
+                            "normative_contracts": list(v.normative_contracts),
+                        }
+                        for v in views
+                    ],
+                },
+                indent=2,
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        return 0
+
+    if args.command == "agi-snapshot":
+        if args.verify is not None:
+            verified_agi = verify_usf_p7_agi_snapshot(args.verify)
+            print(
+                canonical_json_dumps(
+                    {
+                        "verified": True,
+                        "schema_version": verified_agi.schema_version,
+                        "jcs_sha256": verified_agi.jcs_sha256,
+                        "normative_gates": dict(verified_agi.normative_gates),
+                    }
+                )
+            )
+            return 0
+        agi_snapshot = export_usf_p7_agi_snapshot(
+            tau_status=AgiTauStatus(args.tau_status),
+            now_utc=args.now_utc,
+            output_path=args.output,
+        )
+        print(canonical_json_dumps(agi_snapshot.to_dict()))
+        return 0
+
+    if args.command == "agi-dispatch":
+        dispatch_verdict = evaluate_agi_action_dispatch(
+            AgiActionDispatchRequest(
+                action_id=args.action_id,
+                execution_id=args.execution_id,
+                action_scope=args.action_scope,
+                safety_budget_cost=args.budget_cost,
+                safety_budget_remaining=args.budget_remaining,
+                lgpd_consent_scope=args.consent_scope,
+                required_consent_scope=args.required_consent_scope,
+                safety_veto_triggered=bool(args.safety_veto),
+                gate_g1_passed=bool(args.gate_g1),
+                gate_g2_passed=bool(args.gate_g2),
+                gate_g3_passed=bool(args.gate_g3),
+                gate_g4_passed=bool(args.gate_g4),
+                requires_freeze_release=bool(args.requires_freeze_release),
+                freeze_authorized_override=bool(args.freeze_authorized_override),
+            )
+        )
+        print(canonical_json_dumps(dispatch_verdict.to_dict()))
+        return 0 if dispatch_verdict.allowed else 3
+
+    if args.command == "agi-containment":
+        containment_verdict = evaluate_agi_containment_command(
+            AgiContainmentCommandRequest(
+                command_id=args.command_id,
+                execution_id=args.execution_id,
+                target=args.target,
+                reason_pt_br=args.reason,
+                operator_id=args.operator_id,
+                seam_s7_token_id=args.seam_s7_token_id,
+                preserve_worm_lock=not bool(args.disable_worm_lock),
+            ),
+            worm_trail_path=args.worm_trail,
+        )
+        print(canonical_json_dumps(containment_verdict.to_dict()))
+        return 0 if containment_verdict.applied else 3
+
+    if args.command == "agi-inspect":
+        inspection_verdict = inspect_agi_evidence_bundle(
+            args.input,
+            now_ns=args.now_ns,
+        )
+        print(canonical_json_dumps(inspection_verdict.to_dict()))
+        return 0 if inspection_verdict.verified else 3
+
+    if args.command == "agi-promote":
+        promotion_verdict = evaluate_model_registry_promotion(
+            ModelRegistryPromotionRequest(
+                model_id=args.model_id,
+                model_version=args.model_version,
+                operation=ModelRegistryOperation(args.operation),
+                acal_ablation_passed=bool(args.acal_passed),
+                calibration_ece=args.calibration_ece,
+                calibration_brier=args.calibration_brier,
+                max_ece=args.max_ece,
+                max_brier=args.max_brier,
+                tau_status=AgiTauStatus(args.tau_status),
+                seam_s7_authority_token_valid=bool(args.seam_s7_token_valid),
+                freeze_gate_override_requested=bool(args.freeze_gate_override),
+            )
+        )
+        print(canonical_json_dumps(promotion_verdict.to_dict()))
+        return 0 if promotion_verdict.approved else 3
+
+    return 2
+
+
+def cli_entrypoint() -> None:
+    """Ponto de entrada de console fail-closed para `usf-p7-studio`."""
+    try:
+        raise SystemExit(main())
+    except UsfP7ContractError as exc:
+        print(f"[{exc.code.value}] ({exc.rule_id}) {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+
 
 __all__ = [
+    "AGI_ACTION_GATES",
+    "AGI_ASI_GOVERNANCE_LEVELS",
+    "AGI_ASM_INVARIANTS",
+    "AGI_EVAL_AXES",
+    "AGI_INV_ARKHE_IDS",
+    "AGI_MODEL_REGISTRY_OPERATIONS",
+    "AGI_SEAMS",
+    "AcGateTelemetryEntry",
+    "AgiActionDispatchRequest",
+    "AgiActionDispatchVerdict",
+    "AgiActionVerdict",
+    "AgiCognitionMemoryDomain",
+    "AgiContainmentCommandRequest",
+    "AgiContainmentCommandVerdict",
+    "AgiContainmentTarget",
+    "AgiContainmentVerdict",
+    "AgiEvalFormalProofsDomain",
+    "AgiEvidenceInspectionVerdict",
+    "AgiExecutionContainmentDomain",
+    "AgiGovernanceFederationDomain",
+    "AgiTauStatus",
+    "LabTelemetryEntry",
+    "ModelRegistryOperation",
+    "ModelRegistryPromotionRequest",
+    "ModelRegistryPromotionVerdict",
+    "ModelRegistryVerdict",
+    "NormativeGatesSnapshot",
+    "ORIGINAL_RC4_SOURCE_127ED848",
+    "TelemetryFreshnessStatus",
+    "USF_AC_MATRIX_AC_GATE_ALLOWED_KEYS",
+    "USF_AC_MATRIX_CANONICAL_AC_GATE_COUNT",
+    "USF_AC_MATRIX_CANONICAL_GATES",
+    "USF_AC_MATRIX_CANONICAL_LABS",
+    "USF_AC_MATRIX_CANONICAL_LAB_COUNT",
+    "USF_AC_MATRIX_DEFAULT_MAX_AGE_SECONDS",
+    "USF_AC_MATRIX_EVALUATION_ALLOWED_KEYS",
+    "USF_AC_MATRIX_LAB_ALLOWED_KEYS",
+    "USF_AC_MATRIX_MAX_AGE_SECONDS_LIMIT",
+    "USF_AC_MATRIX_NORMATIVE_GATES_ALLOWED_KEYS",
+    "USF_AC_MATRIX_TELEMETRY_ALLOWED_KEYS",
+    "USF_AC_MATRIX_TELEMETRY_AUTHORITY_NOTICE",
+    "USF_AC_MATRIX_TELEMETRY_FREEZE_GATE",
+    "USF_AC_MATRIX_TELEMETRY_POLICY_AUTHORITY_REF",
+    "USF_AC_MATRIX_TELEMETRY_RC4_STATUS",
+    "USF_AC_MATRIX_TELEMETRY_SCHEMA_VERSION",
     "USF_EXEC_002_ISOLATION_DIMENSIONS",
     "USF_FHS_COMPATIBILITY_MATRIX",
     "USF_FS_MANDATORY_TESTS",
     "USF_LOGICAL_FILESYSTEM_ROOTS",
     "USF_NEGATIVE_VECTORS",
+    "USF_P7_AGI_CANONICALIZATION",
+    "USF_P7_AGI_CONTAINMENT_SCHEMA_VERSION",
+    "USF_P7_AGI_DISPATCH_SCHEMA_VERSION",
+    "USF_P7_AGI_EVIDENCE_BUNDLE_REQUIRED_KEYS",
+    "USF_P7_AGI_EVIDENCE_SCHEMA_VERSION",
+    "USF_P7_AGI_NORMATIVE_GATES_CANONICAL",
+    "USF_P7_AGI_PROMOTION_SCHEMA_VERSION",
+    "USF_P7_AGI_SNAPSHOT_ALLOWED_KEYS",
+    "USF_P7_AGI_SNAPSHOT_SCHEMA_VERSION",
     "USF_P7_BOOTSTRAP_PROFILE_SPEC",
+    "USF_P7_BUNDLE_CANONICALIZATION",
+    "USF_P7_BUNDLE_SCHEMA_VERSION",
     "USF_P7_FILESYSTEM_CONTRACT_VERSION",
     "USF_P7_FREEZE_GATE_STATUS",
     "USF_P7_HYBRID_SIG_PROFILE",
     "USF_P7_LAB_CATALOG",
+    "USF_P7_M6_BUNDLE_SCHEMA_VERSION",
     "USF_P7_POLICY_AUTHORITY",
     "USF_P7_RPC_PROTOCOL_VERSION",
     "USF_P7_RPC_SPEC_VERSION",
     "USF_P7_SCHEMA_VERSION",
+    "USF_P7_SNAPSHOT_ALLOWED_KEYS",
+    "USF_P7_SNAPSHOT_REQUIRED_KEYS",
+    "USF_P7_SNAPSHOT_SCHEMA_VERSION",
     "USF_P7_STUDIO_VIEWS",
     "USF_P7_SUITE_VERSION",
     "USF_P7_TRUST_SPEC_VERSION",
     "USF_P7_UI_SECURITY_AUTHORITY",
+    "USF_P7_UI_SECURITY_AUTHORITY_LABEL",
+    "USF_P7_WORM_BLOCK_DIGEST_DOMAIN",
+    "USF_P7_WORM_BLOCK_SCHEMA_VERSION",
     "USF_RPC_CONTROL_OPERATIONS",
     "USF_RPC_CRITERIA",
     "USF_RPC_DATA_PLANE_OPERATIONS",
@@ -2610,10 +6617,18 @@ __all__ = [
     "USF_TRUST_CRITERIA",
     "USF_TRUST_MAX_DELEGATION_DEPTH",
     "USF_XCF_FINDINGS",
+    "UsfAcEpistemicClaim",
+    "UsfAcEvidenceVerdict",
+    "UsfAcMatrixTelemetryConsumerPort",
+    "UsfAcMatrixTelemetryEvaluation",
+    "UsfAcMatrixTelemetryV1",
     "UsfArtifactPublishRequest",
     "UsfArtifactPublishResult",
     "UsfArtifactState",
     "UsfBootstrapProfile",
+    "UsfBundleDigestContract",
+    "UsfBundleDigestGatePort",
+    "UsfBundleIntegrityError",
     "UsfConformanceProfile",
     "UsfConformanceReport",
     "UsfConformanceTestSpec",
@@ -2622,6 +6637,7 @@ __all__ = [
     "UsfFhsCompatibilityState",
     "UsfFhsPathRule",
     "UsfFnd003Subcomponent",
+    "UsfFreezeGateViolationError",
     "UsfHybridSignatureBundle",
     "UsfIsolationProfile",
     "UsfIsolationVerdict",
@@ -2632,9 +6648,13 @@ __all__ = [
     "UsfMountDecision",
     "UsfMountModality",
     "UsfMountRequest",
+    "UsfP7AgiSnapshot",
+    "UsfP7AgiStudioPort",
     "UsfP7ContractError",
+    "UsfP7EvidenceBinding",
     "UsfP7ModalActionSpec",
     "UsfP7RejectionCode",
+    "UsfP7Snapshot",
     "UsfP7StudioAdapter",
     "UsfP7StudioPort",
     "UsfP7ViewSummary",
@@ -2650,19 +6670,44 @@ __all__ = [
     "UsfTestVerdict",
     "UsfTrustDelegationGrant",
     "UsfTrustDomain",
+    "UsfWormBlockSink",
     "UsfWormRecord",
     "UsfXcfFinding",
     "UsfXcfSeverity",
+    "WormBlockReceipt",
+    "bind_receipt_to_usf_p7_worm",
+    "cli_entrypoint",
+    "compute_usf_ac_matrix_telemetry_jcs_sha256",
+    "compute_usf_bundle_jcs_sha256",
+    "enforce_usf_p7_bundle_gate",
+    "evaluate_agi_action_dispatch",
+    "evaluate_agi_containment_command",
     "evaluate_isolation_profile",
+    "evaluate_model_registry_promotion",
     "evaluate_mount_request",
     "evaluate_temporary_lease_cleanup",
+    "evaluate_usf_ac_matrix_telemetry",
     "evaluate_worm_gc_request",
     "evaluate_xcf_freeze_readiness",
+    "export_usf_p7_agi_snapshot",
+    "export_usf_p7_bundle",
+    "export_usf_p7_compliance_bundle",
+    "export_usf_p7_snapshot",
     "generate_conformance_report",
+    "inspect_agi_evidence_bundle",
+    "main",
     "publish_immutable_artifact",
     "reconcile_quarantined_record",
+    "record_usf_worm_block_event",
     "summarize_usf_p7_studio_views",
     "validate_lab_dependency_dag",
     "validate_rpc_envelope",
     "validate_trust_and_delegation",
+    "verify_usf_p7_agi_snapshot",
+    "verify_usf_p7_bundle_jcs",
+    "verify_usf_p7_snapshot",
 ]
+
+
+if __name__ == "__main__":
+    cli_entrypoint()

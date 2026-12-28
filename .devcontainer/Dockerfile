@@ -6,7 +6,7 @@
 #   - Foundry v1.10.1 (forge, cast, anvil, chisel) com verificação SHA-256
 
 FROM ghcr.io/astral-sh/uv:0.13.10 AS uv_stage
-FROM docker.io/library/node:24-bookworm-slim AS node_stage
+FROM docker.io/library/node:26-bookworm-slim AS node_stage
 
 FROM docker.io/library/rust:1.100.1-bookworm
 

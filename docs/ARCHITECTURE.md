@@ -84,8 +84,9 @@ Localização canônica: `rafael-arkhe/arkhe-chain` (`p2p/crates/l4-governance/`
   - Resolução de penalidades e slash automático para equivocação e duplo-gasto de atestações.
 - **ANN Spec (`arkhe-ann-spec`)**:
   - Acumuladores e verificação de convergência para pesos neurais atualizados em rede descentralizada.
-- **AGI-Core Metacognition (`packages/agi-core`)**:
+- **AGI-Core Metacognition e Núcleo USF P7 (`packages/agi-core`)**:
   - `InterruptAuthority` e `RollbackManager` para monitoramento de invariantes, intervenção preventiva em processos autônomos e garantia de reversibilidade idempotente de ações.
+  - **USF P7 · Unified Studio (`agi_core.usf_p7_studio`)**: núcleo normativo *fail-closed* (25 laboratórios com invariante DAG `I5`, perfil de isolamento de 13 dimensões `USF-EXEC-002`, matriz FHS de 15 caminhos, registros WORM, assinatura híbrida `USF-HYBRID-SIG-01` e envelope `USF-RPC/1`) conectado a `agi_core.release_manifest`, `agi_core.stateful_graph`, `agi_core.copilot.effect_ledger`, `agi_n1_stages.compliance`, `agievm_client.cli` e `scripts/verify_m6_compliance.py`, preservando estritamente `Freeze Gate: NOT_AUTHORIZED`, `Sem autoridade de segurança` (`ui_security_authority = "NONE"`) e autoridade normativa exclusiva em `USF-FND-003`.
 
 ---
 
