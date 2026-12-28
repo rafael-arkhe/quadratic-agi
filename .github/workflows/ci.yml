@@ -104,7 +104,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      ARKHE_CHAIN_PINNED_REV: "7298047ab0ecc1e7621400f1d9894c6e87521986"
+      ARKHE_CHAIN_PINNED_REV: "fdf386ca4888236afb1693c8f2c879e814ad384e"
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
