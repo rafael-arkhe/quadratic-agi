@@ -431,7 +431,7 @@ def test_jcs_canonicalization_matches_shared_rust_python_vectors() -> None:
 def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_runtime(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Regressão fail-closed em `JsonRpcClient`: rejeita SSRF, DNS rebinding, proxy de ambiente, 3xx e payload > 2 MiB sem `arkhe_runtime`."""
+    """Regressão fail-closed em `JsonRpcClient`: rejeita SSRF (IMDS IPv4/IPv6, RFC1918, CGNAT, ULA, DNS rebinding), proxy de ambiente, 3xx e payload > 2 MiB sem `arkhe_runtime`."""
     import os
     import socket
     import subprocess
@@ -461,6 +461,7 @@ def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_r
         "http://[::ffff:169.254.169.254]/latest/meta-data/",
         "https://[::ffff:169.254.169.254]/latest/meta-data/",
         "https://[fd00:ec2::254]/latest/meta-data/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
         "https://10.0.0.1/rpc",
         "https://172.16.0.1/rpc",
         "https://192.168.1.1/rpc",
@@ -475,7 +476,15 @@ def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_r
         "http://rpc.example.com",
     ):
         with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_rpc_url(invalid_url)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            _validate_rpc_url(invalid_url)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
             JsonRpcClient(invalid_url, timeout=2.0)
+
+    # Loopback HTTP desabilitado quando allow_loopback_http=False.
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        validate_rpc_url("http://127.0.0.1:8545", allow_loopback_http=False)
 
     # `allow_private_ips=True` permite RFC1918 em HTTPS, mas mantém bloqueio de IMDS IPv4/IPv6.
     assert (
@@ -526,6 +535,8 @@ def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_r
         ):
             with pytest.raises(ValueError, match="FAIL_CLOSED"):
                 validate_rpc_url(f"https://{rebind_host}/rpc", resolve_dns=True)
+            with pytest.raises(ValueError, match="FAIL_CLOSED"):
+                JsonRpcClient(f"https://{rebind_host}/rpc", timeout=2.0, resolve_dns=True)
 
         assert (
             validate_rpc_url("http://localhost:8545", resolve_dns=True) == "http://localhost:8545"
@@ -542,29 +553,6 @@ def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_r
         if isinstance(handler, urllib.request.ProxyHandler)
     ]
     assert all(handler.proxies == {} for handler in proxy_handlers)
-
-    proxy_env = dict(os.environ)
-    proxy_env["HTTP_PROXY"] = "http://127.0.0.1:9"
-    proxy_env["HTTPS_PROXY"] = "http://127.0.0.1:9"
-    proxy_env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
-    probe = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import urllib.request; "
-                "from agievm_verifier.rpc import _NO_REDIRECT_OPENER; "
-                "hs = [h for h in _NO_REDIRECT_OPENER.handlers "
-                "if isinstance(h, urllib.request.ProxyHandler)]; "
-                "assert all(h.proxies == {} for h in hs), [(h, h.proxies) for h in hs]"
-            ),
-        ],
-        env=proxy_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert probe.returncode == 0, f"_NO_REDIRECT_OPENER herdou proxy de ambiente: {probe.stderr}"
 
     redirect_target_hits: list[str] = []
     proxy_hits: list[str] = []
@@ -647,6 +635,39 @@ def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_r
             monkeypatch.setenv(no_proxy_key, "")
 
         base_url = f"http://127.0.0.1:{server.server_port}"
+
+        # Mesmo importando agievm_verifier.rpc em processo limpo sob HTTP_PROXY/HTTPS_PROXY,
+        # _NO_REDIRECT_OPENER nunca registra ProxyHandler ativo e o tráfego ignora o proxy de ambiente.
+        sub_env = {
+            **os.environ,
+            "HTTP_PROXY": trap_proxy_url,
+            "HTTPS_PROXY": trap_proxy_url,
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        }
+        sub_env.pop("NO_PROXY", None)
+        sub_env.pop("no_proxy", None)
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import urllib.request; "
+                    "from agievm_verifier import rpc; "
+                    "active = [h for h in rpc._NO_REDIRECT_OPENER.handlers "
+                    "if isinstance(h, urllib.request.ProxyHandler) and getattr(h, 'proxies', {})]; "
+                    "assert active == [], active; "
+                    f"assert rpc.JsonRpcClient({f'{base_url}/valid'!r}, timeout=5.0).eth_chain_id() == 0x66EEE"
+                ),
+            ],
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert probe.returncode == 0, (
+            f"_NO_REDIRECT_OPENER herdou proxy de ambiente: {probe.stderr}"
+        )
+        assert proxy_hits == [], f"Proxy de ambiente foi acionado indevidamente: {proxy_hits}"
 
         valid_client = JsonRpcClient(f"{base_url}/valid", timeout=5.0)
         assert valid_client.eth_chain_id() == 0x66EEE
