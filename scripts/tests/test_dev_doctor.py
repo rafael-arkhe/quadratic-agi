@@ -1123,8 +1123,6 @@ TCB_PRODUCER_PYTEST_SUITES: frozenset[str] = frozenset(
         "tests/unit/test_stateful_graph_consumer.py",
         "tests/unit/test_langgraph_runner_consumer.py",
         "tests/unit/test_aaca_ledger_v0616_consumer.py",
-        "packages/agi-core/tests/test_usf_p7_studio.py",
-        "tests/test_usf_p7_integration_consumers.py",
         "tests/test_agi_n1_stages_and_m6.py",
         "tests/test_agi_n1_governance_compliance.py",
         "packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py",
@@ -1140,10 +1138,6 @@ TCB_ISOLATED_PYTEST_GROUPS: tuple[tuple[str, ...], ...] = (
         "tests/unit/test_langgraph_runner_consumer.py",
     ),
     ("tests/unit/test_aaca_ledger_v0616_consumer.py",),
-    (
-        "packages/agi-core/tests/test_usf_p7_studio.py",
-        "tests/test_usf_p7_integration_consumers.py",
-    ),
     (
         "tests/test_agi_n1_stages_and_m6.py",
         "tests/test_agi_n1_governance_compliance.py",
@@ -1250,7 +1244,6 @@ def test_makefile_test_target_isolates_tcb_pytest_processes() -> None:
         ("tests/test_verify_receipt.py",),
         tuple(matrix_tests["agi-core-copilot"]),
         tuple(matrix_tests["agi-core-aaca-ledger"]),
-        tuple(matrix_tests["agi-core-usf-p7"]),
         tuple(matrix_tests["agi-n1-stages"]),
     }
     assert "pytest tests/test_verify_receipt.py" in ci_python_text, (
@@ -1274,7 +1267,7 @@ def test_makefile_test_target_isolates_tcb_pytest_processes() -> None:
         "\n- ".join(violations)
     )
 
-    # 4. Dry-run via `make -n test` confirma as 7 invocações isoladas
+    # 4. Dry-run via `make -n test` confirma as 6 invocações isoladas
     make_bin = shutil.which("make")
     if make_bin is not None:
         dry_test = subprocess.run(
