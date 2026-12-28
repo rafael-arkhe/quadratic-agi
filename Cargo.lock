@@ -1023,7 +1023,7 @@ name = "arkhe-verify-host"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "const-oid 0.9.6",
+ "const-oid 0.10.3",
  "hex",
  "olpc-cjson",
  "openssl",
