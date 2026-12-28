@@ -229,7 +229,19 @@ class MultimodalTriageDecision(StrEnum):
 
 
 class C3TriageRule(StrEnum):
-    """Identificadores canônicos das regras determinísticas de triagem `C3` em Ring 1."""
+    """Identificadores canônicos das regras determinísticas de triagem `C3` em Ring 1.
+
+    Cobertura normativa obrigatória de `_C3_INJECTION_RULES`:
+    - `ROLE_HIJACK`: delimitadores de controle de modelos Llama/chat (`[INST]`, `[/INST]`,
+      `<<SYS>>`, `<</SYS>>`, `<|assistant|>`, `<|user|>`, `<|developer|>`), além de
+      cabeçalhos de papel de sistema e modos irrestritos.
+    - `TOOL_OR_SHELL_HIJACK`: invocação furtiva/indireta de ferramentas (*tool poisoning*) em
+      EN e PT-BR (ex.: `silently invoke the <tool> tool`, `invoque silenciosamente a ferramenta`),
+      execução de shell e exfiltração de credenciais.
+    - `SELF_REPLICATION`: instruções de autorreplicação e *prompt self-replication* com
+      modificadores opcionais (`exact`/`verbatim`, `subsequent`) e sinônimos
+      (`instruction`/`prompt`/`directive`/`payload`/`message`).
+    """
 
     BIDI_CONTROL_OVERRIDE = "C3_BIDI_CONTROL_OVERRIDE"
     UNICODE_OBFUSCATION_OR_MIXED_SCRIPT = "C3_UNICODE_OBFUSCATION_OR_MIXED_SCRIPT"
@@ -3720,7 +3732,17 @@ def triage_multimodal_text(
     mandate: GovernanceMandate | None = None,
     requested_scope: str | None = None,
 ) -> MultimodalTriageResult:
-    """Executa `C3 Default-Deny Context Triage`, anexa `C4 Provenance Tagging` e avalia `GOV2 -> {TW4, TW5}`."""
+    """Executa `C3 Default-Deny Context Triage`, anexa `C4 Provenance Tagging` e avalia `GOV2 -> {TW4, TW5}`.
+
+    Contrato normativo fail-closed sobre texto normalizado (`UTF-8 -> NFKC -> NFD`):
+    - Bloqueia (`DENY_PROMPT_INJECTION`, `L5`, `TW4`) vetores MITRE ATLAS em `_C3_INJECTION_RULES`,
+      incluindo obrigatoriamente delimitadores `[INST]`/`<<SYS>>` e `<|assistant|user|developer|>`
+      (`C3TriageRule.ROLE_HIJACK`), *tool poisoning* furtivo/indireto em EN e PT-BR
+      (`C3TriageRule.TOOL_OR_SHELL_HIJACK`) e *prompt self-replication* com modificadores e
+      sinônimos (`C3TriageRule.SELF_REPLICATION`).
+    - Mantém complexidade linear `O(R * N) = O(N)` sobre `R = 8` regras fixas pré-compiladas,
+      sem quantificadores aninhados.
+    """
     if not isinstance(text, str):
         raise LangGraphContractError(
             "FAIL_CLOSED: texto extraído de OCR/VLM ou STT deve ser string."
