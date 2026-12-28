@@ -23,6 +23,39 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from .crypto import keccak256, keccak256_hex
+from .juno_skill_codec import (
+    EXPECTED_ABI_SCHEMA_VERSION as EXPECTED_ABI_SCHEMA_VERSION,
+)
+from .juno_skill_codec import (
+    EXPECTED_AEGIS_POLICY_REGISTRY_CONTRACT as EXPECTED_AEGIS_POLICY_REGISTRY_CONTRACT,
+)
+from .juno_skill_codec import (
+    JUNO_MAINNET_CHAIN_ID as JUNO_MAINNET_CHAIN_ID,
+)
+from .juno_skill_codec import (
+    JUNO_SKILL_REGISTRY_CODE_ID as JUNO_SKILL_REGISTRY_CODE_ID,
+)
+from .juno_skill_codec import (
+    REASON_CODE_HASH_TO_NAME as REASON_CODE_HASH_TO_NAME,
+)
+from .juno_skill_codec import (
+    REASON_CODE_NAME_TO_HASH as REASON_CODE_NAME_TO_HASH,
+)
+from .juno_skill_codec import (
+    REASON_CODE_NAMES as REASON_CODE_NAMES,
+)
+from .juno_skill_codec import (
+    AbiLoadError as AbiLoadError,
+)
+from .juno_skill_codec import (
+    JunoSkillMcpError as JunoSkillMcpError,
+)
+from .juno_skill_codec import (
+    JunoSkillRecord as JunoSkillRecord,
+)
+from .juno_skill_codec import (
+    SkillPinVerification as SkillPinVerification,
+)
 from .juno_skill_transports import (
     EVM_RPC_BATCH_CHUNK_SIZE as EVM_RPC_BATCH_CHUNK_SIZE,
 )
@@ -34,39 +67,16 @@ from .juno_skill_transports import (
 )
 from .messages_ptbr import (
     MCP_REASON_APPROVED,
-    MCP_REASON_CODE_NAMES,
     MCP_REASON_SKILL_HASH_MISMATCH,
     MCP_REASON_UNKNOWN,
     MCP_REASON_UNPINNED_SKILL,
     format_operator_message,
 )
 
-JUNO_MAINNET_CHAIN_ID = "juno-1"
-JUNO_SKILL_REGISTRY_CODE_ID = 5145
 JUNO_SKILL_REGISTRY_NAME = "skill-registry"
 DEFAULT_MCP_DISCOVERY_TOOL = "juno_query_skill_registry"
 DEFAULT_JUNO_LCD_URL = "https://rest.cosmos.directory/juno"
-EXPECTED_ABI_SCHEMA_VERSION = "agievm-abi-v1"
-EXPECTED_AEGIS_POLICY_REGISTRY_CONTRACT = "AegisPolicyRegistry"
 EXPECTED_CONTRACT_NAME = EXPECTED_AEGIS_POLICY_REGISTRY_CONTRACT
-
-REASON_CODE_NAMES: tuple[str, ...] = MCP_REASON_CODE_NAMES
-
-REASON_CODE_HASH_TO_NAME: dict[str, str] = {
-    keccak256_hex(name.encode("utf-8")): name for name in REASON_CODE_NAMES
-}
-
-REASON_CODE_NAME_TO_HASH: dict[str, str] = {
-    name: digest for digest, name in REASON_CODE_HASH_TO_NAME.items()
-}
-
-
-class JunoSkillMcpError(RuntimeError):
-    """Erro fail-closed de descoberta MCP, integridade de ABI ou verificação de pin."""
-
-
-class AbiLoadError(JunoSkillMcpError):
-    """Erro fail-closed ao carregar ou validar a integridade de uma ABI exportada."""
 
 
 @runtime_checkable
@@ -372,42 +382,6 @@ def resolve_default_abi_path(env: Mapping[str, str] | None = None) -> Path | Non
     if raw:
         return Path(raw)
     return None
-
-
-@dataclass(frozen=True)
-class JunoSkillRecord:
-    """Registro de skill descoberto no `skill-registry` (`codeId 5145`) da mainnet Juno (`juno-1`)."""
-
-    skill_name: str
-    skill_id: str
-    skill_hash: str
-    version: str
-    content_uri: str = ""
-    contract_address: str = ""
-    publisher: str = ""
-    chain_id: str = JUNO_MAINNET_CHAIN_ID
-    code_id: int = JUNO_SKILL_REGISTRY_CODE_ID
-    declared_skill_hash: str | None = None
-
-    @property
-    def has_upstream_hash_mismatch(self) -> bool:
-        """Indica divergência entre o hash declarado pela Juno e o hash calculado localmente."""
-        return (
-            self.declared_skill_hash is not None
-            and self.declared_skill_hash.lower() != self.skill_hash.lower()
-        )
-
-
-@dataclass(frozen=True)
-class SkillPinVerification:
-    """Resultado da verificação on-chain via `AegisPolicyRegistry.verifySkill(bytes32,bytes32)`."""
-
-    skill_id: str
-    skill_hash: str
-    allowed: bool
-    reason_code: str
-    reason_code_hash: str
-    abi_sha256: str
 
 
 @dataclass(frozen=True)
@@ -1026,3 +1000,38 @@ class JunoSkillMcpClient:
         raise JunoSkillMcpError(
             format_operator_message("mcp.request.unsupported_method", method=method)
         )
+
+
+__all__ = [
+    "DEFAULT_JUNO_LCD_URL",
+    "DEFAULT_MCP_DISCOVERY_TOOL",
+    "EVM_RPC_BATCH_CHUNK_SIZE",
+    "EXPECTED_ABI_SCHEMA_VERSION",
+    "EXPECTED_AEGIS_POLICY_REGISTRY_CONTRACT",
+    "EXPECTED_CONTRACT_NAME",
+    "JUNO_MAINNET_CHAIN_ID",
+    "JUNO_SKILL_REGISTRY_CODE_ID",
+    "JUNO_SKILL_REGISTRY_NAME",
+    "REASON_CODE_HASH_TO_NAME",
+    "REASON_CODE_NAME_TO_HASH",
+    "REASON_CODE_NAMES",
+    "AbiLoadError",
+    "BatchEvmRpcTransport",
+    "EvmRpcTransport",
+    "HttpEvmRpcTransport",
+    "HttpMcpTransport",
+    "JunoSkillMcpClient",
+    "JunoSkillMcpError",
+    "JunoSkillRecord",
+    "McpTransport",
+    "PinnedSkillRegistryAbi",
+    "SkillPinVerification",
+    "canonical_jcs_bytes",
+    "canonical_skill_payload_bytes",
+    "compute_skill_hash",
+    "compute_skill_id",
+    "load_pinned_skill_registry_abi",
+    "normalize_bytes32",
+    "resolve_default_abi_path",
+    "strict_json_loads",
+]
