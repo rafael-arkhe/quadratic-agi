@@ -16,12 +16,17 @@ Este módulo utiliza exclusivamente biblioteca padrão Python e módulos puros d
 
 from __future__ import annotations
 
+import argparse
 import hashlib
+import hmac
 import json
+import os
+import sys
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from agi_core.artifact_guard import (
@@ -29,6 +34,11 @@ from agi_core.artifact_guard import (
     ArtifactGuardPort,
     ArtifactValidationResult,
     FailClosedArtifactGuard,
+)
+from agi_core.langgraph_contract import (
+    LangGraphContractError,
+    canonical_json_dumps,
+    strict_json_loads,
 )
 from agi_core.receipt_kernel import (
     EFFECT_LEDGER_SCHEMA_VERSION,
@@ -42,9 +52,46 @@ from agi_core.receipt_kernel import (
 # ---------------------------------------------------------------------------
 
 USF_P7_SCHEMA_VERSION: str = "arkhe.usf-p7-studio.v1"
+USF_P7_SNAPSHOT_SCHEMA_VERSION: str = "arkhe.usf-p7-snapshot.v1"
+USF_P7_BUNDLE_SCHEMA_VERSION: str = "arkhe.usf-p7-bundle.v1"
+USF_P7_M6_BUNDLE_SCHEMA_VERSION: str = "arkhe.m6-usf-p7-bundle.v1"
+USF_P7_WORM_BLOCK_SCHEMA_VERSION: str = "arkhe.usf-p7-worm-block.v1"
+USF_P7_BUNDLE_CANONICALIZATION: str = "RFC8785-JCS"
+USF_P7_WORM_BLOCK_DIGEST_DOMAIN: bytes = b"ARKHE:USF_P7:WORM_BLOCK:JCS:v1\x00"
 USF_P7_UI_SECURITY_AUTHORITY: str = "NONE"
+USF_P7_UI_SECURITY_AUTHORITY_LABEL: str = "Sem autoridade de segurança"
 USF_P7_POLICY_AUTHORITY: str = "USF-FND-003"
 USF_P7_FREEZE_GATE_STATUS: str = "NOT_AUTHORIZED"
+ORIGINAL_RC4_SOURCE_127ED848: str = "NOT_RECOVERED"
+USF_P7_SNAPSHOT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "studio_schema_version",
+        "suite_version",
+        "filesystem_contract_version",
+        "trust_spec_version",
+        "rpc_spec_version",
+        "hybrid_sig_profile",
+        "ui_security_authority",
+        "policy_authority",
+        "freeze_authorized",
+        "freeze_gate_status",
+        "views_count",
+        "labs_count",
+        "dag_acyclic",
+        "topological_order",
+        "isolation_dimensions_count",
+        "fhs_paths_count",
+        "fs_mandatory_tests_count",
+        "negative_vectors_count",
+        "xcf_total_findings",
+        "xcf_open_blockers",
+        "xcf_open_majors",
+        "ready_for_external_freeze_review",
+        "snapshot_sha256",
+    }
+)
+USF_P7_SNAPSHOT_REQUIRED_KEYS: frozenset[str] = USF_P7_SNAPSHOT_ALLOWED_KEYS
 USF_P7_SUITE_VERSION: str = "USF-UCC-CONFORMANCE-TESTPLAN-v0.1"
 USF_P7_FILESYSTEM_CONTRACT_VERSION: str = "USF-FILESYSTEM-HIERARCHY-CONTRACT-v0.2-draft"
 USF_P7_TRUST_SPEC_VERSION: str = "USF-TRUST-AND-IDENTITY-SPEC-v0.1"
@@ -109,6 +156,10 @@ class UsfP7RejectionCode(StrEnum):
     RPC_POLICY_REVOKED = "RPC_POLICY_REVOKED"
     RPC_CORRELATION_MISMATCH = "RPC_CORRELATION_MISMATCH"
     RPC_UNKNOWN_RECONCILIATION_REQUIRED = "FAIL_CLOSED_XCF002_UNKNOWN_RECONCILIATION_REQUIRED"
+    SNAPSHOT_CONTRACT_VIOLATED = "FAIL_CLOSED_USF_P7_SNAPSHOT_INVALID"
+    BUNDLE_CONTRACT_VIOLATED = "FAIL_CLOSED_USF_P7_BUNDLE_INVALID"
+    BUNDLE_DIGEST_MISMATCH = "FAIL_CLOSED_USF_P7_BUNDLE_JCS_DIGEST_MISMATCH"
+    RC4_SOURCE_INVARIANT_VIOLATED = "FAIL_CLOSED_ORIGINAL_RC4_SOURCE_127ED848_VIOLATED"
 
 
 class UsfP7ContractError(ValueError):
@@ -126,6 +177,38 @@ class UsfP7ContractError(ValueError):
         self.code = code
         self.rule_id = rule_id
         self.detail = detail or message
+
+
+class UsfBundleIntegrityError(UsfP7ContractError):
+    """Exceção fail-closed disparada em violação de digest SHA-256 JCS ou integridade do bundle USF P7."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: UsfP7RejectionCode = UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+        rule_id: str = "USF-P7-JCS-DIGEST",
+        detail: str = "",
+        worm_receipt: WormBlockReceipt | None = None,
+    ) -> None:
+        super().__init__(message, code=code, rule_id=rule_id, detail=detail)
+        self.worm_receipt: WormBlockReceipt | None = worm_receipt
+
+
+class UsfFreezeGateViolationError(UsfP7ContractError):
+    """Exceção fail-closed disparada em violação de Freeze Gate, `USF-FND-003` ou invariante RC4."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: UsfP7RejectionCode = UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+        rule_id: str = "FREEZE_GATE",
+        detail: str = "",
+        worm_receipt: WormBlockReceipt | None = None,
+    ) -> None:
+        super().__init__(message, code=code, rule_id=rule_id, detail=detail)
+        self.worm_receipt: WormBlockReceipt | None = worm_receipt
 
 
 class UsfLabFamily(StrEnum):
@@ -643,6 +726,307 @@ class UsfP7ViewSummary:
     policy_authority: str = USF_P7_POLICY_AUTHORITY
 
 
+@dataclass(frozen=True)
+class UsfP7Snapshot:
+    """Snapshot determinístico e verificável do estado normativo do núcleo USF P7."""
+
+    schema_version: str
+    studio_schema_version: str
+    suite_version: str
+    filesystem_contract_version: str
+    trust_spec_version: str
+    rpc_spec_version: str
+    hybrid_sig_profile: str
+    ui_security_authority: str
+    policy_authority: str
+    freeze_authorized: bool
+    freeze_gate_status: str
+    views_count: int
+    labs_count: int
+    dag_acyclic: bool
+    topological_order: tuple[str, ...]
+    isolation_dimensions_count: int
+    fhs_paths_count: int
+    fs_mandatory_tests_count: int
+    negative_vectors_count: int
+    xcf_total_findings: int
+    xcf_open_blockers: tuple[str, ...]
+    xcf_open_majors: tuple[str, ...]
+    ready_for_external_freeze_review: bool
+    snapshot_sha256: str
+
+    def __post_init__(self) -> None:
+        if self.schema_version != USF_P7_SNAPSHOT_SCHEMA_VERSION:
+            raise UsfP7ContractError(
+                f"FAIL_CLOSED: schema_version inválido no snapshot USF P7: {self.schema_version!r}.",
+                code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+                rule_id="USF-P7-SNAPSHOT",
+            )
+        if (
+            self.freeze_authorized is not False
+            or self.freeze_gate_status != USF_P7_FREEZE_GATE_STATUS
+        ):
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: Freeze Gate deve permanecer NOT_AUTHORIZED (freeze_authorized=False).",
+                code=UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+                rule_id="FREEZE_GATE",
+            )
+        if self.ui_security_authority != USF_P7_UI_SECURITY_AUTHORITY:
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: ui_security_authority deve permanecer NONE (Sem autoridade de segurança).",
+                code=UsfP7RejectionCode.TRUST_AUTHORITY_SEPARATION_VIOLATED,
+                rule_id="XCF-008",
+            )
+        if self.policy_authority != USF_P7_POLICY_AUTHORITY:
+            raise UsfP7ContractError(
+                f"FAIL_CLOSED: policy_authority deve permanecer {USF_P7_POLICY_AUTHORITY!r}.",
+                code=UsfP7RejectionCode.POLICY_NOT_AUTHORIZED,
+                rule_id="FS-AUTH-001",
+            )
+        if not self.dag_acyclic:
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: snapshot USF P7 exige DAG acíclico verificado (I5).",
+                code=UsfP7RejectionCode.DAG_CYCLE_DETECTED,
+                rule_id="I5",
+            )
+        _normalize_sha256_hex(
+            self.snapshot_sha256,
+            field_name="snapshot_sha256",
+            rule_id="USF-P7-SNAPSHOT",
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o snapshot determinístico USF P7 em dicionário JSON canônico."""
+        return {
+            "schema_version": self.schema_version,
+            "studio_schema_version": self.studio_schema_version,
+            "suite_version": self.suite_version,
+            "filesystem_contract_version": self.filesystem_contract_version,
+            "trust_spec_version": self.trust_spec_version,
+            "rpc_spec_version": self.rpc_spec_version,
+            "hybrid_sig_profile": self.hybrid_sig_profile,
+            "ui_security_authority": self.ui_security_authority,
+            "policy_authority": self.policy_authority,
+            "freeze_authorized": self.freeze_authorized,
+            "freeze_gate_status": self.freeze_gate_status,
+            "views_count": self.views_count,
+            "labs_count": self.labs_count,
+            "dag_acyclic": self.dag_acyclic,
+            "topological_order": list(self.topological_order),
+            "isolation_dimensions_count": self.isolation_dimensions_count,
+            "fhs_paths_count": self.fhs_paths_count,
+            "fs_mandatory_tests_count": self.fs_mandatory_tests_count,
+            "negative_vectors_count": self.negative_vectors_count,
+            "xcf_total_findings": self.xcf_total_findings,
+            "xcf_open_blockers": list(self.xcf_open_blockers),
+            "xcf_open_majors": list(self.xcf_open_majors),
+            "ready_for_external_freeze_review": self.ready_for_external_freeze_review,
+            "snapshot_sha256": self.snapshot_sha256,
+        }
+
+
+@dataclass(frozen=True)
+class UsfP7EvidenceBinding:
+    """Vínculo verificável entre um recibo externo e um registro WORM da USF P7."""
+
+    source_kind: str
+    receipt_digest: str
+    worm_record: UsfWormRecord
+    freeze_authorized: bool = False
+    freeze_gate_status: str = USF_P7_FREEZE_GATE_STATUS
+    ui_security_authority: str = USF_P7_UI_SECURITY_AUTHORITY
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o vínculo de evidência em dicionário JSON determinístico."""
+        return {
+            "source_kind": self.source_kind,
+            "receipt_digest": self.receipt_digest,
+            "worm_record": {
+                "record_id": self.worm_record.record_id,
+                "operation_id": self.worm_record.operation_id,
+                "execution_id": self.worm_record.execution_id,
+                "idempotency_key": self.worm_record.idempotency_key,
+                "state": self.worm_record.state.value,
+                "storage_class": self.worm_record.storage_class.value,
+                "content_digest": self.worm_record.content_digest,
+                "policy_decision_id": self.worm_record.policy_decision_id,
+            },
+            "freeze_authorized": self.freeze_authorized,
+            "freeze_gate_status": self.freeze_gate_status,
+            "ui_security_authority": self.ui_security_authority,
+            "policy_authority": self.policy_authority,
+        }
+
+
+@dataclass(frozen=True)
+class UsfBundleDigestContract:
+    """Contrato normativo verificável de digest SHA-256 canônico (RFC 8785 JCS) do bundle USF P7."""
+
+    schema_version: str
+    bundle_sha256: str
+    canonicalization: str = USF_P7_BUNDLE_CANONICALIZATION
+    freeze_authorized: bool = False
+    freeze_gate_status: str = USF_P7_FREEZE_GATE_STATUS
+    ui_security_authority: str = USF_P7_UI_SECURITY_AUTHORITY
+    ui_security_authority_label: str = USF_P7_UI_SECURITY_AUTHORITY_LABEL
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+    original_rc4_source_127ed848: str = ORIGINAL_RC4_SOURCE_127ED848
+
+    def __post_init__(self) -> None:
+        if self.schema_version not in (
+            USF_P7_BUNDLE_SCHEMA_VERSION,
+            USF_P7_M6_BUNDLE_SCHEMA_VERSION,
+        ):
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: schema_version não suportado no bundle USF P7: {self.schema_version!r}.",
+                code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+                rule_id="USF-P7-JCS-SCHEMA",
+            )
+        if self.canonicalization != USF_P7_BUNDLE_CANONICALIZATION:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: canonicalization inválida no bundle USF P7: {self.canonicalization!r} "
+                f"(esperado {USF_P7_BUNDLE_CANONICALIZATION!r}).",
+                code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+                rule_id="USF-P7-JCS-SCHEMA",
+            )
+        if (
+            self.freeze_authorized is not False
+            or self.freeze_gate_status != USF_P7_FREEZE_GATE_STATUS
+        ):
+            raise UsfFreezeGateViolationError(
+                "FAIL_CLOSED: Freeze Gate violado — Freeze Gate deve permanecer NOT_AUTHORIZED "
+                "(freeze_authorized=False).",
+                code=UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+                rule_id="FREEZE_GATE",
+            )
+        if self.ui_security_authority != USF_P7_UI_SECURITY_AUTHORITY:
+            raise UsfFreezeGateViolationError(
+                "FAIL_CLOSED: ui_security_authority deve permanecer NONE (Sem autoridade de segurança).",
+                code=UsfP7RejectionCode.TRUST_AUTHORITY_SEPARATION_VIOLATED,
+                rule_id="XCF-008",
+            )
+        if self.policy_authority != USF_P7_POLICY_AUTHORITY:
+            raise UsfFreezeGateViolationError(
+                f"FAIL_CLOSED: autoridade normativa violada — esperado {USF_P7_POLICY_AUTHORITY!r}, "
+                f"obtido {self.policy_authority!r}.",
+                code=UsfP7RejectionCode.POLICY_NOT_AUTHORIZED,
+                rule_id="USF-FND-003",
+            )
+        if self.original_rc4_source_127ed848 != ORIGINAL_RC4_SOURCE_127ED848:
+            raise UsfFreezeGateViolationError(
+                "FAIL_CLOSED: invariante ORIGINAL_RC4_SOURCE_127ED848 violado — "
+                f"esperado {ORIGINAL_RC4_SOURCE_127ED848!r}, obtido {self.original_rc4_source_127ed848!r}.",
+                code=UsfP7RejectionCode.RC4_SOURCE_INVARIANT_VIOLATED,
+                rule_id="ORIGINAL_RC4_SOURCE_127ED848",
+            )
+        cleaned = self.bundle_sha256.strip().lower()
+        if cleaned.startswith("sha256:"):
+            cleaned = cleaned[len("sha256:") :]
+        if len(cleaned) != 64 or any(ch not in "0123456789abcdef" for ch in cleaned):
+            raise UsfBundleIntegrityError(
+                "FAIL_CLOSED: bundle_sha256 deve conter exatamente 64 caracteres hexadecimais minúsculos.",
+                code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+                rule_id="USF-P7-JCS-DIGEST",
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o contrato de digest JCS do bundle USF P7 em dicionário determinístico."""
+        return {
+            "schema_version": self.schema_version,
+            "bundle_sha256": self.bundle_sha256,
+            "canonicalization": self.canonicalization,
+            "freeze_authorized": self.freeze_authorized,
+            "freeze_gate_status": self.freeze_gate_status,
+            "ui_security_authority": self.ui_security_authority,
+            "ui_security_authority_label": self.ui_security_authority_label,
+            "policy_authority": self.policy_authority,
+            "original_rc4_source_127ed848": self.original_rc4_source_127ed848,
+        }
+
+
+@dataclass(frozen=True)
+class WormBlockReceipt:
+    """Recibo WORM imutável emitido ao bloquear execução por violação de digest, `USF-FND-003` ou Freeze Gate."""
+
+    receipt_id: str
+    source_component: str
+    execution_id: str
+    violation_code: str
+    rule_id: str
+    reason: str
+    bundle_digest: str
+    worm_record: UsfWormRecord
+    worm_digest: str
+    schema_version: str = USF_P7_WORM_BLOCK_SCHEMA_VERSION
+    freeze_authorized: bool = False
+    freeze_gate_status: str = USF_P7_FREEZE_GATE_STATUS
+    ui_security_authority: str = USF_P7_UI_SECURITY_AUTHORITY
+    ui_security_authority_label: str = USF_P7_UI_SECURITY_AUTHORITY_LABEL
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+    original_rc4_source_127ed848: str = ORIGINAL_RC4_SOURCE_127ED848
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o recibo de bloqueio WORM em dicionário JSON determinístico."""
+        return {
+            "schema_version": self.schema_version,
+            "receipt_id": self.receipt_id,
+            "source_component": self.source_component,
+            "execution_id": self.execution_id,
+            "violation_code": self.violation_code,
+            "rule_id": self.rule_id,
+            "reason": self.reason,
+            "bundle_digest": self.bundle_digest,
+            "worm_record": {
+                "record_id": self.worm_record.record_id,
+                "operation_id": self.worm_record.operation_id,
+                "execution_id": self.worm_record.execution_id,
+                "idempotency_key": self.worm_record.idempotency_key,
+                "state": self.worm_record.state.value,
+                "storage_class": self.worm_record.storage_class.value,
+                "content_digest": self.worm_record.content_digest,
+                "policy_decision_id": self.worm_record.policy_decision_id,
+            },
+            "worm_digest": self.worm_digest,
+            "freeze_authorized": self.freeze_authorized,
+            "freeze_gate_status": self.freeze_gate_status,
+            "ui_security_authority": self.ui_security_authority,
+            "ui_security_authority_label": self.ui_security_authority_label,
+            "policy_authority": self.policy_authority,
+            "original_rc4_source_127ed848": self.original_rc4_source_127ed848,
+        }
+
+
+UsfWormBlockSink = Callable[[WormBlockReceipt], None]
+
+
+@runtime_checkable
+class UsfBundleDigestGatePort(Protocol):
+    """Interface estrutural para validação SHA-256 JCS e bloqueio fail-closed com trilha WORM."""
+
+    def compute_bundle_jcs_sha256(self, payload: Mapping[str, Any]) -> str:
+        """Calcula o digest SHA-256 canônico (RFC 8785 JCS) do bundle USF P7."""
+        ...
+
+    def verify_bundle_jcs(
+        self, payload: Mapping[str, Any] | str | bytes | Path
+    ) -> UsfBundleDigestContract:
+        """Valida digest JCS e invariantes normativos do bundle USF P7 em modo fail-closed."""
+        ...
+
+    def enforce_bundle_gate(
+        self,
+        payload: Mapping[str, Any] | str | bytes | Path,
+        *,
+        source_component: str,
+        execution_id: str,
+        worm_trail_path: Path | None = None,
+        worm_sink: UsfWormBlockSink | None = None,
+    ) -> UsfBundleDigestContract:
+        """Valida bundle USF P7 e registra bloqueio na trilha WORM em caso de violação."""
+        ...
+
+
 # ---------------------------------------------------------------------------
 # Protocolo estrutural do adaptador USF P7
 # ---------------------------------------------------------------------------
@@ -671,6 +1055,14 @@ class UsfP7StudioPort(Protocol):
 
     def evaluate_worm_gc(self, record: UsfWormRecord) -> bool:
         """Avalia tentativa de GC em registro WORM/quarentena (`FS-EVD-001`, `FS-EVD-002`)."""
+        ...
+
+    def export_snapshot(
+        self,
+        *,
+        resolved_finding_ids: Sequence[str] = (),
+    ) -> UsfP7Snapshot:
+        """Exporta snapshot determinístico e verificável da postura normativa USF P7."""
         ...
 
 
@@ -2549,8 +2941,539 @@ def summarize_usf_p7_studio_views() -> tuple[UsfP7ViewSummary, ...]:
     return USF_P7_STUDIO_VIEWS
 
 
+def _compute_snapshot_sha256(body: Mapping[str, Any]) -> str:
+    payload = {k: v for k, v in body.items() if k != "snapshot_sha256"}
+    return hashlib.sha256(
+        b"ARKHE:USF_P7:SNAPSHOT:v1\x00" + _canonical_json_bytes(payload)
+    ).hexdigest()
+
+
+def export_usf_p7_snapshot(
+    *,
+    resolved_finding_ids: Sequence[str] = (),
+    output_path: Path | None = None,
+) -> UsfP7Snapshot:
+    """Exporta um snapshot determinístico verificável do núcleo USF P7 (fail-closed)."""
+    dag = validate_lab_dependency_dag()
+    xcf = evaluate_xcf_freeze_readiness(resolved_finding_ids)
+    views = summarize_usf_p7_studio_views()
+
+    body: dict[str, Any] = {
+        "schema_version": USF_P7_SNAPSHOT_SCHEMA_VERSION,
+        "studio_schema_version": USF_P7_SCHEMA_VERSION,
+        "suite_version": USF_P7_SUITE_VERSION,
+        "filesystem_contract_version": USF_P7_FILESYSTEM_CONTRACT_VERSION,
+        "trust_spec_version": USF_P7_TRUST_SPEC_VERSION,
+        "rpc_spec_version": USF_P7_RPC_SPEC_VERSION,
+        "hybrid_sig_profile": USF_P7_HYBRID_SIG_PROFILE,
+        "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,
+        "policy_authority": USF_P7_POLICY_AUTHORITY,
+        "freeze_authorized": False,
+        "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+        "views_count": len(views),
+        "labs_count": dag.node_count,
+        "dag_acyclic": dag.acyclic,
+        "topological_order": list(dag.topological_order),
+        "isolation_dimensions_count": len(USF_EXEC_002_ISOLATION_DIMENSIONS),
+        "fhs_paths_count": len(USF_FHS_COMPATIBILITY_MATRIX),
+        "fs_mandatory_tests_count": len(USF_FS_MANDATORY_TESTS),
+        "negative_vectors_count": len(USF_NEGATIVE_VECTORS),
+        "xcf_total_findings": int(xcf["total_findings"]),
+        "xcf_open_blockers": list(xcf["open_blockers"]),
+        "xcf_open_majors": list(xcf["open_majors"]),
+        "ready_for_external_freeze_review": bool(xcf["ready_for_external_freeze_review"]),
+    }
+    digest = _compute_snapshot_sha256(body)
+    snapshot = UsfP7Snapshot(
+        schema_version=body["schema_version"],
+        studio_schema_version=body["studio_schema_version"],
+        suite_version=body["suite_version"],
+        filesystem_contract_version=body["filesystem_contract_version"],
+        trust_spec_version=body["trust_spec_version"],
+        rpc_spec_version=body["rpc_spec_version"],
+        hybrid_sig_profile=body["hybrid_sig_profile"],
+        ui_security_authority=body["ui_security_authority"],
+        policy_authority=body["policy_authority"],
+        freeze_authorized=False,
+        freeze_gate_status=USF_P7_FREEZE_GATE_STATUS,
+        views_count=body["views_count"],
+        labs_count=body["labs_count"],
+        dag_acyclic=body["dag_acyclic"],
+        topological_order=tuple(body["topological_order"]),
+        isolation_dimensions_count=body["isolation_dimensions_count"],
+        fhs_paths_count=body["fhs_paths_count"],
+        fs_mandatory_tests_count=body["fs_mandatory_tests_count"],
+        negative_vectors_count=body["negative_vectors_count"],
+        xcf_total_findings=body["xcf_total_findings"],
+        xcf_open_blockers=tuple(body["xcf_open_blockers"]),
+        xcf_open_majors=tuple(body["xcf_open_majors"]),
+        ready_for_external_freeze_review=body["ready_for_external_freeze_review"],
+        snapshot_sha256=digest,
+    )
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            json.dumps(
+                snapshot.to_dict(), indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    return snapshot
+
+
+def verify_usf_p7_snapshot(payload: Mapping[str, Any]) -> UsfP7Snapshot:
+    """Valida um dicionário de snapshot USF P7 em esquema fechado e recomputa `snapshot_sha256`."""
+    if not isinstance(payload, Mapping):
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: snapshot USF P7 deve ser um objeto JSON.",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-SNAPSHOT",
+        )
+    keys = frozenset(payload.keys())
+    unknown = sorted(keys - USF_P7_SNAPSHOT_ALLOWED_KEYS)
+    missing = sorted(USF_P7_SNAPSHOT_REQUIRED_KEYS - keys)
+    if unknown or missing:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: esquema fechado do snapshot USF P7 violado (unknown={unknown}, missing={missing}).",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-SNAPSHOT",
+        )
+    if (
+        payload["freeze_authorized"] is not False
+        or payload["freeze_gate_status"] != USF_P7_FREEZE_GATE_STATUS
+    ):
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: snapshot adulterado — Freeze Gate deve permanecer NOT_AUTHORIZED.",
+            code=UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+            rule_id="FREEZE_GATE",
+        )
+    if payload["ui_security_authority"] != USF_P7_UI_SECURITY_AUTHORITY:
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: snapshot adulterado — ui_security_authority deve ser NONE.",
+            code=UsfP7RejectionCode.TRUST_AUTHORITY_SEPARATION_VIOLATED,
+            rule_id="XCF-008",
+        )
+    if payload["policy_authority"] != USF_P7_POLICY_AUTHORITY:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: snapshot adulterado — policy_authority deve ser {USF_P7_POLICY_AUTHORITY!r}.",
+            code=UsfP7RejectionCode.POLICY_NOT_AUTHORIZED,
+            rule_id="FS-AUTH-001",
+        )
+    expected_sha = _normalize_sha256_hex(
+        str(payload["snapshot_sha256"]),
+        field_name="snapshot_sha256",
+        rule_id="USF-P7-SNAPSHOT",
+    )
+    computed_sha = _compute_snapshot_sha256(payload)
+    if computed_sha != expected_sha:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: snapshot_sha256 divergente (esperado={expected_sha}, obtido={computed_sha}).",
+            code=UsfP7RejectionCode.ARTIFACT_DIGEST_MISMATCH,
+            rule_id="USF-P7-SNAPSHOT",
+        )
+    return UsfP7Snapshot(
+        schema_version=str(payload["schema_version"]),
+        studio_schema_version=str(payload["studio_schema_version"]),
+        suite_version=str(payload["suite_version"]),
+        filesystem_contract_version=str(payload["filesystem_contract_version"]),
+        trust_spec_version=str(payload["trust_spec_version"]),
+        rpc_spec_version=str(payload["rpc_spec_version"]),
+        hybrid_sig_profile=str(payload["hybrid_sig_profile"]),
+        ui_security_authority=str(payload["ui_security_authority"]),
+        policy_authority=str(payload["policy_authority"]),
+        freeze_authorized=bool(payload["freeze_authorized"]),
+        freeze_gate_status=str(payload["freeze_gate_status"]),
+        views_count=int(payload["views_count"]),
+        labs_count=int(payload["labs_count"]),
+        dag_acyclic=bool(payload["dag_acyclic"]),
+        topological_order=tuple(str(item) for item in payload["topological_order"]),
+        isolation_dimensions_count=int(payload["isolation_dimensions_count"]),
+        fhs_paths_count=int(payload["fhs_paths_count"]),
+        fs_mandatory_tests_count=int(payload["fs_mandatory_tests_count"]),
+        negative_vectors_count=int(payload["negative_vectors_count"]),
+        xcf_total_findings=int(payload["xcf_total_findings"]),
+        xcf_open_blockers=tuple(str(item) for item in payload["xcf_open_blockers"]),
+        xcf_open_majors=tuple(str(item) for item in payload["xcf_open_majors"]),
+        ready_for_external_freeze_review=bool(payload["ready_for_external_freeze_review"]),
+        snapshot_sha256=computed_sha,
+    )
+
+
+def bind_receipt_to_usf_p7_worm(
+    *,
+    source_kind: str,
+    receipt_digest: str,
+    execution_id: str,
+    policy_decision_id: str,
+    operation_id: str = "rpc.evidence.submit",
+    state: UsfEvidenceRecordState = UsfEvidenceRecordState.WORM_PROTECTED,
+) -> UsfP7EvidenceBinding:
+    """Vincula um recibo externo verificado a um `UsfWormRecord` sob `FS-AUTH-001` e `USF-FND-003`."""
+    if not source_kind.strip():
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: source_kind é obrigatório para vinculação de evidência USF P7.",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="FS-ADR-005",
+        )
+    if not execution_id.strip():
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: execution_id é obrigatório para vinculação de evidência USF P7.",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="FS-ADR-005",
+        )
+    if not policy_decision_id.strip():
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: vinculação de evidência WORM exige decisão de política USF-FND-003 (FS-AUTH-001).",
+            code=UsfP7RejectionCode.POLICY_NOT_AUTHORIZED,
+            rule_id="FS-AUTH-001",
+        )
+    if operation_id not in _ALL_RPC_OPERATIONS and operation_id != "fs.object.publish":
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: operation_id não autorizado para evidência USF P7: {operation_id!r} (RPC-009).",
+            code=UsfP7RejectionCode.RPC_UNKNOWN_OPERATION,
+            rule_id="RPC-009",
+        )
+    cleaned_digest = receipt_digest.strip().lower()
+    if cleaned_digest.startswith("0x"):
+        cleaned_digest = cleaned_digest[2:]
+    normalized_hex = _normalize_sha256_hex(
+        cleaned_digest,
+        field_name="receipt_digest",
+        rule_id="FS-ART-002",
+    )
+    worm_record = UsfWormRecord(
+        record_id=f"evd-{source_kind.strip().lower()}-{normalized_hex[:12]}",
+        operation_id=operation_id,
+        execution_id=execution_id.strip(),
+        idempotency_key=f"idem-evd-{source_kind.strip().lower()}-{normalized_hex[:16]}",
+        state=state,
+        storage_class=UsfStorageClass.WORM_PROTECTED,
+        content_digest=f"sha256:{normalized_hex}",
+        policy_decision_id=policy_decision_id.strip(),
+    )
+    return UsfP7EvidenceBinding(
+        source_kind=source_kind.strip(),
+        receipt_digest=f"sha256:{normalized_hex}",
+        worm_record=worm_record,
+    )
+
+
+def _extract_reported_bundle_digest(payload: Mapping[str, Any] | str | bytes | Path) -> str:
+    if isinstance(payload, Mapping):
+        raw = payload.get("bundle_sha256")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return "INDISPONIVEL"
+
+
+def compute_usf_bundle_jcs_sha256(payload: Mapping[str, Any]) -> str:
+    """Calcula o digest SHA-256 canônico (RFC 8785 JCS) de um bundle USF P7 excluindo `bundle_sha256`."""
+    if not isinstance(payload, Mapping):
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: payload do bundle USF P7 deve ser um objeto JSON (Mapping).",
+            code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+            rule_id="USF-P7-JCS-SCHEMA",
+        )
+    body: dict[str, Any] = {k: v for k, v in payload.items() if k != "bundle_sha256"}
+    try:
+        canonical_bytes = canonical_json_dumps(body).encode("utf-8")
+    except LangGraphContractError as exc:
+        raise UsfBundleIntegrityError(
+            f"FAIL_CLOSED: falha ao canonicalizar bundle USF P7 em RFC 8785 JCS: {exc}",
+            code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+            rule_id="USF-P7-JCS-CANON",
+        ) from exc
+    return hashlib.sha256(canonical_bytes).hexdigest()
+
+
+def export_usf_p7_bundle(
+    *,
+    resolved_finding_ids: Sequence[str] = (),
+    output_path: Path | None = None,
+) -> dict[str, Any]:
+    """Exporta bundle normativo USF P7 com digest SHA-256 canônico (RFC 8785 JCS) autoverificado."""
+    dag = validate_lab_dependency_dag()
+    xcf = evaluate_xcf_freeze_readiness(resolved_finding_ids)
+    views = summarize_usf_p7_studio_views()
+
+    bundle: dict[str, Any] = {
+        "schema_version": USF_P7_BUNDLE_SCHEMA_VERSION,
+        "studio_schema_version": USF_P7_SCHEMA_VERSION,
+        "canonicalization": USF_P7_BUNDLE_CANONICALIZATION,
+        "suite_version": USF_P7_SUITE_VERSION,
+        "filesystem_contract_version": USF_P7_FILESYSTEM_CONTRACT_VERSION,
+        "trust_spec_version": USF_P7_TRUST_SPEC_VERSION,
+        "rpc_spec_version": USF_P7_RPC_SPEC_VERSION,
+        "hybrid_sig_profile": USF_P7_HYBRID_SIG_PROFILE,
+        "freeze_authorized": False,
+        "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+        "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,
+        "ui_security_authority_label": USF_P7_UI_SECURITY_AUTHORITY_LABEL,
+        "policy_authority": USF_P7_POLICY_AUTHORITY,
+        "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
+        "views_count": len(views),
+        "labs_count": dag.node_count,
+        "dag_acyclic": dag.acyclic,
+        "topological_order": list(dag.topological_order),
+        "isolation_dimensions_count": len(USF_EXEC_002_ISOLATION_DIMENSIONS),
+        "fhs_paths_count": len(USF_FHS_COMPATIBILITY_MATRIX),
+        "fs_mandatory_tests_count": len(USF_FS_MANDATORY_TESTS),
+        "negative_vectors_count": len(USF_NEGATIVE_VECTORS),
+        "xcf_total_findings": int(xcf["total_findings"]),
+        "xcf_open_blockers": list(xcf["open_blockers"]),
+        "xcf_open_majors": list(xcf["open_majors"]),
+        "ready_for_external_freeze_review": bool(xcf["ready_for_external_freeze_review"]),
+    }
+    bundle["bundle_sha256"] = compute_usf_bundle_jcs_sha256(bundle)
+    verify_usf_p7_bundle_jcs(bundle)
+
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            json.dumps(bundle, indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False)
+            + "\n",
+            encoding="utf-8",
+        )
+    return bundle
+
+
+def verify_usf_p7_bundle_jcs(
+    payload: Mapping[str, Any] | str | bytes | Path,
+) -> UsfBundleDigestContract:
+    """Valida em modo fail-closed os portões normativos e o digest SHA-256 JCS (RFC 8785) do bundle USF P7."""
+    parsed: Any
+    if isinstance(payload, Path):
+        try:
+            raw_bytes = payload.read_bytes()
+        except OSError as exc:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: não foi possível ler o bundle USF P7 em {payload}: {exc}",
+                code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+                rule_id="USF-P7-JCS-IO",
+            ) from exc
+        try:
+            parsed = strict_json_loads(raw_bytes)
+        except LangGraphContractError as exc:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: JSON inválido no bundle USF P7 ({payload}): {exc}",
+                code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+                rule_id="USF-P7-JCS-JSON",
+            ) from exc
+    elif isinstance(payload, (str, bytes)):
+        try:
+            parsed = strict_json_loads(payload)
+        except LangGraphContractError as exc:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: JSON inválido no bundle USF P7: {exc}",
+                code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+                rule_id="USF-P7-JCS-JSON",
+            ) from exc
+    else:
+        parsed = payload
+
+    if not isinstance(parsed, Mapping):
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: bundle USF P7 deve ser um objeto JSON válido.",
+            code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+            rule_id="USF-P7-JCS-SCHEMA",
+        )
+
+    freeze_authorized = parsed.get("freeze_authorized")
+    freeze_gate_status = parsed.get("freeze_gate_status")
+    if freeze_authorized is not False or freeze_gate_status != USF_P7_FREEZE_GATE_STATUS:
+        raise UsfFreezeGateViolationError(
+            "FAIL_CLOSED: violação de Freeze Gate — Freeze Gate deve permanecer NOT_AUTHORIZED "
+            f"(freeze_authorized={freeze_authorized!r}, freeze_gate_status={freeze_gate_status!r}).",
+            code=UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+            rule_id="FREEZE_GATE",
+        )
+
+    ui_authority = parsed.get("ui_security_authority")
+    if ui_authority != USF_P7_UI_SECURITY_AUTHORITY:
+        raise UsfFreezeGateViolationError(
+            "FAIL_CLOSED: violação de separação de autoridade — ui_security_authority deve ser "
+            f"NONE (Sem autoridade de segurança), obtido {ui_authority!r}.",
+            code=UsfP7RejectionCode.TRUST_AUTHORITY_SEPARATION_VIOLATED,
+            rule_id="XCF-008",
+        )
+
+    policy_authority = parsed.get("policy_authority")
+    if policy_authority != USF_P7_POLICY_AUTHORITY:
+        raise UsfFreezeGateViolationError(
+            f"FAIL_CLOSED: violação de autoridade normativa — esperado {USF_P7_POLICY_AUTHORITY!r}, "
+            f"obtido {policy_authority!r}.",
+            code=UsfP7RejectionCode.POLICY_NOT_AUTHORIZED,
+            rule_id="USF-FND-003",
+        )
+
+    rc4_status = parsed.get("original_rc4_source_127ed848")
+    if rc4_status != ORIGINAL_RC4_SOURCE_127ED848:
+        raise UsfFreezeGateViolationError(
+            "FAIL_CLOSED: violação de invariante ORIGINAL_RC4_SOURCE_127ED848 — "
+            f"esperado {ORIGINAL_RC4_SOURCE_127ED848!r}, obtido {rc4_status!r}.",
+            code=UsfP7RejectionCode.RC4_SOURCE_INVARIANT_VIOLATED,
+            rule_id="ORIGINAL_RC4_SOURCE_127ED848",
+        )
+
+    schema_version = parsed.get("schema_version")
+    if not isinstance(schema_version, str) or schema_version not in (
+        USF_P7_BUNDLE_SCHEMA_VERSION,
+        USF_P7_M6_BUNDLE_SCHEMA_VERSION,
+    ):
+        raise UsfBundleIntegrityError(
+            f"FAIL_CLOSED: schema_version inválido no bundle USF P7: {schema_version!r}.",
+            code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+            rule_id="USF-P7-JCS-SCHEMA",
+        )
+
+    canonicalization = parsed.get("canonicalization")
+    if canonicalization != USF_P7_BUNDLE_CANONICALIZATION:
+        raise UsfBundleIntegrityError(
+            f"FAIL_CLOSED: canonicalization inválida no bundle USF P7: {canonicalization!r} "
+            f"(esperado {USF_P7_BUNDLE_CANONICALIZATION!r}).",
+            code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+            rule_id="USF-P7-JCS-SCHEMA",
+        )
+
+    raw_expected_digest = parsed.get("bundle_sha256")
+    if not isinstance(raw_expected_digest, str) or not raw_expected_digest.strip():
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: campo obrigatório bundle_sha256 ausente ou vazio no bundle USF P7.",
+            code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+            rule_id="USF-P7-JCS-DIGEST",
+        )
+    expected_digest = raw_expected_digest.strip().lower()
+    if expected_digest.startswith("sha256:"):
+        expected_digest = expected_digest[len("sha256:") :]
+    if len(expected_digest) != 64 or any(ch not in "0123456789abcdef" for ch in expected_digest):
+        raise UsfBundleIntegrityError(
+            f"FAIL_CLOSED: bundle_sha256 malformado no bundle USF P7: {raw_expected_digest!r}.",
+            code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+            rule_id="USF-P7-JCS-DIGEST",
+        )
+
+    computed_digest = compute_usf_bundle_jcs_sha256(parsed)
+    if not hmac.compare_digest(computed_digest, expected_digest):
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: adulteração detectada no bundle USF P7 — digest SHA-256 JCS (RFC 8785) "
+            f"divergente (esperado={expected_digest}, calculado={computed_digest}).",
+            code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+            rule_id="USF-P7-JCS-DIGEST",
+        )
+
+    if schema_version == USF_P7_M6_BUNDLE_SCHEMA_VERSION and "usf_p7_bundle" in parsed:
+        nested = parsed["usf_p7_bundle"]
+        verify_usf_p7_bundle_jcs(nested)
+
+    ui_label = str(parsed.get("ui_security_authority_label", USF_P7_UI_SECURITY_AUTHORITY_LABEL))
+    return UsfBundleDigestContract(
+        schema_version=schema_version,
+        bundle_sha256=computed_digest,
+        canonicalization=str(canonicalization),
+        freeze_authorized=False,
+        freeze_gate_status=USF_P7_FREEZE_GATE_STATUS,
+        ui_security_authority=USF_P7_UI_SECURITY_AUTHORITY,
+        ui_security_authority_label=ui_label,
+        policy_authority=USF_P7_POLICY_AUTHORITY,
+        original_rc4_source_127ed848=ORIGINAL_RC4_SOURCE_127ED848,
+    )
+
+
+def record_usf_worm_block_event(
+    *,
+    source_component: str,
+    execution_id: str,
+    violation_code: str,
+    rule_id: str,
+    reason: str,
+    bundle_digest: str = "INDISPONIVEL",
+    worm_trail_path: Path | None = None,
+    worm_sink: UsfWormBlockSink | None = None,
+) -> WormBlockReceipt:
+    """Registra evento de bloqueio fail-closed na trilha WORM (`FS-ADR-005` / `XCF-002`)."""
+    clean_source = source_component.strip() or "usf_p7_gate"
+    clean_exec = execution_id.strip() or "execucao-desconhecida"
+    event_seed = {
+        "schema_version": USF_P7_WORM_BLOCK_SCHEMA_VERSION,
+        "source_component": clean_source,
+        "execution_id": clean_exec,
+        "violation_code": violation_code,
+        "rule_id": rule_id,
+        "reason": reason,
+        "bundle_digest": bundle_digest,
+        "freeze_authorized": False,
+        "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+        "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,
+        "ui_security_authority_label": USF_P7_UI_SECURITY_AUTHORITY_LABEL,
+        "policy_authority": USF_P7_POLICY_AUTHORITY,
+        "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
+    }
+    worm_digest = hashlib.sha256(
+        USF_P7_WORM_BLOCK_DIGEST_DOMAIN + canonical_json_dumps(event_seed).encode("utf-8")
+    ).hexdigest()
+    receipt_id = f"worm-blk-{worm_digest[:16]}"
+    worm_record = UsfWormRecord(
+        record_id=f"evd-blk-{worm_digest[:12]}",
+        operation_id="rpc.evidence.submit",
+        execution_id=clean_exec,
+        idempotency_key=f"idem-blk-{worm_digest[:16]}",
+        state=UsfEvidenceRecordState.EFFECT_UNKNOWN_QUARANTINED,
+        storage_class=UsfStorageClass.WORM_PROTECTED,
+        content_digest=f"sha256:{worm_digest}",
+        policy_decision_id=f"{USF_P7_POLICY_AUTHORITY}:FAIL_CLOSED_BLOCK:{rule_id}",
+    )
+    receipt = WormBlockReceipt(
+        receipt_id=receipt_id,
+        source_component=clean_source,
+        execution_id=clean_exec,
+        violation_code=violation_code,
+        rule_id=rule_id,
+        reason=reason,
+        bundle_digest=bundle_digest,
+        worm_record=worm_record,
+        worm_digest=worm_digest,
+    )
+    if worm_trail_path is not None:
+        worm_trail_path.parent.mkdir(parents=True, exist_ok=True)
+        line = canonical_json_dumps(receipt.to_dict()) + "\n"
+        with worm_trail_path.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+            handle.flush()
+            os.fsync(handle.fileno())
+    if worm_sink is not None:
+        worm_sink(receipt)
+    return receipt
+
+
+def enforce_usf_p7_bundle_gate(
+    payload: Mapping[str, Any] | str | bytes | Path,
+    *,
+    source_component: str,
+    execution_id: str,
+    worm_trail_path: Path | None = None,
+    worm_sink: UsfWormBlockSink | None = None,
+) -> UsfBundleDigestContract:
+    """Executa validação fail-closed do bundle USF P7 e registra bloqueio automático na trilha WORM."""
+    try:
+        return verify_usf_p7_bundle_jcs(payload)
+    except (UsfBundleIntegrityError, UsfFreezeGateViolationError) as exc:
+        receipt = record_usf_worm_block_event(
+            source_component=source_component,
+            execution_id=execution_id,
+            violation_code=exc.code.value,
+            rule_id=exc.rule_id,
+            reason=str(exc),
+            bundle_digest=_extract_reported_bundle_digest(payload),
+            worm_trail_path=worm_trail_path,
+            worm_sink=worm_sink,
+        )
+        exc.worm_receipt = receipt
+        raise
+
+
 class UsfP7StudioAdapter:
-    """Adaptador verificável canônico de `UsfP7StudioPort` consumido por `agi_core`."""
+    """Adaptador verificável canônico de `UsfP7StudioPort` e `UsfBundleDigestGatePort`."""
 
     ui_security_authority: str = USF_P7_UI_SECURITY_AUTHORITY
     policy_authority: str = USF_P7_POLICY_AUTHORITY
@@ -2576,26 +3499,312 @@ class UsfP7StudioAdapter:
         """Avalia tentativa de GC em registro WORM/quarentena (`FS-EVD-001`, `FS-EVD-002`)."""
         return evaluate_worm_gc_request(record)
 
+    def export_snapshot(
+        self,
+        *,
+        resolved_finding_ids: Sequence[str] = (),
+    ) -> UsfP7Snapshot:
+        """Exporta snapshot determinístico e verificável da postura normativa USF P7."""
+        return export_usf_p7_snapshot(resolved_finding_ids=resolved_finding_ids)
+
+    def compute_bundle_jcs_sha256(self, payload: Mapping[str, Any]) -> str:
+        """Calcula o digest SHA-256 canônico (RFC 8785 JCS) do bundle USF P7."""
+        return compute_usf_bundle_jcs_sha256(payload)
+
+    def verify_bundle_jcs(
+        self, payload: Mapping[str, Any] | str | bytes | Path
+    ) -> UsfBundleDigestContract:
+        """Valida digest JCS e invariantes normativos do bundle USF P7 em modo fail-closed."""
+        return verify_usf_p7_bundle_jcs(payload)
+
+    def enforce_bundle_gate(
+        self,
+        payload: Mapping[str, Any] | str | bytes | Path,
+        *,
+        source_component: str,
+        execution_id: str,
+        worm_trail_path: Path | None = None,
+        worm_sink: UsfWormBlockSink | None = None,
+    ) -> UsfBundleDigestContract:
+        """Valida bundle USF P7 e registra bloqueio na trilha WORM em caso de violação."""
+        return enforce_usf_p7_bundle_gate(
+            payload,
+            source_component=source_component,
+            execution_id=execution_id,
+            worm_trail_path=worm_trail_path,
+            worm_sink=worm_sink,
+        )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI verificável do núcleo **USF P7 · Unified Studio** (`snapshot`, `bundle`, `verify-bundle`, `validate-dag`, `xcf-status`, `views`)."""
+    parser = argparse.ArgumentParser(
+        prog="usf-p7-studio",
+        description=(
+            "CLI fail-closed do núcleo USF P7 · Unified Studio "
+            "(Freeze Gate: NOT_AUTHORIZED | Sem autoridade de segurança | USF-FND-003)."
+        ),
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    snap_cmd = sub.add_parser(
+        "snapshot",
+        help="Exporta ou verifica o snapshot determinístico do núcleo USF P7.",
+    )
+    snap_cmd.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Caminho opcional para gravar o snapshot JSON determinístico.",
+    )
+    snap_cmd.add_argument(
+        "--verify",
+        type=Path,
+        default=None,
+        help="Verifica em modo fail-closed um arquivo JSON de snapshot USF P7 existente.",
+    )
+    snap_cmd.add_argument(
+        "--resolved-finding",
+        action="append",
+        default=[],
+        help="Identificador de achado XCF resolvido (pode ser repetido).",
+    )
+
+    bundle_cmd = sub.add_parser(
+        "bundle",
+        help="Exporta bundle normativo USF P7 com digest SHA-256 canônico (RFC 8785 JCS).",
+    )
+    bundle_cmd.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Caminho opcional para gravar o bundle JSON determinístico.",
+    )
+    bundle_cmd.add_argument(
+        "--resolved-finding",
+        action="append",
+        default=[],
+        help="Identificador de achado XCF resolvido (pode ser repetido).",
+    )
+
+    verify_cmd = sub.add_parser(
+        "verify-bundle",
+        help="Verifica digest SHA-256 JCS (RFC 8785) e portões normativos de um bundle USF P7.",
+    )
+    verify_cmd.add_argument(
+        "--input",
+        type=Path,
+        required=True,
+        help="Caminho do arquivo JSON do bundle USF P7 a ser verificado.",
+    )
+    verify_cmd.add_argument(
+        "--worm-trail",
+        type=Path,
+        default=None,
+        help="Caminho opcional da trilha WORM JSONL para registrar eventos de bloqueio.",
+    )
+    verify_cmd.add_argument(
+        "--execution-id",
+        type=str,
+        default="cli-verify-bundle",
+        help="Identificador de execução para correlação no recibo WORM.",
+    )
+
+    sub.add_parser(
+        "validate-dag",
+        help="Valida o invariante I5 (DAG acíclico dos 25 laboratórios USF).",
+    )
+
+    xcf_cmd = sub.add_parser(
+        "xcf-status",
+        help="Avalia os 9 achados XCF-001..009 preservando Freeze Gate NOT_AUTHORIZED.",
+    )
+    xcf_cmd.add_argument(
+        "--resolved-finding",
+        action="append",
+        default=[],
+        help="Identificador de achado XCF resolvido (pode ser repetido).",
+    )
+
+    sub.add_parser(
+        "views",
+        help="Lista o resumo normativo das 9 visões e modais do USF P7 Studio.",
+    )
+
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command == "snapshot":
+        if args.verify is not None:
+            raw_payload = json.loads(args.verify.read_text(encoding="utf-8"))
+            verified = verify_usf_p7_snapshot(raw_payload)
+            print(
+                json.dumps(
+                    {
+                        "verified": True,
+                        "snapshot_sha256": verified.snapshot_sha256,
+                        "freeze_gate_status": verified.freeze_gate_status,
+                        "ui_security_authority": verified.ui_security_authority,
+                        "policy_authority": verified.policy_authority,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
+            return 0
+        snapshot = export_usf_p7_snapshot(
+            resolved_finding_ids=tuple(args.resolved_finding),
+            output_path=args.output,
+        )
+        print(
+            json.dumps(
+                snapshot.to_dict(),
+                indent=2,
+                ensure_ascii=False,
+                sort_keys=True,
+                allow_nan=False,
+            )
+        )
+        return 0
+
+    if args.command == "bundle":
+        bundle = export_usf_p7_bundle(
+            resolved_finding_ids=tuple(args.resolved_finding),
+            output_path=args.output,
+        )
+        print(
+            json.dumps(
+                bundle,
+                indent=2,
+                ensure_ascii=False,
+                sort_keys=True,
+                allow_nan=False,
+            )
+        )
+        return 0
+
+    if args.command == "verify-bundle":
+        contract = enforce_usf_p7_bundle_gate(
+            args.input,
+            source_component="agievm_usf_p7_cli",
+            execution_id=args.execution_id,
+            worm_trail_path=args.worm_trail,
+        )
+        print(
+            json.dumps(
+                {
+                    "verified": True,
+                    **contract.to_dict(),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        return 0
+
+    if args.command == "validate-dag":
+        dag = validate_lab_dependency_dag()
+        print(
+            json.dumps(
+                {
+                    "acyclic": dag.acyclic,
+                    "node_count": dag.node_count,
+                    "topological_order": list(dag.topological_order),
+                    "policy_authority": dag.policy_authority,
+                    "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+                    "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
+                },
+                indent=2,
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        return 0
+
+    if args.command == "xcf-status":
+        xcf = evaluate_xcf_freeze_readiness(tuple(args.resolved_finding))
+        print(
+            json.dumps(
+                {
+                    **xcf,
+                    "open_blockers": list(xcf["open_blockers"]),
+                    "open_majors": list(xcf["open_majors"]),
+                    "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
+                },
+                indent=2,
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        return 0
+
+    if args.command == "views":
+        views = summarize_usf_p7_studio_views()
+        print(
+            json.dumps(
+                {
+                    "views_count": len(views),
+                    "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,
+                    "ui_security_authority_label": USF_P7_UI_SECURITY_AUTHORITY_LABEL,
+                    "policy_authority": USF_P7_POLICY_AUTHORITY,
+                    "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+                    "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
+                    "views": [
+                        {
+                            "view_id": v.view_id,
+                            "title": v.title,
+                            "actions_count": len(v.actions),
+                            "normative_contracts": list(v.normative_contracts),
+                        }
+                        for v in views
+                    ],
+                },
+                indent=2,
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        return 0
+
+    return 2
+
+
+def cli_entrypoint() -> None:
+    """Ponto de entrada de console fail-closed para `usf-p7-studio`."""
+    try:
+        raise SystemExit(main())
+    except UsfP7ContractError as exc:
+        print(f"[{exc.code.value}] ({exc.rule_id}) {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+
 
 __all__ = [
+    "ORIGINAL_RC4_SOURCE_127ED848",
     "USF_EXEC_002_ISOLATION_DIMENSIONS",
     "USF_FHS_COMPATIBILITY_MATRIX",
     "USF_FS_MANDATORY_TESTS",
     "USF_LOGICAL_FILESYSTEM_ROOTS",
     "USF_NEGATIVE_VECTORS",
     "USF_P7_BOOTSTRAP_PROFILE_SPEC",
+    "USF_P7_BUNDLE_CANONICALIZATION",
+    "USF_P7_BUNDLE_SCHEMA_VERSION",
     "USF_P7_FILESYSTEM_CONTRACT_VERSION",
     "USF_P7_FREEZE_GATE_STATUS",
     "USF_P7_HYBRID_SIG_PROFILE",
     "USF_P7_LAB_CATALOG",
+    "USF_P7_M6_BUNDLE_SCHEMA_VERSION",
     "USF_P7_POLICY_AUTHORITY",
     "USF_P7_RPC_PROTOCOL_VERSION",
     "USF_P7_RPC_SPEC_VERSION",
     "USF_P7_SCHEMA_VERSION",
+    "USF_P7_SNAPSHOT_ALLOWED_KEYS",
+    "USF_P7_SNAPSHOT_REQUIRED_KEYS",
+    "USF_P7_SNAPSHOT_SCHEMA_VERSION",
     "USF_P7_STUDIO_VIEWS",
     "USF_P7_SUITE_VERSION",
     "USF_P7_TRUST_SPEC_VERSION",
     "USF_P7_UI_SECURITY_AUTHORITY",
+    "USF_P7_UI_SECURITY_AUTHORITY_LABEL",
+    "USF_P7_WORM_BLOCK_DIGEST_DOMAIN",
+    "USF_P7_WORM_BLOCK_SCHEMA_VERSION",
     "USF_RPC_CONTROL_OPERATIONS",
     "USF_RPC_CRITERIA",
     "USF_RPC_DATA_PLANE_OPERATIONS",
@@ -2614,6 +3823,9 @@ __all__ = [
     "UsfArtifactPublishResult",
     "UsfArtifactState",
     "UsfBootstrapProfile",
+    "UsfBundleDigestContract",
+    "UsfBundleDigestGatePort",
+    "UsfBundleIntegrityError",
     "UsfConformanceProfile",
     "UsfConformanceReport",
     "UsfConformanceTestSpec",
@@ -2622,6 +3834,7 @@ __all__ = [
     "UsfFhsCompatibilityState",
     "UsfFhsPathRule",
     "UsfFnd003Subcomponent",
+    "UsfFreezeGateViolationError",
     "UsfHybridSignatureBundle",
     "UsfIsolationProfile",
     "UsfIsolationVerdict",
@@ -2633,8 +3846,10 @@ __all__ = [
     "UsfMountModality",
     "UsfMountRequest",
     "UsfP7ContractError",
+    "UsfP7EvidenceBinding",
     "UsfP7ModalActionSpec",
     "UsfP7RejectionCode",
+    "UsfP7Snapshot",
     "UsfP7StudioAdapter",
     "UsfP7StudioPort",
     "UsfP7ViewSummary",
@@ -2650,19 +3865,35 @@ __all__ = [
     "UsfTestVerdict",
     "UsfTrustDelegationGrant",
     "UsfTrustDomain",
+    "UsfWormBlockSink",
     "UsfWormRecord",
     "UsfXcfFinding",
     "UsfXcfSeverity",
+    "WormBlockReceipt",
+    "bind_receipt_to_usf_p7_worm",
+    "cli_entrypoint",
+    "compute_usf_bundle_jcs_sha256",
+    "enforce_usf_p7_bundle_gate",
     "evaluate_isolation_profile",
     "evaluate_mount_request",
     "evaluate_temporary_lease_cleanup",
     "evaluate_worm_gc_request",
     "evaluate_xcf_freeze_readiness",
+    "export_usf_p7_bundle",
+    "export_usf_p7_snapshot",
     "generate_conformance_report",
+    "main",
     "publish_immutable_artifact",
     "reconcile_quarantined_record",
+    "record_usf_worm_block_event",
     "summarize_usf_p7_studio_views",
     "validate_lab_dependency_dag",
     "validate_rpc_envelope",
     "validate_trust_and_delegation",
+    "verify_usf_p7_bundle_jcs",
+    "verify_usf_p7_snapshot",
 ]
+
+
+if __name__ == "__main__":
+    cli_entrypoint()

@@ -99,6 +99,7 @@ RELEASE_SMOKE_CHECK_REQUIRED_KEYS: frozenset[str] = frozenset(
 _CANONICAL_RELEASE_REL_PATHS: tuple[tuple[str, str], ...] = (
     ("pyproject.toml", "workspace_manifest"),
     ("packages/agi-core/pyproject.toml", "sdk_manifest"),
+    ("packages/agi-core/src/agi_core/usf_p7_studio.py", "usf_p7_core"),
     ("packages/agi-n1-stages/pyproject.toml", "sdk_manifest"),
     ("packages/agievm-client/pyproject.toml", "sdk_manifest"),
     ("packages/arkhe-juno-relayer/pyproject.toml", "sdk_manifest"),
@@ -303,6 +304,24 @@ def run_local_release_smoke_checks(repo_root: Path) -> tuple[ReleaseSmokeCheckRe
             env,
         ),
         (
+            "sdk_agi_core_usf_p7_studio",
+            "sdk",
+            [
+                sys.executable,
+                "-c",
+                "import sys; from agi_core import get_usf_p7_studio_adapter; "
+                "from agi_core.usf_p7_studio import UsfP7StudioPort, verify_usf_p7_snapshot; "
+                "adapter = get_usf_p7_studio_adapter(); "
+                "assert isinstance(adapter, UsfP7StudioPort); "
+                "snap = adapter.export_snapshot(); "
+                "assert snap.freeze_authorized is False and snap.ui_security_authority == 'NONE'; "
+                "assert snap.policy_authority == 'USF-FND-003' and snap.dag_acyclic is True; "
+                "assert verify_usf_p7_snapshot(snap.to_dict()).snapshot_sha256 == snap.snapshot_sha256; "
+                "assert 'agi_core.copilot' not in sys.modules",
+            ],
+            env,
+        ),
+        (
             "sdk_agi_n1_stages_model_registry",
             "sdk",
             [
@@ -347,6 +366,12 @@ def run_local_release_smoke_checks(repo_root: Path) -> tuple[ReleaseSmokeCheckRe
             "cli_verify_formal_bundle",
             "cli",
             [sys.executable, str(resolved_root / "scripts" / "verify_formal_bundle.py"), "--check"],
+            env,
+        ),
+        (
+            "cli_usf_p7_studio_snapshot",
+            "cli",
+            [sys.executable, "-m", "agi_core.usf_p7_studio", "validate-dag"],
             env,
         ),
         (
@@ -724,6 +749,13 @@ def main(argv: list[str] | None = None) -> int:
     val_cmd.add_argument("--expected-format", type=str, default=None)
     val_cmd.add_argument("--expected-sha256", type=str, default=None)
 
+    p7_cmd = sub.add_parser(
+        "usf-p7-snapshot",
+        help="Exporta ou verifica o snapshot determinístico normativo do núcleo USF P7.",
+    )
+    p7_cmd.add_argument("--output", type=Path, default=None)
+    p7_cmd.add_argument("--verify", type=Path, default=None)
+
     args = parser.parse_args(argv)
     if args.command == "smoke-release":
         manifest = build_local_release_manifest(
@@ -764,6 +796,31 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"ok: {res.source_name} formato={res.detected_format.value} "
             f"bytes={res.size_bytes} sha256={res.sha256[:16]}"
+        )
+        return 0
+
+    if args.command == "usf-p7-snapshot":
+        from agi_core.usf_p7_studio import (
+            export_usf_p7_snapshot,
+            verify_usf_p7_snapshot,
+        )
+
+        if args.verify is not None:
+            raw_payload = strict_json_loads(args.verify.read_bytes())
+            verified_p7 = verify_usf_p7_snapshot(raw_payload)
+            print(
+                f"ok: snapshot USF P7 verificado — "
+                f"freeze_gate={verified_p7.freeze_gate_status}, "
+                f"authority={verified_p7.policy_authority}, "
+                f"snapshot_sha256={verified_p7.snapshot_sha256[:16]}"
+            )
+            return 0
+        snapshot = export_usf_p7_snapshot(output_path=args.output)
+        print(
+            f"ok: snapshot USF P7 exportado — "
+            f"views={snapshot.views_count}, labs={snapshot.labs_count}, "
+            f"freeze_gate={snapshot.freeze_gate_status}, "
+            f"snapshot_sha256={snapshot.snapshot_sha256[:16]}"
         )
         return 0
 
