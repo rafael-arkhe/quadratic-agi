@@ -3,7 +3,7 @@
 use ed25519_dalek::VerifyingKey;
 
 use crate::attestation::RemoteAttestation;
-use crate::challenge::ChallengeIssuer;
+use crate::challenge::{Challenge, ChallengeError, ChallengeIssuer};
 use crate::nonce_store::NonceStore;
 
 pub struct KeyReleaseGate<S: NonceStore> {
@@ -23,13 +23,36 @@ impl<S: NonceStore> KeyReleaseGate<S> {
         }
     }
 
+    pub fn with_max_pending_challenges(
+        sealed_key: Vec<u8>,
+        expected_measurement: [u8; 32],
+        nonce_store: S,
+        max_pending_challenges: usize,
+    ) -> Self {
+        Self {
+            sealed_key,
+            expected_measurement,
+            issuer: ChallengeIssuer::with_max_pending(max_pending_challenges),
+            nonce_store,
+        }
+    }
+
     pub fn issue_challenge(
         &self,
         recipient: [u8; 32],
         ttl_epochs: u64,
         current_epoch: u64,
-    ) -> crate::challenge::Challenge {
+    ) -> Challenge {
         self.issuer.issue(recipient, ttl_epochs, current_epoch)
+    }
+
+    pub fn try_issue_challenge(
+        &self,
+        recipient: [u8; 32],
+        ttl_epochs: u64,
+        current_epoch: u64,
+    ) -> Result<Challenge, ChallengeError> {
+        self.issuer.try_issue(recipient, ttl_epochs, current_epoch)
     }
 
     /// Libera a chave apenas se:

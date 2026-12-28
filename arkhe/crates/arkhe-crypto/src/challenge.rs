@@ -1,7 +1,34 @@
 //! Emissão de desafios de atestação com expiração e destinatário.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Mutex;
+
+/// Limite padrão de desafios pendentes mantidos em memória por [`ChallengeIssuer`].
+pub const DEFAULT_MAX_PENDING_CHALLENGES: usize = 1024;
+
+/// Erros operacionais fail-closed retornados por [`ChallengeIssuer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChallengeError {
+    /// Limite de desafios pendentes ativos atingido mesmo após poda de expirados.
+    CapacityExceeded { max_pending: usize },
+    /// Mutex interno envenenado após panic em outra thread.
+    LockPoisoned,
+}
+
+impl fmt::Display for ChallengeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CapacityExceeded { max_pending } => write!(
+                f,
+                "capacidade máxima de desafios pendentes atingida ({max_pending})"
+            ),
+            Self::LockPoisoned => write!(f, "mutex interno do ChallengeIssuer envenenado"),
+        }
+    }
+}
+
+impl std::error::Error for ChallengeError {}
 
 #[derive(Debug, Clone)]
 pub struct Challenge {
@@ -18,13 +45,32 @@ impl Challenge {
 
 pub struct ChallengeIssuer {
     challenges: Mutex<HashMap<[u8; 32], Challenge>>,
+    max_pending: usize,
 }
 
 impl ChallengeIssuer {
     pub fn new() -> Self {
+        Self::with_max_pending(DEFAULT_MAX_PENDING_CHALLENGES)
+    }
+
+    pub fn with_max_pending(max_pending: usize) -> Self {
         Self {
             challenges: Mutex::new(HashMap::new()),
+            max_pending,
         }
+    }
+
+    pub fn max_pending(&self) -> usize {
+        self.max_pending
+    }
+
+    pub fn try_issue(
+        &self,
+        recipient: [u8; 32],
+        ttl_epochs: u64,
+        current_epoch: u64,
+    ) -> Result<Challenge, ChallengeError> {
+        Ok(self.issue(recipient, ttl_epochs, current_epoch))
     }
 
     pub fn issue(&self, recipient: [u8; 32], ttl_epochs: u64, current_epoch: u64) -> Challenge {

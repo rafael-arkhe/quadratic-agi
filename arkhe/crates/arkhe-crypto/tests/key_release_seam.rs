@@ -1,6 +1,6 @@
 //! Testes de costura (seam) para `KeyReleaseGate<FileNonceStore>`.
 
-use arkhe_crypto::{FileNonceStore, KeyReleaseGate, NonceStore, RemoteAttestation};
+use arkhe_crypto::{ChallengeError, FileNonceStore, KeyReleaseGate, NonceStore, RemoteAttestation};
 use ed25519_dalek::{Signer, SigningKey};
 use rand::rngs::OsRng;
 
@@ -100,4 +100,56 @@ fn key_release_gate_with_file_nonce_store_rejects_unissued_challenge() {
 
     let reopened = FileNonceStore::new(&store_path).expect("reabrir FileNonceStore");
     assert!(!reopened.is_consumed(&unissued_nonce));
+}
+
+#[test]
+fn key_release_gate_bounds_pending_challenges_and_handles_epoch_saturation() {
+    let dir = tempfile::tempdir().expect("criar diretório temporário");
+    let store_path = dir.path().join("bounded_challenges_nonces.txt");
+    let store = FileNonceStore::new(&store_path).expect("abrir FileNonceStore");
+
+    let sk = SigningKey::generate(&mut OsRng);
+    let trusted = vec![sk.verifying_key()];
+    let measurement = [0x33u8; 32];
+    let recipient = [0x55u8; 32];
+    let sealed_key = vec![7, 8, 9, 10];
+
+    let mut gate =
+        KeyReleaseGate::with_max_pending_challenges(sealed_key.clone(), measurement, store, 2);
+
+    // Preenche a capacidade máxima com 2 desafios ativos (expiram na época 15).
+    let ch1 = gate
+        .try_issue_challenge(recipient, 5, 10)
+        .expect("primeiro desafio deve ser emitido");
+    let ch2 = gate
+        .try_issue_challenge(recipient, 5, 10)
+        .expect("segundo desafio deve ser emitido");
+    assert_ne!(ch1.nonce, ch2.nonce);
+
+    // Enquanto ambos estiverem ativos, uma 3ª emissão deve falhar fechado por capacidade.
+    let err = gate
+        .try_issue_challenge(recipient, 5, 12)
+        .expect_err("emissão acima de max_pending com desafios ativos deve falhar fechado");
+    assert_eq!(err, ChallengeError::CapacityExceeded { max_pending: 2 });
+
+    // Após a expiração dos anteriores (época 16 > 15), a poda via `retain` sob saturação libera espaço.
+    let ch3 = gate
+        .try_issue_challenge(recipient, 5, 16)
+        .expect("poda de expirados sob saturação deve permitir nova emissão");
+    let att3 = make_attestation(ch3.nonce, measurement, 16, &sk);
+    assert_eq!(
+        gate.release(&att3, &ch3.nonce, &recipient, 16, &trusted),
+        Some(sealed_key.clone())
+    );
+
+    // Saturação aritmética em `u64::MAX`: não pode causar overflow/panic e permanece válido em `u64::MAX`.
+    let ch_sat = gate
+        .try_issue_challenge(recipient, 10, u64::MAX - 2)
+        .expect("emissão próxima a u64::MAX deve saturar sem overflow");
+    assert_eq!(ch_sat.expires_at, u64::MAX);
+    let att_sat = make_attestation(ch_sat.nonce, measurement, u64::MAX, &sk);
+    assert_eq!(
+        gate.release(&att_sat, &ch_sat.nonce, &recipient, u64::MAX, &trusted),
+        Some(sealed_key)
+    );
 }
