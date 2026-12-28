@@ -49,8 +49,10 @@ from agi_core.multimodal_eval import (
 )
 from agi_core.usf_p7_studio import (
     UsfBundleDigestContract,
+    UsfP7EvidenceBinding,
     UsfWormBlockSink,
     WormBlockReceipt,
+    bind_receipt_to_usf_p7_worm,
     enforce_usf_p7_bundle_gate,
 )
 
@@ -502,6 +504,54 @@ class StatefulAgentGraph:
             schema_version=GRAPH_CONTRACT_SCHEMA_VERSION,
         )
 
+    def export_receipt_to_usf_p7_worm(
+        self,
+        receipt: GraphExecutionReceipt,
+        *,
+        policy_decision_id: str,
+        execution_id: str | None = None,
+    ) -> UsfP7EvidenceBinding:
+        """Vincula um `GraphExecutionReceipt` verificado a um registro WORM da USF P7."""
+        return export_graph_receipt_to_usf_p7_worm(
+            receipt,
+            policy_decision_id=policy_decision_id,
+            execution_id=execution_id,
+        )
+
+
+def export_graph_receipt_to_usf_p7_worm(
+    receipt: GraphExecutionReceipt,
+    *,
+    policy_decision_id: str,
+    execution_id: str | None = None,
+) -> UsfP7EvidenceBinding:
+    """Revalida `GraphExecutionReceipt` e o vincula a um `UsfWormRecord` sob `USF-FND-003`."""
+    if not isinstance(receipt, GraphExecutionReceipt):
+        raise GraphContractError(
+            "FAIL_CLOSED: export_graph_receipt_to_usf_p7_worm exige GraphExecutionReceipt"
+        )
+    expected_digest = compute_receipt_digest(
+        run_id=receipt.run_id,
+        final_checkpoint_digest=receipt.final_checkpoint_digest,
+        executed_nodes=receipt.executed_nodes,
+        skipped_nodes=receipt.skipped_nodes,
+        media_digests=receipt.media_digests,
+        state=receipt.state,
+        status=receipt.status,
+        schema_version=receipt.schema_version,
+    )
+    if receipt.receipt_digest != expected_digest:
+        raise GraphContractError(
+            "FAIL_CLOSED: receipt_digest adulterado ao vincular recibo de grafo à USF P7 "
+            f"(esperado={expected_digest}, obtido={receipt.receipt_digest})"
+        )
+    return bind_receipt_to_usf_p7_worm(
+        source_kind="stateful_graph",
+        receipt_digest=receipt.receipt_digest,
+        execution_id=execution_id or receipt.run_id,
+        policy_decision_id=policy_decision_id,
+    )
+
 
 def enforce_usf_p7_graph_gate(
     usf_p7_bundle: Mapping[str, Any] | str | bytes | Path,
@@ -528,10 +578,12 @@ __all__ = [
     "StatefulAgentGraph",
     "UnsafePickleArtifactError",
     "UsfBundleDigestContract",
+    "UsfP7EvidenceBinding",
     "WormBlockReceipt",
     "assert_not_pickle_artifact",
     "assert_not_pickle_file",
     "build_minimal_png_bytes",
     "build_minimal_wav_bytes",
     "enforce_usf_p7_graph_gate",
+    "export_graph_receipt_to_usf_p7_worm",
 ]

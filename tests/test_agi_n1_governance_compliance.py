@@ -4,6 +4,7 @@ e verificador externo isolado da AGI-N1 em `rafael-arkhe/quadratic-agi`.
 
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import subprocess
@@ -23,6 +24,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VERIFIER_SCRIPT = REPO_ROOT / "scripts" / "verify_agi_n1_compliance.py"
 M6_VERIFIER_SCRIPT = REPO_ROOT / "scripts" / "verify_m6_compliance.py"
+RECEIPTS_VERIFIER_SCRIPT = REPO_ROOT / "scripts" / "verify_agi_n1_receipts.py"
+EXTERNAL_VERIFIER_SCRIPTS: tuple[Path, ...] = (
+    VERIFIER_SCRIPT,
+    M6_VERIFIER_SCRIPT,
+    RECEIPTS_VERIFIER_SCRIPT,
+)
 NOW_EPOCH = 1_800_000_000
 
 
@@ -699,8 +706,8 @@ def test_compliance_verifier_enforces_f01_f02_closed_schema_strict_types_and_sur
         )
 
 
-def test_compliance_and_m6_verifiers_block_copilot_under_python_dash_O(tmp_path: Path) -> None:
-    """`verify_agi_n1_compliance.py` e `verify_m6_compliance.py` falham fechados sob `python3 -O` quando `agi_core.copilot` está em `sys.modules`."""
+def test_external_verifiers_enforce_tcb_isolation_under_python_dash_O(tmp_path: Path) -> None:
+    """Verificadores externos impõem isolamento TCB fail-closed sob `python3 -O` contra módulos produtores."""
     orchestrator, consents = _build_orchestrator()
     attendant_key = Ed25519PrivateKey.generate()
 
@@ -734,7 +741,53 @@ def test_compliance_and_m6_verifiers_block_copilot_under_python_dash_O(tmp_path:
     bundle_path = tmp_path / "valid_bundle_dash_o.json"
     bundle_path.write_text(json.dumps(valid_bundle, ensure_ascii=False), encoding="utf-8")
 
-    # Execução limpa sob `python3 -O` (sem `agi_core.copilot`) deve continuar passando.
+    harness = (
+        "import runpy, sys, types; "
+        "mod_name = sys.argv[1]; "
+        "script_path = sys.argv[2]; "
+        "script_args = sys.argv[3:]; "
+        "sys.modules[mod_name] = types.ModuleType(mod_name); "
+        "sys.argv = [script_path, *script_args]; "
+        "runpy.run_path(script_path, run_name='__main__')"
+    )
+
+    verifier_invocations: tuple[tuple[Path, list[str]], ...] = (
+        (VERIFIER_SCRIPT, [str(bundle_path), "--now-epoch", str(NOW_EPOCH)]),
+        (M6_VERIFIER_SCRIPT, []),
+        (RECEIPTS_VERIFIER_SCRIPT, []),
+    )
+
+    for forbidden_module in ("agi_core.copilot", "arkhe_runtime"):
+        for script_path, script_args in verifier_invocations:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-O",
+                    "-c",
+                    harness,
+                    forbidden_module,
+                    str(script_path),
+                    *script_args,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            combined = f"{proc.stdout}\n{proc.stderr}"
+            assert proc.returncode != 0, (
+                f"{script_path.name} com {forbidden_module!r} sob python -O "
+                f"retornou 0 indevidamente (stdout={proc.stdout!r}, stderr={proc.stderr!r})"
+            )
+            assert "[TCB_ISOLATION_VIOLATION]" in combined, (
+                f"{script_path.name} com {forbidden_module!r} sob python -O "
+                f"não emitiu [TCB_ISOLATION_VIOLATION]: {combined!r}"
+            )
+            assert forbidden_module in combined, (
+                f"{script_path.name} com {forbidden_module!r} sob python -O "
+                f"não identificou {forbidden_module!r}: {combined!r}"
+            )
+
+    # Em ambiente limpo sob `python3 -O`, os verificadores de conformidade e M6 devem concluir com sucesso.
     clean_compliance = subprocess.run(
         [
             sys.executable,
@@ -761,59 +814,31 @@ def test_compliance_and_m6_verifiers_block_copilot_under_python_dash_O(tmp_path:
         check=False,
     )
     assert clean_m6.returncode == 0, (
-        f"verify_m6_compliance.py falhou em execução limpa sob -O: "
-        f"rc={clean_m6.returncode}, stderr={clean_m6.stderr}"
+        f"verify_m6_compliance.py limpo sob python -O falhou: {clean_m6.stderr or clean_m6.stdout}"
     )
-    assert json.loads(clean_m6.stdout)["status"] == "OK"
+    clean_payload = json.loads(clean_m6.stdout)
+    assert clean_payload["status"] == "OK"
 
-    # Com `agi_core.copilot` em `sys.modules` sob `python3 -O`, ambos os CLIs devem falhar fechados (rc != 0).
-    injected_probe = (
-        "import runpy, sys, types; "
-        "sys.modules['agi_core.copilot'] = types.ModuleType('agi_core.copilot'); "
-        "script = sys.argv[1]; "
-        "sys.argv = [script, *sys.argv[2:]]; "
-        "runpy.run_path(script, run_name='__main__')"
-    )
 
-    proc_compliance = subprocess.run(
-        [
-            sys.executable,
-            "-O",
-            "-c",
-            injected_probe,
-            str(VERIFIER_SCRIPT),
-            str(bundle_path),
-            "--now-epoch",
-            str(NOW_EPOCH),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc_compliance.returncode != 0, (
-        "verify_agi_n1_compliance.py aceitou execução sob -O com agi_core.copilot em sys.modules: "
-        f"stdout={proc_compliance.stdout!r}, stderr={proc_compliance.stderr!r}"
-    )
-    combined_compliance = proc_compliance.stdout + proc_compliance.stderr
-    assert "TCB_ISOLATION_VIOLATION" in combined_compliance
-    assert "agi_core.copilot" in combined_compliance
-
-    proc_m6 = subprocess.run(
-        [
-            sys.executable,
-            "-O",
-            "-c",
-            injected_probe,
-            str(M6_VERIFIER_SCRIPT),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc_m6.returncode != 0, (
-        "verify_m6_compliance.py aceitou execução sob -O com agi_core.copilot em sys.modules: "
-        f"stdout={proc_m6.stdout!r}, stderr={proc_m6.stderr!r}"
-    )
-    combined_m6 = proc_m6.stdout + proc_m6.stderr
-    assert "TCB_ISOLATION_VIOLATION" in combined_m6
-    assert "agi_core.copilot" in combined_m6
+def test_external_verifiers_ast_forbids_assert_statements() -> None:
+    """Guarda AST: verificadores externos não podem usar `ast.Assert` (removido sob `python3 -O`)."""
+    for script_path in EXTERNAL_VERIFIER_SCRIPTS:
+        source = script_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(script_path))
+        assert_lines = sorted(
+            node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)
+        )
+        assert not assert_lines, (
+            f"{script_path.name} contém instruções `assert` nas linhas {assert_lines}; "
+            "use `assert_tcb_isolated(...)` de `agievm_verifier.agi_n1_receipt_canon`"
+        )
+        tcb_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "assert_tcb_isolated"
+        ]
+        assert tcb_calls, (
+            f"{script_path.name} deve invocar explicitamente `assert_tcb_isolated(...)`"
+        )

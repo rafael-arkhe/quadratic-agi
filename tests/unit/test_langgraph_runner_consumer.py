@@ -3115,6 +3115,42 @@ def test_code_interpreter_bootstrap_rejects_duplicate_keys_nfc_and_unknown_field
             '["not", "an", "object"]',
             "objeto JSON",
         ),
+        (
+            "ieee754_overflow_pos",
+            (
+                '{"apply_landlock":false,"code":"print(1)","language":"python",'
+                '"max_cpu_seconds":1e309,"max_memory_bytes":67108864,'
+                '"sql_schema_statements":[],"workspace_dir":"/tmp"}'
+            ),
+            "overflow IEEE-754",
+        ),
+        (
+            "ieee754_overflow_neg",
+            (
+                '{"apply_landlock":false,"code":"print(1)","language":"python",'
+                '"max_cpu_seconds":-1e309,"max_memory_bytes":67108864,'
+                '"sql_schema_statements":[],"workspace_dir":"/tmp"}'
+            ),
+            "overflow IEEE-754",
+        ),
+        (
+            "lone_surrogate_value",
+            (
+                '{"apply_landlock":false,"code":"\\uD800","language":"python",'
+                '"max_cpu_seconds":1,"max_memory_bytes":67108864,'
+                '"sql_schema_statements":[],"workspace_dir":"/tmp"}'
+            ),
+            "surrogate UTF-8 isolado",
+        ),
+        (
+            "lone_surrogate_key",
+            (
+                '{"apply_landlock":false,"\\uDFFF":1,"code":"print(1)","language":"python",'
+                '"max_cpu_seconds":1,"max_memory_bytes":67108864,'
+                '"sql_schema_statements":[],"workspace_dir":"/tmp"}'
+            ),
+            "surrogate UTF-8 isolado",
+        ),
     ]
 
     for label, raw_stdin, expected_fragment in cases:

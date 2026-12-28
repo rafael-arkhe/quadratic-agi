@@ -9,18 +9,24 @@ import json
 import sys
 from pathlib import Path
 
-from agi_n1_stages.compliance import (
+# Permite executar `python3 -O scripts/verify_m6_compliance.py` sem instalação prévia dos pacotes.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_VERIFIER_SRC = _REPO_ROOT / "tools" / "agievm_verifier" / "src"
+_STAGES_SRC = _REPO_ROOT / "packages" / "agi-n1-stages" / "src"
+for _src in (_VERIFIER_SRC, _STAGES_SRC):
+    if _src.is_dir() and str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+
+from agievm_verifier.agi_n1_receipt_canon import assert_tcb_isolated  # noqa: E402
+
+# Garantia estrutural fail-closed de isolamento TCB (não removida por `python3 -O`).
+assert_tcb_isolated()
+
+from agi_n1_stages.compliance import (  # noqa: E402
     export_independent_audit_trail,
     export_usf_p7_compliance_bundle,
     validate_m6_compliance,
 )
-
-# Permite executar `python3 scripts/verify_m6_compliance.py` sem instalação prévia do pacote.
-_VERIFIER_SRC = Path(__file__).resolve().parents[1] / "tools" / "agievm_verifier" / "src"
-if _VERIFIER_SRC.is_dir() and str(_VERIFIER_SRC) not in sys.path:
-    sys.path.insert(0, str(_VERIFIER_SRC))
-
-from agievm_verifier.agi_n1_receipt_canon import assert_tcb_isolated  # noqa: E402
 
 
 def _default_stage0_receipt() -> dict[str, object]:
@@ -57,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
         "--export-usf-p7-bundle",
         type=Path,
         default=None,
-        help="Caminho opcional para salvar o bundle combinado M6 + USF P7 com digest SHA-256 JCS.",
+        help="Caminho opcional para salvar o bundle combinado M6 + snapshot USF P7 com digest SHA-256 JCS.",
     )
     args = parser.parse_args(argv)
 
@@ -77,6 +83,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     assert_tcb_isolated()
+
     output_payload: dict[str, object] = {
         "status": "OK",
         "milestone": "M6",
@@ -98,10 +105,11 @@ def main(argv: list[str] | None = None) -> int:
             "ui_security_authority": usf_bundle["ui_security_authority"],
             "policy_authority": usf_bundle["policy_authority"],
             "original_rc4_source_127ed848": usf_bundle["original_rc4_source_127ed848"],
+            "snapshot_sha256": usf_bundle["usf_p7_snapshot"]["snapshot_sha256"],
         }
 
     if "agi_core.copilot" in sys.modules:
-        raise RuntimeError(
+        raise AssertionError(
             "[TCB_ISOLATION_VIOLATION] Violação de fronteira TCB: agi_core.copilot carregado em verify_m6_compliance."
         )
     print(json.dumps(output_payload, ensure_ascii=False, sort_keys=True))

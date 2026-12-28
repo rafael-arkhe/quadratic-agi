@@ -2255,7 +2255,7 @@ def reconcile_proposal_effect_via_usf_p7(
     worm_trail_path: Path | None = None,
     worm_sink: UsfWormBlockSink | None = None,
 ) -> UsfReconciliationResult:
-    """Reconcilia `ProposalEffectRecord` em `RECONCILIATION_REQUIRED` sob `XCF-002` com bloqueio fail-closed WORM."""
+    """Reconcilia `ProposalEffectRecord` em `RECONCILIATION_REQUIRED` via contrato USF P7 (`XCF-002`) com bloqueio fail-closed WORM."""
     if not isinstance(record, ProposalEffectRecord):
         raise EffectLedgerError(
             "FAIL_CLOSED: reconcile_proposal_effect_via_usf_p7 exige ProposalEffectRecord"
