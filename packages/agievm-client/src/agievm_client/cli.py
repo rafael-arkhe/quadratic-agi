@@ -475,7 +475,10 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "usf-p7",
         add_help=False,
-        help="Executa comandos normativos fail-closed do núcleo USF P7 (snapshot, bundle, verify-bundle, validate-dag, xcf-status, views)",
+        help=(
+            "Executa comandos normativos fail-closed do núcleo USF P7 "
+            "(snapshot, bundle, verify-bundle, ac-matrix-telemetry, validate-dag, xcf-status, views)"
+        ),
     )
     return parser
 

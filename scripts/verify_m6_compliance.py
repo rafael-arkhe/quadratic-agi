@@ -65,6 +65,18 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Caminho opcional para salvar o bundle combinado M6 + snapshot USF P7 com digest SHA-256 JCS.",
     )
+    parser.add_argument(
+        "--ac-matrix-telemetry",
+        type=Path,
+        default=None,
+        help="Caminho opcional do snapshot JSON UsfAcMatrixTelemetryV1 (usf.telemetry.ac-matrix.v1).",
+    )
+    parser.add_argument(
+        "--now-utc",
+        type=str,
+        default=None,
+        help="Timestamp ISO-8601 UTC opcional para avaliação determinística de TTL da telemetria.",
+    )
     args = parser.parse_args(argv)
 
     assert_tcb_isolated()
@@ -97,7 +109,10 @@ def main(argv: list[str] | None = None) -> int:
         usf_bundle = export_usf_p7_compliance_bundle(
             stage0_receipts=stage0_receipts,
             output_path=args.export_usf_p7_bundle,
+            ac_matrix_telemetry_source=args.ac_matrix_telemetry,
+            now_utc=args.now_utc,
         )
+        telemetry_summary = usf_bundle["ac_matrix_telemetry"]
         output_payload["usf_p7"] = {
             "bundle_sha256": usf_bundle["bundle_sha256"],
             "canonicalization": usf_bundle["canonicalization"],
@@ -106,6 +121,10 @@ def main(argv: list[str] | None = None) -> int:
             "policy_authority": usf_bundle["policy_authority"],
             "original_rc4_source_127ed848": usf_bundle["original_rc4_source_127ed848"],
             "snapshot_sha256": usf_bundle["usf_p7_snapshot"]["snapshot_sha256"],
+            "ac_matrix_telemetry_status": telemetry_summary["status"],
+            "ac_matrix_passed_count": telemetry_summary["passed_ac_count"],
+            "ac_matrix_implemented_lab_count": telemetry_summary["implemented_lab_count"],
+            "ac_matrix_telemetry_reason_pt_br": telemetry_summary["reason_pt_br"],
         }
 
     if "agi_core.copilot" in sys.modules:

@@ -757,3 +757,201 @@ def test_snapshot_deterministico_fail_closed_e_cli_usf_p7(tmp_path: Any, capsys:
     views_stdout = json.loads(capsys.readouterr().out)
     assert views_stdout["views_count"] == 9
     assert "agi_core.copilot" not in sys.modules
+
+
+def _build_valid_ac_matrix_telemetry_payload(
+    *,
+    measured_at_utc: str = "2026-12-27T12:00:00Z",
+    max_age_seconds: int = 900,
+) -> dict[str, Any]:
+    from agi_core.usf_p7_studio import (
+        USF_AC_MATRIX_CANONICAL_GATES,
+        USF_AC_MATRIX_CANONICAL_LABS,
+        USF_AC_MATRIX_TELEMETRY_SCHEMA_VERSION,
+        NormativeGatesSnapshot,
+        TelemetryFreshnessStatus,
+        UsfAcEpistemicClaim,
+        UsfAcEvidenceVerdict,
+        compute_usf_ac_matrix_telemetry_jcs_sha256,
+    )
+
+    unimplemented_labs = {"LAB-08", "LAB-19"}
+    ac_gates = [
+        {
+            "ac_id": ac_id,
+            "criterion": criterion,
+            "expected_evidence": expected_evidence,
+            "test_symbol": test_symbol,
+            "verdict": UsfAcEvidenceVerdict.PASS.value,
+            "evidence_digest": "sha256:" + hashlib.sha256(f"ac:{ac_id}".encode()).hexdigest(),
+            "summary_pt_br": f"Critério {ac_id} verificado em sonda executável.",
+        }
+        for ac_id, criterion, expected_evidence, test_symbol in USF_AC_MATRIX_CANONICAL_GATES
+    ]
+    labs = []
+    for lab_id, domain in USF_AC_MATRIX_CANONICAL_LABS:
+        implemented = lab_id not in unimplemented_labs
+        labs.append(
+            {
+                "lab_id": lab_id,
+                "domain": domain,
+                "implemented": implemented,
+                "epistemic_claim": (
+                    UsfAcEpistemicClaim.VERIFIED.value
+                    if implemented
+                    else UsfAcEpistemicClaim.DECLARED.value
+                ),
+                "verdict": (
+                    UsfAcEvidenceVerdict.PASS.value
+                    if implemented
+                    else UsfAcEvidenceVerdict.NOT_RUN.value
+                ),
+                "probe_digest": "sha256:" + hashlib.sha256(f"lab:{lab_id}".encode()).hexdigest(),
+                "summary_pt_br": (
+                    f"{lab_id} implementado e verificado."
+                    if implemented
+                    else f"{lab_id} declarado sem implementação ativa (USF-I02)."
+                ),
+            }
+        )
+    payload: dict[str, Any] = {
+        "schema_version": USF_AC_MATRIX_TELEMETRY_SCHEMA_VERSION,
+        "measured_at_utc": measured_at_utc,
+        "max_age_seconds": max_age_seconds,
+        "status": TelemetryFreshnessStatus.VERIFIED.value,
+        "normative_gates": NormativeGatesSnapshot.canonical().to_dict(),
+        "ac_gates": ac_gates,
+        "labs": labs,
+    }
+    payload["jcs_sha256"] = compute_usf_ac_matrix_telemetry_jcs_sha256(payload)
+    return payload
+
+
+def test_usf_ac_matrix_telemetry_fail_closed_contract_e_adversariais(tmp_path: Any) -> None:
+    """Valida contrato fechado UsfAcMatrixTelemetryV1 (VERIFIED, MISSING, EXPIRED, INVALID e USF-I02)."""
+    from agi_core import usf_p7_studio
+    from agi_core.langgraph_contract import canonical_json_dumps
+    from agi_core.usf_p7_studio import (
+        TelemetryFreshnessStatus,
+        UsfAcMatrixTelemetryConsumerPort,
+        UsfP7ContractError,
+        UsfP7RejectionCode,
+        compute_usf_ac_matrix_telemetry_jcs_sha256,
+        evaluate_usf_ac_matrix_telemetry,
+    )
+
+    adapter = usf_p7_studio.UsfP7StudioAdapter()
+    assert isinstance(adapter, UsfAcMatrixTelemetryConsumerPort)
+
+    # 1. Ausente -> FAIL_CLOSED_MISSING (nunca inventa PASS ou contagens)
+    missing_none = evaluate_usf_ac_matrix_telemetry(None, now_utc="2026-12-27T12:05:00Z")
+    assert missing_none.status is TelemetryFreshnessStatus.FAIL_CLOSED_MISSING
+    assert missing_none.snapshot is None
+    assert missing_none.passed_ac_count is None
+    assert missing_none.implemented_lab_count is None
+
+    missing_file = evaluate_usf_ac_matrix_telemetry(
+        tmp_path / "inexistente.json", now_utc="2026-12-27T12:05:00Z"
+    )
+    assert missing_file.status is TelemetryFreshnessStatus.FAIL_CLOSED_MISSING
+    assert missing_file.snapshot is None
+
+    empty_payload = evaluate_usf_ac_matrix_telemetry("   \n\t ", now_utc="2026-12-27T12:05:00Z")
+    assert empty_payload.status is TelemetryFreshnessStatus.FAIL_CLOSED_MISSING
+
+    # 2. Válido dentro do TTL (inclusive limite exato de 900s) -> VERIFIED
+    valid = _build_valid_ac_matrix_telemetry_payload(
+        measured_at_utc="2026-12-27T12:00:00Z", max_age_seconds=900
+    )
+    telemetry_file = tmp_path / "ac_matrix_telemetry.json"
+    telemetry_file.write_text(canonical_json_dumps(valid), encoding="utf-8")
+
+    ok_eval = adapter.evaluate_ac_matrix_telemetry(telemetry_file, now_utc="2026-12-27T12:15:00Z")
+    assert ok_eval.status is TelemetryFreshnessStatus.VERIFIED
+    assert ok_eval.age_seconds == 900
+    assert ok_eval.passed_ac_count == 16
+    assert ok_eval.implemented_lab_count == 23
+    assert ok_eval.snapshot is not None
+    assert ok_eval.normative_gates.freeze_gate == "Freeze Gate: NOT_AUTHORIZED"
+    assert "Sem autoridade de segurança" in ok_eval.normative_gates.authority_notice
+    assert ok_eval.normative_gates.policy_authority_ref == "USF-FND-003"
+    assert (
+        ok_eval.normative_gates.original_rc4_source_127ed848
+        == "ORIGINAL_RC4_SOURCE_127ED848 = NOT_RECOVERED"
+    )
+
+    # 3. Expirado além do TTL (inclusive 1 nanossegundo além) -> FAIL_CLOSED_EXPIRED
+    expired_subsec = evaluate_usf_ac_matrix_telemetry(
+        valid, now_utc="2026-12-27T12:15:00.000000001Z"
+    )
+    assert expired_subsec.status is TelemetryFreshnessStatus.FAIL_CLOSED_EXPIRED
+    assert expired_subsec.snapshot is None
+    assert expired_subsec.passed_ac_count is None
+
+    # 4. Timestamp futuro (clock skew) -> FAIL_CLOSED_INVALID
+    future = evaluate_usf_ac_matrix_telemetry(valid, now_utc="2026-12-27T11:59:59Z")
+    assert future.status is TelemetryFreshnessStatus.FAIL_CLOSED_INVALID
+    assert future.snapshot is None
+
+    # 5. Digest JCS adulterado -> FAIL_CLOSED_INVALID
+    tampered_digest = dict(valid)
+    tampered_digest["jcs_sha256"] = "sha256:" + ("0" * 64)
+    assert (
+        evaluate_usf_ac_matrix_telemetry(tampered_digest, now_utc="2026-12-27T12:01:00Z").status
+        is TelemetryFreshnessStatus.FAIL_CLOSED_INVALID
+    )
+
+    # 6. Campo extra desconhecido -> FAIL_CLOSED_INVALID
+    extra_field = dict(valid)
+    extra_field["campo_nao_autorizado"] = True
+    assert (
+        evaluate_usf_ac_matrix_telemetry(extra_field, now_utc="2026-12-27T12:01:00Z").status
+        is TelemetryFreshnessStatus.FAIL_CLOSED_INVALID
+    )
+
+    # 7. Disciplina epistêmica USF-I02: lab !implemented marcado como PASS -> FAIL_CLOSED_INVALID
+    dishonest_lab = json.loads(canonical_json_dumps(valid))
+    dishonest_lab["labs"][7]["verdict"] = "PASS"  # LAB-08 (implemented=False)
+    dishonest_lab["jcs_sha256"] = compute_usf_ac_matrix_telemetry_jcs_sha256(dishonest_lab)
+    dishonest_eval = evaluate_usf_ac_matrix_telemetry(dishonest_lab, now_utc="2026-12-27T12:01:00Z")
+    assert dishonest_eval.status is TelemetryFreshnessStatus.FAIL_CLOSED_INVALID
+    assert "USF-I02" in dishonest_eval.reason_pt_br
+
+    # 8. Portão normativo adulterado (mesmo com digest recalculado) -> FAIL_CLOSED_INVALID
+    tampered_gate = json.loads(canonical_json_dumps(valid))
+    tampered_gate["normative_gates"]["freeze_gate"] = "Freeze Gate: AUTHORIZED"
+    tampered_gate["jcs_sha256"] = compute_usf_ac_matrix_telemetry_jcs_sha256(tampered_gate)
+    assert (
+        evaluate_usf_ac_matrix_telemetry(tampered_gate, now_utc="2026-12-27T12:01:00Z").status
+        is TelemetryFreshnessStatus.FAIL_CLOSED_INVALID
+    )
+
+    # 9. Snapshot USF P7 sem telemetria nunca inventa prontidão; com telemetria reflete estado vivo
+    snap_missing = usf_p7_studio.export_usf_p7_snapshot()
+    assert snap_missing.ac_matrix_telemetry["status"] == "FAIL_CLOSED_MISSING"
+    assert snap_missing.ac_matrix_telemetry["passed_ac_count"] is None
+    assert snap_missing.ac_matrix_telemetry["implemented_lab_count"] is None
+    assert snap_missing.ac_matrix_telemetry["snapshot"] is None
+
+    snap_live = usf_p7_studio.export_usf_p7_snapshot(
+        ac_matrix_telemetry_source=telemetry_file,
+        now_utc="2026-12-27T12:05:00Z",
+    )
+    assert snap_live.ac_matrix_telemetry["status"] == "VERIFIED"
+    assert snap_live.ac_matrix_telemetry["passed_ac_count"] == 16
+    assert snap_live.ac_matrix_telemetry["implemented_lab_count"] == 23
+    verified_snap_live = usf_p7_studio.verify_usf_p7_snapshot(snap_live.to_dict())
+    assert verified_snap_live.ac_matrix_telemetry["status"] == "VERIFIED"
+
+    # Snapshot forjado declarando VERIFIED sem evidência válida deve ser rejeitado fail-closed
+    forged_snap = dict(snap_missing.to_dict())
+    forged_snap["ac_matrix_telemetry"] = {
+        **forged_snap["ac_matrix_telemetry"],
+        "status": "VERIFIED",
+        "passed_ac_count": 16,
+    }
+    forged_snap["snapshot_sha256"] = usf_p7_studio._compute_snapshot_sha256(forged_snap)
+    with pytest.raises(UsfP7ContractError) as exc_forged:
+        usf_p7_studio.verify_usf_p7_snapshot(forged_snap)
+    assert exc_forged.value.code == UsfP7RejectionCode.TELEMETRY_INVALID
+    assert "agi_core.copilot" not in sys.modules

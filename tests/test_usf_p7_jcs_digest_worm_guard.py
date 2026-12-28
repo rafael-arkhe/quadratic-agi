@@ -186,6 +186,41 @@ def test_agievm_usf_p7_bundle_digest_verification_rejects_tampering(
     assert worm_events[0]["worm_record"]["storage_class"] == UsfStorageClass.WORM_PROTECTED.value
     assert worm_events[0]["original_rc4_source_127ed848"] == "NOT_RECOVERED"
 
+    # 4. Telemetria AC-01..AC-16 forjada (VERIFIED sem snapshot válido) mesmo com bundle_sha256
+    # recalculado deve falhar fechado e gravar recibo na trilha WORM.
+    forged_telemetry_bundle = strict_json_loads(cli_bundle_path.read_bytes())
+    assert forged_telemetry_bundle["ac_matrix_telemetry"]["status"] == "FAIL_CLOSED_MISSING"
+    forged_telemetry_bundle["ac_matrix_telemetry"]["status"] = "VERIFIED"
+    forged_telemetry_bundle["ac_matrix_telemetry"]["passed_ac_count"] = 16
+    forged_telemetry_bundle["bundle_sha256"] = compute_usf_bundle_jcs_sha256(
+        forged_telemetry_bundle
+    )
+    forged_tel_path = tmp_path / "forged_telemetry_bundle.json"
+    forged_tel_path.write_text(
+        json.dumps(forged_telemetry_bundle, indent=2, ensure_ascii=False, sort_keys=True),
+        encoding="utf-8",
+    )
+    rc_forged_tel = agievm_cli_main(
+        [
+            "usf-p7",
+            "verify-bundle",
+            "--input",
+            str(forged_tel_path),
+            "--worm-trail",
+            str(worm_trail_path),
+            "--execution-id",
+            "exec-cli-forged-telemetry-002",
+        ]
+    )
+    assert rc_forged_tel != 0
+    forged_err = strict_json_loads(capsys.readouterr().err)
+    assert forged_err["verified"] is False
+    assert forged_err["error_code"] == UsfP7RejectionCode.TELEMETRY_INVALID.value
+    worm_events_after = _read_worm_lines(worm_trail_path)
+    assert len(worm_events_after) == 2
+    assert worm_events_after[1]["execution_id"] == "exec-cli-forged-telemetry-002"
+    assert worm_events_after[1]["violation_code"] == UsfP7RejectionCode.TELEMETRY_INVALID.value
+
 
 def test_freeze_gate_and_usf_fnd_003_violation_blocks_effect_ledger_and_records_worm(
     tmp_path: Path,
