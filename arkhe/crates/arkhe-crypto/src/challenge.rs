@@ -99,6 +99,11 @@ impl ChallengeIssuer {
         }
     }
 
+    /// Retorna o limite máximo configurado de desafios pendentes ativos.
+    pub fn max_pending(&self) -> usize {
+        self.max_pending
+    }
+
     /// Emite um desafio respeitando o teto de capacidade e falhando fechado sob lock envenenado.
     pub fn try_issue(
         &self,
@@ -206,6 +211,7 @@ mod tests {
     #[test]
     fn capacity_enforced_and_expired_pruned() {
         let issuer = ChallengeIssuer::with_max_pending(2);
+        assert_eq!(issuer.max_pending(), 2);
         let recipient = [3u8; 32];
         let ch1 = issuer.try_issue(recipient, 2, 10).expect("1º desafio");
         let ch2 = issuer.try_issue(recipient, 5, 10).expect("2º desafio");
@@ -271,6 +277,7 @@ mod tests {
     #[test]
     fn zero_max_pending_always_rejects() {
         let issuer = ChallengeIssuer::with_max_pending(0);
+        assert_eq!(issuer.max_pending(), 0);
         assert_eq!(
             issuer.try_issue([7u8; 32], 5, 10).unwrap_err(),
             ChallengeError::CapacityExceeded
