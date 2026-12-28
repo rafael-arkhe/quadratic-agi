@@ -784,3 +784,71 @@ def export_independent_audit_trail(
             encoding="utf-8",
         )
     return normalized_payload
+
+
+def export_usf_p7_compliance_bundle(
+    *,
+    stage0_receipts: list[dict[str, Any]],
+    compliance_dir: Path | None = None,
+    output_path: Path | None = None,
+    resolved_finding_ids: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Exporta pacote combinado Marco M6 + snapshot determinístico USF P7 em modo fail-closed.
+
+    Exige o núcleo `agi_core.usf_p7_studio` disponível, preserva estritamente
+    `Freeze Gate: NOT_AUTHORIZED`, `ui_security_authority == "NONE"` e
+    `policy_authority == "USF-FND-003"`, e garante que `agi_core.copilot` não seja carregado.
+    """
+    import sys
+
+    assert "agi_core.copilot" not in sys.modules
+    try:
+        from agi_core.usf_p7_studio import (
+            USF_P7_FREEZE_GATE_STATUS,
+            USF_P7_POLICY_AUTHORITY,
+            USF_P7_UI_SECURITY_AUTHORITY,
+            export_usf_p7_snapshot,
+            verify_usf_p7_snapshot,
+        )
+    except ImportError as exc:
+        raise RuntimeError(
+            "FAIL_CLOSED: núcleo agi_core.usf_p7_studio indisponível para exportar evidência USF P7."
+        ) from exc
+
+    trail = export_independent_audit_trail(
+        stage0_receipts=stage0_receipts,
+        compliance_dir=compliance_dir,
+    )
+    snapshot = export_usf_p7_snapshot(resolved_finding_ids=resolved_finding_ids)
+    verified = verify_usf_p7_snapshot(snapshot.to_dict())
+    if (
+        verified.freeze_authorized is not False
+        or verified.freeze_gate_status != USF_P7_FREEZE_GATE_STATUS
+        or verified.ui_security_authority != USF_P7_UI_SECURITY_AUTHORITY
+        or verified.policy_authority != USF_P7_POLICY_AUTHORITY
+    ):
+        raise ValueError(
+            "FAIL_CLOSED: postura normativa USF P7 inválida ao vincular evidência de conformidade M6."
+        )
+
+    assert "agi_core.copilot" not in sys.modules
+    bundle: dict[str, Any] = {
+        "schema_version": "arkhe.m6-usf-p7-bundle.v1",
+        "m6_audit_trail": trail,
+        "usf_p7_snapshot": verified.to_dict(),
+        "freeze_authorized": False,
+        "freeze_gate_status": verified.freeze_gate_status,
+        "ui_security_authority": verified.ui_security_authority,
+        "policy_authority": verified.policy_authority,
+    }
+    bundle["bundle_sha256"] = _canonical_sha256(bundle)
+    normalized_bundle = canonicalize_json_value(bundle)
+
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            dumps_strict_json(normalized_bundle, indent=2, ensure_ascii=False, sort_keys=True)
+            + "\n",
+            encoding="utf-8",
+        )
+    return normalized_bundle

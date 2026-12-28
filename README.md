@@ -83,7 +83,7 @@ Workspace Python gerenciado com `uv` (`pyproject.toml`, consumindo `arkhe-ecosys
 
 | Caminho | Pacote / CLI | Versão | Papel real no repositório |
 | --- | --- | --- | --- |
-| [`packages/agi-core`](packages/agi-core) | `agi-core` | `0.2.0` | Núcleo canônico AGI-N1 (`agi_core.copilot`), consumindo exclusivamente ABIs JSON publicados por `arkhe-chain` com bloqueio *fail-closed*. |
+| [`packages/agi-core`](packages/agi-core) | `agi-core` (`usf-p7-studio`) | `0.2.0` | Núcleo canônico AGI-N1 (`agi_core.copilot`), grafo resumível (`stateful_graph`), manifesto de release (`release_manifest`) e núcleo normativo **USF P7 · Unified Studio** (`agi_core.usf_p7_studio`, `Freeze Gate: NOT_AUTHORIZED`, `Sem autoridade de segurança`, `USF-FND-003`). |
 | [`packages/agi-n1-stages`](packages/agi-n1-stages) | `agi-n1-stages` | `0.1.0` | Extensões AGI-N1 (Estágios 1–3) e conformidade regulatória do Marco M6 (LGPD + Decreto nº 13.135/2026), fisicamente isolado do copiloto de Estágio 0. |
 | [`packages/agievm-client`](packages/agievm-client) | `agievm-client` (`agievm`, `agievm-client`) | `0.2.0` | Adaptador Python S1 (`web3.py`) para submissão aos contratos canônicos AGIEVM Stage 3 (`ActionGate`, `SafetyPlane`, `ModelRegistry`, `IChatModel`) sem dependência Rust/arkhe. |
 | [`packages/arkhe-juno-relayer`](packages/arkhe-juno-relayer) | `arkhe-juno-relayer` (`arkhe-anchor-relayer`) | `0.1.0` | Relayer off-chain canônico de ancoragem de recibos EVM `ActionGate` para `ReceiptAnchor` em CosmWasm/Juno (`x/feepay` e Axelar GMP). |
@@ -154,11 +154,15 @@ python3 scripts/check_pt_br_locale.py
 python3 scripts/check_docs_i18n_parity.py --mode strict
 python3 scripts/check_single_workspace.py --repo-root .
 
-# 4. Rodar suítes de testes Python ativas
+# 4. Rodar suítes de testes Python ativas (incluindo núcleo e consumidores USF P7)
 uv run --frozen --no-sync pytest packages/agievm-client/tests/
 uv run --frozen --no-sync pytest tools/agievm_verifier/tests/
+uv run --frozen --no-sync pytest packages/agi-core/tests/test_usf_p7_studio.py tests/test_usf_p7_integration_consumers.py
 uv run --frozen --no-sync pytest tests/unit/test_copilot_unit.py tests/test_agi_n1_stages_and_m6.py
 python3 -m unittest discover -s scripts/tests -v
+
+# 4b. Exportar snapshot determinístico fail-closed do núcleo USF P7 (Freeze Gate: NOT_AUTHORIZED)
+make usf-p7-snapshot
 
 # 5. Compilar e testar todo o workspace Rust raiz
 cargo test --workspace --locked
