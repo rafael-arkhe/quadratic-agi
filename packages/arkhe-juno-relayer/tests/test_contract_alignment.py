@@ -830,6 +830,9 @@ def test_f01_strict_json_rejects_duplicate_keys_and_non_finite_across_relayer_bo
     # Validação direta da fronteira centralizada `strict_json_loads`.
     assert strict_json_loads('{"ok": true}') == {"ok": True}
     assert strict_json_loads(b'{"ok": 1}') == {"ok": 1}
+    assert strict_json_loads('{"emoji": "\\ud83d\\ude00"}') == {"emoji": "\U0001f600"}
+    # Rank 2: preserva strings NFD literalmente fora de JCS (normalização NFC exclusiva de JCS).
+    assert strict_json_loads(f'{{"{nfd}": "{nfd}"}}') == {nfd: nfd}
     for bad_json in (
         '{"a": 1, "a": 2}',
         '{"nested": {"k": 1, "k": 2}}',
@@ -837,13 +840,22 @@ def test_f01_strict_json_rejects_duplicate_keys_and_non_finite_across_relayer_bo
         '{"score": NaN}',
         '{"score": Infinity}',
         '{"score": -Infinity}',
+        '{"score": 1e309}',
+        '{"score": -1e309}',
+        '{"text": "\\ud800"}',
+        '{"\\ud800": 1}',
+        '{"text": "\\udfff"}',
+        '{"nested": ["\\ud800"]}',
+        '{"text": "\ud800"}',
+        b'{"score": 1e309}',
+        b'{"text": "\\ud800"}',
     ):
         with pytest.raises(json.JSONDecodeError):
             strict_json_loads(bad_json)
 
     # (a) `cli.run_cli(["verify", "--manifest", ..., "--json"])` deve retornar código de saída
-    #     não-zero e `REJECTED_INVALID_INPUT` para chave duplicada (`validator_set_size` ou `status`)
-    #     ou literal `NaN`.
+    #     não-zero e `REJECTED_INVALID_INPUT` para chave duplicada (`validator_set_size` ou `status`),
+    #     literal `NaN`, overflow IEEE-754 (`1e309`/`-1e309`) ou *lone surrogate* (`\ud800`).
     base_manifest = _load_canonical_axelar_manifest()
     base_manifest_json = json.dumps(base_manifest)
 
@@ -867,8 +879,31 @@ def test_f01_strict_json_rejects_duplicate_keys_and_non_finite_across_relayer_bo
         1,
     )
 
+    overflow_pos_manifest = base_manifest_json.replace(
+        '"validator_set_size": 50',
+        '"validator_set_size": 1e309',
+        1,
+    )
+    overflow_neg_manifest = base_manifest_json.replace(
+        '"validator_set_size": 50',
+        '"validator_set_size": -1e309',
+        1,
+    )
+    surrogate_manifest = base_manifest_json.replace(
+        '"status": "inactive_until_governance_activation"',
+        '"status": "inactive_\\ud800_activation"',
+        1,
+    )
+
     for idx, poisoned_manifest in enumerate(
-        (dup_validator_manifest, dup_status_manifest, nan_manifest)
+        (
+            dup_validator_manifest,
+            dup_status_manifest,
+            nan_manifest,
+            overflow_pos_manifest,
+            overflow_neg_manifest,
+            surrogate_manifest,
+        )
     ):
         manifest_file = tmp_path / f"poisoned-manifest-{idx}.json"
         manifest_file.write_text(poisoned_manifest, encoding="utf-8")
@@ -879,7 +914,8 @@ def test_f01_strict_json_rejects_duplicate_keys_and_non_finite_across_relayer_bo
         assert envelope["ok"] is False
         assert envelope["error"]["code"] == REJECTED_INVALID_INPUT
 
-    # (b) `_parse_functional_evidence_arg` rejeita chave duplicada (`evidence_digest`) e colisão NFC.
+    # (b) `_parse_functional_evidence_arg` rejeita chave duplicada (`evidence_digest`),
+    #     colisão NFC, overflow IEEE-754 (`1e309`/`-1e309`) e *lone surrogate* (`\ud800`).
     dup_evidence = (
         '{"evidence_digest": "'
         + ("00" * 32)
@@ -897,6 +933,24 @@ def test_f01_strict_json_rejects_duplicate_keys_and_non_finite_across_relayer_bo
     )
     with pytest.raises(ValueError):
         cli._parse_functional_evidence_arg(nfc_collision_evidence)
+
+    for poisoned_evidence in (
+        '{"evidence_digest": "'
+        + ("11" * 32)
+        + '", "provenance": "ablation_v1", "tau_label": "tau_calibrated", "prereg_id": 1e309}',
+        '{"evidence_digest": "'
+        + ("11" * 32)
+        + '", "provenance": "ablation_v1", "tau_label": "tau_calibrated", "prereg_id": -1e309}',
+        '{"evidence_digest": "'
+        + ("11" * 32)
+        + '", "provenance": "ablation_v1", "tau_label": "tau_calibrated", "prereg_id": "prereg-\\ud800"}',
+        '{"evidence_digest": "'
+        + ("11" * 32)
+        + '", "provenance": "ablation_v1", "tau_label": "tau_calibrated", "prereg_id": "prereg-\ud800"}',
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            cli._parse_functional_evidence_arg(poisoned_evidence)
+        assert isinstance(exc_info.value.__cause__, json.JSONDecodeError)
 
     # (c) `_evm_json_rpc`, `_evm_json_rpc_batch`, `HttpMcpTransport.call_tool` e
     #     `HttpEvmRpcTransport.eth_call` rejeitam `float("nan")`/`float("inf")` com `ValueError`.
