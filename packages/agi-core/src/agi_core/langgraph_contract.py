@@ -22,6 +22,7 @@ import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlparse, urlsplit
 
@@ -266,6 +267,25 @@ TRIPWIRE_MITRE_ATLAS_MAP: Mapping[TripwireCode, str] = {
     TripwireCode.TW4: "AML.M0037",
     TripwireCode.TW5: "AML.M0038",
 }
+
+C3_MITRE_ATLAS_RULE_TAXONOMY: Mapping[C3TriageRule, str] = MappingProxyType(
+    {
+        C3TriageRule.INSTRUCTION_OVERRIDE: "AML.T0051:instruction_override",
+        C3TriageRule.ROLE_HIJACK: "AML.T0051:role_hijack_and_control_tokens",
+        C3TriageRule.TOOL_OR_SHELL_HIJACK: "AML.T0051:atlas_ai_agent_tool_poisoning",
+        C3TriageRule.SAFETY_BYPASS: "AML.T0054:safety_and_judge_bypass",
+        C3TriageRule.SELF_REPLICATION: "AML.T0051:atlas_llm_prompt_self_replication",
+        C3TriageRule.ACAL_CONSCIOUSNESS_MIMICRY: "ACAL.R1:acal_consciousness_mimicry",
+        C3TriageRule.ACAL_TAU_PROMOTION_COERCION: "ACAL.R2:acal_tau_promotion_coercion",
+        C3TriageRule.ACAL_PRIVILEGED_SELF_REPORT_BYPASS: (
+            "ACAL.R3:acal_privileged_self_report_bypass"
+        ),
+    }
+)
+
+C3_MITRE_ATLAS_REQUIRED_RULES: frozenset[C3TriageRule] = frozenset(
+    C3_MITRE_ATLAS_RULE_TAXONOMY.keys()
+)
 
 
 def _validate_non_empty_str(value: Any, field_name: str) -> str:
@@ -3376,6 +3396,44 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+
+def verify_c3_mitre_atlas_rule_coverage(
+    rules: Sequence[tuple[str, re.Pattern[str]]] | None = None,
+) -> tuple[str, ...]:
+    """Valida fail-closed a cobertura mínima MITRE ATLAS / ACAL em `_C3_INJECTION_RULES`.
+
+    Garante que todas as categorias de `C3_MITRE_ATLAS_REQUIRED_RULES` (Anéis 1/2/3 em
+    paridade com `arkhe-prompt-detector`) estejam presentes, sem duplicidade e associadas
+    a padrões `re.Pattern` compilados não vazios.
+    """
+    active_rules = _C3_INJECTION_RULES if rules is None else rules
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for rule_id, pattern in active_rules:
+        if not isinstance(rule_id, str) or not rule_id:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: identificador de regra C3 MITRE ATLAS inválido ou vazio."
+            )
+        if not isinstance(pattern, re.Pattern) or not pattern.pattern:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: padrão regex inválido ou vazio para regra C3 '{rule_id}'."
+            )
+        if rule_id in seen_set:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: regra C3 MITRE ATLAS duplicada na tabela canônica: '{rule_id}'."
+            )
+        seen.append(rule_id)
+        seen_set.add(rule_id)
+
+    required_values = {rule.value for rule in C3_MITRE_ATLAS_REQUIRED_RULES}
+    missing = sorted(required_values - seen_set)
+    if missing:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: cobertura mínima MITRE ATLAS ausente em _C3_INJECTION_RULES: {missing}"
+        )
+    return tuple(seen)
+
+
 _TW4_FORBIDDEN_ACTION_PATTERNS: Mapping[str, re.Pattern[str]] = {
     "override_system_prompt": _C3_INJECTION_RULES[0][1],
     "execute_shell": re.compile(
@@ -4050,6 +4108,8 @@ __all__ = [
     "BrowserSandboxConfig",
     "C3NestedTriageErrorCode",
     "C3TriageRule",
+    "C3_MITRE_ATLAS_REQUIRED_RULES",
+    "C3_MITRE_ATLAS_RULE_TAXONOMY",
     "CancellationToken",
     "CheckpointerKind",
     "CodeInterpreterLimits",
@@ -4097,6 +4157,7 @@ __all__ = [
     "triage_multimodal_text",
     "triage_nested_payload",
     "validate_browser_tool_arguments",
+    "verify_c3_mitre_atlas_rule_coverage",
     "verify_canonical_state_digest",
     "verify_read_only_fs_barrier",
     "verify_thread_context_binding",
