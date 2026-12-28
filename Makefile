@@ -19,6 +19,7 @@ test: compile
 	uv run --frozen --no-sync pytest tests/test_verify_receipt.py -v
 	uv run --frozen --no-sync pytest tests/unit/test_copilot_unit.py tests/unit/test_stateful_graph_consumer.py tests/unit/test_langgraph_runner_consumer.py -v
 	uv run --frozen --no-sync pytest tests/unit/test_aaca_ledger_v0616_consumer.py -v
+	uv run --frozen --no-sync pytest packages/agi-core/tests/test_usf_p7_studio.py tests/test_usf_p7_integration_consumers.py -v
 	uv run --frozen --no-sync pytest tests/test_agi_n1_stages_and_m6.py tests/test_agi_n1_governance_compliance.py packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py -v
 	cargo test --workspace --locked
 
