@@ -437,7 +437,7 @@ def _validate_strict_json_tree(value: Any) -> Any:
 
 
 def strict_json_loads(raw: str | bytes | bytearray) -> Any:
-    """Desserializa JSON em modo estritamente fail-closed (`UTF-8 -> NFC -> sem NaN/Infinity`).
+    """Desserializa JSON em modo estritamente fail-closed (`UTF-8 -> NFC -> sem NaN/Infinity/overflow/surrogates`).
 
     Contrato normativo F0.1:
     - Aceita `str`, `bytes` ou `bytearray` em UTF-8 estrito (rejeita surrogates UTF-16 isolados na entrada e em escapes `\\uD800`–`\\uDFFF`).
