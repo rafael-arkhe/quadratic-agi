@@ -520,11 +520,15 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
     nfd_key = "cafe\u0301"
     assert nfc_key != nfd_key
 
-    # 1. ArtifactFormat.JSON: rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC.
+    # 1. ArtifactFormat.JSON: rejeita NaN, Infinity, -Infinity, overflow 1e309/-1e309, surrogate \uD800, chave duplicada e colisão NFC.
     for bad_json in (
         b'{"score": NaN}',
         b'{"score": Infinity}',
         b'{"score": -Infinity}',
+        b'{"score": 1e309}',
+        b'{"score": -1e309}',
+        b'{"text": "\\uD800"}',
+        b'{"\\uD800": 1}',
         b'{"k": 1, "k": 2}',
         f'{{"{nfc_key}": 1, "{nfd_key}": 2}}'.encode(),
     ):
@@ -532,11 +536,20 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
             validate_artifact_bytes(bad_json, source_name="config.json")
         assert exc_json.value.code == ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT
 
-    # 2. ArtifactFormat.JSONL: rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC em qualquer linha.
+    # Par surrogate UTF-16 válido (\uD83D\uDE00 -> U+1F600) permanece aceito em UTF-8 estrito.
+    valid_surrogate_pair = validate_artifact_bytes(
+        b'{"emoji": "\\uD83D\\uDE00", "score": 1e308}', source_name="config.json"
+    )
+    assert valid_surrogate_pair.detected_format == ArtifactFormat.JSON
+    assert valid_surrogate_pair.safe is True
+
+    # 2. ArtifactFormat.JSONL: rejeita NaN, Infinity, -Infinity, overflow 1e309, surrogate \uD800, chave duplicada e colisão NFC em qualquer linha.
     for bad_line in (
         '{"ok": 1}\n{"score": NaN}\n',
         '{"ok": 1}\n{"score": Infinity}\n',
         '{"ok": 1}\n{"score": -Infinity}\n',
+        '{"ok": 1}\n{"score": 1e309}\n',
+        '{"ok": 1}\n{"text": "\\uD800"}\n',
         '{"ok": 1}\n{"dup": 1, "dup": 2}\n',
         f'{{"ok": 1}}\n{{"{nfc_key}": 1, "{nfd_key}": 2}}\n',
     ):
@@ -544,11 +557,13 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
             validate_artifact_bytes(bad_line.encode("utf-8"), source_name="records.jsonl")
         assert exc_jsonl.value.code == ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT
 
-    # 3. ArtifactFormat.TOKENIZER_VOCAB (`vocab.json`): rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC.
+    # 3. ArtifactFormat.TOKENIZER_VOCAB (`vocab.json`): rejeita NaN, Infinity, -Infinity, overflow 1e309, surrogate \uD800, chave duplicada e colisão NFC.
     for bad_vocab in (
         b'{"tok": NaN}',
         b'{"tok": Infinity}',
         b'{"tok": -Infinity}',
+        b'{"tok": 1e309}',
+        b'{"tok": "\\uD800"}',
         b'{"tok": 0, "tok": 1}',
         f'{{"{nfc_key}": 0, "{nfd_key}": 1}}'.encode(),
     ):
@@ -556,11 +571,13 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
             validate_artifact_bytes(bad_vocab, source_name="vocab.json")
         assert exc_vocab.value.code == ArtifactRejectionCode.INVALID_TOKENIZER_ARTIFACT
 
-    # 4. ArtifactFormat.KERAS (`config.json` dentro do ZIP): rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC.
+    # 4. ArtifactFormat.KERAS (`config.json` dentro do ZIP): rejeita NaN, Infinity, -Infinity, overflow 1e309, surrogate \uD800, chave duplicada e colisão NFC.
     for bad_keras_cfg in (
         b'{"class_name": "Sequential", "lr": NaN}',
         b'{"class_name": "Sequential", "lr": Infinity}',
         b'{"class_name": "Sequential", "lr": -Infinity}',
+        b'{"class_name": "Sequential", "lr": 1e309}',
+        b'{"class_name": "Sequential", "note": "\\uD800"}',
         b'{"class_name": "A", "class_name": "B"}',
         f'{{"{nfc_key}": 1, "{nfd_key}": 2}}'.encode(),
     ):
@@ -569,11 +586,15 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
             validate_artifact_bytes(keras_zip, source_name="model.keras")
         assert exc_keras.value.code == ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT
 
-    # 5. ArtifactFormat.SAFETENSORS (cabeçalho JSON): rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC.
+    # 5. ArtifactFormat.SAFETENSORS (cabeçalho JSON): rejeita NaN, Infinity, -Infinity, overflow 1e309/-1e309, surrogate \uD800, chave duplicada e colisão NFC.
     for raw_header in (
         b'{"w": {"dtype": "F32", "shape": [1], "scale": NaN}}',
         b'{"w": {"dtype": "F32", "shape": [1], "scale": Infinity}}',
         b'{"w": {"dtype": "F32", "shape": [1], "scale": -Infinity}}',
+        b'{"w": {"dtype": "F32", "shape": [1], "scale": 1e309}}',
+        b'{"w": {"dtype": "F32", "shape": [1], "scale": -1e309}}',
+        b'{"w": {"dtype": "F32", "shape": [1], "note": "\\uD800"}}',
+        b'{"\\uD800": {"dtype": "F32", "shape": [1]}}',
         b'{"w": {"dtype": "F32"}, "w": {"dtype": "F16"}}',
         f'{{"{nfc_key}": {{"dtype": "F32"}}, "{nfd_key}": {{"dtype": "F16"}}}}'.encode(),
     ):
@@ -607,16 +628,18 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
     )
     assert digest_nfc == digest_nfd
 
-    # 7. `verify_local_release_manifest`: rejeita JSON não-finito, chaves duplicadas, colisão NFC e esquemas abertos.
+    # 7. `verify_local_release_manifest`: rejeita JSON não-finito, overflow 1e309, surrogate \uD800, chaves duplicadas, colisão NFC e esquemas abertos.
     manifest = build_local_release_manifest(REPO_ROOT, run_smoke_tests=False)
     base_dict = manifest.to_dict()
     base_json = json.dumps(base_dict, ensure_ascii=False, allow_nan=False)
 
-    # 7a. JSON permissivo (NaN, Infinity, chaves duplicadas, colisão NFC, raiz não-objeto)
+    # 7a. JSON permissivo (NaN, Infinity, overflow 1e309, surrogate \uD800, chaves duplicadas, colisão NFC, raiz não-objeto)
     for idx, bad_manifest_text in enumerate(
         (
             base_json.replace('"size_bytes":', '"size_bytes": NaN, "ignored":', 1),
             base_json.replace('"size_bytes":', '"size_bytes": Infinity, "ignored":', 1),
+            base_json.replace('"size_bytes":', '"size_bytes": 1e309, "ignored":', 1),
+            base_json.replace('"kind":', '"kind": "\\uD800", "ignored":', 1),
             base_json.replace(
                 '"manifest_sha256":',
                 f'"manifest_sha256": "{manifest.manifest_sha256}", "manifest_sha256":',
