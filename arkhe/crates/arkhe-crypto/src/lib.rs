@@ -10,4 +10,4 @@ pub use challenge::{Challenge, ChallengeIssuer};
 pub use key_release::KeyReleaseGate;
 #[cfg(any(test, feature = "test-utils"))]
 pub use nonce_store::InMemoryNonceStore;
-pub use nonce_store::{FileNonceStore, NonceStore};
+pub use nonce_store::{FileNonceStore, NonceStore, NonceStoreError, MAX_NONCE_LINE_BYTES};

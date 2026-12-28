@@ -428,34 +428,173 @@ def test_jcs_canonicalization_matches_shared_rust_python_vectors() -> None:
     _assert_runtime_not_in_sys_modules()
 
 
-def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_runtime() -> None:
-    """Regressão fail-closed em `JsonRpcClient`: rejeita URL inválida, 3xx e payload > 2 MiB sem `arkhe_runtime`."""
+def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regressão fail-closed em `JsonRpcClient`: rejeita SSRF, DNS rebinding, proxy de ambiente, 3xx e payload > 2 MiB sem `arkhe_runtime`."""
+    import os
+    import socket
+    import subprocess
     import threading
+    import urllib.request
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from typing import Any
+    from unittest import mock
 
-    from agievm_verifier.rpc import MAX_RPC_RESPONSE_BYTES, JsonRpcClient, JsonRpcError
+    from agievm_verifier.rpc import (
+        _NO_REDIRECT_OPENER,
+        MAX_RPC_RESPONSE_BYTES,
+        JsonRpcClient,
+        JsonRpcError,
+        _validate_rpc_url,
+        validate_rpc_url,
+    )
 
     _assert_runtime_not_in_sys_modules()
     assert MAX_RPC_RESPONSE_BYTES == 2 * 1024 * 1024
+    assert _validate_rpc_url is validate_rpc_url
 
     for invalid_url in (
         "file:///etc/passwd",
         "http://169.254.169.254/latest/meta-data/",
+        "https://169.254.169.254/latest/meta-data/",
         "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "https://[::ffff:169.254.169.254]/latest/meta-data/",
+        "https://[fd00:ec2::254]/latest/meta-data/",
+        "https://10.0.0.1/rpc",
+        "https://172.16.0.1/rpc",
+        "https://192.168.1.1/rpc",
+        "https://100.64.0.1/rpc",
+        "https://[fc00::1]/rpc",
+        "https://[fd12:3456:789a::1]/rpc",
+        "https://[::ffff:10.0.0.1]/rpc",
+        "https://[::ffff:100.64.0.1]/rpc",
+        "https://0.0.0.0/rpc",
+        "https://240.0.0.1/rpc",
         "http://user:secret@127.0.0.1:8545",
         "http://rpc.example.com",
     ):
         with pytest.raises(ValueError, match="FAIL_CLOSED"):
             JsonRpcClient(invalid_url, timeout=2.0)
 
+    # `allow_private_ips=True` permite RFC1918 em HTTPS, mas mantém bloqueio de IMDS IPv4/IPv6.
+    assert (
+        validate_rpc_url("https://10.0.0.1/rpc", allow_private_ips=True) == "https://10.0.0.1/rpc"
+    )
+    for imds_url in (
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[fd00:ec2::254]/latest/meta-data/",
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_rpc_url(imds_url, allow_private_ips=True)
+
+    # Proteção contra DNS rebinding quando `resolve_dns=True`.
+    fake_dns: dict[str, list[tuple[Any, ...]]] = {
+        "rebind-imds-v4.example": [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))
+        ],
+        "rebind-imds-v6.example": [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd00:ec2::254", 443, 0, 0))
+        ],
+        "rebind-rfc1918.example": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 443))],
+        "rebind-cgnat.example": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.0.1", 443))],
+        "rebind-ula.example": [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fc00::1", 443, 0, 0))
+        ],
+        "rebind-loopback.example": [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
+        ],
+        "localhost": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 8545))],
+        "public-rpc.example": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    }
+
+    def _fake_getaddrinfo(host: str, port: Any, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
+        del port, args, kwargs
+        if host not in fake_dns:
+            raise socket.gaierror(f"host desconhecido: {host}")
+        return fake_dns[host]
+
+    with mock.patch("socket.getaddrinfo", side_effect=_fake_getaddrinfo):
+        for rebind_host in (
+            "rebind-imds-v4.example",
+            "rebind-imds-v6.example",
+            "rebind-rfc1918.example",
+            "rebind-cgnat.example",
+            "rebind-ula.example",
+            "rebind-loopback.example",
+            "unresolvable.example",
+        ):
+            with pytest.raises(ValueError, match="FAIL_CLOSED"):
+                validate_rpc_url(f"https://{rebind_host}/rpc", resolve_dns=True)
+
+        assert (
+            validate_rpc_url("http://localhost:8545", resolve_dns=True) == "http://localhost:8545"
+        )
+        assert (
+            validate_rpc_url("https://public-rpc.example/rpc", resolve_dns=True)
+            == "https://public-rpc.example/rpc"
+        )
+
+    # Garante `ProxyHandler({})` explícito em `_NO_REDIRECT_OPENER` (sem herdar HTTP_PROXY/HTTPS_PROXY).
+    proxy_handlers = [
+        handler
+        for handler in _NO_REDIRECT_OPENER.handlers
+        if isinstance(handler, urllib.request.ProxyHandler)
+    ]
+    assert all(handler.proxies == {} for handler in proxy_handlers)
+
+    proxy_env = dict(os.environ)
+    proxy_env["HTTP_PROXY"] = "http://127.0.0.1:9"
+    proxy_env["HTTPS_PROXY"] = "http://127.0.0.1:9"
+    proxy_env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import urllib.request; "
+                "from agievm_verifier.rpc import _NO_REDIRECT_OPENER; "
+                "hs = [h for h in _NO_REDIRECT_OPENER.handlers "
+                "if isinstance(h, urllib.request.ProxyHandler)]; "
+                "assert all(h.proxies == {} for h in hs), [(h, h.proxies) for h in hs]"
+            ),
+        ],
+        env=proxy_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, f"_NO_REDIRECT_OPENER herdou proxy de ambiente: {probe.stderr}"
+
     redirect_target_hits: list[str] = []
+    proxy_hits: list[str] = []
+
+    class _TrapProxyHandler(BaseHTTPRequestHandler):
+        def _trap(self) -> None:
+            proxy_hits.append(f"{self.command} {self.path}")
+            self.send_response(599)
+            self.end_headers()
+
+        do_GET = _trap
+        do_POST = _trap
+        do_CONNECT = _trap
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
 
     class _RpcHardeningHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             content_length = int(self.headers.get("Content-Length", "0"))
             if content_length > 0:
                 self.rfile.read(content_length)
+            if self.path == "/valid":
+                body = b'{"jsonrpc":"2.0","id":1,"result":"0x66eee"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path == "/redirect":
                 self.send_response(302)
                 self.send_header("Location", "/target")
@@ -494,11 +633,24 @@ def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_r
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             del format, args
 
+    proxy_server = HTTPServer(("127.0.0.1", 0), _TrapProxyHandler)
     server = HTTPServer(("127.0.0.1", 0), _RpcHardeningHandler)
+    proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
+    proxy_thread.start()
     thread.start()
     try:
+        trap_proxy_url = f"http://127.0.0.1:{proxy_server.server_port}"
+        for env_key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"):
+            monkeypatch.setenv(env_key, trap_proxy_url)
+        for no_proxy_key in ("NO_PROXY", "no_proxy"):
+            monkeypatch.setenv(no_proxy_key, "")
+
         base_url = f"http://127.0.0.1:{server.server_port}"
+
+        valid_client = JsonRpcClient(f"{base_url}/valid", timeout=5.0)
+        assert valid_client.eth_chain_id() == 0x66EEE
+        assert proxy_hits == [], f"Proxy de ambiente foi acionado indevidamente: {proxy_hits}"
 
         redirect_client = JsonRpcClient(f"{base_url}/redirect", timeout=5.0)
         with pytest.raises(JsonRpcError, match="FAIL_CLOSED"):
@@ -513,8 +665,11 @@ def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_r
         with pytest.raises(JsonRpcError, match="FAIL_CLOSED"):
             oversized_err_client.call("eth_chainId")
     finally:
+        proxy_server.shutdown()
+        proxy_server.server_close()
         server.shutdown()
         server.server_close()
+        proxy_thread.join(timeout=2.0)
         thread.join(timeout=2.0)
 
     _assert_runtime_not_in_sys_modules()

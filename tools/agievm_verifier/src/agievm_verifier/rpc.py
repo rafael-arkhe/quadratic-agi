@@ -56,9 +56,10 @@ _RESERVED_BLOCKED_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network,
 def _validate_ip_address(
     ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
     *,
-    allow_loopback: bool,
+    allow_private_ips: bool = False,
+    allow_loopback: bool = True,
 ) -> bool:
-    """Valida um endereço IP em O(1) contra IMDS IPv4/IPv6, RFC1918, CGNAT, ULA, link-local e reservados."""
+    """Valida um endereço IP em O(1) contra IMDS IPv4/IPv6, link-local, RFC1918, CGNAT, ULA e reservados."""
     effective_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
         ip_obj.ipv4_mapped
         if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
@@ -67,27 +68,29 @@ def _validate_ip_address(
     if effective_ip.is_loopback:
         if not allow_loopback:
             raise ValueError(
-                f"FAIL_CLOSED: endereço loopback bloqueado por política SSRF ({effective_ip})."
+                f"FAIL_CLOSED: endereço loopback bloqueado por política SSRF/DNS rebinding ({effective_ip})."
             )
         return True
-    in_blocked_network = any(
-        effective_ip in network
-        for network in _RESERVED_BLOCKED_NETWORKS
-        if effective_ip.version == network.version
-    )
     if (
         effective_ip in _BLOCKED_METADATA_IPS
-        or effective_ip.is_private
         or effective_ip.is_link_local
+        or effective_ip.is_unspecified
         or effective_ip.is_multicast
         or effective_ip.is_reserved
-        or effective_ip.is_unspecified
-        or in_blocked_network
-        or not effective_ip.is_global
     ):
         raise ValueError(
-            f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/IMDS/privado ({effective_ip})."
+            f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/metadata/reservado ({effective_ip})."
         )
+    if not allow_private_ips:
+        in_blocked_network = any(
+            effective_ip in network
+            for network in _RESERVED_BLOCKED_NETWORKS
+            if effective_ip.version == network.version
+        )
+        if effective_ip.is_private or in_blocked_network or not effective_ip.is_global:
+            raise ValueError(
+                f"FAIL_CLOSED: endereço IP privado/CGNAT/ULA bloqueado por política SSRF ({effective_ip})."
+            )
     return False
 
 
@@ -95,6 +98,7 @@ def validate_outbound_url(
     url: str,
     *,
     allow_loopback: bool = False,
+    allow_private_ips: bool = False,
     resolve_dns: bool = True,
     allow_insecure_http: bool = False,
     allow_query_or_fragment: bool = True,
@@ -164,31 +168,44 @@ def validate_outbound_url(
                     raise ValueError(
                         f"FAIL_CLOSED: endereço IP inválido na resolução DNS de '{host}': {raw_ip!r}"
                     ) from exc
-                _validate_ip_address(resolved_ip, allow_loopback=is_loopback)
+                _validate_ip_address(
+                    resolved_ip,
+                    allow_private_ips=allow_private_ips,
+                    allow_loopback=is_loopback,
+                )
     else:
-        is_loopback = _validate_ip_address(ip_obj, allow_loopback=allow_loopback)
+        is_loopback = _validate_ip_address(
+            ip_obj,
+            allow_private_ips=allow_private_ips,
+            allow_loopback=allow_loopback,
+        )
 
     if parsed.scheme == "http" and not is_loopback and not allow_insecure_http:
         raise ValueError("FAIL_CLOSED: URL JSON-RPC não-loopback exige esquema https://.")
     return cleaned
 
 
-def _validate_rpc_url(
+def validate_rpc_url(
     url: str,
     *,
     allow_loopback_http: bool = True,
+    allow_private_ips: bool = False,
     resolve_dns: bool = False,
 ) -> str:
     """Valida a URL JSON-RPC delegando ao contrato canônico `validate_outbound_url` (fail-closed)."""
     validated = validate_outbound_url(
         url,
         allow_loopback=True,
+        allow_private_ips=allow_private_ips,
         resolve_dns=resolve_dns,
         allow_insecure_http=False,
     )
     if not allow_loopback_http and urllib.parse.urlsplit(validated).scheme == "http":
         raise ValueError("FAIL_CLOSED: HTTP em loopback desabilitado (exige https://).")
     return validated
+
+
+_validate_rpc_url = validate_rpc_url
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
