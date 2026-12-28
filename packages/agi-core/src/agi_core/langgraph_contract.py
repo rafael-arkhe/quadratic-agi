@@ -398,6 +398,44 @@ def canonical_json_dumps(payload: Mapping[str, Any]) -> str:
         ) from exc
 
 
+def _parse_finite_json_float(token: str) -> float:
+    """Converte literal float JSON rejeitando overflow não-finito (ex.: `1e309`, `-1e309`)."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: literal float JSON não-finito proibido: {token!r}."
+        )
+    return value
+
+
+def _validate_strict_json_utf8_str(value: str) -> str:
+    """Garante que uma string JSON é codificável em UTF-8 estrito (rejeita surrogates isolados)."""
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: string JSON contém surrogate UTF-16/UTF-8 inválido: {exc}"
+        ) from exc
+    return value
+
+
+def _validate_strict_json_tree(value: Any) -> Any:
+    """Percorre iterativamente a árvore JSON garantindo ausência de surrogates UTF-16 em chaves e strings."""
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            _validate_strict_json_utf8_str(current)
+        elif isinstance(current, dict):
+            for key, item in current.items():
+                if isinstance(key, str):
+                    _validate_strict_json_utf8_str(key)
+                stack.append(item)
+        elif isinstance(current, list):
+            stack.extend(current)
+    return value
+
+
 def strict_json_loads(raw: str | bytes | bytearray) -> Any:
     """Desserializa JSON em modo estritamente fail-closed (`UTF-8 -> NFC -> sem NaN/Infinity`).
 
