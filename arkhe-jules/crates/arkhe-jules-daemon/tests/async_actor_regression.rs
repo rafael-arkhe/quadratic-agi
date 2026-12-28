@@ -43,6 +43,101 @@ const SAFETY_PLANE_ID: &str = "safety-plane-async-reg-1";
 const KMS_KEY_VERSION: &str =
     "projects/arkhe/locations/global/keyRings/jules/cryptoKeys/worker/cryptoKeyVersions/1";
 
+/// Orçamento explícito e auditável de latência sob rajada concorrente por perfil de build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BurstLatencyBudget {
+    profile: &'static str,
+    max_heartbeat_gap: Duration,
+    max_health_p99: Duration,
+}
+
+impl BurstLatencyBudget {
+    /// Retorna os limiares calibrados conforme o perfil de compilação (`debug` vs `release`).
+    const fn for_build_profile() -> Self {
+        if cfg!(debug_assertions) {
+            Self {
+                profile: "debug",
+                max_heartbeat_gap: Duration::from_millis(2500),
+                max_health_p99: Duration::from_millis(500),
+            }
+        } else {
+            Self {
+                profile: "release",
+                max_heartbeat_gap: Duration::from_millis(1500),
+                max_health_p99: Duration::from_millis(250),
+            }
+        }
+    }
+}
+
+/// Contrato do observador isolado de pico de threads OS fora do worker Tokio.
+trait OsThreadPeakObserver {
+    fn baseline_threads(&self) -> usize;
+    fn finish(self) -> usize;
+}
+
+/// Observador que amostra `/proc/self/status` em thread OS dedicada, evitando I/O síncrono no worker Tokio.
+struct BackgroundOsThreadObserver {
+    baseline: usize,
+    stop: Arc<AtomicBool>,
+    peak: Arc<AtomicUsize>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BackgroundOsThreadObserver {
+    fn start(poll_interval: Duration) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let stop_bg = Arc::clone(&stop);
+        let peak_bg = Arc::clone(&peak);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("os-thread-observer".into())
+            .spawn(move || {
+                let initial = current_os_thread_count();
+                peak_bg.fetch_max(initial, Ordering::Relaxed);
+                let _ = ready_tx.send(initial);
+                while !stop_bg.load(Ordering::Relaxed) {
+                    std::thread::sleep(poll_interval);
+                    peak_bg.fetch_max(current_os_thread_count(), Ordering::Relaxed);
+                }
+            })
+            .unwrap();
+        let baseline = ready_rx.recv().unwrap();
+        Self {
+            baseline,
+            stop,
+            peak,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl OsThreadPeakObserver for BackgroundOsThreadObserver {
+    fn baseline_threads(&self) -> usize {
+        self.baseline
+    }
+
+    fn finish(mut self) -> usize {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        self.peak
+            .fetch_max(current_os_thread_count(), Ordering::Relaxed);
+        self.peak.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for BackgroundOsThreadObserver {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn current_os_thread_count() -> usize {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     for line in status.lines() {
@@ -742,5 +837,28 @@ async fn dropping_async_sqlite_journal_leaks_zero_os_threads() {
     assert_eq!(
         after, 0,
         "OS threads leaked after dropping 10 AsyncSqliteJournal instances: baseline={baseline}, after={after}"
+    );
+}
+
+#[test]
+fn burst_latency_budget_and_thread_observer_contract_match_build_profile() {
+    let budget = BurstLatencyBudget::for_build_profile();
+    if cfg!(debug_assertions) {
+        assert_eq!(budget.profile, "debug");
+        assert_eq!(budget.max_heartbeat_gap, Duration::from_millis(2500));
+        assert_eq!(budget.max_health_p99, Duration::from_millis(500));
+    } else {
+        assert_eq!(budget.profile, "release");
+        assert_eq!(budget.max_heartbeat_gap, Duration::from_millis(1500));
+        assert_eq!(budget.max_health_p99, Duration::from_millis(250));
+    }
+
+    let observer = BackgroundOsThreadObserver::start(Duration::from_millis(5));
+    let baseline = observer.baseline_threads();
+    assert!(baseline >= 1, "esperado ao menos 1 thread OS no baseline");
+    let peak = observer.finish();
+    assert!(
+        peak >= baseline,
+        "pico de threads OS ({peak}) não pode ser menor que o baseline ({baseline})"
     );
 }
