@@ -554,14 +554,45 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         )
 
     def test_verify_proposal_receipt_json_rpc_hardening_isolated(self) -> None:
-        """Valida em subprocesso isolado que `verify_proposal_receipt._json_rpc` bloqueia SSRF, 302 e corpo > 2 MiB."""
+        """Valida em subprocesso isolado que `verify_proposal_receipt` bloqueia SSRF (IMDS IPv4/IPv6, RFC1918/CGNAT/ULA), DNS rebinding, proxies de ambiente, 302 e corpo > 2 MiB."""
+        import http.server
+        import os
+        import threading
+
+        proxy_hits: list[str] = []
+
+        class _TrapProxyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def _trap(self) -> None:
+                proxy_hits.append(f"{self.command} {self.path}")
+                self.send_response(599)
+                self.end_headers()
+
+            do_GET = _trap
+            do_POST = _trap
+            do_CONNECT = _trap
+
+        trap_proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TrapProxyHandler)
+        trap_thread = threading.Thread(target=trap_proxy.serve_forever, daemon=True)
+        trap_thread.start()
+        trap_proxy_url = f"http://127.0.0.1:{trap_proxy.server_port}"
+
         script = (
-            "import http.server, json, sys, threading\n"
+            "import http.server, json, socket, sys, threading, urllib.request\n"
             f"sys.path.insert(0, {str(REPO_ROOT / 'scripts')!r})\n"
             "import verify_proposal_receipt as v\n"
             "assert 'arkhe_runtime' not in sys.modules\n"
             "assert 'agi_core.copilot' not in sys.modules\n"
             "assert v.MAX_RPC_RESPONSE_BYTES == 2 * 1024 * 1024\n"
+            "proxy_handlers = [\n"
+            "    h for h in v._NO_REDIRECT_OPENER.handlers\n"
+            "    if isinstance(h, urllib.request.ProxyHandler)\n"
+            "]\n"
+            "assert all(h.proxies == {} for h in proxy_handlers), (\n"
+            "    f'_NO_REDIRECT_OPENER herdou proxy de ambiente: {proxy_handlers!r}'\n"
+            ")\n"
             "blocked_urls = [\n"
             "    'file:///etc/passwd',\n"
             "    'ftp://127.0.0.1:8545',\n"
@@ -575,6 +606,14 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "    'https://192.168.1.1:8545',\n"
             "    'https://[fc00::1]:8545',\n"
             "    'http://metadata.google.internal/computeMetadata/v1/',\n"
+            "    'https://10.0.0.1/rpc',\n"
+            "    'https://172.16.0.5/rpc',\n"
+            "    'https://192.168.1.10/rpc',\n"
+            "    'https://100.64.0.1/rpc',\n"
+            "    'https://[::ffff:10.0.0.1]/rpc',\n"
+            "    'https://[::ffff:100.64.0.1]/rpc',\n"
+            "    'https://[fc00::1]/rpc',\n"
+            "    'https://240.0.0.1/rpc',\n"
             "    'http://user:pass@127.0.0.1:8545',\n"
             "    'http://example.com:8545',\n"
             "    'http://127.0.0.1:8545/\\r\\nX-Injected: 1',\n"
@@ -582,10 +621,64 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "for bad_url in blocked_urls:\n"
             "    try:\n"
             "        v._json_rpc(bad_url, 'eth_chainId', [])\n"
-            "    except ValueError:\n"
-            "        pass\n"
+            "    except ValueError as exc:\n"
+            "        assert 'FAIL_CLOSED' in str(exc), f'Erro sem prefixo FAIL_CLOSED para {bad_url}: {exc}'\n"
             "    else:\n"
             "        raise AssertionError(f'URL perigosa não foi bloqueada: {bad_url}')\n"
+            "assert v._validate_rpc_url('https://10.0.0.1/rpc', allow_private_ips=True) == 'https://10.0.0.1/rpc'\n"
+            "assert v._validate_rpc_url('https://100.64.0.1/rpc', allow_private_ips=True) == 'https://100.64.0.1/rpc'\n"
+            "for always_blocked_imds in (\n"
+            "    'https://[fd00:ec2::254]/latest/meta-data/',\n"
+            "    'https://169.254.169.254/latest/meta-data/',\n"
+            "):\n"
+            "    try:\n"
+            "        v._validate_rpc_url(always_blocked_imds, allow_private_ips=True)\n"
+            "    except ValueError as exc:\n"
+            "        assert 'FAIL_CLOSED' in str(exc)\n"
+            "    else:\n"
+            "        raise AssertionError(f'IMDS liberado com allow_private_ips=True: {always_blocked_imds}')\n"
+            "dns_responses = {\n"
+            "    'rebind-imds-v4.example': [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('169.254.169.254', 443))],\n"
+            "    'rebind-imds-v6.example': [(socket.AF_INET6, socket.SOCK_STREAM, 6, '', ('fd00:ec2::254', 443, 0, 0))],\n"
+            "    'rebind-private.example': [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('10.0.0.1', 443))],\n"
+            "    'rebind-cgnat.example': [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('100.64.0.1', 443))],\n"
+            "    'rebind-ula.example': [(socket.AF_INET6, socket.SOCK_STREAM, 6, '', ('fc00::1', 443, 0, 0))],\n"
+            "    'rebind-loopback.example': [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 443))],\n"
+            "    'localhost': [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 8545))],\n"
+            "    'public-rpc.example': [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 443))],\n"
+            "}\n"
+            "orig_getaddrinfo = socket.getaddrinfo\n"
+            "def _fake_getaddrinfo(host, port, *args, **kwargs):\n"
+            "    if host not in dns_responses:\n"
+            "        raise socket.gaierror(f'host desconhecido: {host}')\n"
+            "    return dns_responses[host]\n"
+            "socket.getaddrinfo = _fake_getaddrinfo\n"
+            "try:\n"
+            "    for rebind_host in (\n"
+            "        'rebind-imds-v4.example',\n"
+            "        'rebind-imds-v6.example',\n"
+            "        'rebind-private.example',\n"
+            "        'rebind-cgnat.example',\n"
+            "        'rebind-ula.example',\n"
+            "        'rebind-loopback.example',\n"
+            "        'unresolvable.example',\n"
+            "    ):\n"
+            "        try:\n"
+            "            v._validate_rpc_url(f'https://{rebind_host}/rpc', resolve_dns=True)\n"
+            "        except ValueError as exc:\n"
+            "            assert 'FAIL_CLOSED' in str(exc)\n"
+            "        else:\n"
+            "            raise AssertionError(f'DNS rebinding não bloqueado: {rebind_host}')\n"
+            "    try:\n"
+            "        v._json_rpc('https://rebind-private.example/rpc', 'eth_chainId', [])\n"
+            "    except ValueError as exc:\n"
+            "        assert 'FAIL_CLOSED' in str(exc)\n"
+            "    else:\n"
+            "        raise AssertionError('_json_rpc não bloqueou DNS rebinding para IP privado')\n"
+            "    assert v._validate_rpc_url('http://localhost:8545', resolve_dns=True) == 'http://localhost:8545'\n"
+            "    assert v._validate_rpc_url('https://public-rpc.example/rpc', resolve_dns=True) == 'https://public-rpc.example/rpc'\n"
+            "finally:\n"
+            "    socket.getaddrinfo = orig_getaddrinfo\n"
             "ok_hits = 0\n"
             "class _Handler(http.server.BaseHTTPRequestHandler):\n"
             "    def log_message(self, fmt, *args):\n"
@@ -645,13 +738,27 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "assert 'agi_core.copilot' not in sys.modules\n"
             "print(json.dumps({'ok': True, 'ok_hits': ok_hits}))\n"
         )
-        proc = subprocess.run(
-            [sys.executable, "-c", script],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proxy_env = dict(os.environ)
+        proxy_env["HTTP_PROXY"] = trap_proxy_url
+        proxy_env["HTTPS_PROXY"] = trap_proxy_url
+        proxy_env["http_proxy"] = trap_proxy_url
+        proxy_env["https_proxy"] = trap_proxy_url
+        proxy_env["NO_PROXY"] = ""
+        proxy_env["no_proxy"] = ""
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env=proxy_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        finally:
+            trap_proxy.shutdown()
+            trap_proxy.server_close()
+            trap_thread.join(timeout=5.0)
         self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertEqual(proxy_hits, [], msg=f"Proxy armadilha foi acionado: {proxy_hits}")
         payload = json.loads(proc.stdout)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["ok_hits"], 1)
