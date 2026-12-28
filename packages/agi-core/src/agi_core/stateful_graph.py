@@ -47,6 +47,12 @@ from agi_core.multimodal_eval import (
     build_minimal_png_bytes,
     build_minimal_wav_bytes,
 )
+from agi_core.usf_p7_studio import (
+    UsfBundleDigestContract,
+    UsfWormBlockSink,
+    WormBlockReceipt,
+    enforce_usf_p7_bundle_gate,
+)
 
 try:
     from agi_n1_stages.anti_pickle_guard import (
@@ -382,10 +388,22 @@ class StatefulAgentGraph:
         run_id: str,
         resume_from_digest: str | None = None,
         on_after_checkpoint: Callable[[CheckpointRecord], None] | None = None,
+        usf_p7_bundle: Mapping[str, Any] | str | bytes | Path | None = None,
+        worm_trail_path: Path | None = None,
+        worm_sink: UsfWormBlockSink | None = None,
     ) -> GraphExecutionReceipt:
         """Executa o grafo determinísticamente ou retoma a partir de `resume_from_digest`."""
         if not isinstance(run_id, str) or not run_id.strip():
             raise GraphContractError("FAIL_CLOSED: run_id deve ser string não vazia")
+
+        if usf_p7_bundle is not None:
+            enforce_usf_p7_graph_gate(
+                usf_p7_bundle,
+                run_id=run_id,
+                graph_id=self._graph_id,
+                worm_trail_path=worm_trail_path,
+                worm_sink=worm_sink,
+            )
 
         executed_nodes: list[str] = []
         if resume_from_digest is not None:
@@ -485,14 +503,35 @@ class StatefulAgentGraph:
         )
 
 
+def enforce_usf_p7_graph_gate(
+    usf_p7_bundle: Mapping[str, Any] | str | bytes | Path,
+    *,
+    run_id: str,
+    graph_id: str = "stateful_graph",
+    worm_trail_path: Path | None = None,
+    worm_sink: UsfWormBlockSink | None = None,
+) -> UsfBundleDigestContract:
+    """Valida bundle USF P7 (SHA-256 JCS, `USF-FND-003`, Freeze Gate) antes de executar nós e registra bloqueio WORM."""
+    return enforce_usf_p7_bundle_gate(
+        usf_p7_bundle,
+        source_component=f"stateful_graph:{graph_id}",
+        execution_id=run_id,
+        worm_trail_path=worm_trail_path,
+        worm_sink=worm_sink,
+    )
+
+
 __all__ = [
     "FunctionGraphNode",
     "JsonlWalCheckpointStore",
     "MultimodalEvalHarness",
     "StatefulAgentGraph",
     "UnsafePickleArtifactError",
+    "UsfBundleDigestContract",
+    "WormBlockReceipt",
     "assert_not_pickle_artifact",
     "assert_not_pickle_file",
     "build_minimal_png_bytes",
     "build_minimal_wav_bytes",
+    "enforce_usf_p7_graph_gate",
 ]
