@@ -818,6 +818,7 @@ def test_f01_strict_json_rejects_duplicate_keys_and_non_finite_across_relayer_bo
     import io
     import subprocess
 
+    import arkhe_juno_relayer.juno_skill_codec as codec_mod
     import arkhe_juno_relayer.juno_skill_mcp as mcp_mod
     import arkhe_juno_relayer.transport as transport_mod
     import httpx
@@ -836,22 +837,27 @@ def test_f01_strict_json_rejects_duplicate_keys_and_non_finite_across_relayer_bo
     nfd = "cafe\u0301"
     assert nfc != nfd
 
-    # Guarda AST: a chamada única `json.loads` em `juno_skill_mcp.py` deve exigir
-    # `object_pairs_hook`, `parse_constant` e `parse_float`.
-    mcp_source = Path(inspect.getsourcefile(mcp_mod) or "").read_text(encoding="utf-8")
-    mcp_tree = ast.parse(mcp_source)
-    json_loads_calls = [
-        node
-        for node in ast.walk(mcp_tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == "json"
-        and node.func.attr == "loads"
-    ]
-    assert len(json_loads_calls) == 1
-    loads_kwargs = {kw.arg for kw in json_loads_calls[0].keywords if kw.arg is not None}
+    # Guarda AST: a chamada única `json.loads` em `juno_skill_codec.py` deve exigir
+    # `object_pairs_hook`, `parse_constant` e `parse_float`, e `juno_skill_mcp.py`
+    # não deve invocar `json.loads` diretamente.
+    def _find_json_loads_calls(module: object) -> list[ast.Call]:
+        source = Path(inspect.getsourcefile(module) or "").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        return [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "json"
+            and node.func.attr == "loads"
+        ]
+
+    codec_json_loads_calls = _find_json_loads_calls(codec_mod)
+    assert len(codec_json_loads_calls) == 1
+    loads_kwargs = {kw.arg for kw in codec_json_loads_calls[0].keywords if kw.arg is not None}
     assert {"object_pairs_hook", "parse_constant", "parse_float"} <= loads_kwargs
+    assert _find_json_loads_calls(mcp_mod) == []
 
     # Validação direta da fronteira centralizada `strict_json_loads`.
     assert strict_json_loads('{"ok": true}') == {"ok": True}
