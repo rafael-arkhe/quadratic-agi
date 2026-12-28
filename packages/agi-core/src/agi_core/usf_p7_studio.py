@@ -19,9 +19,10 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from agi_core.artifact_guard import (
@@ -42,9 +43,16 @@ from agi_core.receipt_kernel import (
 # ---------------------------------------------------------------------------
 
 USF_P7_SCHEMA_VERSION: str = "arkhe.usf-p7-studio.v1"
+USF_P7_BUNDLE_SCHEMA_VERSION: str = "arkhe.usf-p7-bundle.v1"
+USF_P7_M6_BUNDLE_SCHEMA_VERSION: str = "arkhe.m6-usf-p7-bundle.v1"
+USF_P7_WORM_BLOCK_SCHEMA_VERSION: str = "arkhe.usf-p7-worm-block.v1"
+USF_P7_BUNDLE_CANONICALIZATION: str = "RFC8785-JCS"
+USF_P7_WORM_BLOCK_DIGEST_DOMAIN: bytes = b"ARKHE:USF_P7:WORM_BLOCK:JCS:v1\x00"
 USF_P7_UI_SECURITY_AUTHORITY: str = "NONE"
+USF_P7_UI_SECURITY_AUTHORITY_LABEL: str = "Sem autoridade de segurança"
 USF_P7_POLICY_AUTHORITY: str = "USF-FND-003"
 USF_P7_FREEZE_GATE_STATUS: str = "NOT_AUTHORIZED"
+ORIGINAL_RC4_SOURCE_127ED848: str = "NOT_RECOVERED"
 USF_P7_SUITE_VERSION: str = "USF-UCC-CONFORMANCE-TESTPLAN-v0.1"
 USF_P7_FILESYSTEM_CONTRACT_VERSION: str = "USF-FILESYSTEM-HIERARCHY-CONTRACT-v0.2-draft"
 USF_P7_TRUST_SPEC_VERSION: str = "USF-TRUST-AND-IDENTITY-SPEC-v0.1"
@@ -109,6 +117,9 @@ class UsfP7RejectionCode(StrEnum):
     RPC_POLICY_REVOKED = "RPC_POLICY_REVOKED"
     RPC_CORRELATION_MISMATCH = "RPC_CORRELATION_MISMATCH"
     RPC_UNKNOWN_RECONCILIATION_REQUIRED = "FAIL_CLOSED_XCF002_UNKNOWN_RECONCILIATION_REQUIRED"
+    BUNDLE_CONTRACT_VIOLATED = "FAIL_CLOSED_USF_P7_BUNDLE_INVALID"
+    BUNDLE_DIGEST_MISMATCH = "FAIL_CLOSED_USF_P7_BUNDLE_JCS_DIGEST_MISMATCH"
+    RC4_SOURCE_INVARIANT_VIOLATED = "FAIL_CLOSED_ORIGINAL_RC4_SOURCE_127ED848_VIOLATED"
 
 
 class UsfP7ContractError(ValueError):
@@ -126,6 +137,38 @@ class UsfP7ContractError(ValueError):
         self.code = code
         self.rule_id = rule_id
         self.detail = detail or message
+
+
+class UsfBundleIntegrityError(UsfP7ContractError):
+    """Exceção fail-closed disparada em violação de digest SHA-256 JCS ou integridade do bundle USF P7."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: UsfP7RejectionCode = UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+        rule_id: str = "USF-P7-JCS-DIGEST",
+        detail: str = "",
+        worm_receipt: WormBlockReceipt | None = None,
+    ) -> None:
+        super().__init__(message, code=code, rule_id=rule_id, detail=detail)
+        self.worm_receipt: WormBlockReceipt | None = worm_receipt
+
+
+class UsfFreezeGateViolationError(UsfP7ContractError):
+    """Exceção fail-closed disparada em violação de Freeze Gate, `USF-FND-003` ou invariante RC4."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: UsfP7RejectionCode = UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+        rule_id: str = "FREEZE_GATE",
+        detail: str = "",
+        worm_receipt: WormBlockReceipt | None = None,
+    ) -> None:
+        super().__init__(message, code=code, rule_id=rule_id, detail=detail)
+        self.worm_receipt: WormBlockReceipt | None = worm_receipt
 
 
 class UsfLabFamily(StrEnum):
@@ -641,6 +684,174 @@ class UsfP7ViewSummary:
     actions: tuple[UsfP7ModalActionSpec, ...]
     ui_security_authority: str = USF_P7_UI_SECURITY_AUTHORITY
     policy_authority: str = USF_P7_POLICY_AUTHORITY
+
+
+@dataclass(frozen=True)
+class UsfBundleDigestContract:
+    """Contrato normativo verificável de digest SHA-256 canônico (RFC 8785 JCS) do bundle USF P7."""
+
+    schema_version: str
+    bundle_sha256: str
+    canonicalization: str = USF_P7_BUNDLE_CANONICALIZATION
+    freeze_authorized: bool = False
+    freeze_gate_status: str = USF_P7_FREEZE_GATE_STATUS
+    ui_security_authority: str = USF_P7_UI_SECURITY_AUTHORITY
+    ui_security_authority_label: str = USF_P7_UI_SECURITY_AUTHORITY_LABEL
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+    original_rc4_source_127ed848: str = ORIGINAL_RC4_SOURCE_127ED848
+
+    def __post_init__(self) -> None:
+        if self.schema_version not in (
+            USF_P7_BUNDLE_SCHEMA_VERSION,
+            USF_P7_M6_BUNDLE_SCHEMA_VERSION,
+        ):
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: schema_version não suportado no bundle USF P7: {self.schema_version!r}.",
+                code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+                rule_id="USF-P7-JCS-SCHEMA",
+            )
+        if self.canonicalization != USF_P7_BUNDLE_CANONICALIZATION:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: canonicalization inválida no bundle USF P7: {self.canonicalization!r} "
+                f"(esperado {USF_P7_BUNDLE_CANONICALIZATION!r}).",
+                code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+                rule_id="USF-P7-JCS-SCHEMA",
+            )
+        if (
+            self.freeze_authorized is not False
+            or self.freeze_gate_status != USF_P7_FREEZE_GATE_STATUS
+        ):
+            raise UsfFreezeGateViolationError(
+                "FAIL_CLOSED: Freeze Gate violado — Freeze Gate deve permanecer NOT_AUTHORIZED "
+                "(freeze_authorized=False).",
+                code=UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+                rule_id="FREEZE_GATE",
+            )
+        if self.ui_security_authority != USF_P7_UI_SECURITY_AUTHORITY:
+            raise UsfFreezeGateViolationError(
+                "FAIL_CLOSED: ui_security_authority deve permanecer NONE (Sem autoridade de segurança).",
+                code=UsfP7RejectionCode.TRUST_AUTHORITY_SEPARATION_VIOLATED,
+                rule_id="XCF-008",
+            )
+        if self.policy_authority != USF_P7_POLICY_AUTHORITY:
+            raise UsfFreezeGateViolationError(
+                f"FAIL_CLOSED: autoridade normativa violada — esperado {USF_P7_POLICY_AUTHORITY!r}, "
+                f"obtido {self.policy_authority!r}.",
+                code=UsfP7RejectionCode.POLICY_NOT_AUTHORIZED,
+                rule_id="USF-FND-003",
+            )
+        if self.original_rc4_source_127ed848 != ORIGINAL_RC4_SOURCE_127ED848:
+            raise UsfFreezeGateViolationError(
+                "FAIL_CLOSED: invariante ORIGINAL_RC4_SOURCE_127ED848 violado — "
+                f"esperado {ORIGINAL_RC4_SOURCE_127ED848!r}, obtido {self.original_rc4_source_127ed848!r}.",
+                code=UsfP7RejectionCode.RC4_SOURCE_INVARIANT_VIOLATED,
+                rule_id="ORIGINAL_RC4_SOURCE_127ED848",
+            )
+        cleaned = self.bundle_sha256.strip().lower()
+        if cleaned.startswith("sha256:"):
+            cleaned = cleaned[len("sha256:") :]
+        if len(cleaned) != 64 or any(ch not in "0123456789abcdef" for ch in cleaned):
+            raise UsfBundleIntegrityError(
+                "FAIL_CLOSED: bundle_sha256 deve conter exatamente 64 caracteres hexadecimais minúsculos.",
+                code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+                rule_id="USF-P7-JCS-DIGEST",
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o contrato de digest JCS do bundle USF P7 em dicionário determinístico."""
+        return {
+            "schema_version": self.schema_version,
+            "bundle_sha256": self.bundle_sha256,
+            "canonicalization": self.canonicalization,
+            "freeze_authorized": self.freeze_authorized,
+            "freeze_gate_status": self.freeze_gate_status,
+            "ui_security_authority": self.ui_security_authority,
+            "ui_security_authority_label": self.ui_security_authority_label,
+            "policy_authority": self.policy_authority,
+            "original_rc4_source_127ed848": self.original_rc4_source_127ed848,
+        }
+
+
+@dataclass(frozen=True)
+class WormBlockReceipt:
+    """Recibo WORM imutável emitido ao bloquear execução por violação de digest, `USF-FND-003` ou Freeze Gate."""
+
+    receipt_id: str
+    source_component: str
+    execution_id: str
+    violation_code: str
+    rule_id: str
+    reason: str
+    bundle_digest: str
+    worm_record: UsfWormRecord
+    worm_digest: str
+    schema_version: str = USF_P7_WORM_BLOCK_SCHEMA_VERSION
+    freeze_authorized: bool = False
+    freeze_gate_status: str = USF_P7_FREEZE_GATE_STATUS
+    ui_security_authority: str = USF_P7_UI_SECURITY_AUTHORITY
+    ui_security_authority_label: str = USF_P7_UI_SECURITY_AUTHORITY_LABEL
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+    original_rc4_source_127ed848: str = ORIGINAL_RC4_SOURCE_127ED848
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o recibo de bloqueio WORM em dicionário JSON determinístico."""
+        return {
+            "schema_version": self.schema_version,
+            "receipt_id": self.receipt_id,
+            "source_component": self.source_component,
+            "execution_id": self.execution_id,
+            "violation_code": self.violation_code,
+            "rule_id": self.rule_id,
+            "reason": self.reason,
+            "bundle_digest": self.bundle_digest,
+            "worm_record": {
+                "record_id": self.worm_record.record_id,
+                "operation_id": self.worm_record.operation_id,
+                "execution_id": self.worm_record.execution_id,
+                "idempotency_key": self.worm_record.idempotency_key,
+                "state": self.worm_record.state.value,
+                "storage_class": self.worm_record.storage_class.value,
+                "content_digest": self.worm_record.content_digest,
+                "policy_decision_id": self.worm_record.policy_decision_id,
+            },
+            "worm_digest": self.worm_digest,
+            "freeze_authorized": self.freeze_authorized,
+            "freeze_gate_status": self.freeze_gate_status,
+            "ui_security_authority": self.ui_security_authority,
+            "ui_security_authority_label": self.ui_security_authority_label,
+            "policy_authority": self.policy_authority,
+            "original_rc4_source_127ed848": self.original_rc4_source_127ed848,
+        }
+
+
+UsfWormBlockSink = Callable[[WormBlockReceipt], None]
+
+
+@runtime_checkable
+class UsfBundleDigestGatePort(Protocol):
+    """Interface estrutural para validação SHA-256 JCS e bloqueio fail-closed com trilha WORM."""
+
+    def compute_bundle_jcs_sha256(self, payload: Mapping[str, Any]) -> str:
+        """Calcula o digest SHA-256 canônico (RFC 8785 JCS) do bundle USF P7."""
+        ...
+
+    def verify_bundle_jcs(
+        self, payload: Mapping[str, Any] | str | bytes | Path
+    ) -> UsfBundleDigestContract:
+        """Valida digest JCS e invariantes normativos do bundle USF P7 em modo fail-closed."""
+        ...
+
+    def enforce_bundle_gate(
+        self,
+        payload: Mapping[str, Any] | str | bytes | Path,
+        *,
+        source_component: str,
+        execution_id: str,
+        worm_trail_path: Path | None = None,
+        worm_sink: UsfWormBlockSink | None = None,
+    ) -> UsfBundleDigestContract:
+        """Valida bundle USF P7 e registra bloqueio na trilha WORM em caso de violação."""
+        ...
 
 
 # ---------------------------------------------------------------------------
@@ -2578,16 +2789,20 @@ class UsfP7StudioAdapter:
 
 
 __all__ = [
+    "ORIGINAL_RC4_SOURCE_127ED848",
     "USF_EXEC_002_ISOLATION_DIMENSIONS",
     "USF_FHS_COMPATIBILITY_MATRIX",
     "USF_FS_MANDATORY_TESTS",
     "USF_LOGICAL_FILESYSTEM_ROOTS",
     "USF_NEGATIVE_VECTORS",
     "USF_P7_BOOTSTRAP_PROFILE_SPEC",
+    "USF_P7_BUNDLE_CANONICALIZATION",
+    "USF_P7_BUNDLE_SCHEMA_VERSION",
     "USF_P7_FILESYSTEM_CONTRACT_VERSION",
     "USF_P7_FREEZE_GATE_STATUS",
     "USF_P7_HYBRID_SIG_PROFILE",
     "USF_P7_LAB_CATALOG",
+    "USF_P7_M6_BUNDLE_SCHEMA_VERSION",
     "USF_P7_POLICY_AUTHORITY",
     "USF_P7_RPC_PROTOCOL_VERSION",
     "USF_P7_RPC_SPEC_VERSION",
@@ -2596,6 +2811,9 @@ __all__ = [
     "USF_P7_SUITE_VERSION",
     "USF_P7_TRUST_SPEC_VERSION",
     "USF_P7_UI_SECURITY_AUTHORITY",
+    "USF_P7_UI_SECURITY_AUTHORITY_LABEL",
+    "USF_P7_WORM_BLOCK_DIGEST_DOMAIN",
+    "USF_P7_WORM_BLOCK_SCHEMA_VERSION",
     "USF_RPC_CONTROL_OPERATIONS",
     "USF_RPC_CRITERIA",
     "USF_RPC_DATA_PLANE_OPERATIONS",
@@ -2614,6 +2832,9 @@ __all__ = [
     "UsfArtifactPublishResult",
     "UsfArtifactState",
     "UsfBootstrapProfile",
+    "UsfBundleDigestContract",
+    "UsfBundleDigestGatePort",
+    "UsfBundleIntegrityError",
     "UsfConformanceProfile",
     "UsfConformanceReport",
     "UsfConformanceTestSpec",
@@ -2622,6 +2843,7 @@ __all__ = [
     "UsfFhsCompatibilityState",
     "UsfFhsPathRule",
     "UsfFnd003Subcomponent",
+    "UsfFreezeGateViolationError",
     "UsfHybridSignatureBundle",
     "UsfIsolationProfile",
     "UsfIsolationVerdict",
@@ -2650,9 +2872,11 @@ __all__ = [
     "UsfTestVerdict",
     "UsfTrustDelegationGrant",
     "UsfTrustDomain",
+    "UsfWormBlockSink",
     "UsfWormRecord",
     "UsfXcfFinding",
     "UsfXcfSeverity",
+    "WormBlockReceipt",
     "evaluate_isolation_profile",
     "evaluate_mount_request",
     "evaluate_temporary_lease_cleanup",
