@@ -16,6 +16,9 @@ dependencies = [
     "langgraph-checkpoint-postgres>=3.0.0,<4.0.0",
 ]
 
+[project.scripts]
+usf-p7-studio = "agi_core.usf_p7_studio:cli_entrypoint"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",

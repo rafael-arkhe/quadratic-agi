@@ -35,6 +35,11 @@ from agi_core.receipt_kernel import (
     serialize_effect_ledger_transition_json,
     validate_effect_transition,
 )
+from agi_core.usf_p7_studio import (
+    UsfReconciliationResult,
+    UsfWormRecord,
+    reconcile_quarantined_record,
+)
 
 COPILOT_IDEMPOTENCY_DOMAIN: bytes = b"ARKHE:COPILOT:EFFECT_LEDGER:IDEMPOTENCY:v1\x00"
 REDACTED_AFTER_TTL_MARKER: str = "[REDACTED_AFTER_TTL]"
@@ -2214,6 +2219,33 @@ class SqliteProposalEffectLedger:
             conn.close()
 
 
+def reconcile_proposal_effect_via_usf_p7(
+    record: ProposalEffectRecord,
+    *,
+    worm_record: UsfWormRecord,
+    target_state: EffectLedgerState,
+    receipt_digest_hex64: str | None = None,
+) -> UsfReconciliationResult:
+    """Reconcilia `ProposalEffectRecord` em `RECONCILIATION_REQUIRED` via contrato USF P7 (`XCF-002`)."""
+    if not isinstance(record, ProposalEffectRecord):
+        raise EffectLedgerError(
+            "FAIL_CLOSED: reconcile_proposal_effect_via_usf_p7 exige ProposalEffectRecord"
+        )
+    if record.state != EffectLedgerState.RECONCILIATION_REQUIRED:
+        raise EffectLedgerError(
+            "FAIL_CLOSED: apenas ProposalEffectRecord em RECONCILIATION_REQUIRED pode ser "
+            f"reconciliado via USF P7 (estado atual: {record.state.value})"
+        )
+    return reconcile_quarantined_record(
+        worm_record,
+        evidence_execution_id=record.proposal_id,
+        target_state=target_state,
+        operation_id_hex64=record.operation_id,
+        fence=record.fence + 1,
+        receipt_digest_hex64=receipt_digest_hex64,
+    )
+
+
 __all__ = [
     "AACA_OPERATIONAL_SEAMS_VERSION",
     "AACA_RECEIPT_REF_DOMAIN",
@@ -2248,6 +2280,7 @@ __all__ = [
     "derive_operation_id",
     "epistemic_state_satisfies_containment",
     "max_containment_level",
+    "reconcile_proposal_effect_via_usf_p7",
     "validate_aaca_algorithm_id",
     "validate_aaca_digest_hex",
     "validate_aaca_gate_id",

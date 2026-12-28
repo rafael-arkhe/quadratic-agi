@@ -11,6 +11,7 @@ from pathlib import Path
 
 from agi_n1_stages.compliance import (
     export_independent_audit_trail,
+    export_usf_p7_compliance_bundle,
     validate_m6_compliance,
 )
 
@@ -52,6 +53,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Caminho opcional para salvar a trilha de auditoria JSON exportada.",
     )
+    parser.add_argument(
+        "--export-usf-p7-bundle",
+        type=Path,
+        default=None,
+        help="Caminho opcional para salvar o pacote combinado M6 + snapshot USF P7.",
+    )
     args = parser.parse_args(argv)
 
     assert_tcb_isolated()
@@ -63,27 +70,41 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
+    stage0_receipts = [_default_stage0_receipt()]
     trail = export_independent_audit_trail(
-        stage0_receipts=[_default_stage0_receipt()],
+        stage0_receipts=stage0_receipts,
         output_path=args.export_audit_trail,
     )
 
     assert_tcb_isolated()
-    print(
-        json.dumps(
-            {
-                "status": "OK",
-                "milestone": "M6",
-                "coverage_pct": report.coverage_pct,
-                "total_controls": report.total_controls,
-                "lgpd_controls": report.lgpd_controls,
-                "decreto_13135_controls": report.decreto_13135_controls,
-                "audit_trail_sha256": trail["audit_trail_sha256"],
-            },
-            ensure_ascii=False,
-            sort_keys=True,
+
+    output_payload: dict[str, object] = {
+        "status": "OK",
+        "milestone": "M6",
+        "coverage_pct": report.coverage_pct,
+        "total_controls": report.total_controls,
+        "lgpd_controls": report.lgpd_controls,
+        "decreto_13135_controls": report.decreto_13135_controls,
+        "audit_trail_sha256": trail["audit_trail_sha256"],
+    }
+    if args.export_usf_p7_bundle is not None:
+        usf_bundle = export_usf_p7_compliance_bundle(
+            stage0_receipts=stage0_receipts,
+            output_path=args.export_usf_p7_bundle,
         )
-    )
+        output_payload["usf_p7"] = {
+            "bundle_sha256": usf_bundle["bundle_sha256"],
+            "freeze_gate_status": usf_bundle["freeze_gate_status"],
+            "ui_security_authority": usf_bundle["ui_security_authority"],
+            "policy_authority": usf_bundle["policy_authority"],
+            "snapshot_sha256": usf_bundle["usf_p7_snapshot"]["snapshot_sha256"],
+        }
+
+    if "agi_core.copilot" in sys.modules:
+        raise AssertionError(
+            "[TCB_ISOLATION_VIOLATION] Violação de fronteira TCB: agi_core.copilot carregado em verify_m6_compliance."
+        )
+    print(json.dumps(output_payload, ensure_ascii=False, sort_keys=True))
     return 0
 
 

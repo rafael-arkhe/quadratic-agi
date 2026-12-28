@@ -1,4 +1,4 @@
-"""CLI unificada `agievm` / `agievm-client` (`verify`, `evaluate`, `evaluate-safety`, `decode-reason`)."""
+"""CLI unificada `agievm` / `agievm-client` (`verify`, `evaluate`, `evaluate-safety`, `decode-reason`, `usf-p7`)."""
 
 from __future__ import annotations
 
@@ -106,6 +106,32 @@ def _run_verify(verify_argv: list[str]) -> int:
             verified=False,
         )
     return int(verifier_main(verify_argv))
+
+
+def _run_usf_p7(usf_argv: list[str]) -> int:
+    try:
+        from agi_core.usf_p7_studio import UsfP7ContractError
+        from agi_core.usf_p7_studio import main as usf_p7_main
+    except ImportError:
+        return _emit_json_error(
+            command="usf-p7",
+            error_code=ErrorCodes.CLI_USAGE_ERROR,
+            error=(
+                "Núcleo 'agi_core.usf_p7_studio' não está instalado neste ambiente. "
+                "Instale o pacote workspace 'agi-core' para executar `agievm usf-p7`."
+            ),
+            exit_code=ExitCodes.USAGE_ERROR,
+        )
+    try:
+        return int(usf_p7_main(usf_argv))
+    except UsfP7ContractError as exc:
+        return _emit_json_error(
+            command="usf-p7",
+            error_code=exc.code.value,
+            error=str(exc),
+            exit_code=ExitCodes.VERIFICATION_ERROR,
+            rule_id=exc.rule_id,
+        )
 
 
 def _build_eval_parser(
@@ -400,12 +426,12 @@ def build_parser() -> argparse.ArgumentParser:
         command_name="agievm",
         description=(
             "CLI unificada AGIEVM para verificação S3 de recibos (`verify`), "
-            "avaliação de segurança (`evaluate` / `evaluate-safety`) e "
-            "decodificação de códigos (`decode-reason`)."
+            "avaliação de segurança (`evaluate` / `evaluate-safety`), "
+            "decodificação de códigos (`decode-reason`) e núcleo USF P7 (`usf-p7`)."
         ),
     )
     subparsers = parser.add_subparsers(
-        dest="command", metavar="{verify,evaluate,evaluate-safety,decode-reason}"
+        dest="command", metavar="{verify,evaluate,evaluate-safety,decode-reason,usf-p7}"
     )
     subparsers.add_parser(
         "verify",
@@ -427,6 +453,11 @@ def build_parser() -> argparse.ArgumentParser:
         add_help=False,
         help="Decodifica um bytes32 de ReasonCodes para nome simbólico",
     )
+    subparsers.add_parser(
+        "usf-p7",
+        add_help=False,
+        help="Executa comandos normativos fail-closed do núcleo USF P7 (delega para agi_core.usf_p7_studio)",
+    )
     return parser
 
 
@@ -434,7 +465,13 @@ def main(argv: list[str] | None = None) -> int:
     """Ponto de entrada principal dos comandos `agievm` e `agievm-client`."""
     args_list = list(sys.argv[1:] if argv is None else argv)
 
-    if args_list and args_list[0] in {"verify", "evaluate", "evaluate-safety", "decode-reason"}:
+    if args_list and args_list[0] in {
+        "verify",
+        "evaluate",
+        "evaluate-safety",
+        "decode-reason",
+        "usf-p7",
+    }:
         subcommand, rest = args_list[0], args_list[1:]
         try:
             if subcommand == "verify":
@@ -443,6 +480,8 @@ def main(argv: list[str] | None = None) -> int:
                 return _run_evaluate(rest)
             if subcommand == "evaluate-safety":
                 return _run_evaluate_safety(rest)
+            if subcommand == "usf-p7":
+                return _run_usf_p7(rest)
             return _run_decode_reason(rest)
         except _CliUsageError as exc:
             return _emit_json_error(
@@ -458,7 +497,7 @@ def main(argv: list[str] | None = None) -> int:
         parsed = parser.parse_args(args_list)
         if not parsed.command:
             raise _CliUsageError(
-                "Subcomando obrigatório: informe um de {verify, evaluate, evaluate-safety, decode-reason}",
+                "Subcomando obrigatório: informe um de {verify, evaluate, evaluate-safety, decode-reason, usf-p7}",
                 command="agievm",
             )
     except _CliUsageError as exc:
