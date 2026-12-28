@@ -98,7 +98,7 @@ def validate_rpc_url(
     allow_private_ips: bool = False,
     resolve_dns: bool = False,
 ) -> str:
-    """Valida a URL JSON-RPC em modo fail-closed contra SSRF, IMDS, IPs privados, DNS rebinding e HTTP inseguro."""
+    """Valida a URL JSON-RPC em modo fail-closed contra SSRF, IMDS/link-local, IPs privados, DNS rebinding e HTTP inseguro."""
     if not isinstance(url, str):
         raise ValueError("FAIL_CLOSED: URL JSON-RPC deve ser string válida.")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
@@ -142,9 +142,14 @@ def validate_rpc_url(
                 ) from exc
             if not addrinfos:
                 raise ValueError(
-                    f"FAIL_CLOSED: resolução DNS do host '{host}' não retornou endereços."
+                    f"FAIL_CLOSED: resolução DNS não retornou endereços para o host '{host}'."
                 )
-            for _family, _socktype, _proto, _canonname, sockaddr in addrinfos:
+            for addrinfo in addrinfos:
+                sockaddr = addrinfo[4]
+                if not sockaddr:
+                    raise ValueError(
+                        f"FAIL_CLOSED: registro DNS inválido retornado para o host '{host}'."
+                    )
                 raw_ip = str(sockaddr[0]).split("%", 1)[0]
                 try:
                     resolved_ip = ipaddress.ip_address(raw_ip)
@@ -173,20 +178,7 @@ def validate_rpc_url(
     return cleaned
 
 
-def _validate_rpc_url(
-    url: str,
-    *,
-    allow_loopback_http: bool = True,
-    allow_private_ips: bool = False,
-    resolve_dns: bool = False,
-) -> str:
-    """Alias compatível para `validate_rpc_url`."""
-    return validate_rpc_url(
-        url,
-        allow_loopback_http=allow_loopback_http,
-        allow_private_ips=allow_private_ips,
-        resolve_dns=resolve_dns,
-    )
+_validate_rpc_url = validate_rpc_url
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):

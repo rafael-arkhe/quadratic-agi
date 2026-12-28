@@ -339,9 +339,66 @@ def test_readme_paths_exist_in_repo() -> None:
     assert not missing, f"Caminhos inexistentes citados no README.md: {missing}"
 
 
+def _extract_relative_markdown_links(markdown_text: str) -> list[str]:
+    """Extrai destinos relativos de links Markdown (incluindo badges) de um documento."""
+    raw_targets = MARKDOWN_LINK_RE.findall(markdown_text) + MARKDOWN_BADGE_LINK_RE.findall(
+        markdown_text
+    )
+    relative_links: list[str] = []
+    for raw_target in raw_targets:
+        target = raw_target.strip()
+        if target.startswith("<") and target.endswith(">"):
+            target = target[1:-1].strip()
+        else:
+            target = target.split()[0] if target else ""
+        if not target or target.startswith(("http://", "https://", "mailto:", "#")):
+            continue
+        target_path = target.split("#", 1)[0].split("?", 1)[0]
+        if not target_path:
+            continue
+        relative_links.append(target)
+    return relative_links
+
+
+def test_docs_relative_links_and_no_removed_crate_paths() -> None:
+    """`README.md` e `docs/ARCHITECTURE.md` têm links relativos válidos e não citam crates removidos."""
+    docs_to_check = (REPO_ROOT / "README.md", REPO_ROOT / "docs" / "ARCHITECTURE.md")
+    for doc_path in docs_to_check:
+        rel_doc = doc_path.relative_to(REPO_ROOT)
+        assert doc_path.is_file(), f"Documento obrigatório ausente no repositório: {rel_doc}"
+        doc_text = doc_path.read_text(encoding="utf-8")
+
+        forbidden_hits = [path for path in FORBIDDEN_LEGACY_DOC_PATHS if path in doc_text]
+        assert not forbidden_hits, (
+            f"{rel_doc} ainda referencia caminhos de crates removidos: {forbidden_hits}"
+        )
+        assert not FORBIDDEN_LOCAL_QAGI_RE.search(doc_text), (
+            f"{rel_doc} ainda referencia caminho local removido `packages/q-agi`"
+        )
+
+        relative_links = _extract_relative_markdown_links(doc_text)
+        assert relative_links, f"{rel_doc} deve conter ao menos um link Markdown relativo local"
+        broken_links: list[str] = []
+        for target in relative_links:
+            target_path = target.split("#", 1)[0].split("?", 1)[0]
+            resolved = (doc_path.parent / target_path).resolve()
+            if not resolved.exists():
+                broken_links.append(f"{target} (resolvido em {resolved})")
+        assert not broken_links, (
+            f"{rel_doc} contém links Markdown relativos quebrados: {broken_links}"
+        )
+
+
 RETIRED_ADR_PREFIXES = ("GLOBAL-", "VERIF-", "P2P-")
 CANONICAL_ADR_ID_RE = re.compile(r"\bADR-\d{3}\b")
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+MARKDOWN_BADGE_LINK_RE = re.compile(r"\[!\[[^\]]*\]\([^)]*(?:\([^)]*\)[^)]*)*\)\]\(([^)]+)\)")
+FORBIDDEN_LEGACY_DOC_PATHS: tuple[str, ...] = (
+    "arkhe/crates/arkhe-l10n",
+    "arkhe/crates/arkhe-wormgraph",
+    "arkhe/crates/arkhe-governance",
+)
+FORBIDDEN_LOCAL_QAGI_RE = re.compile(r"(?<!/)packages/q-agi\b")
 CI_SCRIPTS_TESTS_CMD = "python3 -m unittest discover -s scripts/tests"
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
 SEVEN_STAGE_LOCAL_TARGETS = ("validate", "compile", "test", "package", "verify", "install")
@@ -1246,6 +1303,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_readme_paths_exist_in_repo(self) -> None:
         test_readme_paths_exist_in_repo()
+
+    def test_docs_relative_links_and_no_removed_crate_paths(self) -> None:
+        test_docs_relative_links_and_no_removed_crate_paths()
 
     def test_adr_readme_and_ci_python_conformance(self) -> None:
         test_adr_readme_and_ci_python_conformance()

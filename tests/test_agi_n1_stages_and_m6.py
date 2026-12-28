@@ -567,6 +567,13 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "    'ftp://127.0.0.1:8545',\n"
             "    'http://169.254.169.254/latest/meta-data/',\n"
             "    'http://[::ffff:169.254.169.254]/latest/meta-data/',\n"
+            "    'https://[fd00:ec2::254]/latest/meta-data/',\n"
+            "    'http://10.0.0.1:8545',\n"
+            "    'https://10.0.0.1:8545',\n"
+            "    'https://100.64.0.1:8545',\n"
+            "    'https://172.16.0.1:8545',\n"
+            "    'https://192.168.1.1:8545',\n"
+            "    'https://[fc00::1]:8545',\n"
             "    'http://metadata.google.internal/computeMetadata/v1/',\n"
             "    'http://user:pass@127.0.0.1:8545',\n"
             "    'http://example.com:8545',\n"
@@ -1827,6 +1834,15 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             "http://169.254.169.254",
             "https://169.254.169.254",
             "http://[::ffff:169.254.169.254]",
+            "https://[fd00:ec2::254]",
+            "http://[fd00:ec2::254]",
+            "https://[fc00::1]",
+            "http://10.0.0.1",
+            "https://10.0.0.1",
+            "https://100.64.0.1",
+            "https://172.16.0.1",
+            "https://192.168.1.1",
+            "https://[::ffff:10.0.0.1]",
             "https://user:pass@runtime.example.com",
             "http://metadata.google.internal",
             "http://0.0.0.0:8080",
@@ -1839,10 +1855,16 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
             ):
                 HttpRuntimeClient(base_url=bad_url, delegation_key=delegation_key)
 
-        # Mesmo com allow_insecure_http=True, link-local/metadata e credenciais embutidas continuam bloqueados.
+        # Mesmo com allow_insecure_http=True, link-local/metadata, IPs privados/IMDSv6 e credenciais embutidas continuam bloqueados.
         for still_blocked in (
             "http://169.254.169.254",
             "http://[::ffff:169.254.169.254]",
+            "https://[fd00:ec2::254]",
+            "http://10.0.0.1",
+            "https://100.64.0.1",
+            "https://172.16.0.1",
+            "https://192.168.1.1",
+            "https://[fc00::1]",
             "http://user:pass@runtime.example.com",
         ):
             with self.assertRaises(
