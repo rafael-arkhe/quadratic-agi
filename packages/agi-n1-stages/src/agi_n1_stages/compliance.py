@@ -792,6 +792,8 @@ def export_usf_p7_compliance_bundle(
     compliance_dir: Path | None = None,
     output_path: Path | None = None,
     resolved_finding_ids: tuple[str, ...] = (),
+    ac_matrix_telemetry_source: Any = None,
+    now_utc: str | None = None,
 ) -> dict[str, Any]:
     """Exporta bundle combinado Marco M6 + USF P7 com snapshot determinístico e digest SHA-256 canônico (RFC 8785 JCS).
 
@@ -800,6 +802,7 @@ def export_usf_p7_compliance_bundle(
     - `Sem autoridade de segurança` (`ui_security_authority="NONE"`)
     - `policy_authority="USF-FND-003"`
     - `ORIGINAL_RC4_SOURCE_127ED848="NOT_RECOVERED"`
+    - Avaliação viva fail-closed da telemetria `AC-01..AC-16` (`usf.telemetry.ac-matrix.v1`)
     - Isolamento TCB (`agi_core.copilot` não carregado).
     """
     import sys
@@ -818,6 +821,7 @@ def export_usf_p7_compliance_bundle(
             USF_P7_UI_SECURITY_AUTHORITY,
             USF_P7_UI_SECURITY_AUTHORITY_LABEL,
             compute_usf_bundle_jcs_sha256,
+            evaluate_usf_ac_matrix_telemetry,
             export_usf_p7_bundle,
             export_usf_p7_snapshot,
             verify_usf_p7_bundle_jcs,
@@ -832,7 +836,15 @@ def export_usf_p7_compliance_bundle(
         stage0_receipts=stage0_receipts,
         compliance_dir=compliance_dir,
     )
-    snapshot = export_usf_p7_snapshot(resolved_finding_ids=resolved_finding_ids)
+    telemetry_eval = evaluate_usf_ac_matrix_telemetry(
+        ac_matrix_telemetry_source,
+        now_utc=now_utc,
+    )
+    snapshot = export_usf_p7_snapshot(
+        resolved_finding_ids=resolved_finding_ids,
+        ac_matrix_telemetry_source=ac_matrix_telemetry_source,
+        now_utc=now_utc,
+    )
     verified_snapshot = verify_usf_p7_snapshot(snapshot.to_dict())
     if (
         verified_snapshot.freeze_authorized is not False
@@ -844,7 +856,11 @@ def export_usf_p7_compliance_bundle(
             "FAIL_CLOSED: postura normativa USF P7 inválida ao vincular evidência de conformidade M6."
         )
 
-    usf_bundle = export_usf_p7_bundle(resolved_finding_ids=resolved_finding_ids)
+    usf_bundle = export_usf_p7_bundle(
+        resolved_finding_ids=resolved_finding_ids,
+        ac_matrix_telemetry_source=ac_matrix_telemetry_source,
+        now_utc=now_utc,
+    )
 
     if "agi_core.copilot" in sys.modules:
         raise RuntimeError(
@@ -857,6 +873,7 @@ def export_usf_p7_compliance_bundle(
         "m6_audit_trail": trail,
         "usf_p7_snapshot": verified_snapshot.to_dict(),
         "usf_p7_bundle": usf_bundle,
+        "ac_matrix_telemetry": telemetry_eval.to_dict(),
         "freeze_authorized": False,
         "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
         "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,

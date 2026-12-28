@@ -21,10 +21,12 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -88,6 +90,7 @@ USF_P7_SNAPSHOT_ALLOWED_KEYS: frozenset[str] = frozenset(
         "xcf_open_blockers",
         "xcf_open_majors",
         "ready_for_external_freeze_review",
+        "ac_matrix_telemetry",
         "snapshot_sha256",
     }
 )
@@ -108,6 +111,207 @@ USF_RPC_MAX_INFLIGHT_GLOBAL: int = 256
 USF_RPC_IDEMPOTENCY_RETENTION_HOURS: int = 24
 USF_TRUST_MAX_DELEGATION_DEPTH: int = 1
 _C5_REQUIRED_INDEPENDENCE_DIMENSIONS: int = 7
+
+# ---------------------------------------------------------------------------
+# Constantes fechadas do contrato de telemetria viva AC-01..AC-16 (arkhe-os#407)
+# ---------------------------------------------------------------------------
+
+USF_AC_MATRIX_TELEMETRY_SCHEMA_VERSION: str = "usf.telemetry.ac-matrix.v1"
+USF_AC_MATRIX_TELEMETRY_FREEZE_GATE: str = "Freeze Gate: NOT_AUTHORIZED"
+USF_AC_MATRIX_TELEMETRY_AUTHORITY_NOTICE: str = (
+    "Sem autoridade de segurança · Decisões atribuídas a USF-FND-003"
+)
+USF_AC_MATRIX_TELEMETRY_POLICY_AUTHORITY_REF: str = "USF-FND-003"
+USF_AC_MATRIX_TELEMETRY_RC4_STATUS: str = "ORIGINAL_RC4_SOURCE_127ED848 = NOT_RECOVERED"
+USF_AC_MATRIX_DEFAULT_MAX_AGE_SECONDS: int = 900
+USF_AC_MATRIX_MAX_AGE_SECONDS_LIMIT: int = 86_400
+USF_AC_MATRIX_CANONICAL_AC_GATE_COUNT: int = 16
+USF_AC_MATRIX_CANONICAL_LAB_COUNT: int = 25
+
+USF_AC_MATRIX_TELEMETRY_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "measured_at_utc",
+        "max_age_seconds",
+        "status",
+        "normative_gates",
+        "ac_gates",
+        "labs",
+        "jcs_sha256",
+    }
+)
+USF_AC_MATRIX_NORMATIVE_GATES_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "freeze_gate",
+        "authority_notice",
+        "policy_authority_ref",
+        "original_rc4_source_127ed848",
+    }
+)
+USF_AC_MATRIX_AC_GATE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "ac_id",
+        "criterion",
+        "expected_evidence",
+        "test_symbol",
+        "verdict",
+        "evidence_digest",
+        "summary_pt_br",
+    }
+)
+USF_AC_MATRIX_LAB_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "lab_id",
+        "domain",
+        "implemented",
+        "epistemic_claim",
+        "verdict",
+        "probe_digest",
+        "summary_pt_br",
+    }
+)
+USF_AC_MATRIX_EVALUATION_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "status",
+        "status_label_pt_br",
+        "evaluated_at_utc",
+        "age_seconds",
+        "reason_pt_br",
+        "passed_ac_count",
+        "total_ac_count",
+        "implemented_lab_count",
+        "total_lab_count",
+        "normative_gates",
+        "snapshot",
+    }
+)
+
+USF_AC_MATRIX_CANONICAL_GATES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "AC-01",
+        "25 laboratórios possuem identidade canônica",
+        "Catálogo validado",
+        "ac_01_twenty_five_labs_have_canonical_identity_and_closed_catalog",
+    ),
+    (
+        "AC-02",
+        "Todo laboratório tem perfil de execução",
+        "Execution Contract",
+        "ac_02_every_lab_has_authenticated_execution_contract_profile",
+    ),
+    (
+        "AC-03",
+        "Dependências estão classificadas",
+        "Grafo sem ciclos obrigatórios",
+        "ac_03_dependencies_classified_and_build_cycles_rejected_fail_closed",
+    ),
+    (
+        "AC-04",
+        "UCC e PC possuem versionamento",
+        "Testes de schema",
+        "ac_04_ucc_and_pc_enforce_versioned_closed_schemas_and_semver",
+    ),
+    (
+        "AC-05",
+        "Estados de lifecycle são explícitos",
+        "Testes de transição",
+        "ac_05_lifecycle_states_enforce_explicit_transitions_and_anti_regression",
+    ),
+    (
+        "AC-06",
+        "A UI não é autoridade de segurança",
+        "Testes de autorização no backend",
+        "ac_06_ui_is_not_security_authority_backend_policy_engine_enforces",
+    ),
+    (
+        "AC-07",
+        "Execução passa pelo broker",
+        "Testes de bypass",
+        "ac_07_execution_passes_exclusively_through_broker_bypass_blocked",
+    ),
+    (
+        "AC-08",
+        "Artefatos são endereçados por conteúdo",
+        "Testes de digest",
+        "ac_08_artifacts_are_content_addressed_and_tamper_evident",
+    ),
+    (
+        "AC-09",
+        "Evidências vinculam artefato e ambiente",
+        "Testes de obsolescência",
+        "ac_09_evidences_bind_artifact_and_environment_and_reject_stale_digests",
+    ),
+    (
+        "AC-10",
+        "Falhas são contidas",
+        "Testes de isolamento",
+        "ac_10_faults_are_contained_across_fs_timeout_and_vm_budgets",
+    ),
+    (
+        "AC-11",
+        "API distingue falha e negação",
+        "Testes de erro",
+        "ac_11_api_distinguishes_policy_denial_from_operational_failure",
+    ),
+    (
+        "AC-12",
+        "UI oferece navegação coerente",
+        "Testes de interação",
+        "ac_12_ui_control_plane_navigation_and_settings_flow_are_coherent",
+    ),
+    (
+        "AC-13",
+        "Operações importantes geram eventos",
+        "Testes de auditabilidade",
+        "ac_13_critical_operations_emit_monotonic_idempotent_worm_audit_events",
+    ),
+    (
+        "AC-14",
+        "Revogação é propagada",
+        "Testes de credenciais e evidências",
+        "ac_14_revocation_propagates_across_cascade_lc_and_active_mounts",
+    ),
+    (
+        "AC-15",
+        "MVP tem fluxo ponta a ponta",
+        "Relatório de integração",
+        "ac_15_mvp_end_to_end_pipeline_lab06_to_lab03_to_lab12_verified",
+    ),
+    (
+        "AC-16",
+        "Reprodução independente é possível",
+        "Relatório de terceiro",
+        "ac_16_independent_reproduction_produces_identical_digests_without_auto_generalization",
+    ),
+)
+
+USF_AC_MATRIX_CANONICAL_LABS: tuple[tuple[str, str], ...] = (
+    ("LAB-01", "Operating System"),
+    ("LAB-02", "Database"),
+    ("LAB-03", "Virtual Machine"),
+    ("LAB-04", "Web Server"),
+    ("LAB-05", "Game Engine"),
+    ("LAB-06", "Compiler"),
+    ("LAB-07", "Programming Language"),
+    ("LAB-08", "Browser"),
+    ("LAB-09", "Blockchain"),
+    ("LAB-10", "Encryption Algorithm"),
+    ("LAB-11", "CPU Emulator"),
+    ("LAB-12", "File System"),
+    ("LAB-13", "Container Runtime"),
+    ("LAB-14", "Package Manager"),
+    ("LAB-15", "Shell"),
+    ("LAB-16", "Window Manager"),
+    ("LAB-17", "GUI Toolkit"),
+    ("LAB-18", "Text Editor"),
+    ("LAB-19", "IDE"),
+    ("LAB-20", "Version Control System"),
+    ("LAB-21", "Network Protocol"),
+    ("LAB-22", "OS Kernel in Assembly"),
+    ("LAB-23", "Scheduler"),
+    ("LAB-24", "Memory Allocator"),
+    ("LAB-25", "Hypervisor"),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +364,51 @@ class UsfP7RejectionCode(StrEnum):
     BUNDLE_CONTRACT_VIOLATED = "FAIL_CLOSED_USF_P7_BUNDLE_INVALID"
     BUNDLE_DIGEST_MISMATCH = "FAIL_CLOSED_USF_P7_BUNDLE_JCS_DIGEST_MISMATCH"
     RC4_SOURCE_INVARIANT_VIOLATED = "FAIL_CLOSED_ORIGINAL_RC4_SOURCE_127ED848_VIOLATED"
+    TELEMETRY_MISSING = "FAIL_CLOSED_USF_AC_TELEMETRY_MISSING"
+    TELEMETRY_EXPIRED = "FAIL_CLOSED_USF_AC_TELEMETRY_EXPIRED"
+    TELEMETRY_INVALID = "FAIL_CLOSED_USF_AC_TELEMETRY_INVALID"
+
+
+class TelemetryFreshnessStatus(StrEnum):
+    """Estado fail-closed de frescor e integridade da telemetria viva `AC-01..AC-16`."""
+
+    VERIFIED = "VERIFIED"
+    FAIL_CLOSED_MISSING = "FAIL_CLOSED_MISSING"
+    FAIL_CLOSED_EXPIRED = "FAIL_CLOSED_EXPIRED"
+    FAIL_CLOSED_INVALID = "FAIL_CLOSED_INVALID"
+
+    def is_verified(self) -> bool:
+        """Retorna True apenas quando o estado é estritamente VERIFIED."""
+        return self is TelemetryFreshnessStatus.VERIFIED
+
+    def label_pt_br(self) -> str:
+        """Rótulo normativo em pt-BR para painéis e CLI consumidoras."""
+        if self is TelemetryFreshnessStatus.VERIFIED:
+            return "VERIFICADO"
+        if self is TelemetryFreshnessStatus.FAIL_CLOSED_MISSING:
+            return "INDISPONIVEL_FAIL_CLOSED (evidência ausente)"
+        if self is TelemetryFreshnessStatus.FAIL_CLOSED_EXPIRED:
+            return "INDISPONIVEL_FAIL_CLOSED (evidência expirada)"
+        return "INDISPONIVEL_FAIL_CLOSED (evidência inválida ou corrompida)"
+
+
+class UsfAcEvidenceVerdict(StrEnum):
+    """Veredictos canônicos de evidência (`EvidenceVerdict` em `arkhe-os#407`)."""
+
+    PASS = "PASS"
+    FAIL = "FAIL"
+    INCONCLUSIVE = "INCONCLUSIVE"
+    NOT_RUN = "NOT_RUN"
+    BLOCKED = "BLOCKED"
+    INVALID = "INVALID"
+
+
+class UsfAcEpistemicClaim(StrEnum):
+    """Níveis epistêmicos canônicos (`EpistemicClaim` em `arkhe-os#407`, `USF-I02`)."""
+
+    DECLARED = "DECLARED"
+    IMPLEMENTED = "IMPLEMENTED"
+    VERIFIED = "VERIFIED"
 
 
 class UsfP7ContractError(ValueError):
@@ -753,6 +1002,7 @@ class UsfP7Snapshot:
     xcf_open_blockers: tuple[str, ...]
     xcf_open_majors: tuple[str, ...]
     ready_for_external_freeze_review: bool
+    ac_matrix_telemetry: Mapping[str, Any]
     snapshot_sha256: str
 
     def __post_init__(self) -> None:
@@ -821,6 +1071,7 @@ class UsfP7Snapshot:
             "xcf_open_blockers": list(self.xcf_open_blockers),
             "xcf_open_majors": list(self.xcf_open_majors),
             "ready_for_external_freeze_review": self.ready_for_external_freeze_review,
+            "ac_matrix_telemetry": dict(self.ac_matrix_telemetry),
             "snapshot_sha256": self.snapshot_sha256,
         }
 
@@ -998,6 +1249,207 @@ class WormBlockReceipt:
 
 
 UsfWormBlockSink = Callable[[WormBlockReceipt], None]
+
+
+@dataclass(frozen=True)
+class NormativeGatesSnapshot:
+    """Bloco fechado dos portões normativos obrigatórios preservados na telemetria viva."""
+
+    freeze_gate: str
+    authority_notice: str
+    policy_authority_ref: str
+    original_rc4_source_127ed848: str
+
+    @classmethod
+    def canonical(cls) -> NormativeGatesSnapshot:
+        """Constrói o conjunto canônico imutável dos portões normativos obrigatórios."""
+        return cls(
+            freeze_gate=USF_AC_MATRIX_TELEMETRY_FREEZE_GATE,
+            authority_notice=USF_AC_MATRIX_TELEMETRY_AUTHORITY_NOTICE,
+            policy_authority_ref=USF_AC_MATRIX_TELEMETRY_POLICY_AUTHORITY_REF,
+            original_rc4_source_127ed848=USF_AC_MATRIX_TELEMETRY_RC4_STATUS,
+        )
+
+    def to_dict(self) -> dict[str, str]:
+        """Serializa o bloco de portões normativos em dicionário JSON fechado."""
+        return {
+            "freeze_gate": self.freeze_gate,
+            "authority_notice": self.authority_notice,
+            "policy_authority_ref": self.policy_authority_ref,
+            "original_rc4_source_127ed848": self.original_rc4_source_127ed848,
+        }
+
+
+@dataclass(frozen=True)
+class AcGateTelemetryEntry:
+    """Entrada fechada de telemetria viva para um critério `AC-01..AC-16`."""
+
+    ac_id: str
+    criterion: str
+    expected_evidence: str
+    test_symbol: str
+    verdict: UsfAcEvidenceVerdict
+    evidence_digest: str
+    summary_pt_br: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa a entrada `AC-*` no formato canônico `usf.telemetry.ac-matrix.v1`."""
+        return {
+            "ac_id": self.ac_id,
+            "criterion": self.criterion,
+            "expected_evidence": self.expected_evidence,
+            "test_symbol": self.test_symbol,
+            "verdict": self.verdict.value,
+            "evidence_digest": self.evidence_digest,
+            "summary_pt_br": self.summary_pt_br,
+        }
+
+
+@dataclass(frozen=True)
+class LabTelemetryEntry:
+    """Entrada fechada de telemetria viva para um laboratório canônico `LAB-01..LAB-25`."""
+
+    lab_id: str
+    domain: str
+    implemented: bool
+    epistemic_claim: UsfAcEpistemicClaim
+    verdict: UsfAcEvidenceVerdict
+    probe_digest: str
+    summary_pt_br: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa a entrada `LAB-*` no formato canônico `usf.telemetry.ac-matrix.v1`."""
+        return {
+            "lab_id": self.lab_id,
+            "domain": self.domain,
+            "implemented": self.implemented,
+            "epistemic_claim": self.epistemic_claim.value,
+            "verdict": self.verdict.value,
+            "probe_digest": self.probe_digest,
+            "summary_pt_br": self.summary_pt_br,
+        }
+
+
+@dataclass(frozen=True)
+class UsfAcMatrixTelemetryV1:
+    """Contrato fechado de telemetria viva da matriz executável `AC-01..AC-16` (`LAB-01..LAB-25`)."""
+
+    schema_version: str
+    measured_at_utc: str
+    max_age_seconds: int
+    status: TelemetryFreshnessStatus
+    normative_gates: NormativeGatesSnapshot
+    ac_gates: tuple[AcGateTelemetryEntry, ...]
+    labs: tuple[LabTelemetryEntry, ...]
+    jcs_sha256: str
+
+    @property
+    def passed_ac_count(self) -> int:
+        """Quantidade de critérios `AC-01..AC-16` com veredito `PASS`."""
+        return sum(1 for gate in self.ac_gates if gate.verdict is UsfAcEvidenceVerdict.PASS)
+
+    @property
+    def implemented_lab_count(self) -> int:
+        """Quantidade de laboratórios marcados como implementados em `LAB-01..LAB-25`."""
+        return sum(1 for lab in self.labs if lab.implemented)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o snapshot completo no formato fechado `usf.telemetry.ac-matrix.v1`."""
+        return {
+            "schema_version": self.schema_version,
+            "measured_at_utc": self.measured_at_utc,
+            "max_age_seconds": self.max_age_seconds,
+            "status": self.status.value,
+            "normative_gates": self.normative_gates.to_dict(),
+            "ac_gates": [gate.to_dict() for gate in self.ac_gates],
+            "labs": [lab.to_dict() for lab in self.labs],
+            "jcs_sha256": self.jcs_sha256,
+        }
+
+
+@dataclass(frozen=True)
+class UsfAcMatrixTelemetryEvaluation:
+    """Resultado fail-closed da avaliação de frescor e integridade da telemetria `AC-01..AC-16`."""
+
+    status: TelemetryFreshnessStatus
+    evaluated_at_utc: str | None
+    age_seconds: int | None
+    reason_pt_br: str
+    normative_gates: NormativeGatesSnapshot
+    snapshot: UsfAcMatrixTelemetryV1 | None = None
+
+    @classmethod
+    def fail_closed(
+        cls,
+        status: TelemetryFreshnessStatus,
+        *,
+        evaluated_at_utc: str | None,
+        age_seconds: int | None,
+        reason_pt_br: str,
+    ) -> UsfAcMatrixTelemetryEvaluation:
+        """Constrói avaliação fail-closed garantindo `snapshot=None` e portões normativos intactos."""
+        if status.is_verified():
+            raise ValueError(
+                "FAIL_CLOSED: fail_closed() não aceita TelemetryFreshnessStatus.VERIFIED."
+            )
+        return cls(
+            status=status,
+            evaluated_at_utc=evaluated_at_utc,
+            age_seconds=age_seconds,
+            reason_pt_br=reason_pt_br,
+            normative_gates=NormativeGatesSnapshot.canonical(),
+            snapshot=None,
+        )
+
+    @property
+    def passed_ac_count(self) -> int | None:
+        """Retorna contagem de critérios `PASS` somente quando `status == VERIFIED`."""
+        if self.snapshot is None or not self.status.is_verified():
+            return None
+        return self.snapshot.passed_ac_count
+
+    @property
+    def implemented_lab_count(self) -> int | None:
+        """Retorna contagem de laboratórios implementados somente quando `status == VERIFIED`."""
+        if self.snapshot is None or not self.status.is_verified():
+            return None
+        return self.snapshot.implemented_lab_count
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o resultado da avaliação fail-closed em dicionário JSON determinístico."""
+        return {
+            "status": self.status.value,
+            "status_label_pt_br": self.status.label_pt_br(),
+            "evaluated_at_utc": self.evaluated_at_utc,
+            "age_seconds": self.age_seconds,
+            "reason_pt_br": self.reason_pt_br,
+            "passed_ac_count": self.passed_ac_count,
+            "total_ac_count": USF_AC_MATRIX_CANONICAL_AC_GATE_COUNT,
+            "implemented_lab_count": self.implemented_lab_count,
+            "total_lab_count": USF_AC_MATRIX_CANONICAL_LAB_COUNT,
+            "normative_gates": self.normative_gates.to_dict(),
+            "snapshot": self.snapshot.to_dict() if self.snapshot is not None else None,
+        }
+
+
+@runtime_checkable
+class UsfAcMatrixTelemetryConsumerPort(Protocol):
+    """Protocolo consumidor fail-closed do contrato `UsfAcMatrixTelemetryV1` (`usf.telemetry.ac-matrix.v1`)."""
+
+    def compute_ac_matrix_telemetry_jcs_sha256(
+        self, payload: Mapping[str, Any] | UsfAcMatrixTelemetryV1
+    ) -> str:
+        """Calcula o digest `sha256:<64 hex>` RFC 8785 JCS do snapshot excluindo `jcs_sha256`."""
+        ...
+
+    def evaluate_ac_matrix_telemetry(
+        self,
+        source: Mapping[str, Any] | UsfAcMatrixTelemetryV1 | str | bytes | Path | None,
+        *,
+        now_utc: str | None = None,
+    ) -> UsfAcMatrixTelemetryEvaluation:
+        """Avalia telemetria viva `AC-01..AC-16` em modo estritamente fail-closed."""
+        ...
 
 
 @runtime_checkable
@@ -2941,6 +3393,730 @@ def summarize_usf_p7_studio_views() -> tuple[UsfP7ViewSummary, ...]:
     return USF_P7_STUDIO_VIEWS
 
 
+_ISO8601_UTC_RE = re.compile(
+    r"^(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})[Tt]"
+    r"(?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2})"
+    r"(?:\.(?P<frac>\d{1,9}))?"
+    r"(?P<tz>[Zz]|[+-]\d{2}:\d{2})$"
+)
+_SHA256_PREFIXED_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def _parse_iso8601_utc_ns(raw: str) -> int:
+    """Converte timestamp RFC 3339 / ISO-8601 com fuso explícito para nanossegundos UTC."""
+    if not isinstance(raw, str):
+        raise ValueError("timestamp deve ser string RFC 3339 / ISO-8601")
+    match = _ISO8601_UTC_RE.match(raw.strip())
+    if match is None:
+        raise ValueError(f"timestamp RFC 3339 / ISO-8601 inválido: {raw!r}")
+    frac = match.group("frac") or ""
+    nanos = int(frac.ljust(9, "0"))
+    tz_raw = match.group("tz")
+    iso_base = (
+        f"{match.group('year')}-{match.group('month')}-{match.group('day')}"
+        f"T{match.group('hour')}:{match.group('minute')}:{match.group('second')}"
+        f"{'+00:00' if tz_raw in ('Z', 'z') else tz_raw}"
+    )
+    dt = datetime.fromisoformat(iso_base)
+    if dt.tzinfo is None:
+        raise ValueError(f"timestamp sem fuso horário explícito: {raw!r}")
+    epoch_secs = int(dt.astimezone(UTC).timestamp())
+    return epoch_secs * 1_000_000_000 + nanos
+
+
+def _current_utc_iso8601() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _is_valid_sha256_prefixed_digest(value: Any) -> bool:
+    return isinstance(value, str) and _SHA256_PREFIXED_RE.match(value) is not None
+
+
+def _validate_normative_gates_mapping(
+    raw_gates: Any,
+) -> tuple[NormativeGatesSnapshot | None, str | None]:
+    if not isinstance(raw_gates, Mapping):
+        return None, "bloco normative_gates deve ser um objeto JSON."
+    keys = frozenset(raw_gates.keys())
+    unknown = sorted(keys - USF_AC_MATRIX_NORMATIVE_GATES_ALLOWED_KEYS)
+    missing = sorted(USF_AC_MATRIX_NORMATIVE_GATES_ALLOWED_KEYS - keys)
+    if unknown or missing:
+        return (
+            None,
+            f"schema fechado de normative_gates violado (unknown={unknown}, missing={missing}).",
+        )
+    freeze_gate = raw_gates["freeze_gate"]
+    authority_notice = raw_gates["authority_notice"]
+    policy_ref = raw_gates["policy_authority_ref"]
+    rc4_status = raw_gates["original_rc4_source_127ed848"]
+    if not all(
+        isinstance(field, str) for field in (freeze_gate, authority_notice, policy_ref, rc4_status)
+    ):
+        return None, "campos de normative_gates devem ser strings."
+    if freeze_gate != USF_AC_MATRIX_TELEMETRY_FREEZE_GATE:
+        return (
+            None,
+            f"portão normativo freeze_gate adulterado: esperado {USF_AC_MATRIX_TELEMETRY_FREEZE_GATE!r}, "
+            f"recebido {freeze_gate!r}.",
+        )
+    if (
+        USF_P7_UI_SECURITY_AUTHORITY_LABEL not in authority_notice
+        or USF_AC_MATRIX_TELEMETRY_POLICY_AUTHORITY_REF not in authority_notice
+    ):
+        return (
+            None,
+            "aviso normativo authority_notice deve preservar 'Sem autoridade de segurança' e 'USF-FND-003'.",
+        )
+    if policy_ref != USF_AC_MATRIX_TELEMETRY_POLICY_AUTHORITY_REF:
+        return (
+            None,
+            f"portão normativo policy_authority_ref adulterado: esperado "
+            f"{USF_AC_MATRIX_TELEMETRY_POLICY_AUTHORITY_REF!r}, recebido {policy_ref!r}.",
+        )
+    if rc4_status != USF_AC_MATRIX_TELEMETRY_RC4_STATUS:
+        return (
+            None,
+            f"portão normativo original_rc4_source_127ed848 adulterado: esperado "
+            f"{USF_AC_MATRIX_TELEMETRY_RC4_STATUS!r}, recebido {rc4_status!r}.",
+        )
+    return (
+        NormativeGatesSnapshot(
+            freeze_gate=freeze_gate,
+            authority_notice=authority_notice,
+            policy_authority_ref=policy_ref,
+            original_rc4_source_127ed848=rc4_status,
+        ),
+        None,
+    )
+
+
+def compute_usf_ac_matrix_telemetry_jcs_sha256(
+    payload: Mapping[str, Any] | UsfAcMatrixTelemetryV1,
+) -> str:
+    """Calcula o digest `sha256:<64 hex>` sobre RFC 8785 JCS do contrato `UsfAcMatrixTelemetryV1` sem `jcs_sha256`."""
+    mapping: Mapping[str, Any] = (
+        payload.to_dict() if isinstance(payload, UsfAcMatrixTelemetryV1) else payload
+    )
+    if not isinstance(mapping, Mapping):
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: payload de telemetria AC-01..AC-16 deve ser um objeto JSON (Mapping).",
+            code=UsfP7RejectionCode.TELEMETRY_INVALID,
+            rule_id="USF-AC-MATRIX-TELEMETRY-V1",
+        )
+    body = {k: v for k, v in mapping.items() if k != "jcs_sha256"}
+    try:
+        canonical_bytes = canonical_json_dumps(body).encode("utf-8")
+    except LangGraphContractError as exc:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: falha ao canonicalizar telemetria AC-01..AC-16 em RFC 8785 JCS: {exc}",
+            code=UsfP7RejectionCode.TELEMETRY_INVALID,
+            rule_id="USF-AC-MATRIX-TELEMETRY-JCS",
+        ) from exc
+    return f"sha256:{hashlib.sha256(canonical_bytes).hexdigest()}"
+
+
+def evaluate_usf_ac_matrix_telemetry(
+    source: Mapping[str, Any] | UsfAcMatrixTelemetryV1 | str | bytes | Path | None,
+    *,
+    now_utc: str | None = None,
+) -> UsfAcMatrixTelemetryEvaluation:
+    """Avalia telemetria viva `UsfAcMatrixTelemetryV1` (`AC-01..AC-16` / `LAB-01..LAB-25`) em modo fail-closed.
+
+    Retorna sempre `UsfAcMatrixTelemetryEvaluation` com `TelemetryFreshnessStatus` explícito e
+    motivo em `pt-BR`. Nunca inventa status `VERIFIED`/`PASS` nem retorna `snapshot` fora de `VERIFIED`.
+    """
+    if source is None:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_MISSING,
+            evaluated_at_utc=now_utc,
+            age_seconds=None,
+            reason_pt_br="Snapshot de telemetria viva AC-01..AC-16 ausente (bloqueio fail-closed).",
+        )
+
+    effective_now = now_utc if now_utc is not None else _current_utc_iso8601()
+    try:
+        now_ns = _parse_iso8601_utc_ns(effective_now)
+    except ValueError:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=f"Timestamp de avaliação now_utc inválido ({effective_now!r}).",
+        )
+
+    parsed: Any
+    if isinstance(source, UsfAcMatrixTelemetryV1):
+        parsed = source.to_dict()
+    elif isinstance(source, Path):
+        try:
+            raw_bytes = source.read_bytes()
+        except FileNotFoundError:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_MISSING,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"Arquivo de telemetria viva AC-01..AC-16 não encontrado em '{source}' "
+                    "(bloqueio fail-closed)."
+                ),
+            )
+        except OSError as exc:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"Falha de leitura do arquivo de telemetria '{source}' (bloqueio fail-closed): {exc}"
+                ),
+            )
+        if not raw_bytes.strip():
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_MISSING,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br="Arquivo de telemetria viva AC-01..AC-16 vazio (bloqueio fail-closed).",
+            )
+        try:
+            parsed = strict_json_loads(raw_bytes)
+        except LangGraphContractError as exc:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"Falha ao validar JSON fechado de telemetria AC-01..AC-16: {exc}",
+            )
+    elif isinstance(source, (str, bytes, bytearray)):
+        if (isinstance(source, str) and not source.strip()) or (
+            isinstance(source, (bytes, bytearray)) and not bytes(source).strip()
+        ):
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_MISSING,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br="Payload JSON de telemetria viva AC-01..AC-16 vazio (bloqueio fail-closed).",
+            )
+        try:
+            parsed = strict_json_loads(source)
+        except LangGraphContractError as exc:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"Falha ao validar JSON fechado de telemetria AC-01..AC-16: {exc}",
+            )
+    elif isinstance(source, Mapping):
+        parsed = source
+    else:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                f"Tipo de fonte de telemetria AC-01..AC-16 não suportado: {type(source).__name__}."
+            ),
+        )
+
+    if not isinstance(parsed, Mapping):
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br="Payload de telemetria AC-01..AC-16 deve ser um objeto JSON.",
+        )
+
+    root_keys = frozenset(parsed.keys())
+    unknown_root = sorted(root_keys - USF_AC_MATRIX_TELEMETRY_ALLOWED_KEYS)
+    missing_root = sorted(USF_AC_MATRIX_TELEMETRY_ALLOWED_KEYS - root_keys)
+    if unknown_root or missing_root:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                "Schema fechado UsfAcMatrixTelemetryV1 violado "
+                f"(unknown={unknown_root}, missing={missing_root})."
+            ),
+        )
+
+    schema_version = parsed["schema_version"]
+    if schema_version != USF_AC_MATRIX_TELEMETRY_SCHEMA_VERSION:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                f"schema_version inválido: esperado {USF_AC_MATRIX_TELEMETRY_SCHEMA_VERSION!r}, "
+                f"recebido {schema_version!r}."
+            ),
+        )
+
+    measured_at_utc = parsed["measured_at_utc"]
+    if not isinstance(measured_at_utc, str):
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br="Campo measured_at_utc deve ser string ISO-8601 UTC.",
+        )
+    try:
+        measured_ns = _parse_iso8601_utc_ns(measured_at_utc)
+    except ValueError:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=f"Timestamp measured_at_utc inválido no snapshot ({measured_at_utc!r}).",
+        )
+
+    max_age_seconds = parsed["max_age_seconds"]
+    if (
+        isinstance(max_age_seconds, bool)
+        or not isinstance(max_age_seconds, int)
+        or max_age_seconds <= 0
+        or max_age_seconds > USF_AC_MATRIX_MAX_AGE_SECONDS_LIMIT
+    ):
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                f"max_age_seconds deve estar em 1..={USF_AC_MATRIX_MAX_AGE_SECONDS_LIMIT}, "
+                f"recebido {max_age_seconds!r}."
+            ),
+        )
+
+    raw_status = parsed["status"]
+    try:
+        declared_status = TelemetryFreshnessStatus(raw_status)
+    except ValueError:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=f"Status de telemetria inválido: {raw_status!r}.",
+        )
+
+    normative_gates, gates_err = _validate_normative_gates_mapping(parsed["normative_gates"])
+    if normative_gates is None:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=f"Portões normativos inválidos na telemetria AC-01..AC-16: {gates_err}",
+        )
+
+    raw_ac_gates = parsed["ac_gates"]
+    if (
+        not isinstance(raw_ac_gates, list)
+        or len(raw_ac_gates) != USF_AC_MATRIX_CANONICAL_AC_GATE_COUNT
+    ):
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                f"ac_gates exige exatamente {USF_AC_MATRIX_CANONICAL_AC_GATE_COUNT} entradas (AC-01..AC-16)."
+            ),
+        )
+
+    ac_entries: list[AcGateTelemetryEntry] = []
+    for idx, (raw_gate, expected_spec) in enumerate(
+        zip(raw_ac_gates, USF_AC_MATRIX_CANONICAL_GATES, strict=True)
+    ):
+        exp_id, exp_criterion, exp_evidence, exp_symbol = expected_spec
+        if not isinstance(raw_gate, Mapping):
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"ac_gates[{idx}] deve ser um objeto JSON.",
+            )
+        g_keys = frozenset(raw_gate.keys())
+        g_unknown = sorted(g_keys - USF_AC_MATRIX_AC_GATE_ALLOWED_KEYS)
+        g_missing = sorted(USF_AC_MATRIX_AC_GATE_ALLOWED_KEYS - g_keys)
+        if g_unknown or g_missing:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"Schema fechado violado em ac_gates[{idx}] "
+                    f"(unknown={g_unknown}, missing={g_missing})."
+                ),
+            )
+        if raw_gate["ac_id"] != exp_id:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"ac_gates[{idx}].ac_id esperado {exp_id!r}, recebido {raw_gate['ac_id']!r}.",
+            )
+        if raw_gate["criterion"] != exp_criterion:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"ac_gates[{idx}].criterion divergente para {exp_id!r}.",
+            )
+        if raw_gate["expected_evidence"] != exp_evidence:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"ac_gates[{idx}].expected_evidence divergente para {exp_id!r}.",
+            )
+        if raw_gate["test_symbol"] != exp_symbol:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"ac_gates[{idx}].test_symbol divergente para {exp_id!r}.",
+            )
+        try:
+            verdict = UsfAcEvidenceVerdict(raw_gate["verdict"])
+        except ValueError:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"Veredito inválido em ac_gates[{idx}] ({exp_id}): {raw_gate['verdict']!r}.",
+            )
+        if not _is_valid_sha256_prefixed_digest(raw_gate["evidence_digest"]):
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"evidence_digest inválido em ac_gates[{idx}] ({exp_id}).",
+            )
+        summary = raw_gate["summary_pt_br"]
+        if not isinstance(summary, str) or not summary.strip():
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"summary_pt_br vazio ou inválido em ac_gates[{idx}] ({exp_id}).",
+            )
+        ac_entries.append(
+            AcGateTelemetryEntry(
+                ac_id=exp_id,
+                criterion=exp_criterion,
+                expected_evidence=exp_evidence,
+                test_symbol=exp_symbol,
+                verdict=verdict,
+                evidence_digest=str(raw_gate["evidence_digest"]),
+                summary_pt_br=summary,
+            )
+        )
+
+    raw_labs = parsed["labs"]
+    if not isinstance(raw_labs, list) or len(raw_labs) != USF_AC_MATRIX_CANONICAL_LAB_COUNT:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                f"labs exige exatamente {USF_AC_MATRIX_CANONICAL_LAB_COUNT} entradas (LAB-01..LAB-25)."
+            ),
+        )
+
+    lab_entries: list[LabTelemetryEntry] = []
+    for idx, (raw_lab, expected_lab) in enumerate(
+        zip(raw_labs, USF_AC_MATRIX_CANONICAL_LABS, strict=True)
+    ):
+        exp_lab_id, exp_domain = expected_lab
+        if not isinstance(raw_lab, Mapping):
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"labs[{idx}] deve ser um objeto JSON.",
+            )
+        l_keys = frozenset(raw_lab.keys())
+        l_unknown = sorted(l_keys - USF_AC_MATRIX_LAB_ALLOWED_KEYS)
+        l_missing = sorted(USF_AC_MATRIX_LAB_ALLOWED_KEYS - l_keys)
+        if l_unknown or l_missing:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"Schema fechado violado em labs[{idx}] (unknown={l_unknown}, missing={l_missing})."
+                ),
+            )
+        if raw_lab["lab_id"] != exp_lab_id:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"labs[{idx}].lab_id esperado {exp_lab_id!r}, recebido {raw_lab['lab_id']!r}.",
+            )
+        if raw_lab["domain"] != exp_domain:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"labs[{idx}].domain divergente para {exp_lab_id!r}: "
+                    f"esperado {exp_domain!r}, recebido {raw_lab['domain']!r}."
+                ),
+            )
+        implemented = raw_lab["implemented"]
+        if not isinstance(implemented, bool):
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"labs[{idx}].implemented deve ser booleano para {exp_lab_id!r}.",
+            )
+        try:
+            claim = UsfAcEpistemicClaim(raw_lab["epistemic_claim"])
+        except ValueError:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"epistemic_claim inválido em labs[{idx}] ({exp_lab_id}): {raw_lab['epistemic_claim']!r}."
+                ),
+            )
+        try:
+            lab_verdict = UsfAcEvidenceVerdict(raw_lab["verdict"])
+        except ValueError:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"verdict inválido em labs[{idx}] ({exp_lab_id}): {raw_lab['verdict']!r}."
+                ),
+            )
+        if not _is_valid_sha256_prefixed_digest(raw_lab["probe_digest"]):
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"probe_digest inválido em labs[{idx}] ({exp_lab_id}).",
+            )
+        lab_summary = raw_lab["summary_pt_br"]
+        if not isinstance(lab_summary, str) or not lab_summary.strip():
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=f"summary_pt_br vazio ou inválido em labs[{idx}] ({exp_lab_id}).",
+            )
+        # Disciplina epistêmica (USF-I02): !implemented jamais pode declarar VERIFIED ou PASS.
+        if not implemented and (
+            claim is UsfAcEpistemicClaim.VERIFIED or lab_verdict is UsfAcEvidenceVerdict.PASS
+        ):
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"Violação epistêmica USF-I02: laboratório não implementado {exp_lab_id!r} "
+                    f"declarou {claim.value}/{lab_verdict.value}."
+                ),
+            )
+        if claim is UsfAcEpistemicClaim.VERIFIED and lab_verdict is not UsfAcEvidenceVerdict.PASS:
+            return UsfAcMatrixTelemetryEvaluation.fail_closed(
+                TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+                evaluated_at_utc=effective_now,
+                age_seconds=None,
+                reason_pt_br=(
+                    f"Violação epistêmica USF-I02: laboratório {exp_lab_id!r} declarou VERIFIED "
+                    f"com veredito {lab_verdict.value} (exigido PASS)."
+                ),
+            )
+        lab_entries.append(
+            LabTelemetryEntry(
+                lab_id=exp_lab_id,
+                domain=exp_domain,
+                implemented=implemented,
+                epistemic_claim=claim,
+                verdict=lab_verdict,
+                probe_digest=str(raw_lab["probe_digest"]),
+                summary_pt_br=lab_summary,
+            )
+        )
+
+    all_ac_pass = all(entry.verdict is UsfAcEvidenceVerdict.PASS for entry in ac_entries)
+    if declared_status is TelemetryFreshnessStatus.VERIFIED and not all_ac_pass:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                "Snapshot declarou VERIFIED enquanto há critério AC-01..AC-16 fora de PASS."
+            ),
+        )
+    if declared_status is not TelemetryFreshnessStatus.VERIFIED:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                f"Snapshot de telemetria AC-01..AC-16 não está em estado VERIFIED "
+                f"(recebido {declared_status.value})."
+            ),
+        )
+
+    reported_digest = parsed["jcs_sha256"]
+    if not _is_valid_sha256_prefixed_digest(reported_digest):
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=f"jcs_sha256 em formato inválido: {reported_digest!r}.",
+        )
+    try:
+        expected_digest = compute_usf_ac_matrix_telemetry_jcs_sha256(parsed)
+    except UsfP7ContractError as exc:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=str(exc),
+        )
+    if not hmac.compare_digest(expected_digest, reported_digest):
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                f"Digest RFC 8785 JCS divergente na telemetria AC-01..AC-16 "
+                f"(esperado={expected_digest}, recebido={reported_digest})."
+            ),
+        )
+
+    if now_ns < measured_ns:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_INVALID,
+            evaluated_at_utc=effective_now,
+            age_seconds=None,
+            reason_pt_br=(
+                f"Timestamp measured_at_utc ({measured_at_utc!r}) está no futuro em relação a "
+                f"now_utc ({effective_now!r})."
+            ),
+        )
+
+    elapsed_ns = now_ns - measured_ns
+    age_seconds = elapsed_ns // 1_000_000_000
+    max_age_ns = max_age_seconds * 1_000_000_000
+    if elapsed_ns > max_age_ns:
+        return UsfAcMatrixTelemetryEvaluation.fail_closed(
+            TelemetryFreshnessStatus.FAIL_CLOSED_EXPIRED,
+            evaluated_at_utc=effective_now,
+            age_seconds=age_seconds,
+            reason_pt_br=(
+                f"Evidência de telemetria AC-01..AC-16 expirada: idade {age_seconds}s excede "
+                f"max_age_seconds={max_age_seconds}s."
+            ),
+        )
+
+    verified_snapshot = UsfAcMatrixTelemetryV1(
+        schema_version=schema_version,
+        measured_at_utc=measured_at_utc,
+        max_age_seconds=max_age_seconds,
+        status=declared_status,
+        normative_gates=normative_gates,
+        ac_gates=tuple(ac_entries),
+        labs=tuple(lab_entries),
+        jcs_sha256=reported_digest,
+    )
+    return UsfAcMatrixTelemetryEvaluation(
+        status=TelemetryFreshnessStatus.VERIFIED,
+        evaluated_at_utc=effective_now,
+        age_seconds=age_seconds,
+        reason_pt_br=(
+            f"Telemetria viva AC-01..AC-16 verificada ({verified_snapshot.passed_ac_count}/"
+            f"{USF_AC_MATRIX_CANONICAL_AC_GATE_COUNT} critérios PASS, "
+            f"{verified_snapshot.implemented_lab_count}/{USF_AC_MATRIX_CANONICAL_LAB_COUNT} "
+            f"laboratórios implementados, idade {age_seconds}s/{max_age_seconds}s)."
+        ),
+        normative_gates=normative_gates,
+        snapshot=verified_snapshot,
+    )
+
+
+def _validate_embedded_ac_matrix_telemetry(
+    raw_eval: Any,
+    *,
+    as_bundle_error: bool = False,
+) -> dict[str, Any]:
+    """Valida fail-closed o bloco `ac_matrix_telemetry` embutido em snapshots e bundles USF P7."""
+
+    def _fail(message: str, *, freeze_violation: bool = False) -> Any:
+        if as_bundle_error:
+            if freeze_violation:
+                raise UsfFreezeGateViolationError(
+                    message,
+                    code=UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+                    rule_id="FREEZE_GATE",
+                )
+            raise UsfBundleIntegrityError(
+                message,
+                code=UsfP7RejectionCode.TELEMETRY_INVALID,
+                rule_id="USF-AC-MATRIX-TELEMETRY-V1",
+            )
+        raise UsfP7ContractError(
+            message,
+            code=UsfP7RejectionCode.TELEMETRY_INVALID,
+            rule_id="USF-AC-MATRIX-TELEMETRY-V1",
+        )
+
+    if not isinstance(raw_eval, Mapping):
+        _fail("FAIL_CLOSED: ac_matrix_telemetry deve ser um objeto JSON válido.")
+    keys = frozenset(raw_eval.keys())
+    unknown = sorted(keys - USF_AC_MATRIX_EVALUATION_ALLOWED_KEYS)
+    missing = sorted(USF_AC_MATRIX_EVALUATION_ALLOWED_KEYS - keys)
+    if unknown or missing:
+        _fail(
+            f"FAIL_CLOSED: schema fechado de ac_matrix_telemetry violado "
+            f"(unknown={unknown}, missing={missing})."
+        )
+    try:
+        status = TelemetryFreshnessStatus(raw_eval["status"])
+    except ValueError:
+        _fail(f"FAIL_CLOSED: status inválido em ac_matrix_telemetry: {raw_eval['status']!r}.")
+    gates, gates_err = _validate_normative_gates_mapping(raw_eval["normative_gates"])
+    if gates is None:
+        _fail(
+            f"FAIL_CLOSED: portões normativos adulterados em ac_matrix_telemetry: {gates_err}",
+            freeze_violation=True,
+        )
+    embedded_snapshot = raw_eval["snapshot"]
+    if status.is_verified():
+        if not isinstance(embedded_snapshot, Mapping):
+            _fail(
+                "FAIL_CLOSED: ac_matrix_telemetry declarou VERIFIED sem snapshot UsfAcMatrixTelemetryV1 válido."
+            )
+        evaluated_at = raw_eval["evaluated_at_utc"]
+        if not isinstance(evaluated_at, str):
+            _fail("FAIL_CLOSED: ac_matrix_telemetry VERIFIED exige evaluated_at_utc ISO-8601 UTC.")
+        recheck = evaluate_usf_ac_matrix_telemetry(embedded_snapshot, now_utc=evaluated_at)
+        if not recheck.status.is_verified():
+            _fail(
+                f"FAIL_CLOSED: snapshot embutido em ac_matrix_telemetry falhou na revalidação "
+                f"({recheck.status.value}): {recheck.reason_pt_br}"
+            )
+        if (
+            raw_eval["passed_ac_count"] != recheck.passed_ac_count
+            or raw_eval["implemented_lab_count"] != recheck.implemented_lab_count
+        ):
+            _fail("FAIL_CLOSED: contagens em ac_matrix_telemetry divergem do snapshot verificado.")
+    else:
+        if (
+            embedded_snapshot is not None
+            or raw_eval["passed_ac_count"] is not None
+            or raw_eval["implemented_lab_count"] is not None
+        ):
+            _fail(
+                "FAIL_CLOSED: ac_matrix_telemetry fora de VERIFIED não pode expor snapshot ou contagens estáticas."
+            )
+    return dict(raw_eval)
+
+
 def _compute_snapshot_sha256(body: Mapping[str, Any]) -> str:
     payload = {k: v for k, v in body.items() if k != "snapshot_sha256"}
     return hashlib.sha256(
@@ -2952,11 +4128,23 @@ def export_usf_p7_snapshot(
     *,
     resolved_finding_ids: Sequence[str] = (),
     output_path: Path | None = None,
+    ac_matrix_telemetry_source: Mapping[str, Any]
+    | UsfAcMatrixTelemetryV1
+    | str
+    | bytes
+    | Path
+    | None = None,
+    now_utc: str | None = None,
 ) -> UsfP7Snapshot:
     """Exporta um snapshot determinístico verificável do núcleo USF P7 (fail-closed)."""
     dag = validate_lab_dependency_dag()
     xcf = evaluate_xcf_freeze_readiness(resolved_finding_ids)
     views = summarize_usf_p7_studio_views()
+    telemetry_eval = evaluate_usf_ac_matrix_telemetry(
+        ac_matrix_telemetry_source,
+        now_utc=now_utc,
+    )
+    telemetry_dict = telemetry_eval.to_dict()
 
     body: dict[str, Any] = {
         "schema_version": USF_P7_SNAPSHOT_SCHEMA_VERSION,
@@ -2982,6 +4170,7 @@ def export_usf_p7_snapshot(
         "xcf_open_blockers": list(xcf["open_blockers"]),
         "xcf_open_majors": list(xcf["open_majors"]),
         "ready_for_external_freeze_review": bool(xcf["ready_for_external_freeze_review"]),
+        "ac_matrix_telemetry": telemetry_dict,
     }
     digest = _compute_snapshot_sha256(body)
     snapshot = UsfP7Snapshot(
@@ -3008,6 +4197,7 @@ def export_usf_p7_snapshot(
         xcf_open_blockers=tuple(body["xcf_open_blockers"]),
         xcf_open_majors=tuple(body["xcf_open_majors"]),
         ready_for_external_freeze_review=body["ready_for_external_freeze_review"],
+        ac_matrix_telemetry=telemetry_dict,
         snapshot_sha256=digest,
     )
     if output_path is not None:
@@ -3072,6 +4262,10 @@ def verify_usf_p7_snapshot(payload: Mapping[str, Any]) -> UsfP7Snapshot:
             code=UsfP7RejectionCode.ARTIFACT_DIGEST_MISMATCH,
             rule_id="USF-P7-SNAPSHOT",
         )
+    validated_telemetry = _validate_embedded_ac_matrix_telemetry(
+        payload["ac_matrix_telemetry"],
+        as_bundle_error=False,
+    )
     return UsfP7Snapshot(
         schema_version=str(payload["schema_version"]),
         studio_schema_version=str(payload["studio_schema_version"]),
@@ -3096,6 +4290,7 @@ def verify_usf_p7_snapshot(payload: Mapping[str, Any]) -> UsfP7Snapshot:
         xcf_open_blockers=tuple(str(item) for item in payload["xcf_open_blockers"]),
         xcf_open_majors=tuple(str(item) for item in payload["xcf_open_majors"]),
         ready_for_external_freeze_review=bool(payload["ready_for_external_freeze_review"]),
+        ac_matrix_telemetry=validated_telemetry,
         snapshot_sha256=computed_sha,
     )
 
@@ -3191,11 +4386,22 @@ def export_usf_p7_bundle(
     *,
     resolved_finding_ids: Sequence[str] = (),
     output_path: Path | None = None,
+    ac_matrix_telemetry_source: Mapping[str, Any]
+    | UsfAcMatrixTelemetryV1
+    | str
+    | bytes
+    | Path
+    | None = None,
+    now_utc: str | None = None,
 ) -> dict[str, Any]:
     """Exporta bundle normativo USF P7 com digest SHA-256 canônico (RFC 8785 JCS) autoverificado."""
     dag = validate_lab_dependency_dag()
     xcf = evaluate_xcf_freeze_readiness(resolved_finding_ids)
     views = summarize_usf_p7_studio_views()
+    telemetry_eval = evaluate_usf_ac_matrix_telemetry(
+        ac_matrix_telemetry_source,
+        now_utc=now_utc,
+    )
 
     bundle: dict[str, Any] = {
         "schema_version": USF_P7_BUNDLE_SCHEMA_VERSION,
@@ -3224,6 +4430,7 @@ def export_usf_p7_bundle(
         "xcf_open_blockers": list(xcf["open_blockers"]),
         "xcf_open_majors": list(xcf["open_majors"]),
         "ready_for_external_freeze_review": bool(xcf["ready_for_external_freeze_review"]),
+        "ac_matrix_telemetry": telemetry_eval.to_dict(),
     }
     bundle["bundle_sha256"] = compute_usf_bundle_jcs_sha256(bundle)
     verify_usf_p7_bundle_jcs(bundle)
@@ -3360,6 +4567,12 @@ def verify_usf_p7_bundle_jcs(
             f"divergente (esperado={expected_digest}, calculado={computed_digest}).",
             code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
             rule_id="USF-P7-JCS-DIGEST",
+        )
+
+    if "ac_matrix_telemetry" in parsed:
+        _validate_embedded_ac_matrix_telemetry(
+            parsed["ac_matrix_telemetry"],
+            as_bundle_error=True,
         )
 
     if schema_version == USF_P7_M6_BUNDLE_SCHEMA_VERSION and "usf_p7_bundle" in parsed:
@@ -3503,9 +4716,35 @@ class UsfP7StudioAdapter:
         self,
         *,
         resolved_finding_ids: Sequence[str] = (),
+        ac_matrix_telemetry_source: Mapping[str, Any]
+        | UsfAcMatrixTelemetryV1
+        | str
+        | bytes
+        | Path
+        | None = None,
+        now_utc: str | None = None,
     ) -> UsfP7Snapshot:
         """Exporta snapshot determinístico e verificável da postura normativa USF P7."""
-        return export_usf_p7_snapshot(resolved_finding_ids=resolved_finding_ids)
+        return export_usf_p7_snapshot(
+            resolved_finding_ids=resolved_finding_ids,
+            ac_matrix_telemetry_source=ac_matrix_telemetry_source,
+            now_utc=now_utc,
+        )
+
+    def compute_ac_matrix_telemetry_jcs_sha256(
+        self, payload: Mapping[str, Any] | UsfAcMatrixTelemetryV1
+    ) -> str:
+        """Calcula o digest `sha256:<64 hex>` RFC 8785 JCS da telemetria `AC-01..AC-16`."""
+        return compute_usf_ac_matrix_telemetry_jcs_sha256(payload)
+
+    def evaluate_ac_matrix_telemetry(
+        self,
+        source: Mapping[str, Any] | UsfAcMatrixTelemetryV1 | str | bytes | Path | None,
+        *,
+        now_utc: str | None = None,
+    ) -> UsfAcMatrixTelemetryEvaluation:
+        """Avalia telemetria viva `AC-01..AC-16` em modo estritamente fail-closed."""
+        return evaluate_usf_ac_matrix_telemetry(source, now_utc=now_utc)
 
     def compute_bundle_jcs_sha256(self, payload: Mapping[str, Any]) -> str:
         """Calcula o digest SHA-256 canônico (RFC 8785 JCS) do bundle USF P7."""
@@ -3569,6 +4808,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=[],
         help="Identificador de achado XCF resolvido (pode ser repetido).",
     )
+    snap_cmd.add_argument(
+        "--ac-matrix-telemetry",
+        type=Path,
+        default=None,
+        help="Caminho opcional do snapshot JSON UsfAcMatrixTelemetryV1 (usf.telemetry.ac-matrix.v1).",
+    )
+    snap_cmd.add_argument(
+        "--now-utc",
+        type=str,
+        default=None,
+        help="Timestamp ISO-8601 UTC opcional para avaliação determinística de TTL.",
+    )
 
     bundle_cmd = sub.add_parser(
         "bundle",
@@ -3585,6 +4836,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="append",
         default=[],
         help="Identificador de achado XCF resolvido (pode ser repetido).",
+    )
+    bundle_cmd.add_argument(
+        "--ac-matrix-telemetry",
+        type=Path,
+        default=None,
+        help="Caminho opcional do snapshot JSON UsfAcMatrixTelemetryV1 (usf.telemetry.ac-matrix.v1).",
+    )
+    bundle_cmd.add_argument(
+        "--now-utc",
+        type=str,
+        default=None,
+        help="Timestamp ISO-8601 UTC opcional para avaliação determinística de TTL.",
+    )
+
+    telemetry_cmd = sub.add_parser(
+        "ac-matrix-telemetry",
+        help="Avalia em modo fail-closed um snapshot de telemetria viva AC-01..AC-16 (usf.telemetry.ac-matrix.v1).",
+    )
+    telemetry_cmd.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        help="Caminho do arquivo JSON UsfAcMatrixTelemetryV1 (ausente -> FAIL_CLOSED_MISSING).",
+    )
+    telemetry_cmd.add_argument(
+        "--now-utc",
+        type=str,
+        default=None,
+        help="Timestamp ISO-8601 UTC opcional para avaliação determinística de TTL.",
     )
 
     verify_cmd = sub.add_parser(
@@ -3653,6 +4933,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         snapshot = export_usf_p7_snapshot(
             resolved_finding_ids=tuple(args.resolved_finding),
             output_path=args.output,
+            ac_matrix_telemetry_source=args.ac_matrix_telemetry,
+            now_utc=args.now_utc,
         )
         print(
             json.dumps(
@@ -3669,6 +4951,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         bundle = export_usf_p7_bundle(
             resolved_finding_ids=tuple(args.resolved_finding),
             output_path=args.output,
+            ac_matrix_telemetry_source=args.ac_matrix_telemetry,
+            now_utc=args.now_utc,
         )
         print(
             json.dumps(
@@ -3680,6 +4964,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         )
         return 0
+
+    if args.command == "ac-matrix-telemetry":
+        evaluation = evaluate_usf_ac_matrix_telemetry(
+            args.input,
+            now_utc=args.now_utc,
+        )
+        print(
+            json.dumps(
+                evaluation.to_dict(),
+                indent=2,
+                ensure_ascii=False,
+                sort_keys=True,
+                allow_nan=False,
+            )
+        )
+        return 0 if evaluation.status.is_verified() else 3
 
     if args.command == "verify-bundle":
         contract = enforce_usf_p7_bundle_gate(
@@ -3777,7 +5077,27 @@ def cli_entrypoint() -> None:
 
 
 __all__ = [
+    "AcGateTelemetryEntry",
+    "LabTelemetryEntry",
+    "NormativeGatesSnapshot",
     "ORIGINAL_RC4_SOURCE_127ED848",
+    "TelemetryFreshnessStatus",
+    "USF_AC_MATRIX_AC_GATE_ALLOWED_KEYS",
+    "USF_AC_MATRIX_CANONICAL_AC_GATE_COUNT",
+    "USF_AC_MATRIX_CANONICAL_GATES",
+    "USF_AC_MATRIX_CANONICAL_LABS",
+    "USF_AC_MATRIX_CANONICAL_LAB_COUNT",
+    "USF_AC_MATRIX_DEFAULT_MAX_AGE_SECONDS",
+    "USF_AC_MATRIX_EVALUATION_ALLOWED_KEYS",
+    "USF_AC_MATRIX_LAB_ALLOWED_KEYS",
+    "USF_AC_MATRIX_MAX_AGE_SECONDS_LIMIT",
+    "USF_AC_MATRIX_NORMATIVE_GATES_ALLOWED_KEYS",
+    "USF_AC_MATRIX_TELEMETRY_ALLOWED_KEYS",
+    "USF_AC_MATRIX_TELEMETRY_AUTHORITY_NOTICE",
+    "USF_AC_MATRIX_TELEMETRY_FREEZE_GATE",
+    "USF_AC_MATRIX_TELEMETRY_POLICY_AUTHORITY_REF",
+    "USF_AC_MATRIX_TELEMETRY_RC4_STATUS",
+    "USF_AC_MATRIX_TELEMETRY_SCHEMA_VERSION",
     "USF_EXEC_002_ISOLATION_DIMENSIONS",
     "USF_FHS_COMPATIBILITY_MATRIX",
     "USF_FS_MANDATORY_TESTS",
@@ -3819,6 +5139,11 @@ __all__ = [
     "USF_TRUST_CRITERIA",
     "USF_TRUST_MAX_DELEGATION_DEPTH",
     "USF_XCF_FINDINGS",
+    "UsfAcEpistemicClaim",
+    "UsfAcEvidenceVerdict",
+    "UsfAcMatrixTelemetryConsumerPort",
+    "UsfAcMatrixTelemetryEvaluation",
+    "UsfAcMatrixTelemetryV1",
     "UsfArtifactPublishRequest",
     "UsfArtifactPublishResult",
     "UsfArtifactState",
@@ -3872,11 +5197,13 @@ __all__ = [
     "WormBlockReceipt",
     "bind_receipt_to_usf_p7_worm",
     "cli_entrypoint",
+    "compute_usf_ac_matrix_telemetry_jcs_sha256",
     "compute_usf_bundle_jcs_sha256",
     "enforce_usf_p7_bundle_gate",
     "evaluate_isolation_profile",
     "evaluate_mount_request",
     "evaluate_temporary_lease_cleanup",
+    "evaluate_usf_ac_matrix_telemetry",
     "evaluate_worm_gc_request",
     "evaluate_xcf_freeze_readiness",
     "export_usf_p7_bundle",

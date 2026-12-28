@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -190,7 +191,7 @@ def test_agi_n1_stages_compliance_e_script_verify_m6_com_usf_p7(tmp_path: Path) 
 
     script_bundle_path = tmp_path / "script_m6_usf_p7_bundle.json"
     env = {
-        **dict(subprocess.os.environ),
+        **dict(os.environ),
         "PYTHONPATH": ":".join(
             [
                 str(REPO_ROOT / "packages" / "agi-core" / "src"),
@@ -335,3 +336,210 @@ def test_copilot_effect_ledger_reconcilia_via_usf_p7_e_enforca_xcf002() -> None:
             worm_record=quarantined_worm,
             target_state=EffectLedgerState.COMPENSATE,
         )
+
+
+def _make_live_ac_matrix_telemetry_file(
+    path: Path,
+    *,
+    measured_at_utc: str = "2026-12-27T12:00:00Z",
+    max_age_seconds: int = 900,
+) -> Path:
+    from agi_core.langgraph_contract import canonical_json_dumps
+    from agi_core.usf_p7_studio import (
+        USF_AC_MATRIX_CANONICAL_GATES,
+        USF_AC_MATRIX_CANONICAL_LABS,
+        USF_AC_MATRIX_TELEMETRY_SCHEMA_VERSION,
+        NormativeGatesSnapshot,
+        TelemetryFreshnessStatus,
+        UsfAcEpistemicClaim,
+        UsfAcEvidenceVerdict,
+        compute_usf_ac_matrix_telemetry_jcs_sha256,
+    )
+
+    unimplemented = {"LAB-08", "LAB-19"}
+    payload: dict[str, Any] = {
+        "schema_version": USF_AC_MATRIX_TELEMETRY_SCHEMA_VERSION,
+        "measured_at_utc": measured_at_utc,
+        "max_age_seconds": max_age_seconds,
+        "status": TelemetryFreshnessStatus.VERIFIED.value,
+        "normative_gates": NormativeGatesSnapshot.canonical().to_dict(),
+        "ac_gates": [
+            {
+                "ac_id": ac_id,
+                "criterion": criterion,
+                "expected_evidence": expected_evidence,
+                "test_symbol": test_symbol,
+                "verdict": UsfAcEvidenceVerdict.PASS.value,
+                "evidence_digest": "sha256:" + hashlib.sha256(f"ac:{ac_id}".encode()).hexdigest(),
+                "summary_pt_br": f"{ac_id} aprovado.",
+            }
+            for ac_id, criterion, expected_evidence, test_symbol in USF_AC_MATRIX_CANONICAL_GATES
+        ],
+        "labs": [
+            {
+                "lab_id": lab_id,
+                "domain": domain,
+                "implemented": lab_id not in unimplemented,
+                "epistemic_claim": (
+                    UsfAcEpistemicClaim.VERIFIED.value
+                    if lab_id not in unimplemented
+                    else UsfAcEpistemicClaim.DECLARED.value
+                ),
+                "verdict": (
+                    UsfAcEvidenceVerdict.PASS.value
+                    if lab_id not in unimplemented
+                    else UsfAcEvidenceVerdict.NOT_RUN.value
+                ),
+                "probe_digest": "sha256:" + hashlib.sha256(f"lab:{lab_id}".encode()).hexdigest(),
+                "summary_pt_br": (
+                    f"{lab_id} verificado."
+                    if lab_id not in unimplemented
+                    else f"{lab_id} declarado (não implementado)."
+                ),
+            }
+            for lab_id, domain in USF_AC_MATRIX_CANONICAL_LABS
+        ],
+    }
+    payload["jcs_sha256"] = compute_usf_ac_matrix_telemetry_jcs_sha256(payload)
+    path.write_text(canonical_json_dumps(payload), encoding="utf-8")
+    return path
+
+
+def test_usf_ac_matrix_live_telemetry_consumers_cli_m6_e_isolamento_tcb(
+    tmp_path: Path, capsys: Any
+) -> None:
+    """Teste consumidor ponta a ponta: falha imediatamente se o validador vivo for removido ou substituído por estado estático."""
+    from agi_n1_stages.compliance import export_usf_p7_compliance_bundle
+    from agievm_client import cli as agievm_cli
+    from agievm_client.errors import ExitCodes
+
+    # 1. `agievm usf-p7 ac-matrix-telemetry` sem arquivo -> FAIL_CLOSED_MISSING (exit 3)
+    rc_missing = agievm_cli.main(
+        ["usf-p7", "ac-matrix-telemetry", "--now-utc", "2026-12-27T12:05:00Z"]
+    )
+    assert rc_missing == ExitCodes.VERIFICATION_ERROR
+    out_missing = json.loads(capsys.readouterr().out)
+    assert out_missing["status"] == "FAIL_CLOSED_MISSING"
+    assert out_missing["passed_ac_count"] is None
+    assert out_missing["implemented_lab_count"] is None
+    assert out_missing["snapshot"] is None
+
+    # 2. Com arquivo válido -> VERIFIED (exit 0); expirado -> FAIL_CLOSED_EXPIRED (exit 3)
+    telemetry_path = _make_live_ac_matrix_telemetry_file(
+        tmp_path / "live_ac_matrix.json",
+        measured_at_utc="2026-12-27T12:00:00Z",
+        max_age_seconds=900,
+    )
+    rc_ok = agievm_cli.main(
+        [
+            "usf-p7",
+            "ac-matrix-telemetry",
+            "--input",
+            str(telemetry_path),
+            "--now-utc",
+            "2026-12-27T12:10:00Z",
+        ]
+    )
+    assert rc_ok == ExitCodes.OK
+    out_ok = json.loads(capsys.readouterr().out)
+    assert out_ok["status"] == "VERIFIED"
+    assert out_ok["passed_ac_count"] == 16
+    assert out_ok["implemented_lab_count"] == 23
+
+    rc_exp = agievm_cli.main(
+        [
+            "usf-p7",
+            "ac-matrix-telemetry",
+            "--input",
+            str(telemetry_path),
+            "--now-utc",
+            "2026-12-27T12:15:01Z",
+        ]
+    )
+    assert rc_exp == ExitCodes.VERIFICATION_ERROR
+    out_exp = json.loads(capsys.readouterr().out)
+    assert out_exp["status"] == "FAIL_CLOSED_EXPIRED"
+    assert out_exp["snapshot"] is None
+
+    # 3. `agievm usf-p7 snapshot` e `bundle` carregam telemetria viva ou rebaixam fail-closed
+    rc_snap_live = agievm_cli.main(
+        [
+            "usf-p7",
+            "snapshot",
+            "--ac-matrix-telemetry",
+            str(telemetry_path),
+            "--now-utc",
+            "2026-12-27T12:05:00Z",
+        ]
+    )
+    assert rc_snap_live == ExitCodes.OK
+    snap_live_out = json.loads(capsys.readouterr().out)
+    assert snap_live_out["ac_matrix_telemetry"]["status"] == "VERIFIED"
+    assert snap_live_out["ac_matrix_telemetry"]["passed_ac_count"] == 16
+
+    # 4. `python3 -O scripts/verify_m6_compliance.py` preserva isolamento TCB e reflete telemetria viva
+    env = {
+        **dict(os.environ),
+        "PYTHONPATH": ":".join(
+            [
+                str(REPO_ROOT / "packages" / "agi-core" / "src"),
+                str(REPO_ROOT / "packages" / "agi-n1-stages" / "src"),
+                str(REPO_ROOT / "tools" / "agievm_verifier" / "src"),
+                str(REPO_ROOT),
+            ]
+        ),
+    }
+    m6_missing_bundle = tmp_path / "m6_missing.json"
+    proc_missing = subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            str(REPO_ROOT / "scripts" / "verify_m6_compliance.py"),
+            "--export-usf-p7-bundle",
+            str(m6_missing_bundle),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_missing.returncode == 0, f"stderr={proc_missing.stderr}"
+    m6_missing_out = json.loads(proc_missing.stdout)
+    assert m6_missing_out["usf_p7"]["ac_matrix_telemetry_status"] == "FAIL_CLOSED_MISSING"
+    assert m6_missing_out["usf_p7"]["ac_matrix_passed_count"] is None
+    assert m6_missing_out["usf_p7"]["ac_matrix_implemented_lab_count"] is None
+
+    m6_live_bundle = tmp_path / "m6_live.json"
+    proc_live = subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            str(REPO_ROOT / "scripts" / "verify_m6_compliance.py"),
+            "--export-usf-p7-bundle",
+            str(m6_live_bundle),
+            "--ac-matrix-telemetry",
+            str(telemetry_path),
+            "--now-utc",
+            "2026-12-27T12:05:00Z",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_live.returncode == 0, f"stderr={proc_live.stderr}"
+    m6_live_out = json.loads(proc_live.stdout)
+    assert m6_live_out["usf_p7"]["ac_matrix_telemetry_status"] == "VERIFIED"
+    assert m6_live_out["usf_p7"]["ac_matrix_passed_count"] == 16
+    assert m6_live_out["usf_p7"]["ac_matrix_implemented_lab_count"] == 23
+
+    # 5. `export_usf_p7_compliance_bundle` sem telemetria -> FAIL_CLOSED_MISSING (sem `copilot` carregado)
+    if "agi_core.copilot" not in sys.modules:
+        bundle_no_tel = export_usf_p7_compliance_bundle(
+            stage0_receipts=[_sample_stage0_receipt()],
+        )
+        assert bundle_no_tel["ac_matrix_telemetry"]["status"] == "FAIL_CLOSED_MISSING"
+        assert bundle_no_tel["ac_matrix_telemetry"]["passed_ac_count"] is None
+        assert "agi_core.copilot" not in sys.modules
