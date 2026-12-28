@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VERIFIER_SCRIPT = REPO_ROOT / "scripts" / "verify_agi_n1_compliance.py"
+M6_VERIFIER_SCRIPT = REPO_ROOT / "scripts" / "verify_m6_compliance.py"
 NOW_EPOCH = 1_800_000_000
 
 
@@ -696,3 +697,123 @@ def test_compliance_verifier_enforces_f01_f02_closed_schema_strict_types_and_sur
         assert report["errors"], (
             f"{label}: esperado ao menos um erro estruturado em report['errors']"
         )
+
+
+def test_compliance_and_m6_verifiers_block_copilot_under_python_dash_O(tmp_path: Path) -> None:
+    """`verify_agi_n1_compliance.py` e `verify_m6_compliance.py` falham fechados sob `python3 -O` quando `agi_core.copilot` está em `sys.modules`."""
+    orchestrator, consents = _build_orchestrator()
+    attendant_key = Ed25519PrivateKey.generate()
+
+    case = CaseInput(
+        case_id="case-tcb-dash-o",
+        text="Atendimento regular sem dados pessoais em texto claro",
+        consent_scope="consent-lgpd-atendimento-v1",
+        risk_score_bps=1800,
+        complexity_bps=2500,
+        evidence_refs=("ev-tcb-dash-o",),
+        evidence_coverage_bps=9300,
+        baseline_aht_ms=120_000,
+    )
+    out = orchestrator.process_case(case, now_epoch=NOW_EPOCH)
+    hd = orchestrator.record_human_decision(
+        receipt=out.receipt,
+        attendant_id="atendente-01",
+        attendant_private_key=attendant_key,
+        decision_kind="APPROVED_BY_HUMAN",
+        final_action_payload="acao-final-tcb-dash-o",
+        baseline_aht_ms=120_000,
+        now_epoch=NOW_EPOCH,
+    )
+
+    valid_bundle = {
+        "pinned_models": {"arkhe-copilot-n1": "1.1.0"},
+        "consent_scopes": [c.to_dict() for c in consents.values()],
+        "receipts": [out.receipt.to_dict()],
+        "human_decisions": [hd.to_dict()],
+    }
+    bundle_path = tmp_path / "valid_bundle_dash_o.json"
+    bundle_path.write_text(json.dumps(valid_bundle, ensure_ascii=False), encoding="utf-8")
+
+    # Execução limpa sob `python3 -O` (sem `agi_core.copilot`) deve continuar passando.
+    clean_compliance = subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            str(VERIFIER_SCRIPT),
+            str(bundle_path),
+            "--now-epoch",
+            str(NOW_EPOCH),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert clean_compliance.returncode == 0, (
+        f"verify_agi_n1_compliance.py falhou em execução limpa sob -O: "
+        f"rc={clean_compliance.returncode}, stderr={clean_compliance.stderr}"
+    )
+    assert json.loads(clean_compliance.stdout)["ok"] is True
+
+    clean_m6 = subprocess.run(
+        [sys.executable, "-O", str(M6_VERIFIER_SCRIPT)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert clean_m6.returncode == 0, (
+        f"verify_m6_compliance.py falhou em execução limpa sob -O: "
+        f"rc={clean_m6.returncode}, stderr={clean_m6.stderr}"
+    )
+    assert json.loads(clean_m6.stdout)["status"] == "OK"
+
+    # Com `agi_core.copilot` em `sys.modules` sob `python3 -O`, ambos os CLIs devem falhar fechados (rc != 0).
+    injected_probe = (
+        "import runpy, sys, types; "
+        "sys.modules['agi_core.copilot'] = types.ModuleType('agi_core.copilot'); "
+        "script = sys.argv[1]; "
+        "sys.argv = [script, *sys.argv[2:]]; "
+        "runpy.run_path(script, run_name='__main__')"
+    )
+
+    proc_compliance = subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            "-c",
+            injected_probe,
+            str(VERIFIER_SCRIPT),
+            str(bundle_path),
+            "--now-epoch",
+            str(NOW_EPOCH),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_compliance.returncode != 0, (
+        "verify_agi_n1_compliance.py aceitou execução sob -O com agi_core.copilot em sys.modules: "
+        f"stdout={proc_compliance.stdout!r}, stderr={proc_compliance.stderr!r}"
+    )
+    combined_compliance = proc_compliance.stdout + proc_compliance.stderr
+    assert "TCB_ISOLATION_VIOLATION" in combined_compliance
+    assert "agi_core.copilot" in combined_compliance
+
+    proc_m6 = subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            "-c",
+            injected_probe,
+            str(M6_VERIFIER_SCRIPT),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_m6.returncode != 0, (
+        "verify_m6_compliance.py aceitou execução sob -O com agi_core.copilot em sys.modules: "
+        f"stdout={proc_m6.stdout!r}, stderr={proc_m6.stderr!r}"
+    )
+    combined_m6 = proc_m6.stdout + proc_m6.stderr
+    assert "TCB_ISOLATION_VIOLATION" in combined_m6
+    assert "agi_core.copilot" in combined_m6

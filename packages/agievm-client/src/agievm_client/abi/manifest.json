@@ -61,9 +61,9 @@
       "file_sha256": "967eb134f3c4aa1bbcc5eb39dabeb579fbc2bc15ae03cd4271044f3c984dea51"
     },
     "ModelRegistry": {
-      "abi_sha256": "dbc02e8c55fa2e4ae97405aece49954c77faf2a5992e738565eac6183bc5c934",
+      "abi_sha256": "242e8b4f41b6337a96760ac811283742793631bcb478f017dcf14b7c962afecc",
       "file": "ModelRegistry.json",
-      "file_sha256": "d286d43ef596e999985ae2734fb1303e1bfa129094e900cc82900407ca66a478"
+      "file_sha256": "97ce54fc34154c44003ae3cb2d9c826fbbed6fee8a94d9e10af5b9e3496ef563"
     },
     "PqStarkVerifierAdapter": {
       "abi_sha256": "1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7",
