@@ -178,6 +178,41 @@ def canonical_jcs_bytes(payload: Any) -> bytes:
     return _serialize_jcs_value(payload).encode("utf-8")
 
 
+def _parse_strict_finite_float(raw_num: str) -> float:
+    """Converte literal float JSON em O(1) rejeitando overflow IEEE-754 (`1e309`, `-1e309`)."""
+    parsed = float(raw_num)
+    if not math.isfinite(parsed):
+        raise json.JSONDecodeError(
+            "Literal numérico JSON não-finito (overflow IEEE-754) proibido (AACA/F0.1): "
+            f"{raw_num!r}.",
+            raw_num,
+            0,
+        )
+    return parsed
+
+
+def _validate_and_normalize_json_value(value: Any) -> Any:
+    """Valida UTF-8 estrito (sem surrogates) e normaliza strings/chaves em NFC em O(N)."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise json.JSONDecodeError(
+                "Sequência UTF-8/surrogate inválida proibida (AACA/F0.1).",
+                "",
+                0,
+            ) from exc
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, list):
+        return [_validate_and_normalize_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            _validate_and_normalize_json_value(k): _validate_and_normalize_json_value(v)
+            for k, v in value.items()
+        }
+    return value
+
+
 def strict_json_loads(raw: str | bytes) -> Any:
     """Desserializa JSON em modo fail-closed conforme contrato normativo AACA/F0.1.
 
@@ -192,9 +227,24 @@ def strict_json_loads(raw: str | bytes) -> Any:
     Normaliza todas as chaves e valores string decodificados para Unicode NFC.
     """
     if isinstance(raw, (bytes, bytearray)):
-        text = bytes(raw).decode("utf-8")
+        try:
+            text = bytes(raw).decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise json.JSONDecodeError(
+                "Sequência UTF-8 inválida proibida (AACA/F0.1).",
+                "",
+                0,
+            ) from exc
     elif isinstance(raw, str):
         text = raw
+        try:
+            text.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise json.JSONDecodeError(
+                "Sequência UTF-8/surrogate inválida proibida (AACA/F0.1).",
+                "",
+                0,
+            ) from exc
     else:
         raise TypeError(f"strict_json_loads espera str ou bytes; obtido {type(raw).__name__}.")
 
@@ -207,9 +257,18 @@ def strict_json_loads(raw: str | bytes) -> Any:
 
     def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
+        seen_raw: set[str] = set()
         seen_nfc: dict[str, str] = {}
         for key, value in pairs:
-            if key in result:
+            try:
+                key.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise json.JSONDecodeError(
+                    "Chave JSON contém sequência UTF-8/surrogate inválida proibida (AACA/F0.1).",
+                    text,
+                    0,
+                ) from exc
+            if key in seen_raw:
                 raise json.JSONDecodeError(
                     f"Chave JSON duplicada proibida (AACA/F0.1): {key!r}.",
                     text,
@@ -223,15 +282,18 @@ def strict_json_loads(raw: str | bytes) -> Any:
                     text,
                     0,
                 )
+            seen_raw.add(key)
             seen_nfc[nfc_key] = key
-            result[key] = value
+            result[nfc_key] = value
         return result
 
-    return json.loads(
+    parsed = json.loads(
         text,
         object_pairs_hook=_strict_object_pairs_hook,
         parse_constant=_reject_non_finite_constant,
+        parse_float=_parse_strict_finite_float,
     )
+    return _validate_and_normalize_json_value(parsed)
 
 
 def _assert_not_pickle_bytes(
