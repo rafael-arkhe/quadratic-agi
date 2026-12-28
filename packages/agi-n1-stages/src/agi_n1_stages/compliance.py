@@ -845,7 +845,7 @@ class UsfP7BundleProvider(Protocol):
 def export_usf_p7_compliance_bundle(
     *,
     stage0_receipts: list[dict[str, Any]],
-    usf_p7_provider: UsfP7BundleProvider | None = None,
+    usf_p7_provider: UsfP7BundleProvider,
     compliance_dir: Path | None = None,
     output_path: Path | None = None,
     resolved_finding_ids: tuple[str, ...] = (),
@@ -860,7 +860,7 @@ def export_usf_p7_compliance_bundle(
     - `policy_authority="USF-FND-003"`
     - `ORIGINAL_RC4_SOURCE_127ED848="NOT_RECOVERED"`
     - Avaliação viva fail-closed da telemetria `AC-01..AC-16` (`usf.telemetry.ac-matrix.v1`)
-    - Isolamento TCB (`agi_core.copilot` não carregado).
+    - Isolamento TCB (`agi_core.copilot` não carregado; sem importação de `agi_core` em `compliance.py`).
     """
     import sys
 
@@ -868,57 +868,25 @@ def export_usf_p7_compliance_bundle(
         raise RuntimeError(
             "[TCB_ISOLATION_VIOLATION] agi_core.copilot não pode ser carregado em compliance.py."
         )
-
-    if usf_p7_provider is not None:
-        if not isinstance(usf_p7_provider, UsfP7BundleProvider):
-            raise TypeError(
-                "FAIL_CLOSED: usf_p7_provider deve implementar o protocolo UsfP7BundleProvider."
-            )
-        evaluate_telemetry = usf_p7_provider.evaluate_ac_matrix_telemetry
-        export_snapshot_fn = usf_p7_provider.export_snapshot
-        verify_snapshot_fn = usf_p7_provider.verify_snapshot
-        export_bundle_fn = usf_p7_provider.export_bundle
-        compute_jcs_sha256_fn = usf_p7_provider.compute_bundle_jcs_sha256
-        verify_bundle_jcs_fn = usf_p7_provider.verify_bundle_jcs
-    else:
-        try:
-            from agi_core.usf_p7_studio import (
-                compute_usf_bundle_jcs_sha256 as compute_jcs_sha256_fn,
-            )
-            from agi_core.usf_p7_studio import (
-                evaluate_usf_ac_matrix_telemetry as evaluate_telemetry,
-            )
-            from agi_core.usf_p7_studio import (
-                export_usf_p7_bundle as export_bundle_fn,
-            )
-            from agi_core.usf_p7_studio import (
-                export_usf_p7_snapshot as export_snapshot_fn,
-            )
-            from agi_core.usf_p7_studio import (
-                verify_usf_p7_bundle_jcs as verify_bundle_jcs_fn,
-            )
-            from agi_core.usf_p7_studio import (
-                verify_usf_p7_snapshot as verify_snapshot_fn,
-            )
-        except ImportError as exc:
-            raise RuntimeError(
-                "FAIL_CLOSED: núcleo agi_core.usf_p7_studio indisponível para exportar bundle USF P7."
-            ) from exc
+    if not isinstance(usf_p7_provider, UsfP7BundleProvider):
+        raise TypeError(
+            "FAIL_CLOSED: usf_p7_provider deve implementar o protocolo UsfP7BundleProvider."
+        )
 
     trail = export_independent_audit_trail(
         stage0_receipts=stage0_receipts,
         compliance_dir=compliance_dir,
     )
-    telemetry_eval = evaluate_telemetry(
+    telemetry_eval = usf_p7_provider.evaluate_ac_matrix_telemetry(
         ac_matrix_telemetry_source,
         now_utc=now_utc,
     )
-    snapshot = export_snapshot_fn(
+    snapshot = usf_p7_provider.export_snapshot(
         resolved_finding_ids=resolved_finding_ids,
         ac_matrix_telemetry_source=ac_matrix_telemetry_source,
         now_utc=now_utc,
     )
-    verified_snapshot = verify_snapshot_fn(snapshot.to_dict())
+    verified_snapshot = usf_p7_provider.verify_snapshot(snapshot.to_dict())
     if (
         verified_snapshot.freeze_authorized is not False
         or verified_snapshot.freeze_gate_status != USF_P7_FREEZE_GATE_STATUS
@@ -929,7 +897,7 @@ def export_usf_p7_compliance_bundle(
             "FAIL_CLOSED: postura normativa USF P7 inválida ao vincular evidência de conformidade M6."
         )
 
-    usf_bundle = export_bundle_fn(
+    usf_bundle = usf_p7_provider.export_bundle(
         resolved_finding_ids=resolved_finding_ids,
         ac_matrix_telemetry_source=ac_matrix_telemetry_source,
         now_utc=now_utc,
@@ -955,8 +923,10 @@ def export_usf_p7_compliance_bundle(
         "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
     }
     normalized_bundle = canonicalize_json_value(bundle)
-    normalized_bundle["bundle_sha256"] = compute_jcs_sha256_fn(normalized_bundle)
-    verify_bundle_jcs_fn(normalized_bundle)
+    normalized_bundle["bundle_sha256"] = usf_p7_provider.compute_bundle_jcs_sha256(
+        normalized_bundle
+    )
+    usf_p7_provider.verify_bundle_jcs(normalized_bundle)
 
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)

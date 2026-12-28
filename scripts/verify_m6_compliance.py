@@ -106,8 +106,19 @@ def main(argv: list[str] | None = None) -> int:
         "audit_trail_sha256": trail["audit_trail_sha256"],
     }
     if args.export_usf_p7_bundle is not None:
+        core_src = _REPO_ROOT / "packages" / "agi-core" / "src"
+        if core_src.is_dir() and str(core_src) not in sys.path:
+            sys.path.insert(0, str(core_src))
+        try:
+            from agi_core.usf_p7_studio import UsfP7StudioAdapter
+        except ImportError as exc:
+            raise RuntimeError(
+                "FAIL_CLOSED: núcleo agi_core.usf_p7_studio indisponível para exportar bundle USF P7."
+            ) from exc
+
         usf_bundle = export_usf_p7_compliance_bundle(
             stage0_receipts=stage0_receipts,
+            usf_p7_provider=UsfP7StudioAdapter(),
             output_path=args.export_usf_p7_bundle,
             ac_matrix_telemetry_source=args.ac_matrix_telemetry,
             now_utc=args.now_utc,
