@@ -423,7 +423,7 @@ def test_agi_n1_stages_ast_enforces_strict_json_and_allow_nan_false() -> None:
 
 
 def test_f01_strict_json_contract_rejects_nan_infinity_duplicate_keys_and_nfc_collisions() -> None:
-    """Testes negativos do contrato F0.1 em `agi_n1_stages.governance.schema` e `telemetry`."""
+    """Testes negativos do contrato F0.1 em `agi_n1_stages.governance.schema` e `agi_n1_stages.telemetry`."""
     from agi_n1_stages import telemetry
     from agi_n1_stages.governance.schema import (
         canonical_json_bytes,
@@ -438,29 +438,43 @@ def test_f01_strict_json_contract_rejects_nan_infinity_duplicate_keys_and_nfc_co
         '{"metric": -Infinity}',
         '{"metric": 1e309}',
         '{"metric": -1e309}',
-        '{"s": "\\ud800"}',
-        '{"\\ud800": 1}',
         '{"k": 1, "k": 2}',
         '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+        '{"\\ud800": 1}',
+        '{"k": "\\ud800"}',
     ):
-        with pytest.raises(ValueError, match="FAIL_CLOSED"):
-            loads_strict_json(bad_json)
-        with pytest.raises(ValueError, match="FAIL_CLOSED"):
-            loads_strict_json_object(bad_json, context="teste")
-        with pytest.raises(ValueError, match="FAIL_CLOSED"):
-            telemetry.loads_strict_json(bad_json)
-        with pytest.raises(ValueError, match="FAIL_CLOSED"):
-            telemetry.loads_strict_json_object(bad_json, context="teste-telemetry")
+        for loader in (loads_strict_json, telemetry.loads_strict_json):
+            with pytest.raises(ValueError, match="FAIL_CLOSED") as exc_info:
+                loader(bad_json)
+            assert not isinstance(exc_info.value, UnicodeError)
+        for obj_loader in (loads_strict_json_object, telemetry.loads_strict_json_object):
+            with pytest.raises(ValueError, match="FAIL_CLOSED") as exc_info:
+                obj_loader(bad_json, context="teste")
+            assert not isinstance(exc_info.value, UnicodeError)
 
-    with pytest.raises(ValueError, match="FAIL_CLOSED"):
-        loads_strict_json_object("[1, 2, 3]", context="teste-raiz-lista")
+    for bad_root_json in ("1e309", "-1e309", '"\\ud800"', '["\\ud800"]'):
+        for loader in (loads_strict_json, telemetry.loads_strict_json):
+            with pytest.raises(ValueError, match="FAIL_CLOSED") as exc_info:
+                loader(bad_root_json)
+            assert not isinstance(exc_info.value, UnicodeError)
 
-    # Chaves e valores em NFD devem ser normalizados para NFC sem retenção de NFD.
-    nfd_json = '{"cafe\\u0301": "cafe\\u0301", "nested": ["a\\u0301"]}'
-    parsed_nfd = loads_strict_json_object(nfd_json, context="teste-nfd")
-    assert parsed_nfd == {"caf\u00e9": "caf\u00e9", "nested": ["\u00e1"]}
-    assert "cafe\u0301" not in parsed_nfd
-    assert telemetry.loads_strict_json_object(nfd_json, context="teste-nfd-telemetry") == parsed_nfd
+    for obj_loader in (loads_strict_json_object, telemetry.loads_strict_json_object):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            obj_loader("[1, 2, 3]", context="teste-raiz-lista")
+
+    # Chaves e valores NFD devem ser normalizados para NFC sem retenção de NFD na desserialização estrita.
+    nfd_json = '{"cafe\\u0301": "cafe\\u0301", "lista": ["cafe\\u0301", "a\\u0301"]}'
+    expected_nfc = {"caf\u00e9": "caf\u00e9", "lista": ["caf\u00e9", "\u00e1"]}
+    for loader in (loads_strict_json, telemetry.loads_strict_json):
+        parsed = loader(nfd_json)
+        assert parsed == expected_nfc
+        assert list(parsed.keys()) == ["caf\u00e9", "lista"]
+        assert "cafe\u0301" not in parsed
+    for obj_loader in (loads_strict_json_object, telemetry.loads_strict_json_object):
+        parsed_obj = obj_loader(nfd_json, context="teste-nfd")
+        assert parsed_obj == expected_nfc
+        assert list(parsed_obj.keys()) == ["caf\u00e9", "lista"]
+        assert "cafe\u0301" not in parsed_obj
 
     for bad_val in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValueError):
@@ -470,21 +484,21 @@ def test_f01_strict_json_contract_rejects_nan_infinity_duplicate_keys_and_nfc_co
         with pytest.raises(ValueError):
             telemetry._canonical_nfc_jcs_bytes({"v": bad_val})
 
-    # Surrogates isolados devem falhar com ValueError (nunca UnicodeEncodeError bruto).
-    for surrogate_payload in ({"s": "\ud800"}, {"\ud800": 1}):
-        with pytest.raises(ValueError):
-            canonical_json_bytes(surrogate_payload)
-        with pytest.raises(ValueError):
-            telemetry._canonical_nfc_jcs_bytes(surrogate_payload)
+    # Surrogates isolados devem levantar ValueError explícito (nunca UnicodeEncodeError bruto).
+    for surrogate_payload in ({"k": "\ud800"}, {"\ud800": 1}):
+        for canonicalizer in (canonical_json_bytes, telemetry._canonical_nfc_jcs_bytes):
+            with pytest.raises(ValueError) as exc_info:
+                canonicalizer(surrogate_payload)
+            assert not isinstance(exc_info.value, UnicodeError)
 
     # Paridade RFC 8785 (JCS UTF-16-BE): U+1F600 (0xD83D 0xDE00) precede U+E000 (0xE000).
     utf16_payload = {"\ue000": 1, "\U0001f600": 2}
-    expected_jcs = '{"\U0001f600":2,"\ue000":1}'.encode("utf-8")
-    assert canonical_json_bytes(utf16_payload) == expected_jcs
-    assert telemetry._canonical_nfc_jcs_bytes(utf16_payload) == expected_jcs
+    expected_jcs_bytes = '{"\U0001f600":2,"\ue000":1}'.encode()
+    assert canonical_json_bytes(utf16_payload) == expected_jcs_bytes
+    assert telemetry._canonical_nfc_jcs_bytes(utf16_payload) == expected_jcs_bytes
     assert (
         telemetry.canonical_nfc_jcs_sha256(utf16_payload)
-        == hashlib.sha256(expected_jcs).hexdigest()
+        == hashlib.sha256(expected_jcs_bytes).hexdigest()
     )
 
 
@@ -503,13 +517,15 @@ def test_abi_client_compliance_verifier_and_orchestrator_reject_non_strict_json(
         ("nan", '{"schema_version": NaN}'),
         ("overflow_pos", '{"schema_version": 1e309}'),
         ("overflow_neg", '{"schema_version": -1e309}'),
-        ("surrogate", '{"schema_version": "\\ud800"}'),
+        ("surrogate_val", '{"schema_version": "\\ud800"}'),
+        ("surrogate_key", '{"\\ud800": "agi-n1-abi-v1"}'),
     ):
         abi_dir = tmp_path / f"abi_manifest_{label}"
         abi_dir.mkdir()
         (abi_dir / "manifest.json").write_text(raw_manifest, encoding="utf-8")
-        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        with pytest.raises(ValueError, match="FAIL_CLOSED") as exc_info:
             AgiN1ABIRegistry(abi_dir=abi_dir)
+        assert not isinstance(exc_info.value, UnicodeError)
 
     # 2. abi_client: artefato ABI individual com chave duplicada falha mesmo com file_sha256 válido.
     bad_abi_dir = tmp_path / "abi_artifact_dup"
@@ -550,22 +566,24 @@ def test_abi_client_compliance_verifier_and_orchestrator_reject_non_strict_json(
         (bad_m6_dir / "registro-base-legal-finalidade.json").write_text(
             '{"processing_activities": []}', encoding="utf-8"
         )
-        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        with pytest.raises(ValueError, match="FAIL_CLOSED") as exc_info:
             validate_m6_compliance(compliance_dir=bad_m6_dir)
+        assert not isinstance(exc_info.value, UnicodeError)
 
-    for idx, bad_reg in enumerate(
-        (
-            '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
-            '{"retention_days": -1e309}',
-            '{"\\ud800": 1}',
-        )
+    for label, bad_reg_raw in (
+        ("nfc", '{"caf\\u00e9": 1, "cafe\\u0301": 2}'),
+        ("overflow_pos", '{"retention_days": 1e309}'),
+        ("overflow_neg", '{"retention_days": -1e309}'),
+        ("surrogate_val", '{"policy": "\\ud800"}'),
+        ("surrogate_key", '{"\\ud800": 1}'),
     ):
-        bad_reg_path = tmp_path / f"bad_registry_{idx}.json"
-        bad_reg_path.write_text(bad_reg, encoding="utf-8")
-        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        bad_reg_path = tmp_path / f"bad_registry_{label}.json"
+        bad_reg_path.write_text(bad_reg_raw, encoding="utf-8")
+        with pytest.raises(ValueError, match="FAIL_CLOSED") as exc_info:
             load_retention_policies(registry_path=bad_reg_path)
+        assert not isinstance(exc_info.value, UnicodeError)
 
-    # 4. verifier: AgiN1ReplicationBundle.compute_digest rejeita NaN em compute_cost.
+    # 4. verifier: AgiN1ReplicationBundle.compute_digest rejeita NaN e surrogate isolado com ValueError (não UnicodeError).
     bundle = n1_verifier.AgiN1ReplicationBundle(
         model_hashes={"m": "0x" + "11" * 32},
         harness_id="h",
@@ -578,6 +596,20 @@ def test_abi_client_compliance_verifier_and_orchestrator_reject_non_strict_json(
     )
     with pytest.raises(ValueError):
         bundle.compute_digest()
+
+    surrogate_bundle = n1_verifier.AgiN1ReplicationBundle(
+        model_hashes={"m": "0x" + "11" * 32},
+        harness_id="h-\ud800",
+        harness_hash="0x" + "22" * 32,
+        seeds=(1,),
+        compute_cost={"gpu_hours": 1.0},
+        ticket_anticontamination_proof={"ok": True},
+        receipt_hashes=("0x" + "33" * 32,),
+        independent_party_id="party-1",
+    )
+    with pytest.raises(ValueError) as exc_info:
+        surrogate_bundle.compute_digest()
+    assert not isinstance(exc_info.value, UnicodeError)
 
     # 5. orchestrator/core: _compute_hash rejeita NaN (executado em subprocesso isolado para TCB).
     probe = (

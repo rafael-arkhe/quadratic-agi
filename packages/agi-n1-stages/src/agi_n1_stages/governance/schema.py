@@ -135,14 +135,12 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     normalizadas em Unicode NFC (sem retenção de chaves em NFD).
     """
     result: dict[str, Any] = {}
-    seen_nfc: set[str] = set()
     for key, value in pairs:
         nfc_key = _normalize_utf8_nfc(key)
-        if nfc_key in seen_nfc:
+        if nfc_key in result:
             raise ValueError(
                 f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
             )
-        seen_nfc.add(nfc_key)
         result[nfc_key] = value
     return result
 
