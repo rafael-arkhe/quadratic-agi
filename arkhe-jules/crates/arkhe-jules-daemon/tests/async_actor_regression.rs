@@ -69,6 +69,244 @@ fn count_sqlite_actor_threads() -> usize {
         .count()
 }
 
+/// Contrato estrutural determinístico de liveness e não-starvation para rajadas
+/// concorrentes em um único worker Tokio (executado em CI `debug`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BurstLivenessContract {
+    min_health_during_burst: usize,
+    min_heartbeat_ticks: usize,
+    max_thread_delta: usize,
+    deadlock_ceiling: Duration,
+}
+
+impl BurstLivenessContract {
+    /// Contrato padrão para CI em build `debug`: elimina limiares frágeis de
+    /// wall-clock por latência e exige provas estruturais de interleaving,
+    /// progresso do heartbeat, teto de threads OS e timeout global fail-closed.
+    const fn debug_ci() -> Self {
+        Self {
+            min_health_during_burst: 1,
+            min_heartbeat_ticks: 2,
+            max_thread_delta: 4,
+            // Em build debug, 100 transações WAL + verificações Ed25519 levam ~8s em
+            // DevBox ocioso; 30s absorve jitter de runners compartilhados mantendo
+            // detecção fail-closed de deadlocks reais.
+            deadlock_ceiling: Duration::from_secs(30),
+        }
+    }
+
+    /// Contrato de liveness usado em conjunto com o perfil estrito `--release`.
+    const fn release_profile() -> Self {
+        Self {
+            min_health_during_burst: 1,
+            min_heartbeat_ticks: 2,
+            max_thread_delta: 4,
+            deadlock_ceiling: Duration::from_secs(10),
+        }
+    }
+
+    fn verify(&self, obs: &BurstLivenessObservation) -> Result<(), String> {
+        let mut violations = Vec::new();
+        if obs.timed_out || obs.elapsed > self.deadlock_ceiling {
+            violations.push(format!(
+                "deadlock_ceiling excedido (timed_out={}, elapsed={:?}, ceiling={:?})",
+                obs.timed_out, obs.elapsed, self.deadlock_ceiling
+            ));
+        }
+        if obs.completed_sessions != obs.expected_sessions {
+            violations.push(format!(
+                "sessões incompletas ({}/{})",
+                obs.completed_sessions, obs.expected_sessions
+            ));
+        }
+        if obs.health_completed_while_sessions_active < self.min_health_during_burst {
+            violations.push(format!(
+                "starvation detectado: health_completed_while_sessions_active={} < {}",
+                obs.health_completed_while_sessions_active, self.min_health_during_burst
+            ));
+        }
+        if obs.heartbeat_ticks < self.min_heartbeat_ticks {
+            violations.push(format!(
+                "progresso insuficiente no worker único: heartbeat_ticks={} < {}",
+                obs.heartbeat_ticks, self.min_heartbeat_ticks
+            ));
+        }
+        let max_allowed_threads = obs.threads_before.saturating_add(self.max_thread_delta);
+        if obs.peak_threads > max_allowed_threads {
+            violations.push(format!(
+                "explosão de threads OS (before={}, peak={}, max_allowed={})",
+                obs.threads_before, obs.peak_threads, max_allowed_threads
+            ));
+        }
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(violations.join("; "))
+        }
+    }
+}
+
+/// Métricas estruturais coletadas durante uma rajada concorrente.
+#[derive(Debug, Clone, Copy)]
+struct BurstLivenessObservation {
+    completed_sessions: usize,
+    expected_sessions: usize,
+    health_completed_while_sessions_active: usize,
+    heartbeat_ticks: usize,
+    threads_before: usize,
+    peak_threads: usize,
+    elapsed: Duration,
+    timed_out: bool,
+}
+
+/// Perfil estrito de latência wall-clock isolado para execuções `--release` (`#[ignore]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReleaseLatencyProfile {
+    liveness: BurstLivenessContract,
+    max_heartbeat_gap: Duration,
+    max_health_p99: Duration,
+}
+
+impl ReleaseLatencyProfile {
+    const fn release_default() -> Self {
+        Self {
+            liveness: BurstLivenessContract::release_profile(),
+            max_heartbeat_gap: Duration::from_millis(1500),
+            max_health_p99: Duration::from_millis(250),
+        }
+    }
+
+    fn verify(
+        &self,
+        obs: &BurstLivenessObservation,
+        observed_max_heartbeat_gap: Duration,
+        observed_health_p99: Duration,
+    ) -> Result<(), String> {
+        let mut violations = Vec::new();
+        if let Err(err) = self.liveness.verify(obs) {
+            violations.push(err);
+        }
+        if observed_max_heartbeat_gap >= self.max_heartbeat_gap {
+            violations.push(format!(
+                "heartbeat_max_gap excedido ({:?} >= {:?})",
+                observed_max_heartbeat_gap, self.max_heartbeat_gap
+            ));
+        }
+        if observed_health_p99 >= self.max_health_p99 {
+            violations.push(format!(
+                "health_p99 excedido ({:?} >= {:?})",
+                observed_health_p99, self.max_health_p99
+            ));
+        }
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(violations.join("; "))
+        }
+    }
+}
+
+#[test]
+fn burst_liveness_contract_accepts_healthy_interleaved_burst() {
+    let contract = BurstLivenessContract::debug_ci();
+    let obs = BurstLivenessObservation {
+        completed_sessions: 100,
+        expected_sessions: 100,
+        health_completed_while_sessions_active: 12,
+        heartbeat_ticks: 8,
+        threads_before: 10,
+        peak_threads: 11,
+        elapsed: Duration::from_secs(4),
+        timed_out: false,
+    };
+    assert_eq!(contract.verify(&obs), Ok(()));
+}
+
+#[test]
+fn burst_liveness_contract_rejects_starvation_thread_explosion_and_deadlock() {
+    let contract = BurstLivenessContract::debug_ci();
+
+    let starved = BurstLivenessObservation {
+        completed_sessions: 100,
+        expected_sessions: 100,
+        health_completed_while_sessions_active: 0,
+        heartbeat_ticks: 0,
+        threads_before: 10,
+        peak_threads: 11,
+        elapsed: Duration::from_secs(2),
+        timed_out: false,
+    };
+    let err = contract.verify(&starved).unwrap_err();
+    assert!(err.contains("starvation"), "erro inesperado: {err}");
+    assert!(err.contains("heartbeat_ticks"), "erro inesperado: {err}");
+
+    let exploded = BurstLivenessObservation {
+        completed_sessions: 100,
+        expected_sessions: 100,
+        health_completed_while_sessions_active: 5,
+        heartbeat_ticks: 5,
+        threads_before: 10,
+        peak_threads: 15,
+        elapsed: Duration::from_secs(2),
+        timed_out: false,
+    };
+    let err = contract.verify(&exploded).unwrap_err();
+    assert!(
+        err.contains("explosão de threads"),
+        "erro inesperado: {err}"
+    );
+
+    let deadlocked = BurstLivenessObservation {
+        completed_sessions: 40,
+        expected_sessions: 100,
+        health_completed_while_sessions_active: 5,
+        heartbeat_ticks: 5,
+        threads_before: 10,
+        peak_threads: 11,
+        elapsed: Duration::from_secs(31),
+        timed_out: true,
+    };
+    let err = contract.verify(&deadlocked).unwrap_err();
+    assert!(err.contains("deadlock_ceiling"), "erro inesperado: {err}");
+    assert!(
+        err.contains("sessões incompletas"),
+        "erro inesperado: {err}"
+    );
+}
+
+#[test]
+fn release_latency_profile_rejects_wall_clock_regression() {
+    let profile = ReleaseLatencyProfile::release_default();
+    let healthy = BurstLivenessObservation {
+        completed_sessions: 100,
+        expected_sessions: 100,
+        health_completed_while_sessions_active: 50,
+        heartbeat_ticks: 10,
+        threads_before: 10,
+        peak_threads: 11,
+        elapsed: Duration::from_secs(1),
+        timed_out: false,
+    };
+    assert_eq!(
+        profile.verify(
+            &healthy,
+            Duration::from_millis(120),
+            Duration::from_millis(45),
+        ),
+        Ok(())
+    );
+
+    let err = profile
+        .verify(
+            &healthy,
+            Duration::from_millis(1600),
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+    assert!(err.contains("heartbeat_max_gap"), "erro inesperado: {err}");
+    assert!(err.contains("health_p99"), "erro inesperado: {err}");
+}
+
 struct MockKmsSigner {
     key: SigningKey,
 }
