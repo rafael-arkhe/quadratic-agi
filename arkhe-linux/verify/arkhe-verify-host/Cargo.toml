@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 const-oid = { version = "0.10", features = ["db"] }
 hex = "0.4.3"
 olpc-cjson = "0.1"
