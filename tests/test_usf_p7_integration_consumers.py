@@ -4,7 +4,7 @@ Valida conexões reais (sem mocks/stubs vazios) entre `agi_core.usf_p7_studio` e
 - `agi_core.__init__` (`get_usf_p7_studio_adapter`, isolamento sem `agi_core.copilot`);
 - `agi_core.release_manifest` (artefato canônico, smoke checks SDK/CLI e subcomando `usf-p7-snapshot`);
 - `agi_core.stateful_graph` (`export_graph_receipt_to_usf_p7_worm` e rejeição de adulteração);
-- `agi_n1_stages.compliance` (`export_usf_p7_compliance_bundle`, preservando isolamento);
+- `agi_core.usf_p7_studio` (`export_usf_p7_compliance_bundle` delegando trilha M6, preservando isolamento);
 - `scripts/verify_m6_compliance.py` (`--export-usf-p7-bundle`);
 - `agievm_client.cli` (`agievm usf-p7 snapshot|validate-dag|xcf-status|views` e erro fail-closed);
 - `agi_core.copilot.effect_ledger` (`reconcile_proposal_effect_via_usf_p7`, regra `XCF-002`).
@@ -171,8 +171,8 @@ def test_stateful_graph_vincula_recibo_ao_worm_usf_p7_fail_closed(tmp_path: Path
 
 
 def test_agi_n1_stages_compliance_e_script_verify_m6_com_usf_p7(tmp_path: Path) -> None:
-    """`agi_n1_stages.compliance` e `scripts/verify_m6_compliance.py` exportam pacote M6 + USF P7 sem copilot."""
-    from agi_n1_stages.compliance import export_usf_p7_compliance_bundle
+    """`agi_core.usf_p7_studio.export_usf_p7_compliance_bundle` e `scripts/verify_m6_compliance.py` exportam pacote M6 + USF P7 sem copilot."""
+    from agi_core.usf_p7_studio import export_usf_p7_compliance_bundle
 
     assert "agi_core.copilot" not in sys.modules
     bundle_path = tmp_path / "m6_usf_p7_bundle.json"
@@ -409,7 +409,7 @@ def test_usf_ac_matrix_live_telemetry_consumers_cli_m6_e_isolamento_tcb(
     tmp_path: Path, capsys: Any
 ) -> None:
     """Teste consumidor ponta a ponta: falha imediatamente se o validador vivo for removido ou substituído por estado estático."""
-    from agi_n1_stages.compliance import export_usf_p7_compliance_bundle
+    from agi_core.usf_p7_studio import export_usf_p7_compliance_bundle
     from agievm_client import cli as agievm_cli
     from agievm_client.errors import ExitCodes
 
