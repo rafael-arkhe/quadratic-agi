@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Verificador externo independente de recibos AGI-N1 (Estágios 0 a 3 e Marco M6).
 
-Re-deriva todas as decisões mantendo estritamente `assert 'agi_core.copilot' not in sys.modules`.
+Re-deriva todas as decisões mantendo estritamente o guarda fail-closed
+`assert_tcb_isolated(allow_receipt_kernel=True)` (imune a `python3 -O`).
 """
 
 from __future__ import annotations
@@ -13,17 +14,22 @@ import sys
 from pathlib import Path
 from typing import Any
 
-# Invariante constitucional de isolamento: nunca importar `agi_core.copilot`.
-assert "agi_core.copilot" not in sys.modules
-
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 for _src in (
+    _REPO_ROOT / "tools" / "agievm_verifier" / "src",
     _REPO_ROOT / "packages" / "agi-core" / "src",
     _REPO_ROOT / "packages" / "agi-n1-stages" / "src",
-    _REPO_ROOT / "tools" / "agievm_verifier" / "src",
 ):
     if _src.is_dir() and str(_src) not in sys.path:
         sys.path.insert(0, str(_src))
+
+from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
+    assert_tcb_isolated,
+    loads_strict_json_object,
+)
+
+# Invariante constitucional fail-closed de isolamento TCB (não removida por `python3 -O`).
+assert_tcb_isolated(allow_receipt_kernel=True)
 
 from agi_core.receipt_kernel import (  # noqa: E402
     APPROVED_CODE,
@@ -37,7 +43,6 @@ from agi_core.receipt_kernel import (  # noqa: E402
     sign_digest_secp256k1,
 )
 from agi_n1_stages.verifier import assert_copilot_not_loaded, verify_all_stages  # noqa: E402
-from agievm_verifier.agi_n1_receipt_canon import loads_strict_json_object  # noqa: E402
 
 # Chave determinística de referência (Anvil Account #0 — uso exclusivo em testes/referência).
 _REFERENCE_OPERATOR_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
@@ -199,7 +204,7 @@ def _build_reference_stage2_acal_episodes() -> tuple[list[dict[str, Any]], list[
 
 def build_reference_bundle() -> dict[str, Any]:
     """Constrói um pacote canônico de recibos (19 campos, Keccak-256, ECDSA e MMR real) sem importar `agi_core.copilot`."""
-    assert "agi_core.copilot" not in sys.modules
+    assert_tcb_isolated(allow_receipt_kernel=True)
 
     consent_scope = _h("consent-n1-atendimento-v1")
     r1 = _h("stage1-receipt-001")
@@ -387,7 +392,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    assert "agi_core.copilot" not in sys.modules
+    assert_tcb_isolated(allow_receipt_kernel=True)
 
     try:
         bundle = (
@@ -404,7 +409,7 @@ def main(argv: list[str] | None = None) -> int:
     report = verify_all_stages(bundle)
 
     assert_copilot_not_loaded()
-    assert "agi_core.copilot" not in sys.modules
+    assert_tcb_isolated(allow_receipt_kernel=True)
 
     if not report.passed:
         print("ERRO: verificação independente de recibos reprovada:", file=sys.stderr)
@@ -431,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-assert "agi_core.copilot" not in sys.modules
+assert_tcb_isolated(allow_receipt_kernel=True)
 
 if __name__ == "__main__":
     raise SystemExit(main())

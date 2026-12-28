@@ -9,18 +9,24 @@ import json
 import sys
 from pathlib import Path
 
-from agi_n1_stages.compliance import (
+# Permite executar `python3 -O scripts/verify_m6_compliance.py` sem instalação prévia dos pacotes.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_VERIFIER_SRC = _REPO_ROOT / "tools" / "agievm_verifier" / "src"
+_STAGES_SRC = _REPO_ROOT / "packages" / "agi-n1-stages" / "src"
+for _src in (_VERIFIER_SRC, _STAGES_SRC):
+    if _src.is_dir() and str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+
+from agievm_verifier.agi_n1_receipt_canon import assert_tcb_isolated  # noqa: E402
+
+# Garantia estrutural fail-closed de isolamento TCB (não removida por `python3 -O`).
+assert_tcb_isolated()
+
+from agi_n1_stages.compliance import (  # noqa: E402
     export_independent_audit_trail,
     export_usf_p7_compliance_bundle,
     validate_m6_compliance,
 )
-
-# Permite executar `python3 scripts/verify_m6_compliance.py` sem instalação prévia do pacote.
-_VERIFIER_SRC = Path(__file__).resolve().parents[1] / "tools" / "agievm_verifier" / "src"
-if _VERIFIER_SRC.is_dir() and str(_VERIFIER_SRC) not in sys.path:
-    sys.path.insert(0, str(_VERIFIER_SRC))
-
-from agievm_verifier.agi_n1_receipt_canon import assert_tcb_isolated  # noqa: E402
 
 
 def _default_stage0_receipt() -> dict[str, object]:
