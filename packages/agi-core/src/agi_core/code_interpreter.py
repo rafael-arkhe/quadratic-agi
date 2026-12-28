@@ -104,16 +104,27 @@ def _strict_object_pairs_hook(pairs):
     return result
 
 
+raw_stdin = sys.stdin.read()
+try:
+    raw_stdin.encode("utf-8", errors="strict")
+except UnicodeEncodeError as exc:
+    raise SystemExit(
+        f"FAIL_CLOSED: entrada JSON contém surrogate UTF-8 isolado no bootstrap do sandbox: {exc}"
+    ) from None
+
 try:
     payload = json.loads(
-        sys.stdin.read(),
+        raw_stdin,
         parse_constant=_reject_non_finite_json_constant,
+        parse_float=_parse_strict_finite_float,
         object_pairs_hook=_strict_object_pairs_hook,
     )
 except json.JSONDecodeError as exc:
     raise SystemExit(
         f"FAIL_CLOSED: payload JSON inválido no bootstrap do sandbox: {exc}"
     ) from None
+
+_validate_strict_utf8_tree(payload)
 
 if not isinstance(payload, dict):
     raise SystemExit(

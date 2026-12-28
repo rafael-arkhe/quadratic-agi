@@ -436,6 +436,12 @@ def strict_json_loads(raw: str | bytes | bytearray) -> Any:
                 f"FAIL_CLOSED: entrada JSON não é UTF-8 válido: {exc}"
             ) from exc
     elif isinstance(raw, str):
+        try:
+            raw.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: entrada JSON contém surrogate UTF-8 isolado inválido: {exc}"
+            ) from exc
         text = raw
     else:
         raise LangGraphContractError(
@@ -465,13 +471,17 @@ def strict_json_loads(raw: str | bytes | bytearray) -> Any:
         return result
 
     try:
-        return json.loads(
+        parsed = json.loads(
             text,
             object_pairs_hook=_strict_object_pairs_hook,
             parse_constant=_reject_non_finite_constant,
+            parse_float=_parse_strict_finite_float,
         )
     except json.JSONDecodeError as exc:
         raise LangGraphContractError(f"FAIL_CLOSED: JSON inválido: {exc}") from exc
+
+    _validate_strict_utf8_tree(parsed)
+    return parsed
 
 
 def compute_canonical_state_digest(state_payload: Mapping[str, Any]) -> str:
