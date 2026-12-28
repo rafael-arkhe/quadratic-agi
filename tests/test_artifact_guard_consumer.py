@@ -20,6 +20,7 @@ import io
 import json
 import pickle
 import struct
+import subprocess
 import sys
 import tarfile
 import types
@@ -58,7 +59,12 @@ from agi_core.artifact_guard import (  # noqa: E402
     validate_prompt_artifact,
     verify_local_release_manifest,
 )
+from agi_core.code_interpreter import _CHILD_BOOTSTRAP_SCRIPT  # noqa: E402
 from agi_core.copilot.propose import load_action_gate_abi  # noqa: E402
+from agi_core.langgraph_contract import (  # noqa: E402
+    LangGraphContractError,
+    strict_json_loads,
+)
 from agi_core.release_manifest import _compute_manifest_digest  # noqa: E402
 from agi_core.stateful_graph import JsonlWalCheckpointStore  # noqa: E402
 from agi_n1_stages.abi_client import AgiN1ABIRegistry  # noqa: E402
@@ -512,6 +518,55 @@ def _find_permissive_json_calls(source: str, filename: str) -> list[str]:
     return violations
 
 
+def _find_unhardened_json_loads_calls(source: str, filename: str) -> list[str]:
+    """Inspeciona AST Python e exige `parse_constant`, `object_pairs_hook` e `parse_float` não-None em `json.load(s)`."""
+    tree = ast.parse(source, filename=filename)
+    json_module_aliases: set[str] = set()
+    direct_json_aliases: dict[str, str] = {}
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "json":
+                    json_module_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "json":
+            for alias in node.names:
+                direct_json_aliases[alias.asname or alias.name] = alias.name
+
+    required_kwargs = ("parse_constant", "object_pairs_hook", "parse_float")
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        target_name: str | None = None
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in json_module_aliases
+        ):
+            target_name = node.func.attr
+        elif isinstance(node.func, ast.Name) and node.func.id in direct_json_aliases:
+            target_name = direct_json_aliases[node.func.id]
+
+        if target_name not in {"load", "loads"}:
+            continue
+
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+        missing = [
+            kw_name
+            for kw_name in required_kwargs
+            if kw_name not in kw_map
+            or (isinstance(kw_map[kw_name], ast.Constant) and kw_map[kw_name].value is None)
+        ]
+        if missing:
+            violations.append(
+                f"{filename}:{node.lineno} (chamada json.{target_name} sem {', '.join(missing)})"
+            )
+
+    return violations
+
+
 def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_schema(
     tmp_path: Path,
 ) -> None:
@@ -520,23 +575,51 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
     nfd_key = "cafe\u0301"
     assert nfc_key != nfd_key
 
-    # 1. ArtifactFormat.JSON: rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC.
+    # 1. ArtifactFormat.JSON: rejeita NaN, Infinity, -Infinity, overflow IEEE-754, surrogates isolados, chave duplicada e colisão NFC.
     for bad_json in (
         b'{"score": NaN}',
         b'{"score": Infinity}',
         b'{"score": -Infinity}',
+        b'{"score": 1e309}',
+        b'{"score": -1e309}',
+        b'{"text": "\\uD800"}',
+        b'{"text": "\\uDFFF"}',
+        b'{"\\uD800": 1}',
         b'{"k": 1, "k": 2}',
         f'{{"{nfc_key}": 1, "{nfd_key}": 2}}'.encode(),
     ):
         with pytest.raises(ArtifactGuardError) as exc_json:
-            validate_artifact_bytes(bad_json, source_name="config.json")
+            validate_artifact_bytes(bad_json, source_name="metrics.json")
         assert exc_json.value.code == ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT
 
-    # 2. ArtifactFormat.JSONL: rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC em qualquer linha.
+    # Caso positivo: floats finitos extremos e par substituto UTF-16 válido (\uD83D\uDE00) continuam aceitos.
+    validate_artifact_bytes(
+        b'{"max_finite": 1e308, "min_finite": -1e308, "emoji": "\\uD83D\\uDE00"}',
+        source_name="metrics.json",
+    )
+    assert strict_json_loads('{"ok": 1e308, "emoji": "\\uD83D\\uDE00"}') == {
+        "ok": 1e308,
+        "emoji": "\U0001f600",
+    }
+    for raw_bad_strict in (
+        '{"overflow": 1e309}',
+        '{"overflow": -1e309}',
+        '{"lone_high": "\\uD800"}',
+        '{"lone_low": "\\uDFFF"}',
+        '{"\\uD800": "bad_key"}',
+        '{"raw_surrogate": "\ud800"}',
+    ):
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+            strict_json_loads(raw_bad_strict)
+
+    # 2. ArtifactFormat.JSONL: rejeita NaN, Infinity, -Infinity, overflow IEEE-754, surrogates isolados, chave duplicada e colisão NFC em qualquer linha.
     for bad_line in (
         '{"ok": 1}\n{"score": NaN}\n',
         '{"ok": 1}\n{"score": Infinity}\n',
         '{"ok": 1}\n{"score": -Infinity}\n',
+        '{"ok": 1}\n{"score": 1e309}\n',
+        '{"ok": 1}\n{"score": -1e309}\n',
+        '{"ok": 1}\n{"text": "\\uD800"}\n',
         '{"ok": 1}\n{"dup": 1, "dup": 2}\n',
         f'{{"ok": 1}}\n{{"{nfc_key}": 1, "{nfd_key}": 2}}\n',
     ):
@@ -544,11 +627,14 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
             validate_artifact_bytes(bad_line.encode("utf-8"), source_name="records.jsonl")
         assert exc_jsonl.value.code == ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT
 
-    # 3. ArtifactFormat.TOKENIZER_VOCAB (`vocab.json`): rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC.
+    # 3. ArtifactFormat.TOKENIZER_VOCAB (`vocab.json`): rejeita NaN, Infinity, -Infinity, overflow IEEE-754, surrogates isolados, chave duplicada e colisão NFC.
     for bad_vocab in (
         b'{"tok": NaN}',
         b'{"tok": Infinity}',
         b'{"tok": -Infinity}',
+        b'{"tok": 1e309}',
+        b'{"tok": -1e309}',
+        b'{"\\uD800": 0}',
         b'{"tok": 0, "tok": 1}',
         f'{{"{nfc_key}": 0, "{nfd_key}": 1}}'.encode(),
     ):
@@ -556,11 +642,14 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
             validate_artifact_bytes(bad_vocab, source_name="vocab.json")
         assert exc_vocab.value.code == ArtifactRejectionCode.INVALID_TOKENIZER_ARTIFACT
 
-    # 4. ArtifactFormat.KERAS (`config.json` dentro do ZIP): rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC.
+    # 4. ArtifactFormat.KERAS (`config.json` dentro do ZIP): rejeita NaN, Infinity, -Infinity, overflow IEEE-754, surrogates isolados, chave duplicada e colisão NFC.
     for bad_keras_cfg in (
         b'{"class_name": "Sequential", "lr": NaN}',
         b'{"class_name": "Sequential", "lr": Infinity}',
         b'{"class_name": "Sequential", "lr": -Infinity}',
+        b'{"class_name": "Sequential", "lr": 1e309}',
+        b'{"class_name": "Sequential", "lr": -1e309}',
+        b'{"class_name": "\\uD800"}',
         b'{"class_name": "A", "class_name": "B"}',
         f'{{"{nfc_key}": 1, "{nfd_key}": 2}}'.encode(),
     ):
@@ -569,17 +658,20 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
             validate_artifact_bytes(keras_zip, source_name="model.keras")
         assert exc_keras.value.code == ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT
 
-    # 5. ArtifactFormat.SAFETENSORS (cabeçalho JSON): rejeita NaN, Infinity, -Infinity, chave duplicada e colisão NFC.
+    # 5. ArtifactFormat.SAFETENSORS (cabeçalho JSON): rejeita NaN, Infinity, -Infinity, overflow IEEE-754, surrogates isolados, chave duplicada e colisão NFC.
     for raw_header in (
         b'{"w": {"dtype": "F32", "shape": [1], "scale": NaN}}',
         b'{"w": {"dtype": "F32", "shape": [1], "scale": Infinity}}',
         b'{"w": {"dtype": "F32", "shape": [1], "scale": -Infinity}}',
+        b'{"w": {"dtype": "F32", "shape": [1], "scale": 1e309}}',
+        b'{"w": {"dtype": "F32", "shape": [1], "scale": -1e309}}',
+        b'{"w": {"dtype": "F32", "shape": [1], "meta": "\\uD800"}}',
         b'{"w": {"dtype": "F32"}, "w": {"dtype": "F16"}}',
         f'{{"{nfc_key}": {{"dtype": "F32"}}, "{nfd_key}": {{"dtype": "F16"}}}}'.encode(),
     ):
         st_payload = struct.pack("<Q", len(raw_header)) + raw_header + b"\x00\x01\x02\x03"
         with pytest.raises(ArtifactGuardError) as exc_st:
-            validate_artifact_bytes(st_payload, source_name="weights.safetensors")
+            validate_artifact_bytes(st_payload, source_name="model.safetensors")
         assert exc_st.value.code == ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT
 
     # 6. Allowlists fechadas (F0.2) e equivalência NFC/NFD no digest do manifesto de release.
@@ -612,11 +704,14 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
     base_dict = manifest.to_dict()
     base_json = json.dumps(base_dict, ensure_ascii=False, allow_nan=False)
 
-    # 7a. JSON permissivo (NaN, Infinity, chaves duplicadas, colisão NFC, raiz não-objeto)
+    # 7a. JSON permissivo (NaN, Infinity, overflow IEEE-754, surrogate isolado, chaves duplicadas, colisão NFC, raiz não-objeto)
     for idx, bad_manifest_text in enumerate(
         (
             base_json.replace('"size_bytes":', '"size_bytes": NaN, "ignored":', 1),
             base_json.replace('"size_bytes":', '"size_bytes": Infinity, "ignored":', 1),
+            base_json.replace('"size_bytes":', '"size_bytes": 1e309, "ignored":', 1),
+            base_json.replace('"size_bytes":', '"size_bytes": -1e309, "ignored":', 1),
+            base_json.replace('"spec"', '"\\uD800"', 1),
             base_json.replace(
                 '"manifest_sha256":',
                 f'"manifest_sha256": "{manifest.manifest_sha256}", "manifest_sha256":',
@@ -733,3 +828,91 @@ def test_artifact_guard_and_release_manifest_ast_forbid_permissive_json() -> Non
         "Chamadas diretas a `json.load(s)` ou `json.dump(s)` sem `allow_nan=False` proibidas em "
         f"`artifact_guard.py` / `release_manifest.py`: {all_violations}"
     )
+
+    # Anti-vacuidade da guarda AST de endurecimento (`parse_float` + `parse_constant` + `object_pairs_hook`).
+    assert _find_unhardened_json_loads_calls(
+        "import json\njson.loads(raw, parse_constant=fn, object_pairs_hook=hook)\n",
+        "<syn>",
+    ) == ["<syn>:2 (chamada json.loads sem parse_float)"]
+    assert _find_unhardened_json_loads_calls(
+        "import json\njson.loads(raw, parse_constant=fn, object_pairs_hook=hook, parse_float=None)\n",
+        "<syn>",
+    ) == ["<syn>:2 (chamada json.loads sem parse_float)"]
+    assert (
+        _find_unhardened_json_loads_calls(
+            "import json\njson.loads(raw, parse_constant=fn, object_pairs_hook=hook, parse_float=pf)\n",
+            "<syn>",
+        )
+        == []
+    )
+
+    langgraph_contract_path = (
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "langgraph_contract.py"
+    )
+    assert langgraph_contract_path.is_file(), f"Módulo esperado ausente: {langgraph_contract_path}"
+    unhardened_violations = _find_unhardened_json_loads_calls(
+        langgraph_contract_path.read_text(encoding="utf-8"),
+        str(langgraph_contract_path.relative_to(REPO_ROOT)),
+    )
+    unhardened_violations.extend(
+        _find_unhardened_json_loads_calls(
+            _CHILD_BOOTSTRAP_SCRIPT,
+            "packages/agi-core/src/agi_core/code_interpreter.py::_CHILD_BOOTSTRAP_SCRIPT",
+        )
+    )
+    assert unhardened_violations == [], (
+        "Chamadas `json.loads` canônicas devem exigir `parse_constant`, `object_pairs_hook` e "
+        f"`parse_float`: {unhardened_violations}"
+    )
+
+
+def test_code_interpreter_bootstrap_rejects_ieee754_overflow_and_lone_surrogates() -> None:
+    """Teste negativo consumidor F0.1: `_CHILD_BOOTSTRAP_SCRIPT` rejeita overflow IEEE-754 e surrogates isolados."""
+    cases: tuple[tuple[str, str], ...] = (
+        (
+            "float_overflow_pos",
+            (
+                '{"apply_landlock":false,"code":"print(1)","language":"python",'
+                '"max_cpu_seconds":1e309,"max_memory_bytes":67108864,'
+                '"sql_schema_statements":[],"workspace_dir":"/tmp"}'
+            ),
+        ),
+        (
+            "float_overflow_neg",
+            (
+                '{"apply_landlock":false,"code":"print(1)","language":"python",'
+                '"max_cpu_seconds":-1e309,"max_memory_bytes":67108864,'
+                '"sql_schema_statements":[],"workspace_dir":"/tmp"}'
+            ),
+        ),
+        (
+            "lone_surrogate_value",
+            (
+                '{"apply_landlock":false,"code":"\\uD800","language":"python",'
+                '"max_cpu_seconds":1,"max_memory_bytes":67108864,'
+                '"sql_schema_statements":[],"workspace_dir":"/tmp"}'
+            ),
+        ),
+        (
+            "lone_surrogate_key",
+            (
+                '{"apply_landlock":false,"\\uDFFF":1,"code":"print(1)","language":"python",'
+                '"max_cpu_seconds":1,"max_memory_bytes":67108864,'
+                '"sql_schema_statements":[],"workspace_dir":"/tmp"}'
+            ),
+        ),
+    )
+
+    for label, raw_stdin in cases:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", _CHILD_BOOTSTRAP_SCRIPT],
+            input=raw_stdin,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        assert proc.returncode != 0, f"caso {label!r} deveria falhar fechado, mas retornou 0"
+        assert "FAIL_CLOSED" in proc.stderr, (
+            f"caso {label!r} sem marcador FAIL_CLOSED em stderr: {proc.stderr!r}"
+        )

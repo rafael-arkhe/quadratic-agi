@@ -45,6 +45,7 @@ _CHILD_BOOTSTRAP_SCRIPT: str = r"""
 import ctypes
 import errno
 import json
+import math
 import os
 import resource
 import signal
@@ -52,10 +53,43 @@ import sqlite3
 import sys
 import unicodedata
 
+# Contrato normativo F0.1 do bootstrap do sandbox:
+# rejeita constantes não-finitas, overflow IEEE-754 (1e309/-1e309),
+# surrogates UTF-8 isolados (\uD800..\uDFFF) e chaves duplicadas/colisões NFC.
 def _reject_non_finite_json_constant(token: str) -> None:
     raise SystemExit(
         f"FAIL_CLOSED: constante JSON não-finita proibida no bootstrap do sandbox: {token!r}"
     )
+
+
+def _parse_strict_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise SystemExit(
+            "FAIL_CLOSED: literal float JSON não finito (overflow IEEE-754) "
+            f"proibido no bootstrap do sandbox: {token!r}"
+        )
+    return val
+
+
+def _validate_strict_utf8_tree(value) -> None:
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise SystemExit(
+                    "FAIL_CLOSED: surrogate UTF-8 isolado proibido no bootstrap do sandbox: "
+                    f"{exc}"
+                ) from None
+        elif isinstance(item, dict):
+            for k, v in item.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(item, list):
+            stack.extend(item)
 
 
 def _strict_object_pairs_hook(pairs):

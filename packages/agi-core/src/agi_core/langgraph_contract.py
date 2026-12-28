@@ -386,12 +386,45 @@ def canonical_json_dumps(payload: Mapping[str, Any]) -> str:
         ) from exc
 
 
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal float JSON em `O(1)` rejeitando overflow IEEE-754 (`inf`/`-inf`/`nan`)."""
+    val = float(token)
+    if not math.isfinite(val):
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: literal float JSON não finito (overflow IEEE-754): {token!r}."
+        )
+    return val
+
+
+def _validate_strict_utf8_tree(value: Any) -> None:
+    """Valida em `O(N)` tempo e `O(D)` espaço que chaves e strings decodificadas são UTF-8 estrito (sem surrogates isolados)."""
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: string JSON decodificada contém surrogate UTF-8 isolado "
+                    f"proibido: {exc}"
+                ) from exc
+        elif isinstance(item, dict):
+            for key, nested in item.items():
+                stack.append(key)
+                stack.append(nested)
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
 def strict_json_loads(raw: str | bytes | bytearray) -> Any:
-    """Desserializa JSON em modo estritamente fail-closed (`UTF-8 -> NFC -> sem NaN/Infinity`).
+    """Desserializa JSON em modo estritamente fail-closed (`UTF-8 -> NFC -> sem NaN/Infinity/overflow/surrogates`).
 
     Contrato normativo F0.1:
-    - Aceita `str`, `bytes` ou `bytearray` em UTF-8 estrito.
+    - Aceita `str`, `bytes` ou `bytearray` em UTF-8 estrito (rejeita surrogates isolados na entrada).
     - Rejeita constantes numéricas não-finitas (`NaN`, `Infinity`, `-Infinity`).
+    - Rejeita literais float com overflow IEEE-754 (`1e309`, `-1e309` -> `inf`/`-inf`) via `parse_float`.
+    - Rejeita surrogates UTF-8 isolados (`\\uD800`..`\\uDFFF`) em chaves e valores decodificados.
     - Rejeita chaves duplicadas exatas e colisões de chaves após normalização Unicode NFC.
     - Falha fechado com `LangGraphContractError` em qualquer violação ou JSON malformado.
     """
