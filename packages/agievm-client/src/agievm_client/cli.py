@@ -110,7 +110,11 @@ def _run_verify(verify_argv: list[str]) -> int:
 
 def _run_usf_p7(usf_argv: list[str]) -> int:
     try:
-        from agi_core.usf_p7_studio import UsfP7ContractError
+        from agi_core.usf_p7_studio import (
+            UsfBundleIntegrityError,
+            UsfFreezeGateViolationError,
+            UsfP7ContractError,
+        )
         from agi_core.usf_p7_studio import main as usf_p7_main
     except ImportError:
         return _emit_json_error(
@@ -121,15 +125,30 @@ def _run_usf_p7(usf_argv: list[str]) -> int:
                 "Instale o pacote workspace 'agi-core' para executar `agievm usf-p7`."
             ),
             exit_code=ExitCodes.USAGE_ERROR,
+            verified=False,
         )
     try:
         return int(usf_p7_main(usf_argv))
+    except (UsfBundleIntegrityError, UsfFreezeGateViolationError) as exc:
+        extra: dict[str, Any] = {"rule_id": exc.rule_id}
+        if exc.worm_receipt is not None:
+            extra["worm_receipt_id"] = exc.worm_receipt.receipt_id
+            extra["worm_digest"] = exc.worm_receipt.worm_digest
+        return _emit_json_error(
+            command="usf-p7",
+            error_code=exc.code.value,
+            error=str(exc),
+            exit_code=ExitCodes.VERIFICATION_ERROR,
+            verified=False,
+            **extra,
+        )
     except UsfP7ContractError as exc:
         return _emit_json_error(
             command="usf-p7",
             error_code=exc.code.value,
             error=str(exc),
             exit_code=ExitCodes.VERIFICATION_ERROR,
+            verified=False,
             rule_id=exc.rule_id,
         )
 
@@ -456,7 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "usf-p7",
         add_help=False,
-        help="Executa comandos normativos fail-closed do núcleo USF P7 (delega para agi_core.usf_p7_studio)",
+        help="Executa comandos normativos fail-closed do núcleo USF P7 (snapshot, bundle, verify-bundle, validate-dag, xcf-status, views)",
     )
     return parser
 

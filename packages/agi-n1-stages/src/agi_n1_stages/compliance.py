@@ -793,26 +793,39 @@ def export_usf_p7_compliance_bundle(
     output_path: Path | None = None,
     resolved_finding_ids: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Exporta pacote combinado Marco M6 + snapshot determinístico USF P7 em modo fail-closed.
+    """Exporta bundle combinado Marco M6 + USF P7 com snapshot determinístico e digest SHA-256 canônico (RFC 8785 JCS).
 
-    Exige o núcleo `agi_core.usf_p7_studio` disponível, preserva estritamente
-    `Freeze Gate: NOT_AUTHORIZED`, `ui_security_authority == "NONE"` e
-    `policy_authority == "USF-FND-003"`, e garante que `agi_core.copilot` não seja carregado.
+    Preserva estritamente:
+    - `Freeze Gate: NOT_AUTHORIZED` (`freeze_authorized=False`)
+    - `Sem autoridade de segurança` (`ui_security_authority="NONE"`)
+    - `policy_authority="USF-FND-003"`
+    - `ORIGINAL_RC4_SOURCE_127ED848="NOT_RECOVERED"`
+    - Isolamento TCB (`agi_core.copilot` não carregado).
     """
     import sys
 
-    assert "agi_core.copilot" not in sys.modules
+    if "agi_core.copilot" in sys.modules:
+        raise RuntimeError(
+            "[TCB_ISOLATION_VIOLATION] agi_core.copilot não pode ser carregado em compliance.py."
+        )
     try:
         from agi_core.usf_p7_studio import (
+            ORIGINAL_RC4_SOURCE_127ED848,
+            USF_P7_BUNDLE_CANONICALIZATION,
             USF_P7_FREEZE_GATE_STATUS,
+            USF_P7_M6_BUNDLE_SCHEMA_VERSION,
             USF_P7_POLICY_AUTHORITY,
             USF_P7_UI_SECURITY_AUTHORITY,
+            USF_P7_UI_SECURITY_AUTHORITY_LABEL,
+            compute_usf_bundle_jcs_sha256,
+            export_usf_p7_bundle,
             export_usf_p7_snapshot,
+            verify_usf_p7_bundle_jcs,
             verify_usf_p7_snapshot,
         )
     except ImportError as exc:
         raise RuntimeError(
-            "FAIL_CLOSED: núcleo agi_core.usf_p7_studio indisponível para exportar evidência USF P7."
+            "FAIL_CLOSED: núcleo agi_core.usf_p7_studio indisponível para exportar bundle USF P7."
         ) from exc
 
     trail = export_independent_audit_trail(
@@ -820,29 +833,40 @@ def export_usf_p7_compliance_bundle(
         compliance_dir=compliance_dir,
     )
     snapshot = export_usf_p7_snapshot(resolved_finding_ids=resolved_finding_ids)
-    verified = verify_usf_p7_snapshot(snapshot.to_dict())
+    verified_snapshot = verify_usf_p7_snapshot(snapshot.to_dict())
     if (
-        verified.freeze_authorized is not False
-        or verified.freeze_gate_status != USF_P7_FREEZE_GATE_STATUS
-        or verified.ui_security_authority != USF_P7_UI_SECURITY_AUTHORITY
-        or verified.policy_authority != USF_P7_POLICY_AUTHORITY
+        verified_snapshot.freeze_authorized is not False
+        or verified_snapshot.freeze_gate_status != USF_P7_FREEZE_GATE_STATUS
+        or verified_snapshot.ui_security_authority != USF_P7_UI_SECURITY_AUTHORITY
+        or verified_snapshot.policy_authority != USF_P7_POLICY_AUTHORITY
     ):
         raise ValueError(
             "FAIL_CLOSED: postura normativa USF P7 inválida ao vincular evidência de conformidade M6."
         )
 
-    assert "agi_core.copilot" not in sys.modules
+    usf_bundle = export_usf_p7_bundle(resolved_finding_ids=resolved_finding_ids)
+
+    if "agi_core.copilot" in sys.modules:
+        raise RuntimeError(
+            "[TCB_ISOLATION_VIOLATION] agi_core.copilot foi carregado indevidamente ao exportar bundle USF P7."
+        )
+
     bundle: dict[str, Any] = {
-        "schema_version": "arkhe.m6-usf-p7-bundle.v1",
+        "schema_version": USF_P7_M6_BUNDLE_SCHEMA_VERSION,
+        "canonicalization": USF_P7_BUNDLE_CANONICALIZATION,
         "m6_audit_trail": trail,
-        "usf_p7_snapshot": verified.to_dict(),
+        "usf_p7_snapshot": verified_snapshot.to_dict(),
+        "usf_p7_bundle": usf_bundle,
         "freeze_authorized": False,
-        "freeze_gate_status": verified.freeze_gate_status,
-        "ui_security_authority": verified.ui_security_authority,
-        "policy_authority": verified.policy_authority,
+        "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+        "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,
+        "ui_security_authority_label": USF_P7_UI_SECURITY_AUTHORITY_LABEL,
+        "policy_authority": USF_P7_POLICY_AUTHORITY,
+        "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
     }
-    bundle["bundle_sha256"] = _canonical_sha256(bundle)
     normalized_bundle = canonicalize_json_value(bundle)
+    normalized_bundle["bundle_sha256"] = compute_usf_bundle_jcs_sha256(normalized_bundle)
+    verify_usf_p7_bundle_jcs(normalized_bundle)
 
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)

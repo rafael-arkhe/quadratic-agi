@@ -36,8 +36,12 @@ from agi_core.receipt_kernel import (
     validate_effect_transition,
 )
 from agi_core.usf_p7_studio import (
+    UsfBundleDigestContract,
     UsfReconciliationResult,
+    UsfWormBlockSink,
     UsfWormRecord,
+    WormBlockReceipt,
+    enforce_usf_p7_bundle_gate,
     reconcile_quarantined_record,
 )
 
@@ -1325,9 +1329,20 @@ class SqliteProposalEffectLedger:
         gate_address: str,
         algorithm_card_digest: str | None = None,
         gate_verdicts_digest: str | None = None,
+        usf_p7_bundle: Mapping[str, Any] | str | bytes | Path | None = None,
+        worm_trail_path: Path | None = None,
+        worm_sink: UsfWormBlockSink | None = None,
     ) -> EffectReservation:
         if not isinstance(idempotency_key, str) or not idempotency_key.strip():
             raise EffectLedgerError("FAIL_CLOSED: idempotency_key não pode ser vazio")
+        if usf_p7_bundle is not None:
+            enforce_usf_p7_bundle_gate(
+                usf_p7_bundle,
+                source_component="effect_ledger:XCF-002:reserve",
+                execution_id=proposal_id or idempotency_key.strip(),
+                worm_trail_path=worm_trail_path,
+                worm_sink=worm_sink,
+            )
         validated_card_digest = (
             validate_aaca_digest_hex(
                 algorithm_card_digest,
@@ -1989,7 +2004,18 @@ class SqliteProposalEffectLedger:
         receipt: OnChainReceipt | None = None,
         human_decision: HumanDecision | None = None,
         forwarded_to_attendant: bool | None = None,
+        usf_p7_bundle: Mapping[str, Any] | str | bytes | Path | None = None,
+        worm_trail_path: Path | None = None,
+        worm_sink: UsfWormBlockSink | None = None,
     ) -> ProposalEffectRecord:
+        if usf_p7_bundle is not None:
+            enforce_usf_p7_bundle_gate(
+                usf_p7_bundle,
+                source_component="effect_ledger:XCF-002:reconcile",
+                execution_id=idempotency_key.strip() or "reconcile-sem-chave",
+                worm_trail_path=worm_trail_path,
+                worm_sink=worm_sink,
+            )
         existing = self.get(idempotency_key)
         if existing is None:
             raise EffectLedgerError(
@@ -2225,11 +2251,22 @@ def reconcile_proposal_effect_via_usf_p7(
     worm_record: UsfWormRecord,
     target_state: EffectLedgerState,
     receipt_digest_hex64: str | None = None,
+    usf_p7_bundle: Mapping[str, Any] | str | bytes | Path | None = None,
+    worm_trail_path: Path | None = None,
+    worm_sink: UsfWormBlockSink | None = None,
 ) -> UsfReconciliationResult:
-    """Reconcilia `ProposalEffectRecord` em `RECONCILIATION_REQUIRED` via contrato USF P7 (`XCF-002`)."""
+    """Reconcilia `ProposalEffectRecord` em `RECONCILIATION_REQUIRED` via contrato USF P7 (`XCF-002`) com bloqueio fail-closed WORM."""
     if not isinstance(record, ProposalEffectRecord):
         raise EffectLedgerError(
             "FAIL_CLOSED: reconcile_proposal_effect_via_usf_p7 exige ProposalEffectRecord"
+        )
+    if usf_p7_bundle is not None:
+        enforce_usf_p7_bundle_gate(
+            usf_p7_bundle,
+            source_component="effect_ledger:XCF-002",
+            execution_id=record.proposal_id,
+            worm_trail_path=worm_trail_path,
+            worm_sink=worm_sink,
         )
     if record.state != EffectLedgerState.RECONCILIATION_REQUIRED:
         raise EffectLedgerError(
@@ -2277,6 +2314,8 @@ __all__ = [
     "REDACTED_AFTER_TTL_MARKER",
     "SeamS5BindingVerdict",
     "SqliteProposalEffectLedger",
+    "UsfBundleDigestContract",
+    "WormBlockReceipt",
     "derive_operation_id",
     "epistemic_state_satisfies_containment",
     "max_containment_level",

@@ -63,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
         "--export-usf-p7-bundle",
         type=Path,
         default=None,
-        help="Caminho opcional para salvar o pacote combinado M6 + snapshot USF P7.",
+        help="Caminho opcional para salvar o bundle combinado M6 + snapshot USF P7 com digest SHA-256 JCS.",
     )
     args = parser.parse_args(argv)
 
@@ -100,9 +100,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         output_payload["usf_p7"] = {
             "bundle_sha256": usf_bundle["bundle_sha256"],
+            "canonicalization": usf_bundle["canonicalization"],
             "freeze_gate_status": usf_bundle["freeze_gate_status"],
             "ui_security_authority": usf_bundle["ui_security_authority"],
             "policy_authority": usf_bundle["policy_authority"],
+            "original_rc4_source_127ed848": usf_bundle["original_rc4_source_127ed848"],
             "snapshot_sha256": usf_bundle["usf_p7_snapshot"]["snapshot_sha256"],
         }
 
