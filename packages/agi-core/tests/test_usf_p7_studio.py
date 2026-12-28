@@ -657,3 +657,103 @@ def test_rpc_envelope_17_campos_limites_antireplay_e_maquina_8_etapas_unknown() 
     machine.advance(UsfRpcIdempotencyStage.RESPONDED)
     assert machine.stage == UsfRpcIdempotencyStage.RESPONDED
     assert usf_p7_studio.USF_P7_UI_SECURITY_AUTHORITY == "NONE"
+
+
+def test_snapshot_deterministico_fail_closed_e_cli_usf_p7(tmp_path: Any, capsys: Any) -> None:
+    """Valida contrato de snapshot determinístico P7, rejeição de adulteração e CLI verificável."""
+    from agi_core import usf_p7_studio
+    from agi_core.usf_p7_studio import (
+        UsfP7ContractError,
+        UsfP7RejectionCode,
+        UsfStorageClass,
+    )
+
+    adapter = usf_p7_studio.UsfP7StudioAdapter()
+    assert isinstance(adapter, usf_p7_studio.UsfP7StudioPort)
+
+    snap_a = adapter.export_snapshot()
+    snap_b = usf_p7_studio.export_usf_p7_snapshot()
+    assert snap_a.snapshot_sha256 == snap_b.snapshot_sha256
+    assert snap_a.freeze_authorized is False
+    assert snap_a.freeze_gate_status == "NOT_AUTHORIZED"
+    assert snap_a.ui_security_authority == "NONE"
+    assert snap_a.policy_authority == "USF-FND-003"
+    assert snap_a.views_count == 9
+    assert snap_a.labs_count == 25
+    assert snap_a.dag_acyclic is True
+
+    verified = usf_p7_studio.verify_usf_p7_snapshot(snap_a.to_dict())
+    assert verified.snapshot_sha256 == snap_a.snapshot_sha256
+
+    # Adulteração de Freeze Gate deve falhar fechado
+    tampered_freeze = dict(snap_a.to_dict())
+    tampered_freeze["freeze_authorized"] = True
+    with pytest.raises(UsfP7ContractError) as exc_freeze:
+        usf_p7_studio.verify_usf_p7_snapshot(tampered_freeze)
+    assert exc_freeze.value.code == UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED
+
+    # Adulteração de ui_security_authority deve falhar fechado
+    tampered_ui = dict(snap_a.to_dict())
+    tampered_ui["ui_security_authority"] = "ADMIN"
+    with pytest.raises(UsfP7ContractError) as exc_ui:
+        usf_p7_studio.verify_usf_p7_snapshot(tampered_ui)
+    assert exc_ui.value.code == UsfP7RejectionCode.TRUST_AUTHORITY_SEPARATION_VIOLATED
+
+    # Adulteração de digest ou chave desconhecida deve falhar fechado
+    tampered_digest = dict(snap_a.to_dict())
+    tampered_digest["labs_count"] = 24
+    with pytest.raises(UsfP7ContractError) as exc_digest:
+        usf_p7_studio.verify_usf_p7_snapshot(tampered_digest)
+    assert exc_digest.value.code == UsfP7RejectionCode.ARTIFACT_DIGEST_MISMATCH
+
+    tampered_extra = dict(snap_a.to_dict())
+    tampered_extra["extra_field"] = "proibido"
+    with pytest.raises(UsfP7ContractError) as exc_extra:
+        usf_p7_studio.verify_usf_p7_snapshot(tampered_extra)
+    assert exc_extra.value.code == UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED
+
+    # Vinculação de recibo externo ao WORM exige decisão de política USF-FND-003
+    binding = usf_p7_studio.bind_receipt_to_usf_p7_worm(
+        source_kind="graph_execution",
+        receipt_digest="a" * 64,
+        execution_id="exec-graph-001",
+        policy_decision_id="pol-fnd003-001",
+    )
+    assert binding.worm_record.storage_class == UsfStorageClass.WORM_PROTECTED
+    assert binding.worm_record.policy_decision_id == "pol-fnd003-001"
+    assert binding.freeze_authorized is False
+    assert binding.ui_security_authority == "NONE"
+
+    with pytest.raises(UsfP7ContractError) as exc_no_pol:
+        usf_p7_studio.bind_receipt_to_usf_p7_worm(
+            source_kind="graph_execution",
+            receipt_digest="a" * 64,
+            execution_id="exec-graph-001",
+            policy_decision_id="",
+        )
+    assert exc_no_pol.value.code == UsfP7RejectionCode.POLICY_NOT_AUTHORIZED
+
+    # CLI: exportar para arquivo e verificar round-trip
+    out_file = tmp_path / "usf_p7_snapshot.json"
+    assert usf_p7_studio.main(["snapshot", "--output", str(out_file)]) == 0
+    exported_stdout = json.loads(capsys.readouterr().out)
+    assert exported_stdout["snapshot_sha256"] == snap_a.snapshot_sha256
+    assert out_file.is_file()
+
+    assert usf_p7_studio.main(["snapshot", "--verify", str(out_file)]) == 0
+    verified_stdout = json.loads(capsys.readouterr().out)
+    assert verified_stdout["verified"] is True
+    assert verified_stdout["freeze_gate_status"] == "NOT_AUTHORIZED"
+
+    assert usf_p7_studio.main(["validate-dag"]) == 0
+    dag_stdout = json.loads(capsys.readouterr().out)
+    assert dag_stdout["acyclic"] is True and dag_stdout["node_count"] == 25
+
+    assert usf_p7_studio.main(["xcf-status"]) == 0
+    xcf_stdout = json.loads(capsys.readouterr().out)
+    assert xcf_stdout["freeze_authorized"] is False
+
+    assert usf_p7_studio.main(["views"]) == 0
+    views_stdout = json.loads(capsys.readouterr().out)
+    assert views_stdout["views_count"] == 9
+    assert "agi_core.copilot" not in sys.modules
