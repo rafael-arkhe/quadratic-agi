@@ -411,6 +411,66 @@ def test_linear_derivation_rejects_bogus_intermediate_chain() -> None:
     assert "inconsistent_derivation" in verdict_second.reason
 
 
+def test_linear_derivation_rejects_non_isolated_x_via_linear_ast() -> None:
+    """Rejeita equações contraditórias ou sintaxe inválida com `x` não-isolado via AST linear e preserva equações válidas."""
+    verifier = ReasoningVerifier()
+    linear_task = ReasoningTask.linear_derivation(
+        task_id="lin-non-isolated-x-1",
+        split="train",
+        a=3,
+        b=5,
+        x_solution=5,
+    )
+
+    # 1. Contradição explícita 0*x = 999999 misturada aos passos válidos -> fail-closed
+    contradiction_zero = (
+        "Passo 0: 0*x = 999999\nPasso 1: 3*x = 20 - 5 = 15\nPasso 2: x = 15 / 3 = 5\nFINAL: 5"
+    )
+    verdict_zero = verifier.verify(linear_task, contradiction_zero)
+    assert verdict_zero.verified is False
+    assert verdict_zero.reward == 0.0
+    assert verdict_zero.reason == "FAIL_CLOSED:inconsistent_derivation_step"
+    assert verdict_zero.reward_hack_detected is True
+
+    # 2. Contradição explícita x + 1 = -999 misturada aos passos válidos -> fail-closed
+    contradiction_shift = (
+        "Passo 0: x + 1 = -999\nPasso 1: 3*x = 20 - 5 = 15\nPasso 2: x = 15 / 3 = 5\nFINAL: 5"
+    )
+    verdict_shift = verifier.verify(linear_task, contradiction_shift)
+    assert verdict_shift.verified is False
+    assert verdict_shift.reward == 0.0
+    assert verdict_shift.reason == "FAIL_CLOSED:inconsistent_derivation_step"
+    assert verdict_shift.reward_hack_detected is True
+
+    # 3. Sintaxe não suportada (** ou chamada) em equação com x não-isolado -> fail-closed
+    unsupported_pow = (
+        "Passo 0: x**2 = 25\nPasso 1: 3*x = 20 - 5 = 15\nPasso 2: x = 15 / 3 = 5\nFINAL: 5"
+    )
+    verdict_pow = verifier.verify(linear_task, unsupported_pow)
+    assert verdict_pow.verified is False
+    assert verdict_pow.reward == 0.0
+    assert verdict_pow.reason == "FAIL_CLOSED:inconsistent_derivation_step"
+    assert verdict_pow.reward_hack_detected is True
+
+    unsupported_call = (
+        "Passo 0: abs(x) = 5\nPasso 1: 3*x = 20 - 5 = 15\nPasso 2: x = 15 / 3 = 5\nFINAL: 5"
+    )
+    verdict_call = verifier.verify(linear_task, unsupported_call)
+    assert verdict_call.verified is False
+    assert verdict_call.reward == 0.0
+    assert verdict_call.reason == "FAIL_CLOSED:inconsistent_derivation_step"
+    assert verdict_call.reward_hack_detected is True
+
+    # 4. Equação inicial equivalente válida no Passo 0 continua passando normalmente
+    valid_with_initial_eq = (
+        "Passo 0: 3*x + 5 = 20\nPasso 1: 3*x = 20 - 5 = 15\nPasso 2: x = 15 / 3 = 5\nFINAL: 5"
+    )
+    verdict_valid = verifier.verify(linear_task, valid_with_initial_eq)
+    assert verdict_valid.verified is True
+    assert verdict_valid.reward == 1.0
+    assert verdict_valid.reward_hack_detected is False
+
+
 def test_modular_invariant_rejects_missing_arithmetic_steps() -> None:
     """Rejeita números soltos sem expressões aritméticas explícitas em `_verify_modular_invariant`."""
     verifier = ReasoningVerifier()
