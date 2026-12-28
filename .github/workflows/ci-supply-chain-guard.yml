@@ -27,13 +27,14 @@ jobs:
       artifact_name: ci-supply-chain-report-quadratic-agi
 
   trivy-scan:
-    name: Trivy Secret Scan
+    name: Trivy Security Scan (fail-closed)
     uses: rafael-arkhe/arkhe/.github/workflows/reusable-trivy-scan.yml@880116d8df7e703d51344938c693cc4c87525b80 # reusable-trivy-scan
     with:
       scan_type: fs
       scan_ref: .
-      scanners: secret
+      scanners: vuln,misconfig,secret
       severity: HIGH,CRITICAL
       exit_code: "1"
       skip_dirs: target,node_modules,.venv,venv,vendor,dist,docs,tests
       format: table
+      ignore_unfixed: true
