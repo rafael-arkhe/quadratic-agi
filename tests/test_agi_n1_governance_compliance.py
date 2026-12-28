@@ -782,8 +782,31 @@ def test_external_verifiers_enforce_tcb_isolation_under_python_dash_O(tmp_path: 
                 f"{script_path.name} com {forbidden_module!r} sob python -O "
                 f"não emitiu [TCB_ISOLATION_VIOLATION]: {combined!r}"
             )
+            assert forbidden_module in combined, (
+                f"{script_path.name} com {forbidden_module!r} sob python -O "
+                f"não identificou {forbidden_module!r}: {combined!r}"
+            )
 
-    # Em ambiente limpo sob `python3 -O`, o verificador M6 deve concluir com sucesso.
+    # Em ambiente limpo sob `python3 -O`, os verificadores de conformidade e M6 devem concluir com sucesso.
+    clean_compliance = subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            str(VERIFIER_SCRIPT),
+            str(bundle_path),
+            "--now-epoch",
+            str(NOW_EPOCH),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert clean_compliance.returncode == 0, (
+        f"verify_agi_n1_compliance.py falhou em execução limpa sob -O: "
+        f"rc={clean_compliance.returncode}, stderr={clean_compliance.stderr}"
+    )
+    assert json.loads(clean_compliance.stdout)["ok"] is True
+
     clean_m6 = subprocess.run(
         [sys.executable, "-O", str(M6_VERIFIER_SCRIPT)],
         capture_output=True,
