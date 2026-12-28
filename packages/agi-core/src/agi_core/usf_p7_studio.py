@@ -4731,6 +4731,31 @@ class UsfP7StudioAdapter:
             now_utc=now_utc,
         )
 
+    def verify_snapshot(self, payload: Mapping[str, Any]) -> UsfP7Snapshot:
+        """Valida em modo fail-closed um snapshot USF P7 serializado."""
+        return verify_usf_p7_snapshot(payload)
+
+    def export_bundle(
+        self,
+        *,
+        resolved_finding_ids: Sequence[str] = (),
+        output_path: Path | None = None,
+        ac_matrix_telemetry_source: Mapping[str, Any]
+        | UsfAcMatrixTelemetryV1
+        | str
+        | bytes
+        | Path
+        | None = None,
+        now_utc: str | None = None,
+    ) -> dict[str, Any]:
+        """Exporta bundle normativo USF P7 com digest SHA-256 canônico (RFC 8785 JCS)."""
+        return export_usf_p7_bundle(
+            resolved_finding_ids=resolved_finding_ids,
+            output_path=output_path,
+            ac_matrix_telemetry_source=ac_matrix_telemetry_source,
+            now_utc=now_utc,
+        )
+
     def compute_ac_matrix_telemetry_jcs_sha256(
         self, payload: Mapping[str, Any] | UsfAcMatrixTelemetryV1
     ) -> str:
