@@ -28,5 +28,6 @@ __all__ = [
     "schema",
     "stateful_graph",
     "telemetry",
+    "usf_p7_studio",
     "verifier",
 ]

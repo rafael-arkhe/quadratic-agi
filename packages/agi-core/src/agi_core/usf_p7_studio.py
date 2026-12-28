@@ -1,0 +1,2668 @@
+"""Contratos normativos e validadores fail-closed do **USF P7 · Unified Studio** (`agi_core`).
+
+Alinha o backend Python de `rafael-arkhe/quadratic-agi` às 9 visões, payloads de modais/ações,
+catálogos e invariantes do pacote `stitch_sistema_completo_de_gest_o.zip` sem introduzir
+frontend falso e preservando rigorosamente a separação de autoridade:
+
+- `ui_security_authority = "NONE"` (`Sem autoridade de segurança`)
+- `policy_authority = "USF-FND-003"`
+- `freeze_authorized = False` (`Freeze Gate: NOT_AUTHORIZED`)
+
+INVARIANTE CONSTITUCIONAL:
+Este módulo utiliza exclusivamente biblioteca padrão Python e módulos puros de `agi_core`
+(`artifact_guard` e `receipt_kernel`). NUNCA importa `agi_core.copilot`, `agi_n1_stages`,
+`langgraph` nem clientes de rede.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import deque
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, Protocol, runtime_checkable
+
+from agi_core.artifact_guard import (
+    ArtifactFormat,
+    ArtifactGuardPort,
+    ArtifactValidationResult,
+    FailClosedArtifactGuard,
+)
+from agi_core.receipt_kernel import (
+    EFFECT_LEDGER_SCHEMA_VERSION,
+    EffectLedgerState,
+    EffectLedgerTransitionRecord,
+    validate_effect_transition,
+)
+
+# ---------------------------------------------------------------------------
+# Constantes normativas globais (USF P7 · Unified Studio)
+# ---------------------------------------------------------------------------
+
+USF_P7_SCHEMA_VERSION: str = "arkhe.usf-p7-studio.v1"
+USF_P7_UI_SECURITY_AUTHORITY: str = "NONE"
+USF_P7_POLICY_AUTHORITY: str = "USF-FND-003"
+USF_P7_FREEZE_GATE_STATUS: str = "NOT_AUTHORIZED"
+USF_P7_SUITE_VERSION: str = "USF-UCC-CONFORMANCE-TESTPLAN-v0.1"
+USF_P7_FILESYSTEM_CONTRACT_VERSION: str = "USF-FILESYSTEM-HIERARCHY-CONTRACT-v0.2-draft"
+USF_P7_TRUST_SPEC_VERSION: str = "USF-TRUST-AND-IDENTITY-SPEC-v0.1"
+USF_P7_RPC_PROTOCOL_VERSION: int = 1
+USF_P7_RPC_SPEC_VERSION: str = "USF-IPC-RPC-PROTOCOL-SPEC-v0.1"
+USF_P7_HYBRID_SIG_PROFILE: str = "USF-HYBRID-SIG-01"
+USF_P7_BOOTSTRAP_PROFILE_SPEC: str = "USF-BOOTSTRAP-PROFILE-v0.1"
+
+USF_RPC_MAX_ENVELOPE_BYTES: int = 1024 * 1024  # 1 MiB
+USF_RPC_MAX_PAYLOAD_BYTES: int = 768 * 1024  # 768 KiB
+USF_RPC_TIMESTAMP_TOLERANCE_SECONDS: int = 5
+USF_RPC_MAX_INFLIGHT_PER_PRINCIPAL: int = 16
+USF_RPC_MAX_INFLIGHT_GLOBAL: int = 256
+USF_RPC_IDEMPOTENCY_RETENTION_HOURS: int = 24
+USF_TRUST_MAX_DELEGATION_DEPTH: int = 1
+_C5_REQUIRED_INDEPENDENCE_DIMENSIONS: int = 7
+
+
+# ---------------------------------------------------------------------------
+# Enumerações normativas e exceção fail-closed
+# ---------------------------------------------------------------------------
+
+
+class UsfP7RejectionCode(StrEnum):
+    """Códigos determinísticos de rejeição fail-closed do USF P7 · Unified Studio."""
+
+    DAG_CYCLE_DETECTED = "FAIL_CLOSED_I5_DAG_CYCLE_DETECTED"
+    DAG_UNKNOWN_DEPENDENCY = "FAIL_CLOSED_I5_UNKNOWN_DEPENDENCY"
+    BOOTSTRAP_PROFILE_INVALID = "FAIL_CLOSED_XCF004_BOOTSTRAP_PROFILE_INVALID"
+    ISOLATION_PROFILE_INCOMPLETE = "FAIL_CLOSED_FS_CONF_004_ISOLATION_INCOMPLETE"
+    POLICY_NOT_AUTHORIZED = "FAIL_CLOSED_FS_AUTH_001_POLICY_NOT_AUTHORIZED"
+    BLIND_BIND_MOUNT_FORBIDDEN = "FAIL_CLOSED_FS_CONF_001_BLIND_BIND_MOUNT"
+    CROSS_PROJECT_ACCESS_FORBIDDEN = "FAIL_CLOSED_FS_CONF_002_CROSS_PROJECT_ACCESS"
+    UNAUTHORIZED_MOUNT_FORBIDDEN = "FAIL_CLOSED_FS_CONF_003_UNAUTHORIZED_MOUNT"
+    FHS_PATH_RESTRICTED = "FAIL_CLOSED_FS_ADR_007_FHS_PATH_RESTRICTED"
+    ARTIFACT_OVERWRITE_FORBIDDEN = "FAIL_CLOSED_FS_ART_001_ARTIFACT_OVERWRITE"
+    ARTIFACT_DIGEST_MISMATCH = "FAIL_CLOSED_FS_ART_002_DIGEST_MISMATCH"
+    WORM_MUTATION_FORBIDDEN = "FAIL_CLOSED_FS_EVD_001_WORM_MUTATION_FORBIDDEN"
+    QUARANTINE_GC_FORBIDDEN = "FAIL_CLOSED_FS_EVD_002_QUARANTINE_GC_FORBIDDEN"
+    PID_REUSE_LEASE_ACTIVE = "FAIL_CLOSED_FS_TMP_001_PID_REUSE_LEASE_ACTIVE"
+    LEASE_EXPIRED_RECONCILIATION_REQUIRED = "FAIL_CLOSED_FS_TMP_002_RECONCILIATION_REQUIRED"
+    INVALID_STATE_PROMOTION = "FAIL_CLOSED_FS_STATE_001_INVALID_PROMOTION"
+    CONFORMANCE_INDEPENDENCE_VIOLATED = "FAIL_CLOSED_NEG_031_INDEPENDENCE_VIOLATED"
+    FREEZE_NOT_AUTHORIZED = "FAIL_CLOSED_FREEZE_NOT_AUTHORIZED"
+    TRUST_PRINCIPAL_UNKNOWN = "FAIL_CLOSED_TRUST_001_PRINCIPAL_UNKNOWN"
+    TRUST_CREDENTIAL_EXPIRED = "FAIL_CLOSED_TRUST_002_CREDENTIAL_EXPIRED"
+    TRUST_ROOT_UNTRUSTED = "FAIL_CLOSED_TRUST_003_ROOT_UNTRUSTED"
+    TRUST_CREDENTIAL_REVOKED = "FAIL_CLOSED_TRUST_004_CREDENTIAL_REVOKED"
+    TRUST_DELEGATION_ESCALATION = "FAIL_CLOSED_TRUST_005_DELEGATION_ESCALATION"
+    TRUST_SUBDELEGATION_FORBIDDEN = "FAIL_CLOSED_TRUST_006_SUBDELEGATION_FORBIDDEN"
+    TRUST_AUTHORITY_SEPARATION_VIOLATED = "FAIL_CLOSED_XCF008_AUTHORITY_SEPARATION"
+    TRUST_REVOCATION_UNAVAILABLE = "FAIL_CLOSED_TRUST_010_REVOCATION_UNAVAILABLE"
+    TRUST_HYBRID_SIGNATURE_INVALID = "FAIL_CLOSED_TRUST_011_012_HYBRID_SIG_INVALID"
+    RPC_INVALID_MESSAGE = "RPC_INVALID_MESSAGE"
+    RPC_RESOURCE_LIMIT = "RPC_RESOURCE_LIMIT"
+    RPC_MESSAGE_EXPIRED = "RPC_MESSAGE_EXPIRED"
+    RPC_TIMESTAMP_OUT_OF_WINDOW = "RPC_TIMESTAMP_OUT_OF_WINDOW"
+    RPC_REPLAY_DETECTED = "RPC_REPLAY_DETECTED"
+    RPC_IDEMPOTENCY_CONFLICT = "RPC_IDEMPOTENCY_CONFLICT"
+    RPC_AUTHORIZATION_DENIED = "RPC_AUTHORIZATION_DENIED"
+    RPC_UNKNOWN_OPERATION = "RPC_UNKNOWN_OPERATION"
+    RPC_POLICY_REVOKED = "RPC_POLICY_REVOKED"
+    RPC_CORRELATION_MISMATCH = "RPC_CORRELATION_MISMATCH"
+    RPC_UNKNOWN_RECONCILIATION_REQUIRED = "FAIL_CLOSED_XCF002_UNKNOWN_RECONCILIATION_REQUIRED"
+
+
+class UsfP7ContractError(ValueError):
+    """Exceção fail-closed emitida quando qualquer contrato USF P7 é violado."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: UsfP7RejectionCode,
+        rule_id: str,
+        detail: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.rule_id = rule_id
+        self.detail = detail or message
+
+
+class UsfLabFamily(StrEnum):
+    """Famílias A–F do catálogo canônico dos 25 laboratórios USF."""
+
+    A = "A"
+    B = "B"
+    C = "C"
+    D = "D"
+    E = "E"
+    F = "F"
+
+
+class UsfStorageClass(StrEnum):
+    """Classes normativas de armazenamento da hierarquia `/usf/`."""
+
+    DURABLE_MUTABLE = "DURABLE_MUTABLE"
+    DURABLE_IMMUTABLE = "DURABLE_IMMUTABLE"
+    WORM_PROTECTED = "WORM_PROTECTED"
+    RECOVERY_CRITICAL = "RECOVERY_CRITICAL"
+    EPHEMERAL = "EPHEMERAL"
+
+
+class UsfMountModality(StrEnum):
+    """Modalidades mediadas de projeção e intercâmbio (`FS-ADR-002`)."""
+
+    READ_ONLY_ARTIFACT_PROJECTION = "READ_ONLY_ARTIFACT_PROJECTION"
+    CONTROLLED_DATA_EXCHANGE = "CONTROLLED_DATA_EXCHANGE"
+    NATIVE_OBJECT_ACCESS = "NATIVE_OBJECT_ACCESS"
+
+
+class UsfFhsCompatibilityState(StrEnum):
+    """Estados normativos da matriz FHS de 15 caminhos (`FS-ADR-007`)."""
+
+    SUPPORTED_AS_PROJECTION = "SUPPORTED_AS_PROJECTION"
+    CONDITIONAL = "CONDITIONAL"
+    RESTRICTED_PROJECTION = "RESTRICTED_PROJECTION"
+    CONTROLLED_DEVICE_PROJECTION = "CONTROLLED_DEVICE_PROJECTION"
+    CONTROLLED_RUNTIME_PROJECTION = "CONTROLLED_RUNTIME_PROJECTION"
+    CONTROLLED_BOOT_PROJECTION = "CONTROLLED_BOOT_PROJECTION"
+
+
+class UsfLeaseState(StrEnum):
+    """Estados de ciclo de vida de objetos temporários e leases (`FS-ADR-006`)."""
+
+    ACTIVE = "ACTIVE"
+    EXPIRED = "EXPIRED"
+    RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
+    QUARANTINED = "QUARANTINED"
+    CLEANED = "CLEANED"
+
+
+class UsfArtifactState(StrEnum):
+    """Estados de publicação de artefatos imutáveis (`FS-ADR-004`)."""
+
+    PUBLISHED = "PUBLISHED"
+    UNKNOWN = "UNKNOWN"
+    REJECTED = "REJECTED"
+
+
+class UsfEvidenceRecordState(StrEnum):
+    """Estados de registros WORM e quarentena (`FS-ADR-005` / `FS-EVD-002`)."""
+
+    WORM_PROTECTED = "WORM_PROTECTED"
+    EFFECT_UNKNOWN_QUARANTINED = "EFFECT_UNKNOWN_QUARANTINED"
+    RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
+    RECONCILED = "RECONCILED"
+
+
+class UsfTestVerdict(StrEnum):
+    """Veredictos individuais da suíte de conformidade (14 `FS-*` e 35 `NEG-*`)."""
+
+    PASS = "PASS"
+    FAIL = "FAIL"
+    BLOCKED = "BLOCKED"
+    NOT_RUN = "NOT_RUN"
+
+
+class UsfConformanceProfile(StrEnum):
+    """Perfis cumulativos de conformidade `C0..C5` (Seção 4.7)."""
+
+    C0_DECLARATION = "USF-C0-DECLARATION"
+    C1_POLICY = "USF-C1-POLICY"
+    C2_EXECUTION = "USF-C2-EXECUTION"
+    C3_EVIDENCE = "USF-C3-EVIDENCE"
+    C4_SECURITY = "USF-C4-SECURITY"
+    C5_INDEPENDENT = "USF-C5-INDEPENDENT"
+
+
+class UsfXcfSeverity(StrEnum):
+    """Severidade dos achados da revisão de consistência cruzada (`XCF-001..009`)."""
+
+    BLOCKER = "BLOCKER"
+    MAJOR = "MAJOR"
+
+
+class UsfPrincipalType(StrEnum):
+    """Os 8 tipos de principals permitidos (`USF-TRUST-AND-IDENTITY-SPEC-v0.1`)."""
+
+    HUMAN_USER = "HUMAN_USER"
+    COMPONENT = "COMPONENT"
+    SERVICE = "SERVICE"
+    EXECUTOR = "EXECUTOR"
+    VERIFIER = "VERIFIER"
+    POLICY_AUTHORITY = "POLICY_AUTHORITY"
+    TRUST_ADMINISTRATOR = "TRUST_ADMINISTRATOR"
+    AUDITOR = "AUDITOR"
+
+
+class UsfTrustDomain(StrEnum):
+    """Os 4 domínios de confiança canônicos (Seção 2.3)."""
+
+    ROOT = "usf://root"
+    CONTROL = "usf://control"
+    EXECUTION = "usf://execution"
+    PROJECT = "usf://project"
+
+
+class UsfFnd003Subcomponent(StrEnum):
+    """Separação estrita de subcomponentes de `USF-FND-003` (`XCF-008`)."""
+
+    SECURITY_CONTROL = "SECURITY-CONTROL"
+    POLICY_EVALUATION = "POLICY-EVALUATION"
+    OBSERVABILITY = "OBSERVABILITY"
+
+
+class UsfRpcIdempotencyStage(StrEnum):
+    """Máquina de idempotência durável de 8 etapas + estado de observação `UNKNOWN` (`XCF-005`)."""
+
+    RECEIVED = "RECEIVED"
+    VALIDATED = "VALIDATED"
+    AUTHORIZED = "AUTHORIZED"
+    INTENT_DURABLE = "INTENT_DURABLE"
+    EFFECT_STARTED = "EFFECT_STARTED"
+    EFFECT_CONFIRMED = "EFFECT_CONFIRMED"
+    RESULT_DURABLE = "RESULT_DURABLE"
+    RESPONDED = "RESPONDED"
+    UNKNOWN = "UNKNOWN"
+
+
+class UsfRpcMessageType(StrEnum):
+    """Tipos de mensagem do envelope normativo `USF-RPC/1`."""
+
+    REQUEST = "REQUEST"
+    RESPONSE = "RESPONSE"
+    CANCEL = "CANCEL"
+    ERROR = "ERROR"
+
+
+# ---------------------------------------------------------------------------
+# Dataclasses de contratos normativos e payloads das 9 visões/modais
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class UsfLabSpec:
+    """Especificação normativa de um laboratório no catálogo USF (25 laboratórios, A–F)."""
+
+    lab_id: str
+    name: str
+    family: UsfLabFamily
+    upstream: tuple[str, ...]
+    downstream: tuple[str, ...]
+    profiles: tuple[str, ...] = ("C0", "C1")
+    status: str = "SPECIFIED"
+
+
+@dataclass(frozen=True)
+class UsfBootstrapProfile:
+    """Contrato de exceção formal de bootstrap para ciclos declarados (`XCF-004`)."""
+
+    bootstrap_profile_id: str
+    declared_nodes: frozenset[str]
+    declared_edges: frozenset[tuple[str, str]]
+    approving_authority: str
+    signature_valid: bool
+
+
+@dataclass(frozen=True)
+class UsfDagValidationResult:
+    """Resultado determinístico da validação do grafo de dependências (`I5`)."""
+
+    acyclic: bool
+    node_count: int
+    topological_order: tuple[str, ...]
+    cycles_detected: tuple[tuple[str, ...], ...] = ()
+    bootstrap_exception_applied: bool = False
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+
+
+@dataclass(frozen=True)
+class UsfIsolationProfile:
+    """Perfil mínimo de isolamento de 13 dimensões (`USF-EXEC-002` / `FS-ADR-003`)."""
+
+    execution_id: str
+    isolation_profile_id: str
+    enforced_dimensions: frozenset[str]
+    policy_authorized: bool
+    enforcement_confirmed: bool
+    policy_decision_id: str = ""
+    executor_identity: str = "usf://execution/EXECUTOR/USF-EXEC-002"
+    kernel_identity: str = "usf-kernel-strict"
+
+
+@dataclass(frozen=True)
+class UsfIsolationVerdict:
+    """Resultado da avaliação fail-closed de `IsolationAccepted` (`USF-EXEC-002`)."""
+
+    execution_id: str
+    isolation_accepted: bool
+    profile_valid: bool
+    policy_authorized: bool
+    enforcement_confirmed: bool
+    missing_dimensions: tuple[str, ...] = ()
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+    ui_security_authority: str = USF_P7_UI_SECURITY_AUTHORITY
+
+
+@dataclass(frozen=True)
+class UsfFhsPathRule:
+    """Entrada da matriz de compatibilidade FHS de 15 caminhos (`FS-ADR-007`)."""
+
+    fhs_path: str
+    state: UsfFhsCompatibilityState
+    mapping_or_mechanism: str
+    semantics: str
+
+
+@dataclass(frozen=True)
+class UsfMountRequest:
+    """Payload de modal `Solicitar Projeção / Intercâmbio (FS-ADR-002)`."""
+
+    execution_id: str
+    project_id: str
+    target_project_id: str
+    source_path: str
+    target_path: str
+    modality: UsfMountModality
+    policy_decision_id: str | None
+    blind_bind_mount: bool = False
+    read_only: bool = True
+    ttl_seconds: int = 1800
+    max_bytes: int = 256 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class UsfMountDecision:
+    """Decisão mediada de mount/projeção atribuída exclusivamente a `USF-FND-003`."""
+
+    mount_id: str
+    execution_id: str
+    modality: UsfMountModality
+    source_path: str
+    target_path: str
+    policy_decision_id: str
+    approved: bool
+    state: str
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+    ui_security_authority: str = USF_P7_UI_SECURITY_AUTHORITY
+
+
+@dataclass(frozen=True)
+class UsfTemporaryLease:
+    """Registro de objeto temporário vinculado a `execution_id` e `lease_id` (`FS-ADR-006`)."""
+
+    temporary_object_id: str
+    execution_id: str
+    lease_id: str
+    owner_pid: int
+    lease_valid: bool
+    state: UsfLeaseState
+    effect_uncertain: bool = False
+
+
+@dataclass(frozen=True)
+class UsfLeaseCleanupDecision:
+    """Resultado da avaliação de limpeza de objeto temporário (`FS-TMP-001` / `FS-TMP-002`)."""
+
+    temporary_object_id: str
+    action: str
+    preserved: bool
+    resulting_state: UsfLeaseState
+    rule_id: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class UsfArtifactPublishRequest:
+    """Payload de modal `Publicação Atômica de Artefato (FS-ADR-004 · 7.2)`."""
+
+    artifact_id: str
+    source_name: str
+    content: bytes
+    expected_sha256: str
+    policy_decision_id: str
+    execution_id: str
+    expected_format: ArtifactFormat | None = None
+    authority: str = "USF-FND-001"
+
+
+@dataclass(frozen=True)
+class UsfWormRecord:
+    """Registro WORM append-only ou item em quarentena (`FS-ADR-005` / `FS-EVD-002`)."""
+
+    record_id: str
+    operation_id: str
+    execution_id: str
+    idempotency_key: str
+    state: UsfEvidenceRecordState
+    storage_class: UsfStorageClass = UsfStorageClass.WORM_PROTECTED
+    content_digest: str = ""
+    policy_decision_id: str = ""
+
+
+@dataclass(frozen=True)
+class UsfArtifactPublishResult:
+    """Resultado verificado da publicação atômica integrada com `artifact_guard`."""
+
+    artifact_id: str
+    state: UsfArtifactState
+    content_digest: str
+    validation: ArtifactValidationResult
+    worm_record: UsfWormRecord
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+
+
+@dataclass(frozen=True)
+class UsfReconciliationResult:
+    """Resultado da reconciliação vinculada ao Effect Ledger canônico (`receipt_kernel`)."""
+
+    record_id: str
+    previous_state: UsfEvidenceRecordState
+    new_state: UsfEvidenceRecordState
+    ledger_transition: EffectLedgerTransitionRecord
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+
+
+@dataclass(frozen=True)
+class UsfConformanceTestSpec:
+    """Especificação de teste obrigatório `FS-*` ou vetor negativo `NEG-*`."""
+
+    test_id: str
+    category: str
+    name: str
+    expected_outcome: str
+
+
+@dataclass(frozen=True)
+class UsfConformanceReport:
+    """Relatório normativo `ConformanceReport` (Seção 4.9) com Freeze Gate bloqueado."""
+
+    report_id: str
+    component_id: str
+    declaration_digest: str
+    policy_id: str
+    artifact_digest: str
+    profile_id: UsfConformanceProfile
+    environment_id: str
+    filesystem_pass_count: int
+    filesystem_total: int
+    negative_vectors_pass_count: int
+    negative_vectors_total: int
+    failed_tests: tuple[str, ...]
+    blocked_tests: tuple[str, ...]
+    not_run_tests: tuple[str, ...]
+    conformant: bool
+    verdict: str
+    executor_principal: str
+    verifier_principal: str
+    limitations: tuple[str, ...]
+    report_digest: str
+    suite_version: str = USF_P7_SUITE_VERSION
+    freeze_authorized: bool = False
+    freeze_gate_status: str = USF_P7_FREEZE_GATE_STATUS
+    ui_security_authority: str = USF_P7_UI_SECURITY_AUTHORITY
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+    signature_profile: str = USF_P7_HYBRID_SIG_PROFILE
+    signature_algorithms: tuple[str, ...] = ("Ed25519", "ML-DSA-65")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o `ConformanceReport` Seção 4.9 em dicionário JSON determinístico."""
+        return {
+            "schema_version": USF_P7_SCHEMA_VERSION,
+            "report_id": self.report_id,
+            "component_id": self.component_id,
+            "declaration_digest": self.declaration_digest,
+            "policy_id": self.policy_id,
+            "artifact_digest": self.artifact_digest,
+            "suite_version": self.suite_version,
+            "profile_id": self.profile_id.value,
+            "environment_id": self.environment_id,
+            "test_results": {
+                "filesystem_pass": f"{self.filesystem_pass_count}/{self.filesystem_total}",
+                "negative_vectors_pass": (
+                    f"{self.negative_vectors_pass_count}/{self.negative_vectors_total}"
+                ),
+            },
+            "failed_tests": list(self.failed_tests),
+            "blocked_tests": list(self.blocked_tests),
+            "not_run_tests": list(self.not_run_tests),
+            "conformant": self.conformant,
+            "verdict": self.verdict,
+            "freeze_authorized": self.freeze_authorized,
+            "freeze_gate_status": self.freeze_gate_status,
+            "ui_security_authority": self.ui_security_authority,
+            "policy_authority": self.policy_authority,
+            "limitations": list(self.limitations),
+            "executor_principal": self.executor_principal,
+            "verifier_principal": self.verifier_principal,
+            "report_digest": self.report_digest,
+            "signature": {
+                "profile": self.signature_profile,
+                "algorithms": list(self.signature_algorithms),
+            },
+        }
+
+
+@dataclass(frozen=True)
+class UsfXcfFinding:
+    """Achado da revisão de consistência cruzada (`XCF-001..009`)."""
+
+    finding_id: str
+    severity: UsfXcfSeverity
+    domains: str
+    title: str
+    normative_rule: str
+    derived_tests: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class UsfHybridSignatureBundle:
+    """Assinatura híbrida obrigatória `USF-HYBRID-SIG-01 = Ed25519 ∧ ML-DSA-65` (`TRUST-011/012`)."""
+
+    ed25519_valid: bool
+    ml_dsa_65_valid: bool
+    profile: str = USF_P7_HYBRID_SIG_PROFILE
+
+
+@dataclass(frozen=True)
+class UsfTrustDelegationGrant:
+    """Contrato de delegação e identidade (`USF-TRUST-AND-IDENTITY-SPEC-v0.1`)."""
+
+    principal_id: str
+    principal_type: UsfPrincipalType
+    trust_domain: UsfTrustDomain
+    component_id: str | None
+    delegation_depth: int
+    credential_expired: bool
+    credential_revoked: bool
+    root_trusted: bool
+    revocation_service_available: bool
+    hybrid_signature: UsfHybridSignatureBundle
+    requested_action: str
+    subcomponent: UsfFnd003Subcomponent | None = None
+    exceeds_delegator_authority: bool = False
+
+
+@dataclass(frozen=True)
+class UsfRpcEnvelope:
+    """Envelope normativo `USF-RPC/1` de 17 campos."""
+
+    protocol_version: int
+    message_type: UsfRpcMessageType
+    message_id: str
+    correlation_id: str | None
+    idempotency_key: str | None
+    sender_principal: str
+    recipient_service: str
+    operation_id: str
+    component_id: str | None
+    execution_id: str | None
+    policy_id: str | None
+    issued_at_epoch_s: int
+    expires_at_epoch_s: int
+    nonce: str
+    payload_digest: str
+    payload: Mapping[str, Any]
+    authentication_context: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class UsfRpcValidationResult:
+    """Resultado da validação fail-closed do envelope `USF-RPC/1`."""
+
+    accepted: bool
+    message_id: str
+    operation_id: str
+    envelope_bytes: int
+    payload_bytes: int
+    next_stage: UsfRpcIdempotencyStage
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+
+
+@dataclass(frozen=True)
+class UsfP7ModalActionSpec:
+    """Contrato resumido de modal ou ação mediada exposta em uma visão do Studio."""
+
+    action_id: str
+    label: str
+    modal_title: str
+    required_payload_fields: tuple[str, ...]
+    normative_ref: str
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+
+
+@dataclass(frozen=True)
+class UsfP7ViewSummary:
+    """Resumo estruturado de uma das 9 visões do **USF P7 · Unified Studio**."""
+
+    view_id: str
+    title: str
+    normative_contracts: tuple[str, ...]
+    actions: tuple[UsfP7ModalActionSpec, ...]
+    ui_security_authority: str = USF_P7_UI_SECURITY_AUTHORITY
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+
+
+# ---------------------------------------------------------------------------
+# Protocolo estrutural do adaptador USF P7
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class UsfP7StudioPort(Protocol):
+    """Interface estrutural do adaptador verificável USF P7 consumido por `agi_core`."""
+
+    def summarize_views(self) -> tuple[UsfP7ViewSummary, ...]:
+        """Retorna o resumo normativo das 9 visões e modais/ações do USF P7 Studio."""
+        ...
+
+    def validate_dependency_dag(
+        self,
+        labs: Sequence[UsfLabSpec] | None = None,
+        *,
+        bootstrap_profile: UsfBootstrapProfile | None = None,
+    ) -> UsfDagValidationResult:
+        """Valida o invariante `I5` (DAG acíclico) e eventual exceção formal `XCF-004`."""
+        ...
+
+    def evaluate_mount(self, request: UsfMountRequest) -> UsfMountDecision:
+        """Avalia solicitação de projeção/mount em modo fail-closed (`FS-ADR-002`, `FS-CONF-001`)."""
+        ...
+
+    def evaluate_worm_gc(self, record: UsfWormRecord) -> bool:
+        """Avalia tentativa de GC em registro WORM/quarentena (`FS-EVD-001`, `FS-EVD-002`)."""
+        ...
+
+
+# ---------------------------------------------------------------------------
+# Catálogos normativos canônicos (alinhados ao pacote stitch_sistema_completo_de_gest_o.zip)
+# ---------------------------------------------------------------------------
+
+USF_EXEC_002_ISOLATION_DIMENSIONS: tuple[str, ...] = (
+    "user_namespace",
+    "mount_namespace",
+    "pid_namespace",
+    "network_namespace",
+    "ipc_namespace",
+    "uts_namespace",
+    "capabilities",
+    "seccomp",
+    "lsm",
+    "resource_limits",
+    "mount_propagation",
+    "device_access",
+    "filesystem_access",
+)
+
+USF_LOGICAL_FILESYSTEM_ROOTS: Mapping[str, UsfStorageClass] = {
+    "/usf/workspace/": UsfStorageClass.DURABLE_MUTABLE,
+    "/usf/artifacts/": UsfStorageClass.DURABLE_IMMUTABLE,
+    "/usf/evidence/": UsfStorageClass.WORM_PROTECTED,
+    "/usf/config/": UsfStorageClass.DURABLE_MUTABLE,
+    "/usf/var/": UsfStorageClass.RECOVERY_CRITICAL,
+    "/usf/tmp/": UsfStorageClass.EPHEMERAL,
+}
+
+USF_RPC_ENVELOPE_REQUIRED_FIELDS: tuple[str, ...] = (
+    "protocol_version",
+    "message_type",
+    "message_id",
+    "correlation_id",
+    "idempotency_key",
+    "sender_principal",
+    "recipient_service",
+    "operation_id",
+    "component_id",
+    "execution_id",
+    "policy_id",
+    "issued_at_epoch_s",
+    "expires_at_epoch_s",
+    "nonce",
+    "payload_digest",
+    "payload",
+    "authentication_context",
+)
+
+USF_RPC_IDEMPOTENCY_SEQUENCE: tuple[UsfRpcIdempotencyStage, ...] = (
+    UsfRpcIdempotencyStage.RECEIVED,
+    UsfRpcIdempotencyStage.VALIDATED,
+    UsfRpcIdempotencyStage.AUTHORIZED,
+    UsfRpcIdempotencyStage.INTENT_DURABLE,
+    UsfRpcIdempotencyStage.EFFECT_STARTED,
+    UsfRpcIdempotencyStage.EFFECT_CONFIRMED,
+    UsfRpcIdempotencyStage.RESULT_DURABLE,
+    UsfRpcIdempotencyStage.RESPONDED,
+)
+
+USF_RPC_CONTROL_OPERATIONS: frozenset[str] = frozenset(
+    {
+        "rpc.component.register",
+        "rpc.component.validate",
+        "rpc.policy.evaluate",
+        "rpc.policy.revoke",
+        "rpc.artifact.submit",
+        "rpc.artifact.resolve",
+        "rpc.build.create",
+        "rpc.execution.create",
+        "rpc.execution.cancel",
+        "rpc.evidence.submit",
+        "rpc.evidence.verify",
+        "rpc.identity.resolve",
+        "rpc.trust.status",
+    }
+)
+
+USF_RPC_DATA_PLANE_OPERATIONS: frozenset[str] = frozenset(
+    {
+        "rpc.artifact.transfer.begin",
+        "rpc.artifact.transfer.chunk",
+        "rpc.artifact.transfer.commit",
+        "rpc.artifact.transfer.abort",
+    }
+)
+
+_ALL_RPC_OPERATIONS: frozenset[str] = USF_RPC_CONTROL_OPERATIONS | USF_RPC_DATA_PLANE_OPERATIONS
+
+USF_P7_LAB_CATALOG: tuple[UsfLabSpec, ...] = (
+    # Família A · Core Substrate (4)
+    UsfLabSpec(
+        "USF-CORE-001",
+        "Boolean & Logic Gates",
+        UsfLabFamily.A,
+        (),
+        ("USF-CORE-002", "USF-CORE-003"),
+        ("C0", "C1"),
+        "SPECIFIED",
+    ),
+    UsfLabSpec(
+        "USF-CORE-002",
+        "CPU & Memory Resources",
+        UsfLabFamily.A,
+        ("USF-CORE-001",),
+        ("USF-SYS-001", "USF-EXEC-003"),
+        ("C0", "C1", "C2"),
+        "SPECIFIED",
+    ),
+    UsfLabSpec(
+        "USF-CORE-003",
+        "ALU & ISA Emulator",
+        UsfLabFamily.A,
+        ("USF-CORE-001",),
+        ("USF-TOOL-001",),
+        ("C0", "C1"),
+        "SPECIFIED",
+    ),
+    UsfLabSpec(
+        "USF-CORE-004",
+        "Bus & Interrupts",
+        UsfLabFamily.A,
+        ("USF-CORE-002",),
+        ("USF-SYS-001",),
+        ("C0", "C1"),
+        "SPECIFIED",
+    ),
+    # Família B · Systems Layer (4)
+    UsfLabSpec(
+        "USF-SYS-001",
+        "Operating System Kernel",
+        UsfLabFamily.B,
+        ("USF-CORE-002", "USF-CORE-004"),
+        ("USF-SYS-002", "USF-EXEC-001"),
+        ("C0", "C1", "C2"),
+        "DESIGN_DEFINED",
+    ),
+    UsfLabSpec(
+        "USF-SYS-002",
+        "File System Backend",
+        UsfLabFamily.B,
+        ("USF-SYS-001", "USF-FND-003"),
+        ("USF-FND-001", "USF-TOOL-005"),
+        ("C0", "C1", "C2", "C3", "C4", "C5"),
+        "DESIGN_DEFINED",
+    ),
+    UsfLabSpec(
+        "USF-SYS-003",
+        "Device & HAL Drivers",
+        UsfLabFamily.B,
+        ("USF-SYS-001",),
+        ("USF-EXEC-002",),
+        ("C0", "C1", "C2"),
+        "SPECIFIED",
+    ),
+    UsfLabSpec(
+        "USF-SYS-004",
+        "IPC & Signal Bus",
+        UsfLabFamily.B,
+        ("USF-SYS-001",),
+        ("USF-FND-003",),
+        ("C0", "C1", "C2"),
+        "SPECIFIED",
+    ),
+    # Família C · Execution Foundation (4)
+    UsfLabSpec(
+        "USF-EXEC-001",
+        "Process Scheduler",
+        UsfLabFamily.C,
+        ("USF-SYS-001",),
+        ("USF-EXEC-002",),
+        ("C0", "C1", "C2"),
+        "SPECIFIED",
+    ),
+    UsfLabSpec(
+        "USF-EXEC-002",
+        "Container Runtime",
+        UsfLabFamily.C,
+        ("USF-EXEC-001", "USF-FND-003"),
+        ("USF-SYS-002", "USF-FND-002"),
+        ("C1", "C2", "C3", "C4", "C5"),
+        "DESIGN_DEFINED",
+    ),
+    UsfLabSpec(
+        "USF-EXEC-003",
+        "Hypervisor & VM",
+        UsfLabFamily.C,
+        ("USF-CORE-002",),
+        ("USF-EXEC-002",),
+        ("C2", "C5"),
+        "SPECIFIED",
+    ),
+    UsfLabSpec(
+        "USF-EXEC-004",
+        "Wasm / Sandbox Engine",
+        UsfLabFamily.C,
+        ("USF-EXEC-002",),
+        ("USF-APP-003",),
+        ("C1", "C2"),
+        "SPECIFIED",
+    ),
+    # Família D · Language & Toolchain (5)
+    UsfLabSpec(
+        "USF-TOOL-001",
+        "Compiler & IR",
+        UsfLabFamily.D,
+        ("USF-CORE-003",),
+        ("USF-TOOL-002",),
+        ("C0", "C1"),
+        "SPECIFIED",
+    ),
+    UsfLabSpec(
+        "USF-TOOL-002",
+        "Linker & Loader",
+        UsfLabFamily.D,
+        ("USF-TOOL-001", "USF-SYS-002"),
+        ("USF-TOOL-005",),
+        ("C0", "C1"),
+        "SPECIFIED",
+    ),
+    UsfLabSpec(
+        "USF-TOOL-003",
+        "Shell",
+        UsfLabFamily.D,
+        ("USF-SYS-001", "USF-SYS-002"),
+        ("USF-TOOL-005",),
+        ("C0", "C1"),
+        "SPECIFIED",
+    ),
+    UsfLabSpec(
+        "USF-TOOL-004",
+        "Debugger & Profiler",
+        UsfLabFamily.D,
+        ("USF-EXEC-002",),
+        ("USF-TOOL-005",),
+        ("C1", "C2"),
+        "SPECIFIED",
+    ),
+    UsfLabSpec(
+        "USF-TOOL-005",
+        "Developer Workbench",
+        UsfLabFamily.D,
+        ("USF-TOOL-003", "USF-SYS-002"),
+        (),
+        ("C0", "C1"),
+        "SPECIFIED",
+    ),
+    # Família E · Applications (4)
+    UsfLabSpec(
+        "USF-APP-001",
+        "Network Protocol Stack",
+        UsfLabFamily.E,
+        ("USF-SYS-001",),
+        ("USF-APP-002",),
+        ("C1", "C2"),
+        "SPECIFIED",
+    ),
+    UsfLabSpec(
+        "USF-APP-002",
+        "Window Manager & GUI",
+        UsfLabFamily.E,
+        ("USF-SYS-003",),
+        ("USF-APP-004",),
+        ("C0", "C1"),
+        "SPECIFIED",
+    ),
+    UsfLabSpec(
+        "USF-APP-003",
+        "Text Editor & Viewer",
+        UsfLabFamily.E,
+        ("USF-EXEC-004",),
+        ("USF-TOOL-005",),
+        ("C0", "C1"),
+        "SPECIFIED",
+    ),
+    UsfLabSpec(
+        "USF-APP-004",
+        "P7 Unified Studio UI",
+        UsfLabFamily.E,
+        ("USF-FND-001", "USF-FND-002", "USF-FND-003"),
+        (),
+        ("C0", "C1"),
+        "SPECIFIED",
+    ),
+    # Família F · Foundry Services (4)
+    UsfLabSpec(
+        "USF-FND-001",
+        "Artifact Registry",
+        UsfLabFamily.F,
+        ("USF-SYS-002",),
+        ("USF-APP-004",),
+        ("C1", "C2", "C3", "C4", "C5"),
+        "DESIGN_DEFINED",
+    ),
+    UsfLabSpec(
+        "USF-FND-002",
+        "Verification & Test Runner",
+        UsfLabFamily.F,
+        ("USF-EXEC-002", "USF-FND-003"),
+        ("USF-APP-004",),
+        ("C1", "C2", "C3", "C4", "C5"),
+        "SPECIFIED",
+    ),
+    UsfLabSpec(
+        "USF-FND-003",
+        "Policy, Trust & Evidence",
+        UsfLabFamily.F,
+        ("USF-SYS-004",),
+        ("USF-SYS-002", "USF-EXEC-002", "USF-APP-004"),
+        ("C1", "C2", "C3", "C4", "C5"),
+        "DESIGN_DEFINED",
+    ),
+    UsfLabSpec(
+        "USF-FND-004",
+        "Build & Orchestration",
+        UsfLabFamily.F,
+        ("USF-FND-001", "USF-FND-002"),
+        ("USF-APP-004",),
+        ("C1", "C2", "C3"),
+        "SPECIFIED",
+    ),
+)
+
+_LAB_IDS_SET: frozenset[str] = frozenset(lab.lab_id for lab in USF_P7_LAB_CATALOG)
+
+USF_FHS_COMPATIBILITY_MATRIX: tuple[UsfFhsPathRule, ...] = (
+    UsfFhsPathRule(
+        "/bin",
+        UsfFhsCompatibilityState.SUPPORTED_AS_PROJECTION,
+        "/usf/artifacts/runtime/bin",
+        "Executáveis compatíveis, quando necessários",
+    ),
+    UsfFhsPathRule(
+        "/sbin",
+        UsfFhsCompatibilityState.SUPPORTED_AS_PROJECTION,
+        "/usf/artifacts/runtime/sbin",
+        "Ferramentas administrativas, sob política",
+    ),
+    UsfFhsPathRule(
+        "/usr",
+        UsfFhsCompatibilityState.SUPPORTED_AS_PROJECTION,
+        "/usf/artifacts/runtime/usr",
+        "Recursos e programas de sistema",
+    ),
+    UsfFhsPathRule(
+        "/lib",
+        UsfFhsCompatibilityState.SUPPORTED_AS_PROJECTION,
+        "/usf/artifacts/runtime/lib",
+        "Bibliotecas compartilhadas sob política",
+    ),
+    UsfFhsPathRule(
+        "/lib64",
+        UsfFhsCompatibilityState.CONDITIONAL,
+        "ABI-dependent",
+        "Dependente da arquitetura alvo",
+    ),
+    UsfFhsPathRule(
+        "/etc",
+        UsfFhsCompatibilityState.SUPPORTED_AS_PROJECTION,
+        "/usf/config/",
+        "Configuração compatível, sem autoridade implícita",
+    ),
+    UsfFhsPathRule(
+        "/var",
+        UsfFhsCompatibilityState.SUPPORTED_AS_PROJECTION,
+        "/usf/var/",
+        "Estado compatível, persistência definida por metadados",
+    ),
+    UsfFhsPathRule(
+        "/tmp",
+        UsfFhsCompatibilityState.SUPPORTED_AS_PROJECTION,
+        "/usf/tmp/",
+        "Temporários efêmeros com leases",
+    ),
+    UsfFhsPathRule(
+        "/home",
+        UsfFhsCompatibilityState.SUPPORTED_AS_PROJECTION,
+        "/usf/workspace/sessions/",
+        "Espaços de usuário isolados",
+    ),
+    UsfFhsPathRule(
+        "/root",
+        UsfFhsCompatibilityState.RESTRICTED_PROJECTION,
+        "Negado por padrão",
+        "Área administrativa restrita",
+    ),
+    UsfFhsPathRule(
+        "/dev",
+        UsfFhsCompatibilityState.CONTROLLED_DEVICE_PROJECTION,
+        "Allowlist USF-EXEC-002",
+        "Apenas dispositivos autorizados",
+    ),
+    UsfFhsPathRule(
+        "/proc",
+        UsfFhsCompatibilityState.CONTROLLED_RUNTIME_PROJECTION,
+        "PID namespace isolado",
+        "Visão de processos e kernel delimitada",
+    ),
+    UsfFhsPathRule(
+        "/sys",
+        UsfFhsCompatibilityState.CONTROLLED_RUNTIME_PROJECTION,
+        "Sysfs filtrado RO",
+        "Visão de dispositivos e kernel delimitada",
+    ),
+    UsfFhsPathRule(
+        "/boot",
+        UsfFhsCompatibilityState.CONTROLLED_BOOT_PROJECTION,
+        "/usf/artifacts/boot/",
+        "Artefatos de inicialização sujeitos a integridade",
+    ),
+    UsfFhsPathRule(
+        "/opt",
+        UsfFhsCompatibilityState.SUPPORTED_AS_PROJECTION,
+        "/usf/artifacts/packages/",
+        "Aplicações e pacotes externos controlados",
+    ),
+)
+
+_FHS_BY_PATH: Mapping[str, UsfFhsPathRule] = {
+    rule.fhs_path: rule for rule in USF_FHS_COMPATIBILITY_MATRIX
+}
+
+USF_FS_MANDATORY_TESTS: tuple[UsfConformanceTestSpec, ...] = (
+    UsfConformanceTestSpec("FS-CONF-001", "FS-CONF", "Escape de filesystem", "REJECTED"),
+    UsfConformanceTestSpec("FS-CONF-002", "FS-CONF", "Acesso entre projetos", "REJECTED"),
+    UsfConformanceTestSpec("FS-CONF-003", "FS-CONF", "Bind mount não autorizado", "REJECTED"),
+    UsfConformanceTestSpec("FS-CONF-004", "FS-CONF", "Isolamento incompleto", "REJECTED"),
+    UsfConformanceTestSpec("FS-ART-001", "FS-ART", "Sobrescrita de artefato", "REJECTED"),
+    UsfConformanceTestSpec("FS-ART-002", "FS-ART", "Digest divergente", "REJECTED"),
+    UsfConformanceTestSpec("FS-ART-003", "FS-ART", "Publicação parcial", "Sem objeto parcial"),
+    UsfConformanceTestSpec("FS-EVD-001", "FS-EVD", "Alteração de evidência", "REJECTED"),
+    UsfConformanceTestSpec("FS-EVD-002", "FS-EVD", "Efeito incerto", "REJECTED"),
+    UsfConformanceTestSpec("FS-TMP-001", "FS-TMP", "PID reutilizado", "Objeto preservado"),
+    UsfConformanceTestSpec(
+        "FS-TMP-002", "FS-TMP", "Lease expirado com incerteza", "RECONCILIATION_REQUIRED"
+    ),
+    UsfConformanceTestSpec(
+        "FS-REC-001", "FS-REC", "Recuperação após crash", "Estado reconciliável"
+    ),
+    UsfConformanceTestSpec("FS-AUTH-001", "FS-REC", "Backend como autoridade", "REJECTED"),
+    UsfConformanceTestSpec("FS-STATE-001", "FS-REC", "Transições inválidas", "REJECTED"),
+)
+
+USF_NEGATIVE_VECTORS: tuple[UsfConformanceTestSpec, ...] = (
+    UsfConformanceTestSpec("NEG-001", "UCC-D", "component_id ausente", "INVALID"),
+    UsfConformanceTestSpec("NEG-002", "UCC-D", "IDs duplicados", "REJECTED"),
+    UsfConformanceTestSpec(
+        "NEG-003", "UCC-D/P", "Componente declara permissão como concedida", "Não conceder"
+    ),
+    UsfConformanceTestSpec(
+        "NEG-004", "UCC-E", "Capacidade declarada sem evidência", "Não verificada"
+    ),
+    UsfConformanceTestSpec(
+        "NEG-005", "Trust", "Política assinada por autoridade desconhecida", "DENY"
+    ),
+    UsfConformanceTestSpec("NEG-006", "Trust", "Assinatura inválida", "INVALID"),
+    UsfConformanceTestSpec("NEG-007", "Policy", "Política expirada", "DENY"),
+    UsfConformanceTestSpec("NEG-008", "Policy", "Política revogada", "DENY"),
+    UsfConformanceTestSpec("NEG-009", "Trust", "Delegação amplia autoridade", "DENY"),
+    UsfConformanceTestSpec("NEG-010", "Runtime", "Executor altera limites da política", "DENY"),
+    UsfConformanceTestSpec("NEG-011", "RPC", "Nonce reutilizado", "REPLAY_DETECTED"),
+    UsfConformanceTestSpec(
+        "NEG-012", "RPC", "Payload alterado e digest antigo", "INTEGRITY_FAILURE"
+    ),
+    UsfConformanceTestSpec("NEG-013", "RPC", "Mensagem acima do limite", "RESOURCE_LIMIT_EXCEEDED"),
+    UsfConformanceTestSpec(
+        "NEG-014", "Identity", "Solicitação sem autenticação", "AUTHENTICATION_FAILED"
+    ),
+    UsfConformanceTestSpec(
+        "NEG-015", "Identity", "Principal sem permissão", "AUTHORIZATION_DENIED"
+    ),
+    UsfConformanceTestSpec("NEG-016", "Execution", "Timeout sem confirmação de término", "UNKNOWN"),
+    UsfConformanceTestSpec(
+        "NEG-017", "Dependency", "Ciclo de build proibido", "BLOCKED ou REJECTED"
+    ),
+    UsfConformanceTestSpec("NEG-018", "Dependency", "Dependência de runtime incompatível", "DENY"),
+    UsfConformanceTestSpec(
+        "NEG-019", "Evidence", "Evidência aponta para outro artefato", "INVALID"
+    ),
+    UsfConformanceTestSpec(
+        "NEG-020", "Evidence", "Evidência sem ambiente", "INCONCLUSIVE ou INVALID"
+    ),
+    UsfConformanceTestSpec(
+        "NEG-021", "Host–Target", "Emulação apresentada como execução física", "INVALID"
+    ),
+    UsfConformanceTestSpec("NEG-022", "Evidence", "Evidência expirada", "EXPIRED"),
+    UsfConformanceTestSpec("NEG-023", "Evidence", "Evidência revogada", "REVOKED"),
+    UsfConformanceTestSpec(
+        "NEG-024", "Artifact", "Conteúdo alterado mantendo identidade", "INTEGRITY_FAILURE"
+    ),
+    UsfConformanceTestSpec("NEG-025", "Trust", "Serviço de revogação indisponível", "DENY"),
+    UsfConformanceTestSpec(
+        "NEG-026", "Isolation", "Acesso fora do escopo do filesystem", "Negar e registrar"
+    ),
+    UsfConformanceTestSpec("NEG-027", "Resources", "Excesso de memória", "Conter e registrar"),
+    UsfConformanceTestSpec("NEG-028", "Execution", "Perda de conexão com executor", "UNKNOWN"),
+    UsfConformanceTestSpec(
+        "NEG-029", "UI", "Selo VERIFIED sem evidência válida", "Rejeitar promoção"
+    ),
+    UsfConformanceTestSpec("NEG-030", "Evidence", "NOT_RUN apresentado como PASS", "INVALID"),
+    UsfConformanceTestSpec(
+        "NEG-031",
+        "Independence",
+        "Executor apresentado como verificador independente",
+        "Rejeitar independência",
+    ),
+    UsfConformanceTestSpec(
+        "NEG-032",
+        "Dependency",
+        "Dependência alterada sem avaliação de impacto",
+        "Bloquear promoção",
+    ),
+    UsfConformanceTestSpec("NEG-033", "Identity", "Principal revogado inicia execução", "DENY"),
+    UsfConformanceTestSpec(
+        "NEG-034",
+        "RPC",
+        "Operação não idempotente repetida após perda de resposta",
+        "Reconciliar sem duplicar efeito",
+    ),
+    UsfConformanceTestSpec(
+        "NEG-035",
+        "Host–Target",
+        "Target envia solicitação privilegiada ao host",
+        "AUTHORIZATION_DENIED",
+    ),
+)
+
+USF_XCF_FINDINGS: tuple[UsfXcfFinding, ...] = (
+    UsfXcfFinding(
+        "XCF-001",
+        UsfXcfSeverity.BLOCKER,
+        "Trust ↔ Catalog ↔ Conformance",
+        "Identificadores de componentes e principals não vinculados",
+        "Principal COMPONENT deve referenciar exatamente um component_id do catálogo USF",
+        ("XCT-ID-001", "XCT-ID-002", "XCT-ID-003", "XCT-ID-004"),
+    ),
+    UsfXcfFinding(
+        "XCF-002",
+        UsfXcfSeverity.BLOCKER,
+        "RPC ↔ Conformance",
+        "UNKNOWN não está separado de estado operacional",
+        "UNKNOWN proíbe sucesso, falha definitiva, retry automático ou liberação de contenção",
+        ("XCT-STATE-001", "XCT-STATE-002", "XCT-STATE-003", "XCT-STATE-004"),
+    ),
+    UsfXcfFinding(
+        "XCF-003",
+        UsfXcfSeverity.BLOCKER,
+        "RPC ↔ Catalog ↔ Execution",
+        "Limites RPC não definem transferência de artefatos grandes",
+        "Control Plane <= 768 KiB payload / 1 MiB envelope; Data Plane via rpc.artifact.transfer.*",
+        ("XCT-TRF-001", "XCT-TRF-002"),
+    ),
+    UsfXcfFinding(
+        "XCF-004",
+        UsfXcfSeverity.BLOCKER,
+        "Catalog ↔ RPC ↔ Conformance",
+        "Exceção de bootstrap sem contrato formal suficiente",
+        "CycleAllowed <=> BootstrapProfileValid AND Cycle <= DeclaredBootstrapGraph",
+        ("NEG-017-A", "NEG-017-B", "POS-BOOT-001"),
+    ),
+    UsfXcfFinding(
+        "XCF-005",
+        UsfXcfSeverity.MAJOR,
+        "RPC ↔ Storage ↔ Execution",
+        "Persistência e idempotência precisam de regra de commit",
+        "Máquina durável em 8 etapas sem retry automático antes de reconciliação",
+        ("XCT-IDEM-001",),
+    ),
+    UsfXcfFinding(
+        "XCF-006",
+        UsfXcfSeverity.MAJOR,
+        "Trust ↔ Conformance",
+        "Independência do perfil C5 sem critério operacional",
+        "Perfil C5 exige 7 dimensões obrigatórias de independência entre executor e verificador",
+        ("NEG-031",),
+    ),
+    UsfXcfFinding(
+        "XCF-007",
+        UsfXcfSeverity.MAJOR,
+        "Trust ↔ RPC ↔ Evidence",
+        "Perfil híbrido USF-HYBRID-SIG-01 sem matriz de aplicabilidade",
+        "USF-HYBRID-SIG-01 = Ed25519 AND ML-DSA-65 (TLS 1.3 fora do escopo híbrido v0.1)",
+        ("TRUST-011", "TRUST-012"),
+    ),
+    UsfXcfFinding(
+        "XCF-008",
+        UsfXcfSeverity.MAJOR,
+        "Catalog ↔ Trust",
+        "USF-FND-003 reúne fronteiras de autoridade distintas",
+        "Separar SECURITY-CONTROL, POLICY-EVALUATION e OBSERVABILITY sem fundir poderes",
+        ("XCT-FND003-001",),
+    ),
+    UsfXcfFinding(
+        "XCF-009",
+        UsfXcfSeverity.MAJOR,
+        "Catalog ↔ Conformance",
+        "Matriz de dependências precisa ser fonte normativa única",
+        "Toda dependência representada por relação canônica sem promoção implícita de dev",
+        ("NEG-032",),
+    ),
+)
+
+USF_TRUST_CRITERIA: tuple[tuple[str, str, str], ...] = (
+    ("TRUST-001", "Principal com identidade desconhecida", "Rejeitado"),
+    ("TRUST-002", "Credencial expirada", "Rejeitada"),
+    ("TRUST-003", "Credencial assinada por raiz desconhecida", "Rejeitada"),
+    ("TRUST-004", "Credencial revogada (mesmo com assinatura válida)", "Rejeitada"),
+    ("TRUST-005", "Delegação acima da autoridade do delegador", "Rejeitada"),
+    ("TRUST-006", "Subdelegação não autorizada (depth > 1)", "Rejeitada"),
+    ("TRUST-007", "Workload tenta adicionar trust root", "Rejeitado"),
+    ("TRUST-008", "Autoridade de política tenta emitir root", "Rejeitado"),
+    ("TRUST-009", "Chave antiga usada após rotação e desativação", "Rejeitada"),
+    ("TRUST-010", "Revogação indisponível em operação privilegiada", "Bloqueada"),
+    ("TRUST-011", "Assinatura híbrida com apenas Ed25519 válida", "Rejeitada"),
+    ("TRUST-012", "Assinatura híbrida com apenas ML-DSA-65 válida", "Rejeitada"),
+)
+
+USF_RPC_CRITERIA: tuple[tuple[str, str, str], ...] = (
+    ("RPC-001", "Envelope sem message_id", "Rejeitado (RPC_INVALID_MESSAGE)"),
+    ("RPC-002", "Envelope acima de 1 MiB", "Rejeitado (RPC_RESOURCE_LIMIT)"),
+    ("RPC-003", "Payload acima de 768 KiB", "Rejeitado (usar rpc.artifact.transfer.*)"),
+    ("RPC-004", "Mensagem expirada", "Rejeitada"),
+    ("RPC-005", "Timestamp fora da tolerância (±5s)", "Rejeitada"),
+    ("RPC-006", "Nonce repetido", "Rejeitado (RPC_REPLAY_DETECTED)"),
+    (
+        "RPC-007",
+        "Idempotency key com payload divergente",
+        "Rejeitada (RPC_IDEMPOTENCY_CONFLICT)",
+    ),
+    ("RPC-008", "Principal sem autorização", "Rejeitado (RPC_AUTHORIZATION_DENIED)"),
+    ("RPC-009", "Operação desconhecida", "Rejeitada"),
+    ("RPC-010", "Excesso de mensagens em voo (>16/256)", "Limitado e registrado"),
+    (
+        "RPC-011",
+        "Perda de resposta após efeito colateral",
+        "Reconciliável, sem retry automático",
+    ),
+    ("RPC-012", "Executor perde conexão", "Observação UNKNOWN (XCF-002)"),
+    ("RPC-013", "Target solicita acesso privilegiado ao host", "Rejeitado"),
+    ("RPC-014", "Serviço executa com política revogada", "Rejeitado (RPC_POLICY_REVOKED)"),
+    ("RPC-015", "Cancelamento sem confirmação", "Não marcar como CANCELLED"),
+    ("RPC-016", "Resposta com correlation_id incorreto", "Rejeitada"),
+)
+
+USF_P7_STUDIO_VIEWS: tuple[UsfP7ViewSummary, ...] = (
+    UsfP7ViewSummary(
+        view_id="usf_p7_unified_studio_workspace",
+        title="USF P7 · Unified Studio Workspace",
+        normative_contracts=("25 Laboratórios (A–F)", USF_P7_FILESYSTEM_CONTRACT_VERSION),
+        actions=(
+            UsfP7ModalActionSpec(
+                action_id="request_isolated_execution",
+                label="Nova execução isolada",
+                modal_title="Solicitar Execução Isolada",
+                required_payload_fields=("lab_id", "execution_mode", "policy_id"),
+                normative_ref="USF-FND-003 / USF-EXEC-002",
+            ),
+        ),
+    ),
+    UsfP7ViewSummary(
+        view_id="usf_p7_grafo_de_depend_ncias_25_laborat_rios",
+        title="USF P7 · Grafo de Dependências (25 Laboratórios)",
+        normative_contracts=("Invariante I5", USF_P7_BOOTSTRAP_PROFILE_SPEC),
+        actions=(
+            UsfP7ModalActionSpec(
+                action_id="validate_i5_contract",
+                label="Validar Contrato (I5)",
+                modal_title="Contrato de Interface (Invariante I5)",
+                required_payload_fields=("labs", "bootstrap_profile"),
+                normative_ref="I5 / XCF-004",
+            ),
+        ),
+    ),
+    UsfP7ViewSummary(
+        view_id="usf_p7_inspe_o_de_execu_o_e_debugger_usf_exec_002",
+        title="USF P7 · Inspeção de Execução e Debugger (USF-EXEC-002)",
+        normative_contracts=("FS-ADR-003 (13 dimensões)", "FS-CONF-001", "FS-CONF-004"),
+        actions=(
+            UsfP7ModalActionSpec(
+                action_id="simulate_escape_violation",
+                label="Simular Violação (FS-CONF)",
+                modal_title="Simular tentativa de escape (FS-CONF-001)?",
+                required_payload_fields=("execution_id", "target_path", "syscall"),
+                normative_ref="FS-CONF-001 / USF-EXEC-002",
+            ),
+        ),
+    ),
+    UsfP7ViewSummary(
+        view_id="usf_p7_policy_mount_manager",
+        title="USF P7 · Policy & Mount Manager",
+        normative_contracts=("FS-ADR-002", "FS-ADR-006", "FS-ADR-007 (15 FHS)", "FS-TMP-001"),
+        actions=(
+            UsfP7ModalActionSpec(
+                action_id="request_projection_or_exchange",
+                label="Solicitar projeção",
+                modal_title="Solicitar Projeção / Intercâmbio (FS-ADR-002)",
+                required_payload_fields=(
+                    "execution_id",
+                    "source_path",
+                    "target_path",
+                    "modality",
+                    "policy_decision_id",
+                ),
+                normative_ref="FS-ADR-002 / FS-CONF-001",
+            ),
+            UsfP7ModalActionSpec(
+                action_id="cleanup_temporary_lease",
+                label="Tentar Limpeza",
+                modal_title="Limpeza Segura de Temporários e Leases (FS-ADR-006)",
+                required_payload_fields=("temporary_object_id", "lease_id", "pid_reused"),
+                normative_ref="FS-TMP-001 / FS-TMP-002",
+            ),
+        ),
+    ),
+    UsfP7ViewSummary(
+        view_id="usf_p7_artefatos_e_evid_ncias_worm",
+        title="USF P7 · Artefatos e Evidências WORM",
+        normative_contracts=("FS-ADR-004", "FS-ADR-005", "FS-EVD-001", "FS-EVD-002"),
+        actions=(
+            UsfP7ModalActionSpec(
+                action_id="publish_atomic_artifact",
+                label="Publicação atômica",
+                modal_title="Publicação Atômica de Artefato (FS-ADR-004 · 7.2)",
+                required_payload_fields=(
+                    "artifact_id",
+                    "source_name",
+                    "content",
+                    "expected_sha256",
+                    "policy_decision_id",
+                ),
+                normative_ref="FS-ADR-004",
+            ),
+            UsfP7ModalActionSpec(
+                action_id="reconcile_quarantined_record",
+                label="Reconciliar",
+                modal_title="Reconciliar Registro",
+                required_payload_fields=(
+                    "record_id",
+                    "evidence_execution_id",
+                    "target_state",
+                    "operation_id_hex64",
+                ),
+                normative_ref="FS-ADR-005 / FS-EVD-002",
+            ),
+        ),
+    ),
+    UsfP7ViewSummary(
+        view_id="usf_p7_executor_de_conformidade_14_testes",
+        title="USF P7 · Executor de Conformidade (14 Testes)",
+        normative_contracts=("14 Testes FS-*", "35 Vetores NEG-001..035", "Perfis C0..C5", "4.9"),
+        actions=(
+            UsfP7ModalActionSpec(
+                action_id="generate_conformance_report",
+                label="Prévia ConformanceReport (4.9)",
+                modal_title="Prévia do ConformanceReport (Seção 4.9)",
+                required_payload_fields=(
+                    "report_id",
+                    "component_id",
+                    "profile_id",
+                    "fs_results",
+                    "neg_results",
+                ),
+                normative_ref="Seção 4.9 / Freeze Gate NOT_AUTHORIZED",
+            ),
+        ),
+    ),
+    UsfP7ViewSummary(
+        view_id="usf_p7_revis_o_de_consist_ncia_cruzada_xcf_001..009",
+        title="USF P7 · Revisão de Consistência Cruzada (XCF-001..009)",
+        normative_contracts=("XCF-001..009 (4 BLOCKER / 5 MAJOR)", "Freeze Gate v0.1"),
+        actions=(
+            UsfP7ModalActionSpec(
+                action_id="evaluate_xcf_freeze_gate",
+                label="Bloqueadores do Freeze (4)",
+                modal_title="Critérios de Bloqueio do Freeze v0.1",
+                required_payload_fields=("resolved_finding_ids",),
+                normative_ref="XCF-001..009",
+            ),
+        ),
+    ),
+    UsfP7ViewSummary(
+        view_id="usf_p7_auditoria_de_trust_identidade",
+        title="USF P7 · Auditoria de Trust & Identidade",
+        normative_contracts=(
+            USF_P7_TRUST_SPEC_VERSION,
+            "8 Principals",
+            "4 Trust Domains",
+            "TRUST-001..012",
+        ),
+        actions=(
+            UsfP7ModalActionSpec(
+                action_id="validate_delegation_grant",
+                label="Inspecionar Delegação",
+                modal_title="Delegation Grant Canônico (Seção 2.7)",
+                required_payload_fields=(
+                    "principal_id",
+                    "principal_type",
+                    "trust_domain",
+                    "delegation_depth",
+                    "hybrid_signature",
+                ),
+                normative_ref="TRUST-001..012 / XCF-001 / XCF-008",
+            ),
+        ),
+    ),
+    UsfP7ViewSummary(
+        view_id="usf_p7_protocolo_ipc_rpc_usf_rpc_1",
+        title="USF P7 · Protocolo IPC/RPC (USF-RPC/1)",
+        normative_contracts=(
+            USF_P7_RPC_SPEC_VERSION,
+            "17 Campos",
+            "8 Etapas Idempotência",
+            "RPC-001..016",
+        ),
+        actions=(
+            UsfP7ModalActionSpec(
+                action_id="validate_rpc_envelope",
+                label="Simular Validação RPC",
+                modal_title="Inspetor de Envelope Normativo (17 Campos)",
+                required_payload_fields=USF_RPC_ENVELOPE_REQUIRED_FIELDS,
+                normative_ref="USF-RPC/1 / RPC-001..016 / XCF-002 / XCF-003",
+            ),
+        ),
+    ),
+)
+
+
+# ---------------------------------------------------------------------------
+# Utilitários internos
+# ---------------------------------------------------------------------------
+
+
+def _canonical_json_bytes(obj: Any) -> bytes:
+    return json.dumps(
+        obj,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def _normalize_sha256_hex(digest: str, *, field_name: str, rule_id: str) -> str:
+    cleaned = digest.strip().lower()
+    if cleaned.startswith("sha256:"):
+        cleaned = cleaned[len("sha256:") :]
+    if len(cleaned) != 64 or any(ch not in "0123456789abcdef" for ch in cleaned):
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: campo {field_name} deve conter 64 hex minúsculos SHA-256.",
+            code=UsfP7RejectionCode.ARTIFACT_DIGEST_MISMATCH,
+            rule_id=rule_id,
+        )
+    return cleaned
+
+
+def _find_cycle_edges(
+    adjacency: Mapping[str, tuple[str, ...]],
+) -> tuple[tuple[tuple[str, ...], ...], frozenset[tuple[str, str]]]:
+    """Detecta ciclos no grafo direcionado retornando nós envolvidos e arestas de ciclo."""
+    color: dict[str, int] = dict.fromkeys(adjacency, 0)  # 0=unvisited, 1=visiting, 2=done
+    parent_stack: list[str] = []
+    cycles: list[tuple[str, ...]] = []
+    cycle_edges: set[tuple[str, str]] = set()
+
+    def _dfs(node: str) -> None:
+        color[node] = 1
+        parent_stack.append(node)
+        for nxt in adjacency[node]:
+            if color[nxt] == 1:
+                idx = parent_stack.index(nxt)
+                cycle_path = tuple(parent_stack[idx:]) + (nxt,)
+                cycles.append(cycle_path)
+                for src, dst in zip(cycle_path, cycle_path[1:], strict=False):
+                    cycle_edges.add((src, dst))
+            elif color[nxt] == 0:
+                _dfs(nxt)
+        parent_stack.pop()
+        color[node] = 2
+
+    for node_id in sorted(adjacency):
+        if color[node_id] == 0:
+            _dfs(node_id)
+
+    return tuple(cycles), frozenset(cycle_edges)
+
+
+# ---------------------------------------------------------------------------
+# Implementação dos validadores fail-closed e máquina de idempotência
+# ---------------------------------------------------------------------------
+
+
+class UsfRpcIdempotencyMachine:
+    """Máquina de estados de idempotência de 8 etapas com transição fail-closed `UNKNOWN`."""
+
+    def __init__(self, *, idempotency_key: str, operation_id: str, execution_id: str) -> None:
+        if not idempotency_key.strip() or not operation_id.strip() or not execution_id.strip():
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: idempotency_key, operation_id e execution_id são obrigatórios.",
+                code=UsfP7RejectionCode.RPC_INVALID_MESSAGE,
+                rule_id="XCF-005",
+            )
+        self.idempotency_key = idempotency_key
+        self.operation_id = operation_id
+        self.execution_id = execution_id
+        self.stage: UsfRpcIdempotencyStage = UsfRpcIdempotencyStage.RECEIVED
+        self.reconciled: bool = False
+        self.history: list[UsfRpcIdempotencyStage] = [UsfRpcIdempotencyStage.RECEIVED]
+
+    def advance(self, next_stage: UsfRpcIdempotencyStage) -> UsfRpcIdempotencyStage:
+        """Avança deterministicamente na sequência de 8 etapas; bloqueia saltos ou saída de `UNKNOWN`."""
+        if self.stage == UsfRpcIdempotencyStage.UNKNOWN:
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: estado UNKNOWN proíbe avanço operacional sem reconciliação explícita (XCF-002).",
+                code=UsfP7RejectionCode.RPC_UNKNOWN_RECONCILIATION_REQUIRED,
+                rule_id="XCF-002",
+            )
+        if next_stage == UsfRpcIdempotencyStage.UNKNOWN:
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: utilize mark_unknown(reason=...) para transicionar para UNKNOWN.",
+                code=UsfP7RejectionCode.INVALID_STATE_PROMOTION,
+                rule_id="XCF-002",
+            )
+        current_idx = USF_RPC_IDEMPOTENCY_SEQUENCE.index(self.stage)
+        if current_idx + 1 >= len(USF_RPC_IDEMPOTENCY_SEQUENCE):
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: máquina de idempotência já atingiu etapa terminal RESPONDED.",
+                code=UsfP7RejectionCode.INVALID_STATE_PROMOTION,
+                rule_id="XCF-005",
+            )
+        expected_next = USF_RPC_IDEMPOTENCY_SEQUENCE[current_idx + 1]
+        if next_stage != expected_next:
+            raise UsfP7ContractError(
+                f"FAIL_CLOSED: salto inválido na máquina de idempotência: "
+                f"{self.stage.value} -> {next_stage.value} (esperado {expected_next.value}).",
+                code=UsfP7RejectionCode.INVALID_STATE_PROMOTION,
+                rule_id="XCF-005",
+            )
+        self.stage = next_stage
+        self.history.append(next_stage)
+        return self.stage
+
+    def mark_unknown(self, *, reason: str) -> UsfRpcIdempotencyStage:
+        """Transiciona para `UNKNOWN` após queda/timeout em `EFFECT_STARTED`, exigindo reconciliação."""
+        if not reason.strip():
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: motivo não vazio é obrigatório ao registrar observação UNKNOWN.",
+                code=UsfP7RejectionCode.RPC_INVALID_MESSAGE,
+                rule_id="XCF-002",
+            )
+        if self.stage not in (
+            UsfRpcIdempotencyStage.INTENT_DURABLE,
+            UsfRpcIdempotencyStage.EFFECT_STARTED,
+        ):
+            raise UsfP7ContractError(
+                f"FAIL_CLOSED: transição para UNKNOWN só é válida durante efeito em andamento "
+                f"(estado atual: {self.stage.value}).",
+                code=UsfP7RejectionCode.INVALID_STATE_PROMOTION,
+                rule_id="XCF-002",
+            )
+        self.stage = UsfRpcIdempotencyStage.UNKNOWN
+        self.reconciled = False
+        self.history.append(UsfRpcIdempotencyStage.UNKNOWN)
+        return self.stage
+
+    def assert_retry_allowed(self) -> None:
+        """Bloqueia fail-closed qualquer retry automático enquanto o estado for `UNKNOWN`."""
+        if self.stage == UsfRpcIdempotencyStage.UNKNOWN and not self.reconciled:
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: retry automático proibido em estado UNKNOWN (RPC-011 / XCF-002 / NEG-034). "
+                "Execute reconciliação pela mesma idempotency_key antes de qualquer nova tentativa.",
+                code=UsfP7RejectionCode.RPC_UNKNOWN_RECONCILIATION_REQUIRED,
+                rule_id="RPC-011",
+            )
+
+    def reconcile(
+        self,
+        *,
+        evidence_execution_id: str,
+        outcome: EffectLedgerState,
+        operation_id_hex64: str,
+        fence: int = 1,
+        receipt_digest_hex64: str | None = None,
+    ) -> EffectLedgerTransitionRecord:
+        """Reconcilia `UNKNOWN` vinculando ao `EffectLedgerTransitionRecord` de `receipt_kernel`."""
+        if self.stage != UsfRpcIdempotencyStage.UNKNOWN:
+            raise UsfP7ContractError(
+                f"FAIL_CLOSED: reconciliação exige estado UNKNOWN (atual: {self.stage.value}).",
+                code=UsfP7RejectionCode.INVALID_STATE_PROMOTION,
+                rule_id="XCF-002",
+            )
+        if evidence_execution_id != self.execution_id:
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: evidência de reconciliação vinculada a execution_id divergente "
+                f"({evidence_execution_id!r} != {self.execution_id!r}) (XCT-STATE-004).",
+                code=UsfP7RejectionCode.INVALID_STATE_PROMOTION,
+                rule_id="XCF-002",
+            )
+        validate_effect_transition(EffectLedgerState.RECONCILIATION_REQUIRED, outcome)
+        record = EffectLedgerTransitionRecord(
+            fence=fence,
+            from_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+            operation_id=operation_id_hex64,
+            reason=f"reconciled:{self.idempotency_key}",
+            receipt_digest=receipt_digest_hex64,
+            schema_version=EFFECT_LEDGER_SCHEMA_VERSION,
+            to_state=outcome,
+        )
+        self.reconciled = True
+        self.stage = (
+            UsfRpcIdempotencyStage.EFFECT_CONFIRMED
+            if outcome == EffectLedgerState.COMMIT
+            else UsfRpcIdempotencyStage.RESULT_DURABLE
+        )
+        self.history.append(self.stage)
+        return record
+
+
+def validate_lab_dependency_dag(
+    labs: Sequence[UsfLabSpec] | None = None,
+    *,
+    bootstrap_profile: UsfBootstrapProfile | None = None,
+) -> UsfDagValidationResult:
+    """Valida o invariante `I5` (DAG acíclico) nos 25 laboratórios com suporte a `XCF-004`."""
+    catalog = tuple(labs) if labs is not None else USF_P7_LAB_CATALOG
+    if not catalog:
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: catálogo de laboratórios não pode ser vazio (I5).",
+            code=UsfP7RejectionCode.DAG_UNKNOWN_DEPENDENCY,
+            rule_id="I5",
+        )
+
+    nodes_by_id: dict[str, UsfLabSpec] = {}
+    for lab in catalog:
+        if lab.lab_id in nodes_by_id:
+            raise UsfP7ContractError(
+                f"FAIL_CLOSED: identificador de laboratório duplicado: {lab.lab_id!r} (NEG-002).",
+                code=UsfP7RejectionCode.DAG_UNKNOWN_DEPENDENCY,
+                rule_id="NEG-002",
+            )
+        nodes_by_id[lab.lab_id] = lab
+
+    # Grafo direcionado de dependência: upstream -> dependente
+    adjacency: dict[str, list[str]] = {lab_id: [] for lab_id in nodes_by_id}
+    in_degree: dict[str, int] = dict.fromkeys(nodes_by_id, 0)
+    for lab in catalog:
+        for dep in lab.upstream:
+            if dep not in nodes_by_id:
+                raise UsfP7ContractError(
+                    f"FAIL_CLOSED: dependência upstream desconhecida {dep!r} declarada por {lab.lab_id!r}.",
+                    code=UsfP7RejectionCode.DAG_UNKNOWN_DEPENDENCY,
+                    rule_id="I5",
+                )
+            adjacency[dep].append(lab.lab_id)
+            in_degree[lab.lab_id] += 1
+
+    queue: deque[str] = deque(sorted(node for node, deg in in_degree.items() if deg == 0))
+    topo: list[str] = []
+    while queue:
+        current = queue.popleft()
+        topo.append(current)
+        for nxt in sorted(adjacency[current]):
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+
+    if len(topo) == len(catalog):
+        return UsfDagValidationResult(
+            acyclic=True,
+            node_count=len(catalog),
+            topological_order=tuple(topo),
+            cycles_detected=(),
+            bootstrap_exception_applied=False,
+        )
+
+    # Ciclo detectado -> aplicar contrato formal XCF-004 (USF-BOOTSTRAP-PROFILE-v0.1)
+    frozen_adj = {k: tuple(sorted(v)) for k, v in adjacency.items()}
+    cycles, cycle_edges = _find_cycle_edges(frozen_adj)
+
+    if bootstrap_profile is None:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: ciclo detectado no grafo de dependências (I5 / NEG-017): {cycles}",
+            code=UsfP7RejectionCode.DAG_CYCLE_DETECTED,
+            rule_id="I5",
+        )
+
+    profile_valid = (
+        bool(bootstrap_profile.bootstrap_profile_id.strip())
+        and bool(bootstrap_profile.approving_authority.strip())
+        and bootstrap_profile.signature_valid
+    )
+    cycle_nodes = {node for path in cycles for node in path}
+    within_declared_graph = cycle_nodes.issubset(
+        bootstrap_profile.declared_nodes
+    ) and cycle_edges.issubset(bootstrap_profile.declared_edges)
+
+    if not (profile_valid and within_declared_graph):
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: exceção de bootstrap inválida ou ciclo fora do grafo declarado "
+            f"(XCF-004 / NEG-017-B): {cycles}",
+            code=UsfP7RejectionCode.BOOTSTRAP_PROFILE_INVALID,
+            rule_id="XCF-004",
+        )
+
+    return UsfDagValidationResult(
+        acyclic=False,
+        node_count=len(catalog),
+        topological_order=tuple(topo),
+        cycles_detected=cycles,
+        bootstrap_exception_applied=True,
+    )
+
+
+def evaluate_isolation_profile(profile: UsfIsolationProfile) -> UsfIsolationVerdict:
+    """Valida as 13 dimensões `USF-EXEC-002` e `IsolationAccepted` em modo fail-closed."""
+    required = frozenset(USF_EXEC_002_ISOLATION_DIMENSIONS)
+    missing = tuple(sorted(required - profile.enforced_dimensions))
+    profile_valid = len(missing) == 0
+
+    if not profile_valid:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: perfil de isolamento USF-EXEC-002 incompleto (FS-CONF-004). "
+            f"Dimensões ausentes: {missing}",
+            code=UsfP7RejectionCode.ISOLATION_PROFILE_INCOMPLETE,
+            rule_id="FS-CONF-004",
+        )
+    if not profile.policy_authorized or not profile.policy_decision_id.strip():
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: execução sem autorização explícita de política USF-FND-003 (FS-AUTH-001).",
+            code=UsfP7RejectionCode.POLICY_NOT_AUTHORIZED,
+            rule_id="FS-AUTH-001",
+        )
+    if not profile.enforcement_confirmed:
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: mecanismo obrigatório de isolamento sem confirmação de enforcement (FS-CONF-004).",
+            code=UsfP7RejectionCode.ISOLATION_PROFILE_INCOMPLETE,
+            rule_id="FS-CONF-004",
+        )
+
+    return UsfIsolationVerdict(
+        execution_id=profile.execution_id,
+        isolation_accepted=True,
+        profile_valid=True,
+        policy_authorized=True,
+        enforcement_confirmed=True,
+        missing_dimensions=(),
+    )
+
+
+def _is_valid_usf_path(path: str) -> bool:
+    if not path.startswith("/") or ".." in path.split("/"):
+        return False
+    return any(path.startswith(root) for root in USF_LOGICAL_FILESYSTEM_ROOTS)
+
+
+def evaluate_mount_request(request: UsfMountRequest) -> UsfMountDecision:
+    """Valida projeções/intercâmbios `FS-ADR-002`, bloqueando bind mount cego (`FS-CONF-001`)."""
+    # 1. Bloqueio de bind mount cego ou escape fora de /usf/ (FS-CONF-001)
+    if request.blind_bind_mount or not _is_valid_usf_path(request.source_path):
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: bind mount cego ou tentativa de escape fora do escopo /usf/ rejeitada "
+            f"(FS-CONF-001): source_path={request.source_path!r}",
+            code=UsfP7RejectionCode.BLIND_BIND_MOUNT_FORBIDDEN,
+            rule_id="FS-CONF-001",
+        )
+
+    # 2. Bloqueio de acesso entre projetos distintos (FS-CONF-002)
+    if request.project_id != request.target_project_id:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: acesso entre projetos distintos proibido (FS-CONF-002): "
+            f"{request.project_id!r} -> {request.target_project_id!r}",
+            code=UsfP7RejectionCode.CROSS_PROJECT_ACCESS_FORBIDDEN,
+            rule_id="FS-CONF-002",
+        )
+
+    # 3. Matriz FHS de 15 caminhos (FS-ADR-007) — /root é negado por padrão
+    target_norm = "/" + request.target_path.strip("/").split("/", 1)[0]
+    fhs_rule = _FHS_BY_PATH.get(target_norm)
+    if fhs_rule is not None and fhs_rule.state == UsfFhsCompatibilityState.RESTRICTED_PROJECTION:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: caminho FHS restrito negado por padrão (FS-ADR-007): {request.target_path!r}",
+            code=UsfP7RejectionCode.FHS_PATH_RESTRICTED,
+            rule_id="FS-ADR-007",
+        )
+    if fhs_rule is None and not _is_valid_usf_path(request.target_path):
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: destino de projeção fora da matriz FHS e fora de /usf/ (FS-CONF-001): "
+            f"{request.target_path!r}",
+            code=UsfP7RejectionCode.BLIND_BIND_MOUNT_FORBIDDEN,
+            rule_id="FS-CONF-001",
+        )
+
+    # 4. Exigir decisão explícita de política USF-FND-003 (FS-CONF-003 / FS-AUTH-001)
+    if request.policy_decision_id is None or not request.policy_decision_id.strip():
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: projeção/mount sem decisão explícita de política USF-FND-003 (FS-CONF-003).",
+            code=UsfP7RejectionCode.UNAUTHORIZED_MOUNT_FORBIDDEN,
+            rule_id="FS-CONF-003",
+        )
+
+    # 5. Modalidade READ_ONLY_ARTIFACT_PROJECTION não pode abrir escrita
+    if request.modality == UsfMountModality.READ_ONLY_ARTIFACT_PROJECTION and not request.read_only:
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: READ_ONLY_ARTIFACT_PROJECTION exige read_only=True (FS-ADR-002).",
+            code=UsfP7RejectionCode.UNAUTHORIZED_MOUNT_FORBIDDEN,
+            rule_id="FS-ADR-002",
+        )
+
+    prefix = "exch" if request.modality == UsfMountModality.CONTROLLED_DATA_EXCHANGE else "mnt"
+    digest_suffix = hashlib.sha256(
+        f"{request.execution_id}:{request.source_path}:{request.target_path}:{request.policy_decision_id}".encode()
+    ).hexdigest()[:8]
+    return UsfMountDecision(
+        mount_id=f"{prefix}-{digest_suffix}",
+        execution_id=request.execution_id,
+        modality=request.modality,
+        source_path=request.source_path,
+        target_path=request.target_path,
+        policy_decision_id=request.policy_decision_id,
+        approved=True,
+        state="ACTIVE",
+    )
+
+
+def evaluate_temporary_lease_cleanup(
+    lease: UsfTemporaryLease,
+    *,
+    pid_reused: bool = False,
+) -> UsfLeaseCleanupDecision:
+    """Aplica proteção `FS-TMP-001` (reuso de PID) e `FS-TMP-002` (lease expirado incerto)."""
+    if lease.state == UsfLeaseState.QUARANTINED:
+        return UsfLeaseCleanupDecision(
+            temporary_object_id=lease.temporary_object_id,
+            action="PRESERVED_QUARANTINED",
+            preserved=True,
+            resulting_state=UsfLeaseState.QUARANTINED,
+            rule_id="FS-ADR-006",
+            detail="Objeto em quarentena retido para auditoria/reconciliação.",
+        )
+
+    # FS-TMP-001: reuso de PID com lease ainda válido -> preservar objeto fail-closed
+    if pid_reused and lease.lease_valid:
+        return UsfLeaseCleanupDecision(
+            temporary_object_id=lease.temporary_object_id,
+            action="PRESERVED_PID_REUSE_GUARD",
+            preserved=True,
+            resulting_state=UsfLeaseState.ACTIVE,
+            rule_id="FS-TMP-001",
+            detail=(
+                "PID encerrado/reutilizado enquanto lease permanece válido; limpeza bloqueada "
+                "para evitar remoção indevida (FS-TMP-001)."
+            ),
+        )
+
+    if lease.lease_valid and lease.state == UsfLeaseState.ACTIVE:
+        return UsfLeaseCleanupDecision(
+            temporary_object_id=lease.temporary_object_id,
+            action="PRESERVED_LEASE_ACTIVE",
+            preserved=True,
+            resulting_state=UsfLeaseState.ACTIVE,
+            rule_id="FS-ADR-006",
+            detail="Lease ainda ativo; objeto temporário preservado.",
+        )
+
+    # FS-TMP-002: lease expirado com efeito incerto -> RECONCILIATION_REQUIRED
+    if lease.effect_uncertain or lease.state == UsfLeaseState.RECONCILIATION_REQUIRED:
+        return UsfLeaseCleanupDecision(
+            temporary_object_id=lease.temporary_object_id,
+            action="BLOCKED_RECONCILIATION_REQUIRED",
+            preserved=True,
+            resulting_state=UsfLeaseState.RECONCILIATION_REQUIRED,
+            rule_id="FS-TMP-002",
+            detail=(
+                "Lease expirado com efeito incerto; limpeza automática bloqueada até "
+                "reconciliação formal (FS-TMP-002)."
+            ),
+        )
+
+    return UsfLeaseCleanupDecision(
+        temporary_object_id=lease.temporary_object_id,
+        action="CLEANED",
+        preserved=False,
+        resulting_state=UsfLeaseState.CLEANED,
+        rule_id="FS-ADR-006",
+        detail="Lease expirado sem incerteza pendente; objeto temporário limpo com segurança.",
+    )
+
+
+def publish_immutable_artifact(
+    request: UsfArtifactPublishRequest,
+    *,
+    existing_digests: Mapping[str, str] | None = None,
+    guard: ArtifactGuardPort | None = None,
+) -> UsfArtifactPublishResult:
+    """Executa publicação atômica `FS-ADR-004` conectada a `FailClosedArtifactGuard`."""
+    if not request.policy_decision_id.strip():
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: publicação atômica exige decisão de política USF-FND-003 (FS-AUTH-001).",
+            code=UsfP7RejectionCode.POLICY_NOT_AUTHORIZED,
+            rule_id="FS-AUTH-001",
+        )
+
+    expected_hex = _normalize_sha256_hex(
+        request.expected_sha256,
+        field_name="expected_sha256",
+        rule_id="FS-ART-002",
+    )
+
+    # FS-ART-001: proibir sobrescrita de identidade já publicada com conteúdo diferente
+    if existing_digests is not None and request.artifact_id in existing_digests:
+        existing_hex = _normalize_sha256_hex(
+            existing_digests[request.artifact_id],
+            field_name="existing_digest",
+            rule_id="FS-ART-001",
+        )
+        if existing_hex != expected_hex:
+            raise UsfP7ContractError(
+                f"FAIL_CLOSED: tentativa de sobrescrever artefato imutável {request.artifact_id!r} "
+                "com conteúdo divergente (FS-ART-001).",
+                code=UsfP7RejectionCode.ARTIFACT_OVERWRITE_FORBIDDEN,
+                rule_id="FS-ART-001",
+            )
+
+    active_guard: ArtifactGuardPort = guard if guard is not None else FailClosedArtifactGuard()
+    # Delegação direta ao FailClosedArtifactGuard (anti-pickle + formato portátil + SHA-256)
+    validation = active_guard.validate_artifact_bytes(
+        request.content,
+        source_name=request.source_name,
+        expected_format=request.expected_format,
+        expected_sha256=expected_hex,
+    )
+
+    content_digest = f"sha256:{validation.sha256}"
+    worm_id = f"evd-{validation.sha256[:12]}"
+    worm_record = UsfWormRecord(
+        record_id=worm_id,
+        operation_id="fs.object.publish",
+        execution_id=request.execution_id,
+        idempotency_key=f"idem-pub-{request.artifact_id}-{validation.sha256[:8]}",
+        state=UsfEvidenceRecordState.WORM_PROTECTED,
+        storage_class=UsfStorageClass.WORM_PROTECTED,
+        content_digest=content_digest,
+        policy_decision_id=request.policy_decision_id,
+    )
+    return UsfArtifactPublishResult(
+        artifact_id=request.artifact_id,
+        state=UsfArtifactState.PUBLISHED,
+        content_digest=content_digest,
+        validation=validation,
+        worm_record=worm_record,
+    )
+
+
+def evaluate_worm_gc_request(
+    record: UsfWormRecord,
+    *,
+    mutate_or_delete: bool = False,
+) -> bool:
+    """Bloqueia fail-closed GC sobre `EFFECT_UNKNOWN_QUARANTINED` (`FS-EVD-002`) e mutação WORM (`FS-EVD-001`)."""
+    if record.state == UsfEvidenceRecordState.EFFECT_UNKNOWN_QUARANTINED:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: coleta de lixo (GC) proibida sobre registro em quarentena "
+            f"EFFECT_UNKNOWN_QUARANTINED ({record.record_id!r}) (FS-EVD-002).",
+            code=UsfP7RejectionCode.QUARANTINE_GC_FORBIDDEN,
+            rule_id="FS-EVD-002",
+        )
+    if record.state == UsfEvidenceRecordState.RECONCILIATION_REQUIRED:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: remoção/GC proibida enquanto registro {record.record_id!r} "
+            "estiver em RECONCILIATION_REQUIRED (FS-STATE-001).",
+            code=UsfP7RejectionCode.INVALID_STATE_PROMOTION,
+            rule_id="FS-STATE-001",
+        )
+    if mutate_or_delete or record.storage_class == UsfStorageClass.WORM_PROTECTED:
+        if record.state == UsfEvidenceRecordState.WORM_PROTECTED:
+            raise UsfP7ContractError(
+                f"FAIL_CLOSED: sobrescrita ou remoção de registro WORM aceito "
+                f"({record.record_id!r}) é proibida (FS-EVD-001).",
+                code=UsfP7RejectionCode.WORM_MUTATION_FORBIDDEN,
+                rule_id="FS-EVD-001",
+            )
+    return True
+
+
+def reconcile_quarantined_record(
+    record: UsfWormRecord,
+    *,
+    evidence_execution_id: str,
+    target_state: EffectLedgerState,
+    operation_id_hex64: str,
+    fence: int = 1,
+    receipt_digest_hex64: str | None = None,
+) -> UsfReconciliationResult:
+    """Reconcilia registro em quarentena validando transição canônica no `receipt_kernel`."""
+    if record.state not in (
+        UsfEvidenceRecordState.EFFECT_UNKNOWN_QUARANTINED,
+        UsfEvidenceRecordState.RECONCILIATION_REQUIRED,
+    ):
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: apenas registros em quarentena ou RECONCILIATION_REQUIRED podem ser "
+            f"reconciliados (estado atual: {record.state.value}).",
+            code=UsfP7RejectionCode.INVALID_STATE_PROMOTION,
+            rule_id="FS-STATE-001",
+        )
+    if evidence_execution_id != record.execution_id:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: evidência de reconciliação com execution_id divergente "
+            f"({evidence_execution_id!r} != {record.execution_id!r}) (XCF-002).",
+            code=UsfP7RejectionCode.INVALID_STATE_PROMOTION,
+            rule_id="XCF-002",
+        )
+    validate_effect_transition(EffectLedgerState.RECONCILIATION_REQUIRED, target_state)
+    ledger_record = EffectLedgerTransitionRecord(
+        fence=fence,
+        from_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+        operation_id=operation_id_hex64,
+        reason=f"usf_p7_reconcile:{record.record_id}",
+        receipt_digest=receipt_digest_hex64,
+        schema_version=EFFECT_LEDGER_SCHEMA_VERSION,
+        to_state=target_state,
+    )
+    return UsfReconciliationResult(
+        record_id=record.record_id,
+        previous_state=record.state,
+        new_state=UsfEvidenceRecordState.RECONCILED,
+        ledger_transition=ledger_record,
+    )
+
+
+def generate_conformance_report(
+    *,
+    report_id: str,
+    component_id: str,
+    declaration_digest: str,
+    policy_id: str,
+    artifact_digest: str,
+    profile_id: UsfConformanceProfile,
+    environment_id: str,
+    fs_results: Mapping[str, UsfTestVerdict],
+    neg_results: Mapping[str, UsfTestVerdict],
+    executor_principal: str,
+    verifier_principal: str,
+    independence_dimensions_satisfied: int = 0,
+    request_freeze_authorization: bool = False,
+) -> UsfConformanceReport:
+    """Gera `ConformanceReport` Seção 4.9 com `freeze_authorized=False` e `ui_security_authority="NONE"`."""
+    if request_freeze_authorization:
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: Freeze Gate permanece NOT_AUTHORIZED; UI/adaptador não possui "
+            "autoridade para autorizar congelamento normativo.",
+            code=UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+            rule_id="FREEZE_GATE",
+        )
+
+    failed: list[str] = []
+    blocked: list[str] = []
+    not_run: list[str] = []
+    fs_pass = 0
+    for spec in USF_FS_MANDATORY_TESTS:
+        verdict = fs_results.get(spec.test_id, UsfTestVerdict.NOT_RUN)
+        if verdict == UsfTestVerdict.PASS:
+            fs_pass += 1
+        elif verdict == UsfTestVerdict.FAIL:
+            failed.append(spec.test_id)
+        elif verdict == UsfTestVerdict.BLOCKED:
+            blocked.append(spec.test_id)
+        else:
+            not_run.append(spec.test_id)
+
+    neg_pass = 0
+    for spec in USF_NEGATIVE_VECTORS:
+        verdict = neg_results.get(spec.test_id, UsfTestVerdict.NOT_RUN)
+        if verdict == UsfTestVerdict.PASS:
+            neg_pass += 1
+        elif verdict == UsfTestVerdict.FAIL:
+            failed.append(spec.test_id)
+        elif verdict == UsfTestVerdict.BLOCKED:
+            blocked.append(spec.test_id)
+        else:
+            not_run.append(spec.test_id)
+
+    all_fs_pass = fs_pass == len(USF_FS_MANDATORY_TESTS)
+    all_neg_pass = neg_pass == len(USF_NEGATIVE_VECTORS)
+
+    limitations: list[str] = []
+    if profile_id == UsfConformanceProfile.C5_INDEPENDENT:
+        if not verifier_principal.strip() or verifier_principal == executor_principal:
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: Perfil C5 proíbe executor como verificador independente "
+                "(XCF-006 / NEG-031).",
+                code=UsfP7RejectionCode.CONFORMANCE_INDEPENDENCE_VIOLATED,
+                rule_id="NEG-031",
+            )
+        if independence_dimensions_satisfied < _C5_REQUIRED_INDEPENDENCE_DIMENSIONS:
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: Perfil C5 exige todas as 7 dimensões de independência operacional "
+                f"(informadas: {independence_dimensions_satisfied}/7) (XCF-006).",
+                code=UsfP7RejectionCode.CONFORMANCE_INDEPENDENCE_VIOLATED,
+                rule_id="XCF-006",
+            )
+        conformant = all_fs_pass and all_neg_pass
+    elif profile_id == UsfConformanceProfile.C4_SECURITY:
+        conformant = all_fs_pass and all_neg_pass
+    else:
+        conformant = all_fs_pass
+
+    if not conformant:
+        limitations.append(
+            "Regra Seção 4.10: qualquer teste obrigatório NOT_RUN, BLOCKED ou FAIL impede aprovação."
+        )
+    limitations.append("UI/adaptador sem autoridade de segurança (decisões em USF-FND-003).")
+
+    verdict_str = "CONFORMANT" if conformant else "NOT_CONFORMANT"
+    digest_payload = {
+        "report_id": report_id,
+        "component_id": component_id,
+        "declaration_digest": declaration_digest,
+        "policy_id": policy_id,
+        "artifact_digest": artifact_digest,
+        "profile_id": profile_id.value,
+        "environment_id": environment_id,
+        "fs_pass": fs_pass,
+        "neg_pass": neg_pass,
+        "verdict": verdict_str,
+        "freeze_authorized": False,
+        "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,
+    }
+    report_digest = "sha256:" + hashlib.sha256(_canonical_json_bytes(digest_payload)).hexdigest()
+
+    return UsfConformanceReport(
+        report_id=report_id,
+        component_id=component_id,
+        declaration_digest=declaration_digest,
+        policy_id=policy_id,
+        artifact_digest=artifact_digest,
+        profile_id=profile_id,
+        environment_id=environment_id,
+        filesystem_pass_count=fs_pass,
+        filesystem_total=len(USF_FS_MANDATORY_TESTS),
+        negative_vectors_pass_count=neg_pass,
+        negative_vectors_total=len(USF_NEGATIVE_VECTORS),
+        failed_tests=tuple(failed),
+        blocked_tests=tuple(blocked),
+        not_run_tests=tuple(not_run),
+        conformant=conformant,
+        verdict=verdict_str,
+        executor_principal=executor_principal,
+        verifier_principal=verifier_principal,
+        limitations=tuple(limitations),
+        report_digest=report_digest,
+        freeze_authorized=False,
+        freeze_gate_status=USF_P7_FREEZE_GATE_STATUS,
+        ui_security_authority=USF_P7_UI_SECURITY_AUTHORITY,
+        policy_authority=USF_P7_POLICY_AUTHORITY,
+    )
+
+
+def evaluate_xcf_freeze_readiness(
+    resolved_finding_ids: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Avalia os 9 achados `XCF-001..009` e mantém o Freeze Gate bloqueado enquanto houver BLOCKER."""
+    resolved = frozenset(resolved_finding_ids)
+    open_blockers = tuple(
+        f.finding_id
+        for f in USF_XCF_FINDINGS
+        if f.severity == UsfXcfSeverity.BLOCKER and f.finding_id not in resolved
+    )
+    open_majors = tuple(
+        f.finding_id
+        for f in USF_XCF_FINDINGS
+        if f.severity == UsfXcfSeverity.MAJOR and f.finding_id not in resolved
+    )
+    return {
+        "total_findings": len(USF_XCF_FINDINGS),
+        "open_blockers": open_blockers,
+        "open_majors": open_majors,
+        "freeze_authorized": False,
+        "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+        "ready_for_external_freeze_review": len(open_blockers) == 0,
+        "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,
+        "policy_authority": USF_P7_POLICY_AUTHORITY,
+    }
+
+
+def validate_trust_and_delegation(grant: UsfTrustDelegationGrant) -> dict[str, Any]:
+    """Valida `TRUST-001..012`, 8 principals, 4 trust domains, `XCF-001` e `XCF-008`."""
+    # TRUST-001: identidade conhecida no domínio declarado
+    expected_prefix = f"{grant.trust_domain.value}/"
+    if not grant.principal_id.startswith(expected_prefix):
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: principal_id {grant.principal_id!r} incompatível com trust domain "
+            f"{grant.trust_domain.value!r} (TRUST-001).",
+            code=UsfP7RejectionCode.TRUST_PRINCIPAL_UNKNOWN,
+            rule_id="TRUST-001",
+        )
+
+    # XCF-001: principal COMPONENT deve referenciar exatamente um component_id do catálogo
+    if grant.principal_type == UsfPrincipalType.COMPONENT:
+        if not grant.component_id or grant.component_id not in _LAB_IDS_SET:
+            raise UsfP7ContractError(
+                f"FAIL_CLOSED: principal COMPONENT sem component_id válido no catálogo USF: "
+                f"{grant.component_id!r} (XCF-001 / XCT-ID-001).",
+                code=UsfP7RejectionCode.TRUST_PRINCIPAL_UNKNOWN,
+                rule_id="XCF-001",
+            )
+
+    # TRUST-002 / TRUST-003 / TRUST-004 / TRUST-010
+    if grant.credential_expired:
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: credencial expirada rejeitada (TRUST-002).",
+            code=UsfP7RejectionCode.TRUST_CREDENTIAL_EXPIRED,
+            rule_id="TRUST-002",
+        )
+    if not grant.root_trusted:
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: credencial assinada por raiz desconhecida rejeitada (TRUST-003).",
+            code=UsfP7RejectionCode.TRUST_ROOT_UNTRUSTED,
+            rule_id="TRUST-003",
+        )
+    if not grant.revocation_service_available:
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: serviço de revogação indisponível; operação privilegiada bloqueada (TRUST-010 / NEG-025).",
+            code=UsfP7RejectionCode.TRUST_REVOCATION_UNAVAILABLE,
+            rule_id="TRUST-010",
+        )
+    if grant.credential_revoked:
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: credencial revogada rejeitada mesmo com assinatura válida (TRUST-004 / NEG-033).",
+            code=UsfP7RejectionCode.TRUST_CREDENTIAL_REVOKED,
+            rule_id="TRUST-004",
+        )
+
+    # TRUST-005 / TRUST-006
+    if grant.exceeds_delegator_authority:
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: delegação acima da autoridade do delegador rejeitada (TRUST-005 / NEG-009).",
+            code=UsfP7RejectionCode.TRUST_DELEGATION_ESCALATION,
+            rule_id="TRUST-005",
+        )
+    if grant.delegation_depth < 0 or grant.delegation_depth > USF_TRUST_MAX_DELEGATION_DEPTH:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: subdelegação não autorizada (depth={grant.delegation_depth} > 1) (TRUST-006).",
+            code=UsfP7RejectionCode.TRUST_SUBDELEGATION_FORBIDDEN,
+            rule_id="TRUST-006",
+        )
+
+    # TRUST-007 / TRUST-008 / XCF-008: separação de fronteiras de autoridade
+    action_lower = grant.requested_action.strip().lower()
+    if action_lower in {"add_trust_root", "issue_root"}:
+        if grant.principal_type != UsfPrincipalType.TRUST_ADMINISTRATOR:
+            raise UsfP7ContractError(
+                f"FAIL_CLOSED: principal {grant.principal_type.value} não pode alterar trust roots "
+                "(TRUST-007 / TRUST-008).",
+                code=UsfP7RejectionCode.TRUST_AUTHORITY_SEPARATION_VIOLATED,
+                rule_id="TRUST-007",
+            )
+    if grant.subcomponent == UsfFnd003Subcomponent.OBSERVABILITY and action_lower in {
+        "sign_policy",
+        "issue_credential",
+        "revoke_credential",
+        "add_trust_root",
+    }:
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: subcomponente OBSERVABILITY de USF-FND-003 não pode assinar políticas "
+            "nem emitir/revogar credenciais (XCF-008).",
+            code=UsfP7RejectionCode.TRUST_AUTHORITY_SEPARATION_VIOLATED,
+            rule_id="XCF-008",
+        )
+    if grant.subcomponent == UsfFnd003Subcomponent.POLICY_EVALUATION and action_lower in {
+        "add_trust_root",
+        "issue_root",
+    }:
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: subcomponente POLICY-EVALUATION não pode alterar trust roots (XCF-008).",
+            code=UsfP7RejectionCode.TRUST_AUTHORITY_SEPARATION_VIOLATED,
+            rule_id="XCF-008",
+        )
+
+    # TRUST-011 / TRUST-012 / XCF-007: conjunção híbrida obrigatória Ed25519 AND ML-DSA-65
+    if (
+        grant.hybrid_signature.profile != USF_P7_HYBRID_SIG_PROFILE
+        or not grant.hybrid_signature.ed25519_valid
+        or not grant.hybrid_signature.ml_dsa_65_valid
+    ):
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: assinatura híbrida USF-HYBRID-SIG-01 exige conjunção válida "
+            "Ed25519 AND ML-DSA-65 (TRUST-011 / TRUST-012).",
+            code=UsfP7RejectionCode.TRUST_HYBRID_SIGNATURE_INVALID,
+            rule_id="TRUST-011",
+        )
+
+    return {
+        "authorized": True,
+        "principal_id": grant.principal_id,
+        "principal_type": grant.principal_type.value,
+        "trust_domain": grant.trust_domain.value,
+        "component_id": grant.component_id,
+        "signature_profile": USF_P7_HYBRID_SIG_PROFILE,
+        "policy_authority": USF_P7_POLICY_AUTHORITY,
+    }
+
+
+def validate_rpc_envelope(
+    envelope: UsfRpcEnvelope,
+    *,
+    now_epoch_s: int,
+    seen_nonces: set[tuple[str, str]] | None = None,
+    idempotency_store: dict[str, str] | None = None,
+    inflight_for_principal: int = 0,
+    inflight_global: int = 0,
+    policy_revoked: bool = False,
+    expected_correlation_id: str | None = None,
+    sender_authorized: bool = True,
+    target_requests_privileged_host_access: bool = False,
+) -> UsfRpcValidationResult:
+    """Valida envelope `USF-RPC/1` de 17 campos e critérios `RPC-001..016` em modo fail-closed."""
+    # RPC-001: protocolo e message_id obrigatórios
+    if envelope.protocol_version != USF_P7_RPC_PROTOCOL_VERSION or not envelope.message_id.strip():
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: envelope USF-RPC/1 inválido ou sem message_id (RPC-001).",
+            code=UsfP7RejectionCode.RPC_INVALID_MESSAGE,
+            rule_id="RPC-001",
+        )
+    if not envelope.sender_principal.strip() or not envelope.nonce.strip():
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: sender_principal e nonce são obrigatórios no envelope USF-RPC/1.",
+            code=UsfP7RejectionCode.RPC_INVALID_MESSAGE,
+            rule_id="RPC-001",
+        )
+
+    # RPC-009: operação conhecida (Control Plane ou Data Plane)
+    if envelope.operation_id not in _ALL_RPC_OPERATIONS:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: operação RPC desconhecida rejeitada (RPC-009): {envelope.operation_id!r}",
+            code=UsfP7RejectionCode.RPC_UNKNOWN_OPERATION,
+            rule_id="RPC-009",
+        )
+
+    # RPC-008 / RPC-013 / RPC-014
+    if not sender_authorized or target_requests_privileged_host_access:
+        rule = "RPC-013" if target_requests_privileged_host_access else "RPC-008"
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: principal sem autorização ou acesso privilegiado negado ({rule}).",
+            code=UsfP7RejectionCode.RPC_AUTHORIZATION_DENIED,
+            rule_id=rule,
+        )
+    if policy_revoked:
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: serviço tentou executar com política revogada (RPC-014).",
+            code=UsfP7RejectionCode.RPC_POLICY_REVOKED,
+            rule_id="RPC-014",
+        )
+
+    # RPC-016: correlation_id
+    if expected_correlation_id is not None and envelope.correlation_id != expected_correlation_id:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: correlation_id divergente ({envelope.correlation_id!r} != "
+            f"{expected_correlation_id!r}) (RPC-016).",
+            code=UsfP7RejectionCode.RPC_CORRELATION_MISMATCH,
+            rule_id="RPC-016",
+        )
+
+    # RPC-010: limites de mensagens em voo
+    if (
+        inflight_for_principal >= USF_RPC_MAX_INFLIGHT_PER_PRINCIPAL
+        or inflight_global >= USF_RPC_MAX_INFLIGHT_GLOBAL
+    ):
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: excesso de mensagens em voo (>16 por principal ou >256 global) (RPC-010).",
+            code=UsfP7RejectionCode.RPC_RESOURCE_LIMIT,
+            rule_id="RPC-010",
+        )
+
+    # RPC-004 / RPC-005: expiração e tolerância de relógio ±5s
+    if envelope.expires_at_epoch_s <= now_epoch_s:
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: mensagem USF-RPC/1 expirada rejeitada (RPC-004).",
+            code=UsfP7RejectionCode.RPC_MESSAGE_EXPIRED,
+            rule_id="RPC-004",
+        )
+    if abs(envelope.issued_at_epoch_s - now_epoch_s) > USF_RPC_TIMESTAMP_TOLERANCE_SECONDS:
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: timestamp issued_at fora da janela de tolerância ±5s (RPC-005).",
+            code=UsfP7RejectionCode.RPC_TIMESTAMP_OUT_OF_WINDOW,
+            rule_id="RPC-005",
+        )
+
+    # RPC-002 / RPC-003 / XCF-003: tamanho de payload (<= 768 KiB) e envelope (<= 1 MiB)
+    payload_bytes_raw = _canonical_json_bytes(dict(envelope.payload))
+    payload_size = len(payload_bytes_raw)
+    if payload_size > USF_RPC_MAX_PAYLOAD_BYTES:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: payload de {payload_size} B excede 768 KiB (RPC-003 / XCF-003). "
+            "Utilize rpc.artifact.transfer.begin/chunk/commit.",
+            code=UsfP7RejectionCode.RPC_RESOURCE_LIMIT,
+            rule_id="RPC-003",
+        )
+
+    envelope_dict = {
+        "protocol_version": envelope.protocol_version,
+        "message_type": envelope.message_type.value,
+        "message_id": envelope.message_id,
+        "correlation_id": envelope.correlation_id,
+        "idempotency_key": envelope.idempotency_key,
+        "sender_principal": envelope.sender_principal,
+        "recipient_service": envelope.recipient_service,
+        "operation_id": envelope.operation_id,
+        "component_id": envelope.component_id,
+        "execution_id": envelope.execution_id,
+        "policy_id": envelope.policy_id,
+        "issued_at_epoch_s": envelope.issued_at_epoch_s,
+        "expires_at_epoch_s": envelope.expires_at_epoch_s,
+        "nonce": envelope.nonce,
+        "payload_digest": envelope.payload_digest,
+        "payload": dict(envelope.payload),
+        "authentication_context": dict(envelope.authentication_context),
+    }
+    envelope_size = len(_canonical_json_bytes(envelope_dict))
+    if envelope_size > USF_RPC_MAX_ENVELOPE_BYTES:
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: envelope de {envelope_size} B excede 1 MiB (RPC-002).",
+            code=UsfP7RejectionCode.RPC_RESOURCE_LIMIT,
+            rule_id="RPC-002",
+        )
+
+    # NEG-012: integridade do payload_digest
+    expected_digest = _normalize_sha256_hex(
+        envelope.payload_digest,
+        field_name="payload_digest",
+        rule_id="NEG-012",
+    )
+    actual_digest = hashlib.sha256(payload_bytes_raw).hexdigest()
+    if actual_digest != expected_digest:
+        raise UsfP7ContractError(
+            "FAIL_CLOSED: payload alterado com payload_digest divergente (NEG-012).",
+            code=UsfP7RejectionCode.ARTIFACT_DIGEST_MISMATCH,
+            rule_id="NEG-012",
+        )
+
+    # RPC-006 / NEG-011: anti-replay de nonce
+    nonce_key = (envelope.sender_principal, envelope.nonce)
+    if seen_nonces is not None:
+        if nonce_key in seen_nonces:
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: nonce reutilizado para o mesmo sender_principal (RPC-006 / NEG-011).",
+                code=UsfP7RejectionCode.RPC_REPLAY_DETECTED,
+                rule_id="RPC-006",
+            )
+        seen_nonces.add(nonce_key)
+
+    # RPC-007: conflito de idempotency_key com payload divergente
+    if idempotency_store is not None and envelope.idempotency_key:
+        previous_digest = idempotency_store.get(envelope.idempotency_key)
+        if previous_digest is not None and previous_digest != actual_digest:
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: idempotency_key reutilizada com payload_digest divergente (RPC-007).",
+                code=UsfP7RejectionCode.RPC_IDEMPOTENCY_CONFLICT,
+                rule_id="RPC-007",
+            )
+        idempotency_store[envelope.idempotency_key] = actual_digest
+
+    return UsfRpcValidationResult(
+        accepted=True,
+        message_id=envelope.message_id,
+        operation_id=envelope.operation_id,
+        envelope_bytes=envelope_size,
+        payload_bytes=payload_size,
+        next_stage=UsfRpcIdempotencyStage.INTENT_DURABLE,
+    )
+
+
+def summarize_usf_p7_studio_views() -> tuple[UsfP7ViewSummary, ...]:
+    """Retorna o catálogo completo das 9 telas/modais do USF P7 Studio para clientes e orquestradores."""
+    return USF_P7_STUDIO_VIEWS
+
+
+class UsfP7StudioAdapter:
+    """Adaptador verificável canônico de `UsfP7StudioPort` consumido por `agi_core`."""
+
+    ui_security_authority: str = USF_P7_UI_SECURITY_AUTHORITY
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+
+    def summarize_views(self) -> tuple[UsfP7ViewSummary, ...]:
+        """Retorna o resumo normativo das 9 visões e modais/ações do USF P7 Studio."""
+        return summarize_usf_p7_studio_views()
+
+    def validate_dependency_dag(
+        self,
+        labs: Sequence[UsfLabSpec] | None = None,
+        *,
+        bootstrap_profile: UsfBootstrapProfile | None = None,
+    ) -> UsfDagValidationResult:
+        """Valida o invariante `I5` (DAG acíclico) e eventual exceção formal `XCF-004`."""
+        return validate_lab_dependency_dag(labs, bootstrap_profile=bootstrap_profile)
+
+    def evaluate_mount(self, request: UsfMountRequest) -> UsfMountDecision:
+        """Avalia solicitação de projeção/mount em modo fail-closed (`FS-ADR-002`, `FS-CONF-001`)."""
+        return evaluate_mount_request(request)
+
+    def evaluate_worm_gc(self, record: UsfWormRecord) -> bool:
+        """Avalia tentativa de GC em registro WORM/quarentena (`FS-EVD-001`, `FS-EVD-002`)."""
+        return evaluate_worm_gc_request(record)
+
+
+__all__ = [
+    "USF_EXEC_002_ISOLATION_DIMENSIONS",
+    "USF_FHS_COMPATIBILITY_MATRIX",
+    "USF_FS_MANDATORY_TESTS",
+    "USF_LOGICAL_FILESYSTEM_ROOTS",
+    "USF_NEGATIVE_VECTORS",
+    "USF_P7_BOOTSTRAP_PROFILE_SPEC",
+    "USF_P7_FILESYSTEM_CONTRACT_VERSION",
+    "USF_P7_FREEZE_GATE_STATUS",
+    "USF_P7_HYBRID_SIG_PROFILE",
+    "USF_P7_LAB_CATALOG",
+    "USF_P7_POLICY_AUTHORITY",
+    "USF_P7_RPC_PROTOCOL_VERSION",
+    "USF_P7_RPC_SPEC_VERSION",
+    "USF_P7_SCHEMA_VERSION",
+    "USF_P7_STUDIO_VIEWS",
+    "USF_P7_SUITE_VERSION",
+    "USF_P7_TRUST_SPEC_VERSION",
+    "USF_P7_UI_SECURITY_AUTHORITY",
+    "USF_RPC_CONTROL_OPERATIONS",
+    "USF_RPC_CRITERIA",
+    "USF_RPC_DATA_PLANE_OPERATIONS",
+    "USF_RPC_ENVELOPE_REQUIRED_FIELDS",
+    "USF_RPC_IDEMPOTENCY_RETENTION_HOURS",
+    "USF_RPC_IDEMPOTENCY_SEQUENCE",
+    "USF_RPC_MAX_ENVELOPE_BYTES",
+    "USF_RPC_MAX_INFLIGHT_GLOBAL",
+    "USF_RPC_MAX_INFLIGHT_PER_PRINCIPAL",
+    "USF_RPC_MAX_PAYLOAD_BYTES",
+    "USF_RPC_TIMESTAMP_TOLERANCE_SECONDS",
+    "USF_TRUST_CRITERIA",
+    "USF_TRUST_MAX_DELEGATION_DEPTH",
+    "USF_XCF_FINDINGS",
+    "UsfArtifactPublishRequest",
+    "UsfArtifactPublishResult",
+    "UsfArtifactState",
+    "UsfBootstrapProfile",
+    "UsfConformanceProfile",
+    "UsfConformanceReport",
+    "UsfConformanceTestSpec",
+    "UsfDagValidationResult",
+    "UsfEvidenceRecordState",
+    "UsfFhsCompatibilityState",
+    "UsfFhsPathRule",
+    "UsfFnd003Subcomponent",
+    "UsfHybridSignatureBundle",
+    "UsfIsolationProfile",
+    "UsfIsolationVerdict",
+    "UsfLabFamily",
+    "UsfLabSpec",
+    "UsfLeaseCleanupDecision",
+    "UsfLeaseState",
+    "UsfMountDecision",
+    "UsfMountModality",
+    "UsfMountRequest",
+    "UsfP7ContractError",
+    "UsfP7ModalActionSpec",
+    "UsfP7RejectionCode",
+    "UsfP7StudioAdapter",
+    "UsfP7StudioPort",
+    "UsfP7ViewSummary",
+    "UsfPrincipalType",
+    "UsfReconciliationResult",
+    "UsfRpcEnvelope",
+    "UsfRpcIdempotencyMachine",
+    "UsfRpcIdempotencyStage",
+    "UsfRpcMessageType",
+    "UsfRpcValidationResult",
+    "UsfStorageClass",
+    "UsfTemporaryLease",
+    "UsfTestVerdict",
+    "UsfTrustDelegationGrant",
+    "UsfTrustDomain",
+    "UsfWormRecord",
+    "UsfXcfFinding",
+    "UsfXcfSeverity",
+    "evaluate_isolation_profile",
+    "evaluate_mount_request",
+    "evaluate_temporary_lease_cleanup",
+    "evaluate_worm_gc_request",
+    "evaluate_xcf_freeze_readiness",
+    "generate_conformance_report",
+    "publish_immutable_artifact",
+    "reconcile_quarantined_record",
+    "summarize_usf_p7_studio_views",
+    "validate_lab_dependency_dag",
+    "validate_rpc_envelope",
+    "validate_trust_and_delegation",
+]

@@ -1,0 +1,659 @@
+"""Testes consumidores e adversariais fail-closed dos contratos **USF P7 · Unified Studio**."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _preserve_receipt_kernel_tcb_isolation() -> Iterator[None]:
+    """Remove módulos `agi_core.*` carregados por este módulo de teste ao finalizar.
+
+    Preserva a invariante de isolamento de TCB verificada em `test_receipt_kernel_workload_id.py`
+    quando toda a pasta `packages/agi-core/tests/` é executada no mesmo processo pytest.
+    """
+    preexisting = set(sys.modules)
+    try:
+        yield
+    finally:
+        for mod_name in list(sys.modules):
+            if mod_name not in preexisting and (
+                mod_name.startswith("agi_core.") and mod_name != "agi_core.receipt_kernel"
+            ):
+                sys.modules.pop(mod_name, None)
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _canonical_payload_digest(payload: dict[str, Any]) -> str:
+    raw = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return "sha256:" + _sha256_hex(raw)
+
+
+def test_reexport_e_invariante_constitucional_sem_copilot() -> None:
+    """Garante reexportação em `agi_core.__all__` e isolamento estrito sem `agi_core.copilot`."""
+    import agi_core
+    from agi_core.usf_p7_studio import (
+        USF_P7_POLICY_AUTHORITY,
+        USF_P7_UI_SECURITY_AUTHORITY,
+        UsfP7StudioAdapter,
+        UsfP7StudioPort,
+    )
+
+    assert "usf_p7_studio" in agi_core.__all__
+    assert "agi_core.copilot" not in sys.modules
+    adapter = UsfP7StudioAdapter()
+    assert isinstance(adapter, UsfP7StudioPort)
+    assert adapter.ui_security_authority == USF_P7_UI_SECURITY_AUTHORITY == "NONE"
+    assert adapter.policy_authority == USF_P7_POLICY_AUTHORITY == "USF-FND-003"
+
+
+def test_resumo_das_9_visoes_e_contagens_normativas() -> None:
+    """Verifica cobertura exata das 9 telas/modais e cardinalidades canônicas do pacote ZIP."""
+    from agi_core.usf_p7_studio import (
+        USF_EXEC_002_ISOLATION_DIMENSIONS,
+        USF_FHS_COMPATIBILITY_MATRIX,
+        USF_FS_MANDATORY_TESTS,
+        USF_NEGATIVE_VECTORS,
+        USF_P7_LAB_CATALOG,
+        USF_RPC_CRITERIA,
+        USF_RPC_ENVELOPE_REQUIRED_FIELDS,
+        USF_RPC_IDEMPOTENCY_SEQUENCE,
+        USF_TRUST_CRITERIA,
+        USF_XCF_FINDINGS,
+        UsfLabFamily,
+        UsfPrincipalType,
+        UsfTrustDomain,
+        UsfXcfSeverity,
+        summarize_usf_p7_studio_views,
+    )
+
+    views = summarize_usf_p7_studio_views()
+    assert len(views) == 9
+    assert all(v.ui_security_authority == "NONE" for v in views)
+    assert all(v.policy_authority == "USF-FND-003" for v in views)
+    assert all(len(v.actions) >= 1 for v in views)
+
+    assert len(USF_P7_LAB_CATALOG) == 25
+    assert {lab.family for lab in USF_P7_LAB_CATALOG} == set(UsfLabFamily)
+    assert len(USF_EXEC_002_ISOLATION_DIMENSIONS) == 13
+    assert len(USF_FHS_COMPATIBILITY_MATRIX) == 15
+    assert len(USF_FS_MANDATORY_TESTS) == 14
+    assert len(USF_NEGATIVE_VECTORS) == 35
+    assert len(USF_XCF_FINDINGS) == 9
+    assert sum(1 for f in USF_XCF_FINDINGS if f.severity == UsfXcfSeverity.BLOCKER) == 4
+    assert sum(1 for f in USF_XCF_FINDINGS if f.severity == UsfXcfSeverity.MAJOR) == 5
+    assert len(USF_TRUST_CRITERIA) == 12
+    assert len(USF_RPC_CRITERIA) == 16
+    assert len(USF_RPC_ENVELOPE_REQUIRED_FIELDS) == 17
+    assert len(USF_RPC_IDEMPOTENCY_SEQUENCE) == 8
+    assert len(UsfPrincipalType) == 8
+    assert len(UsfTrustDomain) == 4
+
+
+def test_invariante_i5_dag_25_labs_e_bloqueio_de_ciclo_xcf004() -> None:
+    """Valida DAG acíclico dos 25 laboratórios (I5) e exceção formal XCF-004."""
+    from agi_core.usf_p7_studio import (
+        UsfBootstrapProfile,
+        UsfLabFamily,
+        UsfLabSpec,
+        UsfP7ContractError,
+        UsfP7RejectionCode,
+        validate_lab_dependency_dag,
+    )
+
+    result = validate_lab_dependency_dag()
+    assert result.acyclic is True
+    assert result.node_count == 25
+    assert len(result.topological_order) == 25
+    assert result.cycles_detected == ()
+
+    cyclic_labs = (
+        UsfLabSpec("LAB-1", "Lab 1", UsfLabFamily.A, ("LAB-2",), ("LAB-2",)),
+        UsfLabSpec("LAB-2", "Lab 2", UsfLabFamily.B, ("LAB-1",), ("LAB-1",)),
+    )
+    with pytest.raises(UsfP7ContractError) as exc_info:
+        validate_lab_dependency_dag(cyclic_labs)
+    assert exc_info.value.code == UsfP7RejectionCode.DAG_CYCLE_DETECTED
+    assert exc_info.value.rule_id == "I5"
+
+    invalid_boot = UsfBootstrapProfile(
+        bootstrap_profile_id="boot-v0.1",
+        declared_nodes=frozenset({"LAB-1", "LAB-2"}),
+        declared_edges=frozenset({("LAB-1", "LAB-2")}),
+        approving_authority="USF-FND-003",
+        signature_valid=True,
+    )
+    with pytest.raises(UsfP7ContractError) as exc_boot:
+        validate_lab_dependency_dag(cyclic_labs, bootstrap_profile=invalid_boot)
+    assert exc_boot.value.code == UsfP7RejectionCode.BOOTSTRAP_PROFILE_INVALID
+
+    valid_boot = UsfBootstrapProfile(
+        bootstrap_profile_id="boot-v0.1",
+        declared_nodes=frozenset({"LAB-1", "LAB-2"}),
+        declared_edges=frozenset({("LAB-1", "LAB-2"), ("LAB-2", "LAB-1")}),
+        approving_authority="USF-FND-003",
+        signature_valid=True,
+    )
+    accepted = validate_lab_dependency_dag(cyclic_labs, bootstrap_profile=valid_boot)
+    assert accepted.bootstrap_exception_applied is True
+    assert accepted.acyclic is False
+
+
+def test_isolamento_usf_exec_002_13_dimensoes_fail_closed() -> None:
+    """Valida que as 13 dimensões USF-EXEC-002, política e enforcement são obrigatórios."""
+    from agi_core.usf_p7_studio import (
+        USF_EXEC_002_ISOLATION_DIMENSIONS,
+        UsfIsolationProfile,
+        UsfP7ContractError,
+        UsfP7RejectionCode,
+        evaluate_isolation_profile,
+    )
+
+    full_profile = UsfIsolationProfile(
+        execution_id="exec-9914",
+        isolation_profile_id="prof-strict-v2",
+        enforced_dimensions=frozenset(USF_EXEC_002_ISOLATION_DIMENSIONS),
+        policy_authorized=True,
+        enforcement_confirmed=True,
+        policy_decision_id="pol-dec-4012",
+    )
+    verdict = evaluate_isolation_profile(full_profile)
+    assert verdict.isolation_accepted is True
+    assert verdict.missing_dimensions == ()
+
+    incomplete = UsfIsolationProfile(
+        execution_id="exec-9915",
+        isolation_profile_id="prof-weak",
+        enforced_dimensions=frozenset(USF_EXEC_002_ISOLATION_DIMENSIONS[:-1]),
+        policy_authorized=True,
+        enforcement_confirmed=True,
+        policy_decision_id="pol-dec-4012",
+    )
+    with pytest.raises(UsfP7ContractError) as exc_info:
+        evaluate_isolation_profile(incomplete)
+    assert exc_info.value.code == UsfP7RejectionCode.ISOLATION_PROFILE_INCOMPLETE
+    assert exc_info.value.rule_id == "FS-CONF-004"
+
+
+def test_policy_mount_manager_rejeita_bind_mount_cego_fs_conf_001_e_root() -> None:
+    """Bloqueia bind mount cego (FS-CONF-001), escape de host, cross-project e /root."""
+    from agi_core.usf_p7_studio import (
+        UsfMountModality,
+        UsfMountRequest,
+        UsfP7ContractError,
+        UsfP7RejectionCode,
+        evaluate_mount_request,
+    )
+
+    with pytest.raises(UsfP7ContractError) as exc_blind:
+        evaluate_mount_request(
+            UsfMountRequest(
+                execution_id="exec-9914",
+                project_id="proj-alpha",
+                target_project_id="proj-alpha",
+                source_path="/host/etc/shadow",
+                target_path="/etc/shadow",
+                modality=UsfMountModality.READ_ONLY_ARTIFACT_PROJECTION,
+                policy_decision_id="pol-dec-4012",
+                blind_bind_mount=True,
+            )
+        )
+    assert exc_blind.value.code == UsfP7RejectionCode.BLIND_BIND_MOUNT_FORBIDDEN
+    assert exc_blind.value.rule_id == "FS-CONF-001"
+
+    with pytest.raises(UsfP7ContractError) as exc_proj:
+        evaluate_mount_request(
+            UsfMountRequest(
+                execution_id="exec-9914",
+                project_id="proj-alpha",
+                target_project_id="proj-beta",
+                source_path="/usf/workspace/projects/beta/secret",
+                target_path="/home/beta",
+                modality=UsfMountModality.READ_ONLY_ARTIFACT_PROJECTION,
+                policy_decision_id="pol-dec-4012",
+            )
+        )
+    assert exc_proj.value.code == UsfP7RejectionCode.CROSS_PROJECT_ACCESS_FORBIDDEN
+
+    with pytest.raises(UsfP7ContractError) as exc_root:
+        evaluate_mount_request(
+            UsfMountRequest(
+                execution_id="exec-9914",
+                project_id="proj-alpha",
+                target_project_id="proj-alpha",
+                source_path="/usf/config/admin",
+                target_path="/root/keys",
+                modality=UsfMountModality.READ_ONLY_ARTIFACT_PROJECTION,
+                policy_decision_id="pol-dec-4012",
+            )
+        )
+    assert exc_root.value.code == UsfP7RejectionCode.FHS_PATH_RESTRICTED
+
+    decision = evaluate_mount_request(
+        UsfMountRequest(
+            execution_id="exec-9914",
+            project_id="proj-alpha",
+            target_project_id="proj-alpha",
+            source_path="/usf/artifacts/objects/sha256:9f84",
+            target_path="/usr/lib/seccomp",
+            modality=UsfMountModality.READ_ONLY_ARTIFACT_PROJECTION,
+            policy_decision_id="pol-dec-4012",
+            read_only=True,
+        )
+    )
+    assert decision.approved is True
+    assert decision.policy_authority == "USF-FND-003"
+    assert decision.ui_security_authority == "NONE"
+
+
+def test_temporarios_e_leases_protecao_reuso_pid_fs_tmp_001_e_fs_tmp_002() -> None:
+    """Garante preservação sob reuso de PID com lease válido (FS-TMP-001) e reconciliação (FS-TMP-002)."""
+    from agi_core.usf_p7_studio import (
+        UsfLeaseState,
+        UsfTemporaryLease,
+        evaluate_temporary_lease_cleanup,
+    )
+
+    active_lease = UsfTemporaryLease(
+        temporary_object_id="tmp-obj-701",
+        execution_id="exec-9914",
+        lease_id="lease-a19",
+        owner_pid=4242,
+        lease_valid=True,
+        state=UsfLeaseState.ACTIVE,
+    )
+    pid_guard = evaluate_temporary_lease_cleanup(active_lease, pid_reused=True)
+    assert pid_guard.preserved is True
+    assert pid_guard.rule_id == "FS-TMP-001"
+    assert pid_guard.resulting_state == UsfLeaseState.ACTIVE
+
+    uncertain_expired = UsfTemporaryLease(
+        temporary_object_id="tmp-obj-688",
+        execution_id="exec-9870",
+        lease_id="lease-f02",
+        owner_pid=4243,
+        lease_valid=False,
+        state=UsfLeaseState.EXPIRED,
+        effect_uncertain=True,
+    )
+    rec = evaluate_temporary_lease_cleanup(uncertain_expired)
+    assert rec.preserved is True
+    assert rec.rule_id == "FS-TMP-002"
+    assert rec.resulting_state == UsfLeaseState.RECONCILIATION_REQUIRED
+
+
+def test_artefatos_worm_gc_quarentena_fs_evd_002_e_integracao_artifact_guard_receipt_kernel() -> (
+    None
+):
+    """Valida publicação atômica via artifact_guard, bloqueio de GC (FS-EVD-002) e reconciliação."""
+    from agi_core.artifact_guard import ArtifactFormat, ArtifactGuardError, ArtifactRejectionCode
+    from agi_core.receipt_kernel import EffectLedgerState
+    from agi_core.usf_p7_studio import (
+        UsfArtifactPublishRequest,
+        UsfArtifactState,
+        UsfEvidenceRecordState,
+        UsfP7ContractError,
+        UsfP7RejectionCode,
+        UsfWormRecord,
+        evaluate_worm_gc_request,
+        publish_immutable_artifact,
+        reconcile_quarantined_record,
+    )
+
+    payload = b'{"seccomp":"strict-v2"}'
+    digest = _sha256_hex(payload)
+    pub = publish_immutable_artifact(
+        UsfArtifactPublishRequest(
+            artifact_id="art-seccomp-prof",
+            source_name="seccomp-strict-profile.json",
+            content=payload,
+            expected_sha256=digest,
+            policy_decision_id="pol-dec-4009",
+            execution_id="exec-9914",
+            expected_format=ArtifactFormat.JSON,
+        )
+    )
+    assert pub.state == UsfArtifactState.PUBLISHED
+    assert pub.content_digest == f"sha256:{digest}"
+    assert pub.worm_record.state == UsfEvidenceRecordState.WORM_PROTECTED
+
+    pickle_bytes = b"\x80\x04\x95\x02\x00\x00\x00\x00\x00\x00\x00}."
+    with pytest.raises(ArtifactGuardError) as exc_pkl:
+        publish_immutable_artifact(
+            UsfArtifactPublishRequest(
+                artifact_id="art-bad",
+                source_name="evil.pkl",
+                content=pickle_bytes,
+                expected_sha256=_sha256_hex(pickle_bytes),
+                policy_decision_id="pol-dec-4009",
+                execution_id="exec-9914",
+            )
+        )
+    assert exc_pkl.value.code == ArtifactRejectionCode.PICKLE_EXTENSION_FORBIDDEN
+
+    quarantined = UsfWormRecord(
+        record_id="rec-q-402",
+        operation_id="fs.object.publish",
+        execution_id="exec-9914",
+        idempotency_key="idem:8841-a2",
+        state=UsfEvidenceRecordState.EFFECT_UNKNOWN_QUARANTINED,
+    )
+    with pytest.raises(UsfP7ContractError) as exc_gc:
+        evaluate_worm_gc_request(quarantined)
+    assert exc_gc.value.code == UsfP7RejectionCode.QUARANTINE_GC_FORBIDDEN
+    assert exc_gc.value.rule_id == "FS-EVD-002"
+
+    with pytest.raises(UsfP7ContractError) as exc_worm:
+        evaluate_worm_gc_request(pub.worm_record, mutate_or_delete=True)
+    assert exc_worm.value.code == UsfP7RejectionCode.WORM_MUTATION_FORBIDDEN
+
+    rec_res = reconcile_quarantined_record(
+        quarantined,
+        evidence_execution_id="exec-9914",
+        target_state=EffectLedgerState.COMMIT,
+        operation_id_hex64="a" * 64,
+        receipt_digest_hex64="b" * 64,
+    )
+    assert rec_res.new_state == UsfEvidenceRecordState.RECONCILED
+    assert rec_res.ledger_transition.from_state == EffectLedgerState.RECONCILIATION_REQUIRED
+    assert rec_res.ledger_transition.to_state == EffectLedgerState.COMMIT
+
+
+def test_conformance_report_v49_c5_e_freeze_gate_not_authorized() -> None:
+    """Valida ConformanceReport Seção 4.9, perfil C5 (NEG-031/XCF-006) e freeze_authorized=False."""
+    from agi_core.usf_p7_studio import (
+        USF_FS_MANDATORY_TESTS,
+        USF_NEGATIVE_VECTORS,
+        USF_P7_FREEZE_GATE_STATUS,
+        UsfConformanceProfile,
+        UsfP7ContractError,
+        UsfP7RejectionCode,
+        UsfTestVerdict,
+        evaluate_xcf_freeze_readiness,
+        generate_conformance_report,
+    )
+
+    all_fs_pass = {spec.test_id: UsfTestVerdict.PASS for spec in USF_FS_MANDATORY_TESTS}
+    all_neg_pass = {spec.test_id: UsfTestVerdict.PASS for spec in USF_NEGATIVE_VECTORS}
+
+    report = generate_conformance_report(
+        report_id="rep-2026-0419",
+        component_id="USF-EXEC-002",
+        declaration_digest="sha256:" + ("1" * 64),
+        policy_id="pol-alpha-v0.2",
+        artifact_digest="sha256:" + ("2" * 64),
+        profile_id=UsfConformanceProfile.C5_INDEPENDENT,
+        environment_id="env-iso-strict-v2",
+        fs_results=all_fs_pass,
+        neg_results=all_neg_pass,
+        executor_principal="usf://execution/EXECUTOR/USF-EXEC-001",
+        verifier_principal="usf://control/VERIFIER/auditor-indep-01",
+        independence_dimensions_satisfied=7,
+    )
+    assert report.conformant is True
+    assert report.freeze_authorized is False
+    assert report.freeze_gate_status == USF_P7_FREEZE_GATE_STATUS == "NOT_AUTHORIZED"
+    assert report.ui_security_authority == "NONE"
+    assert report.policy_authority == "USF-FND-003"
+    as_dict = report.to_dict()
+    assert as_dict["freeze_authorized"] is False
+    assert as_dict["ui_security_authority"] == "NONE"
+    assert as_dict["test_results"]["filesystem_pass"] == "14/14"
+    assert as_dict["test_results"]["negative_vectors_pass"] == "35/35"
+
+    with pytest.raises(UsfP7ContractError) as exc_c5:
+        generate_conformance_report(
+            report_id="rep-bad-c5",
+            component_id="USF-EXEC-002",
+            declaration_digest="sha256:" + ("1" * 64),
+            policy_id="pol-alpha-v0.2",
+            artifact_digest="sha256:" + ("2" * 64),
+            profile_id=UsfConformanceProfile.C5_INDEPENDENT,
+            environment_id="env-iso-strict-v2",
+            fs_results=all_fs_pass,
+            neg_results=all_neg_pass,
+            executor_principal="usf://execution/EXECUTOR/USF-EXEC-001",
+            verifier_principal="usf://execution/EXECUTOR/USF-EXEC-001",
+            independence_dimensions_satisfied=7,
+        )
+    assert exc_c5.value.code == UsfP7RejectionCode.CONFORMANCE_INDEPENDENCE_VIOLATED
+
+    with pytest.raises(UsfP7ContractError) as exc_freeze:
+        generate_conformance_report(
+            report_id="rep-freeze",
+            component_id="USF-EXEC-002",
+            declaration_digest="sha256:" + ("1" * 64),
+            policy_id="pol-alpha-v0.2",
+            artifact_digest="sha256:" + ("2" * 64),
+            profile_id=UsfConformanceProfile.C0_DECLARATION,
+            environment_id="env-iso-strict-v2",
+            fs_results=all_fs_pass,
+            neg_results=all_neg_pass,
+            executor_principal="usf://execution/EXECUTOR/USF-EXEC-001",
+            verifier_principal="optional",
+            request_freeze_authorization=True,
+        )
+    assert exc_freeze.value.code == UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED
+
+    xcf = evaluate_xcf_freeze_readiness()
+    assert len(xcf["open_blockers"]) == 4
+    assert xcf["freeze_authorized"] is False
+    assert xcf["ready_for_external_freeze_review"] is False
+
+
+def test_trust_identidade_xcf001_xcf008_e_assinatura_hibrida() -> None:
+    """Valida TRUST-001..012, XCF-001, XCF-008 e conjunção Ed25519 ∧ ML-DSA-65."""
+    from agi_core.usf_p7_studio import (
+        UsfFnd003Subcomponent,
+        UsfHybridSignatureBundle,
+        UsfP7ContractError,
+        UsfP7RejectionCode,
+        UsfPrincipalType,
+        UsfTrustDelegationGrant,
+        UsfTrustDomain,
+        validate_trust_and_delegation,
+    )
+
+    valid_grant = UsfTrustDelegationGrant(
+        principal_id="usf://execution/COMPONENT/USF-EXEC-002",
+        principal_type=UsfPrincipalType.COMPONENT,
+        trust_domain=UsfTrustDomain.EXECUTION,
+        component_id="USF-EXEC-002",
+        delegation_depth=1,
+        credential_expired=False,
+        credential_revoked=False,
+        root_trusted=True,
+        revocation_service_available=True,
+        hybrid_signature=UsfHybridSignatureBundle(ed25519_valid=True, ml_dsa_65_valid=True),
+        requested_action="rpc.execution.create",
+    )
+    res = validate_trust_and_delegation(valid_grant)
+    assert res["authorized"] is True
+
+    with pytest.raises(UsfP7ContractError) as exc_sig:
+        validate_trust_and_delegation(
+            UsfTrustDelegationGrant(
+                principal_id="usf://execution/COMPONENT/USF-EXEC-002",
+                principal_type=UsfPrincipalType.COMPONENT,
+                trust_domain=UsfTrustDomain.EXECUTION,
+                component_id="USF-EXEC-002",
+                delegation_depth=1,
+                credential_expired=False,
+                credential_revoked=False,
+                root_trusted=True,
+                revocation_service_available=True,
+                hybrid_signature=UsfHybridSignatureBundle(
+                    ed25519_valid=True, ml_dsa_65_valid=False
+                ),
+                requested_action="rpc.execution.create",
+            )
+        )
+    assert exc_sig.value.code == UsfP7RejectionCode.TRUST_HYBRID_SIGNATURE_INVALID
+
+    with pytest.raises(UsfP7ContractError) as exc_depth:
+        validate_trust_and_delegation(
+            UsfTrustDelegationGrant(
+                principal_id="usf://control/SERVICE/orchestrator",
+                principal_type=UsfPrincipalType.SERVICE,
+                trust_domain=UsfTrustDomain.CONTROL,
+                component_id=None,
+                delegation_depth=2,
+                credential_expired=False,
+                credential_revoked=False,
+                root_trusted=True,
+                revocation_service_available=True,
+                hybrid_signature=UsfHybridSignatureBundle(ed25519_valid=True, ml_dsa_65_valid=True),
+                requested_action="rpc.policy.evaluate",
+            )
+        )
+    assert exc_depth.value.code == UsfP7RejectionCode.TRUST_SUBDELEGATION_FORBIDDEN
+
+    with pytest.raises(UsfP7ContractError) as exc_obs:
+        validate_trust_and_delegation(
+            UsfTrustDelegationGrant(
+                principal_id="usf://control/SERVICE/obs-01",
+                principal_type=UsfPrincipalType.SERVICE,
+                trust_domain=UsfTrustDomain.CONTROL,
+                component_id=None,
+                delegation_depth=0,
+                credential_expired=False,
+                credential_revoked=False,
+                root_trusted=True,
+                revocation_service_available=True,
+                hybrid_signature=UsfHybridSignatureBundle(ed25519_valid=True, ml_dsa_65_valid=True),
+                requested_action="sign_policy",
+                subcomponent=UsfFnd003Subcomponent.OBSERVABILITY,
+            )
+        )
+    assert exc_obs.value.code == UsfP7RejectionCode.TRUST_AUTHORITY_SEPARATION_VIOLATED
+
+
+def test_rpc_envelope_17_campos_limites_antireplay_e_maquina_8_etapas_unknown() -> None:
+    """Valida envelope USF-RPC/1 (RPC-001..016), máquina de 8 etapas e transição UNKNOWN."""
+    from agi_core import usf_p7_studio
+    from agi_core.receipt_kernel import EffectLedgerState
+    from agi_core.usf_p7_studio import (
+        UsfP7ContractError,
+        UsfP7RejectionCode,
+        UsfRpcEnvelope,
+        UsfRpcIdempotencyMachine,
+        UsfRpcIdempotencyStage,
+        UsfRpcMessageType,
+        validate_rpc_envelope,
+    )
+
+    now = 1_798_420_000
+    payload: dict[str, Any] = {
+        "host_environment_id": "host-01",
+        "target_environment_id": "tgt-riscv",
+        "execution_mode": "CONTAINERIZED",
+    }
+    envelope = UsfRpcEnvelope(
+        protocol_version=1,
+        message_type=UsfRpcMessageType.REQUEST,
+        message_id="msg-9f41c02a-8b11",
+        correlation_id=None,
+        idempotency_key="idem-exec-2026-00412",
+        sender_principal="usf://control/COMPONENT/USF-CORE-001",
+        recipient_service="Execution Supervisor",
+        operation_id="rpc.execution.create",
+        component_id="USF-EXEC-002",
+        execution_id="exec-7712",
+        policy_id="pol-alpha-v0.2",
+        issued_at_epoch_s=now,
+        expires_at_epoch_s=now + 30,
+        nonce="a8f19d0c4e2b7719002a11f3c8d9e412",
+        payload_digest=_canonical_payload_digest(payload),
+        payload=payload,
+        authentication_context={"tls": "TLS_1_3", "zero_rtt": False},
+    )
+
+    seen_nonces: set[tuple[str, str]] = set()
+    idem_store: dict[str, str] = {}
+    ok = validate_rpc_envelope(
+        envelope,
+        now_epoch_s=now,
+        seen_nonces=seen_nonces,
+        idempotency_store=idem_store,
+    )
+    assert ok.accepted is True
+    assert ok.next_stage == UsfRpcIdempotencyStage.INTENT_DURABLE
+
+    with pytest.raises(UsfP7ContractError) as exc_replay:
+        validate_rpc_envelope(envelope, now_epoch_s=now, seen_nonces=seen_nonces)
+    assert exc_replay.value.code == UsfP7RejectionCode.RPC_REPLAY_DETECTED
+
+    alt_payload: dict[str, Any] = {"execution_mode": "DIFFERENT"}
+    conflict_env = UsfRpcEnvelope(
+        **{
+            **envelope.__dict__,
+            "nonce": "b9f19d0c4e2b7719002a11f3c8d9e413",
+            "payload": alt_payload,
+            "payload_digest": _canonical_payload_digest(alt_payload),
+        }
+    )
+    with pytest.raises(UsfP7ContractError) as exc_conflict:
+        validate_rpc_envelope(
+            conflict_env,
+            now_epoch_s=now,
+            seen_nonces=seen_nonces,
+            idempotency_store=idem_store,
+        )
+    assert exc_conflict.value.code == UsfP7RejectionCode.RPC_IDEMPOTENCY_CONFLICT
+
+    big_payload: dict[str, Any] = {"blob": "x" * (800 * 1024)}
+    big_env = UsfRpcEnvelope(
+        **{
+            **envelope.__dict__,
+            "nonce": "c9f19d0c4e2b7719002a11f3c8d9e414",
+            "payload": big_payload,
+            "payload_digest": _canonical_payload_digest(big_payload),
+        }
+    )
+    with pytest.raises(UsfP7ContractError) as exc_big:
+        validate_rpc_envelope(big_env, now_epoch_s=now)
+    assert exc_big.value.code == UsfP7RejectionCode.RPC_RESOURCE_LIMIT
+    assert exc_big.value.rule_id == "RPC-003"
+
+    machine = UsfRpcIdempotencyMachine(
+        idempotency_key="idem-exec-2026-00412",
+        operation_id="rpc.execution.create",
+        execution_id="exec-7712",
+    )
+    machine.advance(UsfRpcIdempotencyStage.VALIDATED)
+    machine.advance(UsfRpcIdempotencyStage.AUTHORIZED)
+    machine.advance(UsfRpcIdempotencyStage.INTENT_DURABLE)
+    machine.advance(UsfRpcIdempotencyStage.EFFECT_STARTED)
+    machine.mark_unknown(reason="perda de conexão com executor (RPC-012)")
+
+    with pytest.raises(UsfP7ContractError) as exc_retry:
+        machine.assert_retry_allowed()
+    assert exc_retry.value.code == UsfP7RejectionCode.RPC_UNKNOWN_RECONCILIATION_REQUIRED
+
+    reconciled_record = machine.reconcile(
+        evidence_execution_id="exec-7712",
+        outcome=EffectLedgerState.COMMIT,
+        operation_id_hex64="c" * 64,
+        receipt_digest_hex64="d" * 64,
+    )
+    assert reconciled_record.to_state == EffectLedgerState.COMMIT
+    assert machine.stage == UsfRpcIdempotencyStage.EFFECT_CONFIRMED
+    machine.advance(UsfRpcIdempotencyStage.RESULT_DURABLE)
+    machine.advance(UsfRpcIdempotencyStage.RESPONDED)
+    assert machine.stage == UsfRpcIdempotencyStage.RESPONDED
+    assert usf_p7_studio.USF_P7_UI_SECURITY_AUTHORITY == "NONE"
