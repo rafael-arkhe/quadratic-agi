@@ -14,6 +14,13 @@ from agi_n1_stages.compliance import (
     validate_m6_compliance,
 )
 
+# Permite executar `python3 scripts/verify_m6_compliance.py` sem instalação prévia do pacote.
+_VERIFIER_SRC = Path(__file__).resolve().parents[1] / "tools" / "agievm_verifier" / "src"
+if _VERIFIER_SRC.is_dir() and str(_VERIFIER_SRC) not in sys.path:
+    sys.path.insert(0, str(_VERIFIER_SRC))
+
+from agievm_verifier.agi_n1_receipt_canon import assert_tcb_isolated  # noqa: E402
+
 
 def _default_stage0_receipt() -> dict[str, object]:
     receipt_hash = "0x" + hashlib.sha256(b"agi-n1-stage0-canonical-receipt-m6").hexdigest()
@@ -47,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    assert "agi_core.copilot" not in sys.modules
+    assert_tcb_isolated()
 
     report = validate_m6_compliance()
     if not report.passed:
@@ -61,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
         output_path=args.export_audit_trail,
     )
 
-    assert "agi_core.copilot" not in sys.modules
+    assert_tcb_isolated()
     print(
         json.dumps(
             {

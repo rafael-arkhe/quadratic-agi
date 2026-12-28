@@ -3,7 +3,7 @@
 use ed25519_dalek::VerifyingKey;
 
 use crate::attestation::RemoteAttestation;
-use crate::challenge::ChallengeIssuer;
+use crate::challenge::{Challenge, ChallengeError, ChallengeIssuer};
 use crate::nonce_store::NonceStore;
 
 pub struct KeyReleaseGate<S: NonceStore> {
@@ -23,13 +23,43 @@ impl<S: NonceStore> KeyReleaseGate<S> {
         }
     }
 
+    /// Cria um gate com teto explícito de desafios pendentes no emissor interno.
+    pub fn with_max_pending_challenges(
+        sealed_key: Vec<u8>,
+        expected_measurement: [u8; 32],
+        nonce_store: S,
+        max_pending_challenges: usize,
+    ) -> Self {
+        Self {
+            sealed_key,
+            expected_measurement,
+            issuer: ChallengeIssuer::with_max_pending(max_pending_challenges),
+            nonce_store,
+        }
+    }
+
     pub fn issue_challenge(
         &self,
         recipient: [u8; 32],
         ttl_epochs: u64,
         current_epoch: u64,
-    ) -> crate::challenge::Challenge {
+    ) -> Challenge {
         self.issuer.issue(recipient, ttl_epochs, current_epoch)
+    }
+
+    /// Emite um desafio de atestação com tratamento explícito de capacidade e lock envenenado.
+    pub fn try_issue_challenge(
+        &self,
+        recipient: [u8; 32],
+        ttl_epochs: u64,
+        current_epoch: u64,
+    ) -> Result<Challenge, ChallengeError> {
+        self.issuer.try_issue(recipient, ttl_epochs, current_epoch)
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn poison_issuer_for_test(&self) {
+        self.issuer.poison_for_test();
     }
 
     /// Libera a chave apenas se:

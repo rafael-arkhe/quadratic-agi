@@ -575,7 +575,7 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
     nfd_key = "cafe\u0301"
     assert nfc_key != nfd_key
 
-    # 1. ArtifactFormat.JSON: rejeita NaN, Infinity, -Infinity, overflow IEEE-754, surrogates isolados, chave duplicada e colisão NFC.
+    # 1. ArtifactFormat.JSON: rejeita NaN, Infinity, -Infinity, overflow IEEE-754 (1e309/-1e309), surrogates isolados, chave duplicada e colisão NFC.
     for bad_json in (
         b'{"score": NaN}',
         b'{"score": Infinity}',
@@ -592,7 +592,12 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
             validate_artifact_bytes(bad_json, source_name="metrics.json")
         assert exc_json.value.code == ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT
 
-    # Caso positivo: floats finitos extremos e par substituto UTF-16 válido (\uD83D\uDE00) continuam aceitos.
+    # Caso positivo: floats finitos extremos e par substituto UTF-16 válido (\uD83D\uDE00 -> U+1F600) continuam aceitos em UTF-8 estrito.
+    valid_surrogate_pair = validate_artifact_bytes(
+        b'{"emoji": "\\uD83D\\uDE00", "score": 1e308}', source_name="config.json"
+    )
+    assert valid_surrogate_pair.detected_format == ArtifactFormat.JSON
+    assert valid_surrogate_pair.safe is True
     validate_artifact_bytes(
         b'{"max_finite": 1e308, "min_finite": -1e308, "emoji": "\\uD83D\\uDE00"}',
         source_name="metrics.json",
@@ -635,6 +640,7 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
         b'{"tok": 1e309}',
         b'{"tok": -1e309}',
         b'{"\\uD800": 0}',
+        b'{"tok": "\\uD800"}',
         b'{"tok": 0, "tok": 1}',
         f'{{"{nfc_key}": 0, "{nfd_key}": 1}}'.encode(),
     ):
@@ -650,6 +656,7 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
         b'{"class_name": "Sequential", "lr": 1e309}',
         b'{"class_name": "Sequential", "lr": -1e309}',
         b'{"class_name": "\\uD800"}',
+        b'{"class_name": "Sequential", "note": "\\uD800"}',
         b'{"class_name": "A", "class_name": "B"}',
         f'{{"{nfc_key}": 1, "{nfd_key}": 2}}'.encode(),
     ):
@@ -666,6 +673,8 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
         b'{"w": {"dtype": "F32", "shape": [1], "scale": 1e309}}',
         b'{"w": {"dtype": "F32", "shape": [1], "scale": -1e309}}',
         b'{"w": {"dtype": "F32", "shape": [1], "meta": "\\uD800"}}',
+        b'{"w": {"dtype": "F32", "shape": [1], "note": "\\uD800"}}',
+        b'{"\\uD800": {"dtype": "F32", "shape": [1]}}',
         b'{"w": {"dtype": "F32"}, "w": {"dtype": "F16"}}',
         f'{{"{nfc_key}": {{"dtype": "F32"}}, "{nfd_key}": {{"dtype": "F16"}}}}'.encode(),
     ):
@@ -699,7 +708,7 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
     )
     assert digest_nfc == digest_nfd
 
-    # 7. `verify_local_release_manifest`: rejeita JSON não-finito, chaves duplicadas, colisão NFC e esquemas abertos.
+    # 7. `verify_local_release_manifest`: rejeita JSON não-finito, overflow 1e309, surrogate \uD800, chaves duplicadas, colisão NFC e esquemas abertos.
     manifest = build_local_release_manifest(REPO_ROOT, run_smoke_tests=False)
     base_dict = manifest.to_dict()
     base_json = json.dumps(base_dict, ensure_ascii=False, allow_nan=False)
@@ -712,6 +721,7 @@ def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_
             base_json.replace('"size_bytes":', '"size_bytes": 1e309, "ignored":', 1),
             base_json.replace('"size_bytes":', '"size_bytes": -1e309, "ignored":', 1),
             base_json.replace('"spec"', '"\\uD800"', 1),
+            base_json.replace('"kind":', '"kind": "\\uD800", "ignored":', 1),
             base_json.replace(
                 '"manifest_sha256":',
                 f'"manifest_sha256": "{manifest.manifest_sha256}", "manifest_sha256":',

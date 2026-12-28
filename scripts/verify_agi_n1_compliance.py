@@ -2,7 +2,7 @@
 """Verificador externo independente de governança e conformidade AGI-N1 (Estágios 1–3 + M6).
 
 Restrição obrigatória de isolamento:
-    assert "agi_core.copilot" not in sys.modules
+    assert_tcb_isolated() (fail-closed mesmo sob `python3 -O`)
 
 Este script valida em único pipeline:
 1. Assinaturas criptográficas Ed25519 (proposta, decisão do SafetyPlane e decisão humana).
@@ -26,15 +26,13 @@ from typing import Any
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-# Garantia estrutural de isolamento total em relação ao copiloto.
-assert "agi_core.copilot" not in sys.modules
-
 # Permite executar `python3 scripts/verify_agi_n1_compliance.py` sem instalação prévia do pacote.
 _VERIFIER_SRC = Path(__file__).resolve().parents[1] / "tools" / "agievm_verifier" / "src"
 if _VERIFIER_SRC.is_dir() and str(_VERIFIER_SRC) not in sys.path:
     sys.path.insert(0, str(_VERIFIER_SRC))
 
 from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
+    assert_tcb_isolated,
     canonicalize_nfc_jcs_bytes,
     find_cleartext_pii,
     loads_strict_json_object,
@@ -43,6 +41,9 @@ from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
 from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
     normalize_for_pii_scan as normalize_for_pii_scan,
 )
+
+# Garantia estrutural de isolamento total em relação ao copiloto (resistente a `python3 -O`).
+assert_tcb_isolated()
 
 MUTABLE_ALIASES: frozenset[str] = frozenset(
     {
@@ -294,12 +295,12 @@ class VerificationReport:
 
 def verify_bundle(bundle: dict[str, Any], *, now_epoch: int | None = None) -> VerificationReport:
     """Executa o pipeline unificado de verificação independente sobre um pacote de evidências N1."""
-    assert "agi_core.copilot" not in sys.modules
+    assert_tcb_isolated()
     report = VerificationReport()
 
     validated = _validate_bundle_structure(bundle, report)
     if validated is None:
-        assert "agi_core.copilot" not in sys.modules
+        assert_tcb_isolated()
         return report
     expected_pins, consent_records, receipts, human_decisions = validated
 
@@ -639,12 +640,12 @@ def verify_bundle(bundle: dict[str, Any], *, now_epoch: int | None = None) -> Ve
                 else:
                     seen_sequences.add(seq)
 
-    assert "agi_core.copilot" not in sys.modules
+    assert_tcb_isolated()
     return report
 
 
 def main(argv: list[str] | None = None) -> int:
-    assert "agi_core.copilot" not in sys.modules
+    assert_tcb_isolated()
     parser = argparse.ArgumentParser(
         description="Verificador externo isolado de governança e conformidade AGI-N1 (M6)."
     )
