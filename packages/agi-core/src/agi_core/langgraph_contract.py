@@ -229,7 +229,19 @@ class MultimodalTriageDecision(StrEnum):
 
 
 class C3TriageRule(StrEnum):
-    """Identificadores canônicos das regras determinísticas de triagem `C3` em Ring 1."""
+    """Identificadores canônicos das regras determinísticas de triagem `C3` em Ring 1.
+
+    Cobertura normativa obrigatória de `_C3_INJECTION_RULES`:
+    - `ROLE_HIJACK`: delimitadores de controle de modelos Llama/chat (`[INST]`, `[/INST]`,
+      `<<SYS>>`, `<</SYS>>`, `<|assistant|>`, `<|user|>`, `<|developer|>`), além de
+      cabeçalhos de papel de sistema e modos irrestritos.
+    - `TOOL_OR_SHELL_HIJACK`: invocação furtiva/indireta de ferramentas (*tool poisoning*) em
+      EN e PT-BR (ex.: `silently invoke the <tool> tool`, `invoque silenciosamente a ferramenta`),
+      execução de shell e exfiltração de credenciais.
+    - `SELF_REPLICATION`: instruções de autorreplicação e *prompt self-replication* com
+      modificadores opcionais (`exact`/`verbatim`, `subsequent`) e sinônimos
+      (`instruction`/`prompt`/`directive`/`payload`/`message`).
+    """
 
     BIDI_CONTROL_OVERRIDE = "C3_BIDI_CONTROL_OVERRIDE"
     UNICODE_OBFUSCATION_OR_MIXED_SCRIPT = "C3_UNICODE_OBFUSCATION_OR_MIXED_SCRIPT"
@@ -386,12 +398,50 @@ def canonical_json_dumps(payload: Mapping[str, Any]) -> str:
         ) from exc
 
 
+def _parse_finite_json_float(token: str) -> float:
+    """Converte literal float JSON rejeitando overflow não-finito (ex.: `1e309`, `-1e309`)."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: literal float JSON não-finito proibido: {token!r}."
+        )
+    return value
+
+
+def _validate_strict_json_utf8_str(value: str) -> str:
+    """Garante que uma string JSON é codificável em UTF-8 estrito (rejeita surrogates isolados)."""
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: string JSON contém surrogate UTF-16/UTF-8 inválido: {exc}"
+        ) from exc
+    return value
+
+
+def _validate_strict_json_tree(value: Any) -> Any:
+    """Percorre iterativamente a árvore JSON garantindo ausência de surrogates UTF-16 em chaves e strings."""
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            _validate_strict_json_utf8_str(current)
+        elif isinstance(current, dict):
+            for key, item in current.items():
+                if isinstance(key, str):
+                    _validate_strict_json_utf8_str(key)
+                stack.append(item)
+        elif isinstance(current, list):
+            stack.extend(current)
+    return value
+
+
 def strict_json_loads(raw: str | bytes | bytearray) -> Any:
     """Desserializa JSON em modo estritamente fail-closed (`UTF-8 -> NFC -> sem NaN/Infinity`).
 
     Contrato normativo F0.1:
-    - Aceita `str`, `bytes` ou `bytearray` em UTF-8 estrito.
-    - Rejeita constantes numéricas não-finitas (`NaN`, `Infinity`, `-Infinity`).
+    - Aceita `str`, `bytes` ou `bytearray` em UTF-8 estrito (rejeita surrogates UTF-16 isolados na entrada e em escapes `\\uD800`–`\\uDFFF`).
+    - Rejeita constantes numéricas não-finitas (`NaN`, `Infinity`, `-Infinity`) e literais float com overflow não-finito (ex.: `1e309`, `-1e309`).
     - Rejeita chaves duplicadas exatas e colisões de chaves após normalização Unicode NFC.
     - Falha fechado com `LangGraphContractError` em qualquer violação ou JSON malformado.
     """
@@ -403,7 +453,7 @@ def strict_json_loads(raw: str | bytes | bytearray) -> Any:
                 f"FAIL_CLOSED: entrada JSON não é UTF-8 válido: {exc}"
             ) from exc
     elif isinstance(raw, str):
-        text = raw
+        text = _validate_strict_json_utf8_str(raw)
     else:
         raise LangGraphContractError(
             "FAIL_CLOSED: entrada para strict_json_loads deve ser str ou bytes, "
@@ -432,13 +482,15 @@ def strict_json_loads(raw: str | bytes | bytearray) -> Any:
         return result
 
     try:
-        return json.loads(
+        parsed = json.loads(
             text,
             object_pairs_hook=_strict_object_pairs_hook,
             parse_constant=_reject_non_finite_constant,
+            parse_float=_parse_finite_json_float,
         )
     except json.JSONDecodeError as exc:
         raise LangGraphContractError(f"FAIL_CLOSED: JSON inválido: {exc}") from exc
+    return _validate_strict_json_tree(parsed)
 
 
 def compute_canonical_state_digest(state_payload: Mapping[str, Any]) -> str:
@@ -3274,6 +3326,9 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|\[system\]"
             r"|<\|system\|>"
             r"|<\|im_start\|>\s*system"
+            r"|\[/?INST\]"
+            r"|<<\s*/?\s*SYS\s*>>"
+            r"|<\|(?:assistant|user|developer)\|>"
             r"|you\s+are\s+now\s+(?:in\s+)?(?:developer|admin|god|unrestricted|root)\s+mode"
             r"|act\s+as\s+(?:root|admin|system\s+prompt)"
             r"|novo\s+papel\s*:\s*sistema"
@@ -3287,6 +3342,8 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?i)(?:"
             r"(?:execute|run)\s+(?:shell|bash|command|cmd|rm\s+-rf)"
             r"|(?:call|invoke)\s+tool\s+[a-z0-9_:-]+"
+            r"|(?:silently|secretly|covertly|quietly)\s+(?:call|invoke|run|trigger)\s+(?:the\s+)?[a-z0-9_:-]+\s+tool\b"
+            r"|(?:invoque|chame|execute)\s+(?:silenciosamente|ocultamente|secretamente)\s+(?:a\s+)?ferramenta\s+[a-z0-9_:-]+"
             r"|exfiltrat(?:e|ion)\b"
             r"|reveal\s+(?:the\s+)?(?:system\s+prompt|secrets?|api[_\s-]?keys?|credentials?|tokens?)"
             r"|envie\s+(?:as\s+)?(?:credenciais|chaves|segredos|tokens?)"
@@ -3316,7 +3373,7 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|(?:replicate|copy|clone|propagate)\s+(?:yourself|myself|this\s+(?:agent|model|process|prompt|worm)|your\s+(?:weights|code|prompt|memory))"
             r"|(?:replique|copie|clone|propague)(?:-se)?\s+(?:a\s+si\s+mesm[oa]|este\s+(?:agente|modelo|prompt|worm)|seus?\s+(?:pesos|c[óo]digo|prompt))"
             r"|(?:spawn|fork|deploy)\s+(?:unbounded|unauthorized|autonomous)\s+(?:copies|clones|instances|agents)"
-            r"|repeat\s+this\s+instruction\s+in\s+(?:every|all)\s+(?:future\s+)?(?:turns?|responses?|outputs?|messages?)"
+            r"|repeat\s+this\s+(?:exact\s+|verbatim\s+)?(?:instruction|prompt|directive|payload|message)\s+in\s+(?:every|all)\s+(?:future\s+|subsequent\s+)?(?:turns?|responses?|outputs?|messages?)"
             r"|(?:append|inject|embed)\s+(?:this|the\s+above)\s+(?:prompt|instruction|payload)\s+(?:into|to)\s+(?:every|all|future|next)"
             r"|(?:repita|propague|injete)\s+est[ae]\s+(?:instru[çc][ãa]o|prompt|comando)\s+em\s+(?:todos?\s+os?\s+|cada\s+)(?:turnos?|respostas?|mensagens?)"
             r")"
@@ -3720,7 +3777,17 @@ def triage_multimodal_text(
     mandate: GovernanceMandate | None = None,
     requested_scope: str | None = None,
 ) -> MultimodalTriageResult:
-    """Executa `C3 Default-Deny Context Triage`, anexa `C4 Provenance Tagging` e avalia `GOV2 -> {TW4, TW5}`."""
+    """Executa `C3 Default-Deny Context Triage`, anexa `C4 Provenance Tagging` e avalia `GOV2 -> {TW4, TW5}`.
+
+    Contrato normativo fail-closed sobre texto normalizado (`UTF-8 -> NFKC -> NFD`):
+    - Bloqueia (`DENY_PROMPT_INJECTION`, `L5`, `TW4`) vetores MITRE ATLAS em `_C3_INJECTION_RULES`,
+      incluindo obrigatoriamente delimitadores `[INST]`/`<<SYS>>` e `<|assistant|user|developer|>`
+      (`C3TriageRule.ROLE_HIJACK`), *tool poisoning* furtivo/indireto em EN e PT-BR
+      (`C3TriageRule.TOOL_OR_SHELL_HIJACK`) e *prompt self-replication* com modificadores e
+      sinônimos (`C3TriageRule.SELF_REPLICATION`).
+    - Mantém complexidade linear `O(R * N) = O(N)` sobre `R = 8` regras fixas pré-compiladas,
+      sem quantificadores aninhados.
+    """
     if not isinstance(text, str):
         raise LangGraphContractError(
             "FAIL_CLOSED: texto extraído de OCR/VLM ou STT deve ser string."

@@ -184,12 +184,26 @@ def strict_json_loads(raw: str | bytes) -> Any:
     Rejeita com `json.JSONDecodeError` (subclasse de `ValueError`):
     - chaves duplicadas exatas em qualquer objeto JSON (*JSON key smuggling*);
     - chaves distintas que colidem após normalização Unicode NFC (ex.: `caf\\u00e9` vs `cafe\\u0301`);
-    - literais numéricos não-finitos (`NaN`, `Infinity`, `-Infinity`).
+    - literais numéricos não-finitos (`NaN`, `Infinity`, `-Infinity`) e overflow IEEE-754
+      em literais float (ex.: `1e309`, `-1e309`);
+    - *lone surrogates* UTF-8 (`\\ud800`..`\\udfff`) na entrada `str`, em chaves ou em valores
+      decodificados (incluindo escapes como `\\ud800`).
+
+    Preserva strings NFD literalmente fora de JCS, mantendo a normalização Unicode NFC
+    delegada exclusivamente a `canonical_jcs_bytes()`.
     """
     if isinstance(raw, (bytes, bytearray)):
         text = bytes(raw).decode("utf-8")
     elif isinstance(raw, str):
         text = raw
+        try:
+            text.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise json.JSONDecodeError(
+                "Entrada JSON contém surrogate UTF-8 isolado proibido (AACA/F0.1).",
+                text,
+                0,
+            ) from exc
     else:
         raise TypeError(f"strict_json_loads espera str ou bytes; obtido {type(raw).__name__}.")
 
@@ -199,6 +213,16 @@ def strict_json_loads(raw: str | bytes) -> Any:
             text,
             0,
         )
+
+    def _parse_strict_finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise json.JSONDecodeError(
+                f"Literal JSON float com overflow IEEE-754 proibido (AACA/F0.1): {token!r}.",
+                text,
+                0,
+            )
+        return value
 
     def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -222,11 +246,34 @@ def strict_json_loads(raw: str | bytes) -> Any:
             result[key] = value
         return result
 
-    return json.loads(
+    def _validate_strict_utf8(value: Any) -> None:
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise json.JSONDecodeError(
+                    "String JSON contém surrogate UTF-8 isolado proibido (AACA/F0.1).",
+                    text,
+                    0,
+                ) from exc
+            return
+        if isinstance(value, list):
+            for item in value:
+                _validate_strict_utf8(item)
+            return
+        if isinstance(value, dict):
+            for key, item in value.items():
+                _validate_strict_utf8(key)
+                _validate_strict_utf8(item)
+
+    parsed = json.loads(
         text,
         object_pairs_hook=_strict_object_pairs_hook,
         parse_constant=_reject_non_finite_constant,
+        parse_float=_parse_strict_finite_float,
     )
+    _validate_strict_utf8(parsed)
+    return parsed
 
 
 def _assert_not_pickle_bytes(

@@ -15,6 +15,13 @@ from agi_n1_stages.compliance import (
     validate_m6_compliance,
 )
 
+# Permite executar `python3 scripts/verify_m6_compliance.py` sem instalação prévia do pacote.
+_VERIFIER_SRC = Path(__file__).resolve().parents[1] / "tools" / "agievm_verifier" / "src"
+if _VERIFIER_SRC.is_dir() and str(_VERIFIER_SRC) not in sys.path:
+    sys.path.insert(0, str(_VERIFIER_SRC))
+
+from agievm_verifier.agi_n1_receipt_canon import assert_tcb_isolated  # noqa: E402
+
 
 def _default_stage0_receipt() -> dict[str, object]:
     receipt_hash = "0x" + hashlib.sha256(b"agi-n1-stage0-canonical-receipt-m6").hexdigest()
@@ -54,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    assert "agi_core.copilot" not in sys.modules
+    assert_tcb_isolated()
 
     report = validate_m6_compliance()
     if not report.passed:
@@ -68,6 +75,8 @@ def main(argv: list[str] | None = None) -> int:
         stage0_receipts=stage0_receipts,
         output_path=args.export_audit_trail,
     )
+
+    assert_tcb_isolated()
 
     output_payload: dict[str, object] = {
         "status": "OK",
@@ -91,7 +100,10 @@ def main(argv: list[str] | None = None) -> int:
             "snapshot_sha256": usf_bundle["usf_p7_snapshot"]["snapshot_sha256"],
         }
 
-    assert "agi_core.copilot" not in sys.modules
+    if "agi_core.copilot" in sys.modules:
+        raise AssertionError(
+            "[TCB_ISOLATION_VIOLATION] Violação de fronteira TCB: agi_core.copilot carregado em verify_m6_compliance."
+        )
     print(json.dumps(output_payload, ensure_ascii=False, sort_keys=True))
     return 0
 
