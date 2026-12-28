@@ -9,7 +9,20 @@ import json
 import sys
 from pathlib import Path
 
-from agi_n1_stages.compliance import (
+# Permite executar `python3 -O scripts/verify_m6_compliance.py` sem instalação prévia dos pacotes.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_VERIFIER_SRC = _REPO_ROOT / "tools" / "agievm_verifier" / "src"
+_STAGES_SRC = _REPO_ROOT / "packages" / "agi-n1-stages" / "src"
+for _src in (_VERIFIER_SRC, _STAGES_SRC):
+    if _src.is_dir() and str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+
+from agievm_verifier.agi_n1_receipt_canon import assert_tcb_isolated  # noqa: E402
+
+# Garantia estrutural fail-closed de isolamento TCB (não removida por `python3 -O`).
+assert_tcb_isolated()
+
+from agi_n1_stages.compliance import (  # noqa: E402
     export_independent_audit_trail,
     validate_m6_compliance,
 )
@@ -47,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    assert "agi_core.copilot" not in sys.modules
+    assert_tcb_isolated()
 
     report = validate_m6_compliance()
     if not report.passed:
@@ -61,7 +74,7 @@ def main(argv: list[str] | None = None) -> int:
         output_path=args.export_audit_trail,
     )
 
-    assert "agi_core.copilot" not in sys.modules
+    assert_tcb_isolated()
     print(
         json.dumps(
             {
