@@ -251,6 +251,29 @@ jobs:
         run: pytest tests/test_verify_receipt.py -v
       - name: Check agievm-abi-v1 manifest drift
         run: python3 scripts/check_agievm_abi_drift.py
+
+  test-usf-p7:
+    name: Python (USF P7 Studio & Integration Consumers)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Install USF P7 packages and isolated agievm-client dependencies
+        run: |
+          python -m pip install --no-cache-dir pytest
+          python -m pip install --no-cache-dir -e tools/agievm_verifier -e packages/agievm-client -e packages/agi-n1-stages -e packages/agi-core
+      - name: Run USF P7 studio and consumer integration tests
+        env:
+          ARKHE_FAIL_ON_SKIP: "1"
+        run: python -m pytest packages/agi-core/tests/test_usf_p7_studio.py tests/test_usf_p7_integration_consumers.py -v
+
   test-relayer:
     name: Python (arkhe-juno-relayer)
     runs-on: ubuntu-latest

@@ -1293,6 +1293,141 @@ def test_makefile_test_target_isolates_tcb_pytest_processes() -> None:
         )
 
 
+USF_P7_PYTEST_SUITES: tuple[str, ...] = (
+    "packages/agi-core/tests/test_usf_p7_studio.py",
+    "tests/test_usf_p7_integration_consumers.py",
+)
+
+
+def _extract_ci_python_job_block(ci_python_text: str, job_name: str) -> str | None:
+    """Extrai o bloco YAML de um job específico sob `jobs:` em `ci-python.yml`."""
+    in_jobs = False
+    in_target_job = False
+    job_indent: int | None = None
+    lines: list[str] = []
+
+    for raw_line in ci_python_text.splitlines():
+        stripped = raw_line.strip()
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if not in_jobs:
+            if indent == 0 and stripped == "jobs:":
+                in_jobs = True
+            continue
+
+        if not stripped or stripped.startswith("#"):
+            if in_target_job:
+                lines.append(raw_line)
+            continue
+
+        if indent == 0:
+            break
+
+        if not in_target_job:
+            if indent == 2 and stripped == f"{job_name}:":
+                in_target_job = True
+                job_indent = indent
+                lines.append(raw_line)
+            continue
+
+        if job_indent is not None and indent <= job_indent:
+            break
+        lines.append(raw_line)
+
+    return "\n".join(lines) if lines else None
+
+
+def test_usf_p7_suites_isolated_in_makefile_and_ci_python() -> None:
+    """Garante que `make test-usf-p7` e o job `test-usf-p7` em `ci-python.yml` isolem as suítes USF P7 e `agievm-client`."""
+    # 1. As 2 suítes USF P7 devem existir no repositório
+    for suite_path in USF_P7_PYTEST_SUITES:
+        assert (REPO_ROOT / suite_path).is_file(), (
+            f"Suíte USF P7 obrigatória ausente no repositório: {suite_path}"
+        )
+
+    # 2. Alvo dedicado `test-usf-p7:` no Makefile (e dry-run via `make -n test-usf-p7`)
+    assert MAKEFILE_PATH.is_file(), "Makefile ausente na raiz do repositório"
+    phony, targets = _parse_makefile(MAKEFILE_PATH.read_text(encoding="utf-8"))
+    assert "test-usf-p7" in phony, "Makefile deve declarar `test-usf-p7` em `.PHONY`"
+    assert "test-usf-p7" in targets, "Makefile deve definir o alvo dedicado `test-usf-p7:`"
+
+    _, usf_recipe = targets["test-usf-p7"]
+    usf_invocations = _extract_pytest_invocations(usf_recipe)
+    assert len(usf_invocations) == 1, (
+        "Alvo `test-usf-p7:` do Makefile deve conter exatamente 1 invocação `pytest`, "
+        f"obtido: {usf_invocations}"
+    )
+    usf_prefix, usf_targets = usf_invocations[0]
+    assert usf_prefix[-len(_EXPECTED_UV_PYTEST_PREFIX) :] == _EXPECTED_UV_PYTEST_PREFIX, (
+        "Alvo `test-usf-p7:` deve invocar `uv run --frozen --no-sync pytest`, "
+        f"obtido: {' '.join(usf_prefix)!r}"
+    )
+    assert usf_targets == USF_P7_PYTEST_SUITES, (
+        "Alvo `test-usf-p7:` deve executar exatamente as 2 suítes USF P7:\n"
+        f"  esperado: {USF_P7_PYTEST_SUITES}\n"
+        f"  obtido:   {usf_targets}"
+    )
+
+    make_bin = shutil.which("make")
+    if make_bin is not None:
+        dry_usf = subprocess.run(
+            [make_bin, "-n", "-f", str(MAKEFILE_PATH), "test-usf-p7"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert dry_usf.returncode == 0, f"`make -n test-usf-p7` falhou: {dry_usf.stderr}"
+        dry_usf_invocations = _extract_pytest_invocations(dry_usf.stdout)
+        assert (
+            len(dry_usf_invocations) == 1 and dry_usf_invocations[0][1] == USF_P7_PYTEST_SUITES
+        ), (
+            "`make -n test-usf-p7` deve executar exatamente as 2 suítes USF P7, "
+            f"obtido: {dry_usf_invocations}"
+        )
+
+    # 3. Job dedicado `test-usf-p7` em `.github/workflows/ci-python.yml` com dependências de `agievm-client` isoladas
+    ci_python_path = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
+    assert ci_python_path.is_file(), ".github/workflows/ci-python.yml ausente no repositório"
+    ci_python_text = ci_python_path.read_text(encoding="utf-8")
+
+    # Suítes USF P7 não devem ser acopladas na matriz `test` (mantendo `agievm-client`/`web3` fora de `agi-core`)
+    matrix_tests = _parse_ci_python_matrix_tests(ci_python_text)
+    for matrix_name, suites in matrix_tests.items():
+        coupled = sorted(set(suites) & set(USF_P7_PYTEST_SUITES))
+        assert not coupled, (
+            f"Matriz `{matrix_name}` em `.github/workflows/ci-python.yml` não deve acoplar "
+            f"suítes USF P7 ({coupled}); execute-as no job isolado `test-usf-p7`."
+        )
+
+    usf_job_block = _extract_ci_python_job_block(ci_python_text, "test-usf-p7")
+    assert usf_job_block is not None, (
+        "`.github/workflows/ci-python.yml` deve definir o job dedicado `test-usf-p7:` "
+        "espelhando `make test-usf-p7`."
+    )
+
+    for required_pkg in (
+        "packages/agievm-client",
+        "packages/agi-core",
+        "packages/agi-n1-stages",
+        "tools/agievm_verifier",
+    ):
+        assert required_pkg in usf_job_block, (
+            f"Job `test-usf-p7` em `.github/workflows/ci-python.yml` deve instalar `{required_pkg}` "
+            "de forma isolada para executar as suítes USF P7."
+        )
+
+    assert "ARKHE_FAIL_ON_SKIP" in usf_job_block, (
+        "Job `test-usf-p7` em `.github/workflows/ci-python.yml` deve ativar `ARKHE_FAIL_ON_SKIP`."
+    )
+
+    ci_usf_invocations = _extract_pytest_invocations(usf_job_block)
+    assert any(targets == USF_P7_PYTEST_SUITES for _, targets in ci_usf_invocations), (
+        "Job `test-usf-p7` em `.github/workflows/ci-python.yml` deve executar exatamente "
+        f"as 2 suítes USF P7 {USF_P7_PYTEST_SUITES}, obtido: {ci_usf_invocations}"
+    )
+
+
 class TestDevDoctor(unittest.TestCase):
     """Integração com `python3 -m unittest discover -s scripts/tests`."""
 
@@ -1337,6 +1472,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_makefile_test_target_isolates_tcb_pytest_processes(self) -> None:
         test_makefile_test_target_isolates_tcb_pytest_processes()
+
+    def test_usf_p7_suites_isolated_in_makefile_and_ci_python(self) -> None:
+        test_usf_p7_suites_isolated_in_makefile_and_ci_python()
 
 
 EXPECTED_VERIFY_MATURITY_CMD = "python3 scripts/verify_maturity.py --workspace-dir ."
