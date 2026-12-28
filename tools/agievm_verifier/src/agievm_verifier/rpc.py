@@ -329,14 +329,35 @@ class JsonRpcError(RuntimeError):
 class JsonRpcClient:
     """Cliente síncrono JSON-RPC 2.0 sobre HTTP/HTTPS sem dependências externas."""
 
-    def __init__(self, rpc_url: str, timeout: float = 15.0) -> None:
-        self.rpc_url = _validate_rpc_url(rpc_url, resolve_dns=False)
+    def __init__(
+        self,
+        rpc_url: str,
+        timeout: float = 15.0,
+        *,
+        allow_loopback_http: bool = True,
+        allow_private_ips: bool = False,
+        resolve_dns: bool = False,
+    ) -> None:
+        self.allow_loopback_http = allow_loopback_http
+        self.allow_private_ips = allow_private_ips
+        self.resolve_dns = resolve_dns
+        self.rpc_url = validate_rpc_url(
+            rpc_url,
+            allow_loopback_http=allow_loopback_http,
+            allow_private_ips=allow_private_ips,
+            resolve_dns=resolve_dns,
+        )
         self.timeout = timeout
         self._id_counter = itertools.count(1)
 
     def call(self, method: str, params: list[Any] | None = None) -> Any:
         """Executa uma chamada JSON-RPC 2.0 e retorna o campo `result`."""
-        validated_url = _validate_rpc_url(self.rpc_url, resolve_dns=True)
+        validated_url = validate_rpc_url(
+            self.rpc_url,
+            allow_loopback_http=self.allow_loopback_http,
+            allow_private_ips=self.allow_private_ips,
+            resolve_dns=True,
+        )
         req_id = next(self._id_counter)
         payload = {
             JSONRPC_ENVELOPE_VERSION_KEY: JSONRPC_VERSION,

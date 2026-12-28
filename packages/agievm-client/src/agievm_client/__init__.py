@@ -38,6 +38,7 @@ from agievm_client.client import (
     SignedTypedActionRequest,
     Stage0Receipt,
     TypedGateExecutionResult,
+    validate_rpc_url,
 )
 from agievm_client.constants import (
     ANVIL_DEFAULT_CHAIN_ID,
@@ -194,6 +195,7 @@ __all__ = [
     "resolve_rpc_url",
     "sign_message_hash",
     "unpack_signature",
+    "validate_rpc_url",
     "verify_ecdsa_signature",
     "verify_pinned_abis",
 ]
