@@ -810,15 +810,24 @@ def test_f01_strict_json_rejects_duplicate_keys_and_non_finite_across_relayer_bo
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Teste consumidor AACA/F0.1: rejeição fail-closed de key smuggling (duplicata/NFC) e NaN/Inf."""
+    """Teste consumidor AACA/F0.1: rejeição fail-closed de key smuggling (duplicata/NFC),
+    overflow IEEE-754, surrogates UTF-8, normalização NFC e guarda AST em `juno_skill_mcp.py`.
+    """
+    import ast
+    import inspect
     import io
     import subprocess
 
+    import arkhe_juno_relayer.juno_skill_mcp as mcp_mod
     import arkhe_juno_relayer.transport as transport_mod
     import httpx
     from arkhe_juno_relayer import cli, strict_json_loads
     from arkhe_juno_relayer.errors import REJECTED_INVALID_INPUT
-    from arkhe_juno_relayer.juno_skill_mcp import HttpEvmRpcTransport, HttpMcpTransport
+    from arkhe_juno_relayer.juno_skill_mcp import (
+        HttpEvmRpcTransport,
+        HttpMcpTransport,
+        canonical_jcs_bytes,
+    )
     from arkhe_juno_relayer.transport import JunoReceiptAnchorClient
     from arkhe_juno_relayer.uni7_client import Uni7QueryError, UrllibUni7HttpTransport
     from arkhe_juno_relayer.watcher import _evm_json_rpc, _evm_json_rpc_batch
@@ -827,12 +836,31 @@ def test_f01_strict_json_rejects_duplicate_keys_and_non_finite_across_relayer_bo
     nfd = "cafe\u0301"
     assert nfc != nfd
 
+    # Guarda AST: a chamada única `json.loads` em `juno_skill_mcp.py` deve exigir
+    # `object_pairs_hook`, `parse_constant` e `parse_float`.
+    mcp_source = Path(inspect.getsourcefile(mcp_mod) or "").read_text(encoding="utf-8")
+    mcp_tree = ast.parse(mcp_source)
+    json_loads_calls = [
+        node
+        for node in ast.walk(mcp_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "json"
+        and node.func.attr == "loads"
+    ]
+    assert len(json_loads_calls) == 1
+    loads_kwargs = {kw.arg for kw in json_loads_calls[0].keywords if kw.arg is not None}
+    assert {"object_pairs_hook", "parse_constant", "parse_float"} <= loads_kwargs
+
     # Validação direta da fronteira centralizada `strict_json_loads`.
     assert strict_json_loads('{"ok": true}') == {"ok": True}
     assert strict_json_loads(b'{"ok": 1}') == {"ok": 1}
+    assert strict_json_loads('{"cafe\u0301": "a\u0301"}') == {"caf\u00e9": "\u00e1"}
+    assert strict_json_loads('{"cafe\\u0301": ["a\\u0301", {"e\\u0301": "o\\u0303"}]}') == {
+        "caf\u00e9": ["\u00e1", {"\u00e9": "\u00f5"}]
+    }
     assert strict_json_loads('{"emoji": "\\ud83d\\ude00"}') == {"emoji": "\U0001f600"}
-    # Rank 2: preserva strings NFD literalmente fora de JCS (normalização NFC exclusiva de JCS).
-    assert strict_json_loads(f'{{"{nfd}": "{nfd}"}}') == {nfd: nfd}
     for bad_json in (
         '{"a": 1, "a": 2}',
         '{"nested": {"k": 1, "k": 2}}',
@@ -842,16 +870,21 @@ def test_f01_strict_json_rejects_duplicate_keys_and_non_finite_across_relayer_bo
         '{"score": -Infinity}',
         '{"score": 1e309}',
         '{"score": -1e309}',
-        '{"text": "\\ud800"}',
+        '{"k": "\ud800"}',
+        '{"k": "\\ud800"}',
         '{"\\ud800": 1}',
         '{"text": "\\udfff"}',
         '{"nested": ["\\ud800"]}',
-        '{"text": "\ud800"}',
         b'{"score": 1e309}',
         b'{"text": "\\ud800"}',
     ):
         with pytest.raises(json.JSONDecodeError):
             strict_json_loads(bad_json)
+
+    # `canonical_jcs_bytes` também rejeita lone surrogates em chaves e valores.
+    for surrogate_payload in ({"k": "\ud800"}, {"\ud800": "v"}):
+        with pytest.raises(ValueError):
+            canonical_jcs_bytes(surrogate_payload)
 
     # (a) `cli.run_cli(["verify", "--manifest", ..., "--json"])` deve retornar código de saída
     #     não-zero e `REJECTED_INVALID_INPUT` para chave duplicada (`validator_set_size` ou `status`),
