@@ -490,6 +490,46 @@ jobs:
         self.assertIn("tools_ref=9772ff843095f57b760c62e21a8f2f50b50f62d0", violations[1])
         self.assertIn("input 'hub_ref' deve ser SHA-40", violations[2])
 
+    def test_dora_workflow_pin_matches_hub_ref_and_excludes_buggy_revision(self) -> None:
+        dora_uses_re = re.compile(
+            r"^[ \t]+uses:\s*rafael-arkhe/arkhe/\.github/workflows/reusable-dora-metrics\.yml@([0-9a-f]{40})\b",
+            re.MULTILINE,
+        )
+        dora_hub_ref_re = re.compile(
+            r"^[ \t]+hub_ref:\s*['\"]?([0-9a-f]{40})['\"]?\s*(?:#.*)?$",
+            re.MULTILINE,
+        )
+        denylist_dora_shas = frozenset({"da5bb1e39158a8cec5cb6ea2aff2dd05344d6c49"})
+
+        workflow_path = REPO_ROOT / ".github" / "workflows" / "dora-metrics.yml"
+        self.assertTrue(workflow_path.is_file(), f"Workflow ausente: {workflow_path}")
+        content = workflow_path.read_text(encoding="utf-8")
+
+        uses_match = dora_uses_re.search(content)
+        self.assertIsNotNone(
+            uses_match,
+            msg="dora-metrics.yml deve fixar reusable-dora-metrics.yml por SHA-40 hexadecimal.",
+        )
+        hub_ref_match = dora_hub_ref_re.search(content)
+        self.assertIsNotNone(
+            hub_ref_match,
+            msg="dora-metrics.yml deve declarar with.hub_ref com SHA-40 hexadecimal.",
+        )
+        assert uses_match is not None and hub_ref_match is not None
+
+        uses_sha = uses_match.group(1)
+        hub_ref_sha = hub_ref_match.group(1)
+        self.assertEqual(
+            uses_sha,
+            hub_ref_sha,
+            msg=f"Drift detectado em dora-metrics.yml: uses@{uses_sha} != hub_ref={hub_ref_sha}",
+        )
+        self.assertNotIn(
+            uses_sha,
+            denylist_dora_shas,
+            msg=f"dora-metrics.yml referencia SHA DORA obsoleto com viés multi-workflow: {uses_sha}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
