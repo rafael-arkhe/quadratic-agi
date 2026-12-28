@@ -172,12 +172,16 @@ def test_stateful_graph_vincula_recibo_ao_worm_usf_p7_fail_closed(tmp_path: Path
 
 def test_agi_n1_stages_compliance_e_script_verify_m6_com_usf_p7(tmp_path: Path) -> None:
     """`agi_n1_stages.compliance` e `scripts/verify_m6_compliance.py` exportam pacote M6 + USF P7 sem copilot."""
-    from agi_n1_stages.compliance import export_usf_p7_compliance_bundle
+    import agi_core
+    from agi_n1_stages.compliance import UsfP7BundleProvider, export_usf_p7_compliance_bundle
 
     assert "agi_core.copilot" not in sys.modules
+    provider = agi_core.get_usf_p7_studio_adapter()
+    assert isinstance(provider, UsfP7BundleProvider)
     bundle_path = tmp_path / "m6_usf_p7_bundle.json"
     bundle = export_usf_p7_compliance_bundle(
         stage0_receipts=[_sample_stage0_receipt()],
+        usf_p7_provider=provider,
         output_path=bundle_path,
     )
     assert bundle["schema_version"] == "arkhe.m6-usf-p7-bundle.v1"
@@ -537,8 +541,11 @@ def test_usf_ac_matrix_live_telemetry_consumers_cli_m6_e_isolamento_tcb(
 
     # 5. `export_usf_p7_compliance_bundle` sem telemetria -> FAIL_CLOSED_MISSING (sem `copilot` carregado)
     if "agi_core.copilot" not in sys.modules:
+        import agi_core
+
         bundle_no_tel = export_usf_p7_compliance_bundle(
             stage0_receipts=[_sample_stage0_receipt()],
+            usf_p7_provider=agi_core.get_usf_p7_studio_adapter(),
         )
         assert bundle_no_tel["ac_matrix_telemetry"]["status"] == "FAIL_CLOSED_MISSING"
         assert bundle_no_tel["ac_matrix_telemetry"]["passed_ac_count"] is None
