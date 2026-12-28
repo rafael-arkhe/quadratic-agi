@@ -12,6 +12,8 @@ use tokio::process::Command;
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// Limite padrão de bytes lidos por fluxo (`stdout` ou `stderr`) de cada subprocesso do verificador.
 pub const DEFAULT_MAX_COMMAND_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Limite máximo em bytes permitido ao carregar o arquivo JSON de `SandboxVerifierConfig`.
+pub const MAX_VERIFIER_CONFIG_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Error)]
 pub enum VerifierError {
@@ -113,6 +115,54 @@ impl Default for SandboxVerifierConfig {
     }
 }
 
+impl SandboxVerifierConfig {
+    /// Valida o contrato fail-closed da configuração do verificador em sandbox.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.signer_key_id.trim().is_empty() {
+            return Err("signer_key_id não pode estar vazio".into());
+        }
+        if self.repo_sources.is_empty() {
+            return Err("repo_sources deve definir ao menos um repositório".into());
+        }
+        if self
+            .repo_sources
+            .iter()
+            .any(|(repo, source)| repo.trim().is_empty() || source.trim().is_empty())
+        {
+            return Err("repo_sources não pode conter chave ou origem vazia".into());
+        }
+        if self.allowed_commands.is_empty() {
+            return Err("allowed_commands deve definir ao menos um comando".into());
+        }
+        if self
+            .allowed_commands
+            .iter()
+            .any(|cmd| cmd.is_empty() || cmd[0].trim().is_empty())
+        {
+            return Err("allowed_commands não pode conter comando vazio".into());
+        }
+        if self.disallowed_path_prefixes.is_empty() {
+            return Err(
+                "disallowed_path_prefixes deve definir ao menos um prefixo protegido".into(),
+            );
+        }
+        if self
+            .disallowed_path_prefixes
+            .iter()
+            .any(|prefix| prefix.trim().is_empty())
+        {
+            return Err("disallowed_path_prefixes não pode conter entrada vazia".into());
+        }
+        if self.command_timeout.is_zero() {
+            return Err("command_timeout deve ser maior que zero".into());
+        }
+        if self.max_command_output_bytes == 0 {
+            return Err("max_command_output_bytes deve ser maior que zero".into());
+        }
+        Ok(())
+    }
+}
+
 /// Independent sandboxed verification runner that checks out the target repository into a
 /// fresh temporary directory, inspects modified file paths, applies the diff, runs only
 /// allowlisted test commands with strict timeouts, and signs a `VerificationBundle`.
@@ -122,6 +172,15 @@ pub struct SandboxVerificationRunner {
 }
 
 impl SandboxVerificationRunner {
+    /// Constrói o verificador em sandbox validando o contrato fail-closed da configuração.
+    pub fn try_new(config: SandboxVerifierConfig, signing_key: SigningKey) -> Result<Self, String> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            signing_key,
+        })
+    }
+
     pub fn new(config: SandboxVerifierConfig, signing_key: SigningKey) -> Self {
         Self {
             config,
@@ -1147,5 +1206,71 @@ mod tests {
         assert!(
             matches!(err, PipeReadError::Io(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe)
         );
+    }
+
+    #[test]
+    fn sandbox_verifier_config_try_new_rejects_invalid_bounds() {
+        let signing_key = SigningKey::from_bytes(&[77u8; 32]);
+        let mut valid_repos = HashMap::new();
+        valid_repos.insert("owner/demo".into(), "/tmp/demo".into());
+
+        let base_valid = SandboxVerifierConfig {
+            repo_sources: valid_repos,
+            allowed_commands: vec![vec!["cargo".into(), "test".into()]],
+            ..SandboxVerifierConfig::default()
+        };
+        assert!(
+            SandboxVerificationRunner::try_new(base_valid.clone(), signing_key.clone()).is_ok()
+        );
+
+        // signer_key_id vazio ou em branco deve falhar.
+        let mut cfg = base_valid.clone();
+        cfg.signer_key_id = "   ".into();
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        // repo_sources vazio ou com chave/valor em branco deve falhar.
+        let mut cfg = base_valid.clone();
+        cfg.repo_sources.clear();
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        let mut cfg = base_valid.clone();
+        cfg.repo_sources.insert("  ".into(), "/tmp/demo".into());
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        let mut cfg = base_valid.clone();
+        cfg.repo_sources.insert("owner/empty".into(), " ".into());
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        // allowed_commands vazio ou com comando/executável em branco deve falhar.
+        let mut cfg = base_valid.clone();
+        cfg.allowed_commands.clear();
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        let mut cfg = base_valid.clone();
+        cfg.allowed_commands.push(vec![]);
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        let mut cfg = base_valid.clone();
+        cfg.allowed_commands.push(vec!["  ".into()]);
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        // disallowed_path_prefixes vazio ou com entrada em branco deve falhar.
+        let mut cfg = base_valid.clone();
+        cfg.disallowed_path_prefixes.clear();
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        let mut cfg = base_valid.clone();
+        cfg.disallowed_path_prefixes.push(" ".into());
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        // command_timeout == 0 deve falhar.
+        let mut cfg = base_valid.clone();
+        cfg.command_timeout = Duration::ZERO;
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        // max_command_output_bytes == 0 deve falhar.
+        let mut cfg = base_valid;
+        cfg.max_command_output_bytes = 0;
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key).is_err());
     }
 }
