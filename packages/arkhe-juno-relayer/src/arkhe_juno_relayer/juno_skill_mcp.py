@@ -184,7 +184,12 @@ def strict_json_loads(raw: str | bytes) -> Any:
     Rejeita com `json.JSONDecodeError` (subclasse de `ValueError`):
     - chaves duplicadas exatas em qualquer objeto JSON (*JSON key smuggling*);
     - chaves distintas que colidem após normalização Unicode NFC (ex.: `caf\\u00e9` vs `cafe\\u0301`);
-    - literais numéricos não-finitos (`NaN`, `Infinity`, `-Infinity`).
+    - literais numéricos não-finitos (`NaN`, `Infinity`, `-Infinity`) e overflow IEEE-754
+      (`1e309`, `-1e309`);
+    - sequências UTF-8 inválidas e *lone surrogates* (`\\ud800`..`\\udfff`, literais ou escapados)
+      na entrada `str`/`bytes` e em chaves ou valores string decodificados.
+
+    Normaliza todas as chaves e valores string decodificados para Unicode NFC.
     """
     if isinstance(raw, (bytes, bytearray)):
         text = bytes(raw).decode("utf-8")
