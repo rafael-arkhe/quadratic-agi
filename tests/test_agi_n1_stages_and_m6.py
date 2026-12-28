@@ -580,7 +580,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         trap_proxy_url = f"http://127.0.0.1:{trap_proxy.server_port}"
 
         script = (
-            "import http.server, json, socket, sys, threading, urllib.request\n"
+            "import http.server, json, os, socket, sys, threading, urllib.request\n"
             f"sys.path.insert(0, {str(REPO_ROOT / 'scripts')!r})\n"
             "import verify_proposal_receipt as v\n"
             "assert 'arkhe_runtime' not in sys.modules\n"
@@ -597,14 +597,17 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "    'file:///etc/passwd',\n"
             "    'ftp://127.0.0.1:8545',\n"
             "    'http://169.254.169.254/latest/meta-data/',\n"
+            "    'https://169.254.169.254/latest/meta-data/',\n"
             "    'http://[::ffff:169.254.169.254]/latest/meta-data/',\n"
+            "    'http://[fd00:ec2::254]/latest/meta-data/',\n"
             "    'https://[fd00:ec2::254]/latest/meta-data/',\n"
             "    'http://10.0.0.1:8545',\n"
             "    'https://10.0.0.1:8545',\n"
             "    'https://100.64.0.1:8545',\n"
-            "    'https://172.16.0.1:8545',\n"
-            "    'https://192.168.1.1:8545',\n"
+            "    'https://172.16.0.5:8545',\n"
+            "    'https://192.168.1.10:8545',\n"
             "    'https://[fc00::1]:8545',\n"
+            "    'https://[::ffff:10.0.0.1]:8545',\n"
             "    'http://metadata.google.internal/computeMetadata/v1/',\n"
             "    'https://10.0.0.1/rpc',\n"
             "    'https://172.16.0.5/rpc',\n"
@@ -625,9 +628,13 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "        assert 'FAIL_CLOSED' in str(exc), f'Erro sem prefixo FAIL_CLOSED para {bad_url}: {exc}'\n"
             "    else:\n"
             "        raise AssertionError(f'URL perigosa não foi bloqueada: {bad_url}')\n"
+            "# allow_private_ips=True libera RFC1918/CGNAT explícitos, mas nunca libera IMDSv4/IMDSv6.\n"
+            "assert v._validate_rpc_url('https://10.0.0.1:8545', allow_private_ips=True) == 'https://10.0.0.1:8545'\n"
             "assert v._validate_rpc_url('https://10.0.0.1/rpc', allow_private_ips=True) == 'https://10.0.0.1/rpc'\n"
             "assert v._validate_rpc_url('https://100.64.0.1/rpc', allow_private_ips=True) == 'https://100.64.0.1/rpc'\n"
             "for always_blocked_imds in (\n"
+            "    'https://169.254.169.254/',\n"
+            "    'https://[fd00:ec2::254]/',\n"
             "    'https://[fd00:ec2::254]/latest/meta-data/',\n"
             "    'https://169.254.169.254/latest/meta-data/',\n"
             "):\n"
@@ -680,6 +687,18 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "finally:\n"
             "    socket.getaddrinfo = orig_getaddrinfo\n"
             "ok_hits = 0\n"
+            "proxy_hits = 0\n"
+            "class _TrapProxyHandler(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, fmt, *args):\n"
+            "        return\n"
+            "    def _trap(self):\n"
+            "        global proxy_hits\n"
+            "        proxy_hits += 1\n"
+            "        self.send_response(599)\n"
+            "        self.end_headers()\n"
+            "    do_GET = _trap\n"
+            "    do_POST = _trap\n"
+            "    do_CONNECT = _trap\n"
             "class _Handler(http.server.BaseHTTPRequestHandler):\n"
             "    def log_message(self, fmt, *args):\n"
             "        return\n"
@@ -710,10 +729,18 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "        self.send_header('Content-Length', str(len(body)))\n"
             "        self.end_headers()\n"
             "        self.wfile.write(body)\n"
+            "proxy_server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _TrapProxyHandler)\n"
+            "proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)\n"
+            "proxy_thread.start()\n"
             "server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Handler)\n"
             "thread = threading.Thread(target=server.serve_forever, daemon=True)\n"
             "thread.start()\n"
             "try:\n"
+            "    trap_proxy = f'http://127.0.0.1:{proxy_server.server_port}'\n"
+            "    for k in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY'):\n"
+            "        os.environ[k] = trap_proxy\n"
+            "    for k in ('NO_PROXY', 'no_proxy'):\n"
+            "        os.environ[k] = ''\n"
             "    base = f'http://127.0.0.1:{server.server_port}'\n"
             "    try:\n"
             "        v._json_rpc(f'{base}/redirect', 'eth_chainId', [], timeout_secs=5.0)\n"
@@ -730,19 +757,25 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "        raise AssertionError('Resposta > 2 MiB não foi bloqueada')\n"
             "    assert v._json_rpc(f'{base}/ok', 'eth_chainId', [], timeout_secs=5.0) == '0x7a69'\n"
             "    assert ok_hits == 1\n"
+            "    assert proxy_hits == 0, f'Proxy de ambiente acionado indevidamente: {proxy_hits}'\n"
             "finally:\n"
+            "    proxy_server.shutdown()\n"
+            "    proxy_server.server_close()\n"
+            "    proxy_thread.join(timeout=5.0)\n"
             "    server.shutdown()\n"
             "    server.server_close()\n"
             "    thread.join(timeout=5.0)\n"
             "assert 'arkhe_runtime' not in sys.modules\n"
             "assert 'agi_core.copilot' not in sys.modules\n"
-            "print(json.dumps({'ok': True, 'ok_hits': ok_hits}))\n"
+            "print(json.dumps({'ok': True, 'ok_hits': ok_hits, 'proxy_hits': proxy_hits}))\n"
         )
         proxy_env = dict(os.environ)
         proxy_env["HTTP_PROXY"] = trap_proxy_url
         proxy_env["HTTPS_PROXY"] = trap_proxy_url
         proxy_env["http_proxy"] = trap_proxy_url
         proxy_env["https_proxy"] = trap_proxy_url
+        proxy_env["ALL_PROXY"] = trap_proxy_url
+        proxy_env["all_proxy"] = trap_proxy_url
         proxy_env["NO_PROXY"] = ""
         proxy_env["no_proxy"] = ""
         try:
@@ -762,6 +795,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["ok_hits"], 1)
+        self.assertEqual(payload["proxy_hits"], 0)
 
     def test_receipt_kernel_golden_vectors_parity(self) -> None:
         """Valida paridade de 100% entre `receipt_kernel` e os golden vectors de `AgiN1GateFacade`."""
@@ -1935,21 +1969,27 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
 
         delegation_key = b"quadratic-agi-n1-ssrf-test-secret-32b"
 
-        # 1) Validação SSRF / HTTPS obrigatório para hosts não-loopback, credenciais e link-local/metadata.
+        # 1) Validação SSRF / HTTPS obrigatório para hosts não-loopback, credenciais, IMDSv4/IMDSv6, RFC1918/CGNAT/ULA e DNS rebinding.
+        import socket
+        import urllib.request
+        from unittest import mock
+
+        from agi_core import runtime_client as core_runtime_client
+
         rejected_urls = [
             "http://runtime.example.com",
             "http://169.254.169.254",
             "https://169.254.169.254",
             "http://[::ffff:169.254.169.254]",
-            "https://[fd00:ec2::254]",
             "http://[fd00:ec2::254]",
-            "https://[fc00::1]",
+            "https://[fd00:ec2::254]",
             "http://10.0.0.1",
-            "https://10.0.0.1",
-            "https://100.64.0.1",
-            "https://172.16.0.1",
-            "https://192.168.1.1",
-            "https://[::ffff:10.0.0.1]",
+            "https://10.0.0.1:8080",
+            "https://100.64.0.1:8080",
+            "https://172.16.0.5:8080",
+            "https://192.168.1.10:8080",
+            "https://[fc00::1]:8080",
+            "https://[::ffff:10.0.0.1]:8080",
             "https://user:pass@runtime.example.com",
             "http://metadata.google.internal",
             "http://0.0.0.0:8080",
@@ -1958,20 +1998,26 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
         for bad_url in rejected_urls:
             with self.assertRaises(
                 RuntimeClientError,
-                msg=f"URL insegura/SSRF deveria falhar fechado: {bad_url}",
+                msg=f"URL insegura/SSRF deveria falhar fechado em HttpRuntimeClient: {bad_url}",
             ):
                 HttpRuntimeClient(base_url=bad_url, delegation_key=delegation_key)
+            with self.assertRaises(
+                RuntimeClientError,
+                msg=f"URL insegura/SSRF deveria falhar fechado em _validate_outbound_request_url: {bad_url}",
+            ):
+                core_runtime_client._validate_outbound_request_url(bad_url)
 
-        # Mesmo com allow_insecure_http=True, link-local/metadata, IPs privados/IMDSv6 e credenciais embutidas continuam bloqueados.
+        # Mesmo com allow_insecure_http=True, IMDS/RFC1918/CGNAT/ULA e credenciais embutidas continuam bloqueados.
         for still_blocked in (
             "http://169.254.169.254",
             "http://[::ffff:169.254.169.254]",
+            "http://[fd00:ec2::254]",
             "https://[fd00:ec2::254]",
-            "http://10.0.0.1",
-            "https://100.64.0.1",
-            "https://172.16.0.1",
-            "https://192.168.1.1",
-            "https://[fc00::1]",
+            "http://10.0.0.1:8080",
+            "http://100.64.0.1:8080",
+            "http://172.16.0.5:8080",
+            "http://192.168.1.10:8080",
+            "http://[fc00::1]:8080",
             "http://user:pass@runtime.example.com",
         ):
             with self.assertRaises(
@@ -1983,6 +2029,142 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     delegation_key=delegation_key,
                     allow_insecure_http=True,
                 )
+
+        # allow_private_ips=True libera RFC1918 explícito, mas nunca libera IMDSv4/IMDSv6.
+        private_client = HttpRuntimeClient(
+            base_url="https://10.0.0.1:8080",
+            delegation_key=delegation_key,
+            allow_private_ips=True,
+        )
+        self.assertEqual(private_client.base_url, "https://10.0.0.1:8080")
+        self.assertEqual(
+            core_runtime_client._validate_outbound_request_url(
+                "https://10.0.0.1:8080/v1/evidence",
+                allow_private_ips=True,
+            ),
+            "https://10.0.0.1:8080/v1/evidence",
+        )
+        for imds_url in ("https://169.254.169.254", "https://[fd00:ec2::254]"):
+            with self.assertRaises(RuntimeClientError):
+                HttpRuntimeClient(
+                    base_url=imds_url,
+                    delegation_key=delegation_key,
+                    allow_private_ips=True,
+                )
+            with self.assertRaises(RuntimeClientError):
+                core_runtime_client._validate_outbound_request_url(
+                    imds_url,
+                    allow_private_ips=True,
+                )
+
+        # resolve_dns=True bloqueia DNS rebinding para IMDS/privado/CGNAT/ULA/loopback e permite localhost/público.
+        dns_map = {
+            "rebind-imds4.example": [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))
+            ],
+            "rebind-imds6.example": [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd00:ec2::254", 443, 0, 0))
+            ],
+            "rebind-rfc1918.example": [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 443))
+            ],
+            "rebind-cgnat.example": [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.0.1", 443))
+            ],
+            "rebind-ula.example": [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fc00::1", 443, 0, 0))
+            ],
+            "rebind-loopback.example": [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
+            ],
+            "localhost": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 8080))],
+            "public-runtime.example": [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+            ],
+        }
+
+        def _fake_getaddrinfo(
+            host: str, port: int, *args: object, **kwargs: object
+        ) -> list[object]:
+            del port, args, kwargs
+            if host in dns_map:
+                return dns_map[host]  # type: ignore[return-value]
+            raise socket.gaierror(f"unknown host {host}")
+
+        with mock.patch("socket.getaddrinfo", side_effect=_fake_getaddrinfo):
+            for rebind_host in (
+                "rebind-imds4.example",
+                "rebind-imds6.example",
+                "rebind-rfc1918.example",
+                "rebind-cgnat.example",
+                "rebind-ula.example",
+                "rebind-loopback.example",
+            ):
+                with self.assertRaises(RuntimeClientError):
+                    HttpRuntimeClient(
+                        base_url=f"https://{rebind_host}",
+                        delegation_key=delegation_key,
+                        resolve_dns=True,
+                    )
+                with self.assertRaises(RuntimeClientError):
+                    core_runtime_client._validate_outbound_request_url(
+                        f"https://{rebind_host}/v1/cognition/handoff",
+                        resolve_dns=True,
+                    )
+            self.assertEqual(
+                HttpRuntimeClient(
+                    base_url="http://localhost:8080",
+                    delegation_key=delegation_key,
+                    resolve_dns=True,
+                ).base_url,
+                "http://localhost:8080",
+            )
+            self.assertEqual(
+                core_runtime_client._validate_outbound_request_url(
+                    "https://public-runtime.example/v1/cognition/handoff",
+                    resolve_dns=True,
+                ),
+                "https://public-runtime.example/v1/cognition/handoff",
+            )
+
+        # _NO_REDIRECT_OPENER deve usar ProxyHandler({}) explícito (sem herdar HTTP_PROXY/HTTPS_PROXY do ambiente).
+        proxy_handlers = [
+            handler
+            for handler in core_runtime_client._NO_REDIRECT_OPENER.handlers
+            if isinstance(handler, urllib.request.ProxyHandler)
+        ]
+        self.assertTrue(
+            all(handler.proxies == {} for handler in proxy_handlers),
+            msg=f"_NO_REDIRECT_OPENER herdou proxy de ambiente: {[h.proxies for h in proxy_handlers]}",
+        )
+        proxy_probe_env = dict(os.environ)
+        proxy_probe_env["HTTP_PROXY"] = "http://127.0.0.1:1"
+        proxy_probe_env["HTTPS_PROXY"] = "http://127.0.0.1:1"
+        proxy_probe_env["ALL_PROXY"] = "http://127.0.0.1:1"
+        proxy_probe_env["NO_PROXY"] = ""
+        proxy_probe_env["no_proxy"] = ""
+        proxy_probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys, urllib.request; "
+                    f"sys.path.insert(0, {str(REPO_ROOT / 'packages' / 'agi-core' / 'src')!r}); "
+                    "from agi_core import runtime_client as rc; "
+                    "phs = [h for h in rc._NO_REDIRECT_OPENER.handlers if isinstance(h, urllib.request.ProxyHandler)]; "
+                    "assert all(h.proxies == {} for h in phs), [h.proxies for h in phs]"
+                ),
+            ],
+            env=proxy_probe_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proxy_probe.returncode,
+            0,
+            msg=f"_NO_REDIRECT_OPENER herdou proxy de ambiente no startup: {proxy_probe.stderr}",
+        )
 
         # allow_insecure_http=True libera apenas host remoto http:// não-metadata sem credenciais.
         explicit_http_client = HttpRuntimeClient(
