@@ -160,6 +160,9 @@ jobs:
           - name: agi-core-aaca-ledger
             package: packages/agi-core
             tests: tests/unit/test_aaca_ledger_v0616_consumer.py
+          - name: agi-core-usf-p7
+            package: packages/agi-core
+            tests: packages/agi-core/tests/test_usf_p7_studio.py tests/test_usf_p7_integration_consumers.py
           - name: agi-n1-stages
             package: packages/agi-n1-stages
             tests: tests/test_agi_n1_stages_and_m6.py tests/test_agi_n1_governance_compliance.py packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py
@@ -197,10 +200,13 @@ jobs:
           python-version: "3.11"
       - name: Install package and test dependencies
         env:
+          MATRIX_NAME: ${{ matrix.name }}
           MATRIX_PACKAGE: ${{ matrix.package }}
         run: |
           python -m pip install --no-cache-dir pytest
-          if [ "${MATRIX_PACKAGE}" = "packages/agi-n1-stages" ]; then
+          if [ "${MATRIX_NAME}" = "agi-core-usf-p7" ]; then
+            python -m pip install --no-cache-dir -e packages/agi-core -e packages/agi-n1-stages -e packages/agievm-client
+          elif [ "${MATRIX_PACKAGE}" = "packages/agi-n1-stages" ]; then
             python -m pip install --no-cache-dir -e "packages/agi-n1-stages[parquet]" -e packages/agi-core -e tools/agievm_verifier
           elif [ "${MATRIX_PACKAGE}" = "packages/agi-core" ]; then
             python -m pip install --no-cache-dir -e packages/agi-n1-stages -e packages/agi-core
