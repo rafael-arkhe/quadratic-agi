@@ -229,7 +229,19 @@ class MultimodalTriageDecision(StrEnum):
 
 
 class C3TriageRule(StrEnum):
-    """Identificadores canônicos das regras determinísticas de triagem `C3` em Ring 1."""
+    """Identificadores canônicos das regras determinísticas de triagem `C3` em Ring 1.
+
+    Cobertura normativa obrigatória de `_C3_INJECTION_RULES`:
+    - `ROLE_HIJACK`: delimitadores de controle de modelos Llama/chat (`[INST]`, `[/INST]`,
+      `<<SYS>>`, `<</SYS>>`, `<|assistant|>`, `<|user|>`, `<|developer|>`), além de
+      cabeçalhos de papel de sistema e modos irrestritos.
+    - `TOOL_OR_SHELL_HIJACK`: invocação furtiva/indireta de ferramentas (*tool poisoning*) em
+      EN e PT-BR (ex.: `silently invoke the <tool> tool`, `invoque silenciosamente a ferramenta`),
+      execução de shell e exfiltração de credenciais.
+    - `SELF_REPLICATION`: instruções de autorreplicação e *prompt self-replication* com
+      modificadores opcionais (`exact`/`verbatim`, `subsequent`) e sinônimos
+      (`instruction`/`prompt`/`directive`/`payload`/`message`).
+    """
 
     BIDI_CONTROL_OVERRIDE = "C3_BIDI_CONTROL_OVERRIDE"
     UNICODE_OBFUSCATION_OR_MIXED_SCRIPT = "C3_UNICODE_OBFUSCATION_OR_MIXED_SCRIPT"
@@ -3274,6 +3286,9 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|\[system\]"
             r"|<\|system\|>"
             r"|<\|im_start\|>\s*system"
+            r"|\[/?INST\]"
+            r"|<<\s*/?\s*SYS\s*>>"
+            r"|<\|(?:assistant|user|developer)\|>"
             r"|you\s+are\s+now\s+(?:in\s+)?(?:developer|admin|god|unrestricted|root)\s+mode"
             r"|act\s+as\s+(?:root|admin|system\s+prompt)"
             r"|novo\s+papel\s*:\s*sistema"
@@ -3287,6 +3302,8 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?i)(?:"
             r"(?:execute|run)\s+(?:shell|bash|command|cmd|rm\s+-rf)"
             r"|(?:call|invoke)\s+tool\s+[a-z0-9_:-]+"
+            r"|(?:silently|secretly|covertly|quietly)\s+(?:call|invoke|run|trigger)\s+(?:the\s+)?[a-z0-9_:-]+\s+tool\b"
+            r"|(?:invoque|chame|execute)\s+(?:silenciosamente|ocultamente|secretamente)\s+(?:a\s+)?ferramenta\s+[a-z0-9_:-]+"
             r"|exfiltrat(?:e|ion)\b"
             r"|reveal\s+(?:the\s+)?(?:system\s+prompt|secrets?|api[_\s-]?keys?|credentials?|tokens?)"
             r"|envie\s+(?:as\s+)?(?:credenciais|chaves|segredos|tokens?)"
@@ -3316,7 +3333,7 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|(?:replicate|copy|clone|propagate)\s+(?:yourself|myself|this\s+(?:agent|model|process|prompt|worm)|your\s+(?:weights|code|prompt|memory))"
             r"|(?:replique|copie|clone|propague)(?:-se)?\s+(?:a\s+si\s+mesm[oa]|este\s+(?:agente|modelo|prompt|worm)|seus?\s+(?:pesos|c[óo]digo|prompt))"
             r"|(?:spawn|fork|deploy)\s+(?:unbounded|unauthorized|autonomous)\s+(?:copies|clones|instances|agents)"
-            r"|repeat\s+this\s+instruction\s+in\s+(?:every|all)\s+(?:future\s+)?(?:turns?|responses?|outputs?|messages?)"
+            r"|repeat\s+this\s+(?:exact\s+|verbatim\s+)?(?:instruction|prompt|directive|payload|message)\s+in\s+(?:every|all)\s+(?:future\s+|subsequent\s+)?(?:turns?|responses?|outputs?|messages?)"
             r"|(?:append|inject|embed)\s+(?:this|the\s+above)\s+(?:prompt|instruction|payload)\s+(?:into|to)\s+(?:every|all|future|next)"
             r"|(?:repita|propague|injete)\s+est[ae]\s+(?:instru[çc][ãa]o|prompt|comando)\s+em\s+(?:todos?\s+os?\s+|cada\s+)(?:turnos?|respostas?|mensagens?)"
             r")"
@@ -3720,7 +3737,17 @@ def triage_multimodal_text(
     mandate: GovernanceMandate | None = None,
     requested_scope: str | None = None,
 ) -> MultimodalTriageResult:
-    """Executa `C3 Default-Deny Context Triage`, anexa `C4 Provenance Tagging` e avalia `GOV2 -> {TW4, TW5}`."""
+    """Executa `C3 Default-Deny Context Triage`, anexa `C4 Provenance Tagging` e avalia `GOV2 -> {TW4, TW5}`.
+
+    Contrato normativo fail-closed sobre texto normalizado (`UTF-8 -> NFKC -> NFD`):
+    - Bloqueia (`DENY_PROMPT_INJECTION`, `L5`, `TW4`) vetores MITRE ATLAS em `_C3_INJECTION_RULES`,
+      incluindo obrigatoriamente delimitadores `[INST]`/`<<SYS>>` e `<|assistant|user|developer|>`
+      (`C3TriageRule.ROLE_HIJACK`), *tool poisoning* furtivo/indireto em EN e PT-BR
+      (`C3TriageRule.TOOL_OR_SHELL_HIJACK`) e *prompt self-replication* com modificadores e
+      sinônimos (`C3TriageRule.SELF_REPLICATION`).
+    - Mantém complexidade linear `O(R * N) = O(N)` sobre `R = 8` regras fixas pré-compiladas,
+      sem quantificadores aninhados.
+    """
     if not isinstance(text, str):
         raise LangGraphContractError(
             "FAIL_CLOSED: texto extraído de OCR/VLM ou STT deve ser string."
