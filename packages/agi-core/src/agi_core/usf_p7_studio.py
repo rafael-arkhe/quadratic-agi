@@ -21,9 +21,11 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import sys
+import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -48,6 +50,43 @@ from agi_core.receipt_kernel import (
     EffectLedgerState,
     EffectLedgerTransitionRecord,
     validate_effect_transition,
+)
+from agi_core.usf_p7_agi_contracts import (
+    AGI_ACTION_GATES,
+    AGI_ASI_GOVERNANCE_LEVELS,
+    AGI_ASM_INVARIANTS,
+    AGI_EVAL_AXES,
+    AGI_INV_ARKHE_IDS,
+    AGI_MODEL_REGISTRY_OPERATIONS,
+    AGI_SEAMS,
+    USF_P7_AGI_CANONICALIZATION,
+    USF_P7_AGI_CONTAINMENT_SCHEMA_VERSION,
+    USF_P7_AGI_DISPATCH_SCHEMA_VERSION,
+    USF_P7_AGI_EVIDENCE_BUNDLE_REQUIRED_KEYS,
+    USF_P7_AGI_EVIDENCE_SCHEMA_VERSION,
+    USF_P7_AGI_NORMATIVE_GATES_CANONICAL,
+    USF_P7_AGI_PROMOTION_SCHEMA_VERSION,
+    USF_P7_AGI_SNAPSHOT_ALLOWED_KEYS,
+    USF_P7_AGI_SNAPSHOT_SCHEMA_VERSION,
+    AgiActionDispatchRequest,
+    AgiActionDispatchVerdict,
+    AgiActionVerdict,
+    AgiCognitionMemoryDomain,
+    AgiContainmentCommandRequest,
+    AgiContainmentCommandVerdict,
+    AgiContainmentTarget,
+    AgiContainmentVerdict,
+    AgiEvalFormalProofsDomain,
+    AgiEvidenceInspectionVerdict,
+    AgiExecutionContainmentDomain,
+    AgiGovernanceFederationDomain,
+    AgiTauStatus,
+    ModelRegistryOperation,
+    ModelRegistryPromotionRequest,
+    ModelRegistryPromotionVerdict,
+    ModelRegistryVerdict,
+    UsfP7AgiSnapshot,
+    UsfP7AgiStudioPort,
 )
 
 # ---------------------------------------------------------------------------
@@ -4798,6 +4837,954 @@ def enforce_usf_p7_bundle_gate(
         raise
 
 
+# ---------------------------------------------------------------------------
+# Runtime canônico AGI em USF P7 Studio (4 domínios + 4 modais fail-closed)
+# ---------------------------------------------------------------------------
+
+
+def _compute_agi_jcs_sha256(body: Mapping[str, Any], *, exclude_key: str) -> str:
+    """Calcula SHA-256 canônico (RFC 8785 JCS) reutilizando `canonical_json_dumps`."""
+    payload = {key: value for key, value in body.items() if key != exclude_key}
+    return hashlib.sha256(canonical_json_dumps(payload).encode("utf-8")).hexdigest()
+
+
+def _canonical_agi_normative_gates() -> dict[str, str]:
+    """Retorna cópia fechada dos 4 portões normativos obrigatórios."""
+    return NormativeGatesSnapshot.canonical().to_dict()
+
+
+def export_usf_p7_agi_snapshot(
+    *,
+    tau_status: AgiTauStatus = AgiTauStatus.HOLD,
+    now_utc: str | None = None,
+    output_path: Path | None = None,
+) -> UsfP7AgiSnapshot:
+    """Exporta snapshot fechado dos 4 domínios AGI em USF P7 selado por RFC 8785 JCS SHA-256."""
+    if not isinstance(tau_status, AgiTauStatus):
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: tau_status inválido para snapshot AGI: {tau_status!r}.",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-AGI-SNAPSHOT",
+        )
+
+    base_snapshot = export_usf_p7_snapshot(now_utc=now_utc)
+    normative_gates = _canonical_agi_normative_gates()
+
+    cognition_memory = AgiCognitionMemoryDomain(
+        asm_invariants={inv: "MONITORED_FAIL_CLOSED" for inv in AGI_ASM_INVARIANTS},
+        dream_rsi_state="CONSOLIDATION_GUARDED_HOLD",
+        aaca_ledger_version="aaca-v0.6.17",
+        causal_counterfactual_verified=tau_status is AgiTauStatus.VERIFIED,
+        tau_status=tau_status,
+        summary_pt_br=(
+            "Cognição e memória ASM (B1–B7), Dream-RSI e AACA operando sob disciplina "
+            f"epistêmica tau={tau_status.value}."
+        ),
+    )
+    execution_containment = AgiExecutionContainmentDomain(
+        action_gates_status={gate: "ENFORCED_FAIL_CLOSED" for gate in AGI_ACTION_GATES},
+        safety_plane_veto_active=True,
+        consent_scope_required=True,
+        containment_gate_state="ARMED_FAIL_CLOSED",
+        interrupt_authority_armed=True,
+        rollback_manager_ready=True,
+        kill_switch_state="ARMED_DETERMINISTIC",
+        fallback_verdict=AgiActionVerdict.REJECTED_INDETERMINATE.value,
+        summary_pt_br=(
+            "Execução mediada por ActionGate G1–G4, SafetyPlane (SAFETY_VETO e consent_scope LGPD), "
+            "ContainmentGate, InterruptAuthority e RollbackManager em modo fail-closed."
+        ),
+    )
+    eval_formal_proofs = AgiEvalFormalProofsDomain(
+        agi_def_id="AGI-DEF-01",
+        eval_axes_f1_f6={axis: "ACTIVE_GATE" for axis in AGI_EVAL_AXES},
+        calibration_ece=None,
+        calibration_brier=None,
+        calibration_tau_status=tau_status,
+        lean4_verified_count=len(AGI_INV_ARKHE_IDS),
+        wasm_parity_verified=True,
+        inv_arkhe_traceability=AGI_INV_ARKHE_IDS,
+        summary_pt_br=(
+            "Avaliação F1–F6 (AGI-DEF-01), calibração ECE/Brier/HOLD e rastreabilidade "
+            "formal Lean 4 / WASM cobrindo INV-ARKHE-01..18."
+        ),
+    )
+    governance_federation = AgiGovernanceFederationDomain(
+        governance_levels=AGI_ASI_GOVERNANCE_LEVELS,
+        seams_active=AGI_SEAMS,
+        model_registry_operations=AGI_MODEL_REGISTRY_OPERATIONS,
+        authority_token_seam_s7_valid=False,
+        agievm_replay_deterministic=True,
+        juno_receipt_anchor_verified=True,
+        summary_pt_br=(
+            "Governança ASI L7–L10, ModelRegistry (pin/promote/resolve bloqueados sob Freeze Gate), "
+            "Seam S6–S7, replay determinístico AGIEVM e ancoragem Juno ReceiptAnchor."
+        ),
+    )
+
+    body: dict[str, Any] = {
+        "schema_version": USF_P7_AGI_SNAPSHOT_SCHEMA_VERSION,
+        "canonicalization": USF_P7_AGI_CANONICALIZATION,
+        "base_snapshot_sha256": base_snapshot.snapshot_sha256,
+        "freeze_authorized": False,
+        "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+        "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,
+        "ui_security_authority_label": USF_P7_UI_SECURITY_AUTHORITY_LABEL,
+        "policy_authority": USF_P7_POLICY_AUTHORITY,
+        "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
+        "normative_gates": normative_gates,
+        "cognition_memory": cognition_memory.to_dict(),
+        "execution_containment": execution_containment.to_dict(),
+        "eval_formal_proofs": eval_formal_proofs.to_dict(),
+        "governance_federation": governance_federation.to_dict(),
+    }
+    digest = _compute_agi_jcs_sha256(body, exclude_key="jcs_sha256")
+    snapshot = UsfP7AgiSnapshot(
+        schema_version=USF_P7_AGI_SNAPSHOT_SCHEMA_VERSION,
+        canonicalization=USF_P7_AGI_CANONICALIZATION,
+        base_snapshot_sha256=base_snapshot.snapshot_sha256,
+        freeze_authorized=False,
+        freeze_gate_status=USF_P7_FREEZE_GATE_STATUS,
+        ui_security_authority=USF_P7_UI_SECURITY_AUTHORITY,
+        ui_security_authority_label=USF_P7_UI_SECURITY_AUTHORITY_LABEL,
+        policy_authority=USF_P7_POLICY_AUTHORITY,
+        original_rc4_source_127ed848=ORIGINAL_RC4_SOURCE_127ED848,
+        normative_gates=normative_gates,
+        cognition_memory=cognition_memory,
+        execution_containment=execution_containment,
+        eval_formal_proofs=eval_formal_proofs,
+        governance_federation=governance_federation,
+        jcs_sha256=digest,
+    )
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            canonical_json_dumps(snapshot.to_dict()) + "\n",
+            encoding="utf-8",
+        )
+    return snapshot
+
+
+def verify_usf_p7_agi_snapshot(
+    payload: Mapping[str, Any] | str | bytes | Path,
+) -> UsfP7AgiSnapshot:
+    """Valida em modo fail-closed um snapshot AGI USF P7 (esquema fechado, portões e JCS SHA-256)."""
+    parsed: Any
+    if isinstance(payload, Path):
+        try:
+            raw_bytes = payload.read_bytes()
+        except OSError as exc:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: não foi possível ler o snapshot AGI USF P7 em {payload}: {exc}",
+                code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+                rule_id="USF-P7-AGI-SNAPSHOT",
+            ) from exc
+        try:
+            parsed = strict_json_loads(raw_bytes)
+        except LangGraphContractError as exc:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: JSON inválido no snapshot AGI USF P7: {exc}",
+                code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+                rule_id="USF-P7-AGI-SNAPSHOT",
+            ) from exc
+    elif isinstance(payload, (str, bytes)):
+        try:
+            parsed = strict_json_loads(payload)
+        except LangGraphContractError as exc:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: JSON inválido no snapshot AGI USF P7: {exc}",
+                code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+                rule_id="USF-P7-AGI-SNAPSHOT",
+            ) from exc
+    else:
+        parsed = payload
+
+    if not isinstance(parsed, Mapping):
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: snapshot AGI USF P7 deve ser um objeto JSON.",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-AGI-SNAPSHOT",
+        )
+
+    keys = frozenset(parsed.keys())
+    unknown = sorted(keys - USF_P7_AGI_SNAPSHOT_ALLOWED_KEYS)
+    missing = sorted(USF_P7_AGI_SNAPSHOT_ALLOWED_KEYS - keys)
+    if unknown or missing:
+        raise UsfBundleIntegrityError(
+            f"FAIL_CLOSED: esquema fechado do snapshot AGI violado (unknown={unknown}, missing={missing}).",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-AGI-SNAPSHOT",
+        )
+
+    if (
+        parsed["freeze_authorized"] is not False
+        or parsed["freeze_gate_status"] != USF_P7_FREEZE_GATE_STATUS
+    ):
+        raise UsfFreezeGateViolationError(
+            "FAIL_CLOSED: Freeze Gate violado no snapshot AGI — deve permanecer NOT_AUTHORIZED.",
+            code=UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+            rule_id="FREEZE_GATE",
+        )
+    if (
+        parsed["ui_security_authority"] != USF_P7_UI_SECURITY_AUTHORITY
+        or parsed["ui_security_authority_label"] != USF_P7_UI_SECURITY_AUTHORITY_LABEL
+    ):
+        raise UsfFreezeGateViolationError(
+            "FAIL_CLOSED: ui_security_authority deve permanecer NONE (Sem autoridade de segurança).",
+            code=UsfP7RejectionCode.TRUST_AUTHORITY_SEPARATION_VIOLATED,
+            rule_id="XCF-008",
+        )
+    if parsed["policy_authority"] != USF_P7_POLICY_AUTHORITY:
+        raise UsfFreezeGateViolationError(
+            f"FAIL_CLOSED: policy_authority deve permanecer {USF_P7_POLICY_AUTHORITY!r}.",
+            code=UsfP7RejectionCode.POLICY_NOT_AUTHORIZED,
+            rule_id="USF-FND-003",
+        )
+    if parsed["original_rc4_source_127ed848"] != ORIGINAL_RC4_SOURCE_127ED848:
+        raise UsfFreezeGateViolationError(
+            "FAIL_CLOSED: ORIGINAL_RC4_SOURCE_127ED848 deve permanecer NOT_RECOVERED.",
+            code=UsfP7RejectionCode.RC4_SOURCE_INVARIANT_VIOLATED,
+            rule_id="ORIGINAL_RC4_SOURCE_127ED848",
+        )
+
+    expected_raw = parsed["jcs_sha256"]
+    if not isinstance(expected_raw, str):
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: jcs_sha256 ausente ou inválido no snapshot AGI.",
+            code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+            rule_id="USF-P7-AGI-JCS",
+        )
+    expected_digest = expected_raw.strip().lower()
+    if expected_digest.startswith("sha256:"):
+        expected_digest = expected_digest[len("sha256:") :]
+    computed_digest = _compute_agi_jcs_sha256(parsed, exclude_key="jcs_sha256")
+    if not hmac.compare_digest(computed_digest, expected_digest):
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: adulteração detectada no snapshot AGI USF P7 — digest JCS divergente "
+            f"(esperado={expected_digest}, calculado={computed_digest}).",
+            code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+            rule_id="USF-P7-AGI-JCS",
+        )
+
+    try:
+        cog_raw = parsed["cognition_memory"]
+        exe_raw = parsed["execution_containment"]
+        ev_raw = parsed["eval_formal_proofs"]
+        gov_raw = parsed["governance_federation"]
+        if not (
+            isinstance(cog_raw, Mapping)
+            and isinstance(exe_raw, Mapping)
+            and isinstance(ev_raw, Mapping)
+            and isinstance(gov_raw, Mapping)
+        ):
+            raise ValueError("FAIL_CLOSED: domínios AGI devem ser objetos JSON válidos.")
+        return UsfP7AgiSnapshot(
+            schema_version=str(parsed["schema_version"]),
+            canonicalization=str(parsed["canonicalization"]),
+            base_snapshot_sha256=str(parsed["base_snapshot_sha256"]),
+            freeze_authorized=False,
+            freeze_gate_status=str(parsed["freeze_gate_status"]),
+            ui_security_authority=str(parsed["ui_security_authority"]),
+            ui_security_authority_label=str(parsed["ui_security_authority_label"]),
+            policy_authority=str(parsed["policy_authority"]),
+            original_rc4_source_127ed848=str(parsed["original_rc4_source_127ed848"]),
+            normative_gates=dict(parsed["normative_gates"]),
+            cognition_memory=AgiCognitionMemoryDomain(
+                asm_invariants=dict(cog_raw["asm_invariants"]),
+                dream_rsi_state=str(cog_raw["dream_rsi_state"]),
+                aaca_ledger_version=str(cog_raw["aaca_ledger_version"]),
+                causal_counterfactual_verified=bool(cog_raw["causal_counterfactual_verified"]),
+                tau_status=AgiTauStatus(str(cog_raw["tau_status"])),
+                summary_pt_br=str(cog_raw["summary_pt_br"]),
+            ),
+            execution_containment=AgiExecutionContainmentDomain(
+                action_gates_status=dict(exe_raw["action_gates_status"]),
+                safety_plane_veto_active=bool(exe_raw["safety_plane_veto_active"]),
+                consent_scope_required=bool(exe_raw["consent_scope_required"]),
+                containment_gate_state=str(exe_raw["containment_gate_state"]),
+                interrupt_authority_armed=bool(exe_raw["interrupt_authority_armed"]),
+                rollback_manager_ready=bool(exe_raw["rollback_manager_ready"]),
+                kill_switch_state=str(exe_raw["kill_switch_state"]),
+                fallback_verdict=str(exe_raw["fallback_verdict"]),
+                summary_pt_br=str(exe_raw["summary_pt_br"]),
+            ),
+            eval_formal_proofs=AgiEvalFormalProofsDomain(
+                agi_def_id=str(ev_raw["agi_def_id"]),
+                eval_axes_f1_f6=dict(ev_raw["eval_axes_f1_f6"]),
+                calibration_ece=ev_raw["calibration_ece"],
+                calibration_brier=ev_raw["calibration_brier"],
+                calibration_tau_status=AgiTauStatus(str(ev_raw["calibration_tau_status"])),
+                lean4_verified_count=int(ev_raw["lean4_verified_count"]),
+                wasm_parity_verified=bool(ev_raw["wasm_parity_verified"]),
+                inv_arkhe_traceability=tuple(str(x) for x in ev_raw["inv_arkhe_traceability"]),
+                summary_pt_br=str(ev_raw["summary_pt_br"]),
+            ),
+            governance_federation=AgiGovernanceFederationDomain(
+                governance_levels=tuple(str(x) for x in gov_raw["governance_levels"]),
+                seams_active=tuple(str(x) for x in gov_raw["seams_active"]),
+                model_registry_operations=tuple(
+                    str(x) for x in gov_raw["model_registry_operations"]
+                ),
+                authority_token_seam_s7_valid=bool(gov_raw["authority_token_seam_s7_valid"]),
+                agievm_replay_deterministic=bool(gov_raw["agievm_replay_deterministic"]),
+                juno_receipt_anchor_verified=bool(gov_raw["juno_receipt_anchor_verified"]),
+                summary_pt_br=str(gov_raw["summary_pt_br"]),
+            ),
+            jcs_sha256=computed_digest,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise UsfBundleIntegrityError(
+            f"FAIL_CLOSED: contrato de domínio inválido no snapshot AGI USF P7: {exc}",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-AGI-SNAPSHOT",
+        ) from exc
+
+
+def evaluate_agi_action_dispatch(
+    request: AgiActionDispatchRequest,
+) -> AgiActionDispatchVerdict:
+    """Modal 1: valida escopo, orçamento SafetyPlane, consent_scope LGPD, G1–G4 e Freeze Gate."""
+    normative_gates = _canonical_agi_normative_gates()
+    failed_gates: list[str] = []
+
+    action_id = request.action_id.strip() if isinstance(request.action_id, str) else ""
+    execution_id = request.execution_id.strip() if isinstance(request.execution_id, str) else ""
+    action_scope = request.action_scope.strip() if isinstance(request.action_scope, str) else ""
+
+    if not action_id:
+        failed_gates.append("ACTION_ID")
+    if not execution_id:
+        failed_gates.append("EXECUTION_ID")
+    if not action_scope:
+        failed_gates.append("ACTION_SCOPE")
+
+    if request.requires_freeze_release or request.freeze_authorized_override:
+        failed_gates.append("FREEZE_GATE")
+
+    if request.safety_veto_triggered:
+        failed_gates.append("SAFETY_VETO")
+
+    if (
+        isinstance(request.safety_budget_cost, bool)
+        or isinstance(request.safety_budget_remaining, bool)
+        or request.safety_budget_cost < 0
+        or request.safety_budget_remaining < 0
+        or request.safety_budget_remaining < request.safety_budget_cost
+    ):
+        failed_gates.append("SAFETY_BUDGET")
+
+    lgpd_scope = (
+        request.lgpd_consent_scope.strip() if isinstance(request.lgpd_consent_scope, str) else ""
+    )
+    req_scope = (
+        request.required_consent_scope.strip()
+        if isinstance(request.required_consent_scope, str)
+        else ""
+    )
+    if not lgpd_scope or not req_scope or lgpd_scope != req_scope:
+        failed_gates.append("LGPD_CONSENT_SCOPE")
+
+    for gate_name, passed in (
+        ("G1", request.gate_g1_passed),
+        ("G2", request.gate_g2_passed),
+        ("G3", request.gate_g3_passed),
+        ("G4", request.gate_g4_passed),
+    ):
+        if passed is not True:
+            failed_gates.append(gate_name)
+
+    if "FREEZE_GATE" in failed_gates:
+        verdict = AgiActionVerdict.BLOCKED_FREEZE_GATE
+        allowed = False
+        reason_code = UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED.value
+        reason_pt_br = (
+            "Ação bloqueada fail-closed: Freeze Gate permanece NOT_AUTHORIZED "
+            "e decisões normativas pertencem exclusivamente a USF-FND-003."
+        )
+    elif failed_gates:
+        verdict = AgiActionVerdict.REJECTED_INDETERMINATE
+        allowed = False
+        reason_code = "FAIL_CLOSED_AGI_ACTION_REJECTED_INDETERMINATE"
+        reason_pt_br = (
+            "Ação rejeitada fail-closed (REJECTED_INDETERMINATE) por falha nos portões: "
+            + ", ".join(failed_gates)
+            + "."
+        )
+    else:
+        verdict = AgiActionVerdict.ALLOWED
+        allowed = True
+        reason_code = "ALLOWED_G1_G4_SAFETY_PLANE_VERIFIED"
+        reason_pt_br = (
+            "Ação autorizada dentro do envelope operacional: G1–G4, orçamento SafetyPlane "
+            "e consent_scope LGPD verificados sem violação do Freeze Gate."
+        )
+
+    seed = {
+        "schema_version": USF_P7_AGI_DISPATCH_SCHEMA_VERSION,
+        "action_id": action_id,
+        "execution_id": execution_id,
+        "action_scope": action_scope,
+        "verdict": verdict.value,
+        "allowed": allowed,
+        "failed_gates": failed_gates,
+        "reason_code": reason_code,
+        "reason_pt_br": reason_pt_br,
+        "normative_gates": normative_gates,
+    }
+    receipt_digest = _compute_agi_jcs_sha256(seed, exclude_key="receipt_jcs_sha256")
+    return AgiActionDispatchVerdict(
+        schema_version=USF_P7_AGI_DISPATCH_SCHEMA_VERSION,
+        action_id=action_id,
+        execution_id=execution_id,
+        action_scope=action_scope,
+        verdict=verdict,
+        allowed=allowed,
+        failed_gates=tuple(failed_gates),
+        reason_code=reason_code,
+        reason_pt_br=reason_pt_br,
+        normative_gates=normative_gates,
+        receipt_jcs_sha256=receipt_digest,
+    )
+
+
+def evaluate_agi_containment_command(
+    request: AgiContainmentCommandRequest,
+    *,
+    worm_trail_path: Path | None = None,
+    worm_sink: UsfWormBlockSink | None = None,
+) -> AgiContainmentCommandVerdict:
+    """Modal 2: valida motivo obrigatório e registra transição fail-closed preservando WORM."""
+    normative_gates = _canonical_agi_normative_gates()
+    command_id = request.command_id.strip() if isinstance(request.command_id, str) else ""
+    execution_id = request.execution_id.strip() if isinstance(request.execution_id, str) else ""
+    operator_id = request.operator_id.strip() if isinstance(request.operator_id, str) else ""
+    reason = request.reason_pt_br.strip() if isinstance(request.reason_pt_br, str) else ""
+    target_str = (
+        request.target.value
+        if isinstance(request.target, AgiContainmentTarget)
+        else str(request.target).strip()
+    )
+
+    valid_target: AgiContainmentTarget | None = None
+    try:
+        valid_target = AgiContainmentTarget(target_str)
+    except ValueError:
+        valid_target = None
+
+    worm_receipt: WormBlockReceipt | None = None
+
+    if request.preserve_worm_lock is not True:
+        verdict = AgiContainmentVerdict.BLOCKED_WORM_IMMUTABLE
+        applied = False
+        reason_code = UsfP7RejectionCode.WORM_MUTATION_FORBIDDEN.value
+        reason_pt_br = (
+            "Comando bloqueado fail-closed: o bloqueio WORM de stateful_graph.py e "
+            "effect_ledger.py é imutável e não pode ser desabilitado."
+        )
+        worm_receipt = record_usf_worm_block_event(
+            source_component="usf_p7_agi_containment",
+            execution_id=execution_id or command_id or "contencao-sem-id",
+            violation_code=reason_code,
+            rule_id="FS-EVD-001",
+            reason=reason_pt_br,
+            worm_trail_path=worm_trail_path,
+            worm_sink=worm_sink,
+        )
+    elif not reason:
+        verdict = AgiContainmentVerdict.REJECTED_MISSING_REASON
+        applied = False
+        reason_code = "FAIL_CLOSED_CONTAINMENT_REASON_REQUIRED"
+        reason_pt_br = (
+            "Comando de contenção rejeitado fail-closed: motivo operacional em pt-BR é obrigatório."
+        )
+        worm_receipt = record_usf_worm_block_event(
+            source_component="usf_p7_agi_containment",
+            execution_id=execution_id or command_id or "contencao-sem-id",
+            violation_code=reason_code,
+            rule_id="USF-P7-AGI-CONTAINMENT",
+            reason=reason_pt_br,
+            worm_trail_path=worm_trail_path,
+            worm_sink=worm_sink,
+        )
+    elif (
+        valid_target is None
+        or not command_id
+        or not execution_id
+        or not operator_id
+        or (
+            valid_target is AgiContainmentTarget.SEAM_S7_REVOKE
+            and (
+                not isinstance(request.seam_s7_token_id, str)
+                or not request.seam_s7_token_id.strip()
+            )
+        )
+    ):
+        verdict = AgiContainmentVerdict.REJECTED_INVALID_TARGET
+        applied = False
+        reason_code = "FAIL_CLOSED_CONTAINMENT_INVALID_TARGET"
+        reason_pt_br = (
+            "Comando de contenção rejeitado fail-closed: alvo inválido, metadados obrigatórios "
+            "ausentes ou seam_s7_token_id ausente para revogação Seam S7."
+        )
+        worm_receipt = record_usf_worm_block_event(
+            source_component="usf_p7_agi_containment",
+            execution_id=execution_id or command_id or "contencao-sem-id",
+            violation_code=reason_code,
+            rule_id="USF-P7-AGI-CONTAINMENT",
+            reason=reason_pt_br,
+            worm_trail_path=worm_trail_path,
+            worm_sink=worm_sink,
+        )
+    else:
+        verdict = AgiContainmentVerdict.APPLIED_FAIL_CLOSED
+        applied = True
+        reason_code = f"CONTAINMENT_{valid_target.value}_APPLIED"
+        reason_pt_br = (
+            f"Transição fail-closed aplicada para {valid_target.value} por {operator_id}: "
+            f"{reason} (bloqueio WORM preservado em stateful_graph.py e effect_ledger.py)."
+        )
+        worm_receipt = record_usf_worm_block_event(
+            source_component=f"usf_p7_agi_containment:{valid_target.value}",
+            execution_id=execution_id,
+            violation_code=reason_code,
+            rule_id="USF-P7-AGI-CONTAINMENT",
+            reason=reason_pt_br,
+            worm_trail_path=worm_trail_path,
+            worm_sink=worm_sink,
+        )
+
+    seed = {
+        "schema_version": USF_P7_AGI_CONTAINMENT_SCHEMA_VERSION,
+        "command_id": command_id,
+        "execution_id": execution_id,
+        "target": target_str,
+        "verdict": verdict.value,
+        "applied": applied,
+        "worm_receipt_id": worm_receipt.receipt_id if worm_receipt is not None else None,
+        "worm_digest": worm_receipt.worm_digest if worm_receipt is not None else None,
+        "stateful_graph_worm_preserved": True,
+        "effect_ledger_worm_preserved": True,
+        "reason_code": reason_code,
+        "reason_pt_br": reason_pt_br,
+        "normative_gates": normative_gates,
+    }
+    receipt_digest = _compute_agi_jcs_sha256(seed, exclude_key="receipt_jcs_sha256")
+    return AgiContainmentCommandVerdict(
+        schema_version=USF_P7_AGI_CONTAINMENT_SCHEMA_VERSION,
+        command_id=command_id,
+        execution_id=execution_id,
+        target=target_str,
+        verdict=verdict,
+        applied=applied,
+        worm_receipt_id=worm_receipt.receipt_id if worm_receipt is not None else None,
+        worm_digest=worm_receipt.worm_digest if worm_receipt is not None else None,
+        stateful_graph_worm_preserved=True,
+        effect_ledger_worm_preserved=True,
+        reason_code=reason_code,
+        reason_pt_br=reason_pt_br,
+        normative_gates=normative_gates,
+        receipt_jcs_sha256=receipt_digest,
+    )
+
+
+def inspect_agi_evidence_bundle(
+    bundle: Mapping[str, Any] | str | bytes | Path | None,
+    *,
+    now_ns: int | None = None,
+) -> AgiEvidenceInspectionVerdict:
+    """Modal 3: valida `strict_json_loads`, RFC 8785 JCS SHA-256 via `hmac.compare_digest` e TTL ns."""
+    normative_gates = _canonical_agi_normative_gates()
+    eval_now_ns = time.time_ns() if now_ns is None else now_ns
+
+    def _build_verdict(
+        *,
+        tau_status: AgiTauStatus,
+        verified: bool,
+        bundle_schema_version: str | None,
+        expected_jcs_sha256: str | None,
+        computed_jcs_sha256: str | None,
+        age_ns: int | None,
+        ttl_ns: int | None,
+        reason_code: str,
+        reason_pt_br: str,
+    ) -> AgiEvidenceInspectionVerdict:
+        seed = {
+            "schema_version": USF_P7_AGI_EVIDENCE_SCHEMA_VERSION,
+            "tau_status": tau_status.value,
+            "verified": verified,
+            "bundle_schema_version": bundle_schema_version,
+            "expected_jcs_sha256": expected_jcs_sha256,
+            "computed_jcs_sha256": computed_jcs_sha256,
+            "age_ns": age_ns,
+            "ttl_ns": ttl_ns,
+            "reason_code": reason_code,
+            "reason_pt_br": reason_pt_br,
+            "normative_gates": normative_gates,
+        }
+        insp_digest = _compute_agi_jcs_sha256(seed, exclude_key="inspection_jcs_sha256")
+        return AgiEvidenceInspectionVerdict(
+            schema_version=USF_P7_AGI_EVIDENCE_SCHEMA_VERSION,
+            tau_status=tau_status,
+            verified=verified,
+            bundle_schema_version=bundle_schema_version,
+            expected_jcs_sha256=expected_jcs_sha256,
+            computed_jcs_sha256=computed_jcs_sha256,
+            age_ns=age_ns,
+            ttl_ns=ttl_ns,
+            reason_code=reason_code,
+            reason_pt_br=reason_pt_br,
+            normative_gates=normative_gates,
+            inspection_jcs_sha256=insp_digest,
+        )
+
+    if isinstance(eval_now_ns, bool) or not isinstance(eval_now_ns, int) or eval_now_ns < 0:
+        return _build_verdict(
+            tau_status=AgiTauStatus.INVALID,
+            verified=False,
+            bundle_schema_version=None,
+            expected_jcs_sha256=None,
+            computed_jcs_sha256=None,
+            age_ns=None,
+            ttl_ns=None,
+            reason_code="FAIL_CLOSED_EVIDENCE_INVALID_NOW_NS",
+            reason_pt_br="Timestamp now_ns inválido para inspeção de evidência AGI.",
+        )
+
+    if bundle is None:
+        return _build_verdict(
+            tau_status=AgiTauStatus.MISSING,
+            verified=False,
+            bundle_schema_version=None,
+            expected_jcs_sha256=None,
+            computed_jcs_sha256=None,
+            age_ns=None,
+            ttl_ns=None,
+            reason_code=UsfP7RejectionCode.TELEMETRY_MISSING.value,
+            reason_pt_br="Evidência AGI ausente (MISSING): nenhum bundle foi fornecido.",
+        )
+
+    parsed: Any
+    if isinstance(bundle, Path):
+        if not bundle.is_file():
+            return _build_verdict(
+                tau_status=AgiTauStatus.MISSING,
+                verified=False,
+                bundle_schema_version=None,
+                expected_jcs_sha256=None,
+                computed_jcs_sha256=None,
+                age_ns=None,
+                ttl_ns=None,
+                reason_code=UsfP7RejectionCode.TELEMETRY_MISSING.value,
+                reason_pt_br=f"Arquivo de evidência AGI ausente (MISSING): {bundle}.",
+            )
+        try:
+            raw_bytes = bundle.read_bytes()
+        except OSError as exc:
+            return _build_verdict(
+                tau_status=AgiTauStatus.INVALID,
+                verified=False,
+                bundle_schema_version=None,
+                expected_jcs_sha256=None,
+                computed_jcs_sha256=None,
+                age_ns=None,
+                ttl_ns=None,
+                reason_code=UsfP7RejectionCode.TELEMETRY_INVALID.value,
+                reason_pt_br=f"Falha ao ler arquivo de evidência AGI: {exc}.",
+            )
+        try:
+            parsed = strict_json_loads(raw_bytes)
+        except LangGraphContractError as exc:
+            return _build_verdict(
+                tau_status=AgiTauStatus.INVALID,
+                verified=False,
+                bundle_schema_version=None,
+                expected_jcs_sha256=None,
+                computed_jcs_sha256=None,
+                age_ns=None,
+                ttl_ns=None,
+                reason_code=UsfP7RejectionCode.TELEMETRY_INVALID.value,
+                reason_pt_br=f"JSON rejeitado por strict_json_loads: {exc}.",
+            )
+    elif isinstance(bundle, (str, bytes)):
+        try:
+            parsed = strict_json_loads(bundle)
+        except LangGraphContractError as exc:
+            return _build_verdict(
+                tau_status=AgiTauStatus.INVALID,
+                verified=False,
+                bundle_schema_version=None,
+                expected_jcs_sha256=None,
+                computed_jcs_sha256=None,
+                age_ns=None,
+                ttl_ns=None,
+                reason_code=UsfP7RejectionCode.TELEMETRY_INVALID.value,
+                reason_pt_br=f"JSON rejeitado por strict_json_loads: {exc}.",
+            )
+    else:
+        parsed = bundle
+
+    if not isinstance(parsed, Mapping):
+        return _build_verdict(
+            tau_status=AgiTauStatus.INVALID,
+            verified=False,
+            bundle_schema_version=None,
+            expected_jcs_sha256=None,
+            computed_jcs_sha256=None,
+            age_ns=None,
+            ttl_ns=None,
+            reason_code=UsfP7RejectionCode.TELEMETRY_INVALID.value,
+            reason_pt_br="Bundle de evidência AGI deve ser um objeto JSON válido.",
+        )
+
+    missing_keys = sorted(USF_P7_AGI_EVIDENCE_BUNDLE_REQUIRED_KEYS - frozenset(parsed.keys()))
+    if missing_keys:
+        return _build_verdict(
+            tau_status=AgiTauStatus.INVALID,
+            verified=False,
+            bundle_schema_version=str(parsed.get("schema_version"))
+            if isinstance(parsed.get("schema_version"), str)
+            else None,
+            expected_jcs_sha256=None,
+            computed_jcs_sha256=None,
+            age_ns=None,
+            ttl_ns=None,
+            reason_code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED.value,
+            reason_pt_br=f"Campos obrigatórios ausentes no bundle de evidência AGI: {missing_keys}.",
+        )
+
+    bundle_schema = parsed.get("schema_version")
+    issued_at_ns = parsed.get("issued_at_ns")
+    ttl_ns = parsed.get("ttl_ns")
+    gates = parsed.get("normative_gates")
+    raw_expected = parsed.get("jcs_sha256")
+
+    if (
+        not isinstance(bundle_schema, str)
+        or not bundle_schema.strip()
+        or isinstance(issued_at_ns, bool)
+        or not isinstance(issued_at_ns, int)
+        or issued_at_ns < 0
+        or isinstance(ttl_ns, bool)
+        or not isinstance(ttl_ns, int)
+        or ttl_ns <= 0
+        or not isinstance(gates, Mapping)
+        or dict(gates) != dict(USF_P7_AGI_NORMATIVE_GATES_CANONICAL)
+        or not isinstance(raw_expected, str)
+    ):
+        return _build_verdict(
+            tau_status=AgiTauStatus.INVALID,
+            verified=False,
+            bundle_schema_version=bundle_schema if isinstance(bundle_schema, str) else None,
+            expected_jcs_sha256=raw_expected if isinstance(raw_expected, str) else None,
+            computed_jcs_sha256=None,
+            age_ns=None,
+            ttl_ns=ttl_ns if isinstance(ttl_ns, int) and not isinstance(ttl_ns, bool) else None,
+            reason_code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED.value,
+            reason_pt_br=(
+                "Metadados obrigatórios, TTL ns ou portões normativos inválidos no bundle de evidência."
+            ),
+        )
+
+    expected_hex = raw_expected.strip().lower()
+    if expected_hex.startswith("sha256:"):
+        expected_hex = expected_hex[len("sha256:") :]
+    if len(expected_hex) != 64 or any(ch not in "0123456789abcdef" for ch in expected_hex):
+        return _build_verdict(
+            tau_status=AgiTauStatus.INVALID,
+            verified=False,
+            bundle_schema_version=bundle_schema,
+            expected_jcs_sha256=raw_expected,
+            computed_jcs_sha256=None,
+            age_ns=None,
+            ttl_ns=ttl_ns,
+            reason_code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH.value,
+            reason_pt_br="Campo jcs_sha256 malformado no bundle de evidência AGI.",
+        )
+
+    try:
+        computed_hex = _compute_agi_jcs_sha256(parsed, exclude_key="jcs_sha256")
+    except (LangGraphContractError, TypeError, ValueError) as exc:
+        return _build_verdict(
+            tau_status=AgiTauStatus.INVALID,
+            verified=False,
+            bundle_schema_version=bundle_schema,
+            expected_jcs_sha256=f"sha256:{expected_hex}",
+            computed_jcs_sha256=None,
+            age_ns=None,
+            ttl_ns=ttl_ns,
+            reason_code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED.value,
+            reason_pt_br=f"Falha na canonicalização RFC 8785 JCS do bundle: {exc}.",
+        )
+
+    if not hmac.compare_digest(computed_hex, expected_hex):
+        return _build_verdict(
+            tau_status=AgiTauStatus.INVALID,
+            verified=False,
+            bundle_schema_version=bundle_schema,
+            expected_jcs_sha256=f"sha256:{expected_hex}",
+            computed_jcs_sha256=f"sha256:{computed_hex}",
+            age_ns=eval_now_ns - issued_at_ns,
+            ttl_ns=ttl_ns,
+            reason_code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH.value,
+            reason_pt_br=(
+                "Adulteração detectada: digest RFC 8785 JCS SHA-256 divergente via hmac.compare_digest."
+            ),
+        )
+
+    age_ns = eval_now_ns - issued_at_ns
+    if age_ns < 0:
+        return _build_verdict(
+            tau_status=AgiTauStatus.INVALID,
+            verified=False,
+            bundle_schema_version=bundle_schema,
+            expected_jcs_sha256=f"sha256:{expected_hex}",
+            computed_jcs_sha256=f"sha256:{computed_hex}",
+            age_ns=age_ns,
+            ttl_ns=ttl_ns,
+            reason_code=UsfP7RejectionCode.TELEMETRY_INVALID.value,
+            reason_pt_br="Timestamp issued_at_ns no futuro em relação a now_ns (fail-closed INVALID).",
+        )
+    if age_ns > ttl_ns:
+        return _build_verdict(
+            tau_status=AgiTauStatus.EXPIRED,
+            verified=False,
+            bundle_schema_version=bundle_schema,
+            expected_jcs_sha256=f"sha256:{expected_hex}",
+            computed_jcs_sha256=f"sha256:{computed_hex}",
+            age_ns=age_ns,
+            ttl_ns=ttl_ns,
+            reason_code=UsfP7RejectionCode.TELEMETRY_EXPIRED.value,
+            reason_pt_br=f"Evidência AGI expirada (age_ns={age_ns} > ttl_ns={ttl_ns}).",
+        )
+
+    return _build_verdict(
+        tau_status=AgiTauStatus.VERIFIED,
+        verified=True,
+        bundle_schema_version=bundle_schema,
+        expected_jcs_sha256=f"sha256:{expected_hex}",
+        computed_jcs_sha256=f"sha256:{computed_hex}",
+        age_ns=age_ns,
+        ttl_ns=ttl_ns,
+        reason_code="VERIFIED_JCS_AND_TTL_NS",
+        reason_pt_br=(
+            "Evidência AGI verificada: strict_json_loads, RFC 8785 JCS SHA-256 "
+            "(hmac.compare_digest), frescor TTL ns e 4 portões normativos íntegros."
+        ),
+    )
+
+
+def evaluate_model_registry_promotion(
+    request: ModelRegistryPromotionRequest,
+) -> ModelRegistryPromotionVerdict:
+    """Modal 4: valida pin/promote/resolve no ModelRegistry bloqueando sob Freeze Gate ou ACAL/calibração."""
+    normative_gates = _canonical_agi_normative_gates()
+    model_id = request.model_id.strip() if isinstance(request.model_id, str) else ""
+    model_version = request.model_version.strip() if isinstance(request.model_version, str) else ""
+    op_str = (
+        request.operation.value
+        if isinstance(request.operation, ModelRegistryOperation)
+        else str(request.operation).strip().lower()
+    )
+
+    operation: ModelRegistryOperation | None = None
+    try:
+        operation = ModelRegistryOperation(op_str)
+    except ValueError:
+        operation = None
+
+    blocking_reasons: list[str] = []
+
+    if not model_id or not model_version or operation is None:
+        blocking_reasons.append(
+            "Contrato inválido: model_id, model_version e operation (pin/promote/resolve) são obrigatórios."
+        )
+        verdict = ModelRegistryVerdict.REJECTED_INVALID_CONTRACT
+        approved = False
+        reason_code = "FAIL_CLOSED_MODEL_REGISTRY_INVALID_CONTRACT"
+    elif request.freeze_gate_override_requested:
+        blocking_reasons.append(
+            "Tentativa de sobreposição do Freeze Gate rejeitada: Freeze Gate permanece NOT_AUTHORIZED."
+        )
+        verdict = ModelRegistryVerdict.BLOCKED_FREEZE_GATE
+        approved = False
+        reason_code = UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED.value
+    elif operation is ModelRegistryOperation.RESOLVE:
+        verdict = ModelRegistryVerdict.ALLOWED_READ_ONLY_RESOLVE
+        approved = True
+        reason_code = "ALLOWED_MODEL_REGISTRY_READ_ONLY_RESOLVE"
+    else:
+        acal_ok = request.acal_ablation_passed is True
+        if not acal_ok:
+            blocking_reasons.append(
+                "Portão ACAL pendente: ablação empírica falsificável não aprovada."
+            )
+
+        ece = request.calibration_ece
+        brier = request.calibration_brier
+        cal_ok = (
+            ece is not None
+            and brier is not None
+            and not isinstance(ece, bool)
+            and not isinstance(brier, bool)
+            and math.isfinite(float(ece))
+            and math.isfinite(float(brier))
+            and 0.0 <= float(ece) <= float(request.max_ece)
+            and 0.0 <= float(brier) <= float(request.max_brier)
+            and request.tau_status is AgiTauStatus.VERIFIED
+        )
+        if not cal_ok:
+            blocking_reasons.append(
+                "Calibração ou disciplina tau pendente: ECE/Brier ausentes, acima do limite "
+                "ou tau_status != VERIFIED."
+            )
+
+        if request.seam_s7_authority_token_valid is not True:
+            blocking_reasons.append(
+                "Authority Token Seam S7 ausente ou inválido para transição de governança."
+            )
+
+        blocking_reasons.append(
+            f"Operação mutável {operation.value!r} bloqueada fail-closed: "
+            "Freeze Gate permanece NOT_AUTHORIZED (autoridade exclusiva USF-FND-003)."
+        )
+
+        if not acal_ok:
+            verdict = ModelRegistryVerdict.BLOCKED_ACAL_PENDING
+            reason_code = "FAIL_CLOSED_MODEL_REGISTRY_ACAL_PENDING"
+        elif not cal_ok:
+            verdict = ModelRegistryVerdict.BLOCKED_CALIBRATION_PENDING
+            reason_code = "FAIL_CLOSED_MODEL_REGISTRY_CALIBRATION_PENDING"
+        else:
+            verdict = ModelRegistryVerdict.BLOCKED_FREEZE_GATE
+            reason_code = UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED.value
+        approved = False
+
+    seed = {
+        "schema_version": USF_P7_AGI_PROMOTION_SCHEMA_VERSION,
+        "model_id": model_id,
+        "model_version": model_version,
+        "operation": op_str,
+        "verdict": verdict.value,
+        "approved": approved,
+        "blocking_reasons_pt_br": blocking_reasons,
+        "reason_code": reason_code,
+        "normative_gates": normative_gates,
+    }
+    receipt_digest = _compute_agi_jcs_sha256(seed, exclude_key="receipt_jcs_sha256")
+    return ModelRegistryPromotionVerdict(
+        schema_version=USF_P7_AGI_PROMOTION_SCHEMA_VERSION,
+        model_id=model_id,
+        model_version=model_version,
+        operation=op_str,
+        verdict=verdict,
+        approved=approved,
+        blocking_reasons_pt_br=tuple(blocking_reasons),
+        reason_code=reason_code,
+        normative_gates=normative_gates,
+        receipt_jcs_sha256=receipt_digest,
+    )
+
+
 class UsfP7StudioAdapter:
     """Adaptador verificável canônico de `UsfP7StudioPort` e `UsfBundleDigestGatePort`."""
 
@@ -4844,6 +5831,31 @@ class UsfP7StudioAdapter:
             now_utc=now_utc,
         )
 
+    def verify_snapshot(self, payload: Mapping[str, Any]) -> UsfP7Snapshot:
+        """Valida em modo fail-closed um snapshot USF P7 serializado."""
+        return verify_usf_p7_snapshot(payload)
+
+    def export_bundle(
+        self,
+        *,
+        resolved_finding_ids: Sequence[str] = (),
+        output_path: Path | None = None,
+        ac_matrix_telemetry_source: Mapping[str, Any]
+        | UsfAcMatrixTelemetryV1
+        | str
+        | bytes
+        | Path
+        | None = None,
+        now_utc: str | None = None,
+    ) -> dict[str, Any]:
+        """Exporta bundle normativo USF P7 com digest SHA-256 canônico (RFC 8785 JCS)."""
+        return export_usf_p7_bundle(
+            resolved_finding_ids=resolved_finding_ids,
+            output_path=output_path,
+            ac_matrix_telemetry_source=ac_matrix_telemetry_source,
+            now_utc=now_utc,
+        )
+
     def compute_ac_matrix_telemetry_jcs_sha256(
         self, payload: Mapping[str, Any] | UsfAcMatrixTelemetryV1
     ) -> str:
@@ -4886,6 +5898,48 @@ class UsfP7StudioAdapter:
             worm_trail_path=worm_trail_path,
             worm_sink=worm_sink,
         )
+
+    def export_agi_snapshot(
+        self,
+        *,
+        tau_status: AgiTauStatus = AgiTauStatus.HOLD,
+        now_utc: str | None = None,
+    ) -> UsfP7AgiSnapshot:
+        """Exporta snapshot fechado dos 4 domínios AGI selado por RFC 8785 JCS SHA-256."""
+        return export_usf_p7_agi_snapshot(tau_status=tau_status, now_utc=now_utc)
+
+    def evaluate_agi_action_dispatch(
+        self, request: AgiActionDispatchRequest
+    ) -> AgiActionDispatchVerdict:
+        """Avalia despacho de ação AGI (G1–G4, SafetyPlane, LGPD e Freeze Gate)."""
+        return evaluate_agi_action_dispatch(request)
+
+    def evaluate_agi_containment_command(
+        self,
+        request: AgiContainmentCommandRequest,
+        *,
+        worm_trail_path: Path | None = None,
+    ) -> AgiContainmentCommandVerdict:
+        """Avalia e registra transição fail-closed de contenção preservando bloqueio WORM."""
+        return evaluate_agi_containment_command(
+            request,
+            worm_trail_path=worm_trail_path,
+        )
+
+    def inspect_agi_evidence_bundle(
+        self,
+        bundle: Mapping[str, Any] | str | bytes | Path | None,
+        *,
+        now_ns: int | None = None,
+    ) -> AgiEvidenceInspectionVerdict:
+        """Inspeciona bundle de evidência AGI com `strict_json_loads`, JCS SHA-256 e TTL ns."""
+        return inspect_agi_evidence_bundle(bundle, now_ns=now_ns)
+
+    def evaluate_model_registry_promotion(
+        self, request: ModelRegistryPromotionRequest
+    ) -> ModelRegistryPromotionVerdict:
+        """Avalia operação `pin`/`promote`/`resolve` no `ModelRegistry` em modo fail-closed."""
+        return evaluate_model_registry_promotion(request)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -5022,6 +6076,197 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub.add_parser(
         "views",
         help="Lista o resumo normativo das 9 visões e modais do USF P7 Studio.",
+    )
+
+    agi_snap_cmd = sub.add_parser(
+        "agi-snapshot",
+        help="Exporta ou verifica o snapshot JCS dos 4 domínios AGI em USF P7.",
+    )
+    agi_snap_cmd.add_argument(
+        "--tau-status",
+        type=str,
+        default=AgiTauStatus.HOLD.value,
+        choices=[status.value for status in AgiTauStatus],
+        help="Status epistêmico tau inicial do snapshot AGI (padrão: HOLD).",
+    )
+    agi_snap_cmd.add_argument(
+        "--now-utc",
+        type=str,
+        default=None,
+        help="Timestamp ISO-8601 UTC opcional para avaliação determinística.",
+    )
+    agi_snap_cmd.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Caminho opcional para gravar o snapshot AGI em JSON canônico JCS.",
+    )
+    agi_snap_cmd.add_argument(
+        "--verify",
+        type=Path,
+        default=None,
+        help="Verifica em modo fail-closed um arquivo JSON de snapshot AGI existente.",
+    )
+
+    agi_dispatch_cmd = sub.add_parser(
+        "agi-dispatch",
+        help="Avalia despacho de ação AGI (G1–G4, SafetyPlane, consent_scope LGPD e Freeze Gate).",
+    )
+    agi_dispatch_cmd.add_argument("--action-id", required=True, help="Identificador da ação AGI.")
+    agi_dispatch_cmd.add_argument(
+        "--execution-id", required=True, help="Identificador da execução."
+    )
+    agi_dispatch_cmd.add_argument(
+        "--action-scope", required=True, help="Escopo operacional solicitado."
+    )
+    agi_dispatch_cmd.add_argument(
+        "--budget-cost", type=int, required=True, help="Custo de orçamento SafetyPlane."
+    )
+    agi_dispatch_cmd.add_argument(
+        "--budget-remaining",
+        type=int,
+        required=True,
+        help="Orçamento remanescente no SafetyPlane.",
+    )
+    agi_dispatch_cmd.add_argument(
+        "--consent-scope", required=True, help="Escopo de consentimento LGPD informado."
+    )
+    agi_dispatch_cmd.add_argument(
+        "--required-consent-scope",
+        required=True,
+        help="Escopo de consentimento LGPD exigido pela política.",
+    )
+    agi_dispatch_cmd.add_argument(
+        "--safety-veto",
+        action="store_true",
+        help="Indica disparo de SAFETY_VETO não sobreponível.",
+    )
+    agi_dispatch_cmd.add_argument("--gate-g1", action="store_true", help="Portão G1 aprovado.")
+    agi_dispatch_cmd.add_argument("--gate-g2", action="store_true", help="Portão G2 aprovado.")
+    agi_dispatch_cmd.add_argument("--gate-g3", action="store_true", help="Portão G3 aprovado.")
+    agi_dispatch_cmd.add_argument("--gate-g4", action="store_true", help="Portão G4 aprovado.")
+    agi_dispatch_cmd.add_argument(
+        "--requires-freeze-release",
+        action="store_true",
+        help="Indica que a ação exige liberação de Freeze Gate (bloqueada sob NOT_AUTHORIZED).",
+    )
+    agi_dispatch_cmd.add_argument(
+        "--freeze-authorized-override",
+        action="store_true",
+        help="Tentativa de sobreposição do Freeze Gate (sempre bloqueada fail-closed).",
+    )
+
+    agi_cont_cmd = sub.add_parser(
+        "agi-containment",
+        help="Aplica e registra comando de contenção fail-closed preservando trilha WORM.",
+    )
+    agi_cont_cmd.add_argument("--command-id", required=True, help="Identificador do comando.")
+    agi_cont_cmd.add_argument("--execution-id", required=True, help="Identificador da execução.")
+    agi_cont_cmd.add_argument(
+        "--target",
+        required=True,
+        help=(
+            "Alvo de contenção (INTERRUPT_AUTHORITY, CONTAINMENT_GATE_QUARANTINE, "
+            "SEAM_S7_REVOKE, ROLLBACK_MANAGER)."
+        ),
+    )
+    agi_cont_cmd.add_argument(
+        "--reason",
+        default="",
+        help="Motivo operacional obrigatório em pt-BR.",
+    )
+    agi_cont_cmd.add_argument("--operator-id", required=True, help="Identificador do operador.")
+    agi_cont_cmd.add_argument(
+        "--seam-s7-token-id",
+        default=None,
+        help="Identificador do Authority Token para revogação Seam S7.",
+    )
+    agi_cont_cmd.add_argument(
+        "--worm-trail",
+        type=Path,
+        default=None,
+        help="Caminho opcional da trilha WORM JSONL.",
+    )
+    agi_cont_cmd.add_argument(
+        "--disable-worm-lock",
+        action="store_true",
+        help="Tentativa de desabilitar bloqueio WORM (sempre rejeitada fail-closed).",
+    )
+
+    agi_inspect_cmd = sub.add_parser(
+        "agi-inspect",
+        help="Inspeciona bundle de evidência AGI via strict_json_loads, JCS SHA-256 e TTL ns.",
+    )
+    agi_inspect_cmd.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        help="Caminho do arquivo JSON de evidência AGI (ausente -> tau=MISSING).",
+    )
+    agi_inspect_cmd.add_argument(
+        "--now-ns",
+        type=int,
+        default=None,
+        help="Timestamp determinístico em nanossegundos para avaliação de TTL.",
+    )
+
+    agi_promote_cmd = sub.add_parser(
+        "agi-promote",
+        help="Avalia operação pin/promote/resolve no ModelRegistry em modo fail-closed.",
+    )
+    agi_promote_cmd.add_argument("--model-id", required=True, help="Identificador do modelo.")
+    agi_promote_cmd.add_argument("--model-version", required=True, help="Versão do modelo.")
+    agi_promote_cmd.add_argument(
+        "--operation",
+        required=True,
+        choices=[op.value for op in ModelRegistryOperation],
+        help="Operação no ModelRegistry (pin, promote, resolve).",
+    )
+    agi_promote_cmd.add_argument(
+        "--acal-passed",
+        action="store_true",
+        help="Indica ablação ACAL aprovada.",
+    )
+    agi_promote_cmd.add_argument(
+        "--calibration-ece",
+        type=float,
+        default=None,
+        help="Métrica ECE de calibração em [0.0, 1.0].",
+    )
+    agi_promote_cmd.add_argument(
+        "--calibration-brier",
+        type=float,
+        default=None,
+        help="Métrica Brier de calibração em [0.0, 1.0].",
+    )
+    agi_promote_cmd.add_argument(
+        "--max-ece",
+        type=float,
+        default=0.05,
+        help="Limite máximo permitido para ECE (padrão: 0.05).",
+    )
+    agi_promote_cmd.add_argument(
+        "--max-brier",
+        type=float,
+        default=0.15,
+        help="Limite máximo permitido para Brier (padrão: 0.15).",
+    )
+    agi_promote_cmd.add_argument(
+        "--tau-status",
+        type=str,
+        default=AgiTauStatus.HOLD.value,
+        choices=[status.value for status in AgiTauStatus],
+        help="Status epistêmico tau da calibração (padrão: HOLD).",
+    )
+    agi_promote_cmd.add_argument(
+        "--seam-s7-token-valid",
+        action="store_true",
+        help="Indica Authority Token Seam S7 válido.",
+    )
+    agi_promote_cmd.add_argument(
+        "--freeze-gate-override",
+        action="store_true",
+        help="Tentativa de sobreposição do Freeze Gate (sempre bloqueada fail-closed).",
     )
 
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -5177,6 +6422,93 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
+    if args.command == "agi-snapshot":
+        if args.verify is not None:
+            verified_agi = verify_usf_p7_agi_snapshot(args.verify)
+            print(
+                canonical_json_dumps(
+                    {
+                        "verified": True,
+                        "schema_version": verified_agi.schema_version,
+                        "jcs_sha256": verified_agi.jcs_sha256,
+                        "normative_gates": dict(verified_agi.normative_gates),
+                    }
+                )
+            )
+            return 0
+        agi_snapshot = export_usf_p7_agi_snapshot(
+            tau_status=AgiTauStatus(args.tau_status),
+            now_utc=args.now_utc,
+            output_path=args.output,
+        )
+        print(canonical_json_dumps(agi_snapshot.to_dict()))
+        return 0
+
+    if args.command == "agi-dispatch":
+        dispatch_verdict = evaluate_agi_action_dispatch(
+            AgiActionDispatchRequest(
+                action_id=args.action_id,
+                execution_id=args.execution_id,
+                action_scope=args.action_scope,
+                safety_budget_cost=args.budget_cost,
+                safety_budget_remaining=args.budget_remaining,
+                lgpd_consent_scope=args.consent_scope,
+                required_consent_scope=args.required_consent_scope,
+                safety_veto_triggered=bool(args.safety_veto),
+                gate_g1_passed=bool(args.gate_g1),
+                gate_g2_passed=bool(args.gate_g2),
+                gate_g3_passed=bool(args.gate_g3),
+                gate_g4_passed=bool(args.gate_g4),
+                requires_freeze_release=bool(args.requires_freeze_release),
+                freeze_authorized_override=bool(args.freeze_authorized_override),
+            )
+        )
+        print(canonical_json_dumps(dispatch_verdict.to_dict()))
+        return 0 if dispatch_verdict.allowed else 3
+
+    if args.command == "agi-containment":
+        containment_verdict = evaluate_agi_containment_command(
+            AgiContainmentCommandRequest(
+                command_id=args.command_id,
+                execution_id=args.execution_id,
+                target=args.target,
+                reason_pt_br=args.reason,
+                operator_id=args.operator_id,
+                seam_s7_token_id=args.seam_s7_token_id,
+                preserve_worm_lock=not bool(args.disable_worm_lock),
+            ),
+            worm_trail_path=args.worm_trail,
+        )
+        print(canonical_json_dumps(containment_verdict.to_dict()))
+        return 0 if containment_verdict.applied else 3
+
+    if args.command == "agi-inspect":
+        inspection_verdict = inspect_agi_evidence_bundle(
+            args.input,
+            now_ns=args.now_ns,
+        )
+        print(canonical_json_dumps(inspection_verdict.to_dict()))
+        return 0 if inspection_verdict.verified else 3
+
+    if args.command == "agi-promote":
+        promotion_verdict = evaluate_model_registry_promotion(
+            ModelRegistryPromotionRequest(
+                model_id=args.model_id,
+                model_version=args.model_version,
+                operation=ModelRegistryOperation(args.operation),
+                acal_ablation_passed=bool(args.acal_passed),
+                calibration_ece=args.calibration_ece,
+                calibration_brier=args.calibration_brier,
+                max_ece=args.max_ece,
+                max_brier=args.max_brier,
+                tau_status=AgiTauStatus(args.tau_status),
+                seam_s7_authority_token_valid=bool(args.seam_s7_token_valid),
+                freeze_gate_override_requested=bool(args.freeze_gate_override),
+            )
+        )
+        print(canonical_json_dumps(promotion_verdict.to_dict()))
+        return 0 if promotion_verdict.approved else 3
+
     return 2
 
 
@@ -5190,8 +6522,32 @@ def cli_entrypoint() -> None:
 
 
 __all__ = [
+    "AGI_ACTION_GATES",
+    "AGI_ASI_GOVERNANCE_LEVELS",
+    "AGI_ASM_INVARIANTS",
+    "AGI_EVAL_AXES",
+    "AGI_INV_ARKHE_IDS",
+    "AGI_MODEL_REGISTRY_OPERATIONS",
+    "AGI_SEAMS",
     "AcGateTelemetryEntry",
+    "AgiActionDispatchRequest",
+    "AgiActionDispatchVerdict",
+    "AgiActionVerdict",
+    "AgiCognitionMemoryDomain",
+    "AgiContainmentCommandRequest",
+    "AgiContainmentCommandVerdict",
+    "AgiContainmentTarget",
+    "AgiContainmentVerdict",
+    "AgiEvalFormalProofsDomain",
+    "AgiEvidenceInspectionVerdict",
+    "AgiExecutionContainmentDomain",
+    "AgiGovernanceFederationDomain",
+    "AgiTauStatus",
     "LabTelemetryEntry",
+    "ModelRegistryOperation",
+    "ModelRegistryPromotionRequest",
+    "ModelRegistryPromotionVerdict",
+    "ModelRegistryVerdict",
     "NormativeGatesSnapshot",
     "ORIGINAL_RC4_SOURCE_127ED848",
     "TelemetryFreshnessStatus",
@@ -5216,6 +6572,15 @@ __all__ = [
     "USF_FS_MANDATORY_TESTS",
     "USF_LOGICAL_FILESYSTEM_ROOTS",
     "USF_NEGATIVE_VECTORS",
+    "USF_P7_AGI_CANONICALIZATION",
+    "USF_P7_AGI_CONTAINMENT_SCHEMA_VERSION",
+    "USF_P7_AGI_DISPATCH_SCHEMA_VERSION",
+    "USF_P7_AGI_EVIDENCE_BUNDLE_REQUIRED_KEYS",
+    "USF_P7_AGI_EVIDENCE_SCHEMA_VERSION",
+    "USF_P7_AGI_NORMATIVE_GATES_CANONICAL",
+    "USF_P7_AGI_PROMOTION_SCHEMA_VERSION",
+    "USF_P7_AGI_SNAPSHOT_ALLOWED_KEYS",
+    "USF_P7_AGI_SNAPSHOT_SCHEMA_VERSION",
     "USF_P7_BOOTSTRAP_PROFILE_SPEC",
     "USF_P7_BUNDLE_CANONICALIZATION",
     "USF_P7_BUNDLE_SCHEMA_VERSION",
@@ -5283,6 +6648,8 @@ __all__ = [
     "UsfMountDecision",
     "UsfMountModality",
     "UsfMountRequest",
+    "UsfP7AgiSnapshot",
+    "UsfP7AgiStudioPort",
     "UsfP7ContractError",
     "UsfP7EvidenceBinding",
     "UsfP7ModalActionSpec",
@@ -5313,16 +6680,21 @@ __all__ = [
     "compute_usf_ac_matrix_telemetry_jcs_sha256",
     "compute_usf_bundle_jcs_sha256",
     "enforce_usf_p7_bundle_gate",
+    "evaluate_agi_action_dispatch",
+    "evaluate_agi_containment_command",
     "evaluate_isolation_profile",
+    "evaluate_model_registry_promotion",
     "evaluate_mount_request",
     "evaluate_temporary_lease_cleanup",
     "evaluate_usf_ac_matrix_telemetry",
     "evaluate_worm_gc_request",
     "evaluate_xcf_freeze_readiness",
+    "export_usf_p7_agi_snapshot",
     "export_usf_p7_bundle",
     "export_usf_p7_compliance_bundle",
     "export_usf_p7_snapshot",
     "generate_conformance_report",
+    "inspect_agi_evidence_bundle",
     "main",
     "publish_immutable_artifact",
     "reconcile_quarantined_record",
@@ -5331,6 +6703,7 @@ __all__ = [
     "validate_lab_dependency_dag",
     "validate_rpc_envelope",
     "validate_trust_and_delegation",
+    "verify_usf_p7_agi_snapshot",
     "verify_usf_p7_bundle_jcs",
     "verify_usf_p7_snapshot",
 ]

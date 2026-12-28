@@ -105,6 +105,9 @@ def main(argv: list[str] | None = None) -> int:
         "audit_trail_sha256": trail["audit_trail_sha256"],
     }
     if args.export_usf_p7_bundle is not None:
+        core_src = _REPO_ROOT / "packages" / "agi-core" / "src"
+        if core_src.is_dir() and str(core_src) not in sys.path:
+            sys.path.insert(0, str(core_src))
         try:
             from agi_core.usf_p7_studio import export_usf_p7_compliance_bundle
         except ImportError as exc:

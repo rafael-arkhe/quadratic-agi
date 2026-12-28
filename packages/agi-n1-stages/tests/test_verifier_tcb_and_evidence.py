@@ -638,3 +638,126 @@ def test_abi_client_compliance_verifier_and_orchestrator_reject_non_strict_json(
         f"orchestrator/core._compute_hash não rejeitou NaN com allow_nan=False:\n"
         f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
+
+
+def test_export_usf_p7_compliance_bundle_preserves_tcb_isolation_and_validates_provider() -> None:
+    """Garante em runtime que `export_usf_p7_compliance_bundle` não carrega `agi_core` e valida `UsfP7BundleProvider`."""
+    from agi_n1_stages.compliance import export_usf_p7_compliance_bundle
+
+    receipt = _make_signed_stage0_receipt()
+
+    # Provedor inválido deve falhar fechado com TypeError.
+    with pytest.raises(TypeError, match="FAIL_CLOSED"):
+        export_usf_p7_compliance_bundle(
+            stage0_receipts=[receipt],
+            usf_p7_provider=object(),  # type: ignore[arg-type]
+        )
+
+    # Em subprocesso limpo (sem `agi_core`), executar `export_usf_p7_compliance_bundle` com
+    # provedor puro stdlib deve manter `assert_tcb_isolated()` íntegro (zero módulos `agi_core`).
+    probe = f"""
+import hashlib
+import sys
+from dataclasses import dataclass
+from typing import Any
+
+from agi_n1_stages.compliance import (
+    USF_P7_FREEZE_GATE_STATUS,
+    USF_P7_POLICY_AUTHORITY,
+    USF_P7_UI_SECURITY_AUTHORITY,
+    UsfP7BundleProvider,
+    export_usf_p7_compliance_bundle,
+)
+from agi_n1_stages.governance.schema import canonical_json_bytes
+from agievm_verifier.agi_n1_receipt_canon import assert_tcb_isolated
+
+
+@dataclass(frozen=True)
+class _DictWrapper:
+    payload: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self.payload)
+
+
+@dataclass(frozen=True)
+class _SnapshotStub:
+    freeze_authorized: bool = False
+    freeze_gate_status: str = USF_P7_FREEZE_GATE_STATUS
+    ui_security_authority: str = USF_P7_UI_SECURITY_AUTHORITY
+    policy_authority: str = USF_P7_POLICY_AUTHORITY
+
+    def to_dict(self) -> dict[str, Any]:
+        return {{
+            "freeze_authorized": self.freeze_authorized,
+            "freeze_gate_status": self.freeze_gate_status,
+            "ui_security_authority": self.ui_security_authority,
+            "policy_authority": self.policy_authority,
+            "snapshot_sha256": "0" * 64,
+        }}
+
+
+class _PureStdlibProvider:
+    def evaluate_ac_matrix_telemetry(self, source: Any, *, now_utc: str | None = None) -> Any:
+        return _DictWrapper({{"status": "FAIL_CLOSED_MISSING", "passed_ac_count": None}})
+
+    def export_snapshot(
+        self,
+        *,
+        resolved_finding_ids: Any = (),
+        ac_matrix_telemetry_source: Any = None,
+        now_utc: str | None = None,
+    ) -> Any:
+        return _SnapshotStub()
+
+    def verify_snapshot(self, payload: Any) -> Any:
+        return _SnapshotStub()
+
+    def export_bundle(
+        self,
+        *,
+        resolved_finding_ids: Any = (),
+        ac_matrix_telemetry_source: Any = None,
+        now_utc: str | None = None,
+    ) -> dict[str, Any]:
+        return {{"schema_version": "arkhe.usf-p7-bundle.v1"}}
+
+    def compute_bundle_jcs_sha256(self, payload: Any) -> str:
+        body = {{k: v for k, v in payload.items() if k != "bundle_sha256"}}
+        return hashlib.sha256(canonical_json_bytes(body)).hexdigest()
+
+    def verify_bundle_jcs(self, payload: Any) -> Any:
+        expected = self.compute_bundle_jcs_sha256(payload)
+        if payload.get("bundle_sha256") != expected:
+            raise ValueError("digest divergente")
+        return True
+
+
+provider = _PureStdlibProvider()
+assert isinstance(provider, UsfP7BundleProvider)
+bundle = export_usf_p7_compliance_bundle(
+    stage0_receipts=[{receipt!r}],
+    usf_p7_provider=provider,
+)
+assert bundle["freeze_authorized"] is False
+assert bundle["policy_authority"] == "USF-FND-003"
+assert_tcb_isolated()
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(REPO_ROOT / "packages" / "agi-n1-stages" / "src"),
+            str(REPO_ROOT / "tools" / "agievm_verifier" / "src"),
+        ]
+    )
+    proc_tcb = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert proc_tcb.returncode == 0, (
+        f"export_usf_p7_compliance_bundle violou isolamento TCB em runtime:\n"
+        f"STDOUT:\n{proc_tcb.stdout}\nSTDERR:\n{proc_tcb.stderr}"
+    )

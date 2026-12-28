@@ -477,7 +477,9 @@ def build_parser() -> argparse.ArgumentParser:
         add_help=False,
         help=(
             "Executa comandos normativos fail-closed do núcleo USF P7 "
-            "(snapshot, bundle, verify-bundle, ac-matrix-telemetry, validate-dag, xcf-status, views)"
+            "(snapshot, bundle, verify-bundle, ac-matrix-telemetry, validate-dag, "
+            "xcf-status, views, agi-snapshot, agi-dispatch, agi-containment, "
+            "agi-inspect, agi-promote)"
         ),
     )
     return parser
