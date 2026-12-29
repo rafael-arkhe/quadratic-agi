@@ -2334,6 +2334,15 @@ def test_safety_plane_client_l7_hold_and_recovery_write_abi() -> None:
     )
     safety_abi = load_abi("SafetyPlane")
     fn_names = {entry["name"] for entry in safety_abi if entry.get("type") == "function"}
+    for required_v5_fn in (
+        "epQuorumLeashEnforced",
+        "anchorEpQuorumLeashAndZombie",
+        "revokeEpQuorumLeashAnchor",
+        "getEpQuorumLeashZombieAnchor",
+    ):
+        assert required_v5_fn in fn_names, (
+            f"Função ISafetyPlaneV5 ausente na ABI SafetyPlane: {required_v5_fn}"
+        )
     for required_fn in (
         "canPerformContainment",
         "placeProposalHold",

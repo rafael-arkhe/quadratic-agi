@@ -416,3 +416,21 @@ def test_safety_plane_client_ep_quorum_rpc_contract() -> None:
         assert qstate.approval_count == 2
         assert qstate.approval_window == 86400
         assert qstate.requires_order is True
+
+
+def test_safety_plane_v5_ep_quorum_leash_and_zombie_reason_codes() -> None:
+    """Teste consumidor fail-first: exige os 4 ReasonCodes R-I36..R-I37 e sua resolução."""
+    from agievm_client.constants import _REASON_CODE_NAMES, decode_reason_code
+
+    expected_codes = (
+        "REJECTED_EP_QUORUM_LEASH_REQUIRED",
+        "REJECTED_EP_QUORUM_LEASH_INVALID",
+        "REJECTED_EP_QUORUM_LEASH_EXPIRED",
+        "REJECTED_EP_QUORUM_ZOMBIE_BOUND_VIOLATION",
+    )
+    for code_name in expected_codes:
+        assert hasattr(ReasonCodes, code_name), f"ReasonCodes.{code_name} ausente"
+        code_bytes = getattr(ReasonCodes, code_name)
+        assert code_bytes == bytes(Web3.keccak(text=code_name))
+        assert _REASON_CODE_NAMES.get(code_bytes) == code_name
+        assert decode_reason_code(code_bytes) == code_name
