@@ -960,13 +960,19 @@ class CodeInterpreterRequest:
         if self.wasm_wat is not None:
             object.__setattr__(self, "wasm_wat", _validate_non_empty_str(self.wasm_wat, "wasm_wat"))
         if self.wasm_hex is not None:
-            cleaned_hex = _validate_non_empty_str(self.wasm_hex, "wasm_hex").lower()
-            try:
-                bytes.fromhex(cleaned_hex)
-            except ValueError as exc:
+            if not isinstance(self.wasm_hex, str) or not self.wasm_hex:
                 raise LangGraphContractError(
-                    "FAIL_CLOSED: wasm_hex deve conter hexadecimal válido."
-                ) from exc
+                    "FAIL_CLOSED: campo wasm_hex deve ser string não vazia."
+                )
+            cleaned_hex = self.wasm_hex.lower()
+            if (
+                len(cleaned_hex) % 2 != 0
+                or re.fullmatch(r"[0-9a-f]+", cleaned_hex, re.ASCII) is None
+            ):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: wasm_hex deve conter hexadecimal ASCII estrito de comprimento par sem espaços."
+                )
+            bytes.fromhex(cleaned_hex)
             object.__setattr__(self, "wasm_hex", cleaned_hex)
 
     def to_canonical_dict(self) -> dict[str, Any]:
