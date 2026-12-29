@@ -43,8 +43,9 @@ from agi_core.aaca_ledger.contracts import (
     FaultInjectedError,
     IntegrityError,
 )
+from agi_core.langgraph_contract import LangGraphContractError, strict_json_loads
 
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _O_BIN = getattr(os, "O_BINARY", 0)
 
@@ -83,7 +84,10 @@ def strict_json_loads_v0616(
     Rejeita chaves duplicadas, colisões Unicode NFC, `NaN`/`Infinity`/`-Infinity`,
     overflow numérico (`1e309`) e surrogates UTF-16.
     """
-    raise NotImplementedError("strict_json_loads_v0616 será implementado no commit 2")
+    try:
+        return strict_json_loads(raw)
+    except LangGraphContractError as exc:
+        raise IntegrityError(f"{context}: {exc}") from exc
 
 
 def canonical_bytes(obj) -> bytes:
@@ -131,6 +135,8 @@ class PrincipalSigner:
 
     @classmethod
     def from_private_hex(cls, principal_id: str, role: str, priv_hex: str) -> "PrincipalSigner":
+        if not isinstance(priv_hex, str) or not HEX64_RE.fullmatch(priv_hex):
+            raise IntegrityError("INVALID_ED25519_PRIVKEY_HEX")
         return cls(
             principal_id, role, Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
         )
