@@ -27,11 +27,6 @@ from typing import Any
 ZERO_BYTES32: str = "0x" + ("00" * 32)
 ZERO_ADDRESS: str = "0x" + ("00" * 20)
 
-_STRICT_HEX_40_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{40}", re.ASCII)
-_STRICT_HEX_64_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{64}", re.ASCII)
-_STRICT_HEX_130_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{130}", re.ASCII)
-_STRICT_HEX_EVEN_RE: re.Pattern[str] = re.compile(r"(?:[0-9a-fA-F]{2})*", re.ASCII)
-
 # ---------------------------------------------------------------------------
 # Contrato canônico cross-language do Effect Ledger (`arkhe.effect-ledger.v1`)
 # Alinhado byte-a-byte com `rafael-arkhe/arkhe-chain:orchestration/arkhe-runtime/src/effect_ledger.rs`
@@ -485,23 +480,31 @@ FORBIDDEN_MODEL_ALIASES: frozenset[str] = frozenset(
 )
 
 
+_HEX_40_ASCII_RE = re.compile(r"[0-9a-f]{40}", re.ASCII)
+_HEX_64_ASCII_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_HEX_130_ASCII_RE = re.compile(r"[0-9a-f]{130}", re.ASCII)
+_HEX_EVEN_ASCII_RE = re.compile(r"(?:[0-9a-fA-F]{2})*", re.ASCII)
+
+
 def normalize_bytes32(value: str, name: str = "bytes32") -> str:
     """Normaliza e valida um valor hexadecimal `bytes32` (64 caracteres hex com prefixo `0x`)."""
     if not isinstance(value, str):
-        raise ValueError(f"{name} inválido (esperada string hexadecimal): {value!r}")
+        raise ValueError(f"{name} inválido (esperada string hex): {value!r}")
     cleaned = value.lower()[2:] if value.lower().startswith("0x") else value.lower()
-    if _STRICT_HEX_64_RE.fullmatch(cleaned) is None:
-        raise ValueError(f"{name} inválido (esperados 64 hex chars): {value!r}")
+    if _HEX_64_ASCII_RE.fullmatch(cleaned) is None:
+        raise ValueError(f"{name} inválido (esperados 64 hex chars ASCII estritos): {value!r}")
+    bytes.fromhex(cleaned)
     return "0x" + cleaned
 
 
 def normalize_address(value: str, name: str = "address") -> str:
     """Normaliza e valida um endereço EVM de 20 bytes (40 caracteres hex com prefixo `0x`)."""
     if not isinstance(value, str):
-        raise ValueError(f"{name} inválido (esperada string hexadecimal): {value!r}")
+        raise ValueError(f"{name} inválido (esperada string hex): {value!r}")
     cleaned = value.lower()[2:] if value.lower().startswith("0x") else value.lower()
-    if _STRICT_HEX_40_RE.fullmatch(cleaned) is None:
-        raise ValueError(f"{name} inválido (esperados 40 hex chars): {value!r}")
+    if _HEX_40_ASCII_RE.fullmatch(cleaned) is None:
+        raise ValueError(f"{name} inválido (esperados 40 hex chars ASCII estritos): {value!r}")
+    bytes.fromhex(cleaned)
     return "0x" + cleaned
 
 
@@ -619,7 +622,8 @@ def _normalize_decision_code_bytes32(value: str) -> str:
     """Aceita tanto `bytes32` hex quanto rótulo canônico (ex.: `APPROVED`) convertendo via Keccak-256."""
     text = str(value)
     cleaned = text.lower()[2:] if text.lower().startswith("0x") else text.lower()
-    if _STRICT_HEX_64_RE.fullmatch(cleaned) is not None:
+    if _HEX_64_ASCII_RE.fullmatch(cleaned) is not None:
+        bytes.fromhex(cleaned)
         return "0x" + cleaned
     if not text.strip():
         raise ValueError("decision_code não pode ser vazio")
@@ -789,7 +793,7 @@ def decode_agi_n1_receipt_sealed_log(log: Mapping[str, Any]) -> dict[str, Any]:
 
     raw_data = str(log.get("data", "0x"))
     hex_data = raw_data[2:] if raw_data.startswith(("0x", "0X")) else raw_data
-    if _STRICT_HEX_EVEN_RE.fullmatch(hex_data) is None:
+    if _HEX_EVEN_ASCII_RE.fullmatch(hex_data) is None:
         raise ValueError("Campo data do log AgiN1ReceiptSealed contém hexadecimal inválido")
     buf = bytes.fromhex(hex_data)
 
@@ -1050,7 +1054,7 @@ def ecrecover_secp256k1(digest_hex: str, signature: str | bytes) -> str | None:
         sig_bytes = signature
     elif isinstance(signature, str):
         cleaned = signature.lower()[2:] if signature.lower().startswith("0x") else signature.lower()
-        if _STRICT_HEX_130_RE.fullmatch(cleaned) is None:
+        if _HEX_130_ASCII_RE.fullmatch(cleaned) is None:
             return None
         sig_bytes = bytes.fromhex(cleaned)
     else:
@@ -1206,10 +1210,11 @@ class WorkloadAttestedReceipt:
             raise ReceiptWorkloadError("FAIL_CLOSED: campo signature obrigatório ausente ou vazio")
         sig_cleaned = self.signature.lower()
         sig_hex = sig_cleaned[2:] if sig_cleaned.startswith("0x") else sig_cleaned
-        if _STRICT_HEX_130_RE.fullmatch(sig_hex) is None:
+        if _HEX_130_ASCII_RE.fullmatch(sig_hex) is None:
             raise ReceiptWorkloadError(
-                "FAIL_CLOSED: campo signature inválido (esperados 65 bytes / 130 hex chars)"
+                "FAIL_CLOSED: campo signature inválido (esperados 65 bytes / 130 hex chars ASCII estritos)"
             )
+        bytes.fromhex(sig_hex)
 
         object.__setattr__(self, "workload_id", wid)
         object.__setattr__(self, "signer", signer_norm)

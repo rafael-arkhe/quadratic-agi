@@ -2560,3 +2560,34 @@ def test_abi_loaders_reject_duplicate_keys_and_non_finite_json(
                 verifier_abi.verify_pinned_abis()
         finally:
             verifier_abi.load_abi_manifest.cache_clear()
+
+
+def test_agievm_client_strict_hex_rejects_whitespace_padding() -> None:
+    """Teste consumidor fail-closed: rejeita whitespace interno nos 4 pontos `bytes.fromhex()` de `agievm_client`."""
+    from agievm_client import cli, client, constants, crypto
+
+    spaced_bytes32 = "0x" + "  ".join(["aa"] * 32)
+    spaced_short = "0xab  cd"
+
+    for payload in (spaced_bytes32, spaced_short):
+        with pytest.raises(ValueError):
+            crypto._as_bytes32(payload, "proposal_hash")
+
+        with pytest.raises(ValueError):
+            constants.decode_reason_code(payload)
+
+        with pytest.raises(cli._CliUsageError):
+            cli._parse_bytes32(payload, field_name="--proposal-hash", command="evaluate")
+
+        with pytest.raises(ValueError):
+            client._from_hex(payload)
+
+    # Controles positivos: entradas hexadecimais ASCII estritas permanecem válidas.
+    valid_hex_32 = "0x" + ("aa" * 32)
+    assert crypto._as_bytes32(valid_hex_32, "proposal_hash") == b"\xaa" * 32
+    assert constants.decode_reason_code("0x" + ReasonCodes.APPROVED.hex()) == "APPROVED"
+    assert (
+        cli._parse_bytes32(valid_hex_32, field_name="--proposal-hash", command="evaluate")
+        == b"\xaa" * 32
+    )
+    assert client._from_hex("0xabcd") == b"\xab\xcd"

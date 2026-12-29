@@ -88,9 +88,7 @@ _FORBIDDEN_PII_KEYS: frozenset[str] = frozenset(
 )
 
 
-_STRICT_HEX_64_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{64}", re.ASCII)
-_STRICT_HEX_40_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{40}", re.ASCII)
-_STRICT_HEX_EVEN_RE: re.Pattern[str] = re.compile(r"(?:[0-9a-f]{2})*", re.ASCII)
+_HEX_ASCII_RE = re.compile(r"[0-9a-f]+", re.ASCII)
 
 
 def normalize_bytes32(value: str, field_name: str = "bytes32") -> str:
@@ -100,12 +98,11 @@ def normalize_bytes32(value: str, field_name: str = "bytes32") -> str:
     cleaned = value.lower()
     if cleaned.startswith("0x"):
         cleaned = cleaned[2:]
-    if len(cleaned) != 64:
+    if len(cleaned) != 64 or _HEX_ASCII_RE.fullmatch(cleaned) is None:
         raise ValueError(
-            f"{field_name} inválido: esperados 64 caracteres hex, obtidos {len(cleaned)}"
+            f"{field_name} inválido: esperados 64 caracteres hex ASCII estritos, obtidos {len(cleaned)}"
         )
-    if _STRICT_HEX_64_RE.fullmatch(cleaned) is None:
-        raise ValueError(f"{field_name} inválido: contém caracteres fora de [0-9a-f]")
+    bytes.fromhex(cleaned)
     return "0x" + cleaned
 
 
@@ -116,12 +113,11 @@ def normalize_address(value: str, field_name: str = "address") -> str:
     cleaned = value.lower()
     if cleaned.startswith("0x"):
         cleaned = cleaned[2:]
-    if len(cleaned) != 40:
+    if len(cleaned) != 40 or _HEX_ASCII_RE.fullmatch(cleaned) is None:
         raise ValueError(
-            f"{field_name} inválido: esperados 40 caracteres hex, obtidos {len(cleaned)}"
+            f"{field_name} inválido: esperados 40 caracteres hex ASCII estritos, obtidos {len(cleaned)}"
         )
-    if _STRICT_HEX_40_RE.fullmatch(cleaned) is None:
-        raise ValueError(f"{field_name} inválido: contém caracteres fora de [0-9a-f]")
+    bytes.fromhex(cleaned)
     return "0x" + cleaned
 
 
@@ -134,8 +130,9 @@ def normalize_hex_bytes(value: str, field_name: str = "bytes") -> str:
         cleaned = cleaned[2:]
     if len(cleaned) % 2 != 0:
         raise ValueError(f"{field_name} inválido: comprimento hexadecimal ímpar")
-    if _STRICT_HEX_EVEN_RE.fullmatch(cleaned) is None:
-        raise ValueError(f"{field_name} inválido: contém caracteres fora de [0-9a-f]")
+    if cleaned and _HEX_ASCII_RE.fullmatch(cleaned) is None:
+        raise ValueError(f"{field_name} inválido: caracteres hexadecimais ASCII estritos exigidos")
+    bytes.fromhex(cleaned)
     return "0x" + cleaned
 
 

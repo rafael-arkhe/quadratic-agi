@@ -564,3 +564,55 @@ def test_usf_ac_matrix_live_telemetry_consumers_cli_m6_e_isolamento_tcb(
         )
         assert bundle_no_tel_tcb["bundle_sha256"] == bundle_no_tel["bundle_sha256"]
         assert "agi_core.copilot" not in sys.modules
+
+
+def test_f01_consumer_snapshot_verify_rejeita_chave_duplicada_e_nan(tmp_path: Path) -> None:
+    """F0.1 consumidor: `usf_p7_studio snapshot --verify` rejeita chave duplicada e `NaN` fail-closed."""
+    from agi_core import usf_p7_studio
+    from agi_core.langgraph_contract import LangGraphContractError
+
+    snap_file = tmp_path / "consumer_snap.json"
+    assert usf_p7_studio.main(["snapshot", "--output", str(snap_file)]) == 0
+    raw = snap_file.read_text(encoding="utf-8")
+
+    dup_file = tmp_path / "consumer_dup.json"
+    dup_file.write_text(
+        raw.replace(
+            '"freeze_authorized": false',
+            '"freeze_authorized": true, "freeze_authorized": false',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(LangGraphContractError, match="chave JSON duplicada"):
+        usf_p7_studio.main(["snapshot", "--verify", str(dup_file)])
+
+    nan_file = tmp_path / "consumer_nan.json"
+    nan_file.write_text('{"score": NaN}', encoding="utf-8")
+    with pytest.raises(LangGraphContractError, match="constante JSON não-finita"):
+        usf_p7_studio.main(["snapshot", "--verify", str(nan_file)])
+
+
+@pytest.mark.parametrize("ws", [" ", "\t", "\n"])
+def test_f01_consumer_copilot_hex_boundaries_reject_ascii_whitespace(ws: str) -> None:
+    """F0.1 consumidor: `copilot.schemas` e `copilot.effect_ledger` rejeitam whitespace ASCII em hex."""
+    from agi_core.copilot.effect_ledger import AacaOperationalSeamError, validate_aaca_digest_hex
+    from agi_core.copilot.schemas import (
+        normalize_address,
+        normalize_bytes32,
+        normalize_hex_bytes,
+    )
+
+    assert normalize_hex_bytes("0x") == "0x"
+    assert normalize_hex_bytes("0x00ab") == "0x00ab"
+
+    with pytest.raises(ValueError):
+        normalize_bytes32("0x" + ("aa" * 31) + (ws * 2), "bytes32")
+    with pytest.raises(ValueError):
+        normalize_address("0x" + ("bb" * 19) + (ws * 2), "address")
+    for bad_hex in (f"0xaa{ws * 2}bb", f"{ws * 2}", f"0x{ws * 2}"):
+        with pytest.raises(ValueError):
+            normalize_hex_bytes(bad_hex, "bytes")
+
+    with pytest.raises(AacaOperationalSeamError, match="FAIL_CLOSED"):
+        validate_aaca_digest_hex(("ab" * 31) + (ws * 2), field_name="card_digest")

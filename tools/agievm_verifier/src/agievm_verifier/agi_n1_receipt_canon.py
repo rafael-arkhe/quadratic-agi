@@ -370,6 +370,31 @@ FORBIDDEN_MODEL_ALIASES: frozenset[str] = frozenset(
 # Utilitários ABI / normalização em stdlib puro
 # ---------------------------------------------------------------------------
 
+_STRICT_HEX_RE = re.compile(r"[0-9a-fA-F]+")
+
+
+def _decode_strict_hex(
+    clean_hex: str,
+    *,
+    expected_len: int | None = None,
+    allow_empty: bool = False,
+    field_name: str = "hex",
+) -> bytes:
+    """Valida dígitos hexadecimais ASCII estritos em O(L) antes de `bytes.fromhex()`."""
+    if not clean_hex:
+        if not allow_empty:
+            raise ValueError(f"{field_name} hexadecimal vazio")
+        raw = b""
+    else:
+        if len(clean_hex) % 2 != 0 or _STRICT_HEX_RE.fullmatch(clean_hex) is None:
+            raise ValueError(f"{field_name} hexadecimal inválido: {clean_hex!r}")
+        raw = bytes.fromhex(clean_hex)
+    if expected_len is not None and len(raw) != expected_len:
+        raise ValueError(
+            f"{field_name} deve ter exatamente {expected_len} bytes (obtido {len(raw)})"
+        )
+    return raw
+
 
 def normalize_bytes32(value: str, field_name: str = "bytes32") -> str:
     """Valida e normaliza uma string hexadecimal `bytes32` (`0x` + 64 hex chars)."""
@@ -378,7 +403,7 @@ def normalize_bytes32(value: str, field_name: str = "bytes32") -> str:
     clean = value.lower().removeprefix("0x")
     if len(clean) != 64:
         raise ValueError(f"{field_name} inválido: {value!r}")
-    bytes.fromhex(clean)
+    _decode_strict_hex(clean, expected_len=32, field_name=field_name)
     return "0x" + clean
 
 
@@ -389,7 +414,7 @@ def normalize_address(value: str, field_name: str = "address") -> str:
     clean = value.lower().removeprefix("0x")
     if len(clean) != 40:
         raise ValueError(f"{field_name} inválido: {value!r}")
-    bytes.fromhex(clean)
+    _decode_strict_hex(clean, expected_len=20, field_name=field_name)
     return "0x" + clean
 
 
@@ -436,12 +461,12 @@ def _encode_bool(value: bool) -> bytes:
 
 def _encode_bytes32(hex_value: str) -> bytes:
     norm = normalize_bytes32(hex_value)
-    return bytes.fromhex(norm[2:])
+    return _decode_strict_hex(norm[2:], expected_len=32, field_name="bytes32")
 
 
 def _encode_address(address_hex: str) -> bytes:
     norm = normalize_address(address_hex)
-    return (b"\x00" * 12) + bytes.fromhex(norm[2:])
+    return (b"\x00" * 12) + _decode_strict_hex(norm[2:], expected_len=20, field_name="address")
 
 
 def _encode_string(value: str) -> bytes:
@@ -680,7 +705,8 @@ def decode_agi_n1_receipt_sealed_log(log: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"topic0 inesperado em AgiN1ReceiptSealed: {topics[0]}")
 
     data_hex = str(log.get("data", ""))
-    data = bytes.fromhex(data_hex.removeprefix("0x"))
+    clean_data = data_hex[2:] if data_hex.startswith(("0x", "0X")) else data_hex
+    data = _decode_strict_hex(clean_data, allow_empty=True, field_name="data")
 
     model_id = "0x" + _read_word(data, 0).hex()
     off_model_name = int.from_bytes(_read_word(data, 1), "big")
@@ -943,7 +969,7 @@ class IndependentReplayBundle:
                     reason_code=ERR_REPLAY_BUNDLE_INVALID,
                 )
             try:
-                bytes.fromhex(clean_payload)
+                _decode_strict_hex(clean_payload, field_name="canonical_payload")
             except ValueError as exc:
                 raise IndependentReplayVerificationError(
                     f"[{ERR_REPLAY_BUNDLE_INVALID}] canonical_payload hexadecimal malformado",

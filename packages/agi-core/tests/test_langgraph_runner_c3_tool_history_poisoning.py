@@ -360,3 +360,22 @@ def test_triage_nested_payload_enforces_depth_nodes_and_dict_key_bounds() -> Non
         match=C3NestedTriageErrorCode.INVALID_LIMITS.value,
     ):
         triage_nested_payload("ok", source_label="bad_nodes", max_nodes=0)
+
+
+@pytest.mark.parametrize("ws", [" ", "\t", "\n"])
+def test_code_interpreter_request_rejects_ascii_whitespace_and_odd_wasm_hex(ws: str) -> None:
+    """F0.1: `CodeInterpreterRequest.wasm_hex` exige hex ASCII estrito de comprimento par sem espaços."""
+    from agi_core.langgraph_contract import CodeInterpreterRequest, LangGraphContractError
+
+    valid = CodeInterpreterRequest(wasm_hex="0061736d01000000")
+    assert valid.wasm_hex == "0061736d01000000"
+
+    for bad_hex in (
+        f"0061{ws}736d",
+        f"{ws}0061736d",
+        f"0061736d{ws}",
+        f"006173{ws * 2}",
+        "0061736",
+    ):
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+            CodeInterpreterRequest(wasm_hex=bad_hex)

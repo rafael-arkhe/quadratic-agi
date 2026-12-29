@@ -353,7 +353,7 @@ def validate_containment_level(
     return normalized  # type: ignore[return-value]
 
 
-_STRICT_LOWER_HEX_64_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_AACA_DIGEST_HEX_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 
 
 def validate_aaca_digest_hex(
@@ -363,18 +363,13 @@ def validate_aaca_digest_hex(
     invariant: str = "AACA-S5",
 ) -> str:
     """Valida um digest SHA-256 de 64 hexadecimais minúsculos e não zerado."""
-    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+    if not isinstance(value, str) or _AACA_DIGEST_HEX_RE.fullmatch(value) is None:
         raise AacaOperationalSeamError(
-            f"FAIL_CLOSED: campo '{field_name}' deve conter exatamente 64 hexadecimais minúsculos.",
+            f"FAIL_CLOSED: campo '{field_name}' deve conter exatamente 64 hexadecimais minúsculos ASCII estritos.",
             reason=REASON_REJECTED_NO_ADMISSION,
             invariant=invariant,
         )
-    if _STRICT_LOWER_HEX_64_RE.fullmatch(value) is None:
-        raise AacaOperationalSeamError(
-            f"FAIL_CLOSED: campo '{field_name}' contém hexadecimal inválido.",
-            reason=REASON_REJECTED_NO_ADMISSION,
-            invariant=invariant,
-        )
+    bytes.fromhex(value)
     if value == _ZERO_SHA256_HEX:
         raise AacaOperationalSeamError(
             f"FAIL_CLOSED: campo '{field_name}' não pode ser o digest zerado ({_ZERO_SHA256_HEX}).",

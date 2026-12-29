@@ -1330,3 +1330,30 @@ def test_copilot_schemas_hex_normalizers_reject_ascii_whitespace_fail_closed() -
     for bad_bytes in ("0xab cd", "0x  ", "0xabcd\n\r", "0x\t\t"):
         with pytest.raises(ValueError):
             normalize_hex_bytes(bad_bytes, "signature")
+
+
+@pytest.mark.parametrize("ws", [" ", "\t", "\n"])
+def test_f01_copilot_schemas_and_effect_ledger_reject_ascii_whitespace_hex(ws: str) -> None:
+    """F0.1: `copilot.schemas` e `validate_aaca_digest_hex` rejeitam whitespace ASCII em hex."""
+    from agi_core.copilot.effect_ledger import AacaOperationalSeamError, validate_aaca_digest_hex
+    from agi_core.copilot.schemas import (
+        normalize_address,
+        normalize_bytes32,
+        normalize_hex_bytes,
+    )
+
+    assert normalize_hex_bytes("0x") == "0x"
+    assert normalize_bytes32("0x" + ("ab" * 32)) == "0x" + ("ab" * 32)
+    assert normalize_address("0x" + ("cd" * 20)) == "0x" + ("cd" * 20)
+    assert validate_aaca_digest_hex("ab" * 32, field_name="digest") == "ab" * 32
+
+    with pytest.raises(ValueError):
+        normalize_bytes32("0x" + ("aa" * 31) + (ws * 2), "bytes32")
+    with pytest.raises(ValueError):
+        normalize_address("0x" + ("bb" * 19) + (ws * 2), "address")
+    for bad_hex in (f"0xaa{ws * 2}bb", f"{ws * 2}", f"0x{ws * 2}"):
+        with pytest.raises(ValueError):
+            normalize_hex_bytes(bad_hex, "bytes")
+
+    with pytest.raises(AacaOperationalSeamError, match="FAIL_CLOSED"):
+        validate_aaca_digest_hex(("ab" * 31) + (ws * 2), field_name="digest")

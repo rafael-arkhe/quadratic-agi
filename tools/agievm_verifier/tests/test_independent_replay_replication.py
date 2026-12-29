@@ -1073,3 +1073,114 @@ def test_check_agievm_abi_drift_detects_seams_sha256_and_reason_codes_mismatch(
         assert any("seams" in err for err in dir_errors), (case_name, dir_errors)
 
     _assert_runtime_not_in_sys_modules()
+
+
+def test_strict_hex_rejects_internal_whitespace_and_short_padded_bytes32_address() -> None:
+    """Teste consumidor fail-closed: rejeita whitespace interno e padding curto em `bytes.fromhex()`."""
+    from agievm_verifier import abi
+    from agievm_verifier.agi_n1_receipt_canon import (
+        AGI_N1_RECEIPT_SEALED_TOPIC0,
+        _encode_address,
+        _encode_bytes32,
+        decode_agi_n1_receipt_sealed_log,
+        normalize_address,
+        normalize_bytes32,
+    )
+
+    _assert_runtime_not_in_sys_modules()
+
+    short_padded_bytes32 = "0xab" + (" " * 62)
+    short_padded_address = "0xab" + (" " * 38)
+    spaced_bytes32 = "0x" + "  ".join(["aa"] * 32)
+    spaced_payload = "0xab  cd"
+
+    # 1. normalize_bytes32 e _encode_bytes32 devem rejeitar bytes32 curto preenchido com espaços.
+    with pytest.raises(ValueError):
+        normalize_bytes32(short_padded_bytes32)
+    with pytest.raises(ValueError):
+        _encode_bytes32(short_padded_bytes32)
+
+    # 2. normalize_address e _encode_address devem rejeitar address curto preenchido com espaços.
+    with pytest.raises(ValueError):
+        normalize_address(short_padded_address)
+    with pytest.raises(ValueError):
+        _encode_address(short_padded_address)
+
+    # 3. IndependentReplayBundle deve rejeitar whitespace em canonical_payload e nos campos bytes32.
+    valid_bundle = IndependentReplayBundle.create(
+        chat_seed=CHAT_SEED,
+        model_id=MODEL_ID,
+        gas_cost=GAS_COST,
+        harness_hash=HARNESS_HASH,
+    )
+    with pytest.raises(IndependentReplayVerificationError, match=ERR_REPLAY_BUNDLE_INVALID):
+        IndependentReplayBundle(
+            chat_seed=valid_bundle.chat_seed,
+            model_id=valid_bundle.model_id,
+            gas_cost=valid_bundle.gas_cost,
+            harness_hash=valid_bundle.harness_hash,
+            receipt_digest=valid_bundle.receipt_digest,
+            canonical_payload=spaced_payload,
+        )
+    for bad_field in ("chat_seed", "model_id", "harness_hash", "receipt_digest"):
+        kwargs = {
+            "chat_seed": valid_bundle.chat_seed,
+            "model_id": valid_bundle.model_id,
+            "gas_cost": valid_bundle.gas_cost,
+            "harness_hash": valid_bundle.harness_hash,
+            "receipt_digest": valid_bundle.receipt_digest,
+            bad_field: short_padded_bytes32,
+        }
+        with pytest.raises(IndependentReplayVerificationError, match=ERR_REPLAY_BUNDLE_INVALID):
+            IndependentReplayBundle(**kwargs)
+
+    # 4. decode_agi_n1_receipt_sealed_log deve rejeitar whitespace interno em `data`.
+    empty_str_offset = (13 * 32).to_bytes(32, "big")
+    zero_word = b"\x00" * 32
+    valid_log_data = b"".join(
+        [
+            zero_word,  # model_id
+            empty_str_offset,  # off_model_name
+            empty_str_offset,  # off_model_version
+            zero_word,  # policy_id
+            empty_str_offset,  # off_policy_version
+            zero_word,  # evidence_coverage
+            zero_word,  # risk_score
+            zero_word,  # safety_reason_code
+            zero_word,  # safety_veto_hash
+            zero_word,  # consent_scope
+            zero_word,  # pii_commitment
+            zero_word,  # regulatory_trail_hash
+            zero_word,  # pinned_model_id
+            zero_word,  # empty string length = 0
+        ]
+    )
+    spaced_log_data_hex = "0x" + valid_log_data.hex()[:64] + "  " + valid_log_data.hex()[64:]
+    log_with_whitespace = {
+        "topics": [
+            AGI_N1_RECEIPT_SEALED_TOPIC0,
+            CHAT_SEED,
+            MODEL_ID,
+            HARNESS_HASH,
+        ],
+        "data": spaced_log_data_hex,
+    }
+    with pytest.raises(ValueError):
+        decode_agi_n1_receipt_sealed_log(log_with_whitespace)
+
+    # 5. abi.hex_to_bytes deve rejeitar espaços internos mesmo quando os bytes válidos somam expected_len.
+    with pytest.raises(abi.AbiError):
+        abi.hex_to_bytes(spaced_bytes32, expected_len=32)
+
+    # 6. Controles positivos: entradas hexadecimais estritas permanecem válidas.
+    assert normalize_bytes32("0x" + ("ab" * 32)) == "0x" + ("ab" * 32)
+    assert len(_encode_bytes32("0x" + ("ab" * 32))) == 32
+    assert normalize_address("0x" + ("cd" * 20)) == "0x" + ("cd" * 20)
+    assert len(_encode_address("0x" + ("cd" * 20))) == 32
+    assert abi.hex_to_bytes("0x" + ("aa" * 32), expected_len=32) == b"\xaa" * 32
+    decoded_valid = decode_agi_n1_receipt_sealed_log(
+        {**log_with_whitespace, "data": "0x" + valid_log_data.hex()}
+    )
+    assert decoded_valid["receipt_hash"] == CHAT_SEED
+
+    _assert_runtime_not_in_sys_modules()
