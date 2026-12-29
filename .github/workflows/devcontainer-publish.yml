@@ -1,0 +1,169 @@
+name: Publish DevContainer Image (GHCR)
+
+on:
+  push:
+    branches:
+      - main
+      - create-quadratic-agi-repo-10910192364603196741
+    paths:
+      - ".devcontainer/**"
+      - ".github/workflows/devcontainer-publish.yml"
+  pull_request:
+    paths:
+      - ".devcontainer/**"
+      - ".github/workflows/devcontainer-publish.yml"
+  workflow_dispatch:
+    inputs:
+      publish_image:
+        description: "Publicar imagem do DevContainer em ghcr.io/rafael-arkhe/quadratic-agi-devcontainer"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: devcontainer-publish-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: ghcr.io/rafael-arkhe/quadratic-agi-devcontainer
+
+jobs:
+  build-and-scan-devcontainer:
+    name: Build & Trivy Scan DevContainer (published)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build local da variante publicada do DevContainer
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .devcontainer
+          file: .devcontainer/Dockerfile
+          target: published
+          load: true
+          push: false
+          tags: ${{ env.IMAGE_NAME }}:trivy-scan-${{ github.sha }}
+
+      - name: Validar endurecimento da imagem publicada (fail-closed)
+        env:
+          SCAN_IMAGE_REF: ${{ env.IMAGE_NAME }}:trivy-scan-${{ github.sha }}
+        run: |
+          set -euo pipefail
+          IMAGE_USER="$(docker inspect --format '{{.Config.User}}' "${SCAN_IMAGE_REF}")"
+          if [ "${IMAGE_USER}" != "vscode" ]; then
+            echo "::error::FAIL_CLOSED: imagem publicada deve executar como usuário não-root 'vscode' (obtido: '${IMAGE_USER}')."
+            exit 1
+          fi
+          if docker run --rm --entrypoint /bin/bash "${SCAN_IMAGE_REF}" -c 'command -v sudo >/dev/null 2>&1 || [ -f /etc/sudoers.d/vscode ]'; then
+            echo "::error::FAIL_CLOSED: variante publicada do DevContainer não pode conter sudo ou /etc/sudoers.d/vscode."
+            exit 1
+          fi
+
+      - name: Varredura Trivy da imagem (fail-closed)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.IMAGE_NAME }}:trivy-scan-${{ github.sha }}
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
+          format: table
+
+  publish-devcontainer:
+    name: Publish DevContainer Image to GHCR
+    needs: [build-and-scan-devcontainer]
+    if: >-
+      github.event_name != 'pull_request' &&
+      github.event_name != 'pull_request_target' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_image))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login no GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Gerar metadados OCI da imagem
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/rafael-arkhe/quadratic-agi-devcontainer
+          tags: |
+            type=sha,prefix=sha-
+            type=ref,event=branch
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build local pré-publicação para varredura Trivy
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .devcontainer
+          file: .devcontainer/Dockerfile
+          target: published
+          load: true
+          push: false
+          tags: ${{ env.IMAGE_NAME }}:trivy-scan-${{ github.sha }}
+
+      - name: Varredura Trivy pré-publicação (fail-closed)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.IMAGE_NAME }}:trivy-scan-${{ github.sha }}
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
+          format: table
+
+      - name: Publicar imagem DevContainer no GHCR
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .devcontainer
+          file: .devcontainer/Dockerfile
+          target: published
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: true
+
+      - name: Registrar resumo da publicação OCI
+        env:
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+          PUBLISHED_IMAGE: ${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Imagem DevContainer publicada no GHCR"
+            echo ""
+            echo "- Imagem: \`${PUBLISHED_IMAGE}\`"
+            echo "- Digest imutável: \`${PUBLISHED_IMAGE}@${IMAGE_DIGEST}\`"
+            echo "- Target: \`published\` (usuário não-root \`vscode\`, sem \`sudo NOPASSWD:ALL\`)"
+          } >> "${GITHUB_STEP_SUMMARY}"
