@@ -1174,18 +1174,43 @@ def test_strict_hex_rejects_internal_whitespace_and_short_padded_bytes32_address
                 canonical_payload=bad_payload,
             )
 
-    # 5. decode_agi_n1_receipt_sealed_log deve rejeitar data com whitespace interno.
-    spaced_log = {
+    # 5. decode_agi_n1_receipt_sealed_log deve rejeitar data com whitespace interno e aceitar payload válido.
+    empty_str_offset = (13 * 32).to_bytes(32, "big")
+    zero_word = b"\x00" * 32
+    valid_log_data = b"".join(
+        [
+            zero_word,  # model_id
+            empty_str_offset,  # off_model_name
+            empty_str_offset,  # off_model_version
+            zero_word,  # policy_id
+            empty_str_offset,  # off_policy_version
+            zero_word,  # evidence_coverage
+            zero_word,  # risk_score
+            zero_word,  # safety_reason_code
+            zero_word,  # safety_veto_hash
+            zero_word,  # consent_scope
+            zero_word,  # pii_commitment
+            zero_word,  # regulatory_trail_hash
+            zero_word,  # pinned_model_id
+            zero_word,  # empty string length = 0
+        ]
+    )
+    spaced_log_data_hex = "0x" + valid_log_data.hex()[:64] + "  " + valid_log_data.hex()[64:]
+    log_with_whitespace = {
         "topics": [
             AGI_N1_RECEIPT_SEALED_TOPIC0,
             CHAT_SEED,
             MODEL_ID,
             HARNESS_HASH,
         ],
-        "data": "0x" + ("00  " * 416),
+        "data": spaced_log_data_hex,
     }
     with pytest.raises(ValueError):
-        decode_agi_n1_receipt_sealed_log(spaced_log)
+        decode_agi_n1_receipt_sealed_log(log_with_whitespace)
+    decoded_valid = decode_agi_n1_receipt_sealed_log(
+        {**log_with_whitespace, "data": "0x" + valid_log_data.hex()}
+    )
+    assert decoded_valid["receipt_hash"] == CHAT_SEED
 
     # 6. abi.hex_to_bytes deve rejeitar espaços internos/externos (inclusive 62 espaços em bytes32).
     with pytest.raises(AbiError):

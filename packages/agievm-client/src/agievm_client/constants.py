@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping, Sequence
 from enum import IntEnum
 
@@ -119,6 +120,32 @@ _REASON_CODE_NAMES: dict[bytes, str] = {
 }
 
 
+_STRICT_HEX_RE = re.compile(r"[0-9a-fA-F]+")
+
+
+def _decode_strict_hex(
+    clean_hex: str,
+    *,
+    expected_len: int | None = None,
+    allow_empty: bool = False,
+    field_name: str = "hex",
+) -> bytes:
+    """Valida dígitos hexadecimais ASCII estritos em O(L) antes de `bytes.fromhex()`."""
+    if not clean_hex:
+        if not allow_empty:
+            raise ValueError(f"{field_name} hexadecimal vazio")
+        raw = b""
+    else:
+        if len(clean_hex) % 2 != 0 or _STRICT_HEX_RE.fullmatch(clean_hex) is None:
+            raise ValueError(f"{field_name} hexadecimal inválido: {clean_hex!r}")
+        raw = bytes.fromhex(clean_hex)
+    if expected_len is not None and len(raw) != expected_len:
+        raise ValueError(
+            f"{field_name} deve ter exatamente {expected_len} bytes (obtido {len(raw)})"
+        )
+    return raw
+
+
 def decode_reason_code(reason_code: bytes | str) -> str:
     """Decodifica um hash `bytes32` (ou string hexadecimal) de `ReasonCodes` para seu nome simbólico.
 
@@ -132,7 +159,7 @@ def decode_reason_code(reason_code: bytes | str) -> str:
         if cleaned.startswith(("0x", "0X")):
             cleaned = cleaned[2:]
         try:
-            raw = bytes.fromhex(cleaned)
+            raw = _decode_strict_hex(cleaned, field_name="reason_code")
         except ValueError as exc:
             raise ValueError(f"reason_code hexadecimal inválido: {reason_code!r}") from exc
     else:

@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import sys
 import unicodedata
 from collections.abc import Mapping, Sequence
@@ -479,20 +480,29 @@ FORBIDDEN_MODEL_ALIASES: frozenset[str] = frozenset(
 )
 
 
+_HEX_40_ASCII_RE = re.compile(r"[0-9a-f]{40}", re.ASCII)
+_HEX_64_ASCII_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_HEX_130_ASCII_RE = re.compile(r"[0-9a-f]{130}", re.ASCII)
+
+
 def normalize_bytes32(value: str, name: str = "bytes32") -> str:
     """Normaliza e valida um valor hexadecimal `bytes32` (64 caracteres hex com prefixo `0x`)."""
+    if not isinstance(value, str):
+        raise ValueError(f"{name} inválido (esperada string hex): {value!r}")
     cleaned = value.lower()[2:] if value.lower().startswith("0x") else value.lower()
-    if len(cleaned) != 64:
-        raise ValueError(f"{name} inválido (esperados 64 hex chars): {value!r}")
+    if _HEX_64_ASCII_RE.fullmatch(cleaned) is None:
+        raise ValueError(f"{name} inválido (esperados 64 hex chars ASCII estritos): {value!r}")
     bytes.fromhex(cleaned)
     return "0x" + cleaned
 
 
 def normalize_address(value: str, name: str = "address") -> str:
     """Normaliza e valida um endereço EVM de 20 bytes (40 caracteres hex com prefixo `0x`)."""
+    if not isinstance(value, str):
+        raise ValueError(f"{name} inválido (esperada string hex): {value!r}")
     cleaned = value.lower()[2:] if value.lower().startswith("0x") else value.lower()
-    if len(cleaned) != 40:
-        raise ValueError(f"{name} inválido (esperados 40 hex chars): {value!r}")
+    if _HEX_40_ASCII_RE.fullmatch(cleaned) is None:
+        raise ValueError(f"{name} inválido (esperados 40 hex chars ASCII estritos): {value!r}")
     bytes.fromhex(cleaned)
     return "0x" + cleaned
 
@@ -611,12 +621,9 @@ def _normalize_decision_code_bytes32(value: str) -> str:
     """Aceita tanto `bytes32` hex quanto rótulo canônico (ex.: `APPROVED`) convertendo via Keccak-256."""
     text = str(value)
     cleaned = text.lower()[2:] if text.lower().startswith("0x") else text.lower()
-    if len(cleaned) == 64:
-        try:
-            bytes.fromhex(cleaned)
-            return "0x" + cleaned
-        except ValueError:
-            pass
+    if _HEX_64_ASCII_RE.fullmatch(cleaned) is not None:
+        bytes.fromhex(cleaned)
+        return "0x" + cleaned
     if not text.strip():
         raise ValueError("decision_code não pode ser vazio")
     return keccak256_hex(text.encode("utf-8"))
@@ -1041,12 +1048,13 @@ def ecrecover_secp256k1(digest_hex: str, signature: str | bytes) -> str | None:
 
     if isinstance(signature, bytes):
         sig_bytes = signature
-    else:
+    elif isinstance(signature, str):
         cleaned = signature.lower()[2:] if signature.lower().startswith("0x") else signature.lower()
-        try:
-            sig_bytes = bytes.fromhex(cleaned)
-        except ValueError:
+        if _HEX_130_ASCII_RE.fullmatch(cleaned) is None:
             return None
+        sig_bytes = bytes.fromhex(cleaned)
+    else:
+        return None
 
     if len(sig_bytes) != 65:
         return None
@@ -1194,18 +1202,15 @@ class WorkloadAttestedReceipt:
                 f"FAIL_CLOSED: signature_scheme não suportado: {scheme_norm}"
             )
 
-        if not isinstance(self.signature, str) or not self.signature.strip():
+        if not isinstance(self.signature, str) or not self.signature:
             raise ReceiptWorkloadError("FAIL_CLOSED: campo signature obrigatório ausente ou vazio")
-        sig_cleaned = self.signature.strip().lower()
+        sig_cleaned = self.signature.lower()
         sig_hex = sig_cleaned[2:] if sig_cleaned.startswith("0x") else sig_cleaned
-        if len(sig_hex) != 130:
+        if _HEX_130_ASCII_RE.fullmatch(sig_hex) is None:
             raise ReceiptWorkloadError(
-                "FAIL_CLOSED: campo signature inválido (esperados 65 bytes / 130 hex chars)"
+                "FAIL_CLOSED: campo signature inválido (esperados 65 bytes / 130 hex chars ASCII estritos)"
             )
-        try:
-            bytes.fromhex(sig_hex)
-        except ValueError as exc:
-            raise ReceiptWorkloadError(f"FAIL_CLOSED: campo signature malformado: {exc}") from exc
+        bytes.fromhex(sig_hex)
 
         object.__setattr__(self, "workload_id", wid)
         object.__setattr__(self, "signer", signer_norm)
