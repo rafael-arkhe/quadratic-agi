@@ -208,3 +208,67 @@ def test_clean_subprocess_import_of_receipt_kernel_keeps_tcb_isolated() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_receipt_kernel_rejects_whitespace_and_non_ascii_hex_fail_closed() -> None:
+    """Rejeita fail-closed espaços/quebras de linha em todas as fronteiras hex de `receipt_kernel`."""
+    from agi_core.receipt_kernel import (
+        AGI_N1_RECEIPT_SEALED_TOPIC0,
+        _normalize_decision_code_bytes32,
+        decode_agi_n1_receipt_sealed_log,
+        ecrecover_secp256k1,
+        encode_address,
+        encode_bytes32,
+        normalize_address,
+        normalize_bytes32,
+    )
+
+    spaced_bytes32 = "0x" + ("ab" * 31) + "  "
+    newline_bytes32 = "0x" + ("ab" * 31) + "\n\t"
+    spaced_address = "0x" + ("cd" * 19) + "  "
+
+    for bad_b32 in (spaced_bytes32, newline_bytes32, " " + ("ab" * 31) + " "):
+        with pytest.raises(ValueError):
+            normalize_bytes32(bad_b32, "proposal_hash")
+        with pytest.raises(ValueError):
+            encode_bytes32(bad_b32)
+
+    for bad_addr in (spaced_address, "0x" + ("cd" * 19) + "\t\n"):
+        with pytest.raises(ValueError):
+            normalize_address(bad_addr, "gate_address")
+        with pytest.raises(ValueError):
+            encode_address(bad_addr)
+
+    # `_normalize_decision_code_bytes32` não deve tratar hex com espaços como bytes32 literal.
+    assert _normalize_decision_code_bytes32(spaced_bytes32) == keccak256_hex(
+        spaced_bytes32.encode("utf-8")
+    )
+
+    # `decode_agi_n1_receipt_sealed_log` rejeita `data` com espaços internos.
+    with pytest.raises(ValueError, match="hexadecimal inválido"):
+        decode_agi_n1_receipt_sealed_log(
+            {
+                "topics": [
+                    AGI_N1_RECEIPT_SEALED_TOPIC0,
+                    ZERO_BYTES32,
+                    ZERO_BYTES32,
+                    APPROVED_CODE,
+                ],
+                "data": "0x00 00",
+            }
+        )
+
+    # `ecrecover_secp256k1` e `WorkloadAttestedReceipt` rejeitam assinatura com espaços internos.
+    expected_wid = keccak256_hex(b"tee-workload:strict-hex-test:v1")
+    valid_receipt = _build_base_receipt_mapping(workload_id=expected_wid)
+    valid_sig_body = valid_receipt["signature"][2:]
+    spaced_sig_same_bytes = "0x" + valid_sig_body[:64] + "  " + valid_sig_body[64:]
+    spaced_sig_130_chars = "0x" + valid_sig_body[:128] + "  "
+
+    assert ecrecover_secp256k1(valid_receipt["receipt_hash"], spaced_sig_same_bytes) is None
+    assert ecrecover_secp256k1(valid_receipt["receipt_hash"], spaced_sig_130_chars) is None
+
+    bad_sig_receipt = dict(valid_receipt)
+    bad_sig_receipt["signature"] = spaced_sig_130_chars
+    with pytest.raises(ReceiptWorkloadError, match="FAIL_CLOSED"):
+        WorkloadAttestedReceipt.from_mapping(bad_sig_receipt)
