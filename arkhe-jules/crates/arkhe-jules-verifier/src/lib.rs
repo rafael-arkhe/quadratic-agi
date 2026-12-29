@@ -10,6 +10,10 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+/// Limite padrão de bytes lidos por fluxo (`stdout` ou `stderr`) de cada subprocesso do verificador.
+pub const DEFAULT_MAX_COMMAND_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Limite máximo em bytes permitido ao carregar o arquivo JSON de `SandboxVerifierConfig`.
+pub const MAX_VERIFIER_CONFIG_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Error)]
 pub enum VerifierError {
@@ -25,6 +29,12 @@ pub enum VerifierError {
     NoAllowlistedCommands,
     #[error("sandbox test command '{command}' timed out after {timeout_secs}s")]
     CommandTimeout { command: String, timeout_secs: u64 },
+    #[error("sandbox command '{command}' exceeded {stream} output limit of {max_bytes} bytes")]
+    OutputLimitExceeded {
+        command: String,
+        stream: &'static str,
+        max_bytes: usize,
+    },
     #[error("sandbox test command execution failed: {0}")]
     CommandExecFailed(String),
     #[error("verification bundle signing failed: {0}")]
@@ -66,8 +76,13 @@ fn default_command_timeout() -> Duration {
     DEFAULT_COMMAND_TIMEOUT
 }
 
+fn default_max_command_output_bytes() -> usize {
+    DEFAULT_MAX_COMMAND_OUTPUT_BYTES
+}
+
 /// Configuration for the independent sandboxed verification runner.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SandboxVerifierConfig {
     #[serde(default = "default_signer_key_id")]
     pub signer_key_id: String,
@@ -82,6 +97,9 @@ pub struct SandboxVerifierConfig {
     /// Per-command execution timeout.
     #[serde(default = "default_command_timeout")]
     pub command_timeout: Duration,
+    /// Teto máximo de bytes capturados por fluxo (`stdout` ou `stderr`) em cada subprocesso.
+    #[serde(default = "default_max_command_output_bytes")]
+    pub max_command_output_bytes: usize,
 }
 
 impl Default for SandboxVerifierConfig {
@@ -92,7 +110,56 @@ impl Default for SandboxVerifierConfig {
             allowed_commands: Vec::new(),
             disallowed_path_prefixes: default_disallowed_path_prefixes(),
             command_timeout: default_command_timeout(),
+            max_command_output_bytes: default_max_command_output_bytes(),
         }
+    }
+}
+
+impl SandboxVerifierConfig {
+    /// Valida o contrato fail-closed da configuração do verificador em sandbox.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.signer_key_id.trim().is_empty() {
+            return Err("signer_key_id não pode estar vazio".into());
+        }
+        if self.repo_sources.is_empty() {
+            return Err("repo_sources deve definir ao menos um repositório".into());
+        }
+        if self
+            .repo_sources
+            .iter()
+            .any(|(repo, source)| repo.trim().is_empty() || source.trim().is_empty())
+        {
+            return Err("repo_sources não pode conter chave ou origem vazia".into());
+        }
+        if self.allowed_commands.is_empty() {
+            return Err("allowed_commands deve definir ao menos um comando".into());
+        }
+        if self
+            .allowed_commands
+            .iter()
+            .any(|cmd| cmd.is_empty() || cmd[0].trim().is_empty())
+        {
+            return Err("allowed_commands não pode conter comando vazio".into());
+        }
+        if self.disallowed_path_prefixes.is_empty() {
+            return Err(
+                "disallowed_path_prefixes deve definir ao menos um prefixo protegido".into(),
+            );
+        }
+        if self
+            .disallowed_path_prefixes
+            .iter()
+            .any(|prefix| prefix.trim().is_empty())
+        {
+            return Err("disallowed_path_prefixes não pode conter entrada vazia".into());
+        }
+        if self.command_timeout.is_zero() {
+            return Err("command_timeout deve ser maior que zero".into());
+        }
+        if self.max_command_output_bytes == 0 {
+            return Err("max_command_output_bytes deve ser maior que zero".into());
+        }
+        Ok(())
     }
 }
 
@@ -105,6 +172,15 @@ pub struct SandboxVerificationRunner {
 }
 
 impl SandboxVerificationRunner {
+    /// Constrói o verificador em sandbox validando o contrato fail-closed da configuração.
+    pub fn try_new(config: SandboxVerifierConfig, signing_key: SigningKey) -> Result<Self, String> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            signing_key,
+        })
+    }
+
     pub fn new(config: SandboxVerifierConfig, signing_key: SigningKey) -> Self {
         Self {
             config,
@@ -230,12 +306,62 @@ impl Drop for TempWorkspaceGuard {
     }
 }
 
+#[derive(Debug)]
+enum PipeReadError {
+    LimitExceeded,
+    Io(std::io::Error),
+}
+
+async fn read_pipe_bounded<R>(
+    pipe: Option<R>,
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, PipeReadError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let Some(reader) = pipe else {
+        return Ok(Vec::new());
+    };
+    let limit = (max_output_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    let mut limited = reader.take(limit);
+    limited
+        .read_to_end(&mut buf)
+        .await
+        .map_err(PipeReadError::Io)?;
+    if buf.len() > max_output_bytes {
+        return Err(PipeReadError::LimitExceeded);
+    }
+    Ok(buf)
+}
+
+async fn terminate_process_group(
+    child: &mut tokio::process::Child,
+    pgid: Option<u32>,
+    already_reaped: bool,
+) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id().or(pgid) {
+        // Terminate the entire process group (-pgid) before reaping the child.
+        unsafe {
+            let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
+    if !already_reaped {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
 async fn run_command_with_timeout(
     program: &str,
     args: &[String],
     cwd: &Path,
     extra_env: &[(&str, &str)],
     timeout: Duration,
+    max_output_bytes: usize,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), VerifierError> {
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -274,50 +400,112 @@ async fn run_command_with_timeout(
     let mut child = cmd
         .spawn()
         .map_err(|e| VerifierError::CommandExecFailed(format!("{program}: {e}")))?;
+    let child_pgid = child.id();
+    let command_label = if args.is_empty() {
+        program.to_string()
+    } else {
+        format!("{program} {}", args.join(" "))
+    };
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stdout_pipe.take() {
-            let _ = s.read_to_end(&mut buf).await;
-        }
-        buf
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stderr_pipe.take() {
-            let _ = s.read_to_end(&mut buf).await;
-        }
-        buf
-    });
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let mut stdout_task = tokio::spawn(read_pipe_bounded(stdout_pipe, max_output_bytes));
+    let mut stderr_task = tokio::spawn(read_pipe_bounded(stderr_pipe, max_output_bytes));
 
-    match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => {
-            let stdout = stdout_task.await.unwrap_or_default();
-            let stderr = stderr_task.await.unwrap_or_default();
-            let code = status.code().unwrap_or(-1);
-            Ok((code, stdout, stderr))
-        }
-        Ok(Err(e)) => {
-            stdout_task.abort();
-            stderr_task.abort();
-            Err(VerifierError::CommandExecFailed(format!("{program}: {e}")))
-        }
-        Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = child.id() {
-                // Terminate the entire process group (-pgid) before reaping the child.
-                unsafe {
-                    let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    let mut stdout_buf: Option<Vec<u8>> = None;
+    let mut stderr_buf: Option<Vec<u8>> = None;
+    let mut exit_status: Option<std::process::ExitStatus> = None;
+
+    let run_result = tokio::time::timeout(timeout, async {
+        while stdout_buf.is_none() || stderr_buf.is_none() || exit_status.is_none() {
+            tokio::select! {
+                res = &mut stdout_task, if stdout_buf.is_none() => {
+                    match res {
+                        Ok(Ok(buf)) => stdout_buf = Some(buf),
+                        Ok(Err(PipeReadError::LimitExceeded)) => {
+                            stderr_task.abort();
+                            terminate_process_group(&mut child, child_pgid, exit_status.is_some()).await;
+                            return Err(VerifierError::OutputLimitExceeded {
+                                command: command_label.clone(),
+                                stream: "stdout",
+                                max_bytes: max_output_bytes,
+                            });
+                        }
+                        Ok(Err(PipeReadError::Io(e))) => {
+                            stderr_task.abort();
+                            terminate_process_group(&mut child, child_pgid, exit_status.is_some()).await;
+                            return Err(VerifierError::CommandExecFailed(format!(
+                                "{program} stdout read failed: {e}"
+                            )));
+                        }
+                        Err(e) => {
+                            stderr_task.abort();
+                            terminate_process_group(&mut child, child_pgid, exit_status.is_some()).await;
+                            return Err(VerifierError::CommandExecFailed(format!(
+                                "{program} stdout reader task failed: {e}"
+                            )));
+                        }
+                    }
+                }
+                res = &mut stderr_task, if stderr_buf.is_none() => {
+                    match res {
+                        Ok(Ok(buf)) => stderr_buf = Some(buf),
+                        Ok(Err(PipeReadError::LimitExceeded)) => {
+                            stdout_task.abort();
+                            terminate_process_group(&mut child, child_pgid, exit_status.is_some()).await;
+                            return Err(VerifierError::OutputLimitExceeded {
+                                command: command_label.clone(),
+                                stream: "stderr",
+                                max_bytes: max_output_bytes,
+                            });
+                        }
+                        Ok(Err(PipeReadError::Io(e))) => {
+                            stdout_task.abort();
+                            terminate_process_group(&mut child, child_pgid, exit_status.is_some()).await;
+                            return Err(VerifierError::CommandExecFailed(format!(
+                                "{program} stderr read failed: {e}"
+                            )));
+                        }
+                        Err(e) => {
+                            stdout_task.abort();
+                            terminate_process_group(&mut child, child_pgid, exit_status.is_some()).await;
+                            return Err(VerifierError::CommandExecFailed(format!(
+                                "{program} stderr reader task failed: {e}"
+                            )));
+                        }
+                    }
+                }
+                res = child.wait(), if exit_status.is_none() => {
+                    match res {
+                        Ok(status) => exit_status = Some(status),
+                        Err(e) => {
+                            stdout_task.abort();
+                            stderr_task.abort();
+                            terminate_process_group(&mut child, child_pgid, false).await;
+                            return Err(VerifierError::CommandExecFailed(format!("{program}: {e}")));
+                        }
+                    }
                 }
             }
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        }
+
+        let code = exit_status.and_then(|s| s.code()).unwrap_or(-1);
+        Ok((
+            code,
+            stdout_buf.unwrap_or_default(),
+            stderr_buf.unwrap_or_default(),
+        ))
+    })
+    .await;
+
+    match run_result {
+        Ok(res) => res,
+        Err(_) => {
+            terminate_process_group(&mut child, child_pgid, exit_status.is_some()).await;
             stdout_task.abort();
             stderr_task.abort();
             Err(VerifierError::CommandTimeout {
-                command: format!("{program} {}", args.join(" ")),
+                command: command_label,
                 timeout_secs: timeout.as_secs(),
             })
         }
@@ -360,6 +548,7 @@ impl DiffVerifier for SandboxVerificationRunner {
             workspace.path(),
             &[],
             self.config.command_timeout,
+            self.config.max_command_output_bytes,
         )
         .await?;
         if clone_code != 0 {
@@ -387,6 +576,7 @@ impl DiffVerifier for SandboxVerificationRunner {
             &repo_dir,
             &index_env,
             self.config.command_timeout,
+            self.config.max_command_output_bytes,
         )
         .await?;
         if rt_code != 0 {
@@ -408,6 +598,7 @@ impl DiffVerifier for SandboxVerificationRunner {
             &repo_dir,
             &index_env,
             self.config.command_timeout,
+            self.config.max_command_output_bytes,
         )
         .await?;
 
@@ -436,6 +627,7 @@ impl DiffVerifier for SandboxVerificationRunner {
                 &repo_dir,
                 &index_env,
                 self.config.command_timeout,
+                self.config.max_command_output_bytes,
             )
             .await?;
             if cached_code != 0 {
@@ -457,6 +649,7 @@ impl DiffVerifier for SandboxVerificationRunner {
                 &repo_dir,
                 &index_env,
                 self.config.command_timeout,
+                self.config.max_command_output_bytes,
             )
             .await?;
             if raw_code != 0 {
@@ -497,6 +690,7 @@ impl DiffVerifier for SandboxVerificationRunner {
                 &repo_dir,
                 &[],
                 self.config.command_timeout,
+                self.config.max_command_output_bytes,
             )
             .await?;
             if apply_code != 0 {
@@ -517,6 +711,7 @@ impl DiffVerifier for SandboxVerificationRunner {
                     &repo_dir,
                     &[],
                     self.config.command_timeout,
+                    self.config.max_command_output_bytes,
                 )
                 .await?;
                 if exit_code != 0 {
@@ -834,9 +1029,16 @@ mod tests {
         let pid_file = ws.path().join("grandchild.pid");
         let script = format!("sleep 60 & echo $! > '{}' ; wait", pid_file.display());
         let args = vec!["-c".to_string(), script];
-        let err = run_command_with_timeout("sh", &args, ws.path(), &[], Duration::from_millis(300))
-            .await
-            .unwrap_err();
+        let err = run_command_with_timeout(
+            "sh",
+            &args,
+            ws.path(),
+            &[],
+            Duration::from_millis(300),
+            DEFAULT_MAX_COMMAND_OUTPUT_BYTES,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, VerifierError::CommandTimeout { .. }));
 
         // Give the kernel a brief moment to clean up the killed process group.
@@ -851,5 +1053,224 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_with_timeout_rejects_oversized_stdout_and_stderr_fail_closed() {
+        const TEST_MAX_BYTES: usize = 1024;
+        let ws = TempWorkspaceGuard::create().unwrap();
+
+        // 1. Saída exata no limite (== TEST_MAX_BYTES) deve ser aceita.
+        let exact_args = vec![
+            "-c".to_string(),
+            format!("head -c {TEST_MAX_BYTES} /dev/zero"),
+        ];
+        let (code, stdout, stderr) = run_command_with_timeout(
+            "sh",
+            &exact_args,
+            ws.path(),
+            &[],
+            Duration::from_secs(2),
+            TEST_MAX_BYTES,
+        )
+        .await
+        .expect("output at exact byte limit should succeed");
+        assert_eq!(code, 0);
+        assert_eq!(stdout.len(), TEST_MAX_BYTES);
+        assert!(stderr.is_empty());
+
+        // 2. Estouro em stdout (> TEST_MAX_BYTES) com processo neto deve falhar fechado e encerrar -pgid.
+        let stdout_pid_file = ws.path().join("stdout_grandchild.pid");
+        let stdout_script = format!(
+            "sleep 60 & echo $! > '{}' ; head -c 65536 /dev/zero ; wait",
+            stdout_pid_file.display()
+        );
+        let stdout_args = vec!["-c".to_string(), stdout_script];
+        let stdout_err = run_command_with_timeout(
+            "sh",
+            &stdout_args,
+            ws.path(),
+            &[],
+            Duration::from_secs(2),
+            TEST_MAX_BYTES,
+        )
+        .await
+        .expect_err("oversized stdout must fail closed");
+        assert!(
+            matches!(
+                stdout_err,
+                VerifierError::OutputLimitExceeded {
+                    stream: "stdout",
+                    max_bytes: TEST_MAX_BYTES,
+                    ..
+                }
+            ),
+            "expected OutputLimitExceeded for stdout, got: {stdout_err:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(pid_str) = std::fs::read_to_string(&stdout_pid_file) {
+            if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                assert!(
+                    !alive,
+                    "grandchild process {pid} survived stdout output-limit teardown"
+                );
+            }
+        }
+
+        // 3. Estouro em stderr (> TEST_MAX_BYTES) com processo neto deve falhar fechado e encerrar -pgid.
+        let stderr_pid_file = ws.path().join("stderr_grandchild.pid");
+        let stderr_script = format!(
+            "sleep 60 & echo $! > '{}' ; head -c 65536 /dev/zero >&2 ; wait",
+            stderr_pid_file.display()
+        );
+        let stderr_args = vec!["-c".to_string(), stderr_script];
+        let stderr_err = run_command_with_timeout(
+            "sh",
+            &stderr_args,
+            ws.path(),
+            &[],
+            Duration::from_secs(2),
+            TEST_MAX_BYTES,
+        )
+        .await
+        .expect_err("oversized stderr must fail closed");
+        assert!(
+            matches!(
+                stderr_err,
+                VerifierError::OutputLimitExceeded {
+                    stream: "stderr",
+                    max_bytes: TEST_MAX_BYTES,
+                    ..
+                }
+            ),
+            "expected OutputLimitExceeded for stderr, got: {stderr_err:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(pid_str) = std::fs::read_to_string(&stderr_pid_file) {
+            if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                assert!(
+                    !alive,
+                    "grandchild process {pid} survived stderr output-limit teardown"
+                );
+            }
+        }
+
+        // 4. Fronteira exatamente 1 byte acima (TEST_MAX_BYTES + 1) também deve falhar fechado.
+        let one_over_args = vec![
+            "-c".to_string(),
+            format!("head -c {} /dev/zero", TEST_MAX_BYTES + 1),
+        ];
+        let one_over_err = run_command_with_timeout(
+            "sh",
+            &one_over_args,
+            ws.path(),
+            &[],
+            Duration::from_secs(2),
+            TEST_MAX_BYTES,
+        )
+        .await
+        .expect_err("output 1 byte above limit must fail closed");
+        assert!(matches!(
+            one_over_err,
+            VerifierError::OutputLimitExceeded {
+                stream: "stdout",
+                max_bytes: TEST_MAX_BYTES,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_pipe_bounded_propagates_io_errors_without_discarding() {
+        struct FailingReader;
+
+        impl tokio::io::AsyncRead for FailingReader {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated pipe read failure",
+                )))
+            }
+        }
+
+        let err = read_pipe_bounded(Some(FailingReader), 1024)
+            .await
+            .expect_err("I/O error must propagate instead of being discarded");
+        assert!(
+            matches!(err, PipeReadError::Io(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe)
+        );
+    }
+
+    #[test]
+    fn sandbox_verifier_config_try_new_rejects_invalid_bounds() {
+        let signing_key = SigningKey::from_bytes(&[77u8; 32]);
+        let mut valid_repos = HashMap::new();
+        valid_repos.insert("owner/demo".into(), "/tmp/demo".into());
+
+        let base_valid = SandboxVerifierConfig {
+            repo_sources: valid_repos,
+            allowed_commands: vec![vec!["cargo".into(), "test".into()]],
+            ..SandboxVerifierConfig::default()
+        };
+        assert!(
+            SandboxVerificationRunner::try_new(base_valid.clone(), signing_key.clone()).is_ok()
+        );
+
+        // signer_key_id vazio ou em branco deve falhar.
+        let mut cfg = base_valid.clone();
+        cfg.signer_key_id = "   ".into();
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        // repo_sources vazio ou com chave/valor em branco deve falhar.
+        let mut cfg = base_valid.clone();
+        cfg.repo_sources.clear();
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        let mut cfg = base_valid.clone();
+        cfg.repo_sources.insert("  ".into(), "/tmp/demo".into());
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        let mut cfg = base_valid.clone();
+        cfg.repo_sources.insert("owner/empty".into(), " ".into());
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        // allowed_commands vazio ou com comando/executável em branco deve falhar.
+        let mut cfg = base_valid.clone();
+        cfg.allowed_commands.clear();
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        let mut cfg = base_valid.clone();
+        cfg.allowed_commands.push(vec![]);
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        let mut cfg = base_valid.clone();
+        cfg.allowed_commands.push(vec!["  ".into()]);
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        // disallowed_path_prefixes vazio ou com entrada em branco deve falhar.
+        let mut cfg = base_valid.clone();
+        cfg.disallowed_path_prefixes.clear();
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        let mut cfg = base_valid.clone();
+        cfg.disallowed_path_prefixes.push(" ".into());
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        // command_timeout == 0 deve falhar.
+        let mut cfg = base_valid.clone();
+        cfg.command_timeout = Duration::ZERO;
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key.clone()).is_err());
+
+        // max_command_output_bytes == 0 deve falhar.
+        let mut cfg = base_valid;
+        cfg.max_command_output_bytes = 0;
+        assert!(SandboxVerificationRunner::try_new(cfg, signing_key).is_err());
     }
 }

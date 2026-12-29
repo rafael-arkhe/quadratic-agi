@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 import tempfile
@@ -489,6 +490,265 @@ jobs:
         self.assertIn("guard_ref=a32075c1280c2286e04db67289cc027dd6e7800b", violations[0])
         self.assertIn("tools_ref=9772ff843095f57b760c62e21a8f2f50b50f62d0", violations[1])
         self.assertIn("input 'hub_ref' deve ser SHA-40", violations[2])
+
+    def test_dora_workflow_pin_matches_hub_ref_and_excludes_buggy_revision(self) -> None:
+        dora_uses_re = re.compile(
+            r"^[ \t]+uses:\s*rafael-arkhe/arkhe/\.github/workflows/reusable-dora-metrics\.yml@([0-9a-f]{40})\b",
+            re.MULTILINE,
+        )
+        dora_hub_ref_re = re.compile(
+            r"^[ \t]+hub_ref:\s*['\"]?([0-9a-f]{40})['\"]?\s*(?:#.*)?$",
+            re.MULTILINE,
+        )
+        denylist_dora_shas = frozenset({"da5bb1e39158a8cec5cb6ea2aff2dd05344d6c49"})
+
+        workflow_path = REPO_ROOT / ".github" / "workflows" / "dora-metrics.yml"
+        self.assertTrue(workflow_path.is_file(), f"Workflow ausente: {workflow_path}")
+        content = workflow_path.read_text(encoding="utf-8")
+
+        uses_match = dora_uses_re.search(content)
+        self.assertIsNotNone(
+            uses_match,
+            msg="dora-metrics.yml deve fixar reusable-dora-metrics.yml por SHA-40 hexadecimal.",
+        )
+        hub_ref_match = dora_hub_ref_re.search(content)
+        self.assertIsNotNone(
+            hub_ref_match,
+            msg="dora-metrics.yml deve declarar with.hub_ref com SHA-40 hexadecimal.",
+        )
+        assert uses_match is not None and hub_ref_match is not None
+
+        uses_sha = uses_match.group(1)
+        hub_ref_sha = hub_ref_match.group(1)
+        self.assertEqual(
+            uses_sha,
+            hub_ref_sha,
+            msg=f"Drift detectado em dora-metrics.yml: uses@{uses_sha} != hub_ref={hub_ref_sha}",
+        )
+        self.assertNotIn(
+            uses_sha,
+            denylist_dora_shas,
+            msg=f"dora-metrics.yml referencia SHA DORA obsoleto com viés multi-workflow: {uses_sha}",
+        )
+
+    def test_devcontainer_publish_workflow_contract(self) -> None:
+        workflow_path = REPO_ROOT / ".github" / "workflows" / "devcontainer-publish.yml"
+        self.assertTrue(
+            workflow_path.is_file(),
+            msg="Workflow dedicado .github/workflows/devcontainer-publish.yml ausente.",
+        )
+        workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(workflow, dict)
+
+        top_permissions = workflow.get("permissions")
+        self.assertEqual(
+            top_permissions,
+            {"contents": "read"},
+            msg=f"Permissões de nível superior devem ser estritamente contents: read (obtido: {top_permissions!r}).",
+        )
+
+        concurrency = workflow.get("concurrency")
+        self.assertIsInstance(concurrency, dict)
+        self.assertTrue(str(concurrency.get("group", "")).strip())
+        self.assertIn("cancel-in-progress", concurrency)
+
+        on_block = workflow.get("on") if "on" in workflow else workflow.get(True)
+        self.assertIsInstance(on_block, dict)
+        for trigger in ("push", "pull_request"):
+            trigger_cfg = on_block.get(trigger)
+            self.assertIsInstance(
+                trigger_cfg, dict, f"Gatilho '{trigger}' deve definir filtros paths."
+            )
+            paths = trigger_cfg.get("paths") or []
+            self.assertIn(".devcontainer/**", paths)
+            self.assertIn(".github/workflows/devcontainer-publish.yml", paths)
+
+        jobs = workflow.get("jobs") or {}
+        self.assertIn("build-and-scan-devcontainer", jobs)
+        self.assertIn("publish-devcontainer", jobs)
+
+        sha40_uses_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+        for job_id, job_cfg in jobs.items():
+            for step_idx, step in enumerate(job_cfg.get("steps") or [], start=1):
+                uses = str(step.get("uses", "")).strip()
+                if uses:
+                    self.assertRegex(
+                        uses,
+                        sha40_uses_re,
+                        msg=f"devcontainer-publish.yml job={job_id} step={step_idx}: '{uses}' deve estar pinado em SHA-40.",
+                    )
+
+        scan_job = jobs["build-and-scan-devcontainer"]
+        self.assertEqual(scan_job.get("permissions"), {"contents": "read"})
+        scan_steps = scan_job.get("steps") or []
+        scan_build_steps = [
+            s for s in scan_steps if str(s.get("uses", "")).startswith("docker/build-push-action@")
+        ]
+        self.assertEqual(len(scan_build_steps), 1)
+        scan_build_with = scan_build_steps[0].get("with") or {}
+        self.assertEqual(scan_build_with.get("file"), ".devcontainer/Dockerfile")
+        self.assertEqual(scan_build_with.get("target"), "published")
+        self.assertIs(scan_build_with.get("load"), True)
+        self.assertIs(scan_build_with.get("push"), False)
+
+        scan_trivy_steps = [
+            s for s in scan_steps if str(s.get("uses", "")).startswith("aquasecurity/trivy-action@")
+        ]
+        self.assertEqual(len(scan_trivy_steps), 1)
+        scan_trivy_with = scan_trivy_steps[0].get("with") or {}
+        self.assertEqual(scan_trivy_with.get("scan-type"), "image")
+        self.assertEqual(str(scan_trivy_with.get("exit-code")), "1")
+        self.assertIn("HIGH", str(scan_trivy_with.get("severity", "")))
+        self.assertIn("CRITICAL", str(scan_trivy_with.get("severity", "")))
+
+        publish_job = jobs["publish-devcontainer"]
+        needs = publish_job.get("needs", [])
+        if isinstance(needs, str):
+            needs = [needs]
+        self.assertIn("build-and-scan-devcontainer", needs)
+
+        job_if = publish_job.get("if")
+        self.assertIs(
+            cwp.evaluate_if_for_event(job_if, "pull_request"),
+            False,
+            msg=f"Job publish-devcontainer deve excluir 'pull_request': {job_if!r}",
+        )
+        self.assertIs(
+            cwp.evaluate_if_for_event(job_if, "pull_request_target"),
+            False,
+            msg=f"Job publish-devcontainer deve excluir 'pull_request_target': {job_if!r}",
+        )
+        self.assertEqual(
+            publish_job.get("permissions"),
+            {"contents": "read", "packages": "write"},
+            msg="Job publish-devcontainer deve declarar exatamente contents: read e packages: write.",
+        )
+
+        pub_steps = publish_job.get("steps") or []
+        login_steps = [
+            s for s in pub_steps if str(s.get("uses", "")).startswith("docker/login-action@")
+        ]
+        self.assertEqual(len(login_steps), 1)
+        self.assertEqual((login_steps[0].get("with") or {}).get("registry"), "ghcr.io")
+
+        meta_steps = [
+            s for s in pub_steps if str(s.get("uses", "")).startswith("docker/metadata-action@")
+        ]
+        self.assertEqual(len(meta_steps), 1)
+        self.assertEqual(
+            (meta_steps[0].get("with") or {}).get("images"),
+            "ghcr.io/rafael-arkhe/quadratic-agi-devcontainer",
+        )
+
+        trivy_idx = next(
+            (
+                idx
+                for idx, step in enumerate(pub_steps)
+                if str(step.get("uses", "")).startswith("aquasecurity/trivy-action@")
+            ),
+            None,
+        )
+        push_idx = next(
+            (
+                idx
+                for idx, step in enumerate(pub_steps)
+                if str(step.get("uses", "")).startswith("docker/build-push-action@")
+                and (step.get("with") or {}).get("push") is True
+            ),
+            None,
+        )
+        self.assertIsNotNone(trivy_idx, "Job publish-devcontainer deve executar varredura Trivy.")
+        self.assertIsNotNone(push_idx, "Job publish-devcontainer deve executar push para o GHCR.")
+        assert trivy_idx is not None and push_idx is not None
+        self.assertLess(
+            trivy_idx,
+            push_idx,
+            msg="Varredura Trivy fail-closed deve ocorrer antes do push da imagem no GHCR.",
+        )
+
+        pub_trivy_with = pub_steps[trivy_idx].get("with") or {}
+        self.assertEqual(pub_trivy_with.get("scan-type"), "image")
+        self.assertEqual(str(pub_trivy_with.get("exit-code")), "1")
+
+        push_with = pub_steps[push_idx].get("with") or {}
+        self.assertEqual(push_with.get("file"), ".devcontainer/Dockerfile")
+        self.assertEqual(push_with.get("target"), "published")
+        self.assertIs(push_with.get("push"), True)
+        self.assertIs(push_with.get("provenance"), True)
+        self.assertIs(push_with.get("sbom"), True)
+
+    def test_devcontainer_dockerfile_published_stage_excludes_sudo_nopasswd(self) -> None:
+        dockerfile_path = REPO_ROOT / ".devcontainer" / "Dockerfile"
+        self.assertTrue(dockerfile_path.is_file(), ".devcontainer/Dockerfile ausente.")
+        content = dockerfile_path.read_text(encoding="utf-8")
+
+        stage_re = re.compile(r"^FROM\s+\S+(?:\s+AS\s+([A-Za-z0-9_.-]+))?\s*$", re.IGNORECASE)
+        stages: dict[str, list[str]] = {}
+        stage_order: list[str] = []
+        current_stage: str | None = None
+
+        for line in content.splitlines():
+            match = stage_re.match(line.strip())
+            if match:
+                stage_name = (match.group(1) or f"stage_{len(stage_order)}").lower()
+                current_stage = stage_name
+                stage_order.append(stage_name)
+                stages[stage_name] = []
+            elif current_stage is not None:
+                stages[current_stage].append(line)
+
+        self.assertIn("base", stages, ".devcontainer/Dockerfile deve definir estágio 'base'.")
+        self.assertIn("dev", stages, ".devcontainer/Dockerfile deve definir estágio 'dev'.")
+        self.assertIn(
+            "published",
+            stages,
+            ".devcontainer/Dockerfile deve definir estágio 'published'.",
+        )
+        self.assertEqual(
+            stage_order[-1],
+            "published",
+            msg="O estágio final padrão de .devcontainer/Dockerfile deve ser 'published' (fail-closed).",
+        )
+
+        for hardened_stage in ("base", "published"):
+            stage_body = "\n".join(stages[hardened_stage])
+            self.assertNotIn(
+                "NOPASSWD:ALL",
+                stage_body,
+                msg=f"Estágio '{hardened_stage}' não pode conceder sudo NOPASSWD:ALL.",
+            )
+            self.assertNotIn(
+                "/etc/sudoers.d",
+                stage_body,
+                msg=f"Estágio '{hardened_stage}' não pode configurar /etc/sudoers.d.",
+            )
+            self.assertNotRegex(
+                stage_body,
+                r"(?m)^\s*sudo\s*\\?$",
+                msg=f"Estágio '{hardened_stage}' não pode instalar o pacote sudo.",
+            )
+
+        published_body = "\n".join(stages["published"])
+        self.assertRegex(
+            published_body,
+            r"(?m)^USER\s+(?!root\b)\S+",
+            msg="Estágio 'published' deve declarar USER não-root explícito.",
+        )
+
+        dev_body = "\n".join(stages["dev"])
+        self.assertIn(
+            "NOPASSWD:ALL",
+            dev_body,
+            msg="Estágio 'dev' deve manter sudo NOPASSWD:ALL isolado para desenvolvimento local.",
+        )
+
+        devcontainer_json_path = REPO_ROOT / ".devcontainer" / "devcontainer.json"
+        devcontainer_cfg = json.loads(devcontainer_json_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            (devcontainer_cfg.get("build") or {}).get("target"),
+            "dev",
+            msg=".devcontainer/devcontainer.json deve selecionar build.target='dev'.",
+        )
 
 
 if __name__ == "__main__":

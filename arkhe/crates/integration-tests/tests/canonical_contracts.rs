@@ -22,24 +22,24 @@ fn test_canonical_arkhe_mmr_and_core_digest_alignment() {
 #[tokio::test]
 async fn test_canonical_wormgraph_commit_and_read() {
     let graph = WormGraph::new();
-    let record_hash = Digest32::blake3(b"quadratic-agi:evidence:v1\0", b"registro-1");
     let subject = Digest32::blake3(b"quadratic-agi:subject:v1\0", b"pesquisa-mmr");
     let payload_digest = Digest32::blake3(b"quadratic-agi:payload:v1\0", b"dados-canonicos");
 
-    let envelope = EvidenceEnvelope {
-        record_hash,
+    let mut envelope = EvidenceEnvelope {
+        record_hash: Digest32::ZERO,
         kind: "quadratic-agi:research-proof".to_string(),
         subject,
         payload_digest,
         policy_digest: None,
         causal_parents: vec![],
     };
+    envelope.record_hash = WormGraph::compute_record_hash(&envelope);
 
     let committed = graph.append_verified(envelope.clone()).await.unwrap();
-    assert_eq!(committed, record_hash);
+    assert_eq!(committed, envelope.record_hash);
 
     let loaded = graph
-        .get(record_hash)
+        .get(envelope.record_hash)
         .await
         .unwrap()
         .expect("envelope recuperado do arkhe-wormgraph canonico");

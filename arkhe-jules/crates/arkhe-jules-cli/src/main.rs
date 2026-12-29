@@ -49,6 +49,13 @@ enum Cmd {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Solicita ao arkhe-jules-daemon a recuperação explícita de HoldOnFault do journal SQLite,
+    /// quarentenando atomicamente operações InFlight órfãs antes de reexpor o estado Healthy.
+    ReconcileJournalHold {
+        /// Caminho do socket Unix do arkhe-jules-daemon (ou ARKHE_JULES_SOCKET).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Promove uma operação em AwaitingReview para Completed no daemon após verificação de aprovação.
     Promote {
         /// Identificador operation_id (32 bytes em hex) da operação em AwaitingReview.
@@ -222,6 +229,22 @@ async fn execute_reconcile_via_daemon(socket_path: &Path) -> Result<Vec<Reconcil
     }
 }
 
+async fn execute_reconcile_journal_hold_via_daemon(
+    socket_path: &Path,
+) -> Result<Vec<ReconcileOutcome>> {
+    match send_daemon_request(socket_path, &DaemonRequest::ReconcileJournalHold).await? {
+        DaemonResponse::Reconciled { outcomes } => Ok(outcomes),
+        DaemonResponse::Error { code, message } => {
+            anyhow::bail!(
+                "arkhe-jules-daemon rejeitou a recuperação de HoldOnFault [{code}]: {message}"
+            );
+        }
+        other => {
+            anyhow::bail!("resposta inesperada do arkhe-jules-daemon: {other:?}");
+        }
+    }
+}
+
 async fn execute_health_via_daemon(socket_path: &Path) -> Result<HealthStatus> {
     match send_daemon_request(socket_path, &DaemonRequest::Health).await? {
         DaemonResponse::Health(status) => Ok(status),
@@ -290,6 +313,11 @@ async fn main() -> Result<()> {
         Cmd::Reconcile { socket } => {
             let socket_path = resolve_socket_path(socket);
             let outcomes = execute_reconcile_via_daemon(&socket_path).await?;
+            println!("{}", serde_json::to_string_pretty(&outcomes)?);
+        }
+        Cmd::ReconcileJournalHold { socket } => {
+            let socket_path = resolve_socket_path(socket);
+            let outcomes = execute_reconcile_journal_hold_via_daemon(&socket_path).await?;
             println!("{}", serde_json::to_string_pretty(&outcomes)?);
         }
         Cmd::Promote {
@@ -518,5 +546,22 @@ mod tests {
         assert!(rendered.contains(&format!("trust_root_digest: {digest}")));
         assert!(rendered.contains("active_requests: 3"));
         assert!(rendered.contains("pending_reconciliation_count: 1"));
+    }
+
+    #[test]
+    fn cli_parses_reconcile_journal_hold_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "arkhe-jules",
+            "reconcile-journal-hold",
+            "--socket",
+            "/tmp/daemon.sock",
+        ])
+        .unwrap();
+        match parsed.cmd {
+            Cmd::ReconcileJournalHold { socket } => {
+                assert_eq!(socket, Some(PathBuf::from("/tmp/daemon.sock")));
+            }
+            _ => panic!("esperava Cmd::ReconcileJournalHold"),
+        }
     }
 }

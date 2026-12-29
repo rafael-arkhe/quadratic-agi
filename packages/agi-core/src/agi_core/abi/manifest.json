@@ -7,9 +7,9 @@
       "source": "contracts/agievm/src/AgiN1GateFacade.sol"
     },
     "ModelRegistry": {
-      "abi_sha256": "dbc02e8c55fa2e4ae97405aece49954c77faf2a5992e738565eac6183bc5c934",
+      "abi_sha256": "242e8b4f41b6337a96760ac811283742793631bcb478f017dcf14b7c962afecc",
       "file": "ModelRegistry.json",
-      "file_sha256": "c4f7ecc5a5c54c21b074bdd80f474add81b0b8c0e3f82e701ed790b281dd6fa4",
+      "file_sha256": "e937605fb9eecb5a27bdaba5f800126d47d4733c65da4b9589d8ad2f58a1cbf4",
       "source": "contracts/agievm/src/ModelRegistry.sol"
     },
     "N1EpisodeAnchor": {
@@ -19,9 +19,9 @@
       "source": "contracts/agi-n1/N1EpisodeAnchor.sol"
     },
     "SafetyPlane": {
-      "abi_sha256": "1e365d16ada5ece286fc3617f064341c1d2da5c9aa3951673b0d5adff9031012",
+      "abi_sha256": "188cb1aa842d948c613f11d05e87505d6acf23d2cc736ae183a3064020441768",
       "file": "SafetyPlane.json",
-      "file_sha256": "152ee70c24daf98fc0a9e18cfbcd12385930cca822ba99f27887f4af850d7ede",
+      "file_sha256": "d3772e7f84b2ae42f027359b0292d238ab979ff5afda1e086b54352c27e1e2fb",
       "source": "contracts/agievm/src/SafetyPlane.sol"
     }
   },

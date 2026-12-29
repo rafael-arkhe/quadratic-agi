@@ -69,6 +69,64 @@ class ContainmentSecondaryAuditTests(unittest.TestCase):
             self.assertEqual(
                 report["specification"]["aae_section_sha256"], versioned_lock["aae_section_sha256"]
             )
+            self.assertEqual(
+                versioned_lock["kinematic_model_path"], "docs/humanoid/models/humanoid_33dof.urdf"
+            )
+            self.assertRegex(versioned_lock["kinematic_model_sha256"], r"^[0-9a-f]{64}$")
+
+    def test_fails_closed_when_kinematic_model_sha256_drifts_or_is_invalid(self) -> None:
+        versioned_lock = json.loads(
+            (REPO_ROOT / "docs/humanoid/spec.lock.json").read_text(encoding="utf-8")
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            drifted = dict(versioned_lock)
+            drifted["kinematic_model_sha256"] = "0" * 64
+            drifted_lock = tmp_dir / "drifted-spec.lock.json"
+            drifted_lock.write_text(json.dumps(drifted), encoding="utf-8")
+            with mock.patch.object(cg_sec, "_run_cmd", return_value=(True, "test result: ok.")):
+                rc = cg_sec.main(
+                    ["--output-dir", str(tmp_dir / "out1"), "--spec-lock", str(drifted_lock)]
+                )
+            self.assertEqual(rc, 1)
+
+            wrong_path = dict(versioned_lock)
+            wrong_path["kinematic_model_path"] = "docs/humanoid/humanoid-33dof.urdf"
+            wrong_path_lock = tmp_dir / "wrong-path-spec.lock.json"
+            wrong_path_lock.write_text(json.dumps(wrong_path), encoding="utf-8")
+            with mock.patch.object(cg_sec, "_run_cmd", return_value=(True, "test result: ok.")):
+                rc_path = cg_sec.main(
+                    ["--output-dir", str(tmp_dir / "out2"), "--spec-lock", str(wrong_path_lock)]
+                )
+            self.assertEqual(rc_path, 1)
+
+    def test_fails_closed_when_kinematic_model_fields_are_partial_or_invalid(self) -> None:
+        versioned_lock = json.loads(
+            (REPO_ROOT / "docs/humanoid/spec.lock.json").read_text(encoding="utf-8")
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # 1. Apenas kinematic_model_path sem sha256 deve falhar fechado.
+            partial_lock = dict(versioned_lock)
+            partial_lock.pop("kinematic_model_sha256", None)
+            partial_path = tmp_dir / "partial-spec.lock.json"
+            partial_path.write_text(json.dumps(partial_lock), encoding="utf-8")
+            with mock.patch.object(cg_sec, "_run_cmd", return_value=(True, "ok")):
+                rc = cg_sec.main(
+                    ["--output-dir", str(tmp_dir / "out1"), "--spec-lock", str(partial_path)]
+                )
+            self.assertEqual(rc, 1)
+
+            # 2. kinematic_model_sha256 malformado deve falhar fechado.
+            bad_sha_lock = dict(versioned_lock)
+            bad_sha_lock["kinematic_model_sha256"] = "not-a-sha256"
+            bad_sha_path = tmp_dir / "bad-sha-spec.lock.json"
+            bad_sha_path.write_text(json.dumps(bad_sha_lock), encoding="utf-8")
+            with mock.patch.object(cg_sec, "_run_cmd", return_value=(True, "ok")):
+                rc = cg_sec.main(
+                    ["--output-dir", str(tmp_dir / "out2"), "--spec-lock", str(bad_sha_path)]
+                )
+            self.assertEqual(rc, 1)
 
     def test_fails_closed_when_spec_lock_is_missing_or_divergent(self) -> None:
         versioned_lock = json.loads(

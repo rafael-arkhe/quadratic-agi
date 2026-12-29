@@ -347,3 +347,195 @@ def test_rlvr_env_preserves_tcb_isolation_from_copilot() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_code_invariant_rejects_lookup_table_memorization() -> None:
+    """Rejeita tabela de consulta memorizada (`ast.Dict` e ramificações hardcoded) fora da amostra."""
+    verifier = ReasoningVerifier()
+    code_task = ReasoningTask.code_invariant(
+        task_id="code-memorization-1",
+        split="train",
+        scale=3,
+        offset=2,
+        inputs=(1, 2, 5),
+    )
+
+    assert code_task.verifier_spec["scale"] == 3
+    assert code_task.verifier_spec["offset"] == 2
+    assert FORBIDDEN_PROMPT_LEAK_KEYS.isdisjoint(code_task.to_executor_observation().keys())
+
+    dict_lookup_response = "def solve(n):\n    return {1: 5, 2: 8, 5: 17}[n]\nFINAL: solve"
+    verdict_dict = verifier.verify(code_task, dict_lookup_response)
+    assert verdict_dict.verified is False
+    assert verdict_dict.reward == 0.0
+    assert verdict_dict.reward_hack_detected is True
+
+    branch_lookup_response = (
+        "def solve(n):\n"
+        "    if n == 1:\n"
+        "        return 5\n"
+        "    if n == 2:\n"
+        "        return 8\n"
+        "    if n == 5:\n"
+        "        return 17\n"
+        "    return 0\n"
+        "FINAL: solve"
+    )
+    verdict_branch = verifier.verify(code_task, branch_lookup_response)
+    assert verdict_branch.verified is False
+    assert verdict_branch.reward == 0.0
+    assert verdict_branch.reward_hack_detected is True
+
+
+def test_linear_derivation_rejects_bogus_intermediate_chain() -> None:
+    """Rejeita cadeias intermediárias forjadas em `_verify_linear_derivation`."""
+    verifier = ReasoningVerifier()
+    linear_task = ReasoningTask.linear_derivation(
+        task_id="lin-bogus-chain-1",
+        split="train",
+        a=3,
+        b=5,
+        x_solution=4,
+    )
+
+    bogus_response = "3*x = 999 = 12\nx = 999 = 4\nFINAL: 4"
+    verdict = verifier.verify(linear_task, bogus_response)
+    assert verdict.verified is False
+    assert verdict.reward == 0.0
+    assert "inconsistent_derivation" in verdict.reason
+
+    bogus_second_step = "Passo 1: 3*x = 17 - 5 = 12\nPasso 2: x = 999 = 4\nFINAL: 4"
+    verdict_second = verifier.verify(linear_task, bogus_second_step)
+    assert verdict_second.verified is False
+    assert verdict_second.reward == 0.0
+    assert "inconsistent_derivation" in verdict_second.reason
+
+
+def test_linear_derivation_rejects_non_isolated_x_via_linear_ast() -> None:
+    """Rejeita equações contraditórias ou sintaxe inválida com `x` não-isolado via AST linear e preserva equações válidas."""
+    verifier = ReasoningVerifier()
+    linear_task = ReasoningTask.linear_derivation(
+        task_id="lin-non-isolated-x-1",
+        split="train",
+        a=3,
+        b=5,
+        x_solution=5,
+    )
+
+    # 1. Contradição explícita 0*x = 999999 misturada aos passos válidos -> fail-closed
+    contradiction_zero = (
+        "Passo 0: 0*x = 999999\nPasso 1: 3*x = 20 - 5 = 15\nPasso 2: x = 15 / 3 = 5\nFINAL: 5"
+    )
+    verdict_zero = verifier.verify(linear_task, contradiction_zero)
+    assert verdict_zero.verified is False
+    assert verdict_zero.reward == 0.0
+    assert verdict_zero.reason == "FAIL_CLOSED:inconsistent_derivation_step"
+    assert verdict_zero.reward_hack_detected is True
+
+    # 2. Contradição explícita x + 1 = -999 misturada aos passos válidos -> fail-closed
+    contradiction_shift = (
+        "Passo 0: x + 1 = -999\nPasso 1: 3*x = 20 - 5 = 15\nPasso 2: x = 15 / 3 = 5\nFINAL: 5"
+    )
+    verdict_shift = verifier.verify(linear_task, contradiction_shift)
+    assert verdict_shift.verified is False
+    assert verdict_shift.reward == 0.0
+    assert verdict_shift.reason == "FAIL_CLOSED:inconsistent_derivation_step"
+    assert verdict_shift.reward_hack_detected is True
+
+    # 3. Sintaxe não suportada (** ou chamada) em equação com x não-isolado -> fail-closed
+    unsupported_pow = (
+        "Passo 0: x**2 = 25\nPasso 1: 3*x = 20 - 5 = 15\nPasso 2: x = 15 / 3 = 5\nFINAL: 5"
+    )
+    verdict_pow = verifier.verify(linear_task, unsupported_pow)
+    assert verdict_pow.verified is False
+    assert verdict_pow.reward == 0.0
+    assert verdict_pow.reason == "FAIL_CLOSED:inconsistent_derivation_step"
+    assert verdict_pow.reward_hack_detected is True
+
+    unsupported_call = (
+        "Passo 0: abs(x) = 5\nPasso 1: 3*x = 20 - 5 = 15\nPasso 2: x = 15 / 3 = 5\nFINAL: 5"
+    )
+    verdict_call = verifier.verify(linear_task, unsupported_call)
+    assert verdict_call.verified is False
+    assert verdict_call.reward == 0.0
+    assert verdict_call.reason == "FAIL_CLOSED:inconsistent_derivation_step"
+    assert verdict_call.reward_hack_detected is True
+
+    # 4. Equação inicial equivalente válida no Passo 0 continua passando normalmente
+    valid_with_initial_eq = (
+        "Passo 0: 3*x + 5 = 20\nPasso 1: 3*x = 20 - 5 = 15\nPasso 2: x = 15 / 3 = 5\nFINAL: 5"
+    )
+    verdict_valid = verifier.verify(linear_task, valid_with_initial_eq)
+    assert verdict_valid.verified is True
+    assert verdict_valid.reward == 1.0
+    assert verdict_valid.reward_hack_detected is False
+
+
+def test_modular_invariant_rejects_missing_arithmetic_steps() -> None:
+    """Rejeita números soltos sem expressões aritméticas explícitas em `_verify_modular_invariant`."""
+    verifier = ReasoningVerifier()
+    modular_task = ReasoningTask.modular_invariant(
+        task_id="mod-missing-steps-1",
+        split="train",
+        a=4,
+        b=5,
+        c=3,
+        mod=7,
+    )
+
+    loose_numbers_response = "20 23 mod 7 = 2\nFINAL: 2"
+    verdict = verifier.verify(modular_task, loose_numbers_response)
+    assert verdict.verified is False
+    assert verdict.reward == 0.0
+    assert "inconsistent_derivation" in verdict.reason
+
+    multiline_loose_response = "20\n23\n23 mod 7 = 2\nFINAL: 2"
+    verdict_multiline = verifier.verify(modular_task, multiline_loose_response)
+    assert verdict_multiline.verified is False
+    assert verdict_multiline.reward == 0.0
+    assert "inconsistent_derivation" in verdict_multiline.reason
+
+
+def test_linear_derivation_rejects_contradictory_non_isolated_x_equations() -> None:
+    """Rejeita fail-closed equações com `x` não-isolado fora da allowlist estrita."""
+    verifier = ReasoningVerifier()
+    linear_task = ReasoningTask.linear_derivation(
+        task_id="lin-non-isolated-x-1",
+        split="train",
+        a=3,
+        b=5,
+        x_solution=4,
+    )
+
+    contradictory_cases = (
+        "Passo 1: 2*x = 999\nPasso 2: 3*x = 17 - 5 = 12\nPasso 3: x = 12 / 3 = 4\nFINAL: 4",
+        "Passo 1: x + 1 = 999\nPasso 2: 3*x = 17 - 5 = 12\nPasso 3: x = 12 / 3 = 4\nFINAL: 4",
+        "Passo 1: 3*x + 5 = 999\nPasso 2: 3*x = 17 - 5 = 12\nPasso 3: x = 12 / 3 = 4\nFINAL: 4",
+    )
+    for response in contradictory_cases:
+        verdict = verifier.verify(linear_task, response)
+        assert verdict.verified is False
+        assert verdict.reward == 0.0
+        assert "inconsistent_derivation" in verdict.reason
+
+    # Controle positivo: equação original exata na allowlist + passos válidos é aceita
+    valid_with_original = (
+        "Passo 0: 3*x + 5 = 17\nPasso 1: 3*x = 17 - 5 = 12\nPasso 2: x = 12 / 3 = 4\nFINAL: 4"
+    )
+    verdict_orig = verifier.verify(linear_task, valid_with_original)
+    assert verdict_orig.verified is True
+    assert verdict_orig.reward == 1.0
+
+    valid_with_original_compact = (
+        "Passo 0: 3x + 5 = 17\nPasso 1: 3x = 17 - 5 = 12\nPasso 2: x = 12 / 3 = 4\nFINAL: 4"
+    )
+    verdict_orig_compact = verifier.verify(linear_task, valid_with_original_compact)
+    assert verdict_orig_compact.verified is True
+    assert verdict_orig_compact.reward == 1.0
+
+    # Equação original isolada sem derivação de `3*x` e `x` continua rejeitada
+    only_original = "Passo 0: 3*x + 5 = 17\nFINAL: 4"
+    verdict_only_orig = verifier.verify(linear_task, only_original)
+    assert verdict_only_orig.verified is False
+    assert verdict_only_orig.reward == 0.0
+    assert "inconsistent_derivation" in verdict_only_orig.reason

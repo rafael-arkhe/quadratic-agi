@@ -5,10 +5,10 @@
 #   - Node.js 24.x + pnpm 11.25.0
 #   - Foundry v1.10.1 (forge, cast, anvil, chisel) com verificação SHA-256
 
-FROM ghcr.io/astral-sh/uv:0.13.10 AS uv_stage
-FROM docker.io/library/node:24-bookworm-slim AS node_stage
+FROM ghcr.io/astral-sh/uv:0.14.0 AS uv_stage
+FROM docker.io/library/node:26-bookworm-slim AS node_stage
 
-FROM docker.io/library/rust:1.100.1-bookworm
+FROM docker.io/library/rust:1.100.1-bookworm AS base
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -42,7 +42,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 \
         python3-pip \
         python3-venv \
-        sudo \
         unzip \
     && rm -rf /var/lib/apt/lists/*
 
@@ -81,14 +80,35 @@ RUN set -euo pipefail \
     && forge --version \
     && anvil --version
 
-# 6. Usuário não-root padrão para DevContainers com acesso aos caches de toolchain
+# 6. Usuário não-root padrão para DevContainers com acesso aos caches de toolchain (sem sudo na base)
 RUN groupadd --gid "${USER_GID}" "${USERNAME}" \
     && useradd --uid "${USER_UID}" --gid "${USER_GID}" -m -s /bin/bash "${USERNAME}" \
-    && echo "${USERNAME} ALL=(root) NOPASSWD:ALL" > "/etc/sudoers.d/${USERNAME}" \
-    && chmod 0440 "/etc/sudoers.d/${USERNAME}" \
     && printf 'export PATH="/usr/local/cargo/bin:$PATH"\n' > /etc/profile.d/arkhe-toolchains.sh \
     && chmod 0644 /etc/profile.d/arkhe-toolchains.sh \
     && chown -R "${USER_UID}:${USER_GID}" /usr/local/cargo /usr/local/rustup /opt/uv
+
+USER ${USERNAME}
+WORKDIR /workspaces
+
+# Estágio local de desenvolvimento: mantém sudo sem senha apenas para ergonomia no DevContainer local
+FROM base AS dev
+
+ARG USERNAME=vscode
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        sudo \
+    && rm -rf /var/lib/apt/lists/* \
+    && echo "${USERNAME} ALL=(root) NOPASSWD:ALL" > "/etc/sudoers.d/${USERNAME}" \
+    && chmod 0440 "/etc/sudoers.d/${USERNAME}"
+
+USER ${USERNAME}
+WORKDIR /workspaces
+
+# Estágio final padrão (fail-closed) publicado no GHCR: sem sudo nem escalação NOPASSWD
+FROM base AS published
+
+ARG USERNAME=vscode
 
 USER ${USERNAME}
 WORKDIR /workspaces

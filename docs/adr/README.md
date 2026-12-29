@@ -3,7 +3,7 @@
 Este repositório (`rafael-arkhe/quadratic-agi`) participa da governança federada de Architecture Decision Records (ADRs) ancorada no **Índice Mestre** de `rafael-arkhe/arkhe-chain`:
 
 - **Catálogo Mestre Federado:** [`rafael-arkhe/arkhe-chain/docs/adr/README.md`](https://github.com/rafael-arkhe/arkhe-chain/blob/main/docs/adr/README.md)
-- **Template Padrão (MADR enxuto em `pt-BR`):** [`rafael-arkhe/arkhe-chain/docs/adr/0000-template.md`](https://github.com/rafael-arkhe/arkhe-chain/blob/main/docs/adr/0000-template.md)
+- **Template Local (MADR enxuto em `pt-BR`):** [`docs/adr/0000-template.md`](0000-template.md) (espelhando o padrão epistêmico de [`rafael-arkhe/arkhe-chain/docs/adr/0000-template.md`](https://github.com/rafael-arkhe/arkhe-chain/blob/main/docs/adr/0000-template.md))
 
 ## Quando Abrir ADR Local de Pesquisa vs. ADR Global
 

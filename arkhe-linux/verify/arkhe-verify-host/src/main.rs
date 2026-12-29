@@ -1,8 +1,33 @@
 use arkhe_verify_host::{ArtifactVerification, OfflineTrustRoot};
 use std::env;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+const MAX_BUNDLE_BYTES: usize = 1024 * 1024; // 1 MiB
+
+fn read_bundle_bounded(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let file = File::open(path).map_err(|err| err.to_string())?;
+    let metadata = file.metadata().map_err(|err| err.to_string())?;
+    if metadata.is_file() && metadata.len() > max_bytes as u64 {
+        return Err(format!(
+            "bundle exceeds maximum allowed size ({max_bytes} bytes)"
+        ));
+    }
+
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| err.to_string())?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "bundle exceeds maximum allowed size ({max_bytes} bytes)"
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| "bundle file is not valid UTF-8".to_string())
+}
 
 struct CliArgs {
     artifact: PathBuf,
@@ -109,7 +134,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let bundle_content = match fs::read_to_string(&args.bundle) {
+    let bundle_content = match read_bundle_bounded(&args.bundle, MAX_BUNDLE_BYTES) {
         Ok(content) => content,
         Err(err) => {
             eprintln!("Failed to read bundle file: {err}");

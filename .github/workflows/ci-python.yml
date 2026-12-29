@@ -22,9 +22,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      ARKHE_CHAIN_PINNED_REV: "7d283b45491304aae9f13f9c629d0288717f11af"
+      ARKHE_CHAIN_PINNED_REV: "fdf386ca4888236afb1693c8f2c879e814ad384e"
       # Pin dedicado ao manifesto constitucional e verificador --quadratic-agi-only (separado do pin ABI/uv.lock).
       ARKHE_CHAIN_CONSTITUTIONAL_REV: "1c133607a19073309e2b48936144a8a8792ba0a8"
+      # Pin dedicado ao validador epistêmico de ADRs (scripts/check_adr_epistemic.py).
+      ARKHE_CHAIN_ADR_REV: "66b1c6ad65cee252b6d23f6a3b76a2bd6b9533ac"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -124,12 +126,27 @@ jobs:
       - name: Check constitutional invariants parity against pinned arkhe-chain manifest
         run: python3 .arkhe-chain-constitutional/scripts/sync_constitutional_invariants.py --check --quadratic-agi-only --quadratic-agi-root .
 
+      - name: Checkout pinned arkhe-chain ADR epistemic validator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe-chain
+          ref: ${{ env.ARKHE_CHAIN_ADR_REV }}
+          token: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN }}
+          path: .arkhe-chain-adr
+          sparse-checkout: |
+            scripts/check_adr_epistemic.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Validate ADR template and epistemic completeness in docs/adr
+        run: python3 .arkhe-chain-adr/scripts/check_adr_epistemic.py --repo-root . --adr-dir docs/adr --template-path docs/adr/0000-template.md --no-legacy-exempt --max-stubs 0 --max-incomplete 0 --allow-empty
+
   test:
     name: Python (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      ARKHE_CHAIN_PINNED_REV: "7d283b45491304aae9f13f9c629d0288717f11af"
+      ARKHE_CHAIN_PINNED_REV: "fdf386ca4888236afb1693c8f2c879e814ad384e"
     strategy:
       fail-fast: false
       matrix:
@@ -140,6 +157,9 @@ jobs:
           - name: agi-core-copilot
             package: packages/agi-core
             tests: tests/unit/test_copilot_unit.py tests/unit/test_stateful_graph_consumer.py tests/unit/test_langgraph_runner_consumer.py
+          - name: agi-core-aaca-ledger
+            package: packages/agi-core
+            tests: tests/unit/test_aaca_ledger_v0616_consumer.py
           - name: agi-n1-stages
             package: packages/agi-n1-stages
             tests: tests/test_agi_n1_stages_and_m6.py tests/test_agi_n1_governance_compliance.py packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py
@@ -225,6 +245,29 @@ jobs:
         run: pytest tests/test_verify_receipt.py -v
       - name: Check agievm-abi-v1 manifest drift
         run: python3 scripts/check_agievm_abi_drift.py
+
+  test-usf-p7:
+    name: Python (USF P7 Studio & Integration Consumers)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Install USF P7 packages and isolated agievm-client dependencies
+        run: |
+          python -m pip install --no-cache-dir pytest
+          python -m pip install --no-cache-dir -e tools/agievm_verifier -e packages/agievm-client -e packages/agi-n1-stages -e packages/agi-core
+      - name: Run USF P7 studio and consumer integration tests
+        env:
+          ARKHE_FAIL_ON_SKIP: "1"
+        run: python -m pytest packages/agi-core/tests/test_usf_p7_studio.py tests/test_usf_p7_integration_consumers.py -v
+
   test-relayer:
     name: Python (arkhe-juno-relayer)
     runs-on: ubuntu-latest
@@ -317,7 +360,7 @@ jobs:
     permissions:
       contents: read
     env:
-      ARKHE_CHAIN_PINNED_REV: "7d283b45491304aae9f13f9c629d0288717f11af"
+      ARKHE_CHAIN_PINNED_REV: "fdf386ca4888236afb1693c8f2c879e814ad384e"
       REQUIRE_ANVIL: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

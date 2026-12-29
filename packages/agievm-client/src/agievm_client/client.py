@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
+import socket
 import time
 import urllib.error
+import urllib.parse
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
@@ -20,8 +23,10 @@ from agievm_client.constants import (
     DEFAULT_POLICY_ID,
     ActionType,
     EnvelopeVerdict,
+    EpQuorumRiskTier,
     ReasonCodes,
     SeamS6Verdict,
+    _decode_strict_hex,
     decode_reason_code,
 )
 from agievm_client.crypto import (
@@ -50,7 +55,147 @@ def _to_hex(data: bytes) -> str:
 def _from_hex(value: str | bytes) -> bytes:
     if isinstance(value, (bytes, bytearray)):
         return bytes(value)
-    return bytes.fromhex(value.removeprefix("0x"))
+    cleaned = value[2:] if value.startswith(("0x", "0X")) else value
+    return _decode_strict_hex(cleaned, allow_empty=True, field_name="hex")
+
+
+_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.internal",
+    }
+)
+_BLOCKED_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
+)
+_CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
+_ULA_NETWORK = ipaddress.IPv6Network("fc00::/7")
+
+
+def _validate_ip_address(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private_ips: bool,
+    allow_loopback: bool = True,
+) -> bool:
+    """Valida um endereço IP em O(1) contra IMDS, link-local, RFC1918, CGNAT, ULA e reservados."""
+    effective_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+        ip_obj.ipv4_mapped
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+        else ip_obj
+    )
+    if effective_ip.is_loopback:
+        if not allow_loopback:
+            raise ValueError(
+                f"FAIL_CLOSED: endereço loopback bloqueado por política SSRF/DNS rebinding ({effective_ip})."
+            )
+        return True
+    if (
+        effective_ip in _BLOCKED_METADATA_IPS
+        or effective_ip.is_link_local
+        or effective_ip.is_unspecified
+        or effective_ip.is_multicast
+        or effective_ip.is_reserved
+    ):
+        raise ValueError(
+            f"FAIL_CLOSED: endereço IP bloqueado por política SSRF/metadata/reservado ({effective_ip})."
+        )
+    if not allow_private_ips:
+        is_cgnat = (
+            isinstance(effective_ip, ipaddress.IPv4Address) and effective_ip in _CGNAT_NETWORK
+        )
+        is_ula = isinstance(effective_ip, ipaddress.IPv6Address) and effective_ip in _ULA_NETWORK
+        if effective_ip.is_private or is_cgnat or is_ula or not effective_ip.is_global:
+            raise ValueError(
+                f"FAIL_CLOSED: endereço IP privado/CGNAT/ULA bloqueado por política SSRF ({effective_ip})."
+            )
+    return False
+
+
+def validate_rpc_url(
+    url: str,
+    *,
+    allow_loopback_http: bool = True,
+    allow_private_ips: bool = False,
+    resolve_dns: bool = False,
+) -> str:
+    """Valida URL JSON-RPC em modo fail-closed contra SSRF, IMDS, IPs privados, DNS rebinding e HTTP inseguro."""
+    if not isinstance(url, str):
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC deve ser string válida.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC contém caracteres de controle inválidos.")
+    cleaned = url.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC vazia ou com espaços inválidos.")
+    if "\\" in cleaned:
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC não pode conter barra invertida.")
+
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC deve usar esquema http:// ou https://.")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC não pode conter credenciais embutidas.")
+    if not parsed.hostname:
+        raise ValueError("FAIL_CLOSED: URL JSON-RPC sem hostname válido.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("FAIL_CLOSED: porta inválida na URL JSON-RPC.") from exc
+
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if not host or host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(
+            f"FAIL_CLOSED: host de destino bloqueado por política SSRF/metadata ({host or 'vazio'})."
+        )
+
+    is_loopback = False
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        is_loopback = host == "localhost"
+        if resolve_dns:
+            effective_port = port if port is not None else (443 if parsed.scheme == "https" else 80)
+            try:
+                addrinfos = socket.getaddrinfo(host, effective_port, type=socket.SOCK_STREAM)
+            except OSError as exc:
+                raise ValueError(
+                    f"FAIL_CLOSED: falha na resolução DNS do host '{host}': {exc}"
+                ) from exc
+            if not addrinfos:
+                raise ValueError(
+                    f"FAIL_CLOSED: resolução DNS do host '{host}' não retornou endereços."
+                )
+            for _family, _socktype, _proto, _canonname, sockaddr in addrinfos:
+                raw_ip = str(sockaddr[0]).split("%", 1)[0]
+                try:
+                    resolved_ip = ipaddress.ip_address(raw_ip)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"FAIL_CLOSED: endereço IP inválido na resolução DNS de '{host}': {raw_ip!r}"
+                    ) from exc
+                _validate_ip_address(
+                    resolved_ip,
+                    allow_private_ips=allow_private_ips,
+                    allow_loopback=is_loopback,
+                )
+    else:
+        is_loopback = _validate_ip_address(
+            ip_obj,
+            allow_private_ips=allow_private_ips,
+            allow_loopback=True,
+        )
+
+    if parsed.scheme == "http" and (not is_loopback or not allow_loopback_http):
+        raise ValueError(
+            "FAIL_CLOSED: URL JSON-RPC não-loopback exige esquema https://."
+            if not is_loopback
+            else "FAIL_CLOSED: HTTP em loopback desabilitado (exige https://)."
+        )
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -67,6 +212,9 @@ class RpcResiliencePolicy:
     max_retries: int = 3
     backoff_seconds: float = 1.0
     fallback_rpc_urls: tuple[str, ...] = ()
+    allow_loopback_http: bool = True
+    allow_private_ips: bool = False
+    resolve_dns: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.timeout_seconds, bool) or self.timeout_seconds <= 0:
@@ -79,27 +227,55 @@ class RpcResiliencePolicy:
             raise ValueError("max_retries deve ser um inteiro >= 0.")
         if isinstance(self.backoff_seconds, bool) or self.backoff_seconds < 0:
             raise ValueError("backoff_seconds deve ser >= 0.")
+        if not isinstance(self.allow_loopback_http, bool):
+            raise ValueError("allow_loopback_http deve ser booleano.")
+        if not isinstance(self.allow_private_ips, bool):
+            raise ValueError("allow_private_ips deve ser booleano.")
+        if not isinstance(self.resolve_dns, bool):
+            raise ValueError("resolve_dns deve ser booleano.")
         normalized: list[str] = []
         for url in self.fallback_rpc_urls:
             if not isinstance(url, str):
                 raise ValueError("fallback_rpc_urls deve conter apenas strings de URL.")
             cleaned = url.strip()
-            if cleaned and cleaned not in normalized:
-                normalized.append(cleaned)
+            if not cleaned:
+                continue
+            validated = validate_rpc_url(
+                cleaned,
+                allow_loopback_http=self.allow_loopback_http,
+                allow_private_ips=self.allow_private_ips,
+                resolve_dns=self.resolve_dns,
+            )
+            if validated not in normalized:
+                normalized.append(validated)
         object.__setattr__(self, "fallback_rpc_urls", tuple(normalized))
 
     def build_web3(self, rpc_url: str) -> Web3:
-        """Constrói uma instância `Web3` com `HTTPProvider` usando `timeout_seconds`."""
+        """Constrói uma instância `Web3` com `HTTPProvider` endurecido (SSRF, sem 3xx e sem proxy de ambiente)."""
+        validated_url = validate_rpc_url(
+            rpc_url,
+            allow_loopback_http=self.allow_loopback_http,
+            allow_private_ips=self.allow_private_ips,
+            resolve_dns=self.resolve_dns,
+        )
+        session = requests.Session()
+        session.trust_env = False
+        request_kwargs: dict[str, Any] = {
+            "timeout": self.timeout_seconds,
+            "allow_redirects": False,
+        }
         try:
             provider = Web3.HTTPProvider(
-                rpc_url,
-                request_kwargs={"timeout": self.timeout_seconds},
+                validated_url,
+                request_kwargs=request_kwargs,
+                session=session,
                 exception_retry_configuration=None,
             )
         except TypeError:
             provider = Web3.HTTPProvider(
-                rpc_url,
-                request_kwargs={"timeout": self.timeout_seconds},
+                validated_url,
+                request_kwargs=request_kwargs,
+                session=session,
             )
         return Web3(provider)
 
@@ -915,6 +1091,94 @@ class SafetyPlaneClient:
         """Envia transação L7 `SafetyPlane.disarmCircuitBreaker(EnvelopeRecoveryProof)`."""
         data = self.encode_disarm_circuit_breaker(proof=proof)
         return self._send_write_tx(data, sender=sender, tx_params=tx_params)
+
+    def verify_ep_quorum(
+        self,
+        proposal_hash: bytes,
+        *,
+        min_risk_tier: EpQuorumRiskTier = EpQuorumRiskTier.NONE,
+        raise_on_rpc_error: bool = False,
+    ) -> SafetyEvaluation:
+        """Consulta `SafetyPlane.verifyEpQuorumForTier` via RPC em modo fail-closed.
+
+        Retorna `SafetyEvaluation(False, ReasonCodes.REJECTED_INDETERMINATE, ...)` quando
+        ocorre erro de transporte/RPC (salvo `raise_on_rpc_error=True`).
+        """
+        try:
+            if min_risk_tier == EpQuorumRiskTier.NONE:
+                satisfied, reason_code = self._rpc.execute(
+                    lambda w3: self._contract_for(w3).functions.verifyEpQuorum(proposal_hash).call()
+                )
+            else:
+                satisfied, reason_code = self._rpc.execute(
+                    lambda w3: (
+                        self._contract_for(w3)
+                        .functions.verifyEpQuorumForTier(proposal_hash, int(min_risk_tier))
+                        .call()
+                    )
+                )
+        except Exception as exc:
+            classified = classify_rpc_exception(exc, method="SafetyPlane.verifyEpQuorumForTier")
+            if raise_on_rpc_error:
+                raise classified from exc
+            return SafetyEvaluation(
+                allowed=False,
+                reason_code=ReasonCodes.REJECTED_INDETERMINATE,
+                reason_name=decode_reason_code(ReasonCodes.REJECTED_INDETERMINATE),
+                error_code=classified.error_code,
+                error_detail=classified.detail,
+            )
+        reason_bytes = bytes(reason_code)
+        return SafetyEvaluation(
+            allowed=bool(satisfied),
+            reason_code=reason_bytes,
+            reason_name=decode_reason_code(reason_bytes),
+        )
+
+    def get_ep_quorum_state(self, proposal_hash: bytes) -> EpQuorumStateRecord:
+        """Consulta `SafetyPlane.getEpQuorumState(bytes32)` via RPC."""
+        (
+            exists,
+            revoked,
+            risk_tier,
+            required_approvals,
+            approval_count,
+            approval_window,
+            opened_at,
+            expires_at,
+            requires_order,
+            policy_epoch_id,
+        ) = self._rpc.execute(
+            lambda w3: self._contract_for(w3).functions.getEpQuorumState(proposal_hash).call()
+        )
+        return EpQuorumStateRecord(
+            exists=bool(exists),
+            revoked=bool(revoked),
+            risk_tier=EpQuorumRiskTier(int(risk_tier)),
+            required_approvals=int(required_approvals),
+            approval_count=int(approval_count),
+            approval_window=int(approval_window),
+            opened_at=int(opened_at),
+            expires_at=int(expires_at),
+            requires_order=bool(requires_order),
+            policy_epoch_id=int(policy_epoch_id),
+        )
+
+
+@dataclass(frozen=True)
+class EpQuorumStateRecord:
+    """Espelho imutável de `ISafetyPlaneV4.EpQuorumState` retornado via RPC."""
+
+    exists: bool
+    revoked: bool
+    risk_tier: EpQuorumRiskTier
+    required_approvals: int
+    approval_count: int
+    approval_window: int
+    opened_at: int
+    expires_at: int
+    requires_order: bool
+    policy_epoch_id: int
 
 
 @dataclass(frozen=True)

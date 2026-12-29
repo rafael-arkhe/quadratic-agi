@@ -8,6 +8,8 @@ on:
     paths:
       - "packages/agi-core/**"
       - "packages/agi-n1-stages/**"
+      - "Dockerfile"
+      - "tests/test_agi_core_wheel_isolation.py"
       - "tests/test_agi_n1_stages_and_m6.py"
       - "tests/unit/test_copilot_unit.py"
       - "tests/unit/fakes/anvil_double.py"
@@ -40,7 +42,7 @@ jobs:
     permissions:
       contents: read
     env:
-      ARKHE_CHAIN_PINNED_REV: "7d283b45491304aae9f13f9c629d0288717f11af"
+      ARKHE_CHAIN_PINNED_REV: "fdf386ca4888236afb1693c8f2c879e814ad384e"
     outputs:
       package_version: ${{ steps.meta.outputs.package_version }}
       stages_package_version: ${{ steps.meta.outputs.stages_package_version }}
@@ -213,6 +215,11 @@ jobs:
           "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" -m unittest tests/test_agi_n1_stages_and_m6.py -v
           "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" scripts/verify_agi_n1_receipts.py
 
+      - name: Verify isolated agi-core wheel and OCI/Dockerfile contracts
+        run: |
+          set -euo pipefail
+          python3 -m pytest tests/test_agi_core_wheel_isolation.py -v
+
       - name: Upload verified agi-core wheel artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -226,9 +233,85 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  build-and-publish-oci:
+    name: Build, Trivy Scan & Publish OCI Image (agi-core)
+    needs: [build-and-verify-wheel]
+    if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      oci_image_name: ${{ steps.oci_meta.outputs.oci_image_name }}
+      oci_image_digest: ${{ steps.push_oci.outputs.digest }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve OCI image coordinates
+        id: oci_meta
+        env:
+          OWNER: ${{ github.repository_owner }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER=$(printf '%s' "${OWNER}" | tr '[:upper:]' '[:lower:]')
+          {
+            echo "oci_image_name=ghcr.io/${OWNER_LOWER}/quadratic-agi-core"
+            echo "local_image_ref=quadratic-agi-core:ci-${SHA::12}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build local OCI image for Trivy scan
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          load: true
+          push: false
+          tags: ${{ steps.oci_meta.outputs.local_image_ref }}
+
+      - name: Scan built OCI image with Trivy (fail-closed)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.oci_meta.outputs.local_image_ref }}
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+
+      - name: Log in to GitHub Container Registry
+        if: startsWith(github.ref, 'refs/tags/agi-core-v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push immutable OCI image to GHCR
+        id: push_oci
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          push: ${{ startsWith(github.ref, 'refs/tags/agi-core-v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release) }}
+          tags: |
+            ${{ steps.oci_meta.outputs.oci_image_name }}:${{ needs.build-and-verify-wheel.outputs.release_tag }}
+            ${{ steps.oci_meta.outputs.oci_image_name }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.build-and-verify-wheel.outputs.package_version }}
+
   publish-release:
     name: Publish Private GitHub Release (agi-core)
-    needs: [build-and-verify-wheel]
+    needs: [build-and-verify-wheel, build-and-publish-oci]
     if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && (startsWith(github.ref, 'refs/tags/agi-core-v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release))
     permissions:
       contents: write
@@ -239,4 +322,6 @@ jobs:
       artifact_pattern: agi-core-wheel-${{ needs.build-and-verify-wheel.outputs.package_version }}
       release_tag: ${{ needs.build-and-verify-wheel.outputs.release_tag }}
       release_name: "agi-core ${{ needs.build-and-verify-wheel.outputs.package_version }}"
+      oci_image_name: ${{ needs.build-and-publish-oci.outputs.oci_image_name }}
+      oci_image_digest: ${{ needs.build-and-publish-oci.outputs.oci_image_digest }}
       release_notes: "Release imutavel dos pacotes agi-core ${{ needs.build-and-verify-wheel.outputs.package_version }} e agi-n1-stages (ABI AgiN1GateFacade). Wheels: ${{ needs.build-and-verify-wheel.outputs.wheel_filename }} (SHA-256: ${{ needs.build-and-verify-wheel.outputs.wheel_sha256 }}) | ${{ needs.build-and-verify-wheel.outputs.stages_wheel_filename }} (SHA-256: ${{ needs.build-and-verify-wheel.outputs.stages_wheel_sha256 }})"

@@ -2,14 +2,12 @@ use crate::journal_actor_commands::{
     channel_closed_err, check_healthy, compute_fault_digest, enter_hold, hold_block_error,
     ReadCommand, WriteCommand, WriterClosure,
 };
-use crate::journal_actor_workers::{
-    reopen_and_verify_journal, run_reader_loop, spawn_writer_thread,
-};
+use crate::journal_actor_workers::{run_reader_loop, spawn_writer_thread};
 use arkhe_jules_core::ContentHash;
 use arkhe_jules_journal::{
     AdmissionResult, JournalEntry, JournalError, LeaseToken, LegacyImportReport,
     PreSessionReclaimMode, ReconcileCandidate, ReconciliationCommitProof, ReviewPromotionProof,
-    SessionPromotionProof, SqliteJournal, SqliteJournalReader, Status,
+    SessionPromotionProof, SqliteJournal, Status,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -34,14 +32,14 @@ pub const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 /// All commands flow over bounded `tokio::sync::mpsc` channels with `oneshot` replies,
 /// applying explicit async backpressure without consuming Tokio worker or blocking-pool threads.
 pub struct AsyncSqliteJournal {
-    path: PathBuf,
-    config: JournalActorConfig,
-    recovery_state: Arc<Mutex<JournalRecoveryState>>,
-    closed: Arc<AtomicBool>,
-    write_tx: Mutex<Option<mpsc::Sender<WriteCommand>>>,
-    read_txs: Mutex<Option<Vec<mpsc::Sender<ReadCommand>>>>,
+    pub(crate) path: PathBuf,
+    pub(crate) config: JournalActorConfig,
+    pub(crate) recovery_state: Arc<Mutex<JournalRecoveryState>>,
+    pub(crate) closed: Arc<AtomicBool>,
+    pub(crate) write_tx: Mutex<Option<mpsc::Sender<WriteCommand>>>,
+    pub(crate) read_txs: Mutex<Option<Vec<mpsc::Sender<ReadCommand>>>>,
     read_rr: AtomicUsize,
-    writer_handle: Mutex<Option<JoinHandle<()>>>,
+    pub(crate) writer_handle: Mutex<Option<JoinHandle<()>>>,
     reader_handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -128,194 +126,6 @@ impl AsyncSqliteJournal {
                 }
             }
         }
-    }
-
-    /// Executa reconciliação explícita e reabertura verificada do journal a partir de `HoldOnFault`.
-    ///
-    /// Enquanto a reconciliação estiver em andamento (`Reconciling`), novas escritas
-    /// permanecem bloqueadas fail-closed. Se qualquer etapa de reabertura ou validação
-    /// falhar, o ator retorna a `HoldOnFault` com novo `fault_digest`.
-    pub async fn reconcile_from_hold(&self) -> Result<(), JournalError> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(channel_closed_err());
-        }
-
-        {
-            let mut guard = self
-                .recovery_state
-                .lock()
-                .map_err(|_| JournalError::LockPoisoned)?;
-            match *guard {
-                JournalRecoveryState::Healthy => return Ok(()),
-                JournalRecoveryState::Reconciling => {
-                    return Err(JournalError::Sqlite(
-                        "FAIL_CLOSED: journal actor is already reconciling".into(),
-                    ));
-                }
-                JournalRecoveryState::HoldOnFault { .. } => {
-                    *guard = JournalRecoveryState::Reconciling;
-                }
-            }
-        }
-
-        let path = self.path.clone();
-        let busy_timeout_ms = self.config.busy_timeout_ms;
-        let reader_count = self
-            .read_txs
-            .lock()
-            .map_err(|_| JournalError::LockPoisoned)?
-            .as_ref()
-            .map(|txs| txs.len())
-            .unwrap_or_else(|| self.config.reader_threads.max(1));
-
-        let reopen_result = tokio::task::spawn_blocking(move || {
-            reopen_and_verify_journal(&path, busy_timeout_ms, reader_count)
-        })
-        .await;
-
-        let (reopened_writer, reopened_readers) = match reopen_result {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(err)) => {
-                enter_hold(
-                    &self.recovery_state,
-                    "reconcile_failed",
-                    format!("reconciliation verification failed: {err}"),
-                );
-                return Err(err);
-            }
-            Err(join_err) => {
-                let err = JournalError::Sqlite(format!(
-                    "reconciliation blocking task failed: {join_err}"
-                ));
-                enter_hold(&self.recovery_state, "reconcile_failed", err.to_string());
-                return Err(err);
-            }
-        };
-
-        if self.closed.load(Ordering::Acquire) {
-            enter_hold(
-                &self.recovery_state,
-                "reconcile_closed",
-                "journal actor closed during reconciliation".into(),
-            );
-            return Err(channel_closed_err());
-        }
-
-        if let Err(err) = self.install_reconciled_writer(reopened_writer).await {
-            enter_hold(
-                &self.recovery_state,
-                "reconcile_writer_swap_failed",
-                format!("failed to install reconciled writer: {err}"),
-            );
-            return Err(err);
-        }
-
-        if let Err(err) = self.install_reconciled_readers(reopened_readers).await {
-            enter_hold(
-                &self.recovery_state,
-                "reconcile_reader_swap_failed",
-                format!("failed to install reconciled readers: {err}"),
-            );
-            return Err(err);
-        }
-
-        let mut guard = self
-            .recovery_state
-            .lock()
-            .map_err(|_| JournalError::LockPoisoned)?;
-        *guard = JournalRecoveryState::Healthy;
-        tracing::info!("ator de journal reconciliado e retornado ao estado Healthy");
-        Ok(())
-    }
-
-    async fn install_reconciled_writer(
-        &self,
-        new_journal: Arc<SqliteJournal>,
-    ) -> Result<(), JournalError> {
-        let tx_opt = self
-            .write_tx
-            .lock()
-            .map_err(|_| JournalError::LockPoisoned)?
-            .clone();
-
-        if let Some(tx) = tx_opt {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if tx
-                .send(WriteCommand::ReconcileWriter {
-                    new_journal: Arc::clone(&new_journal),
-                    reply: reply_tx,
-                })
-                .await
-                .is_ok()
-            {
-                if let Ok(result) = reply_rx.await {
-                    return result;
-                }
-            }
-        }
-
-        // Fallback: o thread writer encerrou inesperadamente (sem close());
-        // faz join do handle antigo e recria o thread writer sem vazar threads OS.
-        if self.closed.load(Ordering::Acquire) {
-            return Err(channel_closed_err());
-        }
-        {
-            let mut tx_guard = self
-                .write_tx
-                .lock()
-                .map_err(|_| JournalError::LockPoisoned)?;
-            tx_guard.take();
-        }
-        if let Ok(mut handle_guard) = self.writer_handle.lock() {
-            if let Some(old_handle) = handle_guard.take() {
-                let _ = old_handle.join();
-            }
-        }
-
-        let write_capacity = self.config.write_queue_capacity.max(1);
-        let (new_tx, new_rx) = mpsc::channel::<WriteCommand>(write_capacity);
-        let new_handle =
-            spawn_writer_thread(new_journal, new_rx, Arc::clone(&self.recovery_state))?;
-
-        {
-            let mut tx_guard = self
-                .write_tx
-                .lock()
-                .map_err(|_| JournalError::LockPoisoned)?;
-            *tx_guard = Some(new_tx);
-        }
-        {
-            let mut handle_guard = self
-                .writer_handle
-                .lock()
-                .map_err(|_| JournalError::LockPoisoned)?;
-            *handle_guard = Some(new_handle);
-        }
-        Ok(())
-    }
-
-    async fn install_reconciled_readers(
-        &self,
-        new_readers: Vec<SqliteJournalReader>,
-    ) -> Result<(), JournalError> {
-        let senders = self
-            .read_txs
-            .lock()
-            .map_err(|_| JournalError::LockPoisoned)?
-            .clone()
-            .ok_or_else(channel_closed_err)?;
-
-        for (tx, new_reader) in senders.into_iter().zip(new_readers) {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            tx.send(ReadCommand::ReplaceReader {
-                new_reader,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| channel_closed_err())?;
-            reply_rx.await.map_err(|_| channel_closed_err())??;
-        }
-        Ok(())
     }
 
     /// Closes the actor command channels so queued commands drain and subsequent requests

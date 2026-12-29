@@ -32,6 +32,9 @@ from pathlib import Path
 from typing import Any
 
 EXPECTED_SCHEMA_VERSION = "agievm-abi-v1"
+EXPECTED_SEAMS_SCHEMA_VERSION = "agievm-seams-v1"
+EXPECTED_SEAMS_SOURCE_KEYS = frozenset({"path", "sha256"})
+_HEX64_CHARS = frozenset("0123456789abcdef")
 EXPECTED_CONTRACTS = (
     "ActionGate",
     "AegisPolicyRegistry",
@@ -98,6 +101,64 @@ def _canonical_abi_sha256(abi: list[dict[str, Any]]) -> str:
 
 def _file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _is_hex64(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in _HEX64_CHARS for ch in value)
+
+
+def _validate_seams_block(manifest: dict[str, Any], label: str) -> list[str]:
+    """Valida presença e tipo fechado do bloco `seams` em tempo linear O(K + R)."""
+    errors: list[str] = []
+    seams = manifest.get("seams")
+    if not isinstance(seams, dict):
+        return [f"[{label}] bloco 'seams' ausente ou inválido em manifest.json"]
+
+    if seams.get("schema_version") != EXPECTED_SEAMS_SCHEMA_VERSION:
+        errors.append(
+            f"[{label}] seams.schema_version inválido: esperado {EXPECTED_SEAMS_SCHEMA_VERSION!r}, "
+            f"obtido {seams.get('schema_version')!r}"
+        )
+
+    seams_sha256 = seams.get("seams_sha256")
+    if not _is_hex64(seams_sha256):
+        errors.append(f"[{label}] seams.seams_sha256 inválido (esperado hex-64): {seams_sha256!r}")
+
+    reason_codes = seams.get("reason_codes")
+    if (
+        not isinstance(reason_codes, list)
+        or len(reason_codes) == 0
+        or any(not isinstance(code, str) or not code.strip() for code in reason_codes)
+    ):
+        errors.append(f"[{label}] seams.reason_codes inválido: esperado lista não vazia de strings")
+
+    sources = seams.get("sources")
+    if not isinstance(sources, dict) or len(sources) == 0:
+        errors.append(
+            f"[{label}] seams.sources inválido: esperado mapa não vazio {{arquivo: {{path, sha256}}}}"
+        )
+    else:
+        for src_name, src_meta in sources.items():
+            if not isinstance(src_name, str) or not src_name.strip():
+                errors.append(f"[{label}] chave inválida em seams.sources: {src_name!r}")
+                continue
+            if not isinstance(src_meta, dict) or set(src_meta.keys()) != EXPECTED_SEAMS_SOURCE_KEYS:
+                errors.append(
+                    f"[{label}] entrada inválida em seams.sources[{src_name!r}]: "
+                    f"esperado objeto fechado com chaves {{'path', 'sha256'}}"
+                )
+                continue
+            src_path = src_meta.get("path")
+            src_sha = src_meta.get("sha256")
+            if not isinstance(src_path, str) or not src_path.strip():
+                errors.append(f"[{label}] seams.sources[{src_name!r}].path inválido: {src_path!r}")
+            if not _is_hex64(src_sha):
+                errors.append(
+                    f"[{label}] seams.sources[{src_name!r}].sha256 inválido (esperado hex-64): "
+                    f"{src_sha!r}"
+                )
+
+    return errors
 
 
 def validate_abi_dir(
@@ -187,6 +248,9 @@ def validate_abi_dir(
                 f"payload={payload.get('abi_sha256')}, atual={actual_abi_sha}"
             )
 
+    if expected_schema_version == EXPECTED_SCHEMA_VERSION:
+        errors.extend(_validate_seams_block(manifest, label))
+
     return manifest, errors
 
 
@@ -198,6 +262,7 @@ def check_parity(
     *,
     contracts: tuple[str, ...] = EXPECTED_CONTRACTS,
     check_file_sha: bool = True,
+    check_seams: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     contracts_a = manifest_a.get("contracts", {})
@@ -215,6 +280,66 @@ def check_parity(
                 f"[paridade {label_a} vs {label_b}] file_sha256 divergente para {name}: "
                 f"{meta_a.get('file_sha256')} != {meta_b.get('file_sha256')}"
             )
+
+    if check_seams:
+        seams_a = manifest_a.get("seams")
+        seams_b = manifest_b.get("seams")
+        if not isinstance(seams_a, dict) or not isinstance(seams_b, dict):
+            errors.append(f"[paridade {label_a} vs {label_b}] bloco 'seams' ausente ou inválido")
+            return errors
+
+        if seams_a.get("schema_version") != seams_b.get("schema_version"):
+            errors.append(
+                f"[paridade {label_a} vs {label_b}] seams.schema_version divergente: "
+                f"{seams_a.get('schema_version')!r} != {seams_b.get('schema_version')!r}"
+            )
+
+        if seams_a.get("seams_sha256") != seams_b.get("seams_sha256"):
+            errors.append(
+                f"[paridade {label_a} vs {label_b}] seams.seams_sha256 divergente: "
+                f"{seams_a.get('seams_sha256')} != {seams_b.get('seams_sha256')}"
+            )
+
+        codes_a = seams_a.get("reason_codes")
+        codes_b = seams_b.get("reason_codes")
+        if codes_a != codes_b:
+            if (
+                isinstance(codes_a, list)
+                and isinstance(codes_b, list)
+                and all(isinstance(c, str) for c in codes_a)
+                and all(isinstance(c, str) for c in codes_b)
+            ):
+                set_a = set(codes_a)
+                set_b = set(codes_b)
+                missing_in_a = sorted(set_b - set_a)
+                extra_in_a = sorted(set_a - set_b)
+                errors.append(
+                    f"[paridade {label_a} vs {label_b}] seams.reason_codes divergente "
+                    f"({len(codes_a)} vs {len(codes_b)}): "
+                    f"ausentes_em_{label_a}={missing_in_a}, extras_em_{label_a}={extra_in_a}"
+                )
+            else:
+                errors.append(f"[paridade {label_a} vs {label_b}] seams.reason_codes divergente")
+
+        sources_a = seams_a.get("sources")
+        sources_b = seams_b.get("sources")
+        if sources_a != sources_b:
+            if isinstance(sources_a, dict) and isinstance(sources_b, dict):
+                missing_srcs = sorted(sources_b.keys() - sources_a.keys())
+                extra_srcs = sorted(sources_a.keys() - sources_b.keys())
+                changed_srcs = sorted(
+                    src_name
+                    for src_name, meta_a in sources_a.items()
+                    if src_name in sources_b and meta_a != sources_b[src_name]
+                )
+                errors.append(
+                    f"[paridade {label_a} vs {label_b}] seams.sources divergente: "
+                    f"ausentes_em_{label_a}={missing_srcs}, extras_em_{label_a}={extra_srcs}, "
+                    f"alterados={changed_srcs}"
+                )
+            else:
+                errors.append(f"[paridade {label_a} vs {label_b}] seams.sources divergente")
+
     return errors
 
 
@@ -276,7 +401,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if not client_errors and not verifier_errors:
         all_errors.extend(
-            check_parity(client_manifest, "agievm-client", verifier_manifest, "agievm-verifier")
+            check_parity(
+                client_manifest,
+                "agievm-client",
+                verifier_manifest,
+                "agievm-verifier",
+                check_seams=True,
+            )
         )
 
     if not client_errors and not agi_n1_errors:
@@ -298,7 +429,13 @@ def main(argv: list[str] | None = None) -> int:
         all_errors.extend(canonical_errors)
         if not canonical_errors and not client_errors:
             all_errors.extend(
-                check_parity(client_manifest, "agievm-client", canonical_manifest, "arkhe-chain")
+                check_parity(
+                    client_manifest,
+                    "agievm-client",
+                    canonical_manifest,
+                    "arkhe-chain",
+                    check_seams=True,
+                )
             )
         if not canonical_errors and not agi_n1_errors:
             all_errors.extend(

@@ -1,6 +1,7 @@
 pub mod attestation;
 pub mod cbor;
 pub mod diff_paths;
+pub mod egress;
 pub mod error;
 pub mod hash;
 pub mod ipc;
@@ -17,6 +18,10 @@ pub use attestation::{
 pub use diff_paths::{
     extract_modified_paths_from_diff, is_symlink_mode_line, normalize_diff_path,
     parse_diff_paths_and_symlinks, split_diff_git_paths, unquote_git_path,
+};
+pub use egress::{
+    hardened_http_client_builder, hardened_http_client_builder_with_resolver, EgressError,
+    EgressPolicy, SafeEgressResolver,
 };
 pub use error::ArkheError;
 pub use hash::ContentHash;

@@ -619,11 +619,15 @@ def test_uni7_evm_adapter_rejects_tampered_abi_and_inactive_agent(tmp_path: Path
 
 def test_no_duplicated_keccak256_in_juno_clients(tmp_path: Path) -> None:
     """Garante reutilização canônica de `keccak256`/`keccak256_hex` de `arkhe_juno_relayer.crypto`."""
+    from arkhe_juno_relayer import juno_skill_codec as juno_skill_codec_mod
+
     mcp_src = inspect.getsource(juno_skill_mcp_mod)
+    codec_src = inspect.getsource(juno_skill_codec_mod)
     uni7_src = inspect.getsource(uni7_client_mod)
     assert "def _keccak_f1600" not in mcp_src
+    assert "def _keccak_f1600" not in codec_src
     assert "def _keccak_f1600" not in uni7_src
-    assert "from .crypto import keccak256, keccak256_hex" in mcp_src
+    assert "from .crypto import keccak256, keccak256_hex" in codec_src
     assert "from .crypto import keccak256, keccak256_hex" in uni7_src
     assert isinstance(ActionGateAbi.from_file(ACTION_GATE_ABI_PATH), ActionGateAbi)
     assert isinstance(

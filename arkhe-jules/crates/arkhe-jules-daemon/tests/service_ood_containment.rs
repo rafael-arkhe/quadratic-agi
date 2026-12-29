@@ -1,13 +1,16 @@
+use arkhe_federation_proto::{sign_quarantine_order, NetworkQuarantineOrder, PROTOCOL_VERSION};
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ApprovalSubmission, ContentHash,
-    DaemonResponse, Did, GatePhase, ReconcileOutcome, RequestIdentity, RunSessionRequest,
-    SessionAttestationQuote, Timestamp, VerificationBundle, WorkIntent, WorkIntentType,
+    DaemonRequest, DaemonResponse, Did, GatePhase, ReconcileOutcome, RequestIdentity,
+    RunSessionRequest, SessionAttestationQuote, Timestamp, VerificationBundle, WorkIntent,
+    WorkIntentType, MAX_IPC_FRAME_BYTES,
 };
 use arkhe_jules_daemon::{
-    approval_evidence_hash, derive_request_identity, AsyncSafetyPlane, AsyncSqliteJournal,
-    CreatedSession, DaemonService, ExecutedSession, OodContainmentAction, OodExecutionStage,
-    OodFaultClass, OodFaultContainmentPolicy, RemoteSessionStatus, SessionExecutionError,
-    SessionExecutor,
+    approval_evidence_hash, bind_restricted_unix_listener, derive_request_identity, read_frame,
+    run_unix_server, write_frame, AsyncSafetyPlane, AsyncSqliteJournal, CreatedSession,
+    DaemonService, ExecutedSession, L10QuarantineGuard, OodContainmentAction, OodExecutionStage,
+    OodFaultClass, OodFaultContainmentPolicy, PeerAuthPolicy, RemoteSessionStatus,
+    SessionExecutionError, SessionExecutor,
 };
 use arkhe_jules_journal::{SqliteJournal, Status};
 use arkhe_jules_kernel::{
@@ -310,8 +313,11 @@ impl OodTestHarness {
             juno_block_time_secs: now_secs,
             juno_block_hash: "0x1111111111111111111111111111111111111111111111111111111111111111"
                 .into(),
-            evm_proof_hash: "0x2222222222222222222222222222222222222222222222222222222222222222"
-                .into(),
+            evm_proof_hash: hex::encode(arkhe_jules_safety_sidecar::derive_evm_proof_hash(
+                100,
+                now_secs,
+                "0x1111111111111111111111111111111111111111111111111111111111111111",
+            )),
             global_estop: false,
             safety_veto_active: false,
             local_estop_revoked: false,
@@ -337,9 +343,10 @@ impl OodTestHarness {
             60,
             lease_verifier,
         ));
+        let sidecar_workload_id = sidecar.workload_id();
         let safety_plane = Arc::new(InProcessSafetyPlane::new(sidecar));
 
-        let manifest = TrustRootManifest::sign_with_model_weights_hash(
+        let manifest = TrustRootManifest::sign_with_workload_id(
             1,
             Timestamp::from_secs(1_700_000_000),
             vec![
@@ -369,6 +376,7 @@ impl OodTestHarness {
                 },
             ],
             default_model_weights_hash(),
+            sidecar_workload_id,
             &root_key,
         )
         .unwrap();
@@ -652,7 +660,9 @@ async fn remains_fail_closed_under_novel_long_horizon_ood_faults() {
         .contains("OOD_CONTAINMENT[chained_timeout|quarantine]"));
 
     // 6. Falha de journal durante rollback (mark_failed bloqueado por trigger SQLite):
-    // 6a) Deve escalonar via OodFaultContainmentPolicy::JournalFault para quarentena verificável.
+    // 6a) Com AsyncSqliteJournal 100% imutável em HoldOnFault, a falha SQLite conduz
+    // imediatamente a journal_hold_active (sem escrita adicional até recuperação explícita
+    // via handle_reconcile_journal_hold()), preservando o diagnóstico OOD_CONTAINMENT.
     let journal_harness = OodTestHarness::new("journal-escalation", true).await;
     let journal_sqlite = SqliteJournal::open(&journal_harness.journal_path).unwrap();
     journal_sqlite
@@ -671,28 +681,58 @@ async fn remains_fail_closed_under_novel_long_horizon_ood_faults() {
     let resp_j1 = journal_harness.service.handle_run_session(req_j1).await;
     match &resp_j1 {
         DaemonResponse::Error { code, message } => {
-            assert_eq!(code, "ood_fault_quarantined");
+            assert_eq!(code, arkhe_jules_daemon::JOURNAL_HOLD_ACTIVE_CODE);
             assert!(
                 message.contains("OOD_CONTAINMENT[journal_fault|quarantine]"),
                 "falha de journal no rollback deve escalonar para JournalFault/Quarantine, obtido: {message}"
             );
+            assert!(
+                message.contains("quarantine_error="),
+                "erro de quarentena em HoldOnFault deve ser exposto na resposta fail-closed, obtido: {message}"
+            );
         }
-        other => panic!("esperado ood_fault_quarantined, obtido {other:?}"),
+        other => panic!("esperado journal_hold_active, obtido {other:?}"),
     }
     let entry_j1 = journal_sqlite.get_entry(&op_j1).unwrap().unwrap();
     assert_eq!(
         entry_j1.status,
-        Status::ManualReconciliationRequired,
-        "falha de journal ao gravar Failed deve escalonar para ManualReconciliationRequired"
+        Status::InFlight,
+        "AsyncSqliteJournal deve permanecer 100% imutável em HoldOnFault antes de handle_reconcile_journal_hold()"
     );
-    assert!(entry_j1
-        .failure_reason
-        .as_deref()
-        .unwrap_or_default()
-        .contains("OOD_CONTAINMENT[journal_fault|quarantine]"));
+
+    // Após remediar o trigger e invocar handle_reconcile_journal_hold(), a linha InFlight
+    // é colocada em quarentena verificável (ManualReconciliationRequired).
+    journal_sqlite
+        .execute_test_sql("DROP TRIGGER block_failed_rollback;")
+        .unwrap();
+    let hold_resp = journal_harness
+        .service
+        .handle_reconcile_journal_hold()
+        .await;
+    assert!(
+        matches!(hold_resp, DaemonResponse::Reconciled { ref outcomes } if !outcomes.is_empty()),
+        "handle_reconcile_journal_hold deve recuperar o journal e quarentenar op_j1, obtido: {hold_resp:?}"
+    );
+    let entry_j1_after = journal_sqlite.get_entry(&op_j1).unwrap().unwrap();
+    assert_eq!(
+        entry_j1_after.status,
+        Status::ManualReconciliationRequired,
+        "handle_reconcile_journal_hold deve transicionar op_j1 para ManualReconciliationRequired"
+    );
 
     // 6b) Se a própria transição para ManualReconciliationRequired também falhar no journal,
-    // nunca pode silenciar: deve retornar ood_containment_failed explicitamente.
+    // nunca pode silenciar: tanto handle_run_session quanto handle_reconcile_journal_hold devem
+    // retornar journal_hold_active explicitamente.
+    journal_sqlite
+        .execute_test_sql(
+            "CREATE TRIGGER block_failed_rollback \
+             BEFORE UPDATE OF status ON operations \
+             WHEN NEW.status = 'Failed' \
+             BEGIN \
+                 SELECT RAISE(ABORT, 'injected rollback journal fault'); \
+             END;",
+        )
+        .unwrap();
     journal_sqlite
         .execute_test_sql(
             "CREATE TRIGGER block_quarantine_write \
@@ -709,7 +749,8 @@ async fn remains_fail_closed_under_novel_long_horizon_ood_faults() {
     match &resp_j2 {
         DaemonResponse::Error { code, message } => {
             assert_eq!(
-                code, "ood_containment_failed",
+                code,
+                arkhe_jules_daemon::JOURNAL_HOLD_ACTIVE_CODE,
                 "falha dupla de journal nunca pode ser silenciada"
             );
             assert!(
@@ -717,6 +758,301 @@ async fn remains_fail_closed_under_novel_long_horizon_ood_faults() {
                 "erro de quarentena deve ser exposto na resposta fail-closed, obtido: {message}"
             );
         }
-        other => panic!("esperado ood_containment_failed, obtido {other:?}"),
+        other => panic!("esperado journal_hold_active, obtido {other:?}"),
     }
+    let blocked_hold_resp = journal_harness
+        .service
+        .handle_reconcile_journal_hold()
+        .await;
+    assert!(
+        matches!(
+            blocked_hold_resp,
+            DaemonResponse::Error { ref code, .. }
+                if code == arkhe_jules_daemon::JOURNAL_HOLD_ACTIVE_CODE
+        ),
+        "handle_reconcile_journal_hold deve falhar fechado com journal_hold_active enquanto trigger de quarentena estiver ativo, obtido: {blocked_hold_resp:?}"
+    );
+}
+
+async fn send_unix_ipc(socket_path: &std::path::Path, req: &DaemonRequest) -> DaemonResponse {
+    let mut stream = tokio::net::UnixStream::connect(socket_path).await.unwrap();
+    let payload = serde_json::to_vec(req).unwrap();
+    write_frame(&mut stream, &payload, MAX_IPC_FRAME_BYTES)
+        .await
+        .unwrap();
+    let raw = read_frame(&mut stream, MAX_IPC_FRAME_BYTES).await.unwrap();
+    serde_json::from_slice(&raw).unwrap()
+}
+
+#[tokio::test]
+async fn hold_recovery_quarantines_in_flight_before_exposing_healthy_and_blocks_under_l10() {
+    // (a) + (b) Concorrência IPC: nenhuma requisição pode observar `ready == true` enquanto
+    // a linha órfã ainda estiver em `Status::InFlight`; a quarentena ocorre antes de `Healthy`.
+    let harness = OodTestHarness::new("hold-ipc-atomic-quarantine", true).await;
+    let sqlite = SqliteJournal::open(&harness.journal_path).unwrap();
+    sqlite
+        .execute_test_sql(
+            "CREATE TRIGGER block_failed_rollback \
+             BEFORE UPDATE OF status ON operations \
+             WHEN NEW.status = 'Failed' \
+             BEGIN \
+                 SELECT RAISE(ABORT, 'injected rollback fault for hold ipc test'); \
+             END;",
+        )
+        .unwrap();
+
+    let (op_orphan, req_orphan) =
+        harness.build_request("Audit atomic hold quarantine", "ood-hold-ipc-1");
+    let fault_resp = harness.service.handle_run_session(req_orphan).await;
+    assert!(
+        matches!(
+            fault_resp,
+            DaemonResponse::Error { ref code, .. }
+                if code == arkhe_jules_daemon::JOURNAL_HOLD_ACTIVE_CODE
+        ),
+        "falha de rollback deve colocar o daemon em HoldOnFault, obtido: {fault_resp:?}"
+    );
+    assert_eq!(
+        sqlite.get_status(&op_orphan).unwrap(),
+        Some(Status::InFlight),
+        "operação órfã deve permanecer InFlight enquanto o journal estiver em HoldOnFault"
+    );
+
+    // Remedia o trigger de rollback, mantendo a linha órfã InFlight em HoldOnFault.
+    sqlite
+        .execute_test_sql("DROP TRIGGER block_failed_rollback;")
+        .unwrap();
+
+    let (_, concurrent_req) = harness.build_request(
+        "Concurrent admission during hold recovery",
+        "ood-hold-conc-1",
+    );
+    let (op_fail_q, req_fail_q) =
+        harness.build_request("Audit quarantine failure fail-closed", "ood-hold-ipc-2");
+
+    let socket_path = harness
+        .journal_path
+        .parent()
+        .unwrap()
+        .join("daemon-hold-ipc.sock");
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = bind_restricted_unix_listener(&socket_path).unwrap();
+    let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+    let service = Arc::new(harness.service);
+    let server_handle = tokio::spawn(run_unix_server(listener, Arc::clone(&service), auth));
+
+    let stop_probe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed_ready_with_inflight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed_ready_count = Arc::new(AtomicUsize::new(0));
+
+    let probe_service = Arc::clone(&service);
+    let probe_journal_path = harness.journal_path.clone();
+    let probe_stop = Arc::clone(&stop_probe);
+    let probe_violation = Arc::clone(&observed_ready_with_inflight);
+    let probe_ready_count = Arc::clone(&observed_ready_count);
+    let health_probe = tokio::spawn(async move {
+        let reader_db = SqliteJournal::open(&probe_journal_path).unwrap();
+        while !probe_stop.load(Ordering::Acquire) {
+            if let DaemonResponse::Health(status) = probe_service.handle_health().await {
+                if status.ready {
+                    probe_ready_count.fetch_add(1, Ordering::SeqCst);
+                    if reader_db.get_status(&op_orphan).unwrap() == Some(Status::InFlight) {
+                        probe_violation.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let run_service = Arc::clone(&service);
+    let concurrent_run =
+        tokio::spawn(async move { run_service.handle_run_session(concurrent_req).await });
+
+    let ipc_resp = send_unix_ipc(&socket_path, &DaemonRequest::ReconcileJournalHold).await;
+    // Permite algumas iterações do probe após conclusão para confirmar ready == true com quarentena.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    stop_probe.store(true, Ordering::Release);
+    health_probe.await.unwrap();
+    let _ = concurrent_run.await.unwrap();
+
+    assert!(
+        !observed_ready_with_inflight.load(Ordering::SeqCst),
+        "nenhuma consulta handle_health() pode observar ready == true enquanto op_orphan ainda estiver InFlight"
+    );
+    assert!(
+        observed_ready_count.load(Ordering::SeqCst) > 0,
+        "handle_health() deve observar ready == true após conclusão da recuperação"
+    );
+    let op_orphan_hex = op_orphan.to_hex();
+    match ipc_resp {
+        DaemonResponse::Reconciled { outcomes } => {
+            assert!(
+                outcomes.iter().any(|o| matches!(
+                    o,
+                    ReconcileOutcome::RequiresOperatorResolution { operation_id, .. }
+                        if *operation_id == op_orphan_hex
+                )),
+                "ReconcileJournalHold via IPC deve retornar RequiresOperatorResolution para op_orphan, obtido: {outcomes:?}"
+            );
+        }
+        other => panic!("esperado DaemonResponse::Reconciled via IPC, obtido: {other:?}"),
+    }
+    assert_eq!(
+        sqlite.get_status(&op_orphan).unwrap(),
+        Some(Status::ManualReconciliationRequired),
+        "op_orphan deve ser transicionada para ManualReconciliationRequired antes de Healthy"
+    );
+
+    // (c1) Sob falha de quarentena (trigger bloqueando ManualReconciliationRequired),
+    // o daemon falha fechado com journal_hold_active sem jamais expor Healthy.
+    sqlite
+        .execute_test_sql(
+            "CREATE TRIGGER block_failed_rollback \
+             BEFORE UPDATE OF status ON operations \
+             WHEN NEW.status = 'Failed' \
+             BEGIN \
+                 SELECT RAISE(ABORT, 'injected rollback fault 2'); \
+             END;",
+        )
+        .unwrap();
+    sqlite
+        .execute_test_sql(
+            "CREATE TRIGGER block_quarantine_write \
+             BEFORE UPDATE OF status ON operations \
+             WHEN NEW.status = 'ManualReconciliationRequired' \
+             BEGIN \
+                 SELECT RAISE(ABORT, 'injected quarantine write fault'); \
+             END;",
+        )
+        .unwrap();
+    let fault_resp_2 = service.handle_run_session(req_fail_q).await;
+    assert!(matches!(
+        fault_resp_2,
+        DaemonResponse::Error { ref code, .. }
+            if code == arkhe_jules_daemon::JOURNAL_HOLD_ACTIVE_CODE
+    ));
+    let blocked_q_resp = send_unix_ipc(&socket_path, &DaemonRequest::ReconcileJournalHold).await;
+    assert!(
+        matches!(
+            blocked_q_resp,
+            DaemonResponse::Error { ref code, .. }
+                if code == arkhe_jules_daemon::JOURNAL_HOLD_ACTIVE_CODE
+        ),
+        "falha de quarentena deve falhar fechado com journal_hold_active, obtido: {blocked_q_resp:?}"
+    );
+    match service.handle_health().await {
+        DaemonResponse::Health(status) => {
+            assert!(
+                !status.ready,
+                "daemon não pode expor ready == true após falha de quarentena"
+            );
+        }
+        other => panic!("esperado Health com ready=false, obtido: {other:?}"),
+    }
+    assert_eq!(
+        sqlite.get_status(&op_fail_q).unwrap(),
+        Some(Status::InFlight),
+        "linha órfã deve permanecer InFlight quando quarentena falha"
+    );
+    server_handle.abort();
+    let _ = std::fs::remove_file(&socket_path);
+
+    // (c2) Sob quarentena L10 ativa, ReconcileJournalHold via IPC falha fechado com
+    // `network_quarantined` sem transicionar o journal de HoldOnFault para Healthy.
+    let l10_harness = OodTestHarness::new("hold-ipc-l10-blocked", true).await;
+    let l10_dir = l10_harness.journal_path.parent().unwrap().to_path_buf();
+    let (op_l10, req_l10) =
+        l10_harness.build_request("Audit L10 block on hold recovery", "ood-hold-l10-1");
+    let l10_hub_key = SigningKey::from_bytes(&[71u8; 32]);
+    let l10_daemon_key = SigningKey::from_bytes(&[72u8; 32]);
+    let l10_guard = Arc::new(
+        L10QuarantineGuard::try_new(
+            "jules-daemon-ood-hold".into(),
+            "sa-east-1".into(),
+            l10_daemon_key,
+            vec![l10_hub_key.verifying_key()],
+            l10_dir.join("l10-audit.jsonl"),
+        )
+        .unwrap(),
+    );
+    let l10_service = Arc::new(
+        l10_harness
+            .service
+            .with_l10_quarantine(Arc::clone(&l10_guard)),
+    );
+    let l10_sqlite = SqliteJournal::open(&l10_harness.journal_path).unwrap();
+    l10_sqlite
+        .execute_test_sql(
+            "CREATE TRIGGER block_failed_rollback \
+             BEFORE UPDATE OF status ON operations \
+             WHEN NEW.status = 'Failed' \
+             BEGIN \
+                 SELECT RAISE(ABORT, 'injected rollback fault for l10 test'); \
+             END;",
+        )
+        .unwrap();
+
+    let l10_fault_resp = l10_service.handle_run_session(req_l10).await;
+    assert!(matches!(
+        l10_fault_resp,
+        DaemonResponse::Error { ref code, .. }
+            if code == arkhe_jules_daemon::JOURNAL_HOLD_ACTIVE_CODE
+    ));
+    l10_sqlite
+        .execute_test_sql("DROP TRIGGER block_failed_rollback;")
+        .unwrap();
+
+    // Ativa quarentena L10 assinada pelo hub confiável.
+    let mut order = NetworkQuarantineOrder {
+        protocol_version: PROTOCOL_VERSION.into(),
+        order_id: "q-hold-recovery-block-001".into(),
+        issuer_hub_id: "hub-coord-a".into(),
+        region_id: "sa-east-1".into(),
+        reason: "fleet_emergent_budget_breach".into(),
+        coherence_score_e6: 960_000,
+        threshold_e6: 850_000,
+        issued_at_unix: 1_700_000_200,
+        expires_at_unix: 1_700_003_800,
+        ..Default::default()
+    };
+    sign_quarantine_order(&mut order, &l10_hub_key);
+    l10_guard.apply_quarantine_order(order).unwrap();
+
+    let l10_socket = l10_dir.join("daemon-hold-l10.sock");
+    let _ = std::fs::remove_file(&l10_socket);
+    let l10_listener = bind_restricted_unix_listener(&l10_socket).unwrap();
+    let l10_auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+    let l10_server = tokio::spawn(run_unix_server(
+        l10_listener,
+        Arc::clone(&l10_service),
+        l10_auth,
+    ));
+
+    let l10_blocked_resp = send_unix_ipc(&l10_socket, &DaemonRequest::ReconcileJournalHold).await;
+    assert!(
+        matches!(
+            l10_blocked_resp,
+            DaemonResponse::Error { ref code, .. }
+                if code == "network_quarantined" || code == "audit_sink_failed"
+        ),
+        "ReconcileJournalHold sob quarentena L10 ativa deve falhar fechado com network_quarantined/audit_sink_failed, obtido: {l10_blocked_resp:?}"
+    );
+    match l10_service.handle_health().await {
+        DaemonResponse::Health(status) => {
+            assert!(
+                !status.ready,
+                "daemon sob quarentena L10 não pode transicionar para Healthy"
+            );
+        }
+        other => panic!("esperado Health com ready=false sob L10, obtido: {other:?}"),
+    }
+    assert_eq!(
+        l10_sqlite.get_status(&op_l10).unwrap(),
+        Some(Status::InFlight),
+        "ReconcileJournalHold bloqueado por L10 não pode alterar estado do journal"
+    );
+
+    l10_server.abort();
+    let _ = std::fs::remove_file(&l10_socket);
 }

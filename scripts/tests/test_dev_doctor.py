@@ -339,9 +339,66 @@ def test_readme_paths_exist_in_repo() -> None:
     assert not missing, f"Caminhos inexistentes citados no README.md: {missing}"
 
 
+def _extract_relative_markdown_links(markdown_text: str) -> list[str]:
+    """Extrai destinos relativos de links Markdown (incluindo badges) de um documento."""
+    raw_targets = MARKDOWN_LINK_RE.findall(markdown_text) + MARKDOWN_BADGE_LINK_RE.findall(
+        markdown_text
+    )
+    relative_links: list[str] = []
+    for raw_target in raw_targets:
+        target = raw_target.strip()
+        if target.startswith("<") and target.endswith(">"):
+            target = target[1:-1].strip()
+        else:
+            target = target.split()[0] if target else ""
+        if not target or target.startswith(("http://", "https://", "mailto:", "#")):
+            continue
+        target_path = target.split("#", 1)[0].split("?", 1)[0]
+        if not target_path:
+            continue
+        relative_links.append(target)
+    return relative_links
+
+
+def test_docs_relative_links_and_no_removed_crate_paths() -> None:
+    """`README.md` e `docs/ARCHITECTURE.md` têm links relativos válidos e não citam crates removidos."""
+    docs_to_check = (REPO_ROOT / "README.md", REPO_ROOT / "docs" / "ARCHITECTURE.md")
+    for doc_path in docs_to_check:
+        rel_doc = doc_path.relative_to(REPO_ROOT)
+        assert doc_path.is_file(), f"Documento obrigatório ausente no repositório: {rel_doc}"
+        doc_text = doc_path.read_text(encoding="utf-8")
+
+        forbidden_hits = [path for path in FORBIDDEN_LEGACY_DOC_PATHS if path in doc_text]
+        assert not forbidden_hits, (
+            f"{rel_doc} ainda referencia caminhos de crates removidos: {forbidden_hits}"
+        )
+        assert not FORBIDDEN_LOCAL_QAGI_RE.search(doc_text), (
+            f"{rel_doc} ainda referencia caminho local removido `packages/q-agi`"
+        )
+
+        relative_links = _extract_relative_markdown_links(doc_text)
+        assert relative_links, f"{rel_doc} deve conter ao menos um link Markdown relativo local"
+        broken_links: list[str] = []
+        for target in relative_links:
+            target_path = target.split("#", 1)[0].split("?", 1)[0]
+            resolved = (doc_path.parent / target_path).resolve()
+            if not resolved.exists():
+                broken_links.append(f"{target} (resolvido em {resolved})")
+        assert not broken_links, (
+            f"{rel_doc} contém links Markdown relativos quebrados: {broken_links}"
+        )
+
+
 RETIRED_ADR_PREFIXES = ("GLOBAL-", "VERIF-", "P2P-")
 CANONICAL_ADR_ID_RE = re.compile(r"\bADR-\d{3}\b")
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+MARKDOWN_BADGE_LINK_RE = re.compile(r"\[!\[[^\]]*\]\([^)]*(?:\([^)]*\)[^)]*)*\)\]\(([^)]+)\)")
+FORBIDDEN_LEGACY_DOC_PATHS: tuple[str, ...] = (
+    "arkhe/crates/arkhe-l10n",
+    "arkhe/crates/arkhe-wormgraph",
+    "arkhe/crates/arkhe-governance",
+)
+FORBIDDEN_LOCAL_QAGI_RE = re.compile(r"(?<!/)packages/q-agi\b")
 CI_SCRIPTS_TESTS_CMD = "python3 -m unittest discover -s scripts/tests"
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
 SEVEN_STAGE_LOCAL_TARGETS = ("validate", "compile", "test", "package", "verify", "install")
@@ -1065,6 +1122,7 @@ TCB_PRODUCER_PYTEST_SUITES: frozenset[str] = frozenset(
         "tests/unit/test_copilot_unit.py",
         "tests/unit/test_stateful_graph_consumer.py",
         "tests/unit/test_langgraph_runner_consumer.py",
+        "tests/unit/test_aaca_ledger_v0616_consumer.py",
         "tests/test_agi_n1_stages_and_m6.py",
         "tests/test_agi_n1_governance_compliance.py",
         "packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py",
@@ -1079,6 +1137,7 @@ TCB_ISOLATED_PYTEST_GROUPS: tuple[tuple[str, ...], ...] = (
         "tests/unit/test_stateful_graph_consumer.py",
         "tests/unit/test_langgraph_runner_consumer.py",
     ),
+    ("tests/unit/test_aaca_ledger_v0616_consumer.py",),
     (
         "tests/test_agi_n1_stages_and_m6.py",
         "tests/test_agi_n1_governance_compliance.py",
@@ -1184,6 +1243,7 @@ def test_makefile_test_target_isolates_tcb_pytest_processes() -> None:
         tuple(matrix_tests["agievm-client"]),
         ("tests/test_verify_receipt.py",),
         tuple(matrix_tests["agi-core-copilot"]),
+        tuple(matrix_tests["agi-core-aaca-ledger"]),
         tuple(matrix_tests["agi-n1-stages"]),
     }
     assert "pytest tests/test_verify_receipt.py" in ci_python_text, (
@@ -1207,7 +1267,7 @@ def test_makefile_test_target_isolates_tcb_pytest_processes() -> None:
         "\n- ".join(violations)
     )
 
-    # 4. Dry-run via `make -n test` confirma as 5 invocações isoladas
+    # 4. Dry-run via `make -n test` confirma as 6 invocações isoladas
     make_bin = shutil.which("make")
     if make_bin is not None:
         dry_test = subprocess.run(
@@ -1224,6 +1284,156 @@ def test_makefile_test_target_isolates_tcb_pytest_processes() -> None:
             "`make -n test` violou isolamento TCB entre processos `pytest`:\n- "
             + "\n- ".join(dry_violations)
         )
+
+
+USF_P7_PYTEST_SUITES: tuple[str, ...] = (
+    "packages/agi-core/tests/test_usf_p7_studio.py",
+    "tests/test_usf_p7_integration_consumers.py",
+)
+
+
+def _extract_ci_python_job_block(ci_python_text: str, job_name: str) -> str | None:
+    """Extrai o bloco YAML de um job específico sob `jobs:` em `ci-python.yml`."""
+    in_jobs = False
+    in_target_job = False
+    job_indent: int | None = None
+    lines: list[str] = []
+
+    for raw_line in ci_python_text.splitlines():
+        stripped = raw_line.strip()
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if not in_jobs:
+            if indent == 0 and stripped == "jobs:":
+                in_jobs = True
+            continue
+
+        if not stripped or stripped.startswith("#"):
+            if in_target_job:
+                lines.append(raw_line)
+            continue
+
+        if indent == 0:
+            break
+
+        if not in_target_job:
+            if indent == 2 and stripped == f"{job_name}:":
+                in_target_job = True
+                job_indent = indent
+                lines.append(raw_line)
+            continue
+
+        if job_indent is not None and indent <= job_indent:
+            break
+        lines.append(raw_line)
+
+    return "\n".join(lines) if lines else None
+
+
+def test_usf_p7_suites_isolated_in_makefile_and_ci_python() -> None:
+    """Garante que `make test-usf-p7` e o job `test-usf-p7` em `ci-python.yml` isolem as suítes USF P7 e `agievm-client`."""
+    # 1. As 2 suítes USF P7 devem existir no repositório
+    for suite_path in USF_P7_PYTEST_SUITES:
+        assert (REPO_ROOT / suite_path).is_file(), (
+            f"Suíte USF P7 obrigatória ausente no repositório: {suite_path}"
+        )
+
+    # 2. Alvo dedicado `test-usf-p7:` no Makefile sem duplicidade em `test:` (e dry-run via `make -n test-usf-p7`)
+    assert MAKEFILE_PATH.is_file(), "Makefile ausente na raiz do repositório"
+    phony, targets = _parse_makefile(MAKEFILE_PATH.read_text(encoding="utf-8"))
+    assert "test-usf-p7" in phony, "Makefile deve declarar `test-usf-p7` em `.PHONY`"
+    assert "test-usf-p7" in targets, "Makefile deve definir o alvo dedicado `test-usf-p7:`"
+
+    assert "test" in targets, "Makefile deve definir o alvo `test:`"
+    _, test_recipe = targets["test"]
+    duplicated_in_test = sorted(
+        {
+            target
+            for _, invocation_targets in _extract_pytest_invocations(test_recipe)
+            for target in invocation_targets
+        }
+        & set(USF_P7_PYTEST_SUITES)
+    )
+    assert not duplicated_in_test, (
+        "Alvo `test:` do Makefile não deve duplicar suítes USF P7 "
+        f"({duplicated_in_test}); execute-as apenas no alvo dedicado `test-usf-p7:`."
+    )
+
+    _, usf_recipe = targets["test-usf-p7"]
+    usf_invocations = _extract_pytest_invocations(usf_recipe)
+    assert len(usf_invocations) == 1, (
+        "Alvo `test-usf-p7:` do Makefile deve conter exatamente 1 invocação `pytest`, "
+        f"obtido: {usf_invocations}"
+    )
+    usf_prefix, usf_targets = usf_invocations[0]
+    assert usf_prefix[-len(_EXPECTED_UV_PYTEST_PREFIX) :] == _EXPECTED_UV_PYTEST_PREFIX, (
+        "Alvo `test-usf-p7:` deve invocar `uv run --frozen --no-sync pytest`, "
+        f"obtido: {' '.join(usf_prefix)!r}"
+    )
+    assert usf_targets == USF_P7_PYTEST_SUITES, (
+        "Alvo `test-usf-p7:` deve executar exatamente as 2 suítes USF P7:\n"
+        f"  esperado: {USF_P7_PYTEST_SUITES}\n"
+        f"  obtido:   {usf_targets}"
+    )
+
+    make_bin = shutil.which("make")
+    if make_bin is not None:
+        dry_usf = subprocess.run(
+            [make_bin, "-n", "-f", str(MAKEFILE_PATH), "test-usf-p7"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert dry_usf.returncode == 0, f"`make -n test-usf-p7` falhou: {dry_usf.stderr}"
+        dry_usf_invocations = _extract_pytest_invocations(dry_usf.stdout)
+        assert (
+            len(dry_usf_invocations) == 1 and dry_usf_invocations[0][1] == USF_P7_PYTEST_SUITES
+        ), (
+            "`make -n test-usf-p7` deve executar exatamente as 2 suítes USF P7, "
+            f"obtido: {dry_usf_invocations}"
+        )
+
+    # 3. Job dedicado `test-usf-p7` em `.github/workflows/ci-python.yml` com dependências de `agievm-client` isoladas
+    ci_python_path = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
+    assert ci_python_path.is_file(), ".github/workflows/ci-python.yml ausente no repositório"
+    ci_python_text = ci_python_path.read_text(encoding="utf-8")
+
+    # Suítes USF P7 não devem ser acopladas na matriz `test` (mantendo `agievm-client`/`web3` fora de `agi-core`)
+    matrix_tests = _parse_ci_python_matrix_tests(ci_python_text)
+    for matrix_name, suites in matrix_tests.items():
+        coupled = sorted(set(suites) & set(USF_P7_PYTEST_SUITES))
+        assert not coupled, (
+            f"Matriz `{matrix_name}` em `.github/workflows/ci-python.yml` não deve acoplar "
+            f"suítes USF P7 ({coupled}); execute-as no job isolado `test-usf-p7`."
+        )
+
+    usf_job_block = _extract_ci_python_job_block(ci_python_text, "test-usf-p7")
+    assert usf_job_block is not None, (
+        "`.github/workflows/ci-python.yml` deve definir o job dedicado `test-usf-p7:` "
+        "espelhando `make test-usf-p7`."
+    )
+
+    for required_pkg in (
+        "packages/agievm-client",
+        "packages/agi-core",
+        "packages/agi-n1-stages",
+        "tools/agievm_verifier",
+    ):
+        assert required_pkg in usf_job_block, (
+            f"Job `test-usf-p7` em `.github/workflows/ci-python.yml` deve instalar `{required_pkg}` "
+            "de forma isolada para executar as suítes USF P7."
+        )
+
+    assert "ARKHE_FAIL_ON_SKIP" in usf_job_block, (
+        "Job `test-usf-p7` em `.github/workflows/ci-python.yml` deve ativar `ARKHE_FAIL_ON_SKIP`."
+    )
+
+    ci_usf_invocations = _extract_pytest_invocations(usf_job_block)
+    assert any(targets == USF_P7_PYTEST_SUITES for _, targets in ci_usf_invocations), (
+        "Job `test-usf-p7` em `.github/workflows/ci-python.yml` deve executar exatamente "
+        f"as 2 suítes USF P7 {USF_P7_PYTEST_SUITES}, obtido: {ci_usf_invocations}"
+    )
 
 
 class TestDevDoctor(unittest.TestCase):
@@ -1243,6 +1453,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_readme_paths_exist_in_repo(self) -> None:
         test_readme_paths_exist_in_repo()
+
+    def test_docs_relative_links_and_no_removed_crate_paths(self) -> None:
+        test_docs_relative_links_and_no_removed_crate_paths()
 
     def test_adr_readme_and_ci_python_conformance(self) -> None:
         test_adr_readme_and_ci_python_conformance()
@@ -1267,6 +1480,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_makefile_test_target_isolates_tcb_pytest_processes(self) -> None:
         test_makefile_test_target_isolates_tcb_pytest_processes()
+
+    def test_usf_p7_suites_isolated_in_makefile_and_ci_python(self) -> None:
+        test_usf_p7_suites_isolated_in_makefile_and_ci_python()
 
 
 EXPECTED_VERIFY_MATURITY_CMD = "python3 scripts/verify_maturity.py --workspace-dir ."

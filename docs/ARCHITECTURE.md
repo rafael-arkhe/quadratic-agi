@@ -30,7 +30,7 @@ O monorepo integra diferentes camadas de abstração, abrangendo desde o enlace 
 ## 2. A Pilha Tecnológica Multicamada (L0 a L4)
 
 ### 2.1. L0 — Enlace Físico Quântico e Criptografia Teórica da Informação
-Localização canônica: `rafael-arkhe/arkhe-chain` (`python/packages/causal-topological-blockchain/`), `packages/q-agi`
+Localização canônica: `rafael-arkhe/arkhe-chain` (`python/packages/causal-topological-blockchain/`, `python/packages/q-agi/`)
 - **QKD-ICO (Quantum Key Distribution with Internal Control Operators)**:
   - Distribuição quântica de chaves baseada em estados entrelaçados e verificação de operadores internos.
   - Detecção imediata de eavesdropping (Eve) via medições de controle que excedem o limiar de perturbação estatística de Bell/CHSH.
@@ -66,7 +66,7 @@ Localização canônica: `rafael-arkhe/arkhe-chain` (`p2p/crates/l2-provenance/`
   - Despacho baseado em reputação, capacidade computacional, suporte a hardware TEE e latência de rede.
 
 ### 2.4. L3 — Evidência Local e Estruturas MMR
-Localização canônica: `rafael-arkhe/arkhe-chain` (`p2p/crates/l3-evidence/`), `arkhe/crates/arkhe-wormgraph/`
+Localização canônica: `rafael-arkhe/arkhe-chain` (`p2p/crates/l3-evidence/`, `evidence/arkhe-wormgraph/`, consumido via `Cargo.toml`)
 - **Mobile Worker Execution Record (`arkhe-mobile-wer`)**:
   - Registro imutável de ações cognitivas locais executadas em dispositivos móveis e nós de borda.
   - Vínculo direto de integridade com o hardware de segurança Titan M2 (Google Pixel) e TEEs compatíveis.
@@ -78,14 +78,15 @@ Localização canônica: `rafael-arkhe/arkhe-chain` (`p2p/crates/l3-evidence/`),
   - Integração do Titan M2 / StrongBox (com suporte a ML-DSA-65) com chave TEE/Software Ed25519 para conformidade em execução offline.
 
 ### 2.5. L4 — Governança BFT e Metacognição Fail-Closed
-Localização canônica: `rafael-arkhe/arkhe-chain` (`p2p/crates/l4-governance/`), `packages/agi-core/`, `arkhe/crates/arkhe-governance/`
+Localização canônica: `rafael-arkhe/arkhe-chain` (`p2p/crates/l4-governance/`, `governance/arkhe-governance/`, consumido via `Cargo.toml`), `packages/agi-core/`
 - **OpenClaw BFT (`arkhe-openclaw`)**:
   - Mecanismo de tolerância a falhas bizantinas operando com quórum estrito de $\ge 2f+1$.
   - Resolução de penalidades e slash automático para equivocação e duplo-gasto de atestações.
 - **ANN Spec (`arkhe-ann-spec`)**:
   - Acumuladores e verificação de convergência para pesos neurais atualizados em rede descentralizada.
-- **AGI-Core Metacognition (`packages/agi-core`)**:
+- **AGI-Core Metacognition e Núcleo USF P7 (`packages/agi-core`)**:
   - `InterruptAuthority` e `RollbackManager` para monitoramento de invariantes, intervenção preventiva em processos autônomos e garantia de reversibilidade idempotente de ações.
+  - **USF P7 · Unified Studio (`agi_core.usf_p7_studio`)**: núcleo normativo *fail-closed* (25 laboratórios com invariante DAG `I5`, perfil de isolamento de 13 dimensões `USF-EXEC-002`, matriz FHS de 15 caminhos, registros WORM, assinatura híbrida `USF-HYBRID-SIG-01` e envelope `USF-RPC/1`) conectado a `agi_core.release_manifest`, `agi_core.stateful_graph`, `agi_core.copilot.effect_ledger`, `agi_n1_stages.compliance`, `agievm_client.cli` e `scripts/verify_m6_compliance.py`, preservando estritamente `Freeze Gate: NOT_AUTHORIZED`, `Sem autoridade de segurança` (`ui_security_authority = "NONE"`) e autoridade normativa exclusiva em `USF-FND-003`.
 
 ---
 
@@ -167,27 +168,25 @@ O ecossistema Arkhe opera sob os 18 invariantes constitucionais tipados e centra
 
 ### 5.1. Testes dos Módulos Python
 ```bash
-# Executa os testes Python locais (q-agi, quadratic-agi, cross-verification)
-# Os testes de causal-topological-blockchain residem em rafael-arkhe/arkhe-chain (python/packages/causal-topological-blockchain/tests/)
+# Executa os testes Python locais (agi-core, agi-n1-stages, agievm-client, arkhe-juno-relayer e tools/agievm_verifier)
+# Os pacotes q-agi, quadratic-agi, cross-verification e causal-topological-blockchain residem em rafael-arkhe/arkhe-chain (python/packages/)
 uv run pytest packages/ tests/ tools/
 ```
 
 ### 5.2. Testes dos Workspaces Rust
 ```bash
-# Arkhe Core Kernel
-cd arkhe && cargo test --workspace
+# Workspace Rust raiz unificado (arkhe/crates/*, arkhe-jules/crates/* e arkhe-linux/verify/arkhe-verify-host)
+cargo test --workspace --locked
 
 # Arkhe AGI-P2P (camadas L1–L4 no repositório canônico rafael-arkhe/arkhe-chain)
 cd ../arkhe-chain/p2p && cargo test --workspace
-
-# Arkhe Jules Kernel & CLI
-cd arkhe-jules && cargo test --workspace
-
-# Arkhe Linux Verify Host (TCB)
-cd arkhe-linux/verify/arkhe-verify-host && cargo test
 ```
 
-### 5.3. Verificação do Arkhe T0
+### 5.3. Verificação dos Marcos Selados (`arkhe-t0/` a `arkhe-t4/`)
 ```bash
-cd arkhe-t0 && ./verify_t0.sh
+bash arkhe-t0/test_verify_t0.sh
+bash arkhe-t1/verify_t0.sh
+bash arkhe-t2/verify_t0.sh
+bash arkhe-t3/verify_t0.sh
+bash arkhe-t4/verify_t0.sh
 ```

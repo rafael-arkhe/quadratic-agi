@@ -1,5 +1,6 @@
 pub mod classifier;
 mod classifier_weights;
+pub mod ep_quorum_rpc;
 pub mod ipc;
 pub mod policy_ast;
 
@@ -45,6 +46,15 @@ pub use arkhe_supervisor::ShutdownToken;
 pub use classifier::{
     default_model_weights_hash, ClassificationOutcome, ObfuscationAnomalyPolicy,
     SemanticModelWeights, DEFAULT_MODEL_WEIGHTS_JSON,
+};
+pub use ep_quorum_rpc::{
+    decode_ep_quorum_reason_name, decode_verify_ep_quorum_return, encode_verify_ep_quorum_for_tier,
+    EpQuorumPolicy, EpQuorumRiskTier, EpQuorumRpcError, EpQuorumVerdict, EpQuorumVerifier,
+    JsonRpcEpQuorumClient, EP_QUORUM_CRITICAL_THRESHOLD, EP_QUORUM_HIGH_THRESHOLD,
+    EP_QUORUM_MAX_WINDOW_SECS, EP_QUORUM_MIN_WINDOW_SECS, REASON_APPROVED,
+    REASON_EP_QUORUM_EXPIRED, REASON_EP_QUORUM_INSUFFICIENT, REASON_EP_QUORUM_NOT_FOUND,
+    REASON_EP_QUORUM_OUT_OF_ORDER, REASON_EP_QUORUM_REVOKED, REASON_EP_QUORUM_RISK_MISMATCH,
+    SEL_VERIFY_EP_QUORUM_FOR_TIER,
 };
 pub use ipc::{
     bind_loopback_metrics_listener, bind_sidecar_unix_listener, build_sidecar_health_registry,
@@ -1278,6 +1288,7 @@ pub struct SafetyPlaneSidecar {
     graduated_response: Mutex<GraduatedResponse>,
     replication_artifacts: Mutex<VecDeque<SidecarReplicationArtifact>>,
     metrics: Arc<SidecarMetrics>,
+    ep_quorum_verifier: Option<(Arc<dyn EpQuorumVerifier>, EpQuorumPolicy)>,
     #[cfg(test)]
     pre_lock_reacquire_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -1306,6 +1317,7 @@ impl SafetyPlaneSidecar {
             graduated_response: Mutex::new(GraduatedResponse::default()),
             replication_artifacts: Mutex::new(VecDeque::new()),
             metrics: Arc::new(SidecarMetrics::new()),
+            ep_quorum_verifier: None,
             #[cfg(test)]
             pre_lock_reacquire_hook: None,
         }
@@ -1370,6 +1382,19 @@ impl SafetyPlaneSidecar {
     ) -> Self {
         self.safety_daemon_socket = Some(socket_path.into());
         self.safety_daemon_timeout = timeout;
+        self
+    }
+
+    /// Vincula opcionalmente um verificador RPC `EP-QUORUM` (`SafetyPlane.sol` `ISafetyPlaneV4`)
+    /// para ancoragem on-chain de quórum multiparte (2-HIGH / 3-CRITICAL, 24–72h, `requires_order`).
+    /// Quando configurado, intenções que atingirem o limiar `HIGH` ou `CRITICAL` falham fechado
+    /// se o quórum on-chain não estiver satisfeito ou o nó RPC estiver indisponível.
+    pub fn with_ep_quorum_verifier(
+        mut self,
+        verifier: Arc<dyn EpQuorumVerifier>,
+        policy: EpQuorumPolicy,
+    ) -> Self {
+        self.ep_quorum_verifier = Some((verifier, policy));
         self
     }
 
@@ -2177,6 +2202,45 @@ impl SafetyPlaneSidecar {
                     10_000,
                     now,
                 );
+            }
+
+            if let Some((verifier, ep_policy)) = &self.ep_quorum_verifier {
+                if let Some(required_tier) =
+                    ep_policy.required_tier_for_score(outcome.risk_score_bps)
+                {
+                    let proposal_hash = ContentHash::domain(
+                        "ARKHE/EP_QUORUM/PROPOSAL/v1",
+                        &[
+                            operation_id.as_bytes(),
+                            parameters_digest.as_bytes(),
+                            policy_digest.as_bytes(),
+                        ],
+                    );
+                    match verifier.verify_ep_quorum(*proposal_hash.as_bytes(), required_tier) {
+                        Ok(verdict) if verdict.satisfied => {}
+                        Ok(verdict) => {
+                            return self.sign_rejection_receipt(
+                                eval_ctx,
+                                format!(
+                                    "ep_quorum_rejected: tier={required_tier:?} reason={}",
+                                    verdict.reason_name
+                                ),
+                                outcome.risk_score_bps.max(ep_policy.high_risk_min_bps),
+                                now,
+                            );
+                        }
+                        Err(err) => {
+                            return self.sign_rejection_receipt(
+                                eval_ctx,
+                                format!(
+                                    "ep_quorum_rpc_indeterminate: tier={required_tier:?} err={err}"
+                                ),
+                                10_000,
+                                now,
+                            );
+                        }
+                    }
+                }
             }
 
             let mut clearance = SafetyClearance {
