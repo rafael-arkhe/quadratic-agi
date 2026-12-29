@@ -11,8 +11,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from agi_n1_stages.safety import normalize_for_pii_detection
-
 if TYPE_CHECKING:
     from agi_core.copilot.propose import OperationalEnvelopeResult
     from agi_core.langgraph_contract import ArkheGraphResult
@@ -27,6 +25,7 @@ from agi_core.receipt_kernel import (
     abi_encode_string,
     encode_uint256,
     keccak256_hex,
+    normalize_for_pii_detection,
 )
 
 MAX_BPS = 10_000
@@ -141,7 +140,7 @@ def contains_plaintext_pii(raw_text: str) -> bool:
 
     Contrato de detecção:
     - Delega a normalização anti-evasão Unicode (texto bruto e chaves JSON) diretamente a
-      `agi_n1_stages.safety.normalize_for_pii_detection` (invisíveis/fillers/bidi/Cf + NFKC +
+      `agi_core.receipt_kernel.normalize_for_pii_detection` (invisíveis/fillers/bidi/Cf + NFKC +
       homóglifos UTS #39 + remoção de `Mn` via NFD).
     - Inclui explicitamente padrões de CPF formatado, CNPJ formatado
       (`\\b\\d{2}\\.\\d{3}\\.\\d{3}/\\d{4}-\\d{2}\\b`), e-mail, telefone BR e chaves JSON proibidas.
