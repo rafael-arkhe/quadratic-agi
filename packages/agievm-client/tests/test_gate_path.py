@@ -255,8 +255,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96",
         ),
         "SafetyPlane": (
-            "188cb1aa842d948c613f11d05e87505d6acf23d2cc736ae183a3064020441768",
-            "fbec34da283b5838191862f854f23e31c6e2a3fbe18cf0d683f9218579c87dcd",
+            "82688829d1ef82c26c0e8a58ec82d7096985fff202fcfd9b684f29405c648d8b",
+            "d36c77c6ed17526ea8b77ceb55f792c5abafd52ad59646b3d3ef8e62b767c938",
         ),
         "SeamS6AxiomaticCore": (
             "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
@@ -2329,11 +2329,20 @@ def test_safety_plane_client_l7_hold_and_recovery_write_abi() -> None:
     # 1. Garante integridade dos hashes pinados e presença das novas funções L7 na ABI.
     verified = verify_pinned_abis()
     assert verified["SafetyPlane"] == (
-        "188cb1aa842d948c613f11d05e87505d6acf23d2cc736ae183a3064020441768",
-        "fbec34da283b5838191862f854f23e31c6e2a3fbe18cf0d683f9218579c87dcd",
+        "82688829d1ef82c26c0e8a58ec82d7096985fff202fcfd9b684f29405c648d8b",
+        "d36c77c6ed17526ea8b77ceb55f792c5abafd52ad59646b3d3ef8e62b767c938",
     )
     safety_abi = load_abi("SafetyPlane")
     fn_names = {entry["name"] for entry in safety_abi if entry.get("type") == "function"}
+    for required_v5_fn in (
+        "epQuorumLeashEnforced",
+        "anchorEpQuorumLeashAndZombie",
+        "revokeEpQuorumLeashAnchor",
+        "getEpQuorumLeashZombieAnchor",
+    ):
+        assert required_v5_fn in fn_names, (
+            f"Função ISafetyPlaneV5 ausente na ABI SafetyPlane: {required_v5_fn}"
+        )
     for required_fn in (
         "canPerformContainment",
         "placeProposalHold",
