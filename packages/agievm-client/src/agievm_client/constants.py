@@ -41,6 +41,20 @@ class EnvelopeVerdict(IntEnum):
     REVOKE = 2
 
 
+class EpQuorumRiskTier(IntEnum):
+    """Espelho canônico do enum `ISafetyPlaneV4.EpQuorumRiskTier` (2-HIGH / 3-CRITICAL)."""
+
+    NONE = 0
+    HIGH = 1
+    CRITICAL = 2
+
+
+EP_QUORUM_HIGH_THRESHOLD: int = 2
+EP_QUORUM_CRITICAL_THRESHOLD: int = 3
+EP_QUORUM_MIN_WINDOW_SECS: int = 24 * 3600
+EP_QUORUM_MAX_WINDOW_SECS: int = 72 * 3600
+
+
 # Raiz SHA-256 canônica de `formal/constitutional_invariants.json` (INV-ARKHE-01..18).
 CANONICAL_CONSTITUTIONAL_ROOT: bytes = bytes.fromhex(
     "c5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e"
@@ -106,6 +120,15 @@ class ReasonCodes:
     REJECTED_SEAM_S7_ENVELOPE_HARDWARE_MISMATCH: bytes = _keccak_str(
         "REJECTED_SEAM_S7_ENVELOPE_HARDWARE_MISMATCH"
     )
+
+    # Códigos canônicos da extensão EP-QUORUM (SafetyPlane ISafetyPlaneV4).
+    REJECTED_EP_QUORUM_NOT_FOUND: bytes = _keccak_str("REJECTED_EP_QUORUM_NOT_FOUND")
+    REJECTED_EP_QUORUM_REVOKED: bytes = _keccak_str("REJECTED_EP_QUORUM_REVOKED")
+    REJECTED_EP_QUORUM_INVALID_WINDOW: bytes = _keccak_str("REJECTED_EP_QUORUM_INVALID_WINDOW")
+    REJECTED_EP_QUORUM_EXPIRED: bytes = _keccak_str("REJECTED_EP_QUORUM_EXPIRED")
+    REJECTED_EP_QUORUM_INSUFFICIENT: bytes = _keccak_str("REJECTED_EP_QUORUM_INSUFFICIENT")
+    REJECTED_EP_QUORUM_OUT_OF_ORDER: bytes = _keccak_str("REJECTED_EP_QUORUM_OUT_OF_ORDER")
+    REJECTED_EP_QUORUM_RISK_MISMATCH: bytes = _keccak_str("REJECTED_EP_QUORUM_RISK_MISMATCH")
 
     SCHEME_ECDSA_SECP256K1: bytes = _keccak_str("ECDSA_SECP256K1")
     SCHEME_EIP1271: bytes = _keccak_str("EIP1271")

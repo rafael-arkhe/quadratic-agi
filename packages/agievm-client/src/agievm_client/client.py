@@ -23,6 +23,7 @@ from agievm_client.constants import (
     DEFAULT_POLICY_ID,
     ActionType,
     EnvelopeVerdict,
+    EpQuorumRiskTier,
     ReasonCodes,
     SeamS6Verdict,
     _decode_strict_hex,
@@ -1090,6 +1091,94 @@ class SafetyPlaneClient:
         """Envia transação L7 `SafetyPlane.disarmCircuitBreaker(EnvelopeRecoveryProof)`."""
         data = self.encode_disarm_circuit_breaker(proof=proof)
         return self._send_write_tx(data, sender=sender, tx_params=tx_params)
+
+    def verify_ep_quorum(
+        self,
+        proposal_hash: bytes,
+        *,
+        min_risk_tier: EpQuorumRiskTier = EpQuorumRiskTier.NONE,
+        raise_on_rpc_error: bool = False,
+    ) -> SafetyEvaluation:
+        """Consulta `SafetyPlane.verifyEpQuorumForTier` via RPC em modo fail-closed.
+
+        Retorna `SafetyEvaluation(False, ReasonCodes.REJECTED_INDETERMINATE, ...)` quando
+        ocorre erro de transporte/RPC (salvo `raise_on_rpc_error=True`).
+        """
+        try:
+            if min_risk_tier == EpQuorumRiskTier.NONE:
+                satisfied, reason_code = self._rpc.execute(
+                    lambda w3: self._contract_for(w3).functions.verifyEpQuorum(proposal_hash).call()
+                )
+            else:
+                satisfied, reason_code = self._rpc.execute(
+                    lambda w3: (
+                        self._contract_for(w3)
+                        .functions.verifyEpQuorumForTier(proposal_hash, int(min_risk_tier))
+                        .call()
+                    )
+                )
+        except Exception as exc:
+            classified = classify_rpc_exception(exc, method="SafetyPlane.verifyEpQuorumForTier")
+            if raise_on_rpc_error:
+                raise classified from exc
+            return SafetyEvaluation(
+                allowed=False,
+                reason_code=ReasonCodes.REJECTED_INDETERMINATE,
+                reason_name=decode_reason_code(ReasonCodes.REJECTED_INDETERMINATE),
+                error_code=classified.error_code,
+                error_detail=classified.detail,
+            )
+        reason_bytes = bytes(reason_code)
+        return SafetyEvaluation(
+            allowed=bool(satisfied),
+            reason_code=reason_bytes,
+            reason_name=decode_reason_code(reason_bytes),
+        )
+
+    def get_ep_quorum_state(self, proposal_hash: bytes) -> EpQuorumStateRecord:
+        """Consulta `SafetyPlane.getEpQuorumState(bytes32)` via RPC."""
+        (
+            exists,
+            revoked,
+            risk_tier,
+            required_approvals,
+            approval_count,
+            approval_window,
+            opened_at,
+            expires_at,
+            requires_order,
+            policy_epoch_id,
+        ) = self._rpc.execute(
+            lambda w3: self._contract_for(w3).functions.getEpQuorumState(proposal_hash).call()
+        )
+        return EpQuorumStateRecord(
+            exists=bool(exists),
+            revoked=bool(revoked),
+            risk_tier=EpQuorumRiskTier(int(risk_tier)),
+            required_approvals=int(required_approvals),
+            approval_count=int(approval_count),
+            approval_window=int(approval_window),
+            opened_at=int(opened_at),
+            expires_at=int(expires_at),
+            requires_order=bool(requires_order),
+            policy_epoch_id=int(policy_epoch_id),
+        )
+
+
+@dataclass(frozen=True)
+class EpQuorumStateRecord:
+    """Espelho imutável de `ISafetyPlaneV4.EpQuorumState` retornado via RPC."""
+
+    exists: bool
+    revoked: bool
+    risk_tier: EpQuorumRiskTier
+    required_approvals: int
+    approval_count: int
+    approval_window: int
+    opened_at: int
+    expires_at: int
+    requires_order: bool
+    policy_epoch_id: int
 
 
 @dataclass(frozen=True)

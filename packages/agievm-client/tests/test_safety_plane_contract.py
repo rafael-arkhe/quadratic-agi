@@ -14,6 +14,7 @@ from typing import Any, Self
 import pytest
 from agievm_client import (
     ARBITRUM_SEPOLIA_CHAIN_ID,
+    EpQuorumRiskTier,
     ReasonCodes,
     SafetyPlaneClient,
     SafetyPlaneProtocol,
@@ -141,6 +142,11 @@ class _MockSafetyPlaneRPC:
         Web3.keccak(text="recordSignedSafetyVeto(bytes32,bytes32,bytes,bytes,bytes32)")
     )[:4]
     SEL_GET_VETO = bytes(Web3.keccak(text="getSignedSafetyVeto(bytes32)"))[:4]
+    SEL_VERIFY_EP_QUORUM = bytes(Web3.keccak(text="verifyEpQuorum(bytes32)"))[:4]
+    SEL_VERIFY_EP_QUORUM_FOR_TIER = bytes(
+        Web3.keccak(text="verifyEpQuorumForTier(bytes32,uint8)")
+    )[:4]
+    SEL_GET_EP_QUORUM_STATE = bytes(Web3.keccak(text="getEpQuorumState(bytes32)"))[:4]
 
     def __init__(self, state: FakeSafetyPlane) -> None:
         self.state = state
@@ -197,6 +203,50 @@ class _MockSafetyPlaneRPC:
                         rec.signature_scheme,
                         rec.signature,
                         rec.recorded_at,
+                    )
+                ],
+            )
+            return "0x" + encoded.hex()
+
+        if selector == self.SEL_VERIFY_EP_QUORUM:
+            (proposal_hash,) = abi_decode(["bytes32"], payload)
+            ok = bytes(proposal_hash) == PROPOSAL_OK
+            reason = ReasonCodes.APPROVED if ok else ReasonCodes.REJECTED_EP_QUORUM_NOT_FOUND
+            return "0x" + abi_encode(["bool", "bytes32"], [ok, reason]).hex()
+
+        if selector == self.SEL_VERIFY_EP_QUORUM_FOR_TIER:
+            proposal_hash, min_tier = abi_decode(["bytes32", "uint8"], payload)
+            if bytes(proposal_hash) != PROPOSAL_OK:
+                return (
+                    "0x"
+                    + abi_encode(["bool", "bytes32"], [False, ReasonCodes.REJECTED_EP_QUORUM_NOT_FOUND]).hex()
+                )
+            if int(min_tier) > int(EpQuorumRiskTier.HIGH):
+                return (
+                    "0x"
+                    + abi_encode(
+                        ["bool", "bytes32"], [False, ReasonCodes.REJECTED_EP_QUORUM_RISK_MISMATCH]
+                    ).hex()
+                )
+            return "0x" + abi_encode(["bool", "bytes32"], [True, ReasonCodes.APPROVED]).hex()
+
+        if selector == self.SEL_GET_EP_QUORUM_STATE:
+            (proposal_hash,) = abi_decode(["bytes32"], payload)
+            exists = bytes(proposal_hash) == PROPOSAL_OK
+            encoded = abi_encode(
+                ["(bool,bool,uint8,uint8,uint8,uint64,uint64,uint64,bool,uint64)"],
+                [
+                    (
+                        exists,
+                        False,
+                        int(EpQuorumRiskTier.HIGH) if exists else 0,
+                        2 if exists else 0,
+                        2 if exists else 0,
+                        86400 if exists else 0,
+                        1700000000 if exists else 0,
+                        1700086400 if exists else 0,
+                        True if exists else False,
+                        1 if exists else 0,
                     )
                 ],
             )
@@ -332,3 +382,36 @@ def test_safety_plane_contract_evaluate_and_signed_veto(backend: str) -> None:
         assert record.guardian == Web3.to_checksum_address(guardian_pubkey)
         assert record.reason_code == ReasonCodes.SAFETY_VETO
         assert record.signature == veto_sig
+
+
+def test_safety_plane_client_ep_quorum_rpc_contract() -> None:
+    _, guardian_pubkey = sign_message_hash(GUARDIAN_PK, b"\x01" * 32)
+    state = FakeSafetyPlane(guardians={Web3.to_checksum_address(guardian_pubkey)})
+    with _MockSafetyPlaneRPC(state) as rpc:
+        w3 = Web3(Web3.HTTPProvider(rpc.url))
+        client = SafetyPlaneClient(w3, SAFETY_PLANE_ADDRESS, chain_id=ARBITRUM_SEPOLIA_CHAIN_ID)
+
+        eval_ok = client.verify_ep_quorum(PROPOSAL_OK, min_risk_tier=EpQuorumRiskTier.HIGH)
+        assert eval_ok.allowed is True
+        assert eval_ok.reason_code == ReasonCodes.APPROVED
+        assert eval_ok.reason_name == "APPROVED"
+
+        eval_mismatch = client.verify_ep_quorum(
+            PROPOSAL_OK, min_risk_tier=EpQuorumRiskTier.CRITICAL
+        )
+        assert eval_mismatch.allowed is False
+        assert eval_mismatch.reason_code == ReasonCodes.REJECTED_EP_QUORUM_RISK_MISMATCH
+        assert eval_mismatch.reason_name == "REJECTED_EP_QUORUM_RISK_MISMATCH"
+
+        eval_missing = client.verify_ep_quorum(PROPOSAL_VETO)
+        assert eval_missing.allowed is False
+        assert eval_missing.reason_code == ReasonCodes.REJECTED_EP_QUORUM_NOT_FOUND
+
+        qstate = client.get_ep_quorum_state(PROPOSAL_OK)
+        assert qstate.exists is True
+        assert qstate.risk_tier == EpQuorumRiskTier.HIGH
+        assert qstate.required_approvals == 2
+        assert qstate.approval_count == 2
+        assert qstate.approval_window == 86400
+        assert qstate.requires_order is True
+
