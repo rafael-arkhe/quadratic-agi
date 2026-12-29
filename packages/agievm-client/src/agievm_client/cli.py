@@ -11,6 +11,7 @@ from agievm_client.client import ActionGateClient, RpcResiliencePolicy, SafetyPl
 from agievm_client.constants import (
     GATE_ADDRESS_ENV_VAR,
     SAFETY_PLANE_ENV_VAR,
+    _decode_strict_hex,
     decode_reason_code,
     resolve_env_option,
     resolve_rpc_url,
@@ -77,7 +78,7 @@ def _parse_bytes32(value: str, *, field_name: str, command: str) -> bytes:
     if cleaned.startswith(("0x", "0X")):
         cleaned = cleaned[2:]
     try:
-        raw = bytes.fromhex(cleaned)
+        raw = _decode_strict_hex(cleaned, field_name=field_name)
     except ValueError as exc:
         raise _CliUsageError(
             f"{field_name} deve ser um hexadecimal válido de 32 bytes: {value!r}",

@@ -159,7 +159,7 @@ def decode_reason_code(reason_code: bytes | str) -> str:
         if cleaned.startswith(("0x", "0X")):
             cleaned = cleaned[2:]
         try:
-            raw = bytes.fromhex(cleaned)
+            raw = _decode_strict_hex(cleaned, field_name="reason_code")
         except ValueError as exc:
             raise ValueError(f"reason_code hexadecimal inválido: {reason_code!r}") from exc
     else:

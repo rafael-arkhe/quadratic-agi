@@ -10,12 +10,14 @@ from agievm_client.constants import (
     SECP256K1_HALF_N,
     SECP256K1_N,
     ReasonCodes,
+    _decode_strict_hex,
 )
 
 
 def _as_bytes32(value: bytes | str, field_name: str) -> bytes:
     if isinstance(value, str):
-        raw = bytes.fromhex(value.removeprefix("0x"))
+        cleaned = value[2:] if value.startswith(("0x", "0X")) else value
+        raw = _decode_strict_hex(cleaned, field_name=field_name)
     elif isinstance(value, (bytes, bytearray)):
         raw = bytes(value)
     else:
@@ -28,7 +30,7 @@ def _as_bytes32(value: bytes | str, field_name: str) -> bytes:
 def _as_address_bytes(address: str | bytes) -> bytes:
     if isinstance(address, str):
         checksum = Web3.to_checksum_address(address)
-        return bytes.fromhex(checksum[2:])
+        return _decode_strict_hex(checksum[2:], expected_len=20, field_name="address")
     if isinstance(address, (bytes, bytearray)) and len(address) == 20:
         return bytes(address)
     raise ValueError("Endereço EVM inválido: esperado endereço de 20 bytes ou hex")

@@ -357,10 +357,13 @@ def hex_to_bytes(value: str | bytes, expected_len: int | None = None) -> bytes:
         raw = bytes(value)
     elif isinstance(value, str):
         cleaned = value[2:] if value.startswith(("0x", "0X")) else value
-        if len(cleaned) % 2 != 0:
-            cleaned = "0" + cleaned
         try:
-            raw = bytes.fromhex(cleaned)
+            raw = _decode_strict_hex(
+                cleaned,
+                allow_empty=True,
+                pad_odd=True,
+                field_name="hex",
+            )
         except ValueError as exc:
             raise AbiError(f"Hexadecimal inválido: {value!r}") from exc
     else:

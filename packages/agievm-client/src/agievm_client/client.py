@@ -25,6 +25,7 @@ from agievm_client.constants import (
     EnvelopeVerdict,
     ReasonCodes,
     SeamS6Verdict,
+    _decode_strict_hex,
     decode_reason_code,
 )
 from agievm_client.crypto import (
@@ -53,7 +54,8 @@ def _to_hex(data: bytes) -> str:
 def _from_hex(value: str | bytes) -> bytes:
     if isinstance(value, (bytes, bytearray)):
         return bytes(value)
-    return bytes.fromhex(value.removeprefix("0x"))
+    cleaned = value[2:] if value.startswith(("0x", "0X")) else value
+    return _decode_strict_hex(cleaned, allow_empty=True, field_name="hex")
 
 
 _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
