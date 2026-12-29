@@ -33,6 +33,41 @@ P9_POLICY_VERSION: str = "P9"
 P9_WASMI_BIN_ENV: str = "ARKHE_P9_WASMI_BIN"
 DEFAULT_WASMI_TIMEOUT_SECS: float = 5.0
 
+EXPECTED_SPT_TXN_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "receipt_type",
+        "policy_version",
+        "policy_id",
+        "verdict",
+        "tau_level",
+        "operation_id",
+        "spt_token_id",
+        "principal_id",
+        "counterparty_id",
+        "currency",
+        "amount_cents",
+        "capability_scope",
+        "nonce",
+        "evaluated_at",
+        "human_approval_digest",
+        "policy_digest",
+        "request_digest",
+        "receipt_digest",
+    }
+)
+
+EXPECTED_OUTCOME_KEYS: frozenset[str] = frozenset(
+    {
+        "policy_version",
+        "verdict",
+        "rejection_code",
+        "policy_digest",
+        "request_digest",
+        "receipt",
+    }
+)
+
 REQUIRED_P9_WASM_EXPORTS: tuple[str, ...] = (
     "memory",
     "arkhe_policy_p9_abi_version",
@@ -579,7 +614,9 @@ __all__ = [
     "DEFAULT_P9_WASM_MANIFEST_PATH",
     "DEFAULT_P9_WASM_PATH",
     "DEFAULT_WASMI_TIMEOUT_SECS",
+    "EXPECTED_OUTCOME_KEYS",
     "EXPECTED_P9_WASM_ABI_VERSION",
+    "EXPECTED_SPT_TXN_KEYS",
     "P9_POLICY_VERSION",
     "P9_TXN_REQUEST_SCHEMA",
     "P9_WASMI_BIN_ENV",
