@@ -1,14 +1,15 @@
-"""Teste de isolamento da wheel `agi-core` fora do monorepo (sem `agi_n1_stages`).
+"""Teste de isolamento das wheels `agi-n1-stages` + `agi-core` fora do monorepo.
 
-Garante que a wheel instalada em ambiente isolado e executada com `cwd` fora do
-checkout do monorepo consegue importar `agi_core.copilot.propose`, instanciar
-`ActionGateCopilotClient` usando `agi_core.runtime_client` (100% stdlib), aceitar
-injeção de `CopilotRpcPort` e falhar fechado para `REJECTED_INDETERMINATE` quando
-o endpoint RPC está indisponível.
+Garante que o par de wheels instalado com `--no-deps --require-hashes --no-index`
+em ambiente isolado e executado com `cwd` fora do checkout do monorepo consegue
+importar `agi_core.copilot.propose`, instanciar `ActionGateCopilotClient` usando
+`agi_core.runtime_client` (100% stdlib), aceitar injeção de `CopilotRpcPort` e
+falhar fechado para `REJECTED_INDETERMINATE` quando o endpoint RPC está indisponível.
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -16,12 +17,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 import venv
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 AGI_CORE_PACKAGE_DIR = REPO_ROOT / "packages" / "agi-core"
+AGI_N1_STAGES_PACKAGE_DIR = REPO_ROOT / "packages" / "agi-n1-stages"
 ROOT_DOCKERFILE = REPO_ROOT / "Dockerfile"
 AGI_CORE_RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "agi-core-release.yml"
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -33,15 +36,27 @@ def _venv_python(venv_dir: Path) -> Path:
     return venv_dir / "bin" / "python"
 
 
-def _build_agi_core_wheel(tmp_path: Path) -> Path:
-    """Constrói a wheel de `packages/agi-core` em diretório temporário sem sujar o repositório."""
-    pkg_copy = tmp_path / "agi-core-src"
+def _read_package_version(package_dir: Path) -> str:
+    """Lê a versão declarada em `pyproject.toml` de um pacote local."""
+    cfg = tomllib.loads((package_dir / "pyproject.toml").read_text(encoding="utf-8"))
+    version = str(cfg["project"]["version"]).strip()
+    assert version, f"Versão ausente em {package_dir / 'pyproject.toml'}"
+    return version
+
+
+def _build_package_wheel(
+    package_dir: Path,
+    wheel_glob: str,
+    wheel_dir: Path,
+    tmp_path: Path,
+) -> Path:
+    """Constrói a wheel de um pacote local em diretório temporário sem sujar o repositório."""
+    pkg_copy = tmp_path / f"{package_dir.name}-src"
     shutil.copytree(
-        AGI_CORE_PACKAGE_DIR,
+        package_dir,
         pkg_copy,
         ignore=shutil.ignore_patterns("build", "*.egg-info", "__pycache__", ".pytest_cache"),
     )
-    wheel_dir = tmp_path / "wheelhouse"
     wheel_dir.mkdir(parents=True, exist_ok=True)
 
     uv_bin = shutil.which("uv")
@@ -53,7 +68,7 @@ def _build_agi_core_wheel(tmp_path: Path) -> Path:
             check=False,
         )
         if proc.returncode == 0:
-            wheels = sorted(wheel_dir.glob("agi_core-*.whl"))
+            wheels = sorted(wheel_dir.glob(wheel_glob))
             if len(wheels) == 1:
                 return wheels[0]
 
@@ -66,7 +81,8 @@ def _build_agi_core_wheel(tmp_path: Path) -> Path:
         )
     else:
         build_venv = tmp_path / "build-venv"
-        venv.EnvBuilder(with_pip=True).create(build_venv)
+        if not build_venv.exists():
+            venv.EnvBuilder(with_pip=True).create(build_venv)
         builder_python = _venv_python(build_venv)
         use_no_build_isolation = False
 
@@ -85,19 +101,36 @@ def _build_agi_core_wheel(tmp_path: Path) -> Path:
 
     built = subprocess.run(cmd, capture_output=True, text=True, check=False)
     assert built.returncode == 0, (
-        f"Falha ao construir wheel de agi-core:\nSTDOUT:\n{built.stdout}\nSTDERR:\n{built.stderr}"
+        f"Falha ao construir wheel de {package_dir.name}:\n"
+        f"STDOUT:\n{built.stdout}\nSTDERR:\n{built.stderr}"
     )
 
-    wheels = sorted(wheel_dir.glob("agi_core-*.whl"))
-    assert len(wheels) == 1, f"Esperado exatamente 1 wheel de agi-core, obtido: {wheels}"
+    wheels = sorted(wheel_dir.glob(wheel_glob))
+    assert len(wheels) == 1, f"Esperado exatamente 1 wheel para {wheel_glob!r}, obtido: {wheels}"
     return wheels[0]
 
 
-def test_installed_agi_core_wheel_imports_propose_without_monorepo_siblings(
+def test_installed_agi_core_and_stages_wheels_import_propose_outside_monorepo(
     tmp_path: Path,
 ) -> None:
-    """Valida que a wheel instalada de `agi-core` importa `propose` e `ActionGateCopilotClient` sem `agi_n1_stages`."""
-    wheel_path = _build_agi_core_wheel(tmp_path)
+    """Valida instalação hash-locked isolada de `agi-n1-stages` + `agi-core` fora do monorepo."""
+    wheelhouse = tmp_path / "wheelhouse"
+    stages_wheel = _build_package_wheel(
+        AGI_N1_STAGES_PACKAGE_DIR, "agi_n1_stages-*.whl", wheelhouse, tmp_path
+    )
+    core_wheel = _build_package_wheel(AGI_CORE_PACKAGE_DIR, "agi_core-*.whl", wheelhouse, tmp_path)
+
+    stages_version = _read_package_version(AGI_N1_STAGES_PACKAGE_DIR)
+    core_version = _read_package_version(AGI_CORE_PACKAGE_DIR)
+    stages_sha256 = hashlib.sha256(stages_wheel.read_bytes()).hexdigest()
+    core_sha256 = hashlib.sha256(core_wheel.read_bytes()).hexdigest()
+
+    lock_path = tmp_path / "wheels.lock"
+    lock_path.write_text(
+        f"agi-n1-stages=={stages_version} --hash=sha256:{stages_sha256}\n"
+        f"agi-core=={core_version} --hash=sha256:{core_sha256}\n",
+        encoding="utf-8",
+    )
 
     isolated_venv = tmp_path / "isolated-venv"
     venv.EnvBuilder(with_pip=True).create(isolated_venv)
@@ -110,14 +143,16 @@ def test_installed_agi_core_wheel_imports_propose_without_monorepo_siblings(
         "install",
         "--no-cache-dir",
         "--no-deps",
+        "--require-hashes",
         "--no-index",
         "--find-links",
-        str(wheel_path.parent),
-        str(wheel_path),
+        str(wheelhouse),
+        "-r",
+        str(lock_path),
     ]
     installed = subprocess.run(install_cmd, capture_output=True, text=True, check=False)
     assert installed.returncode == 0, (
-        f"Falha ao instalar wheel de agi-core no venv isolado:\n"
+        f"Falha ao instalar wheels hash-locked (agi-n1-stages + agi-core) no venv isolado:\n"
         f"STDOUT:\n{installed.stdout}\nSTDERR:\n{installed.stderr}"
     )
 
@@ -126,16 +161,12 @@ def test_installed_agi_core_wheel_imports_propose_without_monorepo_siblings(
 
     probe_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     probe_script = f"""
-import importlib.util
-import sys
 from pathlib import Path
-
-assert importlib.util.find_spec("agi_n1_stages") is None, (
-    "agi_n1_stages não deveria estar disponível no venv isolado de agi-core"
-)
 
 import agi_core.copilot as copilot
 import agi_core.copilot.propose as propose
+import agi_n1_stages
+import agi_n1_stages.safety as stages_safety
 from agi_core.copilot.mock_backend import MockCopilotBackend
 from agi_core.copilot.propose import ActionGateCopilotClient, CopilotRpcPort
 from agi_core.copilot.schemas import REASON_REJECTED_INDETERMINATE
@@ -145,13 +176,17 @@ from agi_core.runtime_client import (
     RuntimeHandoffPort,
 )
 
-propose_path = Path(propose.__file__).resolve()
 venv_root = Path({str(isolated_venv.resolve())!r}).resolve()
-assert venv_root in propose_path.parents, (
-    f"Esperava agi_core.copilot.propose carregado do venv isolado, obtido {{propose_path}}"
-)
+repo_root = Path({str(REPO_ROOT.resolve())!r}).resolve()
+for mod in (propose, copilot, agi_n1_stages, stages_safety):
+    mod_path = Path(mod.__file__).resolve()
+    assert venv_root in mod_path.parents, (
+        f"Esperava {{mod.__name__}} carregado do venv isolado, obtido {{mod_path}}"
+    )
+    assert repo_root not in mod_path.parents, (
+        f"Módulo {{mod.__name__}} não pode ser carregado do checkout do monorepo: {{mod_path}}"
+    )
 
-assert "agi_n1_stages" not in sys.modules
 assert propose.HttpRuntimeClient is HttpRuntimeClient
 assert propose.RuntimeClientError is RuntimeClientError
 assert propose.RuntimeHandoffPort is RuntimeHandoffPort
@@ -179,7 +214,7 @@ class _StubPort:
 stub = _StubPort()
 assert isinstance(stub, CopilotRpcPort)
 
-# 1. `_json_rpc` com transporte injetado funciona sem `agi_n1_stages`.
+# 1. `_json_rpc` com transporte injetado funciona no venv isolado fora do monorepo.
 assert propose._json_rpc("http://127.0.0.1:8545", "eth_chainId", [], runtime_client=stub) == "0x7a69"
 assert len(stub.calls) == 1
 
@@ -203,7 +238,6 @@ assert outcome.receipt.approved is False
 assert outcome.receipt.decision_code == REASON_REJECTED_INDETERMINATE
 assert outcome.forwarded_to_attendant is False
 assert outcome.human_decision is None
-assert "agi_n1_stages" not in sys.modules
 """
 
     completed = subprocess.run(
@@ -215,7 +249,7 @@ assert "agi_n1_stages" not in sys.modules
         check=False,
     )
     assert completed.returncode == 0, (
-        f"Importação isolada da wheel agi-core falhou:\n"
+        f"Importação isolada das wheels agi-n1-stages + agi-core falhou:\n"
         f"STDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
     )
 
@@ -342,6 +376,26 @@ def test_agi_core_release_workflow_oci_build_trivy_and_publish_contract() -> Non
     workflow = _load_yaml_document(AGI_CORE_RELEASE_WORKFLOW)
     jobs = workflow.get("jobs", {})
     assert isinstance(jobs, dict)
+
+    assert "build-and-verify-wheel" in jobs, (
+        "FAIL_CLOSED: job 'build-and-verify-wheel' ausente em .github/workflows/agi-core-release.yml."
+    )
+    wheel_job = jobs["build-and-verify-wheel"]
+    assert isinstance(wheel_job, dict)
+    wheel_steps = wheel_job.get("steps", [])
+    assert isinstance(wheel_steps, list) and wheel_steps
+    wheel_run_scripts = [
+        str(step.get("run", ""))
+        for step in wheel_steps
+        if isinstance(step, dict) and step.get("run")
+    ]
+    assert any(
+        "pytest" in script and "tests/test_agi_core_wheel_isolation.py" in script
+        for script in wheel_run_scripts
+    ), (
+        "FAIL_CLOSED: job 'build-and-verify-wheel' deve executar "
+        "'pytest tests/test_agi_core_wheel_isolation.py' no CI."
+    )
 
     assert "build-and-publish-oci" in jobs, (
         "FAIL_CLOSED: job 'build-and-publish-oci' ausente em .github/workflows/agi-core-release.yml."
