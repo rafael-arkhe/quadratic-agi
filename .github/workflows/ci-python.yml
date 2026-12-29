@@ -156,7 +156,7 @@ jobs:
             tests: tools/agievm_verifier/tests/
           - name: agi-core-copilot
             package: packages/agi-core
-            tests: tests/unit/test_copilot_unit.py tests/unit/test_stateful_graph_consumer.py tests/unit/test_langgraph_runner_consumer.py
+            tests: tests/unit/test_copilot_unit.py tests/unit/test_stateful_graph_consumer.py tests/unit/test_langgraph_runner_consumer.py packages/agi-core/tests/test_langgraph_runner_c3_tool_history_poisoning.py
           - name: agi-core-aaca-ledger
             package: packages/agi-core
             tests: tests/unit/test_aaca_ledger_v0616_consumer.py
@@ -263,10 +263,14 @@ jobs:
         run: |
           python -m pip install --no-cache-dir pytest
           python -m pip install --no-cache-dir -e tools/agievm_verifier -e packages/agievm-client -e packages/agi-n1-stages -e packages/agi-core
-      - name: Run USF P7 studio and consumer integration tests
+      - name: Run USF P7 studio, P9 WASM policy, and consumer integration tests
         env:
           ARKHE_FAIL_ON_SKIP: "1"
-        run: python -m pytest packages/agi-core/tests/test_usf_p7_studio.py tests/test_usf_p7_integration_consumers.py -v
+        run: python -m pytest packages/agi-core/tests/test_usf_p7_studio.py packages/agi-core/tests/test_p9_policy_wasm.py tests/test_usf_p7_integration_consumers.py -v
+      - name: Run isolated receipt_kernel workload_id TCB tests
+        env:
+          ARKHE_FAIL_ON_SKIP: "1"
+        run: python -m pytest packages/agi-core/tests/test_receipt_kernel_workload_id.py -v
 
   test-relayer:
     name: Python (arkhe-juno-relayer)
