@@ -778,3 +778,41 @@ def test_verifier_is_hex_commitment_rejects_ascii_whitespace_bypass(bad_commitme
     """Falha fechada: `_is_hex_commitment` deve rejeitar whitespace ASCII em commitments hex."""
     assert n1_verifier._is_hex_commitment(bad_commitment) is False
     assert n1_verifier._is_hex_commitment("0x" + "ab" * 32) is True
+
+
+def test_verifier_is_hex_commitment_rejects_whitespace_and_blocks_pii_smuggling() -> None:
+    """Teste consumidor fail-first: `_is_hex_commitment` deve rejeitar whitespace ASCII.
+
+    Se `bytes.fromhex(value[2:])` for mantido sem validação hexadecimal estrita
+    (`parse_strict_hex_bytes`), uma sequência de 11 dígitos (CPF) cercada por espaços
+    dentro de uma string `0x...` é classificada como compromisso hex válido e contorna
+    `_contains_receipt_pii`.
+    """
+    # Compromissos hexadecimais canônicos (20, 32 e 65 bytes) permanecem aceitos.
+    assert n1_verifier._is_hex_commitment("0x" + "ab" * 20) is True
+    assert n1_verifier._is_hex_commitment("0x" + "cd" * 32) is True
+    assert n1_verifier._is_hex_commitment("0x" + "ef" * 65) is True
+
+    # Casos inválidos clássicos (prefixo 0X, curto, comprimento ímpar) permanecem rejeitados.
+    assert n1_verifier._is_hex_commitment("0X" + "ab" * 20) is False
+    assert n1_verifier._is_hex_commitment("0x" + "ab" * 19) is False
+    assert n1_verifier._is_hex_commitment("0x" + "a" * 41) is False
+
+    # Strings com whitespace ASCII embutido devem ser rejeitadas fail-closed.
+    whitespace_hex_payloads = (
+        "0x " + "ab" * 20 + " ",
+        "0x" + "ab" * 10 + " " + "cd" * 10 + " ",
+        "0x" + "ab" * 10 + "\n\t" + "cd" * 10,
+        "0x" + "ab" * 20 + "\r\n",
+    )
+    for payload in whitespace_hex_payloads:
+        assert n1_verifier._is_hex_commitment(payload) is False, (
+            f"_is_hex_commitment aceitou whitespace indevidamente: {payload!r}"
+        )
+
+    # Vetor real de contorno de PII: CPF de 11 dígitos camuflado com espaços em string 0x...
+    # de comprimento par >= 42 (56 chars, 52 dígitos hex + 2 espaços).
+    smuggled_cpf_in_hex = "0x" + ("aa" * 10) + " 12345678901 " + ("bb" * 10) + "f"
+    assert len(smuggled_cpf_in_hex) >= 42 and len(smuggled_cpf_in_hex) % 2 == 0
+    assert n1_verifier._is_hex_commitment(smuggled_cpf_in_hex) is False
+    assert n1_verifier._contains_receipt_pii({"note": smuggled_cpf_in_hex}) is True

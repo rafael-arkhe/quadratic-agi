@@ -935,3 +935,107 @@ def test_external_verifier_rejects_whitespace_in_ed25519_hex_fields(
         f"verify_agi_n1_compliance.py aceitou {target_field} com {mutator_kind}/{whitespace!r}: {output}"
     )
     assert output["ok"] is False
+
+
+def test_external_verifier_rejects_whitespace_smuggled_ed25519_hex(tmp_path: Path) -> None:
+    """Teste consumidor fail-first: `_verify_ed25519` deve rejeitar whitespace ASCII em hex.
+
+    Se `bytes.fromhex()` voltar a ser usado sem validação hexadecimal estrita
+    (`parse_strict_hex_bytes`), qualquer espaço/quebra de linha/tab embutido nas chaves ou
+    assinaturas Ed25519 passa silenciosamente e este teste falha imediatamente.
+    """
+    orchestrator, consents = _build_orchestrator()
+    attendant_key = Ed25519PrivateKey.generate()
+
+    case = CaseInput(
+        case_id="case-hex-whitespace-01",
+        text="Solicitação regular sem PII bruto para auditoria de hex estrito",
+        consent_scope="consent-lgpd-atendimento-v1",
+        risk_score_bps=1500,
+        complexity_bps=2500,
+        evidence_refs=("ev-hex-ws-01",),
+        evidence_coverage_bps=9400,
+        baseline_aht_ms=120_000,
+    )
+    out = orchestrator.process_case(case, now_epoch=NOW_EPOCH)
+    hd = orchestrator.record_human_decision(
+        receipt=out.receipt,
+        attendant_id="atendente-01",
+        attendant_private_key=attendant_key,
+        decision_kind="APPROVED_BY_HUMAN",
+        final_action_payload="acao-final-hex-estrito",
+        baseline_aht_ms=120_000,
+        now_epoch=NOW_EPOCH,
+    )
+
+    valid_bundle = {
+        "pinned_models": {"arkhe-copilot-n1": "1.1.0"},
+        "consent_scopes": [c.to_dict() for c in consents.values()],
+        "receipts": [out.receipt.to_dict()],
+        "human_decisions": [hd.to_dict()],
+    }
+
+    rc_valid, out_valid = _run_external_verifier(valid_bundle, tmp_path)
+    assert rc_valid == 0, f"Bundle canônico deveria passar: {out_valid}"
+    assert out_valid["ok"] is True
+
+    def _inject_internal_ws(hex_val: str, sep: str) -> str:
+        prefix = "0x" if hex_val.startswith("0x") else ""
+        body = hex_val[len(prefix) :]
+        return f"{prefix}{body[:12]}{sep}{body[12:]}"
+
+    mutations: list[tuple[str, str, str]] = [
+        (
+            "proposal_signer_pubkey",
+            "assinatura criptográfica da proposta inválida",
+            "0x " + valid_bundle["receipts"][0]["proposal_signer_pubkey"].removeprefix("0x"),
+        ),
+        (
+            "proposal_signature",
+            "assinatura criptográfica da proposta inválida",
+            _inject_internal_ws(valid_bundle["receipts"][0]["proposal_signature"], "\n"),
+        ),
+        (
+            "safety_signer_pubkey",
+            "assinatura do SafetyPlane inválida",
+            _inject_internal_ws(
+                valid_bundle["receipts"][0]["safety_decision"]["safety_signer_pubkey"],
+                " ",
+            ),
+        ),
+        (
+            "safety_signature",
+            "assinatura do SafetyPlane inválida",
+            " " + valid_bundle["receipts"][0]["safety_decision"]["signature"] + "\t",
+        ),
+        (
+            "attendant_pubkey",
+            "assinatura do atendente humano inválida",
+            _inject_internal_ws(valid_bundle["human_decisions"][0]["attendant_pubkey"], "\t"),
+        ),
+        (
+            "attendant_signature",
+            "assinatura do atendente humano inválida",
+            valid_bundle["human_decisions"][0]["attendant_signature"] + "\r\n",
+        ),
+    ]
+
+    for field_tag, expected_err, mutated_hex in mutations:
+        mutated = copy.deepcopy(valid_bundle)
+        if field_tag in ("proposal_signer_pubkey", "proposal_signature"):
+            mutated["receipts"][0][field_tag] = mutated_hex
+        elif field_tag == "safety_signer_pubkey":
+            mutated["receipts"][0]["safety_decision"]["safety_signer_pubkey"] = mutated_hex
+        elif field_tag == "safety_signature":
+            mutated["receipts"][0]["safety_decision"]["signature"] = mutated_hex
+        else:
+            mutated["human_decisions"][0][field_tag] = mutated_hex
+
+        rc, output = _run_external_verifier(mutated, tmp_path)
+        assert rc != 0, (
+            f"Campo {field_tag} com whitespace embutido foi aceito indevidamente: {output}"
+        )
+        assert output["ok"] is False
+        assert any(expected_err in err for err in output["errors"]), (
+            f"Erro esperado {expected_err!r} ausente para {field_tag}: {output['errors']}"
+        )

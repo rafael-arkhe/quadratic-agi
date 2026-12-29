@@ -51,6 +51,7 @@ from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
     assert_tcb_isolated,
     derive_stage0_decision_fail_closed,
     normalize_stage0_decision_label,
+    parse_strict_hex_bytes,
     validate_evidence_not_observational_telemetry,
 )
 
@@ -1746,13 +1747,19 @@ def _verify_stage3_bundle(stage3_bundle: dict[str, Any]) -> list[str]:
     return errors
 
 
-_STRICT_HEX_BODY_RE: re.Pattern[str] = re.compile(r"\A[0-9a-fA-F]+\Z", re.ASCII)
-
-
 def _is_hex_commitment(value: str) -> bool:
-    if not value.startswith("0x") or len(value) < 42 or len(value) % 2 != 0:
+    if not isinstance(value, str) or not value.startswith("0x") or len(value) < 42:
         return False
-    return _STRICT_HEX_BODY_RE.fullmatch(value[2:]) is not None
+    try:
+        parse_strict_hex_bytes(
+            value,
+            allow_empty=False,
+            allow_odd_length=False,
+            field_name="hex_commitment",
+        )
+        return True
+    except ValueError:
+        return False
 
 
 def _contains_receipt_pii(obj: Any) -> bool:
