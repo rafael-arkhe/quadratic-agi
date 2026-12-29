@@ -143,9 +143,9 @@ class _MockSafetyPlaneRPC:
     )[:4]
     SEL_GET_VETO = bytes(Web3.keccak(text="getSignedSafetyVeto(bytes32)"))[:4]
     SEL_VERIFY_EP_QUORUM = bytes(Web3.keccak(text="verifyEpQuorum(bytes32)"))[:4]
-    SEL_VERIFY_EP_QUORUM_FOR_TIER = bytes(
-        Web3.keccak(text="verifyEpQuorumForTier(bytes32,uint8)")
-    )[:4]
+    SEL_VERIFY_EP_QUORUM_FOR_TIER = bytes(Web3.keccak(text="verifyEpQuorumForTier(bytes32,uint8)"))[
+        :4
+    ]
     SEL_GET_EP_QUORUM_STATE = bytes(Web3.keccak(text="getEpQuorumState(bytes32)"))[:4]
 
     def __init__(self, state: FakeSafetyPlane) -> None:
@@ -219,7 +219,9 @@ class _MockSafetyPlaneRPC:
             if bytes(proposal_hash) != PROPOSAL_OK:
                 return (
                     "0x"
-                    + abi_encode(["bool", "bytes32"], [False, ReasonCodes.REJECTED_EP_QUORUM_NOT_FOUND]).hex()
+                    + abi_encode(
+                        ["bool", "bytes32"], [False, ReasonCodes.REJECTED_EP_QUORUM_NOT_FOUND]
+                    ).hex()
                 )
             if int(min_tier) > int(EpQuorumRiskTier.HIGH):
                 return (
@@ -414,4 +416,3 @@ def test_safety_plane_client_ep_quorum_rpc_contract() -> None:
         assert qstate.approval_count == 2
         assert qstate.approval_window == 86400
         assert qstate.requires_order is True
-
