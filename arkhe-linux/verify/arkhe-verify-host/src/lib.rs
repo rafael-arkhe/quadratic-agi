@@ -1,6 +1,7 @@
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use const_oid::db::rfc5280::ID_KP_CODE_SIGNING;
 use olpc_cjson::CanonicalFormatter;
+use rustls_pki_types::{CertificateDer, TrustAnchor, UnixTime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sigstore::bundle::Bundle as SigstoreBundle;
@@ -15,7 +16,6 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
-use webpki::types::{CertificateDer, TrustAnchor, UnixTime};
 use webpki::{EndEntityCert, KeyUsage, ALL_VERIFICATION_ALGS};
 use x509_cert::der::Decode;
 use x509_cert::Certificate;
