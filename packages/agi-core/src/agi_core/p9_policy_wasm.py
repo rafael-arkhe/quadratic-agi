@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import subprocess
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -112,13 +113,73 @@ def _reject_non_finite(token: str) -> None:
     )
 
 
+def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    seen_nfc: dict[str, str] = {}
+    for key, value in pairs:
+        if key in result:
+            raise P9PolicyWasmError(
+                "FAIL_CLOSED: ERR_P9_JSON_DUPLICATE_KEY: chave JSON duplicada proibida "
+                f"na resposta P9: {key!r}"
+            )
+        nfc_key = unicodedata.normalize("NFC", key)
+        if nfc_key in seen_nfc:
+            raise P9PolicyWasmError(
+                "FAIL_CLOSED: ERR_P9_JSON_DUPLICATE_KEY: colisão NFC de chaves JSON "
+                f"na resposta P9: {seen_nfc[nfc_key]!r} vs {key!r}"
+            )
+        seen_nfc[nfc_key] = key
+        result[key] = value
+    return result
+
+
 def _strict_json_loads(raw: str) -> Any:
     try:
-        return json.loads(raw, parse_constant=_reject_non_finite)
+        return json.loads(
+            raw,
+            object_pairs_hook=_strict_object_pairs_hook,
+            parse_constant=_reject_non_finite,
+        )
     except P9PolicyWasmError:
         raise
     except (TypeError, ValueError) as exc:
         raise P9PolicyWasmError(f"FAIL_CLOSED: JSON inválido na resposta P9: {exc}") from exc
+
+
+def _require_strict_str(data: Mapping[str, Any], field: str, context: str) -> str:
+    if field not in data:
+        raise P9PolicyWasmError(f"FAIL_CLOSED: campo obrigatório ausente em {context}: {field!r}")
+    value = data[field]
+    if not isinstance(value, str):
+        raise P9PolicyWasmError(
+            f"FAIL_CLOSED: campo {field!r} em {context} deve ser str, "
+            f"recebido {type(value).__name__}."
+        )
+    return value
+
+
+def _optional_strict_str(data: Mapping[str, Any], field: str, context: str) -> str | None:
+    value = data.get(field)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise P9PolicyWasmError(
+            f"FAIL_CLOSED: campo opcional {field!r} em {context} deve ser str ou None, "
+            f"recebido {type(value).__name__}."
+        )
+    return value
+
+
+def _require_strict_int(data: Mapping[str, Any], field: str, context: str) -> int:
+    if field not in data:
+        raise P9PolicyWasmError(f"FAIL_CLOSED: campo obrigatório ausente em {context}: {field!r}")
+    value = data[field]
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise P9PolicyWasmError(
+            f"FAIL_CLOSED: campo {field!r} em {context} deve ser int estrito (não bool), "
+            f"recebido {type(value).__name__}."
+        )
+    return value
 
 
 def _is_strict_lower_hex_64(value: Any) -> bool:
@@ -345,34 +406,37 @@ class SptTxnReceipt:
 
     @classmethod
     def from_wire_dict(cls, data: Mapping[str, Any]) -> SptTxnReceipt:
-        try:
-            receipt = cls(
-                schema_version=str(data["schema_version"]),
-                receipt_type=str(data["receipt_type"]),
-                policy_version=str(data["policy_version"]),
-                policy_id=str(data["policy_id"]),
-                verdict=str(data["verdict"]),
-                tau_level=str(data["tau_level"]),
-                operation_id=str(data["operation_id"]),
-                spt_token_id=str(data["spt_token_id"]),
-                principal_id=str(data["principal_id"]),
-                counterparty_id=str(data["counterparty_id"]),
-                currency=str(data["currency"]),
-                amount_cents=int(data["amount_cents"]),
-                capability_scope=str(data["capability_scope"]),
-                nonce=str(data["nonce"]),
-                evaluated_at=int(data["evaluated_at"]),
-                human_approval_digest=(
-                    None
-                    if data.get("human_approval_digest") is None
-                    else str(data["human_approval_digest"])
-                ),
-                policy_digest=str(data["policy_digest"]),
-                request_digest=str(data["request_digest"]),
-                receipt_digest=str(data["receipt_digest"]),
+        if not isinstance(data, Mapping):
+            raise P9PolicyWasmError("FAIL_CLOSED: recibo SPT-Txn deve ser um objeto JSON.")
+        unknown_keys = set(data.keys()) - EXPECTED_SPT_TXN_KEYS
+        if unknown_keys:
+            raise P9PolicyWasmError(
+                "FAIL_CLOSED: campos desconhecidos no recibo SPT-Txn: "
+                f"{sorted(map(str, unknown_keys))!r}"
             )
-        except (KeyError, TypeError, ValueError) as exc:
-            raise P9PolicyWasmError(f"FAIL_CLOSED: recibo SPT-Txn malformado: {exc}") from exc
+
+        ctx = "SptTxnReceipt"
+        receipt = cls(
+            schema_version=_require_strict_str(data, "schema_version", ctx),
+            receipt_type=_require_strict_str(data, "receipt_type", ctx),
+            policy_version=_require_strict_str(data, "policy_version", ctx),
+            policy_id=_require_strict_str(data, "policy_id", ctx),
+            verdict=_require_strict_str(data, "verdict", ctx),
+            tau_level=_require_strict_str(data, "tau_level", ctx),
+            operation_id=_require_strict_str(data, "operation_id", ctx),
+            spt_token_id=_require_strict_str(data, "spt_token_id", ctx),
+            principal_id=_require_strict_str(data, "principal_id", ctx),
+            counterparty_id=_require_strict_str(data, "counterparty_id", ctx),
+            currency=_require_strict_str(data, "currency", ctx),
+            amount_cents=_require_strict_int(data, "amount_cents", ctx),
+            capability_scope=_require_strict_str(data, "capability_scope", ctx),
+            nonce=_require_strict_str(data, "nonce", ctx),
+            evaluated_at=_require_strict_int(data, "evaluated_at", ctx),
+            human_approval_digest=_optional_strict_str(data, "human_approval_digest", ctx),
+            policy_digest=_require_strict_str(data, "policy_digest", ctx),
+            request_digest=_require_strict_str(data, "request_digest", ctx),
+            receipt_digest=_require_strict_str(data, "receipt_digest", ctx),
+        )
 
         if receipt.schema_version != SPT_TXN_RECEIPT_SCHEMA:
             raise P9PolicyWasmError(
@@ -381,6 +445,18 @@ class SptTxnReceipt:
         if receipt.receipt_type != SPT_TXN_RECEIPT_TYPE:
             raise P9PolicyWasmError(
                 f"FAIL_CLOSED: receipt_type inválido no recibo SPT-Txn: {receipt.receipt_type!r}"
+            )
+        if receipt.policy_version != P9_POLICY_VERSION:
+            raise P9PolicyWasmError(
+                f"FAIL_CLOSED: policy_version inválido no recibo SPT-Txn: {receipt.policy_version!r}"
+            )
+        if receipt.verdict != "ALLOW":
+            raise P9PolicyWasmError(
+                f"FAIL_CLOSED: veredito inválido em recibo SPT-Txn emitido: {receipt.verdict!r}"
+            )
+        if receipt.tau_level != "PROPOSAL":
+            raise P9PolicyWasmError(
+                f"FAIL_CLOSED: tau_level inválido em recibo SPT-Txn emitido: {receipt.tau_level!r}"
             )
         if not (
             _is_strict_lower_hex_64(receipt.policy_digest)
@@ -406,9 +482,37 @@ class P9EvaluationOutcome:
     def from_wire_dict(cls, data: Mapping[str, Any]) -> P9EvaluationOutcome:
         if not isinstance(data, Mapping):
             raise P9PolicyWasmError("FAIL_CLOSED: P9EvaluationOutcome deve ser um objeto JSON.")
+        unknown_keys = set(data.keys()) - EXPECTED_OUTCOME_KEYS
+        if unknown_keys:
+            raise P9PolicyWasmError(
+                "FAIL_CLOSED: campos desconhecidos em P9EvaluationOutcome: "
+                f"{sorted(map(str, unknown_keys))!r}"
+            )
+
+        ctx = "P9EvaluationOutcome"
+        policy_version = _require_strict_str(data, "policy_version", ctx)
+        if policy_version != P9_POLICY_VERSION:
+            raise P9PolicyWasmError(
+                f"FAIL_CLOSED: policy_version inválido em P9EvaluationOutcome: {policy_version!r}"
+            )
+
         verdict = data.get("verdict")
-        if verdict not in ("ALLOW", "DENY"):
+        if not isinstance(verdict, str) or verdict not in ("ALLOW", "DENY"):
             raise P9PolicyWasmError(f"FAIL_CLOSED: veredito P9 desconhecido: {verdict!r}")
+
+        rejection_code = _optional_strict_str(data, "rejection_code", ctx)
+        if verdict == "ALLOW" and rejection_code is not None:
+            raise P9PolicyWasmError(
+                f"FAIL_CLOSED: veredito ALLOW não pode conter rejection_code: {rejection_code!r}"
+            )
+        if verdict == "DENY" and (rejection_code is None or not rejection_code.strip()):
+            raise P9PolicyWasmError(
+                "FAIL_CLOSED: veredito DENY exige rejection_code string não-vazia."
+            )
+
+        policy_digest = _optional_strict_str(data, "policy_digest", ctx)
+        request_digest = _optional_strict_str(data, "request_digest", ctx)
+
         raw_receipt = data.get("receipt")
         receipt = None if raw_receipt is None else SptTxnReceipt.from_wire_dict(raw_receipt)
         if verdict == "ALLOW" and receipt is None:
@@ -416,17 +520,11 @@ class P9EvaluationOutcome:
         if verdict == "DENY" and receipt is not None:
             raise P9PolicyWasmError("FAIL_CLOSED: veredito DENY não pode emitir recibo SPT-Txn.")
         return cls(
-            policy_version=str(data.get("policy_version", "")),
+            policy_version=policy_version,
             verdict=verdict,
-            rejection_code=(
-                None if data.get("rejection_code") is None else str(data["rejection_code"])
-            ),
-            policy_digest=(
-                None if data.get("policy_digest") is None else str(data["policy_digest"])
-            ),
-            request_digest=(
-                None if data.get("request_digest") is None else str(data["request_digest"])
-            ),
+            rejection_code=rejection_code,
+            policy_digest=policy_digest,
+            request_digest=request_digest,
             receipt=receipt,
         )
 
