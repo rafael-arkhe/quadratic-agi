@@ -955,3 +955,36 @@ def test_usf_ac_matrix_telemetry_fail_closed_contract_e_adversariais(tmp_path: A
         usf_p7_studio.verify_usf_p7_snapshot(forged_snap)
     assert exc_forged.value.code == UsfP7RejectionCode.TELEMETRY_INVALID
     assert "agi_core.copilot" not in sys.modules
+
+
+def test_cli_snapshot_verify_rejeita_chave_duplicada_e_nan_fail_closed(tmp_path: Any) -> None:
+    """F0.1: `usf_p7_studio snapshot --verify` usa `strict_json_loads` contra chave duplicada e `NaN`."""
+    from agi_core import usf_p7_studio
+    from agi_core.langgraph_contract import LangGraphContractError
+
+    valid_snap = tmp_path / "valid_snapshot.json"
+    assert usf_p7_studio.main(["snapshot", "--output", str(valid_snap)]) == 0
+    assert usf_p7_studio.main(["snapshot", "--verify", str(valid_snap)]) == 0
+
+    raw_valid = valid_snap.read_text(encoding="utf-8")
+    assert '"freeze_authorized": false' in raw_valid
+
+    # 1. Chave duplicada: `json.loads` aceitaria silenciosamente o último valor; `strict_json_loads` falha.
+    dup_snap = tmp_path / "dup_key_snapshot.json"
+    dup_snap.write_text(
+        raw_valid.replace(
+            '"freeze_authorized": false',
+            '"freeze_authorized": true, "freeze_authorized": false',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(LangGraphContractError, match="chave JSON duplicada"):
+        usf_p7_studio.main(["snapshot", "--verify", str(dup_snap)])
+
+    # 2. Constante não-finita `NaN`: `json.loads` aceitaria; `strict_json_loads` falha fechado.
+    nan_snap = tmp_path / "nan_snapshot.json"
+    nan_snap.write_text('{"schema_version": "usf-p7-studio-v1", "score": NaN}', encoding="utf-8")
+    with pytest.raises(LangGraphContractError, match="constante JSON não-finita"):
+        usf_p7_studio.main(["snapshot", "--verify", str(nan_snap)])
+    assert "agi_core.copilot" not in sys.modules
