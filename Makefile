@@ -1,4 +1,4 @@
-.PHONY: validate compile test test-usf-p7 usf-p7-snapshot package verify install deploy pipeline-local doctor bootstrap lint check-abi smoke-release check-hub-drift
+.PHONY: validate compile test test-usf-p7 test-agi-core-security usf-p7-snapshot package verify install deploy pipeline-local doctor bootstrap lint check-abi smoke-release check-hub-drift
 DEPLOY_CONFIRM ?= 0
 
 # Pipeline canônico sequencial fail-closed de 7 estágios:
@@ -25,6 +25,21 @@ test: compile
 test-usf-p7:
 	PYTHONPATH="packages/agi-core/src:packages/agi-n1-stages/src:packages/agievm-client/src:tools/agievm_verifier/src:." \
 		uv run --frozen --no-sync pytest packages/agi-core/tests/test_usf_p7_studio.py tests/test_usf_p7_integration_consumers.py -v
+
+test-agi-core-security:
+	uv sync --frozen --no-install-project --package agi-core --package agi-n1-stages --extra dev
+	@set -eu; \
+		found=0; \
+		for f in packages/agi-core/tests/test_*.py; do \
+			[ -f "$$f" ] || continue; \
+			found=1; \
+			echo "=== Executando suíte isolada: $$f ==="; \
+			ARKHE_FAIL_ON_SKIP=1 uv run --frozen --no-sync pytest "$$f" -v; \
+		done; \
+		if [ "$$found" -eq 0 ]; then \
+			echo "FAIL_CLOSED: nenhuma suíte encontrada em packages/agi-core/tests/test_*.py." >&2; \
+			exit 1; \
+		fi
 
 usf-p7-snapshot:
 	PYTHONPATH="packages/agi-core/src:packages/agi-n1-stages/src:packages/agievm-client/src:tools/agievm_verifier/src:." \

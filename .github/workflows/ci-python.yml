@@ -268,6 +268,44 @@ jobs:
           ARKHE_FAIL_ON_SKIP: "1"
         run: python -m pytest packages/agi-core/tests/test_usf_p7_studio.py tests/test_usf_p7_integration_consumers.py -v
 
+  test-agi-core-security:
+    name: Python (agi-core Security & Contract Suites)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - name: Verify deterministic uv.lock
+        run: uv lock --check
+      - name: Sync locked workspace environment via uv.lock
+        run: uv sync --frozen --no-install-project --package agi-core --package agi-n1-stages --extra dev
+      - name: Run isolated agi-core security and contract suites
+        env:
+          ARKHE_FAIL_ON_SKIP: "1"
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          test_files=(packages/agi-core/tests/test_*.py)
+          if [ "${#test_files[@]}" -eq 0 ]; then
+            echo "::error::FAIL_CLOSED: nenhuma suíte encontrada em packages/agi-core/tests/test_*.py."
+            exit 1
+          fi
+          for f in "${test_files[@]}"; do
+            echo "=== Executando suíte isolada: ${f} ==="
+            uv run --frozen --no-sync pytest "${f}" -v
+          done
+
   test-relayer:
     name: Python (arkhe-juno-relayer)
     runs-on: ubuntu-latest
