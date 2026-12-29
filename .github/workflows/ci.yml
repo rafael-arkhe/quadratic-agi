@@ -26,7 +26,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # stable
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -223,8 +225,9 @@ jobs:
           python3 -m unittest tests/test_check_arkhe_workspace_members.py -v
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # stable
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
+          toolchain: "1.100.1"
           components: clippy, rustfmt
 
       - name: Cache dependencies
@@ -278,7 +281,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # stable
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
 
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
