@@ -412,24 +412,24 @@ def parse_strict_hex_bytes(
 
 def normalize_bytes32(value: str, field_name: str = "bytes32") -> str:
     """Valida e normaliza uma string hexadecimal `bytes32` (`0x` + 64 hex chars)."""
-    if not isinstance(value, str):
-        raise ValueError(f"{field_name} deve ser string hexadecimal")
-    clean = value.lower().removeprefix("0x")
-    if len(clean) != 64:
-        raise ValueError(f"{field_name} inválido: {value!r}")
-    bytes.fromhex(clean)
-    return "0x" + clean
+    raw = parse_strict_hex_bytes(
+        value,
+        expected_len=32,
+        allow_empty=False,
+        field_name=field_name,
+    )
+    return "0x" + raw.hex()
 
 
 def normalize_address(value: str, field_name: str = "address") -> str:
     """Valida e normaliza um endereço EVM de 20 bytes (`0x` + 40 hex chars)."""
-    if not isinstance(value, str):
-        raise ValueError(f"{field_name} deve ser string hexadecimal")
-    clean = value.lower().removeprefix("0x")
-    if len(clean) != 40:
-        raise ValueError(f"{field_name} inválido: {value!r}")
-    bytes.fromhex(clean)
-    return "0x" + clean
+    raw = parse_strict_hex_bytes(
+        value,
+        expected_len=20,
+        allow_empty=False,
+        field_name=field_name,
+    )
+    return "0x" + raw.hex()
 
 
 def reason_code_to_bytes32(value: str, field_name: str = "decision_code") -> str:
@@ -474,13 +474,22 @@ def _encode_bool(value: bool) -> bytes:
 
 
 def _encode_bytes32(hex_value: str) -> bytes:
-    norm = normalize_bytes32(hex_value)
-    return bytes.fromhex(norm[2:])
+    return parse_strict_hex_bytes(
+        hex_value,
+        expected_len=32,
+        allow_empty=False,
+        field_name="bytes32",
+    )
 
 
 def _encode_address(address_hex: str) -> bytes:
-    norm = normalize_address(address_hex)
-    return (b"\x00" * 12) + bytes.fromhex(norm[2:])
+    raw = parse_strict_hex_bytes(
+        address_hex,
+        expected_len=20,
+        allow_empty=False,
+        field_name="address",
+    )
+    return (b"\x00" * 12) + raw
 
 
 def _encode_string(value: str) -> bytes:
@@ -718,8 +727,10 @@ def decode_agi_n1_receipt_sealed_log(log: dict[str, Any]) -> dict[str, Any]:
     if normalize_bytes32(str(topics[0]), "topic0") != AGI_N1_RECEIPT_SEALED_TOPIC0:
         raise ValueError(f"topic0 inesperado em AgiN1ReceiptSealed: {topics[0]}")
 
-    data_hex = str(log.get("data", ""))
-    data = bytes.fromhex(data_hex.removeprefix("0x"))
+    raw_data = log.get("data", "")
+    if not isinstance(raw_data, str):
+        raise ValueError(f"data inválido em AgiN1ReceiptSealed: {raw_data!r}")
+    data = parse_strict_hex_bytes(raw_data, allow_empty=False, field_name="data")
 
     model_id = "0x" + _read_word(data, 0).hex()
     off_model_name = int.from_bytes(_read_word(data, 1), "big")
@@ -974,22 +985,19 @@ class IndependentReplayBundle:
                     error_code=ERR_REPLAY_BUNDLE_INVALID,
                     reason_code=ERR_REPLAY_BUNDLE_INVALID,
                 )
-            clean_payload = self.canonical_payload.strip().lower().removeprefix("0x")
-            if not clean_payload or len(clean_payload) % 2 != 0:
-                raise IndependentReplayVerificationError(
-                    f"[{ERR_REPLAY_BUNDLE_INVALID}] canonical_payload hexadecimal inválido",
-                    error_code=ERR_REPLAY_BUNDLE_INVALID,
-                    reason_code=ERR_REPLAY_BUNDLE_INVALID,
-                )
             try:
-                bytes.fromhex(clean_payload)
+                raw_payload = parse_strict_hex_bytes(
+                    self.canonical_payload,
+                    allow_empty=False,
+                    field_name="canonical_payload",
+                )
             except ValueError as exc:
                 raise IndependentReplayVerificationError(
-                    f"[{ERR_REPLAY_BUNDLE_INVALID}] canonical_payload hexadecimal malformado",
+                    f"[{ERR_REPLAY_BUNDLE_INVALID}] canonical_payload hexadecimal inválido: {exc}",
                     error_code=ERR_REPLAY_BUNDLE_INVALID,
                     reason_code=ERR_REPLAY_BUNDLE_INVALID,
                 ) from exc
-            norm_payload = "0x" + clean_payload
+            norm_payload = "0x" + raw_payload.hex()
 
         object.__setattr__(self, "chat_seed", norm_chat_seed)
         object.__setattr__(self, "model_id", norm_model_id)

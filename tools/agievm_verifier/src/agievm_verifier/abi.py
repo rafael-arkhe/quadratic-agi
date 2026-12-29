@@ -21,7 +21,7 @@ from functools import lru_cache
 from importlib import resources
 from typing import Any
 
-from .agi_n1_receipt_canon import loads_strict_json_object
+from .agi_n1_receipt_canon import loads_strict_json_object, parse_strict_hex_bytes
 
 try:
     from eth_hash.auto import keccak as _eth_hash_keccak
@@ -325,11 +325,13 @@ def hex_to_bytes(value: str | bytes, expected_len: int | None = None) -> bytes:
     if isinstance(value, (bytes, bytearray, memoryview)):
         raw = bytes(value)
     elif isinstance(value, str):
-        cleaned = value[2:] if value.startswith(("0x", "0X")) else value
-        if len(cleaned) % 2 != 0:
-            cleaned = "0" + cleaned
         try:
-            raw = bytes.fromhex(cleaned)
+            raw = parse_strict_hex_bytes(
+                value,
+                allow_empty=True,
+                allow_odd_length=(expected_len is None),
+                field_name="hex",
+            )
         except ValueError as exc:
             raise AbiError(f"Hexadecimal inválido: {value!r}") from exc
     else:
