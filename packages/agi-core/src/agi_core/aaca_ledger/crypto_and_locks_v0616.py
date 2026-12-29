@@ -23,6 +23,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Iterable
+from typing import Any
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -36,6 +37,7 @@ from agi_core.aaca_ledger.contracts import (
 )
 from agi_core.aaca_ledger.contracts import (
     AUTHORITY_SCOPE,
+    HEX64_ASCII_RE,
     HEX128_ASCII_RE,
     OPERATION_ROLES,
     VALID_ROLES,
@@ -43,9 +45,11 @@ from agi_core.aaca_ledger.contracts import (
     FaultInjectedError,
     IntegrityError,
     is_hex64,
+    strict_json_loads,
     validate_hex_ascii,
 )
 
+HEX64_RE = HEX64_ASCII_RE
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _O_BIN = getattr(os, "O_BINARY", 0)
 
@@ -68,6 +72,22 @@ def canonical_json(obj) -> str:
     return json.dumps(
         obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     )
+
+
+def strict_json_loads_v0616(
+    raw: str | bytes | bytearray,
+    *,
+    context: str = "INVALID_JSON",
+) -> Any:
+    """Desserializa JSON estritamente fail-closed (F0.1), levantando `IntegrityError`.
+
+    Rejeita chaves duplicadas, colisões Unicode NFC, `NaN`/`Infinity`/`-Infinity`,
+    overflow numérico (`1e309`) e surrogates UTF-16.
+    """
+    try:
+        return strict_json_loads(raw)
+    except IntegrityError as exc:
+        raise IntegrityError(f"{context}: {exc}") from exc
 
 
 def canonical_bytes(obj) -> bytes:
@@ -115,7 +135,10 @@ class PrincipalSigner:
 
     @classmethod
     def from_private_hex(cls, principal_id: str, role: str, priv_hex: str) -> "PrincipalSigner":
-        validated_hex = validate_hex_ascii(priv_hex, expected_length=64, field_name="priv_hex")
+        try:
+            validated_hex = validate_hex_ascii(priv_hex, expected_length=64, field_name="priv_hex")
+        except IntegrityError as exc:
+            raise IntegrityError(f"INVALID_ED25519_PRIVKEY_HEX: {exc}") from exc
         try:
             private_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(validated_hex))
         except Exception as exc:

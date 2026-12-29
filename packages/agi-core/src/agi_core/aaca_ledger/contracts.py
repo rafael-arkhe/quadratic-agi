@@ -187,11 +187,33 @@ def strict_json_load_file(path: str) -> Any:
 
 
 @runtime_checkable
+class StrictJsonLoaderProtocol(Protocol):
+    """Contrato F0.1 de desserialização JSON estritamente fail-closed.
+
+    Rejeita chaves duplicadas, colisões Unicode NFC, constantes não-finitas
+    (`NaN`/`Infinity`/`-Infinity`), overflow numérico (`1e309`) e surrogates
+    UTF-16, levantando `IntegrityError` em qualquer violação.
+    """
+
+    def __call__(self, raw: str | bytes | bytearray, *, context: str = "INVALID_JSON") -> Any: ...
+
+
+@runtime_checkable
 class PrincipalSignerProtocol(Protocol):
-    """Contrato de assinador Ed25519 por principal com isolamento de chave privada."""
+    """Contrato de assinador Ed25519 por principal com isolamento de chave privada.
+
+    Construção via `from_private_hex` exige exatamente 64 caracteres hexadecimais
+    ASCII minúsculos (`HEX64_RE.fullmatch`, sem espaços/tabs/newlines), levantando
+    `IntegrityError("INVALID_ED25519_PRIVKEY_HEX")` em modo fail-closed.
+    """
 
     principal_id: str
     role: str
+
+    @classmethod
+    def from_private_hex(
+        cls, principal_id: str, role: str, priv_hex: str
+    ) -> PrincipalSignerProtocol: ...
 
     def public_key_hex(self) -> str: ...
 
@@ -385,6 +407,7 @@ __all__ = [
     "OPERATION_ROLES",
     "POLICY_VERSION",
     "PrincipalSignerProtocol",
+    "StrictJsonLoaderProtocol",
     "VALID_ROLES",
     "is_hex64",
     "strict_json_load_file",

@@ -19,7 +19,6 @@ import copy
 from agi_core.aaca_ledger.contracts import (
     EVENT_SIGN_DOMAIN,
     POLICY_VERSION,
-    strict_json_loads,
 )
 from agi_core.aaca_ledger.crypto_and_locks_v0616 import (
     AdjudicationError,
@@ -30,6 +29,7 @@ from agi_core.aaca_ledger.crypto_and_locks_v0616 import (
     is_nonneg_int,
     sha256_bytes,
     sha256_json,
+    strict_json_loads_v0616,
     validate_identifier,
 )
 
@@ -536,9 +536,6 @@ def replay_v0616(path: str, trust_store: AuthorityTrustStore) -> tuple[Projectio
             raise IntegrityError(f"INVALID_JSON_ON_REPLAY line={lineno}: {exc}") from exc
         if not s:
             raise IntegrityError(f"EMPTY_LINE_FORBIDDEN line={lineno}")
-        try:
-            ev = strict_json_loads(s)
-        except IntegrityError as exc:
-            raise IntegrityError(f"INVALID_JSON_ON_REPLAY line={lineno}: {exc}") from exc
+        ev = strict_json_loads_v0616(s, context=f"INVALID_JSON_ON_REPLAY line={lineno}")
         expected_prev = apply_event_semantic(proj, ev, expected_prev, trust_store)
     return proj, raw_bytes

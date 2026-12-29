@@ -616,3 +616,75 @@ def test_f01_consumer_copilot_hex_boundaries_reject_ascii_whitespace(ws: str) ->
 
     with pytest.raises(AacaOperationalSeamError, match="FAIL_CLOSED"):
         validate_aaca_digest_hex(("ab" * 31) + (ws * 2), field_name="card_digest")
+
+
+def _active_logical_lines(text: str) -> list[str]:
+    """Retorna linhas lógicas não comentadas, unindo continuações com barra invertida."""
+    logical: list[str] = []
+    buffer = ""
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not buffer and (not stripped or stripped.startswith("#")):
+            continue
+        if stripped.endswith("\\"):
+            buffer = f"{buffer} {stripped[:-1].strip()}".strip()
+        else:
+            combined = f"{buffer} {stripped}".strip()
+            buffer = ""
+            if combined and not combined.startswith("#"):
+                logical.append(combined)
+    if buffer:
+        logical.append(buffer)
+    return logical
+
+
+def test_all_agi_core_package_tests_are_wired_in_ci_and_makefile() -> None:
+    """Falha fechado se qualquer `packages/agi-core/tests/test_*.py` ficar órfão no CI ou Makefile."""
+    import re
+
+    agi_core_tests_dir = REPO_ROOT / "packages" / "agi-core" / "tests"
+    discovered = sorted(
+        path.relative_to(REPO_ROOT).as_posix() for path in agi_core_tests_dir.glob("test_*.py")
+    )
+    assert discovered, f"FAIL_CLOSED: nenhuma suíte encontrada em {agi_core_tests_dir}"
+
+    ci_path = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
+    makefile_path = REPO_ROOT / "Makefile"
+    ci_lines = _active_logical_lines(ci_path.read_text(encoding="utf-8"))
+    makefile_lines = _active_logical_lines(makefile_path.read_text(encoding="utf-8"))
+
+    missing_in_ci = [rel for rel in discovered if not any(rel in line for line in ci_lines)]
+    missing_in_makefile = [
+        rel for rel in discovered if not any(rel in line for line in makefile_lines)
+    ]
+
+    assert not missing_in_ci, (
+        "FAIL_CLOSED: suítes órfãs em packages/agi-core/tests/ ausentes em "
+        f".github/workflows/ci-python.yml: {missing_in_ci}"
+    )
+    assert not missing_in_makefile, (
+        "FAIL_CLOSED: suítes órfãs em packages/agi-core/tests/ ausentes no "
+        f"Makefile: {missing_in_makefile}"
+    )
+
+    # `test_receipt_kernel_workload_id.py` exige invocação `pytest` isolada (TCB `ALLOWED_RECEIPT_KERNEL_MODULES`).
+    isolated_suite = "packages/agi-core/tests/test_receipt_kernel_workload_id.py"
+    test_path_pattern = re.compile(r"(?:[A-Za-z0-9_./-]+/)?test_[A-Za-z0-9_]+\.py")
+
+    def _has_isolated_pytest_invocation(lines: list[str]) -> bool:
+        for line in lines:
+            if isolated_suite not in line or "pytest" not in line:
+                continue
+            referenced_tests = test_path_pattern.findall(line)
+            if referenced_tests == [isolated_suite]:
+                return True
+        return False
+
+    assert _has_isolated_pytest_invocation(ci_lines), (
+        f"FAIL_CLOSED: `{isolated_suite}` deve ser executado em invocação `pytest` isolada "
+        "em `.github/workflows/ci-python.yml`."
+    )
+    assert _has_isolated_pytest_invocation(makefile_lines), (
+        f"FAIL_CLOSED: `{isolated_suite}` deve ser executado em invocação `pytest` isolada "
+        "no `Makefile`."
+    )
