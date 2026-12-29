@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import resources
@@ -318,6 +319,36 @@ def event_topic_from_abi(
 ) -> bytes:
     """Deriva o topic0 de 32 bytes de um evento a partir do artefato JSON `agievm-abi-v1`."""
     return event_topic(_resolve_abi_signature(contract_name, "event", event_name, input_types))
+
+
+_STRICT_HEX_RE = re.compile(r"[0-9a-fA-F]+")
+
+
+def _decode_strict_hex(
+    clean_hex: str,
+    *,
+    expected_len: int | None = None,
+    allow_empty: bool = False,
+    pad_odd: bool = False,
+    field_name: str = "hex",
+) -> bytes:
+    """Valida dígitos hexadecimais ASCII estritos em O(L) antes de `bytes.fromhex()`."""
+    if not clean_hex:
+        if not allow_empty:
+            raise ValueError(f"{field_name} hexadecimal vazio")
+        raw = b""
+    else:
+        if _STRICT_HEX_RE.fullmatch(clean_hex) is None:
+            raise ValueError(f"{field_name} hexadecimal inválido: {clean_hex!r}")
+        normalized = ("0" + clean_hex) if (pad_odd and len(clean_hex) % 2 != 0) else clean_hex
+        if len(normalized) % 2 != 0:
+            raise ValueError(f"{field_name} hexadecimal inválido: {clean_hex!r}")
+        raw = bytes.fromhex(normalized)
+    if expected_len is not None and len(raw) != expected_len:
+        raise ValueError(
+            f"{field_name} deve ter exatamente {expected_len} bytes (obtido {len(raw)})"
+        )
+    return raw
 
 
 def hex_to_bytes(value: str | bytes, expected_len: int | None = None) -> bytes:

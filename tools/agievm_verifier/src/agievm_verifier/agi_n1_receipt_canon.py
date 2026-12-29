@@ -370,6 +370,31 @@ FORBIDDEN_MODEL_ALIASES: frozenset[str] = frozenset(
 # Utilitários ABI / normalização em stdlib puro
 # ---------------------------------------------------------------------------
 
+_STRICT_HEX_RE = re.compile(r"[0-9a-fA-F]+")
+
+
+def _decode_strict_hex(
+    clean_hex: str,
+    *,
+    expected_len: int | None = None,
+    allow_empty: bool = False,
+    field_name: str = "hex",
+) -> bytes:
+    """Valida dígitos hexadecimais ASCII estritos em O(L) antes de `bytes.fromhex()`."""
+    if not clean_hex:
+        if not allow_empty:
+            raise ValueError(f"{field_name} hexadecimal vazio")
+        raw = b""
+    else:
+        if len(clean_hex) % 2 != 0 or _STRICT_HEX_RE.fullmatch(clean_hex) is None:
+            raise ValueError(f"{field_name} hexadecimal inválido: {clean_hex!r}")
+        raw = bytes.fromhex(clean_hex)
+    if expected_len is not None and len(raw) != expected_len:
+        raise ValueError(
+            f"{field_name} deve ter exatamente {expected_len} bytes (obtido {len(raw)})"
+        )
+    return raw
+
 
 def normalize_bytes32(value: str, field_name: str = "bytes32") -> str:
     """Valida e normaliza uma string hexadecimal `bytes32` (`0x` + 64 hex chars)."""
