@@ -370,6 +370,45 @@ FORBIDDEN_MODEL_ALIASES: frozenset[str] = frozenset(
 # Utilitários ABI / normalização em stdlib puro
 # ---------------------------------------------------------------------------
 
+_STRICT_HEX_BODY_RE: re.Pattern[str] = re.compile(r"\A[0-9a-fA-F]*\Z", re.ASCII)
+
+
+def parse_strict_hex_bytes(
+    value: str,
+    *,
+    expected_len: int | None = None,
+    allow_empty: bool = True,
+    allow_odd_length: bool = False,
+    field_name: str = "hex",
+) -> bytes:
+    """Decodifica string hexadecimal estrita (sem whitespace interno ou externo).
+
+    Rejeita fail-closed qualquer caractere fora de `[0-9a-fA-F]` após o prefixo opcional
+    `0x`/`0X`, fechando o bypass de `bytes.fromhex()` que ignora whitespace ASCII.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} deve ser string hexadecimal")
+    cleaned = value[2:] if value.startswith(("0x", "0X")) else value
+    if not cleaned:
+        if not allow_empty:
+            raise ValueError(f"{field_name} hexadecimal vazio inválido: {value!r}")
+        raw = b""
+    else:
+        if not _STRICT_HEX_BODY_RE.fullmatch(cleaned):
+            raise ValueError(f"{field_name} hexadecimal inválido: {value!r}")
+        if len(cleaned) % 2 != 0:
+            if not allow_odd_length:
+                raise ValueError(
+                    f"{field_name} hexadecimal com comprimento ímpar inválido: {value!r}"
+                )
+            cleaned = "0" + cleaned
+        raw = bytes.fromhex(cleaned)
+    if expected_len is not None and len(raw) != expected_len:
+        raise ValueError(
+            f"{field_name} com tamanho inválido: esperado {expected_len} bytes, obtido {len(raw)}"
+        )
+    return raw
+
 
 def normalize_bytes32(value: str, field_name: str = "bytes32") -> str:
     """Valida e normaliza uma string hexadecimal `bytes32` (`0x` + 64 hex chars)."""
