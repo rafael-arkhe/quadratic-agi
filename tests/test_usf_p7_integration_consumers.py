@@ -642,20 +642,84 @@ def test_all_agi_core_package_tests_are_wired_in_ci_and_makefile() -> None:
     """Falha fechado se qualquer `packages/agi-core/tests/test_*.py` ficar órfão no CI ou Makefile."""
     import re
 
+    import yaml
+
     agi_core_tests_dir = REPO_ROOT / "packages" / "agi-core" / "tests"
     discovered = sorted(
-        path.relative_to(REPO_ROOT).as_posix() for path in agi_core_tests_dir.glob("test_*.py")
+        path.relative_to(REPO_ROOT).as_posix() for path in agi_core_tests_dir.rglob("test_*.py")
     )
     assert discovered, f"FAIL_CLOSED: nenhuma suíte encontrada em {agi_core_tests_dir}"
 
+    dynamic_glob = "packages/agi-core/tests/test_*.py"
+    top_level_discovered = {
+        path.relative_to(REPO_ROOT).as_posix() for path in agi_core_tests_dir.glob("test_*.py")
+    }
+
     ci_path = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
     makefile_path = REPO_ROOT / "Makefile"
-    ci_lines = _active_logical_lines(ci_path.read_text(encoding="utf-8"))
-    makefile_lines = _active_logical_lines(makefile_path.read_text(encoding="utf-8"))
+    ci_text = ci_path.read_text(encoding="utf-8")
+    makefile_text = makefile_path.read_text(encoding="utf-8")
+    ci_lines = _active_logical_lines(ci_text)
+    makefile_lines = _active_logical_lines(makefile_text)
 
-    missing_in_ci = [rel for rel in discovered if not any(rel in line for line in ci_lines)]
+    def _has_dynamic_isolated_ci_job(workflow_text: str) -> bool:
+        workflow = yaml.safe_load(workflow_text)
+        if not isinstance(workflow, dict):
+            return False
+        jobs = workflow.get("jobs")
+        if not isinstance(jobs, dict):
+            return False
+        job = jobs.get("test-agi-core-security")
+        if not isinstance(job, dict):
+            return False
+        steps = job.get("steps")
+        if not isinstance(steps, list):
+            return False
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            run_script = step.get("run")
+            if not isinstance(run_script, str) or dynamic_glob not in run_script:
+                continue
+            loop_match = re.search(r"\bfor\s+(\w+)\s+in\b", run_script)
+            if loop_match is None:
+                continue
+            loop_var = re.escape(loop_match.group(1))
+            if re.search(rf"\bpytest\b[^\n]*\$\{{?{loop_var}\}}?", run_script):
+                return True
+        return False
+
+    def _has_dynamic_isolated_makefile_target(raw_makefile: str) -> bool:
+        target_match = re.search(
+            r"^test-agi-core-security:\s*\n((?:\t.*\n?)+)",
+            raw_makefile,
+            flags=re.MULTILINE,
+        )
+        if target_match is None:
+            return False
+        recipe = target_match.group(1)
+        if dynamic_glob not in recipe:
+            return False
+        loop_match = re.search(r"\bfor\s+(\w+)\s+in\b", recipe)
+        if loop_match is None:
+            return False
+        loop_var = re.escape(loop_match.group(1))
+        return bool(re.search(rf"\bpytest\b[^\n]*\$\$?\{{?{loop_var}\}}?", recipe))
+
+    has_dynamic_ci = _has_dynamic_isolated_ci_job(ci_text)
+    has_dynamic_makefile = _has_dynamic_isolated_makefile_target(makefile_text)
+
+    missing_in_ci = [
+        rel
+        for rel in discovered
+        if not (has_dynamic_ci and rel in top_level_discovered)
+        and not any(rel in line for line in ci_lines)
+    ]
     missing_in_makefile = [
-        rel for rel in discovered if not any(rel in line for line in makefile_lines)
+        rel
+        for rel in discovered
+        if not (has_dynamic_makefile and rel in top_level_discovered)
+        and not any(rel in line for line in makefile_lines)
     ]
 
     assert not missing_in_ci, (
@@ -669,6 +733,9 @@ def test_all_agi_core_package_tests_are_wired_in_ci_and_makefile() -> None:
 
     # `test_receipt_kernel_workload_id.py` exige invocação `pytest` isolada (TCB `ALLOWED_RECEIPT_KERNEL_MODULES`).
     isolated_suite = "packages/agi-core/tests/test_receipt_kernel_workload_id.py"
+    assert isolated_suite in top_level_discovered, (
+        f"FAIL_CLOSED: `{isolated_suite}` ausente em {agi_core_tests_dir}."
+    )
     test_path_pattern = re.compile(r"(?:[A-Za-z0-9_./-]+/)?test_[A-Za-z0-9_]+\.py")
 
     def _has_isolated_pytest_invocation(lines: list[str]) -> bool:
@@ -680,11 +747,11 @@ def test_all_agi_core_package_tests_are_wired_in_ci_and_makefile() -> None:
                 return True
         return False
 
-    assert _has_isolated_pytest_invocation(ci_lines), (
+    assert has_dynamic_ci or _has_isolated_pytest_invocation(ci_lines), (
         f"FAIL_CLOSED: `{isolated_suite}` deve ser executado em invocação `pytest` isolada "
         "em `.github/workflows/ci-python.yml`."
     )
-    assert _has_isolated_pytest_invocation(makefile_lines), (
+    assert has_dynamic_makefile or _has_isolated_pytest_invocation(makefile_lines), (
         f"FAIL_CLOSED: `{isolated_suite}` deve ser executado em invocação `pytest` isolada "
         "no `Makefile`."
     )
