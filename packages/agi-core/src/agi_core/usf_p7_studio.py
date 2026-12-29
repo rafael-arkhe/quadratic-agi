@@ -6272,7 +6272,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.command == "snapshot":
         if args.verify is not None:
-            raw_payload = json.loads(args.verify.read_text(encoding="utf-8"))
+            raw_payload = strict_json_loads(args.verify.read_bytes())
             verified = verify_usf_p7_snapshot(raw_payload)
             print(
                 json.dumps(
