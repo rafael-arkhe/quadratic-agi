@@ -156,7 +156,7 @@ jobs:
             tests: tools/agievm_verifier/tests/
           - name: agi-core-copilot
             package: packages/agi-core
-            tests: tests/unit/test_copilot_unit.py tests/unit/test_stateful_graph_consumer.py tests/unit/test_langgraph_runner_consumer.py
+            tests: tests/unit/test_copilot_unit.py tests/unit/test_stateful_graph_consumer.py tests/unit/test_langgraph_runner_consumer.py packages/agi-core/tests/test_langgraph_runner_c3_tool_history_poisoning.py
           - name: agi-core-aaca-ledger
             package: packages/agi-core
             tests: tests/unit/test_aaca_ledger_v0616_consumer.py
@@ -263,48 +263,14 @@ jobs:
         run: |
           python -m pip install --no-cache-dir pytest
           python -m pip install --no-cache-dir -e tools/agievm_verifier -e packages/agievm-client -e packages/agi-n1-stages -e packages/agi-core
-      - name: Run USF P7 studio and consumer integration tests
+      - name: Run USF P7 studio, P9 WASM policy, and consumer integration tests
         env:
           ARKHE_FAIL_ON_SKIP: "1"
-        run: python -m pytest packages/agi-core/tests/test_usf_p7_studio.py tests/test_usf_p7_integration_consumers.py -v
-
-  test-agi-core-security:
-    name: Python (agi-core Security & Contract Suites)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.13.10"
-          enable-cache: true
-          cache-dependency-glob: "uv.lock"
-      - name: Verify deterministic uv.lock
-        run: uv lock --check
-      - name: Sync locked workspace environment via uv.lock
-        run: uv sync --frozen --no-install-project --package agi-core --package agi-n1-stages --extra dev
-      - name: Run isolated agi-core security and contract suites
+        run: python -m pytest packages/agi-core/tests/test_usf_p7_studio.py packages/agi-core/tests/test_p9_policy_wasm.py tests/test_usf_p7_integration_consumers.py -v
+      - name: Run isolated receipt_kernel workload_id TCB tests
         env:
           ARKHE_FAIL_ON_SKIP: "1"
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          test_files=(packages/agi-core/tests/test_*.py)
-          if [ "${#test_files[@]}" -eq 0 ]; then
-            echo "::error::FAIL_CLOSED: nenhuma suíte encontrada em packages/agi-core/tests/test_*.py."
-            exit 1
-          fi
-          for f in "${test_files[@]}"; do
-            echo "=== Executando suíte isolada: ${f} ==="
-            uv run --frozen --no-sync pytest "${f}" -v
-          done
+        run: python -m pytest packages/agi-core/tests/test_receipt_kernel_workload_id.py -v
 
   test-relayer:
     name: Python (arkhe-juno-relayer)

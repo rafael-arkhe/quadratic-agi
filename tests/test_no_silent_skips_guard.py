@@ -211,7 +211,7 @@ def test_copilot_path_uses_explicit_requires_arkhe_runtime_marker_without_silent
 
 
 def test_agi_core_security_suites_executed_in_ci() -> None:
-    """Garante que `ci-python.yml` e `Makefile` executem todas as suítes `packages/agi-core/tests/test_*.py` isoladamente."""
+    """Garante execução explícita e sem duplicação de `packages/agi-core/tests/test_*.py` em `ci-python.yml` e `Makefile`."""
     discovered_top_level = sorted(AGI_CORE_TESTS_DIR.glob("test_*.py"))
     discovered_recursive = sorted(AGI_CORE_TESTS_DIR.rglob("test_*.py"))
     assert discovered_top_level, "Nenhuma suíte encontrada em packages/agi-core/tests/test_*.py."
@@ -221,106 +221,154 @@ def test_agi_core_security_suites_executed_in_ci() -> None:
         f"{[str(p.relative_to(REPO_ROOT)) for p in set(discovered_recursive) - set(discovered_top_level)]}"
     )
 
-    discovered_names = {p.name for p in discovered_top_level}
-    expected_security_suites = {
-        "test_langgraph_runner_c3_tool_history_poisoning.py",
-        "test_p9_policy_wasm.py",
-        "test_receipt_kernel_workload_id.py",
-        "test_usf_p7_studio.py",
-    }
-    missing_suites = sorted(expected_security_suites - discovered_names)
+    discovered_rel_paths = {p.relative_to(REPO_ROOT).as_posix() for p in discovered_top_level}
+    c3_suite = "packages/agi-core/tests/test_langgraph_runner_c3_tool_history_poisoning.py"
+    p9_suite = "packages/agi-core/tests/test_p9_policy_wasm.py"
+    receipt_tcb_suite = "packages/agi-core/tests/test_receipt_kernel_workload_id.py"
+    usf_studio_suite = "packages/agi-core/tests/test_usf_p7_studio.py"
+    expected_security_suites = {c3_suite, p9_suite, receipt_tcb_suite, usf_studio_suite}
+    missing_suites = sorted(expected_security_suites - discovered_rel_paths)
     assert not missing_suites, (
         f"Suítes obrigatórias ausentes em packages/agi-core/tests/: {missing_suites}"
     )
 
-    # 1. Contrato no workflow `.github/workflows/ci-python.yml`
+    # 1. Contrato consolidado no workflow `.github/workflows/ci-python.yml` (sem job duplicado `test-agi-core-security`)
     workflow = yaml.safe_load(CI_PYTHON_WORKFLOW_PATH.read_text(encoding="utf-8"))
     assert isinstance(workflow, dict) and isinstance(workflow.get("jobs"), dict), (
         "Estrutura YAML inválida em .github/workflows/ci-python.yml."
     )
     jobs = workflow["jobs"]
-    assert "test-agi-core-security" in jobs, (
-        ".github/workflows/ci-python.yml deve definir o job dedicado `test-agi-core-security` "
-        "para executar dinamicamente todas as suítes de packages/agi-core/tests/."
+    assert "test-agi-core-security" not in jobs, (
+        ".github/workflows/ci-python.yml não deve duplicar execução no job `test-agi-core-security`; "
+        "as suítes `packages/agi-core/tests/` devem permanecer consolidadas na lista explícita "
+        "dos jobs `test` (`agi-core-copilot`) e `test-usf-p7`."
+    )
+    assert "test" in jobs and "test-usf-p7" in jobs, (
+        ".github/workflows/ci-python.yml deve definir os jobs `test` e `test-usf-p7`."
     )
 
-    job = jobs["test-agi-core-security"]
-    assert isinstance(job, dict), "Job `test-agi-core-security` deve ser um mapeamento YAML."
-    job_permissions = job.get("permissions", workflow.get("permissions"))
-    assert job_permissions == {"contents": "read"}, (
-        f"Job `test-agi-core-security` deve manter permissões mínimas contents: read, obtido: {job_permissions!r}"
+    test_job = jobs["test"]
+    matrix_entries = (
+        test_job.get("strategy", {}).get("matrix", {}).get("include", [])
+        if isinstance(test_job, dict)
+        else []
+    )
+    copilot_entries = [
+        entry
+        for entry in matrix_entries
+        if isinstance(entry, dict) and entry.get("name") == "agi-core-copilot"
+    ]
+    assert len(copilot_entries) == 1, (
+        "Matriz `test` em `.github/workflows/ci-python.yml` deve conter exatamente 1 entrada `agi-core-copilot`."
+    )
+    copilot_tests = str(copilot_entries[0].get("tests", "")).split()
+    assert c3_suite in copilot_tests, (
+        f"Entrada `agi-core-copilot` em `.github/workflows/ci-python.yml` deve executar `{c3_suite}`."
     )
 
-    steps = job.get("steps", [])
-    assert isinstance(steps, list) and steps, (
-        "Job `test-agi-core-security` deve conter steps de sincronização e execução."
+    usf_job = jobs["test-usf-p7"]
+    assert isinstance(usf_job, dict), "Job `test-usf-p7` deve ser um mapeamento YAML."
+    usf_permissions = usf_job.get("permissions", workflow.get("permissions"))
+    assert usf_permissions == {"contents": "read"}, (
+        f"Job `test-usf-p7` deve manter permissões mínimas contents: read, obtido: {usf_permissions!r}"
     )
 
-    has_uv_sync_frozen = any(
-        isinstance(step, dict)
-        and isinstance(step.get("run"), str)
-        and "uv sync --frozen" in step["run"]
-        for step in steps
+    usf_steps = usf_job.get("steps", [])
+    assert isinstance(usf_steps, list) and usf_steps, (
+        "Job `test-usf-p7` deve conter steps de instalação e execução."
     )
-    assert has_uv_sync_frozen, (
-        "Job `test-agi-core-security` deve sincronizar o ambiente determinístico com `uv sync --frozen`."
-    )
+    usf_job_env = usf_job.get("env") if isinstance(usf_job.get("env"), dict) else {}
+    test_path_pattern = re.compile(r"(?:[A-Za-z0-9_./-]+/)?test_[A-Za-z0-9_]+\.py")
 
-    job_env = job.get("env") if isinstance(job.get("env"), dict) else {}
-    matching_run_steps: list[dict[str, object]] = []
-    for step in steps:
+    ci_wired_suites: set[str] = {
+        p for p in copilot_tests if p.startswith("packages/agi-core/tests/")
+    }
+    has_isolated_tcb_ci_step = False
+    for step in usf_steps:
         if not isinstance(step, dict):
             continue
         run_cmd = step.get("run")
-        if not isinstance(run_cmd, str):
+        if not isinstance(run_cmd, str) or "pytest" not in run_cmd:
             continue
-        if "packages/agi-core/tests/test_*.py" in run_cmd and "pytest" in run_cmd:
-            matching_run_steps.append(step)
+        referenced_tests = test_path_pattern.findall(run_cmd)
+        if not referenced_tests:
+            continue
+        step_env = step.get("env") if isinstance(step.get("env"), dict) else {}
+        effective_skip_guard = step_env.get(
+            "ARKHE_FAIL_ON_SKIP", usf_job_env.get("ARKHE_FAIL_ON_SKIP")
+        )
+        assert str(effective_skip_guard) == "1" or "ARKHE_FAIL_ON_SKIP=1" in run_cmd, (
+            "Todo step `pytest` em `test-usf-p7` deve ativar `ARKHE_FAIL_ON_SKIP=1` (fail-closed)."
+        )
+        ci_wired_suites.update(
+            p for p in referenced_tests if p.startswith("packages/agi-core/tests/")
+        )
+        if referenced_tests == [receipt_tcb_suite]:
+            has_isolated_tcb_ci_step = True
 
-    assert matching_run_steps, (
-        "Job `test-agi-core-security` deve descobrir dinamicamente `packages/agi-core/tests/test_*.py` "
-        "e executar `pytest` em processo isolado por arquivo."
+    assert has_isolated_tcb_ci_step, (
+        f"Job `test-usf-p7` em `.github/workflows/ci-python.yml` deve executar `{receipt_tcb_suite}` "
+        "em step `pytest` isolado para preservar a fronteira de TCB."
+    )
+    unwired_in_ci = sorted(discovered_rel_paths - ci_wired_suites)
+    assert not unwired_in_ci, (
+        "Todas as suítes `packages/agi-core/tests/test_*.py` devem estar na lista explícita "
+        f"de `.github/workflows/ci-python.yml`; ausentes: {unwired_in_ci}"
     )
 
-    isolated_step = matching_run_steps[0]
-    run_script = str(isolated_step["run"])
-    step_env = isolated_step.get("env") if isinstance(isolated_step.get("env"), dict) else {}
-    effective_skip_guard = step_env.get("ARKHE_FAIL_ON_SKIP", job_env.get("ARKHE_FAIL_ON_SKIP"))
-    assert str(effective_skip_guard) == "1" or "ARKHE_FAIL_ON_SKIP=1" in run_script, (
-        "Step de `test-agi-core-security` deve ativar `ARKHE_FAIL_ON_SKIP=1` (fail-closed)."
-    )
-    assert re.search(r"\bfor\s+\w+\s+in\b", run_script), (
-        "Job `test-agi-core-security` deve iterar arquivo por arquivo em processo `pytest` isolado "
-        "para evitar vazamento de `sys.modules` em `test_receipt_kernel_workload_id.py`."
-    )
-    assert "uv run --frozen --no-sync pytest" in run_script, (
-        "Job `test-agi-core-security` deve invocar `uv run --frozen --no-sync pytest` por arquivo."
-    )
-
-    # 2. Paridade no `Makefile` (alvo `test-agi-core-security` usando `uv sync --frozen`)
+    # 2. Paridade consolidada no `Makefile` (sem alvo duplicado `test-agi-core-security`)
     makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
     phony_lines = [line for line in makefile_text.splitlines() if line.startswith(".PHONY:")]
-    assert any("test-agi-core-security" in line.split() for line in phony_lines), (
-        "Makefile deve declarar `test-agi-core-security` em `.PHONY`."
+    assert not any("test-agi-core-security" in line.split() for line in phony_lines), (
+        "Makefile não deve declarar o alvo duplicado `test-agi-core-security` em `.PHONY`."
     )
-    target_match = re.search(
-        r"^test-agi-core-security:\s*\n((?:\t.*\n?)+)",
+    assert re.search(r"^test-agi-core-security:", makefile_text, flags=re.MULTILINE) is None, (
+        "Makefile não deve definir o alvo duplicado `test-agi-core-security:`."
+    )
+
+    test_target_match = re.search(
+        r"^test:[^\n]*\n((?:\t.*\n?)+)",
         makefile_text,
         flags=re.MULTILINE,
     )
-    assert target_match is not None, (
-        "Makefile deve definir o alvo dedicado `test-agi-core-security:`."
+    usf_target_match = re.search(
+        r"^test-usf-p7:[^\n]*\n((?:\t.*\n?)+)",
+        makefile_text,
+        flags=re.MULTILINE,
     )
-    target_recipe = target_match.group(1)
-    assert "uv sync --frozen" in target_recipe, (
-        "Alvo `test-agi-core-security:` do Makefile deve usar `uv sync --frozen`."
+    assert test_target_match is not None, "Makefile deve definir o alvo `test:`."
+    assert usf_target_match is not None, "Makefile deve definir o alvo `test-usf-p7:`."
+
+    test_recipe = re.sub(r"\\\s*\n\s*", " ", test_target_match.group(1))
+    usf_recipe = re.sub(r"\\\s*\n\s*", " ", usf_target_match.group(1))
+    assert c3_suite in test_recipe, (
+        f"Alvo `test:` do Makefile deve executar `{c3_suite}` em paridade com `agi-core-copilot`."
     )
-    assert "packages/agi-core/tests/test_*.py" in target_recipe, (
-        "Alvo `test-agi-core-security:` do Makefile deve iterar sobre `packages/agi-core/tests/test_*.py`."
+    assert p9_suite not in test_recipe and receipt_tcb_suite not in test_recipe, (
+        "Alvo `test:` do Makefile não deve duplicar suítes já isoladas no alvo `test-usf-p7:`."
     )
-    assert "ARKHE_FAIL_ON_SKIP=1" in target_recipe, (
-        "Alvo `test-agi-core-security:` do Makefile deve ativar `ARKHE_FAIL_ON_SKIP=1`."
+
+    makefile_wired_suites: set[str] = {
+        p
+        for p in test_path_pattern.findall(test_recipe + "\n" + usf_recipe)
+        if p.startswith("packages/agi-core/tests/")
+    }
+    unwired_in_makefile = sorted(discovered_rel_paths - makefile_wired_suites)
+    assert not unwired_in_makefile, (
+        "Todas as suítes `packages/agi-core/tests/test_*.py` devem estar na lista explícita "
+        f"do `Makefile`; ausentes: {unwired_in_makefile}"
     )
-    assert "uv run --frozen --no-sync pytest" in target_recipe, (
-        "Alvo `test-agi-core-security:` do Makefile deve executar `uv run --frozen --no-sync pytest` isoladamente."
+
+    has_isolated_tcb_makefile_line = False
+    for raw_line in usf_recipe.splitlines():
+        if "pytest" not in raw_line:
+            continue
+        assert "uv run --frozen --no-sync pytest" in raw_line, (
+            "Alvo `test-usf-p7:` do Makefile deve invocar `uv run --frozen --no-sync pytest`."
+        )
+        if test_path_pattern.findall(raw_line) == [receipt_tcb_suite]:
+            has_isolated_tcb_makefile_line = True
+
+    assert has_isolated_tcb_makefile_line, (
+        f"Alvo `test-usf-p7:` do Makefile deve executar `{receipt_tcb_suite}` em invocação `pytest` isolada."
     )
