@@ -494,22 +494,40 @@ def test_compliance_verifier_blocks_unicode_obfuscated_pii_cnpj_phone_and_human_
         ("cpf_zwsp", "receipts", "Cliente CPF 123\u200b.456.789-01"),
         ("cpf_en_dash", "receipts", "Cliente CPF 123.456.789\u201301"),
         ("cpf_soft_hyphen", "receipts", "Cliente CPF 123.456.\u00ad789-01"),
+        ("cpf_hangul_filler", "receipts", "Cliente CPF 123\u3164.456.789-01"),
+        ("cpf_braille_blank", "receipts", "Cliente CPF 123\u2800.456.789-01"),
+        ("cpf_halfwidth_hangul_filler", "receipts", "Cliente CPF 123\uffa0.456.789-01"),
+        ("cpf_variation_selector", "receipts", "Cliente CPF 123\ufe00.456\ufe0f.789-01"),
+        ("cpf_combining_mark_mn", "receipts", "Cliente CPF 123\u0301.456.789-01"),
         ("email_zwsp", "receipts", "Contato joao\u200b@exemplo.com.br"),
+        (
+            "email_uts39_cyrillic_greek",
+            "receipts",
+            "Contato j\u043e\u03b1o@\u0435x\u0435mpl\u03bf.c\u043em.br",
+        ),
         ("sensitive_marker_zwsp", "receipts", "Marcador SENHA\u200b_BANCO detectado"),
+        ("sensitive_marker_uts39", "receipts", "Marcador R\u0410W_PII_L\u0415\u0410K detectado"),
         ("raw_cnpj", "receipts", "Empresa CNPJ 12.345.678/0001-99"),
+        (
+            "cnpj_uts39_obfuscated",
+            "receipts",
+            "Empresa CNPJ 12\u2024345\u3002678\u20440001\u201399",
+        ),
+        ("cnpj_hangul_filler", "receipts", "Empresa CNPJ 12.345\u3164.678/0001-99"),
+        (
+            "fullwidth_cpf_json_key",
+            "receipts",
+            '{"\uff43\uff50\uff46":"\uff11\uff12\uff13\uff0e\uff14\uff15\uff16\uff0e\uff17\uff18\uff19\uff0d\uff10\uff11"}',
+        ),
         ("raw_phone_br", "receipts", "Telefone +55 (11) 98765-4321"),
         ("human_decision_cpf", "human_decisions", "Operador registrou CPF 123.456.789-01"),
         ("human_decision_email", "human_decisions", "Operador registrou maria@exemplo.com.br"),
-        ("cpf_hangul_filler", "receipts", "Cliente CPF 123\u3164.456.789-01"),
-        ("cpf_braille_blank", "receipts", "Cliente CPF 123.456\u2800.789-01"),
-        ("cpf_variation_selector", "receipts", "Cliente CPF 123.456.789\ufe00-01"),
         ("cpf_combining_acute", "receipts", "Cliente CPF 123.456.78\u03019-01"),
         (
             "human_decision_email_cyrillic",
             "human_decisions",
             "Operador registrou m\u0430ria@exemplo.com.br",
         ),
-        ("cnpj_hangul_filler", "receipts", "Empresa CNPJ 12.345\u3164.678/0001-99"),
     )
 
     for label, target_section, leaked_value in vectors:
@@ -527,12 +545,9 @@ def test_compliance_verifier_blocks_unicode_obfuscated_pii_cnpj_phone_and_human_
 
 
 def test_pii_unicode_normalization_parity_preserves_minimal_tcb() -> None:
-    """Garante paridade determinística entre `agi_n1_receipt_canon` e `agi_n1_stages.safety` sem violar o TCB mínimo."""
-    from agi_n1_stages.safety import (
-        _PII_INVISIBLE_AND_BIDI_CHARS,
-        _PII_UTS39_HOMOGLYPH_MAP,
-        normalize_for_pii_detection,
-    )
+    """Garante fonte única determinística entre `agi_n1_receipt_canon` e `agi_n1_stages.safety` sem violar o TCB mínimo."""
+    from agi_n1_stages import safety
+    from agi_n1_stages.safety import normalize_for_pii_detection
     from agievm_verifier.agi_n1_receipt_canon import (
         PII_INVISIBLE_AND_BIDI_CHARS,
         PII_UTS39_HOMOGLYPH_MAP,
@@ -540,8 +555,13 @@ def test_pii_unicode_normalization_parity_preserves_minimal_tcb() -> None:
     )
 
     assert "agi_core.copilot" not in sys.modules
-    assert PII_INVISIBLE_AND_BIDI_CHARS == _PII_INVISIBLE_AND_BIDI_CHARS
-    assert dict(PII_UTS39_HOMOGLYPH_MAP) == dict(_PII_UTS39_HOMOGLYPH_MAP)
+    assert normalize_for_pii_detection is normalize_for_pii_scan
+    assert not hasattr(safety, "_PII_INVISIBLE_AND_BIDI_CHARS")
+    assert not hasattr(safety, "_PII_UTS39_HOMOGLYPH_MAP")
+    assert "\u3164" in PII_INVISIBLE_AND_BIDI_CHARS
+    assert "\u2800" in PII_INVISIBLE_AND_BIDI_CHARS
+    assert "\uffa0" in PII_INVISIBLE_AND_BIDI_CHARS
+    assert PII_UTS39_HOMOGLYPH_MAP["\u2015"] == "-"
 
     parity_samples = (
         "Atendimento regular sem dados pessoais",

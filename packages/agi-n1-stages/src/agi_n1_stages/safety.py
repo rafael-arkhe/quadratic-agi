@@ -13,29 +13,13 @@ from __future__ import annotations
 
 import hashlib
 import re
-import sys
 from dataclasses import dataclass
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+
+from agievm_verifier.agi_n1_receipt_canon import (
+    normalize_for_pii_scan as normalize_for_pii_detection,
+)
 
 from agi_n1_stages.governance.schema import dumps_strict_json
-
-if TYPE_CHECKING:
-    from agi_core.receipt_kernel import (
-        _PII_INVISIBLE_AND_BIDI_CHARS as _PII_INVISIBLE_AND_BIDI_CHARS,
-    )
-    from agi_core.receipt_kernel import (
-        _PII_INVISIBLE_TRANSLATION_TABLE as _PII_INVISIBLE_TRANSLATION_TABLE,
-    )
-    from agi_core.receipt_kernel import (
-        _PII_NORMALIZATION_TRANSLATION_TABLE as _PII_NORMALIZATION_TRANSLATION_TABLE,
-    )
-    from agi_core.receipt_kernel import (
-        _PII_UTS39_HOMOGLYPH_MAP as _PII_UTS39_HOMOGLYPH_MAP,
-    )
-    from agi_core.receipt_kernel import (
-        normalize_for_pii_detection as normalize_for_pii_detection,
-    )
 
 REASON_APPROVED = "APPROVED"
 REASON_SAFETY_VETO = "SAFETY_VETO"
@@ -49,41 +33,6 @@ VETO_CONSENT_SCOPE_INVALID = "SAFETY_VETO_CONSENT_SCOPE_INVALID"
 VETO_CONSENT_SCOPE_EXPIRED = "SAFETY_VETO_CONSENT_SCOPE_EXPIRED"
 VETO_CONSENT_SCOPE_INCOMPATIBLE = "SAFETY_VETO_CONSENT_SCOPE_INCOMPATIBLE"
 VETO_PII_WITHOUT_CONSENT = "SAFETY_VETO_PII_WITHOUT_CONSENT"
-
-_REEXPORTED_PII_SYMBOLS: frozenset[str] = frozenset(
-    {
-        "_PII_INVISIBLE_AND_BIDI_CHARS",
-        "_PII_UTS39_HOMOGLYPH_MAP",
-        "_PII_INVISIBLE_TRANSLATION_TABLE",
-        "_PII_NORMALIZATION_TRANSLATION_TABLE",
-        "normalize_for_pii_detection",
-    }
-)
-
-
-def _load_receipt_kernel_pii_symbol(name: str) -> Any:
-    """Resolve sob demanda os símbolos canônicos de normalização PII em `agi_core.receipt_kernel`.
-
-    Mantém o carregamento preguiçoso para que consumidores que importam apenas
-    constantes de veto (como `agi_n1_stages.compliance`) não carreguem `agi_core`
-    em subprocessos de auditoria TCB.
-    """
-    if name not in _REEXPORTED_PII_SYMBOLS:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    parents = Path(__file__).resolve().parents
-    if len(parents) > 4:
-        agi_core_src = parents[4] / "packages" / "agi-core" / "src"
-        if agi_core_src.is_dir() and str(agi_core_src) not in sys.path:
-            sys.path.insert(0, str(agi_core_src))
-    import agi_core.receipt_kernel as _receipt_kernel
-
-    value = getattr(_receipt_kernel, name)
-    globals()[name] = value
-    return value
-
-
-def __getattr__(name: str) -> Any:
-    return _load_receipt_kernel_pii_symbol(name)
 
 
 _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -103,8 +52,7 @@ def detect_raw_pii(payload: str) -> tuple[str, ...]:
     ``NFKC``, dobramento de homóglifos UTS #39 e remoção de diacríticos combinantes ``Mn``)
     somente para leitura antes da avaliação dos padrões.
     """
-    normalizer = _load_receipt_kernel_pii_symbol("normalize_for_pii_detection")
-    normalized = normalizer(payload)
+    normalized = normalize_for_pii_detection(payload)
     findings: list[str] = []
     for label, pattern in _PII_PATTERNS:
         if pattern.search(normalized):

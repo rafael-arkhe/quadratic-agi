@@ -73,6 +73,7 @@ name = "agi-n1-stages"
 version = "0.1.0"
 source = { editable = "packages/agi-n1-stages" }
 dependencies = [
+    { name = "agievm-verifier" },
     { name = "cryptography" },
 ]
 
@@ -87,6 +88,7 @@ parquet = [
 
 [package.metadata]
 requires-dist = [
+    { name = "agievm-verifier", editable = "tools/agievm_verifier" },
     { name = "cryptography", specifier = ">=42.0" },
     { name = "pyarrow", marker = "extra == 'dev'", specifier = ">=15.0" },
     { name = "pyarrow", marker = "extra == 'parquet'", specifier = ">=15.0" },

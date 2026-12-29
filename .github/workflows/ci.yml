@@ -135,7 +135,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install agi-core and agi-n1-stages packages
-        run: python3 -m pip install --no-cache-dir -e packages/agi-core -e "packages/agi-n1-stages[dev]"
+        run: python3 -m pip install --no-cache-dir -e tools/agievm_verifier -e packages/agi-core -e "packages/agi-n1-stages[dev]"
       - name: Verify M6 LGPD and Decreto 13.135/2026 compliance
         run: python3 scripts/verify_m6_compliance.py --export-audit-trail /tmp/m6-audit-trail.json
       - name: Run independent Stage 0-3 receipt verifier (without agi_core.copilot)

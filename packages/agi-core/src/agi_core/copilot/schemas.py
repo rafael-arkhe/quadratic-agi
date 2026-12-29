@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     from agi_core.copilot.propose import OperationalEnvelopeResult
     from agi_core.langgraph_contract import ArkheGraphResult
 
+from agievm_verifier.agi_n1_receipt_canon import normalize_for_pii_scan
+
 from agi_core.langgraph_contract import strict_json_loads
 from agi_core.receipt_kernel import (
     FORBIDDEN_MODEL_ALIASES,
@@ -25,7 +27,6 @@ from agi_core.receipt_kernel import (
     abi_encode_string,
     encode_uint256,
     keccak256_hex,
-    normalize_for_pii_detection,
 )
 
 MAX_BPS = 10_000
@@ -83,7 +84,7 @@ _PII_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:\+?55\s?)?\(?\d{2}\)?\s?9?\d{4}-\d{4}\b"),  # Telefone BR
 )
 _FORBIDDEN_PII_KEYS: frozenset[str] = frozenset(
-    {"cpf", "email", "telefone", "nome_completo", "rg", "cartao_credito"}
+    {"cpf", "cnpj", "email", "telefone", "nome_completo", "rg", "cartao_credito"}
 )
 
 
@@ -140,12 +141,12 @@ def contains_plaintext_pii(raw_text: str) -> bool:
 
     Contrato de detecção:
     - Delega a normalização anti-evasão Unicode (texto bruto e chaves JSON) diretamente a
-      `agi_core.receipt_kernel.normalize_for_pii_detection` (invisíveis/fillers/bidi/Cf + NFKC +
+      `agievm_verifier.agi_n1_receipt_canon.normalize_for_pii_scan` (invisíveis/fillers/bidi/Cf + NFKC +
       homóglifos UTS #39 + remoção de `Mn` via NFD).
     - Inclui explicitamente padrões de CPF formatado, CNPJ formatado
       (`\\b\\d{2}\\.\\d{3}\\.\\d{3}/\\d{4}-\\d{2}\\b`), e-mail, telefone BR e chaves JSON proibidas.
     """
-    normalized_text = normalize_for_pii_detection(raw_text)
+    normalized_text = normalize_for_pii_scan(raw_text)
     for pattern in _PII_PATTERNS:
         if pattern.search(normalized_text):
             return True
@@ -157,7 +158,7 @@ def contains_plaintext_pii(raw_text: str) -> bool:
     def _has_forbidden_key(obj: Any) -> bool:
         if isinstance(obj, dict):
             for key, val in obj.items():
-                if normalize_for_pii_detection(str(key)).lower() in _FORBIDDEN_PII_KEYS:
+                if normalize_for_pii_scan(str(key)).lower() in _FORBIDDEN_PII_KEYS:
                     return True
                 if _has_forbidden_key(val):
                     return True

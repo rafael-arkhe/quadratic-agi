@@ -1881,9 +1881,9 @@ def sha256_nfc_jcs_json(payload: Any, *, prefix_0x: bool = False) -> str:
 # Normalização anti-evasão Unicode e detecção de PII em texto claro (LGPD)
 # ---------------------------------------------------------------------------
 
-# Caracteres invisíveis, fillers não-Cf, bidi, variation selectors e tags Unicode
-# espelhando exatamente o contrato fechado de `agi_n1_stages.safety.normalize_for_pii_detection`
-# sem importar `agi_core` nem `agi_n1_stages` (preservando o TCB mínimo stdlib-only).
+# Caracteres invisíveis, fillers não-Cf, bidi, variation selectors e tags Unicode removidos na varredura
+# de PII. Fonte única canônica no TCB mínimo stdlib-only (sem importar `agi_core` nem `agi_n1_stages`),
+# consumida por `agi_n1_stages.safety` e `agi_core.copilot.schemas`.
 PII_INVISIBLE_AND_BIDI_CHARS: frozenset[str] = frozenset(
     {
         "\u00ad",  # SOFT HYPHEN
@@ -1931,7 +1931,7 @@ PII_INVISIBLE_AND_BIDI_CHARS: frozenset[str] = frozenset(
 )
 
 # Tabela determinística de folding de homóglifos UTS #39 (cirílico, grego e pontuação confusável -> ASCII),
-# em paridade exata com `agi_n1_stages.safety._PII_UTS39_HOMOGLYPH_MAP`.
+# fonte única canônica no TCB de `agievm_verifier`.
 PII_UTS39_HOMOGLYPH_MAP: Mapping[str, str] = {
     # Cirílico maiúsculo
     "\u0410": "A",
@@ -2021,6 +2021,7 @@ PII_UTS39_HOMOGLYPH_MAP: Mapping[str, str] = {
     "\u2012": "-",
     "\u2013": "-",
     "\u2014": "-",
+    "\u2015": "-",
     "\u2212": "-",
     "\u2024": ".",
     "\u3002": ".",
@@ -2057,9 +2058,9 @@ _SENSITIVE_MARKER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 def normalize_for_pii_scan(raw_text: str) -> str:
-    """Normaliza texto somente para leitura na varredura anti-evasão de PII (paridade com `agi_n1_stages.safety`).
+    """Normaliza texto somente para leitura na varredura anti-evasão de PII (fonte única canônica no TCB).
 
-    Contrato determinístico fechado (espelhando `agi_n1_stages.safety.normalize_for_pii_detection`
+    Contrato determinístico fechado (consumido por `agi_n1_stages.safety` e `agi_core.copilot.schemas`
     sem importar `agi_core` nem `agi_n1_stages`):
     1. Remoção de caracteres invisíveis, fillers (`U+3164`, `U+2800`, `U+FFA0`), bidi,
        variation selectors (`U+FE00..U+FE0F`, `U+E0100..U+E01EF`) e tags (`U+E0000..U+E007F`).

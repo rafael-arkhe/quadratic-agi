@@ -623,6 +623,7 @@ def test_abi_client_compliance_verifier_and_orchestrator_reject_non_strict_json(
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(
         [
+            str(REPO_ROOT / "tools" / "agievm_verifier" / "src"),
             str(REPO_ROOT / "packages" / "agi-n1-stages" / "src"),
             str(REPO_ROOT / "packages" / "agi-core" / "src"),
         ]

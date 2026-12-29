@@ -25,6 +25,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[1]
 AGI_CORE_PACKAGE_DIR = REPO_ROOT / "packages" / "agi-core"
 AGI_N1_STAGES_PACKAGE_DIR = REPO_ROOT / "packages" / "agi-n1-stages"
+AGIEVM_VERIFIER_PACKAGE_DIR = REPO_ROOT / "tools" / "agievm_verifier"
 ROOT_DOCKERFILE = REPO_ROOT / "Dockerfile"
 AGI_CORE_RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "agi-core-release.yml"
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -115,18 +116,24 @@ def test_installed_agi_core_and_stages_wheels_import_propose_outside_monorepo(
 ) -> None:
     """Valida instalação hash-locked isolada de `agi-n1-stages` + `agi-core` fora do monorepo."""
     wheelhouse = tmp_path / "wheelhouse"
+    verifier_wheel = _build_package_wheel(
+        AGIEVM_VERIFIER_PACKAGE_DIR, "agievm_verifier-*.whl", wheelhouse, tmp_path
+    )
     stages_wheel = _build_package_wheel(
         AGI_N1_STAGES_PACKAGE_DIR, "agi_n1_stages-*.whl", wheelhouse, tmp_path
     )
     core_wheel = _build_package_wheel(AGI_CORE_PACKAGE_DIR, "agi_core-*.whl", wheelhouse, tmp_path)
 
+    verifier_version = _read_package_version(AGIEVM_VERIFIER_PACKAGE_DIR)
     stages_version = _read_package_version(AGI_N1_STAGES_PACKAGE_DIR)
     core_version = _read_package_version(AGI_CORE_PACKAGE_DIR)
+    verifier_sha256 = hashlib.sha256(verifier_wheel.read_bytes()).hexdigest()
     stages_sha256 = hashlib.sha256(stages_wheel.read_bytes()).hexdigest()
     core_sha256 = hashlib.sha256(core_wheel.read_bytes()).hexdigest()
 
     lock_path = tmp_path / "wheels.lock"
     lock_path.write_text(
+        f"agievm-verifier=={verifier_version} --hash=sha256:{verifier_sha256}\n"
         f"agi-n1-stages=={stages_version} --hash=sha256:{stages_sha256}\n"
         f"agi-core=={core_version} --hash=sha256:{core_sha256}\n",
         encoding="utf-8",
@@ -167,6 +174,7 @@ import agi_core.copilot as copilot
 import agi_core.copilot.propose as propose
 import agi_n1_stages
 import agi_n1_stages.safety as stages_safety
+import agievm_verifier.agi_n1_receipt_canon as receipt_canon
 from agi_core.copilot.mock_backend import MockCopilotBackend
 from agi_core.copilot.propose import ActionGateCopilotClient, CopilotRpcPort
 from agi_core.copilot.schemas import REASON_REJECTED_INDETERMINATE
@@ -178,7 +186,7 @@ from agi_core.runtime_client import (
 
 venv_root = Path({str(isolated_venv.resolve())!r}).resolve()
 repo_root = Path({str(REPO_ROOT.resolve())!r}).resolve()
-for mod in (propose, copilot, agi_n1_stages, stages_safety):
+for mod in (propose, copilot, agi_n1_stages, stages_safety, receipt_canon):
     mod_path = Path(mod.__file__).resolve()
     assert venv_root in mod_path.parents, (
         f"Esperava {{mod.__name__}} carregado do venv isolado, obtido {{mod_path}}"

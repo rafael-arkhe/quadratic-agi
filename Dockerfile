@@ -16,6 +16,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /build
 
+COPY tools/agievm_verifier /build/tools/agievm_verifier
 COPY packages/agi-n1-stages /build/packages/agi-n1-stages
 COPY packages/agi-core /build/packages/agi-core
 
@@ -27,12 +28,16 @@ RUN python3 -m venv /build/build-venv \
     && mkdir -p /build/wheelhouse \
     && /build/build-venv/bin/python -m pip wheel --no-deps --no-build-isolation \
         --wheel-dir /build/wheelhouse \
+        /build/tools/agievm_verifier \
         /build/packages/agi-n1-stages \
         /build/packages/agi-core \
     && /build/build-venv/bin/python - <<'PY'
 import hashlib, pathlib, tomllib
 
 wheelhouse = pathlib.Path("/build/wheelhouse")
+verifier_ver = tomllib.loads(
+    pathlib.Path("/build/tools/agievm_verifier/pyproject.toml").read_text(encoding="utf-8")
+)["project"]["version"].strip()
 stages_ver = tomllib.loads(
     pathlib.Path("/build/packages/agi-n1-stages/pyproject.toml").read_text(encoding="utf-8")
 )["project"]["version"].strip()
@@ -46,12 +51,15 @@ def _single_wheel(pattern: str) -> pathlib.Path:
         raise SystemExit(f"FAIL_CLOSED: esperado 1 wheel para {pattern!r}, obtido {matches}")
     return matches[0]
 
+verifier_whl = _single_wheel("agievm_verifier-*.whl")
 stages_whl = _single_wheel("agi_n1_stages-*.whl")
 core_whl = _single_wheel("agi_core-*.whl")
+verifier_sha = hashlib.sha256(verifier_whl.read_bytes()).hexdigest()
 stages_sha = hashlib.sha256(stages_whl.read_bytes()).hexdigest()
 core_sha = hashlib.sha256(core_whl.read_bytes()).hexdigest()
 
 pathlib.Path("/build/wheels.lock").write_text(
+    f"agievm-verifier=={verifier_ver} --hash=sha256:{verifier_sha}\n"
     f"agi-n1-stages=={stages_ver} --hash=sha256:{stages_sha}\n"
     f"agi-core=={core_ver} --hash=sha256:{core_sha}\n",
     encoding="utf-8",
