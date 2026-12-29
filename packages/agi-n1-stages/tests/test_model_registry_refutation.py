@@ -1040,3 +1040,42 @@ def test_promote_rejects_bundle_algorithm_card_crosscheck_mismatch() -> None:
     assert promoted_formal.algorithm_card_digest == formal_card.compute_card_digest()
     assert promoted_formal.derived_epistemic_state == EPISTEMIC_STATE_FORMALLY_VERIFIED
     assert "agi_core.copilot" not in sys.modules
+
+
+@pytest.mark.parametrize(
+    ("bad_hex_64", "bad_hex_40"),
+    [
+        ("aa" + (" " * 60) + "bb", "aa" + (" " * 36) + "bb"),
+        ("aa" + ("\t" * 60) + "bb", "aa" + ("\t" * 36) + "bb"),
+        ("aa" + ("\n" * 60) + "bb", "aa" + ("\n" * 36) + "bb"),
+        ("aa" + ("\r\n" * 30) + "bb", "aa" + ("\r\n" * 18) + "bb"),
+        ("0x" + "aa" + (" " * 60) + "bb", "0x" + "aa" + (" " * 36) + "bb"),
+    ],
+)
+def test_strict_ascii_hex_rejects_whitespace_padded_digests_in_registry_and_telemetry(
+    bad_hex_64: str,
+    bad_hex_40: str,
+) -> None:
+    """Falha fechada: `model_registry` e `telemetry` devem rejeitar digests hex com whitespace ASCII."""
+    from agi_n1_stages.model_registry import _normalize_sha256_hex, _require_non_zero_hex
+    from agi_n1_stages.telemetry import _normalize_sha256_digest
+
+    with pytest.raises(AibomVerificationError) as exc_64:
+        _require_non_zero_hex(bad_hex_64, "sha256", length=64)
+    assert exc_64.value.reason == "invalid_sha256"
+
+    with pytest.raises(AibomVerificationError) as exc_40:
+        _require_non_zero_hex(bad_hex_40, "hf_commit_sha", length=40)
+    assert exc_40.value.reason == "invalid_hf_commit_sha"
+
+    # Consumidor real: AIBOM com commit SHA de 40 chars ou sha256 de 64 chars preenchidos com whitespace.
+    bad_aibom_commit = _valid_aibom("arkhe-agi-n1@4.5.0", "a" * 64, hf_commit_sha=bad_hex_40)
+    with pytest.raises(AibomVerificationError):
+        verify_aibom_document(bad_aibom_commit, expected_weights_sha256="a" * 64)
+
+    bad_aibom_weights = _valid_aibom("arkhe-agi-n1@4.5.0", bad_hex_64)
+    with pytest.raises(AibomVerificationError):
+        verify_aibom_document(bad_aibom_weights, expected_weights_sha256=bad_hex_64)
+
+    assert _normalize_sha256_hex(bad_hex_64) is None
+    assert _normalize_sha256_digest(bad_hex_64) is None
