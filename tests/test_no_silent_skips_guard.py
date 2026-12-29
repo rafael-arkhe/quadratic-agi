@@ -14,15 +14,20 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import tomllib
 from pathlib import Path
 
+import yaml
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TESTS_DIR = REPO_ROOT / "tests"
+AGI_CORE_TESTS_DIR = REPO_ROOT / "packages" / "agi-core" / "tests"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
+MAKEFILE_PATH = REPO_ROOT / "Makefile"
 CI_PYTHON_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
 COPILOT_PATH_TEST_FILE = TESTS_DIR / "test_copilot_path.py"
 
@@ -202,4 +207,120 @@ def test_copilot_path_uses_explicit_requires_arkhe_runtime_marker_without_silent
     assert marked_runtime_tests == EXPECTED_ARKHE_RUNTIME_TESTS, (
         "Todos os testes dependentes de arkhe_runtime devem usar @pytest.mark.requires_arkhe_runtime. "
         f"Esperado={sorted(EXPECTED_ARKHE_RUNTIME_TESTS)}, obtido={sorted(marked_runtime_tests)}"
+    )
+
+
+def test_agi_core_security_suites_executed_in_ci() -> None:
+    """Garante que `ci-python.yml` e `Makefile` executem todas as suítes `packages/agi-core/tests/test_*.py` isoladamente."""
+    discovered_top_level = sorted(AGI_CORE_TESTS_DIR.glob("test_*.py"))
+    discovered_recursive = sorted(AGI_CORE_TESTS_DIR.rglob("test_*.py"))
+    assert discovered_top_level, "Nenhuma suíte encontrada em packages/agi-core/tests/test_*.py."
+    assert discovered_top_level == discovered_recursive, (
+        "Existem suítes aninhadas em packages/agi-core/tests/ fora do glob "
+        "packages/agi-core/tests/test_*.py: "
+        f"{[str(p.relative_to(REPO_ROOT)) for p in set(discovered_recursive) - set(discovered_top_level)]}"
+    )
+
+    discovered_names = {p.name for p in discovered_top_level}
+    expected_security_suites = {
+        "test_langgraph_runner_c3_tool_history_poisoning.py",
+        "test_p9_policy_wasm.py",
+        "test_receipt_kernel_workload_id.py",
+        "test_usf_p7_studio.py",
+    }
+    missing_suites = sorted(expected_security_suites - discovered_names)
+    assert not missing_suites, (
+        f"Suítes obrigatórias ausentes em packages/agi-core/tests/: {missing_suites}"
+    )
+
+    # 1. Contrato no workflow `.github/workflows/ci-python.yml`
+    workflow = yaml.safe_load(CI_PYTHON_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    assert isinstance(workflow, dict) and isinstance(workflow.get("jobs"), dict), (
+        "Estrutura YAML inválida em .github/workflows/ci-python.yml."
+    )
+    jobs = workflow["jobs"]
+    assert "test-agi-core-security" in jobs, (
+        ".github/workflows/ci-python.yml deve definir o job dedicado `test-agi-core-security` "
+        "para executar dinamicamente todas as suítes de packages/agi-core/tests/."
+    )
+
+    job = jobs["test-agi-core-security"]
+    assert isinstance(job, dict), "Job `test-agi-core-security` deve ser um mapeamento YAML."
+    job_permissions = job.get("permissions", workflow.get("permissions"))
+    assert job_permissions == {"contents": "read"}, (
+        f"Job `test-agi-core-security` deve manter permissões mínimas contents: read, obtido: {job_permissions!r}"
+    )
+
+    steps = job.get("steps", [])
+    assert isinstance(steps, list) and steps, (
+        "Job `test-agi-core-security` deve conter steps de sincronização e execução."
+    )
+
+    has_uv_sync_frozen = any(
+        isinstance(step, dict)
+        and isinstance(step.get("run"), str)
+        and "uv sync --frozen" in step["run"]
+        for step in steps
+    )
+    assert has_uv_sync_frozen, (
+        "Job `test-agi-core-security` deve sincronizar o ambiente determinístico com `uv sync --frozen`."
+    )
+
+    job_env = job.get("env") if isinstance(job.get("env"), dict) else {}
+    matching_run_steps: list[dict[str, object]] = []
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        run_cmd = step.get("run")
+        if not isinstance(run_cmd, str):
+            continue
+        if "packages/agi-core/tests/test_*.py" in run_cmd and "pytest" in run_cmd:
+            matching_run_steps.append(step)
+
+    assert matching_run_steps, (
+        "Job `test-agi-core-security` deve descobrir dinamicamente `packages/agi-core/tests/test_*.py` "
+        "e executar `pytest` em processo isolado por arquivo."
+    )
+
+    isolated_step = matching_run_steps[0]
+    run_script = str(isolated_step["run"])
+    step_env = isolated_step.get("env") if isinstance(isolated_step.get("env"), dict) else {}
+    effective_skip_guard = step_env.get("ARKHE_FAIL_ON_SKIP", job_env.get("ARKHE_FAIL_ON_SKIP"))
+    assert str(effective_skip_guard) == "1" or "ARKHE_FAIL_ON_SKIP=1" in run_script, (
+        "Step de `test-agi-core-security` deve ativar `ARKHE_FAIL_ON_SKIP=1` (fail-closed)."
+    )
+    assert re.search(r"\bfor\s+\w+\s+in\b", run_script), (
+        "Job `test-agi-core-security` deve iterar arquivo por arquivo em processo `pytest` isolado "
+        "para evitar vazamento de `sys.modules` em `test_receipt_kernel_workload_id.py`."
+    )
+    assert "uv run --frozen --no-sync pytest" in run_script, (
+        "Job `test-agi-core-security` deve invocar `uv run --frozen --no-sync pytest` por arquivo."
+    )
+
+    # 2. Paridade no `Makefile` (alvo `test-agi-core-security` usando `uv sync --frozen`)
+    makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
+    phony_lines = [line for line in makefile_text.splitlines() if line.startswith(".PHONY:")]
+    assert any("test-agi-core-security" in line.split() for line in phony_lines), (
+        "Makefile deve declarar `test-agi-core-security` em `.PHONY`."
+    )
+    target_match = re.search(
+        r"^test-agi-core-security:\s*\n((?:\t.*\n?)+)",
+        makefile_text,
+        flags=re.MULTILINE,
+    )
+    assert target_match is not None, (
+        "Makefile deve definir o alvo dedicado `test-agi-core-security:`."
+    )
+    target_recipe = target_match.group(1)
+    assert "uv sync --frozen" in target_recipe, (
+        "Alvo `test-agi-core-security:` do Makefile deve usar `uv sync --frozen`."
+    )
+    assert "packages/agi-core/tests/test_*.py" in target_recipe, (
+        "Alvo `test-agi-core-security:` do Makefile deve iterar sobre `packages/agi-core/tests/test_*.py`."
+    )
+    assert "ARKHE_FAIL_ON_SKIP=1" in target_recipe, (
+        "Alvo `test-agi-core-security:` do Makefile deve ativar `ARKHE_FAIL_ON_SKIP=1`."
+    )
+    assert "uv run --frozen --no-sync pytest" in target_recipe, (
+        "Alvo `test-agi-core-security:` do Makefile deve executar `uv run --frozen --no-sync pytest` isoladamente."
     )
