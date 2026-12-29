@@ -408,11 +408,10 @@ class SptTxnReceipt:
     def from_wire_dict(cls, data: Mapping[str, Any]) -> SptTxnReceipt:
         if not isinstance(data, Mapping):
             raise P9PolicyWasmError("FAIL_CLOSED: recibo SPT-Txn deve ser um objeto JSON.")
-        unknown_keys = set(data.keys()) - EXPECTED_SPT_TXN_KEYS
+        unknown_keys = sorted(str(key) for key in data.keys() if key not in EXPECTED_SPT_TXN_KEYS)
         if unknown_keys:
             raise P9PolicyWasmError(
-                "FAIL_CLOSED: campos desconhecidos no recibo SPT-Txn: "
-                f"{sorted(map(str, unknown_keys))!r}"
+                f"FAIL_CLOSED: campos desconhecidos no recibo SPT-Txn: {unknown_keys!r}"
             )
 
         ctx = "SptTxnReceipt"
@@ -482,11 +481,10 @@ class P9EvaluationOutcome:
     def from_wire_dict(cls, data: Mapping[str, Any]) -> P9EvaluationOutcome:
         if not isinstance(data, Mapping):
             raise P9PolicyWasmError("FAIL_CLOSED: P9EvaluationOutcome deve ser um objeto JSON.")
-        unknown_keys = set(data.keys()) - EXPECTED_OUTCOME_KEYS
+        unknown_keys = sorted(str(key) for key in data.keys() if key not in EXPECTED_OUTCOME_KEYS)
         if unknown_keys:
             raise P9PolicyWasmError(
-                "FAIL_CLOSED: campos desconhecidos em P9EvaluationOutcome: "
-                f"{sorted(map(str, unknown_keys))!r}"
+                f"FAIL_CLOSED: campos desconhecidos em P9EvaluationOutcome: {unknown_keys!r}"
             )
 
         ctx = "P9EvaluationOutcome"
@@ -495,7 +493,6 @@ class P9EvaluationOutcome:
             raise P9PolicyWasmError(
                 f"FAIL_CLOSED: policy_version inválido em P9EvaluationOutcome: {policy_version!r}"
             )
-
         verdict = data.get("verdict")
         if not isinstance(verdict, str) or verdict not in ("ALLOW", "DENY"):
             raise P9PolicyWasmError(f"FAIL_CLOSED: veredito P9 desconhecido: {verdict!r}")

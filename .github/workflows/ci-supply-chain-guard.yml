@@ -28,7 +28,7 @@ jobs:
 
   trivy-scan:
     name: Trivy Security Scan (fail-closed)
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-trivy-scan.yml@880116d8df7e703d51344938c693cc4c87525b80 # reusable-trivy-scan
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-trivy-scan.yml@cdd19cf57bc7c770dda81ea7a15a5549f8133837 # reusable-trivy-scan
     with:
       scan_type: fs
       scan_ref: .

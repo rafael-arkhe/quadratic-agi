@@ -234,12 +234,16 @@ def test_p9_wasmi_end_to_end_or_contract_parity() -> None:
         assert outcome.receipt.receipt_digest == fake_rec_digest
 
 
-def _valid_receipt_wire_dict() -> dict[str, Any]:
+def _valid_receipt_wire_dict(
+    *,
+    policy_id: str = "p9-kernel-v1",
+    host_now: int = 1_760_000_100,
+) -> dict[str, Any]:
     return {
         "schema_version": SPT_TXN_RECEIPT_SCHEMA,
         "receipt_type": SPT_TXN_RECEIPT_TYPE,
         "policy_version": P9_POLICY_VERSION,
-        "policy_id": "p9-kernel-v1",
+        "policy_id": policy_id,
         "verdict": "ALLOW",
         "tau_level": "PROPOSAL",
         "operation_id": "op-2026-0001",
@@ -250,7 +254,7 @@ def _valid_receipt_wire_dict() -> dict[str, Any]:
         "amount_cents": 5_000,
         "capability_scope": "spt.checkout.pay",
         "nonce": "0123456789abcdef0123456789abcdef",
-        "evaluated_at": 1_760_000_100,
+        "evaluated_at": host_now,
         "human_approval_digest": None,
         "policy_digest": "a" * 64,
         "request_digest": "b" * 64,
@@ -280,7 +284,11 @@ def test_strict_json_loads_rejects_duplicate_keys() -> None:
             return {
                 "ok": True,
                 "wasm_sha256": artifact.sha256,
-                "outcome_json": '{"verdict":"DENY","verdict":"ALLOW"}',
+                "outcome_json": (
+                    '{"policy_version":"P9","verdict":"DENY","verdict":"ALLOW",'
+                    '"rejection_code":null,"policy_digest":null,"request_digest":null,'
+                    '"receipt":null}'
+                ),
             }
 
     policy = _sample_policy()
@@ -288,6 +296,76 @@ def test_strict_json_loads_rejects_duplicate_keys() -> None:
     req = _sample_request("a" * 64)
     client = P9PolicyWasmClient(runner=DuplicateKeyOutcomeRunner())
     with pytest.raises(P9PolicyWasmError, match="ERR_P9_JSON_DUPLICATE_KEY"):
+        client.evaluate_and_issue_spt_txn(req, ctx)
+
+
+def test_p9_wire_rejects_unknown_fields() -> None:
+    """V-02/F0.1: `from_wire_dict` deve rejeitar campos desconhecidos (`declared_*`)."""
+    receipt_with_unknown = {
+        **_valid_receipt_wire_dict(),
+        "declared_amount_cents": 1,
+    }
+    with pytest.raises(
+        P9PolicyWasmError,
+        match="FAIL_CLOSED: campos desconhecidos no recibo SPT-Txn",
+    ):
+        SptTxnReceipt.from_wire_dict(receipt_with_unknown)
+
+    outcome_with_unknown = {
+        "policy_version": P9_POLICY_VERSION,
+        "verdict": "DENY",
+        "rejection_code": "ERR_P9_POLICY_DENIED",
+        "policy_digest": "a" * 64,
+        "request_digest": "b" * 64,
+        "receipt": None,
+        "declared_verdict": "ALLOW",
+    }
+    with pytest.raises(
+        P9PolicyWasmError,
+        match="FAIL_CLOSED: campos desconhecidos em P9EvaluationOutcome",
+    ):
+        P9EvaluationOutcome.from_wire_dict(outcome_with_unknown)
+
+    outcome_with_nested_unknown = {
+        "policy_version": P9_POLICY_VERSION,
+        "verdict": "ALLOW",
+        "rejection_code": None,
+        "policy_digest": "a" * 64,
+        "request_digest": "b" * 64,
+        "receipt": {
+            **_valid_receipt_wire_dict(),
+            "declared_verdict": "ALLOW",
+        },
+    }
+    with pytest.raises(
+        P9PolicyWasmError,
+        match="FAIL_CLOSED: campos desconhecidos no recibo SPT-Txn",
+    ):
+        P9EvaluationOutcome.from_wire_dict(outcome_with_nested_unknown)
+
+    class UnknownFieldRunner:
+        def invoke(
+            self,
+            command: Mapping[str, Any],
+            *,
+            artifact: P9WasmArtifactInfo,
+        ) -> Mapping[str, Any]:
+            assert command["op"] == "evaluate"
+            return {
+                "ok": True,
+                "wasm_sha256": artifact.sha256,
+                "outcome_json": json.dumps(outcome_with_unknown),
+            }
+
+    policy = _sample_policy()
+    ctx = _sample_context(policy)
+    req = _sample_request("a" * 64)
+    client = P9PolicyWasmClient(runner=UnknownFieldRunner())
+
+    with pytest.raises(
+        P9PolicyWasmError,
+        match="FAIL_CLOSED: campos desconhecidos em P9EvaluationOutcome",
+    ):
         client.evaluate_and_issue_spt_txn(req, ctx)
 
 
