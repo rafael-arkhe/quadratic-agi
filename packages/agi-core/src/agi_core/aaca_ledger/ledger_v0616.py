@@ -989,7 +989,7 @@ def quarantine_and_recover_segment(
         lines = orig_bytes.splitlines(keepends=True)
         for idx, raw_line in enumerate(lines):
             try:
-                s = raw_line.decode("utf-8").strip()
+                s = raw_line.decode("utf-8", errors="strict").strip()
                 if not s:
                     raise IntegrityError(f"EMPTY_LINE_IN_SOURCE line={idx + 1}")
                 ev = strict_json_loads_v0616(s, context=f"INVALID_JSON_IN_SOURCE line={idx + 1}")

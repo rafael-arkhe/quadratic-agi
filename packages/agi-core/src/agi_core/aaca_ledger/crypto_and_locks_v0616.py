@@ -37,15 +37,19 @@ from agi_core.aaca_ledger.contracts import (
 )
 from agi_core.aaca_ledger.contracts import (
     AUTHORITY_SCOPE,
+    HEX64_ASCII_RE,
+    HEX128_ASCII_RE,
     OPERATION_ROLES,
     VALID_ROLES,
     AdjudicationError,
     FaultInjectedError,
     IntegrityError,
+    is_hex64,
+    strict_json_loads,
+    validate_hex_ascii,
 )
-from agi_core.langgraph_contract import LangGraphContractError, strict_json_loads
 
-HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+HEX64_RE = HEX64_ASCII_RE
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _O_BIN = getattr(os, "O_BINARY", 0)
 
@@ -56,10 +60,6 @@ def is_nonneg_int(v) -> bool:
 
 def is_pos_int(v) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and v > 0
-
-
-def is_hex64(v) -> bool:
-    return isinstance(v, str) and bool(HEX64_RE.match(v))
 
 
 def validate_identifier(val: object, field_name: str = "id") -> str:
@@ -86,7 +86,7 @@ def strict_json_loads_v0616(
     """
     try:
         return strict_json_loads(raw)
-    except LangGraphContractError as exc:
+    except IntegrityError as exc:
         raise IntegrityError(f"{context}: {exc}") from exc
 
 
@@ -135,11 +135,15 @@ class PrincipalSigner:
 
     @classmethod
     def from_private_hex(cls, principal_id: str, role: str, priv_hex: str) -> "PrincipalSigner":
-        if not isinstance(priv_hex, str) or not HEX64_RE.fullmatch(priv_hex):
-            raise IntegrityError("INVALID_ED25519_PRIVKEY_HEX")
-        return cls(
-            principal_id, role, Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
-        )
+        try:
+            validated_hex = validate_hex_ascii(priv_hex, expected_length=64, field_name="priv_hex")
+        except IntegrityError as exc:
+            raise IntegrityError(f"INVALID_ED25519_PRIVKEY_HEX: {exc}") from exc
+        try:
+            private_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(validated_hex))
+        except Exception as exc:
+            raise IntegrityError(f"INVALID_ED25519_PRIVKEY_BYTES ({principal_id})") from exc
+        return cls(principal_id, role, private_key)
 
     def private_key_hex(self) -> str:
         return self._sk.private_bytes(
@@ -185,7 +189,7 @@ class AuthorityTrustStore:
         active: bool = True,
     ) -> None:
         validate_identifier(principal_id, "principal_id")
-        if not isinstance(public_key_hex, str) or not HEX64_RE.match(public_key_hex):
+        if not is_hex64(public_key_hex):
             raise IntegrityError(f"INVALID_ED25519_PUBKEY_HEX ({principal_id})")
         role_set = sorted(set(roles))
         if not role_set or any(r not in VALID_ROLES for r in role_set):
@@ -242,10 +246,9 @@ class AuthorityTrustStore:
             )
         if not isinstance(signature_hex, str) or len(signature_hex) != 128:
             raise AdjudicationError("MALFORMED_ED25519_SIGNATURE_HEX")
-        try:
-            sig_bytes = bytes.fromhex(signature_hex)
-        except ValueError as exc:
-            raise AdjudicationError("NON_HEX_ED25519_SIGNATURE") from exc
+        if HEX128_ASCII_RE.fullmatch(signature_hex) is None:
+            raise AdjudicationError("NON_HEX_ED25519_SIGNATURE")
+        sig_bytes = bytes.fromhex(signature_hex)
         pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(rec["public_key_hex"]))
         msg = domain_tag.encode("utf-8") + b"\x00" + canonical_bytes(signed_payload)
         try:

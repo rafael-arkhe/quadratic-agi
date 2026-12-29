@@ -16,7 +16,10 @@ validation across all 8 ledger event kinds:
 
 import copy
 
-from agi_core.aaca_ledger.contracts import EVENT_SIGN_DOMAIN, POLICY_VERSION
+from agi_core.aaca_ledger.contracts import (
+    EVENT_SIGN_DOMAIN,
+    POLICY_VERSION,
+)
 from agi_core.aaca_ledger.crypto_and_locks_v0616 import (
     AdjudicationError,
     AuthorityTrustStore,
@@ -527,7 +530,10 @@ def replay_v0616(path: str, trust_store: AuthorityTrustStore) -> tuple[Projectio
     for lineno, raw_line in enumerate(lines, start=1):
         if not raw_line.endswith(b"\n"):
             raise IntegrityError(f"MISSING_TRAILING_NEWLINE line={lineno}")
-        s = raw_line.decode("utf-8").strip()
+        try:
+            s = raw_line.decode("utf-8", errors="strict").strip()
+        except UnicodeDecodeError as exc:
+            raise IntegrityError(f"INVALID_JSON_ON_REPLAY line={lineno}: {exc}") from exc
         if not s:
             raise IntegrityError(f"EMPTY_LINE_FORBIDDEN line={lineno}")
         ev = strict_json_loads_v0616(s, context=f"INVALID_JSON_ON_REPLAY line={lineno}")
