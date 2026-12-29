@@ -76,9 +76,9 @@
       "file_sha256": "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96"
     },
     "SafetyPlane": {
-      "abi_sha256": "188cb1aa842d948c613f11d05e87505d6acf23d2cc736ae183a3064020441768",
+      "abi_sha256": "82688829d1ef82c26c0e8a58ec82d7096985fff202fcfd9b684f29405c648d8b",
       "file": "SafetyPlane.json",
-      "file_sha256": "fbec34da283b5838191862f854f23e31c6e2a3fbe18cf0d683f9218579c87dcd"
+      "file_sha256": "d36c77c6ed17526ea8b77ceb55f792c5abafd52ad59646b3d3ef8e62b767c938"
     },
     "SeamS6AxiomaticCore": {
       "abi_sha256": "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
@@ -214,7 +214,11 @@
       "REJECTED_EP_QUORUM_EXPIRED",
       "REJECTED_EP_QUORUM_INSUFFICIENT",
       "REJECTED_EP_QUORUM_OUT_OF_ORDER",
-      "REJECTED_EP_QUORUM_RISK_MISMATCH"
+      "REJECTED_EP_QUORUM_RISK_MISMATCH",
+      "REJECTED_EP_QUORUM_LEASH_REQUIRED",
+      "REJECTED_EP_QUORUM_LEASH_INVALID",
+      "REJECTED_EP_QUORUM_LEASH_EXPIRED",
+      "REJECTED_EP_QUORUM_ZOMBIE_BOUND_VIOLATION"
     ],
     "safety_plane_checks": [
       "permanent_safety_veto",
@@ -229,7 +233,7 @@
       "action_budget_window"
     ],
     "schema_version": "agievm-seams-v1",
-    "seams_sha256": "fc5669c6190adbd2ccc9e2b1f63419c13c5ff7308c5b7ba718b5ad5219d90684",
+    "seams_sha256": "5725f91f155d4774e15e0cc138c43e616a23d068c9e02c56b1380b10dfaafc7c",
     "sources": {
       "ActionGate.sol": {
         "path": "contracts/agievm/src/ActionGate.sol",
@@ -241,11 +245,11 @@
       },
       "ReasonCodes.sol": {
         "path": "contracts/agievm/src/ReasonCodes.sol",
-        "sha256": "42d71c374a28a2a4f814b7ea63972fcb4e46cbe4becd46744c18689fd228edbb"
+        "sha256": "a9bf97cd83fef8d3c0130e58898dbb46903e65854d8fcd3a549a9bd11596b510"
       },
       "SafetyPlane.sol": {
         "path": "contracts/agievm/src/SafetyPlane.sol",
-        "sha256": "f0004ff2d152093988f5a49f54a8da4cc9d55f2ba0e5676deea676a3c28c1821"
+        "sha256": "f3494f704c64400ef7070a46a3fdff0a80e9d742cc2dbe1ad64d4ce9da2944e9"
       }
     }
   },

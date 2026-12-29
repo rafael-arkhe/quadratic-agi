@@ -52,6 +52,32 @@
     },
     {
       "inputs": [],
+      "name": "EP_QUORUM_MAX_ZOMBIE_PROCESSES",
+      "outputs": [
+        {
+          "internalType": "uint32",
+          "name": "",
+          "type": "uint32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "EP_QUORUM_MAX_ZOMBIE_TTL",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "EP_QUORUM_MIN_WINDOW",
       "outputs": [
         {
@@ -326,6 +352,19 @@
     {
       "inputs": [],
       "name": "RECOVERY_SET_EP_QUORUM_ENFORCED",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_SET_EP_QUORUM_LEASH_ENFORCED",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -782,6 +821,98 @@
         }
       ],
       "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "rootBeaconHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "tipBeaconHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "chainCommitmentHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "chainDepth",
+              "type": "uint64"
+            },
+            {
+              "internalType": "uint64",
+              "name": "leashEpoch",
+              "type": "uint64"
+            },
+            {
+              "internalType": "uint64",
+              "name": "attestedAt",
+              "type": "uint64"
+            },
+            {
+              "internalType": "uint64",
+              "name": "expiresAt",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bool",
+              "name": "fullChainVerified",
+              "type": "bool"
+            }
+          ],
+          "internalType": "struct ISafetyPlaneV5.LeashFullChainProof",
+          "name": "leashProof",
+          "type": "tuple"
+        },
+        {
+          "components": [
+            {
+              "internalType": "uint64",
+              "name": "maxZombieTtlSecs",
+              "type": "uint64"
+            },
+            {
+              "internalType": "uint32",
+              "name": "observedZombieCount",
+              "type": "uint32"
+            },
+            {
+              "internalType": "uint32",
+              "name": "maxZombieProcesses",
+              "type": "uint32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "boundCommitmentHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bool",
+              "name": "failClosedReaperArmed",
+              "type": "bool"
+            }
+          ],
+          "internalType": "struct ISafetyPlaneV5.ZombieBoundMetadata",
+          "name": "zombieBound",
+          "type": "tuple"
+        }
+      ],
+      "name": "anchorEpQuorumLeashAndZombie",
+      "outputs": [],
+      "stateMutability": "nonpayable",
       "type": "function"
     },
     {
@@ -1302,6 +1433,19 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "epQuorumLeashEnforced",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -1731,6 +1875,126 @@
           "internalType": "address[]",
           "name": "",
           "type": "address[]"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "getEpQuorumLeashZombieAnchor",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bool",
+              "name": "anchored",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "revoked",
+              "type": "bool"
+            },
+            {
+              "components": [
+                {
+                  "internalType": "bytes32",
+                  "name": "rootBeaconHash",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "tipBeaconHash",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "chainCommitmentHash",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "uint64",
+                  "name": "chainDepth",
+                  "type": "uint64"
+                },
+                {
+                  "internalType": "uint64",
+                  "name": "leashEpoch",
+                  "type": "uint64"
+                },
+                {
+                  "internalType": "uint64",
+                  "name": "attestedAt",
+                  "type": "uint64"
+                },
+                {
+                  "internalType": "uint64",
+                  "name": "expiresAt",
+                  "type": "uint64"
+                },
+                {
+                  "internalType": "bool",
+                  "name": "fullChainVerified",
+                  "type": "bool"
+                }
+              ],
+              "internalType": "struct ISafetyPlaneV5.LeashFullChainProof",
+              "name": "leashProof",
+              "type": "tuple"
+            },
+            {
+              "components": [
+                {
+                  "internalType": "uint64",
+                  "name": "maxZombieTtlSecs",
+                  "type": "uint64"
+                },
+                {
+                  "internalType": "uint32",
+                  "name": "observedZombieCount",
+                  "type": "uint32"
+                },
+                {
+                  "internalType": "uint32",
+                  "name": "maxZombieProcesses",
+                  "type": "uint32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "boundCommitmentHash",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bool",
+                  "name": "failClosedReaperArmed",
+                  "type": "bool"
+                }
+              ],
+              "internalType": "struct ISafetyPlaneV5.ZombieBoundMetadata",
+              "name": "zombieBound",
+              "type": "tuple"
+            },
+            {
+              "internalType": "address",
+              "name": "anchoredBy",
+              "type": "address"
+            },
+            {
+              "internalType": "uint64",
+              "name": "anchoredAt",
+              "type": "uint64"
+            }
+          ],
+          "internalType": "struct ISafetyPlaneV5.EpQuorumLeashZombieAnchor",
+          "name": "",
+          "type": "tuple"
         }
       ],
       "stateMutability": "view",
@@ -2946,6 +3210,24 @@
     {
       "inputs": [
         {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        }
+      ],
+      "name": "revokeEpQuorumLeashAnchor",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "uint8",
           "name": "index",
           "type": "uint8"
@@ -3058,6 +3340,19 @@
         }
       ],
       "name": "setEpQuorumEnforced",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bool",
+          "name": "enabled",
+          "type": "bool"
+        }
+      ],
+      "name": "setEpQuorumLeashEnforced",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -3908,6 +4203,93 @@
       "anonymous": false,
       "inputs": [
         {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "enforced",
+          "type": "bool"
+        }
+      ],
+      "name": "EpQuorumLeashEnforcedUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "chainCommitmentHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "boundCommitmentHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "leashEpoch",
+          "type": "uint64"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "expiresAt",
+          "type": "uint64"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "maxZombieTtlSecs",
+          "type": "uint64"
+        },
+        {
+          "indexed": false,
+          "internalType": "address",
+          "name": "actor",
+          "type": "address"
+        }
+      ],
+      "name": "EpQuorumLeashZombieAnchored",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "actor",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        }
+      ],
+      "name": "EpQuorumLeashZombieRevoked",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
           "indexed": true,
           "internalType": "bytes32",
           "name": "proposalHash",
@@ -4711,6 +5093,28 @@
           "type": "bytes32"
         }
       ],
+      "name": "EpQuorumLeashAnchorNotFound",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "EpQuorumLeashAnchorRevoked",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        }
+      ],
       "name": "EpQuorumNotFound",
       "type": "error"
     },
@@ -4816,6 +5220,17 @@
       "type": "error"
     },
     {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "InvalidLeashFullChainProof",
+      "type": "error"
+    },
+    {
       "inputs": [],
       "name": "InvalidPolicyBundleHash",
       "type": "error"
@@ -4849,6 +5264,17 @@
         }
       ],
       "name": "InvalidWardenIndex",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "InvalidZombieBoundMetadata",
       "type": "error"
     },
     {
@@ -4974,7 +5400,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "188cb1aa842d948c613f11d05e87505d6acf23d2cc736ae183a3064020441768",
+  "abi_sha256": "82688829d1ef82c26c0e8a58ec82d7096985fff202fcfd9b684f29405c648d8b",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
