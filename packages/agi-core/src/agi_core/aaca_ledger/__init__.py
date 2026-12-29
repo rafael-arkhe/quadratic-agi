@@ -19,6 +19,7 @@ from agi_core.aaca_ledger.contracts import (
     IntegrityError,
     LedgerV0616Protocol,
     PrincipalSignerProtocol,
+    StrictJsonLoaderProtocol,
 )
 from agi_core.aaca_ledger.crypto_and_locks_v0616 import (
     AuthorityTrustStore,
@@ -35,6 +36,7 @@ from agi_core.aaca_ledger.crypto_and_locks_v0616 import (
     sha256_bytes,
     sha256_file,
     sha256_json,
+    strict_json_loads_v0616,
     sync_parent_dir,
     unlink_and_sync,
     validate_identifier,
@@ -90,6 +92,7 @@ __all__ = [
     "PrincipalSigner",
     "PrincipalSignerProtocol",
     "ProjectionV0616",
+    "StrictJsonLoaderProtocol",
     "VALID_ROLES",
     "activate_reserved_ledger",
     "all_sidecar_paths",
@@ -115,6 +118,7 @@ __all__ = [
     "sha256_file",
     "sha256_json",
     "sign_and_finalize_event",
+    "strict_json_loads_v0616",
     "sync_parent_dir",
     "tx_intent_journal_path",
     "unlink_and_sync",

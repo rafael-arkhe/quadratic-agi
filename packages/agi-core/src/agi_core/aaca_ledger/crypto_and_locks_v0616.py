@@ -23,6 +23,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Iterable
+from typing import Any
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -70,6 +71,19 @@ def canonical_json(obj) -> str:
     return json.dumps(
         obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     )
+
+
+def strict_json_loads_v0616(
+    raw: str | bytes | bytearray,
+    *,
+    context: str = "INVALID_JSON",
+) -> Any:
+    """Desserializa JSON estritamente fail-closed (F0.1), levantando `IntegrityError`.
+
+    Rejeita chaves duplicadas, colisões Unicode NFC, `NaN`/`Infinity`/`-Infinity`,
+    overflow numérico (`1e309`) e surrogates UTF-16.
+    """
+    raise NotImplementedError("strict_json_loads_v0616 será implementado no commit 2")
 
 
 def canonical_bytes(obj) -> bytes:
