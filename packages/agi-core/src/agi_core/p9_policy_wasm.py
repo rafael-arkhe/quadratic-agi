@@ -77,9 +77,24 @@ def _reject_non_finite(token: str) -> None:
     )
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise P9PolicyWasmError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida na resposta P9: {key!r}"
+            )
+        result[key] = value
+    return result
+
+
 def _strict_json_loads(raw: str) -> Any:
     try:
-        return json.loads(raw, parse_constant=_reject_non_finite)
+        return json.loads(
+            raw,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_non_finite,
+        )
     except P9PolicyWasmError:
         raise
     except (TypeError, ValueError) as exc:
@@ -261,6 +276,42 @@ class P9TrustedContext:
         }
 
 
+_SPT_TXN_RECEIPT_WIRE_FIELDS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "receipt_type",
+        "policy_version",
+        "policy_id",
+        "verdict",
+        "tau_level",
+        "operation_id",
+        "spt_token_id",
+        "principal_id",
+        "counterparty_id",
+        "currency",
+        "amount_cents",
+        "capability_scope",
+        "nonce",
+        "evaluated_at",
+        "human_approval_digest",
+        "policy_digest",
+        "request_digest",
+        "receipt_digest",
+    }
+)
+
+_P9_EVALUATION_OUTCOME_WIRE_FIELDS: frozenset[str] = frozenset(
+    {
+        "policy_version",
+        "verdict",
+        "rejection_code",
+        "policy_digest",
+        "request_digest",
+        "receipt",
+    }
+)
+
+
 @dataclass(frozen=True)
 class SptTxnReceipt:
     """Recibo determinístico `SPT-Txn` emitido pela política P9 via WASM (`wasmi`)."""
@@ -310,6 +361,18 @@ class SptTxnReceipt:
 
     @classmethod
     def from_wire_dict(cls, data: Mapping[str, Any]) -> SptTxnReceipt:
+        if not isinstance(data, Mapping):
+            raise P9PolicyWasmError("FAIL_CLOSED: recibo SPT-Txn deve ser um objeto JSON.")
+        unknown_keys = sorted(
+            str(key) for key in data.keys() if key not in _SPT_TXN_RECEIPT_WIRE_FIELDS
+        )
+        if unknown_keys:
+            raise P9PolicyWasmError(
+                f"FAIL_CLOSED: campos desconhecidos no recibo SPT-Txn: {unknown_keys!r}"
+            )
+        # RISCO RESIDUAL ABERTO (PR subsequente): `int(...)` ainda aceita coerção
+        # silenciosa `bool -> int` (ex.: `amount_cents=True` / `evaluated_at=False`);
+        # validação estrita de tipos será endurecida em PR dedicado.
         try:
             receipt = cls(
                 schema_version=str(data["schema_version"]),
@@ -371,6 +434,16 @@ class P9EvaluationOutcome:
     def from_wire_dict(cls, data: Mapping[str, Any]) -> P9EvaluationOutcome:
         if not isinstance(data, Mapping):
             raise P9PolicyWasmError("FAIL_CLOSED: P9EvaluationOutcome deve ser um objeto JSON.")
+        unknown_keys = sorted(
+            str(key) for key in data.keys() if key not in _P9_EVALUATION_OUTCOME_WIRE_FIELDS
+        )
+        if unknown_keys:
+            raise P9PolicyWasmError(
+                f"FAIL_CLOSED: campos desconhecidos em P9EvaluationOutcome: {unknown_keys!r}"
+            )
+        # RISCO RESIDUAL ABERTO (PR subsequente): invariante cruzado que rejeita
+        # `verdict="ALLOW"` com `rejection_code` preenchido permanece aberto para
+        # endurecimento em PR dedicado.
         verdict = data.get("verdict")
         if verdict not in ("ALLOW", "DENY"):
             raise P9PolicyWasmError(f"FAIL_CLOSED: veredito P9 desconhecido: {verdict!r}")
