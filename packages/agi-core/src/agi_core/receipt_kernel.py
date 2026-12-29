@@ -483,6 +483,7 @@ FORBIDDEN_MODEL_ALIASES: frozenset[str] = frozenset(
 _HEX_40_ASCII_RE = re.compile(r"[0-9a-f]{40}", re.ASCII)
 _HEX_64_ASCII_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _HEX_130_ASCII_RE = re.compile(r"[0-9a-f]{130}", re.ASCII)
+_HEX_EVEN_ASCII_RE = re.compile(r"(?:[0-9a-fA-F]{2})*", re.ASCII)
 
 
 def normalize_bytes32(value: str, name: str = "bytes32") -> str:
@@ -791,7 +792,10 @@ def decode_agi_n1_receipt_sealed_log(log: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("Log não corresponde ao evento AgiN1ReceiptSealed")
 
     raw_data = str(log.get("data", "0x"))
-    buf = bytes.fromhex(raw_data[2:] if raw_data.startswith("0x") else raw_data)
+    hex_data = raw_data[2:] if raw_data.startswith(("0x", "0X")) else raw_data
+    if _HEX_EVEN_ASCII_RE.fullmatch(hex_data) is None:
+        raise ValueError("Campo data do log AgiN1ReceiptSealed contém hexadecimal inválido")
+    buf = bytes.fromhex(hex_data)
 
     model_id = _read_bytes32(buf, 0)
     model_name = _read_dynamic_bytes(buf, _read_uint(buf, 1)).decode("utf-8")

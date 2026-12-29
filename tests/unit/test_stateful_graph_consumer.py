@@ -2177,3 +2177,23 @@ def test_multimodal_eval_harness_blocks_hostile_audio_text_prompt_and_custom_eva
             },
             index=0,
         )
+
+
+def test_code_interpreter_request_rejects_whitespace_in_wasm_hex_fail_closed() -> None:
+    """Rejeita fail-closed espaços internos/externos, quebras de linha e hex ímpar em `wasm_hex`."""
+    from agi_core.langgraph_contract import CodeInterpreterRequest, LangGraphContractError
+
+    valid = CodeInterpreterRequest(wasm_hex="0061736d01000000")
+    assert valid.wasm_hex == "0061736d01000000"
+
+    for bad_hex in (
+        "00 61 73 6d",
+        "0061\n736d",
+        "0061\t736d",
+        " 0061736d ",
+        "00617",
+        "0x0061736d",
+        "",
+    ):
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+            CodeInterpreterRequest(wasm_hex=bad_hex)

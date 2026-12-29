@@ -957,6 +957,39 @@ def test_usf_ac_matrix_telemetry_fail_closed_contract_e_adversariais(tmp_path: A
     assert "agi_core.copilot" not in sys.modules
 
 
+def test_cli_snapshot_verify_rejects_key_shadowing_and_nan_fail_closed(tmp_path: Any) -> None:
+    """`snapshot --verify` usa `strict_json_loads` e rejeita sombreamento de chave e `NaN`/`Infinity`."""
+    from agi_core import usf_p7_studio
+    from agi_core.langgraph_contract import LangGraphContractError
+
+    valid_file = tmp_path / "valid_snapshot.json"
+    assert usf_p7_studio.main(["snapshot", "--output", str(valid_file)]) == 0
+    valid_raw = valid_file.read_text(encoding="utf-8").lstrip()
+    assert valid_raw.startswith("{")
+
+    # 1. Sombreamento de chave duplicada: `json.loads` aceitaria silenciosamente o último valor.
+    shadowed_file = tmp_path / "shadowed_snapshot.json"
+    shadowed_file.write_text('{"freeze_authorized": true, ' + valid_raw[1:], encoding="utf-8")
+    with pytest.raises(LangGraphContractError, match="chave JSON duplicada proibida"):
+        usf_p7_studio.main(["snapshot", "--verify", str(shadowed_file)])
+
+    # 2. Constante numérica não-finita `NaN` (e `Infinity`) deve falhar fechado no parser JSON.
+    nan_file = tmp_path / "nan_snapshot.json"
+    nan_file.write_text(
+        '{"schema_version": "arkhe.usf-p7-snapshot.v1", "probe": NaN}', encoding="utf-8"
+    )
+    with pytest.raises(LangGraphContractError, match="constante JSON não-finita proibida"):
+        usf_p7_studio.main(["snapshot", "--verify", str(nan_file)])
+
+    inf_file = tmp_path / "inf_snapshot.json"
+    inf_file.write_text(
+        '{"schema_version": "arkhe.usf-p7-snapshot.v1", "probe": Infinity}', encoding="utf-8"
+    )
+    with pytest.raises(LangGraphContractError, match="constante JSON não-finita proibida"):
+        usf_p7_studio.main(["snapshot", "--verify", str(inf_file)])
+    assert "agi_core.copilot" not in sys.modules
+
+
 def test_cli_snapshot_verify_rejeita_chave_duplicada_e_nan_fail_closed(tmp_path: Any) -> None:
     """F0.1: `usf_p7_studio snapshot --verify` usa `strict_json_loads` contra chave duplicada e `NaN`."""
     from agi_core import usf_p7_studio
