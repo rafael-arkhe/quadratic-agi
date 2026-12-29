@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import re
 import time
 import unicodedata
 import urllib.parse
@@ -571,17 +572,16 @@ def evaluate_conformal_shift_calibration(
     )
 
 
+_STRICT_SHA256_HEX_RE: re.Pattern[str] = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+
+
 def _normalize_sha256_digest(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     cleaned = value.strip().lower()
     if cleaned.startswith("0x"):
         cleaned = cleaned[2:]
-    if len(cleaned) != 64 or cleaned == "0" * 64:
-        return None
-    try:
-        bytes.fromhex(cleaned)
-    except ValueError:
+    if not _STRICT_SHA256_HEX_RE.fullmatch(cleaned) or cleaned == "0" * 64:
         return None
     return cleaned
 

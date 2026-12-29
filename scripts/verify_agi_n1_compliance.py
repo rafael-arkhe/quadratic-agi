@@ -37,6 +37,7 @@ from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
     find_cleartext_pii,
     find_forbidden_producer_modules,
     loads_strict_json_object,
+    parse_strict_hex_bytes,
     sha256_nfc_jcs_json,
 )
 from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
@@ -235,8 +236,18 @@ def _verify_ed25519(pubkey_hex: Any, signature_hex: Any, payload: dict[str, Any]
     if not isinstance(pubkey_hex, str) or not isinstance(signature_hex, str):
         return False
     try:
-        pub_bytes = bytes.fromhex(pubkey_hex.removeprefix("0x"))
-        sig_bytes = bytes.fromhex(signature_hex.removeprefix("0x"))
+        pub_bytes = parse_strict_hex_bytes(
+            pubkey_hex,
+            expected_len=32,
+            allow_empty=False,
+            field_name="pubkey_hex",
+        )
+        sig_bytes = parse_strict_hex_bytes(
+            signature_hex,
+            expected_len=64,
+            allow_empty=False,
+            field_name="signature_hex",
+        )
         key = Ed25519PublicKey.from_public_bytes(pub_bytes)
         key.verify(sig_bytes, canonicalize_nfc_jcs_bytes(payload))
         return True

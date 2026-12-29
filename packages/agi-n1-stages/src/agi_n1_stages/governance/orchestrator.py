@@ -15,6 +15,7 @@ Salvaguardas estruturais:
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -161,6 +162,9 @@ class LocalModelVersionRegistry:
         return self._registered.get((model_name, model_version))
 
 
+_STRICT_LEAF_HEX_RE: re.Pattern[str] = re.compile(r"\A(?:0[xX])?[0-9a-fA-F]{64}\Z", re.ASCII)
+
+
 class LocalWormGraphLedger:
     """Âncora MMR determinística local compatível com o contrato `WormGraphN1Anchor.sol`."""
 
@@ -173,8 +177,14 @@ class LocalWormGraphLedger:
         self.human_decisions: dict[str, HumanDecisionRecord] = {}
 
     def _append_mmr(self, leaf_hex: str) -> str:
+        if not isinstance(leaf_hex, str) or not _STRICT_LEAF_HEX_RE.fullmatch(leaf_hex):
+            raise ValueError(
+                "leaf_hex inválido para âncora MMR: esperado 64 hexadecimais ASCII "
+                f"(prefixo 0x opcional); recebido {leaf_hex!r}."
+            )
         leaf_index = self._sequence
-        node = bytes.fromhex(leaf_hex.removeprefix("0x"))
+        cleaned = leaf_hex[2:] if leaf_hex.startswith(("0x", "0X")) else leaf_hex
+        node = bytes.fromhex(cleaned)
         height = 0
         idx = leaf_index
         while (idx & 1) == 1:

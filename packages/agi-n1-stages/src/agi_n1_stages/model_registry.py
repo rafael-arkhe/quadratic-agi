@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import math
+import re
 import sys
 import unicodedata
 from collections.abc import Mapping
@@ -937,6 +938,9 @@ def _sha256_canonical(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(_canonical_nfc_jcs_bytes(payload)).hexdigest()
 
 
+_STRICT_HEX_ASCII_RE: re.Pattern[str] = re.compile(r"\A[0-9a-fA-F]+\Z", re.ASCII)
+
+
 def _require_non_zero_hex(value: Any, field_name: str, *, length: int) -> str:
     if not isinstance(value, str):
         raise AibomVerificationError(
@@ -951,13 +955,11 @@ def _require_non_zero_hex(value: Any, field_name: str, *, length: int) -> str:
             f"Campo '{field_name}' deve ser hexadecimal não nulo de {length} caracteres; recebido {value!r}.",
             reason=f"invalid_{field_name}",
         )
-    try:
-        bytes.fromhex(cleaned)
-    except ValueError as exc:
+    if not _STRICT_HEX_ASCII_RE.fullmatch(cleaned):
         raise AibomVerificationError(
             f"Campo '{field_name}' contém caracteres não hexadecimais: {value!r}.",
             reason=f"invalid_{field_name}",
-        ) from exc
+        )
     return cleaned
 
 
@@ -1444,9 +1446,7 @@ def _normalize_sha256_hex(value: Any) -> str | None:
         cleaned = cleaned[2:]
     if len(cleaned) != 64 or cleaned == "0" * 64:
         return None
-    try:
-        bytes.fromhex(cleaned)
-    except ValueError:
+    if not _STRICT_HEX_ASCII_RE.fullmatch(cleaned):
         return None
     return cleaned
 

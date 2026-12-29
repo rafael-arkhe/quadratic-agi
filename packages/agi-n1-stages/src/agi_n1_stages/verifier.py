@@ -1746,14 +1746,13 @@ def _verify_stage3_bundle(stage3_bundle: dict[str, Any]) -> list[str]:
     return errors
 
 
+_STRICT_HEX_BODY_RE: re.Pattern[str] = re.compile(r"\A[0-9a-fA-F]+\Z", re.ASCII)
+
+
 def _is_hex_commitment(value: str) -> bool:
     if not value.startswith("0x") or len(value) < 42 or len(value) % 2 != 0:
         return False
-    try:
-        bytes.fromhex(value[2:])
-        return True
-    except ValueError:
-        return False
+    return _STRICT_HEX_BODY_RE.fullmatch(value[2:]) is not None
 
 
 def _contains_receipt_pii(obj: Any) -> bool:
