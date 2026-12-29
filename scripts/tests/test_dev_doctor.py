@@ -1122,6 +1122,7 @@ TCB_PRODUCER_PYTEST_SUITES: frozenset[str] = frozenset(
         "tests/unit/test_copilot_unit.py",
         "tests/unit/test_stateful_graph_consumer.py",
         "tests/unit/test_langgraph_runner_consumer.py",
+        "packages/agi-core/tests/test_langgraph_runner_c3_tool_history_poisoning.py",
         "tests/unit/test_aaca_ledger_v0616_consumer.py",
         "tests/test_agi_n1_stages_and_m6.py",
         "tests/test_agi_n1_governance_compliance.py",
@@ -1136,6 +1137,7 @@ TCB_ISOLATED_PYTEST_GROUPS: tuple[tuple[str, ...], ...] = (
         "tests/unit/test_copilot_unit.py",
         "tests/unit/test_stateful_graph_consumer.py",
         "tests/unit/test_langgraph_runner_consumer.py",
+        "packages/agi-core/tests/test_langgraph_runner_c3_tool_history_poisoning.py",
     ),
     ("tests/unit/test_aaca_ledger_v0616_consumer.py",),
     (
@@ -1288,7 +1290,15 @@ def test_makefile_test_target_isolates_tcb_pytest_processes() -> None:
 
 USF_P7_PYTEST_SUITES: tuple[str, ...] = (
     "packages/agi-core/tests/test_usf_p7_studio.py",
+    "packages/agi-core/tests/test_p9_policy_wasm.py",
     "tests/test_usf_p7_integration_consumers.py",
+)
+USF_P7_ISOLATED_TCB_PYTEST_SUITES: tuple[str, ...] = (
+    "packages/agi-core/tests/test_receipt_kernel_workload_id.py",
+)
+USF_P7_EXPECTED_PYTEST_GROUPS: tuple[tuple[str, ...], ...] = (
+    USF_P7_PYTEST_SUITES,
+    USF_P7_ISOLATED_TCB_PYTEST_SUITES,
 )
 
 
@@ -1332,8 +1342,10 @@ def _extract_ci_python_job_block(ci_python_text: str, job_name: str) -> str | No
 
 def test_usf_p7_suites_isolated_in_makefile_and_ci_python() -> None:
     """Garante que `make test-usf-p7` e o job `test-usf-p7` em `ci-python.yml` isolem as suítes USF P7 e `agievm-client`."""
-    # 1. As 2 suítes USF P7 devem existir no repositório
-    for suite_path in USF_P7_PYTEST_SUITES:
+    all_usf_p7_suites = USF_P7_PYTEST_SUITES + USF_P7_ISOLATED_TCB_PYTEST_SUITES
+
+    # 1. Todas as suítes USF P7 e TCB isolada devem existir no repositório
+    for suite_path in all_usf_p7_suites:
         assert (REPO_ROOT / suite_path).is_file(), (
             f"Suíte USF P7 obrigatória ausente no repositório: {suite_path}"
         )
@@ -1352,7 +1364,7 @@ def test_usf_p7_suites_isolated_in_makefile_and_ci_python() -> None:
             for _, invocation_targets in _extract_pytest_invocations(test_recipe)
             for target in invocation_targets
         }
-        & set(USF_P7_PYTEST_SUITES)
+        & set(all_usf_p7_suites)
     )
     assert not duplicated_in_test, (
         "Alvo `test:` do Makefile não deve duplicar suítes USF P7 "
@@ -1361,19 +1373,22 @@ def test_usf_p7_suites_isolated_in_makefile_and_ci_python() -> None:
 
     _, usf_recipe = targets["test-usf-p7"]
     usf_invocations = _extract_pytest_invocations(usf_recipe)
-    assert len(usf_invocations) == 1, (
-        "Alvo `test-usf-p7:` do Makefile deve conter exatamente 1 invocação `pytest`, "
+    assert len(usf_invocations) == len(USF_P7_EXPECTED_PYTEST_GROUPS), (
+        "Alvo `test-usf-p7:` do Makefile deve conter exatamente "
+        f"{len(USF_P7_EXPECTED_PYTEST_GROUPS)} invocações `pytest` "
+        "(mantendo `test_receipt_kernel_workload_id.py` isolado), "
         f"obtido: {usf_invocations}"
     )
-    usf_prefix, usf_targets = usf_invocations[0]
-    assert usf_prefix[-len(_EXPECTED_UV_PYTEST_PREFIX) :] == _EXPECTED_UV_PYTEST_PREFIX, (
-        "Alvo `test-usf-p7:` deve invocar `uv run --frozen --no-sync pytest`, "
-        f"obtido: {' '.join(usf_prefix)!r}"
-    )
-    assert usf_targets == USF_P7_PYTEST_SUITES, (
-        "Alvo `test-usf-p7:` deve executar exatamente as 2 suítes USF P7:\n"
-        f"  esperado: {USF_P7_PYTEST_SUITES}\n"
-        f"  obtido:   {usf_targets}"
+    for idx, (usf_prefix, _) in enumerate(usf_invocations, start=1):
+        assert usf_prefix[-len(_EXPECTED_UV_PYTEST_PREFIX) :] == _EXPECTED_UV_PYTEST_PREFIX, (
+            f"Invocação #{idx} do alvo `test-usf-p7:` deve invocar `uv run --frozen --no-sync pytest`, "
+            f"obtido: {' '.join(usf_prefix)!r}"
+        )
+    observed_usf_groups = tuple(targets for _, targets in usf_invocations)
+    assert observed_usf_groups == USF_P7_EXPECTED_PYTEST_GROUPS, (
+        "Alvo `test-usf-p7:` deve executar exatamente os grupos USF P7 e TCB isolado:\n"
+        f"  esperado: {USF_P7_EXPECTED_PYTEST_GROUPS}\n"
+        f"  obtido:   {observed_usf_groups}"
     )
 
     make_bin = shutil.which("make")
@@ -1387,11 +1402,10 @@ def test_usf_p7_suites_isolated_in_makefile_and_ci_python() -> None:
         )
         assert dry_usf.returncode == 0, f"`make -n test-usf-p7` falhou: {dry_usf.stderr}"
         dry_usf_invocations = _extract_pytest_invocations(dry_usf.stdout)
-        assert (
-            len(dry_usf_invocations) == 1 and dry_usf_invocations[0][1] == USF_P7_PYTEST_SUITES
-        ), (
-            "`make -n test-usf-p7` deve executar exatamente as 2 suítes USF P7, "
-            f"obtido: {dry_usf_invocations}"
+        dry_usf_groups = tuple(targets for _, targets in dry_usf_invocations)
+        assert dry_usf_groups == USF_P7_EXPECTED_PYTEST_GROUPS, (
+            "`make -n test-usf-p7` deve executar exatamente os grupos USF P7 e TCB isolado, "
+            f"esperado: {USF_P7_EXPECTED_PYTEST_GROUPS}, obtido: {dry_usf_invocations}"
         )
 
     # 3. Job dedicado `test-usf-p7` em `.github/workflows/ci-python.yml` com dependências de `agievm-client` isoladas
@@ -1402,7 +1416,7 @@ def test_usf_p7_suites_isolated_in_makefile_and_ci_python() -> None:
     # Suítes USF P7 não devem ser acopladas na matriz `test` (mantendo `agievm-client`/`web3` fora de `agi-core`)
     matrix_tests = _parse_ci_python_matrix_tests(ci_python_text)
     for matrix_name, suites in matrix_tests.items():
-        coupled = sorted(set(suites) & set(USF_P7_PYTEST_SUITES))
+        coupled = sorted(set(suites) & set(all_usf_p7_suites))
         assert not coupled, (
             f"Matriz `{matrix_name}` em `.github/workflows/ci-python.yml` não deve acoplar "
             f"suítes USF P7 ({coupled}); execute-as no job isolado `test-usf-p7`."
@@ -1430,9 +1444,10 @@ def test_usf_p7_suites_isolated_in_makefile_and_ci_python() -> None:
     )
 
     ci_usf_invocations = _extract_pytest_invocations(usf_job_block)
-    assert any(targets == USF_P7_PYTEST_SUITES for _, targets in ci_usf_invocations), (
+    ci_usf_groups = tuple(targets for _, targets in ci_usf_invocations if targets)
+    assert ci_usf_groups == USF_P7_EXPECTED_PYTEST_GROUPS, (
         "Job `test-usf-p7` em `.github/workflows/ci-python.yml` deve executar exatamente "
-        f"as 2 suítes USF P7 {USF_P7_PYTEST_SUITES}, obtido: {ci_usf_invocations}"
+        f"os grupos USF P7 e TCB isolado {USF_P7_EXPECTED_PYTEST_GROUPS}, obtido: {ci_usf_invocations}"
     )
 
 
