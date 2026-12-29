@@ -88,6 +88,11 @@ _FORBIDDEN_PII_KEYS: frozenset[str] = frozenset(
 )
 
 
+_STRICT_HEX_64_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_STRICT_HEX_40_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{40}", re.ASCII)
+_STRICT_HEX_EVEN_RE: re.Pattern[str] = re.compile(r"(?:[0-9a-f]{2})*", re.ASCII)
+
+
 def normalize_bytes32(value: str, field_name: str = "bytes32") -> str:
     """Valida e normaliza uma string hexadecimal de 32 bytes (`0x` + 64 hex chars)."""
     if not isinstance(value, str):
@@ -99,7 +104,8 @@ def normalize_bytes32(value: str, field_name: str = "bytes32") -> str:
         raise ValueError(
             f"{field_name} inválido: esperados 64 caracteres hex, obtidos {len(cleaned)}"
         )
-    bytes.fromhex(cleaned)
+    if _STRICT_HEX_64_RE.fullmatch(cleaned) is None:
+        raise ValueError(f"{field_name} inválido: contém caracteres fora de [0-9a-f]")
     return "0x" + cleaned
 
 
@@ -114,7 +120,8 @@ def normalize_address(value: str, field_name: str = "address") -> str:
         raise ValueError(
             f"{field_name} inválido: esperados 40 caracteres hex, obtidos {len(cleaned)}"
         )
-    bytes.fromhex(cleaned)
+    if _STRICT_HEX_40_RE.fullmatch(cleaned) is None:
+        raise ValueError(f"{field_name} inválido: contém caracteres fora de [0-9a-f]")
     return "0x" + cleaned
 
 
@@ -127,7 +134,8 @@ def normalize_hex_bytes(value: str, field_name: str = "bytes") -> str:
         cleaned = cleaned[2:]
     if len(cleaned) % 2 != 0:
         raise ValueError(f"{field_name} inválido: comprimento hexadecimal ímpar")
-    bytes.fromhex(cleaned)
+    if _STRICT_HEX_EVEN_RE.fullmatch(cleaned) is None:
+        raise ValueError(f"{field_name} inválido: contém caracteres fora de [0-9a-f]")
     return "0x" + cleaned
 
 

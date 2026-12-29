@@ -353,6 +353,9 @@ def validate_containment_level(
     return normalized  # type: ignore[return-value]
 
 
+_STRICT_LOWER_HEX_64_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{64}", re.ASCII)
+
+
 def validate_aaca_digest_hex(
     value: Any,
     *,
@@ -366,14 +369,12 @@ def validate_aaca_digest_hex(
             reason=REASON_REJECTED_NO_ADMISSION,
             invariant=invariant,
         )
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
+    if _STRICT_LOWER_HEX_64_RE.fullmatch(value) is None:
         raise AacaOperationalSeamError(
             f"FAIL_CLOSED: campo '{field_name}' contém hexadecimal inválido.",
             reason=REASON_REJECTED_NO_ADMISSION,
             invariant=invariant,
-        ) from exc
+        )
     if value == _ZERO_SHA256_HEX:
         raise AacaOperationalSeamError(
             f"FAIL_CLOSED: campo '{field_name}' não pode ser o digest zerado ({_ZERO_SHA256_HEX}).",

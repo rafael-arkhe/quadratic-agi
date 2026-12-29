@@ -938,6 +938,9 @@ class CodeInterpreterLimits:
         }
 
 
+_STRICT_EVEN_HEX_NON_EMPTY_RE: re.Pattern[str] = re.compile(r"(?:[0-9a-f]{2})+", re.ASCII)
+
+
 @dataclass(frozen=True)
 class CodeInterpreterRequest:
     """Contrato determinístico de entrada para execução em sandbox WebAssembly (`wasmtime`)."""
@@ -960,13 +963,15 @@ class CodeInterpreterRequest:
         if self.wasm_wat is not None:
             object.__setattr__(self, "wasm_wat", _validate_non_empty_str(self.wasm_wat, "wasm_wat"))
         if self.wasm_hex is not None:
-            cleaned_hex = _validate_non_empty_str(self.wasm_hex, "wasm_hex").lower()
-            try:
-                bytes.fromhex(cleaned_hex)
-            except ValueError as exc:
+            if not isinstance(self.wasm_hex, str) or not self.wasm_hex:
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: campo wasm_hex deve ser string não vazia."
+                )
+            cleaned_hex = self.wasm_hex.lower()
+            if _STRICT_EVEN_HEX_NON_EMPTY_RE.fullmatch(cleaned_hex) is None:
                 raise LangGraphContractError(
                     "FAIL_CLOSED: wasm_hex deve conter hexadecimal válido."
-                ) from exc
+                )
             object.__setattr__(self, "wasm_hex", cleaned_hex)
 
     def to_canonical_dict(self) -> dict[str, Any]:
