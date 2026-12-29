@@ -41,5 +41,5 @@ where = ["src"]
 include = ["agi_core", "agi_core.*"]
 
 [tool.setuptools.package-data]
-"agi_core" = ["abi/*.json"]
+"agi_core" = ["abi/*.json", "wasm/*.wasm", "wasm/*.json"]
 "agi_core.copilot" = ["abi/*.json"]

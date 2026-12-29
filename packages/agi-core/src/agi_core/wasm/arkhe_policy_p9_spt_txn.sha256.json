@@ -1,0 +1,24 @@
+{
+  "schema_version": "arkhe-policy-p9-wasm-manifest-v1",
+  "abi_version": 1,
+  "artifact": "verification/artifacts/arkhe_policy_p9_spt_txn.wasm",
+  "crate": "arkhe-policy-verify-wasm",
+  "target": "wasm32-unknown-unknown",
+  "profile": "wasm-release",
+  "features": [],
+  "sha256": "7dafe836e057f9b8d12e34c2e5f11ee64b7a0a4c8a799b4a63778ee26d97391a",
+  "exports": [
+    "memory",
+    "arkhe_policy_p9_abi_version",
+    "arkhe_policy_alloc",
+    "arkhe_policy_free",
+    "arkhe_policy_p9_policy_digest",
+    "arkhe_policy_p9_eval_spt_txn",
+    "arkhe_policy_p9_verify_spt_txn"
+  ],
+  "imports_allowed": [],
+  "policy_version": "P9",
+  "receipt_type": "SPT-Txn",
+  "request_schema": "arkhe.p9.spt-txn.v1",
+  "receipt_schema": "arkhe.p9.spt-txn-receipt.v1"
+}
