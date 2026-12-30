@@ -107,6 +107,27 @@ CROSS_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+:")
 COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f"chave duplicada '{key}'")
+        obj[key] = val
+    return obj
+
+
+def _reject_non_finite(token: str) -> None:
+    raise ValueError(f"constante numérica não-finita '{token}'")
+
+
+def _loads_strict_json(raw_text: str) -> object:
+    return json.loads(
+        raw_text,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_non_finite,
+    )
+
+
 def is_manifest_sealed(doc: dict) -> bool:
     if not isinstance(doc, dict):
         return False
@@ -187,9 +208,12 @@ for manifest_path in manifests:
         print(f"❌ Failed to read manifest '{manifest_path}' from {base_commit}.", file=sys.stderr)
         sys.exit(1)
     try:
-        data = json.loads(raw.decode("utf-8"))
-    except Exception as exc:
-        print(f"❌ Failed to parse manifest '{manifest_path}' in {base_commit}: {exc}", file=sys.stderr)
+        data = _loads_strict_json(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        print(
+            f"❌ Failed to parse manifest '{manifest_path}' in {base_commit}: JSON inválido: {exc}",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     sigs = data.get("signatures")
@@ -304,9 +328,9 @@ def verify_successor_manifest_in_head(manifest_path: str, raw_bytes: bytes, data
             with open(p_tmp, "wb") as f:
                 f.write(cosign_pub_bytes)
             try:
-                bundle_json = json.loads(bundle_bytes.decode("utf-8"))
-            except Exception:
-                return False, f"sigstore_bundle '{bundle_rel}' is not valid JSON"
+                bundle_json = _loads_strict_json(bundle_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                return False, f"sigstore_bundle '{bundle_rel}' is not valid JSON (JSON inválido: {exc})"
             cmd = ["cosign", "verify-blob", "--key", p_tmp, "--bundle", b_tmp]
             if not (isinstance(bundle_json, dict) and bundle_json.get("rekorBundle") is not None):
                 cmd.extend(["--offline", "--insecure-ignore-tlog"])
@@ -326,9 +350,13 @@ for head_manifest in head_manifests:
     if raw_head is None:
         continue
     try:
-        head_doc = json.loads(raw_head.decode("utf-8"))
-    except Exception:
-        continue
+        head_doc = _loads_strict_json(raw_head.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        print(
+            f"❌ Failed to parse manifest '{head_manifest}' in {head_commit}: JSON inválido: {exc}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     if not isinstance(head_doc, dict):
         continue
     sup_list = head_doc.get("supersedes_artifacts")
@@ -392,9 +420,12 @@ for changed in changed_files:
         if changed in unsealed_base_manifests:
             head_bytes = git_blob_bytes(head_commit, changed)
             try:
-                head_data = json.loads(head_bytes.decode("utf-8")) if head_bytes is not None else None
-            except Exception:
-                head_data = None
+                head_data = _loads_strict_json(head_bytes.decode("utf-8")) if head_bytes is not None else None
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                violations.append(
+                    f"❌ Manifesto em HEAD '{changed}' rejeitado na selagem inicial (JSON inválido: {exc})."
+                )
+                continue
             if head_data is not None and is_manifest_sealed(head_data):
                 restorations.append(
                     f"🔐 Initial sealing applied to previously unsigned manifest '{changed}'."

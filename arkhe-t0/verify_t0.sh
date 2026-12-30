@@ -821,9 +821,30 @@ if not raw_bytes:
 
 envelope_sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f"chave duplicada '{key}'")
+        obj[key] = val
+    return obj
+
+
+def _reject_non_finite(token: str) -> None:
+    raise ValueError(f"constante numérica não-finita '{token}'")
+
+
+def _loads_strict_json(raw_text: str) -> object:
+    return json.loads(
+        raw_text,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_non_finite,
+    )
+
+
 try:
-    doc = json.loads(raw_bytes.decode("utf-8"))
-except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    doc = _loads_strict_json(raw_bytes.decode("utf-8"))
+except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
     fail([f"JSON inválido em '{envelope_path}': {exc}"])
 
 schema_errors: list[str] = []
@@ -1221,11 +1242,32 @@ if unexpected_keys:
     violations.append(f"variáveis não permitidas no subambiente: {unexpected_keys}")
 if not re.fullmatch(r"[0-9a-f]{64}", toolchain_envelope_sha256):
     violations.append(f"toolchain_envelope_sha256 malformado: {toolchain_envelope_sha256!r}")
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f"chave duplicada '{key}'")
+        obj[key] = val
+    return obj
+
+
+def _reject_non_finite(token: str) -> None:
+    raise ValueError(f"constante numérica não-finita '{token}'")
+
+
+def _loads_strict_json(raw_text: str) -> object:
+    return json.loads(
+        raw_text,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_non_finite,
+    )
+
+
 try:
-    toolchain_versions = json.loads(toolchain_versions_raw)
+    toolchain_versions = _loads_strict_json(toolchain_versions_raw)
     if not isinstance(toolchain_versions, dict):
         violations.append("toolchain_versions deve ser objeto JSON")
-except json.JSONDecodeError as exc:
+except (json.JSONDecodeError, ValueError) as exc:
     violations.append(f"toolchain_versions JSON inválido: {exc}")
     toolchain_versions = {}
 
@@ -1279,15 +1321,42 @@ import re
 import sys
 
 manifest_path = sys.argv[1]
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f"chave duplicada '{key}'")
+        obj[key] = val
+    return obj
+
+
+def _reject_non_finite(token: str) -> None:
+    raise ValueError(f"constante numérica não-finita '{token}'")
+
+
+def _loads_strict_json(raw_text: str) -> object:
+    return json.loads(
+        raw_text,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_non_finite,
+    )
+
 
 try:
     with open(manifest_path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
+        data = _loads_strict_json(fh.read())
 except json.JSONDecodeError as exc:
     sys.stderr.write(
         f"❌ Invalid {manifest_path} manifest: JSON inválido "
         f"(linha {exc.lineno}, coluna {exc.colno}: {exc.msg}).\n"
+    )
+    sys.exit(1)
+except (UnicodeDecodeError, ValueError) as exc:
+    sys.stderr.write(
+        f"❌ Invalid {manifest_path} manifest: JSON inválido: {exc}.\n"
     )
     sys.exit(1)
 except OSError as exc:
