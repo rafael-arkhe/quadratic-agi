@@ -2,6 +2,15 @@ name: CI Supply Chain Guard
 
 on:
   pull_request:
+    paths:
+      - ".github/workflows/**"
+      - ".github/actions/**"
+      - "**/go.mod"
+      - "**/go.sum"
+      - "**/requirements*.txt"
+      - "**/*.kt"
+      - "pyproject.toml"
+      - "uv.lock"
   push:
     branches:
       - main
@@ -9,6 +18,12 @@ on:
     paths:
       - ".github/workflows/**"
       - ".github/actions/**"
+      - "**/go.mod"
+      - "**/go.sum"
+      - "**/requirements*.txt"
+      - "**/*.kt"
+      - "pyproject.toml"
+      - "uv.lock"
   workflow_dispatch:
 
 concurrency:
@@ -21,9 +36,9 @@ permissions:
 jobs:
   supply-chain-guard:
     name: CI Supply Chain Audit
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml@975f57638ba65f8072312bc70ed74c983705708c # main
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml@3a963d650c66593c8a871b5dfd2e59529f27a912 # main
     with:
-      guard_ref: 975f57638ba65f8072312bc70ed74c983705708c
+      guard_ref: 3a963d650c66593c8a871b5dfd2e59529f27a912
       artifact_name: ci-supply-chain-report-quadratic-agi
 
   trivy-scan:
