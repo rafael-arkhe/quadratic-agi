@@ -772,6 +772,21 @@ EXPECTED_LINT_RUFF_CHECK_CMD = "uv run --frozen --no-sync ruff check ."
 EXPECTED_LINT_RUFF_FORMAT_CMD = "uv run --frozen --no-sync ruff format --check ."
 UV_LOCK_PATH = REPO_ROOT / "uv.lock"
 CI_PYTHON_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
+PYTHON_RUFF_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "python-ruff.yml"
+
+
+def _extract_python_ruff_workflow_version(workflow_text: str) -> str:
+    """Extrai o valor de `ruff_version` fixado em `.github/workflows/python-ruff.yml`."""
+    matches = re.findall(
+        r'^\s*ruff_version:\s*["\']?([^"\'\s#]+)["\']?\s*(?:#.*)?$',
+        workflow_text,
+        flags=re.MULTILINE,
+    )
+    assert len(matches) == 1, (
+        "`.github/workflows/python-ruff.yml` deve declarar exatamente um `ruff_version`, "
+        f"obtido: {matches}"
+    )
+    return matches[0]
 
 
 def _extract_uv_lock_package_version(uv_lock_text: str, package_name: str) -> str:
@@ -884,9 +899,35 @@ def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check() -> None:
         for line in ci_lint_run_lines
         for match in re.finditer(r"\bruff==([^\s\"']+)", line)
     ]
-    assert ci_ruff_pins == [locked_ruff_version], (
-        "Job `lint` de `.github/workflows/ci-python.yml` deve travar `ruff=="
-        f"{locked_ruff_version}` em paridade com `uv.lock`, obtido: {ci_ruff_pins}"
+    assert ci_ruff_pins == ["${RUFF_VERSION}"], (
+        "Job `lint` de `.github/workflows/ci-python.yml` deve derivar `ruff==${RUFF_VERSION}` "
+        f"de `uv.lock` (sem literal hardcoded), obtido: {ci_ruff_pins}"
+    )
+    ci_lint_joined = "\n".join(ci_lint_run_lines)
+    assert (
+        "RUFF_VERSION=" in ci_lint_joined
+        and "uv.lock" in ci_lint_joined
+        and "tomllib" in ci_lint_joined
+    ), (
+        "Job `lint` de `.github/workflows/ci-python.yml` deve extrair `RUFF_VERSION` de "
+        "`uv.lock` usando `tomllib`"
+    )
+    assert "!= 1" in ci_lint_joined and (
+        "sys.exit" in ci_lint_joined or "raise SystemExit" in ci_lint_joined
+    ), (
+        "Extração de `RUFF_VERSION` em `.github/workflows/ci-python.yml` deve ser fail-closed "
+        "quando `ruff` estiver ausente ou ambíguo em `uv.lock`"
+    )
+
+    assert PYTHON_RUFF_WORKFLOW_PATH.is_file(), (
+        ".github/workflows/python-ruff.yml ausente no repositório"
+    )
+    python_ruff_version = _extract_python_ruff_workflow_version(
+        PYTHON_RUFF_WORKFLOW_PATH.read_text(encoding="utf-8")
+    )
+    assert python_ruff_version == locked_ruff_version, (
+        "`.github/workflows/python-ruff.yml` deve fixar `ruff_version: "
+        f'"{locked_ruff_version}"` em paridade com `uv.lock`, obtido: {python_ruff_version!r}'
     )
     assert "ruff check ." in ci_lint_run_lines, (
         "Job `lint` de `.github/workflows/ci-python.yml` deve executar `ruff check .`, "
