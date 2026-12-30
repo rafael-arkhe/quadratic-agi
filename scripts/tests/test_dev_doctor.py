@@ -772,6 +772,7 @@ EXPECTED_LINT_RUFF_CHECK_CMD = "uv run --frozen --no-sync ruff check ."
 EXPECTED_LINT_RUFF_FORMAT_CMD = "uv run --frozen --no-sync ruff format --check ."
 UV_LOCK_PATH = REPO_ROOT / "uv.lock"
 CI_PYTHON_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
+PYTHON_RUFF_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "python-ruff.yml"
 
 
 def _extract_uv_lock_package_version(uv_lock_text: str, package_name: str) -> str:
@@ -844,8 +845,61 @@ def _extract_ci_python_lint_run_lines(ci_python_text: str) -> list[str]:
     return run_lines
 
 
+def _extract_python_ruff_workflow_versions(workflow_text: str) -> list[str]:
+    """Extrai os valores de `ruff_version` em `jobs.python-ruff.with` de `python-ruff.yml`."""
+    in_jobs = False
+    jobs_indent: int | None = None
+    in_python_ruff_job = False
+    job_indent: int | None = None
+    in_with_block = False
+    with_indent: int | None = None
+    versions: list[str] = []
+
+    for raw_line in workflow_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if not in_jobs:
+            if stripped == "jobs:":
+                in_jobs = True
+                jobs_indent = indent
+            continue
+
+        if jobs_indent is not None and indent <= jobs_indent:
+            break
+
+        if not in_python_ruff_job:
+            if stripped == "python-ruff:":
+                in_python_ruff_job = True
+                job_indent = indent
+            continue
+
+        if job_indent is not None and indent <= job_indent:
+            break
+
+        if not in_with_block:
+            if stripped == "with:":
+                in_with_block = True
+                with_indent = indent
+            continue
+
+        if with_indent is not None and indent <= with_indent:
+            in_with_block = False
+            with_indent = None
+            continue
+
+        version_match = re.match(r"^ruff_version:\s*(.+)$", stripped)
+        if version_match:
+            raw_value = re.sub(r"\s+#.*$", "", version_match.group(1)).strip()
+            versions.append(raw_value.strip("\"'"))
+
+    return versions
+
+
 def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check() -> None:
-    """Alvo `lint`, `uv.lock` e `ci-python.yml` mantêm paridade de versão `ruff` e `ruff format --check .`."""
+    """Alvo `lint`, `uv.lock`, `ci-python.yml` e `python-ruff.yml` mantêm paridade de versão `ruff`."""
     assert MAKEFILE_PATH.is_file(), "Makefile ausente na raiz do repositório"
     _, targets = _parse_makefile(MAKEFILE_PATH.read_text(encoding="utf-8"))
     assert "lint" in targets, "Makefile deve definir o alvo `lint:`"
@@ -895,6 +949,18 @@ def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check() -> None:
     assert "ruff format --check ." in ci_lint_run_lines, (
         "Job `lint` de `.github/workflows/ci-python.yml` deve executar `ruff format --check .` "
         f"em paridade com o Makefile, obtido: {ci_lint_run_lines}"
+    )
+
+    assert PYTHON_RUFF_WORKFLOW_PATH.is_file(), (
+        ".github/workflows/python-ruff.yml ausente no repositório"
+    )
+    python_ruff_pins = _extract_python_ruff_workflow_versions(
+        PYTHON_RUFF_WORKFLOW_PATH.read_text(encoding="utf-8")
+    )
+    assert python_ruff_pins == [locked_ruff_version], (
+        "Job `python-ruff` de `.github/workflows/python-ruff.yml` deve travar "
+        f'`ruff_version: "{locked_ruff_version}"` em paridade com `uv.lock`, '
+        f"obtido: {python_ruff_pins}"
     )
 
     make_bin = shutil.which("make")
