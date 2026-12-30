@@ -560,6 +560,7 @@ impl SqliteJournalReader {
             &path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        let busy_timeout_ms = i64::try_from(busy_timeout_ms).unwrap_or(i64::MAX);
         conn.pragma_update(None, "busy_timeout", busy_timeout_ms)?;
         conn.pragma_update(None, "query_only", "ON")?;
         Ok(Self { path, conn })
@@ -650,6 +651,7 @@ impl SqliteJournal {
         }
 
         let mut conn = Connection::open(&path)?;
+        let busy_timeout_ms = i64::try_from(busy_timeout_ms).unwrap_or(i64::MAX);
         conn.pragma_update(None, "busy_timeout", busy_timeout_ms)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
