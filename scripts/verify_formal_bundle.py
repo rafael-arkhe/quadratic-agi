@@ -88,7 +88,7 @@ FORMAL_RESIDUAL_RISKS: tuple[str, ...] = (
     "formal/bundle.lock.json no repositório.",
 )
 FORBIDDEN_LEAN_KEYWORDS: tuple[str, ...] = ("admit", "axiom", "sorry")
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 REQUIRED_ACAL_TAU_MARKERS: tuple[str, ...] = (
     "inductive TauEpistemicStatus",
     "inductive AcalProvenance",

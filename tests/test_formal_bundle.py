@@ -72,6 +72,27 @@ class FormalBundleVerificationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "FAIL_CLOSED: SHA-256"):
                 verify_formal_bundle.load_and_verify_bundle(tampered_lock)
 
+    def test_fails_closed_on_sha256_digest_with_trailing_newline(self) -> None:
+        """Rejeita fail-closed digest SHA-256 com '\\n' final em _SHA256_HEX_RE e bundle_sha256."""
+        lock_data = json.loads((ROOT / "formal" / "bundle.lock.json").read_text(encoding="utf-8"))
+        digest_with_newline = f"{lock_data['bundle_sha256']}\n"
+
+        self.assertIsNone(verify_formal_bundle._SHA256_HEX_RE.match(digest_with_newline))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            vendor_dst = tmp_root / lock_data["cache_path"]
+            vendor_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / lock_data["cache_path"], vendor_dst)
+
+            lock_data["bundle_sha256"] = digest_with_newline
+            tampered_lock = tmp_root / "formal" / "bundle.lock.json"
+            tampered_lock.parent.mkdir(parents=True, exist_ok=True)
+            tampered_lock.write_text(json.dumps(lock_data, indent=2) + "\n", encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED: bundle_sha256 inválido"):
+                verify_formal_bundle.load_and_verify_bundle(tampered_lock)
+
     def test_fails_closed_on_corrupted_tarball(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_root = Path(tmpdir)
