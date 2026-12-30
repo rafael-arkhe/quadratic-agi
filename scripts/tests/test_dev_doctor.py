@@ -938,9 +938,24 @@ def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check() -> None:
         for line in ci_lint_run_lines
         for match in re.finditer(r"\bruff==([^\s\"']+)", line)
     ]
-    assert ci_ruff_pins == [locked_ruff_version], (
-        "Job `lint` de `.github/workflows/ci-python.yml` deve travar `ruff=="
-        f"{locked_ruff_version}` em paridade com `uv.lock`, obtido: {ci_ruff_pins}"
+    assert ci_ruff_pins == ["${RUFF_VERSION}"], (
+        "Job `lint` de `.github/workflows/ci-python.yml` deve derivar `ruff==${RUFF_VERSION}` "
+        f"de `uv.lock` (sem literal hardcoded), obtido: {ci_ruff_pins}"
+    )
+    ci_lint_joined = "\n".join(ci_lint_run_lines)
+    assert (
+        "RUFF_VERSION=" in ci_lint_joined
+        and "uv.lock" in ci_lint_joined
+        and "tomllib" in ci_lint_joined
+    ), (
+        "Job `lint` de `.github/workflows/ci-python.yml` deve extrair `RUFF_VERSION` de "
+        "`uv.lock` usando `tomllib`"
+    )
+    assert "!= 1" in ci_lint_joined and (
+        "sys.exit" in ci_lint_joined or "raise SystemExit" in ci_lint_joined
+    ), (
+        "Extração de `RUFF_VERSION` em `.github/workflows/ci-python.yml` deve ser fail-closed "
+        "quando `ruff` estiver ausente ou ambíguo em `uv.lock`"
     )
     assert "ruff check ." in ci_lint_run_lines, (
         "Job `lint` de `.github/workflows/ci-python.yml` deve executar `ruff check .`, "
