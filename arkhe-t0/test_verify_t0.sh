@@ -825,6 +825,152 @@ EOF
 
 test_scope_normative_compat
 
+# 17. Endurecimento de parsing JSON estrito (rejeição fail-closed de chaves duplicadas e NaN/Infinity)
+test_strict_json_parsing() {
+    local fix_dir="$TMP_ROOT/strict_json_parsing"
+    make_base_fixture "$fix_dir"
+    local spec_sha
+    spec_sha="$(sha256_of "$fix_dir/spec one.md")"
+
+    # 17a. T0.json com chaves duplicadas (sha256 e normative duplicados) rejeitado por verify_t0.sh --hashes-only
+    cat > "$fix_dir/T0_dup.json" <<EOF
+{
+  "schema_version": "arkhe-t0-v1",
+  "t0_date": "2026-10-31T00:00:00Z",
+  "hash_algorithm": "sha256-hex-lowercase",
+  "artifacts": [
+    {
+      "path": "spec one.md",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "${spec_sha}",
+      "normative": false,
+      "normative": true
+    }
+  ],
+  "signatures": {
+    "git_commit": "PENDING",
+    "sigstore_bundle": "T0.json.bundle"
+  }
+}
+EOF
+    assert_fail_stderr_contains "chave duplicada" \
+        "strict JSON: T0.json com chaves duplicadas (sha256/normative) falha fechado (--hashes-only)" \
+        env T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --manifest T0_dup.json --hashes-only
+
+    # 17b. T0.json com constante não-finita NaN rejeitado por verify_t0.sh --hashes-only
+    cat > "$fix_dir/T0_nan.json" <<EOF
+{
+  "schema_version": "arkhe-t0-v1",
+  "t0_date": "2026-10-31T00:00:00Z",
+  "hash_algorithm": "sha256-hex-lowercase",
+  "score": NaN,
+  "artifacts": [
+    {
+      "path": "spec one.md",
+      "sha256": "${spec_sha}",
+      "normative": true
+    }
+  ],
+  "signatures": {
+    "git_commit": "PENDING",
+    "sigstore_bundle": "T0.json.bundle"
+  }
+}
+EOF
+    assert_fail_stderr_contains "constante numérica não-finita" \
+        "strict JSON: T0.json com NaN falha fechado (--hashes-only)" \
+        env T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --manifest T0_nan.json --hashes-only
+
+    # 17c. T0ToolchainEnvelope com schema_version duplicado rejeitado por verify_t0.sh --toolchain-envelope
+    cat > "$fix_dir/envelope_dup.json" <<'EOF'
+{
+  "schema_version": "invalid-first",
+  "schema_version": "arkhe-t0-toolchain-envelope-v1",
+  "contract": "T0ToolchainEnvelope",
+  "tools": {
+    "jq": { "required": true, "min_version": "1.6.0", "max_version_exclusive": "2.0.0", "version_args": ["--version"] },
+    "python3": { "required": true, "min_version": "3.10.0", "max_version_exclusive": "4.0.0", "version_args": ["--version"] },
+    "git": { "required": false, "min_version": "2.34.0", "max_version_exclusive": "3.0.0", "version_args": ["--version"] },
+    "cosign": { "required": false, "min_version": "2.2.0", "max_version_exclusive": "3.0.0", "version_args": ["version"] }
+  }
+}
+EOF
+    assert_fail_stderr_contains "chave duplicada" \
+        "strict JSON: T0ToolchainEnvelope com schema_version duplicado falha fechado (--toolchain-envelope)" \
+        env T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --toolchain-envelope "$fix_dir/envelope_dup.json" --hashes-only
+
+    # 17d. T0ToolchainEnvelope com constante não-finita NaN rejeitado por verify_t0.sh --toolchain-envelope
+    cat > "$fix_dir/envelope_nan.json" <<'EOF'
+{
+  "schema_version": "arkhe-t0-toolchain-envelope-v1",
+  "contract": "T0ToolchainEnvelope",
+  "drift_budget": NaN,
+  "tools": {
+    "jq": { "required": true, "min_version": "1.6.0", "max_version_exclusive": "2.0.0", "version_args": ["--version"] },
+    "python3": { "required": true, "min_version": "3.10.0", "max_version_exclusive": "4.0.0", "version_args": ["--version"] },
+    "git": { "required": false, "min_version": "2.34.0", "max_version_exclusive": "3.0.0", "version_args": ["--version"] },
+    "cosign": { "required": false, "min_version": "2.2.0", "max_version_exclusive": "3.0.0", "version_args": ["version"] }
+  }
+}
+EOF
+    assert_fail_stderr_contains "constante numérica não-finita" \
+        "strict JSON: T0ToolchainEnvelope com NaN falha fechado (--toolchain-envelope)" \
+        env T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --toolchain-envelope "$fix_dir/envelope_nan.json" --hashes-only
+
+    # 17e. Manifesto com chave duplicada em HEAD/selagem inicial rejeitado por check_sealed_diff.sh
+    local diff_repo="$TMP_ROOT/strict_json_sealed_diff"
+    mkdir -p "$diff_repo/arkhe-t0"
+    git -C "$diff_repo" init -q
+    git -C "$diff_repo" config user.name "Strict JSON Diff Test"
+    git -C "$diff_repo" config user.email "strict-json@example.com"
+
+    printf 'sealed content\n' > "$diff_repo/arkhe-t0/README.md"
+    printf '{}' > "$diff_repo/arkhe-t0/T0.json.bundle"
+    local readme_sha
+    readme_sha="$(sha256_of "$diff_repo/arkhe-t0/README.md")"
+
+    cat > "$diff_repo/arkhe-t0/T0.json" <<EOF
+{
+  "schema_version": "arkhe-t0-v1",
+  "artifacts": [
+    { "path": "README.md", "sha256": "${readme_sha}", "normative": true }
+  ],
+  "signatures": {
+    "git_commit": "PENDING",
+    "sigstore_bundle": "T0.json.bundle"
+  }
+}
+EOF
+    git -C "$diff_repo" add .
+    git -C "$diff_repo" commit -q --no-gpg-sign -m "unsealed base manifest"
+    local base_sha
+    base_sha="$(git -C "$diff_repo" rev-parse HEAD)"
+
+    cat > "$diff_repo/arkhe-t0/T0.json" <<EOF
+{
+  "schema_version": "arkhe-t0-v1",
+  "artifacts": [
+    { "path": "README.md", "sha256": "${readme_sha}", "normative": true }
+  ],
+  "signatures": {
+    "git_commit": "PENDING",
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "sigstore_bundle": "T0.json.bundle"
+  }
+}
+EOF
+    git -C "$diff_repo" add arkhe-t0/T0.json
+    git -C "$diff_repo" commit -q --no-gpg-sign -m "initial sealing with duplicate key"
+    local head_dup_sha
+    head_dup_sha="$(git -C "$diff_repo" rev-parse HEAD)"
+
+    assert_fail_stderr_contains "chave duplicada" \
+        "strict JSON: manifesto com chave duplicada em HEAD/selagem inicial rejeitado por check_sealed_diff.sh" \
+        "$DIFF_SCRIPT" --repo-root "$diff_repo" --base-ref "$base_sha" --head-ref "$head_dup_sha"
+}
+
+test_strict_json_parsing
+
 echo ""
 echo "Test summary: $PASS_COUNT passed, $FAIL_COUNT failed."
 if [ "$FAIL_COUNT" -ne 0 ]; then
