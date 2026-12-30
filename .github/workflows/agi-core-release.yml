@@ -317,11 +317,12 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-release-publish.yml@731eeae8eda87eafbd66d3bbd444795585aeaad1 # main
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-release-publish.yml@6e668df9dd1361e4f5ff8abc59f82eedb81651d7 # main
     with:
       artifact_pattern: agi-core-wheel-${{ needs.build-and-verify-wheel.outputs.package_version }}
       release_tag: ${{ needs.build-and-verify-wheel.outputs.release_tag }}
       release_name: "agi-core ${{ needs.build-and-verify-wheel.outputs.package_version }}"
+      allowed_branch: create-quadratic-agi-repo-10910192364603196741
       oci_image_name: ${{ needs.build-and-publish-oci.outputs.oci_image_name }}
       oci_image_digest: ${{ needs.build-and-publish-oci.outputs.oci_image_digest }}
       release_notes: "Release imutavel dos pacotes agi-core ${{ needs.build-and-verify-wheel.outputs.package_version }} e agi-n1-stages (ABI AgiN1GateFacade). Wheels: ${{ needs.build-and-verify-wheel.outputs.wheel_filename }} (SHA-256: ${{ needs.build-and-verify-wheel.outputs.wheel_sha256 }}) | ${{ needs.build-and-verify-wheel.outputs.stages_wheel_filename }} (SHA-256: ${{ needs.build-and-verify-wheel.outputs.stages_wheel_sha256 }})"
