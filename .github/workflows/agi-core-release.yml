@@ -317,7 +317,7 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-release-publish.yml@d126e4112f60b4d3547841a8d139d3a1a42fb866 # main
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-release-publish.yml@b81d54b9704c2bcbfa169b8b86dd71705b0b6a98 # main
     with:
       artifact_pattern: agi-core-wheel-${{ needs.build-and-verify-wheel.outputs.package_version }}
       release_tag: ${{ needs.build-and-verify-wheel.outputs.release_tag }}
