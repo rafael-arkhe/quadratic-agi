@@ -6,6 +6,7 @@ import json
 import re
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -749,6 +750,251 @@ jobs:
             "dev",
             msg=".devcontainer/devcontainer.json deve selecionar build.target='dev'.",
         )
+
+    @staticmethod
+    def _parse_semver_tuple(raw_version: str) -> tuple[int, ...]:
+        parts = re.findall(r"\d+", raw_version)
+        return tuple(int(part) for part in parts[:3])
+
+    @staticmethod
+    def _audit_rust_toolchain_workflow_parity(
+        workflow_text: str,
+        rel_path: str,
+        expected_channel: str,
+    ) -> tuple[int, list[str]]:
+        """Valida que todo passo dtolnay/rust-toolchain declara with.toolchain idêntico ao rust-toolchain.toml."""
+        data = yaml.safe_load(workflow_text) or {}
+        if not isinstance(data, dict):
+            return 0, [f"{rel_path}: documento YAML inválido"]
+        jobs = data.get("jobs") or {}
+        if not isinstance(jobs, dict):
+            return 0, [f"{rel_path}: seção 'jobs' inválida"]
+
+        checked_steps = 0
+        violations: list[str] = []
+
+        for job_id, job_cfg in jobs.items():
+            if not isinstance(job_cfg, dict):
+                continue
+            for step_idx, step in enumerate(job_cfg.get("steps") or [], start=1):
+                if not isinstance(step, dict):
+                    continue
+                uses = str(step.get("uses", "")).strip()
+                if not (
+                    uses == "dtolnay/rust-toolchain" or uses.startswith("dtolnay/rust-toolchain@")
+                ):
+                    continue
+                checked_steps += 1
+                with_cfg = step.get("with")
+                toolchain_val = (
+                    str(with_cfg.get("toolchain", "")).strip()
+                    if isinstance(with_cfg, dict) and with_cfg.get("toolchain") is not None
+                    else ""
+                )
+                if toolchain_val != expected_channel:
+                    violations.append(
+                        f"{rel_path} [job: {job_id}, step: {step_idx}]: "
+                        f"with.toolchain={toolchain_val!r} diverge de rust-toolchain.toml ({expected_channel!r})"
+                    )
+
+        return checked_steps, violations
+
+    def test_all_workflows_rust_toolchain_matches_rust_toolchain_toml(self) -> None:
+        toolchain_path = REPO_ROOT / "rust-toolchain.toml"
+        self.assertTrue(toolchain_path.is_file(), "rust-toolchain.toml ausente na raiz.")
+        toolchain_data = tomllib.loads(toolchain_path.read_text(encoding="utf-8"))
+        expected_channel = str((toolchain_data.get("toolchain") or {}).get("channel", "")).strip()
+        self.assertRegex(
+            expected_channel,
+            r"^\d+\.\d+\.\d+$",
+            msg=f"rust-toolchain.toml deve fixar channel semver exato (obtido: {expected_channel!r}).",
+        )
+
+        workflows_dir = REPO_ROOT / ".github" / "workflows"
+        workflow_files = sorted(
+            p for p in workflows_dir.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"}
+        )
+        self.assertTrue(workflow_files, "Nenhum workflow encontrado em .github/workflows.")
+
+        total_steps = 0
+        violations: list[str] = []
+        for wf in workflow_files:
+            rel = wf.relative_to(REPO_ROOT).as_posix()
+            steps_count, wf_violations = self._audit_rust_toolchain_workflow_parity(
+                wf.read_text(encoding="utf-8"),
+                rel,
+                expected_channel,
+            )
+            total_steps += steps_count
+            violations.extend(wf_violations)
+
+        self.assertGreater(
+            total_steps,
+            0,
+            "Esperado ao menos um passo dtolnay/rust-toolchain nos workflows.",
+        )
+        self.assertEqual(
+            violations,
+            [],
+            msg=(
+                f"Drift entre rust-toolchain.toml ({expected_channel}) e .github/workflows/*.yml:\n"
+                + "\n".join(violations)
+            ),
+        )
+
+    def test_rust_toolchain_parity_audit_rejects_missing_or_drifted_toolchain(self) -> None:
+        adversarial_yaml = """
+name: CI
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  missing-toolchain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # stable
+  drifted-toolchain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.99.0
+        with:
+          toolchain: "1.99.0"
+"""
+        checked, violations = self._audit_rust_toolchain_workflow_parity(
+            adversarial_yaml,
+            ".github/workflows/ci.yml",
+            "1.100.1",
+        )
+        self.assertEqual(checked, 2)
+        self.assertEqual(len(violations), 2)
+        self.assertIn("with.toolchain=''", violations[0])
+        self.assertIn("with.toolchain='1.99.0'", violations[1])
+
+    def test_lockfiles_satisfy_supply_chain_cve_floors(self) -> None:
+        cargo_lock_path = REPO_ROOT / "Cargo.lock"
+        self.assertTrue(cargo_lock_path.is_file(), "Cargo.lock ausente na raiz.")
+        cargo_lock = tomllib.loads(cargo_lock_path.read_text(encoding="utf-8"))
+        webpki_versions = [
+            str(pkg.get("version", ""))
+            for pkg in cargo_lock.get("package", [])
+            if isinstance(pkg, dict) and pkg.get("name") == "rustls-webpki"
+        ]
+        self.assertTrue(webpki_versions, "rustls-webpki esperado em Cargo.lock.")
+        vulnerable_webpki = [
+            ver for ver in webpki_versions if self._parse_semver_tuple(ver) < (0, 103, 0)
+        ]
+        self.assertEqual(
+            vulnerable_webpki,
+            [],
+            msg=(
+                "Cargo.lock contém versão vulnerável de rustls-webpki (< 0.103.0 / GHSA-82j2-j2ch-gfr8): "
+                f"{vulnerable_webpki}"
+            ),
+        )
+
+        uv_lock_path = REPO_ROOT / "uv.lock"
+        self.assertTrue(uv_lock_path.is_file(), "uv.lock ausente na raiz.")
+        uv_lock = tomllib.loads(uv_lock_path.read_text(encoding="utf-8"))
+        crypto_versions = [
+            str(pkg.get("version", ""))
+            for pkg in uv_lock.get("package", [])
+            if isinstance(pkg, dict) and pkg.get("name") == "cryptography"
+        ]
+        self.assertTrue(crypto_versions, "cryptography esperado em uv.lock.")
+        vulnerable_crypto = [
+            ver for ver in crypto_versions if self._parse_semver_tuple(ver) < (50, 0, 0)
+        ]
+        self.assertEqual(
+            vulnerable_crypto,
+            [],
+            msg=(
+                "uv.lock contém versão vulnerável de cryptography "
+                "(< 50.0.0 / CVE-2026-69247, CVE-2026-69249, GHSA-537c-gmf6-5ccf): "
+                f"{vulnerable_crypto}"
+            ),
+        )
+
+        floor_re = re.compile(r"^cryptography\s*>=\s*(\d+\.\d+(?:\.\d+)?)")
+        for pyproject_rel in (
+            "packages/agi-core/pyproject.toml",
+            "packages/agi-n1-stages/pyproject.toml",
+            "packages/arkhe-juno-relayer/pyproject.toml",
+        ):
+            pyproject_path = REPO_ROOT / pyproject_rel
+            pyproject_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+            project_cfg = pyproject_data.get("project") or {}
+            all_specs: list[str] = list(project_cfg.get("dependencies") or [])
+            for extra_specs in (project_cfg.get("optional-dependencies") or {}).values():
+                all_specs.extend(extra_specs or [])
+            crypto_specs = [spec for spec in all_specs if spec.strip().startswith("cryptography")]
+            self.assertTrue(
+                crypto_specs,
+                msg=f"{pyproject_rel} deve declarar dependência cryptography.",
+            )
+            for spec in crypto_specs:
+                match = floor_re.match(spec.strip())
+                self.assertIsNotNone(
+                    match,
+                    msg=f"{pyproject_rel}: especificador cryptography inválido ({spec!r}).",
+                )
+                if match is not None:
+                    self.assertGreaterEqual(
+                        self._parse_semver_tuple(match.group(1)),
+                        (50, 0, 0),
+                        msg=f"{pyproject_rel} deve exigir cryptography>=50.0.0 (obtido: {spec!r}).",
+                    )
+
+    def test_dependabot_config_enforces_grouped_weekly_cargo_and_uv(self) -> None:
+        dependabot_path = REPO_ROOT / ".github" / "dependabot.yml"
+        self.assertTrue(dependabot_path.is_file(), ".github/dependabot.yml ausente.")
+        cfg = yaml.safe_load(dependabot_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(cfg, dict)
+        self.assertEqual(cfg.get("version"), 2)
+
+        updates = cfg.get("updates") or []
+        self.assertIsInstance(updates, list)
+        by_ecosystem: dict[str, list[dict[str, object]]] = {}
+        for entry in updates:
+            if isinstance(entry, dict):
+                eco = str(entry.get("package-ecosystem", "")).strip().lower()
+                if eco:
+                    by_ecosystem.setdefault(eco, []).append(entry)
+
+        for required_eco in ("cargo", "uv"):
+            entries = by_ecosystem.get(required_eco, [])
+            self.assertTrue(
+                entries,
+                msg=f".github/dependabot.yml deve configurar ecossistema '{required_eco}'.",
+            )
+            for entry in entries:
+                schedule = entry.get("schedule")
+                self.assertIsInstance(schedule, dict)
+                if isinstance(schedule, dict):
+                    self.assertEqual(
+                        str(schedule.get("interval", "")).strip().lower(),
+                        "weekly",
+                        msg=f"Entrada '{required_eco}' em .github/dependabot.yml deve usar interval: 'weekly'.",
+                    )
+                groups = entry.get("groups")
+                self.assertIsInstance(
+                    groups,
+                    dict,
+                    msg=f"Entrada '{required_eco}' em .github/dependabot.yml deve declarar bloco 'groups'.",
+                )
+                if isinstance(groups, dict):
+                    has_wildcard_full_group = any(
+                        isinstance(grp_cfg, dict)
+                        and "*" in (grp_cfg.get("patterns") or [])
+                        and not grp_cfg.get("update-types")
+                        for grp_cfg in groups.values()
+                    )
+                    self.assertTrue(
+                        has_wildcard_full_group,
+                        msg=(
+                            f"Entrada '{required_eco}' em .github/dependabot.yml deve agrupar "
+                            "atualizações semanais com patterns: ['*'] sem restringir apenas a minor/patch."
+                        ),
+                    )
 
 
 if __name__ == "__main__":
