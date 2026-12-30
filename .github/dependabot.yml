@@ -19,6 +19,9 @@ updates:
       cargo-weekly:
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
 
   - package-ecosystem: "uv"
     directory: "/"
