@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "agievm-verifier>=0.2.0",
-    "cryptography>=42.0",
+    "cryptography>=50.0.0",
 ]
 
 [project.optional-dependencies]

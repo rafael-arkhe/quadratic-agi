@@ -9,6 +9,13 @@ dependencies = [
     "langgraph-checkpoint-postgres>=3.0.0,<4.0.0",
 ]
 
+[tool.uv]
+# Sobrescreve o teto transitivo `<47.0.0` de `arkhe-rsi-jax` (pinado em arkhe-chain)
+# para eliminar CVE-2026-69247, CVE-2026-69249 e GHSA-537c-gmf6-5ccf no uv.lock.
+override-dependencies = [
+    "cryptography>=50.0.0",
+]
+
 [tool.uv.workspace]
 members = [
     "packages/agi-core",
