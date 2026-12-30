@@ -1279,6 +1279,7 @@ if unexpected_keys:
     violations.append(f"variáveis não permitidas no subambiente: {unexpected_keys}")
 if not re.fullmatch(r"[0-9a-f]{64}", toolchain_envelope_sha256):
     violations.append(f"toolchain_envelope_sha256 malformado: {toolchain_envelope_sha256!r}")
+
 try:
     toolchain_versions = loads_strict_json(toolchain_versions_raw)
     if not isinstance(toolchain_versions, dict):
@@ -1367,7 +1368,7 @@ def loads_strict_json(raw_text: str) -> object:
 
 
 manifest_path = sys.argv[1]
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 try:
     with open(manifest_path, "r", encoding="utf-8") as fh:
@@ -1378,7 +1379,7 @@ except json.JSONDecodeError as exc:
         f"(linha {exc.lineno}, coluna {exc.colno}: {exc.msg}).\n"
     )
     sys.exit(1)
-except ValueError as exc:
+except (UnicodeDecodeError, ValueError) as exc:
     sys.stderr.write(
         f"❌ Invalid {manifest_path} manifest: JSON inválido ({exc}).\n"
     )

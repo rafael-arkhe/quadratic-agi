@@ -832,7 +832,7 @@ test_strict_json_hardening() {
     local spec_sha
     spec_sha="$(sha256_of "$fix_dir/spec one.md")"
 
-    # 17a. T0.json com chave duplicada e com NaN falha fechado
+    # 17a. T0.json com chave duplicada (raiz e objeto aninhado) e com NaN falha fechado
     cat > "$fix_dir/T0_dup.json" <<EOF
 {
   "schema_version": "arkhe-t0-v1",
@@ -849,6 +849,30 @@ EOF
     assert_fail_stderr_contains "chave JSON duplicada" \
         "strict JSON: T0.json com chave duplicada falha fechado" \
         env T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --manifest T0_dup.json --hashes-only
+
+    cat > "$fix_dir/T0_nested_dup.json" <<EOF
+{
+  "schema_version": "arkhe-t0-v1",
+  "t0_date": "2026-10-31T00:00:00Z",
+  "hash_algorithm": "sha256-hex-lowercase",
+  "artifacts": [
+    {
+      "path": "spec one.md",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "${spec_sha}",
+      "normative": false,
+      "normative": true
+    }
+  ],
+  "signatures": {
+    "git_commit": "PENDING",
+    "sigstore_bundle": "T0.json.bundle"
+  }
+}
+EOF
+    assert_fail_stderr_contains "chave JSON duplicada" \
+        "strict JSON: T0.json com chaves duplicadas aninhadas (sha256/normative) falha fechado (--hashes-only)" \
+        env T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --manifest T0_nested_dup.json --hashes-only
 
     cat > "$fix_dir/T0_nan.json" <<EOF
 {
@@ -867,7 +891,7 @@ EOF
         "strict JSON: T0.json com NaN falha fechado" \
         env T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --manifest T0_nan.json --hashes-only
 
-    # 17b. T0ToolchainEnvelope com chave duplicada e com NaN falha fechado
+    # 17b. T0ToolchainEnvelope com chave duplicada e com NaN falha fechado (via env e via --toolchain-envelope)
     python3 - "${SCRIPT_DIR}/toolchain-envelope.json" "$fix_dir/envelope_dup.json" "$fix_dir/envelope_nan.json" <<'PY'
 import sys
 
@@ -888,7 +912,15 @@ PY
         "strict JSON: T0ToolchainEnvelope com NaN falha fechado" \
         env T0_DIR="$fix_dir" ARKHE_TOOLCHAIN_ENVELOPE="$fix_dir/envelope_nan.json" "$VERIFY_SCRIPT" --hashes-only
 
-    # 17c. check_sealed_diff.sh com T0.json contendo chave duplicada ou NaN falha fechado
+    assert_fail_stderr_contains "chave JSON duplicada" \
+        "strict JSON: T0ToolchainEnvelope com chave duplicada falha fechado (--toolchain-envelope)" \
+        env T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --toolchain-envelope "$fix_dir/envelope_dup.json" --hashes-only
+
+    assert_fail_stderr_contains "constante JSON não finita" \
+        "strict JSON: T0ToolchainEnvelope com NaN falha fechado (--toolchain-envelope)" \
+        env T0_DIR="$fix_dir" "$VERIFY_SCRIPT" --toolchain-envelope "$fix_dir/envelope_nan.json" --hashes-only
+
+    # 17c. check_sealed_diff.sh com T0.json contendo chave duplicada ou NaN (em base e em HEAD/selagem inicial) falha fechado
     local diff_dup_repo="$TMP_ROOT/strict_json_diff_dup"
     mkdir -p "$diff_dup_repo/arkhe-t0"
     git -C "$diff_dup_repo" init -q
@@ -958,6 +990,53 @@ EOF
     assert_fail_stderr_contains "constante JSON não finita" \
         "strict JSON: check_sealed_diff.sh rejeita T0.json com NaN" \
         "$DIFF_SCRIPT" --repo-root "$diff_nan_repo" --base-ref "$diff_nan_base" --head-ref "$diff_nan_head"
+
+    # 17d. Manifesto com chave duplicada em HEAD/selagem inicial rejeitado por check_sealed_diff.sh
+    local diff_head_dup_repo="$TMP_ROOT/strict_json_sealed_diff_head"
+    mkdir -p "$diff_head_dup_repo/arkhe-t0"
+    git -C "$diff_head_dup_repo" init -q
+    git -C "$diff_head_dup_repo" config user.name "Strict JSON Diff Test"
+    git -C "$diff_head_dup_repo" config user.email "strict-json@example.com"
+    printf 'sealed content\n' > "$diff_head_dup_repo/arkhe-t0/README.md"
+    printf '{}' > "$diff_head_dup_repo/arkhe-t0/T0.json.bundle"
+    local head_readme_sha
+    head_readme_sha="$(sha256_of "$diff_head_dup_repo/arkhe-t0/README.md")"
+    cat > "$diff_head_dup_repo/arkhe-t0/T0.json" <<EOF
+{
+  "schema_version": "arkhe-t0-v1",
+  "artifacts": [
+    { "path": "README.md", "sha256": "${head_readme_sha}", "normative": true }
+  ],
+  "signatures": {
+    "git_commit": "PENDING",
+    "sigstore_bundle": "T0.json.bundle"
+  }
+}
+EOF
+    git -C "$diff_head_dup_repo" add .
+    git -C "$diff_head_dup_repo" commit -q --no-gpg-sign -m "unsealed base manifest"
+    local head_dup_base
+    head_dup_base="$(git -C "$diff_head_dup_repo" rev-parse HEAD)"
+    cat > "$diff_head_dup_repo/arkhe-t0/T0.json" <<EOF
+{
+  "schema_version": "arkhe-t0-v1",
+  "artifacts": [
+    { "path": "README.md", "sha256": "${head_readme_sha}", "normative": true }
+  ],
+  "signatures": {
+    "git_commit": "PENDING",
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "sigstore_bundle": "T0.json.bundle"
+  }
+}
+EOF
+    git -C "$diff_head_dup_repo" add arkhe-t0/T0.json
+    git -C "$diff_head_dup_repo" commit -q --no-gpg-sign -m "initial sealing with duplicate key"
+    local head_dup_sha
+    head_dup_sha="$(git -C "$diff_head_dup_repo" rev-parse HEAD)"
+    assert_fail_stderr_contains "chave JSON duplicada" \
+        "strict JSON: manifesto com chave duplicada em HEAD/selagem inicial rejeitado por check_sealed_diff.sh" \
+        "$DIFF_SCRIPT" --repo-root "$diff_head_dup_repo" --base-ref "$head_dup_base" --head-ref "$head_dup_sha"
 }
 
 test_strict_json_hardening
