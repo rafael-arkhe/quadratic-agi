@@ -982,19 +982,38 @@ jobs:
                     msg=f"Entrada '{required_eco}' em .github/dependabot.yml deve declarar bloco 'groups'.",
                 )
                 if isinstance(groups, dict):
-                    has_wildcard_full_group = any(
-                        isinstance(grp_cfg, dict)
-                        and "*" in (grp_cfg.get("patterns") or [])
-                        and not grp_cfg.get("update-types")
-                        for grp_cfg in groups.values()
-                    )
-                    self.assertTrue(
-                        has_wildcard_full_group,
-                        msg=(
-                            f"Entrada '{required_eco}' em .github/dependabot.yml deve agrupar "
-                            "atualizações semanais com patterns: ['*'] sem restringir apenas a minor/patch."
-                        ),
-                    )
+                    if required_eco == "cargo":
+                        has_minor_patch_group = any(
+                            isinstance(grp_cfg, dict)
+                            and "*" in (grp_cfg.get("patterns") or [])
+                            and sorted(
+                                str(t).strip().lower() for t in (grp_cfg.get("update-types") or [])
+                            )
+                            == ["minor", "patch"]
+                            for grp_cfg in groups.values()
+                        )
+                        self.assertTrue(
+                            has_minor_patch_group,
+                            msg=(
+                                "Entrada 'cargo' em .github/dependabot.yml deve agrupar "
+                                "atualizações semanais com patterns: ['*'] restritas a "
+                                "update-types: ['minor', 'patch'] (bloqueando major bumps)."
+                            ),
+                        )
+                    else:
+                        has_wildcard_full_group = any(
+                            isinstance(grp_cfg, dict)
+                            and "*" in (grp_cfg.get("patterns") or [])
+                            and not grp_cfg.get("update-types")
+                            for grp_cfg in groups.values()
+                        )
+                        self.assertTrue(
+                            has_wildcard_full_group,
+                            msg=(
+                                f"Entrada '{required_eco}' em .github/dependabot.yml deve agrupar "
+                                "atualizações semanais com patterns: ['*'] sem restringir apenas a minor/patch."
+                            ),
+                        )
 
 
 if __name__ == "__main__":
