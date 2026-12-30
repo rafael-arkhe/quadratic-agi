@@ -11,6 +11,7 @@ use sigstore::crypto::{CosignVerificationKey, Signature};
 use sigstore_protobuf_specs::dev::sigstore::bundle::v1::{
     bundle as pb_bundle, verification_material,
 };
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -228,10 +229,14 @@ impl ArtifactVerification {
         }
 
         // Verify Rekor Signed Entry Timestamp (SET) first so integrated_time and body are authenticated
+        let log_id = &bundle.rekor_bundle.payload.log_id;
         let verified_bundle = trust
             .rekor_keys
             .iter()
-            .find_map(|rekor_key| SignedArtifactBundle::new_verified(raw_bundle, rekor_key).ok())
+            .find_map(|rekor_key| {
+                let rekor_keys = BTreeMap::from([(log_id.clone(), rekor_key.clone())]);
+                SignedArtifactBundle::new_verified(raw_bundle, &rekor_keys).ok()
+            })
             .ok_or(VerifyError::SignatureInvalid)?;
 
         // Decode base64-encoded PEM leaf certificate and verify Fulcio chain & validity window
@@ -252,12 +257,10 @@ impl ArtifactVerification {
         )?;
 
         // Gate 2: Verify artifact signature against the verified leaf certificate
-        CosignClient::verify_blob(
-            &verified_bundle.cert,
-            &verified_bundle.base64_signature,
-            content,
-        )
-        .map_err(|_| VerifyError::SignatureInvalid)?;
+        let cert_pem_str =
+            std::str::from_utf8(&cert_pem_bytes).map_err(|_| VerifyError::SignatureInvalid)?;
+        CosignClient::verify_blob(cert_pem_str, &verified_bundle.base64_signature, content)
+            .map_err(|_| VerifyError::SignatureInvalid)?;
 
         let artifact_sig_bytes = BASE64_STD
             .decode(&verified_bundle.base64_signature)
@@ -366,7 +369,7 @@ impl ArtifactVerification {
 
         // Gate 2: Verify artifact signature over content using leaf certificate public key
         let ver_key =
-            CosignVerificationKey::try_from(&leaf_cert.tbs_certificate.subject_public_key_info)
+            CosignVerificationKey::try_from(leaf_cert.tbs_certificate().subject_public_key_info())
                 .map_err(|_| VerifyError::SignatureInvalid)?;
         ver_key
             .verify_signature(Signature::Raw(signature_bytes), content)
@@ -402,14 +405,14 @@ fn verify_certificate_chain(
     let leaf_cert =
         Certificate::from_der(leaf_cert_der).map_err(|_| VerifyError::SignatureInvalid)?;
     let not_before = leaf_cert
-        .tbs_certificate
-        .validity
+        .tbs_certificate()
+        .validity()
         .not_before
         .to_unix_duration()
         .as_secs();
     let not_after = leaf_cert
-        .tbs_certificate
-        .validity
+        .tbs_certificate()
+        .validity()
         .not_after
         .to_unix_duration()
         .as_secs();
