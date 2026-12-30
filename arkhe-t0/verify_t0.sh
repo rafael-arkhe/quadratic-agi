@@ -772,6 +772,35 @@ import re
 import shutil
 import subprocess
 import sys
+import unicodedata
+
+
+def _reject_non_finite_json_constant(token: str) -> object:
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não finita proibida pela disciplina AACA/F0.1: {token!r}"
+    )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in result or nfc_key in seen_nfc:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+            )
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def loads_strict_json(raw_text: str) -> object:
+    return json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
 
 (
     envelope_path,
@@ -822,8 +851,8 @@ if not raw_bytes:
 envelope_sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
 try:
-    doc = json.loads(raw_bytes.decode("utf-8"))
-except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    doc = loads_strict_json(raw_bytes.decode("utf-8"))
+except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
     fail([f"JSON inválido em '{envelope_path}': {exc}"])
 
 schema_errors: list[str] = []
@@ -1158,6 +1187,35 @@ import json
 import os
 import re
 import sys
+import unicodedata
+
+
+def _reject_non_finite_json_constant(token: str) -> object:
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não finita proibida pela disciplina AACA/F0.1: {token!r}"
+    )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in result or nfc_key in seen_nfc:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+            )
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def loads_strict_json(raw_text: str) -> object:
+    return json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
 
 (
     report_path,
@@ -1222,10 +1280,10 @@ if unexpected_keys:
 if not re.fullmatch(r"[0-9a-f]{64}", toolchain_envelope_sha256):
     violations.append(f"toolchain_envelope_sha256 malformado: {toolchain_envelope_sha256!r}")
 try:
-    toolchain_versions = json.loads(toolchain_versions_raw)
+    toolchain_versions = loads_strict_json(toolchain_versions_raw)
     if not isinstance(toolchain_versions, dict):
         violations.append("toolchain_versions deve ser objeto JSON")
-except json.JSONDecodeError as exc:
+except (json.JSONDecodeError, ValueError) as exc:
     violations.append(f"toolchain_versions JSON inválido: {exc}")
     toolchain_versions = {}
 
@@ -1277,17 +1335,52 @@ if ! python3 - "$MANIFEST_FILE" <<'PY'
 import json
 import re
 import sys
+import unicodedata
+
+
+def _reject_non_finite_json_constant(token: str) -> object:
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não finita proibida pela disciplina AACA/F0.1: {token!r}"
+    )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in result or nfc_key in seen_nfc:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+            )
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def loads_strict_json(raw_text: str) -> object:
+    return json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
 
 manifest_path = sys.argv[1]
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 try:
     with open(manifest_path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
+        data = loads_strict_json(fh.read())
 except json.JSONDecodeError as exc:
     sys.stderr.write(
         f"❌ Invalid {manifest_path} manifest: JSON inválido "
         f"(linha {exc.lineno}, coluna {exc.colno}: {exc.msg}).\n"
+    )
+    sys.exit(1)
+except ValueError as exc:
+    sys.stderr.write(
+        f"❌ Invalid {manifest_path} manifest: JSON inválido ({exc}).\n"
     )
     sys.exit(1)
 except OSError as exc:
