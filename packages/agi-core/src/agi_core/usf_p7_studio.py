@@ -1211,15 +1211,18 @@ class UsfBundleDigestContract:
                 code=UsfP7RejectionCode.RC4_SOURCE_INVARIANT_VIOLATED,
                 rule_id="ORIGINAL_RC4_SOURCE_127ED848",
             )
-        cleaned = self.bundle_sha256.strip().lower()
-        if cleaned.startswith("sha256:"):
-            cleaned = cleaned[len("sha256:") :]
-        if len(cleaned) != 64 or any(ch not in "0123456789abcdef" for ch in cleaned):
-            raise UsfBundleIntegrityError(
-                "FAIL_CLOSED: bundle_sha256 deve conter exatamente 64 caracteres hexadecimais minúsculos.",
-                code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+        try:
+            _normalize_sha256_hex(
+                self.bundle_sha256,
+                field_name="bundle_sha256",
                 rule_id="USF-P7-JCS-DIGEST",
             )
+        except UsfP7ContractError as exc:
+            raise UsfBundleIntegrityError(
+                str(exc),
+                code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+                rule_id=exc.rule_id,
+            ) from exc
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa o contrato de digest JCS do bundle USF P7 em dicionário determinístico."""
@@ -2400,6 +2403,11 @@ def _canonical_json_bytes(obj: Any) -> bytes:
     ).encode("utf-8")
 
 
+def _is_trivial_placeholder_sha256_hex(hex_part: str) -> bool:
+    """Retorna True se `hex_part` for um placeholder uniforme de 64 hex (USF-I02)."""
+    return len(hex_part) == 64 and len(set(hex_part)) == 1
+
+
 def _normalize_sha256_hex(digest: str, *, field_name: str, rule_id: str) -> str:
     cleaned = digest.strip().lower()
     if cleaned.startswith("sha256:"):
@@ -2409,6 +2417,13 @@ def _normalize_sha256_hex(digest: str, *, field_name: str, rule_id: str) -> str:
             f"FAIL_CLOSED: campo {field_name} deve conter 64 hex minúsculos SHA-256.",
             code=UsfP7RejectionCode.ARTIFACT_DIGEST_MISMATCH,
             rule_id=rule_id,
+        )
+    if _is_trivial_placeholder_sha256_hex(cleaned):
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: campo {field_name} contém digest SHA-256 placeholder uniforme "
+            "proibido (USF-I02).",
+            code=UsfP7RejectionCode.ARTIFACT_DIGEST_MISMATCH,
+            rule_id="USF-I02",
         )
     return cleaned
 
@@ -3469,7 +3484,9 @@ def _current_utc_iso8601() -> str:
 
 
 def _is_valid_sha256_prefixed_digest(value: Any) -> bool:
-    return isinstance(value, str) and _SHA256_PREFIXED_RE.match(value) is not None
+    if not isinstance(value, str) or _SHA256_PREFIXED_RE.match(value) is None:
+        return False
+    return not _is_trivial_placeholder_sha256_hex(value[len("sha256:") :])
 
 
 def _validate_normative_gates_mapping(
