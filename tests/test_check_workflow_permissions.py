@@ -1000,6 +1000,49 @@ jobs:
                                 "update-types: ['minor', 'patch'] (bloqueando major bumps)."
                             ),
                         )
+
+                        ignore_entries = entry.get("ignore")
+                        self.assertIsInstance(
+                            ignore_entries,
+                            list,
+                            msg=(
+                                "Entrada 'cargo' em .github/dependabot.yml deve declarar "
+                                "bloco 'ignore' explícito para bloquear bumps incompatíveis "
+                                "de ed25519-dalek, rand e curve25519-dalek."
+                            ),
+                        )
+                        ignored_by_dep: dict[str, set[str]] = {}
+                        if isinstance(ignore_entries, list):
+                            for rule in ignore_entries:
+                                if not isinstance(rule, dict):
+                                    continue
+                                dep_name = str(rule.get("dependency-name", "")).strip().lower()
+                                raw_types = rule.get("update-types") or []
+                                if dep_name and isinstance(raw_types, list):
+                                    ignored_by_dep.setdefault(dep_name, set()).update(
+                                        str(t).strip().lower() for t in raw_types
+                                    )
+
+                        required_ignores: dict[str, set[str]] = {
+                            "ed25519-dalek": {"version-update:semver-major"},
+                            "rand": {
+                                "version-update:semver-minor",
+                                "version-update:semver-major",
+                            },
+                            "curve25519-dalek": {"version-update:semver-major"},
+                        }
+                        for dep_name, required_types in required_ignores.items():
+                            actual_types = ignored_by_dep.get(dep_name, set())
+                            missing_types = sorted(required_types - actual_types)
+                            self.assertEqual(
+                                missing_types,
+                                [],
+                                msg=(
+                                    f"Entrada 'cargo' em .github/dependabot.yml deve ignorar "
+                                    f"'{dep_name}' para update-types {sorted(required_types)} "
+                                    f"(ausentes: {missing_types}; obtidos: {sorted(actual_types)})."
+                                ),
+                            )
                     else:
                         has_wildcard_full_group = any(
                             isinstance(grp_cfg, dict)
