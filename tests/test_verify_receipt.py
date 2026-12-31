@@ -1382,5 +1382,337 @@ def test_verify_receipt_rejects_duplicate_json_keys() -> None:
         assert "duplicada" in parsed_s0.get("error", "")
 
 
+def test_verify_receipt_and_proposal_verifier_block_ipv6_imds_cgnat_dns_rebinding_and_env_proxy() -> (
+    None
+):
+    """Guardrail #1: rejeita `fd00:ec2::254`, `100.64.0.1`, DNS rebinding e proxies de ambiente."""
+    import os
+    import socket
+    import urllib.request
+    from unittest import mock
+
+    from agievm_verifier import rpc as verifier_rpc
+
+    # 1. Fábrica de opener desabilita proxies de ambiente (`ProxyHandler({})`).
+    fresh_opener = verifier_rpc.build_no_proxy_no_redirect_opener()
+    for opener in (verifier_rpc._NO_REDIRECT_OPENER, fresh_opener):
+        proxy_handlers = [h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
+        assert all(h.proxies == {} for h in proxy_handlers)
+
+    # 2. Rejeição fail-closed de AWS IPv6 IMDS, CGNAT, RFC1918, ULA e loopback sem opt-in.
+    for blocked_url in (
+        "https://[fd00:ec2::254]/",
+        "https://[fd00:ec2::254]/latest/meta-data/",
+        "https://100.64.0.1/rpc",
+        "http://100.64.0.1/rpc",
+        "https://10.0.0.1/rpc",
+        "https://[fc00::1]/rpc",
+    ):
+        for fn in (
+            lambda u=blocked_url: verifier_rpc.validate_outbound_url(u),
+            lambda u=blocked_url: verifier_rpc._validate_rpc_url(u),
+            lambda u=blocked_url: verify_receipt._build_rpc_client(rpc_url=u),
+        ):
+            try:
+                fn()
+            except ValueError as exc:
+                assert "FAIL_CLOSED" in str(exc)
+            else:
+                raise AssertionError(f"URL proibida não foi bloqueada: {blocked_url}")
+
+    try:
+        verifier_rpc.validate_outbound_url("http://127.0.0.1:8545")
+    except ValueError as exc:
+        assert "FAIL_CLOSED" in str(exc)
+    else:
+        raise AssertionError("Loopback deveria falhar fechado sem allow_loopback=True")
+    assert (
+        verifier_rpc.validate_outbound_url("http://127.0.0.1:8545", allow_loopback=True)
+        == "http://127.0.0.1:8545"
+    )
+
+    # 3. DNS rebinding via `socket.getaddrinfo` bloqueado em `validate_outbound_url` e `JsonRpcClient.call`.
+    dns_responses = {
+        "rebind-imds6.example": [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd00:ec2::254", 443, 0, 0))
+        ],
+        "rebind-cgnat.example": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.0.1", 443))],
+        "rebind-loopback.example": [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
+        ],
+    }
+
+    def _fake_getaddrinfo(host: str, port: Any, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
+        del port, args, kwargs
+        if host not in dns_responses:
+            raise socket.gaierror(f"host desconhecido: {host}")
+        return dns_responses[host]
+
+    with mock.patch.object(socket, "getaddrinfo", side_effect=_fake_getaddrinfo):
+        for host in ("rebind-imds6.example", "rebind-cgnat.example", "rebind-loopback.example"):
+            try:
+                verifier_rpc.validate_outbound_url(
+                    f"https://{host}/rpc",
+                    allow_loopback=True,
+                    resolve_dns=True,
+                )
+            except ValueError as exc:
+                assert "FAIL_CLOSED" in str(exc)
+            else:
+                raise AssertionError(f"DNS rebinding não bloqueado para {host}")
+
+            client = verify_receipt._build_rpc_client(rpc_url=f"https://{host}/rpc")
+            try:
+                client.call("eth_chainId", [])
+            except ValueError as exc:
+                assert "FAIL_CLOSED" in str(exc)
+            else:
+                raise AssertionError(f"JsonRpcClient.call permitiu DNS rebinding para {host}")
+
+    # 4. `scripts/verify_proposal_receipt.py` em subprocesso isolado (TCB intacto):
+    #    rejeita `fd00:ec2::254` e `100.64.0.1` e ignora `HTTP_PROXY`/`HTTPS_PROXY`.
+    proxy_hits: list[str] = []
+
+    class _TrapProxyHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _trap(self) -> None:
+            proxy_hits.append(f"{self.command} {self.path}")
+            self.send_response(599)
+            self.end_headers()
+
+        do_GET = do_POST = do_CONNECT = _trap
+
+    trap_proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TrapProxyHandler)
+    trap_thread = threading.Thread(target=trap_proxy.serve_forever, daemon=True)
+    trap_thread.start()
+    try:
+        with _LocalRpcServer(lambda method, params: "0x7a69") as local_rpc:
+            proxy_url = f"http://127.0.0.1:{trap_proxy.server_address[1]}"
+            probe_env = dict(os.environ)
+            probe_env["HTTP_PROXY"] = proxy_url
+            probe_env["HTTPS_PROXY"] = proxy_url
+            probe_env["http_proxy"] = proxy_url
+            probe_env["https_proxy"] = proxy_url
+            probe_env["NO_PROXY"] = ""
+            probe_script = (
+                "import sys, urllib.request\n"
+                f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})\n"
+                "import verify_proposal_receipt as v\n"
+                "assert 'agi_core.runtime_client' not in sys.modules\n"
+                "assert 'agi_core.copilot' not in sys.modules\n"
+                "hs = [h for h in v._NO_REDIRECT_OPENER.handlers if isinstance(h, urllib.request.ProxyHandler)]\n"
+                "assert all(h.proxies == {} for h in hs), hs\n"
+                "for bad in ('https://[fd00:ec2::254]/', 'https://100.64.0.1/rpc', 'https://10.0.0.1/rpc'):\n"
+                "    try:\n"
+                "        v._json_rpc(bad, 'eth_chainId', [])\n"
+                "    except ValueError as exc:\n"
+                "        assert 'FAIL_CLOSED' in str(exc)\n"
+                "    else:\n"
+                "        raise AssertionError(f'URL proibida liberada: {bad}')\n"
+                f"assert v._json_rpc({local_rpc.url!r}, 'eth_chainId', [], timeout_secs=5.0) == '0x7a69'\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", probe_script],
+                env=probe_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, (
+                f"verify_proposal_receipt falhou no teste de SSRF/proxy:\n"
+                f"STDOUT={proc.stdout}\nSTDERR={proc.stderr}"
+            )
+            assert proxy_hits == [], (
+                f"Proxy armadilha interceptou verify_proposal_receipt: {proxy_hits}"
+            )
+    finally:
+        trap_proxy.shutdown()
+        trap_proxy.server_close()
+
+
+def test_verify_proposal_receipt_and_runtime_client_ignore_env_proxy_and_block_private_ips() -> (
+    None
+):
+    """Teste consumidor fail-closed: exige ProxyHandler({}) e bloqueio de IPs privados/CGNAT/ULA/IMDSv6."""
+    import os
+
+    proxy_hits = 0
+    target_hits = 0
+
+    class _ProxyTrapHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _handle(self) -> None:
+            nonlocal proxy_hits
+            proxy_hits += 1
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": "0xbad"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = _handle  # noqa: N815
+        do_POST = _handle  # noqa: N815
+
+    class _TargetHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            nonlocal target_hits
+            target_hits += 1
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            nonlocal target_hits
+            target_hits += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": "0x7a69"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    proxy_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ProxyTrapHandler)
+    target_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TargetHandler)
+    proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)
+    target_thread = threading.Thread(target=target_server.serve_forever, daemon=True)
+    proxy_thread.start()
+    target_thread.start()
+
+    try:
+        proxy_url = f"http://127.0.0.1:{proxy_server.server_port}"
+        target_url = f"http://127.0.0.1:{target_server.server_port}"
+
+        sub_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.lower() not in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+        }
+        sub_env["HTTP_PROXY"] = proxy_url
+        sub_env["http_proxy"] = proxy_url
+        sub_env["HTTPS_PROXY"] = proxy_url
+        sub_env["https_proxy"] = proxy_url
+
+        # 1) Subprocesso isolado para `scripts/verify_proposal_receipt.py`
+        verify_script = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})\n"
+            "import verify_proposal_receipt as v\n"
+            "blocked = [\n"
+            "    'https://[fd00:ec2::254]/latest/meta-data/',\n"
+            "    'http://[fd00:ec2::254]/latest/meta-data/',\n"
+            "    'https://[fc00::1]:8545',\n"
+            "    'http://10.0.0.1:8545',\n"
+            "    'https://10.0.0.1:8545',\n"
+            "    'https://100.64.0.1:8545',\n"
+            "    'https://172.16.0.1:8545',\n"
+            "    'https://192.168.1.1:8545',\n"
+            "    'https://[::ffff:10.0.0.1]:8545',\n"
+            "    'https://[::ffff:100.64.0.1]:8545',\n"
+            "]\n"
+            "for bad in blocked:\n"
+            "    try:\n"
+            "        v._validate_rpc_url(bad)\n"
+            "    except ValueError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        raise AssertionError(f'IP privado/IMDSv6 não bloqueado em verify_proposal_receipt: {bad}')\n"
+            f"res = v._json_rpc({target_url!r}, 'eth_chainId', [], timeout_secs=5.0)\n"
+            "assert res == '0x7a69', f'Resposta inesperada (possível desvio via proxy): {res!r}'\n"
+        )
+        proc_verify = subprocess.run(
+            [sys.executable, "-c", verify_script],
+            capture_output=True,
+            text=True,
+            env=sub_env,
+            check=False,
+        )
+        assert proc_verify.returncode == 0, (
+            f"verify_proposal_receipt falhou sob HTTP_PROXY/IPs privados:\n"
+            f"stdout={proc_verify.stdout}\nstderr={proc_verify.stderr}"
+        )
+
+        # 2) Subprocesso para `agi_core.runtime_client` (`HttpRuntimeClient` + `fetch_bounded_http_bytes`)
+        runtime_env = dict(sub_env)
+        agi_core_src = str(REPO_ROOT / "packages" / "agi-core" / "src")
+        existing_pythonpath = runtime_env.get("PYTHONPATH", "")
+        runtime_env["PYTHONPATH"] = (
+            f"{agi_core_src}{os.pathsep}{existing_pythonpath}"
+            if existing_pythonpath
+            else agi_core_src
+        )
+        runtime_script = (
+            "from agi_core.runtime_client import (\n"
+            "    HttpRuntimeClient,\n"
+            "    RuntimeClientError,\n"
+            "    fetch_bounded_http_bytes,\n"
+            ")\n"
+            "blocked = [\n"
+            "    'https://[fd00:ec2::254]',\n"
+            "    'http://[fd00:ec2::254]',\n"
+            "    'https://[fc00::1]',\n"
+            "    'http://10.0.0.1',\n"
+            "    'https://10.0.0.1',\n"
+            "    'https://100.64.0.1',\n"
+            "    'https://172.16.0.1',\n"
+            "    'https://192.168.1.1',\n"
+            "    'https://[::ffff:10.0.0.1]',\n"
+            "    'https://[::ffff:100.64.0.1]',\n"
+            "]\n"
+            "key = b'test-delegation-key-ssrf-32bytes'\n"
+            "for bad in blocked:\n"
+            "    for allow_http in (False, True):\n"
+            "        try:\n"
+            "            HttpRuntimeClient(base_url=bad, delegation_key=key, allow_insecure_http=allow_http)\n"
+            "        except RuntimeClientError:\n"
+            "            pass\n"
+            "        else:\n"
+            "            raise AssertionError(f'HttpRuntimeClient aceitou IP proibido: {bad} (allow_http={allow_http})')\n"
+            "        try:\n"
+            "            fetch_bounded_http_bytes(bad, allow_insecure_http=allow_http)\n"
+            "        except RuntimeClientError:\n"
+            "            pass\n"
+            "        else:\n"
+            "            raise AssertionError(f'fetch_bounded_http_bytes aceitou IP proibido: {bad} (allow_http={allow_http})')\n"
+            f"resp = fetch_bounded_http_bytes({target_url + '/health'!r}, timeout_secs=5.0)\n"
+            "assert resp.body == b'{\"ok\":true}', f'Resposta inesperada (possível desvio via proxy): {resp.body!r}'\n"
+        )
+        proc_runtime = subprocess.run(
+            [sys.executable, "-c", runtime_script],
+            capture_output=True,
+            text=True,
+            env=runtime_env,
+            check=False,
+        )
+        assert proc_runtime.returncode == 0, (
+            f"agi_core.runtime_client falhou sob HTTP_PROXY/IPs privados:\n"
+            f"stdout={proc_runtime.stdout}\nstderr={proc_runtime.stderr}"
+        )
+
+        assert proxy_hits == 0, (
+            f"Tráfego foi roteado pelo proxy de ambiente HTTP_PROXY (proxy_hits={proxy_hits})"
+        )
+        assert target_hits == 2, f"Esperadas 2 chamadas diretas ao alvo local, obtido {target_hits}"
+    finally:
+        proxy_server.shutdown()
+        proxy_server.server_close()
+        target_server.shutdown()
+        target_server.server_close()
+        proxy_thread.join(timeout=5)
+        target_thread.join(timeout=5)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,15 +14,20 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import tomllib
 from pathlib import Path
 
+import yaml
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TESTS_DIR = REPO_ROOT / "tests"
+AGI_CORE_TESTS_DIR = REPO_ROOT / "packages" / "agi-core" / "tests"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
+MAKEFILE_PATH = REPO_ROOT / "Makefile"
 CI_PYTHON_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
 COPILOT_PATH_TEST_FILE = TESTS_DIR / "test_copilot_path.py"
 
@@ -202,4 +207,168 @@ def test_copilot_path_uses_explicit_requires_arkhe_runtime_marker_without_silent
     assert marked_runtime_tests == EXPECTED_ARKHE_RUNTIME_TESTS, (
         "Todos os testes dependentes de arkhe_runtime devem usar @pytest.mark.requires_arkhe_runtime. "
         f"Esperado={sorted(EXPECTED_ARKHE_RUNTIME_TESTS)}, obtido={sorted(marked_runtime_tests)}"
+    )
+
+
+def test_agi_core_security_suites_executed_in_ci() -> None:
+    """Garante execução explícita e sem duplicação de `packages/agi-core/tests/test_*.py` em `ci-python.yml` e `Makefile`."""
+    discovered_top_level = sorted(AGI_CORE_TESTS_DIR.glob("test_*.py"))
+    discovered_recursive = sorted(AGI_CORE_TESTS_DIR.rglob("test_*.py"))
+    assert discovered_top_level, "Nenhuma suíte encontrada em packages/agi-core/tests/test_*.py."
+    assert discovered_top_level == discovered_recursive, (
+        "Existem suítes aninhadas em packages/agi-core/tests/ fora do glob "
+        "packages/agi-core/tests/test_*.py: "
+        f"{[str(p.relative_to(REPO_ROOT)) for p in set(discovered_recursive) - set(discovered_top_level)]}"
+    )
+
+    discovered_rel_paths = {p.relative_to(REPO_ROOT).as_posix() for p in discovered_top_level}
+    c3_suite = "packages/agi-core/tests/test_langgraph_runner_c3_tool_history_poisoning.py"
+    p9_suite = "packages/agi-core/tests/test_p9_policy_wasm.py"
+    receipt_tcb_suite = "packages/agi-core/tests/test_receipt_kernel_workload_id.py"
+    usf_studio_suite = "packages/agi-core/tests/test_usf_p7_studio.py"
+    expected_security_suites = {c3_suite, p9_suite, receipt_tcb_suite, usf_studio_suite}
+    missing_suites = sorted(expected_security_suites - discovered_rel_paths)
+    assert not missing_suites, (
+        f"Suítes obrigatórias ausentes em packages/agi-core/tests/: {missing_suites}"
+    )
+
+    # 1. Contrato consolidado no workflow `.github/workflows/ci-python.yml` (sem job duplicado `test-agi-core-security`)
+    workflow = yaml.safe_load(CI_PYTHON_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    assert isinstance(workflow, dict) and isinstance(workflow.get("jobs"), dict), (
+        "Estrutura YAML inválida em .github/workflows/ci-python.yml."
+    )
+    jobs = workflow["jobs"]
+    assert "test-agi-core-security" not in jobs, (
+        ".github/workflows/ci-python.yml não deve duplicar execução no job `test-agi-core-security`; "
+        "as suítes `packages/agi-core/tests/` devem permanecer consolidadas na lista explícita "
+        "dos jobs `test` (`agi-core-copilot`) e `test-usf-p7`."
+    )
+    assert "test" in jobs and "test-usf-p7" in jobs, (
+        ".github/workflows/ci-python.yml deve definir os jobs `test` e `test-usf-p7`."
+    )
+
+    test_job = jobs["test"]
+    matrix_entries = (
+        test_job.get("strategy", {}).get("matrix", {}).get("include", [])
+        if isinstance(test_job, dict)
+        else []
+    )
+    copilot_entries = [
+        entry
+        for entry in matrix_entries
+        if isinstance(entry, dict) and entry.get("name") == "agi-core-copilot"
+    ]
+    assert len(copilot_entries) == 1, (
+        "Matriz `test` em `.github/workflows/ci-python.yml` deve conter exatamente 1 entrada `agi-core-copilot`."
+    )
+    copilot_tests = str(copilot_entries[0].get("tests", "")).split()
+    assert c3_suite in copilot_tests, (
+        f"Entrada `agi-core-copilot` em `.github/workflows/ci-python.yml` deve executar `{c3_suite}`."
+    )
+
+    usf_job = jobs["test-usf-p7"]
+    assert isinstance(usf_job, dict), "Job `test-usf-p7` deve ser um mapeamento YAML."
+    usf_permissions = usf_job.get("permissions", workflow.get("permissions"))
+    assert usf_permissions == {"contents": "read"}, (
+        f"Job `test-usf-p7` deve manter permissões mínimas contents: read, obtido: {usf_permissions!r}"
+    )
+
+    usf_steps = usf_job.get("steps", [])
+    assert isinstance(usf_steps, list) and usf_steps, (
+        "Job `test-usf-p7` deve conter steps de instalação e execução."
+    )
+    usf_job_env = usf_job.get("env") if isinstance(usf_job.get("env"), dict) else {}
+    test_path_pattern = re.compile(r"(?:[A-Za-z0-9_./-]+/)?test_[A-Za-z0-9_]+\.py")
+
+    ci_wired_suites: set[str] = {
+        p for p in copilot_tests if p.startswith("packages/agi-core/tests/")
+    }
+    has_isolated_tcb_ci_step = False
+    for step in usf_steps:
+        if not isinstance(step, dict):
+            continue
+        run_cmd = step.get("run")
+        if not isinstance(run_cmd, str) or "pytest" not in run_cmd:
+            continue
+        referenced_tests = test_path_pattern.findall(run_cmd)
+        if not referenced_tests:
+            continue
+        step_env = step.get("env") if isinstance(step.get("env"), dict) else {}
+        effective_skip_guard = step_env.get(
+            "ARKHE_FAIL_ON_SKIP", usf_job_env.get("ARKHE_FAIL_ON_SKIP")
+        )
+        assert str(effective_skip_guard) == "1" or "ARKHE_FAIL_ON_SKIP=1" in run_cmd, (
+            "Todo step `pytest` em `test-usf-p7` deve ativar `ARKHE_FAIL_ON_SKIP=1` (fail-closed)."
+        )
+        ci_wired_suites.update(
+            p for p in referenced_tests if p.startswith("packages/agi-core/tests/")
+        )
+        if referenced_tests == [receipt_tcb_suite]:
+            has_isolated_tcb_ci_step = True
+
+    assert has_isolated_tcb_ci_step, (
+        f"Job `test-usf-p7` em `.github/workflows/ci-python.yml` deve executar `{receipt_tcb_suite}` "
+        "em step `pytest` isolado para preservar a fronteira de TCB."
+    )
+    unwired_in_ci = sorted(discovered_rel_paths - ci_wired_suites)
+    assert not unwired_in_ci, (
+        "Todas as suítes `packages/agi-core/tests/test_*.py` devem estar na lista explícita "
+        f"de `.github/workflows/ci-python.yml`; ausentes: {unwired_in_ci}"
+    )
+
+    # 2. Paridade consolidada no `Makefile` (sem alvo duplicado `test-agi-core-security`)
+    makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
+    phony_lines = [line for line in makefile_text.splitlines() if line.startswith(".PHONY:")]
+    assert not any("test-agi-core-security" in line.split() for line in phony_lines), (
+        "Makefile não deve declarar o alvo duplicado `test-agi-core-security` em `.PHONY`."
+    )
+    assert re.search(r"^test-agi-core-security:", makefile_text, flags=re.MULTILINE) is None, (
+        "Makefile não deve definir o alvo duplicado `test-agi-core-security:`."
+    )
+
+    test_target_match = re.search(
+        r"^test:[^\n]*\n((?:\t.*\n?)+)",
+        makefile_text,
+        flags=re.MULTILINE,
+    )
+    usf_target_match = re.search(
+        r"^test-usf-p7:[^\n]*\n((?:\t.*\n?)+)",
+        makefile_text,
+        flags=re.MULTILINE,
+    )
+    assert test_target_match is not None, "Makefile deve definir o alvo `test:`."
+    assert usf_target_match is not None, "Makefile deve definir o alvo `test-usf-p7:`."
+
+    test_recipe = re.sub(r"\\\s*\n\s*", " ", test_target_match.group(1))
+    usf_recipe = re.sub(r"\\\s*\n\s*", " ", usf_target_match.group(1))
+    assert c3_suite in test_recipe, (
+        f"Alvo `test:` do Makefile deve executar `{c3_suite}` em paridade com `agi-core-copilot`."
+    )
+    assert p9_suite not in test_recipe and receipt_tcb_suite not in test_recipe, (
+        "Alvo `test:` do Makefile não deve duplicar suítes já isoladas no alvo `test-usf-p7:`."
+    )
+
+    makefile_wired_suites: set[str] = {
+        p
+        for p in test_path_pattern.findall(test_recipe + "\n" + usf_recipe)
+        if p.startswith("packages/agi-core/tests/")
+    }
+    unwired_in_makefile = sorted(discovered_rel_paths - makefile_wired_suites)
+    assert not unwired_in_makefile, (
+        "Todas as suítes `packages/agi-core/tests/test_*.py` devem estar na lista explícita "
+        f"do `Makefile`; ausentes: {unwired_in_makefile}"
+    )
+
+    has_isolated_tcb_makefile_line = False
+    for raw_line in usf_recipe.splitlines():
+        if "pytest" not in raw_line:
+            continue
+        assert "uv run --frozen --no-sync pytest" in raw_line, (
+            "Alvo `test-usf-p7:` do Makefile deve invocar `uv run --frozen --no-sync pytest`."
+        )
+        if test_path_pattern.findall(raw_line) == [receipt_tcb_suite]:
+            has_isolated_tcb_makefile_line = True
+
+    assert has_isolated_tcb_makefile_line, (
+        f"Alvo `test-usf-p7:` do Makefile deve executar `{receipt_tcb_suite}` em invocação `pytest` isolada."
     )

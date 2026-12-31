@@ -428,34 +428,161 @@ def test_jcs_canonicalization_matches_shared_rust_python_vectors() -> None:
     _assert_runtime_not_in_sys_modules()
 
 
-def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_runtime() -> None:
-    """Regressão fail-closed em `JsonRpcClient`: rejeita URL inválida, 3xx e payload > 2 MiB sem `arkhe_runtime`."""
+def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regressão fail-closed em `JsonRpcClient`: rejeita SSRF (IMDS IPv4/IPv6, RFC1918, CGNAT, ULA, DNS rebinding), proxy de ambiente, 3xx e payload > 2 MiB sem `arkhe_runtime`."""
+    import os
+    import socket
+    import subprocess
     import threading
+    import urllib.request
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from typing import Any
+    from unittest import mock
 
-    from agievm_verifier.rpc import MAX_RPC_RESPONSE_BYTES, JsonRpcClient, JsonRpcError
+    from agievm_verifier.rpc import (
+        _NO_REDIRECT_OPENER,
+        MAX_RPC_RESPONSE_BYTES,
+        JsonRpcClient,
+        JsonRpcError,
+        _validate_rpc_url,
+        validate_rpc_url,
+    )
 
     _assert_runtime_not_in_sys_modules()
     assert MAX_RPC_RESPONSE_BYTES == 2 * 1024 * 1024
+    assert _validate_rpc_url is validate_rpc_url
 
     for invalid_url in (
         "file:///etc/passwd",
         "http://169.254.169.254/latest/meta-data/",
+        "https://169.254.169.254/latest/meta-data/",
         "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "https://[::ffff:169.254.169.254]/latest/meta-data/",
+        "https://[fd00:ec2::254]/latest/meta-data/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "https://10.0.0.1/rpc",
+        "https://172.16.0.1/rpc",
+        "https://192.168.1.1/rpc",
+        "https://100.64.0.1/rpc",
+        "https://[fc00::1]/rpc",
+        "https://[fd12:3456:789a::1]/rpc",
+        "https://[::ffff:10.0.0.1]/rpc",
+        "https://[::ffff:100.64.0.1]/rpc",
+        "https://0.0.0.0/rpc",
+        "https://240.0.0.1/rpc",
         "http://user:secret@127.0.0.1:8545",
         "http://rpc.example.com",
     ):
         with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_rpc_url(invalid_url)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            _validate_rpc_url(invalid_url)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
             JsonRpcClient(invalid_url, timeout=2.0)
 
+    # Loopback HTTP desabilitado quando allow_loopback_http=False.
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        validate_rpc_url("http://127.0.0.1:8545", allow_loopback_http=False)
+
+    # `allow_private_ips=True` permite RFC1918 em HTTPS, mas mantém bloqueio de IMDS IPv4/IPv6.
+    assert (
+        validate_rpc_url("https://10.0.0.1/rpc", allow_private_ips=True) == "https://10.0.0.1/rpc"
+    )
+    for imds_url in (
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[fd00:ec2::254]/latest/meta-data/",
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_rpc_url(imds_url, allow_private_ips=True)
+
+    # Proteção contra DNS rebinding quando `resolve_dns=True`.
+    fake_dns: dict[str, list[tuple[Any, ...]]] = {
+        "rebind-imds-v4.example": [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))
+        ],
+        "rebind-imds-v6.example": [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd00:ec2::254", 443, 0, 0))
+        ],
+        "rebind-rfc1918.example": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 443))],
+        "rebind-cgnat.example": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.0.1", 443))],
+        "rebind-ula.example": [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fc00::1", 443, 0, 0))
+        ],
+        "rebind-loopback.example": [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
+        ],
+        "localhost": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 8545))],
+        "public-rpc.example": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    }
+
+    def _fake_getaddrinfo(host: str, port: Any, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
+        del port, args, kwargs
+        if host not in fake_dns:
+            raise socket.gaierror(f"host desconhecido: {host}")
+        return fake_dns[host]
+
+    with mock.patch("socket.getaddrinfo", side_effect=_fake_getaddrinfo):
+        for rebind_host in (
+            "rebind-imds-v4.example",
+            "rebind-imds-v6.example",
+            "rebind-rfc1918.example",
+            "rebind-cgnat.example",
+            "rebind-ula.example",
+            "rebind-loopback.example",
+            "unresolvable.example",
+        ):
+            with pytest.raises(ValueError, match="FAIL_CLOSED"):
+                validate_rpc_url(f"https://{rebind_host}/rpc", resolve_dns=True)
+            with pytest.raises(ValueError, match="FAIL_CLOSED"):
+                JsonRpcClient(f"https://{rebind_host}/rpc", timeout=2.0, resolve_dns=True)
+
+        assert (
+            validate_rpc_url("http://localhost:8545", resolve_dns=True) == "http://localhost:8545"
+        )
+        assert (
+            validate_rpc_url("https://public-rpc.example/rpc", resolve_dns=True)
+            == "https://public-rpc.example/rpc"
+        )
+
+    # Garante `ProxyHandler({})` explícito em `_NO_REDIRECT_OPENER` (sem herdar HTTP_PROXY/HTTPS_PROXY).
+    proxy_handlers = [
+        handler
+        for handler in _NO_REDIRECT_OPENER.handlers
+        if isinstance(handler, urllib.request.ProxyHandler)
+    ]
+    assert all(handler.proxies == {} for handler in proxy_handlers)
+
     redirect_target_hits: list[str] = []
+    proxy_hits: list[str] = []
+
+    class _TrapProxyHandler(BaseHTTPRequestHandler):
+        def _trap(self) -> None:
+            proxy_hits.append(f"{self.command} {self.path}")
+            self.send_response(599)
+            self.end_headers()
+
+        do_GET = _trap
+        do_POST = _trap
+        do_CONNECT = _trap
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
 
     class _RpcHardeningHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             content_length = int(self.headers.get("Content-Length", "0"))
             if content_length > 0:
                 self.rfile.read(content_length)
+            if self.path == "/valid":
+                body = b'{"jsonrpc":"2.0","id":1,"result":"0x66eee"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path == "/redirect":
                 self.send_response(302)
                 self.send_header("Location", "/target")
@@ -494,11 +621,57 @@ def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_r
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             del format, args
 
+    proxy_server = HTTPServer(("127.0.0.1", 0), _TrapProxyHandler)
     server = HTTPServer(("127.0.0.1", 0), _RpcHardeningHandler)
+    proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
+    proxy_thread.start()
     thread.start()
     try:
+        trap_proxy_url = f"http://127.0.0.1:{proxy_server.server_port}"
+        for env_key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"):
+            monkeypatch.setenv(env_key, trap_proxy_url)
+        for no_proxy_key in ("NO_PROXY", "no_proxy"):
+            monkeypatch.setenv(no_proxy_key, "")
+
         base_url = f"http://127.0.0.1:{server.server_port}"
+
+        # Mesmo importando agievm_verifier.rpc em processo limpo sob HTTP_PROXY/HTTPS_PROXY,
+        # _NO_REDIRECT_OPENER nunca registra ProxyHandler ativo e o tráfego ignora o proxy de ambiente.
+        sub_env = {
+            **os.environ,
+            "HTTP_PROXY": trap_proxy_url,
+            "HTTPS_PROXY": trap_proxy_url,
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        }
+        sub_env.pop("NO_PROXY", None)
+        sub_env.pop("no_proxy", None)
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import urllib.request; "
+                    "from agievm_verifier import rpc; "
+                    "active = [h for h in rpc._NO_REDIRECT_OPENER.handlers "
+                    "if isinstance(h, urllib.request.ProxyHandler) and getattr(h, 'proxies', {})]; "
+                    "assert active == [], active; "
+                    f"assert rpc.JsonRpcClient({f'{base_url}/valid'!r}, timeout=5.0).eth_chain_id() == 0x66EEE"
+                ),
+            ],
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert probe.returncode == 0, (
+            f"_NO_REDIRECT_OPENER herdou proxy de ambiente: {probe.stderr}"
+        )
+        assert proxy_hits == [], f"Proxy de ambiente foi acionado indevidamente: {proxy_hits}"
+
+        valid_client = JsonRpcClient(f"{base_url}/valid", timeout=5.0)
+        assert valid_client.eth_chain_id() == 0x66EEE
+        assert proxy_hits == [], f"Proxy de ambiente foi acionado indevidamente: {proxy_hits}"
 
         redirect_client = JsonRpcClient(f"{base_url}/redirect", timeout=5.0)
         with pytest.raises(JsonRpcError, match="FAIL_CLOSED"):
@@ -513,8 +686,11 @@ def test_json_rpc_client_rejects_ssrf_redirects_and_oversized_payloads_without_r
         with pytest.raises(JsonRpcError, match="FAIL_CLOSED"):
             oversized_err_client.call("eth_chainId")
     finally:
+        proxy_server.shutdown()
+        proxy_server.server_close()
         server.shutdown()
         server.server_close()
+        proxy_thread.join(timeout=2.0)
         thread.join(timeout=2.0)
 
     _assert_runtime_not_in_sys_modules()
@@ -785,5 +961,274 @@ def test_json_rpc_client_enforces_f01_strict_json_and_envelope_correlation() -> 
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+    _assert_runtime_not_in_sys_modules()
+
+
+def test_check_agievm_abi_drift_detects_seams_sha256_and_reason_codes_mismatch(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor fail-closed: `check_agievm_abi_drift.py` detecta drift em `seams` (`seams_sha256`, `reason_codes`, `sources`)."""
+    import copy
+    import importlib.util
+
+    _assert_runtime_not_in_sys_modules()
+
+    repo_root = Path(__file__).resolve().parents[3]
+    script_path = repo_root / "scripts" / "check_agievm_abi_drift.py"
+    spec = importlib.util.spec_from_file_location("check_agievm_abi_drift_under_test", script_path)
+    assert spec is not None and spec.loader is not None
+    drift_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(drift_mod)
+
+    manifest_path = (
+        Path(__file__).resolve().parents[1] / "src" / "agievm_verifier" / "abi" / "manifest.json"
+    )
+    base_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    # Constrói um par canônico determinístico contendo REJECTED_COMPOSITIONAL_RISK.
+    canonical_manifest = copy.deepcopy(base_manifest)
+    if "REJECTED_COMPOSITIONAL_RISK" not in canonical_manifest["seams"]["reason_codes"]:
+        canonical_manifest["seams"]["reason_codes"].append("REJECTED_COMPOSITIONAL_RISK")
+
+    # 1. Controle positivo: manifestos idênticos passam na checagem de paridade com check_seams=True.
+    assert (
+        drift_mod.check_parity(
+            canonical_manifest,
+            "agievm-client",
+            copy.deepcopy(canonical_manifest),
+            "arkhe-chain",
+            check_seams=True,
+        )
+        == []
+    )
+
+    # 2. Divergência em seams.seams_sha256 deve falhar fechado.
+    drifted_sha = copy.deepcopy(canonical_manifest)
+    drifted_sha["seams"]["seams_sha256"] = "0" * 64
+    sha_errors = drift_mod.check_parity(
+        drifted_sha,
+        "agievm-client",
+        canonical_manifest,
+        "arkhe-chain",
+        check_seams=True,
+    )
+    assert any("seams.seams_sha256" in err for err in sha_errors), sha_errors
+
+    # 3. Divergência em seams.reason_codes (ex.: ausência de REJECTED_COMPOSITIONAL_RISK) deve falhar fechado.
+    drifted_codes = copy.deepcopy(canonical_manifest)
+    drifted_codes["seams"]["reason_codes"] = [
+        code
+        for code in drifted_codes["seams"]["reason_codes"]
+        if code != "REJECTED_COMPOSITIONAL_RISK"
+    ]
+    code_errors = drift_mod.check_parity(
+        drifted_codes,
+        "agievm-client",
+        canonical_manifest,
+        "arkhe-chain",
+        check_seams=True,
+    )
+    assert any(
+        "seams.reason_codes" in err and "REJECTED_COMPOSITIONAL_RISK" in err for err in code_errors
+    ), code_errors
+
+    # 4. Divergência em seams.sources (ex.: hash de ActionGate.sol) deve falhar fechado.
+    drifted_sources = copy.deepcopy(canonical_manifest)
+    drifted_sources["seams"]["sources"]["ActionGate.sol"]["sha256"] = "f" * 64
+    source_errors = drift_mod.check_parity(
+        drifted_sources,
+        "agievm-client",
+        canonical_manifest,
+        "arkhe-chain",
+        check_seams=True,
+    )
+    assert any("seams.sources" in err and "ActionGate.sol" in err for err in source_errors), (
+        source_errors
+    )
+
+    # 5. Validação estrutural fechada em validate_abi_dir() rejeita seams ausente/malformado.
+    abi_src_dir = manifest_path.parent
+    bad_dir = tmp_path / "bad_seams_abi"
+    bad_dir.mkdir()
+    for artifact in abi_src_dir.glob("*.json"):
+        if artifact.name != "manifest.json":
+            (bad_dir / artifact.name).write_bytes(artifact.read_bytes())
+
+    invalid_seams_cases = [
+        ("missing_seams", lambda m: m.pop("seams", None)),
+        ("bad_schema", lambda m: m["seams"].__setitem__("schema_version", "agievm-seams-v999")),
+        ("bad_sha", lambda m: m["seams"].__setitem__("seams_sha256", "not-a-hex64")),
+        ("empty_codes", lambda m: m["seams"].__setitem__("reason_codes", [])),
+        (
+            "extra_source_key",
+            lambda m: m["seams"]["sources"]["ActionGate.sol"].__setitem__("extra", "forbidden"),
+        ),
+    ]
+    for case_name, mutator in invalid_seams_cases:
+        mutated = copy.deepcopy(canonical_manifest)
+        mutator(mutated)
+        (bad_dir / "manifest.json").write_text(json.dumps(mutated), encoding="utf-8")
+        _, dir_errors = drift_mod.validate_abi_dir(bad_dir, f"case-{case_name}")
+        assert any("seams" in err for err in dir_errors), (case_name, dir_errors)
+
+    _assert_runtime_not_in_sys_modules()
+
+
+def test_strict_hex_rejects_internal_whitespace_and_short_padded_bytes32_address() -> None:
+    """Teste consumidor fail-closed: rejeita whitespace interno/externo e palavras ABI curtas preenchidas com espaços."""
+    from agievm_verifier.abi import AbiError, hex_to_bytes
+    from agievm_verifier.agi_n1_receipt_canon import (
+        AGI_N1_RECEIPT_SEALED_TOPIC0,
+        _encode_address,
+        _encode_bytes32,
+        decode_agi_n1_receipt_sealed_log,
+        normalize_address,
+        normalize_bytes32,
+        parse_strict_hex_bytes,
+    )
+
+    _assert_runtime_not_in_sys_modules()
+
+    short_padded_bytes32 = "0xab" + (" " * 62)
+    spaced_bytes32 = "0x" + "  ".join(["aa"] * 32)
+    tabbed_bytes32 = "0x" + ("aa" * 16) + "\t" + ("bb" * 15) + "b"
+    trailing_nl_bytes32 = "0x" + ("aa" * 32) + "\n"
+    leading_ws_bytes32 = " 0x" + ("aa" * 32)
+    short_padded_address = "0xab" + (" " * 38)
+    spaced_address = "0x" + " ".join(["11"] * 20)
+    trailing_nl_address = "0x" + ("11" * 20) + "\n"
+
+    # 1. Contrato direto de parse_strict_hex_bytes.
+    assert parse_strict_hex_bytes("0x" + ("AB" * 32), expected_len=32) == b"\xab" * 32
+    assert parse_strict_hex_bytes("0x", allow_empty=True) == b""
+    for bad_hex in (
+        short_padded_bytes32,
+        spaced_bytes32,
+        trailing_nl_bytes32,
+        leading_ws_bytes32,
+        "0xab  cd",
+        "0xab\ncd",
+        "0xab\tcd",
+    ):
+        with pytest.raises(ValueError):
+            parse_strict_hex_bytes(bad_hex)
+
+    # 2. normalize_bytes32 e _encode_bytes32 devem rejeitar bytes32 preenchido com espaços/whitespace.
+    for bad_b32 in (
+        short_padded_bytes32,
+        spaced_bytes32,
+        tabbed_bytes32,
+        trailing_nl_bytes32,
+        leading_ws_bytes32,
+    ):
+        with pytest.raises(ValueError):
+            normalize_bytes32(bad_b32, "test_bytes32")
+        with pytest.raises(ValueError):
+            _encode_bytes32(bad_b32)
+
+    valid_b32 = "0x" + ("AB" * 32)
+    assert normalize_bytes32(valid_b32) == "0x" + ("ab" * 32)
+    assert len(_encode_bytes32(valid_b32)) == 32
+
+    # 3. normalize_address e _encode_address devem rejeitar address preenchido com espaços/whitespace.
+    for bad_addr in (short_padded_address, spaced_address, trailing_nl_address):
+        with pytest.raises(ValueError):
+            normalize_address(bad_addr, "test_address")
+        with pytest.raises(ValueError):
+            _encode_address(bad_addr)
+
+    valid_addr = "0x" + ("CD" * 20)
+    assert normalize_address(valid_addr) == "0x" + ("cd" * 20)
+    encoded_addr = _encode_address(valid_addr)
+    assert len(encoded_addr) == 32
+    assert encoded_addr[:12] == b"\x00" * 12
+
+    # 4. IndependentReplayBundle deve rejeitar bytes32 com espaços e canonical_payload com whitespace.
+    valid_bundle = IndependentReplayBundle.create(
+        chat_seed=CHAT_SEED,
+        model_id=MODEL_ID,
+        gas_cost=GAS_COST,
+        harness_hash=HARNESS_HASH,
+    )
+    for bad_field in ("chat_seed", "model_id", "harness_hash", "receipt_digest"):
+        kwargs = {
+            "chat_seed": CHAT_SEED,
+            "model_id": MODEL_ID,
+            "gas_cost": GAS_COST,
+            "harness_hash": HARNESS_HASH,
+            "receipt_digest": valid_bundle.receipt_digest,
+            bad_field: short_padded_bytes32,
+        }
+        with pytest.raises(IndependentReplayVerificationError, match=ERR_REPLAY_BUNDLE_INVALID):
+            IndependentReplayBundle(**kwargs)  # type: ignore[arg-type]
+
+    for bad_payload in ("0xab  cd", " 0xabcd ", "0xab\tcd", "0xab\ncd", "   ", "0x"):
+        with pytest.raises(IndependentReplayVerificationError, match=ERR_REPLAY_BUNDLE_INVALID):
+            IndependentReplayBundle(
+                chat_seed=CHAT_SEED,
+                model_id=MODEL_ID,
+                gas_cost=GAS_COST,
+                harness_hash=HARNESS_HASH,
+                receipt_digest=valid_bundle.receipt_digest,
+                canonical_payload=bad_payload,
+            )
+
+    # 5. decode_agi_n1_receipt_sealed_log deve rejeitar data com whitespace interno e aceitar payload válido.
+    empty_str_offset = (13 * 32).to_bytes(32, "big")
+    zero_word = b"\x00" * 32
+    valid_log_data = b"".join(
+        [
+            zero_word,  # model_id
+            empty_str_offset,  # off_model_name
+            empty_str_offset,  # off_model_version
+            zero_word,  # policy_id
+            empty_str_offset,  # off_policy_version
+            zero_word,  # evidence_coverage
+            zero_word,  # risk_score
+            zero_word,  # safety_reason_code
+            zero_word,  # safety_veto_hash
+            zero_word,  # consent_scope
+            zero_word,  # pii_commitment
+            zero_word,  # regulatory_trail_hash
+            zero_word,  # pinned_model_id
+            zero_word,  # empty string length = 0
+        ]
+    )
+    spaced_log_data_hex = "0x" + valid_log_data.hex()[:64] + "  " + valid_log_data.hex()[64:]
+    log_with_whitespace = {
+        "topics": [
+            AGI_N1_RECEIPT_SEALED_TOPIC0,
+            CHAT_SEED,
+            MODEL_ID,
+            HARNESS_HASH,
+        ],
+        "data": spaced_log_data_hex,
+    }
+    with pytest.raises(ValueError):
+        decode_agi_n1_receipt_sealed_log(log_with_whitespace)
+    decoded_valid = decode_agi_n1_receipt_sealed_log(
+        {**log_with_whitespace, "data": "0x" + valid_log_data.hex()}
+    )
+    assert decoded_valid["receipt_hash"] == CHAT_SEED
+
+    # 6. abi.hex_to_bytes deve rejeitar espaços internos/externos (inclusive 62 espaços em bytes32).
+    with pytest.raises(AbiError):
+        hex_to_bytes(spaced_bytes32, expected_len=32)
+    with pytest.raises(AbiError):
+        hex_to_bytes(short_padded_bytes32, expected_len=32)
+    with pytest.raises(AbiError):
+        hex_to_bytes("0xab  cd")
+    with pytest.raises(AbiError):
+        hex_to_bytes(" 0xabcd ")
+    with pytest.raises(AbiError):
+        hex_to_bytes("0xabcd\n")
+    with pytest.raises(AbiError):
+        hex_to_bytes("0x" + ("a" * 63), expected_len=32)
+
+    # Controles positivos de abi.hex_to_bytes.
+    assert hex_to_bytes("0x" + ("aa" * 32), expected_len=32) == b"\xaa" * 32
+    assert hex_to_bytes("0x") == b""
+    assert hex_to_bytes("0x1") == b"\x01"
 
     _assert_runtime_not_in_sys_modules()

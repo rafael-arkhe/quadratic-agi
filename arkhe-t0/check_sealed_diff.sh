@@ -100,11 +100,40 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 repo_root, base_ref, head_ref = sys.argv[1], sys.argv[2], sys.argv[3]
 MANIFEST_RE = re.compile(r"^arkhe-t[0-9]+/T[0-9]+\.json$")
 CROSS_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+:")
 COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
+
+
+def _reject_non_finite_json_constant(token: str) -> object:
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não finita proibida pela disciplina AACA/F0.1: {token!r}"
+    )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in result or nfc_key in seen_nfc:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+            )
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def loads_strict_json(raw_text: str) -> object:
+    return json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
 
 
 def is_manifest_sealed(doc: dict) -> bool:
@@ -187,9 +216,12 @@ for manifest_path in manifests:
         print(f"❌ Failed to read manifest '{manifest_path}' from {base_commit}.", file=sys.stderr)
         sys.exit(1)
     try:
-        data = json.loads(raw.decode("utf-8"))
-    except Exception as exc:
-        print(f"❌ Failed to parse manifest '{manifest_path}' in {base_commit}: {exc}", file=sys.stderr)
+        data = loads_strict_json(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        print(
+            f"❌ Failed to parse manifest '{manifest_path}' in {base_commit}: JSON inválido: {exc}",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     sigs = data.get("signatures")
@@ -304,9 +336,9 @@ def verify_successor_manifest_in_head(manifest_path: str, raw_bytes: bytes, data
             with open(p_tmp, "wb") as f:
                 f.write(cosign_pub_bytes)
             try:
-                bundle_json = json.loads(bundle_bytes.decode("utf-8"))
-            except Exception:
-                return False, f"sigstore_bundle '{bundle_rel}' is not valid JSON"
+                bundle_json = loads_strict_json(bundle_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                return False, f"sigstore_bundle '{bundle_rel}' is not valid JSON (JSON inválido: {exc})"
             cmd = ["cosign", "verify-blob", "--key", p_tmp, "--bundle", b_tmp]
             if not (isinstance(bundle_json, dict) and bundle_json.get("rekorBundle") is not None):
                 cmd.extend(["--offline", "--insecure-ignore-tlog"])
@@ -326,9 +358,13 @@ for head_manifest in head_manifests:
     if raw_head is None:
         continue
     try:
-        head_doc = json.loads(raw_head.decode("utf-8"))
-    except Exception:
-        continue
+        head_doc = loads_strict_json(raw_head.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        print(
+            f"❌ Failed to parse manifest '{head_manifest}' in {head_commit}: JSON inválido: {exc}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     if not isinstance(head_doc, dict):
         continue
     sup_list = head_doc.get("supersedes_artifacts")
@@ -392,9 +428,16 @@ for changed in changed_files:
         if changed in unsealed_base_manifests:
             head_bytes = git_blob_bytes(head_commit, changed)
             try:
-                head_data = json.loads(head_bytes.decode("utf-8")) if head_bytes is not None else None
-            except Exception:
-                head_data = None
+                head_data = (
+                    loads_strict_json(head_bytes.decode("utf-8"))
+                    if head_bytes is not None
+                    else None
+                )
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                violations.append(
+                    f"❌ Manifesto em HEAD '{changed}' rejeitado na selagem inicial (JSON inválido: {exc})."
+                )
+                continue
             if head_data is not None and is_manifest_sealed(head_data):
                 restorations.append(
                     f"🔐 Initial sealing applied to previously unsigned manifest '{changed}'."

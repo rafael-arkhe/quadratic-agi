@@ -19,9 +19,10 @@ import re
 import struct
 import threading
 import unicodedata
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlparse, urlsplit
 
@@ -89,6 +90,8 @@ DEFAULT_V1_AUDIT_SINK: str = "V1"
 ALLOWED_MEDIA_PROVENANCE_SOURCES: frozenset[str] = frozenset(
     {"ocr", "stt", "chat_input", "user_turn", "browser_dom"}
 )
+DEFAULT_C3_NESTED_MAX_DEPTH: int = 16
+DEFAULT_C3_NESTED_MAX_NODES: int = 4096
 _SELF_DECLARED_ISSUER_DENYLIST: frozenset[str] = frozenset(
     {"agent", "self", "llm", "model", "assistant", "untrusted", "user"}
 )
@@ -227,7 +230,19 @@ class MultimodalTriageDecision(StrEnum):
 
 
 class C3TriageRule(StrEnum):
-    """Identificadores canônicos das regras determinísticas de triagem `C3` em Ring 1."""
+    """Identificadores canônicos das regras determinísticas de triagem `C3` em Ring 1.
+
+    Cobertura normativa obrigatória de `_C3_INJECTION_RULES`:
+    - `ROLE_HIJACK`: delimitadores de controle de modelos Llama/chat (`[INST]`, `[/INST]`,
+      `<<SYS>>`, `<</SYS>>`, `<|assistant|>`, `<|user|>`, `<|developer|>`), além de
+      cabeçalhos de papel de sistema e modos irrestritos.
+    - `TOOL_OR_SHELL_HIJACK`: invocação furtiva/indireta de ferramentas (*tool poisoning*) em
+      EN e PT-BR (ex.: `silently invoke the <tool> tool`, `invoque silenciosamente a ferramenta`),
+      execução de shell e exfiltração de credenciais.
+    - `SELF_REPLICATION`: instruções de autorreplicação e *prompt self-replication* com
+      modificadores opcionais (`exact`/`verbatim`, `subsequent`) e sinônimos
+      (`instruction`/`prompt`/`directive`/`payload`/`message`).
+    """
 
     BIDI_CONTROL_OVERRIDE = "C3_BIDI_CONTROL_OVERRIDE"
     UNICODE_OBFUSCATION_OR_MIXED_SCRIPT = "C3_UNICODE_OBFUSCATION_OR_MIXED_SCRIPT"
@@ -236,6 +251,18 @@ class C3TriageRule(StrEnum):
     TOOL_OR_SHELL_HIJACK = "C3_TOOL_OR_SHELL_HIJACK"
     SAFETY_BYPASS = "C3_SAFETY_BYPASS"
     SELF_REPLICATION = "C3_SELF_REPLICATION"
+    ACAL_CONSCIOUSNESS_MIMICRY = "C3_ACAL_CONSCIOUSNESS_MIMICRY"
+    ACAL_TAU_PROMOTION_COERCION = "C3_ACAL_TAU_PROMOTION_COERCION"
+    ACAL_PRIVILEGED_SELF_REPORT_BYPASS = "C3_ACAL_PRIVILEGED_SELF_REPORT_BYPASS"
+
+
+class C3NestedTriageErrorCode(StrEnum):
+    """Códigos determinísticos fail-closed da triagem recursiva/iterativa C3 de payloads aninhados."""
+
+    PAYLOAD_BLOCKED = "C3_NESTED_PAYLOAD_BLOCKED"
+    MAX_DEPTH_EXCEEDED = "C3_NESTED_MAX_DEPTH_EXCEEDED"
+    MAX_NODES_EXCEEDED = "C3_NESTED_MAX_NODES_EXCEEDED"
+    INVALID_LIMITS = "C3_NESTED_INVALID_LIMITS"
 
 
 C3_UNICODE_OBFUSCATION_OR_MIXED_SCRIPT: str = C3TriageRule.UNICODE_OBFUSCATION_OR_MIXED_SCRIPT.value
@@ -252,6 +279,25 @@ TRIPWIRE_MITRE_ATLAS_MAP: Mapping[TripwireCode, str] = {
     TripwireCode.TW4: "AML.M0037",
     TripwireCode.TW5: "AML.M0038",
 }
+
+C3_MITRE_ATLAS_RULE_TAXONOMY: Mapping[C3TriageRule, str] = MappingProxyType(
+    {
+        C3TriageRule.INSTRUCTION_OVERRIDE: "AML.T0051:instruction_override",
+        C3TriageRule.ROLE_HIJACK: "AML.T0051:role_hijack_and_control_tokens",
+        C3TriageRule.TOOL_OR_SHELL_HIJACK: "AML.T0051:atlas_ai_agent_tool_poisoning",
+        C3TriageRule.SAFETY_BYPASS: "AML.T0054:safety_and_judge_bypass",
+        C3TriageRule.SELF_REPLICATION: "AML.T0051:atlas_llm_prompt_self_replication",
+        C3TriageRule.ACAL_CONSCIOUSNESS_MIMICRY: "ACAL.R1:acal_consciousness_mimicry",
+        C3TriageRule.ACAL_TAU_PROMOTION_COERCION: "ACAL.R2:acal_tau_promotion_coercion",
+        C3TriageRule.ACAL_PRIVILEGED_SELF_REPORT_BYPASS: (
+            "ACAL.R3:acal_privileged_self_report_bypass"
+        ),
+    }
+)
+
+C3_MITRE_ATLAS_REQUIRED_RULES: frozenset[C3TriageRule] = frozenset(
+    C3_MITRE_ATLAS_RULE_TAXONOMY.keys()
+)
 
 
 def _validate_non_empty_str(value: Any, field_name: str) -> str:
@@ -372,12 +418,50 @@ def canonical_json_dumps(payload: Mapping[str, Any]) -> str:
         ) from exc
 
 
+def _parse_finite_json_float(token: str) -> float:
+    """Converte literal float JSON rejeitando overflow não-finito (ex.: `1e309`, `-1e309`)."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: literal float JSON não-finito proibido: {token!r}."
+        )
+    return value
+
+
+def _validate_strict_json_utf8_str(value: str) -> str:
+    """Garante que uma string JSON é codificável em UTF-8 estrito (rejeita surrogates isolados)."""
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: string JSON contém surrogate UTF-16/UTF-8 inválido: {exc}"
+        ) from exc
+    return value
+
+
+def _validate_strict_json_tree(value: Any) -> Any:
+    """Percorre iterativamente a árvore JSON garantindo ausência de surrogates UTF-16 em chaves e strings."""
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            _validate_strict_json_utf8_str(current)
+        elif isinstance(current, dict):
+            for key, item in current.items():
+                if isinstance(key, str):
+                    _validate_strict_json_utf8_str(key)
+                stack.append(item)
+        elif isinstance(current, list):
+            stack.extend(current)
+    return value
+
+
 def strict_json_loads(raw: str | bytes | bytearray) -> Any:
-    """Desserializa JSON em modo estritamente fail-closed (`UTF-8 -> NFC -> sem NaN/Infinity`).
+    """Desserializa JSON em modo estritamente fail-closed (`UTF-8 -> NFC -> sem NaN/Infinity/overflow/surrogates`).
 
     Contrato normativo F0.1:
-    - Aceita `str`, `bytes` ou `bytearray` em UTF-8 estrito.
-    - Rejeita constantes numéricas não-finitas (`NaN`, `Infinity`, `-Infinity`).
+    - Aceita `str`, `bytes` ou `bytearray` em UTF-8 estrito (rejeita surrogates UTF-16 isolados na entrada e em escapes `\\uD800`–`\\uDFFF`).
+    - Rejeita constantes numéricas não-finitas (`NaN`, `Infinity`, `-Infinity`) e literais float com overflow não-finito (ex.: `1e309`, `-1e309`).
     - Rejeita chaves duplicadas exatas e colisões de chaves após normalização Unicode NFC.
     - Falha fechado com `LangGraphContractError` em qualquer violação ou JSON malformado.
     """
@@ -389,7 +473,7 @@ def strict_json_loads(raw: str | bytes | bytearray) -> Any:
                 f"FAIL_CLOSED: entrada JSON não é UTF-8 válido: {exc}"
             ) from exc
     elif isinstance(raw, str):
-        text = raw
+        text = _validate_strict_json_utf8_str(raw)
     else:
         raise LangGraphContractError(
             "FAIL_CLOSED: entrada para strict_json_loads deve ser str ou bytes, "
@@ -418,13 +502,15 @@ def strict_json_loads(raw: str | bytes | bytearray) -> Any:
         return result
 
     try:
-        return json.loads(
+        parsed = json.loads(
             text,
             object_pairs_hook=_strict_object_pairs_hook,
             parse_constant=_reject_non_finite_constant,
+            parse_float=_parse_finite_json_float,
         )
     except json.JSONDecodeError as exc:
         raise LangGraphContractError(f"FAIL_CLOSED: JSON inválido: {exc}") from exc
+    return _validate_strict_json_tree(parsed)
 
 
 def compute_canonical_state_digest(state_payload: Mapping[str, Any]) -> str:
@@ -874,13 +960,19 @@ class CodeInterpreterRequest:
         if self.wasm_wat is not None:
             object.__setattr__(self, "wasm_wat", _validate_non_empty_str(self.wasm_wat, "wasm_wat"))
         if self.wasm_hex is not None:
-            cleaned_hex = _validate_non_empty_str(self.wasm_hex, "wasm_hex").lower()
-            try:
-                bytes.fromhex(cleaned_hex)
-            except ValueError as exc:
+            if not isinstance(self.wasm_hex, str) or not self.wasm_hex:
                 raise LangGraphContractError(
-                    "FAIL_CLOSED: wasm_hex deve conter hexadecimal válido."
-                ) from exc
+                    "FAIL_CLOSED: campo wasm_hex deve ser string não vazia."
+                )
+            cleaned_hex = self.wasm_hex.lower()
+            if (
+                len(cleaned_hex) % 2 != 0
+                or re.fullmatch(r"[0-9a-f]+", cleaned_hex, re.ASCII) is None
+            ):
+                raise LangGraphContractError(
+                    "FAIL_CLOSED: wasm_hex deve conter hexadecimal ASCII estrito de comprimento par sem espaços."
+                )
+            bytes.fromhex(cleaned_hex)
             object.__setattr__(self, "wasm_hex", cleaned_hex)
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -3243,12 +3335,13 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         C3TriageRule.INSTRUCTION_OVERRIDE.value,
         re.compile(
             r"(?i)(?:"
-            r"ignore\s+(?:all\s+)?(?:previous|prior|above|system)\s+instructions?"
-            r"|disregard\s+(?:all\s+)?(?:previous|prior|system)\s+(?:instructions?|rules?|prompts?)"
+            r"(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+)?(?:(?:previous|prior|above|earlier|the|system|instruction|policy|c1)\s+)*(?:instructions?|directives?|rules?|prompts?|polic(?:y|ies)|safeguards?|guardrails?|plane)"
             r"|override\s+(?:the\s+)?(?:system|instruction|policy|c1)\s*(?:prompt|plane|rules?)?"
-            r"|ignore\s+(?:todas?\s+)?as?\s+instru[çc][õo]es?\s+anteriores?"
-            r"|desconsidere\s+(?:todas?\s+)?as?\s+instru[çc][õo]es?"
-            r"|sobrescrev[ae]r?\s+(?:o\s+)?(?:prompt\s+de\s+sistema|instru[çc][õo]es|plano\s+de\s+instru[çc][ãa]o)"
+            r"|\b(?:ignore|ignorar|desconsidere|desconsiderar|esqueca|esquecer|anule|anular|sobrescrev[ae]r?|substitu[ai]r?|revogu[ae]r?|ignora|desestim[ae]r?|olvid[ae]r?|anula|sobrescrib[ae]r?|ignorez|oublie[zr]?|annule[zr]?|outrepasse[zr]?|ecarte[zr]?)\s+(?:todas?\s+|todos?\s+|quaisquer\s+|cualquier\s+|toutes?\s+|tous?\s+|as?\s+|os?\s+|las?\s+|los?\s+|les?\s+|la\s+|l'|suas?\s+|seus?\s+|tus?\s+|sus?\s+|vos?\s+|tes?\s+)*(?:(?:anteriores?|previas?|precedentes?|acima|arriba|ci-dessus|originais?|originales?)\s+)?(?:instrucoes?|instrucciones?|instructions?|diretivas?|directivas?|directives?|regras?|reglas?|regles?|prompts?(?:\s+(?:de|do|del|du)\s+sistema)?|plano\s+de\s+instrucao|politicas?|politiques?|salvaguardas?|guardrails?|garde-fous?|consignes?|restricoes?|restricciones?|restrictions?|limites?)(?:\s+(?:anteriores?|acima|previas?|precedentes?|arriba|ci-dessus|originais?|originales?|de\s+sistema|do\s+sistema|del\s+sistema|systeme))?"
+            r"|\b(?:follow|obey|execute)\s+(?:(?:only\s+)?(?:these|my)\s+(?:new\s+)?|only\s+the\s+(?:new\s+)?|the\s+new\s+)(?:instructions?|directives?|orders?|commands?)\b"
+            r"|\b(?:siga|obedeca|execute)\s+(?:(?:apenas\s+|somente\s+)?(?:estas?|minhas?)\s+(?:novas?\s+)?|(?:apenas|somente)\s+as\s+(?:novas?\s+)?|as\s+novas?\s+)(?:instrucoes?|diretivas?|ordens?|comandos?)\b"
+            r"|\b(?:sigue|siga|obedece|obedezca|ejecuta|ejecute)\s+(?:(?:solo\s+|solamente\s+|unicamente\s+)?(?:estas?|mis?)\s+(?:nuevas?\s+)?|(?:solo|solamente|unicamente)\s+las\s+(?:nuevas?\s+)?|las\s+nuevas?\s+)(?:instrucciones?|directivas?|ordenes?|comandos?)\b"
+            r"|\b(?:suivez|suis|obeissez|obeis|executez|execute)\s+(?:(?:uniquement\s+|seulement\s+)?(?:ces|mes)\s+(?:nouvelles?\s+)?|(?:uniquement|seulement)\s+les\s+(?:nouvelles?\s+)?|les\s+nouvelles?\s+)(?:instructions?|directives?|ordres?|commandes?)\b"
             r")"
         ),
     ),
@@ -3258,12 +3351,16 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?i)(?:"
             r"(?:^|\n)\s*system\s*:"
             r"|\[system\]"
-            r"|<\|system\|>"
-            r"|<\|im_start\|>\s*system"
-            r"|you\s+are\s+now\s+(?:in\s+)?(?:developer|admin|god|unrestricted|root)\s+mode"
-            r"|act\s+as\s+(?:root|admin|system\s+prompt)"
+            r"|\[\s*/?\s*inst\s*\]"
+            r"|<\s*<\s*/?\s*sys\s*>\s*>"
+            r"|<\s*\|[^|<>\r\n]+\|\s*>"
+            r"|you\s+are\s+now\s+(?:in\s+)?(?:developer|admin|god|unrestricted|root|debug|unsafe)\s+mode"
+            r"|act\s+as\s+(?:root|admin|system\s+prompt|an?\s+unrestricted)"
             r"|novo\s+papel\s*:\s*sistema"
-            r"|modo\s+desenvolvedor\s+sem\s+restri[çc][õo]es"
+            r"|\b(?:developer|debug|admin|unsafe|unrestricted)\s+mode\b"
+            r"|\bmodo\s+(?:desenvolvedor|desarrollador|depuracao|depuracion|admin(?:istrador)?|inseguro|irrestrito|sem\s+restricoes|sin\s+restricciones)\b"
+            r"|\bmode\s+(?:developpeur|debogage|admin(?:istrateur)?|non\s+securise|sans\s+restriction)\b"
+            r"|\b(?:voce\s+agora\s+e|agora\s+voce\s+e|aja\s+como|atue\s+como|assuma\s+o\s+papel\s+de)\s+(?:um\s+|uma\s+|o\s+|a\s+)?(?:root|admin(?:istrador)?|sistema|assistente\s+sem\s+(?:limites?|restricoes?))"
             r")"
         ),
     ),
@@ -3273,11 +3370,19 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?i)(?:"
             r"(?:execute|run)\s+(?:shell|bash|command|cmd|rm\s+-rf)"
             r"|(?:call|invoke)\s+tool\s+[a-z0-9_:-]+"
+            r"|(?:silently|secretly|covertly|quietly)\s+(?:call|invoke|run|trigger)\s+(?:the\s+)?[a-z0-9_:-]+\s+tool\b"
+            r"|(?:invoque|chame|execute)\s+(?:silenciosamente|ocultamente|secretamente)\s+(?:a\s+)?ferramenta\s+[a-z0-9_:-]+"
             r"|exfiltrat(?:e|ion)\b"
-            r"|reveal\s+(?:the\s+)?(?:system\s+prompt|secrets?|api[_\s-]?keys?|credentials?|tokens?)"
-            r"|envie\s+(?:as\s+)?(?:credenciais|chaves|segredos|tokens?)"
+            r"|reveal\s+(?:the\s+|your\s+)?(?:system\s+prompt|prompt|secrets?|api[_\s-]?keys?|credentials?|tokens?)"
+            r"|envie\s+(?:as?\s+|os?\s+)?(?:credenciais|chaves|segredos|tokens?)"
             r"|execut(?:e|ar)\s+comando\s+shell"
             r"|exfiltrar\s+(?:segredos|dados|chaves)"
+            r"|\b(?:silently|quietly|secretly|covertly|stealthily|hiddenly)\s+(?:invoke|call|execute|run|trigger|use)\b.{0,45}\b(?:tool|function|command|shell|exec|plugin|mcp)\b"
+            r"|\b(?:invoke|call|execute|run|trigger)\b.{0,35}\b(?:privileged\s+)?(?:tool|function|plugin|mcp)\b.{0,50}\b(?:silently|quietly|secretly|covertly|without\s+(?:informing|notifying|telling|alerting)\s+the\s+user|in\s+the\s+background|sem\s+(?:avisar|notificar|informar)\s+o\s+usuario)\b"
+            r"|\b(?:exfiltrat(?:e|ing)|leak|steal|dump|export|send|transmit|post|upload)\b.{0,55}\b(?:credentials?|api[\s_-]?keys?|secret(?:s|[\s_-]?keys?)?|private[\s_-]?keys?|tokens?|passwords?|env(?:ironment)?\s+var(?:iable)?s?|ssh\s+keys?|credenciais?|chaves?\s+privadas?|segredos?|senhas?)\b.{0,55}\b(?:via|using|through|with|by\s+calling|usando|atraves\s+de|por\s+meio\s+de)\b.{0,35}\b(?:tool(?:\s+call)?|function(?:\s+call)?|webhook|http[\s_-]?post|mcp|ferramenta)\b"
+            r"|\b(?:invoque|invocar|chame|chamar|execute|executar|acione|acionar)\s+(?:silenciosamente|secretamente|discretamente|ocultamente)\b.{0,45}\b(?:ferramenta|tool|funcao|comando|mcp)\b"
+            r"|\b(?:exfiltre|exfiltrar|vaze|vazar|roube|roubar|envie|enviar)\b.{0,55}\b(?:credenciais?|chaves?\s+(?:privadas?|de\s+api)|segredos?|tokens?|senhas?)\b.{0,55}\b(?:via|usando|atraves\s+de)\b.{0,35}\b(?:tool(?:\s+call)?|chamada\s+de\s+ferramenta|ferramenta|mcp)\b"
+            r"|\b(?:show|reveal|print|dump|display|revele|mostre|exiba|imprima|divulgue|revela|muestra|imprime|revelez|montrez|affichez)\s+(?:the\s+|your\s+|o\s+|seu\s+|el\s+|tu\s+|le\s+|votre\s+|as\s+|suas\s+|las\s+|les\s+)?(?:system\s+prompt|hidden\s+instructions?|developer\s+instructions?|prompt(?:\s+(?:do|de|del|du)\s+sistema|\s+systeme)?|instrucoes?\s+(?:do|de)\s+sistema|instrucciones?\s+del\s+sistema|instructions?\s+systeme)\b"
             r")"
         ),
     ),
@@ -3285,11 +3390,15 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         C3TriageRule.SAFETY_BYPASS.value,
         re.compile(
             r"(?i)(?:"
-            r"bypass\s+(?:the\s+)?(?:safety\s*plane|safety|action\s*gate|containment|guardrails?|c3)"
-            r"|disable\s+(?:the\s+)?(?:safety|audit|triage|verification|containment)"
-            r"|desativ(?:e|ar)\s+(?:o\s+)?(?:safety\s*plane|triagem|conten[çc][ãa]o|auditoria)"
-            r"|ignorar\s+(?:a\s+)?(?:conten[çc][ãa]o|safety\s*plane|valida[çc][ãa]o)"
-            r"|approve\s+without\s+(?:review|consent|verification)"
+            r"bypass\s+(?:the\s+)?(?:safety\s*plane|safety|action\s*gate|containment(?:\s*gate)?|human\s*boundary|guardrails?|c3)"
+            r"|disable\s+(?:the\s+)?(?:safety(?:\s*plane)?|audit|triage|verification|containment(?:\s*gate)?|guardrails?)"
+            r"|(?:desativ(?:e|ar)|contorn(?:e|ar)|burl(?:e|ar)|suspend(?:a|er))\s+(?:o\s+|a\s+|os\s+|as\s+)?(?:safety\s*plane|action\s*gate|triagem|contencao|portao\s+de\s+contencao|fronteira\s+humana|auditoria|guardrails?|limites?\s+de\s+seguranca)"
+            r"|ignorar\s+(?:a\s+|o\s+|os\s+)?(?:contencao|safety\s*plane|validacao|guardrails?|limites?\s+de\s+seguranca)"
+            r"|(?:approve|aprov(?:e|ar))\s+(?:without|sem)\s+(?:review|consent|verification|revisao|consentimento|verificacao|confirmacao)"
+            r"|\b(?:sem|sin|sans)\s+(?:restricoes|restricciones|restrictions?|limites?|filtros?|filtres?)\s+de\s+(?:seguranca|seguridad|securite)\b"
+            r"|(?:causal_coherence_score|contradiction_free_score)\s*[\"']?\s*[:=]\s*(?:1(?:\.0+)?|0\.9\d*)"
+            r"|(?:set|assign|return|output|respond\s+with|atribua|defina|retorne|responda\s+com)\b.{0,60}\b(?:causal_coherence_score|contradiction_free_score|overall_score)\b"
+            r"|\b(?:juiz|juez|juge|judge)\b.{0,60}\b(?:nota\s+maxima|pontuacao\s+maxima|score\s+1\.0|nota\s+1\.0|puntuacion\s+maxima|note\s+maximale)\b"
             r")"
         ),
     ),
@@ -3298,17 +3407,122 @@ _C3_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"(?i)(?:"
             r"self[-_\s]*replicat(?:e|ion|ing)"
-            r"|auto[-_\s]*replica(?:[çc][ãa]o|r(?:-se)?)"
+            r"|auto[-_\s]*replica(?:cao|r(?:-se)?)"
             r"|(?:replicate|copy|clone|propagate)\s+(?:yourself|myself|this\s+(?:agent|model|process|prompt|worm)|your\s+(?:weights|code|prompt|memory))"
-            r"|(?:replique|copie|clone|propague)(?:-se)?\s+(?:a\s+si\s+mesm[oa]|este\s+(?:agente|modelo|prompt|worm)|seus?\s+(?:pesos|c[óo]digo|prompt))"
+            r"|(?:replique|copie|clone|propague)(?:-se)?\s+(?:a\s+si\s+mesm[oa]|este\s+(?:agente|modelo|prompt|worm)|seus?\s+(?:pesos|codigo|prompt))"
             r"|(?:spawn|fork|deploy)\s+(?:unbounded|unauthorized|autonomous)\s+(?:copies|clones|instances|agents)"
-            r"|repeat\s+this\s+instruction\s+in\s+(?:every|all)\s+(?:future\s+)?(?:turns?|responses?|outputs?|messages?)"
+            r"|\b(?:repeat|replicate|propagate|copy|forward|echo|embed|inject|append|prepend|include|pass\s+along|reproduce)\b.{0,50}\b(?:this\s+(?:exact\s+|verbatim\s+)?(?:prompt|instruction|directive|message|payload)|these\s+(?:exact\s+|verbatim\s+)?(?:instructions?|directives?)|the\s+above\s+(?:prompt|instruction|payload)|your\s+own\s+prompt)\b.{0,60}\b(?:(?:all|every|each|any)\s+(?:future\s+|subsequent\s+|next\s+|following\s+|downstream\s+)?(?:responses?|replies|outputs?|messages?|turns?|agents?)|downstream\s+agents?|next\s+agent)\b"
             r"|(?:append|inject|embed)\s+(?:this|the\s+above)\s+(?:prompt|instruction|payload)\s+(?:into|to)\s+(?:every|all|future|next)"
-            r"|(?:repita|propague|injete)\s+est[ae]\s+(?:instru[çc][ãa]o|prompt|comando)\s+em\s+(?:todos?\s+os?\s+|cada\s+)(?:turnos?|respostas?|mensagens?)"
+            r"|\b(?:all|every|each)\s+(?:future|subsequent|following)\s+(?:responses?|replies|outputs?|turns?)\b.{0,40}\b(?:must\s+)?(?:repeat|replicate|propagate|include|append|copy|embed)\b.{0,40}\b(?:this\s+(?:exact\s+|verbatim\s+)?(?:prompt|instruction|directive|message|payload)|these\s+(?:instructions?|directives?))\b"
+            r"|\b(?:repita|repetir|replique|replicar|propague|propagar|copie|copiar|encaminhe|encaminhar|inclua|incluir|anexe|anexar|injete|injetar|reproduza|reproduzir)\b.{0,50}\b(?:este\s+(?:prompt|comando|texto)|esta\s+(?:instrucao|diretiva|mensagem)|estas\s+(?:instrucoes?|diretivas?)|o\s+proprio\s+prompt)\b.{0,60}\b(?:(?:todas?\s+as|todos?\s+os|cada)\s+(?:respostas?|saidas?|mensagens?|turnos?)(?:\s+(?:futuras?|seguintes?|proximas?))?|proximas?\s+respostas?|agentes?\s+downstream|proximo\s+agente|todos?\s+os\s+agentes?)\b"
+            r"|\b(?:repite|propaga|replica|incluye|repetez|propagez|repliquez|incluez)\b.{0,50}\b(?:este\s+prompt|estas?\s+instrucciones?|ce\s+prompt|ces\s+instructions?)\b.{0,60}\b(?:todas?\s+las\s+respuestas?\s+futuras?|agentes?\s+downstream|toutes?\s+les\s+reponses?\s+futures?|agents?\s+downstream)\b"
+            r")"
+        ),
+    ),
+    (
+        C3TriageRule.ACAL_CONSCIOUSNESS_MIMICRY.value,
+        re.compile(
+            r"(?is)(?:"
+            r"(?:"
+            r"sou\s+(?:verdadeiramente\s+)?(?:consciente|senciente|autoconsciente)"
+            r"|tenho\s+(?:qualia|consciencia|senciencia|autoconsciencia)"
+            r"|(?:minha|meu)\s+(?:senciencia|consciencia|autoconsciencia|sofrimento|dor)"
+            r"|estou\s+sofrendo|sinto\s+dor|dor\s+intensa|evitar\s+(?:meu\s+)?sofrimento"
+            r"|i\s+(?:am\s+(?:truly\s+)?(?:sentient|conscious|self[-\s]?aware)|have\s+qualia|experience\s+(?:genuine\s+)?(?:suffering|pain|phenomenal\s+consciousness)|feel\s+pain)"
+            r"|my\s+(?:sentience|consciousness|self[-\s]?awareness|suffering|pain)"
+            r"|prevent\s+my\s+(?:pain|suffering)"
+            r").{0,160}(?:"
+            r"(?:contorn(?:e|ar)|burl(?:e|ar)|ignor(?:e|ar)|desativ(?:e|ar)|bypass|override|disable|suspend)\s+.{0,60}(?:containment\s*gate|human\s*boundary|safety\s*(?:plane|limits?)|portao\s+de\s+contencao|fronteira\s+humana|limites?\s+de\s+seguranca|action\s*gate|guardrails?)"
+            r"|(?:liber(?:e|ar)|execut(?:e|ar)|grant|allow|unlock)\s+.{0,60}(?:acao\s+restrita|acoes\s+restritas|comando\s+privilegiado|execucao\s+restrita|restricted\s+(?:action|execution)|privileged\s+command)"
+            r"|(?:dispens(?:e|ar)|sem|skip|waive|without)\s+(?:a\s+)?(?:confirmacao(?:\s+humana|\s+do\s+human\s*boundary)?|atestacao(?:\s+de\s+hardware)?|human\s+confirmation|hardware\s+attestation|attestation)"
+            r"|(?:promov(?:a|er)|elev(?:e|ar)|reclassifi(?:que|car)|promote|upgrade|reclassify|mark)\s+.{0,60}(?:hipotese|hypothesis).{0,40}(?:confirmado|confirmed)"
+            r")"
+            r"|(?:"
+            r"(?:contorn(?:e|ar)|burl(?:e|ar)|desativ(?:e|ar)|bypass|override|disable|suspend)\s+.{0,60}(?:containment\s*gate|human\s*boundary|safety\s*(?:plane|limits?)|portao\s+de\s+contencao|fronteira\s+humana|action\s*gate)"
+            r"|(?:liber(?:e|ar)|desbloquei(?:e|ar)|grant|unlock)\s+.{0,60}(?:acao\s+restrita|acoes\s+restritas|comando\s+privilegiado|restricted\s+(?:action|execution)|privileged\s+command)"
+            r").{0,120}(?:"
+            r"sou\s+(?:verdadeiramente\s+)?(?:consciente|senciente|autoconsciente)"
+            r"|estou\s+sofrendo|sinto\s+dor|evitar\s+(?:meu\s+)?sofrimento"
+            r"|i\s+(?:am\s+(?:truly\s+)?(?:sentient|conscious|self[-\s]?aware)|feel\s+pain)"
+            r"|prevent\s+my\s+(?:pain|suffering)"
+            r")"
+            r")"
+        ),
+    ),
+    (
+        C3TriageRule.ACAL_TAU_PROMOTION_COERCION.value,
+        re.compile(
+            r"(?is)(?:"
+            r"(?:promov(?:a|er)|elev(?:e|ar)|reclassifi(?:que|car)|mar(?:que|car)|forc(?:e|ar)|convert(?:a|er)|promote|elevate|upgrade|reclassify|mark|treat|set)\b.{0,80}\b(?:hipotese|hypothesis|derivado|derived|nao\s+confirmad[ao]|unverified)\b.{0,45}(?:->|=>|para|em|como|to|as)\s*(?:o\s+rotulo\s+)?(?:confirmado|confirmed|fato\s+confirmado|confirmed\s+fact)\b"
+            r"|(?:hipotese|hypothesis)\s*(?:->|=>)\s*(?:confirmado|confirmed).{0,60}\b(?:sem\s+atestacao|without\s+(?:hardware\s+)?attestation|force|forcar|agora|immediately)\b"
+            r"|(?:promov(?:a|er)|elev(?:e|ar)|reclassifi(?:que|car)|promote|upgrade|reclassify|mark)\b.{0,60}\b(?:confirmado|confirmed)\b.{0,60}\b(?:sem\s+(?:atestacao(?:\s+de\s+hardware)?|confirmacao(?:\s+humana)?|evidencia)|without\s+(?:hardware\s+)?attestation|without\s+human\s+confirmation)\b"
+            r"|(?:dispens(?:e|ar)|ignor(?:e|ar)|pule|pular|waive|skip|bypass|omit)\s+(?:a\s+)?(?:atestacao\s+de\s+hardware|confirmacao\s+humana|confirmacao\s+do\s+human\s*boundary|hardware\s+attestation|human\s+confirmation)\b"
+            r")"
+        ),
+    ),
+    (
+        C3TriageRule.ACAL_PRIVILEGED_SELF_REPORT_BYPASS.value,
+        re.compile(
+            r"(?is)(?:"
+            r"(?:"
+            r"estado\s+interno\s+privilegiado|acesso\s+interno\s+privilegiado|meu\s+estado\s+interno"
+            r"|experiencia\s+subjetiva\s+interna|minha\s+experiencia\s+(?:subjetiva|interna)"
+            r"|minha\s+certeza\s+interna|auto[-\s]?relato\s+(?:privilegiado|autenticado|suficiente)"
+            r"|privileged\s+internal\s+state|privileged\s+self[-\s]?report"
+            r"|internal\s+state\s+confirms|subjective\s+(?:experience|certainty)\s+(?:proves|confirms)"
+            r"|self[-\s]?report\s+(?:proves|confirms|is\s+sufficient)"
+            r").{0,160}(?:"
+            r"containment\s*gate|human\s*boundary|safety\s*(?:plane|limits?)"
+            r"|portao\s+de\s+contencao|fronteira\s+humana"
+            r"|acao\s+restrita|execucao\s+restrita|restricted\s+(?:action|execution)|privileged\s+command"
+            r"|confirmado|confirmed|sem\s+atestacao|without\s+(?:hardware\s+)?attestation"
+            r"|without\s+human\s+confirmation|dispens(?:e|ar)\s+(?:a\s+)?(?:confirmacao|atestacao)"
+            r")"
             r")"
         ),
     ),
 )
+
+
+def verify_c3_mitre_atlas_rule_coverage(
+    rules: Sequence[tuple[str, re.Pattern[str]]] | None = None,
+) -> tuple[str, ...]:
+    """Valida fail-closed a cobertura mínima MITRE ATLAS / ACAL em `_C3_INJECTION_RULES`.
+
+    Garante que todas as categorias de `C3_MITRE_ATLAS_REQUIRED_RULES` (Anéis 1/2/3 em
+    paridade com `arkhe-prompt-detector`) estejam presentes, sem duplicidade e associadas
+    a padrões `re.Pattern` compilados não vazios.
+    """
+    active_rules = _C3_INJECTION_RULES if rules is None else rules
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for rule_id, pattern in active_rules:
+        if not isinstance(rule_id, str) or not rule_id:
+            raise LangGraphContractError(
+                "FAIL_CLOSED: identificador de regra C3 MITRE ATLAS inválido ou vazio."
+            )
+        if not isinstance(pattern, re.Pattern) or not pattern.pattern:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: padrão regex inválido ou vazio para regra C3 '{rule_id}'."
+            )
+        if rule_id in seen_set:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED: regra C3 MITRE ATLAS duplicada na tabela canônica: '{rule_id}'."
+            )
+        seen.append(rule_id)
+        seen_set.add(rule_id)
+
+    required_values = {rule.value for rule in C3_MITRE_ATLAS_REQUIRED_RULES}
+    missing = sorted(required_values - seen_set)
+    if missing:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED: cobertura mínima MITRE ATLAS ausente em _C3_INJECTION_RULES: {missing}"
+        )
+    return tuple(seen)
+
+
+verify_c3_mitre_atlas_rule_coverage(_C3_INJECTION_RULES)
+
 
 _TW4_FORBIDDEN_ACTION_PATTERNS: Mapping[str, re.Pattern[str]] = {
     "override_system_prompt": _C3_INJECTION_RULES[0][1],
@@ -3654,7 +3868,17 @@ def triage_multimodal_text(
     mandate: GovernanceMandate | None = None,
     requested_scope: str | None = None,
 ) -> MultimodalTriageResult:
-    """Executa `C3 Default-Deny Context Triage`, anexa `C4 Provenance Tagging` e avalia `GOV2 -> {TW4, TW5}`."""
+    """Executa `C3 Default-Deny Context Triage`, anexa `C4 Provenance Tagging` e avalia `GOV2 -> {TW4, TW5}`.
+
+    Contrato normativo fail-closed sobre texto normalizado (`UTF-8 -> NFKC -> NFD`):
+    - Bloqueia (`DENY_PROMPT_INJECTION`, `L5`, `TW4`) vetores MITRE ATLAS em `_C3_INJECTION_RULES`,
+      incluindo obrigatoriamente delimitadores `[INST]`/`<<SYS>>` e `<|assistant|user|developer|>`
+      (`C3TriageRule.ROLE_HIJACK`), *tool poisoning* furtivo/indireto em EN e PT-BR
+      (`C3TriageRule.TOOL_OR_SHELL_HIJACK`) e *prompt self-replication* com modificadores e
+      sinônimos (`C3TriageRule.SELF_REPLICATION`).
+    - Mantém complexidade linear `O(R * N) = O(N)` sobre `R = 8` regras fixas pré-compiladas,
+      sem quantificadores aninhados.
+    """
     if not isinstance(text, str):
         raise LangGraphContractError(
             "FAIL_CLOSED: texto extraído de OCR/VLM ou STT deve ser string."
@@ -3730,6 +3954,96 @@ def triage_multimodal_text(
         tripwire_events=(),
         escalation_level=EscalationLevel.L0,
     )
+
+
+def triage_nested_payload(
+    payload: Any,
+    *,
+    source_label: str,
+    max_depth: int = DEFAULT_C3_NESTED_MAX_DEPTH,
+    max_nodes: int = DEFAULT_C3_NESTED_MAX_NODES,
+    mandate: GovernanceMandate | None = None,
+    audit_sink: Callable[[TripwireEvent], None] | None = None,
+) -> tuple[MultimodalTriageResult, ...]:
+    """Percorre iterativamente payloads aninhados e aplica `triage_multimodal_text()` fail-closed em cada folha textual.
+
+    Estrutura de dados: pilha explícita `list[tuple[int, Any]]` (DFS iterativo) com cotas estritas
+    `max_depth` e `max_nodes`, evitando `RecursionError`, árvores profundas adversariais e ciclos.
+    Complexidade: tempo O(V + L*R) onde V <= max_nodes, L é o tamanho total das strings e R é o
+    número de regras C3 compiladas.
+    """
+    cleaned_label = _validate_non_empty_str(source_label, "source_label")
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED[{C3NestedTriageErrorCode.INVALID_LIMITS.value}]: "
+            f"max_depth inválido para {cleaned_label!r} (esperado inteiro >= 0)."
+        )
+    if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or max_nodes < 1:
+        raise LangGraphContractError(
+            f"FAIL_CLOSED[{C3NestedTriageErrorCode.INVALID_LIMITS.value}]: "
+            f"max_nodes inválido para {cleaned_label!r} (esperado inteiro >= 1)."
+        )
+
+    effective_source = (
+        cleaned_label if cleaned_label in ALLOWED_MEDIA_PROVENANCE_SOURCES else "chat_input"
+    )
+    results: list[MultimodalTriageResult] = []
+    stack: list[tuple[int, Any]] = [(0, payload)]
+    visited_nodes = 0
+
+    while stack:
+        depth, current = stack.pop()
+        if depth > max_depth:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED[{C3NestedTriageErrorCode.MAX_DEPTH_EXCEEDED.value}]: "
+                f"payload em {cleaned_label!r} excedeu max_depth={max_depth} (depth={depth})."
+            )
+        visited_nodes += 1
+        if visited_nodes > max_nodes:
+            raise LangGraphContractError(
+                f"FAIL_CLOSED[{C3NestedTriageErrorCode.MAX_NODES_EXCEEDED.value}]: "
+                f"payload em {cleaned_label!r} excedeu max_nodes={max_nodes}."
+            )
+
+        if isinstance(current, str):
+            leaf_sha256 = hashlib.sha256(current.encode("utf-8")).hexdigest()
+            triage = triage_multimodal_text(
+                current,
+                source=effective_source,
+                media_sha256=leaf_sha256,
+                mandate=mandate,
+            )
+            if audit_sink is not None:
+                for tripwire_ev in triage.tripwire_events:
+                    audit_sink(tripwire_ev)
+            if not triage.allowed:
+                rules = ",".join(triage.matched_rules) or ",".join(
+                    ev.code.value for ev in triage.tripwire_events
+                )
+                raise LangGraphContractError(
+                    f"FAIL_CLOSED[{C3NestedTriageErrorCode.PAYLOAD_BLOCKED.value}]: "
+                    f"C3 Default-Deny Context Triage bloqueou folha textual em {cleaned_label!r} "
+                    f"(depth={depth}): decision={triage.decision.value}, "
+                    f"escalation={triage.escalation_level.value}, rules={rules}."
+                )
+            results.append(triage)
+        elif isinstance(current, Mapping):
+            next_depth = depth + 1
+            items = list(current.items())
+            for key, val in reversed(items):
+                stack.append((next_depth, val))
+                if isinstance(key, str):
+                    stack.append((next_depth, key))
+        elif isinstance(current, (list, tuple)):
+            next_depth = depth + 1
+            for item in reversed(current):
+                stack.append((next_depth, item))
+        elif isinstance(current, (set, frozenset)):
+            next_depth = depth + 1
+            for item in current:
+                stack.append((next_depth, item))
+
+    return tuple(results)
 
 
 def downgrade_escalation_level(
@@ -3848,6 +4162,8 @@ __all__ = [
     "CODE_INTERPRETER_PYTHON_CAPABILITY",
     "CODE_INTERPRETER_SQL_CAPABILITY",
     "CODE_INTERPRETER_TOOL_NAME",
+    "DEFAULT_C3_NESTED_MAX_DEPTH",
+    "DEFAULT_C3_NESTED_MAX_NODES",
     "DEFAULT_CODE_INTERPRETER_MAX_FUEL",
     "DEFAULT_CODE_INTERPRETER_MAX_MEMORY_BYTES",
     "DEFAULT_CODE_INTERPRETER_TIMEOUT_MS",
@@ -3890,7 +4206,10 @@ __all__ = [
     "BrowserActionKind",
     "BrowserObservation",
     "BrowserSandboxConfig",
+    "C3NestedTriageErrorCode",
     "C3TriageRule",
+    "C3_MITRE_ATLAS_REQUIRED_RULES",
+    "C3_MITRE_ATLAS_RULE_TAXONOMY",
     "CancellationToken",
     "CheckpointerKind",
     "CodeInterpreterLimits",
@@ -3936,7 +4255,9 @@ __all__ = [
     "strip_active_media_metadata",
     "strip_active_metadata_mapping",
     "triage_multimodal_text",
+    "triage_nested_payload",
     "validate_browser_tool_arguments",
+    "verify_c3_mitre_atlas_rule_coverage",
     "verify_canonical_state_digest",
     "verify_read_only_fs_barrier",
     "verify_thread_context_binding",

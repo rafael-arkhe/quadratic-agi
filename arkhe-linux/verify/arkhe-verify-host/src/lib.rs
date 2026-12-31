@@ -1,6 +1,7 @@
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use const_oid::db::rfc5280::ID_KP_CODE_SIGNING;
 use olpc_cjson::CanonicalFormatter;
+use rustls_pki_types::{CertificateDer, TrustAnchor, UnixTime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sigstore::bundle::Bundle as SigstoreBundle;
@@ -10,11 +11,12 @@ use sigstore::crypto::{CosignVerificationKey, Signature};
 use sigstore_protobuf_specs::dev::sigstore::bundle::v1::{
     bundle as pb_bundle, verification_material,
 };
-use std::fs;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
-use webpki::types::{CertificateDer, TrustAnchor, UnixTime};
 use webpki::{EndEntityCert, KeyUsage, ALL_VERIFICATION_ALGS};
 use x509_cert::der::Decode;
 use x509_cert::Certificate;
@@ -33,8 +35,29 @@ pub enum VerifyError {
     IoError,
 }
 
+const MAX_TRUST_ROOT_BYTES: usize = 1024 * 1024; // 1 MiB
+
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, VerifyError> {
+    let file = File::open(path).map_err(|_| VerifyError::IoError)?;
+    let metadata = file.metadata().map_err(|_| VerifyError::IoError)?;
+    if metadata.is_file() && metadata.len() > max_bytes as u64 {
+        return Err(VerifyError::SanitizationFailed);
+    }
+
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut content = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut content)
+        .map_err(|_| VerifyError::IoError)?;
+    if content.len() > max_bytes {
+        return Err(VerifyError::SanitizationFailed);
+    }
+    Ok(content)
+}
+
 /// Offline trust root material for fail-closed Sigstore verification without network access.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OfflineTrustRoot {
     /// PEM-encoded Fulcio root (and optional intermediate) CA certificates.
     #[serde(default)]
@@ -53,11 +76,15 @@ impl OfflineTrustRoot {
     }
 
     pub fn from_json(raw: &str) -> Result<Self, VerifyError> {
+        if raw.len() > MAX_TRUST_ROOT_BYTES {
+            return Err(VerifyError::SanitizationFailed);
+        }
         serde_json::from_str(raw).map_err(|_| VerifyError::SignatureInvalid)
     }
 
     pub fn from_file(path: &Path) -> Result<Self, VerifyError> {
-        let raw = fs::read_to_string(path).map_err(|_| VerifyError::IoError)?;
+        let bytes = read_file_bounded(path, MAX_TRUST_ROOT_BYTES)?;
+        let raw = String::from_utf8(bytes).map_err(|_| VerifyError::SanitizationFailed)?;
         Self::from_json(&raw)
     }
 }
@@ -139,16 +166,8 @@ impl ArtifactVerification {
         expected_hash: &str,
         bundle_content: &str,
     ) -> Result<Vec<u8>, VerifyError> {
-        // Gate 0: Sanitization (metadata check + post-read length check to prevent TOCTOU growth)
-        let metadata = fs::metadata(filepath).map_err(|_| VerifyError::IoError)?;
-        if metadata.len() > self.allowlist_max_bytes as u64 {
-            return Err(VerifyError::SanitizationFailed);
-        }
-
-        let content = fs::read(filepath).map_err(|_| VerifyError::IoError)?;
-        if content.len() > self.allowlist_max_bytes {
-            return Err(VerifyError::SanitizationFailed);
-        }
+        // Gate 0: Sanitization (bounded read with File::open + .take(limit + 1) to prevent TOCTOU/OOM)
+        let content = read_file_bounded(filepath, self.allowlist_max_bytes)?;
 
         // Gate 1: Hash Calculation and Verification
         let mut hasher = Sha256::new();
@@ -210,10 +229,14 @@ impl ArtifactVerification {
         }
 
         // Verify Rekor Signed Entry Timestamp (SET) first so integrated_time and body are authenticated
+        let log_id = &bundle.rekor_bundle.payload.log_id;
         let verified_bundle = trust
             .rekor_keys
             .iter()
-            .find_map(|rekor_key| SignedArtifactBundle::new_verified(raw_bundle, rekor_key).ok())
+            .find_map(|rekor_key| {
+                let rekor_keys = BTreeMap::from([(log_id.clone(), rekor_key.clone())]);
+                SignedArtifactBundle::new_verified(raw_bundle, &rekor_keys).ok()
+            })
             .ok_or(VerifyError::SignatureInvalid)?;
 
         // Decode base64-encoded PEM leaf certificate and verify Fulcio chain & validity window
@@ -234,12 +257,10 @@ impl ArtifactVerification {
         )?;
 
         // Gate 2: Verify artifact signature against the verified leaf certificate
-        CosignClient::verify_blob(
-            &verified_bundle.cert,
-            &verified_bundle.base64_signature,
-            content,
-        )
-        .map_err(|_| VerifyError::SignatureInvalid)?;
+        let cert_pem_str =
+            std::str::from_utf8(&cert_pem_bytes).map_err(|_| VerifyError::SignatureInvalid)?;
+        CosignClient::verify_blob(cert_pem_str, &verified_bundle.base64_signature, content)
+            .map_err(|_| VerifyError::SignatureInvalid)?;
 
         let artifact_sig_bytes = BASE64_STD
             .decode(&verified_bundle.base64_signature)
@@ -348,7 +369,7 @@ impl ArtifactVerification {
 
         // Gate 2: Verify artifact signature over content using leaf certificate public key
         let ver_key =
-            CosignVerificationKey::try_from(&leaf_cert.tbs_certificate.subject_public_key_info)
+            CosignVerificationKey::try_from(leaf_cert.tbs_certificate().subject_public_key_info())
                 .map_err(|_| VerifyError::SignatureInvalid)?;
         ver_key
             .verify_signature(Signature::Raw(signature_bytes), content)
@@ -384,14 +405,14 @@ fn verify_certificate_chain(
     let leaf_cert =
         Certificate::from_der(leaf_cert_der).map_err(|_| VerifyError::SignatureInvalid)?;
     let not_before = leaf_cert
-        .tbs_certificate
-        .validity
+        .tbs_certificate()
+        .validity()
         .not_before
         .to_unix_duration()
         .as_secs();
     let not_after = leaf_cert
-        .tbs_certificate
-        .validity
+        .tbs_certificate()
+        .validity()
         .not_after
         .to_unix_duration()
         .as_secs();

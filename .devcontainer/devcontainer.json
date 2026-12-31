@@ -2,7 +2,8 @@
   "name": "Quadratic AGI — DevContainer Unificado Multi-Toolchain",
   "build": {
     "dockerfile": "Dockerfile",
-    "context": "."
+    "context": ".",
+    "target": "dev"
   },
   "remoteUser": "vscode",
   "containerEnv": {

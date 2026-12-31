@@ -16,12 +16,15 @@ dependencies = [
     "langgraph-checkpoint-postgres>=3.0.0,<4.0.0",
 ]
 
+[project.scripts]
+usf-p7-studio = "agi_core.usf_p7_studio:cli_entrypoint"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
 ]
 governance = [
-    "cryptography>=42.0",
+    "cryptography>=50.0.0",
 ]
 
 [dependency-groups]
@@ -38,5 +41,5 @@ where = ["src"]
 include = ["agi_core", "agi_core.*"]
 
 [tool.setuptools.package-data]
-"agi_core" = ["abi/*.json"]
+"agi_core" = ["abi/*.json", "wasm/*.wasm", "wasm/*.json"]
 "agi_core.copilot" = ["abi/*.json"]

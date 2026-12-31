@@ -1,0 +1,228 @@
+{
+  "package_id": "ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1",
+  "status": "FIXTURE_PACKAGE_DRAFT",
+  "cbor_profile": "ARKHE-CBOR-C14N-1",
+  "ssot_repository": "rafael-arkhe/arkhe-os",
+  "ssot_reference": "rafael-arkhe/arkhe-os#538@5f8dad4d8909d1e56a25f77ad8cd1ee557ba2539",
+  "layers": {
+    "cbor_parser_syntax": {
+      "description_pt_br": "Camada de sintaxe, boa formação e codificação determinística CBOR (RFC 8949 §4.2 + ARKHE-CBOR-C14N-1 / AOS-CBOR-C14N-1): indefinite-length, inteiros/comprimentos não-mínimos, floats/NaN/Infinity/undefined, UTF-8 inválido ou não-NFC, chaves duplicadas/desordenadas/não inteiras, tags proibidas, trailing bytes e entrada truncada.",
+      "fixture_ids": [
+        "CBOR-N001",
+        "CBOR-N002",
+        "CBOR-N003",
+        "CBOR-N004",
+        "CBOR-N005",
+        "CBOR-N006",
+        "CBOR-N007",
+        "CBOR-N008",
+        "CBOR-N009",
+        "CBOR-N010",
+        "CBOR-N011",
+        "CBOR-N012",
+        "CBOR-N013",
+        "CBOR-N014"
+      ]
+    },
+    "schema_profile_validation": {
+      "description_pt_br": "Camada de validação de schema fechado e regras de perfil sobre CBOR determinístico já bem-formado: coerção proibida bool->int, campos desconhecidos, profundidade máxima excedida, faixa numérica de tipo de campo (ex.: CBOR-N018 U8) e janela temporal de timestamp_ms.",
+      "fixture_ids": [
+        "CBOR-N015",
+        "CBOR-N016",
+        "CBOR-N017",
+        "CBOR-N018",
+        "CBOR-N019"
+      ]
+    }
+  },
+  "normative_rules": [
+    {
+      "rule_id": "CBOR-N018-SCHEMA-LAYER-BOUNDARY",
+      "fixture_id": "CBOR-N018",
+      "required_error_code": "ERR_SCHEMA_INT_OUT_OF_RANGE",
+      "required_error_layer": "schema_profile_validation",
+      "forbidden_error_layer": "cbor_parser_syntax",
+      "applies_to_languages": [
+        "Go",
+        "Rust",
+        "Python"
+      ],
+      "statement_pt_br": "A fixture CBOR-N018 (inteiro 256 em campo U8) é CBOR determinístico válido e DEVE ser classificada exclusivamente na camada schema_profile_validation, nunca como erro sintático cbor_parser_syntax, preservando fronteira uniforme entre Go, Rust e Python."
+    }
+  ],
+  "error_codes": [
+    {
+      "code": "ERR_CBOR_INDEFINITE_LENGTH",
+      "error_layer": "cbor_parser_syntax",
+      "aos_cbor_c14n_1_equivalent": "ERR_AOS_INDEFINITE_LENGTH",
+      "fixtures": [
+        "CBOR-N001"
+      ],
+      "description_pt_br": "Array com codificação indefinite-length ([_ 1, 2]), proibido por RFC 8949 §4.2 e AOS-CBOR-C14N-1."
+    },
+    {
+      "code": "ERR_CBOR_NON_INTEGER_MAP_KEY",
+      "error_layer": "cbor_parser_syntax",
+      "aos_cbor_c14n_1_equivalent": "ERR_AOS_NON_INTEGER_MAP_KEY",
+      "fixtures": [
+        "CBOR-N002"
+      ],
+      "description_pt_br": "Mapa com chave não inteira ({'a': 1}), proibido no perfil de chaves inteiras numéricas AOS-CBOR-C14N-1."
+    },
+    {
+      "code": "ERR_CBOR_NON_MINIMAL_INT",
+      "error_layer": "cbor_parser_syntax",
+      "aos_cbor_c14n_1_equivalent": "ERR_AOS_NON_CANONICAL_INT",
+      "fixtures": [
+        "CBOR-N003"
+      ],
+      "description_pt_br": "Inteiro sem sinal não-mínimo (valor 0 codificado em 2 bytes 0x1800 em vez de 0x00)."
+    },
+    {
+      "code": "ERR_CBOR_NON_MINIMAL_LENGTH",
+      "error_layer": "cbor_parser_syntax",
+      "aos_cbor_c14n_1_equivalent": "ERR_AOS_NON_CANONICAL_INT",
+      "fixtures": [
+        "CBOR-N004"
+      ],
+      "description_pt_br": "Comprimento de text string não-mínimo (string vazia codificada como 0x7800 em vez de 0x60)."
+    },
+    {
+      "code": "ERR_CBOR_FLOAT_FORBIDDEN",
+      "error_layer": "cbor_parser_syntax",
+      "aos_cbor_c14n_1_equivalent": "ERR_AOS_FLOAT_FORBIDDEN",
+      "fixtures": [
+        "CBOR-N005"
+      ],
+      "description_pt_br": "Número em ponto flutuante float64 (1.0), estritamente proibido em autoridade/estado/evidência."
+    },
+    {
+      "code": "ERR_CBOR_FLOAT_SPECIAL_FORBIDDEN",
+      "error_layer": "cbor_parser_syntax",
+      "aos_cbor_c14n_1_equivalent": "ERR_AOS_FLOAT_FORBIDDEN",
+      "fixtures": [
+        "CBOR-N006"
+      ],
+      "description_pt_br": "Valores especiais de ponto flutuante float16 (NaN e Infinity) em array, estritamente proibidos."
+    },
+    {
+      "code": "ERR_CBOR_SIMPLE_VALUE_FORBIDDEN",
+      "error_layer": "cbor_parser_syntax",
+      "aos_cbor_c14n_1_equivalent": null,
+      "fixtures": [
+        "CBOR-N007"
+      ],
+      "description_pt_br": "Valor simples CBOR undefined (0xf7), proibido no perfil canônico ARKHE-CBOR-C14N-1."
+    },
+    {
+      "code": "ERR_CBOR_INVALID_UTF8",
+      "error_layer": "cbor_parser_syntax",
+      "aos_cbor_c14n_1_equivalent": null,
+      "fixtures": [
+        "CBOR-N008"
+      ],
+      "description_pt_br": "Text string (tstr) contendo sequência de bytes UTF-8 inválida (0xff 0xfe)."
+    },
+    {
+      "code": "ERR_CBOR_NON_NFC_UTF8",
+      "error_layer": "cbor_parser_syntax",
+      "aos_cbor_c14n_1_equivalent": null,
+      "fixtures": [
+        "CBOR-N009"
+      ],
+      "description_pt_br": "Text string UTF-8 válida porém não normalizada em NFC (forma decomposta NFD 'e' + U+0301: 0x65 0xcc 0x81)."
+    },
+    {
+      "code": "ERR_CBOR_DUPLICATE_MAP_KEY",
+      "error_layer": "cbor_parser_syntax",
+      "aos_cbor_c14n_1_equivalent": "ERR_AOS_DUPLICATE_MAP_KEY",
+      "fixtures": [
+        "CBOR-N010"
+      ],
+      "description_pt_br": "Mapa CBOR com chave duplicada ({1: 1, 1: 2}), violando unicidade estrita de chaves."
+    },
+    {
+      "code": "ERR_CBOR_UNSORTED_MAP_KEYS",
+      "error_layer": "cbor_parser_syntax",
+      "aos_cbor_c14n_1_equivalent": "ERR_AOS_UNSORTED_MAP_KEYS",
+      "fixtures": [
+        "CBOR-N011"
+      ],
+      "description_pt_br": "Mapa CBOR com chaves inteiras fora da ordem determinística por bytes codificados ({2: 1, 1: 2})."
+    },
+    {
+      "code": "ERR_CBOR_TAG_FORBIDDEN",
+      "error_layer": "cbor_parser_syntax",
+      "aos_cbor_c14n_1_equivalent": "ERR_AOS_TAG_FORBIDDEN",
+      "fixtures": [
+        "CBOR-N012"
+      ],
+      "description_pt_br": "Tag semântica CBOR externa proibida (Tag 18 COSE_Sign1), violando envelope sem tag externa."
+    },
+    {
+      "code": "ERR_CBOR_TRAILING_BYTES",
+      "error_layer": "cbor_parser_syntax",
+      "aos_cbor_c14n_1_equivalent": "ERR_AOS_TRAILING_BYTES",
+      "fixtures": [
+        "CBOR-N013"
+      ],
+      "description_pt_br": "Trailing bytes após término de item CBOR completo (0x01 seguido de 0x02)."
+    },
+    {
+      "code": "ERR_CBOR_TRUNCATED_INPUT",
+      "error_layer": "cbor_parser_syntax",
+      "aos_cbor_c14n_1_equivalent": "ERR_AOS_TRUNCATED_INPUT",
+      "fixtures": [
+        "CBOR-N014"
+      ],
+      "description_pt_br": "Entrada truncada (bstr declarando 4 bytes com apenas 2 bytes presentes: 0x440102)."
+    },
+    {
+      "code": "ERR_SCHEMA_TYPE_MISMATCH_BOOL_AS_INT",
+      "error_layer": "schema_profile_validation",
+      "aos_cbor_c14n_1_equivalent": null,
+      "fixtures": [
+        "CBOR-N015"
+      ],
+      "description_pt_br": "Booleano (true) fornecido em campo tipado como inteiro (schema fechado exige uint; previne coerção implícita bool->int em Python)."
+    },
+    {
+      "code": "ERR_SCHEMA_UNKNOWN_FIELD",
+      "error_layer": "schema_profile_validation",
+      "aos_cbor_c14n_1_equivalent": null,
+      "fixtures": [
+        "CBOR-N016"
+      ],
+      "description_pt_br": "Mapa fechado contendo campo desconhecido (chave 99 não declarada no schema fechado)."
+    },
+    {
+      "code": "ERR_SCHEMA_DEPTH_LIMIT_EXCEEDED",
+      "error_layer": "schema_profile_validation",
+      "aos_cbor_c14n_1_equivalent": null,
+      "fixtures": [
+        "CBOR-N017"
+      ],
+      "description_pt_br": "Profundidade de aninhamento excedida (33 níveis de arrays aninhados excedendo o limite normativo de 32 níveis do perfil)."
+    },
+    {
+      "code": "ERR_SCHEMA_INT_OUT_OF_RANGE",
+      "error_layer": "schema_profile_validation",
+      "aos_cbor_c14n_1_equivalent": null,
+      "fixtures": [
+        "CBOR-N018"
+      ],
+      "description_pt_br": "CORREÇÃO NORMATIVA OBRIGATÓRIA: inteiro válido em CBOR determinístico ({1: 256}), porém fora da faixa permitida pelo campo U8 (0..=255) do schema/perfil; classificado estritamente em schema_profile_validation e NÃO em cbor_parser_syntax.",
+      "normative_rule": "CBOR-N018-SCHEMA-LAYER-BOUNDARY",
+      "forbidden_error_layer": "cbor_parser_syntax"
+    },
+    {
+      "code": "ERR_SCHEMA_TIMESTAMP_OUT_OF_RANGE",
+      "error_layer": "schema_profile_validation",
+      "aos_cbor_c14n_1_equivalent": null,
+      "fixtures": [
+        "CBOR-N019"
+      ],
+      "description_pt_br": "timestamp_ms válido em CBOR determinístico ({1: 18446744073709551615}), porém fora da faixa temporal normativa permitida pelo perfil."
+    }
+  ]
+}

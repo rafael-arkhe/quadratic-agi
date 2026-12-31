@@ -111,9 +111,11 @@ from .agi_n1_receipt_canon import (
     canonicalize_nfc_jcs_bytes,
     decode_agi_n1_receipt_sealed_log,
     derive_stage0_decision_fail_closed,
+    find_cleartext_pii,
     find_forbidden_producer_modules,
     loads_strict_json,
     loads_strict_json_object,
+    normalize_for_pii_scan,
     normalize_nfc_json,
     rederive_agi_n1_receipt_hash,
     sha256_nfc_jcs_json,
@@ -196,6 +198,7 @@ from .rpc import (
     JsonRpcError,
     is_timeout_exception,
     resolve_rpc_url,
+    validate_rpc_url,
 )
 
 try:
@@ -364,6 +367,7 @@ __all__ = [
     "expected_replay_transcript_hash",
     "extract_receipt_anchored_event",
     "extract_stage3_event",
+    "find_cleartext_pii",
     "find_forbidden_producer_modules",
     "function_selector",
     "hash_mmr_leaf",
@@ -378,6 +382,7 @@ __all__ = [
     "loads_strict_json",
     "loads_strict_json_object",
     "make_high_s_malleable",
+    "normalize_for_pii_scan",
     "normalize_low_s",
     "normalize_nfc_json",
     "reconcile_tx_receipt",
@@ -387,6 +392,7 @@ __all__ = [
     "sign_digest_low_s",
     "signature_from_abi",
     "validate_evidence_not_observational_telemetry",
+    "validate_rpc_url",
     "verify_action_gate_receipt",
     "verify_anchored_receipt_bundle",
     "verify_canonical_replay_vector",

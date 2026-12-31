@@ -243,8 +243,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "967eb134f3c4aa1bbcc5eb39dabeb579fbc2bc15ae03cd4271044f3c984dea51",
         ),
         "ModelRegistry": (
-            "dbc02e8c55fa2e4ae97405aece49954c77faf2a5992e738565eac6183bc5c934",
-            "d286d43ef596e999985ae2734fb1303e1bfa129094e900cc82900407ca66a478",
+            "242e8b4f41b6337a96760ac811283742793631bcb478f017dcf14b7c962afecc",
+            "97ce54fc34154c44003ae3cb2d9c826fbbed6fee8a94d9e10af5b9e3496ef563",
         ),
         "PqStarkVerifierAdapter": (
             "1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7",
@@ -255,8 +255,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
             "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96",
         ),
         "SafetyPlane": (
-            "1e365d16ada5ece286fc3617f064341c1d2da5c9aa3951673b0d5adff9031012",
-            "a085197f908c798409be77ddb15fecad625535a29724d887bd126c1085638f8b",
+            "82688829d1ef82c26c0e8a58ec82d7096985fff202fcfd9b684f29405c648d8b",
+            "d36c77c6ed17526ea8b77ceb55f792c5abafd52ad59646b3d3ef8e62b767c938",
         ),
         "SeamS6AxiomaticCore": (
             "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
@@ -2329,11 +2329,20 @@ def test_safety_plane_client_l7_hold_and_recovery_write_abi() -> None:
     # 1. Garante integridade dos hashes pinados e presença das novas funções L7 na ABI.
     verified = verify_pinned_abis()
     assert verified["SafetyPlane"] == (
-        "1e365d16ada5ece286fc3617f064341c1d2da5c9aa3951673b0d5adff9031012",
-        "a085197f908c798409be77ddb15fecad625535a29724d887bd126c1085638f8b",
+        "82688829d1ef82c26c0e8a58ec82d7096985fff202fcfd9b684f29405c648d8b",
+        "d36c77c6ed17526ea8b77ceb55f792c5abafd52ad59646b3d3ef8e62b767c938",
     )
     safety_abi = load_abi("SafetyPlane")
     fn_names = {entry["name"] for entry in safety_abi if entry.get("type") == "function"}
+    for required_v5_fn in (
+        "epQuorumLeashEnforced",
+        "anchorEpQuorumLeashAndZombie",
+        "revokeEpQuorumLeashAnchor",
+        "getEpQuorumLeashZombieAnchor",
+    ):
+        assert required_v5_fn in fn_names, (
+            f"Função ISafetyPlaneV5 ausente na ABI SafetyPlane: {required_v5_fn}"
+        )
     for required_fn in (
         "canPerformContainment",
         "placeProposalHold",
@@ -2560,3 +2569,34 @@ def test_abi_loaders_reject_duplicate_keys_and_non_finite_json(
                 verifier_abi.verify_pinned_abis()
         finally:
             verifier_abi.load_abi_manifest.cache_clear()
+
+
+def test_agievm_client_strict_hex_rejects_whitespace_padding() -> None:
+    """Teste consumidor fail-closed: rejeita whitespace interno nos 4 pontos `bytes.fromhex()` de `agievm_client`."""
+    from agievm_client import cli, client, constants, crypto
+
+    spaced_bytes32 = "0x" + "  ".join(["aa"] * 32)
+    spaced_short = "0xab  cd"
+
+    for payload in (spaced_bytes32, spaced_short):
+        with pytest.raises(ValueError):
+            crypto._as_bytes32(payload, "proposal_hash")
+
+        with pytest.raises(ValueError):
+            constants.decode_reason_code(payload)
+
+        with pytest.raises(cli._CliUsageError):
+            cli._parse_bytes32(payload, field_name="--proposal-hash", command="evaluate")
+
+        with pytest.raises(ValueError):
+            client._from_hex(payload)
+
+    # Controles positivos: entradas hexadecimais ASCII estritas permanecem válidas.
+    valid_hex_32 = "0x" + ("aa" * 32)
+    assert crypto._as_bytes32(valid_hex_32, "proposal_hash") == b"\xaa" * 32
+    assert constants.decode_reason_code("0x" + ReasonCodes.APPROVED.hex()) == "APPROVED"
+    assert (
+        cli._parse_bytes32(valid_hex_32, field_name="--proposal-hash", command="evaluate")
+        == b"\xaa" * 32
+    )
+    assert client._from_hex("0xabcd") == b"\xab\xcd"

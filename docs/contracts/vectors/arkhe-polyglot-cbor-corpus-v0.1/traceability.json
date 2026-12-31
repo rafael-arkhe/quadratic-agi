@@ -1,0 +1,957 @@
+{
+  "package_id": "ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1",
+  "status": "FIXTURE_PACKAGE_DRAFT",
+  "ssot_repository": "rafael-arkhe/arkhe-os",
+  "ssot_reference": "rafael-arkhe/arkhe-os#538@5f8dad4d8909d1e56a25f77ad8cd1ee557ba2539",
+  "aos_cbor_c14n_1_reconciliation": {
+    "aos_cp_vectors_path": "rafael-arkhe/arkhe-os:docs/contracts/vectors/aos-cp-vectors-v0.1.json",
+    "aos_cp_vectors_sha256": "187753cde13f297885bfa87de151adeb5d6142018fbe849489811f43030200d5",
+    "aos_core_cddl_path": "rafael-arkhe/arkhe-os:docs/contracts/aos-core-v0.1.cddl",
+    "aos_core_cddl_sha256": "256f2b8b2afe6ff326b3b443f5cdafdbcd544a81273b2213b8dd09fd1b924a5a"
+  },
+  "invariants_catalog": {
+    "CORPUS-I01": "Todas as 34 fixtures (15 positivas + 19 negativas) possuem representação binária determinística verificável por hex, byte_length e sha256.",
+    "CORPUS-I02": "Cada fixture declara resultado esperado (ACCEPT/REJECT), código de erro canônico e camada de erro inequívoca.",
+    "CORPUS-I03": "Fixtures positivas cobrem integralmente U8..U64, I8..I64, bool/null, UTF-8 NFC, bstr/id128/digest256, mapas ordenados, arrays tipados, timestamp_ms e envelope.",
+    "CORPUS-I04": "Proibido declarar ou simular execução de parsers CBOR em Go, Rust ou Python enquanto PARSERS_NOT_AUTHORIZED estiver ativo.",
+    "CORPUS-I05": "Reconciliação formal sem conflito com AOS-CBOR-C14N-1 (docs/contracts/vectors/aos-cp-vectors-v0.1.json e docs/contracts/aos-core-v0.1.cddl).",
+    "CORPUS-I06": "Separação explícita entre camada sintática CBOR (cbor_parser_syntax) e camada de schema/perfil (schema_profile_validation), incluindo CBOR-N018.",
+    "CORPUS-I07": "Estado epistêmico honesto: TESTS_NOT_RUN, HOMOLOGATION_NOT_ESTABLISHED e FREEZE_NOT_AUTHORIZED preservados em generation-report.json.",
+    "CBOR-I01": "Codificação determinística estrita RFC 8949 §4.2 sem indefinite-length, truncamento ou trailing bytes.",
+    "CBOR-I02": "Representação mínima obrigatória para inteiros (U8..U64, I8..I64) e comprimentos.",
+    "CBOR-I03": "Proibição de float16/32/64, NaN, Infinity e simple value undefined em autoridade/estado/evidência.",
+    "CBOR-I04": "Validação estrita de UTF-8 em text strings (tstr).",
+    "CBOR-I05": "Normalização canônica UTF-8 NFC obrigatória em text strings.",
+    "CBOR-I06": "Byte strings brutos (id128/digest256) e proibição de tags CBOR externas.",
+    "CBOR-I07": "Chaves de mapa exclusivamente inteiras, únicas e ordenadas por bytes codificados.",
+    "CBOR-I08": "Mapas fechados sem campos desconhecidos.",
+    "CBOR-I09": "Separação estrita de tipos entre bool e inteiros (sem coerção implícita).",
+    "CBOR-I10": "Limites de profundidade de aninhamento e containers determinísticos.",
+    "CBOR-I11": "Validação de faixa numérica por tipo de campo na camada schema_profile_validation (regra normativa CBOR-N018).",
+    "CBOR-I12": "Validação de faixa temporal de unix-timestamp-ms na camada schema_profile_validation.",
+    "CBOR-B01": "Bloqueio de codificação não determinística / indefinite-length / truncamento / trailing bytes.",
+    "CBOR-B02": "Bloqueio de inteiros e comprimentos não-mínimos.",
+    "CBOR-B03": "Bloqueio de ponto flutuante, NaN, Infinity e undefined.",
+    "CBOR-B04": "Bloqueio de UTF-8 malformado.",
+    "CBOR-B05": "Bloqueio de strings UTF-8 não normalizadas em NFC.",
+    "CBOR-B06": "Bloqueio de tags CBOR externas e representação inválida de bstr/id128/digest256.",
+    "CBOR-B07": "Bloqueio de chaves duplicadas, desordenadas ou não inteiras.",
+    "CBOR-B08": "Bloqueio de campos desconhecidos em mapas fechados.",
+    "CBOR-B09": "Bloqueio de coerção bool->int em campos inteiros.",
+    "CBOR-B10": "Bloqueio de aninhamento acima do limite normativo do perfil.",
+    "CBOR-B11": "Bloqueio de confusão de camadas em CBOR-N018 (schema_profile_validation != cbor_parser_syntax).",
+    "CBOR-B12": "Bloqueio de timestamp_ms fora da faixa temporal normativa.",
+    "LANG-I02": "Fronteira uniforme de classificação de erros e determinismo byte a byte entre Go, Rust e Python."
+  },
+  "coverage_summary": {
+    "corpus_invariants": [
+      "CORPUS-I01",
+      "CORPUS-I02",
+      "CORPUS-I03",
+      "CORPUS-I04",
+      "CORPUS-I05",
+      "CORPUS-I06",
+      "CORPUS-I07"
+    ],
+    "cbor_invariants": [
+      "CBOR-I01",
+      "CBOR-I02",
+      "CBOR-I03",
+      "CBOR-I04",
+      "CBOR-I05",
+      "CBOR-I06",
+      "CBOR-I07",
+      "CBOR-I08",
+      "CBOR-I09",
+      "CBOR-I10",
+      "CBOR-I11",
+      "CBOR-I12"
+    ],
+    "cbor_blockers": [
+      "CBOR-B01",
+      "CBOR-B02",
+      "CBOR-B03",
+      "CBOR-B04",
+      "CBOR-B05",
+      "CBOR-B06",
+      "CBOR-B07",
+      "CBOR-B08",
+      "CBOR-B09",
+      "CBOR-B10",
+      "CBOR-B11",
+      "CBOR-B12"
+    ],
+    "language_invariants": [
+      "LANG-I02"
+    ],
+    "total_fixtures_mapped": 34
+  },
+  "fixture_traceability": [
+    {
+      "fixture_id": "CBOR-V001",
+      "classification": "positive",
+      "expected_result": "ACCEPT",
+      "expected_error_code": null,
+      "error_layer": null,
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I03"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01",
+        "CBOR-I02"
+      ],
+      "cbor_blockers": [
+        "CBOR-B01",
+        "CBOR-B02"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#cbor-uint-0",
+        "aos-cp-vectors-v0.1.json#cbor-uint-23",
+        "aos-cp-vectors-v0.1.json#cbor-uint-24"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-V002",
+      "classification": "positive",
+      "expected_result": "ACCEPT",
+      "expected_error_code": null,
+      "error_layer": null,
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I03"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01",
+        "CBOR-I02"
+      ],
+      "cbor_blockers": [
+        "CBOR-B01",
+        "CBOR-B02"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#cbor-uint-256"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-V003",
+      "classification": "positive",
+      "expected_result": "ACCEPT",
+      "expected_error_code": null,
+      "error_layer": null,
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I03"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01",
+        "CBOR-I02"
+      ],
+      "cbor_blockers": [
+        "CBOR-B01",
+        "CBOR-B02"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "docs/contracts/aos-core-v0.1.cddl#AOS-CBOR-C14N-1"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-V004",
+      "classification": "positive",
+      "expected_result": "ACCEPT",
+      "expected_error_code": null,
+      "error_layer": null,
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I03"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01",
+        "CBOR-I02"
+      ],
+      "cbor_blockers": [
+        "CBOR-B01",
+        "CBOR-B02"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#cbor-nint-neg1",
+        "aos-cp-vectors-v0.1.json#cbor-nint-neg8-eddsa",
+        "aos-cp-vectors-v0.1.json#cbor-nint-neg25"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-V005",
+      "classification": "positive",
+      "expected_result": "ACCEPT",
+      "expected_error_code": null,
+      "error_layer": null,
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I03"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01",
+        "CBOR-I02"
+      ],
+      "cbor_blockers": [
+        "CBOR-B01",
+        "CBOR-B02"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "docs/contracts/aos-core-v0.1.cddl#AOS-CBOR-C14N-1"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-V006",
+      "classification": "positive",
+      "expected_result": "ACCEPT",
+      "expected_error_code": null,
+      "error_layer": null,
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I03"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01",
+        "CBOR-I03",
+        "CBOR-I09"
+      ],
+      "cbor_blockers": [
+        "CBOR-B03",
+        "CBOR-B09"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "docs/contracts/aos-core-v0.1.cddl#AOS-CBOR-C14N-1"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-V007",
+      "classification": "positive",
+      "expected_result": "ACCEPT",
+      "expected_error_code": null,
+      "error_layer": null,
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I03"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01",
+        "CBOR-I04"
+      ],
+      "cbor_blockers": [
+        "CBOR-B04"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#cbor-tstr-content-type"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-V008",
+      "classification": "positive",
+      "expected_result": "ACCEPT",
+      "expected_error_code": null,
+      "error_layer": null,
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I03"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01",
+        "CBOR-I04",
+        "CBOR-I05"
+      ],
+      "cbor_blockers": [
+        "CBOR-B04",
+        "CBOR-B05"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "docs/contracts/aos-core-v0.1.cddl#AOS-CBOR-C14N-1"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-V009",
+      "classification": "positive",
+      "expected_result": "ACCEPT",
+      "expected_error_code": null,
+      "error_layer": null,
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I03"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01",
+        "CBOR-I06"
+      ],
+      "cbor_blockers": [
+        "CBOR-B06"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#cbor-bstr-id128",
+        "docs/contracts/aos-core-v0.1.cddl#id128"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-V010",
+      "classification": "positive",
+      "expected_result": "ACCEPT",
+      "expected_error_code": null,
+      "error_layer": null,
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I03"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01",
+        "CBOR-I06"
+      ],
+      "cbor_blockers": [
+        "CBOR-B06"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#cbor-bstr-digest256",
+        "docs/contracts/aos-core-v0.1.cddl#digest256"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-V011",
+      "classification": "positive",
+      "expected_result": "ACCEPT",
+      "expected_error_code": null,
+      "error_layer": null,
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I03",
+        "CORPUS-I05"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01",
+        "CBOR-I07",
+        "CBOR-I08"
+      ],
+      "cbor_blockers": [
+        "CBOR-B07",
+        "CBOR-B08"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#cbor-map-int-key-order"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-V012",
+      "classification": "positive",
+      "expected_result": "ACCEPT",
+      "expected_error_code": null,
+      "error_layer": null,
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I03"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01",
+        "CBOR-I08",
+        "CBOR-I10"
+      ],
+      "cbor_blockers": [
+        "CBOR-B08",
+        "CBOR-B10"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "docs/contracts/aos-core-v0.1.cddl#resource-scope"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-V013",
+      "classification": "positive",
+      "expected_result": "ACCEPT",
+      "expected_error_code": null,
+      "error_layer": null,
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I03"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01",
+        "CBOR-I12"
+      ],
+      "cbor_blockers": [
+        "CBOR-B12"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "docs/contracts/aos-core-v0.1.cddl#unix-timestamp-ms"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-V014",
+      "classification": "positive",
+      "expected_result": "ACCEPT",
+      "expected_error_code": null,
+      "error_layer": null,
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I03",
+        "CORPUS-I05"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01",
+        "CBOR-I06",
+        "CBOR-I07",
+        "CBOR-I08"
+      ],
+      "cbor_blockers": [
+        "CBOR-B01",
+        "CBOR-B07",
+        "CBOR-B08"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#cose-sign1-local-cap-root.protected_cbor_hex",
+        "docs/contracts/aos-core-v0.1.cddl#aos-cose-protected-map"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-V015",
+      "classification": "positive",
+      "expected_result": "ACCEPT",
+      "expected_error_code": null,
+      "error_layer": null,
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I03",
+        "CORPUS-I05",
+        "CORPUS-I06"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01",
+        "CBOR-I06",
+        "CBOR-I07",
+        "CBOR-I08",
+        "CBOR-I10"
+      ],
+      "cbor_blockers": [
+        "CBOR-B01",
+        "CBOR-B06",
+        "CBOR-B08",
+        "CBOR-B10"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#fixture_envelope_vector",
+        "docs/contracts/aos-core-v0.1.cddl#fixture-envelope"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N001",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_CBOR_INDEFINITE_LENGTH",
+      "error_layer": "cbor_parser_syntax",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I05"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01"
+      ],
+      "cbor_blockers": [
+        "CBOR-B01"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#neg-indefinite-array"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N002",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_CBOR_NON_INTEGER_MAP_KEY",
+      "error_layer": "cbor_parser_syntax",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I05"
+      ],
+      "cbor_invariants": [
+        "CBOR-I07"
+      ],
+      "cbor_blockers": [
+        "CBOR-B07"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#neg-non-integer-map-key"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N003",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_CBOR_NON_MINIMAL_INT",
+      "error_layer": "cbor_parser_syntax",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I05"
+      ],
+      "cbor_invariants": [
+        "CBOR-I02"
+      ],
+      "cbor_blockers": [
+        "CBOR-B02"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#neg-non-canonical-int"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N004",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_CBOR_NON_MINIMAL_LENGTH",
+      "error_layer": "cbor_parser_syntax",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02"
+      ],
+      "cbor_invariants": [
+        "CBOR-I02"
+      ],
+      "cbor_blockers": [
+        "CBOR-B02"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "docs/contracts/aos-core-v0.1.cddl#AOS-CBOR-C14N-1"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N005",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_CBOR_FLOAT_FORBIDDEN",
+      "error_layer": "cbor_parser_syntax",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I05"
+      ],
+      "cbor_invariants": [
+        "CBOR-I03"
+      ],
+      "cbor_blockers": [
+        "CBOR-B03"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#neg-float64-forbidden"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N006",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_CBOR_FLOAT_SPECIAL_FORBIDDEN",
+      "error_layer": "cbor_parser_syntax",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02"
+      ],
+      "cbor_invariants": [
+        "CBOR-I03"
+      ],
+      "cbor_blockers": [
+        "CBOR-B03"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "docs/contracts/aos-core-v0.1.cddl#AOS-CBOR-C14N-1"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N007",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_CBOR_SIMPLE_VALUE_FORBIDDEN",
+      "error_layer": "cbor_parser_syntax",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02"
+      ],
+      "cbor_invariants": [
+        "CBOR-I03"
+      ],
+      "cbor_blockers": [
+        "CBOR-B03"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "docs/contracts/aos-core-v0.1.cddl#AOS-CBOR-C14N-1"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N008",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_CBOR_INVALID_UTF8",
+      "error_layer": "cbor_parser_syntax",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02"
+      ],
+      "cbor_invariants": [
+        "CBOR-I04"
+      ],
+      "cbor_blockers": [
+        "CBOR-B04"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "docs/contracts/aos-core-v0.1.cddl#AOS-CBOR-C14N-1"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N009",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_CBOR_NON_NFC_UTF8",
+      "error_layer": "cbor_parser_syntax",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02"
+      ],
+      "cbor_invariants": [
+        "CBOR-I05"
+      ],
+      "cbor_blockers": [
+        "CBOR-B05"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "docs/contracts/aos-core-v0.1.cddl#AOS-CBOR-C14N-1"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N010",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_CBOR_DUPLICATE_MAP_KEY",
+      "error_layer": "cbor_parser_syntax",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I05"
+      ],
+      "cbor_invariants": [
+        "CBOR-I07"
+      ],
+      "cbor_blockers": [
+        "CBOR-B07"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#neg-duplicate-map-key"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N011",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_CBOR_UNSORTED_MAP_KEYS",
+      "error_layer": "cbor_parser_syntax",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I05"
+      ],
+      "cbor_invariants": [
+        "CBOR-I07"
+      ],
+      "cbor_blockers": [
+        "CBOR-B07"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#neg-unsorted-map-keys"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N012",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_CBOR_TAG_FORBIDDEN",
+      "error_layer": "cbor_parser_syntax",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I05"
+      ],
+      "cbor_invariants": [
+        "CBOR-I06"
+      ],
+      "cbor_blockers": [
+        "CBOR-B06"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#neg-outer-cose-tag-18"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N013",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_CBOR_TRAILING_BYTES",
+      "error_layer": "cbor_parser_syntax",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I05"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01"
+      ],
+      "cbor_blockers": [
+        "CBOR-B01"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#neg-trailing-bytes"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N014",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_CBOR_TRUNCATED_INPUT",
+      "error_layer": "cbor_parser_syntax",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I05"
+      ],
+      "cbor_invariants": [
+        "CBOR-I01"
+      ],
+      "cbor_blockers": [
+        "CBOR-B01"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "aos-cp-vectors-v0.1.json#neg-truncated-bstr"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N015",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_SCHEMA_TYPE_MISMATCH_BOOL_AS_INT",
+      "error_layer": "schema_profile_validation",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I06"
+      ],
+      "cbor_invariants": [
+        "CBOR-I09"
+      ],
+      "cbor_blockers": [
+        "CBOR-B09"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "docs/contracts/aos-core-v0.1.cddl#AOS-CBOR-C14N-1"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N016",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_SCHEMA_UNKNOWN_FIELD",
+      "error_layer": "schema_profile_validation",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I06"
+      ],
+      "cbor_invariants": [
+        "CBOR-I08"
+      ],
+      "cbor_blockers": [
+        "CBOR-B08"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "docs/contracts/aos-core-v0.1.cddl#AOS-CBOR-C14N-1"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N017",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_SCHEMA_DEPTH_LIMIT_EXCEEDED",
+      "error_layer": "schema_profile_validation",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I06"
+      ],
+      "cbor_invariants": [
+        "CBOR-I10"
+      ],
+      "cbor_blockers": [
+        "CBOR-B10"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "docs/contracts/aos-core-v0.1.cddl#AOS-CBOR-C14N-1"
+      ]
+    },
+    {
+      "fixture_id": "CBOR-N018",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_SCHEMA_INT_OUT_OF_RANGE",
+      "error_layer": "schema_profile_validation",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I04",
+        "CORPUS-I06",
+        "CORPUS-I07"
+      ],
+      "cbor_invariants": [
+        "CBOR-I11"
+      ],
+      "cbor_blockers": [
+        "CBOR-B11"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "docs/contracts/aos-core-v0.1.cddl#AOS-CBOR-C14N-1"
+      ],
+      "normative_layer_classification": "schema_profile_validation",
+      "forbidden_layer_classification": "cbor_parser_syntax",
+      "normative_note_pt_br": "Correção normativa obrigatória CBOR-N018: erro de validação de schema/perfil (schema_profile_validation), nunca erro sintático de parser CBOR (cbor_parser_syntax)."
+    },
+    {
+      "fixture_id": "CBOR-N019",
+      "classification": "negative",
+      "expected_result": "REJECT",
+      "expected_error_code": "ERR_SCHEMA_TIMESTAMP_OUT_OF_RANGE",
+      "error_layer": "schema_profile_validation",
+      "corpus_invariants": [
+        "CORPUS-I01",
+        "CORPUS-I02",
+        "CORPUS-I06"
+      ],
+      "cbor_invariants": [
+        "CBOR-I12"
+      ],
+      "cbor_blockers": [
+        "CBOR-B12"
+      ],
+      "language_invariants": [
+        "LANG-I02"
+      ],
+      "aos_cbor_c14n_1_refs": [
+        "docs/contracts/aos-core-v0.1.cddl#unix-timestamp-ms"
+      ]
+    }
+  ]
+}

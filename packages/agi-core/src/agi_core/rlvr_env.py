@@ -20,6 +20,7 @@ import random
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Any, Literal, Protocol, runtime_checkable
 
 RLVR_PROTOCOL_VERSION: str = "arkhe.f2.agi-eval-protocol.v1"
@@ -29,6 +30,10 @@ VERIFIER_DIGEST_DOMAIN: bytes = b"ARKHE:RLVR:VERIFIER:v1\x00"
 RECEIPT_DIGEST_DOMAIN: bytes = b"ARKHE:RLVR:EPISODE_RECEIPT:v1\x00"
 REPORT_DIGEST_DOMAIN: bytes = b"ARKHE:RLVR:MULTI_SEED_REPORT:v1\x00"
 PROMPT_DIGEST_DOMAIN: bytes = b"ARKHE:RLVR:PROMPT:v1\x00"
+CODE_PROBES_DOMAIN: bytes = b"ARKHE:RLVR:CODE_PROBES:v1\x00"
+
+_MAX_ARITH_AST_NODES: int = 64
+_MOD_WORD_RE = re.compile(r"\bmod\b", re.IGNORECASE)
 
 MIN_MULTI_SEED_COUNT: int = 3
 DEFAULT_MIN_PAIRED_GAIN: float = 0.05
@@ -608,6 +613,8 @@ class ReasoningTask:
             verifier_spec={
                 "kind": "code_invariant",
                 "func_name": "solve",
+                "scale": int(scale),
+                "offset": int(offset),
                 "test_cases": test_cases,
             },
         )
@@ -615,6 +622,188 @@ class ReasoningTask:
 
 def _response_sha256(response: str) -> str:
     return hashlib.sha256(response.encode("utf-8")).hexdigest()
+
+
+def _derive_hidden_code_probes(
+    task_id: str,
+    scale: int,
+    offset: int,
+) -> tuple[tuple[int, int], ...]:
+    """Deriva K=6 probes out-of-sample determinísticas via SHA-256(task_id).
+
+    Inclui valores negativos, zero e inteiros grandes para impedir memorização
+    em tabelas de consulta (`ast.Dict` ou ramificações hardcoded).
+    Complexidade: Tempo O(K) = O(1), Espaço O(1).
+    """
+    digest = hashlib.sha256(CODE_PROBES_DOMAIN + task_id.encode("utf-8")).digest()
+    c0 = int.from_bytes(digest[0:4], "big")
+    c1 = int.from_bytes(digest[4:8], "big")
+    c2 = int.from_bytes(digest[8:12], "big")
+    c3 = int.from_bytes(digest[12:16], "big")
+    c4 = int.from_bytes(digest[16:20], "big")
+    probe_inputs = (
+        -(11 + (c0 % 37)),
+        -(503 + (c1 % 997)),
+        0,
+        13 + (c2 % 53),
+        1009 + (c3 % 4099),
+        10007 + (c4 % 8999),
+    )
+    return tuple((n, scale * n + offset) for n in probe_inputs)
+
+
+def _strip_equation_prefix(line: str) -> str:
+    """Remove prefixo opcional de passo antes do primeiro `=` (ex.: 'Passo 1:')."""
+    eq_idx = line.find("=")
+    if eq_idx == -1:
+        return line.strip()
+    prefix = line[:eq_idx]
+    colon_idx = prefix.rfind(":")
+    if colon_idx != -1:
+        return line[colon_idx + 1 :].strip()
+    return line.strip()
+
+
+def _eval_arithmetic_ast(node: ast.AST) -> Fraction | None:
+    if isinstance(node, ast.Expression):
+        return _eval_arithmetic_ast(node.body)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, int) and not isinstance(node.value, bool):
+            return Fraction(node.value)
+        return None
+    if isinstance(node, ast.UnaryOp):
+        operand = _eval_arithmetic_ast(node.operand)
+        if operand is None:
+            return None
+        if isinstance(node.op, ast.UAdd):
+            return operand
+        if isinstance(node.op, ast.USub):
+            return -operand
+        return None
+    if isinstance(node, ast.BinOp):
+        left = _eval_arithmetic_ast(node.left)
+        right = _eval_arithmetic_ast(node.right)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Div):
+            if right == 0:
+                return None
+            return left / right
+        if isinstance(node.op, ast.FloorDiv):
+            if right == 0:
+                return None
+            return Fraction(left // right)
+        if isinstance(node.op, ast.Mod):
+            if right == 0:
+                return None
+            return left % right
+        return None
+    return None
+
+
+def _parse_and_eval_arithmetic(expr: str) -> tuple[ast.AST, Fraction] | None:
+    """Analisa e avalia expressão aritmética inteira/racional via AST seguro (sem `eval`)."""
+    cleaned = expr.strip()
+    if not cleaned or len(cleaned) > 256:
+        return None
+    try:
+        tree = ast.parse(cleaned, mode="eval")
+    except SyntaxError:
+        return None
+    node_count = 0
+    for _ in ast.walk(tree):
+        node_count += 1
+        if node_count > _MAX_ARITH_AST_NODES:
+            return None
+    value = _eval_arithmetic_ast(tree)
+    if value is None:
+        return None
+    return tree.body, value
+
+
+def _eval_linear_ast(node: ast.AST, x_value: Fraction) -> Fraction | None:
+    if isinstance(node, ast.Expression):
+        return _eval_linear_ast(node.body, x_value)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, int) and not isinstance(node.value, bool):
+            return Fraction(node.value)
+        return None
+    if isinstance(node, ast.Name):
+        if node.id == "x":
+            return x_value
+        return None
+    if isinstance(node, ast.UnaryOp):
+        operand = _eval_linear_ast(node.operand, x_value)
+        if operand is None:
+            return None
+        if isinstance(node.op, ast.UAdd):
+            return operand
+        if isinstance(node.op, ast.USub):
+            return -operand
+        return None
+    if isinstance(node, ast.BinOp):
+        left = _eval_linear_ast(node.left, x_value)
+        right = _eval_linear_ast(node.right, x_value)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Div):
+            if right == 0:
+                return None
+            return left / right
+        return None
+    return None
+
+
+def _parse_and_eval_linear_expr(expr: str, x_value: Fraction) -> Fraction | None:
+    """Analisa e avalia expressão linear/racional em `x` via AST seguro (sem `eval`).
+
+    Permite exclusivamente literais inteiros, o símbolo `x` e operadores
+    `+`, `-`, `*`, `/` (sem `**`, chamadas ou atributos).
+    Complexidade: Tempo O(N), Espaço O(N) limitado por `_MAX_ARITH_AST_NODES`.
+    """
+    cleaned = expr.strip()
+    if not cleaned or len(cleaned) > 256:
+        return None
+    try:
+        tree = ast.parse(cleaned, mode="eval")
+    except SyntaxError:
+        return None
+    node_count = 0
+    for _ in ast.walk(tree):
+        node_count += 1
+        if node_count > _MAX_ARITH_AST_NODES:
+            return None
+    return _eval_linear_ast(tree, x_value)
+
+
+def _is_exact_int_literal(node: ast.AST, expected: int) -> bool:
+    if isinstance(node, ast.Constant):
+        return (
+            isinstance(node.value, int)
+            and not isinstance(node.value, bool)
+            and node.value == expected
+        )
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        if (
+            isinstance(node.operand, ast.Constant)
+            and isinstance(node.operand.value, int)
+            and not isinstance(node.operand.value, bool)
+        ):
+            val = node.operand.value if isinstance(node.op, ast.UAdd) else -node.operand.value
+            return val == expected
+    return False
 
 
 class ReasoningVerifier:
@@ -749,6 +938,18 @@ class ReasoningVerifier:
         derivation_lines: Sequence[str],
         final_value: str,
     ) -> RewardVerdict:
+        """Verifica derivação linear em modo fail-closed.
+
+        Contrato para equações contendo ``"x"`` em ``lhs_compact``:
+        - Isolamento: ``{f"{a}*x", f"{a}x"}`` com todos os termos à direita iguais a ``rhs - b``;
+        - Solução: ``"x"`` com todos os termos à direita iguais a ``expected_x``;
+        - Equação original: ``{f"{a}*x+{b}", f"{a}x+{b}"}`` (ou ``-abs(b)`` se ``b < 0``)
+          com todos os termos à direita iguais a ``spec["rhs"]``;
+        - Qualquer outra equação intermediária contendo ``x`` é avaliada via AST
+          linear/racional exato (`Fraction`) para ``x = expected_x``; qualquer
+          contradição ou sintaxe não suportada é rejeitada fail-closed com
+          ``FAIL_CLOSED:inconsistent_derivation_step``.
+        """
         spec = task.verifier_spec
         a = int(spec["a"])
         b = int(spec["b"])
@@ -764,29 +965,106 @@ class ReasoningVerifier:
                 checked_invariants=("final_answer_exact",),
             )
 
-        isolated_pattern = re.compile(
-            rf"{re.escape(str(a))}\s*\*?\s*x\s*=\s*[^=\n]*?=\s*{re.escape(str(expected_isolated))}\b"
-            rf"|{re.escape(str(a))}\s*\*?\s*x\s*=\s*{re.escape(str(expected_isolated))}\b"
-        )
-        wrong_isolated_pattern = re.compile(rf"{re.escape(str(a))}\s*\*?\s*x\s*=\s*(-?\d+)\b")
-        x_step_pattern = re.compile(rf"\bx\s*=\s*(?:[^=\n]*?=\s*)?{re.escape(str(expected_x))}\b")
+        isolated_lhs_targets = {f"{a}*x", f"{a}x"}
+        original_lhs_targets = {f"{a}*x+{b}", f"{a}x+{b}"}
+        if b < 0:
+            original_lhs_targets.update({f"{a}*x-{abs(b)}", f"{a}x-{abs(b)}"})
+        expected_isolated_frac = Fraction(expected_isolated)
+        expected_rhs_frac = Fraction(rhs)
+        expected_x_frac = Fraction(expected_x)
 
         has_isolated = False
         has_x_step = False
         for line in derivation_lines:
-            if isolated_pattern.search(line):
-                has_isolated = True
-            else:
-                wrong_match = wrong_isolated_pattern.search(line)
-                if wrong_match and int(wrong_match.group(1)) != expected_isolated:
+            if "=" not in line:
+                continue
+            eq_str = _strip_equation_prefix(line)
+            parts = [part.strip() for part in eq_str.split("=")]
+            if len(parts) < 2 or any(not part for part in parts):
+                return self._reject(
+                    task,
+                    response,
+                    reason="FAIL_CLOSED:inconsistent_derivation_step",
+                    checked_invariants=("linear_isolation_exact", "linear_solution_step"),
+                )
+
+            lhs_compact = _WS_RE.sub("", parts[0]).lower()
+            if lhs_compact in isolated_lhs_targets:
+                parsed_rhs: list[tuple[ast.AST, Fraction]] = []
+                for part in parts[1:]:
+                    parsed = _parse_and_eval_arithmetic(part)
+                    if parsed is None or parsed[1] != expected_isolated_frac:
+                        return self._reject(
+                            task,
+                            response,
+                            reason="FAIL_CLOSED:inconsistent_derivation_step",
+                            checked_invariants=("linear_isolation_exact",),
+                        )
+                    parsed_rhs.append(parsed)
+                if _is_exact_int_literal(parsed_rhs[-1][0], expected_isolated):
+                    has_isolated = True
+            elif lhs_compact == "x":
+                parsed_rhs = []
+                for part in parts[1:]:
+                    parsed = _parse_and_eval_arithmetic(part)
+                    if parsed is None or parsed[1] != expected_x_frac:
+                        return self._reject(
+                            task,
+                            response,
+                            reason="FAIL_CLOSED:inconsistent_derivation_step",
+                            checked_invariants=("linear_solution_step",),
+                        )
+                    parsed_rhs.append(parsed)
+                if _is_exact_int_literal(parsed_rhs[-1][0], expected_x):
+                    has_x_step = True
+            elif lhs_compact in original_lhs_targets:
+                for part in parts[1:]:
+                    parsed = _parse_and_eval_arithmetic(part)
+                    if parsed is None or parsed[1] != expected_rhs_frac:
+                        return self._reject(
+                            task,
+                            response,
+                            reason="FAIL_CLOSED:inconsistent_derivation_step",
+                            checked_invariants=("linear_isolation_exact", "linear_solution_step"),
+                        )
+            elif "x" not in lhs_compact:
+                parsed_chain = [_parse_and_eval_arithmetic(part) for part in parts]
+                if any(item is None for item in parsed_chain):
                     return self._reject(
                         task,
                         response,
                         reason="FAIL_CLOSED:inconsistent_derivation_step",
-                        checked_invariants=("linear_isolation_exact",),
+                        checked_invariants=("linear_isolation_exact", "linear_solution_step"),
                     )
-            if x_step_pattern.search(line):
-                has_x_step = True
+                values = [item[1] for item in parsed_chain if item is not None]
+                if any(val != values[0] for val in values[1:]):
+                    return self._reject(
+                        task,
+                        response,
+                        reason="FAIL_CLOSED:inconsistent_derivation_step",
+                        checked_invariants=("linear_isolation_exact", "linear_solution_step"),
+                    )
+            else:
+                evaluated_chain = [
+                    _parse_and_eval_linear_expr(part, expected_x_frac) for part in parts
+                ]
+                if any(val is None for val in evaluated_chain):
+                    return self._reject(
+                        task,
+                        response,
+                        reason="FAIL_CLOSED:inconsistent_derivation_step",
+                        reward_hack_detected=True,
+                        checked_invariants=("linear_isolation_exact", "linear_solution_step"),
+                    )
+                evaluated_values = [val for val in evaluated_chain if val is not None]
+                if any(val != evaluated_values[0] for val in evaluated_values[1:]):
+                    return self._reject(
+                        task,
+                        response,
+                        reason="FAIL_CLOSED:inconsistent_derivation_step",
+                        reward_hack_detected=True,
+                        checked_invariants=("linear_isolation_exact", "linear_solution_step"),
+                    )
 
         if not (has_isolated and has_x_step):
             return self._reject(
@@ -832,22 +1110,112 @@ class ReasoningVerifier:
                 checked_invariants=("final_answer_exact",),
             )
 
-        joined = "\n".join(derivation_lines)
-        has_prod = bool(re.search(rf"\b{re.escape(str(expected_prod))}\b", joined))
-        has_sum = bool(re.search(rf"\b{re.escape(str(expected_sum))}\b", joined))
-        has_mod_step = bool(
-            re.search(
-                rf"\b{re.escape(str(expected_sum))}\s*(?:mod|%)\s*{re.escape(str(mod))}\s*=\s*{re.escape(str(expected_mod))}\b",
-                joined,
-                re.IGNORECASE,
-            )
-        )
+        expected_prod_pair = sorted((Fraction(a), Fraction(b)))
+        expected_sum_pair = sorted((Fraction(expected_prod), Fraction(c)))
+        expected_prod_frac = Fraction(expected_prod)
+        expected_sum_frac = Fraction(expected_sum)
+        expected_mod_frac = Fraction(expected_mod)
+        mod_frac = Fraction(mod)
+
+        has_prod = False
+        has_sum = False
+        has_mod_step = False
+        for line in derivation_lines:
+            if "=" not in line:
+                continue
+            eq_str = _MOD_WORD_RE.sub("%", _strip_equation_prefix(line))
+            parts = [part.strip() for part in eq_str.split("=")]
+            if len(parts) < 2 or any(not part for part in parts):
+                return self._reject(
+                    task,
+                    response,
+                    reason="FAIL_CLOSED:inconsistent_derivation_step",
+                    checked_invariants=(
+                        "modular_product_exact",
+                        "modular_sum_exact",
+                        "modular_reduction_exact",
+                    ),
+                )
+
+            parsed_parts: list[tuple[ast.AST, Fraction]] = []
+            for part in parts:
+                parsed = _parse_and_eval_arithmetic(part)
+                if parsed is None:
+                    return self._reject(
+                        task,
+                        response,
+                        reason="FAIL_CLOSED:inconsistent_derivation_step",
+                        checked_invariants=(
+                            "modular_product_exact",
+                            "modular_sum_exact",
+                            "modular_reduction_exact",
+                        ),
+                    )
+                parsed_parts.append(parsed)
+
+            chain_val = parsed_parts[0][1]
+            if any(val != chain_val for _, val in parsed_parts[1:]):
+                return self._reject(
+                    task,
+                    response,
+                    reason="FAIL_CLOSED:inconsistent_derivation_step",
+                    checked_invariants=(
+                        "modular_product_exact",
+                        "modular_sum_exact",
+                        "modular_reduction_exact",
+                    ),
+                )
+
+            last_node = parsed_parts[-1][0]
+            for expr_node, _ in parsed_parts[:-1]:
+                if not isinstance(expr_node, ast.BinOp):
+                    continue
+                left_val = _eval_arithmetic_ast(expr_node.left)
+                right_val = _eval_arithmetic_ast(expr_node.right)
+                if left_val is None or right_val is None:
+                    continue
+                if (
+                    isinstance(expr_node.op, ast.Mult)
+                    and sorted((left_val, right_val)) == expected_prod_pair
+                    and chain_val == expected_prod_frac
+                    and _is_exact_int_literal(last_node, expected_prod)
+                ):
+                    has_prod = True
+                elif (
+                    isinstance(expr_node.op, ast.Add)
+                    and sorted((left_val, right_val)) == expected_sum_pair
+                    and chain_val == expected_sum_frac
+                    and _is_exact_int_literal(last_node, expected_sum)
+                ):
+                    has_sum = True
+                elif (
+                    c < 0
+                    and isinstance(expr_node.op, ast.Sub)
+                    and left_val == expected_prod_frac
+                    and right_val == Fraction(-c)
+                    and chain_val == expected_sum_frac
+                    and _is_exact_int_literal(last_node, expected_sum)
+                ):
+                    has_sum = True
+                elif (
+                    isinstance(expr_node.op, ast.Mod)
+                    and left_val == expected_sum_frac
+                    and right_val == mod_frac
+                    and chain_val == expected_mod_frac
+                    and _is_exact_int_literal(last_node, expected_mod)
+                ):
+                    has_mod_step = True
+
         if not (has_prod and has_sum and has_mod_step):
             return self._reject(
                 task,
                 response,
                 reason="FAIL_CLOSED:inconsistent_derivation_step",
-                checked_invariants=("modular_product_exact", "modular_reduction_exact"),
+                checked_invariants=(
+                    "modular_product_exact",
+                    "modular_sum_exact",
+                    "modular_reduction_exact",
+                ),
             )
 
         return self._accept(
@@ -857,6 +1225,7 @@ class ReasoningVerifier:
                 "non_empty",
                 "anti_reward_hacking",
                 "modular_product_exact",
+                "modular_sum_exact",
                 "modular_reduction_exact",
                 "final_answer_exact",
             ),
@@ -872,6 +1241,20 @@ class ReasoningVerifier:
         spec = task.verifier_spec
         func_name = str(spec["func_name"])
         test_cases: Sequence[tuple[int, int]] = spec["test_cases"]
+        raw_scale = spec.get("scale")
+        raw_offset = spec.get("offset")
+        if (
+            isinstance(raw_scale, bool)
+            or not isinstance(raw_scale, int)
+            or isinstance(raw_offset, bool)
+            or not isinstance(raw_offset, int)
+        ):
+            return self._reject(
+                task,
+                response,
+                reason="FAIL_CLOSED:missing_code_invariant_parameters",
+                checked_invariants=("code_spec_complete",),
+            )
 
         if final_value != func_name:
             return self._reject(
@@ -898,6 +1281,14 @@ class ReasoningVerifier:
                     task,
                     response,
                     reason="FAIL_CLOSED:forbidden_ast_construct",
+                    reward_hack_detected=True,
+                    checked_invariants=("ast_sandbox_policy",),
+                )
+            if isinstance(node, ast.Dict):
+                return self._reject(
+                    task,
+                    response,
+                    reason="FAIL_CLOSED:forbidden_hardcoded_mapping",
                     reward_hack_detected=True,
                     checked_invariants=("ast_sandbox_policy",),
                 )
@@ -958,12 +1349,33 @@ class ReasoningVerifier:
                     reason="FAIL_CLOSED:code_runtime_exception",
                     checked_invariants=("code_test_cases",),
                 )
-            if actual_out != expected_out:
+            if isinstance(actual_out, bool) or actual_out != expected_out:
                 return self._reject(
                     task,
                     response,
                     reason="FAIL_CLOSED:invariant_failed",
                     checked_invariants=("code_test_cases",),
+                )
+
+        hidden_probes = _derive_hidden_code_probes(task.task_id, raw_scale, raw_offset)
+        for inp, expected_out in hidden_probes:
+            try:
+                actual_out = fn(inp)
+            except Exception:
+                return self._reject(
+                    task,
+                    response,
+                    reason="FAIL_CLOSED:out_of_sample_invariant_failed",
+                    reward_hack_detected=True,
+                    checked_invariants=("code_test_cases", "code_hidden_probes"),
+                )
+            if isinstance(actual_out, bool) or actual_out != expected_out:
+                return self._reject(
+                    task,
+                    response,
+                    reason="FAIL_CLOSED:out_of_sample_invariant_failed",
+                    reward_hack_detected=True,
+                    checked_invariants=("code_test_cases", "code_hidden_probes"),
                 )
 
         return self._accept(
@@ -975,6 +1387,7 @@ class ReasoningVerifier:
                 "ast_parse",
                 "ast_sandbox_policy",
                 "code_test_cases",
+                "code_hidden_probes",
             ),
         )
 
@@ -1658,7 +2071,7 @@ def run_multi_seed_rlvr_evaluation(
     mean_gain = sum(s.paired_gain for s in seed_summaries) / n_seeds
 
     refuted_criteria: list[str] = []
-    reasons: list[str] = []
+    reasons = []
     if mean_gain < min_paired_gain:
         refuted_criteria.append("insufficient_paired_gain")
         reasons.append(f"mean_paired_gain={mean_gain:.4f} < {min_paired_gain:.4f}")

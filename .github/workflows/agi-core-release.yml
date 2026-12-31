@@ -8,6 +8,8 @@ on:
     paths:
       - "packages/agi-core/**"
       - "packages/agi-n1-stages/**"
+      - "Dockerfile"
+      - "tests/test_agi_core_wheel_isolation.py"
       - "tests/test_agi_n1_stages_and_m6.py"
       - "tests/unit/test_copilot_unit.py"
       - "tests/unit/fakes/anvil_double.py"
@@ -40,14 +42,17 @@ jobs:
     permissions:
       contents: read
     env:
-      ARKHE_CHAIN_PINNED_REV: "7d283b45491304aae9f13f9c629d0288717f11af"
+      ARKHE_CHAIN_PINNED_REV: "fd5d483629cfefdc2109e310dc16bbd30b2745fc"
     outputs:
       package_version: ${{ steps.meta.outputs.package_version }}
       stages_package_version: ${{ steps.meta.outputs.stages_package_version }}
+      verifier_package_version: ${{ steps.meta.outputs.verifier_package_version }}
       wheel_filename: ${{ steps.build.outputs.wheel_filename }}
       wheel_sha256: ${{ steps.build.outputs.wheel_sha256 }}
       stages_wheel_filename: ${{ steps.build.outputs.stages_wheel_filename }}
       stages_wheel_sha256: ${{ steps.build.outputs.stages_wheel_sha256 }}
+      verifier_wheel_filename: ${{ steps.build.outputs.verifier_wheel_filename }}
+      verifier_wheel_sha256: ${{ steps.build.outputs.verifier_wheel_sha256 }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
     steps:
       - name: Checkout repository
@@ -102,6 +107,12 @@ jobs:
           stages_version = str(stages_cfg["project"]["version"]).strip()
           if not stages_version:
               raise SystemExit("FAIL_CLOSED: version ausente em packages/agi-n1-stages/pyproject.toml")
+          verifier_cfg = tomllib.loads(
+              pathlib.Path("tools/agievm_verifier/pyproject.toml").read_text(encoding="utf-8")
+          )
+          verifier_version = str(verifier_cfg["project"]["version"]).strip()
+          if not verifier_version:
+              raise SystemExit("FAIL_CLOSED: version ausente em tools/agievm_verifier/pyproject.toml")
           expected_tag = f"agi-core-v{version}"
           if os.environ.get("REF_TYPE") == "tag":
               tag = os.environ["REF_NAME"]
@@ -112,6 +123,7 @@ jobs:
           with pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
               fh.write(f"package_version={version}\n")
               fh.write(f"stages_package_version={stages_version}\n")
+              fh.write(f"verifier_package_version={verifier_version}\n")
               fh.write(f"release_tag={tag}\n")
           PY
 
@@ -130,6 +142,7 @@ jobs:
           mkdir -p dist/agi-core
           python3 -m pip wheel --no-deps --no-build-isolation --wheel-dir dist/agi-core packages/agi-core
           python3 -m pip wheel --no-deps --no-build-isolation --wheel-dir dist/agi-core packages/agi-n1-stages
+          python3 -m pip wheel --no-deps --no-build-isolation --wheel-dir dist/agi-core tools/agievm_verifier
           python3 - <<'PY'
           import hashlib, os, pathlib, zipfile
           dist_dir = pathlib.Path("dist/agi-core")
@@ -161,8 +174,11 @@ jobs:
 
           core_whl, core_sha256 = normalize_and_hash("agi_core-*.whl")
           stages_whl, stages_sha256 = normalize_and_hash("agi_n1_stages-*.whl")
+          verifier_whl, verifier_sha256 = normalize_and_hash("agievm_verifier-*.whl")
           (dist_dir / "SHA256SUMS").write_text(
-              f"{core_sha256}  {core_whl.name}\n{stages_sha256}  {stages_whl.name}\n",
+              f"{core_sha256}  {core_whl.name}\n"
+              f"{stages_sha256}  {stages_whl.name}\n"
+              f"{verifier_sha256}  {verifier_whl.name}\n",
               encoding="utf-8",
           )
           with pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
@@ -170,19 +186,24 @@ jobs:
               fh.write(f"wheel_sha256={core_sha256}\n")
               fh.write(f"stages_wheel_filename={stages_whl.name}\n")
               fh.write(f"stages_wheel_sha256={stages_sha256}\n")
+              fh.write(f"verifier_wheel_filename={verifier_whl.name}\n")
+              fh.write(f"verifier_wheel_sha256={verifier_sha256}\n")
           PY
 
       - name: Verify hash-locked wheel installation and AGI-N1 tests
         env:
           PACKAGE_VERSION: ${{ steps.meta.outputs.package_version }}
           STAGES_PACKAGE_VERSION: ${{ steps.meta.outputs.stages_package_version }}
+          VERIFIER_PACKAGE_VERSION: ${{ steps.meta.outputs.verifier_package_version }}
           WHEEL_SHA256: ${{ steps.build.outputs.wheel_sha256 }}
           STAGES_WHEEL_SHA256: ${{ steps.build.outputs.stages_wheel_sha256 }}
+          VERIFIER_WHEEL_SHA256: ${{ steps.build.outputs.verifier_wheel_sha256 }}
         run: |
           set -euo pipefail
           (cd dist/agi-core && sha256sum -c SHA256SUMS)
           python3 -m venv "${RUNNER_TEMP}/agi-core-verify-venv"
           {
+            printf 'agievm-verifier==%s --hash=sha256:%s\n' "${VERIFIER_PACKAGE_VERSION}" "${VERIFIER_WHEEL_SHA256}"
             printf 'agi-n1-stages==%s --hash=sha256:%s\n' "${STAGES_PACKAGE_VERSION}" "${STAGES_WHEEL_SHA256}"
             printf 'agi-core==%s --hash=sha256:%s\n' "${PACKAGE_VERSION}" "${WHEEL_SHA256}"
           } > "${RUNNER_TEMP}/agi-core.lock"
@@ -194,6 +215,11 @@ jobs:
           "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" -m unittest tests/test_agi_n1_stages_and_m6.py -v
           "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" scripts/verify_agi_n1_receipts.py
 
+      - name: Verify isolated agi-core wheel and OCI/Dockerfile contracts
+        run: |
+          set -euo pipefail
+          python3 -m pytest tests/test_agi_core_wheel_isolation.py -v
+
       - name: Upload verified agi-core wheel artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -201,22 +227,103 @@ jobs:
           path: |
             dist/agi-core/agi_core-*.whl
             dist/agi-core/agi_n1_stages-*.whl
+            dist/agi-core/agievm_verifier-*.whl
             dist/agi-core/SHA256SUMS
             dist/agi-core/*.sha256
           if-no-files-found: error
           retention-days: 30
 
+  build-and-publish-oci:
+    name: Build, Trivy Scan & Publish OCI Image (agi-core)
+    needs: [build-and-verify-wheel]
+    if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      oci_image_name: ${{ steps.oci_meta.outputs.oci_image_name }}
+      oci_image_digest: ${{ steps.push_oci.outputs.digest }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve OCI image coordinates
+        id: oci_meta
+        env:
+          OWNER: ${{ github.repository_owner }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER=$(printf '%s' "${OWNER}" | tr '[:upper:]' '[:lower:]')
+          {
+            echo "oci_image_name=ghcr.io/${OWNER_LOWER}/quadratic-agi-core"
+            echo "local_image_ref=quadratic-agi-core:ci-${SHA::12}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build local OCI image for Trivy scan
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          load: true
+          push: false
+          tags: ${{ steps.oci_meta.outputs.local_image_ref }}
+
+      - name: Scan built OCI image with Trivy (fail-closed)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.oci_meta.outputs.local_image_ref }}
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+
+      - name: Log in to GitHub Container Registry
+        if: startsWith(github.ref, 'refs/tags/agi-core-v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push immutable OCI image to GHCR
+        id: push_oci
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          push: ${{ startsWith(github.ref, 'refs/tags/agi-core-v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release) }}
+          tags: |
+            ${{ steps.oci_meta.outputs.oci_image_name }}:${{ needs.build-and-verify-wheel.outputs.release_tag }}
+            ${{ steps.oci_meta.outputs.oci_image_name }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.build-and-verify-wheel.outputs.package_version }}
+
   publish-release:
     name: Publish Private GitHub Release (agi-core)
-    needs: [build-and-verify-wheel]
+    needs: [build-and-verify-wheel, build-and-publish-oci]
     if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && (startsWith(github.ref, 'refs/tags/agi-core-v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release))
     permissions:
       contents: write
       id-token: write
       attestations: write
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-release-publish.yml@731eeae8eda87eafbd66d3bbd444795585aeaad1 # main
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-release-publish.yml@b81d54b9704c2bcbfa169b8b86dd71705b0b6a98 # main
     with:
       artifact_pattern: agi-core-wheel-${{ needs.build-and-verify-wheel.outputs.package_version }}
       release_tag: ${{ needs.build-and-verify-wheel.outputs.release_tag }}
       release_name: "agi-core ${{ needs.build-and-verify-wheel.outputs.package_version }}"
+      allowed_branch: create-quadratic-agi-repo-10910192364603196741
+      require_changelog_entry: true
+      oci_image_name: ${{ needs.build-and-publish-oci.outputs.oci_image_name }}
+      oci_image_digest: ${{ needs.build-and-publish-oci.outputs.oci_image_digest }}
       release_notes: "Release imutavel dos pacotes agi-core ${{ needs.build-and-verify-wheel.outputs.package_version }} e agi-n1-stages (ABI AgiN1GateFacade). Wheels: ${{ needs.build-and-verify-wheel.outputs.wheel_filename }} (SHA-256: ${{ needs.build-and-verify-wheel.outputs.wheel_sha256 }}) | ${{ needs.build-and-verify-wheel.outputs.stages_wheel_filename }} (SHA-256: ${{ needs.build-and-verify-wheel.outputs.stages_wheel_sha256 }})"

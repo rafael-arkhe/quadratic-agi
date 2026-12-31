@@ -9,7 +9,7 @@ description = "Relayer off-chain canônico de ancoragem de recibos EVM ActionGat
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "cryptography>=42.0.0",
+    "cryptography>=50.0.0",
     "httpx>=0.27.0",
 ]
 

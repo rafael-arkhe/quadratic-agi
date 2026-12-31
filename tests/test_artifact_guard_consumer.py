@@ -13,12 +13,14 @@ Valida:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import io
 import json
 import pickle
 import struct
+import subprocess
 import sys
 import tarfile
 import types
@@ -40,19 +42,30 @@ for _src in (
 
 import verify_formal_bundle  # noqa: E402
 from agi_core.artifact_guard import (  # noqa: E402
+    RELEASE_MANIFEST_ALLOWED_KEYS,
+    RELEASE_MANIFEST_ENTRY_ALLOWED_KEYS,
+    RELEASE_SMOKE_CHECK_ALLOWED_KEYS,
     ArtifactFormat,
     ArtifactGuardError,
     ArtifactGuardPort,
     ArtifactRejectionCode,
     FailClosedArtifactGuard,
+    ReleaseManifestEntry,
     assert_not_pickle,
     build_local_release_manifest,
     validate_artifact_bytes,
     validate_artifact_file,
     validate_jinja_template,
+    validate_prompt_artifact,
     verify_local_release_manifest,
 )
+from agi_core.code_interpreter import _CHILD_BOOTSTRAP_SCRIPT  # noqa: E402
 from agi_core.copilot.propose import load_action_gate_abi  # noqa: E402
+from agi_core.langgraph_contract import (  # noqa: E402
+    LangGraphContractError,
+    strict_json_loads,
+)
+from agi_core.release_manifest import _compute_manifest_digest  # noqa: E402
 from agi_core.stateful_graph import JsonlWalCheckpointStore  # noqa: E402
 from agi_n1_stages.abi_client import AgiN1ABIRegistry  # noqa: E402
 from agi_n1_stages.model_registry import AiArtifactPin, AibomVerificationError  # noqa: E402
@@ -281,6 +294,74 @@ def test_jinja_templates_reject_ssti_fail_closed(ssti_payload: str) -> None:
     assert exc_info.value.code == ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED
 
 
+@pytest.mark.parametrize(
+    "evasion_payload",
+    [
+        # Blocos {% ... %} com gadgets Jinja e request/config
+        "{% set c = cycler %}{{ c }}",
+        "{%- set x = lipsum -%}",
+        "{% if namespace %}ok{% endif %}",
+        "{% set j = joiner(',') %}",
+        "{% set app = request.application %}",
+        "{% set cfg = config.items() %}",
+        "{% set ref = self._TemplateReference__context %}",
+        # Acesso por colchetes request[...] e config[...] em {{ ... }} e {% ... %}
+        "{{ request['application'] }}",
+        '{% set r = request["environ"] %}',
+        "{{ config['SECRET_KEY'] }}",
+        "{% set k = config['ITEMS'] %}",
+        # Literais com escapes hex/Unicode (\x, \u, \U) em {{ ... }} e {% ... %}
+        r"{{ ''['\x5f\x5fclass\x5f\x5f'] }}",
+        r"{% set attr_name = '\u005f\u005fglobals\u005f\u005f' %}",
+        r"{{ ()['\U0000005f\U0000005finit\U0000005f\U0000005f'] }}",
+        # Evasão Unicode fullwidth (normalizada via NFKC)
+        "\uff5b\uff5b ''.\uff3f\uff3f\uff43\uff4c\uff41\uff53\uff53\uff3f\uff3f \uff5d\uff5d",
+        "\uff5b\uff05 set x = \uff43\uff59\uff43\uff4c\uff45\uff52 \uff05\uff5d",
+        "\uff5b\uff5b \uff52\uff45\uff51\uff55\uff45\uff53\uff54\uff3b'application'\uff3d \uff5d\uff5d",
+        "\uff5b\uff5b ''\uff3b'\\x5f\\x5fclass\\x5f\\x5f'\uff3d \uff5d\uff5d",
+    ],
+)
+def test_jinja_and_prompt_artifacts_reject_ssti_block_tags_hex_escapes_and_fullwidth_fail_closed(
+    evasion_payload: str,
+) -> None:
+    """Teste negativo consumidor: `.jinja`/`.j2` e `.prompt`/`.mdc` bloqueiam evasões SSTI fail-closed."""
+    # 1. Validação direta e via guarda central de templates .jinja/.j2
+    with pytest.raises(ArtifactGuardError) as jinja_exc:
+        validate_jinja_template(evasion_payload, source_name="evasion.jinja")
+    assert jinja_exc.value.code == ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED
+
+    with pytest.raises(ArtifactGuardError) as bytes_jinja_exc:
+        validate_artifact_bytes(evasion_payload.encode("utf-8"), source_name="evasion.j2")
+    assert bytes_jinja_exc.value.code == ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED
+
+    # 2. Delegação em artefatos .prompt e .mdc (com e sem frontmatter YAML)
+    prompt_bytes = f"Instrucao de sistema:\n{evasion_payload}\n".encode()
+    with pytest.raises(ArtifactGuardError) as prompt_exc:
+        validate_prompt_artifact(prompt_bytes, source_name="evasion.prompt")
+    assert prompt_exc.value.code == ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED
+
+    mdc_bytes = (
+        f"---\ndescription: Regra com evasao SSTI\nalwaysApply: true\n---\n{evasion_payload}\n"
+    ).encode()
+    with pytest.raises(ArtifactGuardError) as mdc_exc:
+        validate_artifact_bytes(mdc_bytes, source_name="evasion.mdc")
+    assert mdc_exc.value.code == ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED
+
+    # 3. Controle positivo: templates e prompts benignos (incluindo blocos {% if %} e caminhos fora de Jinja)
+    benign_jinja = (
+        "Caminho Windows fora de Jinja: C:\\Users\\arkhe\\doc.txt\n"
+        "{% if system_role %}Papel: {{ system_role }}{% endif %}\n"
+    )
+    assert validate_jinja_template(benign_jinja, source_name="safe.j2") == benign_jinja
+
+    benign_prompt = (
+        b"---\ndescription: Prompt benigno\nalwaysApply: true\n---\n"
+        b"Caminho C:\\Users\\arkhe\n"
+        b"{% if user_input %}Entrada: {{ user_input }}{% endif %}\n"
+    )
+    assert validate_prompt_artifact(benign_prompt, source_name="safe.mdc").startswith("---")
+
+
 def test_portable_formats_valid_and_invalid_cases(tmp_path: Path) -> None:
     # .jinja / .j2 válido
     res_j2 = validate_artifact_bytes(
@@ -390,3 +471,458 @@ def test_local_release_manifest_sha256_and_sdk_cli_mcp_smoke_checks(tmp_path: Pa
     with pytest.raises(ArtifactGuardError) as exc_info:
         verify_local_release_manifest(tampered_file, repo_root=REPO_ROOT)
     assert exc_info.value.code == ArtifactRejectionCode.CHECKSUM_MISMATCH
+
+
+def _find_permissive_json_calls(source: str, filename: str) -> list[str]:
+    """Inspeciona a AST Python e retorna violações de `json.load(s)` ou `json.dump(s)` sem `allow_nan=False`."""
+    tree = ast.parse(source, filename=filename)
+    json_module_aliases: set[str] = set()
+    direct_json_aliases: dict[str, str] = {}
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "json":
+                    json_module_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "json":
+            for alias in node.names:
+                direct_json_aliases[alias.asname or alias.name] = alias.name
+
+    def _has_allow_nan_false(call_node: ast.Call) -> bool:
+        return any(
+            kw.arg == "allow_nan" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+            for kw in call_node.keywords
+        )
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        target_name: str | None = None
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in json_module_aliases
+        ):
+            target_name = node.func.attr
+        elif isinstance(node.func, ast.Name) and node.func.id in direct_json_aliases:
+            target_name = direct_json_aliases[node.func.id]
+
+        if target_name in {"load", "loads"}:
+            violations.append(f"{filename}:{node.lineno} (chamada direta json.{target_name})")
+        elif target_name in {"dump", "dumps"} and not _has_allow_nan_false(node):
+            violations.append(
+                f"{filename}:{node.lineno} (chamada json.{target_name} sem allow_nan=False)"
+            )
+
+    return violations
+
+
+def _find_unhardened_json_loads_calls(source: str, filename: str) -> list[str]:
+    """Inspeciona AST Python e exige `parse_constant`, `object_pairs_hook` e `parse_float` não-None em `json.load(s)`."""
+    tree = ast.parse(source, filename=filename)
+    json_module_aliases: set[str] = set()
+    direct_json_aliases: dict[str, str] = {}
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "json":
+                    json_module_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "json":
+            for alias in node.names:
+                direct_json_aliases[alias.asname or alias.name] = alias.name
+
+    required_kwargs = ("parse_constant", "object_pairs_hook", "parse_float")
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        target_name: str | None = None
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in json_module_aliases
+        ):
+            target_name = node.func.attr
+        elif isinstance(node.func, ast.Name) and node.func.id in direct_json_aliases:
+            target_name = direct_json_aliases[node.func.id]
+
+        if target_name not in {"load", "loads"}:
+            continue
+
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+        missing = [
+            kw_name
+            for kw_name in required_kwargs
+            if kw_name not in kw_map
+            or (isinstance(kw_map[kw_name], ast.Constant) and kw_map[kw_name].value is None)
+        ]
+        if missing:
+            violations.append(
+                f"{filename}:{node.lineno} (chamada json.{target_name} sem {', '.join(missing)})"
+            )
+
+    return violations
+
+
+def test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_schema(
+    tmp_path: Path,
+) -> None:
+    """Contrato F0.1/F0.2: `artifact_guard` e `release_manifest` rejeitam JSON permissivo e esquemas abertos."""
+    nfc_key = "caf\u00e9"
+    nfd_key = "cafe\u0301"
+    assert nfc_key != nfd_key
+
+    # 1. ArtifactFormat.JSON: rejeita NaN, Infinity, -Infinity, overflow IEEE-754 (1e309/-1e309), surrogates isolados, chave duplicada e colisão NFC.
+    for bad_json in (
+        b'{"score": NaN}',
+        b'{"score": Infinity}',
+        b'{"score": -Infinity}',
+        b'{"score": 1e309}',
+        b'{"score": -1e309}',
+        b'{"text": "\\uD800"}',
+        b'{"text": "\\uDFFF"}',
+        b'{"\\uD800": 1}',
+        b'{"k": 1, "k": 2}',
+        f'{{"{nfc_key}": 1, "{nfd_key}": 2}}'.encode(),
+    ):
+        with pytest.raises(ArtifactGuardError) as exc_json:
+            validate_artifact_bytes(bad_json, source_name="metrics.json")
+        assert exc_json.value.code == ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT
+
+    # Caso positivo: floats finitos extremos e par substituto UTF-16 válido (\uD83D\uDE00 -> U+1F600) continuam aceitos em UTF-8 estrito.
+    valid_surrogate_pair = validate_artifact_bytes(
+        b'{"emoji": "\\uD83D\\uDE00", "score": 1e308}', source_name="config.json"
+    )
+    assert valid_surrogate_pair.detected_format == ArtifactFormat.JSON
+    assert valid_surrogate_pair.safe is True
+    validate_artifact_bytes(
+        b'{"max_finite": 1e308, "min_finite": -1e308, "emoji": "\\uD83D\\uDE00"}',
+        source_name="metrics.json",
+    )
+    assert strict_json_loads('{"ok": 1e308, "emoji": "\\uD83D\\uDE00"}') == {
+        "ok": 1e308,
+        "emoji": "\U0001f600",
+    }
+    for raw_bad_strict in (
+        '{"overflow": 1e309}',
+        '{"overflow": -1e309}',
+        '{"lone_high": "\\uD800"}',
+        '{"lone_low": "\\uDFFF"}',
+        '{"\\uD800": "bad_key"}',
+        '{"raw_surrogate": "\ud800"}',
+    ):
+        with pytest.raises(LangGraphContractError, match="FAIL_CLOSED"):
+            strict_json_loads(raw_bad_strict)
+
+    # 2. ArtifactFormat.JSONL: rejeita NaN, Infinity, -Infinity, overflow IEEE-754, surrogates isolados, chave duplicada e colisão NFC em qualquer linha.
+    for bad_line in (
+        '{"ok": 1}\n{"score": NaN}\n',
+        '{"ok": 1}\n{"score": Infinity}\n',
+        '{"ok": 1}\n{"score": -Infinity}\n',
+        '{"ok": 1}\n{"score": 1e309}\n',
+        '{"ok": 1}\n{"score": -1e309}\n',
+        '{"ok": 1}\n{"text": "\\uD800"}\n',
+        '{"ok": 1}\n{"dup": 1, "dup": 2}\n',
+        f'{{"ok": 1}}\n{{"{nfc_key}": 1, "{nfd_key}": 2}}\n',
+    ):
+        with pytest.raises(ArtifactGuardError) as exc_jsonl:
+            validate_artifact_bytes(bad_line.encode("utf-8"), source_name="records.jsonl")
+        assert exc_jsonl.value.code == ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT
+
+    # 3. ArtifactFormat.TOKENIZER_VOCAB (`vocab.json`): rejeita NaN, Infinity, -Infinity, overflow IEEE-754, surrogates isolados, chave duplicada e colisão NFC.
+    for bad_vocab in (
+        b'{"tok": NaN}',
+        b'{"tok": Infinity}',
+        b'{"tok": -Infinity}',
+        b'{"tok": 1e309}',
+        b'{"tok": -1e309}',
+        b'{"\\uD800": 0}',
+        b'{"tok": "\\uD800"}',
+        b'{"tok": 0, "tok": 1}',
+        f'{{"{nfc_key}": 0, "{nfd_key}": 1}}'.encode(),
+    ):
+        with pytest.raises(ArtifactGuardError) as exc_vocab:
+            validate_artifact_bytes(bad_vocab, source_name="vocab.json")
+        assert exc_vocab.value.code == ArtifactRejectionCode.INVALID_TOKENIZER_ARTIFACT
+
+    # 4. ArtifactFormat.KERAS (`config.json` dentro do ZIP): rejeita NaN, Infinity, -Infinity, overflow IEEE-754, surrogates isolados, chave duplicada e colisão NFC.
+    for bad_keras_cfg in (
+        b'{"class_name": "Sequential", "lr": NaN}',
+        b'{"class_name": "Sequential", "lr": Infinity}',
+        b'{"class_name": "Sequential", "lr": -Infinity}',
+        b'{"class_name": "Sequential", "lr": 1e309}',
+        b'{"class_name": "Sequential", "lr": -1e309}',
+        b'{"class_name": "\\uD800"}',
+        b'{"class_name": "Sequential", "note": "\\uD800"}',
+        b'{"class_name": "A", "class_name": "B"}',
+        f'{{"{nfc_key}": 1, "{nfd_key}": 2}}'.encode(),
+    ):
+        keras_zip = _make_zip_bytes({"config.json": bad_keras_cfg})
+        with pytest.raises(ArtifactGuardError) as exc_keras:
+            validate_artifact_bytes(keras_zip, source_name="model.keras")
+        assert exc_keras.value.code == ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT
+
+    # 5. ArtifactFormat.SAFETENSORS (cabeçalho JSON): rejeita NaN, Infinity, -Infinity, overflow IEEE-754, surrogates isolados, chave duplicada e colisão NFC.
+    for raw_header in (
+        b'{"w": {"dtype": "F32", "shape": [1], "scale": NaN}}',
+        b'{"w": {"dtype": "F32", "shape": [1], "scale": Infinity}}',
+        b'{"w": {"dtype": "F32", "shape": [1], "scale": -Infinity}}',
+        b'{"w": {"dtype": "F32", "shape": [1], "scale": 1e309}}',
+        b'{"w": {"dtype": "F32", "shape": [1], "scale": -1e309}}',
+        b'{"w": {"dtype": "F32", "shape": [1], "meta": "\\uD800"}}',
+        b'{"w": {"dtype": "F32", "shape": [1], "note": "\\uD800"}}',
+        b'{"\\uD800": {"dtype": "F32", "shape": [1]}}',
+        b'{"w": {"dtype": "F32"}, "w": {"dtype": "F16"}}',
+        f'{{"{nfc_key}": {{"dtype": "F32"}}, "{nfd_key}": {{"dtype": "F16"}}}}'.encode(),
+    ):
+        st_payload = struct.pack("<Q", len(raw_header)) + raw_header + b"\x00\x01\x02\x03"
+        with pytest.raises(ArtifactGuardError) as exc_st:
+            validate_artifact_bytes(st_payload, source_name="model.safetensors")
+        assert exc_st.value.code == ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT
+
+    # 6. Allowlists fechadas (F0.2) e equivalência NFC/NFD no digest do manifesto de release.
+    assert RELEASE_MANIFEST_ALLOWED_KEYS == frozenset(
+        {"schema_version", "entries", "smoke_checks", "manifest_sha256"}
+    )
+    assert RELEASE_MANIFEST_ENTRY_ALLOWED_KEYS == frozenset(
+        {"path", "sha256", "size_bytes", "kind"}
+    )
+    assert RELEASE_SMOKE_CHECK_ALLOWED_KEYS == frozenset({"name", "surface", "passed", "detail"})
+
+    digest_nfc = _compute_manifest_digest(
+        [
+            ReleaseManifestEntry(
+                path=f"docs/{nfc_key}.md", sha256="a" * 64, size_bytes=10, kind="spec"
+            )
+        ]
+    )
+    digest_nfd = _compute_manifest_digest(
+        [
+            ReleaseManifestEntry(
+                path=f"docs/{nfd_key}.md", sha256="a" * 64, size_bytes=10, kind="spec"
+            )
+        ]
+    )
+    assert digest_nfc == digest_nfd
+
+    # 7. `verify_local_release_manifest`: rejeita JSON não-finito, overflow 1e309, surrogate \uD800, chaves duplicadas, colisão NFC e esquemas abertos.
+    manifest = build_local_release_manifest(REPO_ROOT, run_smoke_tests=False)
+    base_dict = manifest.to_dict()
+    base_json = json.dumps(base_dict, ensure_ascii=False, allow_nan=False)
+
+    # 7a. JSON permissivo (NaN, Infinity, overflow IEEE-754, surrogate isolado, chaves duplicadas, colisão NFC, raiz não-objeto)
+    for idx, bad_manifest_text in enumerate(
+        (
+            base_json.replace('"size_bytes":', '"size_bytes": NaN, "ignored":', 1),
+            base_json.replace('"size_bytes":', '"size_bytes": Infinity, "ignored":', 1),
+            base_json.replace('"size_bytes":', '"size_bytes": 1e309, "ignored":', 1),
+            base_json.replace('"size_bytes":', '"size_bytes": -1e309, "ignored":', 1),
+            base_json.replace('"spec"', '"\\uD800"', 1),
+            base_json.replace('"kind":', '"kind": "\\uD800", "ignored":', 1),
+            base_json.replace(
+                '"manifest_sha256":',
+                f'"manifest_sha256": "{manifest.manifest_sha256}", "manifest_sha256":',
+                1,
+            ),
+            f'{{"{nfc_key}": 1, "{nfd_key}": 2}}',
+            "[]",
+        )
+    ):
+        bad_file = tmp_path / f"bad_json_manifest_{idx}.json"
+        bad_file.write_text(bad_manifest_text, encoding="utf-8")
+        with pytest.raises(ArtifactGuardError) as exc_mf:
+            verify_local_release_manifest(bad_file, repo_root=REPO_ROOT)
+        assert exc_mf.value.code == ArtifactRejectionCode.CHECKSUM_MISMATCH
+
+    # 7b. Esquema fechado F0.2 em topo, entries e smoke_checks
+    entry0 = dict(base_dict["entries"][0])
+    invalid_manifest_payloads: list[dict[str, object]] = [
+        {**base_dict, "unexpected_top_key": "bypass"},
+        {
+            **base_dict,
+            "entries": [{**entry0, "unexpected_entry_key": 1}, *base_dict["entries"][1:]],
+        },
+        {
+            **base_dict,
+            "entries": [
+                {k: v for k, v in entry0.items() if k != "size_bytes"},
+                *base_dict["entries"][1:],
+            ],
+        },
+        {**base_dict, "entries": [{**entry0, "size_bytes": True}, *base_dict["entries"][1:]]},
+        {
+            **base_dict,
+            "entries": [
+                {**entry0, "size_bytes": entry0["size_bytes"] + 1},
+                *base_dict["entries"][1:],
+            ],
+        },
+        {**base_dict, "entries": [{**entry0, "path": 123}, *base_dict["entries"][1:]]},
+        {**base_dict, "entries": [{**entry0, "kind": 456}, *base_dict["entries"][1:]]},
+        {**base_dict, "entries": [entry0, entry0]},
+        {
+            **base_dict,
+            "smoke_checks": [
+                {"name": "sdk", "surface": "sdk", "passed": True, "detail": "ok", "rogue": 1}
+            ],
+        },
+        {
+            **base_dict,
+            "smoke_checks": [{"name": "sdk", "surface": "sdk", "passed": "yes", "detail": "ok"}],
+        },
+        {**base_dict, "manifest_sha256": 12345},
+    ]
+    for idx, bad_payload in enumerate(invalid_manifest_payloads):
+        bad_file = tmp_path / f"bad_schema_manifest_{idx}.json"
+        bad_file.write_text(
+            json.dumps(bad_payload, ensure_ascii=False, allow_nan=False),
+            encoding="utf-8",
+        )
+        with pytest.raises(ArtifactGuardError) as exc_schema:
+            verify_local_release_manifest(bad_file, repo_root=REPO_ROOT)
+        assert exc_schema.value.code == ArtifactRejectionCode.CHECKSUM_MISMATCH
+
+
+def test_artifact_guard_and_release_manifest_ast_forbid_permissive_json() -> None:
+    """Guarda AST (F0.1): proíbe `json.load(s)` e `json.dump(s)` sem `allow_nan=False` em `artifact_guard.py` e `release_manifest.py`."""
+    # Anti-vacuidade: verifica que o detector flagra chamadas permissivas (incluindo aliases) e aceita formas estritas.
+    assert _find_permissive_json_calls("import json\njson.loads(raw)\n", "<syn>") == [
+        "<syn>:2 (chamada direta json.loads)",
+    ]
+    assert _find_permissive_json_calls("import json as j\nj.dumps(obj)\n", "<syn>") == [
+        "<syn>:2 (chamada json.dumps sem allow_nan=False)",
+    ]
+    assert _find_permissive_json_calls(
+        "import json\njson.dumps(obj, allow_nan=True)\n", "<syn>"
+    ) == [
+        "<syn>:2 (chamada json.dumps sem allow_nan=False)",
+    ]
+    assert _find_permissive_json_calls(
+        "from json import loads as jl, dumps as jd\njl(raw)\njd(obj)\n", "<syn>"
+    ) == [
+        "<syn>:2 (chamada direta json.loads)",
+        "<syn>:3 (chamada json.dumps sem allow_nan=False)",
+    ]
+    assert (
+        _find_permissive_json_calls(
+            "import json\njson.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False)\n",
+            "<syn>",
+        )
+        == []
+    )
+    assert (
+        _find_permissive_json_calls(
+            "from agi_core.langgraph_contract import canonical_json_dumps, strict_json_loads\n"
+            "x = strict_json_loads(raw)\n"
+            "y = canonical_json_dumps(x)\n",
+            "<syn>",
+        )
+        == []
+    )
+
+    target_modules = (
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "artifact_guard.py",
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "release_manifest.py",
+    )
+    all_violations: list[str] = []
+    for path in target_modules:
+        assert path.is_file(), f"Módulo esperado ausente: {path}"
+        source = path.read_text(encoding="utf-8")
+        rel_name = str(path.relative_to(REPO_ROOT))
+        all_violations.extend(_find_permissive_json_calls(source, rel_name))
+
+    assert all_violations == [], (
+        "Chamadas diretas a `json.load(s)` ou `json.dump(s)` sem `allow_nan=False` proibidas em "
+        f"`artifact_guard.py` / `release_manifest.py`: {all_violations}"
+    )
+
+    # Anti-vacuidade da guarda AST de endurecimento (`parse_float` + `parse_constant` + `object_pairs_hook`).
+    assert _find_unhardened_json_loads_calls(
+        "import json\njson.loads(raw, parse_constant=fn, object_pairs_hook=hook)\n",
+        "<syn>",
+    ) == ["<syn>:2 (chamada json.loads sem parse_float)"]
+    assert _find_unhardened_json_loads_calls(
+        "import json\njson.loads(raw, parse_constant=fn, object_pairs_hook=hook, parse_float=None)\n",
+        "<syn>",
+    ) == ["<syn>:2 (chamada json.loads sem parse_float)"]
+    assert (
+        _find_unhardened_json_loads_calls(
+            "import json\njson.loads(raw, parse_constant=fn, object_pairs_hook=hook, parse_float=pf)\n",
+            "<syn>",
+        )
+        == []
+    )
+
+    langgraph_contract_path = (
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "langgraph_contract.py"
+    )
+    assert langgraph_contract_path.is_file(), f"Módulo esperado ausente: {langgraph_contract_path}"
+    unhardened_violations = _find_unhardened_json_loads_calls(
+        langgraph_contract_path.read_text(encoding="utf-8"),
+        str(langgraph_contract_path.relative_to(REPO_ROOT)),
+    )
+    unhardened_violations.extend(
+        _find_unhardened_json_loads_calls(
+            _CHILD_BOOTSTRAP_SCRIPT,
+            "packages/agi-core/src/agi_core/code_interpreter.py::_CHILD_BOOTSTRAP_SCRIPT",
+        )
+    )
+    assert unhardened_violations == [], (
+        "Chamadas `json.loads` canônicas devem exigir `parse_constant`, `object_pairs_hook` e "
+        f"`parse_float`: {unhardened_violations}"
+    )
+
+
+def test_code_interpreter_bootstrap_rejects_ieee754_overflow_and_lone_surrogates() -> None:
+    """Teste negativo consumidor F0.1: `_CHILD_BOOTSTRAP_SCRIPT` rejeita overflow IEEE-754 e surrogates isolados."""
+    cases: tuple[tuple[str, str], ...] = (
+        (
+            "float_overflow_pos",
+            (
+                '{"apply_landlock":false,"code":"print(1)","language":"python",'
+                '"max_cpu_seconds":1e309,"max_memory_bytes":67108864,'
+                '"sql_schema_statements":[],"workspace_dir":"/tmp"}'
+            ),
+        ),
+        (
+            "float_overflow_neg",
+            (
+                '{"apply_landlock":false,"code":"print(1)","language":"python",'
+                '"max_cpu_seconds":-1e309,"max_memory_bytes":67108864,'
+                '"sql_schema_statements":[],"workspace_dir":"/tmp"}'
+            ),
+        ),
+        (
+            "lone_surrogate_value",
+            (
+                '{"apply_landlock":false,"code":"\\uD800","language":"python",'
+                '"max_cpu_seconds":1,"max_memory_bytes":67108864,'
+                '"sql_schema_statements":[],"workspace_dir":"/tmp"}'
+            ),
+        ),
+        (
+            "lone_surrogate_key",
+            (
+                '{"apply_landlock":false,"\\uDFFF":1,"code":"print(1)","language":"python",'
+                '"max_cpu_seconds":1,"max_memory_bytes":67108864,'
+                '"sql_schema_statements":[],"workspace_dir":"/tmp"}'
+            ),
+        ),
+    )
+
+    for label, raw_stdin in cases:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", _CHILD_BOOTSTRAP_SCRIPT],
+            input=raw_stdin,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        assert proc.returncode != 0, f"caso {label!r} deveria falhar fechado, mas retornou 0"
+        assert "FAIL_CLOSED" in proc.stderr, (
+            f"caso {label!r} sem marcador FAIL_CLOSED em stderr: {proc.stderr!r}"
+        )

@@ -1,4 +1,4 @@
-.PHONY: validate compile test package verify install deploy pipeline-local doctor bootstrap lint check-abi smoke-release
+.PHONY: validate compile test test-usf-p7 usf-p7-snapshot package verify install deploy pipeline-local doctor bootstrap lint check-abi smoke-release check-hub-drift
 DEPLOY_CONFIRM ?= 0
 
 # Pipeline canônico sequencial fail-closed de 7 estágios:
@@ -17,9 +17,20 @@ test: compile
 	uv run --frozen --no-sync pytest tools/agievm_verifier/tests/ -v
 	uv run --frozen --no-sync pytest packages/agievm-client/tests/ -v
 	uv run --frozen --no-sync pytest tests/test_verify_receipt.py -v
-	uv run --frozen --no-sync pytest tests/unit/test_copilot_unit.py tests/unit/test_stateful_graph_consumer.py tests/unit/test_langgraph_runner_consumer.py -v
+	uv run --frozen --no-sync pytest tests/unit/test_copilot_unit.py tests/unit/test_stateful_graph_consumer.py tests/unit/test_langgraph_runner_consumer.py packages/agi-core/tests/test_langgraph_runner_c3_tool_history_poisoning.py -v
+	uv run --frozen --no-sync pytest tests/unit/test_aaca_ledger_v0616_consumer.py -v
 	uv run --frozen --no-sync pytest tests/test_agi_n1_stages_and_m6.py tests/test_agi_n1_governance_compliance.py packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py -v
 	cargo test --workspace --locked
+
+test-usf-p7:
+	PYTHONPATH="packages/agi-core/src:packages/agi-n1-stages/src:packages/agievm-client/src:tools/agievm_verifier/src:." \
+		uv run --frozen --no-sync pytest packages/agi-core/tests/test_usf_p7_studio.py packages/agi-core/tests/test_p9_policy_wasm.py tests/test_usf_p7_integration_consumers.py -v
+	PYTHONPATH="packages/agi-core/src:." \
+		uv run --frozen --no-sync pytest packages/agi-core/tests/test_receipt_kernel_workload_id.py -v
+
+usf-p7-snapshot:
+	PYTHONPATH="packages/agi-core/src:packages/agi-n1-stages/src:packages/agievm-client/src:tools/agievm_verifier/src:." \
+		python3 -m agi_core.usf_p7_studio snapshot
 
 package: test
 	cargo build --workspace --release --locked
@@ -72,3 +83,18 @@ lint:
 
 check-abi:
 	python3 scripts/check_agievm_abi_drift.py
+
+# Verificação local de drift de pins SHA-40 do Guardrail Hub (executa quando ARKHE_HUB_DIR estiver definido)
+check-hub-drift:
+	@if [ -z "$(ARKHE_HUB_DIR)" ]; then \
+		echo "Aviso: ARKHE_HUB_DIR não definido; pulando verificação local de drift do Guardrail Hub (defina ARKHE_HUB_DIR=/caminho/para/arkhe)." >&2; \
+	elif [ ! -f "$(ARKHE_HUB_DIR)/tools/scripts/check_guardrail_hub_drift.py" ]; then \
+		echo "FAIL_CLOSED: script check_guardrail_hub_drift.py não encontrado em $(ARKHE_HUB_DIR)/tools/scripts/check_guardrail_hub_drift.py." >&2; \
+		exit 1; \
+	else \
+		python3 "$(ARKHE_HUB_DIR)/tools/scripts/check_guardrail_hub_drift.py" \
+			--repo-root "$(ARKHE_HUB_DIR)" \
+			--workspace-root "$$(dirname "$$(pwd -P)")" \
+			--source local \
+			--repos rafael-arkhe/quadratic-agi; \
+	fi

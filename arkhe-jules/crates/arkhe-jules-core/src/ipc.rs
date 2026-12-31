@@ -382,6 +382,8 @@ pub enum DaemonRequest {
     Promote(PromoteRequest),
     /// Consulta estruturada de prontidão e liveness do daemon.
     Health,
+    /// Recuperação explícita de `JournalRecoveryState::HoldOnFault` com quarentena atômica de linhas `InFlight`.
+    ReconcileJournalHold,
 }
 
 #[derive(Deserialize)]
@@ -569,5 +571,13 @@ mod tests {
             )),
             None
         );
+    }
+
+    #[test]
+    fn daemon_request_reconcile_journal_hold_serializes_with_snake_case_tag() {
+        let json = serde_json::to_string(&DaemonRequest::ReconcileJournalHold).unwrap();
+        assert_eq!(json, r#"{"type":"reconcile_journal_hold"}"#);
+        let parsed: DaemonRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, DaemonRequest::ReconcileJournalHold);
     }
 }

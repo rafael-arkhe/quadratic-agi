@@ -26,7 +26,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # stable
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -104,7 +106,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      ARKHE_CHAIN_PINNED_REV: "7d283b45491304aae9f13f9c629d0288717f11af"
+      ARKHE_CHAIN_PINNED_REV: "fd5d483629cfefdc2109e310dc16bbd30b2745fc"
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -135,7 +137,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install agi-core and agi-n1-stages packages
-        run: python3 -m pip install --no-cache-dir -e packages/agi-core -e "packages/agi-n1-stages[dev]"
+        run: python3 -m pip install --no-cache-dir -e tools/agievm_verifier -e packages/agi-core -e "packages/agi-n1-stages[dev]"
       - name: Verify M6 LGPD and Decreto 13.135/2026 compliance
         run: python3 scripts/verify_m6_compliance.py --export-audit-trail /tmp/m6-audit-trail.json
       - name: Run independent Stage 0-3 receipt verifier (without agi_core.copilot)
@@ -223,8 +225,9 @@ jobs:
           python3 -m unittest tests/test_check_arkhe_workspace_members.py -v
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # stable
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
+          toolchain: "1.100.1"
           components: clippy, rustfmt
 
       - name: Cache dependencies
@@ -278,7 +281,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # stable
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
 
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

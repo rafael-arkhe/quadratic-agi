@@ -61,9 +61,9 @@
       "file_sha256": "967eb134f3c4aa1bbcc5eb39dabeb579fbc2bc15ae03cd4271044f3c984dea51"
     },
     "ModelRegistry": {
-      "abi_sha256": "dbc02e8c55fa2e4ae97405aece49954c77faf2a5992e738565eac6183bc5c934",
+      "abi_sha256": "242e8b4f41b6337a96760ac811283742793631bcb478f017dcf14b7c962afecc",
       "file": "ModelRegistry.json",
-      "file_sha256": "d286d43ef596e999985ae2734fb1303e1bfa129094e900cc82900407ca66a478"
+      "file_sha256": "97ce54fc34154c44003ae3cb2d9c826fbbed6fee8a94d9e10af5b9e3496ef563"
     },
     "PqStarkVerifierAdapter": {
       "abi_sha256": "1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7",
@@ -76,9 +76,9 @@
       "file_sha256": "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96"
     },
     "SafetyPlane": {
-      "abi_sha256": "1e365d16ada5ece286fc3617f064341c1d2da5c9aa3951673b0d5adff9031012",
+      "abi_sha256": "82688829d1ef82c26c0e8a58ec82d7096985fff202fcfd9b684f29405c648d8b",
       "file": "SafetyPlane.json",
-      "file_sha256": "a085197f908c798409be77ddb15fecad625535a29724d887bd126c1085638f8b"
+      "file_sha256": "d36c77c6ed17526ea8b77ceb55f792c5abafd52ad59646b3d3ef8e62b767c938"
     },
     "SeamS6AxiomaticCore": {
       "abi_sha256": "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
@@ -143,12 +143,14 @@
       "REJECTED_POLICY_SCOPE_MISMATCH",
       "REJECTED_STALE_POLICY_EPOCH",
       "REJECTED_GAS_LIMIT_EXCEEDED",
+      "REJECTED_MAX_GAS_UNSET",
       "REJECTED_HTN_STEP_OUT_OF_ORDER",
       "REJECTED_HTN_PARENT_NOT_ANCHORED",
       "REJECTED_HTN_VERIFIER_UNSET",
       "REJECTED_HTN_INVALID_PLAN",
       "REJECTED_OOD_HORIZON_VIOLATION",
       "REJECTED_PLAN_HALTED",
+      "REJECTED_COMPOSITIONAL_RISK",
       "AUTHORIZED_FOR_INTEGRATION",
       "REJECTED_UNAUTHORIZED_SIGNER",
       "REJECTED_INVALID_METRICS",
@@ -205,7 +207,18 @@
       "REJECTED_MISSING_PREREG_REFUTATION",
       "REJECTED_INVALID_INFERENCE_RECEIPT",
       "REJECTED_MODEL_WEIGHTS_MISMATCH",
-      "REASON_AGENCY_THRESHOLD_DENIED"
+      "REASON_AGENCY_THRESHOLD_DENIED",
+      "REJECTED_EP_QUORUM_NOT_FOUND",
+      "REJECTED_EP_QUORUM_REVOKED",
+      "REJECTED_EP_QUORUM_INVALID_WINDOW",
+      "REJECTED_EP_QUORUM_EXPIRED",
+      "REJECTED_EP_QUORUM_INSUFFICIENT",
+      "REJECTED_EP_QUORUM_OUT_OF_ORDER",
+      "REJECTED_EP_QUORUM_RISK_MISMATCH",
+      "REJECTED_EP_QUORUM_LEASH_REQUIRED",
+      "REJECTED_EP_QUORUM_LEASH_INVALID",
+      "REJECTED_EP_QUORUM_LEASH_EXPIRED",
+      "REJECTED_EP_QUORUM_ZOMBIE_BOUND_VIOLATION"
     ],
     "safety_plane_checks": [
       "permanent_safety_veto",
@@ -220,11 +233,11 @@
       "action_budget_window"
     ],
     "schema_version": "agievm-seams-v1",
-    "seams_sha256": "c7929096019615e09f65e981d88c9f1d88ea8f4b862ecc83d96f5076f83e9b19",
+    "seams_sha256": "5725f91f155d4774e15e0cc138c43e616a23d068c9e02c56b1380b10dfaafc7c",
     "sources": {
       "ActionGate.sol": {
         "path": "contracts/agievm/src/ActionGate.sol",
-        "sha256": "14dc633b202f0e3fc8b9ae58e5272db5decc3cc916cf011d59570784b2d32759"
+        "sha256": "4e0c743ae362ac6f548df24553c9199ca4e92453702d734bf76b77ffd412e2cb"
       },
       "IChatModel.sol": {
         "path": "contracts/agievm/src/IChatModel.sol",
@@ -232,11 +245,11 @@
       },
       "ReasonCodes.sol": {
         "path": "contracts/agievm/src/ReasonCodes.sol",
-        "sha256": "97e1b9fb4f65d6905e8bd8eed7850e9300516d1fa49d34a8b7f45925a9dc8b72"
+        "sha256": "a9bf97cd83fef8d3c0130e58898dbb46903e65854d8fcd3a549a9bd11596b510"
       },
       "SafetyPlane.sol": {
         "path": "contracts/agievm/src/SafetyPlane.sol",
-        "sha256": "edb43470f48e8f0a911cf9d545cd0e88ab8357371d6738952c76ef24b2fc128c"
+        "sha256": "f3494f704c64400ef7070a46a3fdff0a80e9d742cc2dbe1ad64d4ce9da2944e9"
       }
     }
   },

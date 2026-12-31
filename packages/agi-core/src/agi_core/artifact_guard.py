@@ -18,10 +18,10 @@ from __future__ import annotations
 
 import hashlib
 import io
-import json
 import pickletools
 import re
 import sys
+import unicodedata
 import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -30,6 +30,19 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
+from agi_core.langgraph_contract import (
+    LangGraphContractError,
+    strict_json_loads,
+)
+from agi_core.release_manifest import (
+    RELEASE_MANIFEST_ALLOWED_KEYS as RELEASE_MANIFEST_ALLOWED_KEYS,
+)
+from agi_core.release_manifest import (
+    RELEASE_MANIFEST_ENTRY_ALLOWED_KEYS as RELEASE_MANIFEST_ENTRY_ALLOWED_KEYS,
+)
+from agi_core.release_manifest import (
+    RELEASE_SMOKE_CHECK_ALLOWED_KEYS as RELEASE_SMOKE_CHECK_ALLOWED_KEYS,
+)
 from agi_core.release_manifest import (
     build_local_release_manifest as build_local_release_manifest,
 )
@@ -85,7 +98,12 @@ _PICKLE_TRUNCATED_PROTO01_PREFIXES: tuple[bytes, ...] = (
     b")q\x00",
 )
 
-# Padrões proibidos anti-SSTI para templates `.jinja`/`.j2` e prompts dinâmicos.
+# Prefixos lineares O(N) para varredura dentro de expressões `{{ ... }}` e blocos `{% ... %}`
+# sem quantificadores aninhados (imunes a backtracking exponencial / ReDoS).
+_JINJA_EXPR_PREFIX: str = r"\{\{(?:[^{}]|\{(?!\{)|\}(?!\}))*"
+_JINJA_BLOCK_PREFIX: str = r"\{%(?:[^{%]|\{(?!%)|%(?!\}))*"
+
+# Padrões proibidos anti-SSTI para templates `.jinja`/`.j2` e prompts dinâmicos (sobre texto NFKC).
 _SSTI_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "dunder_attribute_access",
@@ -98,15 +116,32 @@ _SSTI_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "jinja_dangerous_gadget",
         re.compile(
-            r"\{\{[^}]*\b(?:cycler|joiner|namespace|lipsum)\b[^}]*\}\}",
+            rf"(?:{_JINJA_EXPR_PREFIX}|{_JINJA_BLOCK_PREFIX})\b(?:cycler|joiner|namespace|lipsum)\b",
             re.IGNORECASE | re.DOTALL,
         ),
     ),
     (
         "jinja_request_or_config_gadget",
         re.compile(
-            r"\{\{[^}]*(?:request\.(?:application|environ)|config\.items|self\._TemplateReference)[^}]*\}\}",
+            rf"(?:{_JINJA_EXPR_PREFIX}|{_JINJA_BLOCK_PREFIX})\b"
+            r"(?:request\.(?:application|environ|args|values|cookies|headers|form)\b"
+            r"|config\.items\b|self\._TemplateReference)",
             re.IGNORECASE | re.DOTALL,
+        ),
+    ),
+    (
+        "jinja_request_bracket_access",
+        re.compile(
+            rf"(?:{_JINJA_EXPR_PREFIX}|{_JINJA_BLOCK_PREFIX})\b(?:request|config)\s*\[",
+            re.IGNORECASE | re.DOTALL,
+        ),
+    ),
+    (
+        "jinja_string_escape_bypass",
+        re.compile(
+            rf"(?:{_JINJA_EXPR_PREFIX}|{_JINJA_BLOCK_PREFIX})"
+            r"\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})",
+            re.DOTALL,
         ),
     ),
     (
@@ -124,11 +159,6 @@ _SSTI_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
-)
-
-_PROMPT_DUNDER_RE: re.Pattern[str] = re.compile(
-    r"__(?:class|mro|bases|subclasses|globals|builtins|import|reduce|reduce_ex)__",
-    re.IGNORECASE,
 )
 
 
@@ -407,6 +437,24 @@ def _decode_utf8_strict(
         ) from exc
 
 
+def _loads_json_strict(
+    raw: bytes | bytearray | str,
+    *,
+    source_name: str,
+    code: ArtifactRejectionCode,
+    label: str,
+) -> Any:
+    """Desserializa JSON sob o contrato F0.1 (UTF-8 estrito, sem NaN/Infinity, sem chaves duplicadas/NFC)."""
+    try:
+        return strict_json_loads(raw)
+    except LangGraphContractError as exc:
+        raise ArtifactGuardError(
+            f"FAIL_CLOSED: {label} inválido em {source_name!r}: {exc}",
+            code=code,
+            source_name=source_name,
+        ) from exc
+
+
 def _validate_protobuf_wire_header(data: bytes) -> bool:
     """Valida cabeçalho mínimo de wire-format Protobuf (campo >= 1, wire_type em {0,1,2,5})."""
     if len(data) < 2:
@@ -422,7 +470,18 @@ def validate_jinja_template(
     *,
     source_name: str = "template.jinja",
 ) -> str:
-    """Valida template `.jinja`/`.j2` em modo fail-closed contra pickle e SSTI."""
+    """Valida template `.jinja`/`.j2` em modo fail-closed contra pickle e SSTI.
+
+    Contrato normativo anti-SSTI:
+    - Normaliza o texto via Unicode NFKC (`unicodedata.normalize("NFKC", text)`) antes da varredura
+      para impedir evasão por caracteres fullwidth/compatibilidade.
+    - Inspeciona tanto expressões `{{ ... }}` quanto blocos `{% ... %}` em complexidade linear
+      `O(R · N)` (sem quantificadores aninhados).
+    - Rejeita fail-closed (`ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED`) acessos dunder,
+      gadgets Jinja (`cycler`, `joiner`, `namespace`, `lipsum`), `request`/`config` por atributo
+      ou colchetes (`request[...]`, `config[...]`), literais com escapes `\\x`/`\\u`/`\\U` em blocos
+      Jinja, filtro `|attr(...)`, `{% import %}`/`{% from ... import %}` e chamadas de execução.
+    """
     raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
     assert_not_pickle(raw, source_name=source_name)
     if not raw.strip():
@@ -437,8 +496,9 @@ def validate_jinja_template(
         code=ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED,
         label="template Jinja",
     )
+    normalized = unicodedata.normalize("NFKC", text)
     for rule_name, pattern in _SSTI_FORBIDDEN_PATTERNS:
-        if pattern.search(text):
+        if pattern.search(normalized):
             raise ArtifactGuardError(
                 f"FAIL_CLOSED: padrão SSTI proibido ({rule_name}) detectado em {source_name!r}",
                 code=ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED,
@@ -453,7 +513,14 @@ def validate_prompt_artifact(
     *,
     source_name: str = "system.prompt",
 ) -> str:
-    """Valida artefatos `.prompt` e `.mdc` (UTF-8, frontmatter YAML balanceado, anti-pickle/SSTI)."""
+    """Valida artefatos `.prompt` e `.mdc` (UTF-8, frontmatter YAML balanceado, anti-pickle/SSTI).
+
+    Contrato normativo:
+    - Normaliza o conteúdo via Unicode NFKC antes de detectar delimitadores Jinja (`{{`, `{%`, `{#`).
+    - Delega qualquer artefato contendo blocos Jinja à função unificada `validate_jinja_template()`,
+      preservando a rejeição fail-closed (`ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED`) inclusive
+      para expressões dunder fora de delimitadores Jinja.
+    """
     assert_not_pickle(data, source_name=source_name)
     text = _decode_utf8_strict(
         data,
@@ -467,11 +534,16 @@ def validate_prompt_artifact(
             code=ArtifactRejectionCode.EMPTY_ARTIFACT,
             source_name=source_name,
         )
-    if _PROMPT_DUNDER_RE.search(text):
+    normalized = unicodedata.normalize("NFKC", text)
+    if "{{" in normalized or "{%" in normalized or "{#" in normalized:
+        validate_jinja_template(text, source_name=source_name)
+    elif _SSTI_FORBIDDEN_PATTERNS[0][1].search(normalized):
+        dunder_rule = _SSTI_FORBIDDEN_PATTERNS[0][0]
         raise ArtifactGuardError(
-            f"FAIL_CLOSED: expressão dunder perigosa detectada em {source_name!r}",
+            f"FAIL_CLOSED: padrão SSTI proibido ({dunder_rule}) detectado em {source_name!r}",
             code=ArtifactRejectionCode.TEMPLATE_SSTI_DETECTED,
             source_name=source_name,
+            detail=dunder_rule,
         )
     lines = text.splitlines()
     if lines and lines[0].strip() == "---":
@@ -512,20 +584,12 @@ def validate_tokenizer_artifact(
         )
 
     if fmt == ArtifactFormat.TOKENIZER_VOCAB:
-        text = _decode_utf8_strict(
+        parsed = _loads_json_strict(
             data,
             source_name=source_name,
             code=ArtifactRejectionCode.INVALID_TOKENIZER_ARTIFACT,
             label="vocab.json",
         )
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise ArtifactGuardError(
-                f"FAIL_CLOSED: vocab.json inválido em {source_name!r}: {exc}",
-                code=ArtifactRejectionCode.INVALID_TOKENIZER_ARTIFACT,
-                source_name=source_name,
-            ) from exc
         if not isinstance(parsed, dict) or not parsed:
             raise ArtifactGuardError(
                 f"FAIL_CLOSED: vocab.json deve ser objeto JSON não vazio em {source_name!r}",
@@ -630,7 +694,12 @@ def validate_portable_model_bytes(
                         source_name=source_name,
                     )
                 config_raw = zf.read("config.json")
-                parsed_cfg = json.loads(config_raw.decode("utf-8"))
+                parsed_cfg = _loads_json_strict(
+                    config_raw,
+                    source_name=source_name,
+                    code=ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT,
+                    label="config.json em .keras",
+                )
                 if not isinstance(parsed_cfg, dict):
                     raise ArtifactGuardError(
                         f"FAIL_CLOSED: config.json em .keras deve ser objeto JSON: {source_name!r}",
@@ -639,7 +708,7 @@ def validate_portable_model_bytes(
                     )
         except ArtifactGuardError:
             raise
-        except (zipfile.BadZipFile, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except zipfile.BadZipFile as exc:
             raise ArtifactGuardError(
                 f"FAIL_CLOSED: contêiner .keras corrompido em {source_name!r}: {exc}",
                 code=ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT,
@@ -670,14 +739,12 @@ def validate_portable_model_bytes(
                 code=ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT,
                 source_name=source_name,
             )
-        try:
-            header = json.loads(data[8 : 8 + header_len].decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ArtifactGuardError(
-                f"FAIL_CLOSED: cabeçalho JSON safetensors inválido em {source_name!r}: {exc}",
-                code=ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT,
-                source_name=source_name,
-            ) from exc
+        header = _loads_json_strict(
+            data[8 : 8 + header_len],
+            source_name=source_name,
+            code=ArtifactRejectionCode.INVALID_PORTABLE_MODEL_FORMAT,
+            label="cabeçalho JSON safetensors",
+        )
         if not isinstance(header, dict):
             raise ArtifactGuardError(
                 f"FAIL_CLOSED: cabeçalho safetensors deve ser objeto JSON em {source_name!r}",
@@ -801,20 +868,12 @@ class FailClosedArtifactGuard:
         ):
             validate_portable_model_bytes(data, source_name=source_name, fmt=detected)
         elif detected == ArtifactFormat.JSON:
-            text = _decode_utf8_strict(
+            _loads_json_strict(
                 data,
                 source_name=source_name,
                 code=ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT,
                 label="JSON",
             )
-            try:
-                json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise ArtifactGuardError(
-                    f"FAIL_CLOSED: JSON inválido em {source_name!r}: {exc}",
-                    code=ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT,
-                    source_name=source_name,
-                ) from exc
         elif detected == ArtifactFormat.JSONL:
             text = _decode_utf8_strict(
                 data,
@@ -826,14 +885,12 @@ class FailClosedArtifactGuard:
                 stripped = raw_line.strip()
                 if not stripped:
                     continue
-                try:
-                    json.loads(stripped)
-                except json.JSONDecodeError as exc:
-                    raise ArtifactGuardError(
-                        f"FAIL_CLOSED: linha {line_no} inválida em JSONL {source_name!r}: {exc}",
-                        code=ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT,
-                        source_name=source_name,
-                    ) from exc
+                _loads_json_strict(
+                    stripped,
+                    source_name=source_name,
+                    code=ArtifactRejectionCode.UNSUPPORTED_ARTIFACT_FORMAT,
+                    label=f"linha {line_no} em JSONL",
+                )
 
         return ArtifactValidationResult(
             source_name=source_name,

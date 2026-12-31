@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import shutil
@@ -70,6 +71,27 @@ class FormalBundleVerificationTests(unittest.TestCase):
             tampered_lock.write_text(json.dumps(lock_data, indent=2) + "\n", encoding="utf-8")
 
             with self.assertRaisesRegex(ValueError, "FAIL_CLOSED: SHA-256"):
+                verify_formal_bundle.load_and_verify_bundle(tampered_lock)
+
+    def test_fails_closed_on_sha256_digest_with_trailing_newline(self) -> None:
+        """Rejeita fail-closed digest SHA-256 com '\\n' final em _SHA256_HEX_RE e bundle_sha256."""
+        lock_data = json.loads((ROOT / "formal" / "bundle.lock.json").read_text(encoding="utf-8"))
+        digest_with_newline = f"{lock_data['bundle_sha256']}\n"
+
+        self.assertIsNone(verify_formal_bundle._SHA256_HEX_RE.match(digest_with_newline))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            vendor_dst = tmp_root / lock_data["cache_path"]
+            vendor_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / lock_data["cache_path"], vendor_dst)
+
+            lock_data["bundle_sha256"] = digest_with_newline
+            tampered_lock = tmp_root / "formal" / "bundle.lock.json"
+            tampered_lock.parent.mkdir(parents=True, exist_ok=True)
+            tampered_lock.write_text(json.dumps(lock_data, indent=2) + "\n", encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED: bundle_sha256 inválido"):
                 verify_formal_bundle.load_and_verify_bundle(tampered_lock)
 
     def test_fails_closed_on_corrupted_tarball(self) -> None:
@@ -319,6 +341,485 @@ def test_verify_formal_bundle_rejects_duplicate_keys_nan_and_normalizes_nfc_dige
         base_lock, nfd_extracted, bundle_sha256=base_lock["bundle_sha256"]
     )
     assert m_nfc.source_hash == m_nfd.source_hash
+
+
+_CBOR_CORPUS_DIR = ROOT / "docs" / "contracts" / "vectors" / "arkhe-polyglot-cbor-corpus-v0.1"
+_CBOR_CORPUS_PACKAGE_ID = "ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1"
+_CBOR_CORPUS_SSOT_REPO = "rafael-arkhe/arkhe-os"
+_CBOR_CORPUS_SSOT_REF = "rafael-arkhe/arkhe-os#538@5f8dad4d8909d1e56a25f77ad8cd1ee557ba2539"
+_CBOR_CORPUS_AOS_VECTORS_PATH = (
+    "rafael-arkhe/arkhe-os:docs/contracts/vectors/aos-cp-vectors-v0.1.json"
+)
+_CBOR_CORPUS_AOS_VECTORS_SHA256 = "187753cde13f297885bfa87de151adeb5d6142018fbe849489811f43030200d5"
+_CBOR_CORPUS_AOS_CDDL_PATH = "rafael-arkhe/arkhe-os:docs/contracts/aos-core-v0.1.cddl"
+_CBOR_CORPUS_AOS_CDDL_SHA256 = "256f2b8b2afe6ff326b3b443f5cdafdbcd544a81273b2213b8dd09fd1b924a5a"
+_CBOR_CORPUS_REQUIRED_LOCKS = (
+    "PARSERS_NOT_AUTHORIZED",
+    "IMPLEMENTATION_NOT_AUTHORIZED",
+    "TESTS_NOT_RUN",
+    "HOMOLOGATION_NOT_ESTABLISHED",
+    "FREEZE_NOT_AUTHORIZED",
+)
+
+# Tabela canônica SSOT (15 positivas + 19 negativas = 34 fixtures .cbor).
+_CBOR_CORPUS_EXPECTED_POSITIVES: tuple[tuple[str, str, int, str], ...] = (
+    (
+        "CBOR-V001",
+        "a4010002170318180418ff",
+        11,
+        "baf952194ce5a1f53e2a2fa769196290a3ca23aeaa3f0f89ffe18da430b9e79d",
+    ),
+    (
+        "CBOR-V002",
+        "a4011901000219ffff031a00010000041affffffff",
+        21,
+        "adeb8f03d3ba37dbb871e172fc37c046e6187cd04d9d101aa072caf8b973be99",
+    ),
+    (
+        "CBOR-V003",
+        "a2011b0000000100000000021bffffffffffffffff",
+        21,
+        "3de3db1ac8c5092116db3bf33844ff34a710e8d0aa5651d197679945d2e367f7",
+    ),
+    (
+        "CBOR-V004",
+        "a601200227033704381805387f06397fff",
+        17,
+        "8428fa79bf0a259e9be762d1ed945961067b0ee4656ff74c758c3e44b4689e1a",
+    ),
+    (
+        "CBOR-V005",
+        "a2013a7fffffff023b7fffffffffffffff",
+        17,
+        "8910e18fb89b959fd9d63e065eb4e67b228a8f860ee5eb61c63232891d9f7e16",
+    ),
+    (
+        "CBOR-V006",
+        "a301f402f503f6",
+        7,
+        "1b6c122009daf15ec73d7f4d92ae0674041dd35611e6b1aa2c20c2beb007a8d4",
+    ),
+    (
+        "CBOR-V007",
+        "a2016002781f6170706c69636174696f6e2f616f732d6361706162696c6974792b63626f72",
+        37,
+        "e54a97c947454a29b8993486bec9006200bf566ae354a3767c030b91b3e7b2a5",
+    ),
+    (
+        "CBOR-V008",
+        "a1017361c3a7c3a36f2d63616ec3b46e6963612dc3a9",
+        22,
+        "8a696deff259668e3403af124fb4991e14efe9675497a6462b3b79de01e2f7e7",
+    ),
+    (
+        "CBOR-V009",
+        "a101500194b1a0000170008000000000000001",
+        19,
+        "ca48ef829d16a9266ef5931e161d11da52a95d2783c34328cce760fe3324816a",
+    ),
+    (
+        "CBOR-V010",
+        "a1015820e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        36,
+        "f718881bf15d2d89053939ece9a10607a7412098d10ccbb01685fe9da24cc67a",
+    ),
+    (
+        "CBOR-V011",
+        "a50001010218180320042705",
+        12,
+        "00f07f42e6f9156b7b48291f800dafeff018c001e95f1966553a002d4573fbcb",
+    ),
+    (
+        "CBOR-V012",
+        "a301800284000118181901000382647265616466766572696679",
+        26,
+        "6be3a792d5eea7f1ab9457439a062c6b7db8c4113b4bc3c68791b245567957d4",
+    ),
+    (
+        "CBOR-V013",
+        "a3011b0000019b69684600021b0000019b69684600031b0000019b699f3480",
+        31,
+        "4488f8e5a89a356a068ecc1fa16d4eef5ef656c6b5725ed3287a17d2e6806dfc",
+    ),
+    (
+        "CBOR-V014",
+        "a3012703781f6170706c69636174696f6e2f616f732d6361706162696c6974792b63626f720446616f732d6b31",
+        45,
+        "e971540cf7e8b96642d772a89ea09a18b63be36e59f1a2bc0cef347bc3a0503a",
+    ),
+    (
+        "CBOR-V015",
+        (
+            "a6016943424f522d56303131027141524b48452d43424f522d4331344e2d31"
+            "037763616e6f6e6963616c2d696e742d6b65792d6f726465720466414343455054"
+            "054ca5000101021818032004270506582000f07f42e6f9156b7b48291f800dafeff0"
+            "18c001e95f1966553a002d4573fbcb"
+        ),
+        113,
+        "c006f38c81068d3777d91c2ff28bd8c0b92f2d9ac1c0a8dd7d0d59293d6c2bf6",
+    ),
+)
+
+_CBOR_CORPUS_EXPECTED_NEGATIVES: tuple[tuple[str, str, int, str, str, str], ...] = (
+    (
+        "CBOR-N001",
+        "9f0102ff",
+        4,
+        "10042c3edefb97db7a72f24c6b7ea96c062e35a8b7c03b0185ff991ef98772b2",
+        "ERR_CBOR_INDEFINITE_LENGTH",
+        "cbor_parser_syntax",
+    ),
+    (
+        "CBOR-N002",
+        "a1616101",
+        4,
+        "eb989b4a620fd259ae02181bdab4fc3eb6dc6b45eb7322999bb1416bce318926",
+        "ERR_CBOR_NON_INTEGER_MAP_KEY",
+        "cbor_parser_syntax",
+    ),
+    (
+        "CBOR-N003",
+        "1800",
+        2,
+        "78a23af8da46b1b37e8767921a2d3f528fdc8eca37cea8aea775fd2b283d3776",
+        "ERR_CBOR_NON_MINIMAL_INT",
+        "cbor_parser_syntax",
+    ),
+    (
+        "CBOR-N004",
+        "7800",
+        2,
+        "14f825b2bbc32dd8d196367fa8776873069c12a8954d8da7513aa7704ddd09eb",
+        "ERR_CBOR_NON_MINIMAL_LENGTH",
+        "cbor_parser_syntax",
+    ),
+    (
+        "CBOR-N005",
+        "fb3ff0000000000000",
+        9,
+        "f3bffba2b0bbc80a1c4ba39c789bb8e1eef08dc2792e4beb0fbaff1369b7a035",
+        "ERR_CBOR_FLOAT_FORBIDDEN",
+        "cbor_parser_syntax",
+    ),
+    (
+        "CBOR-N006",
+        "82f97e00f97c00",
+        7,
+        "2831ef6b77a7561f1aa753d4346e377ac8b2db6aedf3b07426720eecc8382867",
+        "ERR_CBOR_FLOAT_SPECIAL_FORBIDDEN",
+        "cbor_parser_syntax",
+    ),
+    (
+        "CBOR-N007",
+        "f7",
+        1,
+        "50868f20258bbc9cce0da2719e8654c108733dd2f663b8737c574ec0ead93eb3",
+        "ERR_CBOR_SIMPLE_VALUE_FORBIDDEN",
+        "cbor_parser_syntax",
+    ),
+    (
+        "CBOR-N008",
+        "62fffe",
+        3,
+        "a1e572db6f261cf955f50e5f238ff2b1d1499b9be33ef6afa9dfcbe2042f9383",
+        "ERR_CBOR_INVALID_UTF8",
+        "cbor_parser_syntax",
+    ),
+    (
+        "CBOR-N009",
+        "6365cc81",
+        4,
+        "daf8719f463a8018c94c6e70fdef01d6358ca282c10e781a52be5923beaa8a8a",
+        "ERR_CBOR_NON_NFC_UTF8",
+        "cbor_parser_syntax",
+    ),
+    (
+        "CBOR-N010",
+        "a201010102",
+        5,
+        "c54bc636361c1c2b3c5ae000daaff6ed420ec5d31fc4e54af4426b0ba8da0191",
+        "ERR_CBOR_DUPLICATE_MAP_KEY",
+        "cbor_parser_syntax",
+    ),
+    (
+        "CBOR-N011",
+        "a202010102",
+        5,
+        "47a131922938021285077511c54a9a4c5627d7d7d101df42b53528a23cdedff7",
+        "ERR_CBOR_UNSORTED_MAP_KEYS",
+        "cbor_parser_syntax",
+    ),
+    (
+        "CBOR-N012",
+        "d28440a04040",
+        6,
+        "4b4254586399c38b45cb8558093253433fd1136be2447c75fa914fa99383a549",
+        "ERR_CBOR_TAG_FORBIDDEN",
+        "cbor_parser_syntax",
+    ),
+    (
+        "CBOR-N013",
+        "0102",
+        2,
+        "a12871fee210fb8619291eaea194581cbd2531e4b23759d225f6806923f63222",
+        "ERR_CBOR_TRAILING_BYTES",
+        "cbor_parser_syntax",
+    ),
+    (
+        "CBOR-N014",
+        "440102",
+        3,
+        "f2db57d50599cc76a078bc76e707dad0e4c271d77143a0e26dba041368c1f993",
+        "ERR_CBOR_TRUNCATED_INPUT",
+        "cbor_parser_syntax",
+    ),
+    (
+        "CBOR-N015",
+        "a101f5",
+        3,
+        "93aa01564560af8f8342363476740734e97c7d523d17e1b4f8cf616b38ebe466",
+        "ERR_SCHEMA_TYPE_MISMATCH_BOOL_AS_INT",
+        "schema_profile_validation",
+    ),
+    (
+        "CBOR-N016",
+        "a2010118636a756e6578706563746564",
+        16,
+        "76ce6608def1ecf5280ba1e27c031b3b72aada0488f82cd1ce8da8e274ef6cfe",
+        "ERR_SCHEMA_UNKNOWN_FIELD",
+        "schema_profile_validation",
+    ),
+    (
+        "CBOR-N017",
+        "81818181818181818181818181818181818181818181818181818181818181818100",
+        34,
+        "fd042da871e00a808667891ad5249c631acd89c5490d06c9ca8065a1bd3314f4",
+        "ERR_SCHEMA_DEPTH_LIMIT_EXCEEDED",
+        "schema_profile_validation",
+    ),
+    (
+        "CBOR-N018",
+        "a101190100",
+        5,
+        "e5d91d2e8865d6dc22f3b3905831d5611146e2c4d53721c7f87599296a5d37cc",
+        "ERR_SCHEMA_INT_OUT_OF_RANGE",
+        "schema_profile_validation",
+    ),
+    (
+        "CBOR-N019",
+        "a1011bffffffffffffffff",
+        11,
+        "b738efd5f6364dcdf4b684643932d98281c08c07750396aebd5bab5516cc7566",
+        "ERR_SCHEMA_TIMESTAMP_OUT_OF_RANGE",
+        "schema_profile_validation",
+    ),
+)
+
+
+def _load_strict_json(path: Path) -> dict:
+    """Carrega JSON estrito rejeitando chaves duplicadas e constantes não-finitas."""
+
+    def _reject_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        obj: dict[str, object] = {}
+        for key, value in pairs:
+            if key in obj:
+                raise AssertionError(f"FAIL_CLOSED: chave JSON duplicada '{key}' em {path}")
+            obj[key] = value
+        return obj
+
+    def _reject_non_finite(token: str) -> object:
+        raise AssertionError(f"FAIL_CLOSED: constante JSON não-finita '{token}' em {path}")
+
+    raw = path.read_text(encoding="utf-8")
+    parsed = json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicates,
+        parse_constant=_reject_non_finite,
+    )
+    if not isinstance(parsed, dict):
+        raise AssertionError(f"FAIL_CLOSED: raiz JSON deve ser objeto em {path}")
+    return parsed
+
+
+class ArkhePolyglotCborCorpusV01Tests(unittest.TestCase):
+    """Guarda de integridade e governança do espelho ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1."""
+
+    def test_arkhe_polyglot_cbor_corpus_v0_1_mirror_integrity_and_governance(self) -> None:
+        """Valida contagem 15+19=34, bytes/sha256, regra CBOR-N018, SSOT e travas sem parser CBOR."""
+        self.assertTrue(
+            _CBOR_CORPUS_DIR.is_dir(),
+            f"Diretório do corpus ausente: {_CBOR_CORPUS_DIR}",
+        )
+
+        manifest = _load_strict_json(_CBOR_CORPUS_DIR / "manifest.json")
+        error_registry = _load_strict_json(_CBOR_CORPUS_DIR / "error-registry.json")
+        traceability = _load_strict_json(_CBOR_CORPUS_DIR / "traceability.json")
+        generation_report = _load_strict_json(_CBOR_CORPUS_DIR / "generation-report.json")
+
+        # 1. Identidade, status draft e referência SSOT em todos os 4 metadados JSON.
+        for name, doc in (
+            ("manifest.json", manifest),
+            ("error-registry.json", error_registry),
+            ("traceability.json", traceability),
+            ("generation-report.json", generation_report),
+        ):
+            self.assertEqual(doc.get("package_id"), _CBOR_CORPUS_PACKAGE_ID, name)
+            self.assertEqual(doc.get("status"), "FIXTURE_PACKAGE_DRAFT", name)
+            self.assertEqual(doc.get("ssot_repository"), _CBOR_CORPUS_SSOT_REPO, name)
+            self.assertEqual(doc.get("ssot_reference"), _CBOR_CORPUS_SSOT_REF, name)
+
+        # 2. Travas de não-autorização ativas em manifest.json (CORPUS-I04 / CORPUS-I07).
+        locks = manifest.get("governance_locks")
+        self.assertIsInstance(locks, dict)
+        for lock in _CBOR_CORPUS_REQUIRED_LOCKS:
+            self.assertIs(
+                locks.get(lock),
+                True,
+                f"Trava obrigatória '{lock}' deve permanecer True em manifest.json",
+            )
+
+        # 3. Reconciliação criptográfica com o SSOT sem padrão concorrente.
+        reconciliation = manifest.get("reconciliation")
+        self.assertIsInstance(reconciliation, dict)
+        self.assertEqual(reconciliation.get("canonical_aos_cbor_profile"), "AOS-CBOR-C14N-1")
+        self.assertEqual(
+            reconciliation.get("aos_cp_vectors_path"),
+            _CBOR_CORPUS_AOS_VECTORS_PATH,
+        )
+        self.assertEqual(
+            reconciliation.get("aos_cp_vectors_sha256"),
+            _CBOR_CORPUS_AOS_VECTORS_SHA256,
+        )
+        self.assertEqual(
+            reconciliation.get("aos_core_cddl_path"),
+            _CBOR_CORPUS_AOS_CDDL_PATH,
+        )
+        self.assertEqual(
+            reconciliation.get("aos_core_cddl_sha256"),
+            _CBOR_CORPUS_AOS_CDDL_SHA256,
+        )
+        self.assertIs(reconciliation.get("competing_standard_created"), False)
+        self.assertIs(reconciliation.get("existing_vectors_modified"), False)
+
+        trace_recon = traceability.get("aos_cbor_c14n_1_reconciliation")
+        self.assertIsInstance(trace_recon, dict)
+        self.assertEqual(trace_recon.get("aos_cp_vectors_path"), _CBOR_CORPUS_AOS_VECTORS_PATH)
+        self.assertEqual(trace_recon.get("aos_cp_vectors_sha256"), _CBOR_CORPUS_AOS_VECTORS_SHA256)
+        self.assertEqual(trace_recon.get("aos_core_cddl_path"), _CBOR_CORPUS_AOS_CDDL_PATH)
+        self.assertEqual(trace_recon.get("aos_core_cddl_sha256"), _CBOR_CORPUS_AOS_CDDL_SHA256)
+
+        # 4. Contagem exata 15 + 19 = 34 em disco e no manifesto.
+        self.assertEqual(manifest.get("counts"), {"positive": 15, "negative": 19, "total": 34})
+        pos_files = sorted(p.name for p in (_CBOR_CORPUS_DIR / "fixtures" / "positive").glob("*"))
+        neg_files = sorted(p.name for p in (_CBOR_CORPUS_DIR / "fixtures" / "negative").glob("*"))
+        self.assertEqual(pos_files, [f"CBOR-V{i:03d}.cbor" for i in range(1, 16)])
+        self.assertEqual(neg_files, [f"CBOR-N{i:03d}.cbor" for i in range(1, 20)])
+
+        fixtures = manifest.get("fixtures")
+        self.assertIsInstance(fixtures, list)
+        self.assertEqual(len(fixtures), 34)
+        by_id = {entry["id"]: entry for entry in fixtures}
+        self.assertEqual(len(by_id), 34)
+
+        # 5. Integridade byte a byte (hex, byte_length, sha256) das 15 positivas.
+        for fid, expected_hex, expected_len, expected_sha256 in _CBOR_CORPUS_EXPECTED_POSITIVES:
+            entry = by_id[fid]
+            expected_rel = f"fixtures/positive/{fid}.cbor"
+            self.assertEqual(entry["path"], expected_rel)
+            self.assertEqual(entry["classification"], "positive")
+            self.assertEqual(entry["expected_result"], "ACCEPT")
+            self.assertIsNone(entry["expected_error_code"])
+            self.assertIsNone(entry["error_layer"])
+            self.assertEqual(entry["hex"], expected_hex)
+            self.assertEqual(entry["byte_length"], expected_len)
+            self.assertEqual(entry["sha256"], expected_sha256)
+
+            raw_bytes = (_CBOR_CORPUS_DIR / expected_rel).read_bytes()
+            self.assertEqual(raw_bytes.hex(), expected_hex, fid)
+            self.assertEqual(len(raw_bytes), expected_len, fid)
+            self.assertEqual(hashlib.sha256(raw_bytes).hexdigest(), expected_sha256, fid)
+
+        # 6. Integridade byte a byte (hex, byte_length, sha256) e classificação das 19 negativas.
+        for (
+            fid,
+            expected_hex,
+            expected_len,
+            expected_sha256,
+            expected_code,
+            expected_layer,
+        ) in _CBOR_CORPUS_EXPECTED_NEGATIVES:
+            entry = by_id[fid]
+            expected_rel = f"fixtures/negative/{fid}.cbor"
+            self.assertEqual(entry["path"], expected_rel)
+            self.assertEqual(entry["classification"], "negative")
+            self.assertEqual(entry["expected_result"], "REJECT")
+            self.assertEqual(entry["expected_error_code"], expected_code)
+            self.assertEqual(entry["error_layer"], expected_layer)
+            self.assertEqual(entry["hex"], expected_hex)
+            self.assertEqual(entry["byte_length"], expected_len)
+            self.assertEqual(entry["sha256"], expected_sha256)
+
+            raw_bytes = (_CBOR_CORPUS_DIR / expected_rel).read_bytes()
+            self.assertEqual(raw_bytes.hex(), expected_hex, fid)
+            self.assertEqual(len(raw_bytes), expected_len, fid)
+            self.assertEqual(hashlib.sha256(raw_bytes).hexdigest(), expected_sha256, fid)
+
+        # 7. Correção normativa obrigatória CBOR-N018 (schema_profile_validation, nunca cbor_parser_syntax).
+        n018_manifest = by_id["CBOR-N018"]
+        self.assertEqual(n018_manifest["expected_error_code"], "ERR_SCHEMA_INT_OUT_OF_RANGE")
+        self.assertEqual(n018_manifest["error_layer"], "schema_profile_validation")
+        self.assertNotEqual(n018_manifest["error_layer"], "cbor_parser_syntax")
+
+        n018_amendment = manifest.get("normative_amendments", {}).get("CBOR-N018")
+        self.assertIsInstance(n018_amendment, dict)
+        self.assertEqual(n018_amendment.get("expected_error_code"), "ERR_SCHEMA_INT_OUT_OF_RANGE")
+        self.assertEqual(n018_amendment.get("error_layer"), "schema_profile_validation")
+        self.assertEqual(n018_amendment.get("forbidden_error_layer"), "cbor_parser_syntax")
+
+        layers = error_registry.get("layers", {})
+        syntax_ids = layers.get("cbor_parser_syntax", {}).get("fixture_ids", [])
+        schema_ids = layers.get("schema_profile_validation", {}).get("fixture_ids", [])
+        self.assertEqual(len(syntax_ids), 14)
+        self.assertEqual(len(schema_ids), 5)
+        self.assertIn("CBOR-N018", schema_ids)
+        self.assertNotIn("CBOR-N018", syntax_ids)
+
+        error_codes = error_registry.get("error_codes", [])
+        self.assertEqual(len(error_codes), 19)
+        err_by_code = {item["code"]: item for item in error_codes}
+        self.assertEqual(len(err_by_code), 19)
+        n018_err = err_by_code["ERR_SCHEMA_INT_OUT_OF_RANGE"]
+        self.assertEqual(n018_err["fixtures"], ["CBOR-N018"])
+        self.assertEqual(n018_err["error_layer"], "schema_profile_validation")
+        self.assertEqual(n018_err.get("forbidden_error_layer"), "cbor_parser_syntax")
+
+        # 8. Rastreabilidade consistente para todas as 34 fixtures.
+        trace_entries = traceability.get("fixture_traceability", [])
+        self.assertEqual(len(trace_entries), 34)
+        trace_by_id = {item["fixture_id"]: item for item in trace_entries}
+        self.assertEqual(set(trace_by_id.keys()), set(by_id.keys()))
+        self.assertEqual(trace_by_id["CBOR-N018"]["error_layer"], "schema_profile_validation")
+        self.assertEqual(
+            trace_by_id["CBOR-N018"]["forbidden_layer_classification"],
+            "cbor_parser_syntax",
+        )
+
+        # 9. generation-report.json deve registrar NOT_RUN sem execução simulada de parsers.
+        self.assertEqual(generation_report.get("execution_status"), "NOT_RUN")
+        self.assertIs(generation_report.get("parsers_authorized"), False)
+        self.assertIs(generation_report.get("implementation_authorized"), False)
+        self.assertIs(generation_report.get("freeze_authorized"), False)
+        self.assertEqual(generation_report.get("homologation_status"), "NOT_ESTABLISHED")
+        self.assertEqual(
+            generation_report.get("governance_locks"),
+            list(_CBOR_CORPUS_REQUIRED_LOCKS),
+        )
+        self.assertEqual(
+            generation_report.get("fixture_counts"),
+            {"positive": 15, "negative": 19, "total": 34},
+        )
+        self.assertEqual(generation_report.get("parser_runs"), [])
+        self.assertEqual(generation_report.get("interop_results"), [])
 
 
 if __name__ == "__main__":

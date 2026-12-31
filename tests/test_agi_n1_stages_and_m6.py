@@ -554,20 +554,69 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         )
 
     def test_verify_proposal_receipt_json_rpc_hardening_isolated(self) -> None:
-        """Valida em subprocesso isolado que `verify_proposal_receipt._json_rpc` bloqueia SSRF, 302 e corpo > 2 MiB."""
+        """Valida em subprocesso isolado que `verify_proposal_receipt` bloqueia SSRF (IMDS IPv4/IPv6, RFC1918/CGNAT/ULA), DNS rebinding, proxies de ambiente, 302 e corpo > 2 MiB."""
+        import http.server
+        import os
+        import threading
+
+        proxy_hits: list[str] = []
+
+        class _TrapProxyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def _trap(self) -> None:
+                proxy_hits.append(f"{self.command} {self.path}")
+                self.send_response(599)
+                self.end_headers()
+
+            do_GET = _trap
+            do_POST = _trap
+            do_CONNECT = _trap
+
+        trap_proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TrapProxyHandler)
+        trap_thread = threading.Thread(target=trap_proxy.serve_forever, daemon=True)
+        trap_thread.start()
+        trap_proxy_url = f"http://127.0.0.1:{trap_proxy.server_port}"
+
         script = (
-            "import http.server, json, sys, threading\n"
+            "import http.server, json, os, socket, sys, threading, urllib.request\n"
             f"sys.path.insert(0, {str(REPO_ROOT / 'scripts')!r})\n"
             "import verify_proposal_receipt as v\n"
             "assert 'arkhe_runtime' not in sys.modules\n"
             "assert 'agi_core.copilot' not in sys.modules\n"
             "assert v.MAX_RPC_RESPONSE_BYTES == 2 * 1024 * 1024\n"
+            "proxy_handlers = [\n"
+            "    h for h in v._NO_REDIRECT_OPENER.handlers\n"
+            "    if isinstance(h, urllib.request.ProxyHandler)\n"
+            "]\n"
+            "assert all(h.proxies == {} for h in proxy_handlers), (\n"
+            "    f'_NO_REDIRECT_OPENER herdou proxy de ambiente: {proxy_handlers!r}'\n"
+            ")\n"
             "blocked_urls = [\n"
             "    'file:///etc/passwd',\n"
             "    'ftp://127.0.0.1:8545',\n"
             "    'http://169.254.169.254/latest/meta-data/',\n"
+            "    'https://169.254.169.254/latest/meta-data/',\n"
             "    'http://[::ffff:169.254.169.254]/latest/meta-data/',\n"
+            "    'http://[fd00:ec2::254]/latest/meta-data/',\n"
+            "    'https://[fd00:ec2::254]/latest/meta-data/',\n"
+            "    'http://10.0.0.1:8545',\n"
+            "    'https://10.0.0.1:8545',\n"
+            "    'https://100.64.0.1:8545',\n"
+            "    'https://172.16.0.5:8545',\n"
+            "    'https://192.168.1.10:8545',\n"
+            "    'https://[fc00::1]:8545',\n"
+            "    'https://[::ffff:10.0.0.1]:8545',\n"
             "    'http://metadata.google.internal/computeMetadata/v1/',\n"
+            "    'https://10.0.0.1/rpc',\n"
+            "    'https://172.16.0.5/rpc',\n"
+            "    'https://192.168.1.10/rpc',\n"
+            "    'https://100.64.0.1/rpc',\n"
+            "    'https://[::ffff:10.0.0.1]/rpc',\n"
+            "    'https://[::ffff:100.64.0.1]/rpc',\n"
+            "    'https://[fc00::1]/rpc',\n"
+            "    'https://240.0.0.1/rpc',\n"
             "    'http://user:pass@127.0.0.1:8545',\n"
             "    'http://example.com:8545',\n"
             "    'http://127.0.0.1:8545/\\r\\nX-Injected: 1',\n"
@@ -575,11 +624,81 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "for bad_url in blocked_urls:\n"
             "    try:\n"
             "        v._json_rpc(bad_url, 'eth_chainId', [])\n"
-            "    except ValueError:\n"
-            "        pass\n"
+            "    except ValueError as exc:\n"
+            "        assert 'FAIL_CLOSED' in str(exc), f'Erro sem prefixo FAIL_CLOSED para {bad_url}: {exc}'\n"
             "    else:\n"
             "        raise AssertionError(f'URL perigosa não foi bloqueada: {bad_url}')\n"
+            "# allow_private_ips=True libera RFC1918/CGNAT explícitos, mas nunca libera IMDSv4/IMDSv6.\n"
+            "assert v._validate_rpc_url('https://10.0.0.1:8545', allow_private_ips=True) == 'https://10.0.0.1:8545'\n"
+            "assert v._validate_rpc_url('https://10.0.0.1/rpc', allow_private_ips=True) == 'https://10.0.0.1/rpc'\n"
+            "assert v._validate_rpc_url('https://100.64.0.1/rpc', allow_private_ips=True) == 'https://100.64.0.1/rpc'\n"
+            "for always_blocked_imds in (\n"
+            "    'https://169.254.169.254/',\n"
+            "    'https://[fd00:ec2::254]/',\n"
+            "    'https://[fd00:ec2::254]/latest/meta-data/',\n"
+            "    'https://169.254.169.254/latest/meta-data/',\n"
+            "):\n"
+            "    try:\n"
+            "        v._validate_rpc_url(always_blocked_imds, allow_private_ips=True)\n"
+            "    except ValueError as exc:\n"
+            "        assert 'FAIL_CLOSED' in str(exc)\n"
+            "    else:\n"
+            "        raise AssertionError(f'IMDS liberado com allow_private_ips=True: {always_blocked_imds}')\n"
+            "dns_responses = {\n"
+            "    'rebind-imds-v4.example': [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('169.254.169.254', 443))],\n"
+            "    'rebind-imds-v6.example': [(socket.AF_INET6, socket.SOCK_STREAM, 6, '', ('fd00:ec2::254', 443, 0, 0))],\n"
+            "    'rebind-private.example': [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('10.0.0.1', 443))],\n"
+            "    'rebind-cgnat.example': [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('100.64.0.1', 443))],\n"
+            "    'rebind-ula.example': [(socket.AF_INET6, socket.SOCK_STREAM, 6, '', ('fc00::1', 443, 0, 0))],\n"
+            "    'rebind-loopback.example': [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 443))],\n"
+            "    'localhost': [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 8545))],\n"
+            "    'public-rpc.example': [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 443))],\n"
+            "}\n"
+            "orig_getaddrinfo = socket.getaddrinfo\n"
+            "def _fake_getaddrinfo(host, port, *args, **kwargs):\n"
+            "    if host not in dns_responses:\n"
+            "        raise socket.gaierror(f'host desconhecido: {host}')\n"
+            "    return dns_responses[host]\n"
+            "socket.getaddrinfo = _fake_getaddrinfo\n"
+            "try:\n"
+            "    for rebind_host in (\n"
+            "        'rebind-imds-v4.example',\n"
+            "        'rebind-imds-v6.example',\n"
+            "        'rebind-private.example',\n"
+            "        'rebind-cgnat.example',\n"
+            "        'rebind-ula.example',\n"
+            "        'rebind-loopback.example',\n"
+            "        'unresolvable.example',\n"
+            "    ):\n"
+            "        try:\n"
+            "            v._validate_rpc_url(f'https://{rebind_host}/rpc', resolve_dns=True)\n"
+            "        except ValueError as exc:\n"
+            "            assert 'FAIL_CLOSED' in str(exc)\n"
+            "        else:\n"
+            "            raise AssertionError(f'DNS rebinding não bloqueado: {rebind_host}')\n"
+            "    try:\n"
+            "        v._json_rpc('https://rebind-private.example/rpc', 'eth_chainId', [])\n"
+            "    except ValueError as exc:\n"
+            "        assert 'FAIL_CLOSED' in str(exc)\n"
+            "    else:\n"
+            "        raise AssertionError('_json_rpc não bloqueou DNS rebinding para IP privado')\n"
+            "    assert v._validate_rpc_url('http://localhost:8545', resolve_dns=True) == 'http://localhost:8545'\n"
+            "    assert v._validate_rpc_url('https://public-rpc.example/rpc', resolve_dns=True) == 'https://public-rpc.example/rpc'\n"
+            "finally:\n"
+            "    socket.getaddrinfo = orig_getaddrinfo\n"
             "ok_hits = 0\n"
+            "proxy_hits = 0\n"
+            "class _TrapProxyHandler(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, fmt, *args):\n"
+            "        return\n"
+            "    def _trap(self):\n"
+            "        global proxy_hits\n"
+            "        proxy_hits += 1\n"
+            "        self.send_response(599)\n"
+            "        self.end_headers()\n"
+            "    do_GET = _trap\n"
+            "    do_POST = _trap\n"
+            "    do_CONNECT = _trap\n"
             "class _Handler(http.server.BaseHTTPRequestHandler):\n"
             "    def log_message(self, fmt, *args):\n"
             "        return\n"
@@ -610,10 +729,18 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "        self.send_header('Content-Length', str(len(body)))\n"
             "        self.end_headers()\n"
             "        self.wfile.write(body)\n"
+            "proxy_server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _TrapProxyHandler)\n"
+            "proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)\n"
+            "proxy_thread.start()\n"
             "server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Handler)\n"
             "thread = threading.Thread(target=server.serve_forever, daemon=True)\n"
             "thread.start()\n"
             "try:\n"
+            "    trap_proxy = f'http://127.0.0.1:{proxy_server.server_port}'\n"
+            "    for k in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY'):\n"
+            "        os.environ[k] = trap_proxy\n"
+            "    for k in ('NO_PROXY', 'no_proxy'):\n"
+            "        os.environ[k] = ''\n"
             "    base = f'http://127.0.0.1:{server.server_port}'\n"
             "    try:\n"
             "        v._json_rpc(f'{base}/redirect', 'eth_chainId', [], timeout_secs=5.0)\n"
@@ -630,24 +757,45 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             "        raise AssertionError('Resposta > 2 MiB não foi bloqueada')\n"
             "    assert v._json_rpc(f'{base}/ok', 'eth_chainId', [], timeout_secs=5.0) == '0x7a69'\n"
             "    assert ok_hits == 1\n"
+            "    assert proxy_hits == 0, f'Proxy de ambiente acionado indevidamente: {proxy_hits}'\n"
             "finally:\n"
+            "    proxy_server.shutdown()\n"
+            "    proxy_server.server_close()\n"
+            "    proxy_thread.join(timeout=5.0)\n"
             "    server.shutdown()\n"
             "    server.server_close()\n"
             "    thread.join(timeout=5.0)\n"
             "assert 'arkhe_runtime' not in sys.modules\n"
             "assert 'agi_core.copilot' not in sys.modules\n"
-            "print(json.dumps({'ok': True, 'ok_hits': ok_hits}))\n"
+            "print(json.dumps({'ok': True, 'ok_hits': ok_hits, 'proxy_hits': proxy_hits}))\n"
         )
-        proc = subprocess.run(
-            [sys.executable, "-c", script],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proxy_env = dict(os.environ)
+        proxy_env["HTTP_PROXY"] = trap_proxy_url
+        proxy_env["HTTPS_PROXY"] = trap_proxy_url
+        proxy_env["http_proxy"] = trap_proxy_url
+        proxy_env["https_proxy"] = trap_proxy_url
+        proxy_env["ALL_PROXY"] = trap_proxy_url
+        proxy_env["all_proxy"] = trap_proxy_url
+        proxy_env["NO_PROXY"] = ""
+        proxy_env["no_proxy"] = ""
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env=proxy_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        finally:
+            trap_proxy.shutdown()
+            trap_proxy.server_close()
+            trap_thread.join(timeout=5.0)
         self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertEqual(proxy_hits, [], msg=f"Proxy armadilha foi acionado: {proxy_hits}")
         payload = json.loads(proc.stdout)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["ok_hits"], 1)
+        self.assertEqual(payload["proxy_hits"], 0)
 
     def test_receipt_kernel_golden_vectors_parity(self) -> None:
         """Valida paridade de 100% entre `receipt_kernel` e os golden vectors de `AgiN1GateFacade`."""
@@ -1821,12 +1969,27 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
 
         delegation_key = b"quadratic-agi-n1-ssrf-test-secret-32b"
 
-        # 1) Validação SSRF / HTTPS obrigatório para hosts não-loopback, credenciais e link-local/metadata.
+        # 1) Validação SSRF / HTTPS obrigatório para hosts não-loopback, credenciais, IMDSv4/IMDSv6, RFC1918/CGNAT/ULA e DNS rebinding.
+        import socket
+        import urllib.request
+        from unittest import mock
+
+        from agi_core import runtime_client as core_runtime_client
+
         rejected_urls = [
             "http://runtime.example.com",
             "http://169.254.169.254",
             "https://169.254.169.254",
             "http://[::ffff:169.254.169.254]",
+            "http://[fd00:ec2::254]",
+            "https://[fd00:ec2::254]",
+            "http://10.0.0.1",
+            "https://10.0.0.1:8080",
+            "https://100.64.0.1:8080",
+            "https://172.16.0.5:8080",
+            "https://192.168.1.10:8080",
+            "https://[fc00::1]:8080",
+            "https://[::ffff:10.0.0.1]:8080",
             "https://user:pass@runtime.example.com",
             "http://metadata.google.internal",
             "http://0.0.0.0:8080",
@@ -1835,14 +1998,26 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
         for bad_url in rejected_urls:
             with self.assertRaises(
                 RuntimeClientError,
-                msg=f"URL insegura/SSRF deveria falhar fechado: {bad_url}",
+                msg=f"URL insegura/SSRF deveria falhar fechado em HttpRuntimeClient: {bad_url}",
             ):
                 HttpRuntimeClient(base_url=bad_url, delegation_key=delegation_key)
+            with self.assertRaises(
+                RuntimeClientError,
+                msg=f"URL insegura/SSRF deveria falhar fechado em _validate_outbound_request_url: {bad_url}",
+            ):
+                core_runtime_client._validate_outbound_request_url(bad_url)
 
-        # Mesmo com allow_insecure_http=True, link-local/metadata e credenciais embutidas continuam bloqueados.
+        # Mesmo com allow_insecure_http=True, IMDS/RFC1918/CGNAT/ULA e credenciais embutidas continuam bloqueados.
         for still_blocked in (
             "http://169.254.169.254",
             "http://[::ffff:169.254.169.254]",
+            "http://[fd00:ec2::254]",
+            "https://[fd00:ec2::254]",
+            "http://10.0.0.1:8080",
+            "http://100.64.0.1:8080",
+            "http://172.16.0.5:8080",
+            "http://192.168.1.10:8080",
+            "http://[fc00::1]:8080",
             "http://user:pass@runtime.example.com",
         ):
             with self.assertRaises(
@@ -1854,6 +2029,142 @@ print(json.dumps({"ok": True, "copilot_isolated": True}))
                     delegation_key=delegation_key,
                     allow_insecure_http=True,
                 )
+
+        # allow_private_ips=True libera RFC1918 explícito, mas nunca libera IMDSv4/IMDSv6.
+        private_client = HttpRuntimeClient(
+            base_url="https://10.0.0.1:8080",
+            delegation_key=delegation_key,
+            allow_private_ips=True,
+        )
+        self.assertEqual(private_client.base_url, "https://10.0.0.1:8080")
+        self.assertEqual(
+            core_runtime_client._validate_outbound_request_url(
+                "https://10.0.0.1:8080/v1/evidence",
+                allow_private_ips=True,
+            ),
+            "https://10.0.0.1:8080/v1/evidence",
+        )
+        for imds_url in ("https://169.254.169.254", "https://[fd00:ec2::254]"):
+            with self.assertRaises(RuntimeClientError):
+                HttpRuntimeClient(
+                    base_url=imds_url,
+                    delegation_key=delegation_key,
+                    allow_private_ips=True,
+                )
+            with self.assertRaises(RuntimeClientError):
+                core_runtime_client._validate_outbound_request_url(
+                    imds_url,
+                    allow_private_ips=True,
+                )
+
+        # resolve_dns=True bloqueia DNS rebinding para IMDS/privado/CGNAT/ULA/loopback e permite localhost/público.
+        dns_map = {
+            "rebind-imds4.example": [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))
+            ],
+            "rebind-imds6.example": [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd00:ec2::254", 443, 0, 0))
+            ],
+            "rebind-rfc1918.example": [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 443))
+            ],
+            "rebind-cgnat.example": [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.0.1", 443))
+            ],
+            "rebind-ula.example": [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fc00::1", 443, 0, 0))
+            ],
+            "rebind-loopback.example": [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
+            ],
+            "localhost": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 8080))],
+            "public-runtime.example": [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+            ],
+        }
+
+        def _fake_getaddrinfo(
+            host: str, port: int, *args: object, **kwargs: object
+        ) -> list[object]:
+            del port, args, kwargs
+            if host in dns_map:
+                return dns_map[host]  # type: ignore[return-value]
+            raise socket.gaierror(f"unknown host {host}")
+
+        with mock.patch("socket.getaddrinfo", side_effect=_fake_getaddrinfo):
+            for rebind_host in (
+                "rebind-imds4.example",
+                "rebind-imds6.example",
+                "rebind-rfc1918.example",
+                "rebind-cgnat.example",
+                "rebind-ula.example",
+                "rebind-loopback.example",
+            ):
+                with self.assertRaises(RuntimeClientError):
+                    HttpRuntimeClient(
+                        base_url=f"https://{rebind_host}",
+                        delegation_key=delegation_key,
+                        resolve_dns=True,
+                    )
+                with self.assertRaises(RuntimeClientError):
+                    core_runtime_client._validate_outbound_request_url(
+                        f"https://{rebind_host}/v1/cognition/handoff",
+                        resolve_dns=True,
+                    )
+            self.assertEqual(
+                HttpRuntimeClient(
+                    base_url="http://localhost:8080",
+                    delegation_key=delegation_key,
+                    resolve_dns=True,
+                ).base_url,
+                "http://localhost:8080",
+            )
+            self.assertEqual(
+                core_runtime_client._validate_outbound_request_url(
+                    "https://public-runtime.example/v1/cognition/handoff",
+                    resolve_dns=True,
+                ),
+                "https://public-runtime.example/v1/cognition/handoff",
+            )
+
+        # _NO_REDIRECT_OPENER deve usar ProxyHandler({}) explícito (sem herdar HTTP_PROXY/HTTPS_PROXY do ambiente).
+        proxy_handlers = [
+            handler
+            for handler in core_runtime_client._NO_REDIRECT_OPENER.handlers
+            if isinstance(handler, urllib.request.ProxyHandler)
+        ]
+        self.assertTrue(
+            all(handler.proxies == {} for handler in proxy_handlers),
+            msg=f"_NO_REDIRECT_OPENER herdou proxy de ambiente: {[h.proxies for h in proxy_handlers]}",
+        )
+        proxy_probe_env = dict(os.environ)
+        proxy_probe_env["HTTP_PROXY"] = "http://127.0.0.1:1"
+        proxy_probe_env["HTTPS_PROXY"] = "http://127.0.0.1:1"
+        proxy_probe_env["ALL_PROXY"] = "http://127.0.0.1:1"
+        proxy_probe_env["NO_PROXY"] = ""
+        proxy_probe_env["no_proxy"] = ""
+        proxy_probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys, urllib.request; "
+                    f"sys.path.insert(0, {str(REPO_ROOT / 'packages' / 'agi-core' / 'src')!r}); "
+                    "from agi_core import runtime_client as rc; "
+                    "phs = [h for h in rc._NO_REDIRECT_OPENER.handlers if isinstance(h, urllib.request.ProxyHandler)]; "
+                    "assert all(h.proxies == {} for h in phs), [h.proxies for h in phs]"
+                ),
+            ],
+            env=proxy_probe_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proxy_probe.returncode,
+            0,
+            msg=f"_NO_REDIRECT_OPENER herdou proxy de ambiente no startup: {proxy_probe.stderr}",
+        )
 
         # allow_insecure_http=True libera apenas host remoto http:// não-metadata sem credenciais.
         explicit_http_client = HttpRuntimeClient(
@@ -4355,6 +4666,305 @@ def test_m6_retention_sweep_cli_rejects_duplicate_json_keys(tmp_path: Path) -> N
         assert not receipt_file.exists(), f"Recibo não deveria existir em falha de {filename}"
 
     assert "agi_core.copilot" not in sys.modules
+
+
+def _build_minimal_png_for_runtime_test() -> bytes:
+    """Gera um PNG 1x1 válido em memória usando apenas stdlib."""
+    import struct
+    import zlib
+
+    def _chunk(chunk_type: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00\x00\x00\x00")
+    return (
+        b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    )
+
+
+def test_runtime_client_and_vision_gateway_enforce_f01_strict_json_fail_closed() -> None:
+    """Guardrail consumidor F0.1: `runtime_client.py` rejeita chaves duplicadas, colisões NFC, UTF-8 inválido e NaN/Infinity."""
+    import base64
+    import hmac
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from typing import Any
+
+    from agi_core.runtime_client import (
+        HttpRuntimeClient,
+        RuntimeClientError,
+        VisionGatewayClient,
+        verify_delegated_runtime_token,
+    )
+
+    delegation_key = b"k" * 32
+    now_ts = int(time.time())
+
+    def _sign_raw_token_json(raw_json: str) -> str:
+        b64 = base64.urlsafe_b64encode(raw_json.encode("utf-8")).decode("ascii").rstrip("=")
+        signing_input = f"v1.{b64}"
+        sig = hmac.new(delegation_key, signing_input.encode("ascii"), hashlib.sha256).digest()
+        sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+        return f"{signing_input}.{sig_b64}"
+
+    # 1. Controle positivo + verify_delegated_runtime_token() fail-closed em chave duplicada, colisão NFC, NaN e Infinity.
+    valid_token_claims = (
+        '{"tenant_id":"tenant-ok","iss":"quadratic-agi-n1","aud":"arkhe-runtime",'
+        f'"scope":"work:submit evidence:read","iat":{now_ts - 5},"exp":{now_ts + 60},'
+        '"jti":"jti-f01-ok"}'
+    )
+    verified_ok = verify_delegated_runtime_token(
+        _sign_raw_token_json(valid_token_claims),
+        delegation_key,
+        now_unix=now_ts,
+    )
+    assert verified_ok["tenant_id"] == "tenant-ok"
+
+    malicious_token_payloads = [
+        (
+            "tenant_id duplicado + NaN",
+            (
+                '{"tenant_id":"victim","tenant_id":"attacker","iss":"quadratic-agi-n1",'
+                '"aud":"arkhe-runtime","scope":"work:submit",'
+                f'"iat":{now_ts - 5},"exp":{now_ts + 60},"jti":"jti-dup-1","drift":NaN}}'
+            ),
+        ),
+        (
+            "colisão Unicode NFC",
+            (
+                '{"tenant_id":"tenant-a","iss":"quadratic-agi-n1","aud":"arkhe-runtime",'
+                f'"scope":"work:submit","iat":{now_ts - 5},"exp":{now_ts + 60},"jti":"jti-nfc-1",'
+                '"a\\u00e7\\u00e3o":1,"ac\\u0327a\\u0303o":2}'
+            ),
+        ),
+        (
+            "Infinity em claim numérico",
+            (
+                '{"tenant_id":"tenant-a","iss":"quadratic-agi-n1","aud":"arkhe-runtime",'
+                f'"scope":"work:submit","iat":{now_ts - 5},"exp":{now_ts + 60},"jti":"jti-inf-1",'
+                '"drift":Infinity}'
+            ),
+        ),
+    ]
+    for _label, raw_claims in malicious_token_payloads:
+        forged_token = _sign_raw_token_json(raw_claims)
+        with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+            verify_delegated_runtime_token(forged_token, delegation_key, now_unix=now_ts)
+
+    # 2. HttpRuntimeClient e VisionGatewayClient contra servidor HTTP local retornando JSON permissivo.
+    png_bytes = _build_minimal_png_for_runtime_test()
+    png_sha256 = hashlib.sha256(png_bytes).hexdigest()
+    server_state: dict[str, Any] = {
+        "status": 200,
+        "body": b"{}",
+    }
+
+    class _StrictJsonTestHandler(BaseHTTPRequestHandler):
+        def _respond(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            body: bytes = server_state["body"]
+            self.send_response(int(server_state["status"]))
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            self._respond()
+
+        def do_POST(self) -> None:
+            self._respond()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _StrictJsonTestHandler)
+    port = server.server_address[1]
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        http_client = HttpRuntimeClient(
+            base_url=f"http://127.0.0.1:{port}",
+            delegation_key=delegation_key,
+            actor="n1-strict-json-tenant",
+        )
+
+        # Controle positivo em `_request_json`
+        server_state["status"] = 200
+        server_state["body"] = b'{"status":"admitted","drift":0.01}'
+        ok_resp = http_client._request_json(
+            method="GET",
+            path="/v1/evidence/test-digest",
+            actor="n1-strict-json-tenant",
+        )
+        assert ok_resp["status"] == "admitted"
+
+        # 2a. _request_json() e request_json_with_status() rejeitam chaves duplicadas, Infinity, NaN, colisão NFC e UTF-8 inválido.
+        bad_http_bodies = [
+            b'{"status":"admitted","status":"rejected","drift":Infinity}',
+            b'{"status":"admitted","score":NaN}',
+            b'{"a\\u00e7\\u00e3o":1,"ac\\u0327a\\u0303o":2}',
+            b'{"status":"\xff\xfe"}',
+        ]
+        for raw_body in bad_http_bodies:
+            server_state["status"] = 200
+            server_state["body"] = raw_body
+            with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+                http_client._request_json(
+                    method="GET",
+                    path="/v1/evidence/test-digest",
+                    actor="n1-strict-json-tenant",
+                )
+            with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+                http_client.request_json_with_status(
+                    method="GET",
+                    path="/v1/evidence/test-digest",
+                    actor="n1-strict-json-tenant",
+                )
+
+        # 2b. Payloads de saída com NaN, Infinity ou -Infinity são bloqueados fail-closed (allow_nan=False).
+        for bad_payload in (
+            {"drift": float("nan")},
+            {"drift": float("inf")},
+            {"drift": float("-inf")},
+        ):
+            with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+                http_client._request_json(
+                    method="POST",
+                    path="/v1/cognition/handoff",
+                    actor="n1-strict-json-tenant",
+                    payload=bad_payload,
+                )
+            with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+                http_client.request_json_with_status(
+                    method="POST",
+                    path="/v1/cognition/handoff",
+                    actor="n1-strict-json-tenant",
+                    payload=bad_payload,
+                )
+
+        # 2c. Erro HTTP permitido (404) com chaves duplicadas/NaN não injeta campos estruturados.
+        server_state["status"] = 404
+        server_state["body"] = b'{"code":"a","code":"b","drift":NaN}'
+        status_code, err_obj = http_client.request_json_with_status(
+            method="GET",
+            path="/v1/evidence/missing",
+            actor="n1-strict-json-tenant",
+            allow_status_codes=frozenset({404}),
+        )
+        assert status_code == 404
+        assert err_obj == {"message": '{"code":"a","code":"b","drift":NaN}'}
+
+        # 3. VisionGatewayClient: controle positivo + rejeição de chave duplicada, colisão NFC, UTF-8 inválido ou NaN/Infinity.
+        vision_client = VisionGatewayClient(
+            f"http://127.0.0.1:{port}",
+            bearer_token="tok-strict-vision",
+            timeout_secs=5.0,
+        )
+
+        def _vision_body(extra_region_fields: str = "", confidence_token: str = "0.99") -> bytes:
+            return (
+                '{"result":{"tenant_id":"tenant-vision-f01","model":"qwen2.5-vl-7b","backend":"vllm",'
+                f'"mime_type":"image/png","image_sha256":"{png_sha256}","width":1,"height":1,'
+                f'"payload_bytes":{len(png_bytes)},"extracted_text":"Documento seguro",'
+                f'"regions":[{{"region_id":"r-0","label":"text","text":"Documento seguro",'
+                f'"bbox":[0.0,0.0,1.0,1.0],"confidence":{confidence_token},'
+                f'"image_sha256":"{png_sha256}"{extra_region_fields}}}],'
+                '"record_digest":"' + ("ab" * 32) + '","signature":"' + ("cd" * 32) + '",'
+                '"signature_alg":"hmac-sha256"},"fail_closed":true}'
+            ).encode("utf-8")
+
+        server_state["status"] = 200
+        server_state["body"] = _vision_body()
+        doc_ok = vision_client.extract_vision_document(
+            tenant_id="tenant-vision-f01",
+            model="qwen2.5-vl-7b",
+            mime_type="image/png",
+            image_bytes=png_bytes,
+        )
+        assert doc_ok.image_sha256 == png_sha256
+
+        vision_bad_bodies = [
+            _vision_body(extra_region_fields=',"text":"Texto sobrescrito"'),
+            _vision_body(extra_region_fields=',"a\\u00e7\\u00e3o":1,"ac\\u0327a\\u0303o":2'),
+            _vision_body(confidence_token="NaN"),
+            _vision_body(confidence_token="Infinity"),
+            b'{"result":{"image_sha256":"\xff\xfe"}}',
+        ]
+        for raw_body in vision_bad_bodies:
+            server_state["status"] = 200
+            server_state["body"] = raw_body
+            with pytest.raises(RuntimeClientError, match="FAIL_CLOSED"):
+                vision_client.extract_vision_document(
+                    tenant_id="tenant-vision-f01",
+                    model="qwen2.5-vl-7b",
+                    mime_type="image/png",
+                    image_bytes=png_bytes,
+                )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_runtime_client_ast_forbids_permissive_json() -> None:
+    """Guarda AST estática: bloqueia qualquer import ou chamada direta a `json.loads`/`json.dumps` em `runtime_client.py`."""
+    import ast
+
+    runtime_client_path = (
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "runtime_client.py"
+    )
+    source = runtime_client_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(runtime_client_path))
+
+    json_module_aliases: set[str] = set()
+    direct_json_aliases: dict[str, str] = {}
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "json":
+                    local_name = alias.asname or alias.name
+                    json_module_aliases.add(local_name)
+                    violations.append(f"runtime_client.py:{node.lineno} (import json proibido)")
+        elif isinstance(node, ast.ImportFrom) and node.module == "json":
+            for alias in node.names:
+                local_name = alias.asname or alias.name
+                direct_json_aliases[local_name] = alias.name
+                violations.append(
+                    f"runtime_client.py:{node.lineno} (from json import {alias.name} proibido)"
+                )
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in json_module_aliases
+            and node.func.attr in {"load", "loads", "dump", "dumps"}
+        ):
+            violations.append(
+                f"runtime_client.py:{node.lineno} (chamada direta json.{node.func.attr} proibida)"
+            )
+        elif isinstance(node.func, ast.Name) and node.func.id in direct_json_aliases:
+            orig_name = direct_json_aliases[node.func.id]
+            if orig_name in {"load", "loads", "dump", "dumps"}:
+                violations.append(
+                    f"runtime_client.py:{node.lineno} "
+                    f"(chamada direta json.{orig_name} via {node.func.id} proibida)"
+                )
+
+    assert violations == [], (
+        "runtime_client.py não pode usar json.loads/json.dumps diretamente; "
+        f"use os helpers estritos F0.1 via langgraph_contract. Violações: {violations}"
+    )
 
 
 if __name__ == "__main__":

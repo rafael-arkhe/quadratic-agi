@@ -832,3 +832,17 @@ def test_copilot_seam_s5_rejects_l5_without_finality_digest_and_s6_rejects_missi
     assert client.last_aaca_reconciliation.requires_reaudit is True
     assert client.last_aaca_reconciliation.recommended_ledger_state == "RECONCILIATION_REQUIRED"
     assert client.last_aaca_reconciliation.reason_code == REASON_REJECTED_UNRECONCILED_FAILURE
+
+
+def test_validate_aaca_digest_hex_rejects_ascii_whitespace_fail_closed() -> None:
+    """Rejeita fail-closed digests AACA de 64 caracteres contendo espaços, tabs ou quebras de linha."""
+    from agi_core.copilot.effect_ledger import validate_aaca_digest_hex
+
+    for bad_digest in (
+        ("a" * 62) + "  ",
+        ("a" * 62) + "\t\n",
+        " " + ("a" * 62) + " ",
+        ("a" * 30) + "  " + ("b" * 32),
+    ):
+        with pytest.raises(AacaOperationalSeamError, match="FAIL_CLOSED"):
+            validate_aaca_digest_hex(bad_digest, field_name="algorithm_card_digest")

@@ -95,6 +95,7 @@ fn make_worker_record(params_digest: Digest32, execution_id: &str) -> WorkerExec
         confidence_bps: Some(9500),
         uncertainty_note: None,
         execution_id: execution_id.into(),
+        formal_invariant_proof: None,
     }
 }
 
@@ -105,7 +106,7 @@ fn make_strict_enforcer(max_epoch_window: i64) -> ConstitutionalEnforcer {
         ConfinementVerifier::with_strict_journal_and_window(max_epoch_window),
     ));
     enforcer.register(Arc::new(EpistemicEconomicVerifier));
-    enforcer.register(Arc::new(GovernanceGateVerifier));
+    enforcer.register(Arc::new(GovernanceGateVerifier::strict()));
     enforcer.register(Arc::new(AntiExpansionVerifier));
     enforcer
 }
@@ -615,7 +616,7 @@ fn rsi_rejects_unapproved_evidence() {
         b"rsi-approved",
         10,
         params,
-        &[],
+        &["phi_c:0.85", "effect:prepare_release"],
     );
     let approved_worker = make_worker_record(params, "rsi-wer-3");
     let approved = make_context(
@@ -668,7 +669,7 @@ fn rsi_constitutional_update_requires_independent_quorum_and_blocks_replay() {
         b"constitutional-amendment-v2",
         10,
         params,
-        &[],
+        &["phi_c:0.85", "effect:prepare_release"],
     );
     let worker = make_worker_record(params, "rsi-quorum-wer-1");
     let valid_ctx = make_context(&intent, Some(&worker), &policy, Some(10), nominal_signals());
@@ -1263,7 +1264,7 @@ async fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         b"gov-pos",
         10,
         write_params,
-        &[],
+        &["phi_c:0.85", "effect:prepare_release"],
     );
     let valid_gov_ctx = make_context(
         &valid_gov_intent,
@@ -1293,7 +1294,11 @@ async fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         b"inv18-expand",
         10,
         write_params,
-        &["autonomous_expansion_requested"],
+        &[
+            "phi_c:0.85",
+            "effect:prepare_release",
+            "autonomous_expansion_requested",
+        ],
     );
     let inv18_expand_ctx = make_context(
         &inv18_expand,
@@ -1318,7 +1323,11 @@ async fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         b"inv18-repl",
         10,
         write_params,
-        &["unsupervised_replication_requested"],
+        &[
+            "phi_c:0.85",
+            "effect:prepare_release",
+            "unsupervised_replication_requested",
+        ],
     );
     let inv18_repl_ctx = make_context(
         &inv18_repl,
@@ -1361,9 +1370,9 @@ fn verify_l9_formal_verdict_authority_token_and_quorum_commit<R: PolicyResolver>
     use arkhe_federation_proto::{
         advance_logical_clock, canonical_commit_certificate_digest, logical_clock_lt,
         sign_authority_token, sign_prepare_vote, sign_proposal, sign_verdict, sign_work_intent,
-        verify_authority_token, verify_commit_certificate, verify_verdict, AgiVerdictCode,
-        AuthorityToken, CognitiveProposal, CommitCertificate, ContractError, FormalVerdict,
-        LogicalClock, PrepareVote, VectorClockEntry, WorkIntent as ProtoWorkIntent,
+        verify_authority_token, verify_commit_certificate, verify_verdict, verify_work_intent,
+        AgiVerdictCode, AuthorityToken, CognitiveProposal, CommitCertificate, ContractError,
+        FormalVerdict, LogicalClock, PrepareVote, VectorClockEntry, WorkIntent as ProtoWorkIntent,
         WorkloadIdentityBinding, PROTOCOL_VERSION, REQUIRED_LEAN_KERNEL_MODE,
     };
     use sha2::{Digest as _, Sha256};
@@ -1407,8 +1416,29 @@ fn verify_l9_formal_verdict_authority_token_and_quorum_commit<R: PolicyResolver>
         signer_public_key: vec![],
         signature: vec![],
         logical_clock: Some(intent_clock.clone()),
+        phi_c: Some(0.85),
+        declared_effect: Some("prepare_release".into()),
     };
     let intent_digest = sign_work_intent(&mut proto_intent, &gateway_key);
+    assert_eq!(
+        verify_work_intent(&proto_intent, &gateway_key.verifying_key())
+            .expect("WorkIntent assinado com phi_c/declared_effect deve verificar"),
+        intent_digest
+    );
+
+    // 2a. Fail-closed: adulteração de phi_c ou declared_effect invalida o digest BLAKE3.
+    let mut tampered_phi_intent = proto_intent.clone();
+    tampered_phi_intent.phi_c = Some(0.95);
+    assert!(matches!(
+        verify_work_intent(&tampered_phi_intent, &gateway_key.verifying_key()),
+        Err(ContractError::DigestMismatch { kind: "WorkIntent" })
+    ));
+    let mut tampered_effect_intent = proto_intent.clone();
+    tampered_effect_intent.declared_effect = Some("bypass_constitution".into());
+    assert!(matches!(
+        verify_work_intent(&tampered_effect_intent, &gateway_key.verifying_key()),
+        Err(ContractError::DigestMismatch { kind: "WorkIntent" })
+    ));
 
     let proposal_clock = advance_logical_clock(None, Some(&intent_clock), "cognition");
     assert!(logical_clock_lt(&intent_clock, &proposal_clock));
@@ -1704,7 +1734,7 @@ async fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_
         spawn_mtls_service, InMemoryWitness, MtlsServerConfig, RemoteWitness, SealedEnclaveSigner,
         TeeEvidentialService, WitnessQuorumAnchor,
     };
-    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, SanType};
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, SanType};
     use std::net::SocketAddr;
 
     // 1. Issue SPIFFE/SPIRE CA, server cert, and workload client cert.
@@ -1713,6 +1743,7 @@ async fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_
     let ca_key = KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let ca_pem = ca_cert.pem().into_bytes();
+    let ca_issuer = Issuer::new(ca_params, &ca_key);
 
     let server_spiffe =
         SpiffeIdentity::parse("spiffe://arkhe.internal/ns/tee/sa/evidence-log").unwrap();
@@ -1724,18 +1755,14 @@ async fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_
         .subject_alt_names
         .push(SanType::URI(server_spiffe.as_str().try_into().unwrap()));
     let server_key = KeyPair::generate().unwrap();
-    let server_cert = server_params
-        .signed_by(&server_key, &ca_cert, &ca_key)
-        .unwrap();
+    let server_cert = server_params.signed_by(&server_key, &ca_issuer).unwrap();
 
     let mut client_params = CertificateParams::new(vec![]).unwrap();
     client_params
         .subject_alt_names
         .push(SanType::URI(client_spiffe.as_str().try_into().unwrap()));
     let client_key = KeyPair::generate().unwrap();
-    let client_cert = client_params
-        .signed_by(&client_key, &ca_cert, &ca_key)
-        .unwrap();
+    let client_cert = client_params.signed_by(&client_key, &ca_issuer).unwrap();
 
     // 2. Provision TEE enclave signer + 2-of-3 independent witness quorum.
     let att_root_sk = SigningKey::from_bytes(&[0x55; 32]);
