@@ -22,6 +22,17 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      - dependency-name: "ed25519-dalek"
+        update-types:
+          - "version-update:semver-major"
+      - dependency-name: "rand"
+        update-types:
+          - "version-update:semver-minor"
+          - "version-update:semver-major"
+      - dependency-name: "curve25519-dalek"
+        update-types:
+          - "version-update:semver-major"
 
   - package-ecosystem: "uv"
     directory: "/"
