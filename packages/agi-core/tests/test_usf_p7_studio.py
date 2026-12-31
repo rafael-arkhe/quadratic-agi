@@ -1027,9 +1027,11 @@ def test_cli_snapshot_verify_rejeita_chave_duplicada_e_nan_fail_closed(tmp_path:
     assert "agi_core.copilot" not in sys.modules
 
 
-def test_usf_i02_rejeita_digests_sha256_placeholder_uniformes_fail_closed() -> None:
+@pytest.mark.parametrize("placeholder_digit", ["0", "a", "f"])
+def test_usf_i02_rejeita_digests_sha256_placeholder_uniformes_fail_closed(
+    placeholder_digit: str,
+) -> None:
     """USF-I02: rejeita fail-closed digests SHA-256 placeholder uniformes em telemetria, bundle e WORM."""
-    from agi_core import usf_p7_studio
     from agi_core.langgraph_contract import canonical_json_dumps
     from agi_core.usf_p7_studio import (
         USF_P7_BUNDLE_SCHEMA_VERSION,
@@ -1038,40 +1040,60 @@ def test_usf_i02_rejeita_digests_sha256_placeholder_uniformes_fail_closed() -> N
         UsfBundleIntegrityError,
         UsfP7ContractError,
         UsfP7RejectionCode,
+        _is_trivial_placeholder_sha256_hex,
+        _is_valid_sha256_prefixed_digest,
+        _normalize_sha256_hex,
         bind_receipt_to_usf_p7_worm,
         compute_usf_ac_matrix_telemetry_jcs_sha256,
         evaluate_usf_ac_matrix_telemetry,
     )
 
-    placeholders_hex = ("0" * 64, "a" * 64, "f" * 64)
-    base_payload = _build_valid_ac_matrix_telemetry_payload(
-        measured_at_utc="2026-12-27T12:00:00Z", max_age_seconds=900
+    raw_placeholder = placeholder_digit * 64
+    prefixed_placeholder = f"sha256:{raw_placeholder}"
+    valid_hex = _sha256_hex(f"usf-i02-real-digest-{placeholder_digit}".encode())
+    valid_prefixed = f"sha256:{valid_hex}"
+
+    # 1. Detector canônico `_is_trivial_placeholder_sha256_hex`
+    assert _is_trivial_placeholder_sha256_hex(raw_placeholder) is True
+    assert _is_trivial_placeholder_sha256_hex(raw_placeholder.upper()) is True
+    assert _is_trivial_placeholder_sha256_hex(prefixed_placeholder) is True
+    assert _is_trivial_placeholder_sha256_hex(valid_hex) is False
+    assert _is_trivial_placeholder_sha256_hex(valid_prefixed) is False
+    assert _is_trivial_placeholder_sha256_hex("0" * 63) is False
+    assert _is_trivial_placeholder_sha256_hex("g" * 64) is False
+
+    # 2. Validador prefixado `_is_valid_sha256_prefixed_digest`
+    assert _is_valid_sha256_prefixed_digest(prefixed_placeholder) is False
+    assert _is_valid_sha256_prefixed_digest(valid_prefixed) is True
+
+    # 3. Normalizador `_normalize_sha256_hex` e consumidor `bind_receipt_to_usf_p7_worm`
+    for candidate in (raw_placeholder, prefixed_placeholder, prefixed_placeholder.upper()):
+        with pytest.raises(UsfP7ContractError, match="USF-I02") as exc_norm:
+            _normalize_sha256_hex(candidate, field_name="receipt_digest", rule_id="FS-ART-002")
+        assert exc_norm.value.code == UsfP7RejectionCode.ARTIFACT_DIGEST_MISMATCH
+        assert exc_norm.value.rule_id == "USF-I02"
+
+        with pytest.raises(UsfP7ContractError, match="USF-I02") as exc_bind:
+            bind_receipt_to_usf_p7_worm(
+                source_kind="graph_execution",
+                receipt_digest=candidate,
+                execution_id="exec-usf-i02-001",
+                policy_decision_id="pol-fnd003-001",
+            )
+        assert exc_bind.value.code == UsfP7RejectionCode.ARTIFACT_DIGEST_MISMATCH
+        assert exc_bind.value.rule_id == "USF-I02"
+
+    assert (
+        _normalize_sha256_hex(valid_prefixed, field_name="receipt_digest", rule_id="FS-ART-002")
+        == valid_hex
     )
 
-    # 1. Telemetria AC-01..AC-16 rejeita evidence_digest e probe_digest placeholder mesmo com JCS válido
-    for placeholder_hex in placeholders_hex:
-        prefixed = f"sha256:{placeholder_hex}"
-
-        bad_ac = json.loads(canonical_json_dumps(base_payload))
-        bad_ac["ac_gates"][0]["evidence_digest"] = prefixed
-        bad_ac["jcs_sha256"] = compute_usf_ac_matrix_telemetry_jcs_sha256(bad_ac)
-        ac_eval = evaluate_usf_ac_matrix_telemetry(bad_ac, now_utc="2026-12-27T12:01:00Z")
-        assert ac_eval.status is TelemetryFreshnessStatus.FAIL_CLOSED_INVALID
-        assert ac_eval.snapshot is None
-
-        bad_lab = json.loads(canonical_json_dumps(base_payload))
-        bad_lab["labs"][0]["probe_digest"] = prefixed
-        bad_lab["jcs_sha256"] = compute_usf_ac_matrix_telemetry_jcs_sha256(bad_lab)
-        lab_eval = evaluate_usf_ac_matrix_telemetry(bad_lab, now_utc="2026-12-27T12:01:00Z")
-        assert lab_eval.status is TelemetryFreshnessStatus.FAIL_CLOSED_INVALID
-        assert lab_eval.snapshot is None
-
-    # 2. UsfBundleDigestContract rejeita bundle_sha256 placeholder uniforme com rule_id="USF-I02"
-    for placeholder_hex in placeholders_hex:
-        with pytest.raises(UsfBundleIntegrityError) as exc_bundle:
+    # 4. Contrato `UsfBundleDigestContract.__post_init__`
+    for candidate in (raw_placeholder, prefixed_placeholder):
+        with pytest.raises(UsfBundleIntegrityError, match="USF-I02") as exc_bundle:
             UsfBundleDigestContract(
                 schema_version=USF_P7_BUNDLE_SCHEMA_VERSION,
-                bundle_sha256=f"sha256:{placeholder_hex}",
+                bundle_sha256=candidate,
             )
         assert exc_bundle.value.code == UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH
         assert exc_bundle.value.rule_id == "USF-I02"
@@ -1085,31 +1107,28 @@ def test_usf_i02_rejeita_digests_sha256_placeholder_uniformes_fail_closed() -> N
     assert exc_bad_fmt.value.code == UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH
     assert exc_bad_fmt.value.rule_id == "USF-P7-JCS-DIGEST"
 
-    valid_bundle_contract = UsfBundleDigestContract(
+    valid_bundle = UsfBundleDigestContract(
         schema_version=USF_P7_BUNDLE_SCHEMA_VERSION,
-        bundle_sha256="sha256:" + _sha256_hex(b"usf-p7:bundle-contract:valid"),
+        bundle_sha256=valid_prefixed,
     )
-    assert valid_bundle_contract.bundle_sha256.startswith("sha256:")
+    assert valid_bundle.bundle_sha256 == valid_prefixed
 
-    # 3. bind_receipt_to_usf_p7_worm e _normalize_sha256_hex rejeitam placeholders uniformes
-    for placeholder_hex in placeholders_hex:
-        with pytest.raises(UsfP7ContractError) as exc_norm:
-            usf_p7_studio._normalize_sha256_hex(
-                placeholder_hex,
-                field_name="receipt_digest",
-                rule_id="FS-ART-002",
-            )
-        assert exc_norm.value.code == UsfP7RejectionCode.ARTIFACT_DIGEST_MISMATCH
-        assert exc_norm.value.rule_id == "USF-I02"
+    # 5. Telemetria AC-01..AC-16 rejeita evidence_digest e probe_digest placeholder mesmo com JCS válido
+    base_payload = _build_valid_ac_matrix_telemetry_payload(
+        measured_at_utc="2026-12-27T12:00:00Z", max_age_seconds=900
+    )
 
-        with pytest.raises(UsfP7ContractError) as exc_bind:
-            bind_receipt_to_usf_p7_worm(
-                source_kind="graph_execution",
-                receipt_digest=placeholder_hex,
-                execution_id="exec-placeholder-001",
-                policy_decision_id="pol-fnd003-001",
-            )
-        assert exc_bind.value.code == UsfP7RejectionCode.ARTIFACT_DIGEST_MISMATCH
-        assert exc_bind.value.rule_id == "USF-I02"
+    bad_gate_payload = json.loads(canonical_json_dumps(base_payload))
+    bad_gate_payload["ac_gates"][0]["evidence_digest"] = prefixed_placeholder
+    bad_gate_payload["jcs_sha256"] = compute_usf_ac_matrix_telemetry_jcs_sha256(bad_gate_payload)
+    gate_eval = evaluate_usf_ac_matrix_telemetry(bad_gate_payload, now_utc="2026-12-27T12:01:00Z")
+    assert gate_eval.status is TelemetryFreshnessStatus.FAIL_CLOSED_INVALID
+    assert gate_eval.snapshot is None
 
+    bad_lab_payload = json.loads(canonical_json_dumps(base_payload))
+    bad_lab_payload["labs"][0]["probe_digest"] = prefixed_placeholder
+    bad_lab_payload["jcs_sha256"] = compute_usf_ac_matrix_telemetry_jcs_sha256(bad_lab_payload)
+    lab_eval = evaluate_usf_ac_matrix_telemetry(bad_lab_payload, now_utc="2026-12-27T12:01:00Z")
+    assert lab_eval.status is TelemetryFreshnessStatus.FAIL_CLOSED_INVALID
+    assert lab_eval.snapshot is None
     assert "agi_core.copilot" not in sys.modules

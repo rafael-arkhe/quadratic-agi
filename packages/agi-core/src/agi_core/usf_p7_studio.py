@@ -2403,9 +2403,16 @@ def _canonical_json_bytes(obj: Any) -> bytes:
     ).encode("utf-8")
 
 
-def _is_trivial_placeholder_sha256_hex(hex_part: str) -> bool:
-    """Retorna True se `hex_part` for um placeholder uniforme de 64 hex (USF-I02)."""
-    return len(hex_part) == 64 and len(set(hex_part)) == 1
+def _is_trivial_placeholder_sha256_hex(hex_digest: str) -> bool:
+    """Identifica digest SHA-256 placeholder trivial/uniforme (ex.: 0000..., aaaa..., ffff... — USF-I02)."""
+    if not isinstance(hex_digest, str):
+        return False
+    cleaned = hex_digest.strip().lower()
+    if cleaned.startswith("sha256:"):
+        cleaned = cleaned[len("sha256:") :]
+    if len(cleaned) != 64 or any(ch not in "0123456789abcdef" for ch in cleaned):
+        return False
+    return len(set(cleaned)) == 1
 
 
 def _normalize_sha256_hex(digest: str, *, field_name: str, rule_id: str) -> str:
