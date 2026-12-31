@@ -366,8 +366,8 @@ def test_artefatos_worm_gc_quarentena_fs_evd_002_e_integracao_artifact_guard_rec
         quarantined,
         evidence_execution_id="exec-9914",
         target_state=EffectLedgerState.COMMIT,
-        operation_id_hex64="a" * 64,
-        receipt_digest_hex64="b" * 64,
+        operation_id_hex64=_sha256_hex(b"usf-p7:reconcile-quarantined:op-9914"),
+        receipt_digest_hex64=_sha256_hex(b"usf-p7:reconcile-quarantined:receipt-9914"),
     )
     assert rec_res.new_state == UsfEvidenceRecordState.RECONCILED
     assert rec_res.ledger_transition.from_state == EffectLedgerState.RECONCILIATION_REQUIRED
@@ -391,12 +391,15 @@ def test_conformance_report_v49_c5_e_freeze_gate_not_authorized() -> None:
     all_fs_pass = {spec.test_id: UsfTestVerdict.PASS for spec in USF_FS_MANDATORY_TESTS}
     all_neg_pass = {spec.test_id: UsfTestVerdict.PASS for spec in USF_NEGATIVE_VECTORS}
 
+    declaration_digest = "sha256:" + _sha256_hex(b"usf-p7:conformance:declaration:v49")
+    artifact_digest = "sha256:" + _sha256_hex(b"usf-p7:conformance:artifact:v49")
+
     report = generate_conformance_report(
         report_id="rep-2026-0419",
         component_id="USF-EXEC-002",
-        declaration_digest="sha256:" + ("1" * 64),
+        declaration_digest=declaration_digest,
         policy_id="pol-alpha-v0.2",
-        artifact_digest="sha256:" + ("2" * 64),
+        artifact_digest=artifact_digest,
         profile_id=UsfConformanceProfile.C5_INDEPENDENT,
         environment_id="env-iso-strict-v2",
         fs_results=all_fs_pass,
@@ -420,9 +423,9 @@ def test_conformance_report_v49_c5_e_freeze_gate_not_authorized() -> None:
         generate_conformance_report(
             report_id="rep-bad-c5",
             component_id="USF-EXEC-002",
-            declaration_digest="sha256:" + ("1" * 64),
+            declaration_digest=declaration_digest,
             policy_id="pol-alpha-v0.2",
-            artifact_digest="sha256:" + ("2" * 64),
+            artifact_digest=artifact_digest,
             profile_id=UsfConformanceProfile.C5_INDEPENDENT,
             environment_id="env-iso-strict-v2",
             fs_results=all_fs_pass,
@@ -437,9 +440,9 @@ def test_conformance_report_v49_c5_e_freeze_gate_not_authorized() -> None:
         generate_conformance_report(
             report_id="rep-freeze",
             component_id="USF-EXEC-002",
-            declaration_digest="sha256:" + ("1" * 64),
+            declaration_digest=declaration_digest,
             policy_id="pol-alpha-v0.2",
-            artifact_digest="sha256:" + ("2" * 64),
+            artifact_digest=artifact_digest,
             profile_id=UsfConformanceProfile.C0_DECLARATION,
             environment_id="env-iso-strict-v2",
             fs_results=all_fs_pass,
@@ -648,8 +651,8 @@ def test_rpc_envelope_17_campos_limites_antireplay_e_maquina_8_etapas_unknown() 
     reconciled_record = machine.reconcile(
         evidence_execution_id="exec-7712",
         outcome=EffectLedgerState.COMMIT,
-        operation_id_hex64="c" * 64,
-        receipt_digest_hex64="d" * 64,
+        operation_id_hex64=_sha256_hex(b"usf-p7:rpc-reconcile:op-7712"),
+        receipt_digest_hex64=_sha256_hex(b"usf-p7:rpc-reconcile:receipt-7712"),
     )
     assert reconciled_record.to_state == EffectLedgerState.COMMIT
     assert machine.stage == UsfRpcIdempotencyStage.EFFECT_CONFIRMED
@@ -713,9 +716,10 @@ def test_snapshot_deterministico_fail_closed_e_cli_usf_p7(tmp_path: Any, capsys:
     assert exc_extra.value.code == UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED
 
     # Vinculação de recibo externo ao WORM exige decisão de política USF-FND-003
+    valid_receipt_digest = _sha256_hex(b"usf-p7:graph-execution:receipt-001")
     binding = usf_p7_studio.bind_receipt_to_usf_p7_worm(
         source_kind="graph_execution",
-        receipt_digest="a" * 64,
+        receipt_digest=valid_receipt_digest,
         execution_id="exec-graph-001",
         policy_decision_id="pol-fnd003-001",
     )
@@ -727,7 +731,7 @@ def test_snapshot_deterministico_fail_closed_e_cli_usf_p7(tmp_path: Any, capsys:
     with pytest.raises(UsfP7ContractError) as exc_no_pol:
         usf_p7_studio.bind_receipt_to_usf_p7_worm(
             source_kind="graph_execution",
-            receipt_digest="a" * 64,
+            receipt_digest=valid_receipt_digest,
             execution_id="exec-graph-001",
             policy_decision_id="",
         )
@@ -1020,4 +1024,92 @@ def test_cli_snapshot_verify_rejeita_chave_duplicada_e_nan_fail_closed(tmp_path:
     nan_snap.write_text('{"schema_version": "usf-p7-studio-v1", "score": NaN}', encoding="utf-8")
     with pytest.raises(LangGraphContractError, match="constante JSON não-finita"):
         usf_p7_studio.main(["snapshot", "--verify", str(nan_snap)])
+    assert "agi_core.copilot" not in sys.modules
+
+
+def test_usf_i02_rejeita_digests_sha256_placeholder_uniformes_fail_closed() -> None:
+    """USF-I02: rejeita fail-closed digests SHA-256 placeholder uniformes em telemetria, bundle e WORM."""
+    from agi_core import usf_p7_studio
+    from agi_core.langgraph_contract import canonical_json_dumps
+    from agi_core.usf_p7_studio import (
+        USF_P7_BUNDLE_SCHEMA_VERSION,
+        TelemetryFreshnessStatus,
+        UsfBundleDigestContract,
+        UsfBundleIntegrityError,
+        UsfP7ContractError,
+        UsfP7RejectionCode,
+        bind_receipt_to_usf_p7_worm,
+        compute_usf_ac_matrix_telemetry_jcs_sha256,
+        evaluate_usf_ac_matrix_telemetry,
+    )
+
+    placeholders_hex = ("0" * 64, "a" * 64, "f" * 64)
+    base_payload = _build_valid_ac_matrix_telemetry_payload(
+        measured_at_utc="2026-12-27T12:00:00Z", max_age_seconds=900
+    )
+
+    # 1. Telemetria AC-01..AC-16 rejeita evidence_digest e probe_digest placeholder mesmo com JCS válido
+    for placeholder_hex in placeholders_hex:
+        prefixed = f"sha256:{placeholder_hex}"
+
+        bad_ac = json.loads(canonical_json_dumps(base_payload))
+        bad_ac["ac_gates"][0]["evidence_digest"] = prefixed
+        bad_ac["jcs_sha256"] = compute_usf_ac_matrix_telemetry_jcs_sha256(bad_ac)
+        ac_eval = evaluate_usf_ac_matrix_telemetry(bad_ac, now_utc="2026-12-27T12:01:00Z")
+        assert ac_eval.status is TelemetryFreshnessStatus.FAIL_CLOSED_INVALID
+        assert ac_eval.snapshot is None
+
+        bad_lab = json.loads(canonical_json_dumps(base_payload))
+        bad_lab["labs"][0]["probe_digest"] = prefixed
+        bad_lab["jcs_sha256"] = compute_usf_ac_matrix_telemetry_jcs_sha256(bad_lab)
+        lab_eval = evaluate_usf_ac_matrix_telemetry(bad_lab, now_utc="2026-12-27T12:01:00Z")
+        assert lab_eval.status is TelemetryFreshnessStatus.FAIL_CLOSED_INVALID
+        assert lab_eval.snapshot is None
+
+    # 2. UsfBundleDigestContract rejeita bundle_sha256 placeholder uniforme com rule_id="USF-I02"
+    for placeholder_hex in placeholders_hex:
+        with pytest.raises(UsfBundleIntegrityError) as exc_bundle:
+            UsfBundleDigestContract(
+                schema_version=USF_P7_BUNDLE_SCHEMA_VERSION,
+                bundle_sha256=f"sha256:{placeholder_hex}",
+            )
+        assert exc_bundle.value.code == UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH
+        assert exc_bundle.value.rule_id == "USF-I02"
+
+    # Formato malformado continua rejeitado com USF-P7-JCS-DIGEST e digest real permanece aceito
+    with pytest.raises(UsfBundleIntegrityError) as exc_bad_fmt:
+        UsfBundleDigestContract(
+            schema_version=USF_P7_BUNDLE_SCHEMA_VERSION,
+            bundle_sha256="sha256:nao-eh-hex",
+        )
+    assert exc_bad_fmt.value.code == UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH
+    assert exc_bad_fmt.value.rule_id == "USF-P7-JCS-DIGEST"
+
+    valid_bundle_contract = UsfBundleDigestContract(
+        schema_version=USF_P7_BUNDLE_SCHEMA_VERSION,
+        bundle_sha256="sha256:" + _sha256_hex(b"usf-p7:bundle-contract:valid"),
+    )
+    assert valid_bundle_contract.bundle_sha256.startswith("sha256:")
+
+    # 3. bind_receipt_to_usf_p7_worm e _normalize_sha256_hex rejeitam placeholders uniformes
+    for placeholder_hex in placeholders_hex:
+        with pytest.raises(UsfP7ContractError) as exc_norm:
+            usf_p7_studio._normalize_sha256_hex(
+                placeholder_hex,
+                field_name="receipt_digest",
+                rule_id="FS-ART-002",
+            )
+        assert exc_norm.value.code == UsfP7RejectionCode.ARTIFACT_DIGEST_MISMATCH
+        assert exc_norm.value.rule_id == "USF-I02"
+
+        with pytest.raises(UsfP7ContractError) as exc_bind:
+            bind_receipt_to_usf_p7_worm(
+                source_kind="graph_execution",
+                receipt_digest=placeholder_hex,
+                execution_id="exec-placeholder-001",
+                policy_decision_id="pol-fnd003-001",
+            )
+        assert exc_bind.value.code == UsfP7RejectionCode.ARTIFACT_DIGEST_MISMATCH
+        assert exc_bind.value.rule_id == "USF-I02"
+
     assert "agi_core.copilot" not in sys.modules
