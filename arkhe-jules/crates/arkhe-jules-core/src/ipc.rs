@@ -397,6 +397,7 @@ enum DaemonRequestWire {
     Reconcile(EmptyIpcPayload),
     Promote(PromoteRequest),
     Health(EmptyIpcPayload),
+    ReconcileJournalHold(EmptyIpcPayload),
 }
 
 impl<'de> Deserialize<'de> for DaemonRequest {
@@ -409,6 +410,7 @@ impl<'de> Deserialize<'de> for DaemonRequest {
             DaemonRequestWire::Reconcile(_) => Ok(Self::Reconcile),
             DaemonRequestWire::Promote(req) => Ok(Self::Promote(req)),
             DaemonRequestWire::Health(_) => Ok(Self::Health),
+            DaemonRequestWire::ReconcileJournalHold(_) => Ok(Self::ReconcileJournalHold),
         }
     }
 }

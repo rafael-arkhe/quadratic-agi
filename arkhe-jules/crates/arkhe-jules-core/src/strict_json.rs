@@ -4,9 +4,11 @@
 use serde::de::DeserializeOwned;
 use std::collections::HashSet;
 use thiserror::Error;
+use unicode_normalization::UnicodeNormalization;
 
-/// Limite máximo de profundidade de aninhamento JSON (alinhado ao padrão do `serde_json`).
-pub const MAX_JSON_DEPTH: usize = 128;
+/// Limite máximo de profundidade de aninhamento JSON (padrão normativo WP-00 para
+/// fronteiras de contenção/IPC/manifesto, alinhado a `arkhe-safe-core` e `arkhe-mcp`).
+pub const MAX_JSON_DEPTH: usize = 32;
 
 /// Erros fail-closed emitidos ao decodificar JSON sob semântica fechada F0.1.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -40,8 +42,8 @@ pub fn parse_strict_json_slice<T: DeserializeOwned>(input: &[u8]) -> Result<T, S
 }
 
 /// Scanner/validador JSON RFC 8259 determinístico para detecção de chaves duplicadas
-/// (incluindo equivalência após decodificação de escapes `\uXXXX` e pares substitutos UTF-16)
-/// sem materializar `serde_json::Value`.
+/// (incluindo equivalência após decodificação de escapes `\uXXXX`, pares substitutos UTF-16
+/// e normalização Unicode NFC) sem materializar `serde_json::Value`.
 fn validate_unique_json_keys(input: &str) -> Result<(), StrictJsonError> {
     let mut scanner = StrictJsonScanner::new(input);
     scanner.skip_ws();
@@ -147,7 +149,7 @@ impl<'a> StrictJsonScanner<'a> {
                     self.pos
                 )));
             }
-            let key = self.scan_string_decoded()?;
+            let key: String = self.scan_string_decoded()?.nfc().collect();
             if !seen_keys.insert(key.clone()) {
                 return Err(StrictJsonError::DuplicateKey { key });
             }
@@ -481,5 +483,63 @@ mod tests {
             parse_strict_json_str::<serde_json::Value>(&deep),
             Err(StrictJsonError::Syntax(_))
         ));
+    }
+
+    #[test]
+    fn strict_json_rejects_nfc_equivalent_duplicate_keys() {
+        // Colisão NFC direta: "caf\u{00e9}" (pré-composto) vs "cafe\u{0301}" (decomposto)
+        let literal_nfc_dup = "{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}";
+        assert_eq!(
+            parse_strict_json_str::<serde_json::Value>(literal_nfc_dup).unwrap_err(),
+            StrictJsonError::DuplicateKey {
+                key: "caf\u{00e9}".to_string()
+            }
+        );
+
+        // Colisão NFC via escape JSON \u0301
+        let escaped_nfc_dup = r#"{"caf\u00e9":1,"cafe\u0301":2}"#;
+        assert_eq!(
+            parse_strict_json_str::<serde_json::Value>(escaped_nfc_dup).unwrap_err(),
+            StrictJsonError::DuplicateKey {
+                key: "caf\u{00e9}".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn strict_json_enforces_depth_boundary_32_accepted_33_rejected() {
+        assert_eq!(MAX_JSON_DEPTH, 32);
+
+        // Fronteira em arrays: profundidade 32 aceita, profundidade 33 rejeitada
+        let array_depth_32 = format!("{}1{}", "[".repeat(32), "]".repeat(32));
+        assert!(
+            parse_strict_json_str::<serde_json::Value>(&array_depth_32).is_ok(),
+            "array com profundidade exata 32 deve ser aceito"
+        );
+
+        let array_depth_33 = format!("{}1{}", "[".repeat(33), "]".repeat(33));
+        assert!(
+            matches!(
+                parse_strict_json_str::<serde_json::Value>(&array_depth_33),
+                Err(StrictJsonError::Syntax(_))
+            ),
+            "array com profundidade 33 deve ser rejeitado fail-closed"
+        );
+
+        // Fronteira em objetos: profundidade 32 aceita, profundidade 33 rejeitada
+        let object_depth_32 = format!("{}1{}", r#"{"a":"#.repeat(32), "}".repeat(32));
+        assert!(
+            parse_strict_json_str::<serde_json::Value>(&object_depth_32).is_ok(),
+            "objeto com profundidade exata 32 deve ser aceito"
+        );
+
+        let object_depth_33 = format!("{}1{}", r#"{"a":"#.repeat(33), "}".repeat(33));
+        assert!(
+            matches!(
+                parse_strict_json_str::<serde_json::Value>(&object_depth_33),
+                Err(StrictJsonError::Syntax(_))
+            ),
+            "objeto com profundidade 33 deve ser rejeitado fail-closed"
+        );
     }
 }
