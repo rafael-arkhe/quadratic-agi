@@ -1220,6 +1220,13 @@ class UsfBundleDigestContract:
                 code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
                 rule_id="USF-P7-JCS-DIGEST",
             )
+        if _is_trivial_placeholder_sha256_hex(cleaned):
+            raise UsfBundleIntegrityError(
+                "FAIL_CLOSED: bundle_sha256 rejeitou digest SHA-256 placeholder trivial/uniforme "
+                "(violação epistêmica USF-I02).",
+                code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+                rule_id="USF-P7-JCS-DIGEST",
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa o contrato de digest JCS do bundle USF P7 em dicionário determinístico."""
@@ -2400,6 +2407,18 @@ def _canonical_json_bytes(obj: Any) -> bytes:
     ).encode("utf-8")
 
 
+def _is_trivial_placeholder_sha256_hex(hex_digest: str) -> bool:
+    """Identifica digest SHA-256 placeholder trivial/uniforme (ex.: 0000..., aaaa..., ffff... — USF-I02)."""
+    if not isinstance(hex_digest, str):
+        return False
+    cleaned = hex_digest.strip().lower()
+    if cleaned.startswith("sha256:"):
+        cleaned = cleaned[len("sha256:") :]
+    if len(cleaned) != 64 or any(ch not in "0123456789abcdef" for ch in cleaned):
+        return False
+    return len(set(cleaned)) == 1
+
+
 def _normalize_sha256_hex(digest: str, *, field_name: str, rule_id: str) -> str:
     cleaned = digest.strip().lower()
     if cleaned.startswith("sha256:"):
@@ -2407,6 +2426,13 @@ def _normalize_sha256_hex(digest: str, *, field_name: str, rule_id: str) -> str:
     if len(cleaned) != 64 or any(ch not in "0123456789abcdef" for ch in cleaned):
         raise UsfP7ContractError(
             f"FAIL_CLOSED: campo {field_name} deve conter 64 hex minúsculos SHA-256.",
+            code=UsfP7RejectionCode.ARTIFACT_DIGEST_MISMATCH,
+            rule_id=rule_id,
+        )
+    if _is_trivial_placeholder_sha256_hex(cleaned):
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: campo {field_name} rejeitou digest SHA-256 placeholder trivial/uniforme "
+            "(violação epistêmica USF-I02).",
             code=UsfP7RejectionCode.ARTIFACT_DIGEST_MISMATCH,
             rule_id=rule_id,
         )
@@ -3469,7 +3495,11 @@ def _current_utc_iso8601() -> str:
 
 
 def _is_valid_sha256_prefixed_digest(value: Any) -> bool:
-    return isinstance(value, str) and _SHA256_PREFIXED_RE.match(value) is not None
+    return (
+        isinstance(value, str)
+        and _SHA256_PREFIXED_RE.match(value) is not None
+        and not _is_trivial_placeholder_sha256_hex(value[len("sha256:") :])
+    )
 
 
 def _validate_normative_gates_mapping(
