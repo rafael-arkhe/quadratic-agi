@@ -346,7 +346,7 @@ def test_verify_formal_bundle_rejects_duplicate_keys_nan_and_normalizes_nfc_dige
 _CBOR_CORPUS_DIR = ROOT / "docs" / "contracts" / "vectors" / "arkhe-polyglot-cbor-corpus-v0.1"
 _CBOR_CORPUS_PACKAGE_ID = "ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1"
 _CBOR_CORPUS_SSOT_REPO = "rafael-arkhe/arkhe-os"
-_CBOR_CORPUS_SSOT_REF = "rafael-arkhe/arkhe-os#538@5f8dad4d8909d1e56a25f77ad8cd1ee557ba2539"
+_CBOR_CORPUS_SSOT_REF = "rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0"
 _CBOR_CORPUS_AOS_VECTORS_PATH = (
     "rafael-arkhe/arkhe-os:docs/contracts/vectors/aos-cp-vectors-v0.1.json"
 )
@@ -764,7 +764,29 @@ class ArkhePolyglotCborCorpusV01Tests(unittest.TestCase):
             self.assertEqual(len(raw_bytes), expected_len, fid)
             self.assertEqual(hashlib.sha256(raw_bytes).hexdigest(), expected_sha256, fid)
 
-        # 7. Correção normativa obrigatória CBOR-N018 (schema_profile_validation, nunca cbor_parser_syntax).
+        # 7. Emendas normativas obrigatórias CBOR-N002 (subperfil AOS-CBOR-C14N-1) e CBOR-N018 (schema_profile_validation).
+        n002_manifest = by_id["CBOR-N002"]
+        self.assertEqual(n002_manifest.get("subprofile"), "AOS-CBOR-C14N-1")
+        self.assertEqual(n002_manifest.get("map_key_policy"), "int_only")
+
+        n002_amendment = manifest.get("normative_amendments", {}).get("CBOR-N002")
+        self.assertIsInstance(n002_amendment, dict)
+        self.assertEqual(n002_amendment.get("subprofile"), "AOS-CBOR-C14N-1")
+        self.assertEqual(n002_amendment.get("map_key_policy"), "int_only")
+        self.assertEqual(n002_amendment.get("superset_profile"), "ARKHE-CBOR-C14N-1")
+        self.assertEqual(n002_amendment.get("superset_map_key_policy"), "int_or_tstr")
+        self.assertEqual(n002_amendment.get("expected_error_code"), "ERR_CBOR_NON_INTEGER_MAP_KEY")
+        self.assertEqual(n002_amendment.get("error_layer"), "cbor_parser_syntax")
+
+        n002_rules = [
+            rule
+            for rule in error_registry.get("normative_rules", [])
+            if rule.get("rule_id") == "CBOR-N002-AOS-SUBPROFILE-BOUNDARY"
+        ]
+        self.assertEqual(len(n002_rules), 1)
+        self.assertEqual(n002_rules[0].get("required_subprofile"), "AOS-CBOR-C14N-1")
+        self.assertEqual(n002_rules[0].get("map_key_policy"), "int_only")
+
         n018_manifest = by_id["CBOR-N018"]
         self.assertEqual(n018_manifest["expected_error_code"], "ERR_SCHEMA_INT_OUT_OF_RANGE")
         self.assertEqual(n018_manifest["error_layer"], "schema_profile_validation")
@@ -788,6 +810,10 @@ class ArkhePolyglotCborCorpusV01Tests(unittest.TestCase):
         self.assertEqual(len(error_codes), 19)
         err_by_code = {item["code"]: item for item in error_codes}
         self.assertEqual(len(err_by_code), 19)
+        n002_err = err_by_code["ERR_CBOR_NON_INTEGER_MAP_KEY"]
+        self.assertEqual(n002_err.get("subprofile"), "AOS-CBOR-C14N-1")
+        self.assertEqual(n002_err.get("normative_rule"), "CBOR-N002-AOS-SUBPROFILE-BOUNDARY")
+
         n018_err = err_by_code["ERR_SCHEMA_INT_OUT_OF_RANGE"]
         self.assertEqual(n018_err["fixtures"], ["CBOR-N018"])
         self.assertEqual(n018_err["error_layer"], "schema_profile_validation")
@@ -798,6 +824,8 @@ class ArkhePolyglotCborCorpusV01Tests(unittest.TestCase):
         self.assertEqual(len(trace_entries), 34)
         trace_by_id = {item["fixture_id"]: item for item in trace_entries}
         self.assertEqual(set(trace_by_id.keys()), set(by_id.keys()))
+        self.assertEqual(trace_by_id["CBOR-N002"].get("subprofile"), "AOS-CBOR-C14N-1")
+        self.assertEqual(trace_by_id["CBOR-N002"].get("map_key_policy"), "int_only")
         self.assertEqual(trace_by_id["CBOR-N018"]["error_layer"], "schema_profile_validation")
         self.assertEqual(
             trace_by_id["CBOR-N018"]["forbidden_layer_classification"],
