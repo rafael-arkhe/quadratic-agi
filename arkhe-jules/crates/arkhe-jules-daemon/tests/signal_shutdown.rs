@@ -216,9 +216,9 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
         Timestamp::now().0
     );
     let journal_path = std::env::temp_dir().join(format!("{unique}.db"));
-    let socket_path = std::env::temp_dir().join(format!("{unique}.sock"));
     let sp_dir = std::env::temp_dir().join(format!("{unique}-sp"));
     std::fs::create_dir_all(&sp_dir).unwrap();
+    let socket_path = sp_dir.join("daemon.sock");
     let safety_plane_socket_path = sp_dir.join("safety-plane.sock");
     let lease_path = sp_dir.join("safety-epoch-lease.json");
 
