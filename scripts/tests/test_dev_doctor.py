@@ -1371,6 +1371,8 @@ def test_makefile_test_target_isolates_tcb_pytest_processes() -> None:
 
 USF_P7_PYTEST_SUITES: tuple[str, ...] = (
     "packages/agi-core/tests/test_usf_p7_studio.py",
+    "packages/agi-core/tests/test_econ_isolation_fc07.py",
+    "packages/agi-core/tests/test_p2_canonical_codes_and_adv_sa_manifest.py",
     "packages/agi-core/tests/test_p9_policy_wasm.py",
     "tests/test_usf_p7_integration_consumers.py",
 )
