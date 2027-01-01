@@ -742,6 +742,67 @@ mod tests {
     }
 
     #[test]
+    fn load_verifier_config_rejects_f01_duplicate_keys_nfc_collision_and_trailing_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-verifier-cfg-f01-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let duplicate_key = dir.join("dup-key.json");
+        std::fs::write(
+            &duplicate_key,
+            r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]],"allowed_commands":[["true"]]}"#,
+        )
+        .unwrap();
+        let err = load_verifier_config(&duplicate_key)
+            .expect_err("chave JSON duplicada deve falhar fechado sob F0.1");
+        assert!(
+            format!("{err:#}").contains("F0.1"),
+            "erro deve mencionar F0.1: {err:#}"
+        );
+
+        let unicode_escape_dup = dir.join("unicode-escape-dup.json");
+        std::fs::write(
+            &unicode_escape_dup,
+            r#"{"signer_key_id":"a","\u0073igner_key_id":"b","repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]]}"#,
+        )
+        .unwrap();
+        assert!(
+            load_verifier_config(&unicode_escape_dup).is_err(),
+            "chave duplicada via escape \\uXXXX deve falhar fechado sob F0.1"
+        );
+
+        let nfc_collision = dir.join("nfc-collision.json");
+        std::fs::write(
+            &nfc_collision,
+            "{\"repo_sources\":{\"caf\u{00e9}\":\"/tmp/a\",\"cafe\u{0301}\":\"/tmp/b\"},\"allowed_commands\":[[\"cargo\",\"test\"]]}",
+        )
+        .unwrap();
+        assert!(
+            load_verifier_config(&nfc_collision).is_err(),
+            "colisão Unicode NFC em repo_sources deve falhar fechado sob F0.1"
+        );
+
+        let trailing_tokens = dir.join("trailing.json");
+        std::fs::write(
+            &trailing_tokens,
+            r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]]}{"extra":1}"#,
+        )
+        .unwrap();
+        assert!(
+            load_verifier_config(&trailing_tokens).is_err(),
+            "tokens remanescentes após JSON raiz devem falhar fechado sob F0.1"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn load_verifier_signing_key_enforces_length_and_unix_permissions() {
         let dir = std::env::temp_dir().join(format!(
             "arkhe-verifier-key-test-{}-{}",
