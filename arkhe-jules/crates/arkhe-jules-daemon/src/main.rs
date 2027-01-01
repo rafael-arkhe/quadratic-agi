@@ -7,20 +7,17 @@ use arkhe_jules_core::{
 };
 use arkhe_jules_daemon::{
     bind_restricted_unix_listener, build_shadow_evaluator_from_config, check_daemon_health,
-    run_unix_server_with_shutdown, shutdown_signal, AsyncSqliteJournal, DaemonService,
-    HttpKmsSigner, JulesSessionExecutor, KmsTlsConfig, L10QuarantineGuard, PeerAuthPolicy,
-    ShadowBackendCliConfig, UnixSafetyPlaneClient, DEFAULT_SAFETY_PLANE_TIMEOUT,
+    load_verifier_config, run_unix_server_with_shutdown, shutdown_signal, AsyncSqliteJournal,
+    DaemonService, HttpKmsSigner, JulesSessionExecutor, KmsTlsConfig, L10QuarantineGuard,
+    PeerAuthPolicy, ShadowBackendCliConfig, UnixSafetyPlaneClient, DEFAULT_SAFETY_PLANE_TIMEOUT,
     DEFAULT_SHUTDOWN_TIMEOUT_SECS,
 };
 use arkhe_jules_kernel::TrustRootManifest;
 use arkhe_jules_router::ReviewPolicy;
 use arkhe_jules_safety_sidecar::{bind_loopback_metrics_listener, serve_loopback_metrics};
-use arkhe_jules_verifier::{
-    SandboxVerificationRunner, SandboxVerifierConfig, MAX_VERIFIER_CONFIG_BYTES,
-};
+use arkhe_jules_verifier::SandboxVerificationRunner;
 use clap::Parser;
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -201,46 +198,6 @@ fn resolve_pinned_workload_id(
         }
     }
     Ok(manifest_wid)
-}
-
-fn load_verifier_config(path: &Path) -> Result<SandboxVerifierConfig> {
-    let file = std::fs::File::open(path).with_context(|| {
-        format!(
-            "falha ao abrir configuração do verificador em sandbox em {}",
-            path.display()
-        )
-    })?;
-    let mut raw = Vec::new();
-    file.take((MAX_VERIFIER_CONFIG_BYTES + 1) as u64)
-        .read_to_end(&mut raw)
-        .with_context(|| {
-            format!(
-                "falha ao ler configuração do verificador em sandbox em {}",
-                path.display()
-            )
-        })?;
-    if raw.len() > MAX_VERIFIER_CONFIG_BYTES {
-        anyhow::bail!(
-            "FAIL_CLOSED: arquivo de configuração do verificador em {} excede o limite de {} bytes",
-            path.display(),
-            MAX_VERIFIER_CONFIG_BYTES
-        );
-    }
-    let config: SandboxVerifierConfig =
-        arkhe_strict_json::from_slice_strict(&raw, arkhe_strict_json::DEFAULT_MAX_JSON_DEPTH)
-            .with_context(|| {
-                format!(
-            "FAIL_CLOSED: falha ao interpretar JSON estrito (F0.1) de SandboxVerifierConfig em {}",
-            path.display()
-        )
-            })?;
-    config.validate().map_err(|err| {
-        anyhow::anyhow!(
-            "FAIL_CLOSED: configuração do verificador em {} inválida: {err}",
-            path.display()
-        )
-    })?;
-    Ok(config)
 }
 
 fn load_verifier_signing_key(path: &Path) -> Result<SigningKey> {
@@ -767,7 +724,7 @@ mod tests {
         );
 
         let oversized = dir.join("oversized.json");
-        let padding = " ".repeat(MAX_VERIFIER_CONFIG_BYTES + 1);
+        let padding = " ".repeat(arkhe_jules_verifier::MAX_VERIFIER_CONFIG_BYTES + 1);
         std::fs::write(
             &oversized,
             format!(

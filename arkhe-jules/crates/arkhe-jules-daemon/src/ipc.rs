@@ -17,6 +17,8 @@ use tokio::net::{UnixListener, UnixStream};
 
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
+/// Maximum number of concurrent IPC client connections permitted by the daemon.
+pub const MAX_CONCURRENT_IPC_CONNECTIONS: usize = DEFAULT_MAX_CONCURRENT_IPC_CONNECTIONS;
 
 /// Default graceful shutdown drain timeout for active IPC tasks and background reconciliation.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -37,6 +39,10 @@ pub enum IpcError {
     Timeout,
     #[error("IPC JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("FAIL_CLOSED: unsafe Unix socket path: {0}")]
+    UnsafeSocketPath(String),
+    #[error("FAIL_CLOSED: IPC connection limit ({max_connections}) exceeded")]
+    ConnectionLimitExceeded { max_connections: usize },
 }
 
 /// Configuration for the daemon's Unix socket server lifecycle.
@@ -48,6 +54,8 @@ pub struct ServerConfig {
     pub shutdown_timeout: Duration,
     /// Maximum allowed IPC frame payload size in bytes.
     pub max_frame_bytes: usize,
+    /// Maximum concurrent IPC client connections allowed before fail-closed saturation rejection.
+    pub max_concurrent_connections: usize,
     /// Whether to run an asynchronous startup reconciliation pass after the server begins listening.
     pub run_startup_reconciliation: bool,
     /// Optional interval for periodic background reconciliation passes.
@@ -60,6 +68,7 @@ impl Default for ServerConfig {
             socket_path: None,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             max_frame_bytes: MAX_IPC_FRAME_BYTES,
+            max_concurrent_connections: MAX_CONCURRENT_IPC_CONNECTIONS,
             run_startup_reconciliation: true,
             reconciliation_interval: None,
         }
@@ -298,6 +307,7 @@ pub async fn shutdown_signal() {
 struct DaemonIpcHandler {
     service: Arc<DaemonService>,
     max_frame_bytes: usize,
+    max_concurrent_connections: usize,
     shutdown_timeout: Duration,
 }
 
@@ -324,6 +334,29 @@ impl HardenedUnixConnectionHandler for DaemonIpcHandler {
     ) {
         write_unauthorized_peer_response(&mut stream, peer_uid, self.max_frame_bytes, io_timeout)
             .await;
+    }
+
+    async fn on_overload(&self, mut stream: UnixStream) {
+        self.service
+            .metrics()
+            .record_ipc_request("saturated", false);
+        let resp = DaemonResponse::Error {
+            code: "ipc_saturated".into(),
+            message: IpcError::ConnectionLimitExceeded {
+                max_connections: self.max_concurrent_connections,
+            }
+            .to_string(),
+        };
+        if let Ok(encoded) = serde_json::to_vec(&resp) {
+            let _ = write_frame_with_timeout(
+                &mut stream,
+                &encoded,
+                self.max_frame_bytes,
+                Duration::from_millis(50),
+            )
+            .await;
+        }
+        drop(stream);
     }
 
     fn on_heartbeat(&self) {
@@ -360,6 +393,7 @@ where
     let handler = Arc::new(DaemonIpcHandler {
         service,
         max_frame_bytes,
+        max_concurrent_connections: config.max_concurrent_connections,
         shutdown_timeout: config.drain_timeout,
     });
     run_hardened_unix_server(listener, config, handler, shutdown).await?;
@@ -379,7 +413,31 @@ pub async fn run_unix_server_with_shutdown<F>(
 where
     F: Future<Output = ()>,
 {
+    run_unix_server_with_shutdown_and_limit(
+        listener,
+        service,
+        auth,
+        shutdown,
+        shutdown_timeout,
+        MAX_CONCURRENT_IPC_CONNECTIONS,
+    )
+    .await
+}
+
+/// Runs the Unix socket accept loop with an explicit maximum concurrent connection limit.
+pub async fn run_unix_server_with_shutdown_and_limit<F>(
+    listener: UnixListener,
+    service: Arc<DaemonService>,
+    auth: Arc<PeerAuthPolicy>,
+    shutdown: F,
+    shutdown_timeout: Duration,
+    max_concurrent_connections: usize,
+) -> Result<(), IpcError>
+where
+    F: Future<Output = ()>,
+{
     let config = HardenedUnixServerConfig::new("arkhe-jules-daemon", auth)
+        .with_max_concurrent_connections(max_concurrent_connections)
         .with_io_timeout(IPC_IO_TIMEOUT)
         .with_drain_timeout(shutdown_timeout)
         .with_heartbeat_interval(Duration::from_secs(5));

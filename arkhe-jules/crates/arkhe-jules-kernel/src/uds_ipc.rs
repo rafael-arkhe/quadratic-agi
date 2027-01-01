@@ -315,11 +315,24 @@ pub fn bind_hardened_unix_listener(
                 });
             }
             let current_uid = std::fs::metadata("/proc/self")?.uid();
-            if parent_meta.uid() == current_uid {
-                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            if parent_meta.uid() != current_uid {
+                return Err(HardenedUnixIpcError::InsecureParentPermissions {
+                    path: parent.to_path_buf(),
+                    mode: parent_meta.permissions().mode() & 0o777,
+                });
             }
-            let mode = std::fs::symlink_metadata(parent)?.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            let verified_parent = std::fs::symlink_metadata(parent)?;
+            if verified_parent.file_type().is_symlink() {
+                return Err(HardenedUnixIpcError::SymlinkRejected {
+                    path: parent.to_path_buf(),
+                });
+            }
+            let mode = verified_parent.permissions().mode() & 0o777;
+            if !verified_parent.file_type().is_dir()
+                || verified_parent.uid() != current_uid
+                || (mode & 0o077) != 0
+            {
                 return Err(HardenedUnixIpcError::InsecureParentPermissions {
                     path: parent.to_path_buf(),
                     mode,
@@ -347,7 +360,35 @@ pub fn bind_hardened_unix_listener(
     }
 
     let listener = UnixListener::bind(socket_path)?;
-    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+    if let Err(err) = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+    {
+        let _ = std::fs::remove_file(socket_path);
+        return Err(HardenedUnixIpcError::Io(err));
+    }
+    let bound_meta = std::fs::symlink_metadata(socket_path)?;
+    if bound_meta.file_type().is_symlink() {
+        let _ = std::fs::remove_file(socket_path);
+        return Err(HardenedUnixIpcError::SymlinkRejected {
+            path: socket_path.to_path_buf(),
+        });
+    }
+    if !bound_meta.file_type().is_socket() {
+        let _ = std::fs::remove_file(socket_path);
+        return Err(HardenedUnixIpcError::NonSocketPath {
+            path: socket_path.to_path_buf(),
+        });
+    }
+    let bound_mode = bound_meta.permissions().mode() & 0o777;
+    if bound_mode != 0o600 {
+        let _ = std::fs::remove_file(socket_path);
+        return Err(HardenedUnixIpcError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "FAIL_CLOSED: socket Unix '{}' falhou na verificação pós-bind 0o600 (mode={bound_mode:04o})",
+                socket_path.display()
+            ),
+        )));
+    }
     Ok(listener)
 }
 
