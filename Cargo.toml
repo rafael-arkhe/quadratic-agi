@@ -77,6 +77,9 @@ opentelemetry = "0.33"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pemfile = "2.2"
+rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -89,3 +92,4 @@ unicode-general-category = "1"
 unicode-normalization = "0.1"
 unicode-security = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
+webpki-roots = "1"
