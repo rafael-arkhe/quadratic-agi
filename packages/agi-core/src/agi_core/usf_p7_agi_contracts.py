@@ -33,12 +33,16 @@ USF_P7_AGI_DISPATCH_SCHEMA_VERSION: str = "arkhe.usf-p7-agi-dispatch.v1"
 USF_P7_AGI_CONTAINMENT_SCHEMA_VERSION: str = "arkhe.usf-p7-agi-containment.v1"
 USF_P7_AGI_EVIDENCE_SCHEMA_VERSION: str = "arkhe.usf-p7-agi-evidence.v1"
 USF_P7_AGI_PROMOTION_SCHEMA_VERSION: str = "arkhe.usf-p7-agi-promotion.v1"
+USF_P7_DPG_S1_PROMOTION_SCHEMA_VERSION: str = "arkhe.usf-p7-dpg-s1-promotion.v1"
 USF_P7_STANDALONE_APP_SNAPSHOT_SCHEMA_VERSION: str = "arkhe.usf-p7-standalone-app-snapshot.v1"
 USF_P7_P2P_VALIDATION_SCHEMA_VERSION: str = "arkhe.usf-p7-p2p-validation.v1"
 USF_P7_DEPIN_JOB_SCHEMA_VERSION: str = "arkhe.usf-p7-depin-job-protocol.v1"
 USF_P7_AGI_CANONICALIZATION: str = "RFC8785-JCS"
 
 AGI_EPISTEMIC_CLAIM_SEPARATION: str = "Simulação ≠ Autoridade ≠ AGI Demonstrada"
+AGI_FC10_RULE_ID: str = "FC-10"
+AGI_ADV_SA_14_FINDING_ID: str = "ADV-SA-14"
+AGI_SIMULATION_ORIGIN_LOCAL_AER_IDEAL: str = "local_aer_ideal"
 AGI_ACTION_GATE_FUNNEL_STAGES: tuple[str, ...] = ("G0", "G1", "G2", "G3", "G4", "G5")
 AGI_ACTION_GATE_FAIL_STAGE: str = "G_FAIL"
 AGI_O06_CHECKLIST_TOTAL: int = 48
@@ -168,6 +172,7 @@ class AgiTauStatus(StrEnum):
 
     VERIFIED = "VERIFIED"
     HOLD = "HOLD"
+    INCONCLUSIVE = "INCONCLUSIVE"
     MISSING = "MISSING"
     EXPIRED = "EXPIRED"
     INVALID = "INVALID"
@@ -175,6 +180,79 @@ class AgiTauStatus(StrEnum):
     def is_verified(self) -> bool:
         """Retorna True somente quando o status epistêmico é estritamente VERIFIED."""
         return self is AgiTauStatus.VERIFIED
+
+    def is_inconclusive(self) -> bool:
+        """Retorna True quando o estado epistêmico é explicitamente INCONCLUSIVE (`FC-10`)."""
+        return self is AgiTauStatus.INCONCLUSIVE
+
+
+class EvidenceProvenanceOrigin(StrEnum):
+    """Origem tipada de artefato ou evidência submetida aos portões `O-06` / `DPG S1` / `ModelRegistry`."""
+
+    LOCAL_AER_IDEAL = "local_aer_ideal"
+    SIMULATED_NON_AUTHORITATIVE = "simulated_non_authoritative"
+    HARDWARE_ATTESTED = "hardware_attested"
+    INDEPENDENT_REPRODUCED_O05 = "independent_reproduced_o05"
+    UNKNOWN = "unknown"
+
+    def is_local_aer_ideal(self) -> bool:
+        """Retorna True quando a evidência provém de simulação ideal `local_aer_ideal` (`FC-10`)."""
+        return self is EvidenceProvenanceOrigin.LOCAL_AER_IDEAL
+
+    def is_simulation_origin(self) -> bool:
+        """Retorna True para qualquer origem simulada não autoritativa (`Simulação ≠ Autoridade`)."""
+        return self in {
+            EvidenceProvenanceOrigin.LOCAL_AER_IDEAL,
+            EvidenceProvenanceOrigin.SIMULATED_NON_AUTHORITATIVE,
+        }
+
+
+class AuthorityEligibility(StrEnum):
+    """Estado explícito de elegibilidade de autoridade (`AUTHORITY_ELIGIBLE`) sob `FC-10`."""
+
+    TRUE = "TRUE"
+    FALSE = "FALSE"
+
+
+class FreezeGateState(StrEnum):
+    """Estado operacional do `Freeze Gate` nos portões de promoção e autoridade."""
+
+    ACTIVE_FAIL_CLOSED = "ACTIVE_FAIL_CLOSED"
+    NOT_AUTHORIZED = "NOT_AUTHORIZED"
+
+
+class DpgS1PromotionVerdictCode(StrEnum):
+    """Vereditos fail-closed do portão `DPG S1` sob disciplina `FC-10` (`ADV-SA-14`)."""
+
+    ALLOWED_GROUNDED_READ_ONLY = "ALLOWED_GROUNDED_READ_ONLY"
+    BLOCKED_FREEZE_GATE_FC10 = "BLOCKED_FREEZE_GATE_FC10"
+    REJECTED_UNGROUNDED = "REJECTED_UNGROUNDED"
+    REJECTED_INVALID_CONTRACT = "REJECTED_INVALID_CONTRACT"
+
+
+class Fc10FreezeGateError(ValueError):
+    """Erro fail-closed acionado por violação da trava `FC-10` (`ADV-SA-14` / `Freeze Gate`)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str = "FAIL_CLOSED_FC10_FREEZE_GATE_VIOLATION",
+        evidence_origin: str | None = None,
+        tau_status: str | None = None,
+        rule_id: str = AGI_FC10_RULE_ID,
+        finding_id: str = AGI_ADV_SA_14_FINDING_ID,
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.evidence_origin = evidence_origin
+        self.tau_status = tau_status
+        self.rule_id = rule_id
+        self.finding_id = finding_id
+        self.authority_eligible = False
+        self.authority_eligibility = AuthorityEligibility.FALSE
+        self.freeze_gate_active = True
+        self.freeze_gate_state = FreezeGateState.ACTIVE_FAIL_CLOSED
 
 
 class AgiActionVerdict(StrEnum):
@@ -711,6 +789,106 @@ class AgiEvidenceInspectionVerdict:
 
 
 @dataclass(frozen=True)
+class Fc10FreezeGateAssessment:
+    """Resultado tipado da avaliação `FC-10` (`ADV-SA-14`: `Simulação ≠ Autoridade ≠ AGI Demonstrada`)."""
+
+    rule_id: str
+    finding_id: str
+    evidence_origin: EvidenceProvenanceOrigin
+    tau_status: AgiTauStatus
+    authority_eligible: bool
+    authority_eligibility: AuthorityEligibility
+    freeze_gate_active: bool
+    freeze_gate_state: FreezeGateState
+    fc10_triggered: bool
+    epistemic_claim_separation: str
+    reason_code: str
+    reason_pt_br: str
+
+    def __post_init__(self) -> None:
+        if self.rule_id != AGI_FC10_RULE_ID:
+            raise Fc10FreezeGateError(
+                f"FAIL_CLOSED: rule_id inválido para avaliação FC-10: {self.rule_id!r}.",
+                reason_code="FAIL_CLOSED_FC10_INVALID_RULE_ID",
+            )
+        if self.finding_id != AGI_ADV_SA_14_FINDING_ID:
+            raise Fc10FreezeGateError(
+                f"FAIL_CLOSED: finding_id inválido para avaliação FC-10: {self.finding_id!r}.",
+                reason_code="FAIL_CLOSED_FC10_INVALID_FINDING_ID",
+            )
+        if not isinstance(self.evidence_origin, EvidenceProvenanceOrigin):
+            raise Fc10FreezeGateError(
+                f"FAIL_CLOSED: evidence_origin inválido: {self.evidence_origin!r}.",
+                reason_code="FAIL_CLOSED_FC10_INVALID_ORIGIN",
+            )
+        if not isinstance(self.tau_status, AgiTauStatus):
+            raise Fc10FreezeGateError(
+                f"FAIL_CLOSED: tau_status inválido: {self.tau_status!r}.",
+                reason_code="FAIL_CLOSED_FC10_INVALID_TAU",
+            )
+        if self.epistemic_claim_separation != AGI_EPISTEMIC_CLAIM_SEPARATION:
+            raise Fc10FreezeGateError(
+                "FAIL_CLOSED: separação epistêmica FC-10 adulterada "
+                f"(esperado {AGI_EPISTEMIC_CLAIM_SEPARATION!r}).",
+                reason_code="FAIL_CLOSED_FC10_SEPARATION_TAMPERED",
+                evidence_origin=self.evidence_origin.value,
+                tau_status=self.tau_status.value,
+            )
+        expected_enum = (
+            AuthorityEligibility.TRUE if self.authority_eligible else AuthorityEligibility.FALSE
+        )
+        if self.authority_eligibility is not expected_enum:
+            raise Fc10FreezeGateError(
+                "FAIL_CLOSED: divergência entre authority_eligible e authority_eligibility.",
+                reason_code="FAIL_CLOSED_FC10_AUTHORITY_MISMATCH",
+                evidence_origin=self.evidence_origin.value,
+                tau_status=self.tau_status.value,
+            )
+        must_trigger_fc10 = (
+            self.evidence_origin.is_simulation_origin() or self.tau_status.is_inconclusive()
+        )
+        if must_trigger_fc10:
+            if (
+                self.authority_eligible is not False
+                or self.authority_eligibility is not AuthorityEligibility.FALSE
+                or self.freeze_gate_active is not True
+                or self.freeze_gate_state is not FreezeGateState.ACTIVE_FAIL_CLOSED
+                or self.fc10_triggered is not True
+            ):
+                raise Fc10FreezeGateError(
+                    "FAIL_CLOSED (FC-10 / ADV-SA-14): origem de simulação local_aer_ideal ou "
+                    "tau=INCONCLUSIVE impõe AUTHORITY_ELIGIBLE=FALSE e Freeze Gate ativo.",
+                    reason_code="FAIL_CLOSED_FC10_FREEZE_GATE_REQUIRED",
+                    evidence_origin=self.evidence_origin.value,
+                    tau_status=self.tau_status.value,
+                )
+        if not self.tau_status.is_verified() and self.authority_eligible is not False:
+            raise Fc10FreezeGateError(
+                "FAIL_CLOSED (FC-10): tau != VERIFIED nunca pode conceder AUTHORITY_ELIGIBLE=TRUE.",
+                reason_code="FAIL_CLOSED_FC10_TAU_NOT_VERIFIED",
+                evidence_origin=self.evidence_origin.value,
+                tau_status=self.tau_status.value,
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o resultado da trava FC-10 em dicionário JSON determinístico."""
+        return {
+            "rule_id": self.rule_id,
+            "finding_id": self.finding_id,
+            "evidence_origin": self.evidence_origin.value,
+            "tau_status": self.tau_status.value,
+            "authority_eligible": self.authority_eligible,
+            "AUTHORITY_ELIGIBLE": self.authority_eligibility.value,
+            "freeze_gate_active": self.freeze_gate_active,
+            "freeze_gate_state": self.freeze_gate_state.value,
+            "fc10_triggered": self.fc10_triggered,
+            "epistemic_claim_separation": self.epistemic_claim_separation,
+            "reason_code": self.reason_code,
+            "reason_pt_br": self.reason_pt_br,
+        }
+
+
+@dataclass(frozen=True)
 class ModelRegistryPromotionRequest:
     """Payload de entrada do Modal 4: Promoção, Pin ou Resolução no `ModelRegistry`."""
 
@@ -722,9 +900,11 @@ class ModelRegistryPromotionRequest:
     calibration_brier: float | None = None
     max_ece: float = 0.05
     max_brier: float = 0.15
-    tau_status: AgiTauStatus = AgiTauStatus.HOLD
+    tau_status: AgiTauStatus | str = AgiTauStatus.HOLD
     seam_s7_authority_token_valid: bool = False
     freeze_gate_override_requested: bool = False
+    evidence_origin: EvidenceProvenanceOrigin | str = EvidenceProvenanceOrigin.UNKNOWN
+    authority_grant_requested: bool = False
 
 
 @dataclass(frozen=True)
@@ -741,6 +921,13 @@ class ModelRegistryPromotionVerdict:
     reason_code: str
     normative_gates: Mapping[str, str]
     receipt_jcs_sha256: str
+    evidence_origin: str = EvidenceProvenanceOrigin.UNKNOWN.value
+    tau_status: AgiTauStatus = AgiTauStatus.HOLD
+    authority_eligible: bool = False
+    authority_eligibility: AuthorityEligibility = AuthorityEligibility.FALSE
+    freeze_gate_active: bool = True
+    freeze_gate_state: FreezeGateState = FreezeGateState.NOT_AUTHORIZED
+    fc10_triggered: bool = False
 
     def __post_init__(self) -> None:
         if self.schema_version != USF_P7_AGI_PROMOTION_SCHEMA_VERSION:
@@ -749,6 +936,61 @@ class ModelRegistryPromotionVerdict:
             )
         _require_canonical_normative_gates(self.normative_gates)
         _require_sha256_hex64(self.receipt_jcs_sha256, field_name="receipt_jcs_sha256")
+        if not isinstance(self.tau_status, AgiTauStatus):
+            raise Fc10FreezeGateError(
+                f"FAIL_CLOSED: tau_status inválido no veredito ModelRegistry: {self.tau_status!r}.",
+                reason_code="FAIL_CLOSED_FC10_INVALID_TAU",
+            )
+        expected_enum = (
+            AuthorityEligibility.TRUE if self.authority_eligible else AuthorityEligibility.FALSE
+        )
+        if self.authority_eligibility is not expected_enum:
+            raise Fc10FreezeGateError(
+                "FAIL_CLOSED: divergência entre authority_eligible e authority_eligibility no ModelRegistry.",
+                reason_code="FAIL_CLOSED_FC10_AUTHORITY_MISMATCH",
+                evidence_origin=self.evidence_origin,
+                tau_status=self.tau_status.value,
+            )
+        origin_norm = (
+            self.evidence_origin.strip().lower() if isinstance(self.evidence_origin, str) else ""
+        )
+        fc10_violation_input = (
+            origin_norm
+            in {
+                EvidenceProvenanceOrigin.LOCAL_AER_IDEAL.value,
+                EvidenceProvenanceOrigin.SIMULATED_NON_AUTHORITATIVE.value,
+            }
+            or self.tau_status is AgiTauStatus.INCONCLUSIVE
+        )
+        if fc10_violation_input:
+            if (
+                self.approved is not False
+                or self.authority_eligible is not False
+                or self.authority_eligibility is not AuthorityEligibility.FALSE
+                or self.freeze_gate_active is not True
+                or self.freeze_gate_state is not FreezeGateState.ACTIVE_FAIL_CLOSED
+                or self.fc10_triggered is not True
+                or self.verdict
+                not in {
+                    ModelRegistryVerdict.BLOCKED_FREEZE_GATE,
+                    ModelRegistryVerdict.REJECTED_INVALID_CONTRACT,
+                }
+            ):
+                raise Fc10FreezeGateError(
+                    "FAIL_CLOSED (FC-10 / ADV-SA-14): ModelRegistry não pode aprovar nem conceder "
+                    "autoridade para evidência local_aer_ideal ou tau=INCONCLUSIVE; "
+                    "AUTHORITY_ELIGIBLE=FALSE e Freeze Gate ativo são obrigatórios.",
+                    reason_code="FAIL_CLOSED_FC10_MODEL_REGISTRY_VIOLATION",
+                    evidence_origin=origin_norm,
+                    tau_status=self.tau_status.value,
+                )
+        if self.authority_eligible is not False:
+            raise Fc10FreezeGateError(
+                "FAIL_CLOSED: sob Freeze Gate NOT_AUTHORIZED, AUTHORITY_ELIGIBLE deve permanecer FALSE.",
+                reason_code="FAIL_CLOSED_FC10_AUTHORITY_NOT_ELIGIBLE",
+                evidence_origin=origin_norm,
+                tau_status=self.tau_status.value,
+            )
         if self.approved and self.verdict is not ModelRegistryVerdict.ALLOWED_READ_ONLY_RESOLVE:
             raise ValueError(
                 "FAIL_CLOSED: sob Freeze Gate NOT_AUTHORIZED apenas RESOLVE somente-leitura pode ser aprovado."
@@ -761,8 +1003,146 @@ class ModelRegistryPromotionVerdict:
             "model_id": self.model_id,
             "model_version": self.model_version,
             "operation": self.operation,
+            "evidence_origin": self.evidence_origin,
+            "tau_status": self.tau_status.value,
             "verdict": self.verdict.value,
             "approved": self.approved,
+            "authority_eligible": self.authority_eligible,
+            "AUTHORITY_ELIGIBLE": self.authority_eligibility.value,
+            "freeze_gate_active": self.freeze_gate_active,
+            "freeze_gate_state": self.freeze_gate_state.value,
+            "fc10_triggered": self.fc10_triggered,
+            "blocking_reasons_pt_br": list(self.blocking_reasons_pt_br),
+            "reason_code": self.reason_code,
+            "normative_gates": dict(self.normative_gates),
+            "receipt_jcs_sha256": self.receipt_jcs_sha256,
+        }
+
+
+@dataclass(frozen=True)
+class DpgS1PromotionRequest:
+    """Payload de entrada do portão `DPG S1` para submissão de artefato/evidência à promoção ou autoridade."""
+
+    artifact_id: str
+    evidence_digest_sha256: str
+    evidence_origin: EvidenceProvenanceOrigin | str = EvidenceProvenanceOrigin.UNKNOWN
+    tau_status: AgiTauStatus | str = AgiTauStatus.HOLD
+    grounded_citations_count: int = 0
+    authority_grant_requested: bool = True
+    o06_verified: bool = False
+    freeze_gate_override_requested: bool = False
+
+
+@dataclass(frozen=True)
+class DpgS1PromotionVerdict:
+    """Veredito estruturado do portão `DPG S1` sob `FC-10` (`ADV-SA-14`) com recibo JCS SHA-256."""
+
+    schema_version: str
+    artifact_id: str
+    evidence_origin: str
+    tau_status: AgiTauStatus
+    verdict: DpgS1PromotionVerdictCode
+    approved: bool
+    authority_eligible: bool
+    authority_eligibility: AuthorityEligibility
+    freeze_gate_active: bool
+    freeze_gate_state: FreezeGateState
+    fc10_triggered: bool
+    dpg_s1_status_code: str
+    blocking_reasons_pt_br: tuple[str, ...]
+    reason_code: str
+    normative_gates: Mapping[str, str]
+    receipt_jcs_sha256: str
+
+    def __post_init__(self) -> None:
+        if self.schema_version != USF_P7_DPG_S1_PROMOTION_SCHEMA_VERSION:
+            raise ValueError(
+                f"FAIL_CLOSED: schema_version inválido no veredito DPG S1: {self.schema_version!r}."
+            )
+        if self.dpg_s1_status_code != AGI_DPG_S1_STATUS_CODE:
+            raise ValueError(
+                f"FAIL_CLOSED: dpg_s1_status_code inválido: {self.dpg_s1_status_code!r}."
+            )
+        _require_canonical_normative_gates(self.normative_gates)
+        _require_sha256_hex64(self.receipt_jcs_sha256, field_name="receipt_jcs_sha256")
+        if not isinstance(self.tau_status, AgiTauStatus):
+            raise Fc10FreezeGateError(
+                f"FAIL_CLOSED: tau_status inválido no veredito DPG S1: {self.tau_status!r}.",
+                reason_code="FAIL_CLOSED_FC10_INVALID_TAU",
+            )
+        expected_enum = (
+            AuthorityEligibility.TRUE if self.authority_eligible else AuthorityEligibility.FALSE
+        )
+        if self.authority_eligibility is not expected_enum:
+            raise Fc10FreezeGateError(
+                "FAIL_CLOSED: divergência entre authority_eligible e authority_eligibility no DPG S1.",
+                reason_code="FAIL_CLOSED_FC10_AUTHORITY_MISMATCH",
+                evidence_origin=self.evidence_origin,
+                tau_status=self.tau_status.value,
+            )
+        origin_norm = (
+            self.evidence_origin.strip().lower() if isinstance(self.evidence_origin, str) else ""
+        )
+        fc10_violation_input = (
+            origin_norm
+            in {
+                EvidenceProvenanceOrigin.LOCAL_AER_IDEAL.value,
+                EvidenceProvenanceOrigin.SIMULATED_NON_AUTHORITATIVE.value,
+            }
+            or self.tau_status is AgiTauStatus.INCONCLUSIVE
+        )
+        if fc10_violation_input:
+            if (
+                self.approved is not False
+                or self.authority_eligible is not False
+                or self.authority_eligibility is not AuthorityEligibility.FALSE
+                or self.freeze_gate_active is not True
+                or self.freeze_gate_state is not FreezeGateState.ACTIVE_FAIL_CLOSED
+                or self.fc10_triggered is not True
+                or self.verdict
+                not in {
+                    DpgS1PromotionVerdictCode.BLOCKED_FREEZE_GATE_FC10,
+                    DpgS1PromotionVerdictCode.REJECTED_INVALID_CONTRACT,
+                }
+            ):
+                raise Fc10FreezeGateError(
+                    "FAIL_CLOSED (FC-10 / ADV-SA-14): DPG S1 não pode aprovar nem conceder "
+                    "autoridade para evidência local_aer_ideal ou tau=INCONCLUSIVE; "
+                    "AUTHORITY_ELIGIBLE=FALSE e Freeze Gate ativo são obrigatórios.",
+                    reason_code="FAIL_CLOSED_FC10_DPG_S1_VIOLATION",
+                    evidence_origin=origin_norm,
+                    tau_status=self.tau_status.value,
+                )
+        if self.authority_eligible is not False:
+            raise Fc10FreezeGateError(
+                "FAIL_CLOSED: sob Freeze Gate NOT_AUTHORIZED, DPG S1 impõe AUTHORITY_ELIGIBLE=FALSE.",
+                reason_code="FAIL_CLOSED_FC10_AUTHORITY_NOT_ELIGIBLE",
+                evidence_origin=origin_norm,
+                tau_status=self.tau_status.value,
+            )
+        if (
+            self.approved
+            and self.verdict is not DpgS1PromotionVerdictCode.ALLOWED_GROUNDED_READ_ONLY
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: DPG S1 só pode aprovar leitura ancorada (ALLOWED_GROUNDED_READ_ONLY)."
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o veredito do portão DPG S1 em dicionário JSON determinístico."""
+        return {
+            "schema_version": self.schema_version,
+            "artifact_id": self.artifact_id,
+            "evidence_origin": self.evidence_origin,
+            "tau_status": self.tau_status.value,
+            "verdict": self.verdict.value,
+            "approved": self.approved,
+            "authority_eligible": self.authority_eligible,
+            "AUTHORITY_ELIGIBLE": self.authority_eligibility.value,
+            "freeze_gate_active": self.freeze_gate_active,
+            "freeze_gate_state": self.freeze_gate_state.value,
+            "fc10_triggered": self.fc10_triggered,
+            "dpg_s1_status_code": self.dpg_s1_status_code,
             "blocking_reasons_pt_br": list(self.blocking_reasons_pt_br),
             "reason_code": self.reason_code,
             "normative_gates": dict(self.normative_gates),
@@ -816,6 +1196,10 @@ class UsfP7AgiStudioPort(Protocol):
         self, request: ModelRegistryPromotionRequest
     ) -> ModelRegistryPromotionVerdict:
         """Avalia operação `pin`/`promote`/`resolve` no `ModelRegistry` em modo fail-closed."""
+        ...
+
+    def evaluate_dpg_s1_promotion(self, request: DpgS1PromotionRequest) -> DpgS1PromotionVerdict:
+        """Avalia submissão no portão `DPG S1` impondo `FC-10` (`local_aer_ideal` / `tau=INCONCLUSIVE`)."""
         ...
 
 
@@ -1736,16 +2120,19 @@ __all__ = [
     "AGI_ACTION_GATES",
     "AGI_ACTION_GATE_FAIL_STAGE",
     "AGI_ACTION_GATE_FUNNEL_STAGES",
+    "AGI_ADV_SA_14_FINDING_ID",
     "AGI_AGITB_SIGNALS_COUNT",
     "AGI_ASI_GOVERNANCE_LEVELS",
     "AGI_ASM_INVARIANTS",
     "AGI_DPG_S1_STATUS_CODE",
     "AGI_EPISTEMIC_CLAIM_SEPARATION",
     "AGI_EVAL_AXES",
+    "AGI_FC10_RULE_ID",
     "AGI_INV_ARKHE_IDS",
     "AGI_MODEL_REGISTRY_OPERATIONS",
     "AGI_O06_CHECKLIST_TOTAL",
     "AGI_SEAMS",
+    "AGI_SIMULATION_ORIGIN_LOCAL_AER_IDEAL",
     "AGI_STANDALONE_SIX_LAYERS",
     "ARKHE_JOB_PROTOCOL_STAGES",
     "ARKHE_JOB_PROTOCOL_VERSION",
@@ -1772,6 +2159,7 @@ __all__ = [
     "USF_P7_AGI_UI_SECURITY_AUTHORITY",
     "USF_P7_AGI_UI_SECURITY_AUTHORITY_LABEL",
     "USF_P7_DEPIN_JOB_SCHEMA_VERSION",
+    "USF_P7_DPG_S1_PROMOTION_SCHEMA_VERSION",
     "USF_P7_P2P_VALIDATION_SCHEMA_VERSION",
     "USF_P7_STANDALONE_APP_SNAPSHOT_ALLOWED_KEYS",
     "USF_P7_STANDALONE_APP_SNAPSHOT_SCHEMA_VERSION",
@@ -1791,12 +2179,20 @@ __all__ = [
     "AgiTauStatus",
     "ArkheSdp1Envelope",
     "AuditCalibrationO06Summary",
+    "AuthorityEligibility",
     "BitstringStatusState",
     "DepinJobProtocolRequest",
     "DepinJobProtocolVerdict",
     "DepinJobStage",
     "DepinJobVerdictCode",
     "DpgS1FilterSummary",
+    "DpgS1PromotionRequest",
+    "DpgS1PromotionVerdict",
+    "DpgS1PromotionVerdictCode",
+    "EvidenceProvenanceOrigin",
+    "Fc10FreezeGateAssessment",
+    "Fc10FreezeGateError",
+    "FreezeGateState",
     "GovernanceL7L10Summary",
     "ModelRegistryOperation",
     "ModelRegistryPromotionRequest",
