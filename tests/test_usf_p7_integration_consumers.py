@@ -4,7 +4,7 @@ Valida conexões reais (sem mocks/stubs vazios) entre `agi_core.usf_p7_studio` e
 - `agi_core.__init__` (`get_usf_p7_studio_adapter`, isolamento sem `agi_core.copilot`);
 - `agi_core.release_manifest` (artefato canônico, smoke checks SDK/CLI e subcomando `usf-p7-snapshot`);
 - `agi_core.stateful_graph` (`export_graph_receipt_to_usf_p7_worm` e rejeição de adulteração);
-- `agi_n1_stages.compliance` (`export_usf_p7_compliance_bundle`, preservando isolamento);
+- `agi_core.usf_p7_studio` (`export_usf_p7_compliance_bundle` delegando trilha M6, preservando isolamento);
 - `scripts/verify_m6_compliance.py` (`--export-usf-p7-bundle`);
 - `agievm_client.cli` (`agievm usf-p7 snapshot|validate-dag|xcf-status|views` e erro fail-closed);
 - `agi_core.copilot.effect_ledger` (`reconcile_proposal_effect_via_usf_p7`, regra `XCF-002`).
@@ -171,8 +171,11 @@ def test_stateful_graph_vincula_recibo_ao_worm_usf_p7_fail_closed(tmp_path: Path
 
 
 def test_agi_n1_stages_compliance_e_script_verify_m6_com_usf_p7(tmp_path: Path) -> None:
-    """`agi_n1_stages.compliance` e `scripts/verify_m6_compliance.py` exportam pacote M6 + USF P7 sem copilot."""
+    """`agi_n1_stages.compliance`, `agi_core.usf_p7_studio` e `scripts/verify_m6_compliance.py` exportam pacote M6 + USF P7 sem copilot."""
     import agi_core
+    from agi_core.usf_p7_studio import (
+        export_usf_p7_compliance_bundle as export_usf_p7_compliance_bundle_core,
+    )
     from agi_n1_stages.compliance import UsfP7BundleProvider, export_usf_p7_compliance_bundle
 
     assert "agi_core.copilot" not in sys.modules
@@ -184,6 +187,10 @@ def test_agi_n1_stages_compliance_e_script_verify_m6_com_usf_p7(tmp_path: Path) 
         usf_p7_provider=provider,
         output_path=bundle_path,
     )
+    core_bundle = export_usf_p7_compliance_bundle_core(
+        stage0_receipts=[_sample_stage0_receipt()],
+    )
+    assert core_bundle["bundle_sha256"] == bundle["bundle_sha256"]
     assert bundle["schema_version"] == "arkhe.m6-usf-p7-bundle.v1"
     assert bundle["freeze_authorized"] is False
     assert bundle["freeze_gate_status"] == "NOT_AUTHORIZED"
@@ -413,7 +420,7 @@ def test_usf_ac_matrix_live_telemetry_consumers_cli_m6_e_isolamento_tcb(
     tmp_path: Path, capsys: Any
 ) -> None:
     """Teste consumidor ponta a ponta: falha imediatamente se o validador vivo for removido ou substituído por estado estático."""
-    from agi_n1_stages.compliance import export_usf_p7_compliance_bundle
+    from agi_core.usf_p7_studio import export_usf_p7_compliance_bundle
     from agievm_client import cli as agievm_cli
     from agievm_client.errors import ExitCodes
 
@@ -542,11 +549,209 @@ def test_usf_ac_matrix_live_telemetry_consumers_cli_m6_e_isolamento_tcb(
     # 5. `export_usf_p7_compliance_bundle` sem telemetria -> FAIL_CLOSED_MISSING (sem `copilot` carregado)
     if "agi_core.copilot" not in sys.modules:
         import agi_core
+        from agi_n1_stages.compliance import (
+            export_usf_p7_compliance_bundle as export_usf_p7_compliance_bundle_tcb,
+        )
 
         bundle_no_tel = export_usf_p7_compliance_bundle(
             stage0_receipts=[_sample_stage0_receipt()],
-            usf_p7_provider=agi_core.get_usf_p7_studio_adapter(),
         )
         assert bundle_no_tel["ac_matrix_telemetry"]["status"] == "FAIL_CLOSED_MISSING"
         assert bundle_no_tel["ac_matrix_telemetry"]["passed_ac_count"] is None
+        bundle_no_tel_tcb = export_usf_p7_compliance_bundle_tcb(
+            stage0_receipts=[_sample_stage0_receipt()],
+            usf_p7_provider=agi_core.get_usf_p7_studio_adapter(),
+        )
+        assert bundle_no_tel_tcb["bundle_sha256"] == bundle_no_tel["bundle_sha256"]
         assert "agi_core.copilot" not in sys.modules
+
+
+def test_f01_consumer_snapshot_verify_rejeita_chave_duplicada_e_nan(tmp_path: Path) -> None:
+    """F0.1 consumidor: `usf_p7_studio snapshot --verify` rejeita chave duplicada e `NaN` fail-closed."""
+    from agi_core import usf_p7_studio
+    from agi_core.langgraph_contract import LangGraphContractError
+
+    snap_file = tmp_path / "consumer_snap.json"
+    assert usf_p7_studio.main(["snapshot", "--output", str(snap_file)]) == 0
+    raw = snap_file.read_text(encoding="utf-8")
+
+    dup_file = tmp_path / "consumer_dup.json"
+    dup_file.write_text(
+        raw.replace(
+            '"freeze_authorized": false',
+            '"freeze_authorized": true, "freeze_authorized": false',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(LangGraphContractError, match="chave JSON duplicada"):
+        usf_p7_studio.main(["snapshot", "--verify", str(dup_file)])
+
+    nan_file = tmp_path / "consumer_nan.json"
+    nan_file.write_text('{"score": NaN}', encoding="utf-8")
+    with pytest.raises(LangGraphContractError, match="constante JSON não-finita"):
+        usf_p7_studio.main(["snapshot", "--verify", str(nan_file)])
+
+
+@pytest.mark.parametrize("ws", [" ", "\t", "\n"])
+def test_f01_consumer_copilot_hex_boundaries_reject_ascii_whitespace(ws: str) -> None:
+    """F0.1 consumidor: `copilot.schemas` e `copilot.effect_ledger` rejeitam whitespace ASCII em hex."""
+    from agi_core.copilot.effect_ledger import AacaOperationalSeamError, validate_aaca_digest_hex
+    from agi_core.copilot.schemas import (
+        normalize_address,
+        normalize_bytes32,
+        normalize_hex_bytes,
+    )
+
+    assert normalize_hex_bytes("0x") == "0x"
+    assert normalize_hex_bytes("0x00ab") == "0x00ab"
+
+    with pytest.raises(ValueError):
+        normalize_bytes32("0x" + ("aa" * 31) + (ws * 2), "bytes32")
+    with pytest.raises(ValueError):
+        normalize_address("0x" + ("bb" * 19) + (ws * 2), "address")
+    for bad_hex in (f"0xaa{ws * 2}bb", f"{ws * 2}", f"0x{ws * 2}"):
+        with pytest.raises(ValueError):
+            normalize_hex_bytes(bad_hex, "bytes")
+
+    with pytest.raises(AacaOperationalSeamError, match="FAIL_CLOSED"):
+        validate_aaca_digest_hex(("ab" * 31) + (ws * 2), field_name="card_digest")
+
+
+def _active_logical_lines(text: str) -> list[str]:
+    """Retorna linhas lógicas não comentadas, unindo continuações com barra invertida."""
+    logical: list[str] = []
+    buffer = ""
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not buffer and (not stripped or stripped.startswith("#")):
+            continue
+        if stripped.endswith("\\"):
+            buffer = f"{buffer} {stripped[:-1].strip()}".strip()
+        else:
+            combined = f"{buffer} {stripped}".strip()
+            buffer = ""
+            if combined and not combined.startswith("#"):
+                logical.append(combined)
+    if buffer:
+        logical.append(buffer)
+    return logical
+
+
+def test_all_agi_core_package_tests_are_wired_in_ci_and_makefile() -> None:
+    """Falha fechado se qualquer `packages/agi-core/tests/test_*.py` ficar órfão no CI ou Makefile."""
+    import re
+
+    import yaml
+
+    agi_core_tests_dir = REPO_ROOT / "packages" / "agi-core" / "tests"
+    discovered = sorted(
+        path.relative_to(REPO_ROOT).as_posix() for path in agi_core_tests_dir.rglob("test_*.py")
+    )
+    assert discovered, f"FAIL_CLOSED: nenhuma suíte encontrada em {agi_core_tests_dir}"
+
+    dynamic_glob = "packages/agi-core/tests/test_*.py"
+    top_level_discovered = {
+        path.relative_to(REPO_ROOT).as_posix() for path in agi_core_tests_dir.glob("test_*.py")
+    }
+
+    ci_path = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
+    makefile_path = REPO_ROOT / "Makefile"
+    ci_text = ci_path.read_text(encoding="utf-8")
+    makefile_text = makefile_path.read_text(encoding="utf-8")
+    ci_lines = _active_logical_lines(ci_text)
+    makefile_lines = _active_logical_lines(makefile_text)
+
+    def _has_dynamic_isolated_ci_job(workflow_text: str) -> bool:
+        workflow = yaml.safe_load(workflow_text)
+        if not isinstance(workflow, dict):
+            return False
+        jobs = workflow.get("jobs")
+        if not isinstance(jobs, dict):
+            return False
+        job = jobs.get("test-agi-core-security")
+        if not isinstance(job, dict):
+            return False
+        steps = job.get("steps")
+        if not isinstance(steps, list):
+            return False
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            run_script = step.get("run")
+            if not isinstance(run_script, str) or dynamic_glob not in run_script:
+                continue
+            loop_match = re.search(r"\bfor\s+(\w+)\s+in\b", run_script)
+            if loop_match is None:
+                continue
+            loop_var = re.escape(loop_match.group(1))
+            if re.search(rf"\bpytest\b[^\n]*\$\{{?{loop_var}\}}?", run_script):
+                return True
+        return False
+
+    def _has_dynamic_isolated_makefile_target(raw_makefile: str) -> bool:
+        target_match = re.search(
+            r"^test-agi-core-security:\s*\n((?:\t.*\n?)+)",
+            raw_makefile,
+            flags=re.MULTILINE,
+        )
+        if target_match is None:
+            return False
+        recipe = target_match.group(1)
+        if dynamic_glob not in recipe:
+            return False
+        loop_match = re.search(r"\bfor\s+(\w+)\s+in\b", recipe)
+        if loop_match is None:
+            return False
+        loop_var = re.escape(loop_match.group(1))
+        return bool(re.search(rf"\bpytest\b[^\n]*\$\$?\{{?{loop_var}\}}?", recipe))
+
+    has_dynamic_ci = _has_dynamic_isolated_ci_job(ci_text)
+    has_dynamic_makefile = _has_dynamic_isolated_makefile_target(makefile_text)
+
+    missing_in_ci = [
+        rel
+        for rel in discovered
+        if not (has_dynamic_ci and rel in top_level_discovered)
+        and not any(rel in line for line in ci_lines)
+    ]
+    missing_in_makefile = [
+        rel
+        for rel in discovered
+        if not (has_dynamic_makefile and rel in top_level_discovered)
+        and not any(rel in line for line in makefile_lines)
+    ]
+
+    assert not missing_in_ci, (
+        "FAIL_CLOSED: suítes órfãs em packages/agi-core/tests/ ausentes em "
+        f".github/workflows/ci-python.yml: {missing_in_ci}"
+    )
+    assert not missing_in_makefile, (
+        "FAIL_CLOSED: suítes órfãs em packages/agi-core/tests/ ausentes no "
+        f"Makefile: {missing_in_makefile}"
+    )
+
+    # `test_receipt_kernel_workload_id.py` exige invocação `pytest` isolada (TCB `ALLOWED_RECEIPT_KERNEL_MODULES`).
+    isolated_suite = "packages/agi-core/tests/test_receipt_kernel_workload_id.py"
+    assert isolated_suite in top_level_discovered, (
+        f"FAIL_CLOSED: `{isolated_suite}` ausente em {agi_core_tests_dir}."
+    )
+    test_path_pattern = re.compile(r"(?:[A-Za-z0-9_./-]+/)?test_[A-Za-z0-9_]+\.py")
+
+    def _has_isolated_pytest_invocation(lines: list[str]) -> bool:
+        for line in lines:
+            if isolated_suite not in line or "pytest" not in line:
+                continue
+            referenced_tests = test_path_pattern.findall(line)
+            if referenced_tests == [isolated_suite]:
+                return True
+        return False
+
+    assert has_dynamic_ci or _has_isolated_pytest_invocation(ci_lines), (
+        f"FAIL_CLOSED: `{isolated_suite}` deve ser executado em invocação `pytest` isolada "
+        "em `.github/workflows/ci-python.yml`."
+    )
+    assert has_dynamic_makefile or _has_isolated_pytest_invocation(makefile_lines), (
+        f"FAIL_CLOSED: `{isolated_suite}` deve ser executado em invocação `pytest` isolada "
+        "no `Makefile`."
+    )

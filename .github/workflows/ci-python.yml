@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      ARKHE_CHAIN_PINNED_REV: "fdf386ca4888236afb1693c8f2c879e814ad384e"
+      ARKHE_CHAIN_PINNED_REV: "fd5d483629cfefdc2109e310dc16bbd30b2745fc"
       # Pin dedicado ao manifesto constitucional e verificador --quadratic-agi-only (separado do pin ABI/uv.lock).
       ARKHE_CHAIN_CONSTITUTIONAL_REV: "1c133607a19073309e2b48936144a8a8792ba0a8"
       # Pin dedicado ao validador epistêmico de ADRs (scripts/check_adr_epistemic.py).
@@ -40,7 +40,32 @@ jobs:
         run: python3 -m compileall -q packages scripts tools tests
 
       - name: Install pinned Ruff and uv
-        run: python -m pip install --no-cache-dir ruff==0.17.7 uv==0.13.10
+        run: |
+          set -euo pipefail
+          RUFF_VERSION="$(python3 -c '
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          data = tomllib.loads(Path("uv.lock").read_text(encoding="utf-8"))
+          versions = sorted(
+              {
+                  str(pkg["version"])
+                  for pkg in data.get("package", [])
+                  if pkg.get("name") == "ruff" and pkg.get("version")
+              }
+          )
+          if len(versions) != 1:
+              sys.exit(
+                  f"FAIL_CLOSED: esperado exatamente 1 versão de ruff em uv.lock, obtido: {versions!r}"
+              )
+          print(versions[0])
+          ')"
+          if [ -z "${RUFF_VERSION}" ]; then
+            echo "::error::FAIL_CLOSED: RUFF_VERSION vazio ao ler uv.lock."
+            exit 1
+          fi
+          python -m pip install --no-cache-dir "ruff==${RUFF_VERSION}" uv==0.13.10
 
       - name: Ruff lint check
         run: ruff check .
@@ -146,7 +171,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      ARKHE_CHAIN_PINNED_REV: "fdf386ca4888236afb1693c8f2c879e814ad384e"
+      ARKHE_CHAIN_PINNED_REV: "fd5d483629cfefdc2109e310dc16bbd30b2745fc"
     strategy:
       fail-fast: false
       matrix:
@@ -156,13 +181,10 @@ jobs:
             tests: tools/agievm_verifier/tests/
           - name: agi-core-copilot
             package: packages/agi-core
-            tests: tests/unit/test_copilot_unit.py tests/unit/test_stateful_graph_consumer.py tests/unit/test_langgraph_runner_consumer.py
+            tests: tests/unit/test_copilot_unit.py tests/unit/test_stateful_graph_consumer.py tests/unit/test_langgraph_runner_consumer.py packages/agi-core/tests/test_langgraph_runner_c3_tool_history_poisoning.py
           - name: agi-core-aaca-ledger
             package: packages/agi-core
             tests: tests/unit/test_aaca_ledger_v0616_consumer.py
-          - name: agi-core-usf-p7
-            package: packages/agi-core
-            tests: packages/agi-core/tests/test_usf_p7_studio.py tests/test_usf_p7_integration_consumers.py
           - name: agi-n1-stages
             package: packages/agi-n1-stages
             tests: tests/test_agi_n1_stages_and_m6.py tests/test_agi_n1_governance_compliance.py packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py
@@ -200,16 +222,13 @@ jobs:
           python-version: "3.11"
       - name: Install package and test dependencies
         env:
-          MATRIX_NAME: ${{ matrix.name }}
           MATRIX_PACKAGE: ${{ matrix.package }}
         run: |
           python -m pip install --no-cache-dir pytest
-          if [ "${MATRIX_NAME}" = "agi-core-usf-p7" ]; then
-            python -m pip install --no-cache-dir -e packages/agi-core -e packages/agi-n1-stages -e packages/agievm-client
-          elif [ "${MATRIX_PACKAGE}" = "packages/agi-n1-stages" ]; then
+          if [ "${MATRIX_PACKAGE}" = "packages/agi-n1-stages" ]; then
             python -m pip install --no-cache-dir -e "packages/agi-n1-stages[parquet]" -e packages/agi-core -e tools/agievm_verifier
           elif [ "${MATRIX_PACKAGE}" = "packages/agi-core" ]; then
-            python -m pip install --no-cache-dir -e packages/agi-n1-stages -e packages/agi-core
+            python -m pip install --no-cache-dir -e tools/agievm_verifier -e packages/agi-n1-stages -e packages/agi-core
           else
             if [ "${MATRIX_PACKAGE}" = "packages/agievm-client" ]; then
               python -m pip install --no-cache-dir -e tools/agievm_verifier
@@ -269,10 +288,14 @@ jobs:
         run: |
           python -m pip install --no-cache-dir pytest
           python -m pip install --no-cache-dir -e tools/agievm_verifier -e packages/agievm-client -e packages/agi-n1-stages -e packages/agi-core
-      - name: Run USF P7 studio and consumer integration tests
+      - name: Run USF P7 studio, P9 WASM policy, and consumer integration tests
         env:
           ARKHE_FAIL_ON_SKIP: "1"
-        run: python -m pytest packages/agi-core/tests/test_usf_p7_studio.py tests/test_usf_p7_integration_consumers.py -v
+        run: python -m pytest packages/agi-core/tests/test_usf_p7_studio.py packages/agi-core/tests/test_p9_policy_wasm.py tests/test_usf_p7_integration_consumers.py -v
+      - name: Run isolated receipt_kernel workload_id TCB tests
+        env:
+          ARKHE_FAIL_ON_SKIP: "1"
+        run: python -m pytest packages/agi-core/tests/test_receipt_kernel_workload_id.py -v
 
   test-relayer:
     name: Python (arkhe-juno-relayer)
@@ -313,7 +336,7 @@ jobs:
       - name: Install arkhe-juno-relayer and pytest
         run: |
           python -m pip install --no-cache-dir pytest pyyaml
-          python -m pip install --no-cache-dir -e packages/arkhe-juno-relayer -e packages/agi-core -e packages/agi-n1-stages
+          python -m pip install --no-cache-dir -e tools/agievm_verifier -e packages/arkhe-juno-relayer -e packages/agi-core -e packages/agi-n1-stages
 
       - name: Verify pytest test collection across tests/
         run: PYTHONPATH=. pytest --collect-only tests/
@@ -366,7 +389,7 @@ jobs:
     permissions:
       contents: read
     env:
-      ARKHE_CHAIN_PINNED_REV: "fdf386ca4888236afb1693c8f2c879e814ad384e"
+      ARKHE_CHAIN_PINNED_REV: "fd5d483629cfefdc2109e310dc16bbd30b2745fc"
       REQUIRE_ANVIL: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -450,7 +473,7 @@ jobs:
       - name: Install agi-core and pytest
         run: |
           python -m pip install --no-cache-dir pytest
-          python -m pip install --no-cache-dir -e packages/agi-n1-stages -e packages/agi-core
+          python -m pip install --no-cache-dir -e tools/agievm_verifier -e packages/agi-n1-stages -e packages/agi-core
 
       - name: Run AGI-N1 real Anvil integration and parity tests without silent skips
         env:

@@ -1,0 +1,26 @@
+{
+  "package_id": "ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1",
+  "status": "FIXTURE_PACKAGE_DRAFT",
+  "ssot_repository": "rafael-arkhe/arkhe-os",
+  "ssot_reference": "rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0",
+  "execution_status": "NOT_RUN",
+  "parsers_authorized": false,
+  "implementation_authorized": false,
+  "freeze_authorized": false,
+  "homologation_status": "NOT_ESTABLISHED",
+  "governance_locks": [
+    "PARSERS_NOT_AUTHORIZED",
+    "IMPLEMENTATION_NOT_AUTHORIZED",
+    "TESTS_NOT_RUN",
+    "HOMOLOGATION_NOT_ESTABLISHED",
+    "FREEZE_NOT_AUTHORIZED"
+  ],
+  "fixture_counts": {
+    "positive": 15,
+    "negative": 19,
+    "total": 34
+  },
+  "parser_runs": [],
+  "interop_results": [],
+  "epistemic_note_pt_br": "Pacote de referência gerado estaticamente de forma independente de parsers. Nenhum parser CBOR operacional em Go, Rust ou Python foi implementado ou executado (CORPUS-I04, CORPUS-I07). Homologação permanece NOT_ESTABLISHED e congelamento permanece FREEZE_NOT_AUTHORIZED."
+}

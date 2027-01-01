@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import sys
 import unicodedata
 from collections.abc import Mapping, Sequence
@@ -479,20 +480,30 @@ FORBIDDEN_MODEL_ALIASES: frozenset[str] = frozenset(
 )
 
 
+_HEX_40_ASCII_RE = re.compile(r"[0-9a-f]{40}", re.ASCII)
+_HEX_64_ASCII_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_HEX_130_ASCII_RE = re.compile(r"[0-9a-f]{130}", re.ASCII)
+_HEX_EVEN_ASCII_RE = re.compile(r"(?:[0-9a-fA-F]{2})*", re.ASCII)
+
+
 def normalize_bytes32(value: str, name: str = "bytes32") -> str:
     """Normaliza e valida um valor hexadecimal `bytes32` (64 caracteres hex com prefixo `0x`)."""
+    if not isinstance(value, str):
+        raise ValueError(f"{name} inválido (esperada string hex): {value!r}")
     cleaned = value.lower()[2:] if value.lower().startswith("0x") else value.lower()
-    if len(cleaned) != 64:
-        raise ValueError(f"{name} inválido (esperados 64 hex chars): {value!r}")
+    if _HEX_64_ASCII_RE.fullmatch(cleaned) is None:
+        raise ValueError(f"{name} inválido (esperados 64 hex chars ASCII estritos): {value!r}")
     bytes.fromhex(cleaned)
     return "0x" + cleaned
 
 
 def normalize_address(value: str, name: str = "address") -> str:
     """Normaliza e valida um endereço EVM de 20 bytes (40 caracteres hex com prefixo `0x`)."""
+    if not isinstance(value, str):
+        raise ValueError(f"{name} inválido (esperada string hex): {value!r}")
     cleaned = value.lower()[2:] if value.lower().startswith("0x") else value.lower()
-    if len(cleaned) != 40:
-        raise ValueError(f"{name} inválido (esperados 40 hex chars): {value!r}")
+    if _HEX_40_ASCII_RE.fullmatch(cleaned) is None:
+        raise ValueError(f"{name} inválido (esperados 40 hex chars ASCII estritos): {value!r}")
     bytes.fromhex(cleaned)
     return "0x" + cleaned
 
@@ -611,12 +622,9 @@ def _normalize_decision_code_bytes32(value: str) -> str:
     """Aceita tanto `bytes32` hex quanto rótulo canônico (ex.: `APPROVED`) convertendo via Keccak-256."""
     text = str(value)
     cleaned = text.lower()[2:] if text.lower().startswith("0x") else text.lower()
-    if len(cleaned) == 64:
-        try:
-            bytes.fromhex(cleaned)
-            return "0x" + cleaned
-        except ValueError:
-            pass
+    if _HEX_64_ASCII_RE.fullmatch(cleaned) is not None:
+        bytes.fromhex(cleaned)
+        return "0x" + cleaned
     if not text.strip():
         raise ValueError("decision_code não pode ser vazio")
     return keccak256_hex(text.encode("utf-8"))
@@ -784,7 +792,10 @@ def decode_agi_n1_receipt_sealed_log(log: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("Log não corresponde ao evento AgiN1ReceiptSealed")
 
     raw_data = str(log.get("data", "0x"))
-    buf = bytes.fromhex(raw_data[2:] if raw_data.startswith("0x") else raw_data)
+    hex_data = raw_data[2:] if raw_data.startswith(("0x", "0X")) else raw_data
+    if _HEX_EVEN_ASCII_RE.fullmatch(hex_data) is None:
+        raise ValueError("Campo data do log AgiN1ReceiptSealed contém hexadecimal inválido")
+    buf = bytes.fromhex(hex_data)
 
     model_id = _read_bytes32(buf, 0)
     model_name = _read_dynamic_bytes(buf, _read_uint(buf, 1)).decode("utf-8")
@@ -1041,12 +1052,13 @@ def ecrecover_secp256k1(digest_hex: str, signature: str | bytes) -> str | None:
 
     if isinstance(signature, bytes):
         sig_bytes = signature
-    else:
+    elif isinstance(signature, str):
         cleaned = signature.lower()[2:] if signature.lower().startswith("0x") else signature.lower()
-        try:
-            sig_bytes = bytes.fromhex(cleaned)
-        except ValueError:
+        if _HEX_130_ASCII_RE.fullmatch(cleaned) is None:
             return None
+        sig_bytes = bytes.fromhex(cleaned)
+    else:
+        return None
 
     if len(sig_bytes) != 65:
         return None
@@ -1194,18 +1206,15 @@ class WorkloadAttestedReceipt:
                 f"FAIL_CLOSED: signature_scheme não suportado: {scheme_norm}"
             )
 
-        if not isinstance(self.signature, str) or not self.signature.strip():
+        if not isinstance(self.signature, str) or not self.signature:
             raise ReceiptWorkloadError("FAIL_CLOSED: campo signature obrigatório ausente ou vazio")
-        sig_cleaned = self.signature.strip().lower()
+        sig_cleaned = self.signature.lower()
         sig_hex = sig_cleaned[2:] if sig_cleaned.startswith("0x") else sig_cleaned
-        if len(sig_hex) != 130:
+        if _HEX_130_ASCII_RE.fullmatch(sig_hex) is None:
             raise ReceiptWorkloadError(
-                "FAIL_CLOSED: campo signature inválido (esperados 65 bytes / 130 hex chars)"
+                "FAIL_CLOSED: campo signature inválido (esperados 65 bytes / 130 hex chars ASCII estritos)"
             )
-        try:
-            bytes.fromhex(sig_hex)
-        except ValueError as exc:
-            raise ReceiptWorkloadError(f"FAIL_CLOSED: campo signature malformado: {exc}") from exc
+        bytes.fromhex(sig_hex)
 
         object.__setattr__(self, "workload_id", wid)
         object.__setattr__(self, "signer", signer_norm)
@@ -1378,6 +1387,171 @@ def verify_workload_receipt(
     return digest
 
 
+# ---------------------------------------------------------------------------
+# Normalização Unicode anti-evasão para detecção de PII (LGPD / UTS #39)
+# ---------------------------------------------------------------------------
+
+_PII_INVISIBLE_AND_BIDI_CHARS: frozenset[str] = frozenset(
+    {
+        "\u00ad",  # SOFT HYPHEN
+        "\u034f",  # COMBINING GRAPHEME JOINER
+        "\u061c",  # ARABIC LETTER MARK
+        "\u115f",  # HANGUL CHOSEONG FILLER
+        "\u1160",  # HANGUL JUNGSEONG FILLER
+        "\u17b4",  # KHMER VOWEL INHERENT AQ
+        "\u17b5",  # KHMER VOWEL INHERENT AA
+        "\u180e",  # MONGOLIAN VOWEL SEPARATOR
+        "\u200b",  # ZERO WIDTH SPACE
+        "\u200c",  # ZERO WIDTH NON-JOINER
+        "\u200d",  # ZERO WIDTH JOINER
+        "\u200e",  # LEFT-TO-RIGHT MARK
+        "\u200f",  # RIGHT-TO-LEFT MARK
+        "\u202a",  # LEFT-TO-RIGHT EMBEDDING
+        "\u202b",  # RIGHT-TO-LEFT EMBEDDING
+        "\u202c",  # POP DIRECTIONAL FORMATTING
+        "\u202d",  # LEFT-TO-RIGHT OVERRIDE
+        "\u202e",  # RIGHT-TO-LEFT OVERRIDE
+        "\u2060",  # WORD JOINER
+        "\u2061",  # FUNCTION APPLICATION
+        "\u2062",  # INVISIBLE TIMES
+        "\u2063",  # INVISIBLE SEPARATOR
+        "\u2064",  # INVISIBLE PLUS
+        "\u2065",  # UNASSIGNED INVISIBLE FORMAT
+        "\u2066",  # LEFT-TO-RIGHT ISOLATE
+        "\u2067",  # RIGHT-TO-LEFT ISOLATE
+        "\u2068",  # FIRST STRONG ISOLATE
+        "\u2069",  # POP DIRECTIONAL ISOLATE
+        "\u206a",  # INHIBIT SYMMETRIC SWAPPING
+        "\u206b",  # ACTIVATE SYMMETRIC SWAPPING
+        "\u206c",  # INHIBIT ARABIC FORM SHAPING
+        "\u206d",  # ACTIVATE ARABIC FORM SHAPING
+        "\u206e",  # NATIONAL DIGIT SHAPES
+        "\u206f",  # NOMINAL DIGIT SHAPES
+        "\u2800",  # BRAILLE PATTERN BLANK
+        "\u3164",  # HANGUL FILLER
+        "\ufeff",  # ZERO WIDTH NO-BREAK SPACE / BOM
+        "\uffa0",  # HALFWIDTH HANGUL FILLER
+        *(chr(cp) for cp in range(0xFE00, 0xFE10)),  # VARIATION SELECTORS
+        *(chr(cp) for cp in range(0xE0000, 0xE0080)),  # TAGS
+        *(chr(cp) for cp in range(0xE0100, 0xE01F0)),  # VARIATION SELECTORS SUPPLEMENT
+    }
+)
+
+# Tabela determinística de folding de homóglifos UTS #39 (cirílico, grego e pontuação confusável -> ASCII).
+_PII_UTS39_HOMOGLYPH_MAP: Mapping[str, str] = {
+    # Cirílico maiúsculo
+    "\u0410": "A",
+    "\u0412": "B",
+    "\u0421": "C",
+    "\u0415": "E",
+    "\u041d": "H",
+    "\u0406": "I",
+    "\u0407": "I",
+    "\u04c0": "I",
+    "\u0408": "J",
+    "\u041a": "K",
+    "\u041c": "M",
+    "\u041e": "O",
+    "\u0420": "P",
+    "\u051a": "Q",
+    "\u0405": "S",
+    "\u0422": "T",
+    "\u0474": "V",
+    "\u051c": "W",
+    "\u0425": "X",
+    "\u0423": "Y",
+    "\u04ae": "Y",
+    # Cirílico minúsculo
+    "\u0430": "a",
+    "\u0432": "b",
+    "\u0441": "c",
+    "\u0501": "d",
+    "\u0435": "e",
+    "\u04bd": "e",
+    "\u043d": "h",
+    "\u04bb": "h",
+    "\u0456": "i",
+    "\u0457": "i",
+    "\u0458": "j",
+    "\u043a": "k",
+    "\u04cf": "l",
+    "\u043c": "m",
+    "\u043e": "o",
+    "\u0440": "p",
+    "\u051b": "q",
+    "\u0455": "s",
+    "\u0442": "t",
+    "\u0475": "v",
+    "\u051d": "w",
+    "\u0445": "x",
+    "\u0443": "y",
+    "\u04af": "y",
+    # Grego maiúsculo
+    "\u0391": "A",
+    "\u0392": "B",
+    "\u03f9": "C",
+    "\u0395": "E",
+    "\u0397": "H",
+    "\u0399": "I",
+    "\u037f": "J",
+    "\u039a": "K",
+    "\u039c": "M",
+    "\u039d": "N",
+    "\u039f": "O",
+    "\u03a1": "P",
+    "\u03a4": "T",
+    "\u03a5": "Y",
+    "\u03a7": "X",
+    "\u0396": "Z",
+    # Grego minúsculo
+    "\u03b1": "a",
+    "\u03b2": "b",
+    "\u03c2": "c",
+    "\u03f2": "c",
+    "\u03b5": "e",
+    "\u03b9": "i",
+    "\u03f3": "j",
+    "\u03ba": "k",
+    "\u03bc": "m",
+    "\u03b7": "n",
+    "\u03bf": "o",
+    "\u03c1": "p",
+    "\u03c4": "t",
+    "\u03c5": "u",
+    "\u03bd": "v",
+    "\u03c7": "x",
+    "\u03b6": "z",
+    # Pontuação confusável (UTS #39 -> ASCII)
+    "\u2010": "-",
+    "\u2011": "-",
+    "\u2012": "-",
+    "\u2013": "-",
+    "\u2014": "-",
+    "\u2212": "-",
+    "\u2024": ".",
+    "\u3002": ".",
+    "\u2044": "/",
+    "\u2215": "/",
+}
+
+_PII_INVISIBLE_TRANSLATION_TABLE: dict[int, None] = {
+    ord(ch): None for ch in _PII_INVISIBLE_AND_BIDI_CHARS
+}
+
+_PII_NORMALIZATION_TRANSLATION_TABLE: dict[int, str | None] = {
+    **_PII_INVISIBLE_TRANSLATION_TABLE,
+    **{ord(src): dst for src, dst in _PII_UTS39_HOMOGLYPH_MAP.items()},
+}
+
+
+def normalize_for_pii_detection(text: str) -> str:
+    """Normaliza texto somente para leitura na detecção de PII (invisíveis/fillers/bidi/Cf + NFKC + UTS #39 + strip `Mn`)."""
+    cleaned = text.translate(_PII_INVISIBLE_TRANSLATION_TABLE)
+    folded = unicodedata.normalize("NFKC", cleaned).translate(_PII_NORMALIZATION_TRANSLATION_TABLE)
+    nfd = unicodedata.normalize("NFD", folded)
+    return "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Cf"))
+
+
 __all__ = [
     "AGI_N1_RECEIPT_SEALED_SIGNATURE",
     "AGI_N1_RECEIPT_SEALED_TOPIC0",
@@ -1425,6 +1599,7 @@ __all__ = [
     "keccak256_hex",
     "normalize_address",
     "normalize_bytes32",
+    "normalize_for_pii_detection",
     "normalize_workload_id",
     "pad32",
     "parse_effect_ledger_transition_json",

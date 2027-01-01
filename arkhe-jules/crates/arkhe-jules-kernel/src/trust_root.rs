@@ -1,12 +1,10 @@
 use crate::evidence::{KeyVerificationError, SignerRole, TrustedKeyRegistry};
-use arkhe_jules_core::{cbor, ContentHash, Timestamp, WorkerExecutionRecord};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use serde::{
-    de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
-    Deserialize, Serialize,
+use arkhe_jules_core::{
+    cbor, parse_strict_json_str, ContentHash, Timestamp, WorkerExecutionRecord,
 };
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fmt;
 use thiserror::Error;
 
 pub const TRUST_ROOT_MANIFEST_DOMAIN: &str = "ARKHE/JULES/TRUST_ROOT/v1";
@@ -129,104 +127,6 @@ fn decode_fixed_hex<const N: usize>(input: &str, field: &str) -> Result<[u8; N],
     Ok(arr)
 }
 
-struct DuplicateKeyGuard<'a>(&'a mut Option<String>);
-
-impl<'de> DeserializeSeed<'de> for DuplicateKeyGuard<'_> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for DuplicateKeyGuard<'_> {
-    type Value = ();
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("qualquer valor JSON válido sem chaves duplicadas")
-    }
-
-    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_none<E>(self) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_any(self)
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        while seq.next_element_seed(DuplicateKeyGuard(self.0))?.is_some() {}
-        Ok(())
-    }
-
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        let mut seen = HashSet::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if !seen.insert(key.clone()) {
-                *self.0 = Some(key);
-                return Err(de::Error::custom("chave JSON duplicada"));
-            }
-            map.next_value_seed(DuplicateKeyGuard(self.0))?;
-        }
-        Ok(())
-    }
-}
-
-fn reject_duplicate_json_keys(json: &str) -> Result<(), TrustRootError> {
-    let mut duplicate_key = None;
-    let mut deserializer = serde_json::Deserializer::from_str(json);
-    let scan = DuplicateKeyGuard(&mut duplicate_key).deserialize(&mut deserializer);
-    if let Some(key) = duplicate_key {
-        return Err(TrustRootError::Json(format!(
-            "chave JSON duplicada detectada: {key}"
-        )));
-    }
-    scan.map_err(|e| TrustRootError::Json(e.to_string()))?;
-    deserializer
-        .end()
-        .map_err(|e| TrustRootError::Json(e.to_string()))
-}
-
 impl TrustRootManifest {
     /// Computes the canonical domain-separated digest of the unsigned manifest body.
     pub fn digest(&self) -> Result<ContentHash, TrustRootError> {
@@ -325,11 +225,10 @@ impl TrustRootManifest {
         }
     }
 
-    /// Parses a JSON-encoded `TrustRootManifest` fail-closed, rejecting duplicate
-    /// JSON keys at any nesting level and unknown fields.
+    /// Parses a JSON-encoded `TrustRootManifest` under strict F0.1 closed-schema semantics,
+    /// rejecting duplicate JSON keys at any nesting level and unknown fields.
     pub fn from_json_str(json: &str) -> Result<Self, TrustRootError> {
-        reject_duplicate_json_keys(json)?;
-        serde_json::from_str(json).map_err(|e| TrustRootError::Json(e.to_string()))
+        parse_strict_json_str(json).map_err(|e| TrustRootError::Json(e.to_string()))
     }
 
     /// Verifies the manifest signature against `pinned_root_key` and constructs

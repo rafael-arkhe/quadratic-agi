@@ -24,7 +24,6 @@ assert_tcb_isolated()
 
 from agi_n1_stages.compliance import (  # noqa: E402
     export_independent_audit_trail,
-    export_usf_p7_compliance_bundle,
     validate_m6_compliance,
 )
 
@@ -110,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
         if core_src.is_dir() and str(core_src) not in sys.path:
             sys.path.insert(0, str(core_src))
         try:
-            from agi_core.usf_p7_studio import UsfP7StudioAdapter
+            from agi_core.usf_p7_studio import export_usf_p7_compliance_bundle
         except ImportError as exc:
             raise RuntimeError(
                 "FAIL_CLOSED: núcleo agi_core.usf_p7_studio indisponível para exportar bundle USF P7."
@@ -118,10 +117,10 @@ def main(argv: list[str] | None = None) -> int:
 
         usf_bundle = export_usf_p7_compliance_bundle(
             stage0_receipts=stage0_receipts,
-            usf_p7_provider=UsfP7StudioAdapter(),
             output_path=args.export_usf_p7_bundle,
             ac_matrix_telemetry_source=args.ac_matrix_telemetry,
             now_utc=args.now_utc,
+            export_independent_audit_trail=export_independent_audit_trail,
         )
         telemetry_summary = usf_bundle["ac_matrix_telemetry"]
         output_payload["usf_p7"] = {
@@ -137,6 +136,8 @@ def main(argv: list[str] | None = None) -> int:
             "ac_matrix_implemented_lab_count": telemetry_summary["implemented_lab_count"],
             "ac_matrix_telemetry_reason_pt_br": telemetry_summary["reason_pt_br"],
         }
+    else:
+        assert_tcb_isolated()
 
     if "agi_core.copilot" in sys.modules:
         raise AssertionError(

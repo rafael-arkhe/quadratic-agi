@@ -7,20 +7,17 @@ use arkhe_jules_core::{
 };
 use arkhe_jules_daemon::{
     bind_restricted_unix_listener, build_shadow_evaluator_from_config, check_daemon_health,
-    run_unix_server_with_shutdown, shutdown_signal, AsyncSqliteJournal, DaemonService,
-    HttpKmsSigner, JulesSessionExecutor, KmsTlsConfig, L10QuarantineGuard, PeerAuthPolicy,
-    ShadowBackendCliConfig, UnixSafetyPlaneClient, DEFAULT_SAFETY_PLANE_TIMEOUT,
+    load_verifier_config, run_unix_server_with_shutdown, shutdown_signal, AsyncSqliteJournal,
+    DaemonService, HttpKmsSigner, JulesSessionExecutor, KmsTlsConfig, L10QuarantineGuard,
+    PeerAuthPolicy, ShadowBackendCliConfig, UnixSafetyPlaneClient, DEFAULT_SAFETY_PLANE_TIMEOUT,
     DEFAULT_SHUTDOWN_TIMEOUT_SECS,
 };
 use arkhe_jules_kernel::TrustRootManifest;
 use arkhe_jules_router::ReviewPolicy;
 use arkhe_jules_safety_sidecar::{bind_loopback_metrics_listener, serve_loopback_metrics};
-use arkhe_jules_verifier::{
-    SandboxVerificationRunner, SandboxVerifierConfig, MAX_VERIFIER_CONFIG_BYTES,
-};
+use arkhe_jules_verifier::SandboxVerificationRunner;
 use clap::Parser;
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -201,44 +198,6 @@ fn resolve_pinned_workload_id(
         }
     }
     Ok(manifest_wid)
-}
-
-fn load_verifier_config(path: &Path) -> Result<SandboxVerifierConfig> {
-    let file = std::fs::File::open(path).with_context(|| {
-        format!(
-            "falha ao abrir configuração do verificador em sandbox em {}",
-            path.display()
-        )
-    })?;
-    let mut raw = Vec::new();
-    file.take((MAX_VERIFIER_CONFIG_BYTES + 1) as u64)
-        .read_to_end(&mut raw)
-        .with_context(|| {
-            format!(
-                "falha ao ler configuração do verificador em sandbox em {}",
-                path.display()
-            )
-        })?;
-    if raw.len() > MAX_VERIFIER_CONFIG_BYTES {
-        anyhow::bail!(
-            "FAIL_CLOSED: arquivo de configuração do verificador em {} excede o limite de {} bytes",
-            path.display(),
-            MAX_VERIFIER_CONFIG_BYTES
-        );
-    }
-    let config: SandboxVerifierConfig = serde_json::from_slice(&raw).with_context(|| {
-        format!(
-            "falha ao interpretar JSON de SandboxVerifierConfig em {}",
-            path.display()
-        )
-    })?;
-    config.validate().map_err(|err| {
-        anyhow::anyhow!(
-            "FAIL_CLOSED: configuração do verificador em {} inválida: {err}",
-            path.display()
-        )
-    })?;
-    Ok(config)
 }
 
 fn load_verifier_signing_key(path: &Path) -> Result<SigningKey> {
@@ -765,7 +724,7 @@ mod tests {
         );
 
         let oversized = dir.join("oversized.json");
-        let padding = " ".repeat(MAX_VERIFIER_CONFIG_BYTES + 1);
+        let padding = " ".repeat(arkhe_jules_verifier::MAX_VERIFIER_CONFIG_BYTES + 1);
         std::fs::write(
             &oversized,
             format!(
@@ -777,6 +736,67 @@ mod tests {
         assert!(
             oversized_err.to_string().contains("FAIL_CLOSED"),
             "arquivo acima de MAX_VERIFIER_CONFIG_BYTES deve falhar fechado: {oversized_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_verifier_config_rejects_f01_duplicate_keys_nfc_collision_and_trailing_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-verifier-cfg-f01-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let duplicate_key = dir.join("dup-key.json");
+        std::fs::write(
+            &duplicate_key,
+            r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]],"allowed_commands":[["true"]]}"#,
+        )
+        .unwrap();
+        let err = load_verifier_config(&duplicate_key)
+            .expect_err("chave JSON duplicada deve falhar fechado sob F0.1");
+        assert!(
+            format!("{err:#}").contains("F0.1"),
+            "erro deve mencionar F0.1: {err:#}"
+        );
+
+        let unicode_escape_dup = dir.join("unicode-escape-dup.json");
+        std::fs::write(
+            &unicode_escape_dup,
+            r#"{"signer_key_id":"a","\u0073igner_key_id":"b","repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]]}"#,
+        )
+        .unwrap();
+        assert!(
+            load_verifier_config(&unicode_escape_dup).is_err(),
+            "chave duplicada via escape \\uXXXX deve falhar fechado sob F0.1"
+        );
+
+        let nfc_collision = dir.join("nfc-collision.json");
+        std::fs::write(
+            &nfc_collision,
+            "{\"repo_sources\":{\"caf\u{00e9}\":\"/tmp/a\",\"cafe\u{0301}\":\"/tmp/b\"},\"allowed_commands\":[[\"cargo\",\"test\"]]}",
+        )
+        .unwrap();
+        assert!(
+            load_verifier_config(&nfc_collision).is_err(),
+            "colisão Unicode NFC em repo_sources deve falhar fechado sob F0.1"
+        );
+
+        let trailing_tokens = dir.join("trailing.json");
+        std::fs::write(
+            &trailing_tokens,
+            r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]]}{"extra":1}"#,
+        )
+        .unwrap();
+        assert!(
+            load_verifier_config(&trailing_tokens).is_err(),
+            "tokens remanescentes após JSON raiz devem falhar fechado sob F0.1"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

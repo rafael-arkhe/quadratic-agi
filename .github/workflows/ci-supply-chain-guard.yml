@@ -2,6 +2,15 @@ name: CI Supply Chain Guard
 
 on:
   pull_request:
+    paths:
+      - ".github/workflows/**"
+      - ".github/actions/**"
+      - "**/go.mod"
+      - "**/go.sum"
+      - "**/requirements*.txt"
+      - "**/*.kt"
+      - "pyproject.toml"
+      - "uv.lock"
   push:
     branches:
       - main
@@ -9,6 +18,12 @@ on:
     paths:
       - ".github/workflows/**"
       - ".github/actions/**"
+      - "**/go.mod"
+      - "**/go.sum"
+      - "**/requirements*.txt"
+      - "**/*.kt"
+      - "pyproject.toml"
+      - "uv.lock"
   workflow_dispatch:
 
 concurrency:
@@ -21,7 +36,20 @@ permissions:
 jobs:
   supply-chain-guard:
     name: CI Supply Chain Audit
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml@975f57638ba65f8072312bc70ed74c983705708c # main
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml@7055407fd95a4a1cdb5cdb57a95dee659aa9b204 # main
     with:
-      guard_ref: 975f57638ba65f8072312bc70ed74c983705708c
+      guard_ref: 7055407fd95a4a1cdb5cdb57a95dee659aa9b204
       artifact_name: ci-supply-chain-report-quadratic-agi
+
+  trivy-scan:
+    name: Trivy Security Scan (fail-closed)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-trivy-scan.yml@cdd19cf57bc7c770dda81ea7a15a5549f8133837 # reusable-trivy-scan
+    with:
+      scan_type: fs
+      scan_ref: .
+      scanners: vuln,misconfig,secret
+      severity: HIGH,CRITICAL
+      exit_code: "1"
+      skip_dirs: target,node_modules,.venv,venv,vendor,dist,docs,tests
+      format: table
+      ignore_unfixed: true

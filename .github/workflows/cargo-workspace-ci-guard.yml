@@ -28,3 +28,68 @@ jobs:
 
       - name: Validar manifestos Cargo e bloquear dependência direta de fips204
         run: python3 scripts/check_cargo_manifests.py --repo-root .
+
+  federation-pin-convergence:
+    name: Validar convergência multi-repo de pins Cargo (arkhe-chain)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detectar alterações em manifestos Cargo
+        id: cargo-diff
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "run=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if [[ "${EVENT_NAME}" == "pull_request" && -n "${BASE_REF}" ]]; then
+            CHANGED="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            CHANGED="$(git diff --name-only HEAD~1..HEAD)"
+          else
+            echo "run=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if printf '%s\n' "${CHANGED}" | grep -Eq '(^|/)Cargo\.toml$|(^|/)Cargo\.lock$|^\.github/workflows/cargo-workspace-ci-guard\.yml$'; then
+            echo "run=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "run=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout de rafael-arkhe/arkhe-chain para verificação de contrato
+        if: steps.cargo-diff.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe-chain
+          path: .federation-check/arkhe-chain
+          fetch-depth: 0
+          token: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Checkout de rafael-arkhe/arkhe para verificação cruzada de pins
+        if: steps.cargo-diff.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe
+          path: .federation-check/arkhe
+          token: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Verificar convergência multi-repo de pins (verify_federation_contract.py)
+        if: steps.cargo-diff.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          python3 .federation-check/arkhe-chain/scripts/verify_federation_contract.py \
+            .federation-check/arkhe \
+            .federation-check/arkhe-chain \
+            . \
+            --check-harness-parity

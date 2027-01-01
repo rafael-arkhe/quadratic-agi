@@ -494,22 +494,40 @@ def test_compliance_verifier_blocks_unicode_obfuscated_pii_cnpj_phone_and_human_
         ("cpf_zwsp", "receipts", "Cliente CPF 123\u200b.456.789-01"),
         ("cpf_en_dash", "receipts", "Cliente CPF 123.456.789\u201301"),
         ("cpf_soft_hyphen", "receipts", "Cliente CPF 123.456.\u00ad789-01"),
+        ("cpf_hangul_filler", "receipts", "Cliente CPF 123\u3164.456.789-01"),
+        ("cpf_braille_blank", "receipts", "Cliente CPF 123\u2800.456.789-01"),
+        ("cpf_halfwidth_hangul_filler", "receipts", "Cliente CPF 123\uffa0.456.789-01"),
+        ("cpf_variation_selector", "receipts", "Cliente CPF 123\ufe00.456\ufe0f.789-01"),
+        ("cpf_combining_mark_mn", "receipts", "Cliente CPF 123\u0301.456.789-01"),
         ("email_zwsp", "receipts", "Contato joao\u200b@exemplo.com.br"),
+        (
+            "email_uts39_cyrillic_greek",
+            "receipts",
+            "Contato j\u043e\u03b1o@\u0435x\u0435mpl\u03bf.c\u043em.br",
+        ),
         ("sensitive_marker_zwsp", "receipts", "Marcador SENHA\u200b_BANCO detectado"),
+        ("sensitive_marker_uts39", "receipts", "Marcador R\u0410W_PII_L\u0415\u0410K detectado"),
         ("raw_cnpj", "receipts", "Empresa CNPJ 12.345.678/0001-99"),
+        (
+            "cnpj_uts39_obfuscated",
+            "receipts",
+            "Empresa CNPJ 12\u2024345\u3002678\u20440001\u201399",
+        ),
+        ("cnpj_hangul_filler", "receipts", "Empresa CNPJ 12.345\u3164.678/0001-99"),
+        (
+            "fullwidth_cpf_json_key",
+            "receipts",
+            '{"\uff43\uff50\uff46":"\uff11\uff12\uff13\uff0e\uff14\uff15\uff16\uff0e\uff17\uff18\uff19\uff0d\uff10\uff11"}',
+        ),
         ("raw_phone_br", "receipts", "Telefone +55 (11) 98765-4321"),
         ("human_decision_cpf", "human_decisions", "Operador registrou CPF 123.456.789-01"),
         ("human_decision_email", "human_decisions", "Operador registrou maria@exemplo.com.br"),
-        ("cpf_hangul_filler", "receipts", "Cliente CPF 123\u3164.456.789-01"),
-        ("cpf_braille_blank", "receipts", "Cliente CPF 123.456\u2800.789-01"),
-        ("cpf_variation_selector", "receipts", "Cliente CPF 123.456.789\ufe00-01"),
         ("cpf_combining_acute", "receipts", "Cliente CPF 123.456.78\u03019-01"),
         (
             "human_decision_email_cyrillic",
             "human_decisions",
             "Operador registrou m\u0430ria@exemplo.com.br",
         ),
-        ("cnpj_hangul_filler", "receipts", "Empresa CNPJ 12.345\u3164.678/0001-99"),
     )
 
     for label, target_section, leaked_value in vectors:
@@ -527,12 +545,9 @@ def test_compliance_verifier_blocks_unicode_obfuscated_pii_cnpj_phone_and_human_
 
 
 def test_pii_unicode_normalization_parity_preserves_minimal_tcb() -> None:
-    """Garante paridade determinística entre `agi_n1_receipt_canon` e `agi_n1_stages.safety` sem violar o TCB mínimo."""
-    from agi_n1_stages.safety import (
-        _PII_INVISIBLE_AND_BIDI_CHARS,
-        _PII_UTS39_HOMOGLYPH_MAP,
-        normalize_for_pii_detection,
-    )
+    """Garante fonte única determinística entre `agi_n1_receipt_canon` e `agi_n1_stages.safety` sem violar o TCB mínimo."""
+    from agi_n1_stages import safety
+    from agi_n1_stages.safety import normalize_for_pii_detection
     from agievm_verifier.agi_n1_receipt_canon import (
         PII_INVISIBLE_AND_BIDI_CHARS,
         PII_UTS39_HOMOGLYPH_MAP,
@@ -540,8 +555,13 @@ def test_pii_unicode_normalization_parity_preserves_minimal_tcb() -> None:
     )
 
     assert "agi_core.copilot" not in sys.modules
-    assert PII_INVISIBLE_AND_BIDI_CHARS == _PII_INVISIBLE_AND_BIDI_CHARS
-    assert dict(PII_UTS39_HOMOGLYPH_MAP) == dict(_PII_UTS39_HOMOGLYPH_MAP)
+    assert normalize_for_pii_detection is normalize_for_pii_scan
+    assert not hasattr(safety, "_PII_INVISIBLE_AND_BIDI_CHARS")
+    assert not hasattr(safety, "_PII_UTS39_HOMOGLYPH_MAP")
+    assert "\u3164" in PII_INVISIBLE_AND_BIDI_CHARS
+    assert "\u2800" in PII_INVISIBLE_AND_BIDI_CHARS
+    assert "\uffa0" in PII_INVISIBLE_AND_BIDI_CHARS
+    assert PII_UTS39_HOMOGLYPH_MAP["\u2015"] == "-"
 
     parity_samples = (
         "Atendimento regular sem dados pessoais",
@@ -841,4 +861,108 @@ def test_external_verifiers_ast_forbids_assert_statements() -> None:
         ]
         assert tcb_calls, (
             f"{script_path.name} deve invocar explicitamente `assert_tcb_isolated(...)`"
+        )
+
+
+def test_external_verifier_rejects_whitespace_smuggled_ed25519_hex(tmp_path: Path) -> None:
+    """Teste consumidor fail-first: `_verify_ed25519` deve rejeitar whitespace ASCII em hex.
+
+    Se `bytes.fromhex()` voltar a ser usado sem validação hexadecimal estrita
+    (`parse_strict_hex_bytes`), qualquer espaço/quebra de linha/tab embutido nas chaves ou
+    assinaturas Ed25519 passa silenciosamente e este teste falha imediatamente.
+    """
+    orchestrator, consents = _build_orchestrator()
+    attendant_key = Ed25519PrivateKey.generate()
+
+    case = CaseInput(
+        case_id="case-hex-whitespace-01",
+        text="Solicitação regular sem PII bruto para auditoria de hex estrito",
+        consent_scope="consent-lgpd-atendimento-v1",
+        risk_score_bps=1500,
+        complexity_bps=2500,
+        evidence_refs=("ev-hex-ws-01",),
+        evidence_coverage_bps=9400,
+        baseline_aht_ms=120_000,
+    )
+    out = orchestrator.process_case(case, now_epoch=NOW_EPOCH)
+    hd = orchestrator.record_human_decision(
+        receipt=out.receipt,
+        attendant_id="atendente-01",
+        attendant_private_key=attendant_key,
+        decision_kind="APPROVED_BY_HUMAN",
+        final_action_payload="acao-final-hex-estrito",
+        baseline_aht_ms=120_000,
+        now_epoch=NOW_EPOCH,
+    )
+
+    valid_bundle = {
+        "pinned_models": {"arkhe-copilot-n1": "1.1.0"},
+        "consent_scopes": [c.to_dict() for c in consents.values()],
+        "receipts": [out.receipt.to_dict()],
+        "human_decisions": [hd.to_dict()],
+    }
+
+    rc_valid, out_valid = _run_external_verifier(valid_bundle, tmp_path)
+    assert rc_valid == 0, f"Bundle canônico deveria passar: {out_valid}"
+    assert out_valid["ok"] is True
+
+    def _inject_internal_ws(hex_val: str, sep: str) -> str:
+        prefix = "0x" if hex_val.startswith("0x") else ""
+        body = hex_val[len(prefix) :]
+        return f"{prefix}{body[:12]}{sep}{body[12:]}"
+
+    mutations: list[tuple[str, str, str]] = [
+        (
+            "proposal_signer_pubkey",
+            "assinatura criptográfica da proposta inválida",
+            "0x " + valid_bundle["receipts"][0]["proposal_signer_pubkey"].removeprefix("0x"),
+        ),
+        (
+            "proposal_signature",
+            "assinatura criptográfica da proposta inválida",
+            _inject_internal_ws(valid_bundle["receipts"][0]["proposal_signature"], "\n"),
+        ),
+        (
+            "safety_signer_pubkey",
+            "assinatura do SafetyPlane inválida",
+            _inject_internal_ws(
+                valid_bundle["receipts"][0]["safety_decision"]["safety_signer_pubkey"],
+                " ",
+            ),
+        ),
+        (
+            "safety_signature",
+            "assinatura do SafetyPlane inválida",
+            " " + valid_bundle["receipts"][0]["safety_decision"]["signature"] + "\t",
+        ),
+        (
+            "attendant_pubkey",
+            "assinatura do atendente humano inválida",
+            _inject_internal_ws(valid_bundle["human_decisions"][0]["attendant_pubkey"], "\t"),
+        ),
+        (
+            "attendant_signature",
+            "assinatura do atendente humano inválida",
+            valid_bundle["human_decisions"][0]["attendant_signature"] + "\r\n",
+        ),
+    ]
+
+    for field_tag, expected_err, mutated_hex in mutations:
+        mutated = copy.deepcopy(valid_bundle)
+        if field_tag in ("proposal_signer_pubkey", "proposal_signature"):
+            mutated["receipts"][0][field_tag] = mutated_hex
+        elif field_tag == "safety_signer_pubkey":
+            mutated["receipts"][0]["safety_decision"]["safety_signer_pubkey"] = mutated_hex
+        elif field_tag == "safety_signature":
+            mutated["receipts"][0]["safety_decision"]["signature"] = mutated_hex
+        else:
+            mutated["human_decisions"][0][field_tag] = mutated_hex
+
+        rc, output = _run_external_verifier(mutated, tmp_path)
+        assert rc != 0, (
+            f"Campo {field_tag} com whitespace embutido foi aceito indevidamente: {output}"
+        )
+        assert output["ok"] is False
+        assert any(expected_err in err for err in output["errors"]), (
+            f"Erro esperado {expected_err!r} ausente para {field_tag}: {output['errors']}"
         )

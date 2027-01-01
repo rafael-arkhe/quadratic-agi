@@ -1144,18 +1144,36 @@ def test_copilot_blocks_unicode_obfuscated_pii_and_enforces_f01_strict_json(
     )
     assert clean_proposal.proposal_id == "prop-unicode-f01-001"
 
-    # 1. N1Proposal rejeita CPF, CNPJ, e-mail, telefone e chaves JSON ofuscadas (fillers, fullwidth, UTS #39 e Cf).
+    # 1. N1Proposal rejeita CPF, CNPJ, e-mail, telefone e chaves JSON ofuscadas com todos os 6 vetores Unicode + fullwidth.
+    from agi_n1_stages.safety import normalize_for_pii_detection
+    from agievm_verifier.agi_n1_receipt_canon import normalize_for_pii_scan
+
+    assert normalize_for_pii_detection is normalize_for_pii_scan
+
     obfuscated_pii_payloads = [
         "Cliente CPF 123.\u200b456.789\u201301",
         "Cliente CPF 123.456.\u00ad789-01",
         "Cliente CPF 123\u3164.456.789-01",
-        "Empresa CNPJ 12.345.678/0001-99",
+        "Cliente CPF 123\u2800.456.789-01",
+        "Cliente CPF 123\uffa0.456.789-01",
+        "Cliente CPF 123\ufe00.456\ufe0f.789-01",
+        "Cliente CPF 123\u0301.456.789-01",
         "Contato jo\u200bao@exe\u00admplo.com.br",
         "Contato m\u0430ria@exemplo.com.br",
+        "Contato j\u043e\u03b1o@\u0435x\u0435mpl\u03bf.c\u043em.br",
+        "Empresa CNPJ 12.345.678/0001-99",
+        "Empresa CNPJ 12\u2024345\u3164.678\u20440001\u201399",
         "Telefone (11) 9\u200b8765\u20134321",
         "Telefone (11) 987\u00ad65-4321",
         '{"c\u200bpf":"valor-ofuscado"}',
-        '{"\uff43\uff50\uff46":"valor-fullwidth"}',
+        '{"\uff43\uff50\uff46":"valor-ofuscado"}',
+        '{"\uff43\uff4e\uff50\uff4a":"valor-ofuscado"}',
+        '{"\u0441\u0440f":"valor-ofuscado"}',
+        '{"c\u3164pf":"valor-ofuscado"}',
+        '{"c\u2800pf":"valor-ofuscado"}',
+        '{"c\uffa0pf":"valor-ofuscado"}',
+        '{"c\ufe00pf":"valor-ofuscado"}',
+        '{"c\u0301pf":"valor-ofuscado"}',
         '{"e\u00admail":"sem-arroba"}',
         '{"tele\u200bfone":"0000"}',
     ]
@@ -1309,3 +1327,51 @@ def test_copilot_blocks_unicode_obfuscated_pii_and_enforces_f01_strict_json(
                         f"{py_file.name}:L{node.lineno}: json.{func.attr}() sem allow_nan=False"
                     )
     assert ast_violations == [], f"Violações AST AACA/F0.1 em copilot/*.py: {ast_violations}"
+
+
+def test_copilot_schemas_hex_normalizers_reject_ascii_whitespace_fail_closed() -> None:
+    """Rejeita fail-closed espaços/quebras de linha em `schemas.normalize_{bytes32,address,hex_bytes}`."""
+    from agi_core.copilot.schemas import (
+        normalize_address,
+        normalize_bytes32,
+        normalize_hex_bytes,
+    )
+
+    for bad_b32 in ("0x" + ("ab" * 31) + "  ", "0x" + ("ab" * 31) + "\n\t"):
+        with pytest.raises(ValueError):
+            normalize_bytes32(bad_b32, "proposal_hash")
+
+    for bad_addr in ("0x" + ("cd" * 19) + "  ", "0x" + ("cd" * 19) + "\t\n"):
+        with pytest.raises(ValueError):
+            normalize_address(bad_addr, "gate_address")
+
+    for bad_bytes in ("0xab cd", "0x  ", "0xabcd\n\r", "0x\t\t"):
+        with pytest.raises(ValueError):
+            normalize_hex_bytes(bad_bytes, "signature")
+
+
+@pytest.mark.parametrize("ws", [" ", "\t", "\n"])
+def test_f01_copilot_schemas_and_effect_ledger_reject_ascii_whitespace_hex(ws: str) -> None:
+    """F0.1: `copilot.schemas` e `validate_aaca_digest_hex` rejeitam whitespace ASCII em hex."""
+    from agi_core.copilot.effect_ledger import AacaOperationalSeamError, validate_aaca_digest_hex
+    from agi_core.copilot.schemas import (
+        normalize_address,
+        normalize_bytes32,
+        normalize_hex_bytes,
+    )
+
+    assert normalize_hex_bytes("0x") == "0x"
+    assert normalize_bytes32("0x" + ("ab" * 32)) == "0x" + ("ab" * 32)
+    assert normalize_address("0x" + ("cd" * 20)) == "0x" + ("cd" * 20)
+    assert validate_aaca_digest_hex("ab" * 32, field_name="digest") == "ab" * 32
+
+    with pytest.raises(ValueError):
+        normalize_bytes32("0x" + ("aa" * 31) + (ws * 2), "bytes32")
+    with pytest.raises(ValueError):
+        normalize_address("0x" + ("bb" * 19) + (ws * 2), "address")
+    for bad_hex in (f"0xaa{ws * 2}bb", f"{ws * 2}", f"0x{ws * 2}"):
+        with pytest.raises(ValueError):
+            normalize_hex_bytes(bad_hex, "bytes")
+
+    with pytest.raises(AacaOperationalSeamError, match="FAIL_CLOSED"):
+        validate_aaca_digest_hex(("ab" * 31) + (ws * 2), field_name="digest")

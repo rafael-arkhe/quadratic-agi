@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping, Sequence
 from enum import IntEnum
 
@@ -38,6 +39,20 @@ class EnvelopeVerdict(IntEnum):
     APPROVED = 0
     HOLD = 1
     REVOKE = 2
+
+
+class EpQuorumRiskTier(IntEnum):
+    """Espelho canônico do enum `ISafetyPlaneV4.EpQuorumRiskTier` (2-HIGH / 3-CRITICAL)."""
+
+    NONE = 0
+    HIGH = 1
+    CRITICAL = 2
+
+
+EP_QUORUM_HIGH_THRESHOLD: int = 2
+EP_QUORUM_CRITICAL_THRESHOLD: int = 3
+EP_QUORUM_MIN_WINDOW_SECS: int = 24 * 3600
+EP_QUORUM_MAX_WINDOW_SECS: int = 72 * 3600
 
 
 # Raiz SHA-256 canônica de `formal/constitutional_invariants.json` (INV-ARKHE-01..18).
@@ -106,6 +121,21 @@ class ReasonCodes:
         "REJECTED_SEAM_S7_ENVELOPE_HARDWARE_MISMATCH"
     )
 
+    # Códigos canônicos da extensão EP-QUORUM (SafetyPlane ISafetyPlaneV4 / ISafetyPlaneV5 R-I36..R-I37).
+    REJECTED_EP_QUORUM_NOT_FOUND: bytes = _keccak_str("REJECTED_EP_QUORUM_NOT_FOUND")
+    REJECTED_EP_QUORUM_REVOKED: bytes = _keccak_str("REJECTED_EP_QUORUM_REVOKED")
+    REJECTED_EP_QUORUM_INVALID_WINDOW: bytes = _keccak_str("REJECTED_EP_QUORUM_INVALID_WINDOW")
+    REJECTED_EP_QUORUM_EXPIRED: bytes = _keccak_str("REJECTED_EP_QUORUM_EXPIRED")
+    REJECTED_EP_QUORUM_INSUFFICIENT: bytes = _keccak_str("REJECTED_EP_QUORUM_INSUFFICIENT")
+    REJECTED_EP_QUORUM_OUT_OF_ORDER: bytes = _keccak_str("REJECTED_EP_QUORUM_OUT_OF_ORDER")
+    REJECTED_EP_QUORUM_RISK_MISMATCH: bytes = _keccak_str("REJECTED_EP_QUORUM_RISK_MISMATCH")
+    REJECTED_EP_QUORUM_LEASH_REQUIRED: bytes = _keccak_str("REJECTED_EP_QUORUM_LEASH_REQUIRED")
+    REJECTED_EP_QUORUM_LEASH_INVALID: bytes = _keccak_str("REJECTED_EP_QUORUM_LEASH_INVALID")
+    REJECTED_EP_QUORUM_LEASH_EXPIRED: bytes = _keccak_str("REJECTED_EP_QUORUM_LEASH_EXPIRED")
+    REJECTED_EP_QUORUM_ZOMBIE_BOUND_VIOLATION: bytes = _keccak_str(
+        "REJECTED_EP_QUORUM_ZOMBIE_BOUND_VIOLATION"
+    )
+
     SCHEME_ECDSA_SECP256K1: bytes = _keccak_str("ECDSA_SECP256K1")
     SCHEME_EIP1271: bytes = _keccak_str("EIP1271")
     SCHEME_P256_SECP256R1: bytes = _keccak_str("P256_SECP256R1")
@@ -117,6 +147,32 @@ _REASON_CODE_NAMES: dict[bytes, str] = {
     for name, value in vars(ReasonCodes).items()
     if not name.startswith("_") and isinstance(value, bytes)
 }
+
+
+_STRICT_HEX_RE = re.compile(r"[0-9a-fA-F]+")
+
+
+def _decode_strict_hex(
+    clean_hex: str,
+    *,
+    expected_len: int | None = None,
+    allow_empty: bool = False,
+    field_name: str = "hex",
+) -> bytes:
+    """Valida dígitos hexadecimais ASCII estritos em O(L) antes de `bytes.fromhex()`."""
+    if not clean_hex:
+        if not allow_empty:
+            raise ValueError(f"{field_name} hexadecimal vazio")
+        raw = b""
+    else:
+        if len(clean_hex) % 2 != 0 or _STRICT_HEX_RE.fullmatch(clean_hex) is None:
+            raise ValueError(f"{field_name} hexadecimal inválido: {clean_hex!r}")
+        raw = bytes.fromhex(clean_hex)
+    if expected_len is not None and len(raw) != expected_len:
+        raise ValueError(
+            f"{field_name} deve ter exatamente {expected_len} bytes (obtido {len(raw)})"
+        )
+    return raw
 
 
 def decode_reason_code(reason_code: bytes | str) -> str:
@@ -132,7 +188,7 @@ def decode_reason_code(reason_code: bytes | str) -> str:
         if cleaned.startswith(("0x", "0X")):
             cleaned = cleaned[2:]
         try:
-            raw = bytes.fromhex(cleaned)
+            raw = _decode_strict_hex(cleaned, field_name="reason_code")
         except ValueError as exc:
             raise ValueError(f"reason_code hexadecimal inválido: {reason_code!r}") from exc
     else:

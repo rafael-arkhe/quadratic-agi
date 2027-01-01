@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import io
+import re
 import sys
 import tempfile
+import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -355,6 +357,90 @@ class TestCheckArkheWorkspaceMembers(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(stderr.getvalue(), "")
         self.assertIn("OK:", stdout.getvalue())
+
+    def test_cargo_lock_forbids_vulnerable_rustls_webpki_0_102(self) -> None:
+        cargo_lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
+        versions = [
+            str(pkg["version"])
+            for pkg in cargo_lock.get("package", [])
+            if pkg.get("name") == "rustls-webpki"
+        ]
+        self.assertTrue(versions, "Cargo.lock deve resolver rustls-webpki")
+        vulnerable = [v for v in versions if v.startswith("0.102.")]
+        self.assertEqual(
+            vulnerable,
+            [],
+            f"Cargo.lock ainda contém rustls-webpki 0.102.* vulnerável (GHSA-82j2-j2ch-gfr8): {vulnerable}",
+        )
+
+    def test_uv_lock_enforces_cryptography_floor_50(self) -> None:
+        uv_lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+        versions = [
+            str(pkg["version"])
+            for pkg in uv_lock.get("package", [])
+            if pkg.get("name") == "cryptography"
+        ]
+        self.assertTrue(versions, "uv.lock deve resolver cryptography")
+        below_floor: list[str] = []
+        for version in versions:
+            match = re.match(r"^(\d+)\.(\d+)\.(\d+)", version)
+            if match is None:
+                self.fail(f"Versão inválida de cryptography em uv.lock: {version}")
+            parsed = tuple(int(part) for part in match.groups())
+            if parsed < (50, 0, 0):
+                below_floor.append(version)
+        self.assertEqual(
+            below_floor,
+            [],
+            "uv.lock contém cryptography < 50.0.0 "
+            f"(CVE-2026-69247/CVE-2026-69249/GHSA-537c-gmf6-5ccf): {below_floor}",
+        )
+
+    def test_ci_workflow_pins_rust_toolchain_to_rust_toolchain_toml(self) -> None:
+        toolchain_cfg = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))
+        expected_channel = str(toolchain_cfg["toolchain"]["channel"])
+        self.assertEqual(expected_channel, "1.100.1")
+
+        ci_lines = (
+            (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8").splitlines()
+        )
+        uses_indices = [
+            idx for idx, line in enumerate(ci_lines) if "uses: dtolnay/rust-toolchain@" in line
+        ]
+        self.assertGreaterEqual(
+            len(uses_indices),
+            4,
+            "Esperadas ao menos 4 invocações de dtolnay/rust-toolchain em .github/workflows/ci.yml",
+        )
+
+        missing_pin: list[int] = []
+        toolchain_re = re.compile(
+            rf'^\s+toolchain:\s*["\']?{re.escape(expected_channel)}["\']?\s*(?:#.*)?$'
+        )
+        for idx in uses_indices:
+            uses_indent = len(ci_lines[idx]) - len(ci_lines[idx].lstrip(" "))
+            pinned = False
+            for follow in ci_lines[idx + 1 :]:
+                stripped = follow.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                indent = len(follow) - len(follow.lstrip(" "))
+                if indent < uses_indent or (indent == uses_indent and stripped.startswith("- ")):
+                    break
+                if indent == uses_indent and not stripped.startswith("with:"):
+                    break
+                if toolchain_re.match(follow):
+                    pinned = True
+                    break
+            if not pinned:
+                missing_pin.append(idx + 1)
+
+        self.assertEqual(
+            missing_pin,
+            [],
+            f"Invocações de dtolnay/rust-toolchain sem toolchain: {expected_channel!r} "
+            f"em .github/workflows/ci.yml (linhas 1-indexed): {missing_pin}",
+        )
 
 
 if __name__ == "__main__":

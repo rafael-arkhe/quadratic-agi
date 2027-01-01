@@ -4,7 +4,7 @@
 //! `SessionExecutor::create_session`, com falha fechada (`FAIL_CLOSED`) em divergência
 //! ou indisponibilidade do backend.
 
-use arkhe_jules_core::ContentHash;
+use arkhe_jules_core::{parse_strict_json_str, ContentHash};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,7 +47,7 @@ pub struct ShadowEffectSnapshot {
     pub metadata: BTreeMap<String, String>,
 }
 
-/// Contrato fechado do snapshot JSON emitido pelo adaptador KVM air-gapped
+/// Contrato fechado F0.1 do snapshot JSON emitido pelo adaptador KVM air-gapped
 /// (`tools/vm/vm-boot.py --shadow-snapshot`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -599,7 +599,7 @@ impl ShadowBackend for KvmVirtaxShadowBackend {
         let raw_json = std::fs::read_to_string(&result_path).map_err(|e| {
             ShadowEvalError::InvalidSnapshot(format!("leitura do snapshot falhou: {e}"))
         })?;
-        let record: KvmSnapshotRecord = arkhe_safety_protocol::decode_json_line(&raw_json)
+        let record: KvmSnapshotRecord = parse_strict_json_str(&raw_json)
             .map_err(|e| ShadowEvalError::InvalidSnapshot(format!("JSON inválido: {e}")))?;
 
         if !record.network_mode.contains("-nic none") {
@@ -1381,7 +1381,6 @@ mod tests {
             .await
             .expect("snapshot fechado válido deve ser aceito");
         assert_eq!(parsed, expected);
-
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

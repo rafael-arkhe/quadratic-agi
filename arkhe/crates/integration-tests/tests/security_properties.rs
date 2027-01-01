@@ -1734,7 +1734,7 @@ async fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_
         spawn_mtls_service, InMemoryWitness, MtlsServerConfig, RemoteWitness, SealedEnclaveSigner,
         TeeEvidentialService, WitnessQuorumAnchor,
     };
-    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, SanType};
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, SanType};
     use std::net::SocketAddr;
 
     // 1. Issue SPIFFE/SPIRE CA, server cert, and workload client cert.
@@ -1743,6 +1743,7 @@ async fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_
     let ca_key = KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let ca_pem = ca_cert.pem().into_bytes();
+    let ca_issuer = Issuer::new(ca_params, &ca_key);
 
     let server_spiffe =
         SpiffeIdentity::parse("spiffe://arkhe.internal/ns/tee/sa/evidence-log").unwrap();
@@ -1754,18 +1755,14 @@ async fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_
         .subject_alt_names
         .push(SanType::URI(server_spiffe.as_str().try_into().unwrap()));
     let server_key = KeyPair::generate().unwrap();
-    let server_cert = server_params
-        .signed_by(&server_key, &ca_cert, &ca_key)
-        .unwrap();
+    let server_cert = server_params.signed_by(&server_key, &ca_issuer).unwrap();
 
     let mut client_params = CertificateParams::new(vec![]).unwrap();
     client_params
         .subject_alt_names
         .push(SanType::URI(client_spiffe.as_str().try_into().unwrap()));
     let client_key = KeyPair::generate().unwrap();
-    let client_cert = client_params
-        .signed_by(&client_key, &ca_cert, &ca_key)
-        .unwrap();
+    let client_cert = client_params.signed_by(&client_key, &ca_issuer).unwrap();
 
     // 2. Provision TEE enclave signer + 2-of-3 independent witness quorum.
     let att_root_sk = SigningKey::from_bytes(&[0x55; 32]);

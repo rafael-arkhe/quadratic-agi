@@ -8,9 +8,9 @@ use arkhe_federation_proto::{
     CorrelatedAuditRecord, CrossValidationAttestation, NetworkQuarantineOrder,
     WorkloadIdentityBinding, PROTOCOL_VERSION,
 };
+use arkhe_jules_core::parse_strict_json_str;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 #[cfg(unix)]
@@ -191,23 +191,8 @@ impl AuditWriterActor {
         };
         let digest = sign_correlated_audit_record(&mut record, &self.signing_key);
 
-        let line = json!({
-            "protocol_version": record.protocol_version,
-            "instance_id": record.instance_id,
-            "region_id": record.region_id,
-            "correlation_id": record.correlation_id,
-            "logical_clock": record.logical_clock,
-            "source_component": record.source_component,
-            "stage": record.stage,
-            "intent_digest_hex": hex::encode(&record.intent_digest),
-            "error_code": record.error_code,
-            "payload_digest_hex": hex::encode(&record.payload_digest),
-            "prev_hash_hex": hex::encode(&record.prev_hash),
-            "canonical_digest_hex": hex::encode(&record.canonical_digest),
-            "signer_public_key_hex": hex::encode(&record.signer_public_key),
-            "signature_hex": hex::encode(&record.signature),
-        });
-        let mut serialized = serde_json::to_string(&line)
+        let persisted = PersistedCorrelatedAuditRecord::from(&record);
+        let mut serialized = serde_json::to_string(&persisted)
             .map_err(|e| L10BlockError::AuditSinkFailed(e.to_string()))?;
         serialized.push('\n');
 
@@ -253,6 +238,47 @@ impl AuditWriterActor {
     }
 }
 
+/// Registro NDJSON persistido de auditoria correlacionada L10 sob semântica fechada F0.1.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PersistedCorrelatedAuditRecord {
+    protocol_version: String,
+    instance_id: String,
+    region_id: String,
+    correlation_id: String,
+    logical_clock: u64,
+    source_component: String,
+    stage: String,
+    intent_digest_hex: String,
+    error_code: String,
+    payload_digest_hex: String,
+    prev_hash_hex: String,
+    canonical_digest_hex: String,
+    signer_public_key_hex: String,
+    signature_hex: String,
+}
+
+impl From<&CorrelatedAuditRecord> for PersistedCorrelatedAuditRecord {
+    fn from(record: &CorrelatedAuditRecord) -> Self {
+        Self {
+            protocol_version: record.protocol_version.clone(),
+            instance_id: record.instance_id.clone(),
+            region_id: record.region_id.clone(),
+            correlation_id: record.correlation_id.clone(),
+            logical_clock: record.logical_clock,
+            source_component: record.source_component.clone(),
+            stage: record.stage.clone(),
+            intent_digest_hex: hex::encode(&record.intent_digest),
+            error_code: record.error_code.clone(),
+            payload_digest_hex: hex::encode(&record.payload_digest),
+            prev_hash_hex: hex::encode(&record.prev_hash),
+            canonical_digest_hex: hex::encode(&record.canonical_digest),
+            signer_public_key_hex: hex::encode(&record.signer_public_key),
+            signature_hex: hex::encode(&record.signature),
+        }
+    }
+}
+
 /// Lê todos os registros [`CorrelatedAuditRecord`] de um arquivo NDJSON L10.
 pub fn read_correlated_audit_log(path: &Path) -> Result<Vec<CorrelatedAuditRecord>, String> {
     if !path.exists() {
@@ -270,56 +296,39 @@ pub fn read_correlated_audit_log(path: &Path) -> Result<Vec<CorrelatedAuditRecor
         if trimmed.is_empty() {
             continue;
         }
-        let val: Value = serde_json::from_str(trimmed).map_err(|e| {
-            format!(
-                "FAIL_CLOSED: invalid JSON in correlated audit log line {}: {e}",
-                idx + 1
-            )
-        })?;
-        let get_str = |k: &str| -> Result<String, String> {
-            val.get(k)
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .ok_or_else(|| {
-                    format!(
-                        "FAIL_CLOSED: missing string field '{k}' in audit log line {}",
-                        idx + 1
-                    )
-                })
-        };
-        let get_hex = |k: &str| -> Result<Vec<u8>, String> {
-            let s = get_str(k)?;
-            hex::decode(&s).map_err(|e| {
+        let persisted: PersistedCorrelatedAuditRecord =
+            parse_strict_json_str(trimmed).map_err(|e| {
                 format!(
-                    "FAIL_CLOSED: invalid hex field '{k}' in audit log line {}: {e}",
+                    "FAIL_CLOSED: invalid JSON in correlated audit log line {}: {e}",
+                    idx + 1
+                )
+            })?;
+        let decode_hex = |field: &str, raw: &str| -> Result<Vec<u8>, String> {
+            hex::decode(raw).map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: invalid hex field '{field}' in audit log line {}: {e}",
                     idx + 1
                 )
             })
         };
-        let logical_clock = val
-            .get("logical_clock")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| {
-                format!(
-                    "FAIL_CLOSED: missing u64 'logical_clock' in audit log line {}",
-                    idx + 1
-                )
-            })?;
         records.push(CorrelatedAuditRecord {
-            protocol_version: get_str("protocol_version")?,
-            instance_id: get_str("instance_id")?,
-            region_id: get_str("region_id")?,
-            correlation_id: get_str("correlation_id")?,
-            logical_clock,
-            source_component: get_str("source_component")?,
-            stage: get_str("stage")?,
-            intent_digest: get_hex("intent_digest_hex")?,
-            error_code: get_str("error_code")?,
-            payload_digest: get_hex("payload_digest_hex")?,
-            prev_hash: get_hex("prev_hash_hex")?,
-            canonical_digest: get_hex("canonical_digest_hex")?,
-            signer_public_key: get_hex("signer_public_key_hex")?,
-            signature: get_hex("signature_hex")?,
+            protocol_version: persisted.protocol_version,
+            instance_id: persisted.instance_id,
+            region_id: persisted.region_id,
+            correlation_id: persisted.correlation_id,
+            logical_clock: persisted.logical_clock,
+            source_component: persisted.source_component,
+            stage: persisted.stage,
+            intent_digest: decode_hex("intent_digest_hex", &persisted.intent_digest_hex)?,
+            error_code: persisted.error_code,
+            payload_digest: decode_hex("payload_digest_hex", &persisted.payload_digest_hex)?,
+            prev_hash: decode_hex("prev_hash_hex", &persisted.prev_hash_hex)?,
+            canonical_digest: decode_hex("canonical_digest_hex", &persisted.canonical_digest_hex)?,
+            signer_public_key: decode_hex(
+                "signer_public_key_hex",
+                &persisted.signer_public_key_hex,
+            )?,
+            signature: decode_hex("signature_hex", &persisted.signature_hex)?,
             acal_attestation: None,
         });
     }
@@ -616,7 +625,7 @@ pub(crate) fn load_and_verify_persisted_order(
             state_path.display()
         )
     })?;
-    let persisted: PersistedQuarantineOrder = serde_json::from_str(&raw).map_err(|e| {
+    let persisted: PersistedQuarantineOrder = parse_strict_json_str(&raw).map_err(|e| {
         format!(
             "FAIL_CLOSED: corrupted persisted quarantine state '{}': {e}",
             state_path.display()
@@ -631,4 +640,65 @@ pub(crate) fn load_and_verify_persisted_order(
         format!("FAIL_CLOSED: persisted quarantine order signature invalid: {err}")
     })?;
     Ok(Some(order))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_audit_line() -> String {
+        r#"{"protocol_version":"arkhe.federation.v1","instance_id":"inst-1","region_id":"br-sp","correlation_id":"corr-1","logical_clock":1,"source_component":"arkhe-jules-daemon","stage":"pre_dispatch","intent_digest_hex":"00112233","error_code":"NONE","payload_digest_hex":"44556677","prev_hash_hex":"8899aabb","canonical_digest_hex":"ccddeeff","signer_public_key_hex":"01020304","signature_hex":"05060708"}"#.to_string()
+    }
+
+    #[test]
+    fn read_correlated_audit_log_rejects_duplicate_keys_and_unknown_fields() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "arkhe-l10-audit-strict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. Linha válida deve ser lida com sucesso.
+        let valid_path = tmp_dir.join("valid.ndjson");
+        std::fs::write(&valid_path, format!("{}\n", valid_audit_line())).unwrap();
+        let records =
+            read_correlated_audit_log(&valid_path).expect("linha válida deve decodificar");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].correlation_id, "corr-1");
+
+        // 2. Chave JSON duplicada deve ser rejeitada fail-closed.
+        let dup_path = tmp_dir.join("duplicate.ndjson");
+        let dup_line = valid_audit_line().replacen(
+            "\"error_code\":\"NONE\"",
+            "\"error_code\":\"NONE\",\"error_code\":\"FORGED\"",
+            1,
+        );
+        std::fs::write(&dup_path, format!("{dup_line}\n")).unwrap();
+        let dup_err = read_correlated_audit_log(&dup_path)
+            .expect_err("chave duplicada no log L10 deve falhar fechado");
+        assert!(
+            dup_err.contains("FAIL_CLOSED"),
+            "erro deve conter FAIL_CLOSED: {dup_err}"
+        );
+
+        // 3. Campo desconhecido extra deve ser rejeitado fail-closed.
+        let unknown_path = tmp_dir.join("unknown.ndjson");
+        let unknown_line = format!(
+            "{},\"unexpected_audit_field\":\"smuggled\"}}",
+            valid_audit_line().trim_end_matches('}')
+        );
+        std::fs::write(&unknown_path, format!("{unknown_line}\n")).unwrap();
+        let unknown_err = read_correlated_audit_log(&unknown_path)
+            .expect_err("campo desconhecido no log L10 deve falhar fechado");
+        assert!(
+            unknown_err.contains("FAIL_CLOSED"),
+            "erro deve conter FAIL_CLOSED: {unknown_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

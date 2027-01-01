@@ -274,6 +274,7 @@ impl LoopbackMetricsBind {
 
 /// Contexto W3C opcional propagado no envelope IPC de avaliação do plano de segurança.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SafetyPlaneTraceContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traceparent: Option<String>,
@@ -316,6 +317,7 @@ pub fn sanitize_w3c_traceparent(raw: Option<&str>) -> Option<String> {
 /// Note: Public keys are NEVER accepted from callers; the daemon resolves
 /// `key_id` exclusively against its verified `TrustRootManifest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalSubmission {
     pub key_id: String,
     pub signature_hex: String,
@@ -323,6 +325,7 @@ pub struct ApprovalSubmission {
 
 /// Session execution request sent from the thin CLI to `arkhe-jules-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunSessionRequest {
     pub repo: String,
     pub branch: String,
@@ -335,6 +338,7 @@ pub struct RunSessionRequest {
 
 /// Request to promote an `AwaitingReview` operation to `Completed` using verified approver signatures.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PromoteRequest {
     pub operation_id: String,
     #[serde(default)]
@@ -370,7 +374,7 @@ pub enum ReconcileOutcome {
 }
 
 /// Top-level IPC request envelope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonRequest {
     RunSession(RunSessionRequest),
@@ -380,6 +384,35 @@ pub enum DaemonRequest {
     Health,
     /// Recuperação explícita de `JournalRecoveryState::HoldOnFault` com quarentena atômica de linhas `InFlight`.
     ReconcileJournalHold,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyIpcPayload {}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum DaemonRequestWire {
+    RunSession(RunSessionRequest),
+    Reconcile(EmptyIpcPayload),
+    Promote(PromoteRequest),
+    Health(EmptyIpcPayload),
+    ReconcileJournalHold(EmptyIpcPayload),
+}
+
+impl<'de> Deserialize<'de> for DaemonRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match DaemonRequestWire::deserialize(deserializer)? {
+            DaemonRequestWire::RunSession(req) => Ok(Self::RunSession(req)),
+            DaemonRequestWire::Reconcile(_) => Ok(Self::Reconcile),
+            DaemonRequestWire::Promote(req) => Ok(Self::Promote(req)),
+            DaemonRequestWire::Health(_) => Ok(Self::Health),
+            DaemonRequestWire::ReconcileJournalHold(_) => Ok(Self::ReconcileJournalHold),
+        }
+    }
 }
 
 /// Structured daemon readiness and journal status returned for `DaemonRequest::Health`.

@@ -772,6 +772,7 @@ EXPECTED_LINT_RUFF_CHECK_CMD = "uv run --frozen --no-sync ruff check ."
 EXPECTED_LINT_RUFF_FORMAT_CMD = "uv run --frozen --no-sync ruff format --check ."
 UV_LOCK_PATH = REPO_ROOT / "uv.lock"
 CI_PYTHON_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci-python.yml"
+PYTHON_RUFF_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "python-ruff.yml"
 
 
 def _extract_uv_lock_package_version(uv_lock_text: str, package_name: str) -> str:
@@ -844,8 +845,61 @@ def _extract_ci_python_lint_run_lines(ci_python_text: str) -> list[str]:
     return run_lines
 
 
+def _extract_python_ruff_workflow_versions(workflow_text: str) -> list[str]:
+    """Extrai os valores de `ruff_version` em `jobs.python-ruff.with` de `python-ruff.yml`."""
+    in_jobs = False
+    jobs_indent: int | None = None
+    in_python_ruff_job = False
+    job_indent: int | None = None
+    in_with_block = False
+    with_indent: int | None = None
+    versions: list[str] = []
+
+    for raw_line in workflow_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if not in_jobs:
+            if stripped == "jobs:":
+                in_jobs = True
+                jobs_indent = indent
+            continue
+
+        if jobs_indent is not None and indent <= jobs_indent:
+            break
+
+        if not in_python_ruff_job:
+            if stripped == "python-ruff:":
+                in_python_ruff_job = True
+                job_indent = indent
+            continue
+
+        if job_indent is not None and indent <= job_indent:
+            break
+
+        if not in_with_block:
+            if stripped == "with:":
+                in_with_block = True
+                with_indent = indent
+            continue
+
+        if with_indent is not None and indent <= with_indent:
+            in_with_block = False
+            with_indent = None
+            continue
+
+        version_match = re.match(r"^ruff_version:\s*(.+)$", stripped)
+        if version_match:
+            raw_value = re.sub(r"\s+#.*$", "", version_match.group(1)).strip()
+            versions.append(raw_value.strip("\"'"))
+
+    return versions
+
+
 def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check() -> None:
-    """Alvo `lint`, `uv.lock` e `ci-python.yml` mantêm paridade de versão `ruff` e `ruff format --check .`."""
+    """Alvo `lint`, `uv.lock`, `ci-python.yml` e `python-ruff.yml` mantêm paridade de versão `ruff`."""
     assert MAKEFILE_PATH.is_file(), "Makefile ausente na raiz do repositório"
     _, targets = _parse_makefile(MAKEFILE_PATH.read_text(encoding="utf-8"))
     assert "lint" in targets, "Makefile deve definir o alvo `lint:`"
@@ -884,9 +938,24 @@ def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check() -> None:
         for line in ci_lint_run_lines
         for match in re.finditer(r"\bruff==([^\s\"']+)", line)
     ]
-    assert ci_ruff_pins == [locked_ruff_version], (
-        "Job `lint` de `.github/workflows/ci-python.yml` deve travar `ruff=="
-        f"{locked_ruff_version}` em paridade com `uv.lock`, obtido: {ci_ruff_pins}"
+    assert ci_ruff_pins == ["${RUFF_VERSION}"], (
+        "Job `lint` de `.github/workflows/ci-python.yml` deve derivar `ruff==${RUFF_VERSION}` "
+        f"de `uv.lock` (sem literal hardcoded), obtido: {ci_ruff_pins}"
+    )
+    ci_lint_joined = "\n".join(ci_lint_run_lines)
+    assert (
+        "RUFF_VERSION=" in ci_lint_joined
+        and "uv.lock" in ci_lint_joined
+        and "tomllib" in ci_lint_joined
+    ), (
+        "Job `lint` de `.github/workflows/ci-python.yml` deve extrair `RUFF_VERSION` de "
+        "`uv.lock` usando `tomllib`"
+    )
+    assert "!= 1" in ci_lint_joined and (
+        "sys.exit" in ci_lint_joined or "raise SystemExit" in ci_lint_joined
+    ), (
+        "Extração de `RUFF_VERSION` em `.github/workflows/ci-python.yml` deve ser fail-closed "
+        "quando `ruff` estiver ausente ou ambíguo em `uv.lock`"
     )
     assert "ruff check ." in ci_lint_run_lines, (
         "Job `lint` de `.github/workflows/ci-python.yml` deve executar `ruff check .`, "
@@ -895,6 +964,18 @@ def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check() -> None:
     assert "ruff format --check ." in ci_lint_run_lines, (
         "Job `lint` de `.github/workflows/ci-python.yml` deve executar `ruff format --check .` "
         f"em paridade com o Makefile, obtido: {ci_lint_run_lines}"
+    )
+
+    assert PYTHON_RUFF_WORKFLOW_PATH.is_file(), (
+        ".github/workflows/python-ruff.yml ausente no repositório"
+    )
+    python_ruff_pins = _extract_python_ruff_workflow_versions(
+        PYTHON_RUFF_WORKFLOW_PATH.read_text(encoding="utf-8")
+    )
+    assert python_ruff_pins == [locked_ruff_version], (
+        "Job `python-ruff` de `.github/workflows/python-ruff.yml` deve travar "
+        f'`ruff_version: "{locked_ruff_version}"` em paridade com `uv.lock`, '
+        f"obtido: {python_ruff_pins}"
     )
 
     make_bin = shutil.which("make")
@@ -1122,9 +1203,8 @@ TCB_PRODUCER_PYTEST_SUITES: frozenset[str] = frozenset(
         "tests/unit/test_copilot_unit.py",
         "tests/unit/test_stateful_graph_consumer.py",
         "tests/unit/test_langgraph_runner_consumer.py",
+        "packages/agi-core/tests/test_langgraph_runner_c3_tool_history_poisoning.py",
         "tests/unit/test_aaca_ledger_v0616_consumer.py",
-        "packages/agi-core/tests/test_usf_p7_studio.py",
-        "tests/test_usf_p7_integration_consumers.py",
         "tests/test_agi_n1_stages_and_m6.py",
         "tests/test_agi_n1_governance_compliance.py",
         "packages/agi-n1-stages/tests/test_runtime_sdk_boundary.py",
@@ -1138,12 +1218,9 @@ TCB_ISOLATED_PYTEST_GROUPS: tuple[tuple[str, ...], ...] = (
         "tests/unit/test_copilot_unit.py",
         "tests/unit/test_stateful_graph_consumer.py",
         "tests/unit/test_langgraph_runner_consumer.py",
+        "packages/agi-core/tests/test_langgraph_runner_c3_tool_history_poisoning.py",
     ),
     ("tests/unit/test_aaca_ledger_v0616_consumer.py",),
-    (
-        "packages/agi-core/tests/test_usf_p7_studio.py",
-        "tests/test_usf_p7_integration_consumers.py",
-    ),
     (
         "tests/test_agi_n1_stages_and_m6.py",
         "tests/test_agi_n1_governance_compliance.py",
@@ -1250,7 +1327,6 @@ def test_makefile_test_target_isolates_tcb_pytest_processes() -> None:
         ("tests/test_verify_receipt.py",),
         tuple(matrix_tests["agi-core-copilot"]),
         tuple(matrix_tests["agi-core-aaca-ledger"]),
-        tuple(matrix_tests["agi-core-usf-p7"]),
         tuple(matrix_tests["agi-n1-stages"]),
     }
     assert "pytest tests/test_verify_receipt.py" in ci_python_text, (
@@ -1274,7 +1350,7 @@ def test_makefile_test_target_isolates_tcb_pytest_processes() -> None:
         "\n- ".join(violations)
     )
 
-    # 4. Dry-run via `make -n test` confirma as 7 invocações isoladas
+    # 4. Dry-run via `make -n test` confirma as 6 invocações isoladas
     make_bin = shutil.which("make")
     if make_bin is not None:
         dry_test = subprocess.run(
@@ -1295,7 +1371,15 @@ def test_makefile_test_target_isolates_tcb_pytest_processes() -> None:
 
 USF_P7_PYTEST_SUITES: tuple[str, ...] = (
     "packages/agi-core/tests/test_usf_p7_studio.py",
+    "packages/agi-core/tests/test_p9_policy_wasm.py",
     "tests/test_usf_p7_integration_consumers.py",
+)
+USF_P7_ISOLATED_TCB_PYTEST_SUITES: tuple[str, ...] = (
+    "packages/agi-core/tests/test_receipt_kernel_workload_id.py",
+)
+USF_P7_EXPECTED_PYTEST_GROUPS: tuple[tuple[str, ...], ...] = (
+    USF_P7_PYTEST_SUITES,
+    USF_P7_ISOLATED_TCB_PYTEST_SUITES,
 )
 
 
@@ -1339,33 +1423,53 @@ def _extract_ci_python_job_block(ci_python_text: str, job_name: str) -> str | No
 
 def test_usf_p7_suites_isolated_in_makefile_and_ci_python() -> None:
     """Garante que `make test-usf-p7` e o job `test-usf-p7` em `ci-python.yml` isolem as suítes USF P7 e `agievm-client`."""
-    # 1. As 2 suítes USF P7 devem existir no repositório
-    for suite_path in USF_P7_PYTEST_SUITES:
+    all_usf_p7_suites = USF_P7_PYTEST_SUITES + USF_P7_ISOLATED_TCB_PYTEST_SUITES
+
+    # 1. Todas as suítes USF P7 e TCB isolada devem existir no repositório
+    for suite_path in all_usf_p7_suites:
         assert (REPO_ROOT / suite_path).is_file(), (
             f"Suíte USF P7 obrigatória ausente no repositório: {suite_path}"
         )
 
-    # 2. Alvo dedicado `test-usf-p7:` no Makefile (e dry-run via `make -n test-usf-p7`)
+    # 2. Alvo dedicado `test-usf-p7:` no Makefile sem duplicidade em `test:` (e dry-run via `make -n test-usf-p7`)
     assert MAKEFILE_PATH.is_file(), "Makefile ausente na raiz do repositório"
     phony, targets = _parse_makefile(MAKEFILE_PATH.read_text(encoding="utf-8"))
     assert "test-usf-p7" in phony, "Makefile deve declarar `test-usf-p7` em `.PHONY`"
     assert "test-usf-p7" in targets, "Makefile deve definir o alvo dedicado `test-usf-p7:`"
 
+    assert "test" in targets, "Makefile deve definir o alvo `test:`"
+    _, test_recipe = targets["test"]
+    duplicated_in_test = sorted(
+        {
+            target
+            for _, invocation_targets in _extract_pytest_invocations(test_recipe)
+            for target in invocation_targets
+        }
+        & set(all_usf_p7_suites)
+    )
+    assert not duplicated_in_test, (
+        "Alvo `test:` do Makefile não deve duplicar suítes USF P7 "
+        f"({duplicated_in_test}); execute-as apenas no alvo dedicado `test-usf-p7:`."
+    )
+
     _, usf_recipe = targets["test-usf-p7"]
     usf_invocations = _extract_pytest_invocations(usf_recipe)
-    assert len(usf_invocations) == 1, (
-        "Alvo `test-usf-p7:` do Makefile deve conter exatamente 1 invocação `pytest`, "
+    assert len(usf_invocations) == len(USF_P7_EXPECTED_PYTEST_GROUPS), (
+        "Alvo `test-usf-p7:` do Makefile deve conter exatamente "
+        f"{len(USF_P7_EXPECTED_PYTEST_GROUPS)} invocações `pytest` "
+        "(mantendo `test_receipt_kernel_workload_id.py` isolado), "
         f"obtido: {usf_invocations}"
     )
-    usf_prefix, usf_targets = usf_invocations[0]
-    assert usf_prefix[-len(_EXPECTED_UV_PYTEST_PREFIX) :] == _EXPECTED_UV_PYTEST_PREFIX, (
-        "Alvo `test-usf-p7:` deve invocar `uv run --frozen --no-sync pytest`, "
-        f"obtido: {' '.join(usf_prefix)!r}"
-    )
-    assert usf_targets == USF_P7_PYTEST_SUITES, (
-        "Alvo `test-usf-p7:` deve executar exatamente as 2 suítes USF P7:\n"
-        f"  esperado: {USF_P7_PYTEST_SUITES}\n"
-        f"  obtido:   {usf_targets}"
+    for idx, (usf_prefix, _) in enumerate(usf_invocations, start=1):
+        assert usf_prefix[-len(_EXPECTED_UV_PYTEST_PREFIX) :] == _EXPECTED_UV_PYTEST_PREFIX, (
+            f"Invocação #{idx} do alvo `test-usf-p7:` deve invocar `uv run --frozen --no-sync pytest`, "
+            f"obtido: {' '.join(usf_prefix)!r}"
+        )
+    observed_usf_groups = tuple(targets for _, targets in usf_invocations)
+    assert observed_usf_groups == USF_P7_EXPECTED_PYTEST_GROUPS, (
+        "Alvo `test-usf-p7:` deve executar exatamente os grupos USF P7 e TCB isolado:\n"
+        f"  esperado: {USF_P7_EXPECTED_PYTEST_GROUPS}\n"
+        f"  obtido:   {observed_usf_groups}"
     )
 
     make_bin = shutil.which("make")
@@ -1379,11 +1483,10 @@ def test_usf_p7_suites_isolated_in_makefile_and_ci_python() -> None:
         )
         assert dry_usf.returncode == 0, f"`make -n test-usf-p7` falhou: {dry_usf.stderr}"
         dry_usf_invocations = _extract_pytest_invocations(dry_usf.stdout)
-        assert (
-            len(dry_usf_invocations) == 1 and dry_usf_invocations[0][1] == USF_P7_PYTEST_SUITES
-        ), (
-            "`make -n test-usf-p7` deve executar exatamente as 2 suítes USF P7, "
-            f"obtido: {dry_usf_invocations}"
+        dry_usf_groups = tuple(targets for _, targets in dry_usf_invocations)
+        assert dry_usf_groups == USF_P7_EXPECTED_PYTEST_GROUPS, (
+            "`make -n test-usf-p7` deve executar exatamente os grupos USF P7 e TCB isolado, "
+            f"esperado: {USF_P7_EXPECTED_PYTEST_GROUPS}, obtido: {dry_usf_invocations}"
         )
 
     # 3. Job dedicado `test-usf-p7` em `.github/workflows/ci-python.yml` com dependências de `agievm-client` isoladas
@@ -1394,7 +1497,7 @@ def test_usf_p7_suites_isolated_in_makefile_and_ci_python() -> None:
     # Suítes USF P7 não devem ser acopladas na matriz `test` (mantendo `agievm-client`/`web3` fora de `agi-core`)
     matrix_tests = _parse_ci_python_matrix_tests(ci_python_text)
     for matrix_name, suites in matrix_tests.items():
-        coupled = sorted(set(suites) & set(USF_P7_PYTEST_SUITES))
+        coupled = sorted(set(suites) & set(all_usf_p7_suites))
         assert not coupled, (
             f"Matriz `{matrix_name}` em `.github/workflows/ci-python.yml` não deve acoplar "
             f"suítes USF P7 ({coupled}); execute-as no job isolado `test-usf-p7`."
@@ -1422,9 +1525,10 @@ def test_usf_p7_suites_isolated_in_makefile_and_ci_python() -> None:
     )
 
     ci_usf_invocations = _extract_pytest_invocations(usf_job_block)
-    assert any(targets == USF_P7_PYTEST_SUITES for _, targets in ci_usf_invocations), (
+    ci_usf_groups = tuple(targets for _, targets in ci_usf_invocations if targets)
+    assert ci_usf_groups == USF_P7_EXPECTED_PYTEST_GROUPS, (
         "Job `test-usf-p7` em `.github/workflows/ci-python.yml` deve executar exatamente "
-        f"as 2 suítes USF P7 {USF_P7_PYTEST_SUITES}, obtido: {ci_usf_invocations}"
+        f"os grupos USF P7 e TCB isolado {USF_P7_EXPECTED_PYTEST_GROUPS}, obtido: {ci_usf_invocations}"
     )
 
 

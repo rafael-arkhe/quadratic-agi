@@ -33,6 +33,7 @@ __all__ = [
     "langgraph_contract",
     "langgraph_runner",
     "model_registry",
+    "p9_policy_wasm",
     "pii_guard",
     "receipt_kernel",
     "release_manifest",
