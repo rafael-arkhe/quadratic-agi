@@ -1132,3 +1132,291 @@ def test_usf_i02_rejeita_digests_sha256_placeholder_uniformes_fail_closed(
     assert lab_eval.status is TelemetryFreshnessStatus.FAIL_CLOSED_INVALID
     assert lab_eval.snapshot is None
     assert "agi_core.copilot" not in sys.modules
+
+
+def test_fc10_local_aer_ideal_e_tau_inconclusive_bloqueiam_model_registry_e_dpg_s1_com_freeze_gate() -> (
+    None
+):
+    """Integração real FC-10 (ADV-SA-14): `local_aer_ideal` e `tau=INCONCLUSIVE` impõem `AUTHORITY_ELIGIBLE=FALSE` e `Freeze Gate` ativo em `ModelRegistry` e `DPG S1` (inclusive sob `python -O`)."""
+    import os
+    import subprocess
+    from pathlib import Path
+
+    from agi_core.usf_p7_agi_contracts import (
+        AGI_ADV_SA_14_FINDING_ID,
+        AGI_DPG_S1_STATUS_CODE,
+        AGI_EPISTEMIC_CLAIM_SEPARATION,
+        AGI_FC10_RULE_ID,
+        USF_P7_AGI_NORMATIVE_GATES_CANONICAL,
+        USF_P7_AGI_PROMOTION_SCHEMA_VERSION,
+        USF_P7_DPG_S1_PROMOTION_SCHEMA_VERSION,
+        AgiTauStatus,
+        AuthorityEligibility,
+        DpgS1PromotionRequest,
+        DpgS1PromotionVerdict,
+        DpgS1PromotionVerdictCode,
+        EvidenceProvenanceOrigin,
+        Fc10FreezeGateAssessment,
+        Fc10FreezeGateError,
+        FreezeGateState,
+        ModelRegistryOperation,
+        ModelRegistryPromotionRequest,
+        ModelRegistryPromotionVerdict,
+        ModelRegistryVerdict,
+        UsfP7AgiStudioPort,
+    )
+    from agi_core.usf_p7_studio import (
+        UsfP7StudioAdapter,
+        evaluate_dpg_s1_promotion,
+        evaluate_fc10_authority_gate,
+        evaluate_model_registry_promotion,
+    )
+
+    adapter = UsfP7StudioAdapter()
+    assert isinstance(adapter, UsfP7AgiStudioPort)
+    real_digest = _sha256_hex(b"arkhe-fc10-adv-sa-14-evidence-artifact-v1")
+
+    # 1. ModelRegistry: artefato `local_aer_ideal` (mesmo com ACAL, ECE/Brier, tau=VERIFIED e Seam S7 OK)
+    mr_local_aer = adapter.evaluate_model_registry_promotion(
+        ModelRegistryPromotionRequest(
+            model_id="arkhe-agi-p4-b3",
+            model_version="1.0.0",
+            operation=ModelRegistryOperation.PROMOTE,
+            acal_ablation_passed=True,
+            calibration_ece=0.01,
+            calibration_brier=0.03,
+            tau_status=AgiTauStatus.VERIFIED,
+            seam_s7_authority_token_valid=True,
+            evidence_origin=EvidenceProvenanceOrigin.LOCAL_AER_IDEAL,
+            authority_grant_requested=True,
+        )
+    )
+    assert mr_local_aer.verdict is ModelRegistryVerdict.BLOCKED_FREEZE_GATE
+    assert mr_local_aer.approved is False
+    assert mr_local_aer.authority_eligible is False
+    assert mr_local_aer.authority_eligibility is AuthorityEligibility.FALSE
+    assert mr_local_aer.freeze_gate_active is True
+    assert mr_local_aer.freeze_gate_state is FreezeGateState.ACTIVE_FAIL_CLOSED
+    assert mr_local_aer.fc10_triggered is True
+    assert mr_local_aer.reason_code == "FAIL_CLOSED_FC10_LOCAL_AER_IDEAL_FREEZE_GATE"
+    mr_local_aer_dict = mr_local_aer.to_dict()
+    assert mr_local_aer_dict["AUTHORITY_ELIGIBLE"] == "FALSE"
+    assert mr_local_aer_dict["evidence_origin"] == "local_aer_ideal"
+    assert mr_local_aer_dict["freeze_gate_active"] is True
+
+    # 2. ModelRegistry: evidência com `tau = INCONCLUSIVE` (mesmo com origem hardware_attested)
+    mr_inconclusive = evaluate_model_registry_promotion(
+        ModelRegistryPromotionRequest(
+            model_id="arkhe-agi-p4-b3",
+            model_version="1.0.1",
+            operation=ModelRegistryOperation.PIN,
+            acal_ablation_passed=True,
+            calibration_ece=0.01,
+            calibration_brier=0.03,
+            tau_status=AgiTauStatus.INCONCLUSIVE,
+            seam_s7_authority_token_valid=True,
+            evidence_origin=EvidenceProvenanceOrigin.HARDWARE_ATTESTED,
+        )
+    )
+    assert mr_inconclusive.verdict is ModelRegistryVerdict.BLOCKED_FREEZE_GATE
+    assert mr_inconclusive.approved is False
+    assert mr_inconclusive.authority_eligible is False
+    assert mr_inconclusive.authority_eligibility is AuthorityEligibility.FALSE
+    assert mr_inconclusive.freeze_gate_active is True
+    assert mr_inconclusive.freeze_gate_state is FreezeGateState.ACTIVE_FAIL_CLOSED
+    assert mr_inconclusive.fc10_triggered is True
+    assert mr_inconclusive.reason_code == "FAIL_CLOSED_FC10_TAU_INCONCLUSIVE_FREEZE_GATE"
+    assert mr_inconclusive.to_dict()["AUTHORITY_ELIGIBLE"] == "FALSE"
+
+    # 3. ModelRegistry: ambos `local_aer_ideal` + `tau = INCONCLUSIVE` bloqueiam até mesmo RESOLVE
+    mr_both = evaluate_model_registry_promotion(
+        ModelRegistryPromotionRequest(
+            model_id="arkhe-agi-p4-b3",
+            model_version="1.0.2",
+            operation=ModelRegistryOperation.RESOLVE,
+            evidence_origin=" local_aer_ideal ",
+            tau_status="inconclusive",
+        )
+    )
+    assert mr_both.verdict is ModelRegistryVerdict.BLOCKED_FREEZE_GATE
+    assert mr_both.approved is False
+    assert mr_both.authority_eligible is False
+    assert mr_both.freeze_gate_active is True
+    assert mr_both.reason_code == "FAIL_CLOSED_FC10_LOCAL_AER_IDEAL_AND_TAU_INCONCLUSIVE"
+
+    # 4. DPG S1: artefato `local_aer_ideal` com citações e O-06 verificados ainda é bloqueado fail-closed
+    dpg_local_aer = adapter.evaluate_dpg_s1_promotion(
+        DpgS1PromotionRequest(
+            artifact_id="art-fc10-local-aer-01",
+            evidence_digest_sha256=real_digest,
+            evidence_origin=EvidenceProvenanceOrigin.LOCAL_AER_IDEAL,
+            tau_status=AgiTauStatus.VERIFIED,
+            grounded_citations_count=5,
+            authority_grant_requested=True,
+            o06_verified=True,
+        )
+    )
+    assert dpg_local_aer.verdict is DpgS1PromotionVerdictCode.BLOCKED_FREEZE_GATE_FC10
+    assert dpg_local_aer.approved is False
+    assert dpg_local_aer.authority_eligible is False
+    assert dpg_local_aer.authority_eligibility is AuthorityEligibility.FALSE
+    assert dpg_local_aer.freeze_gate_active is True
+    assert dpg_local_aer.freeze_gate_state is FreezeGateState.ACTIVE_FAIL_CLOSED
+    assert dpg_local_aer.fc10_triggered is True
+    assert dpg_local_aer.reason_code == "FAIL_CLOSED_FC10_LOCAL_AER_IDEAL_FREEZE_GATE"
+    dpg_local_aer_dict = dpg_local_aer.to_dict()
+    assert dpg_local_aer_dict["AUTHORITY_ELIGIBLE"] == "FALSE"
+    assert dpg_local_aer_dict["evidence_origin"] == "local_aer_ideal"
+
+    # 5. DPG S1: evidência `tau = INCONCLUSIVE` com origem O-05 reproduzida é bloqueada fail-closed
+    dpg_inconclusive = evaluate_dpg_s1_promotion(
+        DpgS1PromotionRequest(
+            artifact_id="art-fc10-tau-inconclusive-02",
+            evidence_digest_sha256=real_digest,
+            evidence_origin=EvidenceProvenanceOrigin.INDEPENDENT_REPRODUCED_O05,
+            tau_status=AgiTauStatus.INCONCLUSIVE,
+            grounded_citations_count=5,
+            authority_grant_requested=False,
+            o06_verified=True,
+        )
+    )
+    assert dpg_inconclusive.verdict is DpgS1PromotionVerdictCode.BLOCKED_FREEZE_GATE_FC10
+    assert dpg_inconclusive.approved is False
+    assert dpg_inconclusive.authority_eligible is False
+    assert dpg_inconclusive.authority_eligibility is AuthorityEligibility.FALSE
+    assert dpg_inconclusive.freeze_gate_active is True
+    assert dpg_inconclusive.freeze_gate_state is FreezeGateState.ACTIVE_FAIL_CLOSED
+    assert dpg_inconclusive.fc10_triggered is True
+    assert dpg_inconclusive.reason_code == "FAIL_CLOSED_FC10_TAU_INCONCLUSIVE_FREEZE_GATE"
+
+    # 6. DPG S1: leitura ancorada somente-leitura com origem O-05 e tau=VERIFIED preserva AUTHORITY_ELIGIBLE=FALSE
+    dpg_readonly = evaluate_dpg_s1_promotion(
+        DpgS1PromotionRequest(
+            artifact_id="art-fc10-o05-readonly-03",
+            evidence_digest_sha256=real_digest,
+            evidence_origin=EvidenceProvenanceOrigin.INDEPENDENT_REPRODUCED_O05,
+            tau_status=AgiTauStatus.VERIFIED,
+            grounded_citations_count=3,
+            authority_grant_requested=False,
+            o06_verified=True,
+        )
+    )
+    assert dpg_readonly.verdict is DpgS1PromotionVerdictCode.ALLOWED_GROUNDED_READ_ONLY
+    assert dpg_readonly.approved is True
+    assert dpg_readonly.authority_eligible is False
+    assert dpg_readonly.authority_eligibility is AuthorityEligibility.FALSE
+    assert dpg_readonly.fc10_triggered is False
+
+    # 7. Erro fail-closed `Fc10FreezeGateError` e invariantes __post_init__ sem `assert` (ativos sob `-O`)
+    with pytest.raises(Fc10FreezeGateError) as exc_gate:
+        evaluate_fc10_authority_gate(
+            evidence_origin=EvidenceProvenanceOrigin.LOCAL_AER_IDEAL,
+            tau_status=AgiTauStatus.INCONCLUSIVE,
+            fail_raise=True,
+        )
+    assert exc_gate.value.authority_eligible is False
+    assert exc_gate.value.freeze_gate_active is True
+    assert exc_gate.value.rule_id == AGI_FC10_RULE_ID
+    assert exc_gate.value.finding_id == AGI_ADV_SA_14_FINDING_ID
+
+    with pytest.raises(Fc10FreezeGateError):
+        Fc10FreezeGateAssessment(
+            rule_id=AGI_FC10_RULE_ID,
+            finding_id=AGI_ADV_SA_14_FINDING_ID,
+            evidence_origin=EvidenceProvenanceOrigin.LOCAL_AER_IDEAL,
+            tau_status=AgiTauStatus.VERIFIED,
+            authority_eligible=True,
+            authority_eligibility=AuthorityEligibility.TRUE,
+            freeze_gate_active=False,
+            freeze_gate_state=FreezeGateState.NOT_AUTHORIZED,
+            fc10_triggered=False,
+            epistemic_claim_separation=AGI_EPISTEMIC_CLAIM_SEPARATION,
+            reason_code="FORGED",
+            reason_pt_br="Tentativa forjada de promover simulação",
+        )
+
+    with pytest.raises(Fc10FreezeGateError):
+        ModelRegistryPromotionVerdict(
+            schema_version=USF_P7_AGI_PROMOTION_SCHEMA_VERSION,
+            model_id="forged",
+            model_version="1.0.0",
+            operation="resolve",
+            evidence_origin=EvidenceProvenanceOrigin.LOCAL_AER_IDEAL.value,
+            tau_status=AgiTauStatus.VERIFIED,
+            verdict=ModelRegistryVerdict.ALLOWED_READ_ONLY_RESOLVE,
+            approved=True,
+            authority_eligible=False,
+            authority_eligibility=AuthorityEligibility.FALSE,
+            freeze_gate_active=False,
+            freeze_gate_state=FreezeGateState.NOT_AUTHORIZED,
+            fc10_triggered=False,
+            blocking_reasons_pt_br=(),
+            reason_code="FORGED",
+            normative_gates=dict(USF_P7_AGI_NORMATIVE_GATES_CANONICAL),
+            receipt_jcs_sha256=real_digest,
+        )
+
+    with pytest.raises(Fc10FreezeGateError):
+        DpgS1PromotionVerdict(
+            schema_version=USF_P7_DPG_S1_PROMOTION_SCHEMA_VERSION,
+            artifact_id="forged",
+            evidence_origin=EvidenceProvenanceOrigin.INDEPENDENT_REPRODUCED_O05.value,
+            tau_status=AgiTauStatus.INCONCLUSIVE,
+            verdict=DpgS1PromotionVerdictCode.ALLOWED_GROUNDED_READ_ONLY,
+            approved=True,
+            authority_eligible=False,
+            authority_eligibility=AuthorityEligibility.FALSE,
+            freeze_gate_active=False,
+            freeze_gate_state=FreezeGateState.NOT_AUTHORIZED,
+            fc10_triggered=False,
+            dpg_s1_status_code=AGI_DPG_S1_STATUS_CODE,
+            blocking_reasons_pt_br=(),
+            reason_code="FORGED",
+            normative_gates=dict(USF_P7_AGI_NORMATIVE_GATES_CANONICAL),
+            receipt_jcs_sha256=real_digest,
+        )
+
+    # 8. Subprocesso real CLI `agi-promote` sob `python -O` (com asserts desabilitados)
+    agi_core_src = str(Path(__file__).resolve().parents[1] / "src")
+    proc_cli = subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            "-m",
+            "agi_core.usf_p7_studio",
+            "agi-promote",
+            "--model-id",
+            "arkhe-agi-p4-b3",
+            "--model-version",
+            "2.0.0",
+            "--operation",
+            "promote",
+            "--acal-passed",
+            "--calibration-ece",
+            "0.01",
+            "--calibration-brier",
+            "0.04",
+            "--tau-status",
+            "INCONCLUSIVE",
+            "--evidence-origin",
+            "local_aer_ideal",
+            "--seam-s7-token-valid",
+            "--authority-grant",
+        ],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": agi_core_src},
+        check=False,
+    )
+    assert proc_cli.returncode != 0
+    cli_json = json.loads(proc_cli.stdout.strip())
+    assert cli_json["verdict"] == "BLOCKED_FREEZE_GATE"
+    assert cli_json["approved"] is False
+    assert cli_json["authority_eligible"] is False
+    assert cli_json["AUTHORITY_ELIGIBLE"] == "FALSE"
+    assert cli_json["freeze_gate_active"] is True
+    assert cli_json["freeze_gate_state"] == "ACTIVE_FAIL_CLOSED"
+    assert cli_json["fc10_triggered"] is True
+    assert cli_json["evidence_origin"] == "local_aer_ideal"
+    assert cli_json["tau_status"] == "INCONCLUSIVE"
+    assert "agi_core.copilot" not in sys.modules
