@@ -291,7 +291,7 @@ jobs:
       - name: Run USF P7 studio, P9 WASM policy, and consumer integration tests
         env:
           ARKHE_FAIL_ON_SKIP: "1"
-        run: python -m pytest packages/agi-core/tests/test_usf_p7_studio.py packages/agi-core/tests/test_econ_isolation_fc07.py packages/agi-core/tests/test_p9_policy_wasm.py tests/test_usf_p7_integration_consumers.py -v
+        run: python -m pytest packages/agi-core/tests/test_usf_p7_studio.py packages/agi-core/tests/test_econ_isolation_fc07.py packages/agi-core/tests/test_p9_policy_wasm.py tests/test_usf_p7_integration_consumers.py tests/test_usf_p7_agi_studio.py -v
       - name: Run isolated receipt_kernel workload_id TCB tests
         env:
           ARKHE_FAIL_ON_SKIP: "1"

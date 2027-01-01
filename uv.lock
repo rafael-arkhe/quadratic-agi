@@ -2541,12 +2541,14 @@ cpsat = [
 dev = [
     { name = "pytest" },
     { name = "ruff" },
+    { name = "web3" },
 ]
 
 [package.dev-dependencies]
 dev = [
     { name = "pytest" },
     { name = "ruff" },
+    { name = "web3" },
 ]
 
 [package.metadata]
@@ -2557,6 +2559,7 @@ requires-dist = [
     { name = "langgraph-checkpoint-postgres", specifier = ">=3.0.0,<4.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4" },
+    { name = "web3", marker = "extra == 'dev'", specifier = ">=6.0" },
 ]
 provides-extras = ["cpsat", "dev"]
 
@@ -2564,6 +2567,7 @@ provides-extras = ["cpsat", "dev"]
 dev = [
     { name = "pytest", specifier = ">=8.0" },
     { name = "ruff", specifier = ">=0.4" },
+    { name = "web3", specifier = ">=6.0" },
 ]
 
 [[package]]
