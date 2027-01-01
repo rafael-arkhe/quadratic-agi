@@ -8,7 +8,7 @@
 FROM ghcr.io/astral-sh/uv:0.14.0 AS uv_stage
 FROM docker.io/library/node:26-bookworm-slim AS node_stage
 
-FROM docker.io/library/rust:1.100.1-bookworm AS base
+FROM docker.io/library/rust:1.101.0-bookworm AS base
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
