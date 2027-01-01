@@ -2,7 +2,7 @@
   "package_id": "ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1",
   "status": "FIXTURE_PACKAGE_DRAFT",
   "ssot_repository": "rafael-arkhe/arkhe-os",
-  "ssot_reference": "rafael-arkhe/arkhe-os#538@5f8dad4d8909d1e56a25f77ad8cd1ee557ba2539",
+  "ssot_reference": "rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0",
   "execution_status": "NOT_RUN",
   "parsers_authorized": false,
   "implementation_authorized": false,
