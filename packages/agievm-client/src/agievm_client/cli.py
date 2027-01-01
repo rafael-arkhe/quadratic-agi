@@ -295,7 +295,11 @@ def _run_evaluate(eval_argv: list[str]) -> int:
                 raise_on_rpc_error=True,
             )
         else:
-            assert gate_address is not None
+            if gate_address is None:
+                raise _CliUsageError(
+                    "Endereço --gate-address obrigatório quando --safety-plane não é informado",
+                    command="evaluate",
+                )
             gate = ActionGateClient(w3, gate_address, rpc_policy=rpc_policy)
             evaluation = gate.evaluate_safety_action(
                 proposal_hash=proposal_hash,
@@ -371,7 +375,11 @@ def _run_evaluate_safety(eval_argv: list[str]) -> int:
                 raise_on_rpc_error=bool(args.raise_on_rpc_error),
             )
         else:
-            assert gate_address is not None
+            if gate_address is None:
+                raise _CliUsageError(
+                    "Endereço --gate-address obrigatório quando --safety-plane não é informado",
+                    command="evaluate-safety",
+                )
             gate = ActionGateClient(w3, gate_address, rpc_policy=rpc_policy)
             evaluation = gate.evaluate_safety_action(
                 proposal_hash=proposal_hash,
@@ -479,8 +487,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Executa comandos normativos fail-closed do núcleo USF P7 "
             "(snapshot, bundle, verify-bundle, ac-matrix-telemetry, validate-dag, "
-            "xcf-status, views, agi-snapshot, agi-dispatch, agi-containment, "
-            "agi-inspect, agi-promote)"
+            "xcf-status, views, agi-snapshot, agi-standalone-snapshot, agi-dispatch, "
+            "agi-containment, agi-inspect, agi-promote, agi-p2p-validate, agi-depin-job)"
         ),
     )
     return parser

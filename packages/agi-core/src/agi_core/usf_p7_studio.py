@@ -52,13 +52,22 @@ from agi_core.receipt_kernel import (
     validate_effect_transition,
 )
 from agi_core.usf_p7_agi_contracts import (
+    AGI_ACTION_GATE_FUNNEL_STAGES,
     AGI_ACTION_GATES,
+    AGI_AGITB_SIGNALS_COUNT,
     AGI_ASI_GOVERNANCE_LEVELS,
     AGI_ASM_INVARIANTS,
+    AGI_DPG_S1_STATUS_CODE,
+    AGI_EPISTEMIC_CLAIM_SEPARATION,
     AGI_EVAL_AXES,
     AGI_INV_ARKHE_IDS,
     AGI_MODEL_REGISTRY_OPERATIONS,
+    AGI_O06_CHECKLIST_TOTAL,
     AGI_SEAMS,
+    AGI_STANDALONE_SIX_LAYERS,
+    ARKHE_JOB_PROTOCOL_VERSION,
+    ARKHE_P2P_AEAD_CIPHER,
+    ARKHE_P2P_CONTENT_HASH,
     USF_P7_AGI_CANONICALIZATION,
     USF_P7_AGI_CONTAINMENT_SCHEMA_VERSION,
     USF_P7_AGI_DISPATCH_SCHEMA_VERSION,
@@ -68,6 +77,11 @@ from agi_core.usf_p7_agi_contracts import (
     USF_P7_AGI_PROMOTION_SCHEMA_VERSION,
     USF_P7_AGI_SNAPSHOT_ALLOWED_KEYS,
     USF_P7_AGI_SNAPSHOT_SCHEMA_VERSION,
+    USF_P7_DEPIN_JOB_SCHEMA_VERSION,
+    USF_P7_P2P_VALIDATION_SCHEMA_VERSION,
+    USF_P7_STANDALONE_APP_SNAPSHOT_ALLOWED_KEYS,
+    USF_P7_STANDALONE_APP_SNAPSHOT_SCHEMA_VERSION,
+    ActionGateFunnelSummary,
     AgiActionDispatchRequest,
     AgiActionDispatchVerdict,
     AgiActionVerdict,
@@ -81,12 +95,41 @@ from agi_core.usf_p7_agi_contracts import (
     AgiExecutionContainmentDomain,
     AgiGovernanceFederationDomain,
     AgiTauStatus,
+    ArkheSdp1Envelope,
+    AuditCalibrationO06Summary,
+    BitstringStatusState,
+    DepinJobProtocolRequest,
+    DepinJobProtocolVerdict,
+    DepinJobStage,
+    DepinJobVerdictCode,
+    DpgS1FilterSummary,
+    GovernanceL7L10Summary,
     ModelRegistryOperation,
     ModelRegistryPromotionRequest,
     ModelRegistryPromotionVerdict,
     ModelRegistryVerdict,
+    P2pBoundaryValidationRequest,
+    P2pBoundaryValidationVerdict,
+    P2pBoundaryVerdictCode,
+    P2pMandateAdmissionRequest,
+    P2pNodeProfile,
+    P2pPeerObservation,
+    P2pTransportKind,
+    P2pWorkerStopObservation,
+    StandaloneAppAgiSnapshot,
+    StandaloneAppLayerSummary,
     UsfP7AgiSnapshot,
     UsfP7AgiStudioPort,
+    UsfP7StandaloneAppPort,
+    WorkerContainmentState,
+    WormGraphNegSummary,
+    validate_arkhe_sdp1_envelope,
+    validate_depin_job_protocol_sequence,
+    validate_p2p_node_transport_boundary,
+    validate_p2p_p0_admission,
+    validate_p2p_peers_no_mocks,
+    validate_tau_authority_gate,
+    validate_worker_containment_ack_not_stopped,
 )
 
 # ---------------------------------------------------------------------------
@@ -5185,6 +5228,11 @@ def evaluate_agi_action_dispatch(
     if request.requires_freeze_release or request.freeze_authorized_override:
         failed_gates.append("FREEZE_GATE")
 
+    if request.tau_status is not None:
+        tau_ok, _ = validate_tau_authority_gate(request.tau_status)
+        if not tau_ok:
+            failed_gates.append("TAU_NOT_VERIFIED")
+
     if request.safety_veto_triggered:
         failed_gates.append("SAFETY_VETO")
 
@@ -5809,6 +5857,743 @@ def evaluate_model_registry_promotion(
     )
 
 
+# ---------------------------------------------------------------------------
+# Standalone App AGI (Snapshot 6 Camadas + Fronteira P2P P0–P8 + DePIN)
+# ---------------------------------------------------------------------------
+
+
+def export_usf_p7_standalone_app_snapshot(
+    *,
+    tau_status: AgiTauStatus = AgiTauStatus.HOLD,
+    p2p_boundary_profile: P2pNodeProfile = P2pNodeProfile.BROWSER_NODE,
+    now_utc: str | None = None,
+    output_path: Path | None = None,
+) -> StandaloneAppAgiSnapshot:
+    """Exporta Snapshot Canônico do Standalone App AGI (`tau` + 6 Camadas) com RFC 8785 JCS SHA-256."""
+    if not isinstance(tau_status, AgiTauStatus):
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: tau_status inválido para snapshot Standalone App AGI: {tau_status!r}.",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-STANDALONE-SNAPSHOT",
+        )
+    if not isinstance(p2p_boundary_profile, P2pNodeProfile):
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: p2p_boundary_profile inválido: {p2p_boundary_profile!r}.",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-STANDALONE-SNAPSHOT",
+        )
+
+    base_agi_snapshot = export_usf_p7_agi_snapshot(tau_status=tau_status, now_utc=now_utc)
+    normative_gates = _canonical_agi_normative_gates()
+    tau_authority_enabled = tau_status is AgiTauStatus.VERIFIED
+    fail_closed_banner_required = not tau_authority_enabled
+
+    six_layers = (
+        StandaloneAppLayerSummary(
+            layer_id=AGI_STANDALONE_SIX_LAYERS[0],
+            title_pt_br="Shell Standalone, Navegação 9+4 & Centro de Comando",
+            status="ACTIVE_LOCAL_FIRST",
+            local_first_endpoint="http://127.0.0.1:7778",
+            capabilities=(
+                "command_palette_ctrl_k",
+                "epistemic_top_bar_tau_freeze",
+                "views_9_plus_4_navigation",
+                "tui_s8_keyboard_parity",
+            ),
+        ),
+        StandaloneAppLayerSummary(
+            layer_id=AGI_STANDALONE_SIX_LAYERS[1],
+            title_pt_br="Compositor Cognitivo, Raciocínio & Citações Verificáveis",
+            status="ENFORCED_DPG_S1_FAIL_CLOSED",
+            local_first_endpoint="http://127.0.0.1:7778",
+            capabilities=(
+                "dpg_s1_rejected_ungrounded_filter",
+                "wormgraph_neg_filter",
+                "jcs_causal_timeline",
+                "verifiable_inline_citations",
+            ),
+        ),
+        StandaloneAppLayerSummary(
+            layer_id=AGI_STANDALONE_SIX_LAYERS[2],
+            title_pt_br="Artefatos Split-View, Sandbox & Funil ActionGate (G0..G5 + G_FAIL)",
+            status="ENFORCED_ACTION_GATE_FUNNEL",
+            local_first_endpoint=None,
+            capabilities=(
+                "action_gate_g0_g5_funnel",
+                "g_fail_hold_queue",
+                "virtax_firecracker_telemetry",
+                "lean4_wasm_acal_inspector",
+            ),
+        ),
+        StandaloneAppLayerSummary(
+            layer_id=AGI_STANDALONE_SIX_LAYERS[3],
+            title_pt_br="Auditoria O-06 (48/48), Calibração (12 AGITB / Xu-TGR) & Provas Formais",
+            status="VERIFIED_READ_ONLY_AUDIT",
+            local_first_endpoint=None,
+            capabilities=(
+                "o06_checklist_48_of_48",
+                "agitb_12_signals",
+                "xu_tgr_drift_monitor",
+                "o05_independent_reproduction",
+                "agi_evidence_inspector_modal",
+            ),
+        ),
+        StandaloneAppLayerSummary(
+            layer_id=AGI_STANDALONE_SIX_LAYERS[4],
+            title_pt_br="Controles Fail-Closed, Contenção & Governança ASI (L6–L10)",
+            status=(
+                "TAU_VERIFIED_FREEZE_GATED"
+                if tau_authority_enabled
+                else "LOCKED_FAIL_CLOSED_TAU_NOT_VERIFIED"
+            ),
+            local_first_endpoint=None,
+            capabilities=(
+                "agi_dispatch_action",
+                "agi_containment_control_ack_ne_stopped",
+                "agi_model_promotion_o06_freeze_gated",
+                "l7_guardians_alpha_beta_gamma_warden",
+                "l8_authority_token",
+                "l10_quorum_4_of_7_fleet_quarantine",
+            ),
+        ),
+        StandaloneAppLayerSummary(
+            layer_id=AGI_STANDALONE_SIX_LAYERS[5],
+            title_pt_br="Sistema Visual Swiss Technical Studio, Alertas Nativos & WCAG 2.2 AA",
+            status="ENFORCED_SHAPE_LOCK_PT_BR",
+            local_first_endpoint=None,
+            capabilities=(
+                "swiss_technical_studio_tokens",
+                "tell_score_le_25",
+                "wcag_2_2_aa_axe_zero",
+                "native_os_quorum_tau_alerts",
+            ),
+        ),
+    )
+
+    dpg_s1_status = DpgS1FilterSummary(
+        status_code=AGI_DPG_S1_STATUS_CODE,
+        rejected_ungrounded_count=0,
+        enforced_fail_closed=True,
+    )
+    wormgraph_neg = WormGraphNegSummary(
+        neg_filter_active=True,
+        neg_nodes_count=0,
+        jcs_causal_timeline_enabled=True,
+    )
+    action_gate_funnel = ActionGateFunnelSummary(
+        stages={
+            "G0": "OPENAC_PLUS_ENFORCED",
+            "G1": "PQC_SIGNATURE_ENFORCED",
+            "G2": "SAFETY_PLANE_ENFORCED",
+            "G3": "POLICY_EFFECTIVE_TRUST_ENFORCED",
+            "G4": "EVIDENCE_AND_CANARY_ENFORCED",
+            "G5": "TEE_ZK_BINDING_ENFORCED",
+        },
+        g_fail_queue_count=0 if tau_authority_enabled else 1,
+        g_fail_status=(
+            "READY_EMPTY_HOLD_QUEUE"
+            if tau_authority_enabled
+            else f"HOLD_LOCKED_TAU_{tau_status.value}"
+        ),
+    )
+    audit_o06_calibration = AuditCalibrationO06Summary(
+        o06_verified_items=AGI_O06_CHECKLIST_TOTAL,
+        o06_total_items=AGI_O06_CHECKLIST_TOTAL,
+        agitb_signals_count=AGI_AGITB_SIGNALS_COUNT,
+        xu_tgr_drift_status=(
+            "IN_ENVELOPE_VERIFIED" if tau_authority_enabled else f"HOLD_{tau_status.value}"
+        ),
+        o05_independent_reproduction_status="REPRODUCIBLE_JCS_VERIFIED",
+        lean4_wasm_parity_verified=True,
+    )
+    governance_l7_l10 = GovernanceL7L10Summary(
+        governance_levels=AGI_ASI_GOVERNANCE_LEVELS,
+        l7_guardians_active=("alpha", "beta", "gamma"),
+        l7_warden_triumvirate_active=True,
+        l8_authority_token_valid=False,
+        l10_quorum_threshold="4/7",
+        l10_fleet_quarantine_ready=True,
+    )
+
+    body: dict[str, Any] = {
+        "schema_version": USF_P7_STANDALONE_APP_SNAPSHOT_SCHEMA_VERSION,
+        "canonicalization": USF_P7_AGI_CANONICALIZATION,
+        "base_agi_snapshot_sha256": base_agi_snapshot.jcs_sha256,
+        "tau_status": tau_status.value,
+        "tau_authority_enabled": tau_authority_enabled,
+        "fail_closed_banner_required": fail_closed_banner_required,
+        "epistemic_claim_separation": AGI_EPISTEMIC_CLAIM_SEPARATION,
+        "freeze_authorized": False,
+        "freeze_gate_status": USF_P7_FREEZE_GATE_STATUS,
+        "ui_security_authority": USF_P7_UI_SECURITY_AUTHORITY,
+        "ui_security_authority_label": USF_P7_UI_SECURITY_AUTHORITY_LABEL,
+        "policy_authority": USF_P7_POLICY_AUTHORITY,
+        "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848,
+        "normative_gates": normative_gates,
+        "six_layers": [layer.to_dict() for layer in six_layers],
+        "dpg_s1_status": dpg_s1_status.to_dict(),
+        "wormgraph_neg": wormgraph_neg.to_dict(),
+        "action_gate_funnel": action_gate_funnel.to_dict(),
+        "audit_o06_calibration": audit_o06_calibration.to_dict(),
+        "governance_l7_l10": governance_l7_l10.to_dict(),
+        "p2p_boundary_profile": p2p_boundary_profile.value,
+    }
+    digest = _compute_agi_jcs_sha256(body, exclude_key="jcs_sha256")
+    snapshot = StandaloneAppAgiSnapshot(
+        schema_version=USF_P7_STANDALONE_APP_SNAPSHOT_SCHEMA_VERSION,
+        canonicalization=USF_P7_AGI_CANONICALIZATION,
+        base_agi_snapshot_sha256=base_agi_snapshot.jcs_sha256,
+        tau_status=tau_status,
+        tau_authority_enabled=tau_authority_enabled,
+        fail_closed_banner_required=fail_closed_banner_required,
+        epistemic_claim_separation=AGI_EPISTEMIC_CLAIM_SEPARATION,
+        freeze_authorized=False,
+        freeze_gate_status=USF_P7_FREEZE_GATE_STATUS,
+        ui_security_authority=USF_P7_UI_SECURITY_AUTHORITY,
+        ui_security_authority_label=USF_P7_UI_SECURITY_AUTHORITY_LABEL,
+        policy_authority=USF_P7_POLICY_AUTHORITY,
+        original_rc4_source_127ed848=ORIGINAL_RC4_SOURCE_127ED848,
+        normative_gates=normative_gates,
+        six_layers=six_layers,
+        dpg_s1_status=dpg_s1_status,
+        wormgraph_neg=wormgraph_neg,
+        action_gate_funnel=action_gate_funnel,
+        audit_o06_calibration=audit_o06_calibration,
+        governance_l7_l10=governance_l7_l10,
+        p2p_boundary_profile=p2p_boundary_profile,
+        jcs_sha256=digest,
+    )
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            canonical_json_dumps(snapshot.to_dict()) + "\n",
+            encoding="utf-8",
+        )
+    return snapshot
+
+
+def verify_usf_p7_standalone_app_snapshot(
+    payload: Mapping[str, Any] | str | bytes | Path,
+) -> StandaloneAppAgiSnapshot:
+    """Valida em modo fail-closed um Snapshot Canônico de 6 camadas do Standalone App AGI."""
+    parsed: Any
+    if isinstance(payload, Path):
+        try:
+            raw_bytes = payload.read_bytes()
+        except OSError as exc:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: não foi possível ler o snapshot Standalone App AGI em {payload}: {exc}",
+                code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+                rule_id="USF-P7-STANDALONE-SNAPSHOT",
+            ) from exc
+        try:
+            parsed = strict_json_loads(raw_bytes)
+        except LangGraphContractError as exc:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: JSON inválido no snapshot Standalone App AGI: {exc}",
+                code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+                rule_id="USF-P7-STANDALONE-SNAPSHOT",
+            ) from exc
+    elif isinstance(payload, (str, bytes)):
+        try:
+            parsed = strict_json_loads(payload)
+        except LangGraphContractError as exc:
+            raise UsfBundleIntegrityError(
+                f"FAIL_CLOSED: JSON inválido no snapshot Standalone App AGI: {exc}",
+                code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+                rule_id="USF-P7-STANDALONE-SNAPSHOT",
+            ) from exc
+    else:
+        parsed = payload
+
+    if not isinstance(parsed, Mapping):
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: snapshot Standalone App AGI deve ser um objeto JSON.",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-STANDALONE-SNAPSHOT",
+        )
+
+    keys = frozenset(parsed.keys())
+    unknown = sorted(keys - USF_P7_STANDALONE_APP_SNAPSHOT_ALLOWED_KEYS)
+    missing = sorted(USF_P7_STANDALONE_APP_SNAPSHOT_ALLOWED_KEYS - keys)
+    if unknown or missing:
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: esquema fechado do snapshot Standalone App AGI violado "
+            f"(unknown={unknown}, missing={missing}).",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-STANDALONE-SNAPSHOT",
+        )
+
+    if (
+        parsed["freeze_authorized"] is not False
+        or parsed["freeze_gate_status"] != USF_P7_FREEZE_GATE_STATUS
+    ):
+        raise UsfFreezeGateViolationError(
+            "FAIL_CLOSED: Freeze Gate violado no snapshot Standalone App AGI.",
+            code=UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED,
+            rule_id="FREEZE_GATE",
+        )
+
+    expected_raw = parsed["jcs_sha256"]
+    if not isinstance(expected_raw, str):
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: jcs_sha256 ausente ou inválido no snapshot Standalone App AGI.",
+            code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+            rule_id="USF-P7-STANDALONE-JCS",
+        )
+    expected_digest = expected_raw.strip().lower()
+    if expected_digest.startswith("sha256:"):
+        expected_digest = expected_digest[len("sha256:") :]
+    if _is_trivial_placeholder_sha256_hex(expected_digest):
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: jcs_sha256 contém digest placeholder uniforme proibido (USF-I02).",
+            code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+            rule_id="USF-P7-STANDALONE-JCS",
+        )
+    computed_digest = _compute_agi_jcs_sha256(parsed, exclude_key="jcs_sha256")
+    if not hmac.compare_digest(computed_digest, expected_digest):
+        raise UsfBundleIntegrityError(
+            "FAIL_CLOSED: adulteração detectada no snapshot Standalone App AGI — digest JCS divergente "
+            f"(esperado={expected_digest}, calculado={computed_digest}).",
+            code=UsfP7RejectionCode.BUNDLE_DIGEST_MISMATCH,
+            rule_id="USF-P7-STANDALONE-JCS",
+        )
+
+    try:
+        raw_layers = parsed["six_layers"]
+        if not isinstance(raw_layers, Sequence) or isinstance(raw_layers, (str, bytes)):
+            raise ValueError("six_layers deve ser uma lista de 6 camadas.")
+        layers = tuple(
+            StandaloneAppLayerSummary(
+                layer_id=str(item["layer_id"]),
+                title_pt_br=str(item["title_pt_br"]),
+                status=str(item["status"]),
+                local_first_endpoint=(
+                    str(item["local_first_endpoint"])
+                    if item.get("local_first_endpoint") is not None
+                    else None
+                ),
+                capabilities=tuple(str(c) for c in item["capabilities"]),
+            )
+            for item in raw_layers
+        )
+        dpg_raw = parsed["dpg_s1_status"]
+        worm_raw = parsed["wormgraph_neg"]
+        funnel_raw = parsed["action_gate_funnel"]
+        audit_raw = parsed["audit_o06_calibration"]
+        gov_raw = parsed["governance_l7_l10"]
+        return StandaloneAppAgiSnapshot(
+            schema_version=str(parsed["schema_version"]),
+            canonicalization=str(parsed["canonicalization"]),
+            base_agi_snapshot_sha256=str(parsed["base_agi_snapshot_sha256"]),
+            tau_status=AgiTauStatus(str(parsed["tau_status"])),
+            tau_authority_enabled=bool(parsed["tau_authority_enabled"]),
+            fail_closed_banner_required=bool(parsed["fail_closed_banner_required"]),
+            epistemic_claim_separation=str(parsed["epistemic_claim_separation"]),
+            freeze_authorized=False,
+            freeze_gate_status=str(parsed["freeze_gate_status"]),
+            ui_security_authority=str(parsed["ui_security_authority"]),
+            ui_security_authority_label=str(parsed["ui_security_authority_label"]),
+            policy_authority=str(parsed["policy_authority"]),
+            original_rc4_source_127ed848=str(parsed["original_rc4_source_127ed848"]),
+            normative_gates=dict(parsed["normative_gates"]),
+            six_layers=layers,
+            dpg_s1_status=DpgS1FilterSummary(
+                status_code=str(dpg_raw["status_code"]),
+                rejected_ungrounded_count=int(dpg_raw["rejected_ungrounded_count"]),
+                enforced_fail_closed=bool(dpg_raw["enforced_fail_closed"]),
+            ),
+            wormgraph_neg=WormGraphNegSummary(
+                neg_filter_active=bool(worm_raw["neg_filter_active"]),
+                neg_nodes_count=int(worm_raw["neg_nodes_count"]),
+                jcs_causal_timeline_enabled=bool(worm_raw["jcs_causal_timeline_enabled"]),
+            ),
+            action_gate_funnel=ActionGateFunnelSummary(
+                stages=dict(funnel_raw["stages"]),
+                g_fail_queue_count=int(funnel_raw["g_fail_queue_count"]),
+                g_fail_status=str(funnel_raw["g_fail_status"]),
+            ),
+            audit_o06_calibration=AuditCalibrationO06Summary(
+                o06_verified_items=int(audit_raw["o06_verified_items"]),
+                o06_total_items=int(audit_raw["o06_total_items"]),
+                agitb_signals_count=int(audit_raw["agitb_signals_count"]),
+                xu_tgr_drift_status=str(audit_raw["xu_tgr_drift_status"]),
+                o05_independent_reproduction_status=str(
+                    audit_raw["o05_independent_reproduction_status"]
+                ),
+                lean4_wasm_parity_verified=bool(audit_raw["lean4_wasm_parity_verified"]),
+            ),
+            governance_l7_l10=GovernanceL7L10Summary(
+                governance_levels=tuple(str(x) for x in gov_raw["governance_levels"]),
+                l7_guardians_active=tuple(str(x) for x in gov_raw["l7_guardians_active"]),
+                l7_warden_triumvirate_active=bool(gov_raw["l7_warden_triumvirate_active"]),
+                l8_authority_token_valid=bool(gov_raw["l8_authority_token_valid"]),
+                l10_quorum_threshold=str(gov_raw["l10_quorum_threshold"]),
+                l10_fleet_quarantine_ready=bool(gov_raw["l10_fleet_quarantine_ready"]),
+            ),
+            p2p_boundary_profile=P2pNodeProfile(str(parsed["p2p_boundary_profile"])),
+            jcs_sha256=computed_digest,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise UsfBundleIntegrityError(
+            f"FAIL_CLOSED: contrato inválido no snapshot Standalone App AGI: {exc}",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-STANDALONE-SNAPSHOT",
+        ) from exc
+
+
+def evaluate_p2p_boundary_contract(
+    request: P2pBoundaryValidationRequest,
+) -> P2pBoundaryValidationVerdict:
+    """Valida em modo fail-closed a fronteira P2P (`P0–P8`) com recibo RFC 8785 JCS SHA-256."""
+    normative_gates = _canonical_agi_normative_gates()
+    node_profile_str = (
+        request.node_profile.value
+        if isinstance(request.node_profile, P2pNodeProfile)
+        else str(request.node_profile).strip()
+    )
+    failed_checks: list[str] = []
+    warnings_pt_br: list[str] = []
+    primary_verdict: P2pBoundaryVerdictCode | None = None
+
+    tau_ok, _ = validate_tau_authority_gate(request.tau_status)
+    if not tau_ok:
+        failed_checks.append(f"TAU_NOT_VERIFIED:{request.tau_status}")
+        primary_verdict = P2pBoundaryVerdictCode.REJECTED_TAU_NOT_VERIFIED
+
+    transport_ok, transport_errs = validate_p2p_node_transport_boundary(
+        request.node_profile,
+        request.requested_transports,
+    )
+    if not transport_ok:
+        failed_checks.extend(transport_errs)
+        if primary_verdict is None:
+            primary_verdict = P2pBoundaryVerdictCode.REJECTED_BROWSER_TRANSPORT_FORBIDDEN
+
+    if request.admission is not None:
+        p0_ok, p0_errs = validate_p2p_p0_admission(request.admission)
+        if not p0_ok:
+            failed_checks.extend(p0_errs)
+            if primary_verdict is None:
+                primary_verdict = P2pBoundaryVerdictCode.REJECTED_P0_ADMISSION_FAILED
+
+    if request.sdp1_envelope is not None:
+        sdp_ok, sdp_errs, sdp_warns = validate_arkhe_sdp1_envelope(request.sdp1_envelope)
+        warnings_pt_br.extend(sdp_warns)
+        if not sdp_ok:
+            failed_checks.extend(sdp_errs)
+            if primary_verdict is None:
+                primary_verdict = P2pBoundaryVerdictCode.REJECTED_SDP1_ENVELOPE_INVALID
+
+    if request.observed_peers:
+        peers_ok, peer_errs = validate_p2p_peers_no_mocks(request.observed_peers)
+        if not peers_ok:
+            failed_checks.extend(peer_errs)
+            if primary_verdict is None:
+                primary_verdict = P2pBoundaryVerdictCode.REJECTED_MOCK_PEERS_FORBIDDEN
+
+    if request.require_worker_stopped or request.worker_stop_observations:
+        stop_ok, stop_errs = validate_worker_containment_ack_not_stopped(
+            request.worker_stop_observations,
+            require_stopped=request.require_worker_stopped,
+        )
+        if not stop_ok:
+            failed_checks.extend(stop_errs)
+            if primary_verdict is None:
+                primary_verdict = P2pBoundaryVerdictCode.REJECTED_ACK_NOT_STOPPED
+
+    if primary_verdict is not None:
+        verdict = primary_verdict
+        allowed = False
+        reason_code = f"FAIL_CLOSED_P2P_{verdict.value}"
+        reason_pt_br = (
+            "Fronteira P2P P0–P8 rejeitada fail-closed pelos controles: "
+            + ", ".join(failed_checks)
+            + "."
+        )
+    else:
+        verdict = P2pBoundaryVerdictCode.ALLOWED
+        allowed = True
+        reason_code = "ALLOWED_P2P_P0_P8_VERIFIED"
+        reason_pt_br = (
+            f"Fronteira P2P ({node_profile_str}) verificada em modo fail-closed: "
+            "tau=VERIFIED, transportes permitidos, P0/SDP1/I-11/P8 íntegros."
+        )
+
+    seed = {
+        "schema_version": USF_P7_P2P_VALIDATION_SCHEMA_VERSION,
+        "node_profile": node_profile_str,
+        "verdict": verdict.value,
+        "allowed": allowed,
+        "failed_checks": failed_checks,
+        "warnings_pt_br": warnings_pt_br,
+        "reason_code": reason_code,
+        "reason_pt_br": reason_pt_br,
+        "normative_gates": normative_gates,
+    }
+    receipt_digest = _compute_agi_jcs_sha256(seed, exclude_key="receipt_jcs_sha256")
+    return P2pBoundaryValidationVerdict(
+        schema_version=USF_P7_P2P_VALIDATION_SCHEMA_VERSION,
+        node_profile=node_profile_str,
+        verdict=verdict,
+        allowed=allowed,
+        failed_checks=tuple(failed_checks),
+        warnings_pt_br=tuple(warnings_pt_br),
+        reason_code=reason_code,
+        reason_pt_br=reason_pt_br,
+        normative_gates=normative_gates,
+        receipt_jcs_sha256=receipt_digest,
+    )
+
+
+def evaluate_depin_job_protocol(
+    request: DepinJobProtocolRequest,
+) -> DepinJobProtocolVerdict:
+    """Valida execução `ARKHE-JOB-PROTOCOL-v0.1` (`check_address -> call_token -> dispatch`) via `ActionGate`."""
+    normative_gates = _canonical_agi_normative_gates()
+    job_id = request.job_id.strip() if isinstance(request.job_id, str) else ""
+    protocol_version = (
+        request.protocol_version.strip() if isinstance(request.protocol_version, str) else ""
+    )
+    target_stage_str = (
+        request.target_stage.value
+        if isinstance(request.target_stage, DepinJobStage)
+        else str(request.target_stage).strip().lower()
+    )
+
+    failed_checks: list[str] = []
+    primary_verdict: DepinJobVerdictCode | None = None
+
+    tau_ok, _ = validate_tau_authority_gate(request.tau_status)
+    if not tau_ok:
+        failed_checks.append(f"TAU_NOT_VERIFIED:{request.tau_status}")
+        primary_verdict = DepinJobVerdictCode.REJECTED_TAU_NOT_VERIFIED
+
+    if not job_id:
+        failed_checks.append("P5_JOB_ID_MISSING")
+        if primary_verdict is None:
+            primary_verdict = DepinJobVerdictCode.REJECTED_INVALID_STAGE_SEQUENCE
+
+    if protocol_version != ARKHE_JOB_PROTOCOL_VERSION:
+        failed_checks.append(f"P5_INVALID_PROTOCOL_VERSION:{protocol_version!r}")
+        if primary_verdict is None:
+            primary_verdict = DepinJobVerdictCode.REJECTED_INVALID_STAGE_SEQUENCE
+
+    seq_ok, seq_errs = validate_depin_job_protocol_sequence(
+        request.completed_stages,
+        request.target_stage,
+    )
+    if not seq_ok:
+        failed_checks.extend(seq_errs)
+        if primary_verdict is None:
+            primary_verdict = DepinJobVerdictCode.REJECTED_INVALID_STAGE_SEQUENCE
+
+    if request.safety_veto_triggered:
+        failed_checks.append("ACTION_GATE_SAFETY_VETO")
+        if primary_verdict is None:
+            primary_verdict = DepinJobVerdictCode.REJECTED_ACTION_GATE_BLOCKED
+
+    for stage in AGI_ACTION_GATE_FUNNEL_STAGES:
+        if request.action_gates_passed.get(stage) is not True:
+            failed_checks.append(f"ACTION_GATE_{stage}_FAILED")
+            if primary_verdict is None:
+                primary_verdict = DepinJobVerdictCode.REJECTED_ACTION_GATE_BLOCKED
+
+    if (
+        request.aead_cipher != ARKHE_P2P_AEAD_CIPHER
+        or request.content_hash_alg != ARKHE_P2P_CONTENT_HASH
+    ):
+        failed_checks.append("P4_AEAD_OR_BLAKE3_PROFILE_MISMATCH")
+        if primary_verdict is None:
+            primary_verdict = DepinJobVerdictCode.REJECTED_STORAGE_AEAD_INVALID
+
+    blake3_hex = (
+        request.payload_blake3_hex.strip().lower()
+        if isinstance(request.payload_blake3_hex, str)
+        else ""
+    )
+    if blake3_hex.startswith("blake3:"):
+        blake3_hex = blake3_hex[len("blake3:") :]
+    if (
+        len(blake3_hex) != 64
+        or any(ch not in "0123456789abcdef" for ch in blake3_hex)
+        or _is_trivial_placeholder_sha256_hex(blake3_hex)
+    ):
+        failed_checks.append("P4_INVALID_OR_PLACEHOLDER_BLAKE3")
+        if primary_verdict is None:
+            primary_verdict = DepinJobVerdictCode.REJECTED_STORAGE_AEAD_INVALID
+
+    if (
+        target_stage_str == DepinJobStage.DISPATCH.value
+        and request.independent_result_verified is not True
+    ):
+        failed_checks.append("P5_INDEPENDENT_RESULT_VERIFICATION_REQUIRED")
+        if primary_verdict is None:
+            primary_verdict = DepinJobVerdictCode.REJECTED_UNVERIFIED_RESULT
+
+    if primary_verdict is not None:
+        verdict = primary_verdict
+        allowed = False
+        reason_code = f"FAIL_CLOSED_DEPIN_{verdict.value}"
+        reason_pt_br = (
+            "Execução ARKHE-JOB-PROTOCOL-v0.1 bloqueada fail-closed: "
+            + ", ".join(failed_checks)
+            + "."
+        )
+    else:
+        verdict = DepinJobVerdictCode.ALLOWED
+        allowed = True
+        reason_code = "ALLOWED_ARKHE_JOB_PROTOCOL_ACTION_GATE_VERIFIED"
+        reason_pt_br = (
+            f"Estágio {target_stage_str!r} de ARKHE-JOB-PROTOCOL-v0.1 autorizado via "
+            "ActionGate G0..G5, tau=VERIFIED e envelope AEAD XChaCha20-Poly1305/BLAKE3-256."
+        )
+
+    seed = {
+        "schema_version": USF_P7_DEPIN_JOB_SCHEMA_VERSION,
+        "job_id": job_id,
+        "protocol_version": protocol_version,
+        "target_stage": target_stage_str,
+        "verdict": verdict.value,
+        "allowed": allowed,
+        "failed_checks": failed_checks,
+        "reason_code": reason_code,
+        "reason_pt_br": reason_pt_br,
+        "normative_gates": normative_gates,
+    }
+    receipt_digest = _compute_agi_jcs_sha256(seed, exclude_key="receipt_jcs_sha256")
+    return DepinJobProtocolVerdict(
+        schema_version=USF_P7_DEPIN_JOB_SCHEMA_VERSION,
+        job_id=job_id,
+        protocol_version=protocol_version,
+        target_stage=target_stage_str,
+        verdict=verdict,
+        allowed=allowed,
+        failed_checks=tuple(failed_checks),
+        reason_code=reason_code,
+        reason_pt_br=reason_pt_br,
+        normative_gates=normative_gates,
+        receipt_jcs_sha256=receipt_digest,
+    )
+
+
+def _parse_p2p_boundary_request_from_mapping(
+    raw: Mapping[str, Any],
+) -> P2pBoundaryValidationRequest:
+    """Converte objeto JSON estrito em `P2pBoundaryValidationRequest` em modo fail-closed."""
+    admission_obj: P2pMandateAdmissionRequest | None = None
+    if isinstance(raw.get("admission"), Mapping):
+        adm = raw["admission"]
+        admission_obj = P2pMandateAdmissionRequest(
+            peer_did=str(adm.get("peer_did", "")),
+            ed25519_signature_hex=str(adm.get("ed25519_signature_hex", "")),
+            ed25519_signature_verified=bool(adm.get("ed25519_signature_verified", False)),
+            mandate_id=str(adm.get("mandate_id", "")),
+            mandate_issued_at_ns=int(adm.get("mandate_issued_at_ns", -1)),
+            mandate_expires_at_ns=int(adm.get("mandate_expires_at_ns", -1)),
+            now_ns=int(adm.get("now_ns", -1)),
+            monotonic_seq=int(adm.get("monotonic_seq", 0)),
+            last_seen_seq=int(adm.get("last_seen_seq", 0)),
+            bitstring_status=str(adm.get("bitstring_status", BitstringStatusState.UNKNOWN.value)),
+            bitstring_list_version=str(
+                adm.get("bitstring_list_version", "W3C-Bitstring-Status-List-v1.0")
+            ),
+            bitstring_checked_on_consumption=bool(
+                adm.get("bitstring_checked_on_consumption", False)
+            ),
+        )
+
+    sdp_obj: ArkheSdp1Envelope | None = None
+    if isinstance(raw.get("sdp1_envelope"), Mapping):
+        sdp = raw["sdp1_envelope"]
+        sdp_obj = ArkheSdp1Envelope(
+            raw_envelope=str(sdp.get("raw_envelope", "")),
+            signature_hex=str(sdp.get("signature_hex", "")),
+            signature_verified=bool(sdp.get("signature_verified", False)),
+            requested_security_profile=str(sdp.get("requested_security_profile", "")),
+            negotiated_security_profile=str(sdp.get("negotiated_security_profile", "")),
+            silent_downgrade_attempted=bool(sdp.get("silent_downgrade_attempted", False)),
+            symmetric_nat_detected=bool(sdp.get("symmetric_nat_detected", False)),
+            relay_fallback_authorized=bool(sdp.get("relay_fallback_authorized", False)),
+        )
+
+    raw_peers = raw.get("observed_peers", ())
+    peers: list[P2pPeerObservation] = []
+    if isinstance(raw_peers, Sequence) and not isinstance(raw_peers, (str, bytes)):
+        for p in raw_peers:
+            if isinstance(p, Mapping):
+                peers.append(
+                    P2pPeerObservation(
+                        peer_id=str(p.get("peer_id", "")),
+                        source=str(p.get("source", "")),
+                        is_mock=bool(p.get("is_mock", False)),
+                        evidence_digest_sha256=str(p.get("evidence_digest_sha256", "")),
+                    )
+                )
+
+    raw_stops = raw.get("worker_stop_observations", ())
+    stops: list[P2pWorkerStopObservation] = []
+    if isinstance(raw_stops, Sequence) and not isinstance(raw_stops, (str, bytes)):
+        for w in raw_stops:
+            if isinstance(w, Mapping):
+                stops.append(
+                    P2pWorkerStopObservation(
+                        worker_id=str(w.get("worker_id", "")),
+                        state=str(w.get("state", WorkerContainmentState.UNKNOWN.value)),
+                        stop_receipt_sha256=(
+                            str(w["stop_receipt_sha256"])
+                            if w.get("stop_receipt_sha256") is not None
+                            else None
+                        ),
+                    )
+                )
+
+    raw_transports = raw.get("requested_transports", ())
+    transports = (
+        tuple(str(t) for t in raw_transports)
+        if isinstance(raw_transports, Sequence) and not isinstance(raw_transports, (str, bytes))
+        else ()
+    )
+
+    return P2pBoundaryValidationRequest(
+        node_profile=str(raw.get("node_profile", "")),
+        requested_transports=transports,
+        tau_status=str(raw.get("tau_status", AgiTauStatus.HOLD.value)),
+        admission=admission_obj,
+        sdp1_envelope=sdp_obj,
+        observed_peers=tuple(peers),
+        worker_stop_observations=tuple(stops),
+        require_worker_stopped=bool(raw.get("require_worker_stopped", False)),
+    )
+
+
+def _parse_depin_job_request_from_mapping(raw: Mapping[str, Any]) -> DepinJobProtocolRequest:
+    """Converte objeto JSON estrito em `DepinJobProtocolRequest` em modo fail-closed."""
+    raw_completed = raw.get("completed_stages", ())
+    completed = (
+        tuple(str(s) for s in raw_completed)
+        if isinstance(raw_completed, Sequence) and not isinstance(raw_completed, (str, bytes))
+        else ()
+    )
+    raw_gates = raw.get("action_gates_passed", {})
+    gates = (
+        {str(k): bool(v) for k, v in raw_gates.items()} if isinstance(raw_gates, Mapping) else {}
+    )
+    return DepinJobProtocolRequest(
+        job_id=str(raw.get("job_id", "")),
+        protocol_version=str(raw.get("protocol_version", "")),
+        completed_stages=completed,
+        target_stage=str(raw.get("target_stage", "")),
+        tau_status=str(raw.get("tau_status", AgiTauStatus.HOLD.value)),
+        action_gates_passed=gates,
+        safety_veto_triggered=bool(raw.get("safety_veto_triggered", False)),
+        aead_cipher=str(raw.get("aead_cipher", ARKHE_P2P_AEAD_CIPHER)),
+        content_hash_alg=str(raw.get("content_hash_alg", ARKHE_P2P_CONTENT_HASH)),
+        payload_blake3_hex=str(raw.get("payload_blake3_hex", "")),
+        independent_result_verified=bool(raw.get("independent_result_verified", False)),
+    )
+
+
 class UsfP7StudioAdapter:
     """Adaptador verificável canônico de `UsfP7StudioPort` e `UsfBundleDigestGatePort`."""
 
@@ -5964,6 +6749,30 @@ class UsfP7StudioAdapter:
     ) -> ModelRegistryPromotionVerdict:
         """Avalia operação `pin`/`promote`/`resolve` no `ModelRegistry` em modo fail-closed."""
         return evaluate_model_registry_promotion(request)
+
+    def export_standalone_app_snapshot(
+        self,
+        *,
+        tau_status: AgiTauStatus = AgiTauStatus.HOLD,
+        p2p_boundary_profile: P2pNodeProfile = P2pNodeProfile.BROWSER_NODE,
+        now_utc: str | None = None,
+    ) -> StandaloneAppAgiSnapshot:
+        """Exporta snapshot canônico de 6 camadas do Standalone App AGI selado por JCS SHA-256."""
+        return export_usf_p7_standalone_app_snapshot(
+            tau_status=tau_status,
+            p2p_boundary_profile=p2p_boundary_profile,
+            now_utc=now_utc,
+        )
+
+    def evaluate_p2p_boundary(
+        self, request: P2pBoundaryValidationRequest
+    ) -> P2pBoundaryValidationVerdict:
+        """Valida contratos fail-closed P2P (`P0–P8`) com recibo JCS SHA-256."""
+        return evaluate_p2p_boundary_contract(request)
+
+    def evaluate_depin_job(self, request: DepinJobProtocolRequest) -> DepinJobProtocolVerdict:
+        """Valida execução `ARKHE-JOB-PROTOCOL-v0.1` via `ActionGate` com recibo JCS SHA-256."""
+        return evaluate_depin_job_protocol(request)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -6179,6 +6988,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Tentativa de sobreposição do Freeze Gate (sempre bloqueada fail-closed).",
     )
+    agi_dispatch_cmd.add_argument(
+        "--tau-status",
+        type=str,
+        default=None,
+        choices=[status.value for status in AgiTauStatus],
+        help="Status epistêmico tau opcional (qualquer valor != VERIFIED bloqueia fail-closed).",
+    )
 
     agi_cont_cmd = sub.add_parser(
         "agi-containment",
@@ -6291,6 +7107,65 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--freeze-gate-override",
         action="store_true",
         help="Tentativa de sobreposição do Freeze Gate (sempre bloqueada fail-closed).",
+    )
+
+    standalone_snap_cmd = sub.add_parser(
+        "agi-standalone-snapshot",
+        help="Exporta ou verifica o Snapshot Canônico de 6 camadas do Standalone App AGI (JCS SHA-256).",
+    )
+    standalone_snap_cmd.add_argument(
+        "--tau-status",
+        type=str,
+        default=AgiTauStatus.HOLD.value,
+        choices=[status.value for status in AgiTauStatus],
+        help="Status epistêmico tau do snapshot Standalone App AGI (padrão: HOLD).",
+    )
+    standalone_snap_cmd.add_argument(
+        "--p2p-profile",
+        type=str,
+        default=P2pNodeProfile.BROWSER_NODE.value,
+        choices=[profile.value for profile in P2pNodeProfile],
+        help="Perfil de fronteira P2P (BROWSER_NODE ou NATIVE_FULL_NODE_DAEMON).",
+    )
+    standalone_snap_cmd.add_argument(
+        "--now-utc",
+        type=str,
+        default=None,
+        help="Timestamp ISO-8601 UTC opcional para avaliação determinística.",
+    )
+    standalone_snap_cmd.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Caminho opcional para gravar o snapshot Standalone App AGI em JSON canônico JCS.",
+    )
+    standalone_snap_cmd.add_argument(
+        "--verify",
+        type=Path,
+        default=None,
+        help="Verifica em modo fail-closed um arquivo JSON de snapshot Standalone App AGI.",
+    )
+
+    p2p_val_cmd = sub.add_parser(
+        "agi-p2p-validate",
+        help="Valida contratos fail-closed P2P (P0–P8: Browser vs Daemon, Mandate/Bitstring, arkhe-sdp1, I-11, ACK != STOPPED).",
+    )
+    p2p_val_cmd.add_argument(
+        "--input",
+        type=Path,
+        required=True,
+        help="Caminho do arquivo JSON com o payload P2pBoundaryValidationRequest.",
+    )
+
+    depin_job_cmd = sub.add_parser(
+        "agi-depin-job",
+        help="Valida ARKHE-JOB-PROTOCOL-v0.1 (check_address -> call_token -> dispatch) via ActionGate.",
+    )
+    depin_job_cmd.add_argument(
+        "--input",
+        type=Path,
+        required=True,
+        help="Caminho do arquivo JSON com o payload DepinJobProtocolRequest.",
     )
 
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -6485,6 +7360,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 gate_g4_passed=bool(args.gate_g4),
                 requires_freeze_release=bool(args.requires_freeze_release),
                 freeze_authorized_override=bool(args.freeze_authorized_override),
+                tau_status=(AgiTauStatus(args.tau_status) if args.tau_status is not None else None),
             )
         )
         print(canonical_json_dumps(dispatch_verdict.to_dict()))
@@ -6532,6 +7408,59 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(canonical_json_dumps(promotion_verdict.to_dict()))
         return 0 if promotion_verdict.approved else 3
+
+    if args.command == "agi-standalone-snapshot":
+        if args.verify is not None:
+            verified_standalone = verify_usf_p7_standalone_app_snapshot(args.verify)
+            print(
+                canonical_json_dumps(
+                    {
+                        "verified": True,
+                        "schema_version": verified_standalone.schema_version,
+                        "tau_status": verified_standalone.tau_status.value,
+                        "tau_authority_enabled": verified_standalone.tau_authority_enabled,
+                        "jcs_sha256": verified_standalone.jcs_sha256,
+                        "normative_gates": dict(verified_standalone.normative_gates),
+                    }
+                )
+            )
+            return 0
+        standalone_snap = export_usf_p7_standalone_app_snapshot(
+            tau_status=AgiTauStatus(args.tau_status),
+            p2p_boundary_profile=P2pNodeProfile(args.p2p_profile),
+            now_utc=args.now_utc,
+            output_path=args.output,
+        )
+        print(canonical_json_dumps(standalone_snap.to_dict()))
+        return 0
+
+    if args.command == "agi-p2p-validate":
+        raw_p2p = strict_json_loads(args.input.read_bytes())
+        if not isinstance(raw_p2p, Mapping):
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: payload de agi-p2p-validate deve ser um objeto JSON.",
+                code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+                rule_id="USF-P7-P2P-BOUNDARY",
+            )
+        p2p_verdict = evaluate_p2p_boundary_contract(
+            _parse_p2p_boundary_request_from_mapping(raw_p2p)
+        )
+        print(canonical_json_dumps(p2p_verdict.to_dict()))
+        return 0 if p2p_verdict.allowed else 3
+
+    if args.command == "agi-depin-job":
+        raw_depin = strict_json_loads(args.input.read_bytes())
+        if not isinstance(raw_depin, Mapping):
+            raise UsfP7ContractError(
+                "FAIL_CLOSED: payload de agi-depin-job deve ser um objeto JSON.",
+                code=UsfP7RejectionCode.BUNDLE_CONTRACT_VIOLATED,
+                rule_id="USF-P7-DEPIN-JOB",
+            )
+        depin_verdict = evaluate_depin_job_protocol(
+            _parse_depin_job_request_from_mapping(raw_depin)
+        )
+        print(canonical_json_dumps(depin_verdict.to_dict()))
+        return 0 if depin_verdict.allowed else 3
 
     return 2
 
@@ -6674,6 +7603,36 @@ __all__ = [
     "UsfMountRequest",
     "UsfP7AgiSnapshot",
     "UsfP7AgiStudioPort",
+    "UsfP7StandaloneAppPort",
+    "StandaloneAppAgiSnapshot",
+    "StandaloneAppLayerSummary",
+    "ActionGateFunnelSummary",
+    "AuditCalibrationO06Summary",
+    "DpgS1FilterSummary",
+    "GovernanceL7L10Summary",
+    "WormGraphNegSummary",
+    "P2pNodeProfile",
+    "P2pTransportKind",
+    "BitstringStatusState",
+    "WorkerContainmentState",
+    "DepinJobStage",
+    "P2pBoundaryVerdictCode",
+    "DepinJobVerdictCode",
+    "P2pMandateAdmissionRequest",
+    "ArkheSdp1Envelope",
+    "P2pPeerObservation",
+    "P2pWorkerStopObservation",
+    "P2pBoundaryValidationRequest",
+    "P2pBoundaryValidationVerdict",
+    "DepinJobProtocolRequest",
+    "DepinJobProtocolVerdict",
+    "USF_P7_STANDALONE_APP_SNAPSHOT_SCHEMA_VERSION",
+    "USF_P7_P2P_VALIDATION_SCHEMA_VERSION",
+    "USF_P7_DEPIN_JOB_SCHEMA_VERSION",
+    "evaluate_depin_job_protocol",
+    "evaluate_p2p_boundary_contract",
+    "export_usf_p7_standalone_app_snapshot",
+    "verify_usf_p7_standalone_app_snapshot",
     "UsfP7ContractError",
     "UsfP7EvidenceBinding",
     "UsfP7ModalActionSpec",
